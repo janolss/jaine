@@ -1,0 +1,22 @@
+# Build / IDE
+target/
+out/
+.idea/
+*.iml
+.classpath
+.project
+.settings/
+# Node / agent
+node_modules/
+dist/
+.env
+.env.*
+!.env.example
+# OS
+.DS_Store
+*.class
+*.jar
+!plugin/lib/.gitkeep
+# Secrets
+**/secrets/
+*.pem
