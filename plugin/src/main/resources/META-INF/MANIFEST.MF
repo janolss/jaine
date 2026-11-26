@@ -1,0 +1,8 @@
+Manifest-Version: 1.0
+Bundle-ManifestVersion: 2
+Bundle-Name: JAIne
+Bundle-SymbolicName: jaine
+Bundle-Version: 0.1.0.SNAPSHOT
+Bundle-Vendor: JAIne
+Import-Package: javax.swing,javax.swing.border,javax.swing.event,javax.swing.text,se.conciliate.extensions.ui;version="[5.0,6)"
+Service-Component: OSGI-INF/service-declaration.xml

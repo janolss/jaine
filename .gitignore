@@ -1,6 +1,9 @@
 # Build / IDE
 target/
 out/
+.m2/
+*.jar
+!plugin/lib/.gitkeep
 .idea/
 *.iml
 .classpath
@@ -17,6 +20,7 @@ dist/
 *.class
 *.jar
 !plugin/lib/.gitkeep
-# Secrets
+# Secrets / local PoC notes
 **/secrets/
 *.pem
+docs/poc-notes.local.md

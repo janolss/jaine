@@ -124,7 +124,7 @@ sequenceDiagram
 |---|---|---|
 | B.1 | Maven OSGi-bundle `se.…jaine` / symbolic name `jaine` | `mvn package` → jar |
 | B.2 | Installera jar i MT `ext/`; bundle startar | Inga resolve-fel i logg |
-| B.3 | Action/meny **Öppna JAIne** → öppnar `Page` | Flik synlig |
+| B.3 | OSGi `Sidebar` → vänsterpanel JAIne | Panel synlig (ersätter flik/Tools-meny) |
 | B.4 | UI: historik + input + Skicka | Layout OK |
 | B.5 | HTTP-klient (Java 11+ `HttpClient`) mot agent; **off EDT** | UI responsiv |
 | B.6 | Hårdkodad `repositoryId` + agent URL/token i plugin-config (fil eller system props) | Första lyckade chat-svar i fliken |
@@ -217,11 +217,10 @@ Inga breaking fields under PoC utan att uppdatera denna fil.
 ```bash
 PORT=8787
 AGENT_TOKEN=dev-change-me
-# modelM8: antingen MCP stdio-kommando eller HTTP MCP URL
-MODELM8_TRANSPORT=stdio
-MODELM8_COMMAND=npx
-MODELM8_ARGS=modelm8@…   # eller path till lokal server
-# TWO_C8_* sätts i modelM8-miljön, inte nödvändigtvis här
+# modelM8 Streamable HTTP (lokal PoC)
+MODELM8_TRANSPORT=http
+MODELM8_URL=http://127.0.0.1:3028/mcp
+# TWO_C8_* sätts i modelM8-miljön, inte i JAIne-agenten
 ```
 
 ### Plugin (förslag)
@@ -279,6 +278,7 @@ jaine.context.repositoryId=
 |---|---|
 | 2026-11-26 | Separat repo `jaine`; inte inuti modelM8 |
 | 2026-11-26 | PoC = Swing + synkron HTTP + modelM8 consume-first |
+| 2026-11-26 | Fas 0: MT-mål **2026.1.12** + EF **ExtensionFrameworkMaven 2026.1.1**; modelM8 HTTP `http://127.0.0.1:3028/mcp`; agent-port **8787**; PoC-repo **loop4_TechSeed-IMS** |
 | | |
 
 ---

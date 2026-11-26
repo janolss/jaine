@@ -99,8 +99,8 @@ flowchart TB
 
 **Extension Framework-krokar (förväntat):**
 
-- `Page` (eller `Editor` + `EditorFactory`) för fliken
-- `ModelingAction` / meny: “Öppna JAIne”
+- `Sidebar` (vänsterpanel) för JAIne-chatten
+- (PoC) ingen Tools-meny / `Page`-flik
 - Kontext från `store` / öppet workspace (repo UUID, vald modell om tillgänglig)
 
 Inget WebView i v1.

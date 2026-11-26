@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<components xmlns:scr="http://www.osgi.org/xmlns/scr/v1.0.0">
+  <scr:component name="se.jaine.sidebar" immediate="true">
+    <property name="service.description" value="JAIne chat sidebar" />
+    <property name="service.vendor" value="JAIne" />
+    <service>
+      <provide interface="se.conciliate.extensions.ui.Sidebar" />
+    </service>
+    <implementation class="se.jaine.JaineSidebar" />
+  </scr:component>
+</components>
