@@ -38,9 +38,20 @@ Processen får en begränsad miljö: `PATH`, `NODE_ENV`, `TWO_C8_BASE_URL`, `TWO
 `KNOWLEDGE_DIR` och modelM8:s `TWO_C8_ALLOW_*`/`TWO_C8_WRITE_*`-inställningar. Andra
 agenthemligheter skickas inte vidare. Processens arbetskatalog är launcherns katalog, som därför
 måste vara betrodd; modelM8 kan själv läsa en `.env` där. Fel vid start eller handshake stoppar
-agenten. `/health` visar `modelm8ProcessConnected` för STDIO. Vid processfel rapporteras anropet
-som misslyckat; ingen automatisk omstart eller upprepning av anrop sker ännu. Starta om agenten
-för att återansluta. Vid normal avslutning via Ctrl-C eller SIGTERM stängs processen kontrollerat.
+agenten. `/health` visar `modelm8ProcessConnected` och `modelm8Process` för STDIO. Den senare
+innehåller `state`, `restartAttempts` och senaste process- eller återstartsfelkod i `lastError`, utan
+autentiseringsuppgifter. Felkoden finns kvar även efter en lyckad återstart. Tillstånden är
+`running`, `disconnected`, `restarting`, `failed` och `stopped`.
+Exempel på felkoder är `process_exited`, `transport_closed`, `restart_spawn_failed`,
+`restart_initialization_failed`, `restart_timeout` och `cleanup_failed`.
+
+Om processen eller anslutningen försvinner görs högst tre återstartsförsök med 1, 2 respektive
+4 sekunders fördröjning. Även en process som startar men kraschar igen räknas mot gränsen;
+efter minst 60 sekunders stabil drift börjar en ny felserie med en ny försöksbudget. När gränsen
+nås krävs omstart av agenten. Verktyg och scheman hämtas på nytt efter varje omstart. Ett avbrutet
+verktygsanrop rapporteras som misslyckat och upprepas aldrig automatiskt; dess eventuella
+bieffekter kan vara okända. Nya anrop under återstarten misslyckas direkt. Vid normal avslutning
+via Ctrl-C eller SIGTERM avbryts pågående återstart och processen stängs kontrollerat.
 
 ## Källstyrda svar
 

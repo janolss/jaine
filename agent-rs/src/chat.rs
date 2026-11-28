@@ -210,6 +210,9 @@ async fn run_tool(config: &Config, name: &str, mut args: Map<String, Value>, def
     match call_modelm8_tool(config, name, Value::Object(args.clone())).await {
         Ok(result) => tool_text(&result),
         Err(err) => {
+            if config.modelm8_process.is_some() && err.interrupted() {
+                return Err(err.to_string());
+            }
             let message = err.to_string();
             if message.to_lowercase().contains("write blocked") {
                 Ok(json!({
@@ -272,9 +275,10 @@ async fn handle_chat_with_llm(config: &Config, req: &ChatRequest, session_id: &s
         return Err(format!("Ollama-modell saknas: {}. Tillgängliga: {available}", config.ollama_model));
     }
 
-    let tool_schemas = config.modelm8_process.as_ref()
-        .map(|manager| manager.tools().clone())
-        .unwrap_or_else(tools::tools_json);
+    let tool_schemas = match &config.modelm8_process {
+        Some(manager) => manager.tools().map_err(|error| error.to_string())?,
+        None => tools::tools_json(),
+    };
     let mut messages = vec![Message::new("system", system_prompt(&req.context, &tool_schemas))];
     messages.extend(get_session_turns(session_id).into_iter().map(|turn| {
         let role = match turn.role { TurnRole::User => "user", TurnRole::Assistant => "assistant" };

@@ -46,6 +46,7 @@ async fn health(State(state): State<Arc<AppState>>) -> Json<Value> {
         }),
         Err(err) => json!({ "ok": false, "model": state.config.ollama_model, "error": err.to_string() }),
     };
+    let process = state.config.modelm8_process.as_ref().map(|process| process.status());
     Json(json!({
         "ok": true,
         "useLlm": state.config.use_llm,
@@ -53,7 +54,8 @@ async fn health(State(state): State<Arc<AppState>>) -> Json<Value> {
             || state.config.modelm8_url.clone(),
             |path| format!("stdio: {}", path.display()),
         ),
-        "modelm8ProcessConnected": state.config.modelm8_process.as_ref().map(|process| process.connected()),
+        "modelm8ProcessConnected": process.as_ref().map(|status| status.connected()),
+        "modelm8Process": process,
         "ollama": ollama,
     }))
 }
