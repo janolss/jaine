@@ -60,7 +60,9 @@ fn load_dotenv() -> Result<(), ConfigError> {
             Err(err) if err.not_found() => continue,
             Err(err) => {
                 let error = match err {
-                    dotenvy::Error::LineParse(_, index) => format!("syntax error at character {index}"),
+                    dotenvy::Error::LineParse(_, index) => {
+                        format!("syntax error at character {index}")
+                    }
                     dotenvy::Error::Io(err) => err.to_string(),
                     dotenvy::Error::EnvVar(_) => "invalid environment variable".to_string(),
                     _ => "invalid configuration".to_string(),
@@ -73,27 +75,34 @@ fn load_dotenv() -> Result<(), ConfigError> {
 }
 
 fn required(name: &str, fallback: Option<&str>) -> Result<String, ConfigError> {
-    let value = env::var(name).ok().filter(|v| !v.is_empty()).or_else(|| fallback.map(str::to_string));
+    let value = env::var(name)
+        .ok()
+        .filter(|v| !v.is_empty())
+        .or_else(|| fallback.map(str::to_string));
     value.ok_or(ConfigError::Missing(name.to_string()))
 }
 
 fn parse_u16(name: &str, fallback: &str) -> Result<u16, ConfigError> {
     let raw = env::var(name).unwrap_or_else(|_| fallback.to_string());
-    raw.parse().map_err(|_| ConfigError::Invalid(name.to_string()))
+    raw.parse()
+        .map_err(|_| ConfigError::Invalid(name.to_string()))
 }
 
 fn parse_u64(name: &str, fallback: &str) -> Result<u64, ConfigError> {
     let raw = env::var(name).unwrap_or_else(|_| fallback.to_string());
-    raw.parse().map_err(|_| ConfigError::Invalid(name.to_string()))
+    raw.parse()
+        .map_err(|_| ConfigError::Invalid(name.to_string()))
 }
 
 fn parse_usize(name: &str, fallback: &str) -> Result<usize, ConfigError> {
     let raw = env::var(name).unwrap_or_else(|_| fallback.to_string());
-    raw.parse().map_err(|_| ConfigError::Invalid(name.to_string()))
+    raw.parse()
+        .map_err(|_| ConfigError::Invalid(name.to_string()))
 }
 
 fn bundled_command(executable: &Path) -> Result<PathBuf, ConfigError> {
-    let (_, command) = crate::compatibility::bundled_paths(executable).map_err(ConfigError::BundledLayout)?;
+    let (_, command) =
+        crate::compatibility::bundled_paths(executable).map_err(ConfigError::BundledLayout)?;
     let metadata = std::fs::metadata(&command).map_err(|source| ConfigError::BundledLauncher {
         path: command.clone(),
         source,
@@ -118,7 +127,9 @@ fn load_from_env() -> Result<Config, ConfigError> {
         "stdio" => {
             let path = PathBuf::from(required("MODELM8_COMMAND", None)?);
             if !path.is_absolute() {
-                return Err(ConfigError::Invalid("MODELM8_COMMAND (must be an absolute path)".into()));
+                return Err(ConfigError::Invalid(
+                    "MODELM8_COMMAND (must be an absolute path)".into(),
+                ));
             }
             Some(path)
         }
@@ -203,7 +214,10 @@ mod tests {
         const CHILD: &str = "JAINE_CONFIG_STDIO_TEST";
         if let Ok(case) = env::var(CHILD) {
             match case.as_str() {
-                "valid" => assert_eq!(load_from_env().unwrap().modelm8_command, Some(env::current_exe().unwrap())),
+                "valid" => assert_eq!(
+                    load_from_env().unwrap().modelm8_command,
+                    Some(env::current_exe().unwrap())
+                ),
                 _ => assert!(load_from_env().is_err()),
             }
             return;
@@ -214,18 +228,36 @@ mod tests {
             ("unknown", "invalid", None),
         ] {
             let mut child = Command::new(env::current_exe().unwrap());
-            child.args(["--exact", "config::tests::stdio_configuration_requires_absolute_command"])
-                .env_clear().env(CHILD, case).env("MODELM8_TRANSPORT", transport);
+            child
+                .args([
+                    "--exact",
+                    "config::tests::stdio_configuration_requires_absolute_command",
+                ])
+                .env_clear()
+                .env(CHILD, case)
+                .env("MODELM8_TRANSPORT", transport);
             if let Some(command) = command {
                 child.env("MODELM8_COMMAND", command);
             }
-            assert!(child.status().unwrap().success(), "configuration case {case}");
+            assert!(
+                child.status().unwrap().success(),
+                "configuration case {case}"
+            );
         }
-        assert!(Command::new(env::current_exe().unwrap())
-            .args(["--exact", "config::tests::stdio_configuration_requires_absolute_command"])
-            .env_clear().env(CHILD, "valid").env("MODELM8_TRANSPORT", "stdio")
-            .env("MODELM8_COMMAND", env::current_exe().unwrap())
-            .status().unwrap().success());
+        assert!(
+            Command::new(env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "config::tests::stdio_configuration_requires_absolute_command"
+                ])
+                .env_clear()
+                .env(CHILD, "valid")
+                .env("MODELM8_TRANSPORT", "stdio")
+                .env("MODELM8_COMMAND", env::current_exe().unwrap())
+                .status()
+                .unwrap()
+                .success()
+        );
     }
 
     #[test]

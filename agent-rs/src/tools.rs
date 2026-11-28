@@ -245,7 +245,10 @@ mod tests {
     #[test]
     fn tool_schemas_match_names() {
         let tools = tools_json();
-        let names: Vec<&str> = tools.as_array().unwrap().iter()
+        let names: Vec<&str> = tools
+            .as_array()
+            .unwrap()
+            .iter()
             .filter_map(|t| t["function"]["name"].as_str())
             .collect();
         assert_eq!(names.len(), CONSUME_TOOL_NAMES.len());

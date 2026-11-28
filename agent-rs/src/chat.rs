@@ -1,11 +1,11 @@
 use serde::{Deserialize, Deserializer, Serialize};
-use serde_json::{Map, json, Value};
+use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use crate::config::Config;
-use crate::mcp::{call_modelm8_tool, McpTextResult};
+use crate::mcp::{McpTextResult, call_modelm8_tool};
 use crate::ollama::{Message, OllamaClient};
-use crate::sessions::{append_session_turn, get_session_turns, TurnRole};
+use crate::sessions::{TurnRole, append_session_turn, get_session_turns};
 use crate::tools::{self, CONSUME_TOOL_NAMES};
 
 const MAX_MESSAGE: usize = 8_000;
@@ -56,16 +56,25 @@ pub enum ValidationError {
 impl ChatRequest {
     pub fn validate(&self) -> Result<(), ValidationError> {
         if self.session_id.as_ref().is_some_and(String::is_empty) {
-            return Err(ValidationError::Message("sessionId: String must contain at least 1 character(s)".into()));
+            return Err(ValidationError::Message(
+                "sessionId: String must contain at least 1 character(s)".into(),
+            ));
         }
         if self.message.is_empty() {
-            return Err(ValidationError::Message("message: String must contain at least 1 character(s)".into()));
+            return Err(ValidationError::Message(
+                "message: String must contain at least 1 character(s)".into(),
+            ));
         }
         if self.message.encode_utf16().count() > MAX_MESSAGE {
-            return Err(ValidationError::Message(format!("message: String must contain at most {} character(s)", MAX_MESSAGE)));
+            return Err(ValidationError::Message(format!(
+                "message: String must contain at most {} character(s)",
+                MAX_MESSAGE
+            )));
         }
         if self.context.repository_id.is_empty() {
-            return Err(ValidationError::Message("context.repositoryId: String must contain at least 1 character(s)".into()));
+            return Err(ValidationError::Message(
+                "context.repositoryId: String must contain at least 1 character(s)".into(),
+            ));
         }
         Ok(())
     }
@@ -99,19 +108,38 @@ fn extract_rows(payload: &Value) -> Vec<Value> {
     Vec::new()
 }
 
-pub(crate) fn format_repo_list(structured: Option<&Value>, raw_text: &str, context_repo_id: &str) -> String {
+pub(crate) fn format_repo_list(
+    structured: Option<&Value>,
+    raw_text: &str,
+    context_repo_id: &str,
+) -> String {
     let mut rows = structured.map(extract_rows).unwrap_or_default();
     if rows.is_empty() {
         rows = extract_rows(&Value::String(raw_text.to_string()));
     }
     if rows.is_empty() {
-        return if raw_text.is_empty() { "(tom lista från list_repositories)".to_string() } else { raw_text.to_string() };
+        return if raw_text.is_empty() {
+            "(tom lista från list_repositories)".to_string()
+        } else {
+            raw_text.to_string()
+        };
     }
     let mut lines = Vec::new();
     for row in rows {
-        let id = row.get("uuid").and_then(|v| v.as_str()).or_else(|| row.get("id").and_then(|v| v.as_str())).unwrap_or("?");
-        let name = row.get("name").and_then(|v| v.as_str()).unwrap_or("(utan namn)");
-        let mark = if id == context_repo_id { " ← context" } else { "" };
+        let id = row
+            .get("uuid")
+            .and_then(|v| v.as_str())
+            .or_else(|| row.get("id").and_then(|v| v.as_str()))
+            .unwrap_or("?");
+        let name = row
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("(utan namn)");
+        let mark = if id == context_repo_id {
+            " ← context"
+        } else {
+            ""
+        };
         lines.push(format!("- {} ({}){}", name, id, mark));
     }
     format!("Repositorier ({}):\n{}", lines.len(), lines.join("\n"))
@@ -132,7 +160,11 @@ fn is_repo_id(value: &str) -> bool {
 }
 
 fn resolve_repo_from_result(name: &str, result: &McpTextResult) -> Option<String> {
-    let rows = result.structured.as_ref().map(extract_rows).unwrap_or_default();
+    let rows = result
+        .structured
+        .as_ref()
+        .map(extract_rows)
+        .unwrap_or_default();
     let rows = if rows.is_empty() {
         extract_rows(&Value::String(result.text.clone()))
     } else {
@@ -140,19 +172,36 @@ fn resolve_repo_from_result(name: &str, result: &McpTextResult) -> Option<String
     };
     let needle = name.trim().to_lowercase();
     rows.iter()
-        .find(|row| row.get("name").and_then(Value::as_str).is_some_and(|n| n.to_lowercase() == needle))
-        .and_then(|row| row.get("uuid").and_then(Value::as_str).or_else(|| row.get("id").and_then(Value::as_str)))
+        .find(|row| {
+            row.get("name")
+                .and_then(Value::as_str)
+                .is_some_and(|n| n.to_lowercase() == needle)
+        })
+        .and_then(|row| {
+            row.get("uuid")
+                .and_then(Value::as_str)
+                .or_else(|| row.get("id").and_then(Value::as_str))
+        })
         .map(str::to_string)
 }
 
-pub(crate) async fn resolve_repository_id(config: &Config, name: &str) -> Result<Option<String>, String> {
+pub(crate) async fn resolve_repository_id(
+    config: &Config,
+    name: &str,
+) -> Result<Option<String>, String> {
     if is_repo_id(name) {
         return Ok(Some(name.to_string()));
     }
-    let result = call_modelm8_tool(config, "list_repositories", json!({
-        "maxResults": "50",
-        "projection": "SIMPLE",
-    })).await.map_err(|e| e.to_string())?;
+    let result = call_modelm8_tool(
+        config,
+        "list_repositories",
+        json!({
+            "maxResults": "50",
+            "projection": "SIMPLE",
+        }),
+    )
+    .await
+    .map_err(|e| e.to_string())?;
     Ok(resolve_repo_from_result(name, &result))
 }
 
@@ -171,7 +220,12 @@ fn normalize_document_query(args: &mut Map<String, Value>) {
     }
 }
 
-async fn run_tool(config: &Config, name: &str, mut args: Map<String, Value>, default_repo: &str) -> Result<String, String> {
+async fn run_tool(
+    config: &Config,
+    name: &str,
+    mut args: Map<String, Value>,
+    default_repo: &str,
+) -> Result<String, String> {
     if !tools::is_consume_tool(name) {
         return Ok(json!({
             "error": format!("Unknown tool: {name}"),
@@ -181,8 +235,13 @@ async fn run_tool(config: &Config, name: &str, mut args: Map<String, Value>, def
     }
 
     if name != "list_repositories" {
-        let mut repo = args.get("repositoryId").and_then(Value::as_str).unwrap_or(default_repo).to_string();
-        if !repo.is_empty() && !is_repo_id(&repo)
+        let mut repo = args
+            .get("repositoryId")
+            .and_then(Value::as_str)
+            .unwrap_or(default_repo)
+            .to_string();
+        if !repo.is_empty()
+            && !is_repo_id(&repo)
             && let Some(resolved) = resolve_repository_id(config, &repo).await?
         {
             repo = resolved;
@@ -198,13 +257,31 @@ async fn run_tool(config: &Config, name: &str, mut args: Map<String, Value>, def
     }
 
     if name == "list_repositories" {
-        let max_results = args.get("maxResults").filter(|v| !v.is_null()).map(string_value).unwrap_or_else(|| "50".to_string());
-        let projection = args.get("projection").filter(|v| !v.is_null()).map(string_value).unwrap_or_else(|| "SIMPLE".to_string());
-        let result = call_modelm8_tool(config, name, json!({
-            "maxResults": max_results,
-            "projection": projection,
-        })).await.map_err(|e| e.to_string())?;
-        return Ok(format_repo_list(result.structured.as_ref(), &result.text, default_repo));
+        let max_results = args
+            .get("maxResults")
+            .filter(|v| !v.is_null())
+            .map(string_value)
+            .unwrap_or_else(|| "50".to_string());
+        let projection = args
+            .get("projection")
+            .filter(|v| !v.is_null())
+            .map(string_value)
+            .unwrap_or_else(|| "SIMPLE".to_string());
+        let result = call_modelm8_tool(
+            config,
+            name,
+            json!({
+                "maxResults": max_results,
+                "projection": projection,
+            }),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        return Ok(format_repo_list(
+            result.structured.as_ref(),
+            &result.text,
+            default_repo,
+        ));
     }
 
     match call_modelm8_tool(config, name, Value::Object(args.clone())).await {
@@ -267,21 +344,38 @@ fn system_prompt(context: &ChatContext, tool_schemas: &Value) -> String {
     lines.join("\n")
 }
 
-async fn handle_chat_with_llm(config: &Config, req: &ChatRequest, session_id: &str) -> Result<ChatResponse, String> {
+async fn handle_chat_with_llm(
+    config: &Config,
+    req: &ChatRequest,
+    session_id: &str,
+) -> Result<ChatResponse, String> {
     let client = OllamaClient::new(config).map_err(|e| e.to_string())?;
     let models = client.list_models().await.map_err(|e| e.to_string())?;
     if !models.contains(&config.ollama_model) {
-        let available = if models.is_empty() { "(inga)".to_string() } else { models.join(", ") };
-        return Err(format!("Ollama-modell saknas: {}. Tillgängliga: {available}", config.ollama_model));
+        let available = if models.is_empty() {
+            "(inga)".to_string()
+        } else {
+            models.join(", ")
+        };
+        return Err(format!(
+            "Ollama-modell saknas: {}. Tillgängliga: {available}",
+            config.ollama_model
+        ));
     }
 
     let tool_schemas = match &config.modelm8_process {
         Some(manager) => manager.tools().map_err(|error| error.to_string())?,
         None => tools::tools_json(),
     };
-    let mut messages = vec![Message::new("system", system_prompt(&req.context, &tool_schemas))];
+    let mut messages = vec![Message::new(
+        "system",
+        system_prompt(&req.context, &tool_schemas),
+    )];
     messages.extend(get_session_turns(session_id).into_iter().map(|turn| {
-        let role = match turn.role { TurnRole::User => "user", TurnRole::Assistant => "assistant" };
+        let role = match turn.role {
+            TurnRole::User => "user",
+            TurnRole::Assistant => "assistant",
+        };
         Message::new(role, turn.content)
     }));
     append_session_turn(session_id, TurnRole::User, &req.message);
@@ -289,7 +383,10 @@ async fn handle_chat_with_llm(config: &Config, req: &ChatRequest, session_id: &s
     let mut tools_used = Vec::new();
 
     for _ in 0..config.max_tool_rounds {
-        let assistant = client.chat(&messages, &tool_schemas).await.map_err(|e| e.to_string())?;
+        let assistant = client
+            .chat(&messages, &tool_schemas)
+            .await
+            .map_err(|e| e.to_string())?;
         let calls = assistant.tool_calls.clone();
         let reply = assistant.content.trim().to_string();
         messages.push(assistant);
@@ -298,7 +395,12 @@ async fn handle_chat_with_llm(config: &Config, req: &ChatRequest, session_id: &s
                 return Err("Ollama returnerade tomt svar (inga tool_calls, ingen content)".into());
             }
             append_session_turn(session_id, TurnRole::Assistant, &reply);
-            return Ok(ChatResponse { session_id: session_id.to_string(), reply, tools_used, error: None });
+            return Ok(ChatResponse {
+                session_id: session_id.to_string(),
+                reply,
+                tools_used,
+                error: None,
+            });
         }
         for call in calls {
             let args = call.arguments().map_err(|e| e.to_string())?;
@@ -310,20 +412,37 @@ async fn handle_chat_with_llm(config: &Config, req: &ChatRequest, session_id: &s
             messages.push(message);
         }
     }
-    Err(format!("Max tool-rundor ({}) nåddes utan slutligt svar", config.max_tool_rounds))
+    Err(format!(
+        "Max tool-rundor ({}) nåddes utan slutligt svar",
+        config.max_tool_rounds
+    ))
 }
 
-async fn handle_chat_rule_based(config: &Config, req: &ChatRequest, session_id: &str) -> ChatResponse {
+async fn handle_chat_rule_based(
+    config: &Config,
+    req: &ChatRequest,
+    session_id: &str,
+) -> ChatResponse {
     let mut tools_used = Vec::new();
-    match call_modelm8_tool(config, "list_repositories", json!({
-        "maxResults": "50",
-        "projection": "SIMPLE",
-    })).await {
+    match call_modelm8_tool(
+        config,
+        "list_repositories",
+        json!({
+            "maxResults": "50",
+            "projection": "SIMPLE",
+        }),
+    )
+    .await
+    {
         Ok(result) => {
             tools_used.push("list_repositories".to_string());
             ChatResponse {
                 session_id: session_id.to_string(),
-                reply: format_repo_list(result.structured.as_ref(), &result.text, &req.context.repository_id),
+                reply: format_repo_list(
+                    result.structured.as_ref(),
+                    &result.text,
+                    &req.context.repository_id,
+                ),
                 tools_used,
                 error: None,
             }
@@ -346,7 +465,10 @@ pub async fn handle_chat(config: &Config, req: &ChatRequest) -> ChatResponse {
             error: Some(format!("__VALIDATION__:{}", e)),
         };
     }
-    let session_id = req.session_id.clone().unwrap_or_else(|| Uuid::new_v4().to_string());
+    let session_id = req
+        .session_id
+        .clone()
+        .unwrap_or_else(|| Uuid::new_v4().to_string());
     if config.source_grounded {
         return match crate::grounded::handle_chat(config, req, &session_id).await {
             Ok(response) => response,
@@ -396,7 +518,8 @@ mod tests {
 
     #[test]
     fn format_repo_list_marks_context() {
-        let structured = json!([{"uuid": "abc", "name": "Repo A"}, {"uuid": "def", "name": "Repo B"}]);
+        let structured =
+            json!([{"uuid": "abc", "name": "Repo A"}, {"uuid": "def", "name": "Repo B"}]);
         let out = format_repo_list(Some(&structured), "", "abc");
         assert!(out.contains("Repo A (abc) ← context"));
         assert!(out.contains("Repo B (def)"));
@@ -414,7 +537,13 @@ mod tests {
         let req = ChatRequest {
             session_id: None,
             message: "".into(),
-            context: ChatContext { repository_id: "abc".into(), repository_name: None, model_id: None, model_title: None, language_id: None },
+            context: ChatContext {
+                repository_id: "abc".into(),
+                repository_name: None,
+                model_id: None,
+                model_title: None,
+                language_id: None,
+            },
         };
         assert!(req.validate().is_err());
     }
@@ -424,7 +553,13 @@ mod tests {
         let req = ChatRequest {
             session_id: None,
             message: "hello".into(),
-            context: ChatContext { repository_id: "".into(), repository_name: None, model_id: None, model_title: None, language_id: None },
+            context: ChatContext {
+                repository_id: "".into(),
+                repository_name: None,
+                model_id: None,
+                model_title: None,
+                language_id: None,
+            },
         };
         assert!(req.validate().is_err());
     }
@@ -434,7 +569,13 @@ mod tests {
         let mut req = ChatRequest {
             session_id: Some(String::new()),
             message: "hej".into(),
-            context: ChatContext { repository_id: "repo".into(), repository_name: None, model_id: None, model_title: None, language_id: None },
+            context: ChatContext {
+                repository_id: "repo".into(),
+                repository_name: None,
+                model_id: None,
+                model_title: None,
+                language_id: None,
+            },
         };
         assert!(req.validate().is_err());
         req.session_id = None;
@@ -451,7 +592,10 @@ mod tests {
             text: String::new(),
             structured: Some(json!({"data": [{"name": "Repo Å", "uuid": id}]})),
         };
-        assert_eq!(resolve_repo_from_result(" repo å ", &structured).as_deref(), Some(id));
+        assert_eq!(
+            resolve_repo_from_result(" repo å ", &structured).as_deref(),
+            Some(id)
+        );
         assert_eq!(resolve_repo_from_result("other", &structured), None);
         let text = McpTextResult {
             text: format!(r#"[{{"name":"Repo","id":"{id}"}}]"#),

@@ -46,7 +46,9 @@ struct Sessions {
 }
 
 static SESSIONS: LazyLock<Mutex<Sessions>> = LazyLock::new(|| {
-    Mutex::new(Sessions { map: HashMap::new() })
+    Mutex::new(Sessions {
+        map: HashMap::new(),
+    })
 });
 
 fn sessions() -> std::sync::MutexGuard<'static, Sessions> {
@@ -54,7 +56,9 @@ fn sessions() -> std::sync::MutexGuard<'static, Sessions> {
 }
 
 fn prune_expired(sessions: &mut Sessions, now: Instant) {
-    sessions.map.retain(|_, rec| now.duration_since(rec.updated_at) <= SESSION_TTL);
+    sessions
+        .map
+        .retain(|_, rec| now.duration_since(rec.updated_at) <= SESSION_TTL);
 }
 
 fn trim_content(text: &str) -> String {
@@ -62,29 +66,42 @@ fn trim_content(text: &str) -> String {
         return text.to_string();
     }
     let mut units = 0;
-    let end = text.char_indices().find_map(|(index, ch)| {
-        units += ch.len_utf16();
-        (units > MAX_TURN_CHARS).then_some(index)
-    }).unwrap_or(text.len());
+    let end = text
+        .char_indices()
+        .find_map(|(index, ch)| {
+            units += ch.len_utf16();
+            (units > MAX_TURN_CHARS).then_some(index)
+        })
+        .unwrap_or(text.len());
     format!("{}\n…[truncated]", &text[..end])
 }
 
 pub fn get_session_turns(session_id: &str) -> Vec<ChatTurn> {
     let mut guard = sessions();
     prune_expired(&mut guard, Instant::now());
-    guard.map.get(session_id).map(|r| r.turns.clone()).unwrap_or_default()
+    guard
+        .map
+        .get(session_id)
+        .map(|r| r.turns.clone())
+        .unwrap_or_default()
 }
 
 pub fn append_session_turn(session_id: &str, role: TurnRole, content: &str) {
     let mut guard = sessions();
     prune_expired(&mut guard, Instant::now());
-    let rec = guard.map.entry(session_id.to_string()).or_insert_with(|| SessionRecord {
-        turns: Vec::new(),
-        source: None,
-        pending_role_process: false,
-        updated_at: Instant::now(),
+    let rec = guard
+        .map
+        .entry(session_id.to_string())
+        .or_insert_with(|| SessionRecord {
+            turns: Vec::new(),
+            source: None,
+            pending_role_process: false,
+            updated_at: Instant::now(),
+        });
+    rec.turns.push(ChatTurn {
+        role,
+        content: trim_content(content),
     });
-    rec.turns.push(ChatTurn { role, content: trim_content(content) });
     if rec.turns.len() > MAX_TURNS {
         let overflow = rec.turns.len() - MAX_TURNS;
         rec.turns.drain(0..overflow);
@@ -96,7 +113,11 @@ pub fn get_session_source(session_id: &str, repository_id: &str) -> Option<Sourc
     let mut guard = sessions();
     prune_expired(&mut guard, Instant::now());
     let rec = guard.map.get_mut(session_id)?;
-    if rec.source.as_ref().is_some_and(|source| source.repository_id != repository_id) {
+    if rec
+        .source
+        .as_ref()
+        .is_some_and(|source| source.repository_id != repository_id)
+    {
         rec.source = None;
         rec.pending_role_process = false;
     }
@@ -106,12 +127,15 @@ pub fn get_session_source(session_id: &str, repository_id: &str) -> Option<Sourc
 pub fn set_session_source(session_id: &str, source: Option<Source>) {
     let mut guard = sessions();
     prune_expired(&mut guard, Instant::now());
-    let rec = guard.map.entry(session_id.to_string()).or_insert_with(|| SessionRecord {
-        turns: Vec::new(),
-        source: None,
-        pending_role_process: false,
-        updated_at: Instant::now(),
-    });
+    let rec = guard
+        .map
+        .entry(session_id.to_string())
+        .or_insert_with(|| SessionRecord {
+            turns: Vec::new(),
+            source: None,
+            pending_role_process: false,
+            updated_at: Instant::now(),
+        });
     rec.source = source;
     rec.pending_role_process = false;
     rec.updated_at = Instant::now();
@@ -120,7 +144,10 @@ pub fn set_session_source(session_id: &str, source: Option<Source>) {
 pub fn pending_role_process(session_id: &str) -> bool {
     let mut guard = sessions();
     prune_expired(&mut guard, Instant::now());
-    guard.map.get(session_id).is_some_and(|rec| rec.pending_role_process)
+    guard
+        .map
+        .get(session_id)
+        .is_some_and(|rec| rec.pending_role_process)
 }
 
 pub fn set_pending_role_process(session_id: &str, pending: bool) {
@@ -180,11 +207,21 @@ mod tests {
     #[test]
     fn expiry_boundary_matches_node() {
         let now = Instant::now();
-        let record = |updated_at| SessionRecord { turns: Vec::new(), source: None, pending_role_process: false, updated_at };
-        let mut sessions = Sessions { map: HashMap::from([
-            ("at-limit".into(), record(now - SESSION_TTL)),
-            ("expired".into(), record(now - SESSION_TTL - Duration::from_millis(1))),
-        ]) };
+        let record = |updated_at| SessionRecord {
+            turns: Vec::new(),
+            source: None,
+            pending_role_process: false,
+            updated_at,
+        };
+        let mut sessions = Sessions {
+            map: HashMap::from([
+                ("at-limit".into(), record(now - SESSION_TTL)),
+                (
+                    "expired".into(),
+                    record(now - SESSION_TTL - Duration::from_millis(1)),
+                ),
+            ]),
+        };
         prune_expired(&mut sessions, now);
         assert!(sessions.map.contains_key("at-limit"));
         assert!(!sessions.map.contains_key("expired"));
@@ -192,7 +229,13 @@ mod tests {
 
     #[test]
     fn truncation_counts_utf16_units_without_splitting_characters() {
-        assert_eq!(trim_content(&"😀".repeat(3_001)), format!("{}\n…[truncated]", "😀".repeat(3_000)));
-        assert_eq!(trim_content(&format!("{}😀", "a".repeat(5_999))), format!("{}\n…[truncated]", "a".repeat(5_999)));
+        assert_eq!(
+            trim_content(&"😀".repeat(3_001)),
+            format!("{}\n…[truncated]", "😀".repeat(3_000))
+        );
+        assert_eq!(
+            trim_content(&format!("{}😀", "a".repeat(5_999))),
+            format!("{}\n…[truncated]", "a".repeat(5_999))
+        );
     }
 }

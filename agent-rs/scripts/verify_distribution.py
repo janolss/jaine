@@ -65,6 +65,7 @@ def verify_incompatible_version(agent, manifest_path):
         with manifest_path.open(encoding="utf-8") as file:
             manifest = json.load(file)
         manifest["compatibility"]["jaine"] = "=999.0.0"
+        manifest["compatibility"]["additionalJaine"] = []
         (root / "modelm8" / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
         result = subprocess.run(
             [str(copied_agent)],

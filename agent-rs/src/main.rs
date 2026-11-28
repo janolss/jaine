@@ -11,13 +11,13 @@ mod tools;
 mod integration_tests;
 
 use axum::{
+    Router,
     extract::{DefaultBodyLimit, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Json, Response},
     routing::{get, post},
-    Router,
 };
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tower_http::cors::CorsLayer;
@@ -45,9 +45,15 @@ async fn health(State(state): State<Arc<AppState>>) -> Json<Value> {
             "model": state.config.ollama_model,
             "models": models,
         }),
-        Err(err) => json!({ "ok": false, "model": state.config.ollama_model, "error": err.to_string() }),
+        Err(err) => {
+            json!({ "ok": false, "model": state.config.ollama_model, "error": err.to_string() })
+        }
     };
-    let process = state.config.modelm8_process.as_ref().map(|process| process.status());
+    let process = state
+        .config
+        .modelm8_process
+        .as_ref()
+        .map(|process| process.status());
     Json(json!({
         "ok": true,
         "useLlm": state.config.use_llm,
@@ -68,31 +74,47 @@ async fn chat_handler(
 ) -> Response {
     let auth = headers.get("authorization").and_then(|v| v.to_str().ok());
     if !auth_ok(auth, &state.config.agent_token) {
-        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "Unauthorized" }))).into_response();
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "Unauthorized" })),
+        )
+            .into_response();
     }
 
     let value: Value = match serde_json::from_slice(&body) {
         Ok(p) => p,
         Err(e) => {
-            return (StatusCode::BAD_REQUEST, Json(json!({
-                "sessionId": "",
-                "reply": "",
-                "toolsUsed": [],
-                "error": format!("Invalid JSON: {}", e),
-            }))).into_response();
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "sessionId": "",
+                    "reply": "",
+                    "toolsUsed": [],
+                    "error": format!("Invalid JSON: {}", e),
+                })),
+            )
+                .into_response();
         }
     };
 
-    let session_id = value.get("sessionId").and_then(Value::as_str).unwrap_or("").to_string();
+    let session_id = value
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
     let parsed: chat::ChatRequest = match serde_json::from_value(value) {
         Ok(p) => p,
         Err(e) => {
-            return (StatusCode::BAD_REQUEST, Json(json!({
-                "sessionId": session_id,
-                "reply": "",
-                "toolsUsed": [],
-                "error": format!("Invalid request: {}", e),
-            }))).into_response();
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "sessionId": session_id,
+                    "reply": "",
+                    "toolsUsed": [],
+                    "error": format!("Invalid request: {}", e),
+                })),
+            )
+                .into_response();
         }
     };
 
@@ -101,12 +123,16 @@ async fn chat_handler(
     if let Some(err) = &result.error
         && let Some(msg) = err.strip_prefix("__VALIDATION__:")
     {
-        return (StatusCode::BAD_REQUEST, Json(json!({
-            "sessionId": result.session_id,
-            "reply": "",
-            "toolsUsed": [],
-            "error": msg,
-        }))).into_response();
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "sessionId": result.session_id,
+                "reply": "",
+                "toolsUsed": [],
+                "error": msg,
+            })),
+        )
+            .into_response();
     }
 
     let body = json!({
@@ -177,7 +203,12 @@ async fn main() {
     } else {
         tracing::info!("modelM8 → {}", config.modelm8_url);
     }
-    tracing::info!("ollama → {} model={} useLlm={}", config.ollama_base_url, config.ollama_model, config.use_llm);
+    tracing::info!(
+        "ollama → {} model={} useLlm={}",
+        config.ollama_base_url,
+        config.ollama_model,
+        config.use_llm
+    );
 
     let result = axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
@@ -193,13 +224,16 @@ async fn main() {
 async fn shutdown_signal() {
     #[cfg(unix)]
     {
-        let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-            .expect("install SIGTERM handler");
+        let mut terminate =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                .expect("install SIGTERM handler");
         tokio::select! {
             result = tokio::signal::ctrl_c() => result.expect("install Ctrl-C handler"),
             _ = terminate.recv() => {}
         }
     }
     #[cfg(not(unix))]
-    tokio::signal::ctrl_c().await.expect("install Ctrl-C handler");
+    tokio::signal::ctrl_c()
+        .await
+        .expect("install Ctrl-C handler");
 }

@@ -109,8 +109,11 @@ filer måste matcha checksummorna. Arkivet är inte signerat. Releaseflödet pub
 
 När den medföljande modelM8-launchern används kontrollerar agenten före start manifestets
 plattform, STDIO-stöd och exakta JAIne-versionskrav. Saknad eller inkompatibel metadata stoppar
-starten. Manifestets JAIne-revision identifierar den källrevision som modelM8 testades mot;
-den jämförs inte med agentens aktuella revision. JAIne:s CI testar i stället den aktuella
+starten. Utöver den ursprungliga `jaine`/`jaineRevision`-posten kan manifestet ange fler
+exakta, testade versioner i `additionalJaine`, med samma två fält per post. Intervall och
+felaktiga poster avvisas. Den låsta releasen `v1.6.1` anger fortfarande bara `=0.3.0`.
+Manifestets JAIne-revisioner identifierar källrevisioner som modelM8 testades mot;
+de jämförs inte med agentens aktuella revision. JAIne:s CI testar i stället den aktuella
 agenten tillsammans med det låsta paketet. En matchande version ensam bevisar inte att andra
 utvecklingsrevisioner fungerar. Externa STDIO-kommandon och HTTP påverkas inte av kontrollen.
 

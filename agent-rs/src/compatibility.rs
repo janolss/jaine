@@ -46,6 +46,62 @@ struct Compatibility {
     jaine: String,
     #[serde(rename = "jaineRevision")]
     jaine_revision: String,
+    #[serde(default, rename = "additionalJaine")]
+    additional_jaine: Vec<TestedJaine>,
+}
+
+#[derive(Deserialize)]
+struct TestedJaine {
+    jaine: String,
+    #[serde(rename = "jaineRevision")]
+    jaine_revision: String,
+}
+
+fn validate_compatibility(
+    compatibility: &Compatibility,
+    agent_version: &str,
+) -> Result<(), CompatibilityError> {
+    let entries = std::iter::once((&compatibility.jaine, &compatibility.jaine_revision)).chain(
+        compatibility
+            .additional_jaine
+            .iter()
+            .map(|entry| (&entry.jaine, &entry.jaine_revision)),
+    );
+    let required = format!("={agent_version}");
+    let mut matched = false;
+    for (constraint, revision) in entries {
+        let valid_constraint = constraint.strip_prefix('=').is_some_and(|version| {
+            let parts: Vec<_> = version.split('.').collect();
+            parts.len() == 3
+                && parts.iter().all(|part| {
+                    !part.is_empty()
+                        && (part.len() == 1 || !part.starts_with('0'))
+                        && part.bytes().all(|byte| byte.is_ascii_digit())
+                })
+        });
+        if !valid_constraint {
+            return Err(CompatibilityError::Incompatible(format!(
+                "invalid exact JAIne version constraint {constraint}"
+            )));
+        }
+        let revision = revision.as_bytes();
+        if revision.len() != 40
+            || !revision
+                .iter()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(byte))
+        {
+            return Err(CompatibilityError::Incompatible(
+                "invalid tested JAIne revision in modelM8 manifest".into(),
+            ));
+        }
+        matched |= constraint == &required;
+    }
+    if !matched {
+        return Err(CompatibilityError::Incompatible(format!(
+            "JAIne {agent_version} is not covered by modelM8's declared constraints"
+        )));
+    }
+    Ok(())
 }
 
 pub fn bundled_paths(executable: &Path) -> Result<(PathBuf, PathBuf), CompatibilityError> {
@@ -110,25 +166,7 @@ pub fn validate_bundled(command: &Path, executable: &Path) -> Result<(), Compati
             "unexpected name, platform, or missing STDIO transport".into(),
         ));
     }
-    let required = format!("={}", env!("CARGO_PKG_VERSION"));
-    if manifest.compatibility.jaine != required {
-        return Err(CompatibilityError::Incompatible(format!(
-            "JAIne {} is not covered by modelM8's declared constraint {}",
-            env!("CARGO_PKG_VERSION"),
-            manifest.compatibility.jaine
-        )));
-    }
-    let revision = manifest.compatibility.jaine_revision.as_bytes();
-    if revision.len() != 40
-        || !revision
-            .iter()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(byte))
-    {
-        return Err(CompatibilityError::Incompatible(
-            "invalid tested JAIne revision in modelM8 manifest".into(),
-        ));
-    }
-    Ok(())
+    validate_compatibility(&manifest.compatibility, env!("CARGO_PKG_VERSION"))
 }
 
 #[cfg(test)]
@@ -218,6 +256,37 @@ mod tests {
         manifest["target"] = json!("linux-arm64");
         fixture.manifest(&manifest);
         assert!(validate_bundled(&fixture.command, &fixture.executable).is_err());
+    }
+
+    #[test]
+    fn additional_tested_versions_are_accepted_without_broadening_the_range() {
+        let mut manifest = Fixture::valid_manifest();
+        manifest["compatibility"]["additionalJaine"] = json!([{
+            "jaine": "=0.3.1",
+            "jaineRevision": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        }]);
+        let manifest: Manifest = serde_json::from_value(manifest).unwrap();
+        validate_compatibility(&manifest.compatibility, "0.3.0").unwrap();
+        validate_compatibility(&manifest.compatibility, "0.3.1").unwrap();
+        assert!(validate_compatibility(&manifest.compatibility, "0.3.2").is_err());
+    }
+
+    #[test]
+    fn malformed_additional_compatibility_is_rejected() {
+        let mut manifest = Fixture::valid_manifest();
+        manifest["compatibility"]["additionalJaine"] = json!([{
+            "jaine": ">=0.3.1",
+            "jaineRevision": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        }]);
+        let parsed: Manifest = serde_json::from_value(manifest.clone()).unwrap();
+        assert!(validate_compatibility(&parsed.compatibility, "0.3.0").is_err());
+        manifest["compatibility"]["additionalJaine"][0]["jaine"] = json!("=0.3.1");
+        manifest["compatibility"]["additionalJaine"][0]["jaineRevision"] = json!("bad");
+        let parsed: Manifest = serde_json::from_value(manifest).unwrap();
+        assert!(validate_compatibility(&parsed.compatibility, "0.3.0").is_err());
+        let mut manifest = Fixture::valid_manifest();
+        manifest["compatibility"]["additionalJaine"] = json!([{"jaine": "=0.3.1"}]);
+        assert!(serde_json::from_value::<Manifest>(manifest).is_err());
     }
 
     #[test]

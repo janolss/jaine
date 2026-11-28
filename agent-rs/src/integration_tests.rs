@@ -337,9 +337,11 @@ async fn source_role_accepts_older_usage_results_and_reports_unknown_scope() {
     }));
     let (_mock, agent) = setup_source(state).await;
     let (status, result) = send(
-        &reqwest::Client::new(), &agent,
+        &reqwest::Client::new(),
+        &agent,
         source_request("source-role-legacy", "Vad ansvarar Handläggare för?"),
-    ).await;
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{result}");
     let reply = result["reply"].as_str().unwrap();
     assert!(reply.contains("Registrera ärende"));
@@ -359,22 +361,30 @@ async fn source_role_rejects_invalid_usage_scope_fields() {
             "symbol": {"uuid": "11111111-1111-1111-1111-111111111111", "title": "Handläggare", "objectType": "ROLE"},
             "usages": []
         });
-        usage.as_object_mut().unwrap().extend(scope.as_object().unwrap().clone());
+        usage
+            .as_object_mut()
+            .unwrap()
+            .extend(scope.as_object().unwrap().clone());
         let state = Arc::new(Mutex::new(MockState {
             replies: VecDeque::from([call("source_role", json!({"query": "Handläggare"}))]),
             source_results: HashMap::from([
-                ("search_symbols".into(), source_result(json!({"symbols": [
-                    {"uuid": "11111111-1111-1111-1111-111111111111", "title": "Handläggare", "objectType": "ROLE"}
-                ]}))),
+                (
+                    "search_symbols".into(),
+                    source_result(json!({"symbols": [
+                        {"uuid": "11111111-1111-1111-1111-111111111111", "title": "Handläggare", "objectType": "ROLE"}
+                    ]})),
+                ),
                 ("find_symbol_usage".into(), source_result(usage)),
             ]),
             ..Default::default()
         }));
         let (_mock, agent) = setup_source(state).await;
         let (status, result) = send(
-            &reqwest::Client::new(), &agent,
+            &reqwest::Client::new(),
+            &agent,
             source_request(session, "Vad ansvarar Handläggare för?"),
-        ).await;
+        )
+        .await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert!(result["error"].as_str().unwrap().contains("ogiltig"));
         crate::sessions::clear_session(session);
@@ -448,24 +458,36 @@ async fn source_model_list_and_role_followup_use_model_context() {
     let state = Arc::new(Mutex::new(MockState {
         replies: VecDeque::from([
             call("source_process", json!({"query": "ledningens genomgång"})),
-            call("source_role", json!({"query": "Vilka roller finns i denna modell?"})),
+            call(
+                "source_role",
+                json!({"query": "Vilka roller finns i denna modell?"}),
+            ),
         ]),
         source_results: HashMap::from([
-            ("find_models".into(), source_result(json!({"models": [{
-                "uuid": "33333333-3333-3333-3333-333333333333",
-                "title": "Genomföra ledningens genomgång"
-            }]}))),
-            ("describe_process".into(), source_result(json!({
-                "overview": {"uuid": "33333333-3333-3333-3333-333333333333",
-                    "title": "Genomföra ledningens genomgång", "modelType": "PROCESS"},
-                "summaryText": "Beskrivning som inte ska ersätta en lista."
-            }))),
-            ("get_roles_and_responsibilities".into(), source_result(json!({"performers": [
-                {"title": "Koncern-VD", "objectType": "ROLE", "symbolId": "11111111-1111-1111-1111-111111111111"},
-                {"title": "Koncern-VD", "objectType": "ROLE", "symbolId": "11111111-1111-1111-1111-111111111111"},
-                {"title": "Kvalitetschef", "objectType": "ROLE", "symbolId": "22222222-2222-2222-2222-222222222222"},
-                {"title": "Position", "objectType": "POSITION", "symbolId": "44444444-4444-4444-4444-444444444444"}
-            ]}))),
+            (
+                "find_models".into(),
+                source_result(json!({"models": [{
+                    "uuid": "33333333-3333-3333-3333-333333333333",
+                    "title": "Genomföra ledningens genomgång"
+                }]})),
+            ),
+            (
+                "describe_process".into(),
+                source_result(json!({
+                    "overview": {"uuid": "33333333-3333-3333-3333-333333333333",
+                        "title": "Genomföra ledningens genomgång", "modelType": "PROCESS"},
+                    "summaryText": "Beskrivning som inte ska ersätta en lista."
+                })),
+            ),
+            (
+                "get_roles_and_responsibilities".into(),
+                source_result(json!({"performers": [
+                    {"title": "Koncern-VD", "objectType": "ROLE", "symbolId": "11111111-1111-1111-1111-111111111111"},
+                    {"title": "Koncern-VD", "objectType": "ROLE", "symbolId": "11111111-1111-1111-1111-111111111111"},
+                    {"title": "Kvalitetschef", "objectType": "ROLE", "symbolId": "22222222-2222-2222-2222-222222222222"},
+                    {"title": "Position", "objectType": "POSITION", "symbolId": "44444444-4444-4444-4444-444444444444"}
+                ]})),
+            ),
         ]),
         ..Default::default()
     }));
@@ -473,53 +495,101 @@ async fn source_model_list_and_role_followup_use_model_context() {
     let client = reqwest::Client::new();
     let session = "source-model-list-roles";
     let (status, list) = send(
-        &client, &agent, source_request(session, "Lista alla modeller som heter ledningens genomgång"),
-    ).await;
+        &client,
+        &agent,
+        source_request(
+            session,
+            "Lista alla modeller som heter ledningens genomgång",
+        ),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{list}");
     assert_eq!(list["toolsUsed"], json!(["find_models"]));
-    assert!(list["reply"].as_str().unwrap().contains("Genomföra ledningens genomgång"));
+    assert!(
+        list["reply"]
+            .as_str()
+            .unwrap()
+            .contains("Genomföra ledningens genomgång")
+    );
     let (status, roles) = send(
-        &client, &agent, source_request(session, "Vilka roller finns i denna modell?"),
-    ).await;
+        &client,
+        &agent,
+        source_request(session, "Vilka roller finns i denna modell?"),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{roles}");
     let reply = roles["reply"].as_str().unwrap();
     assert_eq!(reply.matches("Koncern-VD").count(), 1);
     assert!(reply.contains("Kvalitetschef"));
     assert!(!reply.contains("Position"));
     assert!(!reply.contains("Beskrivning som inte ska ersätta en lista."));
-    assert_eq!(roles["toolsUsed"], json!(["describe_process", "get_roles_and_responsibilities"]));
+    assert_eq!(
+        roles["toolsUsed"],
+        json!(["describe_process", "get_roles_and_responsibilities"])
+    );
     crate::sessions::clear_session(session);
 }
 
 #[tokio::test]
 async fn source_roles_in_named_model_does_not_search_model_name_as_role() {
     let state = Arc::new(Mutex::new(MockState {
-        replies: VecDeque::from([call("source_role", json!({"query": "ledningens genomgång"}))]),
+        replies: VecDeque::from([call(
+            "source_role",
+            json!({"query": "ledningens genomgång"}),
+        )]),
         source_results: HashMap::from([
-            ("find_models".into(), source_result(json!({"models": [{
-                "uuid": "33333333-3333-3333-3333-333333333333",
-                "title": "Genomföra ledningens genomgång"
-            }]}))),
-            ("describe_process".into(), source_result(json!({
-                "overview": {"uuid": "33333333-3333-3333-3333-333333333333",
-                    "title": "Genomföra ledningens genomgång", "modelType": "PROCESS"}
-            }))),
-            ("get_roles_and_responsibilities".into(), source_result(json!({"performers": [
-                {"title": "Koncern-VD", "objectType": "ROLE", "symbolId": "11111111-1111-1111-1111-111111111111"}
-            ]}))),
+            (
+                "find_models".into(),
+                source_result(json!({"models": [{
+                    "uuid": "33333333-3333-3333-3333-333333333333",
+                    "title": "Genomföra ledningens genomgång"
+                }]})),
+            ),
+            (
+                "describe_process".into(),
+                source_result(json!({
+                    "overview": {"uuid": "33333333-3333-3333-3333-333333333333",
+                        "title": "Genomföra ledningens genomgång", "modelType": "PROCESS"}
+                })),
+            ),
+            (
+                "get_roles_and_responsibilities".into(),
+                source_result(json!({"performers": [
+                    {"title": "Koncern-VD", "objectType": "ROLE", "symbolId": "11111111-1111-1111-1111-111111111111"}
+                ]})),
+            ),
         ]),
         ..Default::default()
     }));
     let (_mock, agent) = setup_source(state.clone()).await;
     let session = "source-named-model-roles";
     let (status, result) = send(
-        &reqwest::Client::new(), &agent,
-        source_request(session, "Lista alla roller i modellen ledningens genomgång?"),
-    ).await;
+        &reqwest::Client::new(),
+        &agent,
+        source_request(
+            session,
+            "Lista alla roller i modellen ledningens genomgång?",
+        ),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{result}");
     assert!(result["reply"].as_str().unwrap().contains("Koncern-VD"));
-    assert_eq!(result["toolsUsed"], json!(["find_models", "describe_process", "get_roles_and_responsibilities"]));
-    assert!(state.lock().unwrap().tools.iter().all(|tool| tool["name"] != "search_symbols"));
+    assert_eq!(
+        result["toolsUsed"],
+        json!([
+            "find_models",
+            "describe_process",
+            "get_roles_and_responsibilities"
+        ])
+    );
+    assert!(
+        state
+            .lock()
+            .unwrap()
+            .tools
+            .iter()
+            .all(|tool| tool["name"] != "search_symbols")
+    );
     crate::sessions::clear_session(session);
 }
 
@@ -530,25 +600,40 @@ async fn source_model_list_with_multiple_matches_does_not_choose_for_followup() 
             call("source_models", json!({"query": "ledningens genomgång"})),
             call("source_model_roles", json!({"query": ""})),
         ]),
-        source_results: HashMap::from([
-            ("find_models".into(), source_result(json!({"models": [
+        source_results: HashMap::from([(
+            "find_models".into(),
+            source_result(json!({"models": [
                 {"uuid": "33333333-3333-3333-3333-333333333333", "title": "Ledningens genomgång"},
                 {"uuid": "44444444-4444-4444-4444-444444444444", "title": "Planera ledningens genomgång"}
-            ]}))),
-        ]),
+            ]})),
+        )]),
         ..Default::default()
     }));
     let (_mock, agent) = setup_source(state.clone()).await;
     let client = reqwest::Client::new();
     let session = "source-model-list-ambiguous";
     let (status, list) = send(
-        &client, &agent, source_request(session, "Lista alla modeller som heter ledningens genomgång"),
-    ).await;
+        &client,
+        &agent,
+        source_request(
+            session,
+            "Lista alla modeller som heter ledningens genomgång",
+        ),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{list}");
-    assert!(list["reply"].as_str().unwrap().contains("Planera ledningens genomgång"));
+    assert!(
+        list["reply"]
+            .as_str()
+            .unwrap()
+            .contains("Planera ledningens genomgång")
+    );
     let (status, roles) = send(
-        &client, &agent, source_request(session, "Vilka roller finns i denna modell?"),
-    ).await;
+        &client,
+        &agent,
+        source_request(session, "Vilka roller finns i denna modell?"),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{roles}");
     assert!(roles["reply"].as_str().unwrap().contains("Ange namnet"));
     assert_eq!(roles["toolsUsed"], json!([]));
@@ -559,38 +644,73 @@ async fn source_model_list_with_multiple_matches_does_not_choose_for_followup() 
 #[tokio::test]
 async fn source_named_role_in_model_uses_exact_model_underlay() {
     for (session, performers, expected) in [
-        ("role-in-model-found", json!([
-            {"title": "Koncern-VD", "objectType": "ROLE", "symbolId": "11111111-1111-1111-1111-111111111111"}
-        ]), "Rollen \"Koncern-VD\" finns"),
-        ("role-in-model-absent", json!([
-            {"title": "VD", "objectType": "ROLE", "symbolId": "22222222-2222-2222-2222-222222222222"}
-        ]), "Ingen roll med namnet \"Koncern-VD\""),
+        (
+            "role-in-model-found",
+            json!([
+                {"title": "Koncern-VD", "objectType": "ROLE", "symbolId": "11111111-1111-1111-1111-111111111111"}
+            ]),
+            "Rollen \"Koncern-VD\" finns",
+        ),
+        (
+            "role-in-model-absent",
+            json!([
+                {"title": "VD", "objectType": "ROLE", "symbolId": "22222222-2222-2222-2222-222222222222"}
+            ]),
+            "Ingen roll med namnet \"Koncern-VD\"",
+        ),
     ] {
         let state = Arc::new(Mutex::new(MockState {
-            replies: VecDeque::from([call("source_role_in_model", json!({
-                "query": "ledningens genomgång", "role_query": "Koncern-VD"
-            }))]),
+            replies: VecDeque::from([call(
+                "source_role_in_model",
+                json!({
+                    "query": "ledningens genomgång", "role_query": "Koncern-VD"
+                }),
+            )]),
             source_results: HashMap::from([
-                ("find_models".into(), source_result(json!({"models": [{
-                    "uuid": "33333333-3333-3333-3333-333333333333",
-                    "title": "Genomföra ledningens genomgång"
-                }]}))),
-                ("describe_process".into(), source_result(json!({
-                    "overview": {"uuid": "33333333-3333-3333-3333-333333333333",
-                        "title": "Genomföra ledningens genomgång", "modelType": "PROCESS"}
-                }))),
-                ("get_roles_and_responsibilities".into(), source_result(json!({"performers": performers}))),
+                (
+                    "find_models".into(),
+                    source_result(json!({"models": [{
+                        "uuid": "33333333-3333-3333-3333-333333333333",
+                        "title": "Genomföra ledningens genomgång"
+                    }]})),
+                ),
+                (
+                    "describe_process".into(),
+                    source_result(json!({
+                        "overview": {"uuid": "33333333-3333-3333-3333-333333333333",
+                            "title": "Genomföra ledningens genomgång", "modelType": "PROCESS"}
+                    })),
+                ),
+                (
+                    "get_roles_and_responsibilities".into(),
+                    source_result(json!({"performers": performers})),
+                ),
             ]),
             ..Default::default()
         }));
         let (_mock, agent) = setup_source(state).await;
         let (status, result) = send(
-            &reqwest::Client::new(), &agent,
-            source_request(session, "Finns ingen Koncern-VD i modellen ledningens genomgång?"),
-        ).await;
+            &reqwest::Client::new(),
+            &agent,
+            source_request(
+                session,
+                "Finns ingen Koncern-VD i modellen ledningens genomgång?",
+            ),
+        )
+        .await;
         assert_eq!(status, StatusCode::OK, "{result}");
-        assert!(result["reply"].as_str().unwrap().contains(expected), "{result}");
-        assert_eq!(result["toolsUsed"], json!(["find_models", "describe_process", "get_roles_and_responsibilities"]));
+        assert!(
+            result["reply"].as_str().unwrap().contains(expected),
+            "{result}"
+        );
+        assert_eq!(
+            result["toolsUsed"],
+            json!([
+                "find_models",
+                "describe_process",
+                "get_roles_and_responsibilities"
+            ])
+        );
         if session == "role-in-model-absent" {
             assert!(result["reply"].as_str().unwrap().contains("annan version"));
         }
@@ -601,12 +721,24 @@ async fn source_named_role_in_model_uses_exact_model_underlay() {
 #[tokio::test]
 async fn source_named_role_in_model_rejects_unsafe_planner_selection() {
     for (session, reply) in [
-        ("role-in-model-shortened", call("source_role_in_model", json!({
-            "query": "ledningens genomgång", "role_query": "VD"
-        }))),
-        ("role-in-model-wrong-tool", call("source_models", json!({
-            "query": "ledningens genomgång"
-        }))),
+        (
+            "role-in-model-shortened",
+            call(
+                "source_role_in_model",
+                json!({
+                    "query": "ledningens genomgång", "role_query": "VD"
+                }),
+            ),
+        ),
+        (
+            "role-in-model-wrong-tool",
+            call(
+                "source_models",
+                json!({
+                    "query": "ledningens genomgång"
+                }),
+            ),
+        ),
     ] {
         let state = Arc::new(Mutex::new(MockState {
             replies: VecDeque::from([reply]),
@@ -614,11 +746,21 @@ async fn source_named_role_in_model_rejects_unsafe_planner_selection() {
         }));
         let (_mock, agent) = setup_source(state).await;
         let (status, result) = send(
-            &reqwest::Client::new(), &agent,
-            source_request(session, "Finns ingen Koncern-VD i modellen ledningens genomgång?"),
-        ).await;
+            &reqwest::Client::new(),
+            &agent,
+            source_request(
+                session,
+                "Finns ingen Koncern-VD i modellen ledningens genomgång?",
+            ),
+        )
+        .await;
         assert_eq!(status, StatusCode::OK, "{result}");
-        assert!(result["reply"].as_str().unwrap().contains("identifiera både rollen och modellen säkert"));
+        assert!(
+            result["reply"]
+                .as_str()
+                .unwrap()
+                .contains("identifiera både rollen och modellen säkert")
+        );
         assert_eq!(result["toolsUsed"], json!([]));
         crate::sessions::clear_session(session);
     }
@@ -761,32 +903,47 @@ async fn source_mode_rejects_truncated_or_mismatched_results() {
     let cases = [
         (
             "source-truncated",
-            HashMap::from([("find_models".into(), source_result(json!({
-                "truncated": true, "preview": "{\"models\":"
-            })))]),
+            HashMap::from([(
+                "find_models".into(),
+                source_result(json!({
+                    "truncated": true, "preview": "{\"models\":"
+                })),
+            )]),
         ),
         (
             "source-mismatch",
             HashMap::from([
-                ("find_models".into(), source_result(json!({"models": [{
-                    "uuid": "33333333-3333-3333-3333-333333333333", "title": "Ärendeprocess"
-                }]}))),
-                ("describe_process".into(), source_result(json!({
-                    "overview": {"uuid": "44444444-4444-4444-4444-444444444444", "title": "Annan process", "modelType": "PROCESS"},
-                    "summaryText": "Fel källa", "kind": "process"
-                }))),
+                (
+                    "find_models".into(),
+                    source_result(json!({"models": [{
+                        "uuid": "33333333-3333-3333-3333-333333333333", "title": "Ärendeprocess"
+                    }]})),
+                ),
+                (
+                    "describe_process".into(),
+                    source_result(json!({
+                        "overview": {"uuid": "44444444-4444-4444-4444-444444444444", "title": "Annan process", "modelType": "PROCESS"},
+                        "summaryText": "Fel källa", "kind": "process"
+                    })),
+                ),
             ]),
         ),
         (
             "source-not-process",
             HashMap::from([
-                ("find_models".into(), source_result(json!({"models": [{
-                    "uuid": "33333333-3333-3333-3333-333333333333", "title": "Ärendeprocess"
-                }]}))),
-                ("describe_process".into(), source_result(json!({
-                    "overview": {"uuid": "33333333-3333-3333-3333-333333333333", "title": "Ärendeprocess", "modelType": "OTHER"},
-                    "summaryText": "Fel modelltyp", "kind": "process"
-                }))),
+                (
+                    "find_models".into(),
+                    source_result(json!({"models": [{
+                        "uuid": "33333333-3333-3333-3333-333333333333", "title": "Ärendeprocess"
+                    }]})),
+                ),
+                (
+                    "describe_process".into(),
+                    source_result(json!({
+                        "overview": {"uuid": "33333333-3333-3333-3333-333333333333", "title": "Ärendeprocess", "modelType": "OTHER"},
+                        "summaryText": "Fel modelltyp", "kind": "process"
+                    })),
+                ),
             ]),
         ),
     ];
@@ -798,8 +955,11 @@ async fn source_mode_rejects_truncated_or_mismatched_results() {
         }));
         let (_mock, agent) = setup_source(state).await;
         let (status, result) = send(
-            &reqwest::Client::new(), &agent, source_request(session, "Beskriv Ärendeprocess"),
-        ).await;
+            &reqwest::Client::new(),
+            &agent,
+            source_request(session, "Beskriv Ärendeprocess"),
+        )
+        .await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(result["reply"], "");
         assert!(result["error"].as_str().is_some_and(|s| !s.is_empty()));
@@ -959,40 +1119,63 @@ async fn source_role_followup_finds_unique_process_and_uses_its_raci() {
             call("source_role", json!({"query": ""})),
         ]),
         source_results: HashMap::from([
-            ("search_symbols".into(), source_result(json!({"symbols": [
-                {"uuid": "11111111-1111-1111-1111-111111111111", "title": "Handläggare", "objectType": "ROLE"}
-            ]}))),
-            ("find_symbol_usage".into(), source_result(json!({
-                "symbol": {"uuid": "11111111-1111-1111-1111-111111111111", "title": "Handläggare", "objectType": "ROLE"},
-                "scannedModels": 1, "truncated": false, "usages": []
-            }))),
-            ("find_models".into(), source_result(json!({"models": [
-                {"uuid": "33333333-3333-3333-3333-333333333333", "title": "Genomföra ledningens genomgång"}
-            ]}))),
-            ("describe_process".into(), source_result(json!({
-                "overview": {"uuid": "33333333-3333-3333-3333-333333333333",
-                    "title": "Genomföra ledningens genomgång", "modelType": "PROCESS"},
-                "summaryText": "Generell processbeskrivning", "kind": "process"
-            }))),
-            ("get_roles_and_responsibilities".into(), source_result(json!({"activities": [
-                {"title": "Förbereda underlag", "responsible": [
-                    {"symbolId": "11111111-1111-1111-1111-111111111111", "title": "Handläggare"}
-                ]},
-                {"title": "Fatta beslut", "responsible": [
-                    {"symbolId": "22222222-2222-2222-2222-222222222222", "title": "Chef"}
-                ]}
-            ]}))),
+            (
+                "search_symbols".into(),
+                source_result(json!({"symbols": [
+                    {"uuid": "11111111-1111-1111-1111-111111111111", "title": "Handläggare", "objectType": "ROLE"}
+                ]})),
+            ),
+            (
+                "find_symbol_usage".into(),
+                source_result(json!({
+                    "symbol": {"uuid": "11111111-1111-1111-1111-111111111111", "title": "Handläggare", "objectType": "ROLE"},
+                    "scannedModels": 1, "truncated": false, "usages": []
+                })),
+            ),
+            (
+                "find_models".into(),
+                source_result(json!({"models": [
+                    {"uuid": "33333333-3333-3333-3333-333333333333", "title": "Genomföra ledningens genomgång"}
+                ]})),
+            ),
+            (
+                "describe_process".into(),
+                source_result(json!({
+                    "overview": {"uuid": "33333333-3333-3333-3333-333333333333",
+                        "title": "Genomföra ledningens genomgång", "modelType": "PROCESS"},
+                    "summaryText": "Generell processbeskrivning", "kind": "process"
+                })),
+            ),
+            (
+                "get_roles_and_responsibilities".into(),
+                source_result(json!({"activities": [
+                    {"title": "Förbereda underlag", "responsible": [
+                        {"symbolId": "11111111-1111-1111-1111-111111111111", "title": "Handläggare"}
+                    ]},
+                    {"title": "Fatta beslut", "responsible": [
+                        {"symbolId": "22222222-2222-2222-2222-222222222222", "title": "Chef"}
+                    ]}
+                ]})),
+            ),
         ]),
         ..Default::default()
     }));
     let (_mock, agent) = setup_source(state.clone()).await;
     let client = reqwest::Client::new();
     let session = "source-role-process";
-    let (status, _) = send(&client, &agent, source_request(session, "Vad gör Handläggare?")).await;
+    let (status, _) = send(
+        &client,
+        &agent,
+        source_request(session, "Vad gör Handläggare?"),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
     let (status, result) = send(
-        &client, &agent, source_request(session, "Vad har hen för uppgifter i ledningens genomgång?"),
-    ).await;
+        &client,
+        &agent,
+        source_request(session, "Vad har hen för uppgifter i ledningens genomgång?"),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{result}");
     let reply = result["reply"].as_str().unwrap();
     assert!(reply.contains("Handläggare"));
@@ -1001,7 +1184,14 @@ async fn source_role_followup_finds_unique_process_and_uses_its_raci() {
     assert!(!reply.contains("Fatta beslut"));
     assert!(!reply.contains("Generell processbeskrivning"));
     assert!(!reply.contains("Ange processmodellens UUID"));
-    assert_eq!(result["toolsUsed"], json!(["find_models", "describe_process", "get_roles_and_responsibilities"]));
+    assert_eq!(
+        result["toolsUsed"],
+        json!([
+            "find_models",
+            "describe_process",
+            "get_roles_and_responsibilities"
+        ])
+    );
     let (status, result) = send(&client, &agent, source_request(session, "Vad gör hen?")).await;
     assert_eq!(status, StatusCode::OK, "{result}");
     assert!(result["reply"].as_str().unwrap().contains("Handläggare"));
@@ -1019,20 +1209,31 @@ async fn source_person_reference_requires_a_role_in_current_repo() {
             call("source_process", json!({"query": "ledningens genomgång"})),
         ]),
         source_results: HashMap::from([
-            ("search_symbols".into(), source_result(json!({"symbols": [
-                {"uuid": "11111111-1111-1111-1111-111111111111", "title": "Handläggare", "objectType": "ROLE"}
-            ]}))),
-            ("find_symbol_usage".into(), source_result(json!({
-                "symbol": {"uuid": "11111111-1111-1111-1111-111111111111", "title": "Handläggare", "objectType": "ROLE"},
-                "usages": []
-            }))),
+            (
+                "search_symbols".into(),
+                source_result(json!({"symbols": [
+                    {"uuid": "11111111-1111-1111-1111-111111111111", "title": "Handläggare", "objectType": "ROLE"}
+                ]})),
+            ),
+            (
+                "find_symbol_usage".into(),
+                source_result(json!({
+                    "symbol": {"uuid": "11111111-1111-1111-1111-111111111111", "title": "Handläggare", "objectType": "ROLE"},
+                    "usages": []
+                })),
+            ),
         ]),
         ..Default::default()
     }));
     let (_mock, agent) = setup_source(state.clone()).await;
     let client = reqwest::Client::new();
     let session = "source-role-repo-switch";
-    let (status, _) = send(&client, &agent, source_request(session, "Vad gör Handläggare?")).await;
+    let (status, _) = send(
+        &client,
+        &agent,
+        source_request(session, "Vad gör Handläggare?"),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
     let mut followup = source_request(session, "Vad har hen för uppgifter i ledningens genomgång?");
     followup["context"]["repositoryId"] = json!("87654321-4321-4321-4321-cba987654321");
@@ -1040,7 +1241,14 @@ async fn source_person_reference_requires_a_role_in_current_repo() {
     assert_eq!(status, StatusCode::OK, "{result}");
     assert!(result["reply"].as_str().unwrap().contains("Vilken roll"));
     assert!(result["toolsUsed"].as_array().unwrap().is_empty());
-    assert!(state.lock().unwrap().tools.iter().all(|tool| tool["name"] != "find_models"));
+    assert!(
+        state
+            .lock()
+            .unwrap()
+            .tools
+            .iter()
+            .all(|tool| tool["name"] != "find_models")
+    );
     crate::sessions::clear_session(session);
 }
 
@@ -1052,33 +1260,56 @@ async fn source_role_process_reports_unidentified_responsibility_links() {
             call("source_process", json!({"query": "ledningens genomgång"})),
         ]),
         source_results: HashMap::from([
-            ("search_symbols".into(), source_result(json!({"symbols": [
-                {"uuid": "11111111-1111-1111-1111-111111111111", "title": "Handläggare", "objectType": "ROLE"}
-            ]}))),
-            ("find_symbol_usage".into(), source_result(json!({
-                "symbol": {"uuid": "11111111-1111-1111-1111-111111111111", "title": "Handläggare", "objectType": "ROLE"},
-                "usages": []
-            }))),
-            ("find_models".into(), source_result(json!({"models": [
-                {"uuid": "33333333-3333-3333-3333-333333333333", "title": "Genomföra ledningens genomgång"}
-            ]}))),
-            ("describe_process".into(), source_result(json!({
-                "overview": {"uuid": "33333333-3333-3333-3333-333333333333", "title": "Genomföra ledningens genomgång", "modelType": "PROCESS"}
-            }))),
-            ("get_roles_and_responsibilities".into(), source_result(json!({"activities": [
-                {"title": "Kontrollera", "responsible": [{"title": "Handläggare"}]}
-            ]}))),
+            (
+                "search_symbols".into(),
+                source_result(json!({"symbols": [
+                    {"uuid": "11111111-1111-1111-1111-111111111111", "title": "Handläggare", "objectType": "ROLE"}
+                ]})),
+            ),
+            (
+                "find_symbol_usage".into(),
+                source_result(json!({
+                    "symbol": {"uuid": "11111111-1111-1111-1111-111111111111", "title": "Handläggare", "objectType": "ROLE"},
+                    "usages": []
+                })),
+            ),
+            (
+                "find_models".into(),
+                source_result(json!({"models": [
+                    {"uuid": "33333333-3333-3333-3333-333333333333", "title": "Genomföra ledningens genomgång"}
+                ]})),
+            ),
+            (
+                "describe_process".into(),
+                source_result(json!({
+                    "overview": {"uuid": "33333333-3333-3333-3333-333333333333", "title": "Genomföra ledningens genomgång", "modelType": "PROCESS"}
+                })),
+            ),
+            (
+                "get_roles_and_responsibilities".into(),
+                source_result(json!({"activities": [
+                    {"title": "Kontrollera", "responsible": [{"title": "Handläggare"}]}
+                ]})),
+            ),
         ]),
         ..Default::default()
     }));
     let (_mock, agent) = setup_source(state).await;
     let client = reqwest::Client::new();
     let session = "source-role-unknown-responsible";
-    let (status, _) = send(&client, &agent, source_request(session, "Vad gör Handläggare?")).await;
+    let (status, _) = send(
+        &client,
+        &agent,
+        source_request(session, "Vad gör Handläggare?"),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
     let (status, result) = send(
-        &client, &agent, source_request(session, "Vad har hen för uppgifter i ledningens genomgång?"),
-    ).await;
+        &client,
+        &agent,
+        source_request(session, "Vad har hen för uppgifter i ledningens genomgång?"),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{result}");
     let reply = result["reply"].as_str().unwrap();
     assert!(reply.contains("saknar giltigt symbol-id"));
@@ -1092,48 +1323,92 @@ async fn source_role_process_keeps_role_while_user_disambiguates() {
         replies: VecDeque::from([
             call("source_role", json!({"query": "Handläggare"})),
             call("source_process", json!({"query": "genomgång"})),
-            call("source_process", json!({"query": "33333333-3333-3333-3333-333333333333"})),
+            call(
+                "source_process",
+                json!({"query": "33333333-3333-3333-3333-333333333333"}),
+            ),
         ]),
         source_results: HashMap::from([
-            ("search_symbols".into(), source_result(json!({"symbols": [
-                {"uuid": "11111111-1111-1111-1111-111111111111", "title": "Handläggare", "objectType": "ROLE"}
-            ]}))),
-            ("find_symbol_usage".into(), source_result(json!({
-                "symbol": {"uuid": "11111111-1111-1111-1111-111111111111", "title": "Handläggare", "objectType": "ROLE"},
-                "usages": []
-            }))),
-            ("find_models".into(), source_result(json!({"models": [
-                {"uuid": "33333333-3333-3333-3333-333333333333", "title": "Ledningens genomgång"},
-                {"uuid": "44444444-4444-4444-4444-444444444444", "title": "Årlig genomgång"}
-            ]}))),
-            ("describe_process".into(), source_result(json!({
-                "overview": {"uuid": "33333333-3333-3333-3333-333333333333", "title": "Ledningens genomgång", "modelType": "PROCESS"},
-                "summaryText": "Generell beskrivning"
-            }))),
-            ("get_roles_and_responsibilities".into(), source_result(json!({"activities": [
-                {"title": "Förbereda underlag", "responsible": [
-                    {"symbolId": "11111111-1111-1111-1111-111111111111"}
-                ]}
-            ]}))),
+            (
+                "search_symbols".into(),
+                source_result(json!({"symbols": [
+                    {"uuid": "11111111-1111-1111-1111-111111111111", "title": "Handläggare", "objectType": "ROLE"}
+                ]})),
+            ),
+            (
+                "find_symbol_usage".into(),
+                source_result(json!({
+                    "symbol": {"uuid": "11111111-1111-1111-1111-111111111111", "title": "Handläggare", "objectType": "ROLE"},
+                    "usages": []
+                })),
+            ),
+            (
+                "find_models".into(),
+                source_result(json!({"models": [
+                    {"uuid": "33333333-3333-3333-3333-333333333333", "title": "Ledningens genomgång"},
+                    {"uuid": "44444444-4444-4444-4444-444444444444", "title": "Årlig genomgång"}
+                ]})),
+            ),
+            (
+                "describe_process".into(),
+                source_result(json!({
+                    "overview": {"uuid": "33333333-3333-3333-3333-333333333333", "title": "Ledningens genomgång", "modelType": "PROCESS"},
+                    "summaryText": "Generell beskrivning"
+                })),
+            ),
+            (
+                "get_roles_and_responsibilities".into(),
+                source_result(json!({"activities": [
+                    {"title": "Förbereda underlag", "responsible": [
+                        {"symbolId": "11111111-1111-1111-1111-111111111111"}
+                    ]}
+                ]})),
+            ),
         ]),
         ..Default::default()
     }));
     let (_mock, agent) = setup_source(state).await;
     let client = reqwest::Client::new();
     let session = "source-role-disambiguation";
-    let (status, _) = send(&client, &agent, source_request(session, "Vad gör Handläggare?")).await;
+    let (status, _) = send(
+        &client,
+        &agent,
+        source_request(session, "Vad gör Handläggare?"),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
     let (status, result) = send(
-        &client, &agent, source_request(session, "Vad gör hen i genomgång?"),
-    ).await;
+        &client,
+        &agent,
+        source_request(session, "Vad gör hen i genomgång?"),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{result}");
-    assert!(result["reply"].as_str().unwrap().contains("Ange processmodellens UUID"));
+    assert!(
+        result["reply"]
+            .as_str()
+            .unwrap()
+            .contains("Ange processmodellens UUID")
+    );
     let (status, result) = send(
-        &client, &agent, source_request(session, "33333333-3333-3333-3333-333333333333"),
-    ).await;
+        &client,
+        &agent,
+        source_request(session, "33333333-3333-3333-3333-333333333333"),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{result}");
-    assert!(result["reply"].as_str().unwrap().contains("Förbereda underlag"));
-    assert!(!result["reply"].as_str().unwrap().contains("Generell beskrivning"));
+    assert!(
+        result["reply"]
+            .as_str()
+            .unwrap()
+            .contains("Förbereda underlag")
+    );
+    assert!(
+        !result["reply"]
+            .as_str()
+            .unwrap()
+            .contains("Generell beskrivning")
+    );
     crate::sessions::clear_session(session);
 }
 
