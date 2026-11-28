@@ -35,4 +35,4 @@
 | Fält | Värde |
 |---|---|
 | PORT | 8787 |
-| AGENT_TOKEN | *(samma som i `agent/.env`, ej committa)* |
+| AGENT_TOKEN | *(samma som i `agent-rs/.env`, ej committa)* |

@@ -6,7 +6,7 @@ Rust-port av JAIne-agenten. Stöder `/health`, `/v1/chat`, rule-based-flöde (`U
 
 Rust 1.98.1 eller senare krävs.
 
-Miljövariabler som redan är satta har företräde. Agenten läser den första `.env` som finns: i arbetskatalogen, bredvid binären, i `agent-rs/` för binärer byggda där, eller i `agent/.env` i arbetskatalogen eller projektet. Den befintliga Node-konfigurationen kan därmed användas direkt.
+Miljövariabler som redan är satta har företräde. Agenten läser den första `.env` som finns: i arbetskatalogen, bredvid binären eller i `agent-rs/` för binärer byggda där.
 
 ```bash
 cd agent-rs
@@ -16,6 +16,31 @@ cargo run --release
 Om ingen konfiguration finns kan `cp -n .env.example .env` användas i `agent-rs/` för att skapa en.
 
 Vid start visas lyssningsadress, modelM8 och Ollama-konfiguration. Loggnivån är `info` som standard och kan ändras med `RUST_LOG`, till exempel `RUST_LOG=warn`.
+
+## Lokal modelM8-process
+
+Standard är fortsatt Streamable HTTP via `MODELM8_URL`. För att i stället starta ett uppackat
+modelM8-paket som en delad underprocess, ange till exempel i agentens `.env`:
+
+```dotenv
+MODELM8_TRANSPORT=stdio
+MODELM8_COMMAND=/absolute/path/to/modelm8/bin/modelm8
+TWO_C8_BASE_URL=https://example.com/mt-backend
+TWO_C8_API_KEY=replace-me
+```
+
+Kommandot måste vara en absolut sökväg till en betrodd launcher. Agenten startar en process,
+genomför MCP-handshake och hämtar verktyg och scheman från servern. Bara verktyg i JAIne:s
+befintliga läspolicy exponeras till Ollama. Alla sessioner delar processen; anrop och initiering
+begränsas av `MODELM8_TIMEOUT_MS`. I HTTP-läget används den befintliga statiska verktygslistan.
+
+Processen får en begränsad miljö: `PATH`, `NODE_ENV`, `TWO_C8_BASE_URL`, `TWO_C8_API_KEY`,
+`KNOWLEDGE_DIR` och modelM8:s `TWO_C8_ALLOW_*`/`TWO_C8_WRITE_*`-inställningar. Andra
+agenthemligheter skickas inte vidare. Processens arbetskatalog är launcherns katalog, som därför
+måste vara betrodd; modelM8 kan själv läsa en `.env` där. Fel vid start eller handshake stoppar
+agenten. `/health` visar `modelm8ProcessConnected` för STDIO. Vid processfel rapporteras anropet
+som misslyckat; ingen automatisk omstart eller upprepning av anrop sker ännu. Starta om agenten
+för att återansluta. Vid normal avslutning via Ctrl-C eller SIGTERM stängs processen kontrollerat.
 
 ## Källstyrda svar
 
@@ -33,7 +58,7 @@ Dokumentfrågor och modellgranskningar stöds ännu inte i källstyrt läge. `SO
 - `POST /v1/chat` (Bearer `AGENT_TOKEN`) → `{"sessionId","reply","toolsUsed","error"}`; 503 vid fel, 400 vid ogiltig request, 401 utan token
 - Med `USE_LLM=true` krävs Ollama och den konfigurerade modellen. `/health` visar tillgängliga modeller eller ett anslutningsfel.
 - Ogiltiga verktygsargument från Ollama ger ett tydligt fel i stället för att köras med tomma argument.
-- modelM8 anropas via `rmcp` och Streamable HTTP, med en separat MCP-anslutning per verktygsanrop. `MODELM8_TIMEOUT_MS` begränsar hela anropet.
+- modelM8 anropas via `rmcp`. HTTP använder en separat MCP-anslutning per verktygsanrop; STDIO återanvänder en gemensam process. `MODELM8_TIMEOUT_MS` begränsar hela anropet.
 
 ## Tester
 
@@ -42,17 +67,12 @@ cargo test
 cargo clippy --all-targets -- -D warnings
 ```
 
-Paritet mot Node-referensen (från reproten; kräver Node-agentens installerade beroenden):
+För ett integrationstest mot ett uppackat modelM8-paket och en simulerad lokal 2c8-server:
 
 ```bash
-npm --prefix agent run build
-cargo build --locked --manifest-path agent-rs/Cargo.toml
-node --test agent-rs/tests/parity.mjs
+JAINE_TEST_MODELM8_COMMAND=/absolute/path/to/modelm8/bin/modelm8 \
+  cargo test packaged_modelm8_stdio_with_mock_backend -- --ignored
 ```
-
-Testerna jämför det tidigare läget (`SOURCE_GROUNDED=false`) med Node-agentens rule-based-flöde, verktygsloop, reponamn, sessionshistorik, granskning, validering och fel mot kontrollerade tjänster. TTL-gränsen och maxantalet turer kontrolleras separat i båda implementationerna.
-
-Kvarvarande skillnader: feltexter från JSON-validering och MCP-transport kan skilja sig; Rust avvisar ogiltiga verktygsargument i stället för att köra med tomma argument. Vid trunkering mitt i ett Unicode-tecken behåller Rust endast hela tecken. Rust accepterar även `0` och `no` som `USE_LLM=false`.
 
 För ett läsprov av `find_models`, `describe_process` och `review_process_model` mot en startad, skrivskyddad modelM8 med åtkomst till minst en processmodell:
 
@@ -62,4 +82,4 @@ MODELM8_SMOKE_URL=http://127.0.0.1:3028/mcp cargo test live_modelm8_process_tool
 
 ## Status
 
-Fas 1–4 är implementerade. Node-agenten behålls som referens och reserv; fas 5 är valfri. Se `PLAN-RUST-PORT.md` i reproten.
+Rust-agenten är standard. Se `PLAN-RUST-PORT.md` i reproten för den ursprungliga utvecklingsplanen.

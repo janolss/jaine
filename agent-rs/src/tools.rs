@@ -21,9 +21,6 @@ pub fn is_consume_tool(name: &str) -> bool {
 }
 
 pub fn tools_json() -> serde_json::Value {
-    // The tool schemas are identical to the Node agent's Ollama tool definitions.
-    // Fas 1 uses the rule-based path only, but the schema is kept in sync so the
-    // tool loop in Fas 2 can reuse it verbatim.
     serde_json::json!([
         {
             "type": "function",

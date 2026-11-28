@@ -60,13 +60,13 @@ jaine/
 ├── plugin/                  ← OSGi/Maven Extension Framework
 │   ├── pom.xml
 │   └── src/main/java/.../jaine/
-└── agent/                   ← Node (eller Python) HTTP + MCP
-    ├── package.json
+└── agent-rs/                ← Rust HTTP + MCP
+    ├── Cargo.toml
     ├── src/
     └── .env.example
 ```
 
-**Rekommenderad agent-stack för PoC:** Node/TypeScript + enkel HTTP (`http`/`express`/`hono`) + MCP-klient mot modelM8 (stdio eller HTTP transport). Håll LLM valfri i steg A (fast tool-svar utan LLM först).
+**Agent-stack:** Rust med HTTP och MCP-klient mot modelM8 (STDIO eller HTTP). LLM är valfri.
 
 ---
 
@@ -103,7 +103,7 @@ sequenceDiagram
 
 | # | Aktivitet | Klart när |
 |---|---|---|
-| A.1 | `agent/`: `GET /health` → `{ ok: true }` | curl 200 |
+| A.1 | `agent-rs/`: `GET /health` → `{ ok: true }` | curl 200 |
 | A.2 | `POST /v1/chat` enligt [skiss §5](skiss.md) | Validerar JSON |
 | A.3 | Utan LLM: om message innehåller “list” / alltid → anropa `list_repositories` via MCP | `toolsUsed` non-empty |
 | A.4 | Formatera kort text-svar till `reply` | Läsbart i terminal |
@@ -250,7 +250,7 @@ jaine.agent.token=dev-change-me
 | Risk | Plan |
 |---|---|
 | EF `Page`/action API oklart för versionen | Fas 0 spike: minimal blank page innan chat |
-| MCP från Node mot lokal modelM8 struligt | Börja med modelM8 HTTP-transport om stdio krånglar |
+| MCP mot lokal modelM8 struligt | Använd modelM8 HTTP-transport om STDIO krånglar |
 | EDT-låsning | Endast UI-uppdatering på EDT efter `CompletableFuture` |
 | Scope creep (IMS, propose) | Avvisa tills DoD §0 är grön |
 
@@ -284,7 +284,7 @@ jaine.agent.token=dev-change-me
 ## 10. Nästa konkreta kodsteg (när ni startar)
 
 1. Fas 0.2–0.3 (modelM8 + sandbox-ID).  
-2. Scaffold `agent/` med `/health` + `/v1/chat` stub.  
+2. Agent i `agent-rs/` med `/health` + `/v1/chat`.
 3. Koppla MCP `list_repositories`.  
 4. EF hello-page + HTTP i Fas B.
 

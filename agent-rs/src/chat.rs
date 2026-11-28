@@ -224,11 +224,13 @@ async fn run_tool(config: &Config, name: &str, mut args: Map<String, Value>, def
     }
 }
 
-fn system_prompt(context: &ChatContext) -> String {
+fn system_prompt(context: &ChatContext, tool_schemas: &Value) -> String {
     let mut lines = vec![
         "Du är JAIne, en assistent i 2c8 Modeling Tool.".to_string(),
         "Använd ENDAST dessa tools (hitta inte på namn):".to_string(),
-        CONSUME_TOOL_NAMES.iter().map(|name| format!("- {name}")).collect::<Vec<_>>().join("\n"),
+        tool_schemas.as_array().into_iter().flatten()
+            .filter_map(|tool| tool["function"]["name"].as_str())
+            .map(|name| format!("- {name}")).collect::<Vec<_>>().join("\n"),
         "Routing:".to_string(),
         "- Lista repon → list_repositories".to_string(),
         "- Lista processer/modeller → find_models".to_string(),
@@ -270,7 +272,10 @@ async fn handle_chat_with_llm(config: &Config, req: &ChatRequest, session_id: &s
         return Err(format!("Ollama-modell saknas: {}. Tillgängliga: {available}", config.ollama_model));
     }
 
-    let mut messages = vec![Message::new("system", system_prompt(&req.context))];
+    let tool_schemas = config.modelm8_process.as_ref()
+        .map(|manager| manager.tools().clone())
+        .unwrap_or_else(tools::tools_json);
+    let mut messages = vec![Message::new("system", system_prompt(&req.context, &tool_schemas))];
     messages.extend(get_session_turns(session_id).into_iter().map(|turn| {
         let role = match turn.role { TurnRole::User => "user", TurnRole::Assistant => "assistant" };
         Message::new(role, turn.content)
@@ -278,7 +283,6 @@ async fn handle_chat_with_llm(config: &Config, req: &ChatRequest, session_id: &s
     append_session_turn(session_id, TurnRole::User, &req.message);
     messages.push(Message::new("user", &req.message));
     let mut tools_used = Vec::new();
-    let tool_schemas = tools::tools_json();
 
     for _ in 0..config.max_tool_rounds {
         let assistant = client.chat(&messages, &tool_schemas).await.map_err(|e| e.to_string())?;

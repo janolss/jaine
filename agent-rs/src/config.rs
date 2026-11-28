@@ -1,6 +1,6 @@
 use std::env;
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use thiserror::Error;
 
@@ -22,6 +22,8 @@ pub struct Config {
     pub port: u16,
     pub agent_token: String,
     pub modelm8_url: String,
+    pub modelm8_command: Option<PathBuf>,
+    pub modelm8_process: Option<Arc<crate::mcp::StdioManager>>,
     pub mcp_timeout_ms: u64,
     pub ollama_base_url: String,
     pub ollama_model: String,
@@ -41,12 +43,6 @@ fn load_dotenv() -> Result<(), ConfigError> {
     }
     if exe.starts_with(&manifest_dir) {
         paths.push(manifest_dir.join(".env"));
-    }
-    paths.push(cwd.join("agent/.env"));
-    if exe.starts_with(&manifest_dir)
-        && let Some(root) = manifest_dir.parent()
-    {
-        paths.push(root.join("agent/.env"));
     }
     for path in paths {
         match dotenvy::from_path(&path) {
@@ -95,6 +91,17 @@ fn load_from_env() -> Result<Config, ConfigError> {
     let port = parse_u16("PORT", "8787")?;
     let agent_token = required("AGENT_TOKEN", Some("dev-change-me"))?;
     let modelm8_url = required("MODELM8_URL", Some("http://127.0.0.1:3028/mcp"))?;
+    let modelm8_command = match env::var("MODELM8_TRANSPORT").as_deref().unwrap_or("http") {
+        "http" => None,
+        "stdio" => {
+            let path = PathBuf::from(required("MODELM8_COMMAND", None)?);
+            if !path.is_absolute() {
+                return Err(ConfigError::Invalid("MODELM8_COMMAND (must be an absolute path)".into()));
+            }
+            Some(path)
+        }
+        _ => return Err(ConfigError::Invalid("MODELM8_TRANSPORT".into())),
+    };
     let mcp_timeout_ms = parse_u64("MODELM8_TIMEOUT_MS", "60000")?;
     let ollama_base_url = env::var("OLLAMA_BASE_URL")
         .unwrap_or_else(|_| "http://localhost:11434".to_string())
@@ -113,6 +120,8 @@ fn load_from_env() -> Result<Config, ConfigError> {
         port,
         agent_token,
         modelm8_url,
+        modelm8_command,
+        modelm8_process: None,
         mcp_timeout_ms,
         ollama_base_url,
         ollama_model,
@@ -153,6 +162,7 @@ mod tests {
         assert_eq!(cfg.port, 8787);
         assert_eq!(cfg.agent_token, "dev-change-me");
         assert_eq!(cfg.modelm8_url, "http://127.0.0.1:3028/mcp");
+        assert!(cfg.modelm8_command.is_none());
         assert_eq!(cfg.mcp_timeout_ms, 60_000);
         assert_eq!(cfg.ollama_base_url, "http://localhost:11434");
         assert_eq!(cfg.ollama_model, "gemma4:12b-mlx");
@@ -160,5 +170,35 @@ mod tests {
         assert!(cfg.use_llm);
         assert_eq!(cfg.max_tool_rounds, 6);
         assert!(cfg.source_grounded);
+    }
+
+    #[test]
+    fn stdio_configuration_requires_absolute_command() {
+        const CHILD: &str = "JAINE_CONFIG_STDIO_TEST";
+        if let Ok(case) = env::var(CHILD) {
+            match case.as_str() {
+                "valid" => assert_eq!(load_from_env().unwrap().modelm8_command, Some(env::current_exe().unwrap())),
+                _ => assert!(load_from_env().is_err()),
+            }
+            return;
+        }
+        for (case, transport, command) in [
+            ("relative", "stdio", Some("modelm8")),
+            ("missing", "stdio", None),
+            ("unknown", "invalid", None),
+        ] {
+            let mut child = Command::new(env::current_exe().unwrap());
+            child.args(["--exact", "config::tests::stdio_configuration_requires_absolute_command"])
+                .env_clear().env(CHILD, case).env("MODELM8_TRANSPORT", transport);
+            if let Some(command) = command {
+                child.env("MODELM8_COMMAND", command);
+            }
+            assert!(child.status().unwrap().success(), "configuration case {case}");
+        }
+        assert!(Command::new(env::current_exe().unwrap())
+            .args(["--exact", "config::tests::stdio_configuration_requires_absolute_command"])
+            .env_clear().env(CHILD, "valid").env("MODELM8_TRANSPORT", "stdio")
+            .env("MODELM8_COMMAND", env::current_exe().unwrap())
+            .status().unwrap().success());
     }
 }

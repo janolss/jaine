@@ -49,7 +49,11 @@ async fn health(State(state): State<Arc<AppState>>) -> Json<Value> {
     Json(json!({
         "ok": true,
         "useLlm": state.config.use_llm,
-        "modelm8": state.config.modelm8_url,
+        "modelm8": state.config.modelm8_command.as_ref().map_or_else(
+            || state.config.modelm8_url.clone(),
+            |path| format!("stdio: {}", path.display()),
+        ),
+        "modelm8ProcessConnected": state.config.modelm8_process.as_ref().map(|process| process.connected()),
         "ollama": ollama,
     }))
 }
@@ -91,7 +95,6 @@ async fn chat_handler(
 
     let result = chat::handle_chat(&state.config, &parsed).await;
 
-    // Validation failures map to 400 (same as the Node agent's zod path).
     if let Some(err) = &result.error
         && let Some(msg) = err.strip_prefix("__VALIDATION__:")
     {
@@ -129,7 +132,7 @@ fn router(config: config::Config) -> Router {
 
 #[tokio::main]
 async fn main() {
-    let config = config::load().unwrap_or_else(|e| {
+    let mut config = config::load().unwrap_or_else(|e| {
         eprintln!("jaine-agent: config error: {}", e);
         std::process::exit(1);
     });
@@ -142,14 +145,50 @@ async fn main() {
         )
         .init();
 
+    if let Some(command) = &config.modelm8_command {
+        let process = mcp::StdioManager::start(command, config.mcp_timeout_ms)
+            .await
+            .unwrap_or_else(|e| {
+                eprintln!("jaine-agent: modelM8 startup error: {e}");
+                std::process::exit(1);
+            });
+        config.modelm8_process = Some(Arc::new(process));
+    }
+
     let app = router(config.clone());
 
     let addr = SocketAddr::from(([127, 0, 0, 1], config.port));
     let listener = tokio::net::TcpListener::bind(addr).await.expect("bind");
     let bound_addr = listener.local_addr().expect("listener address");
     tracing::info!("JAIne agent on http://{}", bound_addr);
-    tracing::info!("modelM8 → {}", config.modelm8_url);
+    if let Some(command) = &config.modelm8_command {
+        tracing::info!("modelM8 → stdio: {}", command.display());
+    } else {
+        tracing::info!("modelM8 → {}", config.modelm8_url);
+    }
     tracing::info!("ollama → {} model={} useLlm={}", config.ollama_base_url, config.ollama_model, config.use_llm);
 
-    axum::serve(listener, app).await.expect("serve");
+    let result = axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await;
+    if let Some(process) = &config.modelm8_process
+        && let Err(error) = process.close().await
+    {
+        tracing::error!("{error}");
+    }
+    result.expect("serve");
+}
+
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .expect("install SIGTERM handler");
+        tokio::select! {
+            result = tokio::signal::ctrl_c() => result.expect("install Ctrl-C handler"),
+            _ = terminate.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    tokio::signal::ctrl_c().await.expect("install Ctrl-C handler");
 }

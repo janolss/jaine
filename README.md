@@ -17,12 +17,12 @@
 ## Relation till modelM8
 
 - modelM8 bor i eget repo (`modelm8` / motsv.).  
-- JAIne **beror på** en körande modelM8 (≥ 1.4.0 rekommenderat) men innehåller inte MCP-servern.  
+- JAIne använder modelM8 (≥ 1.4.0 rekommenderat), antingen som extern server eller som lokal STDIO-process. modelM8 installeras separat.
 - Plugin skriver inte modeller via Extension Framework `store` i PoC — all modell-I/O via modelM8.
 
 ## Status
 
-Rust-agenten är standard. Node-agenten i `agent/` finns kvar som referens och reserv. Se [PLAN-RUST-PORT.md](PLAN-RUST-PORT.md).
+Rust-agenten är JAIne:s agent. Se [agent-rs/README.md](agent-rs/README.md) för konfiguration.
 
 ### Startordning (PoC)
 
@@ -32,9 +32,7 @@ Rust-agenten är standard. Node-agenten i `agent/` finns kvar som referens och r
 4. Starta Modeling Tool och **öppna det repo** du vill arbeta i  
 5. Kopiera plugin-jar till `ext/` (se nedan) — **efter** steg 4  
 
-Rust 1.98.1 eller senare krävs. Agenten kan använda Node-agentens befintliga `agent/.env` när ingen `.env` med högre prioritet finns; se `agent-rs/README.md` för sökordningen. Kontrollera att agentens `AGENT_TOKEN` matchar pluginens token. Kör bara en agent på port 8787 åt gången.
-
-Reserv: `cd agent && npm install && npm start`.
+Rust 1.98.1 eller senare krävs. Se [agent-rs/README.md](agent-rs/README.md) för konfiguration och sökordning för `.env`. Kontrollera att agentens `AGENT_TOKEN` matchar pluginens token. Kör bara en agent på port 8787 åt gången.
 
 ### Plugin (MT) — PoC-install mot remote-repo
 

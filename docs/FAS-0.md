@@ -29,4 +29,4 @@ Koordinater: `se.conciliate:ExtensionFrameworkMaven:2026.1.1`
 
 ## Nästa
 
-Fas A: scaffold `agent/` mot `MODELM8_URL` (`/health` + `/v1/chat` + `list_repositories`).
+Fas A: agenten i `agent-rs/` ansluter till modelM8 (`/health` + `/v1/chat` + `list_repositories`).

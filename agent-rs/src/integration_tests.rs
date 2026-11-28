@@ -169,6 +169,8 @@ fn test_config(url: &str, mcp_timeout_ms: u64, use_llm: bool, max_tool_rounds: u
         port: 0,
         agent_token: "test-token".into(),
         modelm8_url: format!("{url}/mcp"),
+        modelm8_command: None,
+        modelm8_process: None,
         mcp_timeout_ms,
         ollama_base_url: url.to_string(),
         ollama_model: "test-model".into(),

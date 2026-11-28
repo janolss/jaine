@@ -9,7 +9,7 @@ out/
 .classpath
 .project
 .settings/
-# Node / agent
+# Dependencies and local configuration
 node_modules/
 dist/
 .env
