@@ -17,7 +17,7 @@
 
 | Fält | Värde |
 |---|---|
-| Repo / path | `/Users/jan/github_repo/2c8-mcp-server-1` |
+| Repo / path | `/path/to/2c8-mcp-server` |
 | Version | 1.5.0 (≥ 1.4.0 OK) |
 | Transport (PoC) | stdio (fallback: http) |
 | Smoke `list_repositories` | *(fyll i: OK / fail + datum)* |
