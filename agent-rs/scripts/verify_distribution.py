@@ -83,6 +83,24 @@ def verify_incompatible_version(agent, manifest_path):
             raise RuntimeError("Incompatible bundle was not rejected before modelM8 start: {}".format(result.stderr))
 
 
+def verify_missing_bundled_launcher(agent):
+    with tempfile.TemporaryDirectory(prefix="jaine-missing-bundle-test-") as temp:
+        root = Path(temp)
+        (root / "bin").mkdir()
+        copied_agent = root / "bin" / "jaine-agent"
+        shutil.copy2(agent, copied_agent)
+        result = subprocess.run(
+            [str(copied_agent)],
+            cwd=root,
+            env={"PATH": "/usr/bin:/bin", "MODELM8_TRANSPORT": "bundled"},
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        if result.returncode == 0 or "bundled modelM8 launcher" not in result.stderr:
+            raise RuntimeError("Missing bundled modelM8 was not reported: {}".format(result.stderr))
+
+
 def verify(distribution):
     distribution = Path(distribution).resolve(strict=True)
     agent = distribution / "bin" / "jaine-agent"
@@ -91,6 +109,7 @@ def verify(distribution):
         if not executable.is_file() or not os.access(executable, os.X_OK):
             raise ValueError("Missing executable: {}".format(executable))
     verify_incompatible_version(agent, distribution / "modelm8" / "manifest.json")
+    verify_missing_bundled_launcher(agent)
 
     backend = ThreadingHTTPServer(("127.0.0.1", 0), MockBackend)
     thread = threading.Thread(target=backend.serve_forever)
@@ -105,8 +124,8 @@ def verify(distribution):
             "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
             "PORT": str(port),
             "AGENT_TOKEN": "integration-token",
-            "MODELM8_TRANSPORT": "stdio",
-            "MODELM8_COMMAND": str(modelm8),
+            "MODELM8_TRANSPORT": "bundled",
+            "MODELM8_COMMAND": "/unused/explicit-modelm8",
             "MODELM8_TIMEOUT_MS": "10000",
             "TWO_C8_BASE_URL": backend_url,
             "TWO_C8_API_KEY": "synthetic-test-key",

@@ -19,8 +19,20 @@ Vid start visas lyssningsadress, modelM8 och Ollama-konfiguration. Loggnivån ä
 
 ## Lokal modelM8-process
 
-Standard är fortsatt Streamable HTTP via `MODELM8_URL`. För att i stället starta ett uppackat
-modelM8-paket som en delad underprocess, ange till exempel i agentens `.env`:
+Standard är fortsatt Streamable HTTP via `MODELM8_URL`. I en agentdistribution används den
+medföljande modelM8-processen med:
+
+```dotenv
+MODELM8_TRANSPORT=bundled
+TWO_C8_BASE_URL=https://example.com/mt-backend
+TWO_C8_API_KEY=replace-me
+```
+
+Agenten hittar launchern relativt den egna körbara filen, oberoende av arbetskatalog och
+installationens sökväg. `MODELM8_COMMAND` ignoreras i paketläget. En saknad launcher ger
+ett konfigurationsfel och ingen fallback till HTTP.
+
+För ett separat uppackat modelM8-paket som delad underprocess, ange i stället:
 
 ```dotenv
 MODELM8_TRANSPORT=stdio

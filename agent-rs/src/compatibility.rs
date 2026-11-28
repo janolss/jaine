@@ -48,13 +48,17 @@ struct Compatibility {
     jaine_revision: String,
 }
 
-pub fn validate_bundled(command: &Path, executable: &Path) -> Result<(), CompatibilityError> {
+pub fn bundled_paths(executable: &Path) -> Result<(PathBuf, PathBuf), CompatibilityError> {
     let Some(root) = executable.parent().and_then(Path::parent) else {
         return Err(CompatibilityError::Incompatible(
             "cannot locate the agent distribution directory".into(),
         ));
     };
-    let bundled = root.join("modelm8/bin/modelm8");
+    Ok((root.to_path_buf(), root.join("modelm8/bin/modelm8")))
+}
+
+pub fn validate_bundled(command: &Path, executable: &Path) -> Result<(), CompatibilityError> {
+    let (root, bundled) = bundled_paths(executable)?;
     let is_bundled = if command == bundled {
         true
     } else if bundled

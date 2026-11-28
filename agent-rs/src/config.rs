@@ -1,5 +1,5 @@
 use std::env;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use thiserror::Error;
@@ -14,6 +14,16 @@ pub enum ConfigError {
     Location(#[source] std::io::Error),
     #[error("Cannot load {path}: {error}")]
     Dotenv { path: PathBuf, error: String },
+    #[error("Cannot locate bundled modelM8: {0}")]
+    BundledLayout(#[source] crate::compatibility::CompatibilityError),
+    #[error("Cannot access bundled modelM8 launcher {path}: {source}")]
+    BundledLauncher {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("Bundled modelM8 launcher is not a file: {0}")]
+    BundledNotFile(PathBuf),
 }
 
 #[derive(Debug, Clone)]
@@ -82,6 +92,18 @@ fn parse_usize(name: &str, fallback: &str) -> Result<usize, ConfigError> {
     raw.parse().map_err(|_| ConfigError::Invalid(name.to_string()))
 }
 
+fn bundled_command(executable: &Path) -> Result<PathBuf, ConfigError> {
+    let (_, command) = crate::compatibility::bundled_paths(executable).map_err(ConfigError::BundledLayout)?;
+    let metadata = std::fs::metadata(&command).map_err(|source| ConfigError::BundledLauncher {
+        path: command.clone(),
+        source,
+    })?;
+    if !metadata.is_file() {
+        return Err(ConfigError::BundledNotFile(command));
+    }
+    Ok(command)
+}
+
 pub fn load() -> Result<Config, ConfigError> {
     load_dotenv()?;
     load_from_env()
@@ -99,6 +121,10 @@ fn load_from_env() -> Result<Config, ConfigError> {
                 return Err(ConfigError::Invalid("MODELM8_COMMAND (must be an absolute path)".into()));
             }
             Some(path)
+        }
+        "bundled" => {
+            let executable = env::current_exe().map_err(ConfigError::Location)?;
+            Some(bundled_command(&executable)?)
         }
         _ => return Err(ConfigError::Invalid("MODELM8_TRANSPORT".into())),
     };
@@ -200,5 +226,30 @@ mod tests {
             .env_clear().env(CHILD, "valid").env("MODELM8_TRANSPORT", "stdio")
             .env("MODELM8_COMMAND", env::current_exe().unwrap())
             .status().unwrap().success());
+    }
+
+    #[test]
+    fn bundled_launcher_is_resolved_relative_to_the_relocated_agent() {
+        let root = env::temp_dir().join(format!("jaine-bundle-config-{}", uuid::Uuid::new_v4()));
+        let original = root.join("original");
+        let relocated = root.join("relocated");
+        let executable = original.join("bin/jaine-agent");
+        let launcher = original.join("modelm8/bin/modelm8");
+        std::fs::create_dir_all(executable.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(launcher.parent().unwrap()).unwrap();
+        std::fs::write(&launcher, "").unwrap();
+        assert_eq!(bundled_command(&executable).unwrap(), launcher);
+        std::fs::rename(&original, &relocated).unwrap();
+        assert_eq!(
+            bundled_command(&relocated.join("bin/jaine-agent")).unwrap(),
+            relocated.join("modelm8/bin/modelm8")
+        );
+        std::fs::remove_file(relocated.join("modelm8/bin/modelm8")).unwrap();
+        let error = bundled_command(&relocated.join("bin/jaine-agent")).unwrap_err();
+        assert!(matches!(error, ConfigError::BundledLauncher { .. }));
+        std::fs::create_dir(relocated.join("modelm8/bin/modelm8")).unwrap();
+        let error = bundled_command(&relocated.join("bin/jaine-agent")).unwrap_err();
+        assert!(matches!(error, ConfigError::BundledNotFile(_)));
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

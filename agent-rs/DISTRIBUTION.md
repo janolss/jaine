@@ -12,12 +12,12 @@ jämförs inte med agentens revision.
 - `modelm8.lock.json` — modelM8-release och verifierad arkivchecksumma
 
 HTTP är fortsatt standard. För att använda den medföljande modelM8-processen, ange
-`MODELM8_TRANSPORT=stdio` och sätt `MODELM8_COMMAND` till den **absoluta sökvägen** till
-`modelm8/bin/modelm8` i denna katalog. Ange även `TWO_C8_BASE_URL`, `TWO_C8_API_KEY` och en
+`MODELM8_TRANSPORT=bundled`. Agenten hittar launchern relativt sin egen körbara fil;
+`MODELM8_COMMAND` används inte i detta läge. Ange även `TWO_C8_BASE_URL`, `TWO_C8_API_KEY` och en
 egen `AGENT_TOKEN`. Se `bin/.env.example`; redan satta miljövariabler har företräde. Agenten
 läser den första `.env` som finns i arbetskatalogen eller bredvid agentens körbara fil.
 Inkludera aldrig en ifylld `.env` eller autentiseringsuppgifter när distributionen delas.
 
-Starta `bin/jaine-agent` efter konfigurationen. Katalogen kan flyttas, men uppdatera
-`MODELM8_COMMAND` om dess absoluta sökväg ändras. Ollama och en lämplig modell krävs om inte
+Starta `bin/jaine-agent` efter konfigurationen. Hela katalogen kan flyttas utan att ändra
+konfigurationen för modelM8. Ollama och en lämplig modell krävs om inte
 `USE_LLM=false`. Detta är ett preliminärt agentpaket, inte en komplett JAIne-installation.
