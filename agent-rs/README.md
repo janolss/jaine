@@ -57,7 +57,10 @@ via Ctrl-C eller SIGTERM avbryts pågående återstart och processen stängs kon
 
 `modelm8.lock.json` låser release, plattform och SHA-256 för modelM8. CI hämtar paketet
 från GitHub, kontrollerar arkivet mot den incheckade checksumman **innan** det packas upp och
-kör integrationstestet nedan mot paketet. Checksumman är tillitsankaret; den verifierar inte en
+kontrollerar sedan manifestets namn, version, releasetagg och målplattform samt att STDIO-stöd
+anges före användning. Version, tagg och plattform jämförs med låsfilen. Saknade eller felaktiga
+uppgifter avbryter bygget. CI kör även
+integrationstestet nedan mot paketet. Checksumman är tillitsankaret; den verifierar inte en
 signatur. För närvarande finns bara `macos-arm64` med i låsfilen och CI-jobbet.
 
 Lokalt kan samma paket hämtas till en ny katalog med Python 3 och `tar`:
@@ -68,8 +71,10 @@ python3 scripts/fetch_modelm8.py /absolute/path/to/new-modelm8-directory
 
 Kommandot skriver ut sökvägen till launchern och skriver inte över en befintlig katalog.
 Vid uppdatering ska version, releasetagg, filnamn och granskad SHA-256 i låsfilen ändras
-tillsammans och integrationstestet köras igen. Versionskompatibilitet kontrolleras ännu inte
-vid agentstart.
+tillsammans och integrationstestet köras igen. modelM8 `v1.6.0` anger inte vilka JAIne-versioner
+som stöds, och versionskompatibilitet kontrolleras ännu inte vid agentstart. Ett godkänt
+integrationstest visar att den testade kombinationen fungerar, inte att ett versionsintervall
+stöds.
 
 ## Bygg en agentdistribution
 

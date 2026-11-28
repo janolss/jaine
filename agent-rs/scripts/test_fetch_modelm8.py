@@ -17,7 +17,16 @@ class FetchModelM8Tests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.destination = Path(self.temp.name) / "modelm8"
 
-    def archive(self):
+    def manifest(self):
+        return {
+            "name": "modelM8",
+            "version": self.lock["version"],
+            "build": self.lock["releaseTag"],
+            "target": self.lock["target"],
+            "mcp": {"transports": ["stdio", "http"]},
+        }
+
+    def archive(self, manifest=True):
         data = io.BytesIO()
         with tarfile.open(fileobj=data, mode="w:gz") as archive:
             content = b"#!/bin/sh\nexit 0\n"
@@ -25,7 +34,19 @@ class FetchModelM8Tests(unittest.TestCase):
             entry.mode = 0o755
             entry.size = len(content)
             archive.addfile(entry, io.BytesIO(content))
+            if manifest is not None:
+                if manifest is True:
+                    manifest = self.manifest()
+                content = manifest if isinstance(manifest, bytes) else json.dumps(manifest).encode()
+                entry = tarfile.TarInfo("modelm8/manifest.json")
+                entry.size = len(content)
+                archive.addfile(entry, io.BytesIO(content))
         return data.getvalue()
+
+    def fetch_archive(self, data):
+        self.lock["sha256"] = hashlib.sha256(data).hexdigest()
+        with mock.patch("fetch_modelm8.urllib.request.urlopen", return_value=io.BytesIO(data)):
+            return fetch_modelm8.fetch(self.lock, self.destination)
 
     def test_fetch_verifies_and_extracts_package(self):
         data = self.archive()
@@ -43,6 +64,35 @@ class FetchModelM8Tests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "SHA-256"):
                     fetch_modelm8.fetch(self.lock, self.destination)
                 extract.assert_not_called()
+        self.assertFalse(self.destination.exists())
+
+    def test_rejects_missing_or_invalid_manifest(self):
+        for manifest in (None, b"not json", []):
+            with self.subTest(manifest=manifest):
+                with self.assertRaisesRegex(ValueError, "manifest"):
+                    self.fetch_archive(self.archive(manifest))
+                self.assertFalse(self.destination.exists())
+
+    def test_rejects_incompatible_manifest_fields(self):
+        for field, value in (
+            ("name", "other"),
+            ("version", "9.0.0"),
+            ("build", "v9.0.0"),
+            ("target", "linux-arm64"),
+            ("mcp", {"transports": ["http"]}),
+        ):
+            with self.subTest(field=field):
+                manifest = self.manifest()
+                manifest[field] = value
+                with self.assertRaisesRegex(ValueError, "manifest"):
+                    self.fetch_archive(self.archive(manifest))
+                self.assertFalse(self.destination.exists())
+
+    def test_rejects_missing_manifest_field(self):
+        manifest = self.manifest()
+        del manifest["target"]
+        with self.assertRaisesRegex(ValueError, "manifest target"):
+            self.fetch_archive(self.archive(manifest))
         self.assertFalse(self.destination.exists())
 
     def test_rejects_inconsistent_release_metadata(self):

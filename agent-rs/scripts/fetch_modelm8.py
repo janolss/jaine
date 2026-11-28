@@ -34,6 +34,29 @@ def load_lock(path):
     return lock
 
 
+def validate_manifest(package, lock):
+    try:
+        with (package / "manifest.json").open(encoding="utf-8") as file:
+            manifest = json.load(file)
+    except (OSError, UnicodeError, json.JSONDecodeError) as error:
+        raise ValueError("Cannot read modelM8 manifest: {}".format(error)) from error
+    if not isinstance(manifest, dict):
+        raise ValueError("Invalid modelM8 manifest: expected an object")
+
+    for field, expected in (
+        ("name", "modelM8"),
+        ("version", lock["version"]),
+        ("build", lock["releaseTag"]),
+        ("target", lock["target"]),
+    ):
+        if manifest.get(field) != expected:
+            raise ValueError("modelM8 manifest {} does not match {}".format(field, expected))
+    mcp = manifest.get("mcp")
+    transports = mcp.get("transports") if isinstance(mcp, dict) else None
+    if not isinstance(transports, list) or "stdio" not in transports:
+        raise ValueError("modelM8 manifest does not declare STDIO transport")
+
+
 def fetch(lock, destination):
     destination = Path(destination).absolute()
     if destination.exists() or destination.is_symlink():
@@ -61,6 +84,7 @@ def fetch(lock, destination):
         unpacked.mkdir()
         subprocess.run(["tar", "-xzf", str(archive), "-C", str(unpacked)], check=True)
         package = unpacked / "modelm8"
+        validate_manifest(package, lock)
         launcher = package / "bin" / "modelm8"
         if not launcher.is_file() or not os.access(launcher, os.X_OK):
             raise ValueError("Verified modelM8 archive has no executable launcher")
