@@ -1,4 +1,5 @@
 mod chat;
+mod compatibility;
 mod config;
 mod grounded;
 mod mcp;
@@ -148,6 +149,14 @@ async fn main() {
         .init();
 
     if let Some(command) = &config.modelm8_command {
+        let executable = std::env::current_exe().unwrap_or_else(|e| {
+            eprintln!("jaine-agent: cannot locate executable: {e}");
+            std::process::exit(1);
+        });
+        compatibility::validate_bundled(command, &executable).unwrap_or_else(|e| {
+            eprintln!("jaine-agent: modelM8 compatibility error: {e}");
+            std::process::exit(1);
+        });
         let process = mcp::StdioManager::start(command, config.mcp_timeout_ms)
             .await
             .unwrap_or_else(|e| {

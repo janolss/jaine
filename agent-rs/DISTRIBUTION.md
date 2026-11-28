@@ -2,6 +2,9 @@
 
 Den här katalogen innehåller Rust-agenten och den låsta modelM8-releasen, inklusive dess
 Node.js-runtime. Pluginet för Modeling Tool, Ollama och autentiseringsuppgifter ingår inte.
+Vid start av den medföljande modelM8 kontrollerar agenten manifestets plattform, STDIO-stöd
+och exakta JAIne-version. Manifestets testade JAIne-revision är spårbarhetsinformation och
+jämförs inte med agentens revision.
 
 - `bin/jaine-agent` — agentens körbara fil
 - `bin/.env.example` — exempelkonfiguration

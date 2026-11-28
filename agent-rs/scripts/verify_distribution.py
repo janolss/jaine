@@ -6,6 +6,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import shlex
+import shutil
 import signal
 import socket
 import subprocess
@@ -47,6 +49,40 @@ def request_json(url, body=None):
         return json.load(response)
 
 
+def verify_incompatible_version(agent, manifest_path):
+    with tempfile.TemporaryDirectory(prefix="jaine-incompatible-test-") as temp:
+        root = Path(temp)
+        bin_dir = root / "bin"
+        modelm8_bin = root / "modelm8" / "bin"
+        bin_dir.mkdir()
+        modelm8_bin.mkdir(parents=True)
+        copied_agent = bin_dir / "jaine-agent"
+        shutil.copy2(agent, copied_agent)
+        marker = root / "modelm8-started"
+        command = modelm8_bin / "modelm8"
+        command.write_text("#!/bin/sh\n: > {}\n".format(shlex.quote(str(marker))))
+        command.chmod(0o755)
+        with manifest_path.open(encoding="utf-8") as file:
+            manifest = json.load(file)
+        manifest["compatibility"]["jaine"] = "=999.0.0"
+        (root / "modelm8" / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        result = subprocess.run(
+            [str(copied_agent)],
+            cwd=root,
+            env={
+                "PATH": "/usr/bin:/bin",
+                "MODELM8_TRANSPORT": "stdio",
+                "MODELM8_COMMAND": str(command),
+                "AGENT_TOKEN": "integration-token",
+            },
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        if result.returncode == 0 or "modelM8 compatibility error" not in result.stderr or marker.exists():
+            raise RuntimeError("Incompatible bundle was not rejected before modelM8 start: {}".format(result.stderr))
+
+
 def verify(distribution):
     distribution = Path(distribution).resolve(strict=True)
     agent = distribution / "bin" / "jaine-agent"
@@ -54,6 +90,7 @@ def verify(distribution):
     for executable in (agent, modelm8):
         if not executable.is_file() or not os.access(executable, os.X_OK):
             raise ValueError("Missing executable: {}".format(executable))
+    verify_incompatible_version(agent, distribution / "modelm8" / "manifest.json")
 
     backend = ThreadingHTTPServer(("127.0.0.1", 0), MockBackend)
     thread = threading.Thread(target=backend.serve_forever)
