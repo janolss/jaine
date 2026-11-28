@@ -172,7 +172,7 @@ async fn rule_based_and_http_errors_remain_supported() {
         .await
         .unwrap();
     assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
-    let (status, invalid) = send(&client, &agent, request(" ")).await;
+    let (status, invalid) = send(&client, &agent, request("")).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert!(invalid["error"].as_str().unwrap().contains("message"));
     let (status, response) = send(&client, &agent, request("Lista repon")).await;

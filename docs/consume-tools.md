@@ -1,6 +1,6 @@
 # JAIne consume — verktyg per fråga
 
-Alla anrop går via modelM8 MCP. JAIne exponerar endast consume-tools (se `agent/src/tools.ts`).
+Alla anrop går via modelM8 MCP. JAIne exponerar endast consume-tools (se `agent-rs/src/tools.rs`).
 
 | Användarfråga | Primära tools |
 |---|---|

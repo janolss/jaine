@@ -42,11 +42,15 @@ fn prune_expired(sessions: &mut Sessions, now: Instant) {
 }
 
 fn trim_content(text: &str) -> String {
-    if text.chars().count() <= MAX_TURN_CHARS {
+    if text.encode_utf16().count() <= MAX_TURN_CHARS {
         return text.to_string();
     }
-    let truncated: String = text.chars().take(MAX_TURN_CHARS).collect();
-    format!("{truncated}\n…[truncated]")
+    let mut units = 0;
+    let end = text.char_indices().find_map(|(index, ch)| {
+        units += ch.len_utf16();
+        (units > MAX_TURN_CHARS).then_some(index)
+    }).unwrap_or(text.len());
+    format!("{}\n…[truncated]", &text[..end])
 }
 
 pub fn get_session_turns(session_id: &str) -> Vec<ChatTurn> {
@@ -113,5 +117,24 @@ mod tests {
             }
         }
         assert!(get_session_turns(id).is_empty());
+    }
+
+    #[test]
+    fn expiry_boundary_matches_node() {
+        let now = Instant::now();
+        let record = |updated_at| SessionRecord { turns: Vec::new(), updated_at };
+        let mut sessions = Sessions { map: HashMap::from([
+            ("at-limit".into(), record(now - SESSION_TTL)),
+            ("expired".into(), record(now - SESSION_TTL - Duration::from_millis(1))),
+        ]) };
+        prune_expired(&mut sessions, now);
+        assert!(sessions.map.contains_key("at-limit"));
+        assert!(!sessions.map.contains_key("expired"));
+    }
+
+    #[test]
+    fn truncation_counts_utf16_units_without_splitting_characters() {
+        assert_eq!(trim_content(&"😀".repeat(3_001)), format!("{}\n…[truncated]", "😀".repeat(3_000)));
+        assert_eq!(trim_content(&format!("{}😀", "a".repeat(5_999))), format!("{}\n…[truncated]", "a".repeat(5_999)));
     }
 }

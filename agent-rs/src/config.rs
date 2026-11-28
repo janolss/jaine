@@ -10,6 +10,10 @@ pub enum ConfigError {
     Missing(String),
     #[error("Invalid value for env {0}")]
     Invalid(String),
+    #[error("Cannot locate configuration: {0}")]
+    Location(#[source] std::io::Error),
+    #[error("Cannot load {path}: {error}")]
+    Dotenv { path: PathBuf, error: String },
 }
 
 #[derive(Debug, Clone)]
@@ -26,11 +30,33 @@ pub struct Config {
     pub max_tool_rounds: usize,
 }
 
-fn load_dotenv() -> PathBuf {
+fn load_dotenv() -> Result<(), ConfigError> {
+    let cwd = env::current_dir().map_err(ConfigError::Location)?;
+    let exe = env::current_exe().map_err(ConfigError::Location)?;
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let env_path = manifest_dir.join(".env");
-    let _ = dotenvy::from_path(&env_path);
-    env_path
+    let mut paths = vec![cwd.join(".env")];
+    if let Some(exe_dir) = exe.parent() {
+        paths.push(exe_dir.join(".env"));
+    }
+    if exe.starts_with(&manifest_dir) {
+        paths.push(manifest_dir.join(".env"));
+    }
+    for path in paths {
+        match dotenvy::from_path(&path) {
+            Ok(()) => return Ok(()),
+            Err(err) if err.not_found() => continue,
+            Err(err) => {
+                let error = match err {
+                    dotenvy::Error::LineParse(_, index) => format!("syntax error at character {index}"),
+                    dotenvy::Error::Io(err) => err.to_string(),
+                    dotenvy::Error::EnvVar(_) => "invalid environment variable".to_string(),
+                    _ => "invalid configuration".to_string(),
+                };
+                return Err(ConfigError::Dotenv { path, error });
+            }
+        }
+    }
+    Ok(())
 }
 
 fn required(name: &str, fallback: Option<&str>) -> Result<String, ConfigError> {
@@ -54,7 +80,7 @@ fn parse_usize(name: &str, fallback: &str) -> Result<usize, ConfigError> {
 }
 
 pub fn load() -> Result<Config, ConfigError> {
-    let _ = load_dotenv();
+    load_dotenv()?;
     load_from_env()
 }
 

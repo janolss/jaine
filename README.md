@@ -5,7 +5,7 @@
 | | |
 |---|---|
 | **Plugin** | `plugin/` — Extension Framework (Java/OSGi), flik **JAIne** |
-| **Agent** | `agent/` — HTTP `POST /v1/chat` + MCP-klient mot modelM8 |
+| **Agent** | `agent-rs/` — Rust-agent med HTTP `POST /v1/chat` + MCP-klient mot modelM8 |
 | **Docs** | `docs/skiss.md`, `docs/POC-PLAN.md`, `docs/consume-tools.md` |
 | **Git** | Lokalt repo (ingen remote ännu) |
 
@@ -22,15 +22,19 @@
 
 ## Status
 
-**Fas B** — agent + plugin-scaffold. Se [docs/POC-PLAN.md](docs/POC-PLAN.md).
+Rust-agenten är standard. Node-agenten i `agent/` finns kvar som referens och reserv. Se [PLAN-RUST-PORT.md](PLAN-RUST-PORT.md).
 
 ### Startordning (PoC)
 
 1. modelM8 på `http://127.0.0.1:3028/mcp`  
 2. Ollama på `http://localhost:11434`  
-3. Agent: `cd agent && cp -n .env.example .env && npm install && npm start`  
+3. Agent: `cd agent-rs && cp -n .env.example .env && cargo run --release`
 4. Starta Modeling Tool och **öppna det repo** du vill arbeta i  
 5. Kopiera plugin-jar till `ext/` (se nedan) — **efter** steg 4  
+
+Rust 1.98.1 eller senare krävs. Vid byte från Node-agenten kan dess befintliga konfiguration återanvändas med `cp -n agent/.env agent-rs/.env` från reproten **innan** steg 3. Kontrollera att agentens `AGENT_TOKEN` matchar pluginens token. Kör bara en agent på port 8787 åt gången.
+
+Reserv: `cd agent && npm install && npm start`.
 
 ### Plugin (MT) — PoC-install mot remote-repo
 

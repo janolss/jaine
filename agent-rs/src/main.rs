@@ -9,7 +9,7 @@ mod tools;
 mod integration_tests;
 
 use axum::{
-    extract::State,
+    extract::{DefaultBodyLimit, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Json, Response},
     routing::{get, post},
@@ -63,7 +63,7 @@ async fn chat_handler(
         return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "Unauthorized" }))).into_response();
     }
 
-    let parsed: chat::ChatRequest = match serde_json::from_slice(&body) {
+    let value: Value = match serde_json::from_slice(&body) {
         Ok(p) => p,
         Err(e) => {
             return (StatusCode::BAD_REQUEST, Json(json!({
@@ -71,6 +71,19 @@ async fn chat_handler(
                 "reply": "",
                 "toolsUsed": [],
                 "error": format!("Invalid JSON: {}", e),
+            }))).into_response();
+        }
+    };
+
+    let session_id = value.get("sessionId").and_then(Value::as_str).unwrap_or("").to_string();
+    let parsed: chat::ChatRequest = match serde_json::from_value(value) {
+        Ok(p) => p,
+        Err(e) => {
+            return (StatusCode::BAD_REQUEST, Json(json!({
+                "sessionId": session_id,
+                "reply": "",
+                "toolsUsed": [],
+                "error": format!("Invalid request: {}", e),
             }))).into_response();
         }
     };
@@ -108,6 +121,7 @@ fn router(config: config::Config) -> Router {
     Router::new()
         .route("/health", get(health))
         .route("/v1/chat", post(chat_handler))
+        .layer(DefaultBodyLimit::max(32 * 1024))
         .layer(CorsLayer::permissive())
         .with_state(state)
 }

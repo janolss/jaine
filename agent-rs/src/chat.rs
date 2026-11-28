@@ -1,4 +1,4 @@
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, json, Value};
 use uuid::Uuid;
 
@@ -15,15 +15,24 @@ const MAX_MESSAGE: usize = 8_000;
 #[allow(dead_code)]
 pub struct ChatContext {
     pub repository_id: String,
+    #[serde(default, deserialize_with = "optional_string")]
     pub repository_name: Option<String>,
+    #[serde(default, deserialize_with = "optional_string")]
     pub model_id: Option<String>,
+    #[serde(default, deserialize_with = "optional_string")]
     pub model_title: Option<String>,
+    #[serde(default, deserialize_with = "optional_string")]
     pub language_id: Option<String>,
+}
+
+fn optional_string<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(deserializer).map(Some)
 }
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatRequest {
+    #[serde(default, deserialize_with = "optional_string")]
     pub session_id: Option<String>,
     pub message: String,
     pub context: ChatContext,
@@ -46,14 +55,16 @@ pub enum ValidationError {
 
 impl ChatRequest {
     pub fn validate(&self) -> Result<(), ValidationError> {
-        let msg = self.message.trim();
-        if msg.is_empty() {
+        if self.session_id.as_ref().is_some_and(String::is_empty) {
+            return Err(ValidationError::Message("sessionId: String must contain at least 1 character(s)".into()));
+        }
+        if self.message.is_empty() {
             return Err(ValidationError::Message("message: String must contain at least 1 character(s)".into()));
         }
-        if msg.chars().count() > MAX_MESSAGE {
+        if self.message.encode_utf16().count() > MAX_MESSAGE {
             return Err(ValidationError::Message(format!("message: String must contain at most {} character(s)", MAX_MESSAGE)));
         }
-        if self.context.repository_id.trim().is_empty() {
+        if self.context.repository_id.is_empty() {
             return Err(ValidationError::Message("context.repositoryId: String must contain at least 1 character(s)".into()));
         }
         Ok(())
@@ -319,15 +330,15 @@ async fn handle_chat_rule_based(config: &Config, req: &ChatRequest, session_id: 
 }
 
 pub async fn handle_chat(config: &Config, req: &ChatRequest) -> ChatResponse {
-    let session_id = req.session_id.clone().unwrap_or_else(|| Uuid::new_v4().to_string());
     if let Err(e) = req.validate() {
         return ChatResponse {
-            session_id: session_id.clone(),
+            session_id: req.session_id.clone().unwrap_or_default(),
             reply: String::new(),
             tools_used: Vec::new(),
             error: Some(format!("__VALIDATION__:{}", e)),
         };
     }
+    let session_id = req.session_id.clone().unwrap_or_else(|| Uuid::new_v4().to_string());
     if !config.use_llm {
         return handle_chat_rule_based(config, req, &session_id).await;
     }
@@ -383,7 +394,7 @@ mod tests {
     fn validate_rejects_empty_message() {
         let req = ChatRequest {
             session_id: None,
-            message: "  ".into(),
+            message: "".into(),
             context: ChatContext { repository_id: "abc".into(), repository_name: None, model_id: None, model_title: None, language_id: None },
         };
         assert!(req.validate().is_err());
@@ -394,8 +405,23 @@ mod tests {
         let req = ChatRequest {
             session_id: None,
             message: "hello".into(),
-            context: ChatContext { repository_id: "  ".into(), repository_name: None, model_id: None, model_title: None, language_id: None },
+            context: ChatContext { repository_id: "".into(), repository_name: None, model_id: None, model_title: None, language_id: None },
         };
+        assert!(req.validate().is_err());
+    }
+
+    #[test]
+    fn validates_session_id_and_utf16_message_length() {
+        let mut req = ChatRequest {
+            session_id: Some(String::new()),
+            message: "hej".into(),
+            context: ChatContext { repository_id: "repo".into(), repository_name: None, model_id: None, model_title: None, language_id: None },
+        };
+        assert!(req.validate().is_err());
+        req.session_id = None;
+        req.message = "😀".repeat(4_000);
+        assert!(req.validate().is_ok());
+        req.message.push('x');
         assert!(req.validate().is_err());
     }
 
