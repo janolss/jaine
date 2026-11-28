@@ -86,8 +86,14 @@ Node-runtime. HTTP är fortfarande standard; se katalogens `README.md` för konf
 STDIO. Inga hemligheter eller lokala `.env`-filer kopieras med.
 
 CI arkiverar katalogen, packar upp den på en annan plats och testar den faktiska agentbinären
-mot modelM8 och en simulerad 2c8-server. Därefter laddas arkivet upp som en CI-artefakt.
+mot modelM8 och en simulerad 2c8-server. Därefter laddas arkivet och dess SHA-256-checksumma
+upp som en CI-artefakt.
 Det är ännu inte en komplett JAIne-installation: plugin, Ollama och installationsflöde saknas.
+
+En tagg `v<version>` som matchar versionen i `Cargo.toml` startar releaseflödet. Det kör samma
+CI-kontroller och publicerar den testade macOS ARM64-agentdistributionen med checksumma.
+Om releasen redan finns bevaras dess information; endast saknade filer läggs till och befintliga
+filer måste matcha checksummorna. Arkivet är inte signerat. Releaseflödet publicerar inte pluginet.
 
 När den medföljande modelM8-launchern används kontrollerar agenten före start manifestets
 plattform, STDIO-stöd och exakta JAIne-versionskrav. Saknad eller inkompatibel metadata stoppar
