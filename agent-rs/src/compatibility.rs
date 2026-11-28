@@ -261,6 +261,7 @@ mod tests {
     #[test]
     fn additional_tested_versions_are_accepted_without_broadening_the_range() {
         let mut manifest = Fixture::valid_manifest();
+        manifest["compatibility"]["jaine"] = json!("=0.3.0");
         manifest["compatibility"]["additionalJaine"] = json!([{
             "jaine": "=0.3.1",
             "jaineRevision": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
