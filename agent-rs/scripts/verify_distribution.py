@@ -1,0 +1,136 @@
+#!/usr/bin/env python3
+"""Exercise a built distribution against a local simulated 2c8 server."""
+
+import argparse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import signal
+import socket
+import subprocess
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
+
+
+class MockBackend(BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path.split("?", 1)[0] == "/api/v1/repositories":
+            payload = [{"uuid": "test-repo", "name": "Test Repo"}]
+        elif self.path == "/api/tags":
+            payload = {"models": []}
+        else:
+            self.send_error(404)
+            return
+        data = json.dumps(payload).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def log_message(self, format, *args):
+        pass
+
+
+def request_json(url, body=None):
+    headers = {"Authorization": "Bearer integration-token"}
+    if body is not None:
+        headers["Content-Type"] = "application/json"
+        body = json.dumps(body).encode()
+    request = urllib.request.Request(url, data=body, headers=headers)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(request, timeout=5) as response:
+        return json.load(response)
+
+
+def verify(distribution):
+    distribution = Path(distribution).resolve(strict=True)
+    agent = distribution / "bin" / "jaine-agent"
+    modelm8 = distribution / "modelm8" / "bin" / "modelm8"
+    for executable in (agent, modelm8):
+        if not executable.is_file() or not os.access(executable, os.X_OK):
+            raise ValueError("Missing executable: {}".format(executable))
+
+    backend = ThreadingHTTPServer(("127.0.0.1", 0), MockBackend)
+    thread = threading.Thread(target=backend.serve_forever)
+    thread.start()
+    try:
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        base = "http://127.0.0.1:{}".format(port)
+        backend_url = "http://127.0.0.1:{}".format(backend.server_port)
+        env = {
+            "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
+            "PORT": str(port),
+            "AGENT_TOKEN": "integration-token",
+            "MODELM8_TRANSPORT": "stdio",
+            "MODELM8_COMMAND": str(modelm8),
+            "MODELM8_TIMEOUT_MS": "10000",
+            "TWO_C8_BASE_URL": backend_url,
+            "TWO_C8_API_KEY": "synthetic-test-key",
+            "OLLAMA_BASE_URL": backend_url,
+            "USE_LLM": "false",
+            "SOURCE_GROUNDED": "false",
+        }
+        with tempfile.TemporaryDirectory(prefix="jaine-dist-test-") as cwd, \
+                tempfile.TemporaryFile(mode="w+") as log:
+            process = subprocess.Popen([str(agent)], cwd=cwd, env=env, stdout=log, stderr=log)
+            try:
+                deadline = time.monotonic() + 30
+                while True:
+                    if process.poll() is not None:
+                        raise RuntimeError("Bundled agent exited before becoming ready")
+                    try:
+                        health = request_json(base + "/health")
+                        break
+                    except urllib.error.URLError:
+                        if time.monotonic() >= deadline:
+                            raise RuntimeError("Bundled agent did not become ready")
+                        time.sleep(0.1)
+                if (
+                    not health.get("modelm8ProcessConnected")
+                    or health.get("modelm8") != "stdio: {}".format(modelm8)
+                ):
+                    raise RuntimeError("Bundled modelM8 is not connected")
+                reply = request_json(base + "/v1/chat", {
+                    "message": "lista repon",
+                    "context": {"repositoryId": "test-repo"},
+                })
+                if "Test Repo" not in reply.get("reply", "") or reply.get("toolsUsed") != ["list_repositories"]:
+                    raise RuntimeError("Unexpected chat response: {}".format(reply))
+                process.send_signal(signal.SIGTERM)
+                if process.wait(timeout=10) != 0:
+                    raise RuntimeError("Bundled agent did not shut down cleanly")
+            except Exception:
+                log.seek(0)
+                print(log.read())
+                raise
+            finally:
+                if process.poll() is None:
+                    process.terminate()
+                    try:
+                        process.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.wait()
+    finally:
+        backend.shutdown()
+        thread.join()
+        backend.server_close()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("distribution", type=Path)
+    args = parser.parse_args()
+    verify(args.distribution)
+    print("Distribution integration test passed")
+
+
+if __name__ == "__main__":
+    main()

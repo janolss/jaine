@@ -30,10 +30,26 @@ jobs:
           cargo +1.98.1 test --locked
           cargo +1.98.1 clippy --locked --all-targets -- -D warnings
 
-      - name: Fetch and verify locked modelM8 release
-        run: python3 scripts/fetch_modelm8.py "$RUNNER_TEMP/modelm8"
+      - name: Build agent distribution
+        run: python3 scripts/build_distribution.py "$RUNNER_TEMP/jaine-macos-arm64"
+        env:
+          RUSTUP_TOOLCHAIN: "1.98.1"
 
       - name: Test packaged modelM8 with mock backend
         run: cargo +1.98.1 test --locked packaged_modelm8_stdio_with_mock_backend -- --ignored
         env:
-          JAINE_TEST_MODELM8_COMMAND: ${{ runner.temp }}/modelm8/bin/modelm8
+          JAINE_TEST_MODELM8_COMMAND: ${{ runner.temp }}/jaine-macos-arm64/modelm8/bin/modelm8
+
+      - name: Archive and test distribution
+        run: |
+          tar -czf "$RUNNER_TEMP/jaine-macos-arm64.tar.gz" -C "$RUNNER_TEMP" jaine-macos-arm64
+          mkdir "$RUNNER_TEMP/distribution-test"
+          tar -xzf "$RUNNER_TEMP/jaine-macos-arm64.tar.gz" -C "$RUNNER_TEMP/distribution-test"
+          python3 scripts/verify_distribution.py "$RUNNER_TEMP/distribution-test/jaine-macos-arm64"
+
+      - name: Upload tested distribution
+        uses: actions/upload-artifact@v4
+        with:
+          name: jaine-macos-arm64
+          path: ${{ runner.temp }}/jaine-macos-arm64.tar.gz
+          if-no-files-found: error

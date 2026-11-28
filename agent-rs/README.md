@@ -68,8 +68,24 @@ python3 scripts/fetch_modelm8.py /absolute/path/to/new-modelm8-directory
 
 Kommandot skriver ut sökvägen till launchern och skriver inte över en befintlig katalog.
 Vid uppdatering ska version, releasetagg, filnamn och granskad SHA-256 i låsfilen ändras
-tillsammans och integrationstestet köras igen. Detta bygger ännu inte en JAIne-distribution
-och kontrollerar inte versionskompatibilitet vid agentstart.
+tillsammans och integrationstestet köras igen. Versionskompatibilitet kontrolleras ännu inte
+vid agentstart.
+
+## Bygg en agentdistribution
+
+På macOS ARM64, med Rust 1.98.1 eller senare, Python 3 och `tar`, byggs en ny katalog med:
+
+```bash
+python3 scripts/build_distribution.py /absolute/path/to/new-jaine-directory
+```
+
+Bygget hämtar och verifierar den låsta modelM8-releasen och innehåller agenten, modelM8 och dess
+Node-runtime. HTTP är fortfarande standard; se katalogens `README.md` för konfiguration av
+STDIO. Inga hemligheter eller lokala `.env`-filer kopieras med.
+
+CI arkiverar katalogen, packar upp den på en annan plats och testar den faktiska agentbinären
+mot modelM8 och en simulerad 2c8-server. Därefter laddas arkivet upp som en CI-artefakt.
+Det är ännu inte en komplett JAIne-installation: plugin, Ollama och installationsflöde saknas.
 
 ## Källstyrda svar
 
