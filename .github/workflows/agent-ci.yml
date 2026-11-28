@@ -1,0 +1,39 @@
+name: Rust agent CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  macos-arm64:
+    runs-on: macos-15
+    defaults:
+      run:
+        working-directory: agent-rs
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install Rust
+        run: rustup toolchain install 1.98.1 --profile minimal --component clippy
+
+      - name: Test release downloader
+        run: python3 -m unittest discover -s scripts -p 'test_*.py'
+
+      - name: Test and lint agent
+        run: |
+          cargo +1.98.1 test --locked
+          cargo +1.98.1 clippy --locked --all-targets -- -D warnings
+
+      - name: Fetch and verify locked modelM8 release
+        run: python3 scripts/fetch_modelm8.py "$RUNNER_TEMP/modelm8"
+
+      - name: Test packaged modelM8 with mock backend
+        run: cargo +1.98.1 test --locked packaged_modelm8_stdio_with_mock_backend -- --ignored
+        env:
+          JAINE_TEST_MODELM8_COMMAND: ${{ runner.temp }}/modelm8/bin/modelm8

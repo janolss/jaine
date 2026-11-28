@@ -53,6 +53,24 @@ verktygsanrop rapporteras som misslyckat och upprepas aldrig automatiskt; dess e
 bieffekter kan vara okända. Nya anrop under återstarten misslyckas direkt. Vid normal avslutning
 via Ctrl-C eller SIGTERM avbryts pågående återstart och processen stängs kontrollerat.
 
+## Låst modelM8-release i CI
+
+`modelm8.lock.json` låser release, plattform och SHA-256 för modelM8. CI hämtar paketet
+från GitHub, kontrollerar arkivet mot den incheckade checksumman **innan** det packas upp och
+kör integrationstestet nedan mot paketet. Checksumman är tillitsankaret; den verifierar inte en
+signatur. För närvarande finns bara `macos-arm64` med i låsfilen och CI-jobbet.
+
+Lokalt kan samma paket hämtas till en ny katalog med Python 3 och `tar`:
+
+```bash
+python3 scripts/fetch_modelm8.py /absolute/path/to/new-modelm8-directory
+```
+
+Kommandot skriver ut sökvägen till launchern och skriver inte över en befintlig katalog.
+Vid uppdatering ska version, releasetagg, filnamn och granskad SHA-256 i låsfilen ändras
+tillsammans och integrationstestet köras igen. Detta bygger ännu inte en JAIne-distribution
+och kontrollerar inte versionskompatibilitet vid agentstart.
+
 ## Källstyrda svar
 
 `SOURCE_GROUNDED=true` är standard. Ollama väljer fråga och objekt, men faktasvaret byggs av agenten från modelM8-resultat och visar repo och objekt. Första versionen stöder roller, processbeskrivningar, modellistor, roller i en modell och repolistor. Vid saknat eller tvetydigt underlag ber agenten om förtydligande; verktygsfel rapporteras i stället för att ersättas med ett LLM-svar. Rollsökning och genomsökning av modeller kan vara ofullständiga. Om modelM8 inte anger sökningens omfattning visas den som okänd.

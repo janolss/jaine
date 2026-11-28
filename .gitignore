@@ -11,6 +11,7 @@ out/
 .settings/
 # Dependencies and local configuration
 node_modules/
+__pycache__/
 dist/
 .env
 .env.*
