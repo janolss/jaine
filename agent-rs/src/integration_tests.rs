@@ -4,7 +4,8 @@ use std::sync::{Arc, Mutex};
 use axum::{
     Json, Router,
     extract::State,
-    http::StatusCode,
+    http::{StatusCode, header},
+    response::{IntoResponse, Response},
     routing::{get, post},
 };
 use serde_json::{Value, json};
@@ -21,6 +22,10 @@ struct MockState {
     tools: Vec<Value>,
     write_blocked: bool,
     missing_model: bool,
+    sse_tools: bool,
+    malformed_tool: bool,
+    tool_delay_ms: u64,
+    mcp_methods: Vec<String>,
 }
 
 type Shared = Arc<Mutex<MockState>>;
@@ -46,8 +51,28 @@ async fn chat(State(state): State<Shared>, Json(body): Json<Value>) -> (StatusCo
     }
 }
 
-async fn mcp(State(state): State<Shared>, Json(body): Json<Value>) -> Json<Value> {
-    let result = if body["method"] == "tools/call" {
+async fn mcp(State(state): State<Shared>, Json(body): Json<Value>) -> Response {
+    let method = body["method"].as_str().unwrap();
+    state.lock().unwrap().mcp_methods.push(method.to_string());
+    if body["method"] == "notifications/initialized" {
+        return StatusCode::ACCEPTED.into_response();
+    }
+    if method == "tools/call" {
+        let delay = state.lock().unwrap().tool_delay_ms;
+        if delay > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+        }
+        if state.lock().unwrap().malformed_tool {
+            return ([(header::CONTENT_TYPE, "application/json")], "{invalid").into_response();
+        }
+    }
+    let result = if body["method"] == "initialize" {
+        json!({
+            "protocolVersion": "2025-11-25",
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": "mock-modelm8", "version": "1.0"}
+        })
+    } else if body["method"] == "tools/call" {
         let mut state = state.lock().unwrap();
         let params = body["params"].clone();
         state.tools.push(params.clone());
@@ -67,7 +92,20 @@ async fn mcp(State(state): State<Shared>, Json(body): Json<Value>) -> Json<Value
     } else {
         json!({})
     };
-    Json(json!({"jsonrpc": "2.0", "id": body["id"], "result": result}))
+    let response = json!({"jsonrpc": "2.0", "id": body["id"], "result": result});
+    if method == "tools/call" && state.lock().unwrap().sse_tools {
+        let json = serde_json::to_string_pretty(&response).unwrap();
+        let data = json
+            .lines()
+            .map(|line| format!("data: {line}\n"))
+            .collect::<String>();
+        return (
+            [(header::CONTENT_TYPE, "text/event-stream")],
+            format!(": keep-alive\n{data}\n"),
+        )
+            .into_response();
+    }
+    Json(response).into_response()
 }
 
 struct TestServer {
@@ -103,19 +141,23 @@ async fn setup_with_llm(
         .route("/mcp", post(mcp))
         .with_state(state);
     let mock = serve(mock).await;
-    let config = Config {
+    let config = test_config(&mock.url, 5000, use_llm, max_tool_rounds);
+    let agent = serve(crate::router(config)).await;
+    (mock, agent)
+}
+
+fn test_config(url: &str, mcp_timeout_ms: u64, use_llm: bool, max_tool_rounds: usize) -> Config {
+    Config {
         port: 0,
         agent_token: "test-token".into(),
-        modelm8_url: format!("{}/mcp", mock.url),
-        mcp_timeout_ms: 5000,
-        ollama_base_url: mock.url.clone(),
+        modelm8_url: format!("{url}/mcp"),
+        mcp_timeout_ms,
+        ollama_base_url: url.to_string(),
         ollama_model: "test-model".into(),
         ollama_timeout_ms: 5000,
         use_llm,
         max_tool_rounds,
-    };
-    let agent = serve(crate::router(config)).await;
-    (mock, agent)
+    }
 }
 
 #[tokio::test]
@@ -405,4 +447,73 @@ async fn empty_assistant_reply_returns_503() {
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert!(result["error"].as_str().unwrap().contains("tomt svar"));
     crate::sessions::clear_session("empty-reply-test");
+}
+
+#[tokio::test]
+async fn mcp_handles_multiline_sse_and_initializes_each_call() {
+    let state = Arc::new(Mutex::new(MockState {
+        sse_tools: true,
+        ..Default::default()
+    }));
+    let (mock, _agent) = setup(state.clone(), 6).await;
+    let config = test_config(&mock.url, 5000, false, 6);
+    for _ in 0..2 {
+        let result = crate::mcp::call_modelm8_tool(&config, "list_repositories", json!({}))
+            .await
+            .unwrap();
+        assert_eq!(result.text, "repos");
+        assert_eq!(result.structured.unwrap()[0]["uuid"], REPO_ID);
+    }
+    let state = state.lock().unwrap();
+    assert_eq!(
+        state
+            .mcp_methods
+            .iter()
+            .filter(|m| *m == "initialize")
+            .count(),
+        2
+    );
+    assert_eq!(
+        state
+            .mcp_methods
+            .iter()
+            .filter(|m| *m == "notifications/initialized")
+            .count(),
+        2
+    );
+    assert_eq!(
+        state
+            .mcp_methods
+            .iter()
+            .filter(|m| *m == "tools/call")
+            .count(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn mcp_reports_malformed_responses_and_timeouts() {
+    let state = Arc::new(Mutex::new(MockState {
+        malformed_tool: true,
+        ..Default::default()
+    }));
+    let (mock, _agent) = setup(state.clone(), 6).await;
+    let config = test_config(&mock.url, 2000, false, 6);
+    assert!(
+        crate::mcp::call_modelm8_tool(&config, "list_repositories", json!({}))
+            .await
+            .is_err()
+    );
+    {
+        let mut state = state.lock().unwrap();
+        state.malformed_tool = false;
+        state.tool_delay_ms = 500;
+    }
+    let config = test_config(&mock.url, 50, false, 6);
+    let started = std::time::Instant::now();
+    let error = crate::mcp::call_modelm8_tool(&config, "list_repositories", json!({}))
+        .await
+        .unwrap_err();
+    assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    assert!(!error.to_string().is_empty());
 }
