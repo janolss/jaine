@@ -1,9 +1,12 @@
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Map, json, Value};
 use uuid::Uuid;
 
 use crate::config::Config;
 use crate::mcp::{call_modelm8_tool, McpTextResult};
+use crate::ollama::{Message, OllamaClient};
+use crate::sessions::{append_session_turn, get_session_turns, TurnRole};
+use crate::tools::{self, CONSUME_TOOL_NAMES};
 
 const MAX_MESSAGE: usize = 8_000;
 
@@ -103,15 +106,192 @@ fn format_repo_list(structured: Option<&Value>, raw_text: &str, context_repo_id:
     format!("Repositorier ({}):\n{}", lines.len(), lines.join("\n"))
 }
 
-#[allow(dead_code)]
-fn tool_text(result: &McpTextResult) -> String {
+fn tool_text(result: &McpTextResult) -> Result<String, String> {
     if !result.text.trim().is_empty() {
-        return result.text.clone();
+        return Ok(result.text.clone());
     }
-    if let Some(structured) = &result.structured {
-        return serde_json::to_string_pretty(structured).unwrap_or_else(|_| "(tomt tool-svar)".to_string());
+    if let Some(structured) = result.structured.as_ref().filter(|v| !v.is_null()) {
+        return serde_json::to_string_pretty(structured).map_err(|e| e.to_string());
     }
-    "(tomt tool-svar)".to_string()
+    Ok("(tomt tool-svar)".to_string())
+}
+
+fn is_repo_id(value: &str) -> bool {
+    value.len() == 36 && value.bytes().all(|c| c.is_ascii_hexdigit() || c == b'-')
+}
+
+fn resolve_repo_from_result(name: &str, result: &McpTextResult) -> Option<String> {
+    let rows = result.structured.as_ref().map(extract_rows).unwrap_or_default();
+    let rows = if rows.is_empty() {
+        extract_rows(&Value::String(result.text.clone()))
+    } else {
+        rows
+    };
+    let needle = name.trim().to_lowercase();
+    rows.iter()
+        .find(|row| row.get("name").and_then(Value::as_str).is_some_and(|n| n.to_lowercase() == needle))
+        .and_then(|row| row.get("uuid").and_then(Value::as_str).or_else(|| row.get("id").and_then(Value::as_str)))
+        .map(str::to_string)
+}
+
+async fn resolve_repository_id(config: &Config, name: &str) -> Result<Option<String>, String> {
+    if is_repo_id(name) {
+        return Ok(Some(name.to_string()));
+    }
+    let result = call_modelm8_tool(config, "list_repositories", json!({
+        "maxResults": "50",
+        "projection": "SIMPLE",
+    })).await.map_err(|e| e.to_string())?;
+    Ok(resolve_repo_from_result(name, &result))
+}
+
+fn string_value(value: &Value) -> String {
+    match value {
+        Value::String(s) => s.clone(),
+        Value::Null => String::new(),
+        value => value.to_string(),
+    }
+}
+
+fn normalize_document_query(args: &mut Map<String, Value>) {
+    let query = args.get("query").map(string_value).unwrap_or_default();
+    if query.trim().is_empty() || query.trim() == "." {
+        args.insert("query".into(), json!("-"));
+    }
+}
+
+async fn run_tool(config: &Config, name: &str, mut args: Map<String, Value>, default_repo: &str) -> Result<String, String> {
+    if !tools::is_consume_tool(name) {
+        return Ok(json!({
+            "error": format!("Unknown tool: {name}"),
+            "availableTools": CONSUME_TOOL_NAMES,
+            "hint": "Call one of the available tools. For documents use search_documents (not list_documents).",
+        }).to_string());
+    }
+
+    if name != "list_repositories" {
+        let mut repo = args.get("repositoryId").and_then(Value::as_str).unwrap_or(default_repo).to_string();
+        if !repo.is_empty() && !is_repo_id(&repo)
+            && let Some(resolved) = resolve_repository_id(config, &repo).await?
+        {
+            repo = resolved;
+        }
+        if repo.is_empty() {
+            repo = default_repo.to_string();
+        }
+        args.insert("repositoryId".into(), json!(repo));
+    }
+
+    if name == "search_documents" {
+        normalize_document_query(&mut args);
+    }
+
+    if name == "list_repositories" {
+        let max_results = args.get("maxResults").filter(|v| !v.is_null()).map(string_value).unwrap_or_else(|| "50".to_string());
+        let projection = args.get("projection").filter(|v| !v.is_null()).map(string_value).unwrap_or_else(|| "SIMPLE".to_string());
+        let result = call_modelm8_tool(config, name, json!({
+            "maxResults": max_results,
+            "projection": projection,
+        })).await.map_err(|e| e.to_string())?;
+        return Ok(format_repo_list(result.structured.as_ref(), &result.text, default_repo));
+    }
+
+    match call_modelm8_tool(config, name, Value::Object(args.clone())).await {
+        Ok(result) => tool_text(&result),
+        Err(err) => {
+            let message = err.to_string();
+            if message.to_lowercase().contains("write blocked") {
+                Ok(json!({
+                    "error": message,
+                    "hint": "modelM8 write-scope is locked to another repository. Document/symbol POST-reads only work for the locked repoId (or unlock write-scope). Prefer context.repositoryId / get_write_scope.",
+                    "repositoryIdUsed": args.get("repositoryId"),
+                }).to_string())
+            } else {
+                Ok(json!({ "error": message, "tool": name }).to_string())
+            }
+        }
+    }
+}
+
+fn system_prompt(context: &ChatContext) -> String {
+    let mut lines = vec![
+        "Du är JAIne, en assistent i 2c8 Modeling Tool.".to_string(),
+        "Använd ENDAST dessa tools (hitta inte på namn):".to_string(),
+        CONSUME_TOOL_NAMES.iter().map(|name| format!("- {name}")).collect::<Vec<_>>().join("\n"),
+        "Routing:".to_string(),
+        "- Lista repon → list_repositories".to_string(),
+        "- Lista processer/modeller → find_models".to_string(),
+        "- Lista roller/aktiviteter/applikationer/BO → search_symbols med objectType (role|activity|application|businessObject|process)".to_string(),
+        "- Dokumentlista i repo → search_documents med query '-' (INTE list_documents/list_files)".to_string(),
+        "- Dokument på objekt → get_object_documents".to_string(),
+        "- Vad är rollen X ansvarig för? → describe_role med titleQuery=X (annars find_symbol_usage)".to_string(),
+        "- RACI i en modell → get_roles_and_responsibilities (kräver modelId)".to_string(),
+        "- Beskriv process → find_models sedan describe_process".to_string(),
+        "- Granska en processmodell → review_process_model med aktuell modelId eller en modell som hittats med find_models. Fråga användaren om modellen inte kan identifieras.".to_string(),
+        "- Vid modellgranskning: om review_process_model visar metodfel (findings med category methodology och severity error), säg exakt: 'Den ser ut sôm ett åkkôrspök'. Förklara sedan metodfelen och hur de kan åtgärdas.".to_string(),
+        "- Om modellen har få symboler eller bristande information men inga konstaterade metodfel, säg exakt: 'Den ä att uschlig men den dôger'. Förklara vad som saknas och att bedömningen är begränsad. Använd describe_process eller search_symbols med modelId som underlag vid behov.".to_string(),
+        "- Om både metodfel och få symboler eller bristande information förekommer, använd uttrycket för metodfel och beskriv även informationsbristerna. Påstå inte att modellen är godkänd enbart för att underlaget är tunt.".to_string(),
+        "- Använd inte uttrycken vid enbart layoutfel, för en felfri och tillräckligt beskriven modell eller när ett verktygsanrop misslyckats. Återge granskningsresultatet och osäkerheter sakligt.".to_string(),
+        "Om Write blocked: använd context-repo eller get_write_scope; byt inte till annat repo för search_documents.".to_string(),
+        "Reponamn (t.ex. Lättkrängt IMS) som repositoryId mappar systemet till UUID.".to_string(),
+        "Följdfrågor: använd tidigare meddelanden i sessionen. Pronomen som 'den'/'rollen' avser senast nämnda roll/objekt.".to_string(),
+        "Delat ansvar: jämför RACI via get_roles_and_responsibilities (per modell) eller describe_role för andra roller; hitta inte på.".to_string(),
+        format!("Aktuellt repositoryId (fallback): {}", context.repository_id),
+    ];
+    for (name, value) in [
+        ("repositoryName", &context.repository_name),
+        ("modelId", &context.model_id),
+        ("modelTitle", &context.model_title),
+    ] {
+        if let Some(value) = value.as_ref().filter(|v| !v.is_empty()) {
+            lines.push(format!("{name}: {value}"));
+        }
+    }
+    lines.push("Svara på svenska, kort och tydligt. Hitta inte på data.".to_string());
+    lines.join("\n")
+}
+
+async fn handle_chat_with_llm(config: &Config, req: &ChatRequest, session_id: &str) -> Result<ChatResponse, String> {
+    let client = OllamaClient::new(config).map_err(|e| e.to_string())?;
+    let models = client.list_models().await.map_err(|e| e.to_string())?;
+    if !models.contains(&config.ollama_model) {
+        let available = if models.is_empty() { "(inga)".to_string() } else { models.join(", ") };
+        return Err(format!("Ollama-modell saknas: {}. Tillgängliga: {available}", config.ollama_model));
+    }
+
+    let mut messages = vec![Message::new("system", system_prompt(&req.context))];
+    messages.extend(get_session_turns(session_id).into_iter().map(|turn| {
+        let role = match turn.role { TurnRole::User => "user", TurnRole::Assistant => "assistant" };
+        Message::new(role, turn.content)
+    }));
+    append_session_turn(session_id, TurnRole::User, &req.message);
+    messages.push(Message::new("user", &req.message));
+    let mut tools_used = Vec::new();
+    let tool_schemas = tools::tools_json();
+
+    for _ in 0..config.max_tool_rounds {
+        let assistant = client.chat(&messages, &tool_schemas).await.map_err(|e| e.to_string())?;
+        let calls = assistant.tool_calls.clone();
+        let reply = assistant.content.trim().to_string();
+        messages.push(assistant);
+        if calls.is_empty() {
+            if reply.is_empty() {
+                return Err("Ollama returnerade tomt svar (inga tool_calls, ingen content)".into());
+            }
+            append_session_turn(session_id, TurnRole::Assistant, &reply);
+            return Ok(ChatResponse { session_id: session_id.to_string(), reply, tools_used, error: None });
+        }
+        for call in calls {
+            let args = call.arguments().map_err(|e| e.to_string())?;
+            let name = &call.function.name;
+            tools_used.push(name.clone());
+            let result = run_tool(config, name, args, &req.context.repository_id).await?;
+            let mut message = Message::new("tool", result);
+            message.tool_name = Some(name.clone());
+            messages.push(message);
+        }
+    }
+    Err(format!("Max tool-rundor ({}) nåddes utan slutligt svar", config.max_tool_rounds))
 }
 
 async fn handle_chat_rule_based(config: &Config, req: &ChatRequest, session_id: &str) -> ChatResponse {
@@ -151,12 +331,14 @@ pub async fn handle_chat(config: &Config, req: &ChatRequest) -> ChatResponse {
     if !config.use_llm {
         return handle_chat_rule_based(config, req, &session_id).await;
     }
-    // Fas 1: LLM path is not implemented yet.
-    ChatResponse {
-        session_id: session_id.clone(),
-        reply: String::new(),
-        tools_used: Vec::new(),
-        error: Some("LLM path not yet implemented (Fas 2)".to_string()),
+    match handle_chat_with_llm(config, req, &session_id).await {
+        Ok(response) => response,
+        Err(error) => ChatResponse {
+            session_id,
+            reply: String::new(),
+            tools_used: Vec::new(),
+            error: Some(error),
+        },
     }
 }
 
@@ -215,5 +397,39 @@ mod tests {
             context: ChatContext { repository_id: "  ".into(), repository_name: None, model_id: None, model_title: None, language_id: None },
         };
         assert!(req.validate().is_err());
+    }
+
+    #[test]
+    fn resolves_repository_names_from_structured_or_text_results() {
+        let id = "12345678-1234-1234-1234-123456789abc";
+        let structured = McpTextResult {
+            text: String::new(),
+            structured: Some(json!({"data": [{"name": "Repo Å", "uuid": id}]})),
+        };
+        assert_eq!(resolve_repo_from_result(" repo å ", &structured).as_deref(), Some(id));
+        assert_eq!(resolve_repo_from_result("other", &structured), None);
+        let text = McpTextResult {
+            text: format!(r#"[{{"name":"Repo","id":"{id}"}}]"#),
+            structured: None,
+        };
+        assert_eq!(resolve_repo_from_result("repo", &text).as_deref(), Some(id));
+        assert!(is_repo_id(id));
+        assert!(!is_repo_id("Repo"));
+    }
+
+    #[test]
+    fn broad_document_query_is_normalized_without_changing_specific_query() {
+        for value in [Value::Null, json!(""), json!("  .  ")] {
+            let mut args = Map::new();
+            args.insert("query".into(), value);
+            normalize_document_query(&mut args);
+            assert_eq!(args["query"], "-");
+        }
+        let mut args = Map::new();
+        normalize_document_query(&mut args);
+        assert_eq!(args["query"], "-");
+        args.insert("query".into(), json!("  avtalsmall  "));
+        normalize_document_query(&mut args);
+        assert_eq!(args["query"], "  avtalsmall  ");
     }
 }

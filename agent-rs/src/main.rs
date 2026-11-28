@@ -1,8 +1,12 @@
 mod chat;
 mod config;
 mod mcp;
+mod ollama;
 mod sessions;
 mod tools;
+
+#[cfg(test)]
+mod integration_tests;
 
 use axum::{
     extract::State,
@@ -29,8 +33,18 @@ fn auth_ok(header: Option<&str>, token: &str) -> bool {
 }
 
 async fn health(State(state): State<Arc<AppState>>) -> Json<Value> {
-    let mut ollama = json!({ "ok": false, "model": state.config.ollama_model });
-    ollama["error"] = json!("model listing not yet implemented (Fas 2)");
+    let models = match ollama::OllamaClient::new(&state.config) {
+        Ok(client) => client.list_models().await,
+        Err(err) => Err(err),
+    };
+    let ollama = match models {
+        Ok(models) => json!({
+            "ok": models.contains(&state.config.ollama_model),
+            "model": state.config.ollama_model,
+            "models": models,
+        }),
+        Err(err) => json!({ "ok": false, "model": state.config.ollama_model, "error": err.to_string() }),
+    };
     Json(json!({
         "ok": true,
         "useLlm": state.config.use_llm,
@@ -89,6 +103,15 @@ async fn chat_handler(
     Json(body).into_response()
 }
 
+fn router(config: config::Config) -> Router {
+    let state = Arc::new(AppState { config });
+    Router::new()
+        .route("/health", get(health))
+        .route("/v1/chat", post(chat_handler))
+        .layer(CorsLayer::permissive())
+        .with_state(state)
+}
+
 #[tokio::main]
 async fn main() {
     tracing_subscriber::fmt()
@@ -100,12 +123,7 @@ async fn main() {
         std::process::exit(1);
     });
 
-    let state = Arc::new(AppState { config: config.clone() });
-    let app = Router::new()
-        .route("/health", get(health))
-        .route("/v1/chat", post(chat_handler))
-        .layer(CorsLayer::permissive())
-        .with_state(state);
+    let app = router(config.clone());
 
     let addr = SocketAddr::from(([127, 0, 0, 1], config.port));
     tracing::info!("JAIne agent on http://127.0.0.1:{}", config.port);

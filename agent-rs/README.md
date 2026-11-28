@@ -1,6 +1,6 @@
 # jaine-agent (Rust)
 
-Rust-port av JAIne-agenten. Fas 1 — grundstruktur: `/health`, `/v1/chat`, rule-based-flöde (`USE_LLM=false`), sessions, config. LLM-path och MCP-klient mot modelM8 är i Fas 2/3.
+Rust-port av JAIne-agenten. Stöder `/health`, `/v1/chat`, rule-based-flöde (`USE_LLM=false`) och Ollama med verktygsanrop till modelM8.
 
 ## Bygg och start
 
@@ -17,7 +17,9 @@ cargo run
 
 - `GET /health` → `{"ok": true, ...}`
 - `POST /v1/chat` (Bearer `AGENT_TOKEN`) → `{"sessionId","reply","toolsUsed","error"}`; 503 vid fel, 400 vid ogiltig request, 401 utan token
+- Med `USE_LLM=true` krävs Ollama och den konfigurerade modellen. `/health` visar tillgängliga modeller eller ett anslutningsfel.
+- Ogiltiga verktygsargument från Ollama ger ett tydligt fel i stället för att köras med tomma argument.
 
 ## Status
 
-Se `PLAN-RUST-PORT.md` i reproten. Fas 1 är påbörjad; rule-based-flöde är implementerat, LLM-path är inte det ännu.
+Fas 1 och 2 är implementerade. MCP-klienten använder tills vidare den handskrivna transporten; SDK-val och ytterligare integrationsprov hör till fas 3. Se `PLAN-RUST-PORT.md` i reproten.
