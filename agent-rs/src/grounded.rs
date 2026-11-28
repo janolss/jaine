@@ -1,0 +1,624 @@
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use crate::chat::{ChatRequest, ChatResponse, format_repo_list, resolve_repository_id};
+use crate::config::Config;
+use crate::mcp::{McpTextResult, call_modelm8_tool};
+use crate::ollama::{Message, OllamaClient};
+use crate::sessions::{
+    Source, SourceKind, TurnRole, append_session_turn, get_session_source, pending_role_process,
+    set_pending_role_process, set_session_source,
+};
+
+fn planner_tools() -> Value {
+    json!([
+        {
+            "type": "function",
+            "function": {
+                "name": "source_role",
+                "description": "Hitta en namngiven roll i 2c8 och visa dess ansvar. Använd inte för dokument, granskning eller allmänna frågor.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": { "type": "string", "description": "Rollens exakta namn eller UUID, ordagrant från frågan. Tom sträng endast för en uttrycklig följdfråga om föregående objekt." }
+                    },
+                    "required": ["query"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "source_process",
+                "description": "Hitta och beskriv en namngiven processmodell i 2c8. Använd inte för granskning, dokument eller allmänna frågor.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": { "type": "string", "description": "Processmodellens exakta namn eller UUID, ordagrant från frågan. Tom sträng endast för en uttrycklig följdfråga om föregående objekt." }
+                    },
+                    "required": ["query"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "source_models",
+                "description": "Lista processmodeller, eventuellt filtrerat på namn. Beskriv inte en enskild modell.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": { "type": "string", "description": "Modellnamn eller del av namn ordagrant från frågan, eller tom sträng för alla modeller." }
+                    },
+                    "required": ["query"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "source_model_roles",
+                "description": "Lista roller som finns i en processmodell. Använd även när frågan hänvisar till en tidigare vald modell.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": { "type": "string", "description": "Modellnamn eller UUID ordagrant från frågan, eller tom sträng för tidigare vald modell." }
+                    },
+                    "required": ["query"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "source_role_in_model",
+                "description": "Kontrollera en namngiven roll i en namngiven processmodell, till exempel 'Finns Koncern-VD i modellen ledningens genomgång?'.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": { "type": "string", "description": "Modellnamn eller UUID ordagrant från frågan." },
+                        "role_query": { "type": "string", "description": "Rollnamn ordagrant från frågan." }
+                    },
+                    "required": ["query", "role_query"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "source_repositories",
+                "description": "Lista tillgängliga repositorier, endast när användaren ber om en repolista.",
+                "parameters": { "type": "object", "properties": {} }
+            }
+        }
+    ])
+}
+
+fn payload(result: McpTextResult) -> Result<Value, String> {
+    let value = match result.structured {
+        Some(value) => value,
+        None => serde_json::from_str(&result.text)
+            .map_err(|e| format!("modelM8 returnerade inte giltig JSON: {e}"))?,
+    };
+    if !value.is_object() {
+        return Err("modelM8 returnerade ett oväntat resultatformat".into());
+    }
+    if value.get("preview").is_some() && value["truncated"] == true {
+        return Err("modelM8:s svar är trunkerat; begränsa sökningen".into());
+    }
+    Ok(value)
+}
+
+fn required_text<'a>(value: &'a Value, field: &str) -> Result<&'a str, String> {
+    value.get(field).and_then(Value::as_str).filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| format!("modelM8:s resultat saknar {field}"))
+}
+
+fn follow_up(message: &str) -> bool {
+    let lower = message.to_lowercase();
+    let words = lower.split(|c: char| !c.is_alphanumeric()).filter(|s| !s.is_empty());
+    words.into_iter().any(|word| matches!(word, "den" | "det" | "dess" | "denna" | "samma" | "föregående" | "hen" | "han" | "hon" | "honom" | "henne" | "hens" | "hans" | "hennes"))
+        || lower.contains("berätta mer")
+        || lower.contains("förklara mer")
+        || lower.contains("utveckla")
+}
+
+fn refers_to_person(message: &str) -> bool {
+    message.to_lowercase().split(|c: char| !c.is_alphanumeric())
+        .any(|word| matches!(word, "hen" | "han" | "hon" | "honom" | "henne" | "hens" | "hans" | "hennes"))
+}
+
+fn refers_to_current_model(message: &str) -> bool {
+    let message = message.to_lowercase();
+    ["denna modell", "den här modell", "den modellen", "denna process", "den här processen"]
+        .iter().any(|phrase| message.contains(phrase))
+}
+
+fn asks_for_model_roles(message: &str) -> bool {
+    let words: Vec<_> = message.to_lowercase().split(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty()).map(str::to_string).collect();
+    words.iter().any(|w| matches!(w.as_str(), "roller" | "rollerna"))
+        && words.iter().any(|w| matches!(w.as_str(), "modell" | "modellen" | "process" | "processen"))
+}
+
+fn asks_for_models(message: &str) -> bool {
+    let words: Vec<_> = message.to_lowercase().split(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty()).map(str::to_string).collect();
+    words.iter().any(|w| matches!(w.as_str(), "modeller" | "modellerna"))
+        && words.iter().any(|w| matches!(w.as_str(), "lista" | "listan" | "vilka" | "alla"))
+}
+
+fn asks_if_role_is_in_model(message: &str) -> bool {
+    let message = message.to_lowercase();
+    message.contains("finns ")
+        && (message.contains(" i modellen ") || message.contains(" i processmodellen "))
+}
+
+fn contains_role_name(message: &str, role: &str) -> bool {
+    let message = message.to_lowercase();
+    let role = role.to_lowercase();
+    message.match_indices(&role).any(|(start, _)| {
+        let is_name_char = |c: char| c.is_alphanumeric() || matches!(c, '-' | '_');
+        !message[..start].chars().next_back().is_some_and(is_name_char)
+            && !message[start + role.len()..].chars().next().is_some_and(is_name_char)
+    })
+}
+
+async fn search_sources(
+    config: &Config,
+    repository_id: &str,
+    kind: SourceKind,
+    query: &str,
+    tools_used: &mut Vec<String>,
+) -> Result<Vec<Source>, String> {
+    let (tool, key, args) = match kind {
+        SourceKind::Role => ("search_symbols", "symbols", json!({
+            "repositoryId": repository_id, "query": query, "objectType": "role", "maxResults": "500"
+        })),
+        SourceKind::Process => ("find_models", "models", json!({
+            "repositoryId": repository_id, "query": query, "maxResults": "500"
+        })),
+    };
+    tools_used.push(tool.into());
+    let result = payload(call_modelm8_tool(config, tool, args).await.map_err(|e| e.to_string())?)?;
+    let rows = result[key].as_array()
+        .ok_or_else(|| format!("modelM8:s resultat saknar {key}"))?;
+    rows.iter().map(|row| {
+        let title = required_text(row, "title")?;
+        let id = required_text(row, "uuid")?;
+        Uuid::parse_str(id).map_err(|_| "modelM8 returnerade ett ogiltigt UUID".to_string())?;
+        Ok(Source { repository_id: repository_id.into(), kind, id: id.into(), title: title.into() })
+    }).collect()
+}
+
+async fn select_source(
+    config: &Config,
+    req: &ChatRequest,
+    session_id: &str,
+    kind: SourceKind,
+    query: &str,
+    tools_used: &mut Vec<String>,
+) -> Result<Result<Source, String>, String> {
+    let repo = &req.context.repository_id;
+    let query = query.trim();
+    if query.is_empty() {
+        if follow_up(&req.message)
+            && let Some(source) = get_session_source(session_id, repo)
+            && source.kind == kind
+        {
+            return Ok(Ok(source));
+        }
+        return Ok(Err("Ange namnet på rollen eller processmodellen i frågan.".into()));
+    }
+    if !req.message.to_lowercase().contains(&query.to_lowercase()) {
+        return Ok(Err("Jag kunde inte identifiera objektet säkert. Ange dess exakta namn eller UUID.".into()));
+    }
+    if let Ok(id) = Uuid::parse_str(query) {
+        return Ok(Ok(Source {
+            repository_id: repo.clone(), kind, id: id.to_string(), title: String::new(),
+        }));
+    }
+    let mut candidates = search_sources(config, repo, kind, query, tools_used).await?;
+    let exact: Vec<_> = candidates.iter()
+        .filter(|s| s.title.to_lowercase() == query.to_lowercase())
+        .collect();
+    if exact.len() == 1 {
+        return Ok(Ok(exact[0].clone()));
+    }
+    if candidates.len() == 1 && candidates[0].title.to_lowercase().contains(&query.to_lowercase()) {
+        return Ok(Ok(candidates.remove(0)));
+    }
+    if candidates.is_empty() {
+        return Ok(Err(format!("Ingen träff för \"{query}\" i de sökta uppgifterna. Sökningen kan vara ofullständig.")));
+    }
+    let options = candidates.iter().take(20)
+        .map(|s| format!("- {} ({})", s.title, s.id))
+        .collect::<Vec<_>>().join("\n");
+    let kind_name = match kind { SourceKind::Role => "rollens", SourceKind::Process => "processmodellens" };
+    Ok(Err(format!(
+        "Jag kan inte välja ett objekt säkert. Ange {kind_name} UUID:\n{options}\nSökresultatet kan vara ofullständigt."
+    )))
+}
+
+async fn render_model_roles(
+    config: &Config,
+    source: Source,
+    tools_used: &mut Vec<String>,
+) -> Result<(String, Source), String> {
+    let (_, source) = load_process(config, source, tools_used).await?;
+    tools_used.push("get_roles_and_responsibilities".into());
+    let result = payload(call_modelm8_tool(config, "get_roles_and_responsibilities", json!({
+        "repositoryId": source.repository_id, "modelId": source.id
+    })).await.map_err(|e| e.to_string())?)?;
+    let performers = result["performers"].as_array()
+        .ok_or("modelM8:s resultat saknar utförare")?;
+    let mut seen = std::collections::HashSet::new();
+    let mut roles = Vec::new();
+    for performer in performers {
+        if !required_text(performer, "objectType")?.eq_ignore_ascii_case("role") {
+            continue;
+        }
+        let title = required_text(performer, "title")?;
+        let id = performer.get("symbolId").and_then(Value::as_str);
+        if let Some(id) = id.filter(|id| Uuid::parse_str(id).is_ok()) {
+            if seen.insert(id.to_lowercase()) {
+                roles.push(format!("- {title} ({id})"));
+            }
+        } else {
+            roles.push(format!("- {title} (symbol-id saknas)"));
+        }
+    }
+    let details = if roles.is_empty() {
+        "Inga roller finns i det returnerade modellunderlaget.".to_string()
+    } else {
+        roles.join("\n")
+    };
+    Ok((format!("Roller i det returnerade modellunderlaget för {}:\n{details}\nKälla: 2c8-repo {}, modell {}. Underlaget kan vara ofullständigt eller avse en annan version.", source.title, source.repository_id, source.id), source))
+}
+
+async fn render_role_presence(
+    config: &Config,
+    source: Source,
+    role_query: &str,
+    tools_used: &mut Vec<String>,
+) -> Result<(String, Source), String> {
+    let (_, source) = load_process(config, source, tools_used).await?;
+    tools_used.push("get_roles_and_responsibilities".into());
+    let result = payload(call_modelm8_tool(config, "get_roles_and_responsibilities", json!({
+        "repositoryId": source.repository_id, "modelId": source.id
+    })).await.map_err(|e| e.to_string())?)?;
+    let performers = result["performers"].as_array()
+        .ok_or("modelM8:s resultat saknar utförare")?;
+    let mut ids = std::collections::BTreeSet::new();
+    let mut missing_id = false;
+    for performer in performers {
+        if required_text(performer, "objectType")?.eq_ignore_ascii_case("role")
+            && required_text(performer, "title")?.eq_ignore_ascii_case(role_query)
+        {
+            match performer.get("symbolId").and_then(Value::as_str)
+                .filter(|id| Uuid::parse_str(id).is_ok())
+            {
+                Some(id) => { ids.insert(id.to_lowercase()); }
+                None => missing_id = true,
+            }
+        }
+    }
+    let details = if ids.is_empty() && !missing_id {
+        format!("Ingen roll med namnet \"{role_query}\" finns i modellunderlaget som modelM8 returnerade. Detta utesluter inte att den finns i en annan version eller att underlaget är ofullständigt.")
+    } else {
+        let mut lines = vec![format!("Rollen \"{role_query}\" finns i modellunderlaget:")];
+        lines.extend(ids.iter().map(|id| format!("- {role_query} ({id})")));
+        if missing_id {
+            lines.push("- En förekomst saknar giltigt symbol-id.".into());
+        }
+        lines.join("\n")
+    };
+    Ok((format!("{details}\nKälla: 2c8-repo {}, modell {} ({}).", source.repository_id, source.title, source.id), source))
+}
+
+async fn load_process(
+    config: &Config,
+    mut source: Source,
+    tools_used: &mut Vec<String>,
+) -> Result<(Value, Source), String> {
+    tools_used.push("describe_process".into());
+    let result = payload(call_modelm8_tool(config, "describe_process", json!({
+        "repositoryId": source.repository_id, "modelId": source.id
+    })).await.map_err(|e| e.to_string())?)?;
+    let overview = &result["overview"];
+    if required_text(overview, "uuid")? != source.id {
+        return Err("modelM8 returnerade en annan modell än den efterfrågade".into());
+    }
+    let model_type = required_text(overview, "modelType")?.to_lowercase();
+    if !["process", "swimlane", "simbane"].iter().any(|kind| model_type.contains(kind)) {
+        return Err("Den valda modellen är inte en processmodell".into());
+    }
+    source.title = required_text(overview, "title")?.to_string();
+    Ok((result, source))
+}
+
+async fn render_role_in_process(
+    config: &Config,
+    role: &Source,
+    process: Source,
+    tools_used: &mut Vec<String>,
+) -> Result<String, String> {
+    let (_, process) = load_process(config, process, tools_used).await?;
+    tools_used.push("get_roles_and_responsibilities".into());
+    let result = payload(call_modelm8_tool(config, "get_roles_and_responsibilities", json!({
+        "repositoryId": process.repository_id, "modelId": process.id
+    })).await.map_err(|e| e.to_string())?)?;
+    let activities = result["activities"].as_array()
+        .ok_or("modelM8:s resultat saknar aktiviteter")?;
+    let mut names = Vec::new();
+    let mut unresolved = false;
+    for activity in activities {
+        let responsible = activity["responsible"].as_array()
+            .ok_or("modelM8:s resultat saknar aktivitetsansvar")?;
+        let mut matched = false;
+        for person in responsible {
+            match person.get("symbolId").and_then(Value::as_str) {
+                Some(id) if Uuid::parse_str(id).is_ok() => {
+                    if id.eq_ignore_ascii_case(&role.id) {
+                        matched = true;
+                    }
+                }
+                _ => unresolved = true,
+            }
+        }
+        if matched {
+            names.push(required_text(activity, "title")?.to_string());
+        }
+    }
+    let mut lines = vec![format!("Roll: {}. Processmodell: {}.", role.title, process.title)];
+    if names.is_empty() {
+        lines.push("Inga aktiviteter med RACI-ansvar för rollen hittades i modellens returnerade underlag.".into());
+    } else {
+        lines.push("Aktiviteter med RACI-ansvar kopplat till rollen:".into());
+        lines.extend(names.into_iter().map(|name| format!("- {name}")));
+    }
+    if unresolved {
+        lines.push("Några ansvarslänkar saknar giltigt symbol-id; resultatet kan vara ofullständigt.".into());
+    }
+    lines.push(format!(
+        "Källa: 2c8-repo {}, roll {}, modell {}.",
+        process.repository_id, role.id, process.id
+    ));
+    Ok(lines.join("\n"))
+}
+
+async fn render_source(
+    config: &Config,
+    mut source: Source,
+    tools_used: &mut Vec<String>,
+) -> Result<(String, Source), String> {
+    let repo = &source.repository_id;
+    match source.kind {
+        SourceKind::Role => {
+            tools_used.push("find_symbol_usage".into());
+            let result = payload(call_modelm8_tool(config, "find_symbol_usage", json!({
+                "repositoryId": repo, "symbolId": source.id, "maxModels": 200
+            })).await.map_err(|e| e.to_string())?)?;
+            let symbol = &result["symbol"];
+            let id = required_text(symbol, "uuid")?;
+            if id != source.id {
+                return Err("modelM8 returnerade en annan roll än den efterfrågade".into());
+            }
+            let object_type = required_text(symbol, "objectType")?;
+            if !object_type.eq_ignore_ascii_case("role") {
+                return Err("Det valda objektet är inte en roll".into());
+            }
+            source.title = required_text(symbol, "title")?.to_string();
+            let scanned = result.get("scannedModels").map(|value| {
+                value.as_u64().ok_or("modelM8:s resultat har ogiltigt antal genomsökta modeller")
+            }).transpose()?;
+            let truncated = result.get("truncated").map(|value| {
+                value.as_bool().ok_or("modelM8:s resultat har ogiltig information om sökbegränsning")
+            }).transpose()?;
+            let usages = result["usages"].as_array()
+                .ok_or("modelM8:s resultat saknar rollens modellförekomster")?;
+            let mut lines = vec![format!("Roll: {} ({})", source.title, source.id)];
+            if usages.is_empty() {
+                lines.push("Inga förekomster finns i det returnerade underlaget.".into());
+            }
+            for usage in usages {
+                let model = required_text(usage, "modelTitle")?;
+                let model_id = required_text(usage, "modelId")?;
+                let activities = usage["responsibleForActivities"].as_array()
+                    .ok_or("modelM8:s resultat saknar aktivitetsansvar")?;
+                if activities.is_empty() {
+                    lines.push(format!("- {model} ({model_id}): inget aktivitetsansvar i det returnerade underlaget."));
+                } else {
+                    let names = activities.iter().map(|a| required_text(a, "title"))
+                        .collect::<Result<Vec<_>, _>>()?.join(", ");
+                    lines.push(format!("- {model} ({model_id}): ansvarar för {names}."));
+                }
+            }
+            let scanned = scanned.map_or_else(
+                || "Antal genomsökta modeller: okänt.".to_string(),
+                |count| format!("Genomsökta modeller: {count}."),
+            );
+            let limitation = match truncated {
+                Some(true) => "Sökningen är begränsad och kan vara ofullständig.",
+                Some(false) => "Sökningen kan vara ofullständig.",
+                None => "Sökningens omfattning är okänd och resultatet kan vara ofullständigt.",
+            };
+            lines.push(format!("Källa: 2c8-repo {repo}, roll {}. {scanned} {limitation}", source.id));
+            Ok((lines.join("\n"), source))
+        }
+        SourceKind::Process => {
+            let (result, source) = load_process(config, source, tools_used).await?;
+            let summary = required_text(&result, "summaryText")?;
+            let note = if result["kind"] == "process-map-candidate" {
+                "\nObservera: detta kan vara en processkarta; aktivitetsbeskrivningen kan vara ofullständig."
+            } else { "" };
+            Ok((format!("{summary}{note}\nKälla: 2c8-repo {}, modell {} ({}).", source.repository_id, source.title, source.id), source))
+        }
+    }
+}
+
+pub async fn handle_chat(config: &Config, req: &ChatRequest, session_id: &str) -> Result<ChatResponse, String> {
+    let mut tools_used = Vec::new();
+    let mut resolved_request = req.clone();
+    if Uuid::parse_str(&req.context.repository_id).is_err() {
+        tools_used.push("list_repositories".into());
+        resolved_request.context.repository_id = resolve_repository_id(config, &req.context.repository_id)
+            .await?
+            .ok_or_else(|| format!("Hittade inte repositoriet: {}", req.context.repository_id))?;
+    }
+    let req = &resolved_request;
+    let previous = get_session_source(session_id, &req.context.repository_id);
+    let pending_process = pending_role_process(session_id);
+    let selection = if !config.use_llm {
+        if matches!(req.message.trim().to_lowercase().as_str(), "lista repon" | "lista repositorier" | "lista repositories") {
+            Some(("source_repositories".to_string(), String::new(), String::new()))
+        } else {
+            None
+        }
+    } else {
+        let client = OllamaClient::new(config).map_err(|e| e.to_string())?;
+        let models = client.list_models().await.map_err(|e| e.to_string())?;
+        if !models.contains(&config.ollama_model) {
+            return Err(format!("Ollama-modell saknas: {}", config.ollama_model));
+        }
+        let previous_info = previous.as_ref().map(|s| format!(
+            "Föregående verifierade objekt: {} ({:?}).", s.title, s.kind
+        )).unwrap_or_default();
+        let messages = vec![
+            Message::new("system", format!(
+                "Välj exakt ett verktyg för att hitta underlag i 2c8. Kopiera objektets namn eller UUID ordagrant från användarens fråga till query. För en fråga om en namngiven roll finns i en namngiven modell välj source_role_in_model, med modellnamnet i query och rollnamnet i role_query, båda ordagrant från frågan. För en lista över modeller välj source_models. För roller i en modell välj source_model_roles och ange modellnamnet, inte ett rollnamn. För 'denna modell' använd tom query. Om frågan gäller vad en tidigare roll (hen, hon eller han) gör i en namngiven process, välj source_process med processens namn som query; agenten använder den tidigare rollen. Om ett processval väntar och användaren anger ett UUID, välj source_process med detta UUID. Processval väntar: {pending_process}. För en uttrycklig följdfråga om föregående objekt kan query vara tom. Välj inget verktyg för granskning, dokument, allmän kunskap eller oklara frågor. Skriv inte ett faktasvar. {previous_info}"
+            )),
+            Message::new("user", req.message.clone()),
+        ];
+        let response = client.chat(&messages, &planner_tools()).await.map_err(|e| e.to_string())?;
+        if response.tool_calls.len() == 1 {
+            let call = &response.tool_calls[0];
+            let args = call.arguments().map_err(|e| e.to_string())?;
+            Some((call.function.name.clone(), args.get("query").and_then(Value::as_str).unwrap_or("").to_string(), args.get("role_query").and_then(Value::as_str).unwrap_or("").to_string()))
+        } else {
+            None
+        }
+    };
+    let selection = selection.map(|(name, query, role_query)| {
+        if asks_for_model_roles(&req.message) {
+            ("source_model_roles".to_string(), query, role_query)
+        } else if asks_for_models(&req.message) {
+            ("source_models".to_string(), query, role_query)
+        } else if asks_if_role_is_in_model(&req.message) && name != "source_role_in_model" {
+            ("source_role_in_model".to_string(), query, String::new())
+        } else {
+            (name, query, role_query)
+        }
+    });
+    let reply = match selection {
+        Some((name, _, _)) if name == "source_repositories" => {
+            set_session_source(session_id, None);
+            tools_used.push("list_repositories".into());
+            let result = call_modelm8_tool(config, "list_repositories", json!({
+                "maxResults": "50", "projection": "SIMPLE"
+            })).await.map_err(|e| e.to_string())?;
+            format!("{}\nKälla: modelM8, list_repositories.", format_repo_list(result.structured.as_ref(), &result.text, &req.context.repository_id))
+        }
+        Some((name, query, _)) if name == "source_models" => {
+            let query = query.trim();
+            if !query.is_empty() && !req.message.to_lowercase().contains(&query.to_lowercase()) {
+                set_session_source(session_id, None);
+                "Jag kunde inte identifiera modellnamnet säkert. Ange det i frågan.".into()
+            } else {
+                let models = search_sources(config, &req.context.repository_id, SourceKind::Process, query, &mut tools_used).await?;
+                let details = if models.is_empty() {
+                    "Inga modeller hittades i det returnerade sökresultatet.".to_string()
+                } else {
+                    models.iter().map(|model| format!("- {} ({})", model.title, model.id))
+                        .collect::<Vec<_>>().join("\n")
+                };
+                set_session_source(session_id, if models.len() == 1 { Some(models[0].clone()) } else { None });
+                format!("Modeller:\n{details}\nKälla: 2c8-repo {}. Sökresultatet kan vara ofullständigt.", req.context.repository_id)
+            }
+        }
+        Some((name, query, _)) if name == "source_model_roles" => {
+            let query = if refers_to_current_model(&req.message) && previous.as_ref().is_some_and(|s| s.kind == SourceKind::Process) {
+                ""
+            } else {
+                query.as_str()
+            };
+            match select_source(config, req, session_id, SourceKind::Process, query, &mut tools_used).await? {
+                Ok(source) => {
+                    let (reply, source) = render_model_roles(config, source, &mut tools_used).await?;
+                    set_session_source(session_id, Some(source));
+                    reply
+                }
+                Err(message) => {
+                    if !query.trim().is_empty() {
+                        set_session_source(session_id, None);
+                    }
+                    message
+                }
+            }
+        }
+        Some((name, query, role_query)) if name == "source_role_in_model" => {
+            let role_query = role_query.trim();
+            if role_query.is_empty() || query.trim().is_empty()
+                || !contains_role_name(&req.message, role_query)
+            {
+                "Jag kunde inte identifiera både rollen och modellen säkert. Ange rollens namn och modellens namn eller UUID tydligt.".into()
+            } else {
+                match select_source(config, req, session_id, SourceKind::Process, &query, &mut tools_used).await? {
+                    Ok(source) => {
+                        let (reply, source) = render_role_presence(config, source, role_query, &mut tools_used).await?;
+                        set_session_source(session_id, Some(source));
+                        reply
+                    }
+                    Err(message) => message,
+                }
+            }
+        }
+        Some((name, query, _)) if name == "source_role" || name == "source_process" => {
+            let kind = if name == "source_role" { SourceKind::Role } else { SourceKind::Process };
+            let selection_only = Uuid::parse_str(query.trim()).is_ok()
+                && (req.message.trim().eq_ignore_ascii_case(query.trim())
+                    || req.message.trim().eq_ignore_ascii_case(&format!("UUID {}", query.trim())));
+            let role_in_process = kind == SourceKind::Process
+                && (refers_to_person(&req.message) || (pending_process && selection_only));
+            if role_in_process && !previous.as_ref().is_some_and(|s| s.kind == SourceKind::Role) {
+                let reply = "Vilken roll syftar du på? Ange rollen innan du frågar om dess uppgifter i processen.".to_string();
+                append_session_turn(session_id, TurnRole::User, &req.message);
+                append_session_turn(session_id, TurnRole::Assistant, &reply);
+                return Ok(ChatResponse { session_id: session_id.into(), reply, tools_used, error: None });
+            }
+            match select_source(config, req, session_id, kind, &query, &mut tools_used).await? {
+                Ok(source) => {
+                    if role_in_process {
+                        let role = previous.as_ref().expect("role checked above");
+                        let reply = render_role_in_process(config, role, source, &mut tools_used).await?;
+                        set_session_source(session_id, Some(role.clone()));
+                        reply
+                    } else {
+                        let (reply, source) = render_source(config, source, &mut tools_used).await?;
+                        set_session_source(session_id, Some(source));
+                        reply
+                    }
+                }
+                Err(message) => {
+                    if role_in_process {
+                        set_pending_role_process(session_id, true);
+                    } else if !query.trim().is_empty() {
+                        set_session_source(session_id, None);
+                    }
+                    message
+                }
+            }
+        }
+        _ => {
+            set_session_source(session_id, None);
+            if config.use_llm {
+                "Jag kan ännu bara ge källstyrda svar om roller, processmodeller och repolistor. Ange ett objekt i 2c8; jag kan inte besvara frågan med generell kunskap.".into()
+            } else {
+                "Källstyrda frågor om roller och processmodeller kräver USE_LLM=true. Jag kan inte besvara frågan med generell kunskap.".into()
+            }
+        }
+    };
+    append_session_turn(session_id, TurnRole::User, &req.message);
+    append_session_turn(session_id, TurnRole::Assistant, &reply);
+    Ok(ChatResponse { session_id: session_id.into(), reply, tools_used, error: None })
+}

@@ -15,9 +15,25 @@ pub struct ChatTurn {
     pub content: String,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct Source {
+    pub repository_id: String,
+    pub kind: SourceKind,
+    pub id: String,
+    pub title: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SourceKind {
+    Role,
+    Process,
+}
+
 #[derive(Debug, Clone)]
 struct SessionRecord {
     turns: Vec<ChatTurn>,
+    source: Option<Source>,
+    pending_role_process: bool,
     updated_at: Instant,
 }
 
@@ -64,6 +80,8 @@ pub fn append_session_turn(session_id: &str, role: TurnRole, content: &str) {
     prune_expired(&mut guard, Instant::now());
     let rec = guard.map.entry(session_id.to_string()).or_insert_with(|| SessionRecord {
         turns: Vec::new(),
+        source: None,
+        pending_role_process: false,
         updated_at: Instant::now(),
     });
     rec.turns.push(ChatTurn { role, content: trim_content(content) });
@@ -72,6 +90,46 @@ pub fn append_session_turn(session_id: &str, role: TurnRole, content: &str) {
         rec.turns.drain(0..overflow);
     }
     rec.updated_at = Instant::now();
+}
+
+pub fn get_session_source(session_id: &str, repository_id: &str) -> Option<Source> {
+    let mut guard = sessions();
+    prune_expired(&mut guard, Instant::now());
+    let rec = guard.map.get_mut(session_id)?;
+    if rec.source.as_ref().is_some_and(|source| source.repository_id != repository_id) {
+        rec.source = None;
+        rec.pending_role_process = false;
+    }
+    rec.source.clone()
+}
+
+pub fn set_session_source(session_id: &str, source: Option<Source>) {
+    let mut guard = sessions();
+    prune_expired(&mut guard, Instant::now());
+    let rec = guard.map.entry(session_id.to_string()).or_insert_with(|| SessionRecord {
+        turns: Vec::new(),
+        source: None,
+        pending_role_process: false,
+        updated_at: Instant::now(),
+    });
+    rec.source = source;
+    rec.pending_role_process = false;
+    rec.updated_at = Instant::now();
+}
+
+pub fn pending_role_process(session_id: &str) -> bool {
+    let mut guard = sessions();
+    prune_expired(&mut guard, Instant::now());
+    guard.map.get(session_id).is_some_and(|rec| rec.pending_role_process)
+}
+
+pub fn set_pending_role_process(session_id: &str, pending: bool) {
+    let mut guard = sessions();
+    prune_expired(&mut guard, Instant::now());
+    if let Some(rec) = guard.map.get_mut(session_id) {
+        rec.pending_role_process = pending;
+        rec.updated_at = Instant::now();
+    }
 }
 
 pub fn clear_session(session_id: &str) {
@@ -122,7 +180,7 @@ mod tests {
     #[test]
     fn expiry_boundary_matches_node() {
         let now = Instant::now();
-        let record = |updated_at| SessionRecord { turns: Vec::new(), updated_at };
+        let record = |updated_at| SessionRecord { turns: Vec::new(), source: None, pending_role_process: false, updated_at };
         let mut sessions = Sessions { map: HashMap::from([
             ("at-limit".into(), record(now - SESSION_TTL)),
             ("expired".into(), record(now - SESSION_TTL - Duration::from_millis(1))),

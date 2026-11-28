@@ -117,7 +117,7 @@ async function start(kind, useLlm, mockUrl) {
     ...process.env,
     PORT: String(port), AGENT_TOKEN: token, MODELM8_URL: `${mockUrl}/mcp`,
     MODELM8_TIMEOUT_MS: "5000", OLLAMA_BASE_URL: mockUrl, OLLAMA_MODEL: "test-model",
-    OLLAMA_TIMEOUT_MS: "5000", USE_LLM: String(useLlm), MAX_TOOL_ROUNDS: "2",
+    OLLAMA_TIMEOUT_MS: "5000", USE_LLM: String(useLlm), MAX_TOOL_ROUNDS: "2", SOURCE_GROUNDED: "false",
   };
   const command = kind === "node" ? process.execPath : `${root}agent-rs/target/debug/jaine-agent`;
   const args = kind === "node" ? [`${root}agent/dist/index.js`] : [];
@@ -378,6 +378,62 @@ test("Node session TTL expires only after one hour", async () => {
   }
 });
 
+test("Rust loads agent/.env as a fallback and respects configuration precedence", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "jaine-config-"));
+  const executable = join(dir, "jaine-agent");
+  const working = join(dir, "working");
+  const agentDir = join(working, "agent");
+  const agentEnv = join(agentDir, ".env");
+  const cwdEnv = join(working, ".env");
+  let child;
+  try {
+    await mkdir(working);
+    await mkdir(agentDir);
+    await copyFile(`${root}agent-rs/target/debug/jaine-agent`, executable);
+    await writeFile(agentEnv, `PORT=1\nMODELM8_URL=${mockUrl}/mcp\nOLLAMA_BASE_URL=${mockUrl}\nUSE_LLM=false\n`);
+    const port = await freePort();
+    for (const useLlm of [false, true]) {
+      if (useLlm) await writeFile(cwdEnv, `MODELM8_URL=${mockUrl}/mcp\nOLLAMA_BASE_URL=${mockUrl}\nUSE_LLM=true\n`);
+      child = spawn(executable, [], {
+        cwd: working, env: { PATH: process.env.PATH ?? "", PORT: String(port) },
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      let output = "";
+      child.stdout.on("data", (chunk) => { output += chunk; });
+      child.stderr.on("data", (chunk) => { output += chunk; });
+      let ready = false;
+      for (let i = 0; i < 100; i++) {
+        if (child.exitCode !== null) throw new Error(`agent exited: ${output}`);
+        try {
+          const response = await fetch(`http://127.0.0.1:${port}/health`, { signal: AbortSignal.timeout(500) });
+          const health = await response.json();
+          assert.equal(health.modelm8, `${mockUrl}/mcp`);
+          assert.equal(health.useLlm, useLlm);
+          ready = true;
+          break;
+        } catch (error) {
+          if (error instanceof assert.AssertionError) throw error;
+          await sleep(50);
+        }
+      }
+      assert.ok(ready, `agent did not start: ${output}`);
+      child.kill("SIGTERM");
+      await once(child, "exit");
+    }
+  } finally {
+    if (child && child.exitCode === null && child.signalCode === null) {
+      child.kill("SIGTERM");
+      await once(child, "exit");
+    }
+    await rm(cwdEnv, { force: true });
+    await rm(agentEnv, { force: true });
+    await rm(executable, { force: true });
+    await rmdir(agentDir);
+    await rmdir(working);
+    await rmdir(dir);
+  }
+});
+
 test("relocated Rust binary loads .env beside the executable", async () => {
   const dir = await mkdtemp(join(tmpdir(), "jaine-parity-"));
   const executable = join(dir, "jaine-agent");
@@ -414,8 +470,18 @@ test("relocated Rust binary loads .env beside the executable", async () => {
       }
     }
     assert.ok(ready, `relocated binary did not start: ${output}`);
+    assert.ok(output.includes(`JAIne agent on http://127.0.0.1:${port}`), `missing startup address: ${output}`);
     const response = await chat(url, request("lista repon", "relocated"));
     assert.equal(response.status, 200);
+    const conflicting = spawn(executable, [], {
+      cwd: working, env: { PATH: process.env.PATH ?? "" }, stdio: ["ignore", "pipe", "pipe"],
+    });
+    let conflictingOutput = "";
+    conflicting.stdout.on("data", (chunk) => { conflictingOutput += chunk; });
+    conflicting.stderr.on("data", (chunk) => { conflictingOutput += chunk; });
+    const [conflictingExit] = await once(conflicting, "close", { signal: AbortSignal.timeout(5000) });
+    assert.notEqual(conflictingExit, 0);
+    assert.doesNotMatch(conflictingOutput, /JAIne agent on http:/);
     child.kill("SIGTERM");
     await once(child, "exit");
     await writeFile(envFile, 'AGENT_TOKEN="private-test-token\n');

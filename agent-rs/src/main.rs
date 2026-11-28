@@ -1,5 +1,6 @@
 mod chat;
 mod config;
+mod grounded;
 mod mcp;
 mod ollama;
 mod sessions;
@@ -128,22 +129,27 @@ fn router(config: config::Config) -> Router {
 
 #[tokio::main]
 async fn main() {
-    tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
-        .init();
-
     let config = config::load().unwrap_or_else(|e| {
         eprintln!("jaine-agent: config error: {}", e);
         std::process::exit(1);
     });
 
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::builder()
+                .with_default_directive(tracing::level_filters::LevelFilter::INFO.into())
+                .from_env_lossy(),
+        )
+        .init();
+
     let app = router(config.clone());
 
     let addr = SocketAddr::from(([127, 0, 0, 1], config.port));
-    tracing::info!("JAIne agent on http://127.0.0.1:{}", config.port);
+    let listener = tokio::net::TcpListener::bind(addr).await.expect("bind");
+    let bound_addr = listener.local_addr().expect("listener address");
+    tracing::info!("JAIne agent on http://{}", bound_addr);
     tracing::info!("modelM8 → {}", config.modelm8_url);
     tracing::info!("ollama → {} model={} useLlm={}", config.ollama_base_url, config.ollama_model, config.use_llm);
 
-    let listener = tokio::net::TcpListener::bind(addr).await.expect("bind");
     axum::serve(listener, app).await.expect("serve");
 }

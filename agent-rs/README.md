@@ -6,13 +6,26 @@ Rust-port av JAIne-agenten. Stöder `/health`, `/v1/chat`, rule-based-flöde (`U
 
 Rust 1.98.1 eller senare krävs.
 
-Om Node-agenten redan har en konfigurerad `.env`, kopiera den först från reproten med `cp -n agent/.env agent-rs/.env`. Annars används exemplet nedan. Miljövariabler som redan är satta har företräde. Agenten läser `.env` i arbetskatalogen, annars bredvid den körbara filen; vid utvecklingsbyggen söks även i `agent-rs/`.
+Miljövariabler som redan är satta har företräde. Agenten läser den första `.env` som finns: i arbetskatalogen, bredvid binären, i `agent-rs/` för binärer byggda där, eller i `agent/.env` i arbetskatalogen eller projektet. Den befintliga Node-konfigurationen kan därmed användas direkt.
 
 ```bash
 cd agent-rs
-cp -n .env.example .env
 cargo run --release
 ```
+
+Om ingen konfiguration finns kan `cp -n .env.example .env` användas i `agent-rs/` för att skapa en.
+
+Vid start visas lyssningsadress, modelM8 och Ollama-konfiguration. Loggnivån är `info` som standard och kan ändras med `RUST_LOG`, till exempel `RUST_LOG=warn`.
+
+## Källstyrda svar
+
+`SOURCE_GROUNDED=true` är standard. Ollama väljer fråga och objekt, men faktasvaret byggs av agenten från modelM8-resultat och visar repo och objekt. Första versionen stöder roller, processbeskrivningar, modellistor, roller i en modell och repolistor. Vid saknat eller tvetydigt underlag ber agenten om förtydligande; verktygsfel rapporteras i stället för att ersättas med ett LLM-svar. Rollsökning och genomsökning av modeller kan vara ofullständiga. Om modelM8 inte anger sökningens omfattning visas den som okänd.
+
+Följdfrågor om ett verifierat objekt hämtar underlaget igen. Frågor om vad en tidigare roll gör i en process besvaras med rollens RACI-ansvar i den valda modellen. En enda matchande delträff kan väljas automatiskt; vid flera möjliga träffar efterfrågas UUID. Vid byte av repo återanvänds inte det tidigare objektet. För frågor om roller och processer krävs `USE_LLM=true`; med `USE_LLM=false` stöds bara enkla repolistor i källstyrt läge.
+
+En namngiven rolls förekomst i en namngiven processmodell jämförs med exakta rollnamn i modellens returnerade underlag. En utebliven träff bevisar inte att rollen saknas i andra versioner eller i data som inte returnerats.
+
+Dokumentfrågor och modellgranskningar stöds ännu inte i källstyrt läge. `SOURCE_GROUNDED=false` aktiverar den tidigare verktygsloopen, inklusive granskningar, men **garanterar inte** att svaren är baserade på 2c8.
 
 ## Kontrakt
 
@@ -37,7 +50,7 @@ cargo build --locked --manifest-path agent-rs/Cargo.toml
 node --test agent-rs/tests/parity.mjs
 ```
 
-Testerna jämför rule-based-flödet, verktygsloop, reponamn, sessionshistorik, granskning, validering och fel mot kontrollerade tjänster. TTL-gränsen och maxantalet turer kontrolleras separat i båda implementationerna.
+Testerna jämför det tidigare läget (`SOURCE_GROUNDED=false`) med Node-agentens rule-based-flöde, verktygsloop, reponamn, sessionshistorik, granskning, validering och fel mot kontrollerade tjänster. TTL-gränsen och maxantalet turer kontrolleras separat i båda implementationerna.
 
 Kvarvarande skillnader: feltexter från JSON-validering och MCP-transport kan skilja sig; Rust avvisar ogiltiga verktygsargument i stället för att köra med tomma argument. Vid trunkering mitt i ett Unicode-tecken behåller Rust endast hela tecken. Rust accepterar även `0` och `no` som `USE_LLM=false`.
 

@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use axum::{
@@ -26,6 +26,7 @@ struct MockState {
     malformed_tool: bool,
     tool_delay_ms: u64,
     mcp_methods: Vec<String>,
+    source_results: HashMap<String, Value>,
 }
 
 type Shared = Arc<Mutex<MockState>>;
@@ -76,6 +77,10 @@ async fn mcp(State(state): State<Shared>, Json(body): Json<Value>) -> Response {
         let mut state = state.lock().unwrap();
         let params = body["params"].clone();
         state.tools.push(params.clone());
+        if let Some(result) = state.source_results.get(params["name"].as_str().unwrap()) {
+            let response = json!({"jsonrpc": "2.0", "id": body["id"], "result": result});
+            return Json(response).into_response();
+        }
         match params["name"].as_str().unwrap() {
             "list_repositories" => json!({
                 "content": [{"type": "text", "text": "repos"}],
@@ -146,6 +151,19 @@ async fn setup_with_llm(
     (mock, agent)
 }
 
+async fn setup_source(state: Shared) -> (TestServer, TestServer) {
+    let mock = Router::new()
+        .route("/api/tags", get(tags))
+        .route("/api/chat", post(chat))
+        .route("/mcp", post(mcp))
+        .with_state(state);
+    let mock = serve(mock).await;
+    let mut config = test_config(&mock.url, 5000, true, 6);
+    config.source_grounded = true;
+    let agent = serve(crate::router(config)).await;
+    (mock, agent)
+}
+
 fn test_config(url: &str, mcp_timeout_ms: u64, use_llm: bool, max_tool_rounds: usize) -> Config {
     Config {
         port: 0,
@@ -157,6 +175,7 @@ fn test_config(url: &str, mcp_timeout_ms: u64, use_llm: bool, max_tool_rounds: u
         ollama_timeout_ms: 5000,
         use_llm,
         max_tool_rounds,
+        source_grounded: false,
     }
 }
 
@@ -208,6 +227,912 @@ async fn send(client: &reqwest::Client, agent: &TestServer, body: Value) -> (Sta
         .unwrap();
     let status = response.status();
     (status, response.json().await.unwrap())
+}
+
+fn source_result(value: Value) -> Value {
+    json!({"content": [{"type": "text", "text": value.to_string()}]})
+}
+
+fn source_request(session: &str, message: &str) -> Value {
+    let mut body = request(message);
+    body["sessionId"] = json!(session);
+    body["context"]["repositoryName"] = json!("Test Repo");
+    body
+}
+
+#[tokio::test]
+async fn source_role_uses_selected_symbol_and_renders_evidence() {
+    let state = Arc::new(Mutex::new(MockState {
+        replies: VecDeque::from([call("source_role", json!({"query": "Handläggare"}))]),
+        source_results: HashMap::from([
+            (
+                "search_symbols".into(),
+                source_result(json!({"symbols": [
+                    {"uuid": "11111111-1111-1111-1111-111111111111", "title": "Handläggare", "objectType": "ROLE"}
+                ]})),
+            ),
+            (
+                "find_symbol_usage".into(),
+                source_result(json!({
+                    "symbol": {"uuid": "11111111-1111-1111-1111-111111111111", "title": "Handläggare", "objectType": "ROLE"},
+                    "scannedModels": 1, "truncated": false,
+                    "usages": [{"modelId": "33333333-3333-3333-3333-333333333333", "modelTitle": "Ärendeprocess",
+                        "responsibleForActivities": [{"title": "Registrera ärende"}]}]
+                })),
+            ),
+        ]),
+        ..Default::default()
+    }));
+    let (_mock, agent) = setup_source(state.clone()).await;
+    let (status, result) = send(
+        &reqwest::Client::new(),
+        &agent,
+        source_request("source-role", "Vad ansvarar Handläggare för?"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    let reply = result["reply"].as_str().unwrap();
+    for evidence in ["Handläggare", "Ärendeprocess", "Registrera ärende"] {
+        assert!(reply.contains(evidence), "missing {evidence}: {reply}");
+    }
+    assert!(
+        reply.contains("Test Repo") || reply.contains(REPO_ID),
+        "{reply}"
+    );
+    assert!(
+        reply.contains("11111111-1111-1111-1111-111111111111"),
+        "{reply}"
+    );
+    let state = state.lock().unwrap();
+    assert_eq!(
+        state.chats.len(),
+        1,
+        "source evidence must not be handed back to the LLM"
+    );
+    assert_eq!(
+        state
+            .tools
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["search_symbols", "find_symbol_usage"]
+    );
+    assert_eq!(state.tools[0]["arguments"]["repositoryId"], REPO_ID);
+    assert_eq!(state.tools[0]["arguments"]["query"], "Handläggare");
+    assert_eq!(state.tools[0]["arguments"]["objectType"], "role");
+    assert_eq!(state.tools[0]["arguments"]["maxResults"], "500");
+    assert_eq!(state.tools[1]["arguments"]["repositoryId"], REPO_ID);
+    assert_eq!(
+        state.tools[1]["arguments"]["symbolId"],
+        "11111111-1111-1111-1111-111111111111"
+    );
+    assert_eq!(state.tools[1]["arguments"]["maxModels"], 200);
+    drop(state);
+    crate::sessions::clear_session("source-role");
+}
+
+#[tokio::test]
+async fn source_role_accepts_older_usage_results_and_reports_unknown_scope() {
+    let state = Arc::new(Mutex::new(MockState {
+        replies: VecDeque::from([call("source_role", json!({"query": "Handläggare"}))]),
+        source_results: HashMap::from([
+            (
+                "search_symbols".into(),
+                source_result(json!({"symbols": [
+                    {"uuid": "11111111-1111-1111-1111-111111111111", "title": "Handläggare", "objectType": "ROLE"}
+                ]})),
+            ),
+            (
+                "find_symbol_usage".into(),
+                source_result(json!({
+                    "symbol": {"uuid": "11111111-1111-1111-1111-111111111111", "title": "Handläggare", "objectType": "ROLE"},
+                    "usages": [{"modelId": "33333333-3333-3333-3333-333333333333", "modelTitle": "Ärendeprocess",
+                        "responsibleForActivities": [{"title": "Registrera ärende"}]}]
+                })),
+            ),
+        ]),
+        ..Default::default()
+    }));
+    let (_mock, agent) = setup_source(state).await;
+    let (status, result) = send(
+        &reqwest::Client::new(), &agent,
+        source_request("source-role-legacy", "Vad ansvarar Handläggare för?"),
+    ).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    let reply = result["reply"].as_str().unwrap();
+    assert!(reply.contains("Registrera ärende"));
+    assert!(reply.contains("Antal genomsökta modeller: okänt"));
+    assert!(reply.contains("Sökningens omfattning är okänd"));
+    assert!(reply.contains("Källa: 2c8"));
+    crate::sessions::clear_session("source-role-legacy");
+}
+
+#[tokio::test]
+async fn source_role_rejects_invalid_usage_scope_fields() {
+    for (session, scope) in [
+        ("source-invalid-scanned", json!({"scannedModels": "10"})),
+        ("source-invalid-truncated", json!({"truncated": null})),
+    ] {
+        let mut usage = json!({
+            "symbol": {"uuid": "11111111-1111-1111-1111-111111111111", "title": "Handläggare", "objectType": "ROLE"},
+            "usages": []
+        });
+        usage.as_object_mut().unwrap().extend(scope.as_object().unwrap().clone());
+        let state = Arc::new(Mutex::new(MockState {
+            replies: VecDeque::from([call("source_role", json!({"query": "Handläggare"}))]),
+            source_results: HashMap::from([
+                ("search_symbols".into(), source_result(json!({"symbols": [
+                    {"uuid": "11111111-1111-1111-1111-111111111111", "title": "Handläggare", "objectType": "ROLE"}
+                ]}))),
+                ("find_symbol_usage".into(), source_result(usage)),
+            ]),
+            ..Default::default()
+        }));
+        let (_mock, agent) = setup_source(state).await;
+        let (status, result) = send(
+            &reqwest::Client::new(), &agent,
+            source_request(session, "Vad ansvarar Handläggare för?"),
+        ).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(result["error"].as_str().unwrap().contains("ogiltig"));
+        crate::sessions::clear_session(session);
+    }
+}
+
+#[tokio::test]
+async fn source_process_uses_selected_model_and_renders_evidence() {
+    let state = Arc::new(Mutex::new(MockState {
+        replies: VecDeque::from([call("source_process", json!({"query": "Ärendeprocess"}))]),
+        source_results: HashMap::from([
+            (
+                "find_models".into(),
+                source_result(json!({"models": [
+                    {"uuid": "33333333-3333-3333-3333-333333333333", "title": "Ärendeprocess"}
+                ]})),
+            ),
+            (
+                "describe_process".into(),
+                source_result(json!({
+                    "overview": {"uuid": "33333333-3333-3333-3333-333333333333", "title": "Ärendeprocess", "modelType": "PROCESS"},
+                    "summaryText": "Ärendet registreras och kontrolleras.", "kind": "process"
+                })),
+            ),
+        ]),
+        ..Default::default()
+    }));
+    let (_mock, agent) = setup_source(state.clone()).await;
+    let (status, result) = send(
+        &reqwest::Client::new(),
+        &agent,
+        source_request("source-process", "Beskriv Ärendeprocess"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    let reply = result["reply"].as_str().unwrap();
+    for evidence in [
+        "Ärendeprocess",
+        "Ärendet registreras och kontrolleras.",
+        "33333333-3333-3333-3333-333333333333",
+    ] {
+        assert!(reply.contains(evidence), "missing {evidence}: {reply}");
+    }
+    assert!(
+        reply.contains("Test Repo") || reply.contains(REPO_ID),
+        "{reply}"
+    );
+    let state = state.lock().unwrap();
+    assert_eq!(state.chats.len(), 1);
+    assert_eq!(
+        state
+            .tools
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["find_models", "describe_process"]
+    );
+    assert_eq!(state.tools[0]["arguments"]["repositoryId"], REPO_ID);
+    assert_eq!(state.tools[0]["arguments"]["query"], "Ärendeprocess");
+    assert_eq!(state.tools[1]["arguments"]["repositoryId"], REPO_ID);
+    assert_eq!(
+        state.tools[1]["arguments"]["modelId"],
+        "33333333-3333-3333-3333-333333333333"
+    );
+    drop(state);
+    crate::sessions::clear_session("source-process");
+}
+
+#[tokio::test]
+async fn source_model_list_and_role_followup_use_model_context() {
+    let state = Arc::new(Mutex::new(MockState {
+        replies: VecDeque::from([
+            call("source_process", json!({"query": "ledningens genomgång"})),
+            call("source_role", json!({"query": "Vilka roller finns i denna modell?"})),
+        ]),
+        source_results: HashMap::from([
+            ("find_models".into(), source_result(json!({"models": [{
+                "uuid": "33333333-3333-3333-3333-333333333333",
+                "title": "Genomföra ledningens genomgång"
+            }]}))),
+            ("describe_process".into(), source_result(json!({
+                "overview": {"uuid": "33333333-3333-3333-3333-333333333333",
+                    "title": "Genomföra ledningens genomgång", "modelType": "PROCESS"},
+                "summaryText": "Beskrivning som inte ska ersätta en lista."
+            }))),
+            ("get_roles_and_responsibilities".into(), source_result(json!({"performers": [
+                {"title": "Koncern-VD", "objectType": "ROLE", "symbolId": "11111111-1111-1111-1111-111111111111"},
+                {"title": "Koncern-VD", "objectType": "ROLE", "symbolId": "11111111-1111-1111-1111-111111111111"},
+                {"title": "Kvalitetschef", "objectType": "ROLE", "symbolId": "22222222-2222-2222-2222-222222222222"},
+                {"title": "Position", "objectType": "POSITION", "symbolId": "44444444-4444-4444-4444-444444444444"}
+            ]}))),
+        ]),
+        ..Default::default()
+    }));
+    let (_mock, agent) = setup_source(state.clone()).await;
+    let client = reqwest::Client::new();
+    let session = "source-model-list-roles";
+    let (status, list) = send(
+        &client, &agent, source_request(session, "Lista alla modeller som heter ledningens genomgång"),
+    ).await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    assert_eq!(list["toolsUsed"], json!(["find_models"]));
+    assert!(list["reply"].as_str().unwrap().contains("Genomföra ledningens genomgång"));
+    let (status, roles) = send(
+        &client, &agent, source_request(session, "Vilka roller finns i denna modell?"),
+    ).await;
+    assert_eq!(status, StatusCode::OK, "{roles}");
+    let reply = roles["reply"].as_str().unwrap();
+    assert_eq!(reply.matches("Koncern-VD").count(), 1);
+    assert!(reply.contains("Kvalitetschef"));
+    assert!(!reply.contains("Position"));
+    assert!(!reply.contains("Beskrivning som inte ska ersätta en lista."));
+    assert_eq!(roles["toolsUsed"], json!(["describe_process", "get_roles_and_responsibilities"]));
+    crate::sessions::clear_session(session);
+}
+
+#[tokio::test]
+async fn source_roles_in_named_model_does_not_search_model_name_as_role() {
+    let state = Arc::new(Mutex::new(MockState {
+        replies: VecDeque::from([call("source_role", json!({"query": "ledningens genomgång"}))]),
+        source_results: HashMap::from([
+            ("find_models".into(), source_result(json!({"models": [{
+                "uuid": "33333333-3333-3333-3333-333333333333",
+                "title": "Genomföra ledningens genomgång"
+            }]}))),
+            ("describe_process".into(), source_result(json!({
+                "overview": {"uuid": "33333333-3333-3333-3333-333333333333",
+                    "title": "Genomföra ledningens genomgång", "modelType": "PROCESS"}
+            }))),
+            ("get_roles_and_responsibilities".into(), source_result(json!({"performers": [
+                {"title": "Koncern-VD", "objectType": "ROLE", "symbolId": "11111111-1111-1111-1111-111111111111"}
+            ]}))),
+        ]),
+        ..Default::default()
+    }));
+    let (_mock, agent) = setup_source(state.clone()).await;
+    let session = "source-named-model-roles";
+    let (status, result) = send(
+        &reqwest::Client::new(), &agent,
+        source_request(session, "Lista alla roller i modellen ledningens genomgång?"),
+    ).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert!(result["reply"].as_str().unwrap().contains("Koncern-VD"));
+    assert_eq!(result["toolsUsed"], json!(["find_models", "describe_process", "get_roles_and_responsibilities"]));
+    assert!(state.lock().unwrap().tools.iter().all(|tool| tool["name"] != "search_symbols"));
+    crate::sessions::clear_session(session);
+}
+
+#[tokio::test]
+async fn source_model_list_with_multiple_matches_does_not_choose_for_followup() {
+    let state = Arc::new(Mutex::new(MockState {
+        replies: VecDeque::from([
+            call("source_models", json!({"query": "ledningens genomgång"})),
+            call("source_model_roles", json!({"query": ""})),
+        ]),
+        source_results: HashMap::from([
+            ("find_models".into(), source_result(json!({"models": [
+                {"uuid": "33333333-3333-3333-3333-333333333333", "title": "Ledningens genomgång"},
+                {"uuid": "44444444-4444-4444-4444-444444444444", "title": "Planera ledningens genomgång"}
+            ]}))),
+        ]),
+        ..Default::default()
+    }));
+    let (_mock, agent) = setup_source(state.clone()).await;
+    let client = reqwest::Client::new();
+    let session = "source-model-list-ambiguous";
+    let (status, list) = send(
+        &client, &agent, source_request(session, "Lista alla modeller som heter ledningens genomgång"),
+    ).await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    assert!(list["reply"].as_str().unwrap().contains("Planera ledningens genomgång"));
+    let (status, roles) = send(
+        &client, &agent, source_request(session, "Vilka roller finns i denna modell?"),
+    ).await;
+    assert_eq!(status, StatusCode::OK, "{roles}");
+    assert!(roles["reply"].as_str().unwrap().contains("Ange namnet"));
+    assert_eq!(roles["toolsUsed"], json!([]));
+    assert_eq!(state.lock().unwrap().tools.len(), 1);
+    crate::sessions::clear_session(session);
+}
+
+#[tokio::test]
+async fn source_named_role_in_model_uses_exact_model_underlay() {
+    for (session, performers, expected) in [
+        ("role-in-model-found", json!([
+            {"title": "Koncern-VD", "objectType": "ROLE", "symbolId": "11111111-1111-1111-1111-111111111111"}
+        ]), "Rollen \"Koncern-VD\" finns"),
+        ("role-in-model-absent", json!([
+            {"title": "VD", "objectType": "ROLE", "symbolId": "22222222-2222-2222-2222-222222222222"}
+        ]), "Ingen roll med namnet \"Koncern-VD\""),
+    ] {
+        let state = Arc::new(Mutex::new(MockState {
+            replies: VecDeque::from([call("source_role_in_model", json!({
+                "query": "ledningens genomgång", "role_query": "Koncern-VD"
+            }))]),
+            source_results: HashMap::from([
+                ("find_models".into(), source_result(json!({"models": [{
+                    "uuid": "33333333-3333-3333-3333-333333333333",
+                    "title": "Genomföra ledningens genomgång"
+                }]}))),
+                ("describe_process".into(), source_result(json!({
+                    "overview": {"uuid": "33333333-3333-3333-3333-333333333333",
+                        "title": "Genomföra ledningens genomgång", "modelType": "PROCESS"}
+                }))),
+                ("get_roles_and_responsibilities".into(), source_result(json!({"performers": performers}))),
+            ]),
+            ..Default::default()
+        }));
+        let (_mock, agent) = setup_source(state).await;
+        let (status, result) = send(
+            &reqwest::Client::new(), &agent,
+            source_request(session, "Finns ingen Koncern-VD i modellen ledningens genomgång?"),
+        ).await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        assert!(result["reply"].as_str().unwrap().contains(expected), "{result}");
+        assert_eq!(result["toolsUsed"], json!(["find_models", "describe_process", "get_roles_and_responsibilities"]));
+        if session == "role-in-model-absent" {
+            assert!(result["reply"].as_str().unwrap().contains("annan version"));
+        }
+        crate::sessions::clear_session(session);
+    }
+}
+
+#[tokio::test]
+async fn source_named_role_in_model_rejects_unsafe_planner_selection() {
+    for (session, reply) in [
+        ("role-in-model-shortened", call("source_role_in_model", json!({
+            "query": "ledningens genomgång", "role_query": "VD"
+        }))),
+        ("role-in-model-wrong-tool", call("source_models", json!({
+            "query": "ledningens genomgång"
+        }))),
+    ] {
+        let state = Arc::new(Mutex::new(MockState {
+            replies: VecDeque::from([reply]),
+            ..Default::default()
+        }));
+        let (_mock, agent) = setup_source(state).await;
+        let (status, result) = send(
+            &reqwest::Client::new(), &agent,
+            source_request(session, "Finns ingen Koncern-VD i modellen ledningens genomgång?"),
+        ).await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        assert!(result["reply"].as_str().unwrap().contains("identifiera både rollen och modellen säkert"));
+        assert_eq!(result["toolsUsed"], json!([]));
+        crate::sessions::clear_session(session);
+    }
+}
+
+#[tokio::test]
+async fn source_mode_rejects_free_text_and_query_not_in_question() {
+    for (session, planner_reply) in [
+        (
+            "source-free-text",
+            json!({"role": "assistant", "content": "PÅHITTAD GENERISK FAKTA"}),
+        ),
+        (
+            "source-invented-query",
+            call("source_role", json!({"query": "PåhittadRoll"})),
+        ),
+    ] {
+        let state = Arc::new(Mutex::new(MockState {
+            replies: VecDeque::from([planner_reply]),
+            ..Default::default()
+        }));
+        let (_mock, agent) = setup_source(state.clone()).await;
+        let (_, result) = send(
+            &reqwest::Client::new(),
+            &agent,
+            source_request(session, "Vad ansvarar Handläggare för?"),
+        )
+        .await;
+        assert!(
+            !result.to_string().contains("PÅHITTAD GENERISK FAKTA"),
+            "{result}"
+        );
+        let state = state.lock().unwrap();
+        assert!(
+            state.tools.iter().all(|tool| {
+                tool["arguments"]["query"] != "PåhittadRoll"
+                    && tool["arguments"]["titleQuery"] != "PåhittadRoll"
+            }),
+            "{:?}",
+            state.tools
+        );
+        drop(state);
+        crate::sessions::clear_session(session);
+    }
+}
+
+#[tokio::test]
+async fn source_role_empty_ambiguous_and_tool_errors_do_not_invent_facts() {
+    let cases = [
+        ("source-empty", source_result(json!({"symbols": []}))),
+        (
+            "source-ambiguous",
+            source_result(json!({"symbols": [
+                {"uuid": "11111111-1111-1111-1111-111111111111", "title": "Handläggare", "objectType": "ROLE"},
+                {"uuid": "22222222-2222-2222-2222-222222222222", "title": "Handläggare", "objectType": "ROLE"}
+            ]})),
+        ),
+        (
+            "source-error",
+            json!({"isError": true,
+            "content": [{"type": "text", "text": "Källan är inte tillgänglig"}]}),
+        ),
+    ];
+    for (session, search_result) in cases {
+        let state = Arc::new(Mutex::new(MockState {
+            replies: VecDeque::from([
+                call("source_role", json!({"query": "Handläggare"})),
+                json!({"role": "assistant", "content": "PÅHITTAD GENERISK FAKTA"}),
+            ]),
+            source_results: HashMap::from([("search_symbols".into(), search_result)]),
+            ..Default::default()
+        }));
+        let (_mock, agent) = setup_source(state.clone()).await;
+        let (_, result) = send(
+            &reqwest::Client::new(),
+            &agent,
+            source_request(session, "Vad ansvarar Handläggare för?"),
+        )
+        .await;
+        assert!(
+            !result.to_string().contains("PÅHITTAD GENERISK FAKTA"),
+            "{result}"
+        );
+        let state = state.lock().unwrap();
+        assert_eq!(state.chats.len(), 1, "must not ask LLM to fill gaps");
+        assert!(
+            state.tools.iter().all(|t| t["name"] != "find_symbol_usage"),
+            "{:?}",
+            state.tools
+        );
+        drop(state);
+        crate::sessions::clear_session(session);
+    }
+}
+
+#[tokio::test]
+async fn source_process_empty_and_ambiguous_do_not_describe_a_model() {
+    for (session, models) in [
+        ("source-process-empty", json!([])),
+        (
+            "source-process-ambiguous",
+            json!([
+                {"uuid": "44444444-4444-4444-4444-444444444444", "title": "Ärendeprocess"},
+                {"uuid": "55555555-5555-5555-5555-555555555555", "title": "Ärendeprocess"}
+            ]),
+        ),
+    ] {
+        let state = Arc::new(Mutex::new(MockState {
+            replies: VecDeque::from([
+                call("source_process", json!({"query": "Ärendeprocess"})),
+                json!({"role": "assistant", "content": "PÅHITTAD GENERISK FAKTA"}),
+            ]),
+            source_results: HashMap::from([(
+                "find_models".into(),
+                source_result(json!({"models": models})),
+            )]),
+            ..Default::default()
+        }));
+        let (_mock, agent) = setup_source(state.clone()).await;
+        let (_, result) = send(
+            &reqwest::Client::new(),
+            &agent,
+            source_request(session, "Beskriv Ärendeprocess"),
+        )
+        .await;
+        assert!(
+            !result.to_string().contains("PÅHITTAD GENERISK FAKTA"),
+            "{result}"
+        );
+        let state = state.lock().unwrap();
+        assert_eq!(state.chats.len(), 1);
+        assert!(state.tools.iter().all(|t| t["name"] != "describe_process"));
+        drop(state);
+        crate::sessions::clear_session(session);
+    }
+}
+
+#[tokio::test]
+async fn source_mode_rejects_truncated_or_mismatched_results() {
+    let cases = [
+        (
+            "source-truncated",
+            HashMap::from([("find_models".into(), source_result(json!({
+                "truncated": true, "preview": "{\"models\":"
+            })))]),
+        ),
+        (
+            "source-mismatch",
+            HashMap::from([
+                ("find_models".into(), source_result(json!({"models": [{
+                    "uuid": "33333333-3333-3333-3333-333333333333", "title": "Ärendeprocess"
+                }]}))),
+                ("describe_process".into(), source_result(json!({
+                    "overview": {"uuid": "44444444-4444-4444-4444-444444444444", "title": "Annan process", "modelType": "PROCESS"},
+                    "summaryText": "Fel källa", "kind": "process"
+                }))),
+            ]),
+        ),
+        (
+            "source-not-process",
+            HashMap::from([
+                ("find_models".into(), source_result(json!({"models": [{
+                    "uuid": "33333333-3333-3333-3333-333333333333", "title": "Ärendeprocess"
+                }]}))),
+                ("describe_process".into(), source_result(json!({
+                    "overview": {"uuid": "33333333-3333-3333-3333-333333333333", "title": "Ärendeprocess", "modelType": "OTHER"},
+                    "summaryText": "Fel modelltyp", "kind": "process"
+                }))),
+            ]),
+        ),
+    ];
+    for (session, source_results) in cases {
+        let state = Arc::new(Mutex::new(MockState {
+            replies: VecDeque::from([call("source_process", json!({"query": "Ärendeprocess"}))]),
+            source_results,
+            ..Default::default()
+        }));
+        let (_mock, agent) = setup_source(state).await;
+        let (status, result) = send(
+            &reqwest::Client::new(), &agent, source_request(session, "Beskriv Ärendeprocess"),
+        ).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(result["reply"], "");
+        assert!(result["error"].as_str().is_some_and(|s| !s.is_empty()));
+        crate::sessions::clear_session(session);
+    }
+}
+
+#[tokio::test]
+async fn source_process_repo_switch_uses_current_context() {
+    const OTHER_REPO: &str = "87654321-4321-4321-4321-cba987654321";
+    let state = Arc::new(Mutex::new(MockState {
+        replies: VecDeque::from([
+            call("source_process", json!({"query": "Ärendeprocess"})),
+            call("source_process", json!({"query": "Ärendeprocess"})),
+        ]),
+        source_results: HashMap::from([
+            (
+                "find_models".into(),
+                source_result(json!({"models": [
+                    {"uuid": "33333333-3333-3333-3333-333333333333", "title": "Ärendeprocess"}
+                ]})),
+            ),
+            (
+                "describe_process".into(),
+                source_result(json!({
+                    "overview": {"uuid": "33333333-3333-3333-3333-333333333333", "title": "Ärendeprocess", "modelType": "PROCESS"},
+                    "summaryText": "Ärendet registreras.", "kind": "process"
+                })),
+            ),
+        ]),
+        ..Default::default()
+    }));
+    let (_mock, agent) = setup_source(state.clone()).await;
+    let client = reqwest::Client::new();
+    let (status, result) = send(
+        &client,
+        &agent,
+        source_request("source-switch", "Beskriv Ärendeprocess"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    let mut second = source_request("source-switch", "Beskriv Ärendeprocess i detta repo");
+    second["context"]["repositoryId"] = json!(OTHER_REPO);
+    second["context"]["repositoryName"] = json!("Andra repot");
+    let (status, result) = send(&client, &agent, second).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    let reply = result["reply"].as_str().unwrap();
+    assert!(
+        reply.contains("Andra repot") || reply.contains(OTHER_REPO),
+        "{reply}"
+    );
+    let state = state.lock().unwrap();
+    let calls: Vec<_> = state
+        .tools
+        .iter()
+        .filter(|t| t["name"] == "find_models" || t["name"] == "describe_process")
+        .collect();
+    assert_eq!(calls.len(), 4);
+    assert!(
+        calls[..2]
+            .iter()
+            .all(|t| t["arguments"]["repositoryId"] == REPO_ID)
+    );
+    assert!(
+        calls[2..]
+            .iter()
+            .all(|t| t["arguments"]["repositoryId"] == OTHER_REPO)
+    );
+    drop(state);
+    crate::sessions::clear_session("source-switch");
+}
+
+#[tokio::test]
+async fn source_followup_refetches_and_cannot_reuse_source_after_repo_switch() {
+    const OTHER_REPO: &str = "87654321-4321-4321-4321-cba987654321";
+    let state = Arc::new(Mutex::new(MockState {
+        replies: VecDeque::from([
+            call("source_process", json!({"query": "Ärendeprocess"})),
+            call("source_process", json!({"query": ""})),
+            call("source_process", json!({"query": ""})),
+        ]),
+        source_results: HashMap::from([
+            (
+                "find_models".into(),
+                source_result(json!({"models": [
+                    {"uuid": "33333333-3333-3333-3333-333333333333", "title": "Ärendeprocess"}
+                ]})),
+            ),
+            (
+                "describe_process".into(),
+                source_result(json!({
+                    "overview": {"uuid": "33333333-3333-3333-3333-333333333333", "title": "Ärendeprocess", "modelType": "PROCESS"},
+                    "summaryText": "Ärendet registreras.", "kind": "process"
+                })),
+            ),
+        ]),
+        ..Default::default()
+    }));
+    let (_mock, agent) = setup_source(state.clone()).await;
+    let client = reqwest::Client::new();
+    let (status, result) = send(
+        &client,
+        &agent,
+        source_request("source-followup", "Beskriv Ärendeprocess"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    let (status, result) = send(
+        &client,
+        &agent,
+        source_request("source-followup", "Berätta mer om den"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert!(
+        result["reply"]
+            .as_str()
+            .unwrap()
+            .contains("Ärendet registreras.")
+    );
+    let mut switched = source_request("source-followup", "Berätta mer om den");
+    switched["context"]["repositoryId"] = json!(OTHER_REPO);
+    let (status, result) = send(&client, &agent, switched).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert!(
+        !result["reply"]
+            .as_str()
+            .unwrap()
+            .contains("Ärendet registreras.")
+    );
+    let state = state.lock().unwrap();
+    let calls: Vec<_> = state
+        .tools
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        calls,
+        ["find_models", "describe_process", "describe_process"]
+    );
+    assert!(
+        state
+            .tools
+            .iter()
+            .all(|t| t["arguments"]["repositoryId"] == REPO_ID)
+    );
+    drop(state);
+    crate::sessions::clear_session("source-followup");
+}
+
+#[tokio::test]
+async fn source_role_followup_finds_unique_process_and_uses_its_raci() {
+    let state = Arc::new(Mutex::new(MockState {
+        replies: VecDeque::from([
+            call("source_role", json!({"query": "Handläggare"})),
+            call("source_process", json!({"query": "ledningens genomgång"})),
+            call("source_role", json!({"query": ""})),
+        ]),
+        source_results: HashMap::from([
+            ("search_symbols".into(), source_result(json!({"symbols": [
+                {"uuid": "11111111-1111-1111-1111-111111111111", "title": "Handläggare", "objectType": "ROLE"}
+            ]}))),
+            ("find_symbol_usage".into(), source_result(json!({
+                "symbol": {"uuid": "11111111-1111-1111-1111-111111111111", "title": "Handläggare", "objectType": "ROLE"},
+                "scannedModels": 1, "truncated": false, "usages": []
+            }))),
+            ("find_models".into(), source_result(json!({"models": [
+                {"uuid": "33333333-3333-3333-3333-333333333333", "title": "Genomföra ledningens genomgång"}
+            ]}))),
+            ("describe_process".into(), source_result(json!({
+                "overview": {"uuid": "33333333-3333-3333-3333-333333333333",
+                    "title": "Genomföra ledningens genomgång", "modelType": "PROCESS"},
+                "summaryText": "Generell processbeskrivning", "kind": "process"
+            }))),
+            ("get_roles_and_responsibilities".into(), source_result(json!({"activities": [
+                {"title": "Förbereda underlag", "responsible": [
+                    {"symbolId": "11111111-1111-1111-1111-111111111111", "title": "Handläggare"}
+                ]},
+                {"title": "Fatta beslut", "responsible": [
+                    {"symbolId": "22222222-2222-2222-2222-222222222222", "title": "Chef"}
+                ]}
+            ]}))),
+        ]),
+        ..Default::default()
+    }));
+    let (_mock, agent) = setup_source(state.clone()).await;
+    let client = reqwest::Client::new();
+    let session = "source-role-process";
+    let (status, _) = send(&client, &agent, source_request(session, "Vad gör Handläggare?")).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, result) = send(
+        &client, &agent, source_request(session, "Vad har hen för uppgifter i ledningens genomgång?"),
+    ).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    let reply = result["reply"].as_str().unwrap();
+    assert!(reply.contains("Handläggare"));
+    assert!(reply.contains("Genomföra ledningens genomgång"));
+    assert!(reply.contains("Förbereda underlag"));
+    assert!(!reply.contains("Fatta beslut"));
+    assert!(!reply.contains("Generell processbeskrivning"));
+    assert!(!reply.contains("Ange processmodellens UUID"));
+    assert_eq!(result["toolsUsed"], json!(["find_models", "describe_process", "get_roles_and_responsibilities"]));
+    let (status, result) = send(&client, &agent, source_request(session, "Vad gör hen?")).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert!(result["reply"].as_str().unwrap().contains("Handläggare"));
+    let state = state.lock().unwrap();
+    assert_eq!(state.tools.last().unwrap()["name"], "find_symbol_usage");
+    drop(state);
+    crate::sessions::clear_session(session);
+}
+
+#[tokio::test]
+async fn source_person_reference_requires_a_role_in_current_repo() {
+    let state = Arc::new(Mutex::new(MockState {
+        replies: VecDeque::from([
+            call("source_role", json!({"query": "Handläggare"})),
+            call("source_process", json!({"query": "ledningens genomgång"})),
+        ]),
+        source_results: HashMap::from([
+            ("search_symbols".into(), source_result(json!({"symbols": [
+                {"uuid": "11111111-1111-1111-1111-111111111111", "title": "Handläggare", "objectType": "ROLE"}
+            ]}))),
+            ("find_symbol_usage".into(), source_result(json!({
+                "symbol": {"uuid": "11111111-1111-1111-1111-111111111111", "title": "Handläggare", "objectType": "ROLE"},
+                "usages": []
+            }))),
+        ]),
+        ..Default::default()
+    }));
+    let (_mock, agent) = setup_source(state.clone()).await;
+    let client = reqwest::Client::new();
+    let session = "source-role-repo-switch";
+    let (status, _) = send(&client, &agent, source_request(session, "Vad gör Handläggare?")).await;
+    assert_eq!(status, StatusCode::OK);
+    let mut followup = source_request(session, "Vad har hen för uppgifter i ledningens genomgång?");
+    followup["context"]["repositoryId"] = json!("87654321-4321-4321-4321-cba987654321");
+    let (status, result) = send(&client, &agent, followup).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert!(result["reply"].as_str().unwrap().contains("Vilken roll"));
+    assert!(result["toolsUsed"].as_array().unwrap().is_empty());
+    assert!(state.lock().unwrap().tools.iter().all(|tool| tool["name"] != "find_models"));
+    crate::sessions::clear_session(session);
+}
+
+#[tokio::test]
+async fn source_role_process_reports_unidentified_responsibility_links() {
+    let state = Arc::new(Mutex::new(MockState {
+        replies: VecDeque::from([
+            call("source_role", json!({"query": "Handläggare"})),
+            call("source_process", json!({"query": "ledningens genomgång"})),
+        ]),
+        source_results: HashMap::from([
+            ("search_symbols".into(), source_result(json!({"symbols": [
+                {"uuid": "11111111-1111-1111-1111-111111111111", "title": "Handläggare", "objectType": "ROLE"}
+            ]}))),
+            ("find_symbol_usage".into(), source_result(json!({
+                "symbol": {"uuid": "11111111-1111-1111-1111-111111111111", "title": "Handläggare", "objectType": "ROLE"},
+                "usages": []
+            }))),
+            ("find_models".into(), source_result(json!({"models": [
+                {"uuid": "33333333-3333-3333-3333-333333333333", "title": "Genomföra ledningens genomgång"}
+            ]}))),
+            ("describe_process".into(), source_result(json!({
+                "overview": {"uuid": "33333333-3333-3333-3333-333333333333", "title": "Genomföra ledningens genomgång", "modelType": "PROCESS"}
+            }))),
+            ("get_roles_and_responsibilities".into(), source_result(json!({"activities": [
+                {"title": "Kontrollera", "responsible": [{"title": "Handläggare"}]}
+            ]}))),
+        ]),
+        ..Default::default()
+    }));
+    let (_mock, agent) = setup_source(state).await;
+    let client = reqwest::Client::new();
+    let session = "source-role-unknown-responsible";
+    let (status, _) = send(&client, &agent, source_request(session, "Vad gör Handläggare?")).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, result) = send(
+        &client, &agent, source_request(session, "Vad har hen för uppgifter i ledningens genomgång?"),
+    ).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    let reply = result["reply"].as_str().unwrap();
+    assert!(reply.contains("saknar giltigt symbol-id"));
+    assert!(!reply.contains("- Kontrollera"));
+    crate::sessions::clear_session(session);
+}
+
+#[tokio::test]
+async fn source_role_process_keeps_role_while_user_disambiguates() {
+    let state = Arc::new(Mutex::new(MockState {
+        replies: VecDeque::from([
+            call("source_role", json!({"query": "Handläggare"})),
+            call("source_process", json!({"query": "genomgång"})),
+            call("source_process", json!({"query": "33333333-3333-3333-3333-333333333333"})),
+        ]),
+        source_results: HashMap::from([
+            ("search_symbols".into(), source_result(json!({"symbols": [
+                {"uuid": "11111111-1111-1111-1111-111111111111", "title": "Handläggare", "objectType": "ROLE"}
+            ]}))),
+            ("find_symbol_usage".into(), source_result(json!({
+                "symbol": {"uuid": "11111111-1111-1111-1111-111111111111", "title": "Handläggare", "objectType": "ROLE"},
+                "usages": []
+            }))),
+            ("find_models".into(), source_result(json!({"models": [
+                {"uuid": "33333333-3333-3333-3333-333333333333", "title": "Ledningens genomgång"},
+                {"uuid": "44444444-4444-4444-4444-444444444444", "title": "Årlig genomgång"}
+            ]}))),
+            ("describe_process".into(), source_result(json!({
+                "overview": {"uuid": "33333333-3333-3333-3333-333333333333", "title": "Ledningens genomgång", "modelType": "PROCESS"},
+                "summaryText": "Generell beskrivning"
+            }))),
+            ("get_roles_and_responsibilities".into(), source_result(json!({"activities": [
+                {"title": "Förbereda underlag", "responsible": [
+                    {"symbolId": "11111111-1111-1111-1111-111111111111"}
+                ]}
+            ]}))),
+        ]),
+        ..Default::default()
+    }));
+    let (_mock, agent) = setup_source(state).await;
+    let client = reqwest::Client::new();
+    let session = "source-role-disambiguation";
+    let (status, _) = send(&client, &agent, source_request(session, "Vad gör Handläggare?")).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, result) = send(
+        &client, &agent, source_request(session, "Vad gör hen i genomgång?"),
+    ).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert!(result["reply"].as_str().unwrap().contains("Ange processmodellens UUID"));
+    let (status, result) = send(
+        &client, &agent, source_request(session, "33333333-3333-3333-3333-333333333333"),
+    ).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert!(result["reply"].as_str().unwrap().contains("Förbereda underlag"));
+    assert!(!result["reply"].as_str().unwrap().contains("Generell beskrivning"));
+    crate::sessions::clear_session(session);
 }
 
 #[tokio::test]

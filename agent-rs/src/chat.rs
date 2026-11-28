@@ -99,7 +99,7 @@ fn extract_rows(payload: &Value) -> Vec<Value> {
     Vec::new()
 }
 
-fn format_repo_list(structured: Option<&Value>, raw_text: &str, context_repo_id: &str) -> String {
+pub(crate) fn format_repo_list(structured: Option<&Value>, raw_text: &str, context_repo_id: &str) -> String {
     let mut rows = structured.map(extract_rows).unwrap_or_default();
     if rows.is_empty() {
         rows = extract_rows(&Value::String(raw_text.to_string()));
@@ -145,7 +145,7 @@ fn resolve_repo_from_result(name: &str, result: &McpTextResult) -> Option<String
         .map(str::to_string)
 }
 
-async fn resolve_repository_id(config: &Config, name: &str) -> Result<Option<String>, String> {
+pub(crate) async fn resolve_repository_id(config: &Config, name: &str) -> Result<Option<String>, String> {
     if is_repo_id(name) {
         return Ok(Some(name.to_string()));
     }
@@ -339,6 +339,17 @@ pub async fn handle_chat(config: &Config, req: &ChatRequest) -> ChatResponse {
         };
     }
     let session_id = req.session_id.clone().unwrap_or_else(|| Uuid::new_v4().to_string());
+    if config.source_grounded {
+        return match crate::grounded::handle_chat(config, req, &session_id).await {
+            Ok(response) => response,
+            Err(error) => ChatResponse {
+                session_id,
+                reply: String::new(),
+                tools_used: Vec::new(),
+                error: Some(error),
+            },
+        };
+    }
     if !config.use_llm {
         return handle_chat_rule_based(config, req, &session_id).await;
     }

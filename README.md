@@ -28,11 +28,11 @@ Rust-agenten är standard. Node-agenten i `agent/` finns kvar som referens och r
 
 1. modelM8 på `http://127.0.0.1:3028/mcp`  
 2. Ollama på `http://localhost:11434`  
-3. Agent: `cd agent-rs && cp -n .env.example .env && cargo run --release`
+3. Agent: `cd agent-rs && cargo run --release`
 4. Starta Modeling Tool och **öppna det repo** du vill arbeta i  
 5. Kopiera plugin-jar till `ext/` (se nedan) — **efter** steg 4  
 
-Rust 1.98.1 eller senare krävs. Vid byte från Node-agenten kan dess befintliga konfiguration återanvändas med `cp -n agent/.env agent-rs/.env` från reproten **innan** steg 3. Kontrollera att agentens `AGENT_TOKEN` matchar pluginens token. Kör bara en agent på port 8787 åt gången.
+Rust 1.98.1 eller senare krävs. Agenten kan använda Node-agentens befintliga `agent/.env` när ingen `.env` med högre prioritet finns; se `agent-rs/README.md` för sökordningen. Kontrollera att agentens `AGENT_TOKEN` matchar pluginens token. Kör bara en agent på port 8787 åt gången.
 
 Reserv: `cd agent && npm install && npm start`.
 
@@ -56,7 +56,15 @@ Långsiktigt: registrera/aktivera pluginen på MT-servern (Admin / plugin-katalo
 
 Lokalt fil-repo (`isRemote=false`): jar kan ligga i `ext-local/` och kopieras in vid start.
 
-Config: `jaine.properties` / system properties `jaine.agent.*`, `jaine.context.repositoryId`.
+Pluginet hämtar aktivt repos namn och UUID från 2c8, och stoppar förfrågan om inget giltigt repo är öppet. Vid repo- eller workspacebyte startas en ny chattsession. `jaine.properties` / system properties `jaine.agent.*` används för agentadress och token, inte för repoval. modelM8 måste vara ansluten till en server där samma repo finns; aktivt workspace innebär inte nödvändigtvis att osparade ändringar syns i modelM8.
+
+Pluginets repokontexttest kan köras från reproten efter bygget:
+
+```bash
+mkdir -p plugin/target/test-classes
+javac --release 21 --add-modules jdk.httpserver -cp "plugin/target/classes:$HOME/.m2/repository/se/conciliate/ExtensionFrameworkMaven/2026.1.1/ExtensionFrameworkMaven-2026.1.1.jar" -d plugin/target/test-classes plugin/src/test/java/se/jaine/RepositoryContextTest.java
+java -Djava.awt.headless=true --add-modules jdk.httpserver -cp "plugin/target/test-classes:plugin/target/classes:$HOME/.m2/repository/se/conciliate/ExtensionFrameworkMaven/2026.1.1/ExtensionFrameworkMaven-2026.1.1.jar" se.jaine.RepositoryContextTest
+```
 
 ### Agent-smoke
 

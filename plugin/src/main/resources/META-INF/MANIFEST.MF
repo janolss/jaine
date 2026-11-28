@@ -4,5 +4,5 @@ Bundle-Name: JAIne
 Bundle-SymbolicName: jaine
 Bundle-Version: 0.1.0.SNAPSHOT
 Bundle-Vendor: JAIne
-Import-Package: javax.swing,javax.swing.border,javax.swing.event,javax.swing.text,se.conciliate.extensions.ui;version="[5.0,6)"
+Import-Package: javax.swing,javax.swing.border,javax.swing.event,javax.swing.text,se.conciliate.extensions.ui;version="[5.0,6)",se.conciliate.extensions.store;version="[12.0,13)",se.conciliate.extensions.store.event
 Service-Component: OSGI-INF/service-declaration.xml

@@ -2,6 +2,8 @@
 
 Alla anrop går via modelM8 MCP. JAIne exponerar endast consume-tools (se `agent-rs/src/tools.rs`).
 
+Rust-agentens källstyrda läge är standard och stöder för närvarande roller, processbeskrivningar och repolistor. Tabellen nedan beskriver verktygen i den tidigare LLM-loopen; dokumentfrågor och granskningar kräver tills vidare `SOURCE_GROUNDED=false`, vilket inte garanterar källstyrda svar.
+
 | Användarfråga | Primära tools |
 |---|---|
 | Lista repon | `list_repositories` |
@@ -20,7 +22,7 @@ Vid konstaterade metodfel använder agenten uttrycket ”Den ser ut sôm ett åk
 
 modelM8 är ofta **write-låst** till ett repo (t.ex. `loop4_TechSeed-IMS`). Vissa “läs”-anrop (t.ex. `search_documents`) går som **HTTP POST** mot 2c8 och blockeras då för **andra** repo-UUID.
 
-- Fråga om dokument/symboler i **samma repo som write-scope / plugin-context** (PoC: `jaine.context.repositoryId`).
+- Fråga om dokument/symboler i **samma repo som write-scope / plugin-context** (aktivt repo i 2c8).
 - Cross-repo: `list_repositories` och vissa GET-tools funkar; POST-baserade document-sökningar kräver rätt lock (eller unlock i modelM8).
 
 Kontroll: `get_write_scope`.

@@ -42,12 +42,4 @@ public final class JaineConfig {
   public static String agentToken() {
     return get("jaine.agent.token", "dev-change-me");
   }
-
-  public static String repositoryId() {
-    return get("jaine.context.repositoryId", "");
-  }
-
-  public static String repositoryName() {
-    return get("jaine.context.repositoryName", "");
-  }
 }

@@ -162,6 +162,7 @@ mod tests {
             ollama_timeout_ms: 0,
             use_llm: false,
             max_tool_rounds: 0,
+            source_grounded: false,
         };
         fn payload(result: McpTextResult) -> Value {
             result.structured.unwrap_or_else(|| {
@@ -219,6 +220,12 @@ mod tests {
             description.is_object(),
             "Expected process description object"
         );
+        assert_eq!(description["overview"]["uuid"], model_id);
+        assert!(description["summaryText"].as_str().is_some_and(|s| !s.is_empty()));
+        assert!(description["overview"]["modelType"].as_str().is_some_and(|s| {
+            let model_type = s.to_lowercase();
+            ["process", "swimlane", "simbane"].iter().any(|kind| model_type.contains(kind))
+        }));
         let review = payload(
             call_modelm8_tool(&config, "review_process_model", args)
                 .await

@@ -3,8 +3,10 @@ package se.jaine;
 import java.awt.BorderLayout;
 import java.awt.FlowLayout;
 import java.awt.Font;
+import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import javax.swing.BorderFactory;
 import javax.swing.JButton;
 import javax.swing.JLabel;
@@ -14,6 +16,11 @@ import javax.swing.JTextArea;
 import javax.swing.JTextField;
 import javax.swing.SwingUtilities;
 import javax.swing.border.EmptyBorder;
+import se.conciliate.extensions.store.MTRepository;
+import se.conciliate.extensions.store.MTRepositoryHeader;
+import se.conciliate.extensions.store.MTStore;
+import se.conciliate.extensions.store.MTWorkspaceHeader;
+import se.conciliate.extensions.store.event.MTRepositoryStateListener;
 
 /** Minimal Swing chat UI for JAIne PoC. */
 public final class JaineChatPanel extends JPanel {
@@ -26,10 +33,35 @@ public final class JaineChatPanel extends JPanel {
   private final JButton send = new JButton("Skicka");
   private final JButton newSession = new JButton("Ny session");
   private final AtomicBoolean busy = new AtomicBoolean(false);
+  private final MTStore store;
+  private final MTRepositoryStateListener repositoryListener;
+  private volatile boolean repositoryClosing;
+  private final AtomicLong contextGeneration = new AtomicLong();
+  private boolean disposed;
+  private String sessionRepositoryId;
   private String sessionId;
 
-  public JaineChatPanel() {
+  public JaineChatPanel(MTStore store) {
     super(new BorderLayout(8, 8));
+    this.store = java.util.Objects.requireNonNull(store, "MTStore saknas");
+    repositoryListener = new MTRepositoryStateListener() {
+      @Override
+      public void repositoryOpened(MTRepositoryHeader repository, MTWorkspaceHeader workspace) {
+        repositoryClosing = false;
+        contextChanged();
+      }
+
+      @Override
+      public void repositoryClosing(MTRepositoryHeader repository, MTWorkspaceHeader workspace) {
+        repositoryClosing = true;
+        contextChanged();
+      }
+
+      @Override
+      public void workspaceOpened(MTWorkspaceHeader workspace) {
+        contextChanged();
+      }
+    };
     setBorder(new EmptyBorder(8, 8, 8, 8));
 
     JPanel top = new JPanel(new BorderLayout());
@@ -38,6 +70,7 @@ public final class JaineChatPanel extends JPanel {
     top.add(title, BorderLayout.WEST);
     top.add(status, BorderLayout.EAST);
     contextLabel.setBorder(BorderFactory.createEmptyBorder(4, 0, 4, 0));
+    store.addRepositoryStateListener(repositoryListener);
     refreshContextLabel();
 
     JPanel header = new JPanel(new BorderLayout());
@@ -78,14 +111,55 @@ public final class JaineChatPanel extends JPanel {
   }
 
   private void refreshContextLabel() {
-    String name = JaineConfig.repositoryName();
-    String id = JaineConfig.repositoryId();
+    RepositoryContext context = currentRepository();
     contextLabel.setText(
         "Repo: "
-            + (name.isBlank() ? "(okänt)" : name)
-            + (id.isBlank() ? "" : " [" + id + "]")
+            + (context == null ? "(inget aktivt repo)"
+                : (context.name().isBlank() ? "(okänt namn)" : context.name()) + " [" + context.id() + "]")
             + "  |  Agent: "
             + JaineConfig.agentBaseUrl());
+  }
+
+  private record RepositoryContext(String id, String name) {}
+
+  private RepositoryContext currentRepository() {
+    if (repositoryClosing) {
+      return null;
+    }
+    MTRepository repository = store.getCurrentRepository();
+    if (repository == null) {
+      return null;
+    }
+    String id = repository.getUUID();
+    if (id == null) {
+      return null;
+    }
+    try {
+      if (!UUID.fromString(id).toString().equalsIgnoreCase(id)) {
+        return null;
+      }
+    } catch (IllegalArgumentException ex) {
+      return null;
+    }
+    String name = repository.getTitle();
+    return new RepositoryContext(id, name == null ? "" : name);
+  }
+
+  private void contextChanged() {
+    contextGeneration.incrementAndGet();
+    SwingUtilities.invokeLater(() -> {
+      if (!disposed) {
+        sessionId = null;
+        sessionRepositoryId = null;
+        refreshContextLabel();
+        appendSystem("Repo eller workspace har ändrats. Ny session.");
+      }
+    });
+  }
+
+  public void dispose() {
+    disposed = true;
+    store.removeRepositoryStateListener(repositoryListener);
   }
 
   private void sendMessage() {
@@ -97,11 +171,18 @@ public final class JaineChatPanel extends JPanel {
       busy.set(false);
       return;
     }
-    String repoId = JaineConfig.repositoryId();
-    if (repoId.isBlank()) {
-      appendSystem("Fel: jaine.context.repositoryId saknas i config.");
+    long generation = contextGeneration.get();
+    RepositoryContext context = currentRepository();
+    if (context == null || generation != contextGeneration.get()) {
+      refreshContextLabel();
+      appendSystem("Fel: inget aktivt repo med giltigt UUID i 2c8. Meddelandet skickades inte.");
       busy.set(false);
       return;
+    }
+    refreshContextLabel();
+    if (!context.id().equals(sessionRepositoryId)) {
+      sessionId = null;
+      sessionRepositoryId = context.id();
     }
 
     input.setText("");
@@ -112,7 +193,7 @@ public final class JaineChatPanel extends JPanel {
     CompletableFuture.supplyAsync(
             () -> {
               try {
-                return client.chat(message, sid, repoId, JaineConfig.repositoryName());
+                return client.chat(message, sid, context.id(), context.name());
               } catch (Exception ex) {
                 return new AgentClient.ChatResult(
                     0, sid == null ? "" : sid, "", java.util.List.of(), ex.getMessage());
@@ -122,8 +203,19 @@ public final class JaineChatPanel extends JPanel {
             (result, err) ->
                 SwingUtilities.invokeLater(
                     () -> {
+                      if (disposed) {
+                        return;
+                      }
                       setBusyUi(false);
                       busy.set(false);
+                      RepositoryContext current = currentRepository();
+                      if (generation != contextGeneration.get() || current == null || !context.id().equals(current.id())) {
+                        sessionId = null;
+                        sessionRepositoryId = null;
+                        refreshContextLabel();
+                        appendSystem("Repo eller workspace ändrades under förfrågan. Svaret visas inte; skicka frågan igen.");
+                        return;
+                      }
                       if (err != null) {
                         appendSystem("Fel: " + err.getMessage());
                         status.setText("agent: fel");

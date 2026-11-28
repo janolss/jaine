@@ -2,6 +2,7 @@ package se.jaine;
 
 import javax.swing.Icon;
 import javax.swing.JComponent;
+import se.conciliate.extensions.store.MTStore;
 import se.conciliate.extensions.ui.Sidebar;
 import se.conciliate.extensions.ui.SidebarSettings;
 
@@ -10,7 +11,22 @@ public final class JaineSidebar implements Sidebar {
 
   public static final String ID = "se.jaine.sidebar";
 
-  private final JaineChatPanel panel = new JaineChatPanel();
+  private MTStore store;
+  private JaineChatPanel panel;
+
+  public void bindStore(MTStore store) {
+    this.store = store;
+  }
+
+  public void unbindStore(MTStore store) {
+    if (this.store == store) {
+      if (panel != null) {
+        panel.dispose();
+        panel = null;
+      }
+      this.store = null;
+    }
+  }
 
   @Override
   public String getID() {
@@ -39,6 +55,9 @@ public final class JaineSidebar implements Sidebar {
 
   @Override
   public JComponent getContent() {
+    if (panel == null) {
+      panel = new JaineChatPanel(store);
+    }
     return panel;
   }
 
@@ -49,6 +68,9 @@ public final class JaineSidebar implements Sidebar {
 
   @Override
   public void dispose() {
-    // Chat panel has no external resources beyond HTTP client
+    if (panel != null) {
+      panel.dispose();
+      panel = null;
+    }
   }
 }

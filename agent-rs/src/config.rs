@@ -28,6 +28,7 @@ pub struct Config {
     pub ollama_timeout_ms: u64,
     pub use_llm: bool,
     pub max_tool_rounds: usize,
+    pub source_grounded: bool,
 }
 
 fn load_dotenv() -> Result<(), ConfigError> {
@@ -40,6 +41,12 @@ fn load_dotenv() -> Result<(), ConfigError> {
     }
     if exe.starts_with(&manifest_dir) {
         paths.push(manifest_dir.join(".env"));
+    }
+    paths.push(cwd.join("agent/.env"));
+    if exe.starts_with(&manifest_dir)
+        && let Some(root) = manifest_dir.parent()
+    {
+        paths.push(root.join("agent/.env"));
     }
     for path in paths {
         match dotenvy::from_path(&path) {
@@ -99,6 +106,9 @@ fn load_from_env() -> Result<Config, ConfigError> {
         .map(|v| !matches!(v.to_ascii_lowercase().as_str(), "false" | "0" | "no"))
         .unwrap_or(true);
     let max_tool_rounds = parse_usize("MAX_TOOL_ROUNDS", "6")?;
+    let source_grounded = env::var("SOURCE_GROUNDED")
+        .map(|v| !matches!(v.to_ascii_lowercase().as_str(), "false" | "0" | "no"))
+        .unwrap_or(true);
     Ok(Config {
         port,
         agent_token,
@@ -109,6 +119,7 @@ fn load_from_env() -> Result<Config, ConfigError> {
         ollama_timeout_ms,
         use_llm,
         max_tool_rounds,
+        source_grounded,
     })
 }
 
@@ -148,5 +159,6 @@ mod tests {
         assert_eq!(cfg.ollama_timeout_ms, 120_000);
         assert!(cfg.use_llm);
         assert_eq!(cfg.max_tool_rounds, 6);
+        assert!(cfg.source_grounded);
     }
 }

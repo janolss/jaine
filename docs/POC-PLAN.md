@@ -147,7 +147,7 @@ flowchart LR
 |---|---|---|
 | C.1 | Läs öppet repository UUID/namn från Extension Framework | Header visar rätt repo |
 | C.2 | Om modell öppen: skicka `modelId` / titel | Context ifylld |
-| C.3 | Ta bort hårdkodad repoId (fallback kvar om kontext saknas + tydligt fel) | Inget tyst fel-repo |
+| C.3 | Ta bort hårdkodad repoId; stoppa om aktiv kontext saknas | Inget tyst fel-repo |
 
 **DoD Fas C:** Byt workspace → nya anrop använder nya `repositoryId`.
 
@@ -228,8 +228,6 @@ MODELM8_URL=http://127.0.0.1:3028/mcp
 ```
 jaine.agent.baseUrl=http://127.0.0.1:8787
 jaine.agent.token=dev-change-me
-# optional fallback:
-jaine.context.repositoryId=
 ```
 
 ---
