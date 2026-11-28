@@ -16,7 +16,7 @@
 
 ## Relation till modelM8
 
-- modelM8 bor i eget repo (`2c8-mcp-server` / motsv.).  
+- modelM8 bor i eget repo (`modelm8` / motsv.).  
 - JAIne **beror på** en körande modelM8 (≥ 1.4.0 rekommenderat) men innehåller inte MCP-servern.  
 - Plugin skriver inte modeller via Extension Framework `store` i PoC — all modell-I/O via modelM8.
 

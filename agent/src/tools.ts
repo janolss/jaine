@@ -12,12 +12,14 @@ import type { OllamaTool } from "./ollama.js";
  * - “Vad är rollen X ansvarig för?” → describe_role (titleQuery) eller find_symbol_usage
  * - RACI i en modell → get_roles_and_responsibilities
  * - Beskriv process → describe_process
+ * - Granska processmodell → review_process_model
  */
 export const CONSUME_TOOL_NAMES = [
   "list_repositories",
   "find_models",
   "search_symbols",
   "describe_process",
+  "review_process_model",
   "describe_role",
   "find_symbol_usage",
   "get_roles_and_responsibilities",
@@ -100,6 +102,27 @@ export const CONSUME_TOOLS: OllamaTool[] = [
         properties: {
           repositoryId: { type: "string" },
           modelId: { type: "string" },
+        },
+        required: ["repositoryId", "modelId"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "review_process_model",
+      description:
+        "Review a process model for methodology and layout findings. Requires modelId; optionally include detailModelIds for process-map scope checks.",
+      parameters: {
+        type: "object",
+        properties: {
+          repositoryId: { type: "string" },
+          modelId: { type: "string" },
+          detailModelIds: { type: "array", items: { type: "string" } },
+          layoutMode: {
+            type: "string",
+            enum: ["linear", "parallelTracks", "peerRows", "threeBand", "auto"],
+          },
         },
         required: ["repositoryId", "modelId"],
       },

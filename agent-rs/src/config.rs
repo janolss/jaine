@@ -1,0 +1,126 @@
+use std::env;
+use std::path::PathBuf;
+use std::sync::OnceLock;
+
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum ConfigError {
+    #[error("Missing env {0}")]
+    Missing(String),
+    #[error("Invalid value for env {0}")]
+    Invalid(String),
+}
+
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub struct Config {
+    pub port: u16,
+    pub agent_token: String,
+    pub modelm8_url: String,
+    pub mcp_timeout_ms: u64,
+    pub ollama_base_url: String,
+    pub ollama_model: String,
+    pub ollama_timeout_ms: u64,
+    pub use_llm: bool,
+    pub max_tool_rounds: usize,
+}
+
+fn load_dotenv() -> PathBuf {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let env_path = manifest_dir.join(".env");
+    let _ = dotenvy::from_path(&env_path);
+    env_path
+}
+
+fn required(name: &str, fallback: Option<&str>) -> Result<String, ConfigError> {
+    let value = env::var(name).ok().filter(|v| !v.is_empty()).or_else(|| fallback.map(str::to_string));
+    value.ok_or(ConfigError::Missing(name.to_string()))
+}
+
+fn parse_u16(name: &str, fallback: &str) -> Result<u16, ConfigError> {
+    let raw = env::var(name).unwrap_or_else(|_| fallback.to_string());
+    raw.parse().map_err(|_| ConfigError::Invalid(name.to_string()))
+}
+
+fn parse_u64(name: &str, fallback: &str) -> Result<u64, ConfigError> {
+    let raw = env::var(name).unwrap_or_else(|_| fallback.to_string());
+    raw.parse().map_err(|_| ConfigError::Invalid(name.to_string()))
+}
+
+fn parse_usize(name: &str, fallback: &str) -> Result<usize, ConfigError> {
+    let raw = env::var(name).unwrap_or_else(|_| fallback.to_string());
+    raw.parse().map_err(|_| ConfigError::Invalid(name.to_string()))
+}
+
+pub fn load() -> Result<Config, ConfigError> {
+    let _ = load_dotenv();
+    load_from_env()
+}
+
+fn load_from_env() -> Result<Config, ConfigError> {
+    let port = parse_u16("PORT", "8787")?;
+    let agent_token = required("AGENT_TOKEN", Some("dev-change-me"))?;
+    let modelm8_url = required("MODELM8_URL", Some("http://127.0.0.1:3028/mcp"))?;
+    let mcp_timeout_ms = parse_u64("MODELM8_TIMEOUT_MS", "60000")?;
+    let ollama_base_url = env::var("OLLAMA_BASE_URL")
+        .unwrap_or_else(|_| "http://localhost:11434".to_string())
+        .trim_end_matches('/')
+        .to_string();
+    let ollama_model = env::var("OLLAMA_MODEL").unwrap_or_else(|_| "gemma4:12b-mlx".to_string());
+    let ollama_timeout_ms = parse_u64("OLLAMA_TIMEOUT_MS", "120000")?;
+    let use_llm = env::var("USE_LLM")
+        .map(|v| !matches!(v.to_ascii_lowercase().as_str(), "false" | "0" | "no"))
+        .unwrap_or(true);
+    let max_tool_rounds = parse_usize("MAX_TOOL_ROUNDS", "6")?;
+    Ok(Config {
+        port,
+        agent_token,
+        modelm8_url,
+        mcp_timeout_ms,
+        ollama_base_url,
+        ollama_model,
+        ollama_timeout_ms,
+        use_llm,
+        max_tool_rounds,
+    })
+}
+
+#[allow(dead_code)]
+static CONFIG: OnceLock<Config> = OnceLock::new();
+
+#[allow(dead_code)]
+pub fn get() -> &'static Config {
+    CONFIG.get_or_init(|| load().expect("jaine-agent: config failed"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+
+    #[test]
+    fn defaults_when_env_absent() {
+        const CHILD: &str = "JAINE_CONFIG_DEFAULTS_TEST";
+        if env::var_os(CHILD).is_none() {
+            let status = Command::new(env::current_exe().unwrap())
+                .args(["--exact", "config::tests::defaults_when_env_absent"])
+                .env_clear()
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let cfg = load_from_env().unwrap();
+        assert_eq!(cfg.port, 8787);
+        assert_eq!(cfg.agent_token, "dev-change-me");
+        assert_eq!(cfg.modelm8_url, "http://127.0.0.1:3028/mcp");
+        assert_eq!(cfg.mcp_timeout_ms, 60_000);
+        assert_eq!(cfg.ollama_base_url, "http://localhost:11434");
+        assert_eq!(cfg.ollama_model, "gemma4:12b-mlx");
+        assert_eq!(cfg.ollama_timeout_ms, 120_000);
+        assert!(cfg.use_llm);
+        assert_eq!(cfg.max_tool_rounds, 6);
+    }
+}

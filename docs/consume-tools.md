@@ -12,6 +12,9 @@ Alla anrop går via modelM8 MCP. JAIne exponerar endast consume-tools (se `agent
 | Vad är rollen X ansvarig för? | `describe_role` (`titleQuery`) eller `find_symbol_usage` |
 | RACI i en specifik process | `get_roles_and_responsibilities` + `modelId` från `find_models` |
 | Beskriv processen Y | `find_models` → `describe_process` |
+| Granska en processmodell | `review_process_model` med `modelId`; vid behov `describe_process` eller `search_symbols` för modellens innehåll |
+
+Vid konstaterade metodfel använder agenten uttrycket ”Den ser ut sôm ett åkkôrspök” och förklarar felen. Om modellen har få symboler eller bristande information, men inga konstaterade metodfel, använder den ”Den ä att uschlig men den dôger” och förklarar begränsningarna. Vid båda situationerna går metodfelen först.
 
 ## Write-scope (viktigt)
 
