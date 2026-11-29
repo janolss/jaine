@@ -1,0 +1,210 @@
+use std::path::Path;
+
+struct Report {
+    ok: bool,
+}
+
+impl Report {
+    fn check(&mut self, passed: bool, success: &str, failure: &str) {
+        if passed {
+            println!("OK {success}");
+        } else {
+            println!("FAIL {failure}");
+            self.ok = false;
+        }
+    }
+
+    fn warn(&self, message: &str) {
+        println!("WARN {message}");
+    }
+}
+
+fn safe_url(value: &str) -> bool {
+    reqwest::Url::parse(value).is_ok_and(|url| {
+        matches!(url.scheme(), "http" | "https")
+            && url.host_str().is_some()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none()
+    })
+}
+
+fn executable_file(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|metadata| {
+        if !metadata.is_file() {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            metadata.permissions().mode() & 0o111 != 0
+        }
+        #[cfg(not(unix))]
+        {
+            true
+        }
+    })
+}
+
+fn inspect_config_file(report: &Report, executable: &Path) {
+    let Ok(cwd) = std::env::current_dir() else {
+        return;
+    };
+    let user_config = crate::paths::user_directories().config;
+    let paths = crate::config::dotenv_paths(
+        &cwd,
+        executable,
+        Path::new(env!("CARGO_MANIFEST_DIR")),
+        user_config.as_deref(),
+    );
+    for path in paths {
+        match std::fs::symlink_metadata(&path) {
+            Ok(metadata) => {
+                if metadata.file_type().is_symlink()
+                    && std::fs::metadata(&path)
+                        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+                {
+                    continue;
+                }
+                if metadata.file_type().is_symlink() {
+                    report.warn("selected .env is a symlink; ensure its target is trusted");
+                }
+                #[cfg(unix)]
+                if let Ok(target) = std::fs::metadata(&path) {
+                    use std::os::unix::fs::PermissionsExt;
+                    if target.permissions().mode() & 0o077 != 0 {
+                        report.warn("selected .env is accessible to group or others; restrict its permissions");
+                    }
+                }
+                return;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return,
+        }
+    }
+    report.warn("no .env found; environment variables and defaults are used");
+}
+
+pub fn run() -> bool {
+    let mut report = Report { ok: true };
+    let executable = match std::env::current_exe() {
+        Ok(path) => path,
+        Err(_) => {
+            println!("FAIL cannot locate agent executable");
+            return false;
+        }
+    };
+    inspect_config_file(&report, &executable);
+    let config = match crate::config::load() {
+        Ok(config) => {
+            println!("OK agent configuration parsed");
+            config
+        }
+        Err(error) => {
+            // Paths, dotenv contents and manifest errors can contain secrets.
+            match error {
+                crate::config::ConfigError::Missing(name)
+                | crate::config::ConfigError::Invalid(name) => {
+                    println!("FAIL invalid or missing agent setting: {name}");
+                }
+                crate::config::ConfigError::Dotenv { .. } => {
+                    println!(
+                        "FAIL selected .env is unreadable or invalid; check its syntax and permissions"
+                    );
+                }
+                crate::config::ConfigError::Location(_) => {
+                    println!("FAIL cannot locate agent configuration");
+                }
+                _ => {
+                    println!(
+                        "FAIL cannot locate bundled modelM8 launcher; check the distribution layout"
+                    );
+                }
+            }
+            return false;
+        }
+    };
+
+    match crate::config::persist_sessions_enabled() {
+        Ok(false) => println!("OK persistent sessions disabled"),
+        Ok(true) => {
+            println!("OK persistent session setting accepted");
+            report.warn(
+                "persistent sessions enabled; storage opening and permissions were not verified",
+            );
+        }
+        Err(()) => report.check(
+            false,
+            "",
+            "invalid JAINE_PERSIST_SESSIONS; expected true or false",
+        ),
+    }
+    report.check(
+        !config.agent_token.trim().is_empty() && config.agent_token.trim() != "dev-change-me",
+        "agent token is configured",
+        "AGENT_TOKEN is empty or the development default; set a private token",
+    );
+    if config.use_llm {
+        report.check(
+            safe_url(&config.ollama_base_url) && !config.ollama_model.trim().is_empty(),
+            "Ollama URL and model are configured",
+            "check OLLAMA_BASE_URL and OLLAMA_MODEL; URL must be HTTP(S) without credentials, query or fragment",
+        );
+    } else {
+        println!("OK LLM disabled; Ollama settings not checked");
+    }
+
+    match &config.modelm8_command {
+        None => {
+            report.check(
+                safe_url(&config.modelm8_url),
+                "modelM8 HTTP URL is configured",
+                "check MODELM8_URL; use HTTP(S) without credentials, query or fragment",
+            );
+        }
+        Some(command) => {
+            report.check(
+                executable_file(command),
+                "modelM8 launcher is a regular executable file",
+                "modelM8 launcher is missing, not a regular file or not executable",
+            );
+            report.check(
+                crate::compatibility::validate_bundled(command, &executable).is_ok(),
+                "modelM8 compatibility check passed or external launcher selected",
+                "bundled modelM8 manifest missing, invalid or incompatible",
+            );
+            let is_bundled = crate::compatibility::bundled_paths(&executable)
+                .ok()
+                .and_then(|(root, bundled)| {
+                    let same = command == &bundled
+                        || std::fs::canonicalize(command)
+                            .ok()
+                            .zip(std::fs::canonicalize(&bundled).ok())
+                            .is_some_and(|(a, b)| a == b);
+                    same.then_some(root)
+                });
+            if let Some(root) = is_bundled {
+                report.check(
+                    executable_file(&root.join("modelm8/runtime/node")),
+                    "bundled Node runtime is a regular executable file",
+                    "bundled Node runtime is missing, not a regular file or not executable",
+                );
+                report.check(
+                    std::env::var("TWO_C8_BASE_URL").is_ok_and(|value| safe_url(value.trim())),
+                    "2c8 backend URL is configured",
+                    "check TWO_C8_BASE_URL; use HTTP(S) without credentials, query or fragment",
+                );
+                report.check(
+                    std::env::var("TWO_C8_API_KEY").is_ok_and(|value| !value.trim().is_empty()),
+                    "2c8 API key is configured",
+                    "TWO_C8_API_KEY is missing or empty",
+                );
+            } else {
+                report.warn("external launcher configuration and dependencies were not inspected");
+            }
+        }
+    }
+    println!("INFO offline checks only; no service, authentication or runtime was tested");
+    report.ok
+}
