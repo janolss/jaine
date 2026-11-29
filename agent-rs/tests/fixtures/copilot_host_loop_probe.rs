@@ -193,7 +193,7 @@ async fn experimental_grounded_web_flow_uses_modelm8_and_fails_closed() {
     config.copilot = Some(copilot.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
-    let app = crate::router(config);
+    let app = crate::router(config.clone());
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let response = client
         .post(format!("{base}/v1/copilot/sessions"))
@@ -202,7 +202,7 @@ async fn experimental_grounded_web_flow_uses_modelm8_and_fails_closed() {
         .send()
         .await
         .unwrap();
-    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    assert_eq!(response.status(), reqwest::StatusCode::CREATED);
     let session: Value = response.json().await.unwrap();
     assert_eq!(session["provider"], "copilot-2c8-grounded");
     let id = session["sessionId"].as_str().unwrap();
@@ -215,6 +215,7 @@ async fn experimental_grounded_web_flow_uses_modelm8_and_fails_closed() {
         ("synthetic forbidden plan", "copilot-2c8-grounded", false),
         ("synthetic malformed plan", "copilot-2c8-grounded", false),
         ("synthetic-token", "copilot-2c8-grounded", false),
+        ("agent-secret", "copilot-2c8-grounded", false),
         ("synthetic list", "copilot-chat-only", false),
     ] {
         let response = client
@@ -237,6 +238,25 @@ async fn experimental_grounded_web_flow_uses_modelm8_and_fails_closed() {
         }
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
+    let mut gated_config = config;
+    gated_config.modelm8_process = Some(Arc::new(crate::mcp::StdioManager::pending_web_key()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gated_base = format!("http://{}", listener.local_addr().unwrap());
+    let gated_server = tokio::spawn(async move {
+        axum::serve(listener, crate::router(gated_config))
+            .await
+            .unwrap()
+    });
+    let response = client
+        .post(format!("{gated_base}/v1/chat"))
+        .bearer_auth("agent-secret")
+        .json(&send("synthetic list", "copilot-2c8-grounded"))
+        .send()
+        .await
+        .unwrap();
+    assert!(!response.status().is_success());
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    gated_server.abort();
     let receipt: Value =
         serde_json::from_slice(&std::fs::read(copilot.state.join("receipt.json")).unwrap())
             .unwrap();

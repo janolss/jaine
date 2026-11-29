@@ -491,7 +491,7 @@ async fn serve_model(listener: TcpListener) -> Result<(), &'static str> {
                     .send()
                     .await
                     .unwrap();
-                assert_eq!(create.status(), reqwest::StatusCode::OK);
+                assert_eq!(create.status(), reqwest::StatusCode::CREATED);
                 let created: serde_json::Value = create.json().await.unwrap();
                 let id = created["sessionId"].as_str().unwrap().to_string();
                 assert_eq!(created["provider"], "copilot-2c8-grounded");
