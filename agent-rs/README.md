@@ -974,8 +974,13 @@ Lokal syntetisk runtime testar API, sessionsisolering, timeout och rensning utan
 tokens. Ett fokuserat offlineprov kontrollerar avbruten chattuppgift och normalt
 avslut med en syntetisk PAT-markör och hjälpprocess i den skapade processgruppen:
 `cargo test --locked --offline --bin jaine-agent runtime_worker_abort_and_normal_completion_clean_group_and_state`.
-Det använder bara den syntetiska CLI-fixturen, inte verklig autentisering; kör det
-efter byggsamordning. Ett separat ignorerat test kör dessutom denna chattväg med CLI 1.0.117,
+Panikkanten har ett separat prov:
+`cargo test --locked --offline --bin jaine-agent panicking_fixture_and_cancelled_worker_signal_group_only_once`.
+Testens säkerhetsstädning och runtime-skyddet delar en testlokal engångsmarkering,
+så högst ett av dem skickar signalen även om ett test panikar. Ett misslyckat
+signalförsök görs inte om automatiskt; då krävs manuell kontroll. Proven använder
+bara den syntetiska CLI-fixturen, inte verklig autentisering; kör dem efter
+byggsamordning. Ett separat ignorerat test kör dessutom denna chattväg med CLI 1.0.117,
 lokal syntetisk BYOK-modell och macOS-sandbox som nekar annan nätverkstrafik.
 Testet använder ett testendast provider-val och ingen autentisering, alltså inte
 produktionslägets GitHub-anslutning. För reproduktion: ladda ner det officiella

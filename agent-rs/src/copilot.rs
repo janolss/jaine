@@ -34,6 +34,23 @@ pub struct Config {
 struct TestObserver {
     pid: std::sync::atomic::AtomicU32,
     session_create_failed: std::sync::atomic::AtomicBool,
+    // An observer belongs to one runtime process group in a test.
+    group_claimed: std::sync::atomic::AtomicBool,
+    group_signals: std::sync::atomic::AtomicUsize,
+}
+
+#[cfg(test)]
+impl TestObserver {
+    fn claim_group_signal(&self) -> bool {
+        !self
+            .group_claimed
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn record_group_signal(&self) {
+        self.group_signals
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 impl std::fmt::Debug for Config {
@@ -322,15 +339,26 @@ impl Drop for RuntimeDirectory {
 }
 
 #[cfg(unix)]
-struct RuntimeGroup(Option<libc::pid_t>);
+struct RuntimeGroup {
+    pid: Option<libc::pid_t>,
+    #[cfg(test)]
+    observer: Option<std::sync::Arc<TestObserver>>,
+}
 
 #[cfg(unix)]
 impl RuntimeGroup {
     fn terminate(&mut self) -> Result<(), ()> {
         // Never signal the same numeric process group again after an awaited reap.
-        let Some(pid) = self.0.take() else {
+        let Some(pid) = self.pid.take() else {
             return Ok(());
         };
+        #[cfg(test)]
+        if let Some(observer) = &self.observer {
+            if !observer.claim_group_signal() {
+                return Ok(());
+            }
+            observer.record_group_signal();
+        }
         if unsafe { libc::kill(-pid, libc::SIGKILL) } == 0
             || std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
         {
@@ -438,12 +466,16 @@ async fn run_in_dir(
     command.process_group(0);
     let mut child = command.spawn().map_err(|_| "Copilot runtime unavailable")?;
     #[cfg(unix)]
-    let mut group = RuntimeGroup(Some(
-        child
-            .id()
-            .and_then(|pid| libc::pid_t::try_from(pid).ok())
-            .ok_or("Copilot runtime unavailable")?,
-    ));
+    let mut group = RuntimeGroup {
+        pid: Some(
+            child
+                .id()
+                .and_then(|pid| libc::pid_t::try_from(pid).ok())
+                .ok_or("Copilot runtime unavailable")?,
+        ),
+        #[cfg(test)]
+        observer: config.observer.clone(),
+    };
     #[cfg(test)]
     if let Some(observer) = &config.observer
         && let Some(pid) = child.id()
