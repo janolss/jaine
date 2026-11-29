@@ -66,6 +66,22 @@ läggs inte till i chatten och kan inte ändras här. Sidorna är inte
 ögonblicksbilder. Försenade svar kastas vid byte av token, repo, session eller
 artefakt-/revisionsval. Delad agenttoken ger inte fleranvändarisolering.
 
+Projektets befintliga källor kan uttryckligen listas, 100 ID:n per sida och
+högst 5 000 per bläddring, och en listad källa kan läsas separat. Ingen import,
+skrivning eller överföring till chatten sker. Källans projekt-ID, käll-ID,
+UTF-8-storlek (högst 1 MiB) och SHA-256 kontrolleras innan texten visas;
+checksumma är inte autentisering. Projektkopplingen kontrolleras före varje
+hämtning men kan ändras därefter; externa ändringar upptäcks vid nästa hämtning.
+Sidorna är inte ögonblicksbilder. Försenade svar kastas vid byte av token,
+repo, session, projekt eller källval. Äldre agenter utan käll-API ger fel utan
+fallback. API:ets lagringsläsning kan återhämta avbrutna lokala filer och
+källistning läser igenom alla projektets källor under lås, även utanför sidan.
+Delad agenttoken ger inte fleranvändarisolering.
+
+När en Copilot-chatt startas rensas projekt-, artefakt- och källvisning samt
+deras innehåll; dessa kontroller är spärrade i Copilot-sessionen. Lokalt
+projektskapande är fortfarande separat och kopplar inte projektet till chatten.
+
 Sessionshistorik kan listas för det angivna repot, 100 sessioner per sida och
 högst 5 000 per bläddring, eller hämtas med ett manuellt sessions-ID. Agenten
 kontrollerar repobindningen; äldre obundna sessioner kan inte läsas. Historiken
@@ -73,7 +89,7 @@ visas separat och återöppnar inte sessionen eller lägger till turer i chatten
 Listan är inte en ögonblicksbild, och försenade svar kastas vid byte av token
 eller repo. Delad agenttoken ger inte fleranvändarisolering.
 
-Funktionen är ännu inte full pluginparitet: källor och konfiguration av
+Funktionen är ännu inte full pluginparitet: källimport och webbkonfiguration av
 Copilot och 2c8-nyckel saknas.
 Inga modelländringar tillåts utöver agentens befintliga verktygspolicy.
 
@@ -753,7 +769,9 @@ Detta första stöd kräver `USE_LLM=true`, hanterar en modell åt gången och a
 Detta experimentella läge skickar användarens text och denna Copilot-sessions egna tidigare
 meddelanden till GitHub. Det har inga 2c8-verktyg, källor eller projektsammanhang och kan inte
 besvara frågor utifrån 2c8-data. Välj **Ny Copilot-chatt (opt-in)** i den inbyggda vyn; en
-ny session skapas och den gamla konversationen rensas. För Ollama, välj **Ny session**.
+ny session skapas och den gamla konversationen samt projekt-, artefakt- och källvisningen
+rensas. Ingen projektkoppling eller källvisning är tillgänglig i Copilot-sessionen.
+För Ollama, välj **Ny session**.
 Även i Copilot-läget kräver nuvarande API ett repository-UUID för lokal sessionsbindning.
 
 Serveroperatören måste uttryckligen konfigurera alla följande värden:

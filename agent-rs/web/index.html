@@ -57,6 +57,16 @@
       <pre id="artifact-content" aria-live="polite"></pre>
       <p>Visningen är endast läsning och lägger inte innehållet till i chatten.</p>
     </section>
+    <section aria-label="Projektkällor">
+      <button id="load-sources" type="button" disabled>Hämta källor</button>
+      <label for="sources">Projektets käll-ID</label>
+      <select id="sources" disabled></select>
+      <button id="more-sources" type="button" disabled>Nästa källsida</button>
+      <button id="view-source" type="button" disabled>Visa vald källa</button>
+      <p id="source-status" role="status"></p>
+      <pre id="source-content" aria-live="polite"></pre>
+      <p>Endast läsning: ingen import och inget innehåll läggs till i chatten.</p>
+    </section>
     <section aria-label="Sessionshistorik">
       <button id="load-sessions" type="button" disabled>Hämta sessioner</button>
       <label for="sessions">Tidigare sessioner i detta repository</label>
@@ -76,7 +86,7 @@
       <button id="send" type="submit">Skicka</button>
     </form>
     <p id="status" role="status"></p>
-    <p>Källor och konfiguration av Copilot och 2c8 är ännu inte tillgängliga här.</p>
+    <p>Import av källor och webbkonfiguration av Copilot och 2c8 är ännu inte tillgängliga här.</p>
   </main>
 </body>
 </html>
