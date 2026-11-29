@@ -424,9 +424,9 @@ Detta första stöd kräver `USE_LLM=true`, hanterar en modell åt gången och a
   och övriga fel. Ollama mappar avkodningsfel och strikt ogiltig modellista till ogiltigt
   svar; HTTP-felstatus och övriga transportfel räknas som övriga fel. Doctor använder
   klassificeringen men behåller sina tidigare meddelanden. Den ändrar inte providertrait,
-  Agent API, retry eller avbrott och utgör inte ett komplett felkontrakt. De ursprungliga
-  felen finns kvar för bakåtkompatibilitet; befintlig feltext i chat/health och startloggning
-  kan innehålla URL-information och är inte en säker plats för URL-hemligheter.
+  Agent API, retry eller avbrott och utgör inte ett komplett   felkontrakt. Ollama-transportfel i chat och health innehåller inte URL:en. För HTTP-fel
+  från `/api/chat` visas status men inte serverns svarskropp. Startloggen visar inte
+  Ollama-URL:en; andra konfigurationsvärden och loggar kan fortfarande innehålla känslig information.
 - `GET /health` → `{"ok": true, ...}`
 - `GET /v1/providers` kräver Bearer `AGENT_TOKEN` och returnerar `Cache-Control: no-store`.
   Svaret innehåller bara Ollama, exempelvis:
