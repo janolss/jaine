@@ -27,6 +27,12 @@
       <p id="model-status" role="status"></p>
     </section>
     <section aria-label="Projektval">
+      <label for="project-name">Namn på nytt lokalt projekt</label>
+      <input id="project-name" type="text" autocomplete="off">
+      <button id="create-project" type="button" disabled>Skapa projekt</button>
+      <button id="abandon-project" type="button" disabled>Överge försök</button>
+      <p id="creation-status" role="status"></p>
+      <p>Skapande kopplar inte projektet till en session eller 2c8.</p>
       <p id="current-project">Aktuellt projekt: okänt</p>
       <button id="load-projects" type="button" disabled>Hämta projekt</button>
       <label for="projects">Lokala projekt</label>
@@ -70,7 +76,7 @@
       <button id="send" type="submit">Skicka</button>
     </form>
     <p id="status" role="status"></p>
-    <p>Projektskapande, källor och konfiguration av Copilot och 2c8 är ännu inte tillgängliga här.</p>
+    <p>Källor och konfiguration av Copilot och 2c8 är ännu inte tillgängliga här.</p>
   </main>
 </body>
 </html>

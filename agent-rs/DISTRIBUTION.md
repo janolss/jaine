@@ -85,7 +85,7 @@ porten till konfigurationen). Ange den hemliga agenttoken och ett repository-UUI
 Utvecklingstoken `dev-change-me` avvisas av webbgränssnittet. Gränssnittet kräver
 ingen separat tjänst. Efter första lyckade chattmeddelandet kan användaren
 hämta och välja Ollama-modell för sessionen. Gränssnittet är ännu inte
-likvärdigt med pluginet: projektskapande, källor och inställningar för Copilot och
+likvärdigt med pluginet: källor och inställningar för Copilot och
 2c8-nyckel saknas. Agentens befintliga
 skrivpolicy gäller. Token och visad chatt sparas inte av vyn i webbläsarlagring;
 skydda agenttoken och tänk på att en redan skickad begäran kan slutföras även om

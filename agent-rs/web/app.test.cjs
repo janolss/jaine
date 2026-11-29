@@ -28,11 +28,13 @@ function setup(fetch) {
       "load-models", "models", "select-model", "current-model", "model-status", "new-copilot"]
       .concat(["load-sessions", "sessions", "more-sessions", "view-history", "history-status", "history", "history-id"])
       .concat(["load-projects", "projects", "more-projects", "select-project", "current-project", "project-status"])
+      .concat(["project-name", "create-project", "abandon-project", "creation-status"])
       .concat(["load-artifacts", "artifacts", "more-artifacts", "view-artifact", "artifact-status", "artifact-content"])
       .concat(["load-revisions", "revisions", "more-revisions", "view-revision"])
       .map(id => [id, new Element()])
   );
   const window = new Element();
+  window.confirm = () => true;
   const context = {
     document: {
       getElementById: id => elements[id],
@@ -44,6 +46,8 @@ function setup(fetch) {
     TextDecoder,
     TextEncoder,
     AbortController,
+    setTimeout,
+    clearTimeout,
     fetch,
   };
   vm.runInNewContext(source, context);
@@ -96,6 +100,179 @@ test("Copilot opt-in starts a fresh separate session before sending", async () =
   assert.equal(elements.conversation.children[1].textContent, "JAIne: synthetic answer");
   assert.equal(elements["load-projects"].disabled, true);
   assert.equal(elements["load-artifacts"].disabled, true);
+});
+
+test("local project creation stays separate from a Copilot conversation", async () => {
+  const calls = [];
+  const sessionId = randomUUID();
+  const projectId = randomUUID();
+  const { elements } = setup(async (url, options) => {
+    calls.push({ url, body: options.body ? JSON.parse(options.body) : null });
+    if (url === "/v1/capabilities") return jsonResponse({ version: 1, projectCreation: { idempotencyKey: true } });
+    if (url === "/v1/projects") return {
+      ...jsonResponse({ version: 1, id: projectId, definition: { name: "private project", description: "" } }), status: 201,
+    };
+    if (url === "/v1/copilot/sessions") return jsonResponse({ sessionId, provider: "copilot-chat-only", model: "synthetic" });
+    return jsonResponse({ sessionId, reply: "synthetic answer", error: null });
+  });
+  elements["project-name"].value = "private project";
+  await elements["create-project"].emit("click");
+  await elements["new-copilot"].emit("click");
+  elements.message.value = "hello";
+  await elements["chat-form"].emit("submit");
+  assert.deepEqual(calls.map(call => call.url), ["/v1/capabilities", "/v1/projects", "/v1/copilot/sessions", "/v1/chat"]);
+  assert.deepEqual(calls[2].body, { repositoryId: repo });
+  assert.deepEqual(calls[3].body, { sessionId, message: "hello", context: { repositoryId: repo } });
+  assert.equal(elements["load-projects"].disabled, true);
+  assert.equal(elements["select-project"].disabled, true);
+});
+
+test("project creation is explicit, capability-gated and independent of a session", async () => {
+  const calls = [];
+  const projectId = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+  const { elements } = setup(async (url, options) => {
+    calls.push({ url, options });
+    if (url === "/v1/capabilities") return jsonResponse({ version: 1, projectCreation: { idempotencyKey: true } });
+    return { ...jsonResponse({ version: 1, id: projectId, definition: { name: "<projekt>", description: "" } }), status: 201 };
+  });
+  elements["project-name"].value = "<projekt>";
+  assert.equal(calls.length, 0);
+  await elements["create-project"].emit("click");
+  assert.deepEqual(calls.map(call => call.url), ["/v1/capabilities", "/v1/projects"]);
+  assert.equal(calls[1].options.headers.Authorization, "Bearer secret");
+  assert.match(calls[1].options.headers["Idempotency-Key"], /^[0-9a-f-]{36}$/);
+  assert.deepEqual(JSON.parse(calls[1].options.body), { name: "<projekt>", description: "" });
+  assert.match(elements["creation-status"].textContent, /<projekt>/);
+  assert.match(elements["creation-status"].textContent, /Ingen session/);
+});
+
+test("missing capability and invalid names never send a project", async () => {
+  const calls = [];
+  const { elements } = setup(async url => {
+    calls.push(url);
+    return jsonResponse({ version: 1, projectCreation: { idempotencyKey: false } });
+  });
+  for (const name of [" ", "å".repeat(129), "\ud800"]) {
+    elements["project-name"].value = name;
+    await elements["create-project"].emit("click");
+    assert.match(elements["creation-status"].textContent, /Projektnamnet/);
+  }
+  assert.deepEqual(calls, []);
+  elements["project-name"].value = "test";
+  await elements["create-project"].emit("click");
+  assert.deepEqual(calls, ["/v1/capabilities"]);
+  assert.match(elements["creation-status"].textContent, /inget projekt skickades/i);
+});
+
+test("uncertain project outcomes retry only with the same key and payload", async () => {
+  const posts = [];
+  let preflights = 0;
+  const { elements } = setup(async (url, options) => {
+    if (url === "/v1/capabilities") {
+      preflights++;
+      if (preflights === 2) throw new Error("secret");
+      return jsonResponse({ version: 1, projectCreation: { idempotencyKey: true } });
+    }
+    posts.push(options);
+    if (posts.length === 1) throw new Error("lost");
+    return { ...jsonResponse({ version: 1, id: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+      definition: { name: "test", description: "" } }), status: 201 };
+  });
+  elements["project-name"].value = "test";
+  await elements["create-project"].emit("click");
+  assert.match(elements["creation-status"].textContent, /okänt/);
+  await elements["create-project"].emit("click");
+  assert.equal(posts.length, 1);
+  assert.match(elements["creation-status"].textContent, /okänt/);
+  await elements["create-project"].emit("click");
+  assert.equal(posts.length, 2);
+  assert.equal(posts[0].headers["Idempotency-Key"], posts[1].headers["Idempotency-Key"]);
+  assert.equal(posts[0].body, posts[1].body);
+  assert.match(elements["creation-status"].textContent, /skapat/);
+});
+
+test("stale preflight cannot send with a new token or repository", async () => {
+  let resolve;
+  const calls = [];
+  const { elements } = setup((url, options) => {
+    calls.push({ url, options });
+    return new Promise(r => { resolve = r; });
+  });
+  elements["project-name"].value = "test";
+  const wait = elements["create-project"].emit("click");
+  elements.token.value = "new-secret";
+  elements.token.emit("input");
+  resolve(jsonResponse({ version: 1, projectCreation: { idempotencyKey: true } }));
+  await wait;
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].options.signal.aborted, true);
+  assert.equal(elements["creation-status"].textContent, "");
+});
+
+test("late project success cannot leak into new context and requires explicit abandonment", async () => {
+  let resolve;
+  const calls = [];
+  const { elements, context } = setup(async (url, options) => {
+    calls.push({ url, options });
+    if (url === "/v1/capabilities") return jsonResponse({ version: 1, projectCreation: { idempotencyKey: true } });
+    return new Promise(r => { resolve = r; });
+  });
+  elements["project-name"].value = "old";
+  const wait = elements["create-project"].emit("click");
+  while (!resolve) await Promise.resolve();
+  elements.repository.value = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
+  elements.repository.emit("input");
+  resolve({ ...jsonResponse({ version: 1, id: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+    definition: { name: "old", description: "" } }), status: 201 });
+  await wait;
+  assert.match(elements["creation-status"].textContent, /okänt/);
+  assert.doesNotMatch(elements["creation-status"].textContent, /old/);
+  await elements["create-project"].emit("click");
+  assert.equal(calls.length, 2);
+  context.window.confirm = () => false;
+  elements["abandon-project"].emit("click");
+  assert.equal(elements["create-project"].disabled, true);
+  context.window.confirm = () => true;
+  elements["abandon-project"].emit("click");
+  assert.equal(elements["create-project"].disabled, false);
+  assert.match(elements["creation-status"].textContent, /dubblett/);
+});
+
+test("invalid success or error after an uncertain attempt cannot discard its key", async () => {
+  let posts = 0;
+  const keys = [];
+  const { elements } = setup(async (url, options) => {
+    if (url === "/v1/capabilities") return jsonResponse({ version: 1, projectCreation: { idempotencyKey: true } });
+    keys.push(options.headers["Idempotency-Key"]);
+    posts++;
+    if (posts === 1) return { ...jsonResponse({ version: 1, id: "bad" }), status: 201 };
+    return { ok: false, status: 409 };
+  });
+  elements["project-name"].value = "test";
+  await elements["create-project"].emit("click");
+  await elements["create-project"].emit("click");
+  assert.equal(keys[0], keys[1]);
+  assert.match(elements["creation-status"].textContent, /tidigare utfall.*okänt/);
+  assert.equal(elements["abandon-project"].disabled, false);
+});
+
+test("starting a first chat locks a previously uncertain project attempt", async () => {
+  const calls = [];
+  const { elements } = setup(async (url, options) => {
+    calls.push(url);
+    if (url === "/v1/capabilities") return jsonResponse({ version: 1, projectCreation: { idempotencyKey: true } });
+    if (url === "/v1/projects") throw new Error("lost");
+    const body = JSON.parse(options.body);
+    return jsonResponse({ sessionId: body.sessionId, reply: "Svar", error: null });
+  });
+  elements["project-name"].value = "test";
+  await elements["create-project"].emit("click");
+  elements.message.value = "Hej";
+  await elements["chat-form"].emit("submit");
+  assert.equal(elements["create-project"].disabled, true);
+  assert.match(elements["creation-status"].textContent, /Sessionen har ändrats/);
+  await elements["create-project"].emit("click");
+  assert.deepEqual(calls, ["/v1/capabilities", "/v1/projects", "/v1/chat"]);
 });
 
 test("chat sends only to the same-origin agent and renders untrusted text as text", async () => {
