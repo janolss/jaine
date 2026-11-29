@@ -15,7 +15,7 @@ impl Fixture {
         fs::create_dir_all(root.join("bin")).unwrap();
         fs::create_dir_all(root.join("work")).unwrap();
         let agent = root.join(format!("bin/jaine-agent{}", std::env::consts::EXE_SUFFIX));
-        fs::copy(env!("CARGO_BIN_EXE_jaine-agent"), &agent).unwrap();
+        fs::hard_link(env!("CARGO_BIN_EXE_jaine-agent"), &agent).unwrap();
         Self { root, agent }
     }
 
