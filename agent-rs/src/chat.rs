@@ -486,7 +486,7 @@ async fn handle_chat_rule_based(
     }
 }
 
-pub async fn handle_chat(config: &Config, req: &ChatRequest) -> ChatResponse {
+pub async fn handle_chat(config: &Config, req: &ChatRequest, pat: Option<&str>) -> ChatResponse {
     if let Err(e) = req.validate() {
         return ChatResponse {
             session_id: req.session_id.clone().unwrap_or_default(),
@@ -541,8 +541,15 @@ pub async fn handle_chat(config: &Config, req: &ChatRequest) -> ChatResponse {
                     error: Some("Copilot chat is not enabled".into()),
                 };
             };
-            if !crate::sessions::copilot_config_matches(&session_id, copilot.identity())
-                .unwrap_or(false)
+            let binding = match pat {
+                Some(pat) => crate::sessions::CopilotBinding::Pat(
+                    copilot.identity(),
+                    crate::copilot::pat_fingerprint(copilot.identity(), pat),
+                ),
+                None => crate::sessions::CopilotBinding::Server(copilot.identity()),
+            };
+            if (pat.is_none() && !copilot.has_server_token())
+                || !crate::sessions::copilot_config_matches(&session_id, &binding).unwrap_or(false)
             {
                 return ChatResponse {
                     session_id,
@@ -555,11 +562,12 @@ pub async fn handle_chat(config: &Config, req: &ChatRequest) -> ChatResponse {
             }
             let id = session_id.clone();
             let message = req.message.clone();
-            let result = tokio::spawn(async move {
-                crate::copilot::chat(copilot.with_model(&selection.model), id, message, _lease)
-                    .await
-            })
-            .await;
+            let copilot = copilot.with_model_and_pat(&selection.model, pat);
+            let result =
+                tokio::spawn(
+                    async move { crate::copilot::chat(copilot, id, message, _lease).await },
+                )
+                .await;
             return match result {
                 Ok(Ok(reply)) => ChatResponse {
                     session_id,

@@ -106,7 +106,7 @@ visas separat och återöppnar inte sessionen eller lägger till turer i chatten
 Listan är inte en ögonblicksbild, och försenade svar kastas vid byte av token
 eller repo. Delad agenttoken ger inte fleranvändarisolering.
 
-Funktionen är ännu inte full pluginparitet: Copilot-inloggning och
+Funktionen är ännu inte full pluginparitet: interaktiv Copilot-inloggning och
 konfiguration av 2c8-nyckel saknas.
 Inga modelländringar tillåts utöver agentens befintliga verktygspolicy.
 
@@ -803,6 +803,10 @@ Detta första stöd kräver `USE_LLM=true`, hanterar en modell åt gången och a
 
 ## Copilot: separat textchatt (opt-in)
 
+> PAT-flödet i denna arbetskopia är en overifierad prototyp. Använd inga riktiga
+> uppgifter innan integrationen, faktisk autentisering och CLI:ns hantering av state
+> verifierats i en isolerad miljö.
+
 Detta experimentella läge skickar användarens text och denna Copilot-sessions egna tidigare
 meddelanden till GitHub. Det har inga 2c8-verktyg, källor eller projektsammanhang och kan inte
 besvara frågor utifrån 2c8-data. Ange ett modellnamn och välj **Ny Copilot-chatt (opt-in)**
@@ -828,22 +832,37 @@ Serveroperatören måste uttryckligen konfigurera alla följande värden:
   endast nekande ACL-poster tillåts. Symlänkar i sökvägen avvisas. Den måste ha
   tillräckligt diskutrymme.
 * `JAINE_COPILOT_MODEL`: modellnamn som kontot har rätt att använda.
-* `JAINE_COPILOT_TOKEN`: en uttryckligt tillhandahållen GitHub-token med Copilot-åtkomst.
-  Använd säker miljöhantering, inte en token i källkod eller webbläsaren.
+* `JAINE_COPILOT_TOKEN`: en uttryckligt tillhandahållen GitHub-token med Copilot-åtkomst
+  för valet **Serverns token**. Den kan utelämnas när varje användare väljer egen PAT.
+  Använd säker miljöhantering, inte en token i källkod.
 * `JAINE_COPILOT_TIMEOUT_MS`: valfri tidsgräns, 1000–300000 ms, standard 120000.
 
-Webben erbjuder **inte** kontoinloggning eller ett tokenfält. Den paketerade
+Webben erbjuder ett uttryckligt PAT-val men ingen interaktiv kontoinloggning. Den paketerade
 [CLI-versionen dokumenterar](https://github.com/github/copilot-cli/blob/v1.0.117/README.md#authenticate-with-a-personal-access-token-pat)
-fine-grained PAT med rättigheten `Copilot Requests`. Denna integrations
-`--auth-token-env`-väg, verklig kontoåtkomst och modellrättigheter är däremot inte
-verifierade; CLI körs med `--no-auto-login`. Att en token anges innebär inte att den
-fungerar. Serverns token delas av alla som kan använda agenttoken; denna är inte
+fine-grained PAT med rättigheten `Copilot Requests`. Ett separat offlineexperiment med
+CLI 1.0.117 och syntetisk token visade att `--auth-token-env` accepteras och att
+den angivna variabeln läses: vid sessionsskapande försökte CLI validera token mot
+GitHub, vilket sandboxens nätverksförbud stoppade. Ingen exakt syntetisk token
+hittades i de undersökta temporära filerna; detta utesluter inte annan kodning,
+kortvarig lagring eller minneskopior. Experimentet körde inte JAIne-flödet och
+verifierade inte JAIne:s städning. Verklig autentisering, kontoåtkomst och
+modellrättigheter är inte verifierade; CLI körs med `--no-auto-login`. Att en token anges innebär inte att den
+fungerar. Välj **Egen PAT** och ange en PAT endast i den lokala vyn på `127.0.0.1`;
+ange aldrig agenttoken som PAT. PAT skickas till den lokala agenten vid skapande och varje
+tur, endast för denna session, och används aldrig som reserv för en annan session.
+Agenten behåller en processlokal kontrollsumma men inte PAT mellan turer; varken PAT eller
+kontrollsumman ingår i sessionssnapshots. Fliken behåller PAT i arbetsminnet tills
+sessionen avslutas, kontexten ändras eller sidan lämnas (`pagehide`). Rensning återkallar inte
+PAT hos GitHub. Webbläsartillägg, utvecklarverktyg, lösenordshanterare och processer med
+samma användarrättigheter kan exponera den; använd inte lösenordshanterarens lagring.
+JavaScript och operativsystemet kan behålla kopior i minnet och kan inte garantera
+säker överskrivning. Serverns token delas av alla som kan använda agenttoken; denna är inte
 fleranvändarisolering. Dela inte agenttoken mellan användare som inte litar på varandra.
 
 **Avsluta Copilot-session** spärrar vidare turer i den aktuella sessionen, men återkallar
 inte token, rensar inte tidigare sessionshistorik och avbryter inte en pågående tur.
 Spärren misslyckas medan en tur körs; vänta och försök igen. Ett vanligt sessionsbyte eller
-stängd flik spärrar inte den gamla sessionen. En sessions konfigurationsbindning finns
+stängd flik rensar flikens PAT men spärrar inte den gamla sessionen. En sessions konfigurationsbindning finns
 bara i agentprocessens minne, aldrig i snapshots. Efter omstart kan en gammal Copilot-session
 inte använda en ny eller ändrad serverkonfiguration; starta en ny session. För att avlägsna
 serverns token måste operatören stoppa agenten, rensa den säkra miljökonfigurationen och vid
@@ -876,6 +895,28 @@ packa upp `copilot` till `agent-rs/runtime-test-scratch/copilot/bin/copilot` och
 Testet verifierar även binärens hash; ta bort testkatalogen efteråt.
 GitHub-inloggning, kontoåtkomst och riktiga Copilot-modeller har inte testats; läget
 garanterar inte att ett visst konto eller modell fungerar.
+
+Ett separat ignorerat test, `copilot::tests::real_runtime_pat_offline_fails_safely`,
+är avsett att prova JAIne:s API- och PAT-sessionsflöde med samma verifierade CLI
+och en inbyggd syntetisk PAT. Det startar en testprocess i macOS `sandbox-exec`
+med allt nätverk nekat, tom ärvd miljö och skrivning begränsad till en unik
+testkatalog. Testet kräver fel vid CLI:ns sessionsskapande, ett sanerat API-svar,
+tom sessionshistorik, borttagen state samt avslutad direkt process och processgrupp.
+Det verifierar inte orsaken till CLI-felet, autentisering, kodade tokenkopior,
+processer som lämnat gruppen eller städning efter en krasch. Testet passerade
+lokalt på macOS ARM64 med CLI 1.0.117 och en syntetisk PAT. Sandboxen nekade
+allt nätverk och skrivning utanför testkatalogen; läsning av användarfiler var
+begränsad till arbetskopian, testbinären och arbetskatalogens överordnade
+kataloger. Körningen hade CPU- och filstorleksgränser, men ingen minnesgräns.
+Bygg först testbinären offline, exempelvis med
+`cargo test --locked --offline --bin jaine-agent --no-run`, och kör därefter den
+exakta byggda testbinären från `agent-rs` med
+`--exact copilot::tests::real_runtime_pat_offline_fails_safely --ignored --nocapture`.
+Förbered den verifierade binären på samma plats som ovan och en privat
+`runtime-test-scratch`; kör inga andra ignorerade tester. Sätt inte de interna
+`JAINE_OFFLINE_PAT_*`-variablerna. En redan aktiverad macOS-sandbox kan neka
+den nästlade sandboxen; då måste testet köras i en miljö som kan ge motsvarande
+isolering och resursgränser utan att nätverksförbudet kringgås.
 
 ## Kontrakt
 
@@ -919,6 +960,10 @@ garanterar inte att ett visst konto eller modell fungerar.
   Skicka `"expectedProvider":"copilot-chat-only"` på `/v1/chat` för att avvisa en
   saknad eller utgången Copilot-session i stället för att falla tillbaka till vanlig chatt;
   webbgränssnittet gör detta automatiskt. Äldre API-klienter måste själva ange fältet.
+  PAT-valet kräver `"authMode":"pat"` och headern `X-JAIne-Copilot-PAT` vid skapande
+  samt vid varje chattanrop. Headern accepteras endast med exakt lokal Host och Origin,
+  `application/json`, och `expectedProvider` på chattanrop. Utelämnad eller fel PAT kan
+  inte ersättas med serverns token. Sänd aldrig headern via en proxy som loggar headers.
   Funktionen är avstängd utan explicit serverkonfiguration; fel ger 503.
 - `POST /v1/chat` (Bearer `AGENT_TOKEN`) → `{"sessionId","reply","toolsUsed","error"}`; 409 vid repokonflikt eller äldre session med okänt repo, 503 vid fel, 400 vid ogiltig request, 401 utan token
 - `GET /v1/session/model?sessionId=...` (Bearer `AGENT_TOKEN`) läser en befintlig,

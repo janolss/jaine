@@ -13,6 +13,8 @@
   const newSession = document.getElementById("new-session");
   const newCopilot = document.getElementById("new-copilot");
   const copilotModel = document.getElementById("copilot-model");
+  const copilotAuth = document.getElementById("copilot-auth");
+  const copilotPat = document.getElementById("copilot-pat");
   const clearCopilot = document.getElementById("clear-copilot");
   const loadModels = document.getElementById("load-models");
   const models = document.getElementById("models");
@@ -65,6 +67,8 @@
   let availableSessions = new Set();
   let sessionCursor = null;
   let copilot = false;
+  let sessionPat = null;
+  let copilotPatSession = false;
   let availableProjects = new Set();
   let projectCursor = null;
   let projectBinding = undefined;
@@ -84,7 +88,7 @@
 
   function controls() {
     stopModelm8.disabled = Boolean(pending) || !token.value;
-    send.disabled = Boolean(pending);
+    send.disabled = Boolean(pending) || (copilotPatSession && sessionPat === null);
     newCopilot.disabled = Boolean(pending);
     clearCopilot.disabled = Boolean(pending) || !copilot || !sessionReady;
     loadModels.disabled = Boolean(pending) || !sessionReady || copilot;
@@ -139,6 +143,9 @@
     session = null;
     sessionReady = false;
     copilot = false;
+    sessionPat = null;
+    copilotPatSession = false;
+    copilotPat.value = "";
     availableModels = new Set();
     models.replaceChildren();
     currentModel.textContent = "Aktuell modell: okänd";
@@ -336,6 +343,16 @@
       status.textContent = "Ange ett giltigt Copilot-modellnamn.";
       return;
     }
+    const authMode = copilotAuth.value;
+    const pat = authMode === "pat" ? copilotPat.value : null;
+    if (!["server", "pat"].includes(authMode) ||
+        (authMode === "server" && copilotPat.value) ||
+        (authMode === "pat" && (!pat || pat.length > 4096 || /[^\x21-\x7e]/.test(pat) ||
+          pat === token.value || model.includes(pat)))) {
+      copilotPat.value = "";
+      status.textContent = "Kontrollera autentiseringsvalet och ange en separat giltig PAT.";
+      return;
+    }
     reset();
     const current = generation;
     const controller = new AbortController();
@@ -344,7 +361,8 @@
     status.textContent = "Startar separat Copilot-chatt …";
     try {
       const response = await api("/v1/copilot/sessions", {
-        method: "POST", body: JSON.stringify({ repositoryId: repository.value, model }), signal: controller.signal,
+        method: "POST", body: JSON.stringify({ repositoryId: repository.value, model, authMode }),
+        headers: pat === null ? {} : { "X-JAIne-Copilot-PAT": pat }, signal: controller.signal,
       });
       if (!response.ok) throw new Error("unavailable");
       const result = await readJson(response);
@@ -353,6 +371,8 @@
           result.model !== model) throw new Error("invalid response");
       session = result.sessionId;
       copilot = true;
+      copilotPatSession = authMode === "pat";
+      sessionPat = pat;
       sessionReady = true;
       currentModel.textContent = `Aktuell modell: Copilot (${result.model}), endast text`;
       status.textContent = "Copilot är aktivt. Dina meddelanden skickas till GitHub; inga 2c8-verktyg används.";
@@ -368,6 +388,8 @@
   });
   clearCopilot.addEventListener("click", async () => {
     if (pending || !copilot || !sessionReady) return;
+    sessionPat = null;
+    copilotPat.value = "";
     const current = generation;
     const controller = new AbortController();
     pending = controller;
@@ -1261,7 +1283,15 @@
       status.textContent = "Ange agenttoken, giltigt repository-UUID och ett meddelande.";
       return;
     }
+    if (copilotPatSession && sessionPat === null) {
+      status.textContent = "PAT har rensats. Avsluta sessionen och starta en ny.";
+      return;
+    }
     const text = message.value;
+    if (copilotPatSession && text.includes(sessionPat)) {
+      status.textContent = "Meddelandet innehåller en autentiseringsuppgift och skickades inte.";
+      return;
+    }
     if (!session) {
       session = crypto.randomUUID();
       if (creation) {
@@ -1280,6 +1310,7 @@
     try {
       const response = await api("/v1/chat", {
         method: "POST",
+        headers: copilotPatSession ? { "X-JAIne-Copilot-PAT": sessionPat } : {},
         body: JSON.stringify({ sessionId: currentSession, message: text, context: { repositoryId: repository.value },
           ...(copilot ? { expectedProvider: "copilot-chat-only" } : {}) }),
         signal: controller.signal,
