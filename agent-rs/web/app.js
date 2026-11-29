@@ -1501,6 +1501,16 @@
       }
       if (current !== generation) return;
       addTurn("JAIne", result.reply);
+      if (result.toolsUsed !== undefined) {
+        const names = result.toolsUsed;
+        if (!Array.isArray(names) || names.length > 100 || names.some(name =>
+          typeof name !== "string" || !/^[a-zA-Z0-9_.-]{1,128}$/.test(name) ||
+          (token.value && name.includes(token.value)) || (sessionPat && name.includes(sessionPat)))) {
+          addTurn("Agenten", "Verktygsinformationen kunde inte visas.");
+        } else if (names.length) {
+          addTurn("Agenten rapporterar verktyg", names.join(", "));
+        }
+      }
       sessionReady = true;
       status.textContent = "";
     } catch {
