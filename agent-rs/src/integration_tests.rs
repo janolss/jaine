@@ -63,6 +63,7 @@ struct MockState {
     tool_delay_ms: u64,
     mcp_methods: Vec<String>,
     source_results: HashMap<String, Value>,
+    rpc_error: Option<String>,
 }
 
 type Shared = Arc<Mutex<MockState>>;
@@ -122,6 +123,11 @@ async fn mcp(State(state): State<Shared>, Json(body): Json<Value>) -> Response {
         let mut state = state.lock().unwrap();
         let params = body["params"].clone();
         state.tools.push(params.clone());
+        if let Some(message) = &state.rpc_error {
+            return Json(json!({"jsonrpc": "2.0", "id": body["id"],
+                "error": {"code": -32603, "message": message, "data": {"secret": message}}}))
+            .into_response();
+        }
         if let Some(result) = state.source_results.get(params["name"].as_str().unwrap()) {
             let response = json!({"jsonrpc": "2.0", "id": body["id"], "result": result});
             return Json(response).into_response();
@@ -3106,6 +3112,111 @@ async fn source_review_rejects_errors_incomplete_and_wrong_model() {
 }
 
 #[tokio::test]
+async fn modelm8_error_secrets_do_not_reach_api_or_provider() {
+    const SECRET: &str = "synthetic-secret-api-provider";
+    let bad = json!({
+        "isError": true,
+        "content": [{"type":"text", "text": format!("2c8 API GET /repo/{SECRET} failed with 503: {SECRET}")}],
+        "structuredContent": {"token": SECRET}
+    });
+
+    let state = Arc::new(Mutex::new(MockState {
+        source_results: HashMap::from([("list_repositories".into(), bad.clone())]),
+        ..Default::default()
+    }));
+    let (_mock, agent) = setup_with_llm(state.clone(), 6, false).await;
+    let mut body = request("lista repon");
+    body["sessionId"] = json!("redaction-rule");
+    let (status, response) = send(&reqwest::Client::new(), &agent, body).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(!response.to_string().contains(SECRET));
+    assert!(
+        response["error"]
+            .as_str()
+            .unwrap()
+            .contains("list_repositories (HTTP 503")
+    );
+    assert!(state.lock().unwrap().chats.is_empty());
+
+    let state = Arc::new(Mutex::new(MockState {
+        replies: VecDeque::from([call("source_role", json!({"query":"Handläggare"}))]),
+        source_results: HashMap::from([("search_symbols".into(), bad.clone())]),
+        ..Default::default()
+    }));
+    let (_mock, agent) = setup_source(state.clone()).await;
+    let (status, response) = send(
+        &reqwest::Client::new(),
+        &agent,
+        source_request("redaction-source", "Vad ansvarar Handläggare för?"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(!response.to_string().contains(SECRET));
+    assert!(
+        response["error"]
+            .as_str()
+            .unwrap()
+            .contains("search_symbols (HTTP 503")
+    );
+    {
+        let state = state.lock().unwrap();
+        assert_eq!(state.chats.len(), 1);
+        assert!(!json!(state.chats).to_string().contains(SECRET));
+    }
+
+    let state = Arc::new(Mutex::new(MockState {
+        replies: VecDeque::from([
+            call(
+                "review_process_model",
+                json!({"modelId":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"}),
+            ),
+            json!({"role":"assistant", "content":"Granskningen misslyckades."}),
+        ]),
+        source_results: HashMap::from([("review_process_model".into(), bad)]),
+        ..Default::default()
+    }));
+    let (_mock, agent) = setup(state.clone(), 6).await;
+    let mut body = request("Granska modellen");
+    body["sessionId"] = json!("redaction-legacy");
+    let (status, response) = send(&reqwest::Client::new(), &agent, body).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!response.to_string().contains(SECRET));
+    let state = state.lock().unwrap();
+    assert_eq!(state.chats.len(), 2);
+    assert!(!json!(state.chats).to_string().contains(SECRET));
+    let content = state.chats[1]["messages"][3]["content"].as_str().unwrap();
+    assert!(
+        content.contains("review_process_model (HTTP 503"),
+        "{content}"
+    );
+    drop(state);
+    for session in ["redaction-rule", "redaction-source", "redaction-legacy"] {
+        crate::sessions::clear_session(session).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn modelm8_http_rpc_errors_do_not_expose_server_message() {
+    let state = Arc::new(Mutex::new(MockState {
+        rpc_error: Some("synthetic-secret-rpc".into()),
+        ..Default::default()
+    }));
+    let (_mock, agent) = setup_with_llm(state, 6, false).await;
+    let mut body = request("lista repon");
+    body["sessionId"] = json!("redaction-rpc");
+    let (status, response) = send(&reqwest::Client::new(), &agent, body).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(!response.to_string().contains("synthetic-secret-rpc"));
+    assert!(
+        response["error"]
+            .as_str()
+            .unwrap()
+            .contains("modelM8 request failed")
+    );
+    crate::sessions::clear_session("redaction-rpc").unwrap();
+}
+
+#[tokio::test]
 async fn source_review_is_explicit_and_session_and_repo_scoped() {
     let state = Arc::new(Mutex::new(MockState {
         replies: VecDeque::from([
@@ -4987,7 +5098,13 @@ async fn interactive_review_tool_error_reaches_provider_and_agent_remains_availa
     assert_eq!(tool_message["tool_name"], "review_process_model");
     let error: Value = serde_json::from_str(tool_message["content"].as_str().unwrap()).unwrap();
     assert_eq!(error["tool"], "review_process_model");
-    assert!(error["error"].as_str().unwrap().contains("Model not found"));
+    assert!(
+        error["error"]
+            .as_str()
+            .unwrap()
+            .contains("tool error in review_process_model")
+    );
+    assert!(!error.to_string().contains("Model not found"));
     drop(state);
     crate::sessions::clear_session("review-error-test").unwrap();
 }
