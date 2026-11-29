@@ -83,6 +83,21 @@
       <p id="artifact-status" role="status"></p>
       <pre id="artifact-content" aria-live="polite"></pre>
       <p>Visningen är endast läsning och lägger inte innehållet till i chatten.</p>
+      <label for="artifact-edit-name">Artefaktnamn att öppna eller skapa</label>
+      <input id="artifact-edit-name" type="text" maxlength="64" autocomplete="off" spellcheck="false" disabled>
+      <button id="artifact-edit-selected" type="button" disabled>Öppna vald artefakt för redigering</button>
+      <button id="artifact-edit-open" type="button" disabled>Öppna med namn</button>
+      <button id="artifact-edit-new" type="button" disabled>Nytt utkast med namn</button>
+      <label for="artifact-draft">Lokalt utkast (högst 4 096 UTF-8-byte)</label>
+      <textarea id="artifact-draft" readonly></textarea>
+      <button id="artifact-save" type="button" disabled>Spara lokalt</button>
+      <button id="artifact-reconcile" type="button" disabled>Läs aktuellt huvud för avstämning</button>
+      <pre id="artifact-comparison" aria-live="polite"></pre>
+      <button id="artifact-accept-head" type="button" disabled>Jag har stämt av och vill använda detta huvud</button>
+      <button id="artifact-show-draft" type="button" disabled>Visa tidigare utkast för kopiering</button>
+      <button id="artifact-discard" type="button" disabled>Överge utkast</button>
+      <p id="artifact-edit-status" role="status"></p>
+      <p>Sparande ändrar endast lokal projektlagring. Texten läggs inte automatiskt i chatten eller modellkontext och godkänner inte 2c8-skrivningar.</p>
     </section>
     <section aria-label="Projektkällor">
       <label for="source-file">Lokal UTF-8-textfil (högst 1 MiB)</label>

@@ -32,6 +32,9 @@ function setup(fetch) {
       .concat(["load-projects", "projects", "more-projects", "select-project", "current-project", "project-status"])
       .concat(["project-name", "create-project", "abandon-project", "creation-status"])
       .concat(["load-artifacts", "artifacts", "more-artifacts", "view-artifact", "artifact-status", "artifact-content"])
+      .concat(["artifact-edit-name", "artifact-edit-selected", "artifact-edit-open", "artifact-edit-new",
+        "artifact-draft", "artifact-save", "artifact-reconcile", "artifact-comparison", "artifact-accept-head",
+        "artifact-show-draft", "artifact-discard", "artifact-edit-status"])
       .concat(["load-revisions", "revisions", "more-revisions", "view-revision"])
       .concat(["load-sources", "sources", "more-sources", "view-source", "source-id", "view-source-id", "source-status", "source-content"])
       .concat(["source-file", "import-source", "abandon-source-import", "import-status"])
@@ -2001,6 +2004,318 @@ test("project discovery stops at 5000 entries and advances the returned cursor",
   assert.match(elements["project-status"].textContent, /5 000/);
   await elements["more-projects"].emit("click");
   assert.equal(pages, 500);
+});
+
+function artifactRecord(name, revision, text, overrides = {}) {
+  return { version: 1, project_id: sourceProject, name, revision, text, ...overrides };
+}
+function setDraft(elements, text) {
+  elements["artifact-draft"].value = text;
+  elements["artifact-draft"].emit("input");
+}
+
+test("manual artifact editing opens current head and explicitly saves its exact revision and text", async () => {
+  const first = randomUUID(), next = randomUUID();
+  const { elements, requests } = await sourceFixture(({ url, options }) => {
+    if (url.includes("/artifact-pages?")) return jsonResponse({
+      artifacts: [{ name: "STATE.md", revision: randomUUID() }], next_cursor: null,
+    });
+    if (url.endsWith("/artifacts/STATE.md")) {
+      if (options.method === "PUT") return jsonResponse(artifactRecord("STATE.md", next, "<edited> å"));
+      return jsonResponse(artifactRecord("STATE.md", first, "head"));
+    }
+  });
+  await elements["load-artifacts"].emit("click");
+  elements.artifacts.value = "STATE.md";
+  await elements["artifact-edit-selected"].emit("click");
+  assert.equal(elements["artifact-draft"].value, "head");
+  setDraft(elements, "<edited> å");
+  await elements["artifact-save"].emit("click");
+  const write = requests.find(r => r.options.method === "PUT");
+  assert.deepEqual(JSON.parse(write.options.body), { revision: first, text: "<edited> å" });
+  assert.equal(write.url, `/v1/projects/${sourceProject}/artifacts/STATE.md`);
+  assert.equal(write.options.headers["X-JAIne-Copilot-PAT"], undefined);
+  assert.match(elements["artifact-edit-status"].textContent, new RegExp(next));
+  assert.equal(elements["artifact-draft"].value, "<edited> å");
+  assert.equal(elements.conversation.children.length, 2);
+});
+
+test("new artifacts, name and UTF-8 limits require explicit valid local writes", async () => {
+  const next = randomUUID();
+  const { elements, requests, context } = await sourceFixture(({ url, options }) => {
+    if (options.method === "PUT") return jsonResponse(artifactRecord("GAPS.md", next, JSON.parse(options.body).text));
+  });
+  for (const name of ["../state", "", "a".repeat(65), "é"]) {
+    elements["artifact-edit-name"].value = name;
+    elements["artifact-edit-name"].emit("input");
+    await elements["artifact-edit-new"].emit("click");
+    assert.equal(elements["artifact-save"].disabled, true);
+  }
+  elements["artifact-edit-name"].value = "GAPS.md";
+  elements["artifact-edit-name"].emit("input");
+  await elements["artifact-edit-new"].emit("click");
+  for (const text of ["😀".repeat(1025), "\ud800"]) {
+    setDraft(elements, text);
+    await elements["artifact-save"].emit("click");
+    assert.match(elements["artifact-edit-status"].textContent, /4 096/);
+  }
+  setDraft(elements, "😀".repeat(1024));
+  context.window.confirm = () => false;
+  await elements["artifact-save"].emit("click");
+  assert.equal(requests.filter(r => r.options.method === "PUT").length, 0);
+  context.window.confirm = () => true;
+  await elements["artifact-save"].emit("click");
+  const put = requests.filter(r => r.options.method === "PUT");
+  assert.equal(put.length, 1);
+  assert.equal(JSON.parse(put[0].options.body).revision, "new");
+  assert.equal(elements["artifact-draft"].value.length, 2048);
+});
+
+test("conflict and unknown save outcomes preserve drafts, block retries and require manual reconciliation", async () => {
+  for (const outcome of ["conflict", "lost", "invalid"]) {
+    const first = randomUUID(), current = randomUUID(), next = randomUUID();
+    let writes = 0, reads = 0;
+    const { elements, requests, context } = await sourceFixture(({ url, options }) => {
+      if (!url.endsWith("/artifacts/state")) return;
+      if (options.method === "PUT") {
+        if (++writes === 1) {
+          if (outcome === "conflict") return { ok: false, status: 409 };
+          if (outcome === "lost") throw new Error("lost synthetic response");
+          return jsonResponse(artifactRecord("state", first, "edited"));
+        }
+        return jsonResponse(artifactRecord("state", next, "edited"));
+      }
+      return jsonResponse(artifactRecord("state", ++reads === 1 ? first : current, reads === 1 ? "base" : "other"));
+    });
+    elements["artifact-edit-name"].value = "state";
+    await elements["artifact-edit-open"].emit("click");
+    setDraft(elements, "edited");
+    await elements["artifact-save"].emit("click");
+    assert.equal(elements["artifact-draft"].value, "edited");
+    assert.equal(elements["artifact-save"].disabled, true);
+    assert.match(elements["artifact-edit-status"].textContent, outcome === "conflict" ? /konflikt/i : /okänt/);
+    await elements["artifact-save"].emit("click");
+    assert.equal(writes, 1);
+    await elements["artifact-reconcile"].emit("click");
+    assert.match(elements["artifact-comparison"].textContent, /other/);
+    assert.equal(elements["artifact-draft"].value, "edited");
+    context.window.confirm = () => false;
+    elements["artifact-accept-head"].emit("click");
+    assert.equal(elements["artifact-save"].disabled, true);
+    context.window.confirm = () => true;
+    elements["artifact-accept-head"].emit("click");
+    assert.equal(writes, 1);
+    await elements["artifact-save"].emit("click");
+    assert.equal(writes, 2);
+    const put = requests.filter(r => r.options.method === "PUT");
+    assert.deepEqual(JSON.parse(put[1].options.body), { revision: current, text: "edited" });
+  }
+});
+
+test("reconciliation 404 remains ambiguous and only permits an explicitly confirmed new CAS", async () => {
+  const { elements, requests } = await sourceFixture(({ url, options }) => {
+    if (options.method === "PUT") return { ok: false, status: 409 };
+    if (url.endsWith("/artifacts/new-name")) return { ok: false, status: 404 };
+  });
+  elements["artifact-edit-name"].value = "new-name";
+  elements["artifact-edit-new"].emit("click");
+  setDraft(elements, "draft");
+  await elements["artifact-save"].emit("click");
+  await elements["artifact-reconcile"].emit("click");
+  assert.match(elements["artifact-comparison"].textContent, /projektet eller artefakten saknas/);
+  elements["artifact-accept-head"].emit("click");
+  assert.equal(requests.filter(r => r.options.method === "PUT").length, 1);
+  await elements["artifact-save"].emit("click");
+  assert.equal(JSON.parse(requests.filter(r => r.options.method === "PUT")[1].options.body).revision, "new");
+});
+
+test("manual edits reject changed project and malformed heads without writing", async () => {
+  for (const mode of ["binding", "wrong", "oversize", "missing"]) {
+    let active = false;
+    const { elements, requests } = await sourceFixture(({ url, session }) => {
+      if (active && mode === "binding" && url.startsWith("/v1/session/project?"))
+        return jsonResponse({ sessionId: session, projectId: null });
+      if (url.endsWith("/artifacts/state")) {
+        if (mode === "missing") return { ok: false, status: 404 };
+        return jsonResponse(artifactRecord("state", randomUUID(), mode === "oversize" ? "x".repeat(4097) : "x",
+          mode === "wrong" ? { project_id: sourceId(1) } : {}));
+      }
+    });
+    active = true;
+    elements["artifact-edit-name"].value = "state";
+    await elements["artifact-edit-open"].emit("click");
+    assert.equal(elements["artifact-save"].disabled, true);
+    assert.match(elements["artifact-edit-status"].textContent, /kunde inte läsas/);
+    assert.equal(requests.some(r => r.options.method === "PUT"), false);
+    if (mode === "binding") assert.equal(requests.some(r => r.url.endsWith("/artifacts/state")), false);
+  }
+});
+
+test("late artifact opens and writes cannot cross context and retain a quarantined draft", async () => {
+  for (const stage of ["open", "preflight", "write"]) {
+    for (const change of ["token", "repository", "session"]) {
+      let active = false, resolve, signal;
+      const first = randomUUID();
+      const { elements, requests, context, session } = await sourceFixture(({ url, options }) => {
+        if (active && ((stage === "preflight" && url.startsWith("/v1/session/project?")) ||
+            (stage === "open" && url.endsWith("/artifacts/state") && !options.method) ||
+            (stage === "write" && options.method === "PUT"))) {
+          signal = options.signal;
+          return new Promise(r => { resolve = r; });
+        }
+        if (url.endsWith("/artifacts/state")) return jsonResponse(artifactRecord("state", first, "base"));
+      });
+      elements["artifact-edit-name"].value = "state";
+      if (stage !== "open") {
+        await elements["artifact-edit-open"].emit("click");
+        setDraft(elements, "private draft");
+      }
+      active = true;
+      const waiting = stage === "open" ? elements["artifact-edit-open"].emit("click") : elements["artifact-save"].emit("click");
+      while (!resolve) await Promise.resolve();
+      if (change === "token" || change === "repository") elements[change].emit("input");
+      if (change === "session") elements["new-session"].emit("click");
+      assert.equal(signal.aborted, true);
+      if (stage === "preflight") resolve(jsonResponse({ sessionId: session, projectId: sourceProject }));
+      else resolve(jsonResponse(artifactRecord("state", randomUUID(), stage === "write" ? "private draft" : "base")));
+      await waiting;
+      assert.equal(elements["artifact-draft"].value, "");
+      assert.equal(elements["artifact-save"].disabled, true);
+      if (stage === "preflight") assert.equal(requests.some(r => r.options.method === "PUT"), false);
+      if (stage !== "open") {
+        context.window.confirm = () => false;
+        elements["artifact-show-draft"].emit("click");
+        assert.equal(elements["artifact-draft"].value, "");
+        context.window.confirm = () => true;
+        elements["artifact-show-draft"].emit("click");
+        assert.equal(elements["artifact-draft"].value, "private draft");
+        assert.equal(elements["artifact-draft"].readOnly, true);
+      }
+    }
+  }
+});
+
+test("changed project suspends the draft before sending a write", async () => {
+  let binding = sourceProject;
+  const { elements, requests } = await sourceFixture(({ url, session }) => {
+    if (url.startsWith("/v1/session/project?")) return jsonResponse({ sessionId: session, projectId: binding });
+  });
+  elements["artifact-edit-name"].value = "state";
+  elements["artifact-edit-new"].emit("click");
+  setDraft(elements, "kept");
+  binding = sourceId(2);
+  await elements["artifact-save"].emit("click");
+  assert.equal(requests.some(r => r.options.method === "PUT"), false);
+  assert.equal(elements["artifact-draft"].value, "");
+  assert.equal(elements["artifact-save"].disabled, true);
+  elements["artifact-show-draft"].emit("click");
+  assert.equal(elements["artifact-draft"].value, "kept");
+});
+
+test("textarea newline normalization is disclosed before saving", async () => {
+  const { elements, context } = await sourceFixture(({ url, options }) => {
+    if (url.endsWith("/artifacts/state")) {
+      return jsonResponse(artifactRecord("state", randomUUID(), options.method === "PUT" ? "a\nb" : "a\r\nb"));
+    }
+  });
+  let value = "";
+  Object.defineProperty(elements["artifact-draft"], "value", {
+    get() { return value; },
+    set(text) { value = text.replace(/\r\n?/g, "\n"); },
+  });
+  elements["artifact-edit-name"].value = "state";
+  await elements["artifact-edit-open"].emit("click");
+  assert.equal(elements["artifact-draft"].value, "a\nb");
+  assert.match(elements["artifact-edit-status"].textContent, /normaliserade radslut/);
+  let confirmation;
+  context.window.confirm = text => { confirmation = text; return false; };
+  await elements["artifact-save"].emit("click");
+  assert.match(confirmation, /Radsluten normaliserades/);
+});
+
+test("timeout after dispatch remains uncertain even if a success arrives late", async () => {
+  let resolve, timer;
+  const { elements, context, requests } = await sourceFixture(({ options }) => {
+    if (options.method === "PUT") return new Promise(r => { resolve = r; });
+  });
+  context.setTimeout = callback => { timer = callback; return 1; };
+  context.clearTimeout = () => {};
+  elements["artifact-edit-name"].value = "state";
+  elements["artifact-edit-new"].emit("click");
+  setDraft(elements, "synthetic");
+  const saving = elements["artifact-save"].emit("click");
+  while (!resolve) await Promise.resolve();
+  timer();
+  resolve(jsonResponse(artifactRecord("state", randomUUID(), "synthetic")));
+  await saving;
+  assert.equal(elements["artifact-save"].disabled, true);
+  assert.equal(elements["artifact-draft"].value, "synthetic");
+  assert.match(elements["artifact-edit-status"].textContent, /okänt/);
+  await elements["artifact-save"].emit("click");
+  assert.equal(requests.filter(r => r.options.method === "PUT").length, 1);
+});
+
+test("late reconciliation is discarded and cannot unblock a newer request", async () => {
+  let resolveHead, resolveChat;
+  const { elements, context } = await sourceFixture(({ url, options }) => {
+    if (options.method === "PUT") return { ok: false, status: 503 };
+    if (url.endsWith("/artifacts/state")) return new Promise(r => { resolveHead = r; });
+  });
+  elements["artifact-edit-name"].value = "state";
+  elements["artifact-edit-new"].emit("click");
+  setDraft(elements, "draft");
+  await elements["artifact-save"].emit("click");
+  const reconciling = elements["artifact-reconcile"].emit("click");
+  while (!resolveHead) await Promise.resolve();
+  elements["new-session"].emit("click");
+  const originalFetch = context.fetch;
+  context.fetch = (url, options) => {
+    if (url === "/v1/chat") return new Promise(r => { resolveChat = r; });
+    return originalFetch(url, options);
+  };
+  elements.message.value = "synthetic next turn";
+  const chatting = elements["chat-form"].emit("submit");
+  resolveHead(jsonResponse(artifactRecord("state", randomUUID(), "old head")));
+  await reconciling;
+  assert.equal(elements["artifact-comparison"].textContent, "");
+  assert.equal(elements["artifact-accept-head"].disabled, true);
+  assert.equal(elements.send.disabled, true);
+  resolveChat({ ok: false, status: 503 });
+  await chatting;
+  assert.equal(elements.send.disabled, false);
+});
+
+test("pagehide clears even quarantined artifact drafts", async () => {
+  const { elements, context } = await sourceFixture(() => {});
+  elements["artifact-edit-name"].value = "state";
+  elements["artifact-edit-new"].emit("click");
+  setDraft(elements, "synthetic private draft");
+  elements.token.emit("input");
+  context.window.emit("pagehide");
+  assert.equal(elements["artifact-draft"].value, "");
+  assert.equal(elements["artifact-show-draft"].disabled, true);
+  elements["artifact-show-draft"].emit("click");
+  assert.equal(elements["artifact-draft"].value, "");
+});
+
+test("Copilot session cannot expose or send a quarantined project draft", async () => {
+  const copilotId = randomUUID();
+  const { elements, requests } = await sourceFixture(({ url }) =>
+    url === "/v1/copilot/sessions"
+      ? jsonResponse({ sessionId: copilotId, provider: "copilot-chat-only", model: "synthetic" })
+      : undefined);
+  elements["artifact-edit-name"].value = "state";
+  elements["artifact-edit-new"].emit("click");
+  setDraft(elements, "synthetic private draft");
+  await elements["new-copilot"].emit("click");
+  assert.equal(elements["artifact-draft"].value, "");
+  assert.equal(elements["artifact-save"].disabled, true);
+  assert.equal(elements["artifact-show-draft"].disabled, true);
+  elements["artifact-show-draft"].emit("click");
+  await elements["artifact-save"].emit("click");
+  assert.equal(elements["artifact-draft"].value, "");
+  assert.equal(requests.some(r => r.options.method === "PUT"), false);
+  assert.equal(requests.at(-1).options.body.includes("synthetic private draft"), false);
 });
 
 test("artifact reader verifies project binding and renders the listed revision as text", async () => {
