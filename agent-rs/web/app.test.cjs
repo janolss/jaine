@@ -27,6 +27,7 @@ function setup(fetch) {
     ["token", "repository", "message", "chat-form", "send", "conversation", "status", "new-session",
       "load-models", "models", "select-model", "current-model", "model-status"]
       .concat(["load-sessions", "sessions", "more-sessions", "view-history", "history-status", "history", "history-id"])
+      .concat(["load-projects", "projects", "more-projects", "select-project", "current-project", "project-status"])
       .map(id => [id, new Element()])
   );
   const window = new Element();
@@ -39,6 +40,7 @@ function setup(fetch) {
     crypto: { randomUUID },
     window,
     TextDecoder,
+    TextEncoder,
     AbortController,
     fetch,
   };
@@ -327,12 +329,14 @@ test("invalid cursors and late history responses are rejected", async () => {
   assert.equal(elements["more-sessions"].disabled, true);
   elements["history-id"].value = "session";
   const loading = elements["view-history"].emit("click");
+  assert.equal(elements["history-id"].disabled, true);
   elements.repository.value = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
   elements.repository.emit("input");
   resolveHistory(jsonResponse({ repositoryId: repo, sessionId: "session", turns: [{ role: "user", content: "old" }] }));
   await loading;
   assert.equal(requests, 2);
   assert.equal(elements.history.children.length, 0);
+  assert.equal(elements["history-id"].disabled, false);
 });
 
 test("history rejects mismatched identity and oversized turns", async () => {
@@ -346,4 +350,137 @@ test("history rejects mismatched identity and oversized turns", async () => {
   await elements["view-history"].emit("click");
   assert.match(elements["history-status"].textContent, /kunde inte hämtas/i);
   assert.equal(elements.history.children.length, 0);
+});
+
+test("project selection reads back an uncertain binding and renders names as text", async () => {
+  const projectId = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+  let session;
+  let bound = null;
+  const paths = [];
+  const { elements } = setup(async (url, options) => {
+    paths.push(url);
+    if (url === "/v1/chat") {
+      session = JSON.parse(options.body).sessionId;
+      return jsonResponse({ sessionId: session, reply: "Svar", error: null });
+    }
+    if (url.startsWith("/v1/project-pages?")) return jsonResponse({
+      projects: [{ version: 1, id: projectId, definition: { name: "<img onerror=alert(1)>", description: "" } }],
+      nextCursor: null,
+    });
+    if (url === "/v1/session/project") {
+      const request = JSON.parse(options.body);
+      assert.equal(request.sessionId, session);
+      assert.equal(request.projectId, projectId);
+      bound = projectId;
+      throw new Error("response lost");
+    }
+    if (url.startsWith("/v1/session/project?")) return jsonResponse({ sessionId: session, projectId: bound });
+    throw new Error("unexpected request");
+  });
+  elements.message.value = "Hej";
+  await elements["chat-form"].emit("submit");
+  await elements["load-projects"].emit("click");
+  assert.equal(elements.projects.children[0].textContent, `<img onerror=alert(1)> (${projectId})`);
+  assert.equal(new URLSearchParams(paths[1].split("?")[1]).get("limit"), "10");
+  elements.projects.value = projectId;
+  await elements["select-project"].emit("click");
+  assert.equal(elements["current-project"].textContent, `Aktuellt projekt: ${projectId}`);
+  assert.match(elements["project-status"].textContent, /utfall var osäkert/i);
+  assert.equal(elements["select-project"].disabled, true);
+  elements.repository.emit("input");
+  assert.equal(elements.projects.children.length, 0);
+  assert.equal(elements["current-project"].textContent, "Aktuellt projekt: okänt");
+});
+
+test("late project pages cannot request an old session using a changed token", async () => {
+  let resolvePage;
+  let extraRequests = 0;
+  const { elements } = setup((url, options) => {
+    if (url === "/v1/chat") {
+      const sessionId = JSON.parse(options.body).sessionId;
+      return Promise.resolve(jsonResponse({ sessionId, reply: "Svar", error: null }));
+    }
+    if (url.startsWith("/v1/project-pages?")) return new Promise(resolve => { resolvePage = resolve; });
+    extraRequests++;
+    throw new Error("unexpected request");
+  });
+  elements.message.value = "Hej";
+  await elements["chat-form"].emit("submit");
+  const loading = elements["load-projects"].emit("click");
+  elements.token.value = "new-secret";
+  elements.token.emit("input");
+  resolvePage(jsonResponse({ projects: [], nextCursor: null }));
+  await loading;
+  assert.equal(extraRequests, 0);
+  assert.equal(elements.projects.children.length, 0);
+});
+
+test("project pages reject invalid cursors without offering a next page", async () => {
+  const { elements } = setup(async (url, options) => {
+    if (url === "/v1/chat") {
+      const sessionId = JSON.parse(options.body).sessionId;
+      return jsonResponse({ sessionId, reply: "Svar", error: null });
+    }
+    return jsonResponse({ projects: [], nextCursor: "invalid" });
+  });
+  elements.message.value = "Hej";
+  await elements["chat-form"].emit("submit");
+  await elements["load-projects"].emit("click");
+  assert.match(elements["project-status"].textContent, /kunde inte hämtas/i);
+  assert.equal(elements["more-projects"].disabled, true);
+});
+
+test("a successful project post does not claim success if readback differs", async () => {
+  const projectId = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+  let session;
+  const { elements } = setup(async (url, options) => {
+    if (url === "/v1/chat") {
+      session = JSON.parse(options.body).sessionId;
+      return jsonResponse({ sessionId: session, reply: "Svar", error: null });
+    }
+    if (url.startsWith("/v1/project-pages?")) return jsonResponse({
+      projects: [{ version: 1, id: projectId, definition: { name: "Synthetic", description: "" } }],
+      nextCursor: null,
+    });
+    if (url === "/v1/session/project") return jsonResponse({});
+    return jsonResponse({ sessionId: session, projectId: null });
+  });
+  elements.message.value = "Hej";
+  await elements["chat-form"].emit("submit");
+  await elements["load-projects"].emit("click");
+  elements.projects.value = projectId;
+  await elements["select-project"].emit("click");
+  assert.match(elements["project-status"].textContent, /inte bekräftas/i);
+});
+
+test("project discovery stops at 5000 entries and advances the returned cursor", async () => {
+  let session;
+  let pages = 0;
+  const projectId = index => `00000000-0000-0000-0000-${index.toString(16).padStart(12, "0")}`;
+  const { elements } = setup(async (url, options) => {
+    if (url === "/v1/chat") {
+      session = JSON.parse(options.body).sessionId;
+      return jsonResponse({ sessionId: session, reply: "Svar", error: null });
+    }
+    if (url.startsWith("/v1/session/project?")) return jsonResponse({ sessionId: session, projectId: null });
+    const query = new URLSearchParams(url.split("?")[1]);
+    assert.equal(query.get("after"), pages === 0 ? null : projectId(pages * 10));
+    const list = Array.from({ length: 10 }, (_, index) => ({
+      version: 1,
+      id: projectId(pages * 10 + index + 1),
+      definition: { name: "Synthetic", description: "" },
+    }));
+    pages++;
+    return jsonResponse({ projects: list, nextCursor: list[9].id });
+  });
+  elements.message.value = "Hej";
+  await elements["chat-form"].emit("submit");
+  await elements["load-projects"].emit("click");
+  for (let page = 1; page < 500; page++) await elements["more-projects"].emit("click");
+  assert.equal(pages, 500);
+  assert.equal(elements.projects.children.length, 5000);
+  assert.equal(elements["more-projects"].disabled, true);
+  assert.match(elements["project-status"].textContent, /5 000/);
+  await elements["more-projects"].emit("click");
+  assert.equal(pages, 500);
 });

@@ -24,6 +24,16 @@
       <button id="select-model" type="button" disabled>Välj modell</button>
       <p id="model-status" role="status"></p>
     </section>
+    <section aria-label="Projektval">
+      <p id="current-project">Aktuellt projekt: okänt</p>
+      <button id="load-projects" type="button" disabled>Hämta projekt</button>
+      <label for="projects">Lokala projekt</label>
+      <select id="projects" disabled></select>
+      <button id="more-projects" type="button" disabled>Nästa projektsida</button>
+      <button id="select-project" type="button" disabled>Koppla projekt</button>
+      <p id="project-status" role="status"></p>
+      <p>Projektkopplingen är metadata och ändrar inte chattens innehåll eller behörigheter.</p>
+    </section>
     <section aria-label="Sessionshistorik">
       <button id="load-sessions" type="button" disabled>Hämta sessioner</button>
       <label for="sessions">Tidigare sessioner i detta repository</label>
@@ -43,7 +53,7 @@
       <button id="send" type="submit">Skicka</button>
     </form>
     <p id="status" role="status"></p>
-    <p>Projekt, källor och konfiguration av Copilot och 2c8 är ännu inte tillgängliga här.</p>
+    <p>Projektskapande, källor och konfiguration av Copilot och 2c8 är ännu inte tillgängliga här.</p>
   </main>
 </body>
 </html>
