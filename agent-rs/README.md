@@ -35,7 +35,11 @@ På Unix finns en liten lokal grund, separat från sessionerna. Ett autentiserat
 är valfri; `name` måste innehålla något annat än blanktecken och är högst 256 byte,
 beskrivningen högst 8192 byte. Okända fält avvisas. Svaret är `201` med
 `{"version":1,"id":"<uuid>","definition":{...}}`. Spara id:t; ett autentiserat
-`GET /v1/projects/<uuid>` hämtar samma definition även efter omstart. Bara kanoniska
+`GET /v1/projects/<uuid>` hämtar samma definition även efter omstart. Autentiserat
+`GET /v1/projects` returnerar `200` med `{"projects":[{"version":1,"id":"<uuid>","definition":{"name":"Exempel","description":"Beskrivning"}}]}`.
+Listan innehåller alla lokalt lagrade definitioner, sorterade stigande efter kanoniskt
+UUID som ASCII-text; en tom lista är `{"projects":[]}`. Listningen är en komplett
+ögonblicksbild under lagringslåset, utan paginering. Bara kanoniska
 UUID:er accepteras. Projekt saknas ger `404`, ogiltig inmatning `400`,
 korrupt projekt eller lagringsfel `503`. Projektdata och fel skickas med `no-store`.
 
@@ -43,7 +47,7 @@ Lagring skapas först vid ett autentiserat projektanrop, i `Data/projects/` enli
 OS-datakatalogen ovan. Varje projekt har en egen privat fil; namn och beskrivning
 är endast text och blir aldrig sökvägar. En genererad UUID ger identitet, inte
 behörighet. Befintliga chatt- och sessionsbeteenden ändras inte och inget projekt
-kopplas till chatt, 2c8, repository eller modelM8. Det finns ännu ingen listning,
+kopplas till chatt, 2c8, repository eller modelM8. Det finns ännu ingen
 ändring, radering, uppladdning, godkännande eller projektmotor.
 
 Lokala data lagras i klartext. Samma befintliga agenttoken ger åtkomst till alla
@@ -58,14 +62,23 @@ symboliska länkar och macOS-ACL-kontroller som sessionslagringen. Filsystemet
 måste stödja hårda länkar och katalogsynkronisering. En låsfil serialiserar
 lagringsanrop mellan processer; samtidiga anrop väntar på låset. Nya projekt publiceras atomärt utan att skriva
 över befintliga filer och data synkroniseras före lyckat svar. Om ett skapande
-ger `503` kan resultatet vara okänt; upprepa inte blint, eftersom ett nytt id då
-kan skapas. Vid nästa lagringsanrop städas avbrutna, privata `.new`-filer under
+ger `503` eller svaret försvinner kan resultatet vara okänt; upprepa inte blint, eftersom ett nytt id då
+kan skapas. Listan kan hjälpa att hitta en möjlig definition, men identiska
+definitioner kan förekomma och bevisar inte vilket anrop som skapade dem. Om
+listningen misslyckas eller utfallet fortfarande är oklart krävs manuell
+avstämning; API:t erbjuder ännu ingen idempotensnyckel eller säker automatisk
+återupprepning. Vid nästa lagringsanrop städas avbrutna, privata `.new`-filer under
 lås. Namnformen `.<uuid>.new` är reserverad för projektlagringens tillfälliga
 filer; lägg inte egna filer där. En fil med två länkar städas bara om den andra länken är den giltiga
 projektfil som innehållet anger; katalogen synkroniseras. Osäkra filer, länkar
 eller inkonsekventa data raderas inte utan ger lagringsfel; stoppa agenten och
 undersök dem manuellt. Vid korruption
-returneras fel utan att data skrivs över; andra projekt är oberoende. Kontroll av
+returneras fel utan att data skrivs över; en enskild hämtning av ett annat projekt
+kan fortfarande fungera. Listning ger `503` utan dellista om en projektfil är
+korrupt, oläsbar eller osäker, eller om katalogen innehåller andra poster än låset
+och kanoniska `<uuid>.json`-filer (efter återhämtning). Fel innehåller varken
+sökvägar eller filinnehåll. Åtgärda problemet manuellt med agenten stoppad.
+Kontroll av
 format och id är inte kryptografiskt integritetsskydd och skyddar inte mot en
 betrodd lokal användare som medvetet ändrar data.
 

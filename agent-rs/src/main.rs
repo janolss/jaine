@@ -213,7 +213,7 @@ fn router_with_project_data(
         .route("/health", get(health))
         .route("/v1/providers", get(providers_handler))
         .route("/v1/chat", post(chat_handler))
-        .route("/v1/projects", post(projects::create))
+        .route("/v1/projects", post(projects::create).get(projects::list))
         .route("/v1/projects/{id}", get(projects::get))
         .layer(DefaultBodyLimit::max(32 * 1024))
         .layer(CorsLayer::permissive())

@@ -121,6 +121,29 @@ pub async fn get(
     }
 }
 
+pub async fn list(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if !authorized(&headers, &state) {
+        return response(StatusCode::UNAUTHORIZED, json!({"error": "Unauthorized"}));
+    }
+    let Some(data) = state.project_data.clone() else {
+        return response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error": "Project storage unavailable"}),
+        );
+    };
+    match tokio::task::spawn_blocking(move || disk::list(&data)).await {
+        Ok(Ok(projects)) => response(StatusCode::OK, json!({"projects": projects})),
+        Ok(Err(GetError::Corrupt)) => response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error": "Project data is corrupt"}),
+        ),
+        _ => response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error": "Project storage failed"}),
+        ),
+    }
+}
+
 #[cfg(unix)]
 mod disk {
     use super::*;
@@ -309,7 +332,9 @@ mod disk {
                 .unwrap();
             assert_eq!(fs::metadata(&temp).unwrap().nlink(), 1);
             let baseline_id = Uuid::parse_str(&baseline.id).unwrap();
-            assert_eq!(disk::get(&data, baseline_id).unwrap().unwrap(), baseline);
+            let listed = disk::list(&data).unwrap();
+            assert_eq!(listed.len(), 1);
+            assert_eq!(listed[0], baseline);
             assert!(!temp.exists());
 
             let after = child("after_link");
@@ -334,6 +359,9 @@ mod disk {
                 (target_meta.dev(), target_meta.ino())
             );
             let id = target.file_stem().unwrap().to_str().unwrap();
+            let listed = disk::list(&data).unwrap();
+            assert_eq!(listed.len(), 2);
+            assert!(listed.iter().any(|project| project.id == id));
             let restarted = Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "projects::disk::tests::child", "--nocapture"])
                 .env("JAINE_PROJECT_TEST_DATA", &data)
@@ -372,6 +400,7 @@ mod disk {
             fs::write(&outside, b"sentinel").unwrap();
             symlink(&outside, &tmp).unwrap();
             assert!(disk::get(&data, id).is_err());
+            assert!(disk::list(&data).is_err());
             assert!(fs::symlink_metadata(&tmp).unwrap().file_type().is_symlink());
             assert_eq!(fs::read(&outside).unwrap(), b"sentinel");
             fs::remove_file(&tmp).unwrap();
@@ -497,7 +526,11 @@ mod disk {
             Err(_) => return Err(GetError::Storage),
             Ok(_) => {}
         }
-        let mut file = open_private(&path, false).map_err(|_| GetError::Storage)?;
+        read_project(&path, id).map(Some)
+    }
+
+    fn read_project(path: &Path, id: Uuid) -> Result<Project, GetError> {
+        let mut file = open_private(path, false).map_err(|_| GetError::Storage)?;
         if file.metadata().map_err(|_| GetError::Storage)?.len() > MAX_FILE {
             return Err(GetError::Corrupt);
         }
@@ -513,7 +546,32 @@ mod disk {
         if project.version != 1 || project.id != id.to_string() || !project.definition.valid() {
             return Err(GetError::Corrupt);
         }
-        Ok(Some(project))
+        Ok(project)
+    }
+
+    pub(super) fn list(data: &Path) -> Result<Vec<Project>, GetError> {
+        let store = Store::open(data).map_err(|_| GetError::Storage)?;
+        let mut projects = Vec::new();
+        let mut entries = fs::read_dir(&store.dir)
+            .map_err(|_| GetError::Storage)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| GetError::Storage)?;
+        entries.sort_unstable_by_key(|entry| entry.file_name());
+        for entry in entries {
+            let name = entry.file_name();
+            if name == "lock" {
+                continue;
+            }
+            let name = name.to_str().ok_or(GetError::Corrupt)?;
+            let raw_id = name.strip_suffix(".json").ok_or(GetError::Corrupt)?;
+            let id = Uuid::parse_str(raw_id).map_err(|_| GetError::Corrupt)?;
+            if id.to_string() != raw_id {
+                return Err(GetError::Corrupt);
+            }
+            projects.push(read_project(&entry.path(), id)?);
+        }
+        projects.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+        Ok(projects)
     }
 }
 
@@ -525,6 +583,9 @@ mod disk {
         Err(())
     }
     pub(super) fn get(_: &Path, _: Uuid) -> Result<Option<Project>, GetError> {
+        Err(GetError::Storage)
+    }
+    pub(super) fn list(_: &Path) -> Result<Vec<Project>, GetError> {
         Err(GetError::Storage)
     }
 }

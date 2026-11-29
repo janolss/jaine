@@ -681,7 +681,7 @@ while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
   case "$line" in
     *'"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"mock","version":"1"}}}\n' "$id" ;;
-    *'"tools/list"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"list_repositories","description":"discovered schema %s","inputSchema":{"type":"object","properties":{"query":{"type":"string"}}}},{"name":"find_models","inputSchema":{"type":"object"}},{"name":"delete_model","inputSchema":{"type":"object"}}]}}\n' "$id" "$generation"; if [ -f "$dir/crash-after-init" ]; then exit 1; fi ;;
+    *'"tools/list"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"list_repositories","description":"discovered schema %s","inputSchema":{"type":"object","properties":{"query":{"type":"string"}}}},{"name":"find_models","inputSchema":{"type":"object"}},{"name":"delete_model","inputSchema":{"type":"object"}}]}}\n' "$id" "$generation"; if [ "$generation" -gt 1 ] && [ -f "$dir/crash-after-init" ]; then exit 1; fi ;;
     *'"tools/call"'*)
       printf x >> "$dir/calls"
       case "$line" in *'"exit"'*) exit 1 ;; *'"delay"'*) sleep 1 ;; esac

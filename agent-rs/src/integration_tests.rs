@@ -279,6 +279,16 @@ async fn project_api_survives_process_restart() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(response.json::<Value>().await.unwrap(), project);
+    let response = client
+        .get(format!("{url}/v1/projects"))
+        .bearer_auth("test-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        response.json::<Value>().await.unwrap(),
+        json!({"projects":[project]})
+    );
     drop(server);
     std::fs::remove_dir_all(root).unwrap();
 }
@@ -325,12 +335,19 @@ async fn project_api_serializes_parallel_creates_and_gets() {
                 Some((project["id"].as_str().unwrap().to_string(), name))
             } else {
                 let response = client
-                    .get(format!("{url}/{}", Uuid::new_v4()))
+                    .get(&url)
                     .bearer_auth("test-token")
                     .send()
                     .await
                     .unwrap();
-                assert_eq!(response.status(), StatusCode::NOT_FOUND);
+                assert_eq!(response.status(), StatusCode::OK);
+                let body: Value = response.json().await.unwrap();
+                let projects = body["projects"].as_array().unwrap();
+                assert!(
+                    projects
+                        .windows(2)
+                        .all(|p| p[0]["id"].as_str() < p[1]["id"].as_str())
+                );
                 None
             }
         }));
@@ -357,6 +374,22 @@ async fn project_api_serializes_parallel_creates_and_gets() {
         }
     }
     assert_eq!(ids.len(), 16);
+    let listed: Value = client
+        .get(&url)
+        .bearer_auth("test-token")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let listed_ids: HashSet<_> = listed["projects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["id"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(listed_ids, ids);
     drop(agent);
     std::fs::remove_dir_all(root).unwrap();
 }
@@ -367,6 +400,7 @@ async fn projects_are_authenticated_persistent_isolated_and_fail_closed() {
     use std::fs;
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::{PermissionsExt, symlink};
+
     use std::path::PathBuf;
     use uuid::Uuid;
 
@@ -391,6 +425,13 @@ async fn projects_are_authenticated_persistent_isolated_and_fail_closed() {
         let response = request.send().await.unwrap();
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
         assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        let mut request = client.get(&projects);
+        if let Some(token) = token {
+            request = request.bearer_auth(token);
+        }
+        let response = request.send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
     }
     let response = client
         .get(format!("{projects}/{}", Uuid::new_v4()))
@@ -399,6 +440,15 @@ async fn projects_are_authenticated_persistent_isolated_and_fail_closed() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     assert!(!data.exists());
+    let empty = client
+        .get(&projects)
+        .bearer_auth("test-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(empty.status(), StatusCode::OK);
+    assert_eq!(empty.headers()[header::CACHE_CONTROL], "no-store");
+    assert_eq!(empty.json::<Value>().await.unwrap(), json!({"projects":[]}));
     for invalid in [
         json!({"name": ""}),
         json!({"name": "a", "path": "../outside"}),
@@ -416,7 +466,7 @@ async fn projects_are_authenticated_persistent_isolated_and_fail_closed() {
             StatusCode::BAD_REQUEST
         );
     }
-    assert!(!data.exists());
+    assert!(data.exists());
 
     let mut ids = Vec::new();
     for name in ["../../outside", "Second project"] {
@@ -478,6 +528,15 @@ async fn projects_are_authenticated_persistent_isolated_and_fail_closed() {
             .get(format!("{projects}/{id}"))
             .bearer_auth("test-token")
     };
+    let list = || client.get(&projects).bearer_auth("test-token");
+    let listed: Value = list().send().await.unwrap().json().await.unwrap();
+    let projects_array = listed["projects"].as_array().unwrap();
+    assert_eq!(projects_array.len(), 3);
+    assert!(
+        projects_array
+            .windows(2)
+            .all(|p| p[0]["id"].as_str() < p[1]["id"].as_str())
+    );
     for (id, name) in ids.iter().zip(["../../outside", "Second project"]) {
         let response = get(id.clone()).send().await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
@@ -515,7 +574,7 @@ async fn projects_are_authenticated_persistent_isolated_and_fail_closed() {
         unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
         0
     );
-    let request = get(ids[0].clone());
+    let request = list();
     let waiting = tokio::spawn(async move { request.send().await.unwrap() });
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     assert!(!waiting.is_finished());
@@ -537,11 +596,22 @@ async fn projects_are_authenticated_persistent_isolated_and_fail_closed() {
         StatusCode::OK
     );
     assert_eq!(fs::read(&path).unwrap(), b"{corrupt");
+    let response = list().send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    assert_eq!(
+        response.json::<Value>().await.unwrap(),
+        json!({"error":"Project data is corrupt"})
+    );
     let mut mismatched: Value = serde_json::from_slice(&original).unwrap();
     mismatched["id"] = json!(ids[1]);
     fs::write(&path, serde_json::to_vec(&mismatched).unwrap()).unwrap();
     assert_eq!(
         get(ids[0].clone()).send().await.unwrap().status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(
+        list().send().await.unwrap().status(),
         StatusCode::SERVICE_UNAVAILABLE
     );
     fs::write(&path, vec![b'x'; 64 * 1024 + 1]).unwrap();
@@ -551,8 +621,16 @@ async fn projects_are_authenticated_persistent_isolated_and_fail_closed() {
         oversized.json::<Value>().await.unwrap()["error"],
         "Project data is corrupt"
     );
+    assert_eq!(
+        list().send().await.unwrap().status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
     fs::write(&path, &original).unwrap();
     fs::hard_link(&path, root.join("extra-link")).unwrap();
+    assert_eq!(
+        list().send().await.unwrap().status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
     assert_eq!(
         get(ids[0].clone()).send().await.unwrap().status(),
         StatusCode::SERVICE_UNAVAILABLE
@@ -560,11 +638,21 @@ async fn projects_are_authenticated_persistent_isolated_and_fail_closed() {
     fs::remove_file(root.join("extra-link")).unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
     assert_eq!(
+        list().send().await.unwrap().status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(
         get(ids[0].clone()).send().await.unwrap().status(),
         StatusCode::SERVICE_UNAVAILABLE
     );
     fs::remove_file(&path).unwrap();
     symlink(root.join("outside"), &path).unwrap();
+    let response = list().send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        response.json::<Value>().await.unwrap(),
+        json!({"error":"Project storage failed"})
+    );
     assert_eq!(
         get(ids[0].clone()).send().await.unwrap().status(),
         StatusCode::SERVICE_UNAVAILABLE
@@ -572,6 +660,14 @@ async fn projects_are_authenticated_persistent_isolated_and_fail_closed() {
     assert!(!root.join("outside").exists());
     fs::remove_file(&path).unwrap();
     fs::rename(data.join("projects"), data.join("saved-projects")).unwrap();
+    symlink(data.join("saved-projects"), data.join("projects")).unwrap();
+    let response = list().send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        response.json::<Value>().await.unwrap(),
+        json!({"error":"Project storage failed"})
+    );
+    fs::remove_file(data.join("projects")).unwrap();
     fs::write(data.join("projects"), b"not a directory").unwrap();
     assert_eq!(
         client
@@ -586,6 +682,145 @@ async fn projects_are_authenticated_persistent_isolated_and_fail_closed() {
     );
     drop(agent);
     fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn project_list_rejects_unexpected_and_unsafe_entries_without_network_access() {
+    use std::ffi::{CString, OsString};
+    use std::fs;
+    use std::os::unix::ffi::OsStringExt;
+    use std::path::PathBuf;
+    use uuid::Uuid;
+
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join(format!("project-list-{}", Uuid::new_v4()));
+    fs::create_dir_all(&root).unwrap();
+    let state = Arc::new(Mutex::new(MockState::default()));
+    let mock = serve(
+        Router::new()
+            .route("/api/tags", get(tags))
+            .route("/api/chat", post(chat))
+            .route("/mcp", post(mcp))
+            .with_state(state.clone()),
+    )
+    .await;
+    let agent = serve(crate::router_with_project_data(
+        test_config(&mock.url, 5000, true, 1),
+        Some(root.join("Data")),
+    ))
+    .await;
+    let client = reqwest::Client::new();
+    let url = format!("{}/v1/projects", agent.url);
+    let request = || client.get(&url).bearer_auth("test-token");
+    let created: Value = client
+        .post(&url)
+        .bearer_auth("test-token")
+        .json(&json!({"name":"Synthetic secret"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let dir = root.join("Data/projects");
+    for name in [
+        OsString::from("unknown.json"),
+        OsString::from(format!(
+            "{}.json",
+            Uuid::new_v4().to_string().to_uppercase()
+        )),
+        OsString::from_vec(vec![0xff, b'.', b'j', b's', b'o', b'n']),
+    ] {
+        let path = dir.join(name);
+        if let Err(error) = fs::write(&path, b"private sentinel") {
+            assert!(path.file_name().unwrap().to_str().is_none());
+            assert_eq!(error.raw_os_error(), Some(libc::EILSEQ));
+            continue;
+        }
+        let response = request().send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            response.json::<Value>().await.unwrap(),
+            json!({"error":"Project data is corrupt"})
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"private sentinel");
+        fs::remove_file(path).unwrap();
+    }
+    let path = dir.join(format!("{}.json", Uuid::new_v4()));
+    let path_c = CString::new(path.to_str().unwrap()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(path_c.as_ptr(), 0o600) }, 0);
+    let response = tokio::time::timeout(std::time::Duration::from_secs(5), request().send())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        response.json::<Value>().await.unwrap(),
+        json!({"error":"Project storage failed"})
+    );
+    fs::remove_file(path).unwrap();
+    assert_eq!(
+        request()
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap(),
+        json!({"projects":[created]})
+    );
+    let state = state.lock().unwrap();
+    assert_eq!(state.tag_requests, 0);
+    assert!(state.mcp_methods.is_empty());
+    assert!(state.chats.is_empty());
+    drop(state);
+    drop(agent);
+    drop(mock);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn project_list_unavailable_storage_fails_closed() {
+    let agent = serve(crate::router_with_project_data(
+        test_config("http://127.0.0.1:1", 5000, false, 1),
+        None,
+    ))
+    .await;
+    let response = reqwest::Client::new()
+        .get(format!("{}/v1/projects", agent.url))
+        .bearer_auth("test-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    assert_eq!(
+        response.json::<Value>().await.unwrap(),
+        json!({"error":"Project storage unavailable"})
+    );
+}
+
+#[cfg(not(unix))]
+#[tokio::test]
+async fn project_list_unsupported_platform_fails_closed() {
+    let agent = serve(crate::router_with_project_data(
+        test_config("http://127.0.0.1:1", 5000, false, 1),
+        Some("unused".into()),
+    ))
+    .await;
+    let response = reqwest::Client::new()
+        .get(format!("{}/v1/projects", agent.url))
+        .bearer_auth("test-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        response.json::<Value>().await.unwrap(),
+        json!({"error":"Project storage failed"})
+    );
 }
 
 #[tokio::test]
