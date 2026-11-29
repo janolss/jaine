@@ -87,6 +87,18 @@ UUID som ASCII-text; en tom lista är `{"projects":[]}`. Listningen är en kompl
 UUID:er accepteras. Projekt saknas ger `404`, ogiltig inmatning `400`,
 korrupt projekt eller lagringsfel `503`. Projektdata och fel skickas med `no-store`.
 
+`GET /v1/project-pages` ger autentiserad sidindelad upptäckt med samma
+projektformat. `limit` är 1–100 (standard 50) och `after` är föregående sidas
+kanoniska `nextCursor`. Svaret är `{"projects":[...],"nextCursor":null}`;
+en icke-null markör anger att fler projekt fanns vid läsningen. Sidorna är inte
+en gemensam ögonblicksbild. Varje anrop genomsöker projektkatalogen, men håller
+bara en sida med ID:n i minnet och läser bara projektfilerna på sidan. Ogiltiga
+filnamn eller korrupta projekt på sidan ger `503`; korrupta projekt på andra
+sidor upptäcks inte förrän de läses. Lagringens ordinarie återställning körs
+även vid listning. Den äldre, osidindelade `/v1/projects` ändras inte.
+Alla klienter med samma agenttoken kan lista projekten; detta är inte
+fleranvändarisolering.
+
 Autentiserat `GET /v1/capabilities` returnerar `200`, `Cache-Control: no-store` och
 `{"version":1,"projectCreation":{"idempotencyKey":true}}`. Svaret annonserar API-stöd,
 inte att lagringen är tillgänglig eller identisk med en tidigare agentinstans;
