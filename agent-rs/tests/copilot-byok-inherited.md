@@ -24,6 +24,25 @@ textchattvägen direkt, inte webb- eller HTTP-API:t.
 Ordinarie CI kör inte denna ignorerade CLI-fixture. Dess separat filtrerade
 prov av paketerad modelM8 påverkar inte denna fixture.
 
+## Experimentellt källgrundat webbflöde
+
+Den separata ignorerade fixturen
+`copilot::tests::byok_inherited::real_byok_grounded_web_inherited_sandbox`
+kräver samma ärvda sandbox och hashverifierade CLI. En enda lokal port serverar
+JAIne:s webb-API, en syntetisk OpenAI-kompatibel BYOK-modell och en syntetisk
+modelM8/MCP-server. Den skapar en uttryckligt vald Copilot–2c8-session, skickar
+en syntetisk fråga via `/v1/chat`, och kräver en JSON-plan, JAIne:s
+`list_repositories`-anrop och ett källgrundat svar. Modellservern kräver att
+förfrågan saknar verktyg, repo-ID, syntetiska credentials och MCP-resultat.
+Fixturen kontrollerar en observerad CLI-processgrupp och tom runtimekatalog.
+
+Använd samma förberedelse och sandbox som nedan men byt det exakta testnamnet
+i körkommandot. Den vanliga tvåsessionsfixturen ersätts inte av detta prov.
+Utan en genomförd isolerad körning är dessa beskrivningar testets avsedda
+kontroller, inte observationer. Provet använder inga faktiska Copilot-konton,
+externa modeller, credentials, modelM8 eller 2c8-data och bevisar inte
+autentisering, verklig modellkvalitet eller allmän sandboxsäkerhet.
+
 ## Verifierat interfolierat syntetiskt runnerprov
 
 [GitHub Actions-run 46278155116](https://github.com/janolss/jaine/actions/runs/46278155116)
