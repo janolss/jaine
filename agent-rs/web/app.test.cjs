@@ -33,7 +33,7 @@ function setup(fetch) {
       .concat(["project-name", "create-project", "abandon-project", "creation-status"])
       .concat(["load-artifacts", "artifacts", "more-artifacts", "view-artifact", "artifact-status", "artifact-content"])
       .concat(["load-revisions", "revisions", "more-revisions", "view-revision"])
-      .concat(["load-sources", "sources", "more-sources", "view-source", "source-status", "source-content"])
+      .concat(["load-sources", "sources", "more-sources", "view-source", "source-id", "view-source-id", "source-status", "source-content"])
       .concat(["source-file", "import-source", "abandon-source-import", "import-status"])
       .map(id => [id, new Element()])
   );
@@ -806,6 +806,98 @@ test("source browsing is explicit, project-verified, and renders only validated 
   assert.equal(elements["source-content"].textContent, "");
 });
 
+test("a known source ID can be read directly without listing, using the same validation", async () => {
+  const id = sourceId(5001);
+  const text = "<b>synthetic</b>";
+  const { elements, requests } = await sourceFixture(({ url }) =>
+    url.endsWith(`/sources/${id}`) ? jsonResponse(sourceRecord(text, { source_id: id })) : undefined);
+  for (const invalid of ["../sources", sourceId(10).toUpperCase(), `${id}?other=1`, ""]) {
+    elements["source-id"].value = invalid;
+    elements["source-id"].emit("input");
+    assert.equal(elements["view-source-id"].disabled, true);
+    await elements["view-source-id"].emit("click");
+  }
+  assert.equal(requests.some(r => r.url.includes("/sources")), false);
+  elements["source-id"].value = id;
+  elements["source-id"].emit("input");
+  assert.equal(elements["view-source-id"].disabled, false);
+  await elements["view-source-id"].emit("click");
+  assert.equal(requests.at(-2).url.startsWith("/v1/session/project?"), true);
+  assert.equal(requests.at(-1).url, `/v1/projects/${sourceProject}/sources/${id}`);
+  assert.equal(elements["source-content"].textContent, text);
+  assert.equal(elements.conversation.children.length, 2);
+  assert.equal(requests.some(r => r.url.includes("/sources?")), false);
+  elements["source-id"].value = sourceId(3);
+  elements["source-id"].emit("input");
+  assert.equal(elements["source-content"].textContent, "");
+});
+
+test("direct source lookup fails closed for changed binding, missing data and bad digest", async () => {
+  for (const failure of ["binding", "missing", "digest"]) {
+    let active = false;
+    const id = sourceId(5001);
+    const { elements, requests } = await sourceFixture(({ url, session }) => {
+      if (active && failure === "binding" && url.startsWith("/v1/session/project?"))
+        return jsonResponse({ sessionId: session, projectId: null });
+      if (url.endsWith(`/sources/${id}`)) return failure === "missing"
+        ? { ok: false, status: 404 }
+        : jsonResponse(sourceRecord("synthetic", { source_id: id, sha256: "0".repeat(64) }));
+    });
+    active = true;
+    elements["source-id"].value = id;
+    elements["source-id"].emit("input");
+    await elements["view-source-id"].emit("click");
+    assert.equal(elements["source-content"].textContent, "");
+    assert.match(elements["source-status"].textContent, /kunde inte läsas/);
+    assert.ok(elements["source-status"].textContent.includes(id));
+    if (failure === "binding") assert.equal(requests.some(r => r.url.endsWith(`/sources/${id}`)), false);
+  }
+});
+
+test("an uncertain import can be inspected by ID without listing or another write", async () => {
+  let storedId;
+  const { elements, requests } = await sourceFixture(({ url, options }) => {
+    if (options.method === "PUT") {
+      storedId = url.split("/").at(-1);
+      throw new Error("synthetic lost response");
+    }
+    if (storedId && url.endsWith(`/sources/${storedId}`))
+      return jsonResponse(sourceRecord("synthetic", { source_id: storedId }));
+  });
+  chooseFile(elements, Buffer.from("synthetic"));
+  await elements["import-source"].emit("click");
+  assert.match(elements["import-status"].textContent, /utfall är okänt/);
+  elements["source-id"].value = storedId;
+  elements["source-id"].emit("input");
+  await elements["view-source-id"].emit("click");
+  assert.equal(elements["source-content"].textContent, "synthetic");
+  assert.match(elements["import-status"].textContent, /utfall är okänt/);
+  assert.equal(requests.filter(r => r.options.method === "PUT").length, 1);
+  assert.equal(requests.some(r => r.url.includes("/sources?")), false);
+});
+
+test("direct lookup discards late results after ID or session context changes", async () => {
+  for (const change of ["id", "token", "session"]) {
+    let resolve;
+    const id = sourceId(5001);
+    const { elements } = await sourceFixture(({ url }) =>
+      url.endsWith(`/sources/${id}`) ? new Promise(r => { resolve = r; }) : undefined);
+    elements["source-id"].value = id;
+    elements["source-id"].emit("input");
+    const pending = elements["view-source-id"].emit("click");
+    while (!resolve) await Promise.resolve();
+    if (change === "id") {
+      elements["source-id"].value = sourceId(2);
+      elements["source-id"].emit("input");
+    } else if (change === "token") elements.token.emit("input");
+    else elements["new-session"].emit("click");
+    resolve(jsonResponse(sourceRecord("synthetic", { source_id: id })));
+    await pending;
+    assert.equal(elements["source-content"].textContent, "");
+    if (change !== "id") assert.equal(elements["source-id"].value, "");
+  }
+});
+
 test("source pages validate ordering, identity, cursor and size", async () => {
   for (const page of [
     { sources: ["AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA"], next_cursor: null },
@@ -957,6 +1049,11 @@ test("Copilot opt-in starts a fresh separate session before sending", async () =
   assert.equal(elements["load-projects"].disabled, true);
   assert.equal(elements["load-artifacts"].disabled, true);
   assert.equal(elements["load-sources"].disabled, true);
+  elements["source-id"].value = sourceId(1);
+  elements["source-id"].emit("input");
+  assert.equal(elements["view-source-id"].disabled, true);
+  await elements["view-source-id"].emit("click");
+  assert.equal(requests.some(r => r.url.includes("/sources")), false);
   assert.equal(elements["load-revisions"].disabled, true);
   assert.equal(elements.revisions.children.length, 0);
   assert.equal(elements["artifact-content"].textContent, "");
