@@ -20,10 +20,8 @@ konto-/modellåtkomst, JAIne:s verktygsägda providerloop, verktygsexekvering,
 verktygsuppföljning eller produktionssäkerhet. Det anropar den interna
 textchattvägen direkt, inte webb- eller HTTP-API:t.
 
-Denna draft-branches CI kör ordinarie tester och kompilering, men hoppar över
-distributionsbygge och det separat ignorerade paketerade modelM8-provet.
-Detta är en tillfällig branchavgränsning i workflow-filerna och ska tas bort
-före eventuell merge; den aktuella CLI-fixturen körs inte i CI.
+Ordinarie CI kör inte denna ignorerade CLI-fixture. Dess separat filtrerade
+prov av paketerad modelM8 påverkar inte denna fixture.
 
 ## Förberedelse efter samordning
 
