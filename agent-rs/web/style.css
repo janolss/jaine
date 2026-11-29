@@ -5,5 +5,5 @@ input, textarea, select { box-sizing: border-box; width: 100%; padding: .6rem; f
 textarea { min-height: 7rem; }
 button { margin-top: .75rem; padding: .6rem 1rem; font: inherit; cursor: pointer; }
 #conversation { margin-top: 1rem; }
-#conversation p { white-space: pre-wrap; overflow-wrap: anywhere; padding: .75rem; background: white; border-radius: .4rem; }
+#conversation p, #history p { white-space: pre-wrap; overflow-wrap: anywhere; padding: .75rem; background: white; border-radius: .4rem; }
 #status { min-height: 1.5rem; }

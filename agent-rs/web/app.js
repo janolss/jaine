@@ -14,18 +14,32 @@
   const selectModel = document.getElementById("select-model");
   const currentModel = document.getElementById("current-model");
   const modelStatus = document.getElementById("model-status");
+  const loadSessions = document.getElementById("load-sessions");
+  const sessions = document.getElementById("sessions");
+  const moreSessions = document.getElementById("more-sessions");
+  const viewHistory = document.getElementById("view-history");
+  const historyId = document.getElementById("history-id");
+  const historyStatus = document.getElementById("history-status");
+  const history = document.getElementById("history");
   const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
   let session = null;
   let generation = 0;
   let pending = null;
   let availableModels = new Set();
   let sessionReady = false;
+  let availableSessions = new Set();
+  let sessionCursor = null;
 
   function controls() {
     send.disabled = Boolean(pending);
     loadModels.disabled = Boolean(pending) || !sessionReady;
     models.disabled = Boolean(pending) || availableModels.size === 0;
     selectModel.disabled = Boolean(pending) || availableModels.size === 0;
+    loadSessions.disabled = Boolean(pending) || !token.value || !uuid.test(repository.value);
+    sessions.disabled = Boolean(pending) || availableSessions.size === 0;
+    moreSessions.disabled = Boolean(pending) || sessionCursor === null || availableSessions.size >= 5000;
+    viewHistory.disabled = Boolean(pending) || !token.value || !uuid.test(repository.value) ||
+      (availableSessions.size === 0 && !historyId.value.trim());
   }
 
   function reset() {
@@ -38,6 +52,12 @@
     models.replaceChildren();
     currentModel.textContent = "Aktuell modell: okänd";
     modelStatus.textContent = "";
+    availableSessions = new Set();
+    sessionCursor = null;
+    sessions.replaceChildren();
+    historyId.value = "";
+    history.replaceChildren();
+    historyStatus.textContent = "";
     conversation.replaceChildren();
     message.value = "";
     status.textContent = "";
@@ -183,6 +203,115 @@
         currentModel.textContent = "Aktuell modell: okänd";
         modelStatus.textContent = "Modellvalets utfall är okänt. Hämta modeller igen för att läsa aktuell modell.";
       }
+    } finally {
+      if (generationAtStart === generation) {
+        pending = null;
+        controls();
+      }
+    }
+  });
+  async function loadSessionPage(after) {
+    if (pending || !token.value || !uuid.test(repository.value)) return;
+    const generationAtStart = generation;
+    const repo = repository.value.toLowerCase();
+    const controller = new AbortController();
+    pending = controller;
+    if (after === null) {
+      availableSessions = new Set();
+      sessionCursor = null;
+      sessions.replaceChildren();
+      history.replaceChildren();
+    }
+    controls();
+    historyStatus.textContent = "Hämtar sessioner …";
+    try {
+      const query = `repositoryId=${encodeURIComponent(repo)}` +
+        (after === null ? "" : `&after=${encodeURIComponent(after)}`);
+      const response = await api(`/v1/session/repository-sessions?${query}`, { signal: controller.signal });
+      if (!response.ok) throw new Error("session discovery failed");
+      const result = await readJson(response);
+      if (generationAtStart !== generation) return;
+      if (result.repositoryId !== repo || !Array.isArray(result.sessionIds) ||
+          result.sessionIds.length > 100 || !("nextCursor" in result)) {
+        throw new Error("invalid session page");
+      }
+      let previous = after;
+      for (const id of result.sessionIds) {
+        if (typeof id !== "string" || !uuid.test(id) || id !== id.toLowerCase() ||
+            (previous !== null && id <= previous)) throw new Error("invalid session id");
+        previous = id;
+      }
+      if (result.nextCursor !== null &&
+          (result.sessionIds.length !== 100 || result.nextCursor !== previous)) {
+        throw new Error("invalid session cursor");
+      }
+      for (const id of result.sessionIds) {
+        const option = document.createElement("option");
+        option.value = id;
+        option.textContent = id;
+        sessions.appendChild(option);
+        availableSessions.add(id);
+      }
+      sessionCursor = result.nextCursor;
+      historyStatus.textContent = availableSessions.size >= 5000 && sessionCursor
+        ? "Visningen är begränsad till 5 000 sessioner."
+        : availableSessions.size ? "" : "Inga sessioner hittades.";
+    } catch {
+      controller.abort();
+      if (generationAtStart === generation) {
+        sessionCursor = null;
+        historyStatus.textContent = "Sessionslistan kunde inte hämtas.";
+      }
+    } finally {
+      if (generationAtStart === generation) {
+        pending = null;
+        controls();
+      }
+    }
+  }
+  loadSessions.addEventListener("click", () => loadSessionPage(null));
+  historyId.addEventListener("input", controls);
+  moreSessions.addEventListener("click", () => {
+    if (sessionCursor !== null && availableSessions.size < 5000) return loadSessionPage(sessionCursor);
+  });
+  viewHistory.addEventListener("click", async () => {
+    if (pending || !token.value || !uuid.test(repository.value)) return;
+    const generationAtStart = generation;
+    const repo = repository.value.toLowerCase();
+    const manual = historyId.value.trim();
+    const selected = manual || sessions.value;
+    if (!selected || selected.length > 256 || /[\u0000-\u001f\u007f]/.test(selected) ||
+        (!manual && !availableSessions.has(selected))) {
+      historyStatus.textContent = "Ange eller välj ett giltigt sessions-ID.";
+      return;
+    }
+    const controller = new AbortController();
+    pending = controller;
+    history.replaceChildren();
+    controls();
+    historyStatus.textContent = "Hämtar historik …";
+    try {
+      const query = `sessionId=${encodeURIComponent(selected)}&repositoryId=${encodeURIComponent(repo)}`;
+      const response = await api(`/v1/session/repository-history?${query}`, { signal: controller.signal });
+      if (!response.ok) throw new Error("history lookup failed");
+      const result = await readJson(response);
+      if (generationAtStart !== generation) return;
+      if (result.sessionId !== selected || result.repositoryId !== repo ||
+          !Array.isArray(result.turns) || result.turns.length > 16 ||
+          result.turns.some(turn => !turn || !["user", "assistant"].includes(turn.role) ||
+            typeof turn.content !== "string" ||
+            turn.content.replace(/\n…\[truncated\]$/, "").length > 6000)) {
+        throw new Error("invalid history");
+      }
+      for (const turn of result.turns) {
+        const item = document.createElement("p");
+        item.textContent = `${turn.role === "user" ? "Du" : "JAIne"}: ${turn.content}`;
+        history.appendChild(item);
+      }
+      historyStatus.textContent = result.turns.length ? "" : "Historiken är tom.";
+    } catch {
+      controller.abort();
+      if (generationAtStart === generation) historyStatus.textContent = "Historiken kunde inte hämtas.";
     } finally {
       if (generationAtStart === generation) {
         pending = null;
