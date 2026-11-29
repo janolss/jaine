@@ -65,6 +65,8 @@ impl ModelSelection {
 #[serde(deny_unknown_fields)]
 pub(crate) struct SessionRecord {
     turns: Vec<ChatTurn>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    archived_turns: Vec<ChatTurn>,
     source: Option<Source>,
     pending_role_process: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -89,12 +91,16 @@ pub(crate) struct SessionRecord {
     copilot_binding: Option<CopilotBinding>,
 }
 const MAX_TURNS: usize = 16;
+const MAX_SAVED_TURNS: usize = 256;
+const HISTORY_PAGE_SIZE: usize = 16;
 const MAX_TURN_CHARS: usize = 6_000;
 const SESSION_TTL: Duration = Duration::from_secs(60 * 60);
 impl SessionRecord {
     pub(crate) fn valid(&self) -> bool {
         self.turns.len() <= MAX_TURNS
-            && self.turns.iter().all(|turn| {
+            && self.archived_turns.len().saturating_add(self.turns.len()) <= MAX_SAVED_TURNS
+            && (self.archived_turns.is_empty() || self.turns.len() == MAX_TURNS)
+            && self.archived_turns.iter().chain(&self.turns).all(|turn| {
                 let content = turn
                     .content
                     .strip_suffix("\n…[truncated]")
@@ -123,6 +129,7 @@ impl SessionRecord {
     fn new() -> Self {
         Self {
             turns: Vec::new(),
+            archived_turns: Vec::new(),
             source: None,
             pending_role_process: false,
             repository_id: None,
@@ -272,6 +279,7 @@ pub fn bind_chat(id: &str, repository_id: &str) -> Result<ChatLease, ChatBinding
             }
             None if !record.repository_unbound
                 || !record.turns.is_empty()
+                || !record.archived_turns.is_empty()
                 || record.source.is_some()
                 || record.pending_role_process =>
             {
@@ -282,6 +290,17 @@ pub fn bind_chat(id: &str, repository_id: &str) -> Result<ChatLease, ChatBinding
                 record.repository_unbound = false;
             }
             _ => {}
+        }
+        if record
+            .turns
+            .len()
+            .saturating_add(record.archived_turns.len())
+            .saturating_add(record.active_chats.saturating_add(1).saturating_mul(2))
+            > MAX_SAVED_TURNS
+        {
+            return Err(ChatBindingError::Storage(
+                "session history is full; start a new session".into(),
+            ));
         }
         record.active_chats = record
             .active_chats
@@ -303,7 +322,9 @@ pub fn bind_existing_copilot_chat(
     binding: &CopilotBinding,
 ) -> Result<Option<ChatLease>, String> {
     let generation = update(|s| {
-        let record = s.map.get_mut(id)?;
+        let Some(record) = s.map.get_mut(id) else {
+            return Ok(None);
+        };
         if record.repository_id.as_deref() != Some(repository_id)
             || record.copilot_binding.as_ref() != Some(binding)
             || !record
@@ -312,12 +333,15 @@ pub fn bind_existing_copilot_chat(
                 .is_some_and(|selection| selection.provider == "copilot-chat-only")
             || record.active_chats != 0
         {
-            return None;
+            return Ok(None);
+        }
+        if record.turns.len() + record.archived_turns.len() + 2 > MAX_SAVED_TURNS {
+            return Err("session history is full; start a new session".to_string());
         }
         record.active_chats = 1;
         record.touch();
-        Some(record.generation)
-    })?;
+        Ok(Some(record.generation))
+    })??;
     Ok(generation.map(|generation| ChatLease {
         id: id.to_owned(),
         generation,
@@ -384,6 +408,62 @@ pub fn read_repository_turns(
         .filter(|rec| !expired(rec, Instant::now()))
         .filter(|rec| rec.repository_id.as_deref() == Some(repository_id))
         .map(|rec| rec.turns.clone()))
+}
+
+pub enum HistoryPage {
+    Missing,
+    InvalidCursor,
+    Page(Vec<ChatTurn>, Option<String>),
+}
+
+pub fn read_repository_history_page(
+    id: &str,
+    repository_id: &str,
+    cursor: Option<&str>,
+) -> Result<HistoryPage, String> {
+    let guard = sessions();
+    if guard.failed {
+        return Err("session storage unavailable; restart required".into());
+    }
+    let Some(record) = guard
+        .map
+        .get(id)
+        .filter(|rec| !expired(rec, Instant::now()))
+        .filter(|rec| rec.repository_id.as_deref() == Some(repository_id))
+    else {
+        return Ok(HistoryPage::Missing);
+    };
+    let total = record.archived_turns.len() + record.turns.len();
+    let offset = match cursor {
+        None => 0,
+        Some(cursor) => {
+            let Some((generation, offset_text)) = cursor.split_once(':') else {
+                return Ok(HistoryPage::InvalidCursor);
+            };
+            let Ok(offset) = offset_text.parse::<usize>() else {
+                return Ok(HistoryPage::InvalidCursor);
+            };
+            if generation != record.generation.to_string()
+                || offset == 0
+                || offset > total
+                || offset.to_string() != offset_text
+            {
+                return Ok(HistoryPage::InvalidCursor);
+            }
+            offset
+        }
+    };
+    let turns: Vec<_> = record
+        .archived_turns
+        .iter()
+        .chain(&record.turns)
+        .skip(offset)
+        .take(HISTORY_PAGE_SIZE)
+        .cloned()
+        .collect();
+    let end = offset + turns.len();
+    let next = (end < total).then(|| format!("{}:{end}", record.generation));
+    Ok(HistoryPage::Page(turns, next))
 }
 
 const DISCOVERY_PAGE_SIZE: usize = 100;
@@ -591,15 +671,19 @@ pub fn append_session_turn(id: &str, role: TurnRole, content: &str) -> Result<()
             .map
             .entry(id.to_string())
             .or_insert_with(SessionRecord::new);
+        if rec.turns.len() + rec.archived_turns.len() >= MAX_SAVED_TURNS {
+            return Err("session history is full; start a new session".to_string());
+        }
         rec.turns.push(ChatTurn {
             role,
             content: trim_content(content),
         });
         if rec.turns.len() > MAX_TURNS {
-            rec.turns.drain(0..rec.turns.len() - MAX_TURNS);
+            rec.archived_turns.push(rec.turns.remove(0));
         }
         rec.touch();
-    })
+        Ok(())
+    })?
 }
 pub fn get_session_source(id: &str, repository_id: &str) -> Result<Option<Source>, String> {
     update(|s| {
@@ -940,6 +1024,77 @@ mod tests {
     }
 
     #[test]
+    fn history_capacity_reserves_two_turns_for_each_in_flight_chat() {
+        let id = "test-history-capacity";
+        let repo = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+        drop(bind_chat(id, repo).unwrap());
+        for i in 0..MAX_SAVED_TURNS - 4 {
+            append_session_turn(id, TurnRole::User, &format!("turn {i}")).unwrap();
+        }
+        let a = bind_chat(id, repo).unwrap();
+        let b = bind_chat(id, repo).unwrap();
+        assert!(matches!(
+            bind_chat(id, repo),
+            Err(ChatBindingError::Storage(_))
+        ));
+        for i in 0..4 {
+            append_session_turn(id, TurnRole::Assistant, &format!("last {i}")).unwrap();
+        }
+        drop(a);
+        drop(b);
+        assert!(append_session_turn(id, TurnRole::User, "overflow").is_err());
+        assert!(matches!(
+            bind_chat(id, repo),
+            Err(ChatBindingError::Storage(_))
+        ));
+        let guard = sessions();
+        let record = &guard.map[id];
+        assert_eq!(
+            record.archived_turns.len() + record.turns.len(),
+            MAX_SAVED_TURNS
+        );
+        assert_eq!(record.archived_turns[0].content, "turn 0");
+        assert_eq!(record.turns.last().unwrap().content, "last 3");
+        drop(guard);
+        clear_session(id).unwrap();
+    }
+
+    #[test]
+    fn concurrent_capacity_checks_do_not_overbook() {
+        let id = "test-history-capacity-race";
+        let repo = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+        drop(bind_chat(id, repo).unwrap());
+        for _ in 0..MAX_SAVED_TURNS - 2 {
+            append_session_turn(id, TurnRole::User, "synthetic").unwrap();
+        }
+        let start = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let finish = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let workers: Vec<_> = (0..8)
+            .map(|_| {
+                let start = start.clone();
+                let finish = finish.clone();
+                std::thread::spawn(move || {
+                    start.wait();
+                    let lease = bind_chat(id, repo);
+                    let succeeded = lease.is_ok();
+                    finish.wait();
+                    drop(lease);
+                    succeeded
+                })
+            })
+            .collect();
+        assert_eq!(
+            workers
+                .into_iter()
+                .map(|worker| worker.join().unwrap())
+                .filter(|succeeded| *succeeded)
+                .count(),
+            1
+        );
+        clear_session(id).unwrap();
+    }
+
+    #[test]
     fn append_truncates_long_content() {
         let id = "test-truncate";
         let long = "x".repeat(MAX_TURN_CHARS + 100);
@@ -978,6 +1133,7 @@ mod tests {
         let now = Instant::now();
         let record = |updated_at| SessionRecord {
             turns: Vec::new(),
+            archived_turns: Vec::new(),
             source: None,
             pending_role_process: false,
             repository_id: None,
@@ -1211,6 +1367,66 @@ mod persistence_tests {
         }
         enable_persistence(&data).unwrap();
         match mode.as_str() {
+            "history-write" => {
+                let repo = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+                drop(bind_chat("paged", repo).unwrap());
+                for i in 0..40 {
+                    append_session_turn("paged", TurnRole::User, &format!("turn {i}")).unwrap();
+                }
+            }
+            "history-read" => {
+                let repo = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+                let mut cursor = None;
+                let mut contents = Vec::new();
+                loop {
+                    match read_repository_history_page("paged", repo, cursor.as_deref()).unwrap() {
+                        HistoryPage::Page(turns, next) => {
+                            contents.extend(turns.into_iter().map(|turn| turn.content));
+                            if next.is_none() {
+                                break;
+                            }
+                            cursor = next;
+                        }
+                        _ => panic!("missing page"),
+                    }
+                }
+                assert_eq!(
+                    contents,
+                    (0..40).map(|i| format!("turn {i}")).collect::<Vec<_>>()
+                );
+                assert_eq!(get_session_turns("paged").unwrap()[0].content, "turn 24");
+                assert!(matches!(
+                    read_repository_history_page(
+                        "paged",
+                        "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+                        None
+                    )
+                    .unwrap(),
+                    HistoryPage::Missing
+                ));
+            }
+            "history-upgrade" => {
+                let repo = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+                let lease = bind_chat("legacy-paged", repo).unwrap();
+                append_session_turn("legacy-paged", TurnRole::User, "new").unwrap();
+                drop(lease);
+                assert!(matches!(
+                    read_repository_history_page("legacy-paged", repo, None).unwrap(),
+                    HistoryPage::Page(turns, Some(_)) if turns.len() == 16 && turns[0].content == "old 0"
+                ));
+            }
+            "history-upgrade-read" => {
+                let repo = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+                let HistoryPage::Page(_, Some(cursor)) =
+                    read_repository_history_page("legacy-paged", repo, None).unwrap()
+                else {
+                    panic!("first page missing");
+                };
+                assert!(matches!(
+                    read_repository_history_page("legacy-paged", repo, Some(&cursor)).unwrap(),
+                    HistoryPage::Page(turns, None) if turns.len() == 1 && turns[0].content == "new"
+                ));
+            }
             "binding-write" => {
                 let lease = bind_chat("bound", "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa").unwrap();
                 append_session_turn("bound", TurnRole::User, "original").unwrap();
@@ -1449,6 +1665,41 @@ mod persistence_tests {
     }
 
     #[test]
+    fn paged_history_survives_restart() {
+        let root = root();
+        child(&root, "history-write");
+        child(&root, "history-read");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn legacy_snapshot_extends_without_discarding_turns() {
+        let root = root();
+        let data = root.join("Data");
+        let (disk, _) = crate::session_disk::Disk::open(&data).unwrap();
+        let mut record = SessionRecord::new();
+        record.repository_id = Some("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa".into());
+        record.repository_unbound = false;
+        for i in 0..16 {
+            record.turns.push(ChatTurn {
+                role: TurnRole::User,
+                content: format!("old {i}"),
+            });
+        }
+        disk.save(&HashMap::from([("legacy-paged".into(), record)]))
+            .unwrap();
+        drop(disk);
+        assert!(
+            !fs::read_to_string(data.join("sessions/sessions.json"))
+                .unwrap()
+                .contains("archived_turns")
+        );
+        child(&root, "history-upgrade");
+        child(&root, "history-upgrade-read");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn repository_binding_and_unproven_legacy_survive_restart() {
         let root = root();
         let data = root.join("Data");
@@ -1511,7 +1762,31 @@ mod persistence_tests {
         let snapshot = fs::read_to_string(data.join("sessions/sessions.json")).unwrap();
         assert!(!snapshot.contains("model_selection"));
         assert!(!snapshot.contains("project_id"));
+        assert!(!snapshot.contains("archived_turns"));
         child(&root, "read-legacy");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn invalid_archived_history_is_rejected_without_rewriting() {
+        let root = root();
+        let data = root.join("Data");
+        let (disk, _) = crate::session_disk::Disk::open(&data).unwrap();
+        let mut record = SessionRecord::new();
+        record.archived_turns.push(ChatTurn {
+            role: TurnRole::User,
+            content: "synthetic".into(),
+        });
+        disk.save(&HashMap::from([("session".into(), record)]))
+            .unwrap();
+        drop(disk);
+        let path = data.join("sessions/sessions.json");
+        let before = fs::read(&path).unwrap();
+        assert_eq!(
+            crate::session_disk::Disk::open(&data).err().as_deref(),
+            Some("invalid session data")
+        );
+        assert_eq!(fs::read(path).unwrap(), before);
         fs::remove_dir_all(root).unwrap();
     }
 

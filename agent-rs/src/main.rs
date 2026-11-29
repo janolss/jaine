@@ -669,6 +669,14 @@ struct ReadRepositoryHistoryRequest {
 
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ReadRepositoryHistoryPageRequest {
+    session_id: String,
+    repository_id: String,
+    after: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct DiscoverSessionsRequest {
     repository_id: String,
     after: Option<String>,
@@ -786,6 +794,76 @@ async fn read_repository_history(
         }
         Ok(None) => {
             model_selection_response(StatusCode::NOT_FOUND, json!({"error": "Session not found"}))
+        }
+        Err(error) => {
+            model_selection_response(StatusCode::SERVICE_UNAVAILABLE, json!({"error": error}))
+        }
+    }
+}
+
+async fn read_repository_history_page(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> Response {
+    if !auth_ok(
+        headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok()),
+        &state.config.agent_token,
+    ) {
+        return model_selection_response(
+            StatusCode::UNAUTHORIZED,
+            json!({"error": "Unauthorized"}),
+        );
+    }
+    let request = match Query::<ReadRepositoryHistoryPageRequest>::try_from_uri(&uri) {
+        Ok(Query(request)) if !request.session_id.is_empty() => request,
+        _ => {
+            return model_selection_response(
+                StatusCode::BAD_REQUEST,
+                json!({"error": "Invalid request"}),
+            );
+        }
+    };
+    let repository_id = match uuid::Uuid::parse_str(&request.repository_id) {
+        Ok(id) => id.to_string(),
+        Err(_) => {
+            return model_selection_response(
+                StatusCode::BAD_REQUEST,
+                json!({"error": "Invalid repositoryId"}),
+            );
+        }
+    };
+    match sessions::read_repository_history_page(
+        &request.session_id,
+        &repository_id,
+        request.after.as_deref(),
+    ) {
+        Ok(sessions::HistoryPage::Page(turns, next)) => {
+            let turns: Vec<_> = turns
+                .into_iter()
+                .map(|turn| {
+                    let role = match turn.role {
+                        sessions::TurnRole::User => "user",
+                        sessions::TurnRole::Assistant => "assistant",
+                    };
+                    json!({"role": role, "content": turn.content})
+                })
+                .collect();
+            model_selection_response(
+                StatusCode::OK,
+                json!({
+                    "sessionId": request.session_id, "repositoryId": repository_id,
+                    "turns": turns, "nextCursor": next
+                }),
+            )
+        }
+        Ok(sessions::HistoryPage::Missing) => {
+            model_selection_response(StatusCode::NOT_FOUND, json!({"error": "Session not found"}))
+        }
+        Ok(sessions::HistoryPage::InvalidCursor) => {
+            model_selection_response(StatusCode::BAD_REQUEST, json!({"error": "Invalid cursor"}))
         }
         Err(error) => {
             model_selection_response(StatusCode::SERVICE_UNAVAILABLE, json!({"error": error}))
@@ -1174,6 +1252,10 @@ fn router_with_project_data(
         .route(
             "/v1/session/repository-history",
             get(read_repository_history),
+        )
+        .route(
+            "/v1/session/repository-history-pages",
+            get(read_repository_history_page),
         )
         .route(
             "/v1/session/project",

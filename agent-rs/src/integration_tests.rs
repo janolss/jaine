@@ -4129,6 +4129,88 @@ async fn repository_history_requires_proven_binding_and_preserves_old_api() {
         body["turns"][15]["content"],
         format!("{}\n…[truncated]", "x".repeat(6000))
     );
+    let pages = format!("{}/v1/session/repository-history-pages", agent.url);
+    let page_url = |sid: &str, repo: &str, cursor: Option<&str>| {
+        let mut url = reqwest::Url::parse(&pages).unwrap();
+        let mut query = url.query_pairs_mut();
+        query
+            .append_pair("sessionId", sid)
+            .append_pair("repositoryId", repo);
+        if let Some(cursor) = cursor {
+            query.append_pair("after", cursor);
+        }
+        drop(query);
+        url
+    };
+    assert_eq!(
+        client
+            .get(page_url(id, REPO_ID, None))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    for (sid, repo) in [(id, other), (legacy, REPO_ID), ("missing-history", REPO_ID)] {
+        assert_eq!(
+            client
+                .get(page_url(sid, repo, None))
+                .bearer_auth("test-token")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+    let first = client
+        .get(page_url(id, REPO_ID, None))
+        .bearer_auth("test-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(first.headers()[header::CACHE_CONTROL], "no-store");
+    let first: Value = first.json().await.unwrap();
+    assert_eq!(first["turns"].as_array().unwrap().len(), 16);
+    assert_eq!(first["turns"][0]["content"], "turn 0");
+    let cursor = first["nextCursor"].as_str().unwrap();
+    crate::sessions::append_session_turn(id, crate::sessions::TurnRole::Assistant, "late turn")
+        .unwrap();
+    let second: Value = client
+        .get(page_url(id, REPO_ID, Some(cursor)))
+        .bearer_auth("test-token")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(second["turns"].as_array().unwrap().len(), 3);
+    assert_eq!(second["turns"][0]["content"], "turn 16");
+    assert_eq!(second["turns"][2]["content"], "late turn");
+    assert!(second["nextCursor"].is_null());
+    assert_eq!(
+        client
+            .get(page_url(id, REPO_ID, Some("bad")))
+            .bearer_auth("test-token")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    crate::sessions::clear_session(id).unwrap();
+    drop(crate::sessions::bind_chat(id, REPO_ID).unwrap());
+    assert_eq!(
+        client
+            .get(page_url(id, REPO_ID, Some(cursor)))
+            .bearer_auth("test-token")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
     let mut old = reqwest::Url::parse(&format!("{}/v1/session/history", agent.url)).unwrap();
     old.query_pairs_mut().append_pair("sessionId", legacy);
     let body: Value = client
@@ -6900,6 +6982,35 @@ async fn source_role_process_keeps_role_while_user_disambiguates() {
             .contains("Generell beskrivning")
     );
     crate::sessions::clear_session(session).unwrap();
+}
+
+#[tokio::test]
+async fn full_history_rejects_chat_before_external_calls() {
+    let state = Arc::new(Mutex::new(MockState::default()));
+    let (_mock, agent) = setup(state.clone(), 6).await;
+    let id = "history-full-integration";
+    drop(crate::sessions::bind_chat(id, REPO_ID).unwrap());
+    for _ in 0..255 {
+        crate::sessions::append_session_turn(id, crate::sessions::TurnRole::User, "synthetic")
+            .unwrap();
+    }
+    let (status, body) = send(
+        &reqwest::Client::new(),
+        &agent,
+        source_request(id, "synthetic"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        body["error"],
+        "session history is full; start a new session"
+    );
+    let state = state.lock().unwrap();
+    assert!(state.chats.is_empty());
+    assert!(state.tools.is_empty());
+    assert_eq!(state.tag_requests, 0);
+    drop(state);
+    crate::sessions::clear_session(id).unwrap();
 }
 
 #[tokio::test]
