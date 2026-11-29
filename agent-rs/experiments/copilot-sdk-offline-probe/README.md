@@ -151,9 +151,10 @@ garanterar inte att varje RPC stöds av den paketerade CLI 1.0.117.
   Inparametern är en rå `CreateMessageRequest` och resultatet beskrivs som
   ett `CreateMessageResult`, med möjlig verktygsutökning
   (`src/generated/api_domain_integrations.rs`, `McpExecuteSamplingParams`
-  och `McpSamplingExecutionResult`). Det är **inte verifierat** att CLI
-  1.0.117 accepterar RPC:n, en syntetisk serveridentitet, verktygsscheman,
-  verktygsresultat eller att den utför exakt ett modellanrop.
+  och `McpSamplingExecutionResult`). I det isolerade provet nedan nådde ett
+  direkt RPC-anrop med syntetisk serveridentitet modellen och returnerade
+  text. Verktygsschemat följde däremot inte med till modellen; stöd för
+  verktygsresultat och ett JAIne-ägt modellsteg är inte verifierat.
 * Det typade Rustfältet `McpExecuteSamplingRequest` är i 2.0.4 en tom
   serialiserbar struct, trots beskrivningen av ett opakt rått anrop. Den
   typade metoden kan därmed inte uttrycka de nödvändiga fälten.
@@ -207,11 +208,218 @@ Nekade/förlorade/dubbla händelser och timeout ska stänga säkert utan
 automatisk omkörning; en avbruten väntan är inte bevis på att CLI-arbetet
 stannat. Återstart får inte återanvända osäkert väntande anrop eller resultat.
 `session.abort` respektive samplingens `cancelSamplingExecution` behöver
-separat verifieras för rätt livscykel (`src/generated/rpc.rs`). Detta kan representera
-vem som får exekvera, men CLI:n äger fortfarande modellrundorna efter resume
+separat verifieras för rätt livscykel (`src/generated/rpc.rs`). Detta kan
+representera vem som får exekvera, men CLI:n äger fortfarande modellrundorna efter resume
 och kontraktet skulle därför kräva ett separat uttryckligt läge, inte tyst
-ersätta `LlmProvider::send`. Resultat från detta prov eller riktig autentisering
-är ännu inte verifierade.
+ersätta `LlmProvider::send`. Riktig autentisering är inte verifierad.
+
+## Samplingkandidat: observerat resultat
+
+Enligt den isolerade körning som rapporterades 2026-11-29 nådde den första
+direkta `executeSampling`-förfrågan den syntetiska modellen, men modellens
+request saknade `tools` trots att MCP-requesten innehöll verktygsschema.
+När modellen svarade med syntetisk text hade resultatets `content` typen
+`text`, inte `tool_use`. Provets verifieringsgrind **misslyckades**.
+Detta visar inte att alla andra samplingvarianter saknar verktygsstöd och
+verifierar inte följdanrop, avbokning eller verklig Copilot-åtkomst.
+
+`tests/mcp_sampling.rs` är en separat ignorerad fixture. Den återanvänder
+mönstret med hashverifierad CLI, privat
+testkatalog, tom barnmiljö, `Empty`, deny-all och lokal syntetisk
+OpenAI-kompatibel modell. Den gör ingen `session.send` och registrerar inga
+sessionsverktyg. Enbart rå `Client::call` skickar ett syntetiskt
+`session.mcp.executeSampling`-anrop med verktygsschema i MCP-requesten.
+Fyra separata fall kräver:
+
+1. Ett exakt modellanrop, ett strukturerat `tool_use` med känt namn,
+   argument och ID, ingen automatisk verktygshändelse eller fortsättning;
+   därefter ett **separat** samplinganrop som innehåller just det ID:t och
+   värdens syntetiska resultat och ger ett slutsvar efter ett andra modellanrop.
+2. Att ett förslag med ogiltiga argument returneras strukturerat och avvisas
+   av värdens allowlist/argumentkontroll utan följdanrop.
+3. Att ett oregistrerat `bash`-förslag returneras strukturerat och avvisas,
+   utan markeringsfil eller följdanrop.
+4. Att ett avsiktligt upphängt modellsvar når tidsgränsen, följt av
+   `cancelSamplingExecution` med bekräftad signalering och ett avslutat
+   samplinganrop med `action: cancelled`.
+
+Testet begränsar modellservern till högst två anslutningar i första fallet
+och en i varje övrigt fall; varje request begränsas till en megabyte.
+Händelseförlust, RPC-avslag, uteblivet verktygsfält, extra modellsteg,
+misslyckad avbokning eller timeout ger testfel med `BLOCKED`, inte success.
+RPC-fel visar felkategori/kod men inte råa svar. Fixturen fabricerar ingen
+väntande MCP-serverförfrågan och kringgår inte behörighetskrav.
+
+### Wireform och capabilities: statisk källgranskning
+
+* Det lokalt cachade MCP-Rust-SDK:t `rmcp` 3.12.0, som agentens
+  `Cargo.lock` refererar till, modellerar SEP-1577 i
+  [`src/model.rs`](https://docs.rs/crate/rmcp/3.12.0/source/src/model.rs):
+  `CreateMessageRequestParams` har `messages`, `maxTokens`, valfria `tools`
+  och valfria `toolChoice`; verktygets `inputSchema` finns i
+  [`src/model/tool.rs`](https://docs.rs/crate/rmcp/3.12.0/source/src/model/tool.rs).
+  Den första requestens fältnamn i fixturen stämmer med dessa typer.
+  `toolChoice` är valfritt; `{"mode":"required"}` är en tänkbar separat
+  syntetisk variant, inte ett belägg för att fältet krävs eller fungerar i
+  CLI 1.0.117.
+* Samma SDK modellerar `tool_use` och `tool_result`, där resultatet använder
+  `toolUseId`; innehåll kan vara ett objekt eller en array. Dess validering
+  kräver matchande verktygs-ID och rätt roller. Detta ger stöd för den
+  **avsedda** separata följdrequestens form, men den har inte nått den
+  verifieringsgrinden i det rapporterade provet. Dessa typer beskriver
+  `rmcp` 3.12.0, inte den interna implementationen i CLI 1.0.117.
+* I `rmcp` 3.12.0 anger MCP-klientens annonserade
+  `capabilities.sampling.tools` stöd för `tools` och `toolChoice`
+  ([`src/model/capabilities.rs`](https://docs.rs/crate/rmcp/3.12.0/source/src/model/capabilities.rs)).
+  [`Peer::create_message`](https://docs.rs/crate/rmcp/3.12.0/source/src/service/server.rs)
+  avvisar dessa fält om den capabilityn saknas. `sampling: {}` ensamt
+  annonserar inte `sampling.tools`. Det är en möjlig viktig skillnad mot
+  provets direkta RPC, som inte har någon genuin MCP-handshake. Källan är
+  inte i sig bevis för vad CLI annonserar eller att denna capability påverkar
+  `executeSampling`-RPC:ns mappning; handshakeutfallet beskrivs nedan.
+* Copilot-SDK 2.0.4 dokumenterar `session.eventLog.registerInterest` för
+  `sampling.requested`, vilket kan påverka om runtimen överlämnar en väntande
+  begäran till konsumenten (`src/generated/api_domain_services.rs`,
+  `RegisterEventInterestParams`). Det är en separat händelsegrind, inte MCP-
+  handshake-capability eller bevis för verktygsstöd. `SessionEvent::data` är
+  rå JSON, men den genererade `SamplingRequestedData` deklarerar bara
+  servernamn, MCP-ID och begärande-ID, inte själva `request`; om råhändelsen
+  innehåller mer måste kontrolleras i ett faktiskt syntetiskt prov.
+* `rmcp` 3.12.0 är en senare implementation som markerar sampling som
+  deprekerad av SEP-2577. Det ändrar inte vad CLI 1.0.117 gjorde och
+  verifierar inte framtida kompatibilitet.
+
+### Genuin MCP-handshake: observerad capability-blockerare
+
+`tests/mcp_sampling_handshake.rs`, `src/bin/synthetic_mcp_sampling.rs` och
+`src/synthetic_sampling.rs` är ett separat syntetiskt prov. Enligt den
+isolerade körning som rapporterades 2026-11-29, med hashverifierad CLI
+1.0.117 under ärvd nätverks- och filisolering, blev utfallet
+`protocol=2025-11-25`, `sampling=true`, `sampling.tools=false`. Testet
+stoppade före samplingförfrågan; inget modell- eller verktygsanrop begärdes.
+
+Det blockerar den här verktygsvägen för just den verifierade CLI:n och
+konfigurationen, men bevisar inte att alla andra integrationer saknar stöd.
+Testet förblir avsiktligt **ignorerat** och misslyckas som verifieringsgrind
+för aktuell runtime, i stället för att rapportera capability-blockeraren som
+godkänt. Någon väntande samplinghändelse, verktygsförslag, timeout/avbokning,
+följdanrop eller produktionsfunktion verifierades inte i denna körning.
+
+Provet är utformat för att skilja handshake/händelsevägen från den redan
+prövade direkta RPC-vägen:
+
+1. Starta en minimal syntetisk stdio-MCP-server med samma fil- och
+   nätverksskydd. Den rapporterar förhandlad `protocolVersion` och enbart
+   vilka capabilities som är närvarande, aldrig råa headers eller hemligheter.
+   Den exponerar inga modellverktyg och väntar på en lokal testsignal efter
+   `initialize`/`notifications/initialized`, så värden hinner prenumerera.
+   Ingen `session.send` eller automatisk verktygskörning används.
+2. Registrera explicit intresse för `sampling.requested`; om sessionen
+   materialiserar servern för tidigt kan en explicit serverkonfiguration
+   efter registreringen undersökas (`session.mcp.list` kan enligt SDK starta
+   servern). Misslyckad registrering, serverstart eller utebliven händelse
+   är en blockerare, inte skäl att ändra behörigheter eller fabricera en
+   väntande begäran.
+3. Servern redovisar enbart förhandlad version och om `sampling` respektive
+   `sampling.tools` är objekt i klientens `initialize`. Saknas den senare
+   skickas **inget** MCP-samplinganrop med verktyg; testet rapporterar en
+   capability-blockerare. Om capabilityn finns skickar servern en syntetisk
+   `sampling/createMessage` med verktygsschema och håller anropet väntande.
+4. För varje äkta `sampling.requested`: verifiera sessions-/serverbindning,
+   MCP-ID och eventets request-ID. Använd serverns exakt kända syntetiska
+   request och MCP-ID med `executeSampling` samt ett **eget unikt**
+   exekverings-ID för eventuell `cancelSamplingExecution`; förväxla inte
+   detta med eventets UI-request-ID. Om råhändelsen innehåller en request,
+   kontrollera att den motsvarar serverns innan den används.
+5. Jämför modellens syntetiska request: saknas `tools` också här är denna
+   handshakevariant blockerad; finns den, kräv exakt ett modellsteg och ett
+   strukturerat `tool_use` utan exekvering eller fortsättning. Efter
+   värdvalidering levereras samplingresultatet till den väntande servern via
+   `session.ui.handlePendingSampling`, korrelerat med eventets UI-request-ID;
+   dess typade response är också en tom struct i SDK 2.0.4, så ett rått
+   syntetiskt JSON-anrop behöver granskas separat. Servern ska verifiera
+   sitt MCP-svars-ID. Servern erbjuder inga verktyg och testet avvisar
+   verktygshändelser, dubbla samplinghändelser och extra modellanrop.
+
+Även om en genuin request skulle lyckas återstår att visa att denna MCP-väg
+kan användas inom JAIne:s providerkontrakt utan en konkurrerande agentloop.
+Ingen sådan slutsats följer av textprovet eller av capabilityn ensam. Det nya
+provet använder inte `toolChoice`, och testar inte separat uppföljning,
+okända/ogiltiga verktygsförslag eller avbokning. Dessa kräver separata fall.
+En tom eller modifierad `tools`-array till modellen ger testfel även om
+runtimen returnerar text. `BLOCKED` betyder inte automatiskt att CLI saknar
+funktionen: wireform, händelsestöd och serverstart måste också utredas.
+
+Servern använder stdio-JSON-RPC med en JSON-rad per meddelande, svarar på
+`initialize`, `tools/list` och `ping`, och sänder högst ett
+`sampling/createMessage` först efter en privat testsignal. Den har inga
+exekverbara MCP-verktyg, svarar fel på `tools/call` och lagrar endast
+syntetisk status i den privata provkatalogen. Dess process startas av CLI:n
+och ärver sandboxen; testet använder inga autentiseringsuppgifter.
+
+Efter samordning: bygg offline med ett byggjobb och den befintliga
+Cargo-targetkatalogen. Välj exakt `executable` för binärmålet respektive
+testmålet i JSON-utdata:
+
+```sh
+CARGO_BUILD_JOBS=1 cargo build --locked --offline --bin synthetic_mcp_sampling --message-format=json
+CARGO_BUILD_JOBS=1 cargo test --locked --offline --test mcp_sampling_handshake --no-run --message-format=json
+```
+
+Ange binärernas absoluta, kanoniska sökvägar i `SERVER_BIN` och `TEST_BIN`
+och kör från experimentkatalogen under den ärvda profilen:
+
+```sh
+ulimit -t 120
+ulimit -f 2097152
+env -i HOME="$PWD/sandbox-home" TMPDIR="$PWD/scratch" PATH=/usr/bin:/bin \
+  JAINE_PROBE_INHERITED_SANDBOX=1 JAINE_MCP_SERVER_BIN="$SERVER_BIN" \
+  /usr/bin/sandbox-exec -p \
+  "(version 1)(allow default)(deny network*)(allow network-inbound (local ip \"localhost:*\"))(allow network-outbound (remote ip \"localhost:*\"))(deny file-read* (subpath \"/Users\"))(allow file-read-metadata)(allow file-read* (subpath \"$PWD\"))(allow file-read* (literal \"$TEST_BIN\"))(allow file-read* (literal \"$SERVER_BIN\"))(deny file-write*)(allow file-write* (subpath \"$PWD/scratch\"))(allow file-write* (subpath \"$PWD/sandbox-home\"))(allow file-write* (literal \"/dev/null\"))" \
+  "$TEST_BIN" --exact genuine_mcp_sampling_handshake --ignored --nocapture
+```
+
+Provet har 75 sekunders yttre testtimeout, mindre RPC-gränser, högst ett
+modellanrop och högst 128 MCP-ramar om 64 KiB vardera. Vid avsaknad av
+`sampling.tools` väntas ett tydligt `BLOCKED` efter capabilityrapporten,
+inte ett passerat test. Om capabilityn finns krävs korrelerad väntande
+händelse, ett strukturerat giltigt verktygsförslag och korrekt MCP-svar för
+godkänt. Kontrollera efteråt kvarvarande processer och provkataloger på samma
+sätt som för föregående fixture. Profilen tillåter alla loopbackportar och
+testet verifierar inte hela filprofilen eller produktionens isolering.
+
+Använd samma förberedda, hashverifierade SDK och CLI som ovan. Bygg **först
+efter samordning**, offline med ett byggjobb och befintlig target:
+
+```sh
+CARGO_BUILD_JOBS=1 cargo test --locked --offline --test mcp_sampling --no-run --message-format=json
+```
+
+Välj exakt `executable` för målet `mcp_sampling` från Cargo-utdata. Kör
+därefter från experimentkatalogen med dess absoluta sökväg i `TEST_BIN`;
+följande är en ärvd sandbox för både modellserver och CLI:
+
+```sh
+ulimit -t 120
+ulimit -f 2097152
+env -i HOME="$PWD/sandbox-home" TMPDIR="$PWD/scratch" PATH=/usr/bin:/bin \
+  JAINE_PROBE_INHERITED_SANDBOX=1 /usr/bin/sandbox-exec -p \
+  "(version 1)(allow default)(deny network*)(allow network-inbound (local ip \"localhost:*\"))(allow network-outbound (remote ip \"localhost:*\"))(deny file-read* (subpath \"/Users\"))(allow file-read-metadata)(allow file-read* (subpath \"$PWD\"))(allow file-read* (literal \"$TEST_BIN\"))(deny file-write*)(allow file-write* (subpath \"$PWD/scratch\"))(allow file-write* (subpath \"$PWD/sandbox-home\"))(allow file-write* (literal \"/dev/null\"))" \
+  "$TEST_BIN" --ignored --nocapture --test-threads=1
+```
+
+Fyra godkända testfall är förväntat utfall om kandidaten stöds fullt ut;
+ett eller flera `BLOCKED` är ett misslyckat prov, inte ett godkännande.
+Varje fall har högst 60 sekunders yttre testtimeout, med kortare tidsgränser
+för RPC och avbokning. Vid fel försöker fixturens drop-skydd döda CLI:ns
+processgrupp, avbryta servern och radera sin privata testkatalog. Granska
+efteråt att inga barnprocesser eller `scratch/sampling-*` från körningen
+finns kvar; drop-skydd är inte bevis mot processer som lämnar gruppen.
+Profilen tillåter **alla loopbackportar**, så den isolerar inte från andra
+lokala tjänster; säkerställ att inga känsliga lokala tjänster exponeras.
+Testet kontrollerar endast att ett externt anslutningsförsök nekas, inte hela
+filprofilen. Ingen minnesgräns sätts. Varken verklig Copilot-autentisering,
+produktionens isolering eller alla möjliga verktygsexekveringar verifieras.
 
 ## Förbereda lokalt
 
