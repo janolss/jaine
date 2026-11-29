@@ -98,7 +98,13 @@ pub(crate) struct StdioProcessSpec {
     web_key: Option<Arc<WebKey>>,
 }
 
-struct WebKey(String);
+pub(crate) struct WebKey(String);
+
+impl WebKey {
+    pub(crate) fn contains_in(&self, text: &str) -> bool {
+        !self.0.is_empty() && text.contains(&self.0)
+    }
+}
 
 impl std::fmt::Debug for WebKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -312,12 +318,15 @@ impl StdioManager {
         state.web_key_gated && !state.stop_requested && state.status.state == "awaiting_key"
     }
 
-    pub(crate) fn contains_web_key(&self, text: &str) -> bool {
+    pub(crate) fn planner_key(&self) -> Result<Option<Arc<WebKey>>, ()> {
         let state = self.state.read().expect("MCP process state lock poisoned");
-        state
-            .web_key
-            .as_ref()
-            .is_some_and(|key| !key.0.is_empty() && text.contains(&key.0))
+        if !state.accepting
+            || state.status.state != "running"
+            || state.peer.as_ref().is_none_or(Peer::is_transport_closed)
+        {
+            return Err(());
+        }
+        Ok(state.web_key.clone())
     }
 
     pub async fn start_with_web_key(
@@ -348,6 +357,7 @@ impl StdioManager {
                     let mut current = state_ref.write().expect("MCP process state lock poisoned");
                     current.status.state = "failed";
                     current.status.last_error = Some(error.restart_reason());
+                    current.web_key = None;
                     return Err(error);
                 }
             };
@@ -543,10 +553,12 @@ impl StdioManager {
                 let mut state = self.state.write().expect("MCP process state lock poisoned");
                 state.status.state = "failed";
                 state.status.last_error = Some("cleanup_failed");
+                state.web_key = None;
                 return Err(error);
             }
         }
         let mut state = self.state.write().expect("MCP process state lock poisoned");
+        state.web_key = None;
         if state.status.last_error == Some("cleanup_failed") {
             return Err(McpError::Rpc(format!("{} cleanup failed", self.name)));
         }
@@ -1672,6 +1684,9 @@ done
         }
         wait_for_state(&manager, "running", Duration::from_secs(5)).await;
         assert!(!manager.web_key_gated());
+        let planner_key = manager.planner_key().unwrap().unwrap();
+        assert!(planner_key.contains_in(&format!("prompt synthetic-key-{winning_marker}")));
+        assert!(!planner_key.contains_in("synthetic-nonmatching-key"));
         let replacement = client
             .post(&url)
             .bearer_auth("test-token")
@@ -1698,6 +1713,13 @@ done
         );
         wait_for_state(&manager, "restarting", Duration::from_secs(2)).await;
         wait_for_state(&manager, "running", Duration::from_secs(5)).await;
+        assert!(
+            manager
+                .planner_key()
+                .unwrap()
+                .unwrap()
+                .contains_in(&format!("synthetic-key-{winning_marker}"))
+        );
         let result = call_modelm8_tool(&config, "list_repositories", json!({"query":"key-check"}))
             .await
             .unwrap();
@@ -1713,6 +1735,8 @@ done
             .unwrap();
         assert!(!health.to_string().contains("synthetic-key"));
         manager.close().await.unwrap();
+        assert!(manager.planner_key().is_err());
+        assert!(manager.state.read().unwrap().web_key.is_none());
         server.abort();
         std::fs::remove_dir_all(dir).unwrap();
     }

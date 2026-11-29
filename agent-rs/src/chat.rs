@@ -726,7 +726,8 @@ pub async fn handle_chat(
                 request.context.repository_id = repository_id;
                 let result = tokio::spawn(async move {
                     let _lease = _lease;
-                    let planner = crate::copilot::GroundedPlanner::new(copilot, &selected);
+                    let planner = crate::copilot::GroundedPlanner::new(copilot, &selected)
+                        .map_err(|_| "Copilot 2c8 unavailable".to_string())?;
                     crate::grounded::handle_chat_with_planner(
                         &selected,
                         &request,

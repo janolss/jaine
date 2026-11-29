@@ -341,16 +341,20 @@ impl crate::provider::ProviderError for PlannerError {
 pub(crate) struct GroundedPlanner {
     copilot: Config,
     agent_token: String,
-    modelm8_process: Option<std::sync::Arc<crate::mcp::StdioManager>>,
+    modelm8_key: Option<std::sync::Arc<crate::mcp::WebKey>>,
 }
 
 impl GroundedPlanner {
-    pub fn new(copilot: Config, config: &crate::config::Config) -> Self {
-        Self {
+    pub fn new(copilot: Config, config: &crate::config::Config) -> Result<Self, PlannerError> {
+        let modelm8_key = match config.modelm8_process.as_ref() {
+            Some(process) => process.planner_key().map_err(|_| PlannerError)?,
+            None => None,
+        };
+        Ok(Self {
             copilot,
             agent_token: config.agent_token.clone(),
-            modelm8_process: config.modelm8_process.clone(),
-        }
+            modelm8_key,
+        })
     }
 
     fn contains_secret(&self, text: &str) -> bool {
@@ -362,9 +366,9 @@ impl GroundedPlanner {
                 .as_deref()
                 .is_some_and(contains)
             || self
-                .modelm8_process
+                .modelm8_key
                 .as_ref()
-                .is_some_and(|p| p.contains_web_key(text))
+                .is_some_and(|key| key.contains_in(text))
     }
 }
 
