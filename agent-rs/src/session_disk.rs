@@ -10,7 +10,6 @@ const MAX_FILE_SIZE: u64 = 64 * 1024 * 1024;
 #[cfg(unix)]
 mod platform {
     use super::*;
-    #[cfg(target_os = "macos")]
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 
@@ -137,24 +136,65 @@ mod platform {
         _lock: File,
     }
 
+    fn unlock_with_retry(mut unlock: impl FnMut() -> std::io::Result<()>) {
+        loop {
+            match unlock() {
+                Ok(()) => break,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => {
+                    let _ = writeln!(
+                        std::io::stderr().lock(),
+                        "jaine-agent: failed to release session storage lock"
+                    );
+                    break;
+                }
+            }
+        }
+    }
+
+    impl Drop for Disk {
+        fn drop(&mut self) {
+            // A forked child can retain this open file description until exec,
+            // even though Rust opens the descriptor close-on-exec.
+            unlock_with_retry(|| {
+                if unsafe { libc::flock(self._lock.as_raw_fd(), libc::LOCK_UN) } == 0 {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::last_os_error())
+                }
+            });
+        }
+    }
+
     impl Disk {
         pub fn open(data: &Path) -> Result<(Self, HashMap<String, SessionRecord>), String> {
+            Self::open_with(data, |_| {})
+        }
+
+        #[cfg(test)]
+        pub(crate) fn open_with_lock_hook(
+            data: &Path,
+            hook: impl FnOnce(&File),
+        ) -> Result<(Self, HashMap<String, SessionRecord>), String> {
+            Self::open_with(data, hook)
+        }
+
+        fn open_with(
+            data: &Path,
+            hook: impl FnOnce(&File),
+        ) -> Result<(Self, HashMap<String, SessionRecord>), String> {
             let parent = data.parent().ok_or("invalid data directory")?;
             create_parents(parent)?;
             private_dir(data)?;
             let dir = data.join("sessions");
             private_dir(&dir)?;
             let lock = open_private(&dir.join("lock"), true)?;
-            if unsafe {
-                libc::flock(
-                    std::os::fd::AsRawFd::as_raw_fd(&lock),
-                    libc::LOCK_EX | libc::LOCK_NB,
-                )
-            } != 0
-            {
+            if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
                 return Err("session store is already in use or cannot be locked".into());
             }
-            for entry in fs::read_dir(&dir).map_err(|_| "cannot inspect session directory")? {
+            let disk = Self { dir, _lock: lock };
+            hook(&disk._lock);
+            for entry in fs::read_dir(&disk.dir).map_err(|_| "cannot inspect session directory")? {
                 let entry = entry.map_err(|_| "cannot inspect session directory")?;
                 let name = entry.file_name();
                 if let Some(id) = name
@@ -172,7 +212,7 @@ mod platform {
                         .map_err(|_| "cannot remove stale session data")?;
                 }
             }
-            let path = dir.join("sessions.json");
+            let path = disk.dir.join("sessions.json");
             let records = match fs::symlink_metadata(&path) {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => HashMap::new(),
                 Err(_) => return Err("cannot inspect session data".into()),
@@ -203,7 +243,7 @@ mod platform {
                     snapshot.records
                 }
             };
-            Ok((Self { dir, _lock: lock }, records))
+            Ok((disk, records))
         }
 
         pub fn save(&self, records: &HashMap<String, SessionRecord>) -> Result<(), String> {
@@ -245,6 +285,90 @@ mod platform {
                 let _ = fs::remove_file(&tmp);
             }
             result
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::process::Command;
+        use std::sync::{Arc, mpsc};
+
+        #[test]
+        fn unlock_retries_interruptions_and_reports_sanitized_failure() {
+            const MODE: &str = "JAINE_TEST_UNLOCK_LOG";
+            if let Some(mode) = std::env::var_os(MODE) {
+                let mut attempts = 0;
+                unlock_with_retry(|| {
+                    attempts += 1;
+                    if attempts == 1 {
+                        Err(std::io::Error::from(std::io::ErrorKind::Interrupted))
+                    } else if mode == "failure" {
+                        Err(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            "/private/path SECRET",
+                        ))
+                    } else {
+                        Ok(())
+                    }
+                });
+                assert_eq!(attempts, 2);
+                return;
+            }
+            for mode in ["success", "failure"] {
+                let output = Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "session_disk::platform::tests::unlock_retries_interruptions_and_reports_sanitized_failure",
+                        "--nocapture",
+                    ])
+                    .env(MODE, mode)
+                    .output()
+                    .unwrap();
+                assert!(output.status.success());
+                assert_eq!(
+                    String::from_utf8_lossy(&output.stderr),
+                    if mode == "failure" {
+                        "jaine-agent: failed to release session storage lock\n"
+                    } else {
+                        ""
+                    }
+                );
+            }
+        }
+
+        #[test]
+        fn lock_remains_held_until_last_disk_user_finishes() {
+            let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("target")
+                .join(format!("session-lock-lifetime-{}", uuid::Uuid::new_v4()));
+            fs::create_dir_all(&root).unwrap();
+            let data = root.join("Data");
+            let disk = Arc::new(Disk::open(&data).unwrap().0);
+            let worker_disk = Arc::clone(&disk);
+            let (request, work) = mpsc::channel();
+            let (reply, result) = mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                work.recv().unwrap();
+                reply.send(worker_disk.save(&HashMap::new())).unwrap();
+                work.recv().unwrap();
+            });
+            drop(disk);
+            assert_eq!(
+                Disk::open(&data).err().as_deref(),
+                Some("session store is already in use or cannot be locked")
+            );
+            request.send(()).unwrap();
+            result.recv().unwrap().unwrap();
+            assert_eq!(
+                Disk::open(&data).err().as_deref(),
+                Some("session store is already in use or cannot be locked")
+            );
+            request.send(()).unwrap();
+            worker.join().unwrap();
+            let (disk, _) = Disk::open(&data).unwrap();
+            drop(disk);
+            fs::remove_dir_all(root).unwrap();
         }
     }
 }
