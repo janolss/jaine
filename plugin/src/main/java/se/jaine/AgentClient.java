@@ -32,6 +32,17 @@ public final class AgentClient {
   public record Project(String id, String name) {
     @Override public String toString() { return "Projekt: " + name + " [" + id + "]"; }
   }
+  public record ProjectCreation(String baseUrl, String token, String name, String key) {
+    @Override public String toString() { return "ProjectCreation[redacted]"; }
+    public static ProjectCreation start(String name) {
+      if (name == null || name.codePoints().noneMatch(c -> !Character.isWhitespace(c) && !Character.isSpaceChar(c))
+          || !StandardCharsets.UTF_8.newEncoder().canEncode(name)
+          || name.getBytes(StandardCharsets.UTF_8).length > 256)
+        throw new IllegalArgumentException("Projektnamnet måste innehålla 1–256 UTF-8-byte.");
+      return new ProjectCreation(JaineConfig.agentBaseUrl(), JaineConfig.agentToken(), name,
+          UUID.randomUUID().toString());
+    }
+  }
 
   public static final class ApiException extends IOException {
     private final int status;
@@ -137,6 +148,32 @@ public final class AgentClient {
       projects.add(new Project(id, name));
     }
     return List.copyOf(projects);
+  }
+
+  public Project createProject(ProjectCreation attempt) throws IOException, InterruptedException {
+    if (!attempt.baseUrl().equals(JaineConfig.agentBaseUrl())
+        || !attempt.token().equals(JaineConfig.agentToken()))
+      throw new IOException("Agentens adress eller token har ändrats");
+    HttpRequest request = HttpRequest.newBuilder(URI.create(attempt.baseUrl() + "/v1/projects"))
+        .timeout(Duration.ofSeconds(20))
+        .header("Authorization", "Bearer " + attempt.token())
+        .header("Content-Type", "application/json")
+        .header("Idempotency-Key", attempt.key())
+        .POST(HttpRequest.BodyPublishers.ofString("{\"name\":" + jsonString(attempt.name())
+            + ",\"description\":\"\"}")).build();
+    HttpResponse<String> response = http.send(request, HttpResponse.BodyHandlers.ofString());
+    if (response.statusCode() != 201) throw new ApiException(response.statusCode());
+    try {
+      Object value = JSON.readValue(response.body(), Object.class);
+      if (value instanceof Map<?, ?> project && canonicalUuid(project.get("id"))
+          && project.get("version") instanceof Integer version && version == 1
+          && project.get("definition") instanceof Map<?, ?> definition
+          && attempt.name().equals(definition.get("name")) && "".equals(definition.get("description")))
+        return new Project((String) project.get("id"), attempt.name());
+    } catch (IOException ignored) {
+      // The response body is untrusted and must not be included in errors.
+    }
+    throw new IOException("Ogiltigt projektsvar");
   }
 
   public String readProject(String sessionId) throws IOException, InterruptedException {
