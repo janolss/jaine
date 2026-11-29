@@ -20,6 +20,7 @@ import urllib.error
 import urllib.request
 
 import fetch_copilot
+import fetch_modelm8
 
 
 REPOSITORY = "11111111-1111-4111-8111-111111111111"
@@ -126,9 +127,35 @@ def verify_bundled_copilot(distribution):
             raise ValueError("Copilot distribution checksum mismatch")
 
 
+def verify_web(base):
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    source = Path(__file__).resolve().parent.parent / "web"
+    for route, filename, content_type in (
+        ("ui/", "index.html", "text/html"),
+        ("ui/app.js", "app.js", "text/javascript"),
+        ("ui/style.css", "style.css", "text/css"),
+    ):
+        with opener.open(base + "/" + route, timeout=5) as response:
+            if (response.status != 200
+                    or response.headers.get_content_type() != content_type
+                    or response.headers.get("Cache-Control") != "no-store"
+                    or response.read() != (source / filename).read_bytes()):
+                raise RuntimeError("Packaged web asset mismatch: {}".format(route))
+
+
 def verify(distribution):
     distribution = Path(distribution).resolve(strict=True)
-    if (platform.system(), platform.machine()) == ("Darwin", "arm64"):
+    host = (platform.system(), platform.machine())
+    target = {("Darwin", "arm64"): "macos-arm64",
+              ("Linux", "x86_64"): "linux-x64"}.get(host)
+    if target is None:
+        raise ValueError("Unsupported distribution test host")
+    if (distribution / "modelm8.lock.json").read_bytes() != fetch_modelm8.LOCK_PATH.read_bytes():
+        raise ValueError("Packaged modelM8 lock does not match source")
+    fetch_modelm8.validate_manifest(
+        distribution / "modelm8", fetch_modelm8.load_lock(fetch_modelm8.LOCK_PATH, target)
+    )
+    if target == "macos-arm64":
         verify_bundled_copilot(distribution)
     agent = distribution / "bin" / "jaine-agent"
     modelm8 = distribution / "modelm8" / "bin" / "modelm8"
@@ -160,8 +187,17 @@ def verify(distribution):
             "USE_LLM": "false",
             "SOURCE_GROUNDED": "false",
         }
-        with tempfile.TemporaryDirectory(prefix="jaine-dist-test-") as cwd, \
+        with tempfile.TemporaryDirectory(prefix=".jaine-dist-test-", dir=distribution.parent) as cwd, \
                 tempfile.TemporaryFile(mode="w+") as log:
+            env.update({"HOME": cwd, "XDG_CONFIG_HOME": cwd, "XDG_DATA_HOME": cwd})
+            if target == "macos-arm64":
+                state = Path(cwd) / "copilot-state"
+                state.mkdir(mode=0o700)
+                env.update({
+                    "JAINE_COPILOT_CHAT": "true",
+                    "JAINE_COPILOT_STATE": str(state),
+                    "JAINE_COPILOT_MODEL": "synthetic-model",
+                })
             process = subprocess.Popen([str(agent)], cwd=cwd, env=env, stdout=log, stderr=log)
             try:
                 deadline = time.monotonic() + 30
@@ -180,6 +216,12 @@ def verify(distribution):
                     or health.get("modelm8") != "stdio: {}".format(modelm8)
                 ):
                     raise RuntimeError("Bundled modelM8 is not connected")
+                verify_web(base)
+                if target == "macos-arm64":
+                    capability = request_json(base + "/v1/capabilities")["providers"]["copilotChatOnly"]
+                    if capability != {"experimental": True, "enabled": True,
+                                      "serverTokenConfigured": False, "verification": "not_checked"}:
+                        raise RuntimeError("Unexpected packaged Copilot capability: {}".format(capability))
                 reply = request_json(base + "/v1/chat", {
                     "message": "lista repon",
                     "context": {"repositoryId": REPOSITORY},

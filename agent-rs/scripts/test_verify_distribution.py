@@ -1,5 +1,7 @@
 import json
 import hashlib
+import io
+from email.message import Message
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
@@ -10,6 +12,32 @@ import verify_distribution
 
 
 class VerifyDistributionTests(unittest.TestCase):
+    def test_web_requires_exact_packaged_assets(self):
+        source = Path(verify_distribution.__file__).resolve().parent.parent / "web"
+
+        def response(data, content_type):
+            result = io.BytesIO(data)
+            result.status = 200
+            result.headers = Message()
+            result.headers["Content-Type"] = content_type
+            result.headers["Cache-Control"] = "no-store"
+            return result
+
+        def check(bad_script):
+            responses = [
+                response((source / "index.html").read_bytes(), "text/html"),
+                response(b"stale" if bad_script else (source / "app.js").read_bytes(), "text/javascript"),
+                response((source / "style.css").read_bytes(), "text/css"),
+            ]
+            opener = mock.Mock()
+            opener.open.side_effect = responses
+            with mock.patch("verify_distribution.urllib.request.build_opener", return_value=opener):
+                verify_distribution.verify_web("http://127.0.0.1:1234")
+
+        check(False)
+        with self.assertRaisesRegex(RuntimeError, "ui/app.js"):
+            check(True)
+
     def test_copilot_package_requires_exact_executable_and_license(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
