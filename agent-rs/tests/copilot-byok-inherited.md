@@ -38,10 +38,21 @@ Fixturen kontrollerar en observerad CLI-processgrupp och tom runtimekatalog.
 
 Använd samma förberedelse och sandbox som nedan men byt det exakta testnamnet
 i körkommandot. Den vanliga tvåsessionsfixturen ersätts inte av detta prov.
-Utan en genomförd isolerad körning är dessa beskrivningar testets avsedda
-kontroller, inte observationer. Provet använder inga faktiska Copilot-konton,
-externa modeller, credentials, modelM8 eller 2c8-data och bevisar inte
-autentisering, verklig modellkvalitet eller allmän sandboxsäkerhet.
+[Separat GitHub-macOS-körning 46291217405](https://github.com/janolss/jaine/actions/runs/46291217405)
+passerade med fixture-head `c333f2a7f17caad5bc53641e5ed923cbedff009d`
+och runner-head `35c53be`. Den låsta CLI-binärens SHA-256 var
+`154302a5260fa6970b9ff5e887bf3fbc37b42363ac2ba8a9b8ecd99ed261a13a`,
+och arkivets `081e8b48ef046c7a1d1c1f3178fa0260998c2848fa720b600a27f24840e4f8bc`.
+En exakt fixture passerade på 8,98 sekunder. Preflight bekräftade tillåten
+fil- och loopbacktrafik, nekad filläsning/-skrivning samt `EPERM` för annan
+loopbackport, annan loopbackadress och TEST-NET-1. Observerad processgrupp
+och runtimekatalog var städade; runnern rapporterade att dess egna filer
+tagits bort. Det bevisar inte säker radering, processer som lämnat gruppen,
+alla fil-/nätverksoperationer eller isolering mot andra lokala processer.
+
+Provet använder inga faktiska Copilot-konton, externa modeller, credentials,
+modelM8 eller 2c8-data och bevisar inte autentisering, verklig modellkvalitet
+eller allmän sandboxsäkerhet.
 
 ## Verifierat interfolierat syntetiskt runnerprov
 

@@ -171,6 +171,7 @@ async fn experimental_grounded_web_flow_uses_modelm8_and_fails_closed() {
     let mut config = super::api_state(copilot.clone()).config.clone();
     config.modelm8_url = format!("http://{address}/mcp");
     config.mcp_timeout_ms = 5000;
+    config.source_grounded = false;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let app = crate::router(config.clone());
