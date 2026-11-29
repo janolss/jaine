@@ -97,7 +97,8 @@ begränsas av `MODELM8_TIMEOUT_MS`. I HTTP-läget används den befintliga statis
 Processen får en begränsad miljö: `PATH`, `NODE_ENV`, `TWO_C8_BASE_URL`, `TWO_C8_API_KEY`,
 `KNOWLEDGE_DIR` och modelM8:s `TWO_C8_ALLOW_*`/`TWO_C8_WRITE_*`-inställningar. Andra
 agenthemligheter skickas inte vidare. Processens arbetskatalog är launcherns katalog, som därför
-måste vara betrodd; modelM8 kan själv läsa en `.env` där. Fel vid start eller handshake stoppar
+måste vara betrodd; en extern launcher kan själv läsa en `.env` där, men den medföljande
+modelM8-launchern gör det inte. Fel vid start eller handshake stoppar
 agenten. `/health` visar `modelm8ProcessConnected` och `modelm8Process` för STDIO. Den senare
 innehåller `state`, `restartAttempts` och senaste process- eller återstartsfelkod i `lastError`, utan
 autentiseringsuppgifter. Felkoden finns kvar även efter en lyckad återstart. Tillstånden är
@@ -131,7 +132,7 @@ python3 scripts/fetch_modelm8.py /absolute/path/to/new-modelm8-directory
 
 Kommandot skriver ut sökvägen till launchern och skriver inte över en befintlig katalog.
 Vid uppdatering ska version, releasetagg, filnamn och granskad SHA-256 i låsfilen ändras
-tillsammans och integrationstestet köras igen. Den låsta releasen är `v1.6.2`.
+tillsammans och integrationstestet köras igen. Den låsta releasen är `v2.0.0`.
 
 ## Bygg en agentdistribution
 
@@ -144,6 +145,8 @@ python3 scripts/build_distribution.py /absolute/path/to/new-jaine-directory
 Bygget hämtar och verifierar den låsta modelM8-releasen och innehåller agenten, modelM8 och dess
 Node-runtime. HTTP är fortfarande standard; se katalogens `README.md` för konfiguration av
 STDIO. Inga hemligheter eller lokala `.env`-filer kopieras med.
+Den paketerade modelM8 `v2.0.0` läser inte arbetskatalogens `.env`; konfigurera
+JAIne enligt nedan så att agenten förmedlar inställningarna till processen.
 
 CI arkiverar katalogen, packar upp den på en annan plats och testar den faktiska agentbinären
 mot modelM8 och en simulerad 2c8-server. Därefter laddas arkivet och dess SHA-256-checksumma
@@ -185,7 +188,7 @@ När den medföljande modelM8-launchern används kontrollerar agenten före star
 plattform, STDIO-stöd och exakta JAIne-versionskrav. Saknad eller inkompatibel metadata stoppar
 starten. Utöver den ursprungliga `jaine`/`jaineRevision`-posten kan manifestet ange fler
 exakta, testade versioner i `additionalJaine`, med samma två fält per post. Intervall och
-felaktiga poster avvisas. Den låsta releasen `v1.6.2` anger `=0.3.0` och `=0.3.1`.
+felaktiga poster avvisas. Den låsta releasen `v2.0.0` anger `=0.3.0` och `=0.3.1`.
 Manifestets JAIne-revisioner identifierar källrevisioner som modelM8 testades mot;
 de jämförs inte med agentens aktuella revision. JAIne:s CI testar i stället den aktuella
 agenten tillsammans med det låsta paketet. En matchande version ensam bevisar inte att andra
