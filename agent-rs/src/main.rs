@@ -7,6 +7,7 @@ mod ollama;
 mod paths;
 mod provider;
 mod sessions;
+mod setup;
 mod tools;
 
 #[cfg(test)]
@@ -164,6 +165,27 @@ fn router(config: config::Config) -> Router {
 
 #[tokio::main]
 async fn main() {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if !args.is_empty() {
+        match args.as_slice() {
+            [arg] if arg == "setup" => {
+                if let Err(error) = setup::run() {
+                    eprintln!("jaine-agent: setup: {error}");
+                    std::process::exit(1);
+                }
+            }
+            [arg] if arg == "--help" || arg == "-h" => {
+                println!(
+                    "Usage: jaine-agent [setup]\n\nWithout arguments, start the agent. Use setup to create user configuration."
+                );
+            }
+            _ => {
+                eprintln!("Usage: jaine-agent [setup]");
+                std::process::exit(2);
+            }
+        }
+        return;
+    }
     let mut config = config::load().unwrap_or_else(|e| {
         eprintln!("jaine-agent: config error: {}", e);
         std::process::exit(1);

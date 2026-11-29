@@ -24,16 +24,31 @@ användardata hålls separata från installationen:
 
 Endast absoluta miljösökvägar används. Om en relevant hem- eller OS-katalog saknas hoppas den
 konfigurationsplatsen över; befintlig konfiguration och miljövariabler fungerar fortfarande.
-Agenten skapar inte katalogerna automatiskt och skriver ännu ingen användardata dit:
-sessioner ligger bara i minnet. Inga filer migreras eller kopieras automatiskt. Lägg själv
-`.env` i konfigurationskatalogen med lämpliga ägarbehörigheter, till exempel från `agent-rs/`
-på macOS:
+Agenten skapar inga kataloger vid vanlig start och skriver ännu ingen användardata dit:
+sessioner ligger bara i minnet. Inga filer migreras eller kopieras automatiskt.
 
-```bash
-mkdir -p "$HOME/Library/Application Support/JAIne/Config"
-umask 077
-cp -n .env.example "$HOME/Library/Application Support/JAIne/Config/.env"
-```
+## Första konfigurationen
+
+I den uppackade macOS-distributionen, kör `bin/jaine-agent setup` i en betrodd terminal.
+Ingen Node.js, Python eller Rust behövs. Välj medföljande modelM8 eller en befintlig
+HTTP-server. För paketläget anges 2c8-backendens URL och API-nyckel; nyckeln skrivs
+inte ut under inmatning. Ange Ollama-modell eller acceptera standardvärdet. Flödet
+genererar en ny agenttoken och skapar `.env` i användarens konfigurationskatalog.
+Sätt samma `AGENT_TOKEN` i klienten/pluginet genom att läsa den privata filen. Starta
+sedan `bin/jaine-agent` utan argument. Ollama och vald modell måste finnas separat.
+
+Setup körs bara på uttrycklig begäran och kräver en interaktiv terminal. Det ändrar
+aldrig en befintlig fil, inte heller en symbolisk länk, och kontrollerar inte
+anslutningar eller inloggning. På Unix skapas nya kataloger med högst `0700` och
+filen med högst `0600`; befintliga katalogers behörigheter ändras inte. Kontrollera
+att befintliga överordnade kataloger är betrodda. På Windows stöds setup ännu inte;
+skapa där konfigurationen manuellt med privata behörigheter. Befintliga manuella
+konfigurationer och vanlig uppstart fungerar som tidigare. Lägg aldrig en ifylld
+`.env` i distributionen eller dela den.
+
+Setup varnar om en befintlig fil har högre prioritet. Miljövariabler har också
+företräde och filer slås inte ihop. Om fel konfiguration används, kontrollera dessa
+platser och startens arbetskatalog; setup skriver inte över eller migrerar dem.
 
 En äldre `.env` i en katalog med högre prioritet fortsätter att användas även om
 användarkonfigurationen finns. Se till att startens arbetskatalog är betrodd eftersom dess
@@ -46,7 +61,7 @@ cd agent-rs
 cargo run --release
 ```
 
-Om ingen konfiguration finns kan `cp -n .env.example .env` användas i `agent-rs/` för att skapa en.
+Manuell konfiguration från `.env.example` är fortfarande möjlig.
 
 Vid start visas lyssningsadress, modelM8 och Ollama-konfiguration. Loggnivån är `info` som standard och kan ändras med `RUST_LOG`, till exempel `RUST_LOG=warn`.
 
@@ -178,6 +193,8 @@ Dokumentfrågor och modellgranskningar stöds ännu inte i källstyrt läge. `SO
 ```bash
 cargo test
 cargo clippy --all-targets -- -D warnings
+cargo build
+python3 scripts/integration_setup.py
 ```
 
 För ett integrationstest mot ett uppackat modelM8-paket och en simulerad lokal 2c8-server:

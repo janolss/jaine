@@ -56,7 +56,7 @@ fn load_dotenv() -> Result<(), ConfigError> {
     ))
 }
 
-fn dotenv_paths(
+pub(crate) fn dotenv_paths(
     cwd: &Path,
     exe: &Path,
     manifest_dir: &Path,
