@@ -164,9 +164,14 @@ I/O växer med projektet. Privata kvarlämnade `.new`-filer ignoreras efter
 säkerhetskontroll utan att listas eller raderas; normal projektlagrings-
 återhämtning kan fortfarande utföras under låset.
 
+Pluginet kan lista och läsa källor och på användarens begäran importera en
+lokal UTF-8-textfil som en ny källa. Importen lagrar textens byte, inte
+filnamn eller annan filmetadata. Pluginets källfunktioner är syntetiskt testade
+men ännu inte verifierade i Modeling Tool.
+
 Detta är en begränsad lokal lagringsgrund, inte full dokumenthantering: det
-finns ingen radering, retention, kvot, metadata, filuppladdning,
-binärformat, extraktion, indexering, sökning eller UI. Antal och total lagring
+finns ingen radering, retention, kvot, metadata, generell filuppladdning,
+binärformat, extraktion, indexering eller sökning. Antal och total lagring
 är inte begränsade; bevaka diskutrymme. En katalog med många källor innebär en
 kataloggenomsökning under projektlåset. Innehållet skickas och returneras helt
 i minnet vid PUT och enskild GET. Listan identifierar inte versioners relation,
