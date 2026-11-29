@@ -1064,8 +1064,21 @@ läckage. Skicka inte konfidentiell information utan separat godkännande.
 ModelM8:s start-/nyckelspärrar och repoavgränsning gäller fortfarande;
 lokala projektkällor och skrivanrop stöds inte i detta läge.
 Faktisk Copilot-autentisering, modellbehörighet, villkor och skydd för
-produktionsdata är ännu inte verifierade; använd inte riktiga credentials
-eller produktionsdata i detta experiment.
+produktionsdata är ännu inte verifierade. Detta är inte produktionsklart: börja
+med ett begränsat testrepo och data du har rätt att använda, och gör en egen
+riskbedömning innan känsliga uppgifter används. Skydda PAT och 2c8-nyckeln och
+ange dem aldrig i chatten.
+
+För ett praktiskt test på macOS ARM64: konfigurera Copilot enligt avsnittet
+nedan och `JAINE_COPILOT_2C8=true`. För nyckelinmatning i webben konfigurera
+medföljande modelM8 enligt **Tillfällig 2c8-nyckel via webben** ovan; ange och bekräfta
+nyckeln i dess fält och vänta tills `/health` visar `running`. 2c8-turen spärras
+medan starten väntar eller misslyckats; efter lyckad start används den befintliga
+process- och nyckelgrinden. Välj repository-UUID, önskad modell,
+**Experimentellt 2c8** och **Egen PAT** i webben och skapa sessionen.
+Ange PAT endast i PAT-fältet. Sessionsskapande är lokal bindning, inte
+verifierad inloggning; den första chatturen startar CLI:n och kan misslyckas.
+Vyn har ingen device-flow-inloggning. Se PAT-begränsningarna nedan.
 
 Vid fel i den experimentella `/v1/chat`-turen ger HTTP 503 en säker, fast
 `error`-text och, för klassificerade fel, `errorCode`: `session_storage`,
@@ -1116,9 +1129,9 @@ baserade på 2c8.
 
 ## Copilot: separat textchatt (opt-in)
 
-> PAT-flödet i denna arbetskopia är en overifierad prototyp. Använd inga riktiga
-> uppgifter innan integrationen, faktisk autentisering och CLI:ns hantering av state
-> verifierats i en isolerad miljö.
+> PAT-flödet är experimentellt och inte produktionsklart. Faktisk autentisering
+> och CLI:ns statehantering har inte verifierats med riktiga uppgifter. Använd en
+> betrodd dator, skydda PAT och börja med ett begränsat test och godkända data.
 
 Detta experimentella läge skickar användarens text och denna Copilot-sessions egna tidigare
 meddelanden till GitHub. Det har inga 2c8-verktyg, källor eller projektsammanhang och kan inte

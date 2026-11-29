@@ -40,9 +40,11 @@ webbgränssnittet; medföljande CLI hittas automatiskt. För serverns token krä
 även `JAINE_COPILOT_TOKEN`; alternativet **Egen PAT** finns i webbvyn.
 Sessionsskapandet är en lokal bindning: det startar inte CLI:n och verifierar
 inte GitHub-autentisering, konto eller modellåtkomst. En chattur startar CLI:n
-och kan misslyckas. Använd inte riktiga credentials eller produktionsdata:
-faktisk autentisering, modellbehörighet, villkor, dataskydd och CLI:ns
-statehantering har inte verifierats för verklig användning. State-katalogen ska ägas
+och kan misslyckas. Detta är inte produktionsklart: faktisk autentisering,
+modellbehörighet, villkor, dataskydd och CLI:ns statehantering har inte
+verifierats för verklig användning. Börja med ett begränsat testrepo och data
+du har rätt att använda; bedöm riskerna innan känsliga uppgifter används.
+State-katalogen ska ägas
 av agentanvändaren, ha högst 0700 och sakna utökad ACL. Överordnade kataloger
 måste ägas av root eller agentanvändaren, sakna grupp-/världsskrivning och
 ACL-bidrag; symlänkar avvisas. Skydda binär och kataloger mot ändring: de
@@ -58,11 +60,25 @@ För det separata **experimentella 2c8-läget** krävs dessutom
 skapas i webben. Modellfrågan skickas till GitHub; Copilot lämnar en validerad
 textplan utan egna verktyg eller MCP-servrar. JAIne styr befintliga källgrundade
 modelM8-läsningar och bygger svaret. Inga skrivverktyg eller lokala projektkällor
-stöds; webbnyckelstyrd modelM8 stöds inte i detta läge. Ogiltiga planer avvisas
-utan fallback. Det är inte Ollamas generella verktygsloop och inte en
-SDK-styrd loop. Separat syntetisk verifiering bevisar inte säker användning av
-riktiga credentials, riktiga 2c8-data eller produktionsdata; använd dem inte.
-Se README för konfiguration, gränser och verifiering.
+stöds. Webbnyckelstyrd modelM8 kan användas när den har startat; turen spärras
+medan start väntar eller misslyckats. Ogiltiga planer avvisas utan fallback.
+Det är inte Ollamas generella verktygsloop och inte en SDK-styrd loop. Separat
+syntetisk verifiering bevisar inte säker användning av riktiga credentials,
+2c8-data eller produktionsdata. Se README för konfiguration, gränser och verifiering.
+
+Praktiskt test: konfigurera även `MODELM8_TRANSPORT=bundled`,
+`JAINE_WEB_MODELM8_KEY=true`, `JAINE_PERSIST_SESSIONS=false`, en unik
+`AGENT_TOKEN` och `TWO_C8_BASE_URL` enligt webbnyckelavsnittet nedan. Starta
+agenten, öppna webben på `127.0.0.1`, ange agenttoken och repository-UUID,
+ange 2c8-nyckeln i dess särskilda fält och bekräfta start. Vänta tills `/health`
+visar `running`. Välj modell, **Experimentellt 2c8**, **Egen PAT** och ange en
+GitHub PAT med Copilot-åtkomst i PAT-fältet; välj sedan **Ny Copilot-chatt**.
+Webben erbjuder ingen device flow. Den första chatturen prövar CLI:n; varken
+sessionen eller modelM8-starten bevisar autentisering. PAT finns i flikens
+minne och skickas till den lokala agenten vid varje tur; skydda datorn och
+agenttoken, undvik lösenordshanterarens lagring och ange aldrig PAT eller
+2c8-nyckel i chatten. Avsluta sessionen när du är klar; vid behov återkalla PAT
+hos GitHub. Börja med en begränsad läsfråga mot ett testrepo.
 
 Kör `bin/jaine-agent setup` i en betrodd terminal för att skapa användarkonfigurationen.
 Välj medföljande modelM8, ange 2c8-backendens URL och API-nyckel (inmatningen döljs),
