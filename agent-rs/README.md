@@ -387,8 +387,9 @@ modell och canvas. Testet kontrollerar faktiska metodikfynd, en 503 från canvas
 granskningen och lyckad återhämtning; bara specificerade läsoperationer tillåts. Det
 prövar varken en riktig modells verktygsval, verkliga 2c8-kontrakt, data eller behörigheter,
 eller skrivningar, plugin och detaljmodellers omfattning. Den låsta modelM8 `v2.0.0`
-inkluderar backendens svarskropp i fel; testfelet innehåller endast syntetiska data och
-testet kräver inte att svarskroppen exponeras och verifierar inte sekretess för verkliga fel.
+inkluderar backendens svarskropp i fel; testet kontrollerar att syntetiska hemligheter,
+felkropp och backendens sökväg inte når API-svar, providerförfrågningar eller agentlogg,
+även med spårningsloggning. Det verifierar inte sekretess för verkliga data eller externa loggar.
 Det är ännu inte en komplett JAIne-installation: Ollama och installationsflöde saknas.
 
 ### Valfritt: med egenbyggt plugin

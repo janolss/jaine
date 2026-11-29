@@ -17,6 +17,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 REPOSITORY = "11111111-1111-4111-8111-111111111111"
 MODEL = "22222222-2222-4222-8222-222222222222"
 KEY = "synthetic-review-key"
+FAILURE_SECRET = "synthetic-canvas-error-secret"
 TOKEN = "integration-token"
 MODEL_PATH = "/api/v1/repositories/{}/models/{}".format(REPOSITORY, MODEL)
 CONFIG_PATH = "/api/v1/repositories/{}/configuration".format(REPOSITORY)
@@ -49,7 +50,11 @@ class Fixture(BaseHTTPRequestHandler):
         if self.path == MODEL_PATH + "/canvas":
             self.server.canvas_count += 1
             if self.server.fail_canvas == self.server.canvas_count:
-                return self.respond(503, {"error": "synthetic canvas unavailable"})
+                return self.respond(503, {
+                    "error": "synthetic canvas unavailable",
+                    "secret": FAILURE_SECRET,
+                    "key": KEY,
+                })
             return self.respond(200, {
                 "vertices": [{
                     "uuid": "activity-vertex", "objectType": "activity",
@@ -130,6 +135,7 @@ def verify(distribution):
             "TWO_C8_ALLOW_WRITES": "false", "TWO_C8_ALLOW_DELETES": "false",
             "OLLAMA_BASE_URL": fixture_url, "OLLAMA_MODEL": "synthetic-model",
             "USE_LLM": "true", "SOURCE_GROUNDED": "true",
+            "RUST_LOG": "trace,rmcp=trace",
         }
         with tempfile.TemporaryDirectory(prefix="jaine-review-test-") as cwd, \
                 tempfile.TemporaryFile(mode="w+") as log:
@@ -171,8 +177,9 @@ def verify(distribution):
                 fixture.fail_canvas = fixture.canvas_count + 2
                 status, result = request(base + "/v1/chat", body)
                 assert status == 503 and result["reply"] == "", (status, result)
-                assert "/canvas failed with 503" in result["error"], result
-                assert KEY not in result["error"], result
+                assert "2c8 API error in review_process_model (HTTP 503, reported)" in result["error"], result
+                for sensitive in (KEY, FAILURE_SECRET, "synthetic canvas unavailable", MODEL_PATH):
+                    assert sensitive not in json.dumps(result), result
                 assert fixture.canvas_count == 4, fixture.requests
                 fixture.fail_canvas = None
                 status, result = request(base + "/v1/chat", body)
@@ -193,6 +200,12 @@ def verify(distribution):
                 ), backend_requests
                 process.send_signal(signal.SIGTERM)
                 assert process.wait(timeout=10) == 0
+                log.seek(0)
+                logs = log.read()
+                provider_requests = json.dumps(fixture.planner_requests)
+                for sensitive in (KEY, FAILURE_SECRET, "synthetic canvas unavailable", MODEL_PATH):
+                    assert sensitive not in logs, sensitive
+                    assert sensitive not in provider_requests, sensitive
             except Exception:
                 log.seek(0)
                 print(log.read()[-12000:])
