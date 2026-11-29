@@ -58,11 +58,15 @@ pub(crate) struct SessionRecord {
     pending_role_process: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     model_selection: Option<ModelSelection>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    project_id: Option<String>,
     updated_at: SystemTime,
     #[serde(skip, default = "Instant::now")]
     monotonic_updated_at: Instant,
     #[serde(skip)]
     age_at_load: Duration,
+    #[serde(skip, default = "uuid::Uuid::new_v4")]
+    generation: uuid::Uuid,
 }
 const MAX_TURNS: usize = 16;
 const MAX_TURN_CHARS: usize = 6_000;
@@ -90,6 +94,7 @@ impl SessionRecord {
                 .model_selection
                 .as_ref()
                 .is_none_or(|s| s.validate().is_ok())
+            && self.project_id.as_deref().is_none_or(valid_project_id)
     }
     fn new() -> Self {
         Self {
@@ -97,9 +102,11 @@ impl SessionRecord {
             source: None,
             pending_role_process: false,
             model_selection: None,
+            project_id: None,
             updated_at: SystemTime::now(),
             monotonic_updated_at: Instant::now(),
             age_at_load: Duration::ZERO,
+            generation: uuid::Uuid::new_v4(),
         }
     }
     fn touch(&mut self) {
@@ -208,6 +215,52 @@ pub fn read_model_selection(id: &str) -> Result<Option<Option<ModelSelection>>, 
         .get(id)
         .filter(|rec| !expired(rec, Instant::now()))
         .map(|rec| rec.model_selection.clone()))
+}
+fn valid_project_id(id: &str) -> bool {
+    uuid::Uuid::parse_str(id).is_ok_and(|parsed| parsed.to_string() == id)
+}
+
+pub fn read_project(id: &str) -> Result<Option<(uuid::Uuid, Option<String>)>, String> {
+    let guard = sessions();
+    if guard.failed {
+        return Err("session storage unavailable; restart required".into());
+    }
+    Ok(guard
+        .map
+        .get(id)
+        .filter(|r| !expired(r, Instant::now()))
+        .map(|r| (r.generation, r.project_id.clone())))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum BindProject {
+    Bound,
+    NotFound,
+    Conflict,
+}
+
+pub fn bind_project(
+    id: &str,
+    generation: uuid::Uuid,
+    project_id: &str,
+) -> Result<BindProject, String> {
+    if !valid_project_id(project_id) {
+        return Err("invalid project ID".into());
+    }
+    update(|s| {
+        let Some(record) = s.map.get_mut(id).filter(|r| r.generation == generation) else {
+            return BindProject::NotFound;
+        };
+        match record.project_id.as_deref() {
+            Some(existing) if existing == project_id => BindProject::Bound,
+            Some(_) => BindProject::Conflict,
+            None => {
+                record.project_id = Some(project_id.to_owned());
+                record.touch();
+                BindProject::Bound
+            }
+        }
+    })
 }
 pub fn model_selection_or_default(
     id: &str,
@@ -379,9 +432,11 @@ mod tests {
             source: None,
             pending_role_process: false,
             model_selection: None,
+            project_id: None,
             updated_at: SystemTime::now(),
             monotonic_updated_at: updated_at,
             age_at_load: Duration::ZERO,
+            generation: uuid::Uuid::new_v4(),
         };
         let mut sessions = Sessions {
             disk: None,
@@ -436,6 +491,65 @@ mod tests {
         }
         assert_eq!(read_model_selection(id).unwrap(), None);
         assert!(sessions().map.contains_key(id));
+        clear_session(id).unwrap();
+    }
+
+    #[test]
+    fn project_binding_is_atomic_and_rejects_replaced_or_expired_session() {
+        let id = "test-project-concurrent";
+        append_session_turn(id, TurnRole::User, "synthetic").unwrap();
+        let generation = read_project(id).unwrap().unwrap().0;
+        let ids = [
+            uuid::Uuid::new_v4().to_string(),
+            uuid::Uuid::new_v4().to_string(),
+        ];
+        let workers: Vec<_> = ids
+            .iter()
+            .cloned()
+            .map(|project| {
+                std::thread::spawn(move || bind_project(id, generation, &project).unwrap())
+            })
+            .collect();
+        let results: Vec<_> = workers.into_iter().map(|w| w.join().unwrap()).collect();
+        assert_eq!(
+            results.iter().filter(|r| **r == BindProject::Bound).count(),
+            1
+        );
+        assert_eq!(
+            results
+                .iter()
+                .filter(|r| **r == BindProject::Conflict)
+                .count(),
+            1
+        );
+        let selected = read_project(id).unwrap().unwrap().1.unwrap();
+        let before = sessions().map.get(id).unwrap().clone();
+        assert_eq!(
+            read_project(id).unwrap().unwrap().1.as_deref(),
+            Some(selected.as_str())
+        );
+        assert_eq!(*sessions().map.get(id).unwrap(), before);
+        assert_eq!(
+            bind_project(id, generation, &selected).unwrap(),
+            BindProject::Bound
+        );
+        assert_eq!(*sessions().map.get(id).unwrap(), before);
+        clear_session(id).unwrap();
+        append_session_turn(id, TurnRole::User, "replacement").unwrap();
+        assert_eq!(
+            bind_project(id, generation, &selected).unwrap(),
+            BindProject::NotFound
+        );
+        {
+            let mut guard = sessions();
+            guard.map.get_mut(id).unwrap().age_at_load = SESSION_TTL + Duration::from_secs(1);
+        }
+        assert!(read_project(id).unwrap().is_none());
+        let new_generation = sessions().map.get(id).unwrap().generation;
+        assert_eq!(
+            bind_project(id, new_generation, &selected).unwrap(),
+            BindProject::NotFound
+        );
         clear_session(id).unwrap();
     }
 
@@ -498,10 +612,16 @@ mod persistence_tests {
         }
         if mode == "memory-write" {
             append_session_turn("memory", TurnRole::User, "transient").unwrap();
+            let generation = read_project("memory").unwrap().unwrap().0;
+            assert_eq!(
+                bind_project("memory", generation, "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa").unwrap(),
+                BindProject::Bound
+            );
             return;
         }
         if mode == "memory-read" {
             assert!(get_session_turns("memory").unwrap().is_empty());
+            assert!(read_project("memory").unwrap().is_none());
             assert!(!data.exists());
             return;
         }
@@ -574,7 +694,18 @@ mod persistence_tests {
                 }
             }
             "fault" => {
+                append_session_turn("project-fault", TurnRole::User, "synthetic").unwrap();
+                let generation = read_project("project-fault").unwrap().unwrap().0;
                 fs::rename(data.join("sessions"), data.join("moved")).unwrap();
+                assert!(
+                    bind_project(
+                        "project-fault",
+                        generation,
+                        &uuid::Uuid::new_v4().to_string()
+                    )
+                    .is_err()
+                );
+                assert!(read_project("project-fault").is_err());
                 assert!(
                     set_model_selection(
                         "x",
@@ -589,12 +720,25 @@ mod persistence_tests {
             }
             "write-expired" => {
                 append_session_turn("expired", TurnRole::User, "old").unwrap();
+                let generation = read_project("expired").unwrap().unwrap().0;
+                assert_eq!(
+                    bind_project(
+                        "expired",
+                        generation,
+                        "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+                    )
+                    .unwrap(),
+                    BindProject::Bound
+                );
                 let mut guard = sessions();
                 guard.map.get_mut("expired").unwrap().updated_at =
                     SystemTime::now() - SESSION_TTL - Duration::from_secs(1);
                 guard.disk.as_ref().unwrap().save(&guard.map).unwrap();
             }
-            "read-expired" => assert!(get_session_turns("expired").unwrap().is_empty()),
+            "read-expired" => {
+                assert!(read_project("expired").unwrap().is_none());
+                assert!(get_session_turns("expired").unwrap().is_empty());
+            }
             "write-non-uuid-source" => {
                 set_session_source(
                     "non-uuid",
@@ -622,6 +766,7 @@ mod persistence_tests {
             }
             "read-legacy" => {
                 assert_eq!(get_model_selection("legacy").unwrap(), None);
+                assert_eq!(read_project("legacy").unwrap().unwrap().1, None);
                 assert_eq!(get_session_turns("legacy").unwrap()[0].content, "old");
                 set_model_selection(
                     "legacy",
@@ -682,6 +827,7 @@ mod persistence_tests {
         drop(disk);
         let snapshot = fs::read_to_string(data.join("sessions/sessions.json")).unwrap();
         assert!(!snapshot.contains("model_selection"));
+        assert!(!snapshot.contains("project_id"));
         child(&root, "read-legacy");
         fs::remove_dir_all(root).unwrap();
     }
@@ -697,6 +843,23 @@ mod persistence_tests {
                 provider: provider.into(),
                 model: model.into(),
             });
+            disk.save(&HashMap::from([("session".into(), record)]))
+                .unwrap();
+            drop(disk);
+            assert!(crate::session_disk::Disk::open(&data).is_err());
+            fs::remove_file(data.join("sessions/sessions.json")).unwrap();
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn invalid_persisted_project_ids_are_rejected() {
+        let root = root();
+        let data = root.join("Data");
+        for id in ["not-a-uuid", "AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA"] {
+            let (disk, _) = crate::session_disk::Disk::open(&data).unwrap();
+            let mut record = SessionRecord::new();
+            record.project_id = Some(id.into());
             disk.save(&HashMap::from([("session".into(), record)]))
                 .unwrap();
             drop(disk);
