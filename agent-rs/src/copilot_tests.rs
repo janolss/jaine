@@ -303,7 +303,18 @@ async fn authenticated_api_routes_chat_without_repository_context_or_tools() {
         serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
     let id = result["sessionId"].as_str().unwrap();
     assert_eq!(result["model"], "different-synthetic-model");
-    let body = serde_json::json!({"sessionId": id, "message": "synthetic", "context": {"repositoryId": repo}});
+    let body = serde_json::json!({"sessionId": id, "message": "synthetic", "expectedProvider": "copilot-chat-only", "context": {"repositoryId": repo}});
+    let missing = uuid::Uuid::new_v4().to_string();
+    let missing_body = serde_json::json!({"sessionId": missing, "message": "synthetic", "expectedProvider": "copilot-chat-only", "context": {"repositoryId": repo}});
+    let response = crate::chat_handler(
+        State(state.clone()),
+        headers.clone(),
+        Bytes::from(missing_body.to_string()),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert!(!copilot.state.join("receipt.json").exists());
+    sessions::clear_session(&missing).unwrap();
     let mut changed_config = state.config.clone();
     changed_config.copilot.as_mut().unwrap().identity = uuid::Uuid::new_v4();
     let changed = Arc::new(crate::AppState {

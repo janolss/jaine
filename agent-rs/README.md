@@ -861,6 +861,9 @@ garanterar inte att ett visst konto eller modell fungerar.
   används därefter med samma repository-ID; detta ID skickas inte till Copilot.
   `model` kan utelämnas för serverns standardmodell. `POST /v1/copilot/sessions/clear`
   med `sessionId` och `repositoryId` spärrar sessionen när ingen tur är aktiv.
+  Skicka `"expectedProvider":"copilot-chat-only"` på `/v1/chat` för att avvisa en
+  saknad eller utgången Copilot-session i stället för att falla tillbaka till vanlig chatt;
+  webbgränssnittet gör detta automatiskt. Äldre API-klienter måste själva ange fältet.
   Funktionen är avstängd utan explicit serverkonfiguration; fel ger 503.
 - `POST /v1/chat` (Bearer `AGENT_TOKEN`) → `{"sessionId","reply","toolsUsed","error"}`; 409 vid repokonflikt eller äldre session med okänt repo, 503 vid fel, 400 vid ogiltig request, 401 utan token
 - `GET /v1/session/model?sessionId=...` (Bearer `AGENT_TOKEN`) läser en befintlig,

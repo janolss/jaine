@@ -938,7 +938,8 @@
     try {
       const response = await api("/v1/chat", {
         method: "POST",
-        body: JSON.stringify({ sessionId: currentSession, message: text, context: { repositoryId: repository.value } }),
+        body: JSON.stringify({ sessionId: currentSession, message: text, context: { repositoryId: repository.value },
+          ...(copilot ? { expectedProvider: "copilot-chat-only" } : {}) }),
         signal: controller.signal,
       });
       if (current !== generation) return;

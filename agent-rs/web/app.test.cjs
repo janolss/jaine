@@ -150,7 +150,7 @@ test("local project creation stays separate from a Copilot conversation", async 
   await elements["chat-form"].emit("submit");
   assert.deepEqual(calls.map(call => call.url), ["/v1/capabilities", "/v1/projects", "/v1/copilot/sessions", "/v1/chat"]);
   assert.deepEqual(calls[2].body, { repositoryId: repo, model: "synthetic" });
-  assert.deepEqual(calls[3].body, { sessionId, message: "hello", context: { repositoryId: repo } });
+  assert.deepEqual(calls[3].body, { sessionId, message: "hello", context: { repositoryId: repo }, expectedProvider: "copilot-chat-only" });
   assert.equal(elements["load-projects"].disabled, true);
   assert.equal(elements["select-project"].disabled, true);
 });
