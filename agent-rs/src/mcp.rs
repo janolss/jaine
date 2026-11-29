@@ -859,6 +859,7 @@ done
         wait_for_state(&manager, "restarting", Duration::from_secs(2)).await;
         let health = crate::health(axum::extract::State(Arc::new(crate::AppState {
             config: config.clone(),
+            project_data: None,
         })))
         .await
         .0;
