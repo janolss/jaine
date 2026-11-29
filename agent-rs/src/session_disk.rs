@@ -10,7 +10,6 @@ const MAX_FILE_SIZE: u64 = 64 * 1024 * 1024;
 #[cfg(unix)]
 mod platform {
     use super::*;
-    #[cfg(target_os = "macos")]
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 
@@ -137,24 +136,50 @@ mod platform {
         _lock: File,
     }
 
+    impl Drop for Disk {
+        fn drop(&mut self) {
+            // A forked child can retain this open file description until exec,
+            // even though Rust opens the descriptor close-on-exec.
+            loop {
+                if unsafe { libc::flock(self._lock.as_raw_fd(), libc::LOCK_UN) } == 0 {
+                    break;
+                }
+                if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+                    break;
+                }
+            }
+        }
+    }
+
     impl Disk {
         pub fn open(data: &Path) -> Result<(Self, HashMap<String, SessionRecord>), String> {
+            Self::open_with(data, |_| {})
+        }
+
+        #[cfg(test)]
+        pub(crate) fn open_with_lock_hook(
+            data: &Path,
+            hook: impl FnOnce(&File),
+        ) -> Result<(Self, HashMap<String, SessionRecord>), String> {
+            Self::open_with(data, hook)
+        }
+
+        fn open_with(
+            data: &Path,
+            hook: impl FnOnce(&File),
+        ) -> Result<(Self, HashMap<String, SessionRecord>), String> {
             let parent = data.parent().ok_or("invalid data directory")?;
             create_parents(parent)?;
             private_dir(data)?;
             let dir = data.join("sessions");
             private_dir(&dir)?;
             let lock = open_private(&dir.join("lock"), true)?;
-            if unsafe {
-                libc::flock(
-                    std::os::fd::AsRawFd::as_raw_fd(&lock),
-                    libc::LOCK_EX | libc::LOCK_NB,
-                )
-            } != 0
-            {
+            if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
                 return Err("session store is already in use or cannot be locked".into());
             }
-            for entry in fs::read_dir(&dir).map_err(|_| "cannot inspect session directory")? {
+            let disk = Self { dir, _lock: lock };
+            hook(&disk._lock);
+            for entry in fs::read_dir(&disk.dir).map_err(|_| "cannot inspect session directory")? {
                 let entry = entry.map_err(|_| "cannot inspect session directory")?;
                 let name = entry.file_name();
                 if let Some(id) = name
@@ -172,7 +197,7 @@ mod platform {
                         .map_err(|_| "cannot remove stale session data")?;
                 }
             }
-            let path = dir.join("sessions.json");
+            let path = disk.dir.join("sessions.json");
             let records = match fs::symlink_metadata(&path) {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => HashMap::new(),
                 Err(_) => return Err("cannot inspect session data".into()),
@@ -203,7 +228,7 @@ mod platform {
                     snapshot.records
                 }
             };
-            Ok((Self { dir, _lock: lock }, records))
+            Ok((disk, records))
         }
 
         pub fn save(&self, records: &HashMap<String, SessionRecord>) -> Result<(), String> {
