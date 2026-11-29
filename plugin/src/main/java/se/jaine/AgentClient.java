@@ -49,6 +49,7 @@ public final class AgentClient {
   public record HistoryTurn(String role, String content) {
     @Override public String toString() { return "HistoryTurn[redacted]"; }
   }
+  record SessionPage(List<String> sessionIds, String nextCursor) {}
   record AgentTarget(String baseUrl, String token) {
     @Override public String toString() { return "AgentTarget[redacted]"; }
     static AgentTarget current() { return new AgentTarget(JaineConfig.agentBaseUrl(), JaineConfig.agentToken()); }
@@ -239,6 +240,30 @@ public final class AgentClient {
     throw new InvalidArtifactResponseException();
   }
 
+  SessionPage repositorySessions(AgentTarget target, String repositoryId, String after)
+      throws IOException, InterruptedException {
+    if (!canonicalUuid(repositoryId) || (after != null && !canonicalUuid(after)))
+      throw new IllegalArgumentException("Ogiltigt repo eller sidmarkör");
+    Map<?, ?> map = artifactRequest(target, "/v1/session/repository-sessions?repositoryId="
+        + repositoryId + (after == null ? "" : "&after=" + after));
+    if (!repositoryId.equals(map.get("repositoryId"))
+        || !(map.get("sessionIds") instanceof List<?> ids) || ids.size() > 100
+        || !map.containsKey("nextCursor"))
+      throw new IOException("Ogiltig sessionslista");
+    List<String> result = new ArrayList<>();
+    String previous = after;
+    for (Object item : ids) {
+      if (!canonicalUuid(item) || (previous != null && previous.compareTo((String) item) >= 0))
+        throw new IOException("Ogiltig sessionslista");
+      previous = (String) item;
+      result.add(previous);
+    }
+    Object cursor = map.get("nextCursor");
+    if (cursor != null && (ids.size() != 100 || !cursor.equals(previous)))
+      throw new IOException("Ogiltig sessionslista");
+    return new SessionPage(List.copyOf(result), (String) cursor);
+  }
+
   List<HistoryTurn> repositoryHistory(AgentTarget target, String sessionId, String repositoryId)
       throws IOException, InterruptedException {
     if (sessionId == null || sessionId.isBlank() || sessionId.length() > 256 || !canonicalUuid(repositoryId))
@@ -249,8 +274,9 @@ public final class AgentClient {
         + "&repositoryId=" + repositoryId))
         .timeout(Duration.ofSeconds(20)).header("Authorization", "Bearer " + target.token())
         .header("Cache-Control", "no-store").GET().build();
-    HttpResponse<byte[]> response = http.send(request, info -> new LimitedBody(1024 * 1024,
-        new IOException("Agentsvaret är för stort")));
+    HttpResponse<byte[]> response = http.send(request, info -> info.statusCode() == 200
+        ? new LimitedBody(1024 * 1024, new IOException("Agentsvaret är för stort"))
+        : new StatusOnlyBody());
     if (response.statusCode() != 200) throw new ApiException(response.statusCode());
     try {
       String json = StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(response.body())).toString();
