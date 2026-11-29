@@ -62,14 +62,14 @@ public final class JaineChatPanel extends JPanel {
   }
 
   JaineChatPanel(MTStore store, ModelChooser modelChooser) {
-    this(store, modelChooser, (panel, projects, initial) -> JOptionPane.showInputDialog(panel,
-        "Lokala JAIne-projekt för den aktuella sessionen:", "JAIne-projekt",
+    this(store, modelChooser, (panel, message, projects, initial) -> JOptionPane.showInputDialog(panel,
+        message, "JAIne-projekt",
         JOptionPane.PLAIN_MESSAGE, null, projects, initial));
   }
 
   @FunctionalInterface
   interface ProjectChooser {
-    Object choose(JPanel panel, Object[] projects, Object initial);
+    Object choose(JPanel panel, String message, Object[] projects, Object initial);
   }
 
   JaineChatPanel(MTStore store, ModelChooser modelChooser, ProjectChooser projectChooser) {
@@ -245,7 +245,10 @@ public final class JaineChatPanel extends JPanel {
       }
       AgentClient.Project initial = options.projects().stream()
           .filter(p -> p.id().equals(options.current().id())).findFirst().orElse(options.projects().get(0));
-      Object chosen = projectChooser.choose(this, options.projects().toArray(), initial);
+      Object chosen = projectChooser.choose(this,
+          "Lokala JAIne-projekt för den aktuella sessionen:\n"
+              + "Kopplingen är endast metadata och ändrar inte chatten, 2c8-repot eller behörigheter.",
+          options.projects().toArray(), initial);
       if (!sameSession(generation, sid, context.id()) || chosen == null) {
         finishOperation(); return;
       }

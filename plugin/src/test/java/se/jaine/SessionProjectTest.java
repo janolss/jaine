@@ -194,8 +194,10 @@ public final class SessionProjectTest {
     System.setProperty("jaine.agent.token", TOKEN);
     AtomicReference<JaineChatPanel> ref = new AtomicReference<>();
     try {
-      SwingUtilities.invokeAndWait(() -> ref.set(new JaineChatPanel(store, (p, m, i) -> null, (p, choices, initial) -> {
+      SwingUtilities.invokeAndWait(() -> ref.set(new JaineChatPanel(store, (p, m, i) -> null, (p, message, choices, initial) -> {
         assertTrue(SwingUtilities.isEventDispatchThread());
+        assertTrue(message.contains("endast metadata") && message.contains("ändrar inte chatten")
+            && message.contains("2c8-repot") && message.contains("behörigheter"), message);
         for (Object choice : choices) if (((AgentClient.Project) choice).id().equals(desired.get())) return choice;
         throw new AssertionError("Projekt saknas");
       })));
