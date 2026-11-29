@@ -259,6 +259,26 @@ Manuell konfiguration från `.env.example` är fortfarande möjlig.
 
 Vid start visas lyssningsadress, modelM8 och Ollama-konfiguration. Loggnivån är `info` som standard och kan ändras med `RUST_LOG`, till exempel `RUST_LOG=warn`.
 
+### modelM8-fel och känslig information
+
+Den låsta modelM8 `v2.0.0` kan lägga 2c8:s råa felkropp i ett MCP-verktygsfel.
+JAIne lämnar därför inte vidare innehåll eller strukturerade data från modelM8:s
+`isError` till API, provider eller logg. I stället visas verktygsnamn, en begränsad
+felklass och, när det kända 2c8-felformatet matchar, en **rapporterad** HTTP-status.
+Status och felklass kommer från en opålitlig server och är inte verifierade.
+Write-scope-fel får ett generellt råd; andra detaljer, inklusive sökvägar,
+valideringsmeddelanden och ”model not found”, går förlorade. Detta är en medveten
+begränsning: fri feltext kan inte säkert skiljas från hemligheter.
+
+MCP-protokoll- och transportfel från modelM8 lämnar inte heller vidare råa
+detaljer. För att undvika att MCP-biblioteket loggar opålitliga meddelanden är
+dess `rmcp`-loggning avstängd även med `RUST_LOG=trace`, inklusive för andra
+MCP-processer. Den lokalt startade modelM8-processens stderr kastas; status och
+omstarter rapporteras av JAIne. Andra MCP-processers resultatkontrakt och stderr
+ändras inte. En separat HTTP-server kan fortfarande själv logga sina egna fel.
+Skyddet omfattar inte lyckade verktygssvar, användartext, provider- eller
+serverloggar utanför JAIne; sådant innehåll måste hanteras som potentiellt känsligt.
+
 ## Lokal modelM8-process
 
 Standard är fortsatt Streamable HTTP via `MODELM8_URL`. I en agentdistribution används den

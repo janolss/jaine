@@ -294,7 +294,7 @@ async fn run_tool(
             if message.to_lowercase().contains("write blocked") {
                 Ok(json!({
                     "error": message,
-                    "hint": "modelM8 write-scope is locked to another repository. Document/symbol POST-reads only work for the locked repoId (or unlock write-scope). Prefer context.repositoryId / get_write_scope.",
+                    "hint": "Kontrollera repository och write-scope med get_write_scope; fråga operatören innan scope ändras.",
                     "repositoryIdUsed": args.get("repositoryId"),
                 }).to_string())
             } else {
