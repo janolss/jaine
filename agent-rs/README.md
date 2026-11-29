@@ -11,6 +11,25 @@ finns: i arbetskatalogen, bredvid binären, i `agent-rs/` för binärer byggda d
 användarens konfigurationskatalog nedan. Filerna slås inte ihop. En oläsbar eller ogiltig fil
 stoppar starten; agenten faller inte vidare till nästa.
 
+## Webbläsare och CORS
+
+Webbläsare kan som standard inte läsa agentsvar från andra origins; begäranden
+som kräver CORS-förkontroll kan inte heller skickas utan ett tillåtet origin.
+Vanliga HTTP-klienter, inklusive pluginet, påverkas inte. För en betrodd separat
+webbklient kan `JAINE_CORS_ORIGIN` sättas till dess exakta, kanoniska HTTP(S)-origin,
+exempelvis `https://client.example` eller `http://127.0.0.1:3000`. Endast ett
+origin stöds; `*`, `null`, sökvägar, inloggningsuppgifter och icke-kanoniska
+värden avvisas vid start. Ta bort inställningen för att stänga åtkomsten igen.
+Detta är en beteendeförändring för befintliga klienter över olika origins.
+
+CORS är ett webbläsarskydd, inte autentisering eller fleranvändarisolering.
+Befintliga autentiseringskrav gäller fortfarande; `/health` är exempelvis
+offentlig. Använd alltid en unik, hemlig agenttoken: standardvärdet är offentligt.
+Ett betrott origin får
+tillgång till samma API-behörigheter som token ger; tillåt inte en klient som
+kan köra opålitlig kod. Att agenten lyssnar på loopback är inte i sig ett skydd
+mot lokala klienter, stulen token eller DNS-omdirigering.
+
 ## Installations- och användarkataloger
 
 Installationsfilerna ligger i agentdistributionen; den medföljande modelM8 hittas relativt

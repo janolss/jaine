@@ -716,6 +716,21 @@ fn router_with_project_data(
     config: config::Config,
     project_data: Option<std::path::PathBuf>,
 ) -> Router {
+    let mut cors = CorsLayer::new();
+    if let Some(origin) = config.cors_origin.clone() {
+        cors = cors
+            .allow_origin(origin)
+            .allow_methods([
+                axum::http::Method::GET,
+                axum::http::Method::POST,
+                axum::http::Method::PUT,
+            ])
+            .allow_headers([
+                header::AUTHORIZATION,
+                header::CONTENT_TYPE,
+                header::HeaderName::from_static("idempotency-key"),
+            ]);
+    }
     let state = Arc::new(AppState {
         config,
         project_data,
@@ -766,7 +781,7 @@ fn router_with_project_data(
                 .layer(DefaultBodyLimit::max(projects::MAX_SOURCE_BYTES)),
         )
         .layer(DefaultBodyLimit::max(32 * 1024))
-        .layer(CorsLayer::permissive())
+        .layer(cors)
         .layer(axum::middleware::from_fn(session_project_no_store))
         .with_state(state)
 }
