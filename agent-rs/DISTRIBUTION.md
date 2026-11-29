@@ -12,6 +12,17 @@ på Linux x86_64. Låsfilen anger modelM8 `v2.0.2` för macOS ARM64 och Linux x8
 Linux-distributionen är ett CI-test, inte en publicerad eller stödd Linux-release.
 Releaseflödet publicerar endast macOS.
 
+CI bygger även en nedladdningsbar `jaine-macos-arm64`-artefakt utan release eller tagg.
+Välj en **godkänd** körning för den exakta önskade committen i GitHub Actions och hämta
+dess artefakt med `gh run download RUN_ID -R janolss/jaine -n jaine-macos-arm64 -D NY_KATALOG`.
+Kontrollera sedan arkivet med
+`(cd NY_KATALOG && shasum -a 256 -c jaine-macos-arm64.tar.gz.sha256)` och packa upp det i
+en separat betrodd katalog. Kontrollsumman upptäcker korruption men är inte en signatur.
+CI testar det uppackade paketets inbyggda webbfiler, lås och manifest, modelM8-handshake
+mot syntetisk lokal backend och Copilot-konfiguration med hashverifierad CLI utan token.
+Det verifierar inte Copilot-inloggning, modellåtkomst eller Copilot-2c8-flöde.
+Hämta inte ett bygge från en pågående eller misslyckad körning.
+
 - `bin/jaine-agent` — agentens körbara fil
 - `bin/.env.example` — exempelkonfiguration
 - `modelm8/bin/modelm8` — startkommando för modelM8
