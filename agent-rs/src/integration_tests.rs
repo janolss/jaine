@@ -757,8 +757,47 @@ async fn capabilities_are_authenticated_and_not_cached() {
     assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
     assert_eq!(
         response.json::<Value>().await.unwrap(),
-        json!({"version": 1, "projectCreation": {"idempotencyKey": cfg!(unix)}})
+        json!({
+            "version": 1,
+            "projectCreation": {"idempotencyKey": cfg!(unix)},
+            "modelm8Configuration": {"transport": "http", "webApiKeyConfiguration": false}
+        })
     );
+}
+
+#[tokio::test]
+async fn modelm8_configuration_is_read_only_and_does_not_expose_config() {
+    let mut config = test_config("http://127.0.0.1:1", 5000, false, 1);
+    config.modelm8_command = Some("/synthetic-secret/launcher".into());
+    config.modelm8_url = "http://synthetic-secret.invalid".into();
+    let agent = serve(crate::router_with_project_data(config, None)).await;
+    let client = reqwest::Client::new();
+    let url = format!("{}/v1/capabilities", agent.url);
+    let response = client
+        .get(&url)
+        .bearer_auth("test-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    let text = response.text().await.unwrap();
+    assert!(!text.contains("synthetic-secret"));
+    let body: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(
+        body["modelm8Configuration"],
+        json!({
+            "transport": "stdio", "webApiKeyConfiguration": false
+        })
+    );
+    let response = client
+        .post(&url)
+        .bearer_auth("test-token")
+        .json(&json!({"apiKey":"synthetic-secret"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+    assert!(!response.text().await.unwrap().contains("synthetic-secret"));
 }
 
 #[derive(Default)]

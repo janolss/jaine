@@ -131,7 +131,14 @@ async fn capabilities_handler(State(state): State<Arc<AppState>>, headers: Heade
     }
     (
         [(header::CACHE_CONTROL, "no-store")],
-        Json(json!({ "version": 1, "projectCreation": { "idempotencyKey": cfg!(unix) } })),
+        Json(json!({
+            "version": 1,
+            "projectCreation": { "idempotencyKey": cfg!(unix) },
+            "modelm8Configuration": {
+                "transport": if state.config.modelm8_command.is_some() { "stdio" } else { "http" },
+                "webApiKeyConfiguration": false,
+            }
+        })),
     )
         .into_response()
 }

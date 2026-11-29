@@ -16,6 +16,12 @@
     <label for="repository">Repository-UUID</label>
     <input id="repository" type="text" autocomplete="off" spellcheck="false">
     <button id="new-session" type="button">Ny session</button>
+    <section aria-label="2c8-konfiguration">
+      <h2>2c8-konfiguration</h2>
+      <p>API-nyckeln kan inte anges eller ändras i webben. Ange aldrig nyckeln i chatten.</p>
+      <button id="check-modelm8-config" type="button" disabled>Visa konfigurationsväg</button>
+      <p id="modelm8-config-status" role="status"></p>
+    </section>
     <section aria-label="Copilot">
       <label for="copilot-model">Copilot-modell för ny session</label>
       <input id="copilot-model" type="text" maxlength="512" autocomplete="off" spellcheck="false">

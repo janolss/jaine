@@ -25,7 +25,8 @@ class Element {
 function setup(fetch) {
   const elements = Object.fromEntries(
     ["token", "repository", "message", "chat-form", "send", "conversation", "status", "new-session",
-      "load-models", "models", "select-model", "current-model", "model-status", "new-copilot", "copilot-model", "clear-copilot"]
+      "load-models", "models", "select-model", "current-model", "model-status", "new-copilot", "copilot-model", "clear-copilot",
+      "check-modelm8-config", "modelm8-config-status"]
       .concat(["load-sessions", "sessions", "more-sessions", "view-history", "history-status", "history", "history-id"])
       .concat(["load-projects", "projects", "more-projects", "select-project", "current-project", "project-status"])
       .concat(["project-name", "create-project", "abandon-project", "creation-status"])
@@ -57,6 +58,60 @@ function setup(fetch) {
   elements["copilot-model"].value = "synthetic";
   return { elements, context };
 }
+
+test("2c8 configuration guidance is explicit, authenticated and read-only", async () => {
+  for (const transport of ["stdio", "http"]) {
+    const calls = [];
+    const { elements } = setup(async (url, options) => {
+      calls.push({ url, options });
+      return jsonResponse({ version: 1, modelm8Configuration: { transport, webApiKeyConfiguration: false } });
+    });
+    elements.token.emit("input");
+    await elements["check-modelm8-config"].emit("click");
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].url, "/v1/capabilities");
+    assert.equal(calls[0].options.headers.Authorization, "Bearer secret");
+    assert.equal(calls[0].options.body, undefined);
+    assert.equal(calls[0].options.cache, "no-store");
+    assert.match(elements["modelm8-config-status"].textContent, transport === "stdio" ? /delas av alla sessioner/ : /separat modelM8-server/);
+    assert.match(elements["modelm8-config-status"].textContent, /Ingen nyckel verifierades/);
+  }
+});
+
+test("2c8 guidance fails closed for old or unexpected capabilities and late responses", async () => {
+  for (const modelm8Configuration of [undefined, { transport: "stdio", webApiKeyConfiguration: true }, { transport: "other", webApiKeyConfiguration: false }]) {
+    const { elements } = setup(async () => jsonResponse({ version: 1, modelm8Configuration }));
+    elements.token.emit("input");
+    await elements["check-modelm8-config"].emit("click");
+    assert.match(elements["modelm8-config-status"].textContent, /kunde inte verifieras/);
+  }
+  let resolveResponse;
+  const { elements } = setup(() => new Promise(resolve => { resolveResponse = resolve; }));
+  elements.token.emit("input");
+  const request = elements["check-modelm8-config"].emit("click");
+  elements.token.value = "another-token";
+  elements.token.emit("input");
+  resolveResponse(jsonResponse({ version: 1, modelm8Configuration: { transport: "stdio", webApiKeyConfiguration: false } }));
+  await request;
+  assert.equal(elements["modelm8-config-status"].textContent, "");
+});
+
+test("2c8 guidance rejects authentication failures and concurrent clicks", async () => {
+  let resolveResponse;
+  let calls = 0;
+  const { elements } = setup(() => {
+    calls++;
+    return new Promise(resolve => { resolveResponse = resolve; });
+  });
+  elements.token.emit("input");
+  const request = elements["check-modelm8-config"].emit("click");
+  await elements["check-modelm8-config"].emit("click");
+  assert.equal(calls, 1);
+  resolveResponse({ ok: false, status: 401 });
+  await request;
+  assert.match(elements["modelm8-config-status"].textContent, /kunde inte verifieras/);
+  assert.equal(elements["check-modelm8-config"].disabled, false);
+});
 
 function jsonResponse(body) {
   const bytes = new TextEncoder().encode(JSON.stringify(body));

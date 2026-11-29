@@ -8,6 +8,8 @@
   const send = document.getElementById("send");
   const conversation = document.getElementById("conversation");
   const status = document.getElementById("status");
+  const checkModelm8Config = document.getElementById("check-modelm8-config");
+  const modelm8ConfigStatus = document.getElementById("modelm8-config-status");
   const newSession = document.getElementById("new-session");
   const newCopilot = document.getElementById("new-copilot");
   const copilotModel = document.getElementById("copilot-model");
@@ -74,6 +76,7 @@
   let sourceSelection = 0;
 
   function controls() {
+    checkModelm8Config.disabled = Boolean(pending) || !token.value;
     send.disabled = Boolean(pending);
     newCopilot.disabled = Boolean(pending);
     clearCopilot.disabled = Boolean(pending) || !copilot || !sessionReady;
@@ -145,6 +148,7 @@
     conversation.replaceChildren();
     message.value = "";
     status.textContent = "";
+    modelm8ConfigStatus.textContent = "";
     controls();
   }
 
@@ -253,6 +257,43 @@
   token.addEventListener("input", reset);
   repository.addEventListener("input", reset);
   newSession.addEventListener("click", reset);
+  checkModelm8Config.addEventListener("click", async () => {
+    if (pending || !token.value) return;
+    if (location.protocol !== "http:" || location.hostname !== "127.0.0.1") {
+      modelm8ConfigStatus.textContent = "Öppna JAIne via http://127.0.0.1 och försök igen.";
+      return;
+    }
+    const current = generation;
+    const controller = new AbortController();
+    pending = controller;
+    controls();
+    modelm8ConfigStatus.textContent = "Kontrollerar agenten …";
+    const timer = setTimeout(() => controller.abort(), 20000);
+    try {
+      const response = await api("/v1/capabilities", { signal: controller.signal });
+      if (!response.ok) throw new Error("unavailable");
+      const result = await readJson(response, 16384);
+      if (current !== generation) return;
+      if (controller.signal.aborted || result?.version !== 1 ||
+          result.modelm8Configuration?.webApiKeyConfiguration !== false) throw new Error("unsupported");
+      const transport = result.modelm8Configuration.transport;
+      if (transport === "stdio") {
+        modelm8ConfigStatus.textContent = "Lokal modelM8 delas av alla sessioner. Använd jaine-agent setup i en betrodd terminal för ny konfiguration, eller ändra den befintliga privata konfigurationen och starta om agenten. Ingen nyckel verifierades.";
+      } else if (transport === "http") {
+        modelm8ConfigStatus.textContent = "En separat modelM8-server används. Konfigurera dess 2c8-nyckel på servern enligt dess instruktioner. Ingen nyckel verifierades.";
+      } else {
+        throw new Error("unsupported");
+      }
+    } catch {
+      if (current === generation) modelm8ConfigStatus.textContent = "Konfigurationsvägen kunde inte verifieras. Ingen ändring gjordes.";
+    } finally {
+      clearTimeout(timer);
+      if (current === generation) {
+        pending = null;
+        controls();
+      }
+    }
+  });
   newCopilot.addEventListener("click", async () => {
     if (pending) return;
     if (location.protocol !== "http:" || location.hostname !== "127.0.0.1" ||

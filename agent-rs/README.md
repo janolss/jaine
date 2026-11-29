@@ -93,6 +93,26 @@ Funktionen är ännu inte full pluginparitet: källimport, Copilot-inloggning oc
 konfiguration av 2c8-nyckel saknas.
 Inga modelländringar tillåts utöver agentens befintliga verktygspolicy.
 
+Under **2c8-konfiguration** kan användaren uttryckligen hämta en läsanvisning
+för agentens transport med sin agenttoken; inget repository behövs. Det
+autentiserade, `no-store`-skyddade `/v1/capabilities` anger `stdio` eller `http`
+och `webApiKeyConfiguration: false`. Det lämnar inte ut konfigurationsvärden,
+nyckelstatus eller backendadress och kontrollerar inte anslutning eller nyckel.
+En äldre agent eller ett oväntat svar ger bara ett fel. Inga nycklar tas emot,
+lagras, ändras eller skickas av den här funktionen; skriv inte nyckeln i chatten.
+För STDIO delas processen av alla sessioner: använd terminalbaserad setup för
+ny konfiguration eller ändra befintlig privat konfiguration och starta om
+agenten. Setup skriver inte över befintliga filer. HTTP-servern konfigureras
+separat; agenten kan inte ändra dess nyckel.
+
+Detta är en läsbar grund, inte webbkonfiguration. En delad agenttoken identifierar
+inte en användare, och en levande STDIO-process samt dess återstarter delas av
+alla sessioner. Ett framtida nyckelbyte kräver uttrycklig auktorisering och en
+design som förhindrar att samtidiga anrop, pågående processer eller återstart
+använder fel användares/miljös nyckel; fel och avbrott måste stänga säkert.
+Repository-UUID ger inte sådan isolering. Inga garantier om faktisk
+fleranvändarisolering eller säker hantering av en framtida nyckel görs här.
+
 Webbläsare kan som standard inte läsa agentsvar från andra origins; begäranden
 som kräver CORS-förkontroll kan inte heller skickas utan ett tillåtet origin.
 Vanliga HTTP-klienter, inklusive pluginet, påverkas inte. För en betrodd separat
