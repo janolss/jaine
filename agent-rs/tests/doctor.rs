@@ -1,6 +1,9 @@
 use std::fs;
+use std::io::{Read, Write};
+use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::{Command, Output};
+use std::time::{Duration, Instant};
 
 struct Fixture {
     root: PathBuf,
@@ -20,9 +23,13 @@ impl Fixture {
     }
 
     fn run(&self, env: &[(&str, &str)]) -> Output {
+        self.run_args(&["doctor"], env)
+    }
+
+    fn run_args(&self, args: &[&str], env: &[(&str, &str)]) -> Output {
         let mut command = Command::new(&self.agent);
         command
-            .arg("doctor")
+            .args(args)
             .current_dir(self.root.join("work"))
             .env_clear()
             .env("HOME", self.root.join("home"))
@@ -79,6 +86,243 @@ fn text(output: &Output) -> String {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     )
+}
+
+fn loopback() -> (TcpListener, String) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    (listener, url)
+}
+
+fn serve_once(
+    listener: TcpListener,
+    response: String,
+    delay: Duration,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        listener.set_nonblocking(true).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let (mut stream, _) = loop {
+            match listener.accept() {
+                Ok(connection) => break connection,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    assert!(Instant::now() < deadline, "no diagnostic request arrived");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => panic!("loopback accept failed: {error}"),
+            }
+        };
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut request = [0; 4096];
+        let len = stream.read(&mut request).unwrap();
+        assert!(request[..len].starts_with(b"GET /api/tags HTTP/1.1\r\n"));
+        std::thread::sleep(delay);
+        let _ = stream.write_all(response.as_bytes());
+    })
+}
+
+#[test]
+fn ollama_opt_in_checks_exact_configured_model() {
+    let fixture = Fixture::new();
+    for (models, present) in [
+        (r#"{"models":[{"name":"synthetic:tag"}]}"#, true),
+        (r#"{"models":[{"name":"another:tag"}]}"#, false),
+    ] {
+        let (listener, url) = loopback();
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            models.len(),
+            models
+        );
+        let server = serve_once(listener, response, Duration::ZERO);
+        let output = fixture.run_args(
+            &["doctor", "--ollama"],
+            &[("OLLAMA_BASE_URL", &url), ("OLLAMA_MODEL", "synthetic:tag")],
+        );
+        server.join().unwrap();
+        assert_eq!(output.status.success(), present, "{}", text(&output));
+        assert!(text(&output).contains("server responded with a valid model list"));
+        assert!(text(&output).contains(if present {
+            "model is present"
+        } else {
+            "model is missing"
+        }));
+    }
+}
+
+#[test]
+fn ollama_timeout_and_server_failures_are_safe() {
+    let fixture = Fixture::new();
+    let (listener, url) = loopback();
+    let server = serve_once(listener, String::new(), Duration::from_millis(300));
+    let output = fixture.run_args(
+        &["doctor", "--ollama"],
+        &[("OLLAMA_BASE_URL", &url), ("OLLAMA_TIMEOUT_MS", "50")],
+    );
+    server.join().unwrap();
+    assert!(!output.status.success());
+    assert!(text(&output).contains("timed out"), "{}", text(&output));
+
+    let (listener, url) = loopback();
+    drop(listener);
+    let output = fixture.run_args(&["doctor", "--ollama"], &[("OLLAMA_BASE_URL", &url)]);
+    assert!(!output.status.success());
+    assert!(
+        text(&output).contains("server is unreachable"),
+        "{}",
+        text(&output)
+    );
+
+    let (listener, url) = loopback();
+    let server = serve_once(
+        listener,
+        "HTTP/1.1 401 Unauthorized\r\nContent-Length: 16\r\n\r\nsynthetic-secret".into(),
+        Duration::ZERO,
+    );
+    let output = fixture.run_args(
+        &["doctor", "--ollama"],
+        &[("OLLAMA_BASE_URL", &url), ("OLLAMA_MODEL", "model-secret")],
+    );
+    server.join().unwrap();
+    assert!(!output.status.success());
+    assert!(text(&output).contains("request failed"));
+    assert!(!text(&output).contains("synthetic-secret"));
+    assert!(!text(&output).contains("model-secret"));
+
+    let (listener, url) = loopback();
+    let server = serve_once(
+        listener,
+        "HTTP/1.1 200 OK\r\nContent-Length: 16\r\n\r\nsynthetic-secret".into(),
+        Duration::ZERO,
+    );
+    let output = fixture.run_args(&["doctor", "--ollama"], &[("OLLAMA_BASE_URL", &url)]);
+    server.join().unwrap();
+    assert!(!output.status.success());
+    assert!(text(&output).contains("invalid response"));
+    assert!(!text(&output).contains("synthetic-secret"));
+}
+
+#[test]
+fn offline_disabled_and_invalid_config_never_contact_ollama() {
+    let fixture = Fixture::new();
+    let (listener, url) = loopback();
+    listener.set_nonblocking(true).unwrap();
+    let credential_url = url.replacen("http://", "http://user:credential-secret@", 1);
+    for (args, env, succeeds, message) in [
+        (
+            vec!["doctor"],
+            vec![("OLLAMA_BASE_URL", url.as_str())],
+            true,
+            "offline checks only",
+        ),
+        (
+            vec!["doctor", "--ollama"],
+            vec![("OLLAMA_BASE_URL", url.as_str()), ("USE_LLM", "false")],
+            true,
+            "USE_LLM=false",
+        ),
+        (
+            vec!["doctor", "--ollama"],
+            vec![("OLLAMA_BASE_URL", credential_url.as_str())],
+            false,
+            "check OLLAMA_BASE_URL",
+        ),
+        (
+            vec!["doctor", "--ollama"],
+            vec![
+                ("OLLAMA_BASE_URL", url.as_str()),
+                ("AGENT_TOKEN", "dev-change-me"),
+            ],
+            false,
+            "local configuration failure",
+        ),
+        (
+            vec!["doctor", "--ollama"],
+            vec![
+                ("OLLAMA_BASE_URL", url.as_str()),
+                ("OLLAMA_TIMEOUT_MS", "0"),
+            ],
+            false,
+            "OLLAMA_TIMEOUT_MS",
+        ),
+        (
+            vec!["doctor", "--ollama"],
+            vec![("OLLAMA_BASE_URL", url.as_str()), ("OLLAMA_MODEL", " ")],
+            false,
+            "check OLLAMA_BASE_URL",
+        ),
+    ] {
+        let output = fixture.run_args(&args, &env);
+        assert_eq!(output.status.success(), succeeds, "{}", text(&output));
+        assert!(text(&output).contains(message), "{}", text(&output));
+        assert!(!text(&output).contains("credential-secret"));
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+}
+
+#[test]
+fn ollama_redirect_is_not_followed() {
+    let fixture = Fixture::new();
+    let (target, target_url) = loopback();
+    target.set_nonblocking(true).unwrap();
+    let (listener, url) = loopback();
+    let response =
+        format!("HTTP/1.1 302 Found\r\nLocation: {target_url}/secret\r\nContent-Length: 0\r\n\r\n");
+    let server = serve_once(listener, response, Duration::ZERO);
+    let output = fixture.run_args(&["doctor", "--ollama"], &[("OLLAMA_BASE_URL", &url)]);
+    server.join().unwrap();
+    assert!(!output.status.success());
+    assert!(!text(&output).contains("secret"));
+    assert_eq!(
+        target.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
+#[test]
+fn ollama_opt_in_does_not_run_or_contact_modelm8_or_2c8() {
+    let fixture = Fixture::new();
+    fixture.bundle();
+    let (backend, backend_url) = loopback();
+    backend.set_nonblocking(true).unwrap();
+    let (listener, url) = loopback();
+    let body = r#"{"models":[{"name":"synthetic:tag"}]}"#;
+    let server = serve_once(
+        listener,
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        ),
+        Duration::ZERO,
+    );
+    let output = fixture.run_args(
+        &["doctor", "--ollama"],
+        &[
+            ("MODELM8_TRANSPORT", "bundled"),
+            ("TWO_C8_BASE_URL", &backend_url),
+            ("TWO_C8_API_KEY", "backend-secret"),
+            ("OLLAMA_BASE_URL", &url),
+            ("OLLAMA_MODEL", "synthetic:tag"),
+        ],
+    );
+    server.join().unwrap();
+    assert!(output.status.success(), "{}", text(&output));
+    assert!(!fixture.root.join("ran").exists());
+    assert_eq!(
+        backend.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    assert!(!text(&output).contains("backend-secret"));
+    assert!(text(&output).contains("timeout 5000 ms"));
 }
 
 #[test]
@@ -233,7 +477,7 @@ fn cli_rejects_doctor_arguments_without_starting_the_server() {
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(2));
-    assert!(text(&output).contains("Usage: jaine-agent [setup|doctor]"));
+    assert!(text(&output).contains("Usage: jaine-agent [setup|doctor [--ollama]]"));
 }
 
 #[cfg(any(

@@ -31,6 +31,18 @@ impl OllamaClient {
         })
     }
 
+    pub fn for_diagnostics(config: &Config, timeout: Duration) -> Result<Self, OllamaError> {
+        Ok(Self {
+            client: reqwest::Client::builder()
+                .timeout(timeout)
+                .redirect(reqwest::redirect::Policy::none())
+                .no_proxy()
+                .build()?,
+            base_url: config.ollama_base_url.clone(),
+            model: config.ollama_model.clone(),
+        })
+    }
+
     async fn models_response(&self) -> Result<reqwest::Response, OllamaError> {
         let response = self
             .client

@@ -306,17 +306,22 @@ async fn main() {
                 }
             }
             [arg] if arg == "doctor" => {
-                if !doctor::run() {
+                if !doctor::run(false).await {
+                    std::process::exit(1);
+                }
+            }
+            [arg, flag] if arg == "doctor" && flag == "--ollama" => {
+                if !doctor::run(true).await {
                     std::process::exit(1);
                 }
             }
             [arg] if arg == "--help" || arg == "-h" => {
                 println!(
-                    "Usage: jaine-agent [setup|doctor]\n\nWithout arguments, start the agent. Use setup to create user configuration or doctor for offline checks."
+                    "Usage: jaine-agent [setup|doctor [--ollama]]\n\nWithout arguments, start the agent. Doctor is offline unless --ollama is specified."
                 );
             }
             _ => {
-                eprintln!("Usage: jaine-agent [setup|doctor]");
+                eprintln!("Usage: jaine-agent [setup|doctor [--ollama]]");
                 std::process::exit(2);
             }
         }
