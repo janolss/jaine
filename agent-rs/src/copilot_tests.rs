@@ -16,11 +16,177 @@ fn fixture() -> Config {
             .join("tests/fixtures/copilot-runtime.py"),
         state,
         model: "synthetic-model".into(),
-        token: "synthetic-token".into(),
+        token: Some("synthetic-token".into()),
         timeout: Duration::from_secs(30),
         provider_url: None,
         verify_runtime: false,
     }
+}
+
+fn api_state(copilot: Config) -> std::sync::Arc<crate::AppState> {
+    std::sync::Arc::new(crate::AppState {
+        config: crate::config::Config {
+            port: 18787,
+            agent_token: "agent-secret".into(),
+            cors_origin: None,
+            modelm8_url: "http://127.0.0.1:1".into(),
+            modelm8_command: None,
+            modelm8_process: None,
+            mcp_timeout_ms: 100,
+            ollama_base_url: "http://127.0.0.1:1".into(),
+            ollama_model: "ollama".into(),
+            ollama_timeout_ms: 100,
+            use_llm: true,
+            max_tool_rounds: 1,
+            source_grounded: true,
+            copilot: Some(copilot),
+        },
+        project_data: None,
+    })
+}
+
+#[tokio::test]
+async fn browser_pat_is_bound_to_session_and_local_origin() {
+    use axum::{
+        body::{Bytes, to_bytes},
+        extract::State,
+        http::{HeaderMap, HeaderValue, StatusCode},
+    };
+    let mut copilot = fixture();
+    copilot.token = None;
+    let state = api_state(copilot.clone());
+    let repo = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    let create = || {
+        Bytes::from(format!(
+            r#"{{"repositoryId":"{repo}","model":"fixture-model","authMode":"pat"}}"#
+        ))
+    };
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        "authorization",
+        HeaderValue::from_static("Bearer agent-secret"),
+    );
+    headers.insert("host", HeaderValue::from_static("127.0.0.1:18787"));
+    headers.insert("origin", HeaderValue::from_static("http://127.0.0.1:18787"));
+    headers.insert("content-type", HeaderValue::from_static("application/json"));
+    headers.insert(
+        "x-jaine-copilot-pat",
+        HeaderValue::from_static("fixture-pat-a"),
+    );
+
+    let mut bad = headers.clone();
+    bad.insert("origin", HeaderValue::from_static("https://evil.invalid"));
+    assert_eq!(
+        crate::create_copilot_session(State(state.clone()), bad, create())
+            .await
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    let mut bad = headers.clone();
+    bad.insert(
+        "x-jaine-copilot-pat",
+        HeaderValue::from_static("agent-secret"),
+    );
+    assert_eq!(
+        crate::create_copilot_session(State(state.clone()), bad, create())
+            .await
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    let response =
+        crate::create_copilot_session(State(state.clone()), headers.clone(), create()).await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+    assert!(!String::from_utf8_lossy(&bytes).contains("fixture-pat-a"));
+    let result: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let id = result["sessionId"].as_str().unwrap();
+    let body = serde_json::json!({"sessionId": id, "message": "synthetic", "expectedProvider": "copilot-chat-only", "context": {"repositoryId": repo}});
+    let mut wrong = headers.clone();
+    wrong.insert(
+        "x-jaine-copilot-pat",
+        HeaderValue::from_static("fixture-pat-b"),
+    );
+    let response =
+        crate::chat_handler(State(state.clone()), wrong, Bytes::from(body.to_string())).await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(!copilot.state.join("receipt.json").exists());
+    let mut missing = headers.clone();
+    missing.remove("x-jaine-copilot-pat");
+    let response =
+        crate::chat_handler(State(state.clone()), missing, Bytes::from(body.to_string())).await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let response = crate::chat_handler(
+        State(state.clone()),
+        headers.clone(),
+        Bytes::from(body.to_string()),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let receipt: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(copilot.state.join("receipt.json")).unwrap())
+            .unwrap();
+    assert_eq!(receipt[0]["fixture_pat_a"], true);
+    assert!(!receipt.to_string().contains("fixture-pat-a"));
+
+    let mut other = headers.clone();
+    other.insert(
+        "x-jaine-copilot-pat",
+        HeaderValue::from_static("fixture-pat-b"),
+    );
+    let response =
+        crate::create_copilot_session(State(state.clone()), other.clone(), create()).await;
+    let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+    let result: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let other_id = result["sessionId"].as_str().unwrap();
+    let other_body = serde_json::json!({"sessionId": other_id, "message": "synthetic", "expectedProvider": "copilot-chat-only", "context": {"repositoryId": repo}});
+    assert_eq!(
+        crate::chat_handler(
+            State(state.clone()),
+            other,
+            Bytes::from(other_body.to_string())
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    let receipt: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(copilot.state.join("receipt.json")).unwrap())
+            .unwrap();
+    assert_eq!(receipt[0]["fixture_pat_b"], true);
+    assert_eq!(
+        crate::chat_handler(
+            State(state.clone()),
+            headers.clone(),
+            Bytes::from(body.to_string())
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    let receipt: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(copilot.state.join("receipt.json")).unwrap())
+            .unwrap();
+    assert_eq!(receipt[0]["fixture_pat_a"], true);
+    let clear = serde_json::json!({"sessionId": id, "repositoryId": repo});
+    assert_eq!(
+        crate::clear_copilot_session(
+            State(state.clone()),
+            headers.clone(),
+            Bytes::from(clear.to_string())
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        crate::chat_handler(State(state), headers, Bytes::from(body.to_string()))
+            .await
+            .status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    sessions::clear_session(id).unwrap();
+    sessions::clear_session(other_id).unwrap();
+    std::fs::remove_dir_all(copilot.state).unwrap();
 }
 
 #[test]
@@ -158,7 +324,12 @@ async fn cancelled_waiter_keeps_session_locked_until_runtime_is_reaped() {
     let mut config = fixture();
     config.timeout = Duration::from_secs(15);
     let repo = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
-    let id = sessions::create_copilot_session(repo, &config.model, config.identity()).unwrap();
+    let id = sessions::create_copilot_session(
+        repo,
+        &config.model,
+        sessions::CopilotBinding::Server(config.identity()),
+    )
+    .unwrap();
     let lease = sessions::bind_chat(&id, repo).unwrap();
     let task = tokio::spawn(chat(config.clone(), id.clone(), "timeout".into(), lease));
     tokio::time::timeout(Duration::from_secs(12), async {
@@ -211,8 +382,18 @@ async fn runtime_errors_are_redacted_and_storage_cleaned() {
 async fn dedicated_sessions_do_not_share_history() {
     let config = fixture();
     let repo = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
-    let a = sessions::create_copilot_session(repo, &config.model, config.identity()).unwrap();
-    let b = sessions::create_copilot_session(repo, &config.model, config.identity()).unwrap();
+    let a = sessions::create_copilot_session(
+        repo,
+        &config.model,
+        sessions::CopilotBinding::Server(config.identity()),
+    )
+    .unwrap();
+    let b = sessions::create_copilot_session(
+        repo,
+        &config.model,
+        sessions::CopilotBinding::Server(config.identity()),
+    )
+    .unwrap();
     let lease = sessions::bind_chat(&a, repo).unwrap();
     chat(
         config.clone(),
@@ -417,7 +598,7 @@ async fn real_runtime_uses_local_model_without_tools_or_cross_session_history() 
         cli: wrapper,
         state: state.clone(),
         model: "synthetic-model".into(),
-        token: "synthetic-token".into(),
+        token: Some("synthetic-token".into()),
         timeout: Duration::from_secs(60),
         provider_url: Some(format!("http://127.0.0.1:{port}/v1")),
         verify_runtime: false,
@@ -481,7 +662,12 @@ async fn real_runtime_uses_local_model_without_tools_or_cross_session_history() 
         requests
     });
     let repo = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
-    let id = sessions::create_copilot_session(repo, &config.model, config.identity()).unwrap();
+    let id = sessions::create_copilot_session(
+        repo,
+        &config.model,
+        sessions::CopilotBinding::Server(config.identity()),
+    )
+    .unwrap();
     for prompt in ["synthetic first", "synthetic follow-up"] {
         let lease = sessions::bind_chat(&id, repo).unwrap();
         assert_eq!(

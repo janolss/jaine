@@ -19,9 +19,16 @@
     <section aria-label="Copilot">
       <label for="copilot-model">Copilot-modell för ny session</label>
       <input id="copilot-model" type="text" maxlength="512" autocomplete="off" spellcheck="false">
+      <label for="copilot-auth">Autentisering för ny session</label>
+      <select id="copilot-auth">
+        <option value="server">Serverns token</option>
+        <option value="pat">Egen PAT (endast denna flik)</option>
+      </select>
+      <label for="copilot-pat">GitHub PAT (endast vid eget PAT-val)</label>
+      <input id="copilot-pat" type="password" maxlength="4096" autocomplete="off" spellcheck="false">
       <button id="new-copilot" type="button">Ny Copilot-chatt (opt-in)</button>
       <button id="clear-copilot" type="button" disabled>Avsluta Copilot-session</button>
-      <p>Copilot skickar dina meddelanden till GitHub. Endast textchatt; inga 2c8-verktyg, källor eller projektdata används. Kontot bestäms av serveroperatörens token, inte webbläsaren. Inloggning här stöds inte. Modellbyte kräver en ny session.</p>
+      <p>Copilot skickar dina meddelanden till GitHub. Endast textchatt; inga 2c8-verktyg, källor eller projektdata används. Välj uttryckligen serverns token eller en egen PAT; byte kräver en ny session. Riktig kontoinloggning och modellåtkomst är inte verifierad.</p>
     </section>
     <section aria-label="Modellval">
       <p id="current-model">Aktuell modell: okänd</p>
@@ -91,7 +98,7 @@
       <button id="send" type="submit">Skicka</button>
     </form>
     <p id="status" role="status"></p>
-    <p>Import av källor, Copilot-inloggning och webbkonfiguration av 2c8 är ännu inte tillgängliga här.</p>
+    <p>Import av källor, interaktiv Copilot-inloggning och webbkonfiguration av 2c8 är ännu inte tillgängliga här.</p>
   </main>
 </body>
 </html>

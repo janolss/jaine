@@ -44,6 +44,45 @@ fn auth_ok(header: Option<&str>, token: &str) -> bool {
     }
 }
 
+fn browser_pat<'a>(headers: &'a HeaderMap, config: &config::Config) -> Result<Option<&'a str>, ()> {
+    let mut values = headers.get_all("x-jaine-copilot-pat").iter();
+    let Some(value) = values.next() else {
+        return Ok(None);
+    };
+    if values.next().is_some() {
+        return Err(());
+    }
+    let mut origins = headers.get_all(header::ORIGIN).iter();
+    let mut hosts = headers.get_all(header::HOST).iter();
+    let host = format!("127.0.0.1:{}", config.port);
+    let origin = if config.port == 80 {
+        "http://127.0.0.1".to_owned()
+    } else {
+        format!("http://{host}")
+    };
+    let valid_host = hosts
+        .next()
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v == host || (config.port == 80 && v == "127.0.0.1"));
+    let valid_origin = origins.next().and_then(|v| v.to_str().ok()) == Some(origin.as_str());
+    if !valid_host
+        || hosts.next().is_some()
+        || !valid_origin
+        || origins.next().is_some()
+        || headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            != Some("application/json")
+    {
+        return Err(());
+    }
+    let value = value.to_str().map_err(|_| ())?;
+    if !copilot::valid_pat(value, &config.agent_token) {
+        return Err(());
+    }
+    Ok(Some(value))
+}
+
 async fn health(State(state): State<Arc<AppState>>) -> Json<Value> {
     let models = match provider::ollama(&state.config) {
         Ok(client) => client.list_models().await,
@@ -187,7 +226,19 @@ async fn chat_handler(
         }
     };
 
-    let result = chat::handle_chat(&state.config, &parsed).await;
+    let pat = match browser_pat(&headers, &state.config) {
+        Ok(Some(pat)) if parsed.expected_provider.as_deref() == Some("copilot-chat-only") => {
+            Some(pat)
+        }
+        Ok(None) => None,
+        _ => {
+            return model_selection_response(
+                StatusCode::BAD_REQUEST,
+                json!({"error": "Invalid request"}),
+            );
+        }
+    };
+    let result = chat::handle_chat_with_pat(&state.config, &parsed, pat).await;
 
     if let Some(err) = &result.error
         && let Some(msg) = err.strip_prefix("__VALIDATION__:")
@@ -246,6 +297,7 @@ struct SelectModelRequest {
 struct CreateCopilotRequest {
     repository_id: String,
     model: Option<String>,
+    auth_mode: Option<String>,
 }
 
 async fn create_copilot_session(
@@ -274,6 +326,30 @@ async fn create_copilot_session(
             json!({"error": "Invalid request"}),
         );
     };
+    let pat = match browser_pat(&headers, &state.config) {
+        Ok(pat) => pat,
+        Err(_) => {
+            return model_selection_response(
+                StatusCode::BAD_REQUEST,
+                json!({"error": "Invalid request"}),
+            );
+        }
+    };
+    let binding = match (request.auth_mode.as_deref(), pat) {
+        (None | Some("server"), None) if copilot.has_server_token() => {
+            sessions::CopilotBinding::Server(copilot.identity())
+        }
+        (Some("pat"), Some(pat)) => sessions::CopilotBinding::Pat(
+            copilot.identity(),
+            copilot::pat_fingerprint(copilot.identity(), pat),
+        ),
+        _ => {
+            return model_selection_response(
+                StatusCode::BAD_REQUEST,
+                json!({"error": "Invalid request"}),
+            );
+        }
+    };
     let Ok(repo) = uuid::Uuid::parse_str(&request.repository_id) else {
         return model_selection_response(
             StatusCode::BAD_REQUEST,
@@ -281,19 +357,20 @@ async fn create_copilot_session(
         );
     };
     let model = request.model.as_deref().unwrap_or_else(|| copilot.model());
-    if (sessions::ModelSelection {
-        provider: "copilot-chat-only".into(),
-        model: model.into(),
-    })
-    .validate()
-    .is_err()
+    if pat == Some(model)
+        || (sessions::ModelSelection {
+            provider: "copilot-chat-only".into(),
+            model: model.into(),
+        })
+        .validate()
+        .is_err()
     {
         return model_selection_response(
             StatusCode::BAD_REQUEST,
             json!({"error": "Invalid model"}),
         );
     }
-    match sessions::create_copilot_session(&repo.to_string(), model, copilot.identity()) {
+    match sessions::create_copilot_session(&repo.to_string(), model, binding) {
         Ok(id) => model_selection_response(
             StatusCode::CREATED,
             json!({"sessionId": id, "provider": "copilot-chat-only", "model": model}),

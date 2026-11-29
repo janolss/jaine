@@ -19,7 +19,7 @@ pub struct Config {
     cli: PathBuf,
     state: PathBuf,
     model: String,
-    token: String,
+    token: Option<String>,
     timeout: Duration,
     #[cfg(test)]
     provider_url: Option<String>,
@@ -61,7 +61,11 @@ pub fn config_from_env() -> Result<Option<Config>, ConfigError> {
     };
     let state = PathBuf::from(required("JAINE_COPILOT_STATE")?);
     let model = required("JAINE_COPILOT_MODEL")?;
-    let token = required("JAINE_COPILOT_TOKEN")?;
+    let token = match std::env::var("JAINE_COPILOT_TOKEN") {
+        Ok(value) if !value.is_empty() => Some(value),
+        Err(std::env::VarError::NotPresent) => None,
+        _ => return Err(invalid("JAINE_COPILOT_TOKEN")),
+    };
     if !cli.is_absolute() || !verified_cli(&cli) {
         return Err(invalid("JAINE_COPILOT_CLI"));
     }
@@ -231,11 +235,34 @@ impl Config {
         self.identity
     }
 
-    pub fn with_model(&self, model: &str) -> Self {
+    pub fn has_server_token(&self) -> bool {
+        self.token.is_some()
+    }
+
+    pub fn with_model_and_pat(&self, model: &str, pat: Option<&str>) -> Self {
         let mut config = self.clone();
         config.model = model.to_owned();
+        if let Some(pat) = pat {
+            config.token = Some(pat.to_owned());
+        }
         config
     }
+}
+
+pub fn valid_pat(pat: &str, agent_token: &str) -> bool {
+    !pat.is_empty()
+        && pat.len() <= 4096
+        && pat != agent_token
+        && pat.bytes().all(|byte| (0x21..=0x7e).contains(&byte))
+}
+
+pub fn pat_fingerprint(identity: uuid::Uuid, pat: &str) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update(b"jaine-copilot-pat-session-v1");
+    hash.update(identity.as_bytes());
+    hash.update(pat.as_bytes());
+    hash.finalize().into()
 }
 
 pub async fn chat(
@@ -317,9 +344,13 @@ async fn run_in_dir(
     #[cfg(not(test))]
     let authenticate = true;
     if authenticate {
+        let token = config
+            .token
+            .as_deref()
+            .ok_or("Copilot runtime unavailable")?;
         command
             .args(["--auth-token-env", "COPILOT_SDK_AUTH_TOKEN"])
-            .env("COPILOT_SDK_AUTH_TOKEN", &config.token);
+            .env("COPILOT_SDK_AUTH_TOKEN", token);
     }
     #[cfg(unix)]
     command.process_group(0);

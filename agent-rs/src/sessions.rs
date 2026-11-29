@@ -35,6 +35,17 @@ pub struct ModelSelection {
     pub model: String,
 }
 
+#[derive(Clone, PartialEq)]
+pub enum CopilotBinding {
+    Server(uuid::Uuid),
+    Pat(uuid::Uuid, [u8; 32]),
+}
+impl std::fmt::Debug for CopilotBinding {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CopilotBinding([redacted])")
+    }
+}
+
 impl ModelSelection {
     pub fn validate(&self) -> Result<(), &'static str> {
         if self.provider != "ollama" && self.provider != "copilot-chat-only" {
@@ -75,7 +86,7 @@ pub(crate) struct SessionRecord {
     #[serde(skip)]
     active_chats: usize,
     #[serde(skip)]
-    copilot_config_identity: Option<uuid::Uuid>,
+    copilot_binding: Option<CopilotBinding>,
 }
 const MAX_TURNS: usize = 16;
 const MAX_TURN_CHARS: usize = 6_000;
@@ -123,7 +134,7 @@ impl SessionRecord {
             age_at_load: Duration::ZERO,
             generation: uuid::Uuid::new_v4(),
             active_chats: 0,
-            copilot_config_identity: None,
+            copilot_binding: None,
         }
     }
     fn touch(&mut self) {
@@ -467,7 +478,7 @@ pub fn set_model_selection(id: &str, selection: ModelSelection) -> Result<(), St
 pub fn create_copilot_session(
     repository_id: &str,
     model: &str,
-    config_identity: uuid::Uuid,
+    binding: CopilotBinding,
 ) -> Result<String, String> {
     let selection = ModelSelection {
         provider: "copilot-chat-only".into(),
@@ -483,16 +494,16 @@ pub fn create_copilot_session(
         record.repository_id = Some(repository_id.to_string());
         record.repository_unbound = false;
         record.model_selection = Some(selection);
-        record.copilot_config_identity = Some(config_identity);
+        record.copilot_binding = Some(binding);
         s.map.insert(id.clone(), record);
         Ok(id)
     })?
 }
-pub fn copilot_config_matches(id: &str, identity: uuid::Uuid) -> Result<bool, String> {
+pub fn copilot_config_matches(id: &str, binding: &CopilotBinding) -> Result<bool, String> {
     update(|s| {
         s.map
             .get(id)
-            .is_some_and(|r| r.copilot_config_identity == Some(identity))
+            .is_some_and(|r| r.copilot_binding.as_ref() == Some(binding))
     })
 }
 
@@ -512,7 +523,7 @@ pub fn clear_copilot_config(id: &str, repository_id: &str) -> Result<bool, Strin
         if record.active_chats != 0 {
             return Err("Session busy".to_string());
         }
-        record.copilot_config_identity = None;
+        record.copilot_binding = None;
         Ok(true)
     })?
 }
@@ -581,28 +592,67 @@ mod tests {
     fn copilot_config_is_process_bound_and_clear_respects_active_chat() {
         let repo = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
         let identity = uuid::Uuid::new_v4();
-        let id = create_copilot_session(repo, "synthetic", identity).unwrap();
-        assert!(copilot_config_matches(&id, identity).unwrap());
-        assert!(!copilot_config_matches(&id, uuid::Uuid::new_v4()).unwrap());
+        let binding = CopilotBinding::Server(identity);
+        let id = create_copilot_session(repo, "synthetic", binding.clone()).unwrap();
+        assert!(copilot_config_matches(&id, &binding).unwrap());
+        assert!(
+            !copilot_config_matches(&id, &CopilotBinding::Server(uuid::Uuid::new_v4())).unwrap()
+        );
         let record = sessions().map.get(&id).unwrap().clone();
         let snapshot = serde_json::to_string(&record).unwrap();
         assert!(!snapshot.contains(&identity.to_string()));
         let restored: SessionRecord = serde_json::from_str(&snapshot).unwrap();
-        assert_eq!(restored.copilot_config_identity, None);
+        assert_eq!(restored.copilot_binding, None);
         assert!(!clear_copilot_config(&id, "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb").unwrap());
         let lease = bind_chat(&id, repo).unwrap();
         assert!(clear_copilot_config(&id, repo).is_err());
-        assert!(copilot_config_matches(&id, identity).unwrap());
+        assert!(copilot_config_matches(&id, &binding).unwrap());
         drop(lease);
         assert!(clear_copilot_config(&id, repo).unwrap());
-        assert!(!copilot_config_matches(&id, identity).unwrap());
+        assert!(!copilot_config_matches(&id, &binding).unwrap());
+        clear_session(&id).unwrap();
+    }
+
+    #[test]
+    fn pat_binding_is_ephemeral_and_never_serialized() {
+        let repo = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+        let identity = uuid::Uuid::new_v4();
+        let binding = CopilotBinding::Pat(
+            identity,
+            crate::copilot::pat_fingerprint(identity, "fixture-pat-a"),
+        );
+        let id = create_copilot_session(repo, "synthetic", binding.clone()).unwrap();
+        let record = sessions().map.get(&id).unwrap().clone();
+        let snapshot = serde_json::to_string(&record).unwrap();
+        assert!(!snapshot.contains("fixture-pat-a"));
+        assert!(!snapshot.contains(&identity.to_string()));
+        assert!(!format!("{record:?}").contains("fixture-pat-a"));
+        let restored: SessionRecord = serde_json::from_str(&snapshot).unwrap();
+        assert_eq!(restored.copilot_binding, None);
+        assert!(copilot_config_matches(&id, &binding).unwrap());
+        assert!(!copilot_config_matches(&id, &CopilotBinding::Server(identity)).unwrap());
+        assert!(
+            !copilot_config_matches(
+                &id,
+                &CopilotBinding::Pat(
+                    identity,
+                    crate::copilot::pat_fingerprint(identity, "fixture-pat-b")
+                )
+            )
+            .unwrap()
+        );
         clear_session(&id).unwrap();
     }
 
     #[test]
     fn copilot_sessions_are_new_immutable_and_exclusive() {
         let repo = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
-        let id = create_copilot_session(repo, "synthetic-model", uuid::Uuid::new_v4()).unwrap();
+        let id = create_copilot_session(
+            repo,
+            "synthetic-model",
+            CopilotBinding::Server(uuid::Uuid::new_v4()),
+        )
+        .unwrap();
         assert!(get_session_turns(&id).unwrap().is_empty());
         let (generation, _) = read_project(&id).unwrap().unwrap();
         assert_eq!(
@@ -851,7 +901,7 @@ mod tests {
             age_at_load: Duration::ZERO,
             generation: uuid::Uuid::new_v4(),
             active_chats: 0,
-            copilot_config_identity: None,
+            copilot_binding: None,
         };
         let mut sessions = Sessions {
             disk: None,

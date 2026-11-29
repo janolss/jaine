@@ -11,7 +11,9 @@ def send(value):
     sys.stdout.buffer.flush()
 
 
-receipt = [{"environment_keys": sorted(os.environ), "arguments": sys.argv[1:], "pid": os.getpid()}]
+receipt = [{"environment_keys": sorted(os.environ), "arguments": sys.argv[1:], "pid": os.getpid(),
+            "fixture_pat_a": os.environ.get("COPILOT_SDK_AUTH_TOKEN") == "fixture-pat-a",
+            "fixture_pat_b": os.environ.get("COPILOT_SDK_AUTH_TOKEN") == "fixture-pat-b"}]
 while True:
     headers = {}
     while True:
