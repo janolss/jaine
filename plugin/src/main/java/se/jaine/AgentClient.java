@@ -723,6 +723,35 @@ public final class AgentClient {
 
   public ChatResult chat(String message, String sessionId, String repositoryId, String repositoryName)
       throws IOException, InterruptedException {
+    return chatRequest(message, sessionId, repositoryId, repositoryName, AgentTarget.current(), null, null, null);
+  }
+
+  ChatResult chatWithSource(String message, String sessionId, String repositoryId, String repositoryName,
+      AgentTarget target, String projectId, String sourceId, BooleanSupplier currentContext)
+      throws IOException, InterruptedException {
+    if (target == null || sessionId == null || sessionId.isBlank()
+        || !canonicalUuid(projectId) || !canonicalUuid(sourceId) || currentContext == null)
+      throw new IllegalArgumentException("Ogiltigt källval");
+    if (!currentContext.getAsBoolean() || !target.isCurrent())
+      throw new PreflightException("Kontexten har ändrats; inget meddelande skickades.");
+    Map<?, ?> capabilities;
+    try {
+      capabilities = artifactRequest(target, "/v1/capabilities");
+    } catch (IOException ex) {
+      throw new PreflightException("Agentens stöd för källturer kunde inte verifieras; inget meddelande skickades.");
+    }
+    if (!Integer.valueOf(1).equals(capabilities.get("version"))
+        || !Boolean.TRUE.equals(capabilities.get("selectedProjectSourceChat")))
+      throw new PreflightException("Agenten stöder inte källturer; inget meddelande skickades.");
+    if (!projectId.equals(artifactProject(target, sessionId)))
+      throw new PreflightException("Projektkopplingen har ändrats; inget meddelande skickades.");
+    return chatRequest(message, sessionId, repositoryId, repositoryName, target,
+        projectId, sourceId, () -> currentContext.getAsBoolean() && target.isCurrent());
+  }
+
+  private ChatResult chatRequest(String message, String sessionId, String repositoryId, String repositoryName,
+      AgentTarget target, String projectId, String sourceId, BooleanSupplier currentContext)
+      throws IOException, InterruptedException {
     String body =
         "{"
             + (sessionId != null && !sessionId.isBlank()
@@ -738,16 +767,39 @@ public final class AgentClient {
                 ? ",\"repositoryName\":" + jsonString(repositoryName)
                 : "")
             + "}"
+            + (sourceId == null ? "" : ",\"projectSource\":{\"projectId\":"
+                + jsonString(projectId) + ",\"sourceId\":" + jsonString(sourceId) + "}")
             + "}";
 
     HttpRequest req =
-        HttpRequest.newBuilder(URI.create(JaineConfig.agentBaseUrl() + "/v1/chat"))
+        HttpRequest.newBuilder(URI.create(target.baseUrl() + "/v1/chat"))
             .timeout(Duration.ofSeconds(180))
-            .header("Authorization", "Bearer " + JaineConfig.agentToken())
+            .header("Authorization", "Bearer " + target.token())
             .header("Content-Type", "application/json")
             .POST(HttpRequest.BodyPublishers.ofString(body))
             .build();
 
+    if (currentContext != null && !currentContext.getAsBoolean())
+      throw new PreflightException("Kontexten har ändrats; inget meddelande skickades.");
+    if (sourceId != null) {
+      HttpResponse<byte[]> response = http.send(req, info -> info.statusCode() == 200
+          ? new LimitedBody(MAX_ARTIFACT_RESPONSE, new ArtifactResponseTooLargeException())
+          : new StatusOnlyBody());
+      if (response.statusCode() != 200)
+        return new ChatResult(response.statusCode(), "", "", List.of(), "Källturen avvisades");
+      try {
+        String text = StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(response.body())).toString();
+        Object parsed = JSON.readValue(text, Object.class);
+        if (parsed instanceof Map<?, ?> map && sessionId.equals(map.get("sessionId"))
+            && map.get("reply") instanceof String reply && !reply.isBlank()
+            && map.containsKey("error") && map.get("error") == null
+            && map.get("toolsUsed") instanceof List<?> tools && tools.isEmpty())
+          return new ChatResult(200, sessionId, reply, List.of(), null);
+      } catch (IOException ignored) {
+        // Do not expose untrusted response bodies.
+      }
+      throw new IOException("Ogiltigt svar för källturen");
+    }
     HttpResponse<String> res = http.send(req, HttpResponse.BodyHandlers.ofString());
     String json = Objects.requireNonNullElse(res.body(), "");
     return new ChatResult(

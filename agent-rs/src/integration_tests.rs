@@ -757,7 +757,7 @@ async fn capabilities_are_authenticated_and_not_cached() {
     assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
     assert_eq!(
         response.json::<Value>().await.unwrap(),
-        json!({"version": 1, "projectCreation": {"idempotencyKey": cfg!(unix)}, "modelm8": {"webKeyStart": false},
+        json!({"version": 1, "projectCreation": {"idempotencyKey": cfg!(unix)}, "selectedProjectSourceChat": true, "modelm8": {"webKeyStart": false},
             "providers": {"copilotChatOnly": {"experimental": true, "enabled": false, "serverTokenConfigured": null, "verification": "not_checked"}}})
     );
 }

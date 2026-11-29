@@ -173,6 +173,7 @@ async fn capabilities_handler(State(state): State<Arc<AppState>>, headers: Heade
         Json(json!({
             "version": 1,
             "projectCreation": { "idempotencyKey": cfg!(unix) },
+            "selectedProjectSourceChat": true,
             "modelm8": { "webKeyStart": state.config.modelm8_process.as_ref().is_some_and(|process| process.awaits_web_key()) },
             "providers": {
                 "copilotChatOnly": {
