@@ -20,7 +20,9 @@ Kontrollera sedan arkivet med
 en separat betrodd katalog. Kontrollsumman upptäcker korruption men är inte en signatur.
 CI testar det uppackade paketets inbyggda webbfiler, lås och manifest, modelM8-handshake
 mot syntetisk lokal backend och Copilot-konfiguration med hashverifierad CLI utan token.
-Det verifierar inte Copilot-inloggning, modellåtkomst eller Copilot-2c8-flöde.
+Det verifierar inte Copilot-inloggning, modellåtkomst eller det paketerade
+Copilot-2c8-flödet. Ett separat isolerat CLI-prov använder enbart syntetisk
+modell och syntetisk modelM8; se `tests/copilot-byok-inherited.md` i källträdet.
 Hämta inte ett bygge från en pågående eller misslyckad körning.
 
 - `bin/jaine-agent` — agentens körbara fil
@@ -36,8 +38,11 @@ konfigurera `JAINE_COPILOT_CHAT=true`, `JAINE_COPILOT_MODEL` och en befintlig
 privat `JAINE_COPILOT_STATE`-katalog. Välj sedan **Ny Copilot-chatt** i
 webbgränssnittet; medföljande CLI hittas automatiskt. För serverns token krävs
 även `JAINE_COPILOT_TOKEN`; alternativet **Egen PAT** finns i webbvyn.
-Använd inte riktiga uppgifter innan faktisk autentisering och CLI:ns
-statehantering har verifierats. State-katalogen ska ägas
+Sessionsskapandet är en lokal bindning: det startar inte CLI:n och verifierar
+inte GitHub-autentisering, konto eller modellåtkomst. En chattur startar CLI:n
+och kan misslyckas. Använd inte riktiga credentials eller produktionsdata:
+faktisk autentisering, modellbehörighet, villkor, dataskydd och CLI:ns
+statehantering har inte verifierats för verklig användning. State-katalogen ska ägas
 av agentanvändaren, ha högst 0700 och sakna utökad ACL. Överordnade kataloger
 måste ägas av root eller agentanvändaren, sakna grupp-/världsskrivning och
 ACL-bidrag; symlänkar avvisas. Skydda binär och kataloger mot ändring: de
@@ -45,8 +50,19 @@ kontrolleras men används sedan via sökväg, så ett byte mellan kontroll och
 användning kan inte uteslutas. CLI:n är inte OS-sandboxad. Efter krasch kan
 privata runtime-data bli kvar; stoppa alla agent- och CLI-processer innan
 state-katalogens innehåll raderas manuellt. Riktig GitHub-autentisering och
-Copilot-modellåtkomst har inte verifierats. Copilot-läget använder inga
+Copilot-modellåtkomst har inte verifierats. Textläget använder inga
 2c8-verktyg och kräver inte Ollama. Linux Copilot stöds inte ännu.
+
+För det separata **experimentella 2c8-läget** krävs dessutom
+`JAINE_COPILOT_2C8=true` och uttryckligt val av läget när en ny Copilot-session
+skapas i webben. Modellfrågan skickas till GitHub; Copilot lämnar en validerad
+textplan utan egna verktyg eller MCP-servrar. JAIne styr befintliga källgrundade
+modelM8-läsningar och bygger svaret. Inga skrivverktyg eller lokala projektkällor
+stöds; webbnyckelstyrd modelM8 stöds inte i detta läge. Ogiltiga planer avvisas
+utan fallback. Det är inte Ollamas generella verktygsloop och inte en
+SDK-styrd loop. Separat syntetisk verifiering bevisar inte säker användning av
+riktiga credentials, riktiga 2c8-data eller produktionsdata; använd dem inte.
+Se README för konfiguration, gränser och verifiering.
 
 Kör `bin/jaine-agent setup` i en betrodd terminal för att skapa användarkonfigurationen.
 Välj medföljande modelM8, ange 2c8-backendens URL och API-nyckel (inmatningen döljs),
