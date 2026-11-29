@@ -7,7 +7,7 @@
 | **Plugin** | `plugin/` — Extension Framework (Java/OSGi), flik **JAIne** |
 | **Agent** | `agent-rs/` — Rust-agent med HTTP `POST /v1/chat` + MCP-klient mot modelM8 |
 | **Docs** | `docs/skiss.md`, `docs/POC-PLAN.md`, `docs/consume-tools.md` |
-| **Git** | Lokalt repo (ingen remote ännu) |
+| **Git** | [janolss/jaine](https://github.com/janolss/jaine) |
 
 ## Läsordning
 
@@ -16,8 +16,8 @@
 
 ## Relation till modelM8
 
-- modelM8 bor i eget repo (`modelm8` / motsv.).  
-- JAIne använder modelM8 (≥ 1.4.0 rekommenderat), antingen som extern server eller som lokal STDIO-process. modelM8 installeras separat.
+- modelM8 finns i ett [eget repo](https://github.com/janolss/modelM8).
+- En agentdistribution innehåller den versionslåsta modelM8-releasen och dess Node.js-runtime. Aktivera den medföljande processen med `MODELM8_TRANSPORT=bundled`; separat installation av modelM8 behövs då inte. JAIne kan även ansluta till en separat HTTP-server eller starta en separat STDIO-process. Se [agentens konfiguration](agent-rs/README.md#lokal-modelm8-process).
 - Plugin skriver inte modeller via Extension Framework `store` i PoC — all modell-I/O via modelM8.
 
 ## Status
@@ -27,7 +27,7 @@ En lokalt byggd agentdistribution kan valfritt innehålla den egenbyggda plugin-
 se [agent-rs/README.md](agent-rs/README.md#valfritt-med-egenbyggt-plugin). Det är inte
 automatisk installation, och CI-distributionen innehåller inte pluginet.
 
-### Startordning (PoC)
+### Startordning för utveckling med separat HTTP-server (PoC)
 
 1. modelM8 på `http://127.0.0.1:3028/mcp`  
 2. Ollama på `http://localhost:11434`  
