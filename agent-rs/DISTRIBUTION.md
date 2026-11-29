@@ -20,7 +20,9 @@ Kontrollera sedan arkivet med
 en separat betrodd katalog. Kontrollsumman upptäcker korruption men är inte en signatur.
 CI testar det uppackade paketets inbyggda webbfiler, lås och manifest, modelM8-handshake
 mot syntetisk lokal backend och Copilot-konfiguration med hashverifierad CLI utan token.
-Det verifierar inte Copilot-inloggning, modellåtkomst eller Copilot-2c8-flöde.
+Det verifierar inte Copilot-inloggning, modellåtkomst eller det paketerade
+Copilot-2c8-flödet. Ett separat isolerat CLI-prov använder enbart syntetisk
+modell och syntetisk modelM8; se `tests/copilot-byok-inherited.md` i källträdet.
 Hämta inte ett bygge från en pågående eller misslyckad körning.
 
 - `bin/jaine-agent` — agentens körbara fil
@@ -36,8 +38,13 @@ konfigurera `JAINE_COPILOT_CHAT=true`, `JAINE_COPILOT_MODEL` och en befintlig
 privat `JAINE_COPILOT_STATE`-katalog. Välj sedan **Ny Copilot-chatt** i
 webbgränssnittet; medföljande CLI hittas automatiskt. För serverns token krävs
 även `JAINE_COPILOT_TOKEN`; alternativet **Egen PAT** finns i webbvyn.
-Använd inte riktiga uppgifter innan faktisk autentisering och CLI:ns
-statehantering har verifierats. State-katalogen ska ägas
+Sessionsskapandet är en lokal bindning: det startar inte CLI:n och verifierar
+inte GitHub-autentisering, konto eller modellåtkomst. En chattur startar CLI:n
+och kan misslyckas. Detta är inte produktionsklart: faktisk autentisering,
+modellbehörighet, villkor, dataskydd och CLI:ns statehantering har inte
+verifierats för verklig användning. Börja med ett begränsat testrepo och data
+du har rätt att använda; bedöm riskerna innan känsliga uppgifter används.
+State-katalogen ska ägas
 av agentanvändaren, ha högst 0700 och sakna utökad ACL. Överordnade kataloger
 måste ägas av root eller agentanvändaren, sakna grupp-/världsskrivning och
 ACL-bidrag; symlänkar avvisas. Skydda binär och kataloger mot ändring: de
@@ -45,8 +52,41 @@ kontrolleras men används sedan via sökväg, så ett byte mellan kontroll och
 användning kan inte uteslutas. CLI:n är inte OS-sandboxad. Efter krasch kan
 privata runtime-data bli kvar; stoppa alla agent- och CLI-processer innan
 state-katalogens innehåll raderas manuellt. Riktig GitHub-autentisering och
-Copilot-modellåtkomst har inte verifierats. Copilot-läget använder inga
+Copilot-modellåtkomst har inte verifierats. Textläget använder inga
 2c8-verktyg och kräver inte Ollama. Linux Copilot stöds inte ännu.
+
+För det separata **experimentella 2c8-läget** krävs dessutom
+`JAINE_COPILOT_2C8=true` och uttryckligt val av läget när en ny Copilot-session
+skapas i webben. JAIne upptäcker hela modelM8-katalogen och styr en
+flerturnsverktygsloop; Copilot föreslår anrop i text utan egna verktyg eller
+MCP-servrar. **Skrivning och radering kan utföras utan bekräftelse per anrop.**
+Frågor, scheman, repo-ID och verktygsresultat skickas till GitHub. Lokala
+projektkällor stöds inte. Webbnyckelstyrd modelM8 kan användas när den har startat; turen spärras
+medan start väntar eller misslyckats. Ogiltiga planer avvisas utan fallback.
+Det är JAIne:s verktygsloop med ett separat textprotokoll, inte en SDK-styrd loop. Separat
+syntetisk verifiering bevisar inte säker användning av riktiga credentials,
+2c8-data eller produktionsdata. Se README för konfiguration, gränser och verifiering.
+
+Praktiskt test: konfigurera även `MODELM8_TRANSPORT=bundled`,
+`JAINE_WEB_MODELM8_KEY=true`, `JAINE_PERSIST_SESSIONS=false`, en unik
+`AGENT_TOKEN` och `TWO_C8_BASE_URL` enligt webbnyckelavsnittet nedan. Starta
+agenten, öppna webben på `127.0.0.1`, ange agenttoken och repository-UUID,
+ange 2c8-nyckeln i dess särskilda fält och bekräfta start. Vänta tills `/health`
+visar `running`. Välj modell, **Experimentellt 2c8**, **Egen PAT** och ange en
+GitHub PAT med Copilot-åtkomst i PAT-fältet; välj sedan **Ny Copilot-chatt**.
+Webben erbjuder ingen device flow. Den första chatturen prövar CLI:n; varken
+sessionen eller modelM8-starten bevisar autentisering. PAT finns i flikens
+minne och skickas till den lokala agenten vid varje tur; skydda datorn och
+agenttoken, undvik lösenordshanterarens lagring och ange aldrig PAT eller
+2c8-nyckel i chatten. Avsluta sessionen när du är klar; vid behov återkalla PAT
+hos GitHub. Använd endast ett isolerat testrepo och börja med en begränsad fråga.
+För skrivning och radering i testmiljön måste användaren uttryckligen ställa in
+`TWO_C8_ALLOW_WRITES=true`, `TWO_C8_ALLOW_DELETES=true` och
+`TWO_C8_WRITE_MODE=direct` före modelM8-start. Standardläget är `draft`;
+modelM8:s låskrav gäller normalt, och agenten kan använda
+`lock_write_repository` för testrepot. För extern HTTP-server sätts
+inställningarna där. Agenten avgränsar verktygsargumentet `repositoryId` till
+sessionens repo, men globala verktyg saknar det och styrs av modelM8:s policy.
 
 Kör `bin/jaine-agent setup` i en betrodd terminal för att skapa användarkonfigurationen.
 Välj medföljande modelM8, ange 2c8-backendens URL och API-nyckel (inmatningen döljs),

@@ -237,6 +237,7 @@ async fn probe(port: u16) {
             model: "synthetic-model".into(),
             token: None,
             timeout: Duration::from_secs(45),
+            grounded_2c8: false,
             provider_url: Some(format!("http://127.0.0.1:{port}/v1")),
             verify_runtime: true,
             observer: Some(observer.clone()),
@@ -329,6 +330,7 @@ async fn serve_model(listener: TcpListener) -> Result<(), &'static str> {
             if n == 0 || bytes.len() + n > 65_536 {
                 return Err("header");
             }
+
             bytes.extend_from_slice(&chunk[..n]);
             if let Some(pos) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
                 break pos + 4;
@@ -393,4 +395,214 @@ async fn serve_model(listener: TcpListener) -> Result<(), &'static str> {
             .map_err(|_| "write")?;
     }
     Ok(())
+}
+
+#[derive(Clone, Default)]
+struct GroundedFixture {
+    model_calls: Arc<std::sync::atomic::AtomicUsize>,
+    tool_calls: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+async fn grounded_model(
+    axum::extract::State(state): axum::extract::State<GroundedFixture>,
+    axum::Json(request): axum::Json<serde_json::Value>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let text = request.to_string();
+    assert!(text.contains("synthetic grounded question"));
+    assert!(!text.contains(REPO));
+    assert!(!text.contains("synthetic-agent-secret"));
+    assert!(!text.contains("synthetic-copilot-token"));
+    assert!(!text.contains("synthetic repository result"));
+    assert!(request["tools"].is_null() || request["tools"] == serde_json::json!([]));
+    state.model_calls.fetch_add(1, Ordering::SeqCst);
+    let answer = serde_json::json!({
+        "tool": "source_repositories", "query": "", "role_query": ""
+    })
+    .to_string();
+    let stream = request["stream"] == true;
+    let payload = if stream {
+        format!(
+            "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+            serde_json::json!({"id":"fixture","object":"chat.completion.chunk","created":0,"model":"synthetic-model","choices":[{"index":0,"delta":{"role":"assistant","content":answer},"finish_reason":null}]}),
+            serde_json::json!({"id":"fixture","object":"chat.completion.chunk","created":0,"model":"synthetic-model","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]})
+        )
+    } else {
+        serde_json::json!({"id":"fixture","object":"chat.completion","created":0,"model":"synthetic-model","choices":[{"index":0,"message":{"role":"assistant","content":answer},"finish_reason":"stop"}]}).to_string()
+    };
+    (
+        [(
+            axum::http::header::CONTENT_TYPE,
+            if stream {
+                "text/event-stream"
+            } else {
+                "application/json"
+            },
+        )],
+        payload,
+    )
+        .into_response()
+}
+
+async fn grounded_mcp(
+    axum::extract::State(state): axum::extract::State<GroundedFixture>,
+    axum::Json(body): axum::Json<serde_json::Value>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    if body["method"] == "notifications/initialized" {
+        return axum::http::StatusCode::ACCEPTED.into_response();
+    }
+    let result = match body["method"].as_str() {
+        Some("initialize") => serde_json::json!({
+            "protocolVersion":"2025-11-25","capabilities":{"tools":{}},
+            "serverInfo":{"name":"synthetic-modelm8","version":"1"}
+        }),
+        Some("tools/call") => {
+            assert_eq!(body["params"]["name"], "list_repositories");
+            state.tool_calls.fetch_add(1, Ordering::SeqCst);
+            serde_json::json!({"content":[{"type":"text","text":"synthetic repository result"}]})
+        }
+        _ => serde_json::json!({}),
+    };
+    axum::Json(serde_json::json!({"jsonrpc":"2.0","id":body["id"],"result":result})).into_response()
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires verified CLI and inherited single-port OS sandbox; see tests/copilot-byok-inherited.md"]
+async fn real_byok_grounded_web_inherited_sandbox() {
+    assert!(std::env::var_os("JAINE_BYOK_INHERITED_SANDBOX").is_some());
+    let port: u16 = std::env::var("JAINE_BYOK_MODEL_PORT")
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!((1024..u16::MAX).contains(&port));
+    for address in [
+        std::net::SocketAddr::from(([127, 0, 0, 1], port + 1)),
+        std::net::SocketAddr::from(([127, 0, 0, 2], port)),
+    ] {
+        let error = std::net::TcpStream::connect_timeout(&address, Duration::from_secs(1))
+            .expect_err("BLOCKED: sandbox allowed forbidden connection");
+        assert_eq!(error.raw_os_error(), Some(libc::EPERM));
+    }
+    timeout(Duration::from_secs(120), grounded_probe(port))
+        .await
+        .expect("BLOCKED: synthetic grounded fixture timed out");
+}
+
+async fn grounded_probe(port: u16) {
+    let scratch = std::env::current_dir()
+        .unwrap()
+        .canonicalize()
+        .unwrap()
+        .join("runtime-test-scratch");
+    let cli = scratch.join("copilot/bin/copilot");
+    assert!(
+        verified_cli(&cli) && private_directory(&scratch),
+        "BLOCKED: untrusted fixture"
+    );
+    let root = scratch.join(format!("grounded-inherited-{}", uuid::Uuid::new_v4()));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&root)
+        .unwrap();
+    let observer = Arc::new(TestObserver::default());
+    let mut cleanup = Cleanup {
+        root: Some(root.clone()),
+        observers: vec![observer.clone()],
+        sessions: Vec::new(),
+        server: None,
+    };
+    let state_dir = root.join("state");
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&state_dir)
+        .unwrap();
+    let copilot = Config {
+        identity: uuid::Uuid::new_v4(),
+        cli,
+        state: state_dir.clone(),
+        model: "synthetic-model".into(),
+        token: Some("synthetic-copilot-token".into()),
+        timeout: Duration::from_secs(45),
+        grounded_2c8: true,
+        provider_url: Some(format!("http://127.0.0.1:{port}/v1")),
+        verify_runtime: true,
+        observer: Some(observer.clone()),
+    };
+    let mut config = super::api_state(copilot).config.clone();
+    config.agent_token = "synthetic-agent-secret".into();
+    config.modelm8_url = format!("http://127.0.0.1:{port}/mcp");
+    config.mcp_timeout_ms = 5000;
+    let fixture = GroundedFixture::default();
+    let app = axum::Router::new()
+        .route("/v1/chat/completions", axum::routing::post(grounded_model))
+        .route("/mcp", axum::routing::post(grounded_mcp))
+        .with_state(fixture.clone())
+        .merge(crate::router(config));
+    let listener = TcpListener::bind(("127.0.0.1", port)).await.unwrap();
+    cleanup.server = Some(tokio::spawn(async move {
+        axum::serve(listener, app).await.map_err(|_| "server")
+    }));
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let base = format!("http://127.0.0.1:{port}");
+    let create = client
+        .post(format!("{base}/v1/copilot/sessions"))
+        .bearer_auth("synthetic-agent-secret")
+        .json(
+            &serde_json::json!({"repositoryId": REPO, "model": "synthetic-model",
+            "authMode": "server", "provider": "copilot-2c8-grounded"}),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create.status(), reqwest::StatusCode::CREATED);
+    let created: serde_json::Value = create.json().await.unwrap();
+    let id = created["sessionId"].as_str().unwrap().to_string();
+    assert_eq!(created["provider"], "copilot-2c8-grounded");
+    cleanup.sessions.push(id.clone());
+    let result = client
+        .post(format!("{base}/v1/chat"))
+        .bearer_auth("synthetic-agent-secret")
+        .json(
+            &serde_json::json!({"sessionId": id, "message": "synthetic grounded question",
+            "expectedProvider": "copilot-2c8-grounded", "context": {"repositoryId": REPO}}),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(result.status(), reqwest::StatusCode::OK);
+    let response: serde_json::Value = result.json().await.unwrap();
+    assert!(
+        response["reply"]
+            .as_str()
+            .unwrap()
+            .contains("synthetic repository result")
+    );
+    assert_eq!(
+        response["toolsUsed"],
+        serde_json::json!(["list_repositories"])
+    );
+    assert_eq!(fixture.model_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.tool_calls.load(Ordering::SeqCst), 1);
+    let pid = libc::pid_t::try_from(observer.pid.load(Ordering::SeqCst)).unwrap();
+    assert!(pid > 0);
+    assert_eq!(observer.group_signals.load(Ordering::SeqCst), 1);
+    timeout(Duration::from_secs(5), async {
+        loop {
+            if unsafe { libc::kill(-pid, 0) } == -1
+                && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+            {
+                break;
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("BLOCKED: runtime process group remained");
+    assert_eq!(std::fs::read_dir(&state_dir).unwrap().count(), 0);
+    sessions::clear_session(&id).unwrap();
+    cleanup.sessions.pop();
+    cleanup.server.take().unwrap().abort();
+    std::fs::remove_dir_all(&root).unwrap();
+    cleanup.root = None;
 }

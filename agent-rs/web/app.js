@@ -16,6 +16,7 @@
   const newSession = document.getElementById("new-session");
   const newCopilot = document.getElementById("new-copilot");
   const copilotModel = document.getElementById("copilot-model");
+  const copilotMode = document.getElementById("copilot-mode");
   const loadCopilotStatus = document.getElementById("load-copilot-status");
   const copilotStatus = document.getElementById("copilot-status");
   const copilotAuth = document.getElementById("copilot-auth");
@@ -96,6 +97,7 @@
   let historyController = null;
   let historySelection = 0;
   let copilot = false;
+  let copilotProvider = null;
   let sessionPat = null;
   let copilotPatSession = false;
   let availableProjects = new Set();
@@ -205,6 +207,7 @@
     session = null;
     sessionReady = false;
     copilot = false;
+    copilotProvider = null;
     sessionPat = null;
     copilotPatSession = false;
     copilotPat.value = "";
@@ -581,6 +584,10 @@
       return;
     }
     const model = copilotModel.value;
+    const provider = copilotMode.value;
+    if (!["copilot-chat-only", "copilot-2c8-grounded"].includes(provider)) return;
+    if (provider === "copilot-2c8-grounded" &&
+        !window.confirm("Experimentellt testläge kan skapa, ändra och radera i 2c8. Frågor, verktygsscheman och verktygsresultat skickas till GitHub. Använd endast ett testrepo du har rätt att ändra. Fortsätta?")) return;
     if (!model || model.trim() !== model || new TextEncoder().encode(model).length > 512 || /[\u0000-\u001f\u007f-\u009f]/.test(model)) {
       status.textContent = "Ange ett giltigt Copilot-modellnamn.";
       return;
@@ -600,27 +607,32 @@
     const controller = new AbortController();
     pending = controller;
     controls();
-    status.textContent = "Startar separat Copilot-chatt …";
+    status.textContent = "Skapar lokal Copilot-session …";
     try {
       const response = await api("/v1/copilot/sessions", {
-        method: "POST", body: JSON.stringify({ repositoryId: repository.value, model, authMode }),
+        method: "POST", body: JSON.stringify({ repositoryId: repository.value, model, authMode,
+          ...(provider === "copilot-2c8-grounded" ? { provider } : {}) }),
         headers: pat === null ? {} : { "X-JAIne-Copilot-PAT": pat }, signal: controller.signal,
       });
       if (!response.ok) throw new Error("unavailable");
       const result = await readJson(response);
       if (current !== generation) return;
-      if (!uuid.test(result.sessionId) || result.provider !== "copilot-chat-only" ||
+      if (!uuid.test(result.sessionId) || result.provider !== provider ||
           result.model !== model) throw new Error("invalid response");
       session = result.sessionId;
       copilot = true;
+      copilotProvider = provider;
       copilotPatSession = authMode === "pat";
       sessionPat = pat;
       sessionReady = true;
-      currentModel.textContent = `Aktuell modell: Copilot (${result.model}), endast text`;
-      status.textContent = "Copilot är aktivt. Dina meddelanden skickas till GitHub; inga 2c8-verktyg används.";
+      currentModel.textContent = `Aktuell modell: Copilot (${result.model}), ${provider === "copilot-chat-only" ? "endast text" : "experimentellt 2c8-testläge: ändringar möjliga"}`;
+      status.textContent = "Lokal Copilot-session skapad. Autentisering och modellåtkomst är inte kontrollerade. " +
+        (provider === "copilot-chat-only"
+          ? "Meddelanden skickas till GitHub; inga 2c8-verktyg används."
+          : "Experimentellt 2c8-testläge: JAIne kan köra tillgängliga läs-, skriv- och raderingsverktyg; verktygsresultat skickas till GitHub.");
     } catch {
       controller.abort();
-      if (current === generation) status.textContent = "Copilot kunde inte startas. Kontrollera serverns konfiguration.";
+      if (current === generation) status.textContent = "Den lokala Copilot-sessionen kunde inte skapas. Kontrollera serverns konfiguration.";
     } finally {
       if (current === generation) {
         pending = null;
@@ -1940,7 +1952,7 @@
         headers: copilotPatSession ? { "X-JAIne-Copilot-PAT": sessionPat } : {},
         body: JSON.stringify({ sessionId: currentSession, message: text, context: { repositoryId: repository.value },
           ...(useSource ? { projectSource: { projectId: sourceProject, sourceId: selectedSource } } : {}),
-          ...(copilot ? { expectedProvider: "copilot-chat-only" } : {}) }),
+          ...(copilot ? { expectedProvider: copilotProvider } : {}) }),
         signal: controller.signal,
       });
       if (current !== generation || (useSource && (sourceSelectionAtStart !== sourceSelection ||
@@ -1963,6 +1975,26 @@
       }
       if (response.status === 503 && useSource) {
         status.textContent = "Källturen misslyckades. Utfallet kan vara okänt; välj källan på nytt för ett nytt försök.";
+        return;
+      }
+      if (response.status === 503 && copilotProvider === "copilot-2c8-grounded") {
+        const messages = {
+          session_storage: "Sessionslagringen misslyckades. Kontrollera lagring och åtkomst; kontrollera historiken innan du försöker igen.",
+          modelm8: "modelM8 kunde inte leverera giltigt underlag. Kontrollera modelM8 och dess anslutning.",
+          planner_unavailable: "Copilot-runtime är inte tillgänglig. Kontrollera CLI-installationen och konfigurationen.",
+          planner_failed: "Copilot-planeringen misslyckades. Kontrollera runtime, autentisering och modellåtkomst; orsaken är inte verifierad.",
+          planner_timeout: "Copilot-planeringen tog för lång tid. Kontrollera runtime och modellåtkomst.",
+          planner_invalid: "Copilot returnerade ingen giltig plan. Formulera om frågan och försök igen.",
+          safety_blocked: "En säkerhetskontroll stoppade begäran. Ta bort eventuella nycklar och förkorta frågan.",
+          runtime_cleanup: "Copilot-runtime kunde inte städas säkert. Avbryt användningen och kontrollera runtime-miljön.",
+          internal: "Copilot 2c8 avbröts oväntat. Utfallet är okänt; kontrollera sessionshistoriken.",
+        };
+        const body = await readJson(response, 16 * 1024);
+        if (current !== generation) return;
+        status.textContent = (Object.hasOwn(messages, body.errorCode)
+          ? messages[body.errorCode]
+          : "Copilot 2c8 misslyckades. Utfallet kan vara okänt; kontrollera sessionshistoriken.") +
+          " Ändringar kan redan ha utförts; kontrollera 2c8 före ett nytt försök.";
         return;
       }
       if (!response.ok) throw new Error("request failed");

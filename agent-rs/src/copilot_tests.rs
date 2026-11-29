@@ -5,6 +5,9 @@ use std::os::unix::fs::DirBuilderExt;
 #[path = "../tests/fixtures/copilot_byok_inherited.rs"]
 mod byok_inherited;
 
+#[path = "../tests/fixtures/copilot_host_loop_probe.rs"]
+mod host_loop_probe;
+
 fn fixture() -> Config {
     let state = std::env::current_dir()
         .unwrap()
@@ -22,6 +25,7 @@ fn fixture() -> Config {
         model: "synthetic-model".into(),
         token: Some("synthetic-token".into()),
         timeout: Duration::from_secs(30),
+        grounded_2c8: false,
         provider_url: None,
         verify_runtime: false,
         observer: None,
@@ -1242,6 +1246,7 @@ async fn real_runtime_pat_offline_fails_safely() {
         model: "synthetic-model".into(),
         token: None,
         timeout: Duration::from_secs(45),
+        grounded_2c8: false,
         provider_url: None,
         verify_runtime: true,
         observer: Some(observer.clone()),
@@ -1361,6 +1366,7 @@ async fn real_runtime_uses_local_model_without_tools_or_cross_session_history() 
         model: "synthetic-model".into(),
         token: Some("synthetic-token".into()),
         timeout: Duration::from_secs(60),
+        grounded_2c8: false,
         provider_url: Some(format!("http://127.0.0.1:{port}/v1")),
         verify_runtime: false,
         observer: None,

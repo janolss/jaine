@@ -48,9 +48,10 @@ impl std::fmt::Debug for CopilotBinding {
 
 impl ModelSelection {
     pub fn validate(&self) -> Result<(), &'static str> {
-        if self.provider != "ollama" && self.provider != "copilot-chat-only" {
+        if self.provider != "ollama" && !is_copilot_provider(&self.provider) {
             return Err("Unknown provider");
         }
+
         if self.model.is_empty()
             || self.model.len() > 512
             || self.model.trim() != self.model
@@ -61,6 +62,11 @@ impl ModelSelection {
         Ok(())
     }
 }
+
+pub fn is_copilot_provider(provider: &str) -> bool {
+    matches!(provider, "copilot-chat-only" | "copilot-2c8-grounded")
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SessionRecord {
@@ -172,6 +178,11 @@ fn sessions() -> std::sync::MutexGuard<'static, Sessions> {
     SESSIONS.lock().expect("sessions mutex poisoned")
 }
 
+#[cfg(test)]
+pub(crate) fn fail_storage_for_test() {
+    sessions().failed = true;
+}
+
 pub fn enable_persistence(data: &std::path::Path, extended_history: bool) -> Result<(), String> {
     let (disk, map) = crate::session_disk::Disk::open_mode(data, extended_history)?;
     let mut guard = sessions();
@@ -275,7 +286,7 @@ pub fn bind_chat(id: &str, repository_id: &str) -> Result<ChatLease, ChatBinding
         if record
             .model_selection
             .as_ref()
-            .is_some_and(|s| s.provider == "copilot-chat-only")
+            .is_some_and(|s| is_copilot_provider(&s.provider))
             && record.active_chats != 0
         {
             return Err(ChatBindingError::Conflict);
@@ -338,7 +349,7 @@ pub fn bind_existing_copilot_chat(
             || !record
                 .model_selection
                 .as_ref()
-                .is_some_and(|selection| selection.provider == "copilot-chat-only")
+                .is_some_and(|selection| is_copilot_provider(&selection.provider))
             || record.active_chats != 0
         {
             return Ok(None);
@@ -567,7 +578,7 @@ pub fn bind_project(
         if record
             .model_selection
             .as_ref()
-            .is_some_and(|s| s.provider == "copilot-chat-only")
+            .is_some_and(|s| is_copilot_provider(&s.provider))
         {
             return BindProject::Conflict;
         }
@@ -613,7 +624,7 @@ pub fn set_model_selection(id: &str, selection: ModelSelection) -> Result<(), St
         if rec
             .model_selection
             .as_ref()
-            .is_some_and(|s| s.provider == "copilot-chat-only")
+            .is_some_and(|s| is_copilot_provider(&s.provider))
         {
             return Err("Copilot sessions cannot change provider".to_string());
         }
@@ -623,13 +634,26 @@ pub fn set_model_selection(id: &str, selection: ModelSelection) -> Result<(), St
     })?
 }
 
+#[cfg(test)]
 pub fn create_copilot_session(
     repository_id: &str,
     model: &str,
     binding: CopilotBinding,
 ) -> Result<String, String> {
+    create_copilot_session_with_provider(repository_id, model, binding, "copilot-chat-only")
+}
+
+pub fn create_copilot_session_with_provider(
+    repository_id: &str,
+    model: &str,
+    binding: CopilotBinding,
+    provider: &str,
+) -> Result<String, String> {
+    if !is_copilot_provider(provider) {
+        return Err("Invalid Copilot provider".into());
+    }
     let selection = ModelSelection {
-        provider: "copilot-chat-only".into(),
+        provider: provider.into(),
         model: model.into(),
     };
     selection.validate().map_err(str::to_string)?;
@@ -664,7 +688,7 @@ pub fn clear_copilot_config(id: &str, repository_id: &str) -> Result<bool, Strin
             || !record
                 .model_selection
                 .as_ref()
-                .is_some_and(|v| v.provider == "copilot-chat-only")
+                .is_some_and(|v| is_copilot_provider(&v.provider))
         {
             return Ok(false);
         }

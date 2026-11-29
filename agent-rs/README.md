@@ -1039,6 +1039,70 @@ utvecklingsrevisioner fungerar. Externa STDIO-kommandon och HTTP påverkas inte 
 
 `SOURCE_GROUNDED=true` är standard. Ollama väljer fråga och objekt, men faktasvaret byggs av agenten från modelM8-resultat och visar repo och objekt. Första versionen stöder roller, processbeskrivningar, modellistor, roller i en modell och repolistor. Vid saknat eller tvetydigt underlag ber agenten om förtydligande; verktygsfel rapporteras i stället för att ersättas med ett LLM-svar. Rollsökning och genomsökning av modeller kan vara ofullständiga. Om modelM8 inte anger sökningens omfattning visas den som okänd.
 
+### Experimentellt Copilot–2c8-läge
+
+Utöver `JAINE_COPILOT_CHAT=true` kräver detta läge uttryckligen
+`JAINE_COPILOT_2C8=true` vid agentstart. Välj sedan **Experimentellt 2c8**
+vid skapande av en ny Copilot-session i webbgränssnittet; standardvalet är
+fortfarande separat verktygsfri textchatt. Ett avstängt läge eller en felaktig
+sessionsbindning ger fel, aldrig fallback till Ollama eller textchatt.
+
+Detta är ett **testläge med skrivning och radering**, oberoende av Ollamas
+`SOURCE_GROUNDED`. JAIne upptäcker hela modelM8-katalogen via STDIO eller HTTP
+och kör sin egen flerturnsverktygsloop. SDK:n får inga inbyggda verktyg eller
+MCP-servrar: Copilot får i stället scheman, meddelanden och verktygsresultat
+som JSON-text och föreslår nästa verktyg eller slutsvar. JAIne validerar
+verktygsnamn mot den upptäckta katalogen och kör anropet. Felaktiga svar
+stoppas; modellen kan välja fel och faktisk Copilot-modellföljsamhet är inte
+verifierad. `MAX_TOOL_ROUNDS` begränsar loopen.
+
+Frågan, scheman, repo-ID, tidigare sessionstext och modelM8-resultat skickas
+till GitHub/Copilot, även efter skrivning. Kända agent-, Copilot-
+och lokalt konfigurerade 2c8-nycklar spärras vid förekomst i förfrågan.
+Detta är inte generell identifiering av hemligheter eller garantier mot
+läckage. Skicka inte konfidentiell information utan separat godkännande.
+ModelM8:s start-/nyckelspärrar gäller fortfarande. För verktyg med
+`repositoryId` binds argumentet till sessionens repo; vissa globala verktyg
+saknar detta argument och omfattas av modelM8:s egen policy. Lokala
+projektkällor stöds inte. Agenten utför föreslagna ändringar utan separat
+bekräftelse för varje anrop; välj endast ett isolerat testrepo.
+Faktisk Copilot-autentisering, modellbehörighet, villkor och skydd för
+produktionsdata är ännu inte verifierade. Detta är inte produktionsklart: börja
+med ett begränsat testrepo och data du har rätt att använda, och gör en egen
+riskbedömning innan känsliga uppgifter används. Skydda PAT och 2c8-nyckeln och
+ange dem aldrig i chatten.
+
+För ett praktiskt test på macOS ARM64: konfigurera Copilot enligt avsnittet
+nedan och `JAINE_COPILOT_2C8=true`. För nyckelinmatning i webben konfigurera
+medföljande modelM8 enligt **Tillfällig 2c8-nyckel via webben** ovan; ange och bekräfta
+nyckeln i dess fält och vänta tills `/health` visar `running`. 2c8-turen spärras
+medan starten väntar eller misslyckats; efter lyckad start används den befintliga
+process- och nyckelgrinden. Välj repository-UUID, önskad modell,
+**Experimentellt 2c8** och **Egen PAT** i webben och skapa sessionen.
+Ange PAT endast i PAT-fältet. Sessionsskapande är lokal bindning, inte
+verifierad inloggning; den första chatturen startar CLI:n och kan misslyckas.
+Vyn har ingen device-flow-inloggning. Se PAT-begränsningarna nedan.
+
+För verkliga skriv- och raderingsoperationer i testmiljön måste användaren
+uttryckligen konfigurera `TWO_C8_ALLOW_WRITES=true`,
+`TWO_C8_ALLOW_DELETES=true` och `TWO_C8_WRITE_MODE=direct` före start.
+Standardläget `draft` ger inte direkt ändring. Låskravet är normalt aktivt:
+använd `lock_write_repository` på testrepot enligt modelM8:s write-scope och
+låspolicy. Flaggar och lås kringgår inte serverns behörighetskontroller.
+För extern HTTP-modelM8 måste dessa inställningar göras i den servern.
+
+Vid fel i den experimentella `/v1/chat`-turen ger HTTP 503 en säker, fast
+`error`-text och, för klassificerade fel, `errorCode`: `session_storage`,
+`modelm8`, `planner_unavailable`, `planner_failed`, `planner_timeout`,
+`planner_invalid`, `safety_blocked`, `runtime_cleanup` eller `internal`.
+`planner_failed` kan bero på exempelvis runtime, autentisering eller
+modellåtkomst; ingen specifik orsak har därmed verifierats. Server- och SDK-fel
+återges inte. Lagrings- och interna fel kan ha okänt utfall: kontrollera
+historiken innan ett nytt försök. Befintliga validerings- och sessionsspärrar
+ger fortsatt sina vanliga HTTP-statuskoder.
+
+### Ollamas källstyrda läge
+
 Följdfrågor om ett verifierat objekt hämtar underlaget igen. Frågor om vad en tidigare roll gör i en process besvaras med rollens RACI-ansvar i den valda modellen. En enda matchande delträff kan väljas automatiskt; vid flera möjliga träffar efterfrågas UUID. Vid byte av repo krävs en ny session. För frågor om roller och processer krävs `USE_LLM=true`; med `USE_LLM=false` stöds bara enkla repolistor i källstyrt läge.
 
 En namngiven rolls förekomst i en namngiven processmodell jämförs med exakta rollnamn i modellens returnerade underlag. En utebliven träff bevisar inte att rollen saknas i andra versioner eller i data som inte returnerats.
@@ -1078,9 +1142,9 @@ baserade på 2c8.
 
 ## Copilot: separat textchatt (opt-in)
 
-> PAT-flödet i denna arbetskopia är en overifierad prototyp. Använd inga riktiga
-> uppgifter innan integrationen, faktisk autentisering och CLI:ns hantering av state
-> verifierats i en isolerad miljö.
+> PAT-flödet är experimentellt och inte produktionsklart. Faktisk autentisering
+> och CLI:ns statehantering har inte verifierats med riktiga uppgifter. Använd en
+> betrodd dator, skydda PAT och börja med ett begränsat test och godkända data.
 
 Detta experimentella läge skickar användarens text och denna Copilot-sessions egna tidigare
 meddelanden till GitHub. Det har inga 2c8-verktyg, källor eller projektsammanhang och kan inte
@@ -1090,6 +1154,10 @@ artefakt- och källvisningen rensas. Ingen projektkoppling eller källvisning ä
 i Copilot-sessionen. Modellnamnet är låst för sessionen; ett annat namn kräver en ny
 session. För Ollama, välj **Ny session**.
 Även i Copilot-läget kräver nuvarande API ett repository-UUID för lokal sessionsbindning.
+Sessionsskapandet kontrollerar bara lokal konfiguration och bindning: det startar
+inte CLI:n och bekräftar inte autentisering, kontoåtkomst eller modellåtkomst.
+En chattur startar CLI:n och kan fortfarande misslyckas. Detta gäller båda
+Copilot-lägena.
 
 Serveroperatören måste uttryckligen konfigurera alla följande värden:
 
@@ -1210,8 +1278,10 @@ isolering och resursgränser utan att nätverksförbudet kringgås.
 
 ## Kontrakt
 
-- Ett internt, tunt LLM-providerkontrakt används för modellista och fullständiga svar; den enda
-  implementeringen är Ollama. JAIne äger historik, agentloop, verktygspolicy och exekvering.
+- Ett internt, tunt LLM-providerkontrakt används för modellista och fullständiga svar.
+  Ollama används i den generella loopen och den experimentella Copilot-planeraren
+  använder kontraktet för den separata källstyrda vägen. JAIne äger historik,
+  verktygspolicy och exekvering i dessa vägar.
   Ollama skickar hela meddelandelistan med `stream: false`; streaming, ytterligare verktygsproviders
   och ett komplett gemensamt fel- eller avbrottskontrakt är inte implementerade. Timeout använder
   befintlig Ollama-inställning; genereringsparametrar skickas inte.
@@ -1219,13 +1289,18 @@ isolering och resursgränser utan att nätverksförbudet kringgås.
   autentiseringsfel, nekad behörighet, hastighetsbegränsning, otillgänglig tjänst och övriga
   fel. Ollama klassificerar HTTP 401, 403, 429 och 502–504 efter status, utan att läsa
   felkroppen; avkodningsfel och strikt ogiltig modellista är ogiltiga svar. Doctor använder
-  klassificeringen med oförändrade meddelanden. Kategorierna exponeras inte i Agent API
-  och innebär inte automatisk retry eller avbrott. Kontraktet är inte komplett.
+  klassificeringen med oförändrade meddelanden. De generella providerkategorierna
+  exponeras inte i Agent API; det experimentella Copilot–2c8-läget har separata
+  säkra felkoder enligt ovan. Ingen automatisk retry görs. Kontraktet är inte komplett.
   Ollama-transportfel i chat och health innehåller inte URL:en. För HTTP-fel
   visas status men inte serverns svarskropp. Startloggen visar inte
   Ollama-URL:en; andra konfigurationsvärden och loggar kan fortfarande innehålla känslig information.
-- Copilot finns som **separat opt-in textchatt**, inte som 2c8-provider. Inga 2c8-verktyg,
-  projekt, källor eller Ollama-historik skickas. [SDK:ns agentloop](https://github.com/microsoft/copilot-sdk/blob/9f61dd5086c4a5886b29ce71d3bf6c51278bb32d/docs/features/agent-loop.md)
+- Copilot finns som separat opt-in textchatt och som ett ytterligare explicit
+  experimentellt 2c8-testläge. I textläget används inga 2c8-verktyg eller
+  projektkällor. I testläget kan JAIne utföra upptäckta verktyg inklusive
+  skrivning och radering; dialog och verktygsresultat skickas till GitHub.
+  Ingetdera läget skickar Ollama-historik.
+  [SDK:ns agentloop](https://github.com/microsoft/copilot-sdk/blob/9f61dd5086c4a5886b29ce71d3bf6c51278bb32d/docs/features/agent-loop.md)
   ersätter inte JAIne:s verktygsloop. Se konfigurationen ovan och det
   [separata offlineexperimentet](experiments/copilot-sdk-offline-probe/README.md).
 - `GET /health` → `{"ok": true, ...}`
