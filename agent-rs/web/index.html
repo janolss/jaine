@@ -58,6 +58,12 @@
       <p>Visningen är endast läsning och lägger inte innehållet till i chatten.</p>
     </section>
     <section aria-label="Projektkällor">
+      <label for="source-file">Lokal UTF-8-textfil (högst 1 MiB)</label>
+      <input id="source-file" type="file" disabled>
+      <button id="import-source" type="button" disabled>Importera vald fil</button>
+      <button id="abandon-source-import" type="button" disabled>Överge importförsök</button>
+      <p id="import-status" role="status"></p>
+      <p>Import lagrar en lokal ögonblicksbild, utan att skicka den till modell eller 2c8.</p>
       <button id="load-sources" type="button" disabled>Hämta källor</button>
       <label for="sources">Projektets käll-ID</label>
       <select id="sources" disabled></select>
@@ -65,7 +71,7 @@
       <button id="view-source" type="button" disabled>Visa vald källa</button>
       <p id="source-status" role="status"></p>
       <pre id="source-content" aria-live="polite"></pre>
-      <p>Endast läsning: ingen import och inget innehåll läggs till i chatten.</p>
+      <p>Visningen lägger inte innehållet till i chatten.</p>
     </section>
     <section aria-label="Sessionshistorik">
       <button id="load-sessions" type="button" disabled>Hämta sessioner</button>
@@ -86,7 +92,7 @@
       <button id="send" type="submit">Skicka</button>
     </form>
     <p id="status" role="status"></p>
-    <p>Import av källor och webbkonfiguration av Copilot och 2c8 är ännu inte tillgängliga här.</p>
+    <p>Webbkonfiguration av Copilot och 2c8 är ännu inte tillgänglig här.</p>
   </main>
 </body>
 </html>
