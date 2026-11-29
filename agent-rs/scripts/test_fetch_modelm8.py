@@ -115,8 +115,10 @@ class FetchModelM8Tests(unittest.TestCase):
         self.assertEqual(fetch_modelm8.load_lock(path), self.lock)
         with self.assertRaisesRegex(ValueError, "No verified.*linux-x64"):
             fetch_modelm8.load_lock(path, "linux-x64")
+        original["platforms"] = {"linux-x64": None}
+        path.write_text(json.dumps(original))
         with self.assertRaisesRegex(ValueError, "No verified.*linux-x64"):
-            fetch_modelm8.load_lock(fetch_modelm8.LOCK_PATH, "linux-x64")
+            fetch_modelm8.load_lock(path, "linux-x64")
         asset = "modelm8-{}-linux-x64.tar.gz".format(original["version"])
         for entry in ({}, {"asset": asset, "sha256": "bad"},
                       {"asset": "../" + asset, "sha256": "a" * 64}):

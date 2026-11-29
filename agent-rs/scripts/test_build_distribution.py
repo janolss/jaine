@@ -183,15 +183,21 @@ class BuildDistributionTests(unittest.TestCase):
 
     def test_linux_build_fails_closed_without_a_release(self):
         with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            lock_data = json.loads(fetch_modelm8.LOCK_PATH.read_text())
+            lock_data["platforms"]["linux-x64"] = None
+            lock = root / "lock.json"
+            lock.write_text(json.dumps(lock_data))
             with mock.patch("build_distribution.platform.system", return_value="Linux"), \
                     mock.patch("build_distribution.platform.machine", return_value="x86_64"), \
+                    mock.patch("build_distribution.fetch_modelm8.LOCK_PATH", lock), \
                     mock.patch("fetch_modelm8.urllib.request.urlopen") as download, \
                     mock.patch("build_distribution.subprocess.run") as run:
                 with self.assertRaisesRegex(ValueError, "No verified.*linux-x64"):
-                    build_distribution.build(Path(temp) / "new")
+                    build_distribution.build(root / "new")
                 download.assert_not_called()
                 run.assert_not_called()
-            self.assertEqual(list(Path(temp).iterdir()), [])
+            self.assertEqual(list(root.iterdir()), [lock])
 
 
 if __name__ == "__main__":
