@@ -1000,6 +1000,94 @@ async fn select(client: &reqwest::Client, agent: &TestServer, body: Value) -> (S
     (response.status(), response.json().await.unwrap())
 }
 
+async fn read_selection(
+    client: &reqwest::Client,
+    agent: &TestServer,
+    id: &str,
+) -> (StatusCode, Value) {
+    let mut url = reqwest::Url::parse(&format!("{}/v1/session/model", agent.url)).unwrap();
+    url.query_pairs_mut().append_pair("sessionId", id);
+    let response = client
+        .get(url)
+        .bearer_auth("test-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    (response.status(), response.json().await.unwrap())
+}
+
+#[tokio::test]
+async fn read_session_selection_is_offline_and_distinguishes_legacy_and_missing() {
+    let state = Arc::new(Mutex::new(MockState {
+        extra_model: true,
+        ..Default::default()
+    }));
+    let (_mock, agent) = setup(state.clone(), 6).await;
+    let client = reqwest::Client::new();
+    let id = "read-model-encoded & value";
+    let legacy = "read-model-legacy";
+    crate::sessions::append_session_turn(legacy, crate::sessions::TurnRole::User, "private")
+        .unwrap();
+    for token in [None, Some("wrong")] {
+        let mut req = client.get(format!("{}/v1/session/model", agent.url));
+        if let Some(token) = token {
+            req = req.bearer_auth(token);
+        }
+        let response = req.send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    }
+    for query in ["", "?sessionId=", "?sessionId=a&sessionId=b", "?extra=x"] {
+        let response = client
+            .get(format!("{}/v1/session/model{query}", agent.url))
+            .bearer_auth("test-token")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    }
+    assert_eq!(
+        read_selection(&client, &agent, id).await,
+        (StatusCode::NOT_FOUND, json!({"error":"Session not found"}))
+    );
+    assert_eq!(crate::sessions::read_model_selection(id).unwrap(), None);
+    assert_eq!(
+        read_selection(&client, &agent, legacy).await,
+        (
+            StatusCode::OK,
+            json!({"sessionId":legacy,"provider":null,"model":null})
+        )
+    );
+    assert_eq!(state.lock().unwrap().tag_requests, 0);
+    for model in ["test-model", "other-model"] {
+        assert_eq!(
+            select(
+                &client,
+                &agent,
+                json!({"sessionId":id,"provider":"ollama","model":model})
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+        let before = state.lock().unwrap().tag_requests;
+        state.lock().unwrap().missing_model = true;
+        assert_eq!(
+            read_selection(&client, &agent, id).await,
+            (
+                StatusCode::OK,
+                json!({"sessionId":id,"provider":"ollama","model":model})
+            )
+        );
+        assert_eq!(state.lock().unwrap().tag_requests, before);
+        state.lock().unwrap().missing_model = false;
+    }
+    crate::sessions::clear_session(id).unwrap();
+    crate::sessions::clear_session(legacy).unwrap();
+}
+
 #[tokio::test]
 async fn session_model_selection_isolated_switchable_and_preserves_history_and_policy() {
     let state = Arc::new(Mutex::new(MockState {
@@ -1257,6 +1345,12 @@ async fn selection_restart_child() {
     let client = reqwest::Client::new();
     let session = "selection-restart";
     if mode == "write" {
+        crate::sessions::append_session_turn(
+            "selection-restart-legacy",
+            crate::sessions::TurnRole::User,
+            "legacy",
+        )
+        .unwrap();
         assert_eq!(
             send(&client, &agent, source_request(session, "before restart"))
                 .await
@@ -1273,7 +1367,54 @@ async fn selection_restart_child() {
             .0,
             StatusCode::OK
         );
+    } else if mode == "fault" {
+        std::fs::rename(
+            std::path::Path::new(&data).join("sessions"),
+            std::path::Path::new(&data).join("moved"),
+        )
+        .unwrap();
+        assert!(
+            crate::sessions::set_model_selection(
+                session,
+                crate::sessions::ModelSelection {
+                    provider: "ollama".into(),
+                    model: "failed".into()
+                }
+            )
+            .is_err()
+        );
+        assert_eq!(
+            read_selection(&client, &agent, session).await,
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({"error":"session storage unavailable; restart required"})
+            )
+        );
     } else {
+        let offline = serve(crate::router(test_config(
+            "http://user:synthetic-secret@127.0.0.1:1",
+            5000,
+            true,
+            6,
+        )))
+        .await;
+        let path = std::path::Path::new(&data).join("sessions/sessions.json");
+        let before = std::fs::read(&path).unwrap();
+        assert_eq!(
+            read_selection(&client, &offline, session).await,
+            (
+                StatusCode::OK,
+                json!({"sessionId":session,"provider":"ollama","model":"other-model"})
+            )
+        );
+        assert_eq!(
+            read_selection(&client, &offline, "selection-restart-legacy").await,
+            (
+                StatusCode::OK,
+                json!({"sessionId":"selection-restart-legacy","provider":null,"model":null})
+            )
+        );
+        assert_eq!(std::fs::read(path).unwrap(), before);
         assert_eq!(
             send(&client, &agent, source_request(session, "after restart"))
                 .await
@@ -1305,7 +1446,7 @@ async fn selected_model_and_history_survive_process_restart() {
         .join("target")
         .join(format!("selection-test-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&root).unwrap();
-    for mode in ["write", "read"] {
+    for mode in ["write", "read", "fault"] {
         let output = tokio::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "integration_tests::selection_restart_child"])
             .env("JAINE_SELECTION_TEST_DATA", root.join("Data"))

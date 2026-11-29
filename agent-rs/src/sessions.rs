@@ -149,11 +149,12 @@ pub fn enable_persistence(data: &std::path::Path) -> Result<(), String> {
     Ok(())
 }
 fn prune_expired(sessions: &mut Sessions, now: Instant) {
-    sessions.map.retain(|_, rec| {
-        now.duration_since(rec.monotonic_updated_at)
-            .saturating_add(rec.age_at_load)
-            <= SESSION_TTL
-    });
+    sessions.map.retain(|_, rec| !expired(rec, now));
+}
+fn expired(rec: &SessionRecord, now: Instant) -> bool {
+    now.duration_since(rec.monotonic_updated_at)
+        .saturating_add(rec.age_at_load)
+        > SESSION_TTL
 }
 fn update<T>(f: impl FnOnce(&mut Sessions) -> T) -> Result<T, String> {
     let mut guard = sessions();
@@ -196,6 +197,17 @@ pub fn get_session_turns(id: &str) -> Result<Vec<ChatTurn>, String> {
 }
 pub fn get_model_selection(id: &str) -> Result<Option<ModelSelection>, String> {
     update(|s| s.map.get(id).and_then(|r| r.model_selection.clone()))
+}
+pub fn read_model_selection(id: &str) -> Result<Option<Option<ModelSelection>>, String> {
+    let guard = sessions();
+    if guard.failed {
+        return Err("session storage unavailable; restart required".into());
+    }
+    Ok(guard
+        .map
+        .get(id)
+        .filter(|rec| !expired(rec, Instant::now()))
+        .map(|rec| rec.model_selection.clone()))
 }
 pub fn model_selection_or_default(
     id: &str,
@@ -393,6 +405,38 @@ mod tests {
         assert!(sessions.map.contains_key("at-limit"));
         assert!(!sessions.map.contains_key("expired"));
         assert!(!sessions.map.contains_key("expired-after-restart"));
+    }
+
+    #[test]
+    fn read_selection_does_not_touch_or_prune() {
+        let id = "test-read-expiry";
+        set_model_selection(
+            id,
+            ModelSelection {
+                provider: "ollama".into(),
+                model: "selected".into(),
+            },
+        )
+        .unwrap();
+        {
+            let mut guard = sessions();
+            let record = guard.map.get_mut(id).unwrap();
+            record.age_at_load = SESSION_TTL - Duration::from_secs(30);
+            record.monotonic_updated_at = Instant::now() - Duration::from_secs(10);
+        }
+        let before = sessions().map.get(id).unwrap().clone();
+        assert_eq!(
+            read_model_selection(id).unwrap().unwrap().unwrap().model,
+            "selected"
+        );
+        assert_eq!(*sessions().map.get(id).unwrap(), before);
+        {
+            let mut guard = sessions();
+            guard.map.get_mut(id).unwrap().age_at_load = SESSION_TTL;
+        }
+        assert_eq!(read_model_selection(id).unwrap(), None);
+        assert!(sessions().map.contains_key(id));
+        clear_session(id).unwrap();
     }
 
     #[test]
