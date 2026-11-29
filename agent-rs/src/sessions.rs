@@ -197,6 +197,24 @@ pub fn get_session_turns(id: &str) -> Result<Vec<ChatTurn>, String> {
 pub fn get_model_selection(id: &str) -> Result<Option<ModelSelection>, String> {
     update(|s| s.map.get(id).and_then(|r| r.model_selection.clone()))
 }
+pub fn model_selection_or_default(
+    id: &str,
+    default: ModelSelection,
+) -> Result<ModelSelection, String> {
+    update(|s| {
+        if let Some(selection) = s.map.get(id).and_then(|rec| rec.model_selection.clone()) {
+            return Ok(selection);
+        }
+        default.validate().map_err(str::to_string)?;
+        let rec = s
+            .map
+            .entry(id.to_string())
+            .or_insert_with(SessionRecord::new);
+        rec.model_selection = Some(default.clone());
+        rec.touch();
+        Ok(default)
+    })?
+}
 pub fn set_model_selection(id: &str, selection: ModelSelection) -> Result<(), String> {
     selection.validate().map_err(str::to_string)?;
     update(|s| {
@@ -268,6 +286,32 @@ pub fn clear_session(id: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_model_is_bound_once_even_with_concurrent_requests() {
+        let id = "test-default-concurrent";
+        let handles: Vec<_> = (0..8)
+            .map(|n| {
+                std::thread::spawn(move || {
+                    model_selection_or_default(
+                        id,
+                        ModelSelection {
+                            provider: "ollama".into(),
+                            model: format!("model-{n}"),
+                        },
+                    )
+                    .unwrap()
+                })
+            })
+            .collect();
+        let selections: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        assert!(
+            selections
+                .iter()
+                .all(|selection| *selection == selections[0])
+        );
+        clear_session(id).unwrap();
+    }
 
     #[test]
     fn append_trims_to_max_turns() {
@@ -545,8 +589,38 @@ mod persistence_tests {
                 .unwrap();
                 assert_eq!(get_session_turns("legacy").unwrap()[0].content, "old");
             }
+            "write-default" => {
+                let selected = model_selection_or_default(
+                    "default-session",
+                    ModelSelection {
+                        provider: "ollama".into(),
+                        model: "original".into(),
+                    },
+                )
+                .unwrap();
+                assert_eq!(selected.model, "original");
+            }
+            "read-default" => {
+                let selected = model_selection_or_default(
+                    "default-session",
+                    ModelSelection {
+                        provider: "ollama".into(),
+                        model: "changed".into(),
+                    },
+                )
+                .unwrap();
+                assert_eq!(selected.model, "original");
+            }
             _ => panic!("unknown test mode"),
         }
+    }
+
+    #[test]
+    fn default_model_survives_restart_and_configuration_change() {
+        let root = root();
+        child(&root, "write-default");
+        child(&root, "read-default");
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

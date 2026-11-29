@@ -1,0 +1,340 @@
+use std::fs;
+use std::path::PathBuf;
+use std::process::{Command, Output};
+
+struct Fixture {
+    root: PathBuf,
+    agent: PathBuf,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("doctor-test-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(root.join("bin")).unwrap();
+        fs::create_dir_all(root.join("work")).unwrap();
+        let agent = root.join(format!("bin/jaine-agent{}", std::env::consts::EXE_SUFFIX));
+        fs::hard_link(env!("CARGO_BIN_EXE_jaine-agent"), &agent).unwrap();
+        Self { root, agent }
+    }
+
+    fn run(&self, env: &[(&str, &str)]) -> Output {
+        let mut command = Command::new(&self.agent);
+        command
+            .arg("doctor")
+            .current_dir(self.root.join("work"))
+            .env_clear()
+            .env("HOME", self.root.join("home"))
+            .env("AGENT_TOKEN", "test-token");
+        for (key, value) in env {
+            command.env(key, value);
+        }
+        command.output().unwrap()
+    }
+
+    #[cfg(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    ))]
+    fn bundle(&self) {
+        let root = self.root.join("modelm8");
+        fs::create_dir_all(root.join("bin")).unwrap();
+        fs::create_dir_all(root.join("runtime")).unwrap();
+        let launcher = root.join("bin/modelm8");
+        fs::write(
+            &launcher,
+            format!("#!/bin/sh\ntouch '{}'\n", self.root.join("ran").display()),
+        )
+        .unwrap();
+        fs::write(root.join("runtime/node"), "not a runtime").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755)).unwrap();
+            fs::set_permissions(root.join("runtime/node"), fs::Permissions::from_mode(0o755))
+                .unwrap();
+        }
+        fs::write(
+            root.join("manifest.json"),
+            format!(
+                r#"{{"name":"modelM8","target":"{}","mcp":{{"transports":["stdio"]}},"compatibility":{{"jaine":"={}","jaineRevision":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}}}"#,
+                if cfg!(target_os = "linux") { "linux-x64" } else { "macos-arm64" },
+                env!("CARGO_PKG_VERSION")
+            ),
+        )
+        .unwrap();
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.root).unwrap();
+    }
+}
+
+fn text(output: &Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )
+}
+
+#[test]
+fn http_configuration_uses_precedence_without_leaking_values() {
+    let fixture = Fixture::new();
+    fs::write(
+        fixture.root.join("work/.env"),
+        "PORT=not-a-number\nAGENT_TOKEN=dotenv-secret\n",
+    )
+    .unwrap();
+    fs::write(fixture.root.join("bin/.env"), "PORT=1234\n").unwrap();
+    let invalid = fixture.run(&[]);
+    assert!(!invalid.status.success());
+    assert!(text(&invalid).contains("invalid or missing agent setting"));
+    assert!(!text(&invalid).contains("dotenv-secret"));
+
+    let valid = fixture.run(&[("PORT", "8787"), ("USE_LLM", "false")]);
+    assert!(valid.status.success(), "{}", text(&valid));
+    assert!(!text(&valid).contains("test-token"));
+
+    let unsafe_url = fixture.run(&[
+        ("PORT", "8787"),
+        ("MODELM8_URL", "https://user:url-secret@example.test/mcp"),
+    ]);
+    assert!(!unsafe_url.status.success());
+    assert!(text(&unsafe_url).contains("MODELM8_URL"));
+    assert!(!text(&unsafe_url).contains("url-secret"));
+}
+
+#[test]
+fn invalid_dotenv_and_default_token_are_safe_failures() {
+    let fixture = Fixture::new();
+    fs::write(fixture.root.join("work/.env"), "bad secret-value !\n").unwrap();
+    let invalid = fixture.run(&[]);
+    assert!(!invalid.status.success());
+    assert!(text(&invalid).contains("selected .env is unreadable or invalid"));
+    assert!(!text(&invalid).contains("secret-value"));
+    fs::remove_file(fixture.root.join("work/.env")).unwrap();
+    let default = fixture.run(&[("AGENT_TOKEN", "dev-change-me")]);
+    assert!(!default.status.success());
+    assert!(text(&default).contains("development default"));
+}
+
+#[test]
+fn persistent_session_flag_is_validated_without_touching_user_data() {
+    let fixture = Fixture::new();
+    let home = fixture.root.join("home");
+    fs::create_dir(&home).unwrap();
+    fs::write(home.join("sentinel"), "unchanged").unwrap();
+
+    let unset = fixture.run(&[]);
+    assert!(unset.status.success(), "{}", text(&unset));
+    assert!(text(&unset).contains("persistent sessions disabled"));
+
+    for (value, enabled) in [("false", false), ("true", true)] {
+        let output = fixture.run(&[("JAINE_PERSIST_SESSIONS", value)]);
+        assert!(output.status.success(), "{}", text(&output));
+        assert_eq!(
+            text(&output).contains("storage opening and permissions were not verified"),
+            enabled
+        );
+    }
+
+    for value in ["", "TRUE", " true ", "synthetic-invalid-secret"] {
+        let output = fixture.run(&[("JAINE_PERSIST_SESSIONS", value)]);
+        assert_eq!(output.status.code(), Some(1));
+        assert!(text(&output).contains("invalid JAINE_PERSIST_SESSIONS"));
+        if value == "synthetic-invalid-secret" {
+            assert!(!text(&output).contains(value));
+        }
+    }
+
+    fs::write(
+        fixture.root.join("work/.env"),
+        "JAINE_PERSIST_SESSIONS=synthetic-dotenv-secret\n",
+    )
+    .unwrap();
+    let invalid = fixture.run(&[]);
+    assert_eq!(invalid.status.code(), Some(1));
+    assert!(!text(&invalid).contains("synthetic-dotenv-secret"));
+    let overridden = fixture.run(&[("JAINE_PERSIST_SESSIONS", "false")]);
+    assert!(overridden.status.success(), "{}", text(&overridden));
+    fs::write(
+        fixture.root.join("work/.env"),
+        "JAINE_PERSIST_SESSIONS=true\n",
+    )
+    .unwrap();
+    let enabled_from_file = fixture.run(&[]);
+    assert!(
+        enabled_from_file.status.success(),
+        "{}",
+        text(&enabled_from_file)
+    );
+    assert!(text(&enabled_from_file).contains("storage opening and permissions were not verified"));
+    let invalid_override = fixture.run(&[("JAINE_PERSIST_SESSIONS", "synthetic-override-secret")]);
+    assert_eq!(invalid_override.status.code(), Some(1));
+    assert!(!text(&invalid_override).contains("synthetic-override-secret"));
+    assert_eq!(
+        fs::read_to_string(home.join("sentinel")).unwrap(),
+        "unchanged"
+    );
+    assert_eq!(fs::read_dir(&home).unwrap().count(), 1);
+
+    #[cfg(unix)]
+    {
+        #[cfg(target_os = "macos")]
+        let sessions = home.join("Library/Application Support/JAIne/Data/sessions");
+        #[cfg(not(target_os = "macos"))]
+        let sessions = home.join(".local/share/jaine/sessions");
+        fs::create_dir_all(&sessions).unwrap();
+        let data = sessions.join("sessions.json");
+        fs::write(&data, "synthetic session data").unwrap();
+        let modified = fs::metadata(&data).unwrap().modified().unwrap();
+        let output = fixture.run(&[("JAINE_PERSIST_SESSIONS", "true")]);
+        assert!(output.status.success(), "{}", text(&output));
+        assert_eq!(fs::read_to_string(&data).unwrap(), "synthetic session data");
+        assert_eq!(fs::metadata(&data).unwrap().modified().unwrap(), modified);
+        assert_eq!(fs::read_dir(&sessions).unwrap().count(), 1);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn non_unicode_persistent_session_flag_is_rejected_without_printing_it() {
+    use std::os::unix::ffi::OsStringExt;
+
+    let fixture = Fixture::new();
+    let output = Command::new(&fixture.agent)
+        .arg("doctor")
+        .current_dir(fixture.root.join("work"))
+        .env_clear()
+        .env("HOME", fixture.root.join("home"))
+        .env("AGENT_TOKEN", "test-token")
+        .env(
+            "JAINE_PERSIST_SESSIONS",
+            std::ffi::OsString::from_vec(b"invalid-secret-\xff".to_vec()),
+        )
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(text(&output).contains("invalid JAINE_PERSIST_SESSIONS"));
+    assert!(!text(&output).contains("invalid-secret"));
+    assert!(!fixture.root.join("home").exists());
+}
+
+#[test]
+fn cli_rejects_doctor_arguments_without_starting_the_server() {
+    let fixture = Fixture::new();
+    let output = Command::new(&fixture.agent)
+        .args(["doctor", "unexpected"])
+        .env_clear()
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(text(&output).contains("Usage: jaine-agent [setup|doctor]"));
+}
+
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
+#[test]
+fn bundled_checks_are_offline_and_validate_layout_and_secrets() {
+    let fixture = Fixture::new();
+    fixture.bundle();
+    let env = [
+        ("MODELM8_TRANSPORT", "bundled"),
+        ("TWO_C8_BASE_URL", "https://example.test/backend"),
+        ("TWO_C8_API_KEY", "backend-secret"),
+    ];
+    let valid = fixture.run(&env);
+    assert!(valid.status.success(), "{}", text(&valid));
+    assert!(!text(&valid).contains("backend-secret"));
+    assert!(!fixture.root.join("ran").exists());
+    let manifest_path = fixture.root.join("modelm8/manifest.json");
+    let original = fs::read_to_string(&manifest_path).unwrap();
+    let other_target = if cfg!(target_os = "linux") {
+        "macos-arm64"
+    } else {
+        "linux-x64"
+    };
+    let mut manifest: serde_json::Value = serde_json::from_str(&original).unwrap();
+    manifest["target"] = other_target.into();
+    fs::write(&manifest_path, manifest.to_string()).unwrap();
+    let wrong_platform = fixture.run(&env);
+    assert!(!wrong_platform.status.success());
+    assert!(text(&wrong_platform).contains("manifest missing, invalid or incompatible"));
+    manifest = serde_json::from_str(&original).unwrap();
+    manifest["compatibility"]["jaine"] = "=9.0.0".into();
+    fs::write(&manifest_path, manifest.to_string()).unwrap();
+    let wrong_version = fixture.run(&env);
+    assert!(!wrong_version.status.success());
+    assert!(text(&wrong_version).contains("manifest missing, invalid or incompatible"));
+    fs::write(&manifest_path, original).unwrap();
+    fs::remove_file(fixture.root.join("modelm8/runtime/node")).unwrap();
+    let missing = fixture.run(&env);
+    assert!(!missing.status.success());
+    assert!(text(&missing).contains("Node runtime is missing"));
+    fs::write(
+        fixture.root.join("modelm8/manifest.json"),
+        "manifest-secret",
+    )
+    .unwrap();
+    let invalid = fixture.run(&env);
+    assert!(!invalid.status.success());
+    assert!(text(&invalid).contains("manifest missing, invalid or incompatible"));
+    assert!(!text(&invalid).contains("manifest-secret"));
+    let launcher = fixture.root.join("modelm8/bin/modelm8");
+    let alias = fixture.root.join("alias");
+    std::os::unix::fs::symlink(launcher, &alias).unwrap();
+    let aliased = fixture.run(&[
+        ("MODELM8_TRANSPORT", "stdio"),
+        ("MODELM8_COMMAND", alias.to_str().unwrap()),
+        ("TWO_C8_BASE_URL", "https://example.test/backend"),
+        ("TWO_C8_API_KEY", "backend-secret"),
+    ]);
+    assert!(!aliased.status.success());
+    assert!(text(&aliased).contains("manifest missing, invalid or incompatible"));
+    let no_key = fixture.run(&[("MODELM8_TRANSPORT", "bundled")]);
+    assert!(!no_key.status.success());
+    assert!(text(&no_key).contains("TWO_C8_API_KEY"));
+}
+
+#[cfg(unix)]
+#[test]
+fn external_stdio_is_not_executed_and_file_permissions_warn() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = Fixture::new();
+    let launcher = fixture.root.join("launcher");
+    let marker = fixture.root.join("ran");
+    fs::write(
+        &launcher,
+        format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
+    )
+    .unwrap();
+    fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755)).unwrap();
+    let dotenv = fixture.root.join("work/.env");
+    fs::write(&dotenv, "USE_LLM=false\n").unwrap();
+    fs::set_permissions(&dotenv, fs::Permissions::from_mode(0o644)).unwrap();
+    let output = fixture.run(&[
+        ("MODELM8_TRANSPORT", "stdio"),
+        ("MODELM8_COMMAND", launcher.to_str().unwrap()),
+    ]);
+    assert!(output.status.success(), "{}", text(&output));
+    assert!(text(&output).contains("accessible to group or others"));
+    assert!(text(&output).contains("external launcher configuration"));
+    assert!(!marker.exists());
+    fs::set_permissions(&launcher, fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(
+        !fixture
+            .run(&[
+                ("MODELM8_TRANSPORT", "stdio"),
+                ("MODELM8_COMMAND", launcher.to_str().unwrap()),
+            ])
+            .status
+            .success()
+    );
+}

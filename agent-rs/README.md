@@ -27,6 +27,61 @@ konfigurationsplatsen över; befintlig konfiguration och miljövariabler fungera
 Utan uttryckligt tillval skapar agenten inga användarkataloger vid start och sessioner
 ligger bara i minnet. Inga filer migreras eller kopieras automatiskt.
 
+## Lokal projektdefinition
+
+På Unix finns en liten lokal grund, separat från sessionerna. Ett autentiserat
+`POST /v1/projects` med `Authorization: Bearer <AGENT_TOKEN>` och exempelvis
+`{"name":"Exempel","description":"Beskrivning"}` skapar en definition. `description`
+är valfri; `name` måste innehålla något annat än blanktecken och är högst 256 byte,
+beskrivningen högst 8192 byte. Okända fält avvisas. Svaret är `201` med
+`{"version":1,"id":"<uuid>","definition":{...}}`. Spara id:t; ett autentiserat
+`GET /v1/projects/<uuid>` hämtar samma definition även efter omstart. Autentiserat
+`GET /v1/projects` returnerar `200` med `{"projects":[{"version":1,"id":"<uuid>","definition":{"name":"Exempel","description":"Beskrivning"}}]}`.
+Listan innehåller alla lokalt lagrade definitioner, sorterade stigande efter kanoniskt
+UUID som ASCII-text; en tom lista är `{"projects":[]}`. Listningen är en komplett
+ögonblicksbild under lagringslåset, utan paginering. Bara kanoniska
+UUID:er accepteras. Projekt saknas ger `404`, ogiltig inmatning `400`,
+korrupt projekt eller lagringsfel `503`. Projektdata och fel skickas med `no-store`.
+
+Lagring skapas först vid ett autentiserat projektanrop, i `Data/projects/` enligt
+OS-datakatalogen ovan. Varje projekt har en egen privat fil; namn och beskrivning
+är endast text och blir aldrig sökvägar. En genererad UUID ger identitet, inte
+behörighet. Befintliga chatt- och sessionsbeteenden ändras inte och inget projekt
+kopplas till chatt, 2c8, repository eller modelM8. Det finns ännu ingen
+ändring, radering, uppladdning, godkännande eller projektmotor.
+
+Lokala data lagras i klartext. Samma befintliga agenttoken ger åtkomst till alla
+projekt: detta är **inte** användar-, organisations- eller fleranvändarisolering.
+Ingen 2c8-behörighet eller skrivomfattning härleds från en definition. Skydda
+token, disk, säkerhetskopior och betrodda överordnade kataloger. Ingen extern
+kommunikation sker i projektanropen. På Windows ger projektanrop `503`; annan
+funktionalitet påverkas inte.
+
+Kataloger och filer kräver samma ägarskap, privata behörigheter, skydd mot
+symboliska länkar och macOS-ACL-kontroller som sessionslagringen. Filsystemet
+måste stödja hårda länkar och katalogsynkronisering. En låsfil serialiserar
+lagringsanrop mellan processer; samtidiga anrop väntar på låset. Nya projekt publiceras atomärt utan att skriva
+över befintliga filer och data synkroniseras före lyckat svar. Om ett skapande
+ger `503` eller svaret försvinner kan resultatet vara okänt; upprepa inte blint, eftersom ett nytt id då
+kan skapas. Listan kan hjälpa att hitta en möjlig definition, men identiska
+definitioner kan förekomma och bevisar inte vilket anrop som skapade dem. Om
+listningen misslyckas eller utfallet fortfarande är oklart krävs manuell
+avstämning; API:t erbjuder ännu ingen idempotensnyckel eller säker automatisk
+återupprepning. Vid nästa lagringsanrop städas avbrutna, privata `.new`-filer under
+lås. Namnformen `.<uuid>.new` är reserverad för projektlagringens tillfälliga
+filer; lägg inte egna filer där. En fil med två länkar städas bara om den andra länken är den giltiga
+projektfil som innehållet anger; katalogen synkroniseras. Osäkra filer, länkar
+eller inkonsekventa data raderas inte utan ger lagringsfel; stoppa agenten och
+undersök dem manuellt. Vid korruption
+returneras fel utan att data skrivs över; en enskild hämtning av ett annat projekt
+kan fortfarande fungera. Listning ger `503` utan dellista om en projektfil är
+korrupt, oläsbar eller osäker, eller om katalogen innehåller andra poster än låset
+och kanoniska `<uuid>.json`-filer (efter återhämtning). Fel innehåller varken
+sökvägar eller filinnehåll. Åtgärda problemet manuellt med agenten stoppad.
+Kontroll av
+format och id är inte kryptografiskt integritetsskydd och skyddar inte mot en
+betrodd lokal användare som medvetet ändrar data.
+
 ## Beständiga sessioner (tillval)
 
 Sätt `JAINE_PERSIST_SESSIONS=true` i den valda `.env`-filen eller miljön och starta om
@@ -78,6 +133,29 @@ Setup varnar om en befintlig fil har högre prioritet. Miljövariabler har ocks�
 företräde och filer slås inte ihop. Om fel konfiguration används, kontrollera dessa
 platser och startens arbetskatalog; setup skriver inte över eller migrerar dem.
 
+## Offline-diagnostik
+
+Kör `bin/jaine-agent doctor` i samma arbetskatalog och miljö som vid start. Kommandot
+läser konfigurationen med samma fil- och miljöprioritet som agenten, men ändrar inga
+filer och skriver inte ut konfigurationsvärden eller hemligheter. Det kontrollerar
+bland annat agentinställningar, en icke-standardiserad agenttoken, URL-format,
+vald launcher och, för medföljande modelM8, manifestkompatibilitet, Node-filen och
+att backend-URL och API-nyckel är satta. URL-kontrollerna är medvetet striktare
+än startens parser: HTTP(S) utan inloggningsuppgifter, query eller fragment krävs.
+På Unix varnas för grupp-/världsläsbar `.env` och symbolisk länk; behörigheter,
+ägare och föräldrakataloger säkerhetsgranskas inte fullständigt.
+Doctor kontrollerar även att `JAINE_PERSIST_SESSIONS` har ett värde som agenten
+accepterar. Om lagring är aktiverad varnar den uttryckligen för att öppning av lagret
+och dess behörigheter inte verifieras; den skapar eller ändrar inga sessionsdata.
+
+`FAIL` ger exitkod 1, varningar ensamma ger 0 och felaktig CLI-användning ger 2.
+Ett godkänt resultat garanterar inte att installationen fungerar eller är säker:
+inga processer startas, ingen nätverksanslutning görs och autentisering, tjänster,
+Ollama-modell, faktisk körbarhet, innehållsintegritet och modelM8:s kunskapspaket
+verifieras inte. Extern STDIO-launchers egen konfiguration och beroenden granskas
+inte. Backend-kontrollerna för paketläget avser bara miljön agenten skickar vidare,
+inte eventuella separata `.env`-filer som en launcher själv läser.
+
 En äldre `.env` i en katalog med högre prioritet fortsätter att användas även om
 användarkonfigurationen finns. Se till att startens arbetskatalog är betrodd eftersom dess
 `.env` har högst filprioritet. Hantering av cache, loggar och
@@ -122,10 +200,15 @@ genomför MCP-handshake och hämtar verktyg och scheman från servern. Bara verk
 befintliga läspolicy exponeras till Ollama. Alla sessioner delar processen; anrop och initiering
 begränsas av `MODELM8_TIMEOUT_MS`. I HTTP-läget används den befintliga statiska verktygslistan.
 
+Internt kan STDIO-hanteraren återanvändas med en separat process- och verktygspolicy.
+modelM8:s miljöbegränsning, läspolicy och krav på `list_repositories` gäller även vid
+återstart. Detta inför ingen konfiguration eller något stöd för ytterligare servrar.
+
 Processen får en begränsad miljö: `PATH`, `NODE_ENV`, `TWO_C8_BASE_URL`, `TWO_C8_API_KEY`,
 `KNOWLEDGE_DIR` och modelM8:s `TWO_C8_ALLOW_*`/`TWO_C8_WRITE_*`-inställningar. Andra
 agenthemligheter skickas inte vidare. Processens arbetskatalog är launcherns katalog, som därför
-måste vara betrodd; modelM8 kan själv läsa en `.env` där. Fel vid start eller handshake stoppar
+måste vara betrodd; en extern launcher kan själv läsa en `.env` där, men den medföljande
+modelM8-launchern gör det inte. Fel vid start eller handshake stoppar
 agenten. `/health` visar `modelm8ProcessConnected` och `modelm8Process` för STDIO. Den senare
 innehåller `state`, `restartAttempts` och senaste process- eller återstartsfelkod i `lastError`, utan
 autentiseringsuppgifter. Felkoden finns kvar även efter en lyckad återstart. Tillstånden är
@@ -149,7 +232,11 @@ kontrollerar sedan manifestets namn, version, releasetagg och målplattform samt
 anges före användning. Version, tagg och plattform jämförs med låsfilen. Saknade eller felaktiga
 uppgifter avbryter bygget. CI kör även
 integrationstestet nedan mot paketet. Checksumman är tillitsankaret; den verifierar inte en
-signatur. För närvarande finns bara `macos-arm64` med i låsfilen och CI-jobbet.
+signatur. För närvarande finns bara `macos-arm64` med i låsfilen och distributionsjobbet.
+Agentens och doctors manifestkontroll godtar dessutom `linux-x64` endast på Linux x86_64,
+med samma krav på namn, STDIO och exakt testad JAIne-version och revision. Det innebär
+inte att Linux-paket hämtas, byggs, integreras eller publiceras av JAIne: downloader,
+låsfil, distribution och release behöver separat Linux-stöd och verifiering.
 
 Lokalt kan samma paket hämtas till en ny katalog med Python 3 och `tar`:
 
@@ -159,7 +246,7 @@ python3 scripts/fetch_modelm8.py /absolute/path/to/new-modelm8-directory
 
 Kommandot skriver ut sökvägen till launchern och skriver inte över en befintlig katalog.
 Vid uppdatering ska version, releasetagg, filnamn och granskad SHA-256 i låsfilen ändras
-tillsammans och integrationstestet köras igen. Den låsta releasen är `v1.6.2`.
+tillsammans och integrationstestet köras igen. Den låsta releasen är `v2.0.0`.
 
 ## Bygg en agentdistribution
 
@@ -172,6 +259,8 @@ python3 scripts/build_distribution.py /absolute/path/to/new-jaine-directory
 Bygget hämtar och verifierar den låsta modelM8-releasen och innehåller agenten, modelM8 och dess
 Node-runtime. HTTP är fortfarande standard; se katalogens `README.md` för konfiguration av
 STDIO. Inga hemligheter eller lokala `.env`-filer kopieras med.
+Den paketerade modelM8 `v2.0.0` läser inte arbetskatalogens `.env`; konfigurera
+JAIne enligt nedan så att agenten förmedlar inställningarna till processen.
 
 CI arkiverar katalogen, packar upp den på en annan plats och testar den faktiska agentbinären
 mot modelM8 och en simulerad 2c8-server. Därefter laddas arkivet och dess SHA-256-checksumma
@@ -213,7 +302,7 @@ När den medföljande modelM8-launchern används kontrollerar agenten före star
 plattform, STDIO-stöd och exakta JAIne-versionskrav. Saknad eller inkompatibel metadata stoppar
 starten. Utöver den ursprungliga `jaine`/`jaineRevision`-posten kan manifestet ange fler
 exakta, testade versioner i `additionalJaine`, med samma två fält per post. Intervall och
-felaktiga poster avvisas. Den låsta releasen `v1.6.2` anger `=0.3.0` och `=0.3.1`.
+felaktiga poster avvisas. Den låsta releasen `v2.0.0` anger `=0.3.0` och `=0.3.1`.
 Manifestets JAIne-revisioner identifierar källrevisioner som modelM8 testades mot;
 de jämförs inte med agentens aktuella revision. JAIne:s CI testar i stället den aktuella
 agenten tillsammans med det låsta paketet. En matchande version ensam bevisar inte att andra
@@ -237,6 +326,18 @@ Dokumentfrågor och modellgranskningar stöds ännu inte i källstyrt läge. `SO
   och ett gemensamt fel- eller avbrottskontrakt är inte implementerade. Timeout använder
   befintlig Ollama-inställning; genereringsparametrar skickas inte.
 - `GET /health` → `{"ok": true, ...}`
+- `GET /v1/providers` kräver Bearer `AGENT_TOKEN` och returnerar `Cache-Control: no-store`.
+  Svaret innehåller bara Ollama, exempelvis:
+  `{"providers":[{"id":"ollama","enabled":true,"configuredModel":"gemma4:12b-mlx","status":"reachable","models":["gemma4:12b-mlx"],"configuredModelPresent":true}]}`
+  `enabled` återspeglar `USE_LLM`. När det är aktiverat hämtas modellistan vid varje anrop
+  från konfigurerade `OLLAMA_BASE_URL` med `OLLAMA_TIMEOUT_MS`. `reachable` betyder att
+  modellistan kunde läsas, inte att modellen har provkörts. `configuredModelPresent` är en
+  exakt namnmatchning mot listan. Vid fel är `status` `unavailable` och både `models` och
+  `configuredModelPresent` är `null`; vid `USE_LLM=false` görs inget anrop och status är
+  `not_checked` med samma nullvärden. URL, autentiseringsuppgifter och feldetaljer returneras
+  inte. Anslutningsfel ger fortfarande HTTP 200 med status i svaret; fel token ger 401.
+  Översikten gäller hela agentprocessen, inte en session. Copilot, modell-/providerbyte och
+  streaming finns inte genom detta API.
 - `POST /v1/chat` (Bearer `AGENT_TOKEN`) → `{"sessionId","reply","toolsUsed","error"}`; 503 vid fel, 400 vid ogiltig request, 401 utan token
 - `POST /v1/session/model` (samma Bearer-token) med
   `{"sessionId":"...","provider":"ollama","model":"modellnamn"}` väljer en modell
@@ -245,10 +346,10 @@ Dokumentfrågor och modellgranskningar stöds ännu inte i källstyrt läge. `SO
   eller lagringsfel 503 och felaktig token 401. Ett avvisat val ändrar inte sessionen.
   Vid lagringsfel krävs omstart och det senaste valet kan redan ha skrivits till disk.
   Välj med ett eget icke-tomt sessionId eller använd sessionId från ett chattsvar.
-  Sessioner utan explicit val använder aktuell `OLLAMA_MODEL`; ett val påverkar nästa
+  Vid första LLM-anropet låses aktuell `OLLAMA_MODEL` som sessionens standardval; ett val påverkar nästa
   chattanrop, inte redan pågående anrop. Historik och verktygspolicy ändras inte vid byte.
   Valet följer sessionens vanliga en timmes livslängd och sparas vid aktiverad
-  sessionsbeständighet. Äldre snapshots utan modellval läses som standardval; äldre
+  sessionsbeständighet. Äldre snapshots utan modellval får standardval vid nästa LLM-anrop; äldre
   agentversioner kan däremot inte läsa snapshots som innehåller ett explicit val.
   Valet används inte när `USE_LLM=false`; `/health` visar fortfarande den globala standardmodellen.
 - Med `USE_LLM=true` krävs Ollama och den konfigurerade modellen. `/health` visar tillgängliga modeller eller ett anslutningsfel.
@@ -263,6 +364,14 @@ cargo clippy --all-targets -- -D warnings
 cargo build
 python3 scripts/integration_setup.py
 ```
+
+Ett separat Ubuntu 24.04-jobb kör `cargo +1.98.1 test --locked` och Clippy
+med samma låsta toolchain som macOS-jobbet. De vanliga Rust-testerna använder
+lokala mockservrar och mockprocesser; de två testerna nedan är ignorerade och
+körs inte i Ubuntu-jobbet. Ingen 2c8, Ollama eller modelM8-installation behövs
+för dessa tester. Jobbet bygger eller verifierar ingen Linux-distribution och
+verifierar inte installation på ett rent system. Faktisk Linux-verifiering
+kräver att GitHub CI kör jobbet och visar ett godkänt resultat.
 
 För ett integrationstest mot ett uppackat modelM8-paket och en simulerad lokal 2c8-server:
 

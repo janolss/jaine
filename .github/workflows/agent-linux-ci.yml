@@ -1,0 +1,30 @@
+name: Rust agent Linux checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  ubuntu:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: agent-rs
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install Rust
+        run: rustup toolchain install 1.98.1 --profile minimal --component clippy
+
+      - name: Test agent without external services
+        run: cargo +1.98.1 test --locked
+
+      - name: Lint agent
+        run: cargo +1.98.1 clippy --locked --all-targets -- -D warnings

@@ -36,47 +36,64 @@ pub enum McpError {
     Rpc(String),
     #[error("MCP request timed out after {0}ms")]
     Timeout(u64),
-    #[error("modelM8 process request failed: {0}")]
-    Transport(String),
-    #[error("modelM8 process is {0}")]
-    Unavailable(&'static str),
-    #[error("Cannot start modelM8: {0}")]
-    Start(#[source] std::io::Error),
-    #[error("modelM8 initialization failed: {0}")]
-    Initialization(String),
-    #[error("modelM8 tool discovery failed: {0}")]
-    Discovery(String),
+    #[error("{server} process request failed: {error}")]
+    Transport { server: &'static str, error: String },
+    #[error("{server} process is {state}")]
+    Unavailable {
+        server: &'static str,
+        state: &'static str,
+    },
+    #[error("Cannot start {server}: {error}")]
+    Start {
+        server: &'static str,
+        #[source]
+        error: std::io::Error,
+    },
+    #[error("{server} initialization failed: {error}")]
+    Initialization { server: &'static str, error: String },
+    #[error("{server} tool discovery failed: {error}")]
+    Discovery { server: &'static str, error: String },
     #[error("modelM8 does not provide required tool list_repositories")]
     MissingRequiredTool,
-    #[error("{cause}; modelM8 cleanup failed: {error}")]
+    #[error("{cause}; {server} cleanup failed: {error}")]
     Cleanup {
+        server: &'static str,
         cause: &'static str,
         error: std::io::Error,
     },
-    #[error("modelM8 shutdown requested")]
-    Shutdown,
+    #[error("{0} shutdown requested")]
+    Shutdown(&'static str),
 }
 
 impl McpError {
     fn restart_reason(&self) -> &'static str {
         match self {
             Self::Timeout(_) => "restart_timeout",
-            Self::Start(_) => "restart_spawn_failed",
-            Self::Initialization(_) => "restart_initialization_failed",
-            Self::Discovery(_) => "restart_tool_discovery_failed",
+            Self::Start { .. } => "restart_spawn_failed",
+            Self::Initialization { .. } => "restart_initialization_failed",
+            Self::Discovery { .. } => "restart_tool_discovery_failed",
             Self::MissingRequiredTool => "restart_missing_required_tool",
-            Self::Shutdown => "shutdown",
+            Self::Shutdown(_) => "shutdown",
             Self::Cleanup { .. } => "cleanup_failed",
-            Self::Rpc(_) | Self::Transport(_) | Self::Unavailable(_) => "restart_failed",
+            Self::Rpc(_) | Self::Transport { .. } | Self::Unavailable { .. } => "restart_failed",
         }
     }
 
     pub fn interrupted(&self) -> bool {
         matches!(
             self,
-            Self::Timeout(_) | Self::Transport(_) | Self::Unavailable(_)
+            Self::Timeout(_) | Self::Transport { .. } | Self::Unavailable { .. }
         )
     }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct StdioProcessSpec {
+    pub(crate) name: &'static str,
+    pub(crate) command: PathBuf,
+    pub(crate) prepare: fn(&Path) -> Result<Command, McpError>,
+    // Must authorize tools and return function schemas; called again on every restart.
+    pub(crate) select_tools: fn(Vec<rmcp::model::Tool>) -> Result<Value, McpError>,
 }
 
 #[derive(Debug)]
@@ -84,6 +101,7 @@ pub struct StdioManager {
     state: Arc<RwLock<ProcessState>>,
     shutdown: watch::Sender<bool>,
     supervisor: Mutex<Option<JoinHandle<Result<(), McpError>>>>,
+    name: &'static str,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -124,93 +142,51 @@ fn attempts_after_uptime(attempts: usize, uptime: Duration) -> usize {
     if uptime >= STABLE_UPTIME { 0 } else { attempts }
 }
 
-fn client_info() -> ClientConfig {
-    ClientConfig::new(
-        ClientCapabilities::default(),
-        Implementation::new("jaine-agent", env!("CARGO_PKG_VERSION")),
-    )
-    .with_protocol_version(ProtocolVersion::V_2025_11_25)
-}
-
 impl StdioConnection {
     async fn start(
-        command: &Path,
+        spec: &StdioProcessSpec,
         timeout_ms: u64,
         shutdown: Option<&mut watch::Receiver<bool>>,
     ) -> Result<Self, McpError> {
         let timeout = Duration::from_millis(timeout_ms);
-        let mut process = Command::new(command);
+        let mut process = (spec.prepare)(&spec.command)?;
         process
-            .env_clear()
-            .env("PATH", "/usr/bin:/bin")
-            .env("NODE_ENV", "production")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .kill_on_drop(true);
-        process.current_dir(
-            command
-                .parent()
-                .ok_or_else(|| McpError::Rpc("modelM8 command has no parent directory".into()))?,
-        );
-        for name in [
-            "TWO_C8_BASE_URL",
-            "TWO_C8_API_KEY",
-            "KNOWLEDGE_DIR",
-            "TWO_C8_ALLOW_WRITES",
-            "TWO_C8_ALLOW_DELETES",
-            "TWO_C8_WRITE_MODE",
-            "TWO_C8_WRITE_REQUIRE_LOCK",
-            "TWO_C8_WRITE_AUTO_LOCK_ON_CREATE",
-            "TWO_C8_WRITE_UNLOCK_MODE",
-            "TWO_C8_WRITE_UNLOCK_PHRASE",
-            "TWO_C8_WRITE_DENY_REPOSITORY_IDS",
-            "TWO_C8_WRITE_DENY_REPOSITORY_NAMES",
-        ] {
-            if let Some(value) = std::env::var_os(name) {
-                process.env(name, value);
-            }
-        }
-        let mut child = process.spawn().map_err(McpError::Start)?;
+        let mut child = process.spawn().map_err(|error| McpError::Start {
+            server: spec.name,
+            error,
+        })?;
         let stdout = child
             .stdout
             .take()
-            .ok_or_else(|| McpError::Rpc("modelM8 stdout missing".into()))?;
+            .ok_or_else(|| McpError::Rpc(format!("{} stdout missing", spec.name)))?;
         let stdin = child
             .stdin
             .take()
-            .ok_or_else(|| McpError::Rpc("modelM8 stdin missing".into()))?;
+            .ok_or_else(|| McpError::Rpc(format!("{} stdin missing", spec.name)))?;
         let startup = tokio::time::timeout(timeout, async {
-            let client = client_info()
-                .serve((stdout, stdin))
-                .await
-                .map_err(|e| McpError::Initialization(e.to_string()))?;
+            let client = client_info().serve((stdout, stdin)).await.map_err(|e| {
+                McpError::Initialization {
+                    server: spec.name,
+                    error: e.to_string(),
+                }
+            })?;
             let discovered = client
                 .list_all_tools()
                 .await
-                .map_err(|e| McpError::Discovery(e.to_string()))?;
-            let tools: Vec<Value> = discovered
-                .into_iter()
-                .filter(|tool| crate::tools::is_consume_tool(tool.name.as_ref()))
-                .map(|tool| {
-                    json!({"type": "function", "function": {
-                        "name": tool.name, "description": tool.description,
-                        "parameters": tool.input_schema
-                    }})
-                })
-                .collect();
-            if !tools
-                .iter()
-                .any(|tool| tool["function"]["name"] == "list_repositories")
-            {
-                return Err(McpError::MissingRequiredTool);
-            }
-            Ok((client, Value::Array(tools)))
+                .map_err(|e| McpError::Discovery {
+                    server: spec.name,
+                    error: e.to_string(),
+                })?;
+            Ok((client, (spec.select_tools)(discovered)?))
         });
         let result = if let Some(shutdown) = shutdown {
             tokio::select! {
                 biased;
-                _ = shutdown.changed() => Err(McpError::Shutdown),
+                _ = shutdown.changed() => Err(McpError::Shutdown(spec.name)),
                 result = startup => result.map_err(|_| McpError::Timeout(timeout_ms)).and_then(|result| result),
             }
         } else {
@@ -232,6 +208,7 @@ impl StdioConnection {
             Err(error) => {
                 if let Err(cleanup) = child.kill().await {
                     return Err(McpError::Cleanup {
+                        server: spec.name,
                         cause: error.restart_reason(),
                         error: cleanup,
                     });
@@ -241,35 +218,40 @@ impl StdioConnection {
         }
     }
 
-    async fn close(mut self) -> Result<(), McpError> {
+    async fn close(mut self, name: &'static str) -> Result<(), McpError> {
         let close = match self
             .client
             .close()
             .await
-            .map_err(|e| McpError::Rpc(format!("modelM8 cleanup failed: {e}")))
+            .map_err(|e| McpError::Rpc(format!("{name} cleanup failed: {e}")))
         {
             Ok(QuitReason::Cancelled | QuitReason::Closed) => Ok(()),
             Ok(other) => Err(McpError::Rpc(format!(
-                "Unexpected modelM8 shutdown: {other:?}"
+                "Unexpected {name} shutdown: {other:?}"
             ))),
             Err(error) => Err(error),
         };
         match tokio::time::timeout(Duration::from_secs(5), self.child.wait()).await {
             Ok(Ok(_)) => {}
-            Ok(Err(error)) => return Err(McpError::Rpc(format!("modelM8 wait failed: {error}"))),
+            Ok(Err(error)) => {
+                return Err(McpError::Rpc(format!("{name} wait failed: {error}")));
+            }
             Err(_) => self
                 .child
                 .kill()
                 .await
-                .map_err(|e| McpError::Rpc(format!("modelM8 termination failed: {e}")))?,
+                .map_err(|e| McpError::Rpc(format!("{name} termination failed: {e}")))?,
         }
         close
     }
 }
 
 impl StdioManager {
-    pub async fn start(command: &Path, timeout_ms: u64) -> Result<Self, McpError> {
-        let connection = StdioConnection::start(command, timeout_ms, None).await?;
+    pub(crate) async fn start_with_spec(
+        spec: StdioProcessSpec,
+        timeout_ms: u64,
+    ) -> Result<Self, McpError> {
+        let connection = StdioConnection::start(&spec, timeout_ms, None).await?;
         let state = Arc::new(RwLock::new(ProcessState {
             status: ProcessStatus {
                 state: "running",
@@ -284,7 +266,7 @@ impl StdioManager {
         let (shutdown, receiver) = watch::channel(false);
         let supervisor = tokio::spawn(supervise(
             connection,
-            command.to_path_buf(),
+            spec.clone(),
             timeout_ms,
             state.clone(),
             receiver,
@@ -293,11 +275,12 @@ impl StdioManager {
             state,
             shutdown,
             supervisor: Mutex::new(Some(supervisor)),
+            name: spec.name,
         })
     }
 
     pub fn status(&self) -> ProcessStatus {
-        let state = self.state.read().expect("modelM8 state lock poisoned");
+        let state = self.state.read().expect("MCP process state lock poisoned");
         let mut status = state.status.clone();
         if status.state == "running" && state.peer.as_ref().is_none_or(Peer::is_transport_closed) {
             status.state = "disconnected";
@@ -312,7 +295,7 @@ impl StdioManager {
     }
 
     pub fn tools(&self) -> Result<Value, McpError> {
-        let state = self.state.read().expect("modelM8 state lock poisoned");
+        let state = self.state.read().expect("MCP process state lock poisoned");
         if state.status.state != "running"
             || state.peer.as_ref().is_none_or(Peer::is_transport_closed)
         {
@@ -321,21 +304,30 @@ impl StdioManager {
             } else {
                 state.status.state
             };
-            return Err(McpError::Unavailable(status));
+            return Err(McpError::Unavailable {
+                server: self.name,
+                state: status,
+            });
         }
         Ok(state.tools.clone())
     }
 
     fn peer_for_tool(&self, name: &str) -> Result<Peer<rmcp::RoleClient>, McpError> {
-        let state = self.state.read().expect("modelM8 state lock poisoned");
+        let state = self.state.read().expect("MCP process state lock poisoned");
         if state.status.state != "running" {
-            return Err(McpError::Unavailable(state.status.state));
+            return Err(McpError::Unavailable {
+                server: self.name,
+                state: state.status.state,
+            });
         }
         let peer = state
             .peer
             .as_ref()
             .filter(|peer| !peer.is_transport_closed())
-            .ok_or(McpError::Unavailable("disconnected"))?;
+            .ok_or(McpError::Unavailable {
+                server: self.name,
+                state: "disconnected",
+            })?;
         if !state
             .tools
             .as_array()
@@ -348,16 +340,30 @@ impl StdioManager {
         Ok(peer.clone())
     }
 
+    pub(crate) async fn call_tool(
+        &self,
+        name: &str,
+        arguments: serde_json::Map<String, Value>,
+    ) -> Result<rmcp::model::CallToolResult, McpError> {
+        self.peer_for_tool(name)?
+            .call_tool(CallToolRequestParams::new(name.to_string()).with_arguments(arguments))
+            .await
+            .map_err(|error| McpError::Transport {
+                server: self.name,
+                error: error.to_string(),
+            })
+    }
+
     pub async fn close(&self) -> Result<(), McpError> {
         self.shutdown.send_replace(true);
         if let Some(supervisor) = self.supervisor.lock().await.take() {
             supervisor
                 .await
-                .map_err(|e| McpError::Rpc(format!("modelM8 supervisor failed: {e}")))??;
+                .map_err(|e| McpError::Rpc(format!("{} supervisor failed: {e}", self.name)))??;
         }
         self.state
             .write()
-            .expect("modelM8 state lock poisoned")
+            .expect("MCP process state lock poisoned")
             .status
             .state = "stopped";
         Ok(())
@@ -366,7 +372,7 @@ impl StdioManager {
 
 async fn supervise(
     mut connection: StdioConnection,
-    command: PathBuf,
+    spec: StdioProcessSpec,
     timeout_ms: u64,
     state: Arc<RwLock<ProcessState>>,
     mut shutdown: watch::Receiver<bool>,
@@ -380,11 +386,11 @@ async fn supervise(
                 biased;
                 _ = shutdown.changed() => {
                     {
-                        let mut current = state.write().expect("modelM8 state lock poisoned");
+                        let mut current = state.write().expect("MCP process state lock poisoned");
                         current.status.state = "stopped";
                         current.peer = None;
                     }
-                    return connection.close().await;
+                    return connection.close(spec.name).await;
                 }
                 result = connection.child.wait() => {
                     break if result.is_ok() { "process_exited" } else { "process_wait_failed" };
@@ -398,44 +404,44 @@ async fn supervise(
         };
         attempts = attempts_after_uptime(attempts, started.elapsed());
         {
-            let mut current = state.write().expect("modelM8 state lock poisoned");
+            let mut current = state.write().expect("MCP process state lock poisoned");
             current.status.state = "restarting";
             current.status.last_error = Some(reason);
             current.peer = None;
             current.tools = Value::Null;
         }
-        tracing::warn!(reason, "modelM8 process disconnected");
-        if let Err(error) = connection.close().await {
-            tracing::error!("modelM8 process cleanup failed: {error}");
-            let mut current = state.write().expect("modelM8 state lock poisoned");
+        tracing::warn!(reason, "{} process disconnected", spec.name);
+        if let Err(error) = connection.close(spec.name).await {
+            tracing::error!("{} process cleanup failed: {error}", spec.name);
+            let mut current = state.write().expect("MCP process state lock poisoned");
             current.status.state = "failed";
             current.status.last_error = Some("cleanup_failed");
             return Err(error);
         }
         loop {
             if attempts >= MAX_RESTART_ATTEMPTS {
-                let mut current = state.write().expect("modelM8 state lock poisoned");
+                let mut current = state.write().expect("MCP process state lock poisoned");
                 current.status.state = "failed";
-                tracing::error!("modelM8 restart limit reached");
+                tracing::error!("{} restart limit reached", spec.name);
                 return Ok(());
             }
             attempts += 1;
             {
-                let mut current = state.write().expect("modelM8 state lock poisoned");
+                let mut current = state.write().expect("MCP process state lock poisoned");
                 current.status.restart_attempts = attempts;
             }
             let delay = Duration::from_secs(1 << (attempts - 1));
             tokio::select! {
                 biased;
                 _ = shutdown.changed() => {
-                    state.write().expect("modelM8 state lock poisoned").status.state = "stopped";
+                    state.write().expect("MCP process state lock poisoned").status.state = "stopped";
                     return Ok(());
                 }
                 _ = tokio::time::sleep(delay) => {}
             }
-            match StdioConnection::start(&command, timeout_ms, Some(&mut shutdown)).await {
+            match StdioConnection::start(&spec, timeout_ms, Some(&mut shutdown)).await {
                 Ok(next) => {
-                    let mut current = state.write().expect("modelM8 state lock poisoned");
+                    let mut current = state.write().expect("MCP process state lock poisoned");
                     current.peer = Some(next.peer.clone());
                     current.tools = next.tools.clone();
                     #[cfg(test)]
@@ -444,38 +450,111 @@ async fn supervise(
                     }
                     current.status.state = "running";
                     connection = next;
-                    tracing::info!(attempts, "modelM8 process restarted");
+                    tracing::info!(attempts, "{} process restarted", spec.name);
                     break;
                 }
-                Err(McpError::Shutdown) => {
+                Err(McpError::Shutdown(_)) => {
                     state
                         .write()
-                        .expect("modelM8 state lock poisoned")
+                        .expect("MCP process state lock poisoned")
                         .status
                         .state = "stopped";
                     return Ok(());
                 }
                 Err(error @ McpError::Cleanup { .. }) => {
-                    let mut current = state.write().expect("modelM8 state lock poisoned");
+                    let mut current = state.write().expect("MCP process state lock poisoned");
                     current.status.state = "failed";
                     current.status.last_error = Some("cleanup_failed");
-                    tracing::error!("modelM8 restart cleanup failed");
+                    tracing::error!("{} restart cleanup failed", spec.name);
                     return Err(error);
                 }
                 Err(error) => {
                     let reason = error.restart_reason();
                     state
                         .write()
-                        .expect("modelM8 state lock poisoned")
+                        .expect("MCP process state lock poisoned")
                         .status
                         .last_error = Some(reason);
-                    tracing::warn!(attempts, reason, "modelM8 restart failed");
+                    tracing::warn!(attempts, reason, "{} restart failed", spec.name);
                 }
             }
         }
     }
 }
+impl StdioManager {
+    pub async fn start(command: &Path, timeout_ms: u64) -> Result<Self, McpError> {
+        Self::start_with_spec(modelm8_process_spec(command), timeout_ms).await
+    }
+}
 
+fn client_info() -> ClientConfig {
+    ClientConfig::new(
+        ClientCapabilities::default(),
+        Implementation::new("jaine-agent", env!("CARGO_PKG_VERSION")),
+    )
+    .with_protocol_version(ProtocolVersion::V_2025_11_25)
+}
+
+fn modelm8_process_spec(command: &Path) -> StdioProcessSpec {
+    StdioProcessSpec {
+        name: "modelM8",
+        command: command.to_path_buf(),
+        prepare: prepare_modelm8_command,
+        select_tools: select_modelm8_tools,
+    }
+}
+
+fn prepare_modelm8_command(command: &Path) -> Result<Command, McpError> {
+    let mut process = Command::new(command);
+    process
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("NODE_ENV", "production");
+    process.current_dir(
+        command
+            .parent()
+            .ok_or_else(|| McpError::Rpc("modelM8 command has no parent directory".into()))?,
+    );
+    for name in [
+        "TWO_C8_BASE_URL",
+        "TWO_C8_API_KEY",
+        "KNOWLEDGE_DIR",
+        "TWO_C8_ALLOW_WRITES",
+        "TWO_C8_ALLOW_DELETES",
+        "TWO_C8_WRITE_MODE",
+        "TWO_C8_WRITE_REQUIRE_LOCK",
+        "TWO_C8_WRITE_AUTO_LOCK_ON_CREATE",
+        "TWO_C8_WRITE_UNLOCK_MODE",
+        "TWO_C8_WRITE_UNLOCK_PHRASE",
+        "TWO_C8_WRITE_DENY_REPOSITORY_IDS",
+        "TWO_C8_WRITE_DENY_REPOSITORY_NAMES",
+    ] {
+        if let Some(value) = std::env::var_os(name) {
+            process.env(name, value);
+        }
+    }
+    Ok(process)
+}
+
+fn select_modelm8_tools(discovered: Vec<rmcp::model::Tool>) -> Result<Value, McpError> {
+    let tools: Vec<Value> = discovered
+        .into_iter()
+        .filter(|tool| crate::tools::is_consume_tool(tool.name.as_ref()))
+        .map(|tool| {
+            json!({"type": "function", "function": {
+                "name": tool.name, "description": tool.description,
+                "parameters": tool.input_schema
+            }})
+        })
+        .collect();
+    if !tools
+        .iter()
+        .any(|tool| tool["function"]["name"] == "list_repositories")
+    {
+        return Err(McpError::MissingRequiredTool);
+    }
+    Ok(Value::Array(tools))
+}
 fn text_from_content(content: &Value) -> Result<String, McpError> {
     if let Some(s) = content.as_str() {
         return Ok(s.to_string());
@@ -506,11 +585,7 @@ pub async fn call_modelm8_tool(
     let timeout = Duration::from_millis(config.mcp_timeout_ms);
     let operation = async {
         if let Some(manager) = &config.modelm8_process {
-            let result = manager
-                .peer_for_tool(name)?
-                .call_tool(CallToolRequestParams::new(name.to_string()).with_arguments(arguments))
-                .await
-                .map_err(|e| McpError::Transport(e.to_string()))?;
+            let result = manager.call_tool(name, arguments).await?;
             return tool_result(name, result);
         }
         if config.modelm8_command.is_some() {
@@ -606,7 +681,7 @@ while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
   case "$line" in
     *'"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"mock","version":"1"}}}\n' "$id" ;;
-    *'"tools/list"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"list_repositories","description":"discovered schema %s","inputSchema":{"type":"object","properties":{"query":{"type":"string"}}}},{"name":"find_models","inputSchema":{"type":"object"}},{"name":"delete_model","inputSchema":{"type":"object"}}]}}\n' "$id" "$generation"; if [ -f "$dir/crash-after-init" ]; then exit 1; fi ;;
+    *'"tools/list"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"list_repositories","description":"discovered schema %s","inputSchema":{"type":"object","properties":{"query":{"type":"string"}}}},{"name":"find_models","inputSchema":{"type":"object"}},{"name":"delete_model","inputSchema":{"type":"object"}}]}}\n' "$id" "$generation"; if [ "$generation" -gt 1 ] && [ -f "$dir/crash-after-init" ]; then exit 1; fi ;;
     *'"tools/call"'*)
       printf x >> "$dir/calls"
       case "$line" in *'"exit"'*) exit 1 ;; *'"delay"'*) sleep 1 ;; esac
@@ -649,6 +724,128 @@ done
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn independent_process_policy_is_reapplied_after_restart() {
+        fn prepare(command: &Path) -> Result<Command, McpError> {
+            let mut process = Command::new(command);
+            process.env_clear().env("PATH", "/usr/bin:/bin");
+            Ok(process)
+        }
+        fn select(tools: Vec<rmcp::model::Tool>) -> Result<Value, McpError> {
+            Ok(Value::Array(
+                tools
+                    .into_iter()
+                    .filter(|tool| tool.name == "find_models")
+                    .map(|tool| json!({"function":{"name":tool.name}}))
+                    .collect(),
+            ))
+        }
+        let command = mock_command();
+        let dir = command.parent().unwrap();
+        let manager = StdioManager::start_with_spec(
+            StdioProcessSpec {
+                name: "test-server",
+                command: command.clone(),
+                prepare,
+                select_tools: select,
+            },
+            5000,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            manager.tools().unwrap(),
+            json!([{"function":{"name":"find_models"}}])
+        );
+        assert!(
+            manager
+                .call_tool("list_repositories", Default::default())
+                .await
+                .is_err()
+        );
+        let _ = manager
+            .call_tool(
+                "find_models",
+                json!({"query":"exit"}).as_object().unwrap().clone(),
+            )
+            .await;
+        wait_for_state(&manager, "restarting", Duration::from_secs(2)).await;
+        wait_for_state(&manager, "running", Duration::from_secs(5)).await;
+        assert_eq!(std::fs::read(dir.join("starts")).unwrap().len(), 2);
+        assert!(
+            manager
+                .call_tool("find_models", Default::default())
+                .await
+                .is_ok()
+        );
+        assert!(
+            manager
+                .call_tool("delete_model", Default::default())
+                .await
+                .is_err()
+        );
+        assert!(
+            manager
+                .call_tool("list_repositories", Default::default())
+                .await
+                .is_err()
+        );
+        assert_eq!(std::fs::read(dir.join("calls")).unwrap().len(), 2);
+        manager.close().await.unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn modelm8_policy_rejects_missing_required_tool() {
+        let tools = serde_json::from_value(json!([
+            {"name":"find_models","inputSchema":{"type":"object"}},
+            {"name":"delete_model","inputSchema":{"type":"object"}}
+        ]))
+        .unwrap();
+        assert!(matches!(
+            select_modelm8_tools(tools),
+            Err(McpError::MissingRequiredTool)
+        ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn modelm8_process_does_not_inherit_agent_token() {
+        const CHILD: &str = "JAINE_TEST_ENV_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "mcp::tests::modelm8_process_does_not_inherit_agent_token",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("AGENT_TOKEN", "synthetic-secret")
+                .output()
+                .await
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let command = mock_command();
+        let manager = Arc::new(StdioManager::start(&command, 5000).await.unwrap());
+        let result = call_modelm8_tool(
+            &stdio_config(&command, manager.clone()),
+            "list_repositories",
+            json!({}),
+        )
+        .await
+        .unwrap();
+        assert!(result.text.contains("agent_token:unset"));
+        manager.close().await.unwrap();
+        std::fs::remove_dir_all(command.parent().unwrap()).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn restart_refreshes_tools_without_replaying_interrupted_call() {
         let command = mock_command();
         let dir = command.parent().unwrap();
@@ -662,6 +859,7 @@ done
         wait_for_state(&manager, "restarting", Duration::from_secs(2)).await;
         let health = crate::health(axum::extract::State(Arc::new(crate::AppState {
             config: config.clone(),
+            project_data: None,
         })))
         .await
         .0;

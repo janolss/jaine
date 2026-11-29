@@ -1,10 +1,12 @@
 mod chat;
 mod compatibility;
 mod config;
+mod doctor;
 mod grounded;
 mod mcp;
 mod ollama;
 mod paths;
+mod projects;
 mod provider;
 mod session_disk;
 mod sessions;
@@ -18,7 +20,7 @@ use crate::provider::LlmProvider;
 use axum::{
     Router,
     extract::{DefaultBodyLimit, State},
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Json, Response},
     routing::{get, post},
 };
@@ -30,6 +32,7 @@ use tower_http::cors::CorsLayer;
 #[derive(Clone)]
 struct AppState {
     config: config::Config,
+    project_data: Option<std::path::PathBuf>,
 }
 
 fn auth_ok(header: Option<&str>, token: &str) -> bool {
@@ -70,6 +73,46 @@ async fn health(State(state): State<Arc<AppState>>) -> Json<Value> {
         "modelm8Process": process,
         "ollama": ollama,
     }))
+}
+
+async fn providers_handler(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let auth = headers.get("authorization").and_then(|v| v.to_str().ok());
+    if !auth_ok(auth, &state.config.agent_token) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(json!({ "error": "Unauthorized" })),
+        )
+            .into_response();
+    }
+
+    let models = if state.config.use_llm {
+        Some(provider::ollama_overview(&state.config).await)
+    } else {
+        None
+    };
+    let (status, models, present) = match models {
+        Some(Ok(models)) => {
+            let present = models.contains(&state.config.ollama_model);
+            ("reachable", Some(models), Some(present))
+        }
+        Some(Err(_)) => ("unavailable", None, None),
+        None => ("not_checked", None, None),
+    };
+    (
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(json!({
+            "providers": [{
+                "id": "ollama",
+                "enabled": state.config.use_llm,
+                "configuredModel": state.config.ollama_model,
+                "status": status,
+                "models": models,
+                "configuredModelPresent": present,
+            }]
+        })),
+    )
+        .into_response()
 }
 
 async fn chat_handler(
@@ -162,6 +205,10 @@ struct SelectModelRequest {
     model: String,
 }
 
+fn model_selection_response(status: StatusCode, body: Value) -> Response {
+    (status, [(header::CACHE_CONTROL, "no-store")], Json(body)).into_response()
+}
+
 async fn select_model(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -171,73 +218,77 @@ async fn select_model(
         headers.get("authorization").and_then(|v| v.to_str().ok()),
         &state.config.agent_token,
     ) {
-        return (
+        return model_selection_response(
             StatusCode::UNAUTHORIZED,
-            Json(json!({"error": "Unauthorized"})),
-        )
-            .into_response();
+            json!({"error": "Unauthorized"}),
+        );
     }
     let request: SelectModelRequest = match serde_json::from_slice(&body) {
         Ok(request) => request,
         Err(_) => {
-            return (
+            return model_selection_response(
                 StatusCode::BAD_REQUEST,
-                Json(json!({"error": "Invalid request"})),
-            )
-                .into_response();
+                json!({"error": "Invalid request"}),
+            );
         }
     };
     if request.session_id.is_empty() {
-        return (
+        return model_selection_response(
             StatusCode::BAD_REQUEST,
-            Json(json!({"error": "Invalid sessionId"})),
-        )
-            .into_response();
+            json!({"error": "Invalid sessionId"}),
+        );
     }
     let selection = sessions::ModelSelection {
         provider: request.provider,
         model: request.model,
     };
     if let Err(error) = selection.validate() {
-        return (StatusCode::BAD_REQUEST, Json(json!({"error": error}))).into_response();
+        return model_selection_response(StatusCode::BAD_REQUEST, json!({"error": error}));
     }
-    let models = match provider::ollama(&state.config) {
-        Ok(client) => client.list_models().await,
-        Err(error) => Err(error),
-    };
+    let models = provider::ollama_overview(&state.config).await;
     match models {
         Ok(models) if !models.contains(&selection.model) => {
-            return (
+            return model_selection_response(
                 StatusCode::BAD_REQUEST,
-                Json(json!({"error": "Ollama model not available"})),
-            )
-                .into_response();
+                json!({"error": "Ollama model not available"}),
+            );
         }
-        Err(error) => {
-            return (
+        Err(_) => {
+            return model_selection_response(
                 StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({"error": error.to_string()})),
-            )
-                .into_response();
+                json!({"error": "Ollama model list unavailable"}),
+            );
         }
         _ => {}
     }
     if let Err(error) = sessions::set_model_selection(&request.session_id, selection.clone()) {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({"error": error})),
-        )
-            .into_response();
+        return model_selection_response(StatusCode::SERVICE_UNAVAILABLE, json!({"error": error}));
     }
-    Json(json!({"sessionId": request.session_id, "provider": selection.provider, "model": selection.model})).into_response()
+    model_selection_response(
+        StatusCode::OK,
+        json!({"sessionId": request.session_id, "provider": selection.provider, "model": selection.model}),
+    )
 }
 
 fn router(config: config::Config) -> Router {
-    let state = Arc::new(AppState { config });
+    router_with_project_data(config, paths::user_directories().data)
+}
+
+fn router_with_project_data(
+    config: config::Config,
+    project_data: Option<std::path::PathBuf>,
+) -> Router {
+    let state = Arc::new(AppState {
+        config,
+        project_data,
+    });
     Router::new()
         .route("/health", get(health))
+        .route("/v1/providers", get(providers_handler))
         .route("/v1/chat", post(chat_handler))
         .route("/v1/session/model", post(select_model))
+        .route("/v1/projects", post(projects::create).get(projects::list))
+        .route("/v1/projects/{id}", get(projects::get))
         .layer(DefaultBodyLimit::max(32 * 1024))
         .layer(CorsLayer::permissive())
         .with_state(state)
@@ -254,13 +305,18 @@ async fn main() {
                     std::process::exit(1);
                 }
             }
+            [arg] if arg == "doctor" => {
+                if !doctor::run() {
+                    std::process::exit(1);
+                }
+            }
             [arg] if arg == "--help" || arg == "-h" => {
                 println!(
-                    "Usage: jaine-agent [setup]\n\nWithout arguments, start the agent. Use setup to create user configuration."
+                    "Usage: jaine-agent [setup|doctor]\n\nWithout arguments, start the agent. Use setup to create user configuration or doctor for offline checks."
                 );
             }
             _ => {
-                eprintln!("Usage: jaine-agent [setup]");
+                eprintln!("Usage: jaine-agent [setup|doctor]");
                 std::process::exit(2);
             }
         }
@@ -271,9 +327,9 @@ async fn main() {
         std::process::exit(1);
     });
 
-    match std::env::var("JAINE_PERSIST_SESSIONS").as_deref() {
-        Err(std::env::VarError::NotPresent) | Ok("false") => {}
-        Ok("true") => {
+    match config::persist_sessions_enabled() {
+        Ok(false) => {}
+        Ok(true) => {
             let data = paths::user_directories().data.unwrap_or_else(|| {
                 eprintln!("jaine-agent: session storage: OS data directory unavailable");
                 std::process::exit(1);
@@ -283,7 +339,7 @@ async fn main() {
                 std::process::exit(1);
             });
         }
-        _ => {
+        Err(()) => {
             eprintln!("jaine-agent: invalid JAINE_PERSIST_SESSIONS (expected true or false)");
             std::process::exit(1);
         }

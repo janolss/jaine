@@ -22,6 +22,10 @@ pub fn ollama(config: &Config) -> Result<impl LlmProvider<Error = OllamaError>, 
     OllamaClient::new(config)
 }
 
+pub async fn ollama_overview(config: &Config) -> Result<Vec<String>, OllamaError> {
+    OllamaClient::new(config)?.list_models_strict().await
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Message {
     pub role: String,

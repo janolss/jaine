@@ -30,6 +30,39 @@ impl OllamaClient {
             model: config.ollama_model.clone(),
         })
     }
+
+    async fn models_response(&self) -> Result<reqwest::Response, OllamaError> {
+        let response = self
+            .client
+            .get(format!("{}/api/tags", self.base_url))
+            .send()
+            .await?;
+        if !response.status().is_success() {
+            return Err(OllamaError::Response(format!(
+                "Ollama /api/tags HTTP {}",
+                response.status().as_u16()
+            )));
+        }
+        Ok(response)
+    }
+
+    pub async fn list_models_strict(&self) -> Result<Vec<String>, OllamaError> {
+        #[derive(Deserialize)]
+        struct Model {
+            name: String,
+        }
+        #[derive(Deserialize)]
+        struct Models {
+            models: Vec<Model>,
+        }
+        let body: Models = self.models_response().await?.json().await?;
+        if body.models.iter().any(|model| model.name.is_empty()) {
+            return Err(OllamaError::Response(
+                "Ollama /api/tags returned an empty model name".into(),
+            ));
+        }
+        Ok(body.models.into_iter().map(|model| model.name).collect())
+    }
 }
 
 impl LlmProvider for OllamaClient {
@@ -45,18 +78,7 @@ impl LlmProvider for OllamaClient {
             #[serde(default)]
             models: Vec<Model>,
         }
-        let response = self
-            .client
-            .get(format!("{}/api/tags", self.base_url))
-            .send()
-            .await?;
-        if !response.status().is_success() {
-            return Err(OllamaError::Response(format!(
-                "Ollama /api/tags HTTP {}",
-                response.status().as_u16()
-            )));
-        }
-        let body: Models = response.json().await?;
+        let body: Models = self.models_response().await?.json().await?;
         Ok(body
             .models
             .into_iter()

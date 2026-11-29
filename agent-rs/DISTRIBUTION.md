@@ -7,6 +7,9 @@ CI-distributionen innehåller inte pluginet. Ollama och autentiseringsuppgifter 
 Vid start av den medföljande modelM8 kontrollerar agenten manifestets plattform, STDIO-stöd
 och en av manifestets exakta JAIne-versioner. Manifestets testade JAIne-revisioner är
 spårbarhetsinformation och jämförs inte med agentens revision.
+Agentens och doctors kompatibilitetskontroll stöder även ett korrekt `linux-x64`-manifest
+på Linux x86_64, men detta är inte en Linux-distribution: låsfil, hämtning, paketering,
+integration och release är fortfarande begränsade till macOS ARM64.
 
 - `bin/jaine-agent` — agentens körbara fil
 - `bin/.env.example` — exempelkonfiguration
@@ -23,6 +26,8 @@ För manuell konfiguration är HTTP fortsatt standard. `MODELM8_TRANSPORT=bundle
 den medföljande processen, och `TWO_C8_BASE_URL`, `TWO_C8_API_KEY` och `AGENT_TOKEN`
 behöver anges. Agenten hittar launchern relativt sin egen körbara fil;
 `MODELM8_COMMAND` används inte i detta läge. Se `bin/.env.example`. Agenten
+förmedlar inställningarna till modelM8 `v2.0.0`, vars paketerade launcher inte
+läser arbetskatalogens `.env` själv. Agenten
 läser endast den första `.env` som finns: i arbetskatalogen, bredvid agentens körbara fil
 eller sist i `~/Library/Application Support/JAIne/Config/.env`. Filerna slås inte ihop.
 Miljövariabler har företräde. Setup varnar om en fil med högre prioritet finns, men
@@ -54,3 +59,13 @@ Katalogerna varierar med installation och version. Paketet installerar inte sjä
 Starta `bin/jaine-agent` efter konfigurationen. Hela katalogen kan flyttas utan att ändra
 konfigurationen för modelM8. Ollama och en lämplig modell krävs om inte
 `USE_LLM=false`. Detta är ett preliminärt paket, inte en komplett JAIne-installation.
+
+Kör `bin/jaine-agent doctor` från samma arbetskatalog och med samma miljö som vid start
+för lokal diagnostik. `FAIL` ger exitkod 1; varningar ensamma ger 0. Den kontrollerar
+konfiguration, launcher, manifest och Node-fil utan att skriva ut värden eller hemligheter.
+Den startar inga processer, kontaktar inga tjänster och verifierar inte autentisering,
+modell, kunskapspaket eller filintegritet. URL-kontrollen kräver HTTP(S) utan
+inloggningsuppgifter, query eller fragment och är striktare än vanlig start.
+Separata STDIO-launchers konfiguration och beroenden granskas inte.
+Doctor validerar även `JAINE_PERSIST_SESSIONS`, men öppnar eller ändrar inte lagret
+och kontrollerar inte dess behörigheter. Vid aktiverad lagring visas en varning.
