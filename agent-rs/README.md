@@ -42,7 +42,8 @@ projekt-API:et; äldre agenter ger fel i stället för en obegränsad fallback.
 Efter att projektkopplingen lästs kan användaren lista dess artefakter, 50 per
 sida och högst 5 000 per bläddring, och läsa den revision som listades.
 Projektkopplingen verifieras på nytt före varje hämtning; den kan ändå ändras
-mellan kontroll och hämtning. Innehållet visas separat, högst 4 096 UTF-8-byte,
+efter kontrollen och en extern ändring upptäcks först vid nästa hämtning.
+Innehållet visas separat, högst 4 096 UTF-8-byte,
 läggs inte till i chatten och kan inte ändras här. Sidorna är inte
 ögonblicksbilder. Försenade svar kastas vid byte av token eller repo. Delad
 agenttoken ger inte fleranvändarisolering. Att visa andra revisioner återstår.
