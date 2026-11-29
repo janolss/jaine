@@ -202,6 +202,18 @@ fn trim_content(text: &str) -> String {
 pub fn get_session_turns(id: &str) -> Result<Vec<ChatTurn>, String> {
     update(|s| s.map.get(id).map(|r| r.turns.clone()).unwrap_or_default())
 }
+
+pub fn read_session_turns(id: &str) -> Result<Option<Vec<ChatTurn>>, String> {
+    let guard = sessions();
+    if guard.failed {
+        return Err("session storage unavailable; restart required".into());
+    }
+    Ok(guard
+        .map
+        .get(id)
+        .filter(|rec| !expired(rec, Instant::now()))
+        .map(|rec| rec.turns.clone()))
+}
 pub fn get_model_selection(id: &str) -> Result<Option<ModelSelection>, String> {
     update(|s| s.map.get(id).and_then(|r| r.model_selection.clone()))
 }
@@ -484,12 +496,14 @@ mod tests {
             read_model_selection(id).unwrap().unwrap().unwrap().model,
             "selected"
         );
+        assert_eq!(read_session_turns(id).unwrap(), Some(vec![]));
         assert_eq!(*sessions().map.get(id).unwrap(), before);
         {
             let mut guard = sessions();
             guard.map.get_mut(id).unwrap().age_at_load = SESSION_TTL;
         }
         assert_eq!(read_model_selection(id).unwrap(), None);
+        assert_eq!(read_session_turns(id).unwrap(), None);
         assert!(sessions().map.contains_key(id));
         clear_session(id).unwrap();
     }

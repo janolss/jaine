@@ -161,6 +161,17 @@ historik/versionering eller radering, och ingen projektmotor eller
 
 ## Beständiga sessioner (tillval)
 
+`GET /v1/session/history?sessionId=<id>` returnerar den befintliga sessionens
+bevarade turer i ordning som `{"sessionId":"...","turns":[{"role":"user",
+"content":"..."}]}`; rollerna är `user` och `assistant`. Anropet kräver agenttoken,
+returnerar `Cache-Control: no-store` och skapar eller förlänger inte en session.
+En saknad eller förfallen session ger `404`, ogiltig fråga `400` och otillgänglig
+lagring `503`. Historiken är begränsad till de senaste 16 turerna och långa turer
+kan vara avkortade. Den är en ögonblicksbild och kan innehålla en obesvarad
+användartur medan chatten pågår eller efter ett fel. Historiken innehåller inte
+verktygsmeddelanden. Alla klienter med den delade agenttoken kan läsa den; detta
+ger inte fleranvändarisolering.
+
 Sätt `JAINE_PERSIST_SESSIONS=true` i den valda `.env`-filen eller miljön och starta om
 agenten. Endast `true` eller `false` accepteras; standard är `false`. På Unix lagras
 sessioner i användardatakatalogens `sessions/sessions.json`, inte i installationen.

@@ -400,6 +400,20 @@ async fn project_api_survives_process_restart() {
     let (server, url) = start(true);
     let response = client
         .get(format!(
+            "{url}/v1/session/history?sessionId=synthetic-restart"
+        ))
+        .bearer_auth("test-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    assert_eq!(
+        response.json::<Value>().await.unwrap(),
+        json!({"sessionId":"synthetic-restart","turns":[{"role":"user","content":"synthetic"}]})
+    );
+    let response = client
+        .get(format!(
             "{url}/v1/session/project?sessionId=synthetic-restart"
         ))
         .bearer_auth("test-token")
@@ -2315,6 +2329,65 @@ async fn read_selection(
         .unwrap();
     assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
     (response.status(), response.json().await.unwrap())
+}
+
+#[tokio::test]
+async fn session_history_requires_auth_and_reads_only_existing_turns() {
+    let state = Arc::new(Mutex::new(MockState::default()));
+    let (_mock, agent) = setup(state.clone(), 6).await;
+    let client = reqwest::Client::new();
+    let id = "history-encoded & value";
+    let endpoint = format!("{}/v1/session/history", agent.url);
+    let mut url = reqwest::Url::parse(&endpoint).unwrap();
+    url.query_pairs_mut().append_pair("sessionId", id);
+
+    for token in [None, Some("wrong")] {
+        let mut req = client.get(url.clone());
+        if let Some(token) = token {
+            req = req.bearer_auth(token);
+        }
+        let response = req.send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    }
+    for query in ["", "?sessionId=", "?sessionId=a&sessionId=b", "?extra=x"] {
+        let response = client
+            .get(format!("{endpoint}{query}"))
+            .bearer_auth("test-token")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    }
+    let response = client
+        .get(url.clone())
+        .bearer_auth("test-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    assert_eq!(crate::sessions::read_session_turns(id).unwrap(), None);
+    crate::sessions::append_session_turn(id, crate::sessions::TurnRole::User, "question").unwrap();
+    crate::sessions::append_session_turn(id, crate::sessions::TurnRole::Assistant, "answer")
+        .unwrap();
+    let response = client
+        .get(url)
+        .bearer_auth("test-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    assert_eq!(
+        response.json::<Value>().await.unwrap(),
+        json!({
+            "sessionId": id,
+            "turns": [{"role":"user","content":"question"},{"role":"assistant","content":"answer"}]
+        })
+    );
+    assert_eq!(state.lock().unwrap().tag_requests, 0);
+    crate::sessions::clear_session(id).unwrap();
 }
 
 #[tokio::test]

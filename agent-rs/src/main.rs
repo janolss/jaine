@@ -234,6 +234,57 @@ struct ReadModelRequest {
     session_id: String,
 }
 
+async fn read_session_history(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> Response {
+    if !auth_ok(
+        headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok()),
+        &state.config.agent_token,
+    ) {
+        return model_selection_response(
+            StatusCode::UNAUTHORIZED,
+            json!({"error": "Unauthorized"}),
+        );
+    }
+    let request = match Query::<ReadModelRequest>::try_from_uri(&uri) {
+        Ok(Query(request)) if !request.session_id.is_empty() => request,
+        _ => {
+            return model_selection_response(
+                StatusCode::BAD_REQUEST,
+                json!({"error": "Invalid sessionId"}),
+            );
+        }
+    };
+    match sessions::read_session_turns(&request.session_id) {
+        Ok(Some(turns)) => {
+            let turns: Vec<_> = turns
+                .into_iter()
+                .map(|turn| {
+                    let role = match turn.role {
+                        sessions::TurnRole::User => "user",
+                        sessions::TurnRole::Assistant => "assistant",
+                    };
+                    json!({"role": role, "content": turn.content})
+                })
+                .collect();
+            model_selection_response(
+                StatusCode::OK,
+                json!({"sessionId": request.session_id, "turns": turns}),
+            )
+        }
+        Ok(None) => {
+            model_selection_response(StatusCode::NOT_FOUND, json!({"error": "Session not found"}))
+        }
+        Err(error) => {
+            model_selection_response(StatusCode::SERVICE_UNAVAILABLE, json!({"error": error}))
+        }
+    }
+}
+
 async fn read_model(State(state): State<Arc<AppState>>, headers: HeaderMap, uri: Uri) -> Response {
     if !auth_ok(
         headers.get("authorization").and_then(|v| v.to_str().ok()),
@@ -526,6 +577,7 @@ fn router_with_project_data(
         .route("/v1/providers", get(providers_handler))
         .route("/v1/chat", post(chat_handler))
         .route("/v1/session/model", post(select_model).get(read_model))
+        .route("/v1/session/history", get(read_session_history))
         .route(
             "/v1/session/project",
             post(bind_session_project).get(read_session_project),
