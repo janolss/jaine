@@ -59,22 +59,34 @@ Lokalt fil-repo (`isRemote=false`): jar kan ligga i `ext-local/` och kopieras in
 
 Pluginet hämtar aktivt repos namn och UUID från 2c8, och stoppar förfrågan om inget giltigt repo är öppet. Vid repo- eller workspacebyte startas en ny chattsession och både tidigare chatttext och oskickat utkast rensas ur panelen. Upptäcks ett repobyte mot en tidigare sessions repo först vid sändning avbryts sändningen och utkastet behöver skrivas på nytt. Upptäckt av workspacebyte och repobyte före första sessionen förutsätter motsvarande 2c8-event. Knappen **Ny session** inom samma kontext behåller däremot utkastet. Försenade svar från den gamla kontexten visas inte, men en redan skickad begäran kan slutföras och tidigare historik kan finnas kvar i agentens lagring. `jaine.properties` / system properties `jaine.agent.*` används för agentadress och token, inte för repoval. modelM8 måste vara ansluten till en server där samma repo finns; aktivt workspace innebär inte nödvändigtvis att osparade ändringar syns i modelM8.
 
-Med **Sessionshistorik** kan ett känt sessions-ID läsas separat och endast visas,
-inte återöppnas eller användas för fortsatta meddelanden. Dialogen föreslår
-aktuell sessions ID så att den kan sparas manuellt. Agenten måste stödja
-`/v1/session/repository-history` och verifierar repobindningen före utlämning;
-äldre agenter och äldre sessioner utan verifierad bindning avvisas. Försenade
-svar kastas vid repo-/workspacebyte eller ändrad agentkonfiguration. En öppen
-historikdialog stängs och dess innehåll rensas vid kontextbyte eller när panelen
-stängs. Agentadress, token och tysta repobyten kontrolleras även var 100:e ms
-medan dialogen är öppen; ändringar som återställs mellan kontrollerna kan inte
-upptäckas eftersom system properties saknar ändringshändelser. Historiken är en ögonblicksbild av
-högst 16 sparade turer med eventuellt avkortad text och kan förfalla. Samma
-adress och token bevisar inte samma agent eller lagring. Gemensam token ger
-ingen användarisolering och det äldre historik-API:et saknar repokontroll.
+Med **Sessionshistorik** listas det aktiva repots kanoniska sessions-UUID från
+agentens autentiserade `/v1/session/repository-sessions`, upp till 100 per sida
+och 5 000 per bläddring. Välj ett ID för separat läsning: ingen session
+återöppnas och inga turer läggs till i chatten. Listan omfattar inte obundna
+äldre sessioner eller icke-kanoniska ID. Det går också att ange ID manuellt;
+aktuell sessions ID föreslås. Om första listan ger 404 meddelas att agenten
+saknar upptäckt och manuell inmatning erbjuds. Andra fel, även senare sidors
+404, visas som fel utan råa servermeddelanden. Historiken hämtas alltid via
+`/v1/session/repository-history`, som kontrollerar repobindningen; äldre
+agenter utan detta API och äldre obundna sessioner avvisas, även med manuellt
+ID. Det oskyddade äldre historik-API:et används inte som fallback.
+
+Listans sidor är inte en gemensam ögonblicksbild; sessioner kan tillkomma,
+förfalla eller ändras mellan anrop och ett val kan därför misslyckas vid
+historikläsning. Starta om bläddringen för en ny genomgång. List- och
+historiksvar begränsas till 128 KiB respektive 1 MiB; historiken innehåller
+högst 16 sparade turer med eventuellt avkortad text. Försenade svar kastas vid
+repo-/workspacebyte eller ändrad agentkonfiguration. Öppna list-, inmatnings-
+och historikdialoger stängs och rensas vid kontextbyte eller panelens dispose.
+Agentadress, token och tysta repobyten kontrolleras även var 100:e ms på
+Swing-tråden medan dialogen är öppen; ändringar som återställs mellan
+kontrollerna kan missas, en blockerad Swing-tråd fördröjer stängningen och
+workspacebyten kräver händelser från värden. Samma adress och token bevisar
+inte samma agent eller lagring, och stabila repo-UUID förutsätts. Delad token
+och UUID ger ingen fleranvändarisolering: alla med token kan lista andra repon.
 Endast syntetiska tester är gjorda, inte verklig Modeling Tool-installation.
-Full återöppning, upptäckt av gamla sessioner och säker identifiering av
-agent/lagring behöver separat design; återöppna inte automatiskt utifrån ID.
+Full återöppning, äldre sessioner och säker identifiering av agent/lagring
+behöver separat design; återöppna inte automatiskt utifrån ID.
 Uppföljning: [issue #40](https://github.com/janolss/jaine/issues/40).
 
 Efter första chattmeddelandet visar pluginet agentens faktiska sessionsmodell. Med **Välj modell** kan en tillgänglig Ollama-modell väljas för den aktuella sessionen; listan och valet hämtas via agentens autentiserade API, inte direkt från Ollama. Inget modellval görs automatiskt och ingen session skapas av modellväljaren. Vid inaktiv eller otillgänglig provider kan inget val göras. Vid avvisat val eller osäker utgång läses sessionen på nytt; om läsningen misslyckas visas modellen som okänd. Ny session, repo- eller workspacebyte återställer visningen. Modellvalet kräver en agent med `/v1/providers` och GET/POST `/v1/session/model`.

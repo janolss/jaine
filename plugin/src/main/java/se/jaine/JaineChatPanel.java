@@ -62,6 +62,7 @@ public final class JaineChatPanel extends JPanel {
   private AgentClient.ProjectCreation pendingCreation;
   private boolean pendingUncertain;
   interface HistoryDialog {
+    default Object choosePage(JPanel panel, String message, Object[] options) { return ManualSession.INSTANCE; }
     String choose(JPanel panel, String current);
     void show(JPanel panel, String text);
     void close();
@@ -69,17 +70,40 @@ public final class JaineChatPanel extends JPanel {
   HistoryDialog historyDialog = new HistoryDialog() {
     private JDialog dialog;
     private JTextArea area;
+    private JOptionPane pane;
+    public Object choosePage(JPanel panel, String message, Object[] options) {
+      pane = new JOptionPane(message, JOptionPane.PLAIN_MESSAGE, JOptionPane.OK_CANCEL_OPTION);
+      pane.setWantsInput(true);
+      pane.setSelectionValues(options);
+      pane.setInitialSelectionValue(options[0]);
+      return input(panel);
+    }
     public String choose(JPanel panel, String current) {
-      return (String) JOptionPane.showInputDialog(panel,
+      pane = new JOptionPane(
           "Ange sessions-ID. Historiken visas endast för aktuellt repo och återöppnar inte sessionen.\n"
-              + "Spara aktuellt ID om du vill läsa det senare:", "Sessionshistorik",
-          JOptionPane.PLAIN_MESSAGE, null, null, current);
+              + "Äldre obundna sessioner kan inte verifieras.", JOptionPane.PLAIN_MESSAGE,
+          JOptionPane.OK_CANCEL_OPTION);
+      pane.setWantsInput(true);
+      pane.setInitialSelectionValue(current);
+      Object value = input(panel);
+      return value instanceof String ? (String) value : null;
+    }
+    private Object input(JPanel panel) {
+      JOptionPane currentPane = pane;
+      dialog = pane.createDialog(panel, "Sessionshistorik");
+      try {
+        dialog.setVisible(true);
+        Object value = currentPane.getInputValue();
+        return value == JOptionPane.UNINITIALIZED_VALUE ? null : value;
+      } finally {
+        close();
+      }
     }
     public void show(JPanel panel, String text) {
       area = new JTextArea(text, 20, 60);
       area.setEditable(false);
       area.setCaretPosition(0);
-      JOptionPane pane = new JOptionPane(new JScrollPane(area), JOptionPane.PLAIN_MESSAGE);
+      pane = new JOptionPane(new JScrollPane(area), JOptionPane.PLAIN_MESSAGE);
       dialog = pane.createDialog(panel, "Sessionshistorik (endast läsning)");
       try {
         dialog.setVisible(true);
@@ -89,10 +113,24 @@ public final class JaineChatPanel extends JPanel {
     }
     public void close() {
       if (area != null) { area.setText(""); area = null; }
+      if (pane != null) {
+        pane.setInputValue(JOptionPane.UNINITIALIZED_VALUE);
+        pane.setSelectionValues(null);
+        pane.setMessage(null);
+        pane = null;
+      }
       if (dialog != null) { dialog.dispose(); dialog = null; }
     }
   };
   private boolean historyDialogOpen;
+  enum ManualSession {
+    INSTANCE;
+    @Override public String toString() { return "Ange sessions-ID manuellt…"; }
+  }
+  private enum NextSessionPage {
+    INSTANCE;
+    @Override public String toString() { return "Nästa sida…"; }
+  }
 
   public JaineChatPanel(MTStore store) {
     this(store, (panel, models, initial) -> JOptionPane.showInputDialog(panel,
@@ -562,10 +600,62 @@ public final class JaineChatPanel extends JPanel {
       busy.set(false); return;
     }
     setBusyUi(true);
-    String sid = historyDialog.choose(this, sessionId);
-    if (!sameHistoryContext(generation, repo, target) || sid == null || sid.isBlank()) {
+    browseSessionPage(generation, repo, target, null, 0);
+  }
+
+  private void browseSessionPage(long generation, RepositoryContext repo, AgentClient.AgentTarget target,
+      String after, int count) {
+    String repositoryId = UUID.fromString(repo.id()).toString();
+    CompletableFuture.supplyAsync(() -> {
+      try { return client.repositorySessions(target, repositoryId, after); }
+      catch (Exception ex) { throw new java.util.concurrent.CompletionException(ex); }
+    }).whenComplete((page, error) -> SwingUtilities.invokeLater(() -> {
+      if (disposed) return;
+      applyPendingContextChange();
+      if (!sameHistoryContext(generation, repo, target)) { finishOperation(); return; }
+      if (error != null) {
+        Throwable cause = error.getCause();
+        int code = cause instanceof AgentClient.ApiException api ? api.status() : 0;
+        if (after == null && code == 404) {
+          appendSystem("Agenten saknar sessionsupptäckt. Ange ID manuellt; verifierad historik kräver ett nyare historik-API.");
+          chooseManualHistory(generation, repo, target);
+        } else {
+          appendSystem("Kunde inte lista sessioner" + apiStatus(code) + ". Kontrollera agent och lagring.");
+          finishOperation();
+        }
+        return;
+      }
+      int total = count + page.sessionIds().size();
+      java.util.List<Object> choices = new java.util.ArrayList<>(page.sessionIds());
+      if (page.nextCursor() != null && total < 5000) choices.add(NextSessionPage.INSTANCE);
+      choices.add(ManualSession.INSTANCE);
+      String message = (page.sessionIds().isEmpty() ? "Inga sessioner på denna sida."
+          : "Välj en session för aktuellt repo (endast läsning):")
+          + (page.nextCursor() != null && total >= 5000
+              ? "\nVisningsgränsen 5 000 sessioner har nåtts." : "");
+      Object selected = withHistoryDialog(generation, repo, target,
+          () -> historyDialog.choosePage(this, message, choices.toArray()));
+      if (!sameHistoryContext(generation, repo, target)) { finishOperation(); return; }
+      if (selected == ManualSession.INSTANCE) { chooseManualHistory(generation, repo, target); return; }
+      if (selected == NextSessionPage.INSTANCE && page.nextCursor() != null && total < 5000) {
+        browseSessionPage(generation, repo, target, page.nextCursor(), total); return;
+      }
+      if (selected instanceof String sid && page.sessionIds().contains(sid)) {
+        readHistory(generation, repo, target, sid); return;
+      }
+      finishOperation();
+    }));
+  }
+
+  private void chooseManualHistory(long generation, RepositoryContext repo, AgentClient.AgentTarget target) {
+    String sid = withHistoryDialog(generation, repo, target, () -> historyDialog.choose(this, sessionId));
+    if (sid == null || sid.isBlank() || !sameHistoryContext(generation, repo, target)) {
       finishOperation(); return;
     }
+    readHistory(generation, repo, target, sid);
+  }
+
+  private void readHistory(long generation, RepositoryContext repo, AgentClient.AgentTarget target, String sid) {
     String repositoryId = UUID.fromString(repo.id()).toString();
     CompletableFuture.supplyAsync(() -> {
       try {
@@ -597,13 +687,20 @@ public final class JaineChatPanel extends JPanel {
   }
 
   private void showHistory(long generation, RepositoryContext repo, AgentClient.AgentTarget target, String text) {
+    withHistoryDialog(generation, repo, target, () -> { historyDialog.show(this, text); return null; });
+  }
+
+  private <T> T withHistoryDialog(long generation, RepositoryContext repo, AgentClient.AgentTarget target,
+      java.util.function.Supplier<T> action) {
     historyDialogOpen = true;
     Timer guard = new Timer(100, e -> {
       if (!sameHistoryContext(generation, repo, target)) closeHistoryDialog();
     });
     guard.start();
     try {
-      if (sameHistoryContext(generation, repo, target)) historyDialog.show(this, text);
+      if (!sameHistoryContext(generation, repo, target)) return null;
+      T result = action.get();
+      return historyDialogOpen && sameHistoryContext(generation, repo, target) ? result : null;
     } finally {
       guard.stop();
       closeHistoryDialog();
