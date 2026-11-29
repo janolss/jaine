@@ -176,9 +176,29 @@ projektskapande är fortfarande separat och kopplar inte projektet till chatten.
 Sessionshistorik kan listas för det angivna repot, 100 sessioner per sida och
 högst 5 000 per bläddring, eller hämtas med ett manuellt sessions-ID. Agenten
 kontrollerar repobindningen; äldre obundna sessioner kan inte läsas. Historiken
-visas separat och återöppnar inte sessionen eller lägger till turer i chatten.
-Listan är inte en ögonblicksbild, och försenade svar kastas vid byte av token
-eller repo. Delad agenttoken ger inte fleranvändarisolering.
+hämtas först när användaren väljer **Visa historik**. Därefter hämtar **Nästa
+historiksida** uttryckligen en sida i taget, äldst först, högst 16 turer per sida
+och 256 totalt. Utökad lagring kräver det separata serveropt-inet nedan; annars
+finns högst de senaste 16 turerna. Historiken visas separat, återöppnar inte
+sessionen och läggs inte till i chatten eller skickas automatiskt till modellen.
+
+Varje sida kontrolleras mot valt sessions-ID och repo. Markören måste ha giltig
+generation och framåtgående position; ogiltiga svar avvisas helt. Om den nya
+sidändpunkten ger `404` på första sidan försöker webben den äldre
+**repoverifierade** historikändpunkten, som visar högst 16 turer. En sådan `404`
+kan också betyda saknad eller förfallen session; om även den äldre läsningen
+misslyckas visas felet. Andra fel eller senare sidors `404` ger ingen fallback.
+Det äldre historik-API:et utan repokontroll används aldrig. Felaktig eller
+föråldrad markör och förfall kräver ny uttrycklig läsning.
+
+Sidorna och sessionslistan är inte gemensamma ögonblicksbilder: turer kan
+tillkomma mellan sidorna, och efter sista sidan kan nya turer missas. En session
+kan förfalla eller ersättas; starta om läsningen för en ny genomgång. Svaret
+begränsas till 1 MiB per sida, varje tur till 6 000 UTF-16-enheter plus eventuell
+avkortningsmarkör. Byte av token, repo, aktiv session eller historikval rensar
+visningen och försenade svar avvisas. Skyddet bygger på webbläsarens händelser;
+en agent eller lagring som byts bakom samma adress och token kan inte verifieras.
+Delad agenttoken ger inte fleranvändarisolering.
 
 Funktionen är ännu inte full pluginparitet: interaktiv Copilot-inloggning saknas.
 Inga modelländringar tillåts utöver agentens befintliga verktygspolicy.
@@ -681,7 +701,8 @@ klartextlagring och säkerhetskopior. Överväg lokal policy innan tillvalet akt
 
 Med tillvalet sparas högst 256 turer per session. Modellkontexten
 och de äldre historik-API:erna är fortfarande begränsade till de senaste 16;
-det nya sid-API:et krävs för äldre turer och klienterna använder det ännu inte.
+det nya sid-API:et krävs för äldre turer. Webbgränssnittet stöder det; pluginet
+visar fortfarande bara de senaste 16.
 Turer över 6 000 UTF-16-enheter avkortas fortfarande. När det inte finns plats
 för två turer avvisas en ny chatt med fel innan modell eller verktyg anropas;
 för samtidiga chattar reserveras utrymme konservativt. Den globala gränsen på

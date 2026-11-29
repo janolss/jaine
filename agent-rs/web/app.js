@@ -80,6 +80,7 @@
   const sessions = document.getElementById("sessions");
   const moreSessions = document.getElementById("more-sessions");
   const viewHistory = document.getElementById("view-history");
+  const moreHistory = document.getElementById("more-history");
   const historyId = document.getElementById("history-id");
   const historyStatus = document.getElementById("history-status");
   const history = document.getElementById("history");
@@ -91,6 +92,9 @@
   let sessionReady = false;
   let availableSessions = new Set();
   let sessionCursor = null;
+  let historyRead = null;
+  let historyController = null;
+  let historySelection = 0;
   let copilot = false;
   let sessionPat = null;
   let copilotPatSession = false;
@@ -179,6 +183,8 @@
     moreSessions.disabled = Boolean(pending) || sessionCursor === null || availableSessions.size >= 5000;
     viewHistory.disabled = Boolean(pending) || !token.value || !uuid.test(repository.value) ||
       (availableSessions.size === 0 && !historyId.value.trim());
+    moreHistory.disabled = Boolean(pending) || !historyRead || historyRead.cursor === null ||
+      historyRead.count >= 256;
   }
 
   function reset() {
@@ -226,7 +232,7 @@
     sessionCursor = null;
     sessions.replaceChildren();
     historyId.value = "";
-    history.replaceChildren();
+    clearHistory();
     historyStatus.textContent = "";
     conversation.replaceChildren();
     message.value = "";
@@ -241,6 +247,14 @@
     const item = document.createElement("p");
     item.textContent = `${label}: ${content}`;
     conversation.appendChild(item);
+  }
+
+  function clearHistory() {
+    historySelection += 1;
+    if (historyController) historyController.abort();
+    historyController = null;
+    historyRead = null;
+    history.replaceChildren();
   }
 
   async function readJson(response, limit = 1024 * 1024) {
@@ -1687,7 +1701,7 @@
       availableSessions = new Set();
       sessionCursor = null;
       sessions.replaceChildren();
-      history.replaceChildren();
+      clearHistory();
     }
     controls();
     historyStatus.textContent = "Hämtar sessioner …";
@@ -1737,13 +1751,123 @@
     }
   }
   loadSessions.addEventListener("click", () => loadSessionPage(null));
-  historyId.addEventListener("input", controls);
+  function changeHistorySelection() {
+    const oldController = historyController;
+    clearHistory();
+    if (oldController && pending === oldController) pending = null;
+    historyStatus.textContent = "";
+    controls();
+  }
+  historyId.addEventListener("input", changeHistorySelection);
+  sessions.addEventListener("change", changeHistorySelection);
   moreSessions.addEventListener("click", () => {
     if (sessionCursor !== null && availableSessions.size < 5000) return loadSessionPage(sessionCursor);
   });
-  viewHistory.addEventListener("click", async () => {
+  function selectedHistoryId() {
+    return historyId.value.trim() || sessions.value;
+  }
+  function sameHistoryContext(read) {
+    return read.selection === historySelection && read.generation === generation &&
+      read.token === token.value && read.repository === repository.value &&
+      read.activeSession === session && read.id === selectedHistoryId();
+  }
+  function historyTurnsValid(turns) {
+    return Array.isArray(turns) && turns.length <= 16 &&
+      turns.every(turn => turn && ["user", "assistant"].includes(turn.role) &&
+        typeof turn.content === "string" &&
+        turn.content.replace(/\n…\[truncated\]$/, "").length <= 6000);
+  }
+  async function loadHistoryPage(read, after) {
+    if (pending) return;
+    if (!sameHistoryContext(read)) {
+      clearHistory();
+      historyStatus.textContent = "";
+      controls();
+      return;
+    }
+    const controller = new AbortController();
+    pending = controller;
+    historyController = controller;
+    controls();
+    historyStatus.textContent = "Hämtar historik …";
+    const current = () => sameHistoryContext(read) && pending === controller &&
+      historyController === controller;
+    try {
+      const query = `sessionId=${encodeURIComponent(read.id)}&repositoryId=${encodeURIComponent(read.repo)}`;
+      const pageQuery = query + (after === null ? "" : `&after=${encodeURIComponent(after)}`);
+      let response = await api(`/v1/session/repository-history-pages?${pageQuery}`, { signal: controller.signal });
+      if (!current()) return;
+      let legacy = false;
+      if (after === null && response.status === 404) {
+        response = await api(`/v1/session/repository-history?${query}`, { signal: controller.signal });
+        if (!current()) return;
+        legacy = true;
+      }
+      if (!response.ok) {
+        if (!legacy && after !== null && (response.status === 400 || response.status === 404)) {
+          throw new Error("expired");
+        }
+        if (legacy && response.status === 404) throw new Error("missing");
+        throw new Error("unavailable");
+      }
+      const result = await readJson(response);
+      if (!current()) return;
+      if (!result || result.sessionId !== read.id || result.repositoryId !== read.repo ||
+          !historyTurnsValid(result.turns) || (after !== null && result.turns.length === 0)) {
+        throw new Error("invalid");
+      }
+      const end = read.count + result.turns.length;
+      if (end > 256) throw new Error("invalid");
+      let next = null;
+      if (!legacy) {
+        if (!("nextCursor" in result)) throw new Error("invalid");
+        next = result.nextCursor;
+        if (next !== null) {
+          if (typeof next !== "string") throw new Error("invalid");
+          const match = /^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}):([1-9][0-9]*)$/.exec(next);
+          if (!match || result.turns.length !== 16 || match[2] !== String(end) ||
+              (after !== null && match[1] !== after.split(":")[0])) throw new Error("invalid");
+        }
+      }
+      for (const turn of result.turns) {
+        const item = document.createElement("p");
+        item.textContent = `${turn.role === "user" ? "Du" : "JAIne"}: ${turn.content}`;
+        history.appendChild(item);
+      }
+      read.count = end;
+      read.cursor = next;
+      historyRead = read;
+      historyStatus.textContent = legacy
+        ? "Äldre historik-API: högst de senaste 16 turerna visas."
+        : end >= 256 && next !== null ? "Visningen är begränsad till 256 turer. Sidorna är inte en gemensam ögonblicksbild."
+        : end === 0 ? "Historiken är tom."
+        : "Sidorna är inte en gemensam ögonblicksbild; starta om läsningen för en ny genomgång.";
+    } catch (error) {
+      controller.abort();
+      if (current()) {
+        clearHistory();
+        historyStatus.textContent = error.message === "expired"
+          ? "Sessionen kan ha förfallit eller markören blivit ogiltig. Börja om historikläsningen."
+          : error.message === "missing"
+          ? "Sessionen saknas, har förfallit, tillhör ett annat repo eller agenten saknar repoverifierad historik."
+          : error.message === "invalid"
+          ? "Historiken kunde inte hämtas: ogiltig historiksida eller markör. Börja om."
+          : "Historiken kunde inte hämtas. Börja om historikläsningen.";
+      }
+    } finally {
+      if (pending === controller && historyController === controller && !sameHistoryContext(read)) {
+        clearHistory();
+        historyStatus.textContent = "";
+      }
+      if (historyController === controller) historyController = null;
+      if (pending === controller) {
+        pending = null;
+        controls();
+      }
+    }
+  }
+  viewHistory.addEventListener("click", () => {
     if (pending || !token.value || !uuid.test(repository.value)) return;
-    const generationAtStart = generation;
     const repo = repository.value.toLowerCase();
     const manual = historyId.value.trim();
     const selected = manual || sessions.value;
@@ -1752,38 +1876,14 @@
       historyStatus.textContent = "Ange eller välj ett giltigt sessions-ID.";
       return;
     }
-    const controller = new AbortController();
-    pending = controller;
-    history.replaceChildren();
-    controls();
-    historyStatus.textContent = "Hämtar historik …";
-    try {
-      const query = `sessionId=${encodeURIComponent(selected)}&repositoryId=${encodeURIComponent(repo)}`;
-      const response = await api(`/v1/session/repository-history?${query}`, { signal: controller.signal });
-      if (!response.ok) throw new Error("history lookup failed");
-      const result = await readJson(response);
-      if (generationAtStart !== generation) return;
-      if (result.sessionId !== selected || result.repositoryId !== repo ||
-          !Array.isArray(result.turns) || result.turns.length > 16 ||
-          result.turns.some(turn => !turn || !["user", "assistant"].includes(turn.role) ||
-            typeof turn.content !== "string" ||
-            turn.content.replace(/\n…\[truncated\]$/, "").length > 6000)) {
-        throw new Error("invalid history");
-      }
-      for (const turn of result.turns) {
-        const item = document.createElement("p");
-        item.textContent = `${turn.role === "user" ? "Du" : "JAIne"}: ${turn.content}`;
-        history.appendChild(item);
-      }
-      historyStatus.textContent = result.turns.length ? "" : "Historiken är tom.";
-    } catch {
-      controller.abort();
-      if (generationAtStart === generation) historyStatus.textContent = "Historiken kunde inte hämtas.";
-    } finally {
-      if (generationAtStart === generation) {
-        pending = null;
-        controls();
-      }
+    clearHistory();
+    const read = { id: selected, repo, repository: repository.value, token: token.value,
+      activeSession: session, generation, selection: historySelection, count: 0, cursor: null };
+    return loadHistoryPage(read, null);
+  });
+  moreHistory.addEventListener("click", () => {
+    if (historyRead && historyRead.cursor !== null && historyRead.count < 256) {
+      return loadHistoryPage(historyRead, historyRead.cursor);
     }
   });
   form.addEventListener("submit", async event => {
@@ -1817,6 +1917,8 @@
       return;
     }
     if (!session) {
+      clearHistory();
+      historyStatus.textContent = "";
       session = crypto.randomUUID();
       if (creation) {
         generation += 1;
