@@ -116,6 +116,100 @@ lämna processgruppen är omöjliga. Försöket verifierar inte riktig
 Copilot-autentisering, modellåtkomst, JAIne:s produktionsisolering eller
 säker överföring av verkliga modelM8-resultat till GitHub.
 
+## Provider-endpoint: syntetiskt enstegsprov
+
+SDK 2.0.4:s experimentella `session.provider.getEndpoint` beskrivs som en
+ögonblicksbild för direkta inferensanrop till sessionens provider
+(`src/generated/rpc.rs`, `SessionRpcProvider`). Ett anrop använder
+`sessionId`; den valfria `modelId` väljer modellens wireformat.
+Källan bevisar inte att CLI 1.0.117 stöder metoden eller att Copilot-konton
+får användas för direkta anrop.
+
+Wiretypen `ProviderEndpoint` (`src/generated/api_domain_models.rs`) omfattar:
+
+* `baseUrl` och obligatoriska `headers`; valfri `apiKey`.
+* `type`: `openai`, `azure`, `anthropic` eller experimentella `google`.
+* Valfri `transport`: `http` eller `websockets`; valfri `wireApi`:
+  `completions` eller `responses`. Okända varianter är möjliga.
+* Valfri `sessionToken`: `header`, `token`, eventuellt `model` och
+  `expiresAt`. Den beskrivs som kortlivad och roterande; klienten behöver
+  förnya via `getEndpoint`, även eventuellt efter 401/403
+  (`src/generated/api_domain_shared.rs`, `ProviderSessionToken`).
+
+Endpointen och samtliga fält ska behandlas som potentiella hemligheter.
+SDK-typen har bland annat `Debug` och serialisering; skriv inte ut, logga,
+snapshotta eller lagra hela objektet. Temporära/modellbundna uppgifter,
+rotation, sessionsbindning, oavsiktlig vidarebefordran, kontoåtkomst och
+Copilots villkor är **produktionsblockerare** tills de är separat granskade
+och verifierade. Källan säger inte att alla endpoints har en sådan token;
+den säger att token *kan* förekomma. Ingen verklig endpoint eller
+autentisering har hämtats eller verifierats här.
+
+`tests/provider_endpoint.rs` är en separat ignorerad fixture. Den isolerade,
+offlinebyggda körningen som rapporterades 2026-11-29 passerade kontrollerna
+för spärrad extern trafik och annan loopbackport, men stoppade efter 3,85 s
+med `BLOCKED: endpoint RPC unsupported or rejected`. Inga endpointuppgifter
+eller modellsteg verifierades. Den generiska feltexten fastställer inte om
+RPC:n saknas, avvisades eller misslyckades på annat sätt.
+
+En andra isolerad körning med sanerad felklassificering rapporterades ge
+`rpc-internal-error` (JSON-RPC `-32603`) efter 2,61 s. Ingen modellrunda
+utfördes. Även detta är en **blockerad verifieringsgrind**, inte bevis för
+felorsaken, för att metoden saknas eller för fungerande Copilot-åtkomst.
+
+Fixturen skapar en `Empty`-session med syntetisk lokal BYOK och anropar
+enbart `getEndpoint`, inte `session.send`. Svaret avvisas innan
+inferens om det innehåller API-nyckel, sessionstoken eller några headers,
+inte exakt motsvarar testets `http://127.0.0.1:<port>/v1`, eller inte uttryckligen
+har `openai`/`http`/`completions`. Kontrollera aldrig värdena genom att skriva
+ut dem. Den uppdaterade fixturen klassificerar RPC-fel med fasta kategorier
+från SDK:ns `ErrorKind` och kända JSON-RPC-felkoder, utan
+att skriva felinnehåll eller endpointfält. En kategori är inte i sig bevis
+för grundorsaken. Övriga avvikelser ger generiska `BLOCKED`-meddelanden.
+
+Först efter dessa kontroller skickar **värden**, inte CLI:n, exakt en
+syntetisk HTTP-request med verktygsschema till den redan bundna loopbackporten
+och kontrollerar ett strukturerat `tool_calls`-förslag och syntetiska
+argument. Anslutningen använder en hårdkodad loopbackadress och sökväg,
+ingen DNS, endpointheader, proxy eller redirect. Modellen får endast svara
+syntetiskt; fixturen exekverar inga verktyg och kräver en förfrågan, inga
+verktygshändelser och ingen händelseförlust. Ett lyckat prov skulle visa en
+hostägd **lokal BYOK**-modellrunda, inte att JAIne:s befintliga provider,
+verktygsloop, autentisering, Copilot/CAPI eller produktionsisolering fungerar.
+Det verifierar inte verktygsuppföljning, simultana sessioner eller rotation.
+
+Efter samordning: förbered hashverifierad CLI och lokal SDK-källa enligt
+avsnittet nedan, använd befintlig Cargo-target och bygg offline med ett jobb:
+
+```sh
+CARGO_BUILD_JOBS=1 cargo test --locked --offline --test provider_endpoint --no-run --message-format=json
+```
+
+Välj exakt `executable` för testmålet från Cargo-utdata och ange dess
+absoluta sökväg i `TEST_BIN`. Välj en ledig hög loopbackport i `TEST_PORT`
+(exempelvis `38765`). Kör från experimentkatalogen under ärvd nätverks- och
+filisolering som enbart tillåter just den porten:
+
+```sh
+TEST_PORT=38765
+ulimit -t 120
+ulimit -f 2097152
+env -i HOME="$PWD/sandbox-home" TMPDIR="$PWD/scratch" PATH=/usr/bin:/bin \
+  JAINE_PROBE_INHERITED_SANDBOX=1 JAINE_MODEL_PORT="$TEST_PORT" /usr/bin/sandbox-exec -p \
+  "(version 1)(allow default)(deny network*)(allow network-inbound (local ip \"localhost:$TEST_PORT\"))(allow network-outbound (remote ip \"localhost:$TEST_PORT\"))(deny file-read* (subpath \"/Users\"))(allow file-read-metadata)(allow file-read* (subpath \"$PWD\"))(allow file-read* (literal \"$TEST_BIN\"))(deny file-write*)(allow file-write* (subpath \"$PWD/scratch\"))(allow file-write* (subpath \"$PWD/sandbox-home\"))(allow file-write* (literal \"/dev/null\"))" \
+  "$TEST_BIN" --exact byok_endpoint_one_host_owned_step --ignored --nocapture
+```
+
+Testet har 60 sekunders yttre testtimeout, avgränsar request och svar till
+64 KiB och avbryter processgruppen samt raderar sin privata katalog vid
+avslut. Kontrollera efteråt kvarvarande barn och provfiler; drop-skydd är
+inte bevis mot processer som lämnar gruppen. Fixturen kräver uttryckliga
+sandboxavslag för ett externt anslutningsförsök och en annan loopbackport;
+den kontrollerar inte hela filprofilen. Om profilen inte fungerar, stoppa
+utan att köra CLI oskyddat. Saknad RPC, okänt format, annan endpoint eller
+uppgifter är en blockerare, inte ett godkänt prov eller en anledning att
+skicka dem vidare.
+
 ## Undersökning: ett modellsteg eller uttrycklig paus
 
 **Slutsats:** Det manuella provet visar att ett deklarerat externt
