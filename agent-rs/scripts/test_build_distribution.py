@@ -141,8 +141,9 @@ class BuildDistributionTests(unittest.TestCase):
             (agent / ".env.example").write_text("EXAMPLE=1\n")
             (agent / "DISTRIBUTION.md").write_text("test\n")
             archive_data = io.BytesIO()
+            lock_data = json.loads(fetch_modelm8.LOCK_PATH.read_text())
             manifest = {
-                "name": "modelM8", "version": "2.0.0", "build": "v2.0.0",
+                "name": "modelM8", "version": lock_data["version"], "build": lock_data["releaseTag"],
                 "target": "linux-x64", "mcp": {"transports": ["stdio"]},
                 "compatibility": {"jaine": "=" + fetch_modelm8.agent_version(), "jaineRevision": "a" * 40},
             }
@@ -155,9 +156,9 @@ class BuildDistributionTests(unittest.TestCase):
                     entry.size, entry.mode = len(data), mode
                     archive.addfile(entry, io.BytesIO(data))
             data = archive_data.getvalue()
-            lock_data = json.loads(fetch_modelm8.LOCK_PATH.read_text())
             lock_data["platforms"]["linux-x64"] = {
-                "asset": "modelm8-2.0.0-linux-x64.tar.gz", "sha256": hashlib.sha256(data).hexdigest()}
+                "asset": "modelm8-{}-linux-x64.tar.gz".format(lock_data["version"]),
+                "sha256": hashlib.sha256(data).hexdigest()}
             lock = root / "lock.json"
             lock.write_text(json.dumps(lock_data))
             binary = agent / "target/x86_64-unknown-linux-gnu/release/jaine-agent"

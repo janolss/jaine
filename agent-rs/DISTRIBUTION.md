@@ -8,8 +8,8 @@ Vid start av den medföljande modelM8 kontrollerar agenten manifestets plattform
 och en av manifestets exakta JAIne-versioner. Manifestets testade JAIne-revisioner är
 spårbarhetsinformation och jämförs inte med agentens revision.
 Agentens och doctors kompatibilitetskontroll stöder även ett korrekt `linux-x64`-manifest
-på Linux x86_64. ModelM8 `v2.0.0` har inget släppt Linux-paket: Linux-hämtning och
-distribution kräver ett verifierat lås, och releaseflödet är fortfarande endast macOS.
+på Linux x86_64. ModelM8 `v2.0.1` har ett Linux-paket, men Linux-hämtning och
+distribution kräver ett verifierat lås som ännu inte ingår. Releaseflödet är endast macOS.
 
 - `bin/jaine-agent` — agentens körbara fil
 - `bin/.env.example` — exempelkonfiguration
@@ -26,7 +26,7 @@ För manuell konfiguration är HTTP fortsatt standard. `MODELM8_TRANSPORT=bundle
 den medföljande processen, och `TWO_C8_BASE_URL`, `TWO_C8_API_KEY` och `AGENT_TOKEN`
 behöver anges. Agenten hittar launchern relativt sin egen körbara fil;
 `MODELM8_COMMAND` används inte i detta läge. Se `bin/.env.example`. Agenten
-förmedlar inställningarna till modelM8 `v2.0.0`, vars paketerade launcher inte
+förmedlar inställningarna till modelM8 `v2.0.1`, vars paketerade launcher inte
 läser arbetskatalogens `.env` själv. Agenten
 läser endast den första `.env` som finns: i arbetskatalogen, bredvid agentens körbara fil
 eller sist i användarens konfigurationskatalog. På macOS är den
