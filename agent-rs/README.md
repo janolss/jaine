@@ -146,6 +146,28 @@ för antalet artefakter: tidsåtgång, minne och låstid ökar med antalet, så
 funktionen är avsedd för små lokala projekt. Revisionen kan ändras efter svaret;
 PUT kontrollerar alltid revisionen på nytt.
 
+`GET /v1/projects/<uuid>/artifact-pages?limit=50&after=<namn>` är ett separat,
+autentiserat sid-API; det äldre list-API:ets svar och beteende är oförändrade.
+Svaret är `{"artifacts":[{"name":"state","revision":"<uuid>"}],"next_cursor":null}`.
+`limit` är 1–100 (standard 50). Utelämna `after` för första sidan och använd
+därefter `next_cursor` som `after`; null betyder slut. Markören är det sista
+namnet, inte en hemlighet eller ett ögonblicksbild-ID: alla giltiga artefaktnamn
+kan användas, även om namnet saknas eller kommer från ett annat projekt.
+Ogiltiga parametrar ger 400, saknat projekt 404, lagringsfel 503. Agenttoken
+krävs och svaret cachas inte.
+
+Varje sida är sorterad i ASCII-ordning och läses under projektlåset. Den lagrar
+ett antal namn proportionellt mot `limit` och kontrollerar aktuellt huvud för returnerade namn;
+ogiltiga katalognamn avvisas även utanför sidan, men korrupta huvuden utanför
+sidan upptäcks först när de läses. Varje sida söker igenom hela katalogen under
+låset; tidsåtgång och låstid ökar därför med antalet artefakter. Mellan sidor
+kan ändringar ske: nya namn efter markören kan synas, nya namn vid eller före
+markören missas, och revisioner är aktuella vid respektive sidas läsning.
+En borttagen post kan saknas och en uppdaterad post kan ha en ny revision.
+För en ny fullständig genomgång, börja om från första sidan. Det är ingen
+transaktionell ögonblicksbild, och externa ändringar utanför agentens lås kan
+inte garanteras vara konsistenta.
+
 `GET /v1/projects/<uuid>/artifacts/<namn>/revisions` ger en sida
 `{"revisions":["<uuid>",...],"next_cursor":"<uuid>"}` med nyaste revisionen
 först. `next_cursor` är `null` vid slutet; hämta nästa sida med

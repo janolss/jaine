@@ -49,9 +49,27 @@ final class ArtifactClientTest {
       body.set("{\"sessionId\":\"s +/?\",\"projectId\":\"" + PROJECT + "\"}");
       assertEquals(PROJECT, client.artifactProject(target, "s +/?"));
       assertEquals("/v1/session/project?sessionId=s+%2B%2F%3F", uri.get());
-      body.set("{\"artifacts\":[{\"name\":\"STATE.md\",\"revision\":\"" + REV + "\"}]}");
-      assertEquals("STATE.md", client.artifacts(target, PROJECT).get(0).name());
-      assertEquals("/v1/projects/" + PROJECT + "/artifacts", uri.get());
+      body.set("{\"artifacts\":[{\"name\":\"STATE.md\",\"revision\":\"" + REV + "\"}],\"next_cursor\":null}");
+      assertEquals("STATE.md", client.artifacts(target, PROJECT, null).artifacts().get(0).name());
+      assertEquals("/v1/projects/" + PROJECT + "/artifact-pages?limit=50", uri.get());
+      List<String> entries = new ArrayList<>();
+      for (int i = 0; i < 50; i++)
+        entries.add("{\"name\":\"a" + String.format("%02d", i) + "\",\"revision\":\"" + REV + "\"}");
+      body.set("{\"artifacts\":[" + String.join(",", entries) + "],\"next_cursor\":\"a49\"}");
+      assertEquals("a49", client.artifacts(target, PROJECT, null).nextCursor());
+      body.set("{\"artifacts\":[{\"name\":\"b\",\"revision\":\"" + REV + "\"}],\"next_cursor\":null}");
+      assertEquals("b", client.artifacts(target, PROJECT, "a49").artifacts().get(0).name());
+      assertTrue(uri.get().endsWith("&after=a49"));
+      for (String invalid : List.of(
+          "{\"artifacts\":[]}",
+          "{\"artifacts\":[],\"next_cursor\":\"a\"}",
+          "{\"artifacts\":[" + entries.get(0) + "],\"next_cursor\":\"a00\"}",
+          "{\"artifacts\":[" + entries.get(1) + "," + entries.get(0) + "],\"next_cursor\":null}",
+          "{\"artifacts\":[" + entries.get(0) + "],\"next_cursor\":null}")) {
+        body.set(invalid);
+        assertThrows(IOException.class, () -> client.artifacts(target, PROJECT, "a00"));
+      }
+      assertThrows(IllegalArgumentException.class, () -> client.artifacts(target, PROJECT, "../bad"));
       body.set("{\"revisions\":[\"" + REV + "\"],\"next_cursor\":null}");
       assertEquals(List.of(REV), client.artifactHistory(target, PROJECT, "STATE.md", null).revisions());
       assertEquals("/v1/projects/" + PROJECT + "/artifacts/STATE.md/revisions?limit=50", uri.get());
@@ -62,16 +80,16 @@ final class ArtifactClientTest {
       int count = requests.get();
       assertThrows(IllegalArgumentException.class, () -> client.artifactHistory(target, PROJECT, "../evil", null));
       assertThrows(IllegalArgumentException.class, () -> client.artifactRevision(target, PROJECT, "ok", "x/y"));
-      assertThrows(IllegalArgumentException.class, () -> client.artifacts(target, PROJECT.toUpperCase()));
+      assertThrows(IllegalArgumentException.class, () -> client.artifacts(target, PROJECT.toUpperCase(), null));
       assertEquals(count, requests.get());
 
       for (String invalid : List.of(
-          "{\"artifacts\":[{\"name\":\"x/y\",\"revision\":\"" + REV + "\"}]}",
-          "{\"artifacts\":[{\"name\":\"a\",\"revision\":\"" + REV + "\"},{\"name\":\"a\",\"revision\":\"" + REV + "\"}]}",
+          "{\"artifacts\":[{\"name\":\"x/y\",\"revision\":\"" + REV + "\"}],\"next_cursor\":null}",
+          "{\"artifacts\":[{\"name\":\"a\",\"revision\":\"" + REV + "\"},{\"name\":\"a\",\"revision\":\"" + REV + "\"}],\"next_cursor\":null}",
           "{\"artifacts\":[]} {\"secret\":\"" + TOKEN + "\"}",
           "{\"artifacts\":[],\"artifacts\":[]}")) {
         body.set(invalid);
-        IOException error = assertThrows(IOException.class, () -> client.artifacts(target, PROJECT));
+        IOException error = assertThrows(IOException.class, () -> client.artifacts(target, PROJECT, null));
         assertFalse(error.toString().contains(TOKEN));
       }
       for (String invalid : List.of(
@@ -96,20 +114,20 @@ final class ArtifactClientTest {
           + "\"revision\":\"" + REV + "\",\"text\":\"" + "å".repeat(2049) + "\"}");
       assertThrows(IOException.class, () -> client.artifactRevision(target, PROJECT, "a", REV));
       body.set("{\"artifacts\":[],\"padding\":\"" + "x".repeat(132000) + "\"}");
-      assertThrows(IOException.class, () -> client.artifacts(target, PROJECT));
+      assertThrows(IOException.class, () -> client.artifacts(target, PROJECT, null));
       String entry = "{\"name\":\"a\",\"revision\":\"" + REV + "\"}";
       body.set("{\"artifacts\":[" + String.join(",", java.util.Collections.nCopies(513, entry)) + "]}");
-      assertThrows(IOException.class, () -> client.artifacts(target, PROJECT));
+      assertThrows(IOException.class, () -> client.artifacts(target, PROJECT, null));
       body.set(TOKEN);
       for (int code : new int[]{302, 401, 404, 503}) {
         status.set(code);
         AgentClient.ApiException error = assertThrows(AgentClient.ApiException.class,
-            () -> client.artifacts(target, PROJECT));
+            () -> client.artifacts(target, PROJECT, null));
         assertEquals(code, error.status()); assertFalse(error.toString().contains(TOKEN));
       }
       System.setProperty("jaine.agent.token", "changed");
       count = requests.get();
-      assertThrows(IOException.class, () -> client.artifacts(target, PROJECT));
+      assertThrows(IOException.class, () -> client.artifacts(target, PROJECT, null));
       assertEquals(count, requests.get());
     } finally {
       server.stop(0);

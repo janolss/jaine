@@ -83,10 +83,15 @@ final class ArtifactPanelTest {
         });
     List<String> revisions = new ArrayList<>();
     for (int i = 0; i < 50; i++) revisions.add(String.format("00000000-0000-4000-8000-%012d", i));
+    List<String> artifacts = new ArrayList<>();
+    for (int i = 0; i < 50; i++)
+      artifacts.add("{\"name\":\"A" + String.format("%02d", i) + "\",\"revision\":\"" + REV + "\"}");
     AtomicInteger reads = new AtomicInteger(), choices = new AtomicInteger();
     AtomicReference<AgentClient.Artifact> shown = new AtomicReference<>();
     AtomicReference<String> project = new AtomicReference<>(PROJECT);
     AtomicBoolean changeBinding = new AtomicBoolean();
+    AtomicBoolean changeBetweenPages = new AtomicBoolean();
+    AtomicBoolean blockNext = new AtomicBoolean();
     AtomicReference<CountDownLatch> started = new AtomicReference<>(), release = new AtomicReference<>();
     var executor = Executors.newCachedThreadPool();
     HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
@@ -103,11 +108,15 @@ final class ArtifactPanelTest {
               + (project.get() == null ? "null" : "\"" + project.get() + "\"") + "}";
           default -> {
             assertEquals("GET", e.getRequestMethod());
-            if (path.endsWith("/artifacts")) {
-              if (started.get() != null) {
+            if (path.endsWith("/artifact-pages")) {
+              boolean next = e.getRequestURI().getRawQuery().contains("after=");
+              if (started.get() != null && (!blockNext.get() || next)) {
                 started.get().countDown(); assertTrue(release.get().await(5, TimeUnit.SECONDS));
               }
-              response = "{\"artifacts\":[{\"name\":\"STATE.md\",\"revision\":\"" + revisions.get(0) + "\"}]}";
+              response = next
+                  ? "{\"artifacts\":[{\"name\":\"STATE.md\",\"revision\":\"" + revisions.get(0) + "\"}],\"next_cursor\":null}"
+                  : "{\"artifacts\":[" + String.join(",", artifacts) + "],\"next_cursor\":\"A49\"}";
+              if (!next && changeBetweenPages.get()) project.set(null);
             } else if (path.endsWith("/revisions")) {
               response = e.getRequestURI().getRawQuery().contains("before=")
                   ? "{\"revisions\":[\"" + REV + "\"],\"next_cursor\":null}"
@@ -137,8 +146,7 @@ final class ArtifactPanelTest {
               assertTrue(SwingUtilities.isEventDispatchThread());
               assertTrue(message.contains(PROJECT));
               return switch (choices.getAndIncrement()) {
-                case 0 -> options[0];
-                case 1 -> options[options.length - 1];
+                case 0, 2 -> options[options.length - 1];
                 default -> options[0];
               };
             }
@@ -154,20 +162,26 @@ final class ArtifactPanelTest {
       click(panel, "browseArtifacts"); ready(panel);
       assertNotNull(shown.get()); assertEquals(REV, shown.get().revision());
       assertEquals("private synthetic content", shown.get().text());
-      assertEquals(3, choices.get()); assertEquals(1, reads.get());
+      assertEquals(4, choices.get()); assertEquals(1, reads.get());
       assertFalse(((JTextArea) field(panel, "history")).getText().contains("private synthetic content"));
+      choices.set(0);
+      changeBetweenPages.set(true);
+      click(panel, "browseArtifacts"); awaitText(panel, "Kunde inte läsa projektartefakter"); ready(panel);
+      assertEquals(1, choices.get()); assertEquals(1, reads.get());
+      changeBetweenPages.set(false); project.set(PROJECT);
       changeBinding.set(true);
       click(panel, "browseArtifacts"); awaitText(panel, "Kunde inte läsa projektartefakter"); ready(panel);
       assertEquals(1, reads.get());
       changeBinding.set(false);
       project.set(null); click(panel, "browseArtifacts"); awaitText(panel, "ingen projektkoppling"); ready(panel);
       project.set(PROJECT);
-      int previousChoices = choices.get();
+      choices.set(0);
+      blockNext.set(true);
       started.set(new CountDownLatch(1)); release.set(new CountDownLatch(1));
       click(panel, "browseArtifacts"); assertTrue(started.get().await(5, TimeUnit.SECONDS));
       SwingUtilities.invokeAndWait(() -> listener.get().workspaceOpened(null));
       release.get().countDown(); ready(panel);
-      assertEquals(previousChoices, choices.get()); assertEquals(1, reads.get());
+      assertEquals(1, choices.get()); assertEquals(1, reads.get());
     } finally {
       if (release.get() != null) release.get().countDown();
       if (ref.get() != null) SwingUtilities.invokeAndWait(ref.get()::dispose);

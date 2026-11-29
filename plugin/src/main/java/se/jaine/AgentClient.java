@@ -159,7 +159,7 @@ public final class AgentClient {
   }
 
   private static final int MAX_ARTIFACT_RESPONSE = 128 * 1024;
-  private static final int MAX_ARTIFACTS = 512;
+  private static final int ARTIFACT_PAGE_SIZE = 50;
   private static final int HISTORY_PAGE_SIZE = 50;
 
   private static final class LimitedBody implements HttpResponse.BodySubscriber<byte[]> {
@@ -208,20 +208,31 @@ public final class AgentClient {
         + URLEncoder.encode(sessionId, StandardCharsets.UTF_8)), sessionId);
   }
 
-  List<ArtifactSummary> artifacts(AgentTarget target, String projectId) throws IOException, InterruptedException {
+  record ArtifactListPage(List<ArtifactSummary> artifacts, String nextCursor) {}
+
+  ArtifactListPage artifacts(AgentTarget target, String projectId, String after)
+      throws IOException, InterruptedException {
     if (!canonicalUuid(projectId)) throw new IllegalArgumentException("Ogiltigt projekt");
-    Map<?, ?> response = artifactRequest(target, "/v1/projects/" + projectId + "/artifacts");
-    if (!(response.get("artifacts") instanceof List<?> list) || list.size() > MAX_ARTIFACTS)
+    if (after != null && !artifactName(after)) throw new IllegalArgumentException("Ogiltig sidmarkör");
+    Map<?, ?> response = artifactRequest(target, "/v1/projects/" + projectId + "/artifact-pages?limit="
+        + ARTIFACT_PAGE_SIZE + (after == null ? "" : "&after=" + after));
+    if (!(response.get("artifacts") instanceof List<?> list) || list.size() > ARTIFACT_PAGE_SIZE
+        || !response.containsKey("next_cursor"))
       throw new IOException("Ogiltig eller för stor artefaktlista");
     List<ArtifactSummary> result = new ArrayList<>();
-    var names = new HashSet<String>();
+    String previous = after;
     for (Object item : list) {
       if (!(item instanceof Map<?, ?> entry) || !artifactName(entry.get("name"))
-          || !canonicalUuid(entry.get("revision")) || !names.add((String) entry.get("name")))
+          || !canonicalUuid(entry.get("revision"))
+          || (previous != null && previous.compareTo((String) entry.get("name")) >= 0))
         throw new IOException("Ogiltig artefaktlista");
-      result.add(new ArtifactSummary((String) entry.get("name"), (String) entry.get("revision")));
+      previous = (String) entry.get("name");
+      result.add(new ArtifactSummary(previous, (String) entry.get("revision")));
     }
-    return List.copyOf(result);
+    Object cursor = response.get("next_cursor");
+    if (cursor != null && (list.size() != ARTIFACT_PAGE_SIZE || !cursor.equals(previous)))
+      throw new IOException("Ogiltig artefaktlista");
+    return new ArtifactListPage(List.copyOf(result), (String) cursor);
   }
 
   private static String artifactPath(String projectId, String name) {
