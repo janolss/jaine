@@ -376,8 +376,8 @@ och utgång kan göra att en genomgång missar poster. Listning skapar, rensar e
 förlänger inte sessioner och har `no-store`; ogiltig fråga ger `400`, saknad
 token `401` och lagringsfel `503`. Den fungerar även med enbart minneslagring.
 Ett listat ID är inte en rättighet, ett bevis på oförändrad session eller en
-garanti för att den fortfarande finns. Ingen UI-integration eller automatisk
-återöppning ingår. Den delade token ger tillgång till alla repon; använd separata
+garanti för att den fortfarande finns. Automatisk återöppning ingår inte. Den
+delade token ger tillgång till alla repon; använd separata
 agenter och lagring för olika användare. Repobindningen bygger på stabila UUID:n,
 inte verifierad identitet för agent, lagring eller 2c8-server; vid miljöbyte eller
 återanvänt repo-UUID är listan inte säker grund för återöppning.
