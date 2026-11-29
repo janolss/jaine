@@ -24,7 +24,8 @@ class Element {
 
 function setup(fetch) {
   const elements = Object.fromEntries(
-    ["token", "repository", "message", "chat-form", "send", "conversation", "status", "new-session"]
+    ["token", "repository", "message", "chat-form", "send", "conversation", "status", "new-session",
+      "load-models", "models", "select-model", "current-model", "model-status"]
       .map(id => [id, new Element()])
   );
   const window = new Element();
@@ -172,4 +173,63 @@ test("an uncertain response keeps the session identity until explicitly reset", 
   elements.message.value = "Ny";
   await elements["chat-form"].emit("submit");
   assert.notEqual(sessions[1], sessions[2]);
+});
+
+test("model selection uses the agent and reads back after an uncertain outcome", async () => {
+  let session;
+  const requests = [];
+  const { elements } = setup(async (url, options) => {
+    requests.push({ url, options });
+    if (url === "/v1/chat") {
+      session = JSON.parse(options.body).sessionId;
+      return jsonResponse({ sessionId: session, reply: "Svar", error: null });
+    }
+    if (url === "/v1/providers") {
+      return jsonResponse({ providers: [{ id: "ollama", status: "reachable", models: ["<script>bad</script>", "test-model"] }] });
+    }
+    if (url === "/v1/session/model") throw new Error("response lost");
+    if (url.startsWith("/v1/session/model?")) {
+      return jsonResponse({ sessionId: session, provider: "ollama", model: "test-model" });
+    }
+    throw new Error("unexpected request");
+  });
+  elements.message.value = "Hej";
+  await elements["chat-form"].emit("submit");
+  assert.equal(elements["load-models"].disabled, false);
+  await elements["load-models"].emit("click");
+  assert.equal(elements.models.children[0].textContent, "<script>bad</script>");
+  elements.models.value = "test-model";
+  await elements["select-model"].emit("click");
+  assert.equal(elements["current-model"].textContent, "Aktuell modell: test-model");
+  assert.match(elements["model-status"].textContent, /utfall var osäkert/i);
+  const post = requests.find(request => request.url === "/v1/session/model");
+  assert.equal(JSON.parse(post.options.body).provider, "ollama");
+  assert.equal(requests.filter(request => request.url.startsWith("/v1/session/model?")).length, 2);
+  elements.repository.emit("input");
+  assert.equal(elements["load-models"].disabled, true);
+  assert.equal(elements.models.children.length, 0);
+});
+
+test("model responses from an old repository cannot update the new context", async () => {
+  let resolveProviders;
+  let staleRequests = 0;
+  const { elements } = setup((url, options) => {
+    if (url === "/v1/chat") {
+      const body = JSON.parse(options.body);
+      return Promise.resolve(jsonResponse({ sessionId: body.sessionId, reply: "Svar", error: null }));
+    }
+    if (url === "/v1/providers") return new Promise(resolve => { resolveProviders = resolve; });
+    staleRequests++;
+    throw new Error("unexpected request");
+  });
+  elements.message.value = "Hej";
+  await elements["chat-form"].emit("submit");
+  const loading = elements["load-models"].emit("click");
+  elements.repository.value = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
+  elements.repository.emit("input");
+  resolveProviders(jsonResponse({ providers: [{ id: "ollama", status: "reachable", models: ["old-model"] }] }));
+  await loading;
+  assert.equal(elements.models.children.length, 0);
+  assert.equal(elements["current-model"].textContent, "Aktuell modell: okänd");
+  assert.equal(staleRequests, 0);
 });
