@@ -5038,7 +5038,7 @@ async fn ollama_provider_contract_preserves_request_response_and_error() {
 
 #[tokio::test]
 async fn ollama_error_kinds_are_safe_and_preserve_existing_responses() {
-    use crate::provider::ProviderErrorKind;
+    use crate::provider::{ProviderError, ProviderErrorKind};
 
     let slow = serve(Router::new().route(
         "/api/tags",
@@ -5122,14 +5122,63 @@ async fn ollama_error_kinds_are_safe_and_preserve_existing_responses() {
 }
 
 #[tokio::test]
+async fn provider_error_contract_classifies_http_failures_without_response_bodies() {
+    use crate::provider::{ProviderError, ProviderErrorKind};
+
+    async fn exercise<P: LlmProvider>(provider: &P, status: u16, expected: ProviderErrorKind) {
+        for error in [
+            provider.list_models().await.err().unwrap(),
+            provider.send(&[], &json!([])).await.err().unwrap(),
+        ] {
+            assert_eq!(error.kind(), expected);
+            assert!(error.to_string().ends_with(&format!("HTTP {status}")));
+            assert!(!error.to_string().contains("private-response"));
+        }
+    }
+
+    for (status, expected) in [
+        (401, ProviderErrorKind::Authentication),
+        (403, ProviderErrorKind::PermissionDenied),
+        (429, ProviderErrorKind::RateLimited),
+        (502, ProviderErrorKind::ServiceUnavailable),
+        (503, ProviderErrorKind::ServiceUnavailable),
+        (504, ProviderErrorKind::ServiceUnavailable),
+        (500, ProviderErrorKind::Other),
+    ] {
+        let response =
+            move || async move { (StatusCode::from_u16(status).unwrap(), "private-response") };
+        let mock = serve(
+            Router::new()
+                .route("/api/tags", get(response))
+                .route("/api/chat", post(response)),
+        )
+        .await;
+        let config = test_config(&mock.url, 5000, true, 6);
+        exercise(&provider::ollama(&config).unwrap(), status, expected).await;
+    }
+}
+
+#[tokio::test]
 async fn provider_double_runs_tool_cycle_under_jaine_policy() {
+    #[derive(Debug)]
+    struct FakeError;
+    impl std::fmt::Display for FakeError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("No reply")
+        }
+    }
+    impl crate::provider::ProviderError for FakeError {
+        fn kind(&self) -> crate::provider::ProviderErrorKind {
+            crate::provider::ProviderErrorKind::Other
+        }
+    }
     struct FakeProvider {
         replies: Mutex<VecDeque<Message>>,
         requests: Mutex<Vec<Vec<Message>>>,
     }
 
     impl LlmProvider for FakeProvider {
-        type Error = String;
+        type Error = FakeError;
 
         async fn list_models(&self) -> Result<Vec<String>, Self::Error> {
             Ok(vec!["test-model".into()])
@@ -5137,11 +5186,7 @@ async fn provider_double_runs_tool_cycle_under_jaine_policy() {
 
         async fn send(&self, messages: &[Message], _tools: &Value) -> Result<Message, Self::Error> {
             self.requests.lock().unwrap().push(messages.to_vec());
-            self.replies
-                .lock()
-                .unwrap()
-                .pop_front()
-                .ok_or_else(|| "No reply".into())
+            self.replies.lock().unwrap().pop_front().ok_or(FakeError)
         }
     }
 

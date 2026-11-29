@@ -241,7 +241,7 @@ pub async fn run(check_ollama: bool) -> bool {
                     "configured Ollama model is missing from the server model list",
                 );
             }
-            Err(error) => match error.kind() {
+            Err(error) => match crate::provider::ProviderError::kind(&error) {
                 crate::provider::ProviderErrorKind::Timeout => {
                     report.check(false, "", "Ollama server request timed out");
                 }

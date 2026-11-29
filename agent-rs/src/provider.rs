@@ -8,15 +8,25 @@ use crate::config::Config;
 use crate::ollama::{OllamaClient, OllamaError};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ProviderErrorKind {
+pub enum ProviderErrorKind {
     Timeout,
     Unavailable,
     InvalidResponse,
+    Authentication,
+    PermissionDenied,
+    RateLimited,
+    ServiceUnavailable,
     Other,
 }
 
+/// Implementations must keep `Display` safe for the existing API error boundary:
+/// no credentials, URLs, prompts, or raw provider response bodies.
+pub trait ProviderError: Display {
+    fn kind(&self) -> ProviderErrorKind;
+}
+
 pub trait LlmProvider {
-    type Error: Display;
+    type Error: ProviderError;
 
     fn list_models(&self) -> impl Future<Output = Result<Vec<String>, Self::Error>> + Send;
     fn send(

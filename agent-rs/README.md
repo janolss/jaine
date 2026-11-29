@@ -676,13 +676,23 @@ Detta första stöd kräver `USE_LLM=true`, hanterar en modell åt gången och a
   Ollama skickar hela meddelandelistan med `stream: false`; streaming, ytterligare providers
   och ett komplett gemensamt fel- eller avbrottskontrakt är inte implementerade. Timeout använder
   befintlig Ollama-inställning; genereringsparametrar skickas inte.
-- En intern, detaljfri felklassificering skiljer timeout, anslutningsfel, ogiltigt svar
-  och övriga fel. Ollama mappar avkodningsfel och strikt ogiltig modellista till ogiltigt
-  svar; HTTP-felstatus och övriga transportfel räknas som övriga fel. Doctor använder
-  klassificeringen men behåller sina tidigare meddelanden. Den ändrar inte providertrait,
-  Agent API, retry eller avbrott och utgör inte ett komplett   felkontrakt. Ollama-transportfel i chat och health innehåller inte URL:en. För HTTP-fel
-  från `/api/chat` visas status men inte serverns svarskropp. Startloggen visar inte
+- Providerkontraktets interna felklassificering skiljer timeout, anslutningsfel, ogiltigt svar,
+  autentiseringsfel, nekad behörighet, hastighetsbegränsning, otillgänglig tjänst och övriga
+  fel. Ollama klassificerar HTTP 401, 403, 429 och 502–504 efter status, utan att läsa
+  felkroppen; avkodningsfel och strikt ogiltig modellista är ogiltiga svar. Doctor använder
+  klassificeringen med oförändrade meddelanden. Kategorierna exponeras inte i Agent API
+  och innebär inte automatisk retry eller avbrott. Kontraktet är inte komplett.
+  Ollama-transportfel i chat och health innehåller inte URL:en. För HTTP-fel
+  visas status men inte serverns svarskropp. Startloggen visar inte
   Ollama-URL:en; andra konfigurationsvärden och loggar kan fortfarande innehålla känslig information.
+- Copilot är inte implementerat. [Copilot SDK:s agentloop](https://github.com/microsoft/copilot-sdk/blob/9f61dd5086c4a5886b29ce71d3bf6c51278bb32d/docs/features/agent-loop.md)
+  beskriver att runtimen kör verktyg och fortsätter modellloopen; detta uppfyller inte i sig
+  kravet att JAIne äger loopen. [Rust-SDK:n](https://github.com/microsoft/copilot-sdk/blob/24dd7260b2d24c70400bcf86bedd1b5ca6b2466c/rust/README.md)
+  beskriver `ClientMode::Empty` och egna verktygshanterare, men det visar inte att värden kan
+  stoppa efter ett modellförslag och själv mata tillbaka resultat utan konkurrerande loop.
+  Dokumentationen kontrollerades 2026-11-29, inte SDK-körning. En PoC måste verifiera
+  detta, autentisering, modellåtkomst, isolering och distribution innan integration; inga
+  SDK-verktyg eller SDK-styrd loop accepteras som ersättning för JAIne.
 - `GET /health` → `{"ok": true, ...}`
 - `GET /v1/providers` kräver Bearer `AGENT_TOKEN` och returnerar `Cache-Control: no-store`.
   Svaret innehåller bara Ollama, exempelvis:
