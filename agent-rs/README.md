@@ -1060,9 +1060,9 @@ sessionsbindning ger fel, aldrig fallback till Ollama eller textchatt.
 
 Ollama och Copilot använder samma agentstyrda arbetsflöde och verktygspolicy.
 Med `SOURCE_GROUNDED=true` används den källstyrda vägen; med `false` används
-agentens befintliga läsverktyg. I det separata webbstyrda testläget med
-2c8-nyckel upptäcker JAIne hela modelM8-katalogen och skrivning och radering
-kan tillåtas. JAIne kör sin egen verktygsloop. SDK:n får inga inbyggda verktyg eller
+agentens befintliga läsverktyg. Endast i testläget `jaine-agent web`
+upptäcker JAIne hela modelM8-katalogen, och skrivning och radering
+kan tillåtas där. JAIne kör sin egen verktygsloop. SDK:n får inga inbyggda verktyg eller
 MCP-servrar: Copilot får i stället scheman, meddelanden och verktygsresultat
 som JSON-text och föreslår nästa verktyg eller slutsvar. JAIne validerar
 verktygsnamn mot den aktuella policyn och kör anropet. Felaktiga svar
@@ -1085,24 +1085,15 @@ med ett begränsat testrepo och data du har rätt att använda, och gör en egen
 riskbedömning innan känsliga uppgifter används. Skydda PAT och 2c8-nyckeln och
 ange dem aldrig i chatten.
 
-För ett praktiskt test på macOS ARM64: konfigurera Copilot enligt avsnittet
-nedan och `JAINE_COPILOT_2C8=true`. För nyckelinmatning i webben konfigurera
-medföljande modelM8 enligt **Tillfällig 2c8-nyckel via webben** ovan; ange och bekräfta
-nyckeln i dess fält och vänta tills `/health` visar `running`. 2c8-turen spärras
-medan starten väntar eller misslyckats; efter lyckad start används den befintliga
-process- och nyckelgrinden. Välj repository-UUID, önskad modell,
-**Experimentellt 2c8** och **Egen PAT** i webben och skapa sessionen.
-Ange PAT endast i PAT-fältet. Sessionsskapande är lokal bindning, inte
-verifierad inloggning; den första chatturen startar CLI:n och kan misslyckas.
-Vyn har ingen device-flow-inloggning. Se PAT-begränsningarna nedan.
-
-För verkliga skriv- och raderingsoperationer i testmiljön måste användaren
-uttryckligen konfigurera `TWO_C8_ALLOW_WRITES=true`,
-`TWO_C8_ALLOW_DELETES=true` och `TWO_C8_WRITE_MODE=direct` före start.
-Standardläget `draft` ger inte direkt ändring. Låskravet är normalt aktivt:
-använd `lock_write_repository` på testrepot enligt modelM8:s write-scope och
-låspolicy. Flaggar och lås kringgår inte serverns behörighetskontroller.
-För extern HTTP-modelM8 måste dessa inställningar göras i den servern.
+Skrivande och raderande verktyg finns bara när agenten startats med
+`bin/jaine-agent web` i den paketerade distributionen, se
+[distributionens anvisningar](DISTRIBUTION.md#prova-copilot-och-2c8-i-webben).
+Skrivrutan i den vyn är avstängd från start. När den är ikryssad vid anslutningen
+startas modelM8 med skrivning och radering i läget `direct`. Låskrav och spärrlistor
+i agentens miljö gäller fortfarande; använd `lock_write_repository` på testrepot
+enligt modelM8:s write-scope och låspolicy. Flaggor och lås kringgår inte serverns
+behörighetskontroller. Nyckelinmatning i den avancerade vyn och en extern HTTP-server
+ger inte agenten tillgång till den fullständiga katalogen.
 
 Vid fel i den experimentella `/v1/chat`-turen ger HTTP 503 en säker, fast
 `error`-text och, för klassificerade fel, `errorCode`: `session_storage`,
@@ -1309,9 +1300,10 @@ isolering och resursgränser utan att nätverksförbudet kringgås.
   visas status men inte serverns svarskropp. Startloggen visar inte
   Ollama-URL:en; andra konfigurationsvärden och loggar kan fortfarande innehålla känslig information.
 - Copilot finns som separat opt-in textchatt och som ett ytterligare explicit
-  experimentellt 2c8-testläge. I textläget används inga 2c8-verktyg eller
-  projektkällor. I testläget kan JAIne utföra upptäckta verktyg inklusive
-  skrivning och radering; dialog och verktygsresultat skickas till GitHub.
+  experimentellt 2c8-läge. I textläget används inga 2c8-verktyg eller
+  projektkällor. 2c8-läget följer agentens verktygspolicy; endast `jaine-agent web`
+  med påslagen skrivning ger skrivande och raderande verktyg. Dialog och
+  verktygsresultat skickas till GitHub.
   Ingetdera läget skickar Ollama-historik.
   [SDK:ns agentloop](https://github.com/microsoft/copilot-sdk/blob/9f61dd5086c4a5886b29ce71d3bf6c51278bb32d/docs/features/agent-loop.md)
   ersätter inte JAIne:s verktygsloop. Se konfigurationen ovan och det

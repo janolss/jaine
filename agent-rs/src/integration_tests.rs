@@ -976,6 +976,24 @@ fn test_config(url: &str, mcp_timeout_ms: u64, use_llm: bool, max_tool_rounds: u
 }
 
 #[tokio::test]
+async fn rejected_provider_chat_creates_no_session_record() {
+    let config = test_config("http://127.0.0.1:1", 100, true, 1);
+    let session = uuid::Uuid::new_v4().to_string();
+    let request: crate::chat::ChatRequest = serde_json::from_value(json!({
+        "sessionId": session, "message": "Hej", "expectedProvider": "ollama",
+        "context": {"repositoryId": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"}
+    }))
+    .unwrap();
+    let response = crate::chat::handle_chat(&config, &request, None, None).await;
+    assert!(response.error.unwrap().starts_with("__SESSION_CONFLICT__:"));
+    assert!(
+        crate::sessions::read_model_selection(&session)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
 async fn web_assets_require_numeric_loopback_and_a_nondefault_token() {
     let client = reqwest::Client::new();
     let mut config = test_config("http://127.0.0.1:1", 5000, false, 1);

@@ -35,9 +35,9 @@
       <label for="copilot-mode">Copilot-läge för ny session</label>
       <select id="copilot-mode">
         <option value="copilot-chat-only">Endast text (standard)</option>
-        <option value="copilot-2c8-grounded">Experimentellt 2c8-testläge: läs, ändra och radera</option>
+        <option value="copilot-2c8-grounded">Experimentellt 2c8-läge: agentens verktygspolicy</option>
       </select>
-      <p>Experimentellt, inte produktionsklart: endast syntetiska credentials och data har verifierats. Verklig Copilot-inloggning och modellåtkomst är inte verifierade. Testläget kan skapa, ändra och radera i 2c8. Använd endast ett testrepo du får ändra. Frågor, verktygsscheman och verktygsresultat skickas till GitHub. Skydda PAT och 2c8-nyckel och ange dem aldrig i chatten.</p>
+      <p>Experimentellt, inte produktionsklart: endast syntetiska credentials och data har verifierats. Verklig Copilot-inloggning och modellåtkomst är inte verifierade. 2c8-läget läser enligt agentens verktygspolicy. Endast en agent startad med <code>jaine-agent web</code> och påslagen skrivning kan skapa, ändra och radera i 2c8; använd då ett testrepo du får ändra. Frågor, verktygsscheman och verktygsresultat skickas till GitHub. Skydda PAT och 2c8-nyckel och ange dem aldrig i chatten.</p>
       <label for="copilot-auth">Autentisering för ny session</label>
       <select id="copilot-auth">
         <option value="server">Serverns token</option>
@@ -47,7 +47,7 @@
       <input id="copilot-pat" type="password" maxlength="4096" autocomplete="off" spellcheck="false">
       <button id="new-copilot" type="button">Ny Copilot-chatt (opt-in)</button>
       <button id="clear-copilot" type="button" disabled>Avsluta Copilot-session</button>
-      <p>Det äldre textläget saknar 2c8 och projektkällor. 2c8-läget använder agentens verktygspolicy och stöder projektkällor; i testläge kan verktyg även ändra och radera. Välj serverns token eller en egen PAT; byte kräver en ny session. Modellvalet kontrolleras mot providerns aktuella modellkatalog.</p>
+      <p>Det äldre textläget saknar 2c8 och projektkällor. 2c8-läget använder agentens verktygspolicy och stöder projektkällor. Välj serverns token eller en egen PAT; byte kräver en ny session. Modellvalet kontrolleras mot providerns aktuella modellkatalog.</p>
     </section>
     <section aria-label="Modellval">
       <p id="current-model">Aktuell modell: okänd</p>

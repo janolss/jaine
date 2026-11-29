@@ -148,6 +148,8 @@ struct ProcessState {
     stop_requested: bool,
     web_key_gated: bool,
     web_key: Option<Arc<WebKey>>,
+    /// Set only by a web test mode start; holds its explicit write choice.
+    web_writes: Option<bool>,
     peer: Option<Peer<rmcp::RoleClient>>,
     tools: Value,
     #[cfg(test)]
@@ -160,6 +162,16 @@ struct StdioConnection {
     child: tokio::process::Child,
     peer: Peer<rmcp::RoleClient>,
     tools: Value,
+}
+
+/// Applies the web view's choices. The operator's lock and deny-list settings
+/// are left untouched, so the view can never relax them.
+fn apply_web_settings(process: &mut Command, base_url: &str, allow_writes: bool) {
+    process
+        .env("TWO_C8_BASE_URL", base_url)
+        .env("TWO_C8_ALLOW_WRITES", allow_writes.to_string())
+        .env("TWO_C8_ALLOW_DELETES", allow_writes.to_string())
+        .env("TWO_C8_WRITE_MODE", "direct");
 }
 
 const MAX_RESTART_ATTEMPTS: usize = 3;
@@ -181,21 +193,7 @@ impl StdioConnection {
             process.env("TWO_C8_API_KEY", &key.0);
         }
         if let Some((base_url, allow_writes)) = &spec.web_settings {
-            for name in [
-                "TWO_C8_WRITE_REQUIRE_LOCK",
-                "TWO_C8_WRITE_AUTO_LOCK_ON_CREATE",
-                "TWO_C8_WRITE_UNLOCK_MODE",
-                "TWO_C8_WRITE_UNLOCK_PHRASE",
-                "TWO_C8_WRITE_DENY_REPOSITORY_IDS",
-                "TWO_C8_WRITE_DENY_REPOSITORY_NAMES",
-            ] {
-                process.env_remove(name);
-            }
-            process
-                .env("TWO_C8_BASE_URL", base_url)
-                .env("TWO_C8_ALLOW_WRITES", allow_writes.to_string())
-                .env("TWO_C8_ALLOW_DELETES", allow_writes.to_string())
-                .env("TWO_C8_WRITE_MODE", "direct");
+            apply_web_settings(&mut process, base_url, *allow_writes);
         }
         process
             .stdin(Stdio::piped())
@@ -317,6 +315,7 @@ impl StdioManager {
                 stop_requested: false,
                 web_key_gated: true,
                 web_key: None,
+                web_writes: None,
                 peer: None,
                 tools: Value::Null,
                 #[cfg(test)]
@@ -341,15 +340,22 @@ impl StdioManager {
         state.web_key_gated && !state.stop_requested && state.status.state == "awaiting_key"
     }
 
-    pub(crate) fn planner_key(&self) -> Result<Option<Arc<WebKey>>, ()> {
-        let state = self.state.read().expect("MCP process state lock poisoned");
-        if !state.accepting
-            || state.status.state != "running"
-            || state.peer.as_ref().is_none_or(Peer::is_transport_closed)
-        {
-            return Err(());
-        }
-        Ok(state.web_key.clone())
+    /// The key entered in the web view, for keeping it out of chat content.
+    pub(crate) fn web_key(&self) -> Option<Arc<WebKey>> {
+        self.state
+            .read()
+            .expect("MCP process state lock poisoned")
+            .web_key
+            .clone()
+    }
+
+    /// `Some(allow_writes)` when the web test view started modelM8. Only that
+    /// explicit start gives chats the full tool catalog.
+    pub(crate) fn web_test_writes(&self) -> Option<bool> {
+        self.state
+            .read()
+            .expect("MCP process state lock poisoned")
+            .web_writes
     }
 
     pub async fn start_with_web_key(
@@ -378,6 +384,7 @@ impl StdioManager {
         let mut receiver = self.shutdown.subscribe();
         let state_ref = self.state.clone();
         let mut spec = modelm8_process_spec(command);
+        state.web_writes = settings.as_ref().map(|(_, allow_writes)| *allow_writes);
         spec.web_settings = settings;
         let key = Arc::new(WebKey(key));
         state.web_key = Some(key.clone());
@@ -436,6 +443,7 @@ impl StdioManager {
             stop_requested: false,
             web_key_gated: false,
             web_key: spec.web_key.clone(),
+            web_writes: None,
             peer: Some(connection.peer.clone()),
             tools: connection.tools.clone(),
             #[cfg(test)]
@@ -1396,10 +1404,16 @@ done
         let dir = command.parent().unwrap();
         let manager = Arc::new(StdioManager::pending_web_key());
         manager
-            .start_with_web_key(&command, 5000, "web-secret".into())
+            .start_with_web_settings(
+                &command,
+                5000,
+                "web-secret".into(),
+                Some(("http://127.0.0.1:9".into(), true)),
+            )
             .await
             .unwrap();
         wait_for_state(&manager, "running", Duration::from_secs(10)).await;
+        assert_eq!(manager.web_test_writes(), Some(true));
         let count = Arc::new(AtomicUsize::new(0));
         let app = axum::Router::new()
             .route(
@@ -1460,6 +1474,12 @@ done
         .await;
         assert!(blocked.error.is_some());
         assert_eq!(count.load(Ordering::SeqCst), 0);
+        // The rejected secret must not stay in history and block later turns.
+        assert!(
+            crate::sessions::get_session_turns("web-secret-test")
+                .unwrap()
+                .is_empty()
+        );
         let response = crate::chat::handle_chat(
             &config,
             &request("web-tools-test", "Ta bort modellen"),
@@ -1946,7 +1966,9 @@ done
         }
         wait_for_state(&manager, "running", Duration::from_secs(5)).await;
         assert!(!manager.web_key_gated());
-        let planner_key = manager.planner_key().unwrap().unwrap();
+        let planner_key = manager.web_key().unwrap();
+        // A plain key start never enables the full test catalog.
+        assert_eq!(manager.web_test_writes(), None);
         assert!(planner_key.contains_in(&format!("prompt synthetic-key-{winning_marker}")));
         assert!(!planner_key.contains_in("synthetic-nonmatching-key"));
         let replacement = client
@@ -1977,8 +1999,7 @@ done
         wait_for_state(&manager, "running", Duration::from_secs(5)).await;
         assert!(
             manager
-                .planner_key()
-                .unwrap()
+                .web_key()
                 .unwrap()
                 .contains_in(&format!("synthetic-key-{winning_marker}"))
         );
@@ -1997,7 +2018,7 @@ done
             .unwrap();
         assert!(!health.to_string().contains("synthetic-key"));
         manager.close().await.unwrap();
-        assert!(manager.planner_key().is_err());
+        assert!(manager.web_key().is_none());
         assert!(manager.state.read().unwrap().web_key.is_none());
         server.abort();
         std::fs::remove_dir_all(dir).unwrap();
@@ -2533,6 +2554,29 @@ done
         assert_eq!(body["toolsUsed"], json!(["list_repositories"]));
         server.abort();
         manager.close().await.unwrap();
+    }
+
+    #[test]
+    fn web_settings_keep_the_operator_lock_and_deny_settings() {
+        let mut process = Command::new("modelm8");
+        for name in [
+            "TWO_C8_WRITE_REQUIRE_LOCK",
+            "TWO_C8_WRITE_DENY_REPOSITORY_IDS",
+            "TWO_C8_WRITE_DENY_REPOSITORY_NAMES",
+        ] {
+            process.env(name, "operator-choice");
+        }
+        apply_web_settings(&mut process, "https://example.test/mt-backend", false);
+        let env: std::collections::HashMap<_, _> = process
+            .as_std()
+            .get_envs()
+            .filter_map(|(name, value)| Some((name.to_str()?, value?.to_str()?)))
+            .collect();
+        assert_eq!(env["TWO_C8_WRITE_REQUIRE_LOCK"], "operator-choice");
+        assert_eq!(env["TWO_C8_WRITE_DENY_REPOSITORY_IDS"], "operator-choice");
+        assert_eq!(env["TWO_C8_WRITE_DENY_REPOSITORY_NAMES"], "operator-choice");
+        assert_eq!(env["TWO_C8_ALLOW_WRITES"], "false");
+        assert_eq!(env["TWO_C8_ALLOW_DELETES"], "false");
     }
 
     #[test]

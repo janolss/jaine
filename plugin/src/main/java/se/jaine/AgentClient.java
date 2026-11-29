@@ -135,8 +135,9 @@ public final class AgentClient {
   }
 
   private Map<?, ?> modelRequest(AgentTarget target, String path, String body) throws IOException, InterruptedException {
+    // Outlasts the agent's 30 s provider check plus cleanup, so a slow success is not reported as failure.
     HttpRequest.Builder builder = HttpRequest.newBuilder(URI.create(target.baseUrl() + path))
-        .timeout(Duration.ofSeconds(20))
+        .timeout(Duration.ofSeconds(45))
         .header("Authorization", "Bearer " + target.token());
     HttpRequest request = body == null ? builder.GET().build()
         : builder.header("Content-Type", "application/json")

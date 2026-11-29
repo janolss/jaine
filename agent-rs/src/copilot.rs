@@ -664,12 +664,11 @@ pub(crate) struct GroundedPlanner {
 
 impl GroundedPlanner {
     pub fn new(copilot: Config, config: &crate::config::Config) -> Result<Self, PlannerError> {
-        let modelm8_key = match config.modelm8_process.as_ref() {
-            Some(process) => process
-                .planner_key()
-                .map_err(|_| PlannerError::Unavailable)?,
-            None => None,
-        };
+        // Source-only turns must work without a running modelM8; tool calls fail on their own.
+        let modelm8_key = config
+            .modelm8_process
+            .as_ref()
+            .and_then(|process| process.web_key());
         Ok(Self {
             copilot,
             agent_token: config.agent_token.clone(),

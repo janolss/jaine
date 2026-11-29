@@ -5,6 +5,7 @@ use std::sync::{Arc, OnceLock};
 use thiserror::Error;
 
 const DEFAULT_OLLAMA_TIMEOUT_MS: u64 = 120_000;
+const DEFAULT_OLLAMA_MODEL: &str = "gemma4:12b-mlx";
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -261,6 +262,10 @@ fn web_copilot_state(data: &Path) -> Result<PathBuf, String> {
     Ok(state)
 }
 
+fn ollama_model() -> String {
+    env::var("OLLAMA_MODEL").unwrap_or_else(|_| DEFAULT_OLLAMA_MODEL.to_string())
+}
+
 pub(crate) fn simple_web() -> Result<Config, String> {
     let executable = env::current_exe().map_err(|error| error.to_string())?;
     let root =
@@ -283,7 +288,7 @@ pub(crate) fn simple_web() -> Result<Config, String> {
         modelm8_process: None,
         mcp_timeout_ms: 60_000,
         ollama_base_url: "http://127.0.0.1:11434".into(),
-        ollama_model: "gpt-4.1".into(),
+        ollama_model: ollama_model(),
         // Covers loading a local model, not only reaching the Ollama server.
         ollama_timeout_ms: DEFAULT_OLLAMA_TIMEOUT_MS,
         use_llm: true,
@@ -334,7 +339,7 @@ fn load_from_env() -> Result<Config, ConfigError> {
         .unwrap_or_else(|_| "http://localhost:11434".to_string())
         .trim_end_matches('/')
         .to_string();
-    let ollama_model = env::var("OLLAMA_MODEL").unwrap_or_else(|_| "gemma4:12b-mlx".to_string());
+    let ollama_model = ollama_model();
     let ollama_timeout_ms = parse_u64("OLLAMA_TIMEOUT_MS", &DEFAULT_OLLAMA_TIMEOUT_MS.to_string())?;
     let use_llm = env::var("USE_LLM")
         .map(|v| !matches!(v.to_ascii_lowercase().as_str(), "false" | "0" | "no"))

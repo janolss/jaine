@@ -187,36 +187,77 @@ $("login").addEventListener("click", async () => {
   }
 });
 
-$("connect").addEventListener("click", async () => {
+function lockConnection() {
+  for (const id of ["base-url", "api-key", "writes"]) $(id).disabled = true;
+}
+
+async function loadRepositories() {
+  const data = await request("/simple/repositories");
+  const select = $("repository");
+  select.replaceChildren(new Option("Välj repo", ""));
+  for (const repo of data.repositories) select.add(new Option(repo.name, repo.id));
+  if (!data.repositories.length) {
+    throw new Error("Inga repon hittades. Starta om JAIne och kontrollera 2c8-adressen och nyckeln.");
+  }
+  select.disabled = false;
+  $("connect").disabled = true;
+  // Show the choice the running connection was started with, also after a reload.
+  if (typeof data.writesAllowed === "boolean") $("writes").checked = data.writesAllowed;
+  const access = $("writes").checked ? "tillåtna" : "avstängda";
+  $("connect-status").textContent =
+    `${data.repositories.length} repon hämtade. Ändring och radering är ${access}; ` +
+    "starta om JAIne för att byta anslutning.";
+  updateStart();
+}
+
+async function waitForModelm8() {
+  for (let attempt = 0; attempt < 60; attempt++) {
+    const health = await request("/health");
+    if (health.modelm8ProcessConnected) return;
+    if (health.modelm8Process?.state === "failed") {
+      throw new Error("modelM8 kunde inte starta. Kontrollera inställningarna och starta om JAIne.");
+    }
+    await new Promise(resolve => setTimeout(resolve, 1000));
+  }
+  throw new Error("Anslutningen tog för lång tid. Starta om JAIne och försök igen.");
+}
+
+async function connect() {
   $("connect").disabled = true;
   $("connect-status").textContent = "Ansluter till 2c8 …";
   try {
-    await request("/simple/connect", { method: "POST", body: JSON.stringify({
-      baseUrl: $("base-url").value.trim(), apiKey: $("api-key").value,
-      allowWrites: $("writes").checked
-    }) });
-    $("api-key").value = "";
-    let running = false;
-    for (let attempt = 0; attempt < 60; attempt++) {
-      await new Promise(resolve => setTimeout(resolve, 1000));
-      const health = await request("/health");
-      if (health.modelm8ProcessConnected) { running = true; break; }
-      if (health.modelm8Process?.state === "failed") throw new Error("modelM8 kunde inte starta. Kontrollera inställningarna och starta om JAIne.");
+    const health = await request("/health");
+    // modelM8 accepts settings once; a retry only waits and fetches the repositories again.
+    if (health.modelm8Process?.state === "awaiting_key") {
+      await request("/simple/connect", { method: "POST", body: JSON.stringify({
+        baseUrl: $("base-url").value.trim(), apiKey: $("api-key").value,
+        allowWrites: $("writes").checked
+      }) });
+      $("api-key").value = "";
     }
-    if (!running) throw new Error("Anslutningen tog för lång tid. Starta om JAIne och försök igen.");
-    const data = await request("/simple/repositories");
-    const select = $("repository");
-    select.replaceChildren(new Option("Välj repo", ""));
-    for (const repo of data.repositories) select.add(new Option(repo.name, repo.id));
-    if (!data.repositories.length) throw new Error("Inga repon hittades. Kontrollera 2c8-adressen och nyckeln.");
-    select.disabled = false;
-    $("connect-status").textContent = `${data.repositories.length} repon hämtade.`;
-    updateStart();
+    lockConnection();
+    await waitForModelm8();
+    await loadRepositories();
   } catch (error) {
     $("connect-status").textContent = error.message;
     $("connect").disabled = false;
   }
-});
+}
+
+$("connect").addEventListener("click", connect);
+
+async function resumeConnection() {
+  try {
+    const health = await request("/health");
+    if (!health.modelm8ProcessConnected) return;
+    lockConnection();
+    $("connect").disabled = true;
+    await loadRepositories();
+  } catch (error) {
+    $("connect-status").textContent = error.message;
+    $("connect").disabled = false;
+  }
+}
 
 $("repository").addEventListener("change", () => { resetSession(); updateStart(); });
 $("start").addEventListener("click", async () => {
@@ -239,11 +280,11 @@ $("start").addEventListener("click", async () => {
         result.provider !== selectedProvider || result.model !== selectedModel) {
       throw new Error("Ogiltigt sessionssvar från agenten.");
     }
+    // Also releases a reply still pending in the previous chat.
+    resetSession();
     repository = selectedRepository;
-    sessionGeneration++;
     session = result.sessionId;
     sessionProvider = result.provider;
-    $("conversation").replaceChildren();
     $("session-status").textContent = `Chatt för ${$("repository").selectedOptions[0].textContent} är klar.`;
     $("message").disabled = false;
     $("send").disabled = false;
@@ -299,4 +340,7 @@ if (!token) {
   $("login").disabled = true;
   $("connect").disabled = true;
   $("login-status").textContent = "Öppna länken som JAIne skrev ut vid start.";
-} else loadProviders();
+} else {
+  loadProviders();
+  resumeConnection();
+}

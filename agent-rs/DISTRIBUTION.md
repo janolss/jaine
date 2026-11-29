@@ -84,59 +84,21 @@ state-katalogens innehåll raderas manuellt. Riktig GitHub-autentisering och
 Copilot-modellåtkomst har inte verifierats. Textläget använder inga
 2c8-verktyg och kräver inte Ollama. Linux Copilot stöds inte ännu.
 
-För det separata **experimentella 2c8-läget** krävs dessutom
+För det separata **experimentella 2c8-läget** i den avancerade vyn krävs dessutom
 `JAINE_COPILOT_2C8=true` och uttryckligt val av läget när en ny Copilot-session
-skapas i webben. JAIne upptäcker hela modelM8-katalogen och styr en
-flerturnsverktygsloop; Copilot föreslår anrop i text utan egna verktyg eller
-MCP-servrar. **Skrivning och radering kan utföras utan bekräftelse per anrop.**
-Frågor, scheman, repo-ID och verktygsresultat skickas till GitHub. Lokala
-projektkällor stöds inte. Webbnyckelstyrd modelM8 kan användas när den har startat; turen spärras
-medan start väntar eller misslyckats. Ogiltiga planer avvisas utan fallback.
-Det är JAIne:s verktygsloop med ett separat textprotokoll, inte en SDK-styrd loop. Separat
-syntetisk verifiering bevisar inte säker användning av riktiga credentials,
-2c8-data eller produktionsdata. Se README för konfiguration, gränser och verifiering.
+skapas. Läget följer samma verktygspolicy som Ollama: med `SOURCE_GROUNDED=true`
+(standard) den källstyrda vägen, annars agentens läsverktyg. Copilot föreslår anrop
+i text utan egna verktyg eller MCP-servrar, och JAIne kör verktygsloopen. Frågor,
+scheman, repo-ID och verktygsresultat skickas till GitHub. Inmatning av 2c8-nyckel
+i den avancerade vyn ger inte tillgång till skrivande verktyg.
 
-Praktiskt test: konfigurera även `MODELM8_TRANSPORT=bundled`,
-`JAINE_WEB_MODELM8_KEY=true`, `JAINE_PERSIST_SESSIONS=false`, en unik
-`AGENT_TOKEN` och `TWO_C8_BASE_URL` enligt webbnyckelavsnittet nedan. Starta
-agenten, öppna webben på `127.0.0.1`, ange agenttoken och repository-UUID,
-ange 2c8-nyckeln i dess särskilda fält och bekräfta start. Vänta tills `/health`
-visar `running`. Välj modell, **Experimentellt 2c8**, **Egen PAT** och ange en
-GitHub PAT med Copilot-åtkomst i PAT-fältet; välj sedan **Ny Copilot-chatt**.
-Webben erbjuder ingen device flow. Den första chatturen prövar CLI:n; varken
-sessionen eller modelM8-starten bevisar autentisering. PAT finns i flikens
-minne och skickas till den lokala agenten vid varje tur; skydda datorn och
-agenttoken, undvik lösenordshanterarens lagring och ange aldrig PAT eller
-2c8-nyckel i chatten. Avsluta sessionen när du är klar; vid behov återkalla PAT
-hos GitHub. Använd endast ett isolerat testrepo och börja med en begränsad fråga.
-För skrivning och radering i testmiljön måste användaren uttryckligen ställa in
-`TWO_C8_ALLOW_WRITES=true`, `TWO_C8_ALLOW_DELETES=true` och
-`TWO_C8_WRITE_MODE=direct` före modelM8-start. Standardläget är `draft`;
-modelM8:s låskrav gäller normalt, och agenten kan använda
-`lock_write_repository` för testrepot. För extern HTTP-server sätts
-inställningarna där. Agenten avgränsar verktygsargumentet `repositoryId` till
-sessionens repo, men globala verktyg saknar det och styrs av modelM8:s policy.
-
-Kör `bin/jaine-agent setup` i en betrodd terminal för att skapa användarkonfigurationen.
-Välj medföljande modelM8, ange 2c8-backendens URL och API-nyckel (inmatningen döljs),
-och välj Ollama-modell. Flödet genererar `AGENT_TOKEN`; ange samma token i klienten/pluginet
-genom att läsa den privata konfigurationsfilen. Ollama och modellen installeras separat.
-För en befintlig modelM8-server kan HTTP väljas i stället. Setup verifierar inte anslutningen.
-
-För manuell konfiguration är HTTP fortsatt standard. `MODELM8_TRANSPORT=bundled` väljer
-den medföljande processen, och `TWO_C8_BASE_URL`, `TWO_C8_API_KEY` och `AGENT_TOKEN`
-behöver anges vid vanlig start. Agenten hittar launchern relativt sin egen körbara fil;
-`MODELM8_COMMAND` används inte i detta läge. Se `bin/.env.example`. Agenten
-förmedlar inställningarna till modelM8 `v2.0.2`, vars paketerade launcher inte
-läser arbetskatalogens `.env` själv. Agenten
-läser endast den första `.env` som finns: i arbetskatalogen, bredvid agentens körbara fil
-eller sist i användarens konfigurationskatalog. På macOS är den
-`~/Library/Application Support/JAIne/Config/.env`, på Linux
-`${XDG_CONFIG_HOME:-~/.config}/jaine/.env`. Filerna slås inte ihop.
-Miljövariabler har företräde. Setup varnar om en fil med högre prioritet finns, men
-ersätter aldrig en befintlig användarfil. En oläsbar eller ogiltig fil stoppar starten.
-Använd en betrodd arbetskatalog och skydda befintliga överordnade kataloger. Nya
-konfigurationskataloger skapas med högst `0700` och filen med högst `0600`.
+**Skrivning och radering finns bara i `jaine-agent web`.** Där upptäcker JAIne hela
+modelM8-katalogen. Skrivrutan är avstängd från start; när den är ikryssad vid
+anslutningen utförs ändringar och radering direkt, utan bekräftelse per anrop.
+Operatörens `TWO_C8_WRITE_REQUIRE_LOCK`, upplåsningsinställningar och spärrlistor
+(`TWO_C8_WRITE_DENY_REPOSITORY_IDS` och `_NAMES`) gäller även där. Använd endast ett
+isolerat testrepo. Syntetisk verifiering bevisar inte säker användning av riktiga
+credentials, 2c8-data eller produktionsdata. Se README för konfiguration och gränser.
 
 För uttrycklig engångsinmatning av 2c8-nyckeln via webben, ange i den privata
 agentkonfigurationen `MODELM8_TRANSPORT=bundled`, `JAINE_WEB_MODELM8_KEY=true`,

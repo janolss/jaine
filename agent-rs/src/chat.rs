@@ -473,7 +473,7 @@ async fn handle_chat_with_llm(
     source_context: Option<(String, String)>,
 ) -> Result<ChatResponse, String> {
     let client = provider::ollama(config).map_err(|e| e.to_string())?;
-    let experimental = web_test_tools(config).map_err(|e| e.to_string())?;
+    let experimental = web_test_tools(config);
     let source_context = source_context
         .as_ref()
         .map(|(source_id, content)| (source_id.as_str(), content.as_str()));
@@ -490,14 +490,32 @@ async fn handle_chat_with_llm(
     .map_err(|error| error.to_string())
 }
 
-fn web_test_tools(config: &Config) -> Result<bool, crate::grounded::GroundedError> {
-    match &config.modelm8_process {
-        Some(manager) => manager
-            .planner_key()
-            .map(|key| key.is_some())
-            .map_err(|_| crate::grounded::GroundedError::Modelm8("modelM8 unavailable".into())),
-        None => Ok(false),
+fn web_test_tools(config: &Config) -> bool {
+    config
+        .modelm8_process
+        .as_ref()
+        .is_some_and(|manager| manager.web_test_writes().is_some())
+}
+
+/// Rejects a message holding a protected secret before it reaches history or a model.
+fn reject_secret_message(
+    config: &Config,
+    message: &str,
+) -> Result<(), crate::grounded::GroundedError> {
+    let Some(key) = config
+        .modelm8_process
+        .as_ref()
+        .and_then(|manager| manager.web_key())
+    else {
+        return Ok(());
+    };
+    if contains_sensitive_value(&json!(message), config, Some(&key)) {
+        return Err(crate::grounded::GroundedError::Planner(
+            ProviderErrorKind::SafetyBlocked,
+            "Meddelandet innehåller skyddade uppgifter".into(),
+        ));
     }
+    Ok(())
 }
 
 fn contains_sensitive_value(
@@ -561,16 +579,10 @@ pub(crate) async fn handle_agent_tool_loop<P: LlmProvider>(
     experimental: bool,
 ) -> Result<ChatResponse, crate::grounded::GroundedError> {
     use crate::grounded::GroundedError;
-    let web_key = if experimental {
-        match &config.modelm8_process {
-            Some(manager) => manager
-                .planner_key()
-                .map_err(|_| GroundedError::Modelm8("modelM8 unavailable".into()))?,
-            None => None,
-        }
-    } else {
-        None
-    };
+    let web_key = config
+        .modelm8_process
+        .as_ref()
+        .and_then(|manager| manager.web_key());
     let models = client
         .list_models()
         .await
@@ -883,6 +895,14 @@ async fn handle_provider_turn(
     turn: ProviderTurn<'_>,
     registered: &'static dyn provider::RegisteredProvider,
 ) -> ChatResponse {
+    if let Err(error) = reject_secret_message(turn.config, &turn.request.message) {
+        return ChatResponse {
+            session_id: turn.session_id.clone(),
+            reply: String::new(),
+            tools_used: vec![],
+            error: Some(registered.agent_error(&error)),
+        };
+    }
     if registered.legacy_text_only() {
         return handle_legacy_copilot_turn(turn).await;
     }
@@ -934,7 +954,7 @@ async fn handle_provider_turn(
     let id = session_id.clone();
     let result = tokio::spawn(async move {
         let _lease = lease;
-        let experimental = web_test_tools(&selected)?;
+        let experimental = web_test_tools(&selected);
         let grounded = selected.source_grounded && source_context.is_none() && !experimental;
         let client = registered
             .model_client(&selected, &selection.model, credential.as_deref(), grounded)
@@ -1017,6 +1037,16 @@ pub async fn handle_chat(
         };
     }
     let existing_selection = match crate::sessions::read_model_selection(&session_id) {
+        Ok(None) if !gated && req.expected_provider.is_some() => {
+            return ChatResponse {
+                session_id,
+                reply: String::new(),
+                tools_used: vec![],
+                error: Some(
+                    "__SESSION_CONFLICT__:Provider session unavailable; start a new session".into(),
+                ),
+            };
+        }
         Ok(selection) => selection.flatten(),
         Err(error) => {
             return ChatResponse {
@@ -1175,18 +1205,15 @@ pub async fn handle_chat(
             Ok(source) => source,
             Err(response) => return response,
         };
-    let web_test_tools = match web_test_tools(config) {
-        Ok(enabled) => enabled,
-        Err(error) => {
-            return ChatResponse {
-                session_id,
-                reply: String::new(),
-                tools_used: vec![],
-                error: Some(error.to_string()),
-            };
-        }
-    };
-    if config.source_grounded && source_context.is_none() && !web_test_tools {
+    if let Err(error) = reject_secret_message(config, &req.message) {
+        return ChatResponse {
+            session_id,
+            reply: String::new(),
+            tools_used: vec![],
+            error: Some(error.to_string()),
+        };
+    }
+    if config.source_grounded && source_context.is_none() && !web_test_tools(config) {
         return match crate::grounded::handle_chat(config, req, &session_id).await {
             Ok(response) => response,
             Err(error) => ChatResponse {

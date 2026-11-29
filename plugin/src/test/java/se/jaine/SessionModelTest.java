@@ -98,6 +98,7 @@ public final class SessionModelTest {
         });
     AtomicReference<String> chatBody = new AtomicReference<>();
     AtomicInteger loginGets = new AtomicInteger();
+    AtomicBoolean expired = new AtomicBoolean();
     HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
     server.createContext("/", e -> {
       try {
@@ -114,7 +115,9 @@ public final class SessionModelTest {
             "{\"sessionId\":\"provider-session\",\"provider\":\"future\",\"model\":\"test-model\"}");
         else if (path.equals("/v1/chat")) {
           chatBody.set(new String(e.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
-          reply(e, 200, "{\"sessionId\":\"provider-session\",\"reply\":\"Klart\",\"toolsUsed\":[],\"error\":null}");
+          if (expired.get()) reply(e, 409, "{\"sessionId\":\"provider-session\",\"reply\":\"\",\"toolsUsed\":[],"
+              + "\"error\":\"Provider session unavailable\"}");
+          else reply(e, 200, "{\"sessionId\":\"provider-session\",\"reply\":\"Klart\",\"toolsUsed\":[],\"error\":null}");
         } else if (path.equals("/v1/session/model")) reply(e, 200,
             "{\"sessionId\":\"provider-session\",\"provider\":\"future\",\"model\":\"test-model\"}");
         else reply(e, 404, "{}");
@@ -139,6 +142,22 @@ public final class SessionModelTest {
       click(panel, "send");
       waitFor(panel, "history", "Klart");
       check(chatBody.get().contains("\"expectedProvider\":\"future\""), "Provider saknas i chatten");
+      // A rejected session must never be continued silently on another provider.
+      expired.set(true);
+      for (String message : new String[]{"efter utgång", "igen"}) {
+        waitReady(panel);
+        chatBody.set(null);
+        SwingUtilities.invokeAndWait(() -> {
+          try {
+            ((JTextArea) field(panel, "history")).setText("");
+            ((JTextField) field(panel, "input")).setText(message);
+          } catch (Exception ex) { throw new RuntimeException(ex); }
+        });
+        click(panel, "send");
+        waitFor(panel, "history", "Sessionen kan inte användas");
+        check(chatBody.get().contains("\"expectedProvider\":\"future\""), "Providern tappades efter 409");
+        check(chatBody.get().contains("\"sessionId\":\"provider-session\""), "Sessionen byttes tyst");
+      }
     } finally {
       if (ref.get() != null) SwingUtilities.invokeAndWait(ref.get()::dispose);
       server.stop(0);

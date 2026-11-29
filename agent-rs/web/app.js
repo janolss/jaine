@@ -592,7 +592,7 @@
     const provider = copilotMode.value;
     if (!["copilot-chat-only", "copilot-2c8-grounded"].includes(provider)) return;
     if (provider === "copilot-2c8-grounded" &&
-        !window.confirm("Experimentellt testläge kan skapa, ändra och radera i 2c8. Frågor, verktygsscheman och verktygsresultat skickas till GitHub. Använd endast ett testrepo du har rätt att ändra. Fortsätta?")) return;
+        !window.confirm("Frågor, verktygsscheman och verktygsresultat skickas till GitHub. Om agenten startades med jaine-agent web och skrivning är påslagen kan modellen även skapa, ändra och radera i 2c8. Fortsätta?")) return;
     if (!model || model.trim() !== model || new TextEncoder().encode(model).length > 512 || /[\u0000-\u001f\u007f-\u009f]/.test(model)) {
       status.textContent = "Ange ett giltigt Copilot-modellnamn.";
       return;

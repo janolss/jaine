@@ -2065,6 +2065,14 @@ public final class JaineChatPanel extends JPanel {
                         status.setText("agent: fel");
                         return;
                       }
+                      if (result.httpStatus() == 409) {
+                        // Keep the current provider choice: never continue silently on another provider.
+                        appendSystem("HTTP 409 error: " + (result.error() == null ? ""
+                            : result.error().replace(JaineConfig.agentToken(), "[token]")));
+                        appendSystem("Sessionen kan inte användas. Välj Ny session eller Välj provider och modell.");
+                        status.setText("agent: HTTP 409");
+                        return;
+                      }
                       if (result.sessionId() != null && !result.sessionId().isBlank()) {
                         sessionId = result.sessionId();
                         refreshSessionModel(requestGeneration, sessionId, context.id());

@@ -383,7 +383,15 @@ async fn repositories(State(state): State<Arc<SimpleState>>, headers: HeaderMap)
                     Some(json!({"id":id,"name":name}))
                 })
                 .collect();
-            reply(StatusCode::OK, json!({"repositories":repositories}))
+            let writes_allowed = state
+                .config
+                .modelm8_process
+                .as_ref()
+                .and_then(|manager| manager.web_test_writes());
+            reply(
+                StatusCode::OK,
+                json!({"repositories":repositories,"writesAllowed":writes_allowed}),
+            )
         }
         Err(error) => reply(
             StatusCode::SERVICE_UNAVAILABLE,

@@ -35,7 +35,12 @@ function harness(modelReplies, extraReplies = {}) {
     "/v1/providers/copilot-2c8-grounded/login": [{ status: "not_started" }, { status: "pending" }, { status: "ready" }],
     "/v1/providers/copilot-2c8-grounded/models": modelReplies,
     "/simple/connect": [{ status: "starting" }],
-    "/health": [{ modelm8ProcessConnected: true }],
+    // Page load, then the connect click, then the wait for modelM8.
+    "/health": [
+      { modelm8ProcessConnected: false, modelm8Process: { state: "awaiting_key" } },
+      { modelm8ProcessConnected: false, modelm8Process: { state: "awaiting_key" } },
+      { modelm8ProcessConnected: true },
+    ],
     "/simple/repositories": [{ repositories: [{ id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", name: "Testrepo" }] }],
     "/v1/sessions": [{ sessionId: "session", provider: "copilot-2c8-grounded", model: "fixture-model-id" }],
     "/v1/chat": [{ reply: "Klart", error: null }],
@@ -135,6 +140,66 @@ test("workspace handoff keeps the active provider and session in the local fragm
   });
   elements.repository.emit("change");
   assert.equal(elements["open-workspace"].disabled, true);
+});
+
+const connected = { modelm8ProcessConnected: true, modelm8Process: { state: "running" } };
+const repositories = { repositories: [{ id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", name: "Testrepo" }] };
+
+test("a reloaded page lists repositories again and shows the running write choice", async () => {
+  const { elements, calls, ready } = harness([], {
+    "/health": [connected],
+    "/simple/repositories": [{ ...repositories, writesAllowed: true }],
+  });
+  await ready;
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(elements.repository.disabled, false);
+  assert.equal(elements.repository.children[1].textContent, "Testrepo");
+  assert.equal(elements.writes.checked, true);
+  assert.equal(elements.writes.disabled, true);
+  assert.equal(elements.connect.disabled, true);
+  assert.match(elements["connect-status"].textContent, /tillåtna/);
+  assert.equal(calls.filter(call => call.url === "/simple/connect").length, 0);
+});
+
+test("a failed repository fetch can be retried without sending the settings again", async () => {
+  const awaiting = { modelm8ProcessConnected: false, modelm8Process: { state: "awaiting_key" } };
+  const { elements, calls, ready } = harness([], {
+    "/health": [awaiting, awaiting, connected, connected, connected],
+    "/simple/repositories": [{ error: "Kunde inte hämta repon" }, { ...repositories, writesAllowed: false }],
+  });
+  await ready;
+  await elements.connect.emit("click");
+  assert.equal(elements.connect.disabled, false);
+  assert.equal(elements["connect-status"].textContent, "Kunde inte hämta repon");
+  await elements.connect.emit("click");
+  assert.equal(elements.repository.disabled, false);
+  assert.equal(calls.filter(call => call.url === "/simple/connect").length, 1);
+});
+
+test("a new chat started during a pending reply can send", async () => {
+  let release;
+  const delayed = new Promise(resolve => { release = resolve; });
+  const session = { sessionId: "session", provider: "local", model: "m" };
+  const { elements, calls, ready } = harness([], {
+    "/v1/providers": [{ providers: [{id: "local", enabled: true, requiresLogin: false}] }],
+    "/v1/providers/local/models": [{ models: [{ id: "m", name: "M", metadata: {} }] }],
+    "/v1/sessions": [session, session],
+    "/v1/chat": [delayed, { reply: "Nytt svar", error: null }],
+  });
+  await ready;
+  elements.repository.value = "repo";
+  elements.repository.emit("change");
+  await elements.start.emit("click");
+  elements.message.value = "Första";
+  const pending = elements["chat-form"].emit("submit");
+  await elements.start.emit("click");
+  elements.message.value = "Andra";
+  await elements["chat-form"].emit("submit");
+  release({ reply: "Gammalt svar", error: null });
+  await pending;
+  assert.equal(calls.filter(call => call.url === "/v1/chat").length, 2);
+  assert.equal(elements.conversation.children[1].children[1].textContent, "Nytt svar");
+  assert.equal(elements.conversation.children.length, 2);
 });
 
 test("reuses a login already started by another client", async () => {
