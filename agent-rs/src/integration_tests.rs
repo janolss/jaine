@@ -3005,6 +3005,7 @@ async fn project_api_serializes_parallel_creates_and_gets() {
 #[cfg(unix)]
 #[tokio::test]
 async fn project_pages_are_bounded_authenticated_and_validate_cursors() {
+    use std::os::unix::fs::PermissionsExt;
     use std::{fs, path::PathBuf};
     use uuid::Uuid;
 
@@ -3119,11 +3120,9 @@ async fn project_pages_are_bounded_authenticated_and_validate_cursors() {
         StatusCode::SERVICE_UNAVAILABLE
     );
     fs::remove_file(data.join("projects/unexpected")).unwrap();
-    fs::write(
-        data.join("projects").join(format!("{}.json", ids[2])),
-        b"invalid",
-    )
-    .unwrap();
+    let corrupt_path = data.join("projects").join(format!("{}.json", ids[2]));
+    let original = fs::read(&corrupt_path).unwrap();
+    fs::write(&corrupt_path, b"invalid").unwrap();
     assert_eq!(
         client
             .get(format!("{pages}?after={}", ids[1]))
@@ -3134,6 +3133,42 @@ async fn project_pages_are_bounded_authenticated_and_validate_cursors() {
             .status(),
         StatusCode::SERVICE_UNAVAILABLE
     );
+    fs::write(corrupt_path, original).unwrap();
+
+    for number in 0..101 {
+        let id = Uuid::from_u128(number + 1).to_string();
+        let path = data.join("projects").join(format!("{id}.json"));
+        let record = json!({
+            "version": 1,
+            "id": id,
+            "definition": {"name": "Synthetic", "description": ""}
+        });
+        fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let first: Value = client
+        .get(format!("{pages}?limit=100"))
+        .bearer_auth("test-token")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(first["projects"].as_array().unwrap().len(), 100);
+    let cursor = first["nextCursor"].as_str().unwrap();
+    assert_eq!(cursor, first["projects"][99]["id"].as_str().unwrap());
+    let second: Value = client
+        .get(format!("{pages}?limit=100&after={cursor}"))
+        .bearer_auth("test-token")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(second["projects"].as_array().unwrap().len(), 4);
+    assert!(second["nextCursor"].is_null());
     drop(agent);
     fs::remove_dir_all(root).unwrap();
 }
