@@ -1533,7 +1533,7 @@ done
         let response = reqwest::Client::new()
             .post(format!("http://{addr}/v1/chat"))
             .bearer_auth("integration-token")
-            .json(&json!({"message":"lista repon", "context":{"repositoryId":"test-repo"}}))
+            .json(&json!({"message":"lista repon", "context":{"repositoryId":"12345678-1234-1234-1234-123456789abc"}}))
             .send()
             .await
             .unwrap();

@@ -57,6 +57,11 @@ pub(crate) struct SessionRecord {
     source: Option<Source>,
     pending_role_process: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    repository_id: Option<String>,
+    // Missing in legacy snapshots: only newly created, still-empty sessions may bind.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    repository_unbound: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     model_selection: Option<ModelSelection>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     project_id: Option<String>,
@@ -67,6 +72,8 @@ pub(crate) struct SessionRecord {
     age_at_load: Duration,
     #[serde(skip, default = "uuid::Uuid::new_v4")]
     generation: uuid::Uuid,
+    #[serde(skip)]
+    active_chats: usize,
 }
 const MAX_TURNS: usize = 16;
 const MAX_TURN_CHARS: usize = 6_000;
@@ -95,18 +102,25 @@ impl SessionRecord {
                 .as_ref()
                 .is_none_or(|s| s.validate().is_ok())
             && self.project_id.as_deref().is_none_or(valid_project_id)
+            && self.repository_id.as_deref().is_none_or(|id| {
+                uuid::Uuid::parse_str(id).is_ok_and(|parsed| parsed.to_string() == id)
+            })
+            && !(self.repository_id.is_some() && self.repository_unbound)
     }
     fn new() -> Self {
         Self {
             turns: Vec::new(),
             source: None,
             pending_role_process: false,
+            repository_id: None,
+            repository_unbound: true,
             model_selection: None,
             project_id: None,
             updated_at: SystemTime::now(),
             monotonic_updated_at: Instant::now(),
             age_at_load: Duration::ZERO,
             generation: uuid::Uuid::new_v4(),
+            active_chats: 0,
         }
     }
     fn touch(&mut self) {
@@ -159,9 +173,11 @@ fn prune_expired(sessions: &mut Sessions, now: Instant) {
     sessions.map.retain(|_, rec| !expired(rec, now));
 }
 fn expired(rec: &SessionRecord, now: Instant) -> bool {
-    now.duration_since(rec.monotonic_updated_at)
-        .saturating_add(rec.age_at_load)
-        > SESSION_TTL
+    rec.active_chats == 0
+        && now
+            .duration_since(rec.monotonic_updated_at)
+            .saturating_add(rec.age_at_load)
+            > SESSION_TTL
 }
 fn update<T>(f: impl FnOnce(&mut Sessions) -> T) -> Result<T, String> {
     let mut guard = sessions();
@@ -198,6 +214,65 @@ fn trim_content(text: &str) -> String {
         })
         .unwrap_or(text.len());
     format!("{}\n…[truncated]", &text[..end])
+}
+pub struct ChatLease {
+    id: String,
+    generation: uuid::Uuid,
+}
+
+impl Drop for ChatLease {
+    fn drop(&mut self) {
+        let mut guard = sessions();
+        if let Some(record) = guard.map.get_mut(&self.id)
+            && record.generation == self.generation
+        {
+            record.active_chats -= 1;
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum ChatBindingError {
+    Conflict,
+    Legacy,
+    Storage(String),
+}
+
+pub fn bind_chat(id: &str, repository_id: &str) -> Result<ChatLease, ChatBindingError> {
+    let generation = update(|s| -> Result<uuid::Uuid, ChatBindingError> {
+        let record = s
+            .map
+            .entry(id.to_owned())
+            .or_insert_with(SessionRecord::new);
+        match record.repository_id.as_deref() {
+            Some(existing) if existing != repository_id => {
+                return Err(ChatBindingError::Conflict);
+            }
+            None if !record.repository_unbound
+                || !record.turns.is_empty()
+                || record.source.is_some()
+                || record.pending_role_process =>
+            {
+                return Err(ChatBindingError::Legacy);
+            }
+            None => {
+                record.repository_id = Some(repository_id.to_owned());
+                record.repository_unbound = false;
+            }
+            _ => {}
+        }
+        record.active_chats = record
+            .active_chats
+            .checked_add(1)
+            .ok_or_else(|| ChatBindingError::Storage("Too many active chats".into()))?;
+        record.touch();
+        Ok(record.generation)
+    })
+    .map_err(ChatBindingError::Storage)??;
+    Ok(ChatLease {
+        id: id.to_owned(),
+        generation,
+    })
 }
 pub fn get_session_turns(id: &str) -> Result<Vec<ChatTurn>, String> {
     update(|s| s.map.get(id).map(|r| r.turns.clone()).unwrap_or_default())
@@ -365,6 +440,48 @@ mod tests {
     use super::*;
 
     #[test]
+    fn repository_binding_is_atomic_and_pinned_until_all_chats_finish() {
+        let id = "atomic-repository-binding";
+        let a = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+        let b = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+        let start = std::sync::Arc::new(std::sync::Barrier::new(16));
+        let finish = std::sync::Arc::new(std::sync::Barrier::new(16));
+        let workers: Vec<_> = (0..16)
+            .map(|i| {
+                let start = start.clone();
+                let finish = finish.clone();
+                std::thread::spawn(move || {
+                    let repo = if i % 2 == 0 { a } else { b };
+                    start.wait();
+                    let lease = bind_chat(id, repo);
+                    finish.wait();
+                    (repo, lease.is_ok())
+                })
+            })
+            .collect();
+        let results: Vec<_> = workers
+            .into_iter()
+            .map(|worker| worker.join().unwrap())
+            .collect();
+        let winner = results.iter().find(|(_, ok)| *ok).unwrap().0;
+        assert!(results.iter().all(|(repo, ok)| *ok == (*repo == winner)));
+        let lease = bind_chat(id, winner).unwrap();
+        {
+            let mut guard = sessions();
+            guard.map.get_mut(id).unwrap().age_at_load = SESSION_TTL + Duration::from_secs(1);
+        }
+        let other = if winner == a { b } else { a };
+        assert!(matches!(
+            bind_chat(id, other),
+            Err(ChatBindingError::Conflict)
+        ));
+        drop(lease);
+        let replacement = bind_chat(id, other).unwrap();
+        drop(replacement);
+        clear_session(id).unwrap();
+    }
+
+    #[test]
     fn default_model_is_bound_once_even_with_concurrent_requests() {
         let id = "test-default-concurrent";
         let handles: Vec<_> = (0..8)
@@ -443,12 +560,15 @@ mod tests {
             turns: Vec::new(),
             source: None,
             pending_role_process: false,
+            repository_id: None,
+            repository_unbound: false,
             model_selection: None,
             project_id: None,
             updated_at: SystemTime::now(),
             monotonic_updated_at: updated_at,
             age_at_load: Duration::ZERO,
             generation: uuid::Uuid::new_v4(),
+            active_chats: 0,
         };
         let mut sessions = Sessions {
             disk: None,
@@ -642,6 +762,63 @@ mod persistence_tests {
         }
         enable_persistence(&data).unwrap();
         match mode.as_str() {
+            "binding-write" => {
+                let lease = bind_chat("bound", "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa").unwrap();
+                append_session_turn("bound", TurnRole::User, "original").unwrap();
+                drop(lease);
+                set_model_selection(
+                    "preselected",
+                    ModelSelection {
+                        provider: "ollama".into(),
+                        model: "chosen".into(),
+                    },
+                )
+                .unwrap();
+            }
+            "binding-read" => {
+                let a = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+                let b = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+                assert!(matches!(
+                    bind_chat("bound", b),
+                    Err(ChatBindingError::Conflict)
+                ));
+                let lease = bind_chat("bound", a).unwrap();
+                assert_eq!(get_session_turns("bound").unwrap()[0].content, "original");
+                drop(lease);
+                let lease = bind_chat("preselected", a).unwrap();
+                assert_eq!(
+                    get_model_selection("preselected").unwrap().unwrap().model,
+                    "chosen"
+                );
+                drop(lease);
+                for id in ["legacy-empty", "legacy-source", "legacy-turn"] {
+                    assert!(matches!(bind_chat(id, a), Err(ChatBindingError::Legacy)));
+                }
+                set_model_selection(
+                    "legacy-empty",
+                    ModelSelection {
+                        provider: "ollama".into(),
+                        model: "chosen".into(),
+                    },
+                )
+                .unwrap();
+                assert!(matches!(
+                    bind_chat("legacy-empty", a),
+                    Err(ChatBindingError::Legacy)
+                ));
+                assert_eq!(get_session_turns("legacy-turn").unwrap()[0].content, "old");
+            }
+            "binding-fault" => {
+                fs::rename(data.join("sessions"), data.join("moved")).unwrap();
+                assert!(matches!(
+                    bind_chat("new", "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"),
+                    Err(ChatBindingError::Storage(_))
+                ));
+                assert!(matches!(
+                    bind_chat("new", "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"),
+                    Err(ChatBindingError::Storage(_))
+                ));
+            }
             "write" => {
                 append_session_turn("../../outside", TurnRole::User, "persisted").unwrap();
                 set_model_selection(
@@ -820,6 +997,45 @@ mod persistence_tests {
             }
             _ => panic!("unknown test mode"),
         }
+    }
+
+    #[test]
+    fn repository_binding_and_unproven_legacy_survive_restart() {
+        let root = root();
+        let data = root.join("Data");
+        let (disk, _) = crate::session_disk::Disk::open(&data).unwrap();
+        let mut empty = SessionRecord::new();
+        empty.repository_unbound = false;
+        let mut source = empty.clone();
+        source.source = Some(Source {
+            repository_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa".into(),
+            kind: SourceKind::Role,
+            id: "role".into(),
+            title: "Role".into(),
+        });
+        let mut turn = empty.clone();
+        turn.turns.push(ChatTurn {
+            role: TurnRole::User,
+            content: "old".into(),
+        });
+        disk.save(&HashMap::from([
+            ("legacy-empty".into(), empty),
+            ("legacy-source".into(), source),
+            ("legacy-turn".into(), turn),
+        ]))
+        .unwrap();
+        drop(disk);
+        child(&root, "binding-write");
+        child(&root, "binding-read");
+        child(&root, "binding-read");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn repository_binding_fails_closed_on_uncertain_disk_write() {
+        let root = root();
+        child(&root, "binding-fault");
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
