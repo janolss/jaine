@@ -14,9 +14,12 @@ import java.net.http.HttpResponse;
 import java.net.http.HttpTimeoutException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -45,6 +48,13 @@ public final class AgentClient {
   public record ArtifactPage(List<String> revisions, String nextCursor) {}
   public record Artifact(String projectId, String name, String revision, String text) {
     @Override public String toString() { return "Artifact[redacted]"; }
+  }
+  public record SourceSummary(String sourceId) {
+    @Override public String toString() { return sourceId; }
+  }
+  public record SourcePage(List<SourceSummary> sources, String nextCursor) {}
+  public record Source(String projectId, String sourceId, String sha256, String text) {
+    @Override public String toString() { return "Source[redacted]"; }
   }
   public record HistoryTurn(String role, String content) {
     @Override public String toString() { return "HistoryTurn[redacted]"; }
@@ -168,12 +178,19 @@ public final class AgentClient {
   }
 
   private static final int MAX_ARTIFACT_RESPONSE = 128 * 1024;
+  private static final int MAX_SOURCE_PAGE_RESPONSE = 16 * 1024;
+  private static final int MAX_SOURCE_BYTES = 1024 * 1024;
+  private static final int MAX_SOURCE_RESPONSE = MAX_SOURCE_BYTES * 6 + 1024;
   private static final int MAX_LEGACY_ARTIFACTS = 512;
   private static final int ARTIFACT_PAGE_SIZE = 50;
   private static final int HISTORY_PAGE_SIZE = 50;
+  private static final int SOURCE_PAGE_SIZE = 100;
 
   private static final class ArtifactResponseTooLargeException extends IOException {}
   private static final class InvalidArtifactResponseException extends IOException {}
+  static final class SourceResponseTooLargeException extends IOException {
+    SourceResponseTooLargeException() { super("Källsvaret är för stort"); }
+  }
   static final class ArtifactTransportException extends IOException {
     ArtifactTransportException() { super("Anslutningen till agenten misslyckades"); }
   }
@@ -238,6 +255,35 @@ public final class AgentClient {
       // Do not expose untrusted response bodies.
     }
     throw new InvalidArtifactResponseException();
+  }
+
+  private Map<?, ?> sourceRequest(AgentTarget target, String path, int responseLimit)
+      throws IOException, InterruptedException {
+    if (!target.isCurrent()) throw new IOException("Agentens konfiguration har ändrats");
+    HttpRequest request = HttpRequest.newBuilder(URI.create(target.baseUrl() + path))
+        .timeout(artifactTimeout).header("Authorization", "Bearer " + target.token())
+        .header("Cache-Control", "no-store").GET().build();
+    HttpResponse<byte[]> response;
+    try {
+      response = http.send(request, info -> info.statusCode() == 200
+          ? new LimitedBody(responseLimit, new SourceResponseTooLargeException())
+          : new StatusOnlyBody());
+    } catch (IOException ex) {
+      for (Throwable cause = ex; cause != null; cause = cause.getCause()) {
+        if (cause instanceof SourceResponseTooLargeException) throw new SourceResponseTooLargeException();
+      }
+      if (ex instanceof HttpTimeoutException) throw new HttpTimeoutException("Agentens tidsgräns överskreds");
+      throw new ArtifactTransportException();
+    }
+    if (response.statusCode() != 200) throw new ApiException(response.statusCode());
+    try {
+      String json = StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(response.body())).toString();
+      Object value = JSON.readValue(json, Object.class);
+      if (value instanceof Map<?, ?> map) return map;
+    } catch (IOException ignored) {
+      // Do not expose untrusted response bodies.
+    }
+    throw new IOException("Ogiltigt källsvar");
   }
 
   SessionPage repositorySessions(AgentTarget target, String repositoryId, String after)
@@ -406,6 +452,54 @@ public final class AgentClient {
         || text.getBytes(StandardCharsets.UTF_8).length > 4096)
       throw new IOException("Ogiltig artefaktrevision");
     return new Artifact(projectId, name, revision, text);
+  }
+
+  SourcePage sources(AgentTarget target, String projectId, String after)
+      throws IOException, InterruptedException {
+    if (!canonicalUuid(projectId) || (after != null && !canonicalUuid(after)))
+      throw new IllegalArgumentException("Ogiltigt projekt eller sidmarkör");
+    Map<?, ?> response = sourceRequest(target, "/v1/projects/" + projectId + "/sources?limit="
+        + SOURCE_PAGE_SIZE + (after == null ? "" : "&after=" + after), MAX_SOURCE_PAGE_RESPONSE);
+    if (response.size() != 2 || !(response.get("sources") instanceof List<?> list)
+        || list.size() > SOURCE_PAGE_SIZE || !response.containsKey("next_cursor"))
+      throw new IOException("Ogiltig källista");
+    List<SourceSummary> result = new ArrayList<>();
+    String previous = after;
+    for (Object item : list) {
+      if (!canonicalUuid(item) || (previous != null && previous.compareTo((String) item) >= 0))
+        throw new IOException("Ogiltig källista");
+      previous = (String) item;
+      result.add(new SourceSummary(previous));
+    }
+    Object cursor = response.get("next_cursor");
+    if (cursor != null && (!canonicalUuid(cursor) || list.size() != SOURCE_PAGE_SIZE
+        || !cursor.equals(previous)))
+      throw new IOException("Ogiltig källista");
+    return new SourcePage(List.copyOf(result), (String) cursor);
+  }
+
+  Source source(AgentTarget target, String projectId, String sourceId)
+      throws IOException, InterruptedException {
+    if (!canonicalUuid(projectId) || !canonicalUuid(sourceId))
+      throw new IllegalArgumentException("Ogiltigt projekt eller käll-ID");
+    Map<?, ?> response = sourceRequest(target,
+        "/v1/projects/" + projectId + "/sources/" + sourceId, MAX_SOURCE_RESPONSE);
+    if (response.size() != 5 || !(response.get("version") instanceof Integer version) || version != 1
+        || !projectId.equals(response.get("project_id")) || !sourceId.equals(response.get("source_id"))
+        || !(response.get("sha256") instanceof String sha256) || !sha256.matches("[0-9a-f]{64}")
+        || !(response.get("text") instanceof String text)
+        || !StandardCharsets.UTF_8.newEncoder().canEncode(text))
+      throw new IOException("Ogiltig källpost");
+    byte[] utf8 = text.getBytes(StandardCharsets.UTF_8);
+    if (utf8.length > MAX_SOURCE_BYTES) throw new IOException("Källan överskrider storleksgränsen");
+    try {
+      byte[] expected = HexFormat.of().parseHex(sha256);
+      byte[] actual = MessageDigest.getInstance("SHA-256").digest(utf8);
+      if (!MessageDigest.isEqual(expected, actual)) throw new IOException("Ogiltig källpost");
+    } catch (NoSuchAlgorithmException | IllegalArgumentException ex) {
+      throw new IOException("Ogiltig källpost");
+    }
+    return new Source(projectId, sourceId, sha256, text);
   }
 
   public List<Project> projects() throws IOException, InterruptedException {

@@ -100,6 +100,30 @@ Klienten begränsar varje svar till 128 KiB, varje artefaktsida till 50 namn, hi
 Tidsgräns och anslutningsfel vid artefaktläsning visas separat från den äldre
 listans storleks- eller formatfel, utan råa transport- eller svarsdetaljer.
 
+Med **Källor** kan en session med verifierad projektkoppling lista och läsa
+projektets sparade UTF-8-källor via agentens autentiserade, skrivskyddade
+`GET /v1/projects/{id}/sources` och `GET /v1/projects/{id}/sources/{source_id}`.
+Pluginet anropar inte modelM8 direkt. Listan visar källornas UUID:er (inte
+filnamn), högst 100 per sida och 5 000 per bläddring; varje sida och innehåll
+hämtas först efter att sessionens projektkoppling kontrollerats på nytt.
+Innehåll läggs inte till i chatten och funktionen erbjuder varken uppladdning
+eller skrivning. Källtexten begränsas till 1 MiB UTF-8; klienten begränsar
+källlistesvar till 16 KiB och innehållssvar till 6 MiB + 1 KiB för att även
+rymma JSON-escaping av en maximal källa. Identitet, UTF-8 och SHA-256 kontrolleras
+innan texten visas. Fel visar inte råa agent- eller svarsdetaljer.
+
+Äldre agenter som saknar käll-API kan ge 404 och har ingen fallback. Sidorna är
+inte en ögonblicksbild: källor kan tillkomma eller försvinna under bläddringen,
+och ett senare innehållsanrop kan därför misslyckas. Pluginet visar högst 5 000
+källor och högst 1 MiB text i en dialog; list- och innehållsdialoger stängs och
+rensas vid repo-/workspacebyte och när panelen stängs. Adress och token
+kontrolleras medan en dialog är öppen, men kortvariga konfigurationsändringar
+kan missas mellan kontrollerna. Samma adress och token bevisar inte samma
+agent eller lagringsidentitet mellan anrop. Token är delad och ger ingen
+fleranvändarisolering: alla med token kan läsa källor i andra projekt.
+Funktionen och storleksgränserna är endast testade syntetiskt; ingen verklig
+2c8, agentlagring eller LLM används i testerna.
+
 Med **Skapa projekt** kan användaren uttryckligen ange ett namn och skapa ett lokalt JAIne-projekt via autentiserad `POST /v1/projects`. Det skapas ingen session, projektkoppling, 2c8-ändring eller policy. Före första POST och varje retry kontrolleras autentiserat `GET /v1/capabilities`; endast ett giltigt versions-1-svar som uttryckligen annonserar `projectCreation.idempotencyKey: true` tillåter POST. Äldre agenter, ogiltiga svar och misslyckade kontroller avvisas utan POST. Efter okänt utfall (inklusive nätverksfel, serverfel eller ogiltigt svar) behålls samma namn och slumpmässiga `Idempotency-Key` i panelen; **Återuppta projekt** skickar samma försök igen, aldrig ett nytt namn. En definitiv avvisning visas separat, men löser inte ett tidigare okänt utfall. **Överge försök** kräver uttrycklig bekräftelse och varnar för dubbletter vid ett nytt försök. En begäran som redan skickats kan slutföras efter repo- eller workspacebyte, men svaret visas inte i den nya kontexten; återuppta där för att bekräfta utfallet. Inget skickas automatiskt.
 
 **Viktig begränsning:** Kapabilitetskontrollen och POST är separata anrop; säkerheten kräver att båda når en kompatibel agent och samma intakta projektlagring. Samma adress och token bevisar inte samma lagring efter omstart, proxybyte eller återställning; återuppta inte om detta är osäkert. Ändrad agentadress eller token blockerar återupptag tills konfigurationen återställts. Nyckeln finns endast i den öppna panelens minne och går förlorad när panelen stängs eller programmet startas om. Vid okänt utfall ska panelen därför hållas öppen och försöket återupptas; efter stängning måste användaren kontrollera projektlistan manuellt innan ett nytt försök. Namn är inte unika och en lista kan inte alltid bevisa vilket försök som lyckades. Funktionen är endast testad syntetiskt; verklig installation i Modeling Tool är inte verifierad.
