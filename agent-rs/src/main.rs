@@ -19,8 +19,8 @@ mod integration_tests;
 use crate::provider::LlmProvider;
 use axum::{
     Router,
-    extract::{DefaultBodyLimit, State},
-    http::{HeaderMap, StatusCode, header},
+    extract::{DefaultBodyLimit, Query, State},
+    http::{HeaderMap, StatusCode, Uri, header},
     response::{IntoResponse, Json, Response},
     routing::{get, post},
 };
@@ -209,6 +209,50 @@ fn model_selection_response(status: StatusCode, body: Value) -> Response {
     (status, [(header::CACHE_CONTROL, "no-store")], Json(body)).into_response()
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ReadModelRequest {
+    session_id: String,
+}
+
+async fn read_model(State(state): State<Arc<AppState>>, headers: HeaderMap, uri: Uri) -> Response {
+    if !auth_ok(
+        headers.get("authorization").and_then(|v| v.to_str().ok()),
+        &state.config.agent_token,
+    ) {
+        return model_selection_response(
+            StatusCode::UNAUTHORIZED,
+            json!({"error": "Unauthorized"}),
+        );
+    }
+    let request = match Query::<ReadModelRequest>::try_from_uri(&uri) {
+        Ok(Query(request)) if !request.session_id.is_empty() => request,
+        _ => {
+            return model_selection_response(
+                StatusCode::BAD_REQUEST,
+                json!({"error": "Invalid sessionId"}),
+            );
+        }
+    };
+    match sessions::read_model_selection(&request.session_id) {
+        Ok(Some(selection)) => {
+            let (provider, model) = selection
+                .map(|s| (Some(s.provider), Some(s.model)))
+                .unwrap_or((None, None));
+            model_selection_response(
+                StatusCode::OK,
+                json!({"sessionId": request.session_id, "provider": provider, "model": model}),
+            )
+        }
+        Ok(None) => {
+            model_selection_response(StatusCode::NOT_FOUND, json!({"error": "Session not found"}))
+        }
+        Err(error) => {
+            model_selection_response(StatusCode::SERVICE_UNAVAILABLE, json!({"error": error}))
+        }
+    }
+}
+
 async fn select_model(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -286,7 +330,7 @@ fn router_with_project_data(
         .route("/health", get(health))
         .route("/v1/providers", get(providers_handler))
         .route("/v1/chat", post(chat_handler))
-        .route("/v1/session/model", post(select_model))
+        .route("/v1/session/model", post(select_model).get(read_model))
         .route("/v1/projects", post(projects::create).get(projects::list))
         .route("/v1/projects/{id}", get(projects::get))
         .layer(DefaultBodyLimit::max(32 * 1024))
