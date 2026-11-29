@@ -333,6 +333,10 @@ fn router_with_project_data(
         .route("/v1/session/model", post(select_model).get(read_model))
         .route("/v1/projects", post(projects::create).get(projects::list))
         .route("/v1/projects/{id}", get(projects::get))
+        .route(
+            "/v1/projects/{id}/artifacts/{name}",
+            get(projects::get_artifact).put(projects::put_artifact),
+        )
         .layer(DefaultBodyLimit::max(32 * 1024))
         .layer(CorsLayer::permissive())
         .with_state(state)
