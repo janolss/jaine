@@ -426,6 +426,10 @@ test("PAT is opt-in, kept per session, and never sent on unrelated requests", as
   assert.equal(elements["copilot-pat"].value, "");
   assert.equal(calls[0].options.headers["X-JAIne-Copilot-PAT"], "fixture-pat-a");
   assert.equal(calls[0].options.body.includes("fixture-pat-a"), false);
+  elements.message.value = "fixture-pat-a";
+  await elements["chat-form"].emit("submit");
+  assert.equal(calls.length, 1);
+  assert.match(elements.status.textContent, /skickades inte/);
   elements["copilot-pat"].value = "fixture-pat-b";
   elements.message.value = "synthetic prompt";
   await elements["chat-form"].emit("submit");

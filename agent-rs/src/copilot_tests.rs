@@ -46,6 +46,63 @@ fn api_state(copilot: Config) -> std::sync::Arc<crate::AppState> {
 }
 
 #[tokio::test]
+async fn credential_in_message_history_or_reply_is_not_sent_or_persisted() {
+    let mut config = fixture();
+    config.token = Some("fixture-pat-a".into());
+    let repo = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    let id = sessions::create_copilot_session(
+        repo,
+        &config.model,
+        sessions::CopilotBinding::Pat(
+            config.identity(),
+            pat_fingerprint(config.identity(), "fixture-pat-a"),
+        ),
+    )
+    .unwrap();
+    let lease = sessions::bind_chat(&id, repo).unwrap();
+    assert!(
+        chat(config.clone(), id.clone(), "fixture-pat-a".into(), lease)
+            .await
+            .is_err()
+    );
+    assert!(sessions::get_session_turns(&id).unwrap().is_empty());
+    assert!(!config.state.join("receipt.json").exists());
+    sessions::append_session_turn(&id, TurnRole::User, "fixture-pat-a").unwrap();
+    let lease = sessions::bind_chat(&id, repo).unwrap();
+    assert!(
+        chat(config.clone(), id.clone(), "synthetic".into(), lease)
+            .await
+            .is_err()
+    );
+    assert!(!config.state.join("receipt.json").exists());
+    sessions::clear_session(&id).unwrap();
+
+    let id = sessions::create_copilot_session(
+        repo,
+        &config.model,
+        sessions::CopilotBinding::Pat(
+            config.identity(),
+            pat_fingerprint(config.identity(), "fixture-pat-a"),
+        ),
+    )
+    .unwrap();
+    let lease = sessions::bind_chat(&id, repo).unwrap();
+    assert!(
+        chat(
+            config.clone(),
+            id.clone(),
+            "fixture-reflect-token".into(),
+            lease
+        )
+        .await
+        .is_err()
+    );
+    assert!(sessions::get_session_turns(&id).unwrap().is_empty());
+    sessions::clear_session(&id).unwrap();
+    std::fs::remove_dir_all(config.state).unwrap();
+}
+
+#[tokio::test]
 async fn browser_pat_is_bound_to_session_and_local_origin() {
     use axum::{
         body::{Bytes, to_bytes},

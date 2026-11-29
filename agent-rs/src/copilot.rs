@@ -272,7 +272,19 @@ pub async fn chat(
     _lease: ChatLease,
 ) -> Result<String, String> {
     let history = sessions::get_session_turns(&session_id)?;
+    let contains_token = |text: &str| {
+        config
+            .token
+            .as_deref()
+            .is_some_and(|token| !token.is_empty() && text.contains(token))
+    };
+    if contains_token(&message) || history.iter().any(|turn| contains_token(&turn.content)) {
+        return Err("Copilot chat unavailable".into());
+    }
     let result = run(&config, &message, history).await?;
+    if contains_token(&result) {
+        return Err("Copilot chat unavailable".into());
+    }
     sessions::append_session_turn(&session_id, TurnRole::User, &message)?;
     sessions::append_session_turn(&session_id, TurnRole::Assistant, &result)?;
     Ok(result)

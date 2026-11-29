@@ -1088,6 +1088,10 @@
       return;
     }
     const text = message.value;
+    if (copilotPatSession && text.includes(sessionPat)) {
+      status.textContent = "Meddelandet innehåller en autentiseringsuppgift och skickades inte.";
+      return;
+    }
     if (!session) {
       session = crypto.randomUUID();
       if (creation) {

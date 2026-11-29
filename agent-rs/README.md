@@ -810,7 +810,7 @@ ange aldrig agenttoken som PAT. PAT skickas till den lokala agenten vid skapande
 tur, endast för denna session, och används aldrig som reserv för en annan session.
 Agenten behåller en processlokal kontrollsumma men inte PAT mellan turer; varken PAT eller
 kontrollsumman ingår i sessionssnapshots. Fliken behåller PAT i arbetsminnet tills
-sessionen avslutas, kontexten ändras eller fliken döljs/stängs. Rensning återkallar inte
+sessionen avslutas, kontexten ändras eller sidan lämnas (`pagehide`). Rensning återkallar inte
 PAT hos GitHub. Webbläsartillägg, utvecklarverktyg, lösenordshanterare och processer med
 samma användarrättigheter kan exponera den; använd inte lösenordshanterarens lagring.
 JavaScript och operativsystemet kan behålla kopior i minnet och kan inte garantera
