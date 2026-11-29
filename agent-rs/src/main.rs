@@ -617,8 +617,7 @@ async fn main() {
         tracing::info!("modelM8 → {}", config.modelm8_url);
     }
     tracing::info!(
-        "ollama → {} model={} useLlm={}",
-        config.ollama_base_url,
+        "ollama → konfigurerad model={} useLlm={}",
         config.ollama_model,
         config.use_llm
     );

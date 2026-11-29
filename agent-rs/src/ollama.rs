@@ -8,12 +8,30 @@ use crate::provider::{LlmProvider, Message, ProviderErrorKind};
 
 #[derive(Debug, thiserror::Error)]
 pub enum OllamaError {
-    #[error("Ollama HTTP-fel: {0}")]
-    Http(#[from] reqwest::Error),
+    #[error("Ollama HTTP-fel: {}", http_error_description(.0))]
+    Http(reqwest::Error),
     #[error("{0}")]
     Response(String),
     #[error("{0}")]
     InvalidResponse(String),
+}
+
+fn http_error_description(error: &reqwest::Error) -> &'static str {
+    if error.is_timeout() {
+        "tidsgränsen överskreds"
+    } else if error.is_connect() {
+        "anslutningen misslyckades"
+    } else if error.is_decode() {
+        "ogiltigt svar"
+    } else {
+        "förfrågan misslyckades"
+    }
+}
+
+impl From<reqwest::Error> for OllamaError {
+    fn from(error: reqwest::Error) -> Self {
+        Self::Http(error.without_url())
+    }
 }
 
 impl OllamaError {
@@ -130,11 +148,9 @@ impl LlmProvider for OllamaClient {
             .await?;
         let status = response.status();
         if !status.is_success() {
-            let text = response.text().await?;
             return Err(OllamaError::Response(format!(
-                "Ollama /api/chat HTTP {}: {}",
-                status.as_u16(),
-                text.chars().take(200).collect::<String>()
+                "Ollama /api/chat HTTP {}",
+                status.as_u16()
             )));
         }
         Ok(response.json::<ChatResponse>().await?.message)

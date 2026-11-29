@@ -88,6 +88,56 @@ fn text(output: &Output) -> String {
     )
 }
 
+#[test]
+fn startup_log_omits_ollama_url() {
+    use std::io::BufRead;
+    use std::process::Stdio;
+    use std::sync::mpsc;
+
+    let fixture = Fixture::new();
+    let mut child = Command::new(&fixture.agent)
+        .current_dir(fixture.root.join("work"))
+        .env_clear()
+        .env("HOME", fixture.root.join("home"))
+        .env("PORT", "0")
+        .env("AGENT_TOKEN", "test-token")
+        .env(
+            "OLLAMA_BASE_URL",
+            "http://synthetic-user:synthetic-password@127.0.0.1:1/synthetic-path?token=synthetic-query",
+        )
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let (sender, receiver) = mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        let mut output = String::new();
+        for line in std::io::BufReader::new(stdout).lines() {
+            let line = line.unwrap();
+            output.push_str(&line);
+            output.push('\n');
+            if line.contains("ollama →") {
+                break;
+            }
+        }
+        sender.send(output).unwrap();
+    });
+    let output = receiver.recv_timeout(Duration::from_secs(10));
+    child.kill().unwrap();
+    child.wait().unwrap();
+    reader.join().unwrap();
+    let output = output.expect("agent startup log was not emitted");
+    assert!(output.contains("ollama → konfigurerad"));
+    for secret in [
+        "synthetic-user",
+        "synthetic-password",
+        "synthetic-path",
+        "synthetic-query",
+    ] {
+        assert!(!output.contains(secret));
+    }
+}
+
 fn loopback() -> (TcpListener, String) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
