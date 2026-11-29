@@ -197,6 +197,79 @@ async fn chat_handler(
     Json(body).into_response()
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SelectModelRequest {
+    session_id: String,
+    provider: String,
+    model: String,
+}
+
+fn model_selection_response(status: StatusCode, body: Value) -> Response {
+    (status, [(header::CACHE_CONTROL, "no-store")], Json(body)).into_response()
+}
+
+async fn select_model(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if !auth_ok(
+        headers.get("authorization").and_then(|v| v.to_str().ok()),
+        &state.config.agent_token,
+    ) {
+        return model_selection_response(
+            StatusCode::UNAUTHORIZED,
+            json!({"error": "Unauthorized"}),
+        );
+    }
+    let request: SelectModelRequest = match serde_json::from_slice(&body) {
+        Ok(request) => request,
+        Err(_) => {
+            return model_selection_response(
+                StatusCode::BAD_REQUEST,
+                json!({"error": "Invalid request"}),
+            );
+        }
+    };
+    if request.session_id.is_empty() {
+        return model_selection_response(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "Invalid sessionId"}),
+        );
+    }
+    let selection = sessions::ModelSelection {
+        provider: request.provider,
+        model: request.model,
+    };
+    if let Err(error) = selection.validate() {
+        return model_selection_response(StatusCode::BAD_REQUEST, json!({"error": error}));
+    }
+    let models = provider::ollama_overview(&state.config).await;
+    match models {
+        Ok(models) if !models.contains(&selection.model) => {
+            return model_selection_response(
+                StatusCode::BAD_REQUEST,
+                json!({"error": "Ollama model not available"}),
+            );
+        }
+        Err(_) => {
+            return model_selection_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({"error": "Ollama model list unavailable"}),
+            );
+        }
+        _ => {}
+    }
+    if let Err(error) = sessions::set_model_selection(&request.session_id, selection.clone()) {
+        return model_selection_response(StatusCode::SERVICE_UNAVAILABLE, json!({"error": error}));
+    }
+    model_selection_response(
+        StatusCode::OK,
+        json!({"sessionId": request.session_id, "provider": selection.provider, "model": selection.model}),
+    )
+}
+
 fn router(config: config::Config) -> Router {
     router_with_project_data(config, paths::user_directories().data)
 }
@@ -213,6 +286,7 @@ fn router_with_project_data(
         .route("/health", get(health))
         .route("/v1/providers", get(providers_handler))
         .route("/v1/chat", post(chat_handler))
+        .route("/v1/session/model", post(select_model))
         .route("/v1/projects", post(projects::create).get(projects::list))
         .route("/v1/projects/{id}", get(projects::get))
         .layer(DefaultBodyLimit::max(32 * 1024))

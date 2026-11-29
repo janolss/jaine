@@ -87,7 +87,7 @@ betrodd lokal användare som medvetet ändrar data.
 Sätt `JAINE_PERSIST_SESSIONS=true` i den valda `.env`-filen eller miljön och starta om
 agenten. Endast `true` eller `false` accepteras; standard är `false`. På Unix lagras
 sessioner i användardatakatalogens `sessions/sessions.json`, inte i installationen.
-Windows stöds inte för detta tillval och ger startfel. Sessionstext, vald källa och
+Windows stöds inte för detta tillval och ger startfel. Sessionstext, vald modell, vald källa och
 väntande följdfråga sparas i klartext: slå bara på funktionen om lokal lagring och
 eventuell säkerhetskopiering är acceptabel. Lagringen skickar inte data över nätverket;
 agentens befintliga anrop till den konfigurerade Ollama/modelM8 påverkas inte.
@@ -329,9 +329,9 @@ Dokumentfrågor och modellgranskningar stöds ännu inte i källstyrt läge. `SO
 
 - Ett internt, tunt LLM-providerkontrakt används för modellista och fullständiga svar; den enda
   implementeringen är Ollama. JAIne äger historik, agentloop, verktygspolicy och exekvering.
-  Ollama skickar hela meddelandelistan med `stream: false`; streaming, providerbyte per session
-  och ett gemensamt fel- eller avbrottskontrakt är inte implementerade. Modellval och timeout
-  använder fortsatt de befintliga Ollama-inställningarna; genereringsparametrar skickas inte.
+  Ollama skickar hela meddelandelistan med `stream: false`; streaming, ytterligare providers
+  och ett gemensamt fel- eller avbrottskontrakt är inte implementerade. Timeout använder
+  befintlig Ollama-inställning; genereringsparametrar skickas inte.
 - `GET /health` → `{"ok": true, ...}`
 - `GET /v1/providers` kräver Bearer `AGENT_TOKEN` och returnerar `Cache-Control: no-store`.
   Svaret innehåller bara Ollama, exempelvis:
@@ -346,6 +346,19 @@ Dokumentfrågor och modellgranskningar stöds ännu inte i källstyrt läge. `SO
   Översikten gäller hela agentprocessen, inte en session. Copilot, modell-/providerbyte och
   streaming finns inte genom detta API.
 - `POST /v1/chat` (Bearer `AGENT_TOKEN`) → `{"sessionId","reply","toolsUsed","error"}`; 503 vid fel, 400 vid ogiltig request, 401 utan token
+- `POST /v1/session/model` (samma Bearer-token) med
+  `{"sessionId":"...","provider":"ollama","model":"modellnamn"}` väljer en modell
+  för sessionen. Svaret innehåller samma tre fält. Namnet måste exakt matcha en modell
+  i Ollamas `/api/tags`; okänd provider, ogiltig eller saknad modell ger 400, Ollama-
+  eller lagringsfel 503 och felaktig token 401. Ett avvisat val ändrar inte sessionen.
+  Vid lagringsfel krävs omstart och det senaste valet kan redan ha skrivits till disk.
+  Välj med ett eget icke-tomt sessionId eller använd sessionId från ett chattsvar.
+  Vid första LLM-anropet låses aktuell `OLLAMA_MODEL` som sessionens standardval; ett val påverkar nästa
+  chattanrop, inte redan pågående anrop. Historik och verktygspolicy ändras inte vid byte.
+  Valet följer sessionens vanliga en timmes livslängd och sparas vid aktiverad
+  sessionsbeständighet. Äldre snapshots utan modellval får standardval vid nästa LLM-anrop; äldre
+  agentversioner kan däremot inte läsa snapshots som innehåller ett explicit val.
+  Valet används inte när `USE_LLM=false`; `/health` visar fortfarande den globala standardmodellen.
 - Med `USE_LLM=true` krävs Ollama och den konfigurerade modellen. `/health` visar tillgängliga modeller eller ett anslutningsfel.
 - Ogiltiga verktygsargument från Ollama ger ett tydligt fel i stället för att köras med tomma argument.
 - modelM8 anropas via `rmcp`. HTTP använder en separat MCP-anslutning per verktygsanrop; STDIO återanvänder en gemensam process. `MODELM8_TIMEOUT_MS` begränsar hela anropet.

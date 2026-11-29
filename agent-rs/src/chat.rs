@@ -478,6 +478,25 @@ pub async fn handle_chat(config: &Config, req: &ChatRequest) -> ChatResponse {
         .session_id
         .clone()
         .unwrap_or_else(|| Uuid::new_v4().to_string());
+    let mut selected_config = config.clone();
+    if config.use_llm {
+        let default = crate::sessions::ModelSelection {
+            provider: "ollama".into(),
+            model: config.ollama_model.clone(),
+        };
+        match crate::sessions::model_selection_or_default(&session_id, default) {
+            Ok(selection) => selected_config.ollama_model = selection.model,
+            Err(error) => {
+                return ChatResponse {
+                    session_id,
+                    reply: String::new(),
+                    tools_used: Vec::new(),
+                    error: Some(error),
+                };
+            }
+        }
+    }
+    let config = &selected_config;
     if config.source_grounded {
         return match crate::grounded::handle_chat(config, req, &session_id).await {
             Ok(response) => response,
