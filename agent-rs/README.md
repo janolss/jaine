@@ -78,6 +78,29 @@ Setup varnar om en befintlig fil har högre prioritet. Miljövariabler har ocks�
 företräde och filer slås inte ihop. Om fel konfiguration används, kontrollera dessa
 platser och startens arbetskatalog; setup skriver inte över eller migrerar dem.
 
+## Offline-diagnostik
+
+Kör `bin/jaine-agent doctor` i samma arbetskatalog och miljö som vid start. Kommandot
+läser konfigurationen med samma fil- och miljöprioritet som agenten, men ändrar inga
+filer och skriver inte ut konfigurationsvärden eller hemligheter. Det kontrollerar
+bland annat agentinställningar, en icke-standardiserad agenttoken, URL-format,
+vald launcher och, för medföljande modelM8, manifestkompatibilitet, Node-filen och
+att backend-URL och API-nyckel är satta. URL-kontrollerna är medvetet striktare
+än startens parser: HTTP(S) utan inloggningsuppgifter, query eller fragment krävs.
+På Unix varnas för grupp-/världsläsbar `.env` och symbolisk länk; behörigheter,
+ägare och föräldrakataloger säkerhetsgranskas inte fullständigt.
+Doctor kontrollerar även att `JAINE_PERSIST_SESSIONS` har ett värde som agenten
+accepterar. Om lagring är aktiverad varnar den uttryckligen för att öppning av lagret
+och dess behörigheter inte verifieras; den skapar eller ändrar inga sessionsdata.
+
+`FAIL` ger exitkod 1, varningar ensamma ger 0 och felaktig CLI-användning ger 2.
+Ett godkänt resultat garanterar inte att installationen fungerar eller är säker:
+inga processer startas, ingen nätverksanslutning görs och autentisering, tjänster,
+Ollama-modell, faktisk körbarhet, innehållsintegritet och modelM8:s kunskapspaket
+verifieras inte. Extern STDIO-launchers egen konfiguration och beroenden granskas
+inte. Backend-kontrollerna för paketläget avser bara miljön agenten skickar vidare,
+inte eventuella separata `.env`-filer som en launcher själv läser.
+
 En äldre `.env` i en katalog med högre prioritet fortsätter att användas även om
 användarkonfigurationen finns. Se till att startens arbetskatalog är betrodd eftersom dess
 `.env` har högst filprioritet. Hantering av cache, loggar och
