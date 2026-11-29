@@ -1627,7 +1627,7 @@ done
         let chat = client
             .post(format!("http://{address}/v1/chat"))
             .bearer_auth("test-token")
-            .body("{}")
+            .json(&json!({"message":"synthetic", "context":{"repositoryId":"12345678-1234-1234-1234-123456789abc"}}))
             .send()
             .await
             .unwrap();

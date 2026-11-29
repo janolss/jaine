@@ -254,19 +254,6 @@ async fn chat_handler(
         )
             .into_response();
     }
-    if state
-        .config
-        .modelm8_process
-        .as_ref()
-        .is_some_and(|process| process.web_key_gated())
-    {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({ "error": "modelM8 web key start is not ready" })),
-        )
-            .into_response();
-    }
-
     let value: Value = match serde_json::from_slice(&body) {
         Ok(p) => p,
         Err(e) => {

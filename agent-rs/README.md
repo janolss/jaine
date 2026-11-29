@@ -130,8 +130,13 @@ läses inte in i detta läge; de tas inte bort. Miljövariabler och konfiguratio
 följer agentens vanliga prioritet. En eventuell `TWO_C8_API_KEY` i agentens miljö
 åsidosätts för den webbstyrda processen.
 
-Agenten startar utan modelM8 och avvisar chatt tills användaren via
+Agenten startar utan modelM8 och avvisar Ollama- och andra 2c8-chattar tills användaren via
 `http://127.0.0.1` och agenttoken uttryckligen bekräftar **Starta med 2c8-nyckel**.
+En redan uttryckligt skapad, serververifierad Copilot-textsession kan däremot
+användas fristående medan modelM8 väntar på nyckel eller har misslyckats/stoppats.
+Den använder inga 2c8-verktyg men skickar meddelanden till GitHub. Saknade,
+felaktigt bundna eller rensade sessioner kan inte förbigå spärren genom att ange
+`expectedProvider`.
 Den lokala webben kontrollerar först agentens kapabilitet; den skickar sedan
 nyckeln i en autentiserad POST-body, aldrig i URL. API:t
 `POST /v1/modelm8/api-key` accepterar enbart `{"apiKey":"..."}` med 1–4096

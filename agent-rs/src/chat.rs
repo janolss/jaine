@@ -502,13 +502,30 @@ pub async fn handle_chat(config: &Config, req: &ChatRequest) -> ChatResponse {
     let repository_id = Uuid::parse_str(&req.context.repository_id)
         .expect("validated repository UUID")
         .to_string();
-    let _lease = match crate::sessions::bind_chat(&session_id, &repository_id) {
+    let gated = config
+        .modelm8_process
+        .as_ref()
+        .is_some_and(|process| process.web_key_gated());
+    let binding = if gated {
+        match (&req.session_id, &config.copilot) {
+            (Some(id), Some(copilot)) => {
+                crate::sessions::bind_existing_copilot_chat(id, &repository_id, copilot.identity())
+                    .map_err(crate::sessions::ChatBindingError::Storage)
+                    .and_then(|lease| lease.ok_or(crate::sessions::ChatBindingError::Conflict))
+            }
+            _ => Err(crate::sessions::ChatBindingError::Conflict),
+        }
+    } else {
+        crate::sessions::bind_chat(&session_id, &repository_id)
+    };
+    let _lease = match binding {
         Ok(lease) => lease,
         Err(error) => {
-            let error = match error {
-                crate::sessions::ChatBindingError::Conflict => "__SESSION_CONFLICT__:Session belongs to another repository; start a new session".into(),
-                crate::sessions::ChatBindingError::Legacy => "__SESSION_CONFLICT__:Legacy session repository is unknown; start a new session".into(),
-                crate::sessions::ChatBindingError::Storage(error) => error,
+            let error = match (gated, error) {
+                (true, _) => "modelM8 web key start is not ready".into(),
+                (false, crate::sessions::ChatBindingError::Conflict) => "__SESSION_CONFLICT__:Session belongs to another repository; start a new session".into(),
+                (false, crate::sessions::ChatBindingError::Legacy) => "__SESSION_CONFLICT__:Legacy session repository is unknown; start a new session".into(),
+                (false, crate::sessions::ChatBindingError::Storage(error)) => error,
             };
             return ChatResponse {
                 session_id,
