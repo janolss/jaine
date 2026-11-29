@@ -1,66 +1,153 @@
 #![allow(dead_code)]
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum TurnRole {
     User,
     Assistant,
 }
-
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ChatTurn {
     pub role: TurnRole,
     pub content: String,
 }
-
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Source {
     pub repository_id: String,
     pub kind: SourceKind,
     pub id: String,
     pub title: String,
 }
-
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub enum SourceKind {
     Role,
     Process,
 }
-
-#[derive(Debug, Clone)]
-struct SessionRecord {
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SessionRecord {
     turns: Vec<ChatTurn>,
     source: Option<Source>,
     pending_role_process: bool,
-    updated_at: Instant,
+    updated_at: SystemTime,
+    #[serde(skip, default = "Instant::now")]
+    monotonic_updated_at: Instant,
+    #[serde(skip)]
+    age_at_load: Duration,
 }
-
 const MAX_TURNS: usize = 16;
 const MAX_TURN_CHARS: usize = 6_000;
 const SESSION_TTL: Duration = Duration::from_secs(60 * 60);
-
+impl SessionRecord {
+    pub(crate) fn valid(&self) -> bool {
+        self.turns.len() <= MAX_TURNS
+            && self.turns.iter().all(|turn| {
+                let content = turn
+                    .content
+                    .strip_suffix("\n…[truncated]")
+                    .unwrap_or(&turn.content);
+                content.encode_utf16().count() <= MAX_TURN_CHARS
+            })
+            && self
+                .updated_at
+                .duration_since(SystemTime::now())
+                .unwrap_or_default()
+                <= SESSION_TTL
+            && self
+                .source
+                .as_ref()
+                .is_none_or(|source| !source.repository_id.is_empty() && !source.id.is_empty())
+    }
+    fn new() -> Self {
+        Self {
+            turns: Vec::new(),
+            source: None,
+            pending_role_process: false,
+            updated_at: SystemTime::now(),
+            monotonic_updated_at: Instant::now(),
+            age_at_load: Duration::ZERO,
+        }
+    }
+    fn touch(&mut self) {
+        self.updated_at = SystemTime::now();
+        self.monotonic_updated_at = Instant::now();
+        self.age_at_load = Duration::ZERO;
+    }
+}
 struct Sessions {
     map: HashMap<String, SessionRecord>,
+    disk: Option<crate::session_disk::Disk>,
+    failed: bool,
 }
-
 static SESSIONS: LazyLock<Mutex<Sessions>> = LazyLock::new(|| {
     Mutex::new(Sessions {
         map: HashMap::new(),
+        disk: None,
+        failed: false,
     })
 });
-
 fn sessions() -> std::sync::MutexGuard<'static, Sessions> {
     SESSIONS.lock().expect("sessions mutex poisoned")
 }
 
-fn prune_expired(sessions: &mut Sessions, now: Instant) {
-    sessions
-        .map
-        .retain(|_, rec| now.duration_since(rec.updated_at) <= SESSION_TTL);
+pub fn enable_persistence(data: &std::path::Path) -> Result<(), String> {
+    let (disk, map) = crate::session_disk::Disk::open(data)?;
+    let mut guard = sessions();
+    if guard.disk.is_some() || !guard.map.is_empty() {
+        return Err("session store already initialized".into());
+    }
+    guard.map = map;
+    let wall_now = SystemTime::now();
+    let mono_now = Instant::now();
+    guard.map.retain(|_, record| {
+        let age = wall_now
+            .duration_since(record.updated_at)
+            .unwrap_or_default();
+        if age > SESSION_TTL {
+            return false;
+        }
+        record.monotonic_updated_at = mono_now;
+        record.age_at_load = age;
+        true
+    });
+    guard.disk = Some(disk);
+    guard.disk.as_ref().unwrap().save(&guard.map)?;
+    Ok(())
 }
-
+fn prune_expired(sessions: &mut Sessions, now: Instant) {
+    sessions.map.retain(|_, rec| {
+        now.duration_since(rec.monotonic_updated_at)
+            .saturating_add(rec.age_at_load)
+            <= SESSION_TTL
+    });
+}
+fn update<T>(f: impl FnOnce(&mut Sessions) -> T) -> Result<T, String> {
+    let mut guard = sessions();
+    if guard.failed {
+        return Err("session storage unavailable; restart required".into());
+    }
+    let before = if guard.disk.is_some() {
+        Some(guard.map.clone())
+    } else {
+        None
+    };
+    prune_expired(&mut guard, Instant::now());
+    let result = f(&mut guard);
+    if before.as_ref().is_some_and(|before| *before != guard.map)
+        && let Err(error) = guard.disk.as_ref().unwrap().save(&guard.map)
+    {
+        guard.map = before.unwrap();
+        // A rename may already have succeeded; require restart to reconcile disk state.
+        guard.failed = true;
+        return Err(format!("session storage failed: {error}"));
+    }
+    Ok(result)
+}
 fn trim_content(text: &str) -> String {
     if text.encode_utf16().count() <= MAX_TURN_CHARS {
         return text.to_string();
@@ -75,94 +162,66 @@ fn trim_content(text: &str) -> String {
         .unwrap_or(text.len());
     format!("{}\n…[truncated]", &text[..end])
 }
-
-pub fn get_session_turns(session_id: &str) -> Vec<ChatTurn> {
-    let mut guard = sessions();
-    prune_expired(&mut guard, Instant::now());
-    guard
-        .map
-        .get(session_id)
-        .map(|r| r.turns.clone())
-        .unwrap_or_default()
+pub fn get_session_turns(id: &str) -> Result<Vec<ChatTurn>, String> {
+    update(|s| s.map.get(id).map(|r| r.turns.clone()).unwrap_or_default())
 }
-
-pub fn append_session_turn(session_id: &str, role: TurnRole, content: &str) {
-    let mut guard = sessions();
-    prune_expired(&mut guard, Instant::now());
-    let rec = guard
-        .map
-        .entry(session_id.to_string())
-        .or_insert_with(|| SessionRecord {
-            turns: Vec::new(),
-            source: None,
-            pending_role_process: false,
-            updated_at: Instant::now(),
+pub fn append_session_turn(id: &str, role: TurnRole, content: &str) -> Result<(), String> {
+    update(|s| {
+        let rec = s
+            .map
+            .entry(id.to_string())
+            .or_insert_with(SessionRecord::new);
+        rec.turns.push(ChatTurn {
+            role,
+            content: trim_content(content),
         });
-    rec.turns.push(ChatTurn {
-        role,
-        content: trim_content(content),
-    });
-    if rec.turns.len() > MAX_TURNS {
-        let overflow = rec.turns.len() - MAX_TURNS;
-        rec.turns.drain(0..overflow);
-    }
-    rec.updated_at = Instant::now();
+        if rec.turns.len() > MAX_TURNS {
+            rec.turns.drain(0..rec.turns.len() - MAX_TURNS);
+        }
+        rec.touch();
+    })
 }
-
-pub fn get_session_source(session_id: &str, repository_id: &str) -> Option<Source> {
-    let mut guard = sessions();
-    prune_expired(&mut guard, Instant::now());
-    let rec = guard.map.get_mut(session_id)?;
-    if rec
-        .source
-        .as_ref()
-        .is_some_and(|source| source.repository_id != repository_id)
-    {
-        rec.source = None;
+pub fn get_session_source(id: &str, repository_id: &str) -> Result<Option<Source>, String> {
+    update(|s| {
+        let rec = s.map.get_mut(id)?;
+        if rec
+            .source
+            .as_ref()
+            .is_some_and(|source| source.repository_id != repository_id)
+        {
+            rec.source = None;
+            rec.pending_role_process = false;
+        }
+        rec.source.clone()
+    })
+}
+pub fn set_session_source(id: &str, source: Option<Source>) -> Result<(), String> {
+    update(|s| {
+        let rec = s
+            .map
+            .entry(id.to_string())
+            .or_insert_with(SessionRecord::new);
+        rec.source = source;
         rec.pending_role_process = false;
-    }
-    rec.source.clone()
+        rec.touch();
+    })
 }
-
-pub fn set_session_source(session_id: &str, source: Option<Source>) {
-    let mut guard = sessions();
-    prune_expired(&mut guard, Instant::now());
-    let rec = guard
-        .map
-        .entry(session_id.to_string())
-        .or_insert_with(|| SessionRecord {
-            turns: Vec::new(),
-            source: None,
-            pending_role_process: false,
-            updated_at: Instant::now(),
-        });
-    rec.source = source;
-    rec.pending_role_process = false;
-    rec.updated_at = Instant::now();
+pub fn pending_role_process(id: &str) -> Result<bool, String> {
+    update(|s| s.map.get(id).is_some_and(|r| r.pending_role_process))
 }
-
-pub fn pending_role_process(session_id: &str) -> bool {
-    let mut guard = sessions();
-    prune_expired(&mut guard, Instant::now());
-    guard
-        .map
-        .get(session_id)
-        .is_some_and(|rec| rec.pending_role_process)
+pub fn set_pending_role_process(id: &str, pending: bool) -> Result<(), String> {
+    update(|s| {
+        if let Some(rec) = s.map.get_mut(id) {
+            rec.pending_role_process = pending;
+            rec.touch();
+        }
+    })
 }
-
-pub fn set_pending_role_process(session_id: &str, pending: bool) {
-    let mut guard = sessions();
-    prune_expired(&mut guard, Instant::now());
-    if let Some(rec) = guard.map.get_mut(session_id) {
-        rec.pending_role_process = pending;
-        rec.updated_at = Instant::now();
-    }
+pub fn clear_session(id: &str) -> Result<(), String> {
+    update(|s| {
+        s.map.remove(id);
+    })
 }
-
-pub fn clear_session(session_id: &str) {
-    sessions().map.remove(session_id);
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -171,37 +230,37 @@ mod tests {
     fn append_trims_to_max_turns() {
         let id = "test-append-trim";
         for i in 0..20 {
-            append_session_turn(id, TurnRole::User, &format!("turn {i}"));
+            append_session_turn(id, TurnRole::User, &format!("turn {i}")).unwrap();
         }
-        let turns = get_session_turns(id);
+        let turns = get_session_turns(id).unwrap();
         assert_eq!(turns.len(), MAX_TURNS);
         assert_eq!(turns.first().unwrap().content, "turn 4");
-        clear_session(id);
+        clear_session(id).unwrap();
     }
 
     #[test]
     fn append_truncates_long_content() {
         let id = "test-truncate";
         let long = "x".repeat(MAX_TURN_CHARS + 100);
-        append_session_turn(id, TurnRole::User, &long);
-        let turns = get_session_turns(id);
+        append_session_turn(id, TurnRole::User, &long).unwrap();
+        let turns = get_session_turns(id).unwrap();
         assert_eq!(turns.len(), 1);
         assert!(turns[0].content.ends_with("…[truncated]"));
         assert!(turns[0].content.chars().count() <= MAX_TURN_CHARS + 20);
-        clear_session(id);
+        clear_session(id).unwrap();
     }
 
     #[test]
     fn expired_sessions_are_pruned() {
         let id = "test-prune";
-        append_session_turn(id, TurnRole::User, "hello");
+        append_session_turn(id, TurnRole::User, "hello").unwrap();
         {
             let mut guard = sessions();
             if let Some(rec) = guard.map.get_mut(id) {
-                rec.updated_at = Instant::now() - SESSION_TTL - Duration::from_secs(1);
+                rec.monotonic_updated_at = Instant::now() - SESSION_TTL - Duration::from_secs(1);
             }
         }
-        assert!(get_session_turns(id).is_empty());
+        assert!(get_session_turns(id).unwrap().is_empty());
     }
 
     #[test]
@@ -211,20 +270,32 @@ mod tests {
             turns: Vec::new(),
             source: None,
             pending_role_process: false,
-            updated_at,
+            updated_at: SystemTime::now(),
+            monotonic_updated_at: updated_at,
+            age_at_load: Duration::ZERO,
         };
         let mut sessions = Sessions {
+            disk: None,
+            failed: false,
             map: HashMap::from([
                 ("at-limit".into(), record(now - SESSION_TTL)),
                 (
                     "expired".into(),
                     record(now - SESSION_TTL - Duration::from_millis(1)),
                 ),
+                (
+                    "expired-after-restart".into(),
+                    SessionRecord {
+                        age_at_load: Duration::from_secs(30 * 60) + Duration::from_millis(1),
+                        ..record(now - Duration::from_secs(30 * 60))
+                    },
+                ),
             ]),
         };
         prune_expired(&mut sessions, now);
         assert!(sessions.map.contains_key("at-limit"));
         assert!(!sessions.map.contains_key("expired"));
+        assert!(!sessions.map.contains_key("expired-after-restart"));
     }
 
     #[test]
@@ -237,5 +308,247 @@ mod tests {
             trim_content(&format!("{}😀", "a".repeat(5_999))),
             format!("{}\n…[truncated]", "a".repeat(5_999))
         );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod persistence_tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+    use std::path::PathBuf;
+    use std::process::Command;
+
+    fn root() -> PathBuf {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("session-test-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        root
+    }
+    fn child(root: &std::path::Path, mode: &str) {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "sessions::persistence_tests::child_process",
+                "--nocapture",
+            ])
+            .env("JAINE_TEST_DATA", root.join("Data"))
+            .env("JAINE_TEST_MODE", mode)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "child failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn child_process() {
+        let Some(data) = std::env::var_os("JAINE_TEST_DATA") else {
+            return;
+        };
+        let data = PathBuf::from(data);
+        let mode = std::env::var("JAINE_TEST_MODE").unwrap();
+        if mode == "locked" {
+            assert!(enable_persistence(&data).is_err());
+            return;
+        }
+        if mode == "memory-write" {
+            append_session_turn("memory", TurnRole::User, "transient").unwrap();
+            return;
+        }
+        if mode == "memory-read" {
+            assert!(get_session_turns("memory").unwrap().is_empty());
+            assert!(!data.exists());
+            return;
+        }
+        enable_persistence(&data).unwrap();
+        match mode.as_str() {
+            "write" => {
+                append_session_turn("../../outside", TurnRole::User, "persisted").unwrap();
+                set_session_source(
+                    "../../outside",
+                    Some(Source {
+                        repository_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa".into(),
+                        kind: SourceKind::Role,
+                        id: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb".into(),
+                        title: "role".into(),
+                    }),
+                )
+                .unwrap();
+                set_pending_role_process("../../outside", true).unwrap();
+                let workers: Vec<_> = (0..8)
+                    .map(|i| {
+                        std::thread::spawn(move || {
+                            append_session_turn(&format!("thread-{i}"), TurnRole::User, "thread")
+                                .unwrap();
+                        })
+                    })
+                    .collect();
+                for worker in workers {
+                    worker.join().unwrap();
+                }
+                assert!(crate::session_disk::Disk::open(&data).is_err());
+            }
+            "read" => {
+                assert_eq!(
+                    get_session_turns("../../outside").unwrap()[0].content,
+                    "persisted"
+                );
+                assert!(get_session_turns("another").unwrap().is_empty());
+                assert!(pending_role_process("../../outside").unwrap());
+                assert_eq!(
+                    get_session_source("../../outside", "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
+                        .unwrap()
+                        .unwrap()
+                        .title,
+                    "role"
+                );
+                assert!(
+                    get_session_source("../../outside", "repo-b")
+                        .unwrap()
+                        .is_none()
+                );
+                assert!(!pending_role_process("../../outside").unwrap());
+                for i in 0..8 {
+                    assert_eq!(get_session_turns(&format!("thread-{i}")).unwrap().len(), 1);
+                }
+            }
+            "fault" => {
+                fs::rename(data.join("sessions"), data.join("moved")).unwrap();
+                assert!(append_session_turn("x", TurnRole::User, "private").is_err());
+                assert!(get_session_turns("x").is_err());
+            }
+            "write-expired" => {
+                append_session_turn("expired", TurnRole::User, "old").unwrap();
+                let mut guard = sessions();
+                guard.map.get_mut("expired").unwrap().updated_at =
+                    SystemTime::now() - SESSION_TTL - Duration::from_secs(1);
+                guard.disk.as_ref().unwrap().save(&guard.map).unwrap();
+            }
+            "read-expired" => assert!(get_session_turns("expired").unwrap().is_empty()),
+            "write-non-uuid-source" => {
+                set_session_source(
+                    "non-uuid",
+                    Some(Source {
+                        repository_id: "repo-legacy".into(),
+                        kind: SourceKind::Process,
+                        id: "process-legacy".into(),
+                        title: "Process".into(),
+                    }),
+                )
+                .unwrap();
+                set_pending_role_process("non-uuid", true).unwrap();
+            }
+            "read-non-uuid-source" => {
+                assert_eq!(
+                    get_session_source("non-uuid", "repo-legacy").unwrap(),
+                    Some(Source {
+                        repository_id: "repo-legacy".into(),
+                        kind: SourceKind::Process,
+                        id: "process-legacy".into(),
+                        title: "Process".into(),
+                    })
+                );
+                assert!(pending_role_process("non-uuid").unwrap());
+            }
+            _ => panic!("unknown test mode"),
+        }
+    }
+
+    #[test]
+    fn non_uuid_source_survives_process_restart() {
+        let root = root();
+        child(&root, "write-non-uuid-source");
+        child(&root, "read-non-uuid-source");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn empty_source_ids_are_rejected_on_reload() {
+        let root = root();
+        let data = root.join("Data");
+        for (repository_id, id) in [("", "process"), ("repo", "")] {
+            let (disk, _) = crate::session_disk::Disk::open(&data).unwrap();
+            let mut record = SessionRecord::new();
+            record.source = Some(Source {
+                repository_id: repository_id.into(),
+                kind: SourceKind::Process,
+                id: id.into(),
+                title: "Process".into(),
+            });
+            disk.save(&HashMap::from([("session".into(), record)]))
+                .unwrap();
+            drop(disk);
+            assert!(crate::session_disk::Disk::open(&data).is_err());
+            fs::remove_file(data.join("sessions/sessions.json")).unwrap();
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn restart_isolation_concurrency_and_write_error() {
+        let root = root();
+        child(&root, "memory-write");
+        child(&root, "memory-read");
+        child(&root, "write");
+        {
+            let (disk, _) = crate::session_disk::Disk::open(&root.join("Data")).unwrap();
+            child(&root, "locked");
+            drop(disk);
+        }
+        child(&root, "read");
+        let data = root.join("Data/sessions");
+        assert_eq!(fs::metadata(&data).unwrap().mode() & 0o777, 0o700);
+        assert_eq!(
+            fs::metadata(data.join("sessions.json")).unwrap().mode() & 0o777,
+            0o600
+        );
+        assert!(!root.join("outside").exists());
+        child(&root, "write-expired");
+        child(&root, "read-expired");
+        child(&root, "fault");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn rejects_corruption_symlinks_and_insecure_files() {
+        let root = root();
+        let data = root.join("Data");
+        let (disk, _) = crate::session_disk::Disk::open(&data).unwrap();
+        disk.save(&HashMap::new()).unwrap();
+        drop(disk);
+        let path = data.join("sessions/sessions.json");
+        #[cfg(target_os = "macos")]
+        {
+            assert!(
+                Command::new("chmod")
+                    .args(["+a", "everyone allow read"])
+                    .arg(&path)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            assert!(crate::session_disk::Disk::open(&data).is_err());
+            assert!(
+                Command::new("chmod")
+                    .arg("-N")
+                    .arg(&path)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        fs::write(&path, b"{broken").unwrap();
+        assert!(crate::session_disk::Disk::open(&data).is_err());
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(crate::session_disk::Disk::open(&data).is_err());
+        fs::remove_file(&path).unwrap();
+        symlink(root.join("elsewhere"), &path).unwrap();
+        assert!(crate::session_disk::Disk::open(&data).is_err());
+        assert!(!root.join("elsewhere").exists());
+        fs::remove_dir_all(root).unwrap();
     }
 }
