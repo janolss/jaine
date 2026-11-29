@@ -176,6 +176,11 @@ pub async fn run(check_ollama: bool, check_modelm8: bool) -> bool {
             "invalid JAINE_PERSIST_SESSIONS; expected true or false",
         ),
     }
+    if matches!(crate::config::extended_session_history_enabled(), Ok(true)) {
+        report.warn(
+            "extended session history enabled; sensitive history and storage use may increase",
+        );
+    }
     report.check(
         !config.agent_token.trim().is_empty() && config.agent_token.trim() != "dev-change-me",
         "agent token is configured",

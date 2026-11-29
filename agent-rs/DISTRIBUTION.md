@@ -75,6 +75,10 @@ eller `${XDG_DATA_HOME:-~/.local/share}/jaine/sessions/` på Linux, med
 privata filbehörigheter. En enda agent får använda lagret åt gången. Stoppa agenten
 och radera katalogen för att ta bort lagrade sessioner; även säkerhetskopior kan
 innehålla texten. Se agentens README för TTL, felhantering och begränsningar.
+Som standard behålls högst 16 turer. Det separata tillvalet
+`JAINE_EXTENDED_SESSION_HISTORY=true` kräver beständig lagring och sparar mer
+känslig text; avstängning och nedgradering kräver särskild lagringshantering.
+Läs agentens README innan tillvalet aktiveras.
 Inkludera aldrig en ifylld `.env` eller autentiseringsuppgifter när distributionen delas.
 
 Om `plugin/jaine.jar` finns, kontrollera först dess checksumma med

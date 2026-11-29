@@ -171,6 +171,7 @@ mod platform {
     pub struct Disk {
         dir: PathBuf,
         _lock: File,
+        extended_history: bool,
     }
 
     fn unlock_with_retry(mut unlock: impl FnMut() -> std::io::Result<()>) {
@@ -204,8 +205,16 @@ mod platform {
     }
 
     impl Disk {
+        #[cfg(test)]
         pub fn open(data: &Path) -> Result<(Self, HashMap<String, SessionRecord>), String> {
-            Self::open_with(data, |_| {})
+            Self::open_with(data, false, |_| {})
+        }
+
+        pub fn open_mode(
+            data: &Path,
+            extended_history: bool,
+        ) -> Result<(Self, HashMap<String, SessionRecord>), String> {
+            Self::open_with(data, extended_history, |_| {})
         }
 
         #[cfg(test)]
@@ -213,11 +222,12 @@ mod platform {
             data: &Path,
             hook: impl FnOnce(&File),
         ) -> Result<(Self, HashMap<String, SessionRecord>), String> {
-            Self::open_with(data, hook)
+            Self::open_with(data, false, hook)
         }
 
         fn open_with(
             data: &Path,
+            extended_history: bool,
             hook: impl FnOnce(&File),
         ) -> Result<(Self, HashMap<String, SessionRecord>), String> {
             let parent = data.parent().ok_or("invalid data directory")?;
@@ -229,26 +239,12 @@ mod platform {
             if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
                 return Err("session store is already in use or cannot be locked".into());
             }
-            let disk = Self { dir, _lock: lock };
+            let disk = Self {
+                dir,
+                _lock: lock,
+                extended_history,
+            };
             hook(&disk._lock);
-            for entry in fs::read_dir(&disk.dir).map_err(|_| "cannot inspect session directory")? {
-                let entry = entry.map_err(|_| "cannot inspect session directory")?;
-                let name = entry.file_name();
-                if let Some(id) = name
-                    .to_str()
-                    .and_then(|s| s.strip_prefix('.'))
-                    .and_then(|s| s.strip_suffix(".new"))
-                    && uuid::Uuid::parse_str(id).is_ok()
-                {
-                    let metadata = fs::symlink_metadata(entry.path())
-                        .map_err(|_| "cannot inspect stale session data")?;
-                    if !private(&metadata, false) {
-                        return Err("unsafe stale session data".into());
-                    }
-                    fs::remove_file(entry.path())
-                        .map_err(|_| "cannot remove stale session data")?;
-                }
-            }
             let path = disk.dir.join("sessions.json");
             let records = match fs::symlink_metadata(&path) {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => HashMap::new(),
@@ -277,9 +273,36 @@ mod platform {
                     {
                         return Err("invalid session data".into());
                     }
+                    if !extended_history
+                        && (snapshot.extended_history
+                            || snapshot
+                                .records
+                                .values()
+                                .any(SessionRecord::has_archived_turns))
+                    {
+                        return Err("extended session history exists; enable JAINE_EXTENDED_SESSION_HISTORY or preserve and move the store before starting".into());
+                    }
                     snapshot.records
                 }
             };
+            for entry in fs::read_dir(&disk.dir).map_err(|_| "cannot inspect session directory")? {
+                let entry = entry.map_err(|_| "cannot inspect session directory")?;
+                let name = entry.file_name();
+                if let Some(id) = name
+                    .to_str()
+                    .and_then(|s| s.strip_prefix('.'))
+                    .and_then(|s| s.strip_suffix(".new"))
+                    && uuid::Uuid::parse_str(id).is_ok()
+                {
+                    let metadata = fs::symlink_metadata(entry.path())
+                        .map_err(|_| "cannot inspect stale session data")?;
+                    if !private(&metadata, false) {
+                        return Err("unsafe stale session data".into());
+                    }
+                    fs::remove_file(entry.path())
+                        .map_err(|_| "cannot remove stale session data")?;
+                }
+            }
             Ok((disk, records))
         }
 
@@ -287,6 +310,7 @@ mod platform {
             let bytes = serde_json::to_vec(&SnapshotRef {
                 version: 1,
                 records,
+                extended_history: self.extended_history,
             })
             .map_err(|_| "cannot encode session data")?;
             if bytes.len() as u64 > MAX_FILE_SIZE {
@@ -414,12 +438,16 @@ mod platform {
 #[serde(deny_unknown_fields)]
 struct Snapshot {
     version: u8,
+    #[serde(default)]
+    extended_history: bool,
     records: HashMap<String, SessionRecord>,
 }
 
 #[derive(serde::Serialize)]
 struct SnapshotRef<'a> {
     version: u8,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    extended_history: bool,
     records: &'a HashMap<String, SessionRecord>,
 }
 
@@ -434,7 +462,7 @@ pub(crate) use platform::{
 pub struct Disk;
 #[cfg(not(unix))]
 impl Disk {
-    pub fn open(_: &Path) -> Result<(Self, HashMap<String, SessionRecord>), String> {
+    pub fn open_mode(_: &Path, _: bool) -> Result<(Self, HashMap<String, SessionRecord>), String> {
         Err("persistent sessions are not supported on this platform".into())
     }
     pub fn save(&self, _: &HashMap<String, SessionRecord>) -> Result<(), String> {

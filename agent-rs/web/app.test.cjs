@@ -29,7 +29,7 @@ function setup(fetch) {
       "read-model", "load-models", "models", "select-model", "current-model", "model-status", "new-copilot", "copilot-model", "copilot-auth", "copilot-pat", "clear-copilot",
       "stop-modelm8", "stop-modelm8-status", "modelm8-key", "start-modelm8-key", "start-modelm8-key-status",
       "review-model-id", "review-model", "review-status", "review-result", "load-copilot-status", "copilot-status"]
-      .concat(["load-sessions", "sessions", "more-sessions", "view-history", "history-status", "history", "history-id"])
+      .concat(["load-sessions", "sessions", "more-sessions", "view-history", "more-history", "history-status", "history", "history-id"])
       .concat(["load-projects", "projects", "more-projects", "select-project", "current-project", "project-status"])
       .concat(["project-name", "create-project", "abandon-project", "creation-status"])
       .concat(["load-artifacts", "artifacts", "more-artifacts", "view-artifact", "artifact-status", "artifact-content"])
@@ -1847,8 +1847,8 @@ test("session discovery and repository-verified history remain separate from cha
     if (url.startsWith("/v1/session/repository-sessions?")) {
       return jsonResponse({ repositoryId: repo, sessionIds: [id], nextCursor: null });
     }
-    if (url.startsWith("/v1/session/repository-history?")) {
-      return jsonResponse({ repositoryId: repo, sessionId: id, turns: [{ role: "assistant", content: "<img onerror=alert(1)>" }] });
+    if (url.startsWith("/v1/session/repository-history-pages?")) {
+      return jsonResponse({ repositoryId: repo, sessionId: id, turns: [{ role: "assistant", content: "<img onerror=alert(1)>" }], nextCursor: null });
     }
     throw new Error("unexpected request");
   });
@@ -1901,7 +1901,7 @@ test("manual history lookup verifies the repository without opening a session", 
   const id = "legacy/session";
   const { elements } = setup(async url => {
     paths.push(url);
-    return jsonResponse({ repositoryId: repo, sessionId: id, turns: [{ role: "user", content: "tidigare" }] });
+    return jsonResponse({ repositoryId: repo, sessionId: id, turns: [{ role: "user", content: "tidigare" }], nextCursor: null });
   });
   elements.repository.emit("input");
   elements["history-id"].value = id;
@@ -1936,7 +1936,7 @@ test("invalid cursors and late history responses are rejected", async () => {
   assert.equal(elements["history-id"].disabled, true);
   elements.repository.value = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
   elements.repository.emit("input");
-  resolveHistory(jsonResponse({ repositoryId: repo, sessionId: "session", turns: [{ role: "user", content: "old" }] }));
+  resolveHistory(jsonResponse({ repositoryId: repo, sessionId: "session", turns: [{ role: "user", content: "old" }], nextCursor: null }));
   await loading;
   assert.equal(requests, 2);
   assert.equal(elements.history.children.length, 0);
@@ -1944,16 +1944,292 @@ test("invalid cursors and late history responses are rejected", async () => {
 });
 
 test("history rejects mismatched identity and oversized turns", async () => {
-  let response = { repositoryId: "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb", sessionId: "session", turns: [] };
+  let response = { repositoryId: "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb", sessionId: "session", turns: [], nextCursor: null };
   const { elements } = setup(async () => jsonResponse(response));
   elements.repository.emit("input");
   elements["history-id"].value = "session";
   await elements["view-history"].emit("click");
   assert.match(elements["history-status"].textContent, /kunde inte hämtas/i);
-  response = { repositoryId: repo, sessionId: "session", turns: [{ role: "user", content: "x".repeat(6001) }] };
+  response = { repositoryId: repo, sessionId: "session", turns: [{ role: "user", content: "x".repeat(6001) }], nextCursor: null };
   await elements["view-history"].emit("click");
   assert.match(elements["history-status"].textContent, /kunde inte hämtas/i);
   assert.equal(elements.history.children.length, 0);
+});
+
+const historyGeneration = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+function historyPage(id, start, count, nextCursor, overrides = {}) {
+  return {
+    sessionId: id, repositoryId: repo,
+    turns: Array.from({ length: count }, (_, i) => ({ role: i % 2 ? "assistant" : "user", content: `turn ${start + i}` })),
+    nextCursor, ...overrides,
+  };
+}
+
+test("paged history is explicit, repository-verified, bounded and separate from chat", async () => {
+  const calls = [];
+  const id = "synthetic/session";
+  const cursor = `${historyGeneration}:16`;
+  const { elements } = setup(async (url, options) => {
+    calls.push({ url, options });
+    const query = new URLSearchParams(url.split("?")[1]);
+    assert.equal(query.get("sessionId"), id);
+    assert.equal(query.get("repositoryId"), repo);
+    if (!query.has("after")) return jsonResponse(historyPage(id, 0, 16, cursor));
+    assert.equal(query.get("after"), cursor);
+    return jsonResponse(historyPage(id, 16, 2, null));
+  });
+  elements.repository.emit("input");
+  elements["history-id"].value = id;
+  elements["history-id"].emit("input");
+  assert.equal(calls.length, 0);
+  await elements["view-history"].emit("click");
+  assert.equal(elements.history.children.length, 16);
+  assert.equal(elements["more-history"].disabled, false);
+  assert.equal(calls.length, 1);
+  assert.match(elements["history-status"].textContent, /inte en gemensam ögonblicksbild/i);
+  await elements["more-history"].emit("click");
+  assert.equal(elements.history.children.length, 18);
+  assert.equal(elements.history.children[16].textContent, "Du: turn 16");
+  assert.equal(elements["more-history"].disabled, true);
+  assert.equal(elements.conversation.children.length, 0);
+  assert.equal(calls.length, 2);
+  assert.ok(calls.every(call => call.url.startsWith("/v1/session/repository-history-pages?") &&
+    !call.options.method && !call.options.body && call.options.cache === "no-store"));
+});
+
+test("legacy fallback is limited to the first 404 and stays repository verified", async () => {
+  for (const status of [404, 401, 500]) {
+    const calls = [];
+    const { elements } = setup(async url => {
+      calls.push(url);
+      if (url.startsWith("/v1/session/repository-history-pages?")) return { ok: false, status };
+      return jsonResponse({ sessionId: "session", repositoryId: repo, turns: [{ role: "user", content: "old" }] });
+    });
+    elements.repository.emit("input");
+    elements["history-id"].value = "session";
+    await elements["view-history"].emit("click");
+    if (status === 404) {
+      assert.equal(calls.length, 2);
+      assert.ok(calls[1].startsWith("/v1/session/repository-history?"));
+      assert.equal(new URLSearchParams(calls[1].split("?")[1]).get("repositoryId"), repo);
+      assert.equal(elements.history.children[0].textContent, "Du: old");
+      assert.match(elements["history-status"].textContent, /äldre historik-api/i);
+    } else {
+      assert.equal(calls.length, 1);
+      assert.match(elements["history-status"].textContent, /kunde inte hämtas/i);
+    }
+    assert.equal(elements["more-history"].disabled, true);
+  }
+  const { elements } = setup(async () => ({ ok: false, status: 404 }));
+  elements.repository.emit("input");
+  elements["history-id"].value = "missing";
+  await elements["view-history"].emit("click");
+  assert.match(elements["history-status"].textContent, /saknas.*förfallit.*repo/i);
+});
+
+test("invalid cursors and identity fail closed without appending or fallback", async () => {
+  const id = "session";
+  const cursor = `${historyGeneration}:16`;
+  for (const next of ["bad", `${historyGeneration}:016`, `${historyGeneration}:17`,
+    `${historyGeneration.toUpperCase()}:16`, 16]) {
+    const { elements } = setup(async () => jsonResponse(historyPage(id, 0, 16, next)));
+    elements.repository.emit("input");
+    elements["history-id"].value = id;
+    await elements["view-history"].emit("click");
+    assert.equal(elements.history.children.length, 0);
+    assert.equal(elements["more-history"].disabled, true);
+    assert.match(elements["history-status"].textContent, /kunde inte hämtas/i);
+  }
+  for (const wrong of [
+    { nextCursor: `${historyGeneration}:16` },
+    { nextCursor: `bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb:32` },
+    { sessionId: "other", nextCursor: null },
+    { repositoryId: "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb", nextCursor: null },
+    { turns: [], nextCursor: null },
+  ]) {
+    let calls = 0;
+    const { elements } = setup(async () => {
+      calls++;
+      return jsonResponse(calls === 1 ? historyPage(id, 0, 16, cursor)
+        : historyPage(id, 16, 16, null, wrong));
+    });
+    elements.repository.emit("input");
+    elements["history-id"].value = id;
+    await elements["view-history"].emit("click");
+    await elements["more-history"].emit("click");
+    assert.equal(calls, 2);
+    assert.equal(elements.history.children.length, 0);
+    assert.equal(elements["more-history"].disabled, true);
+    assert.match(elements["history-status"].textContent, /kunde inte hämtas/i);
+  }
+});
+
+test("expired page cursors and missing sessions stop without legacy fallback", async () => {
+  for (const status of [400, 404]) {
+    const calls = [];
+    const { elements } = setup(async url => {
+      calls.push(url);
+      return calls.length === 1 ? jsonResponse(historyPage("session", 0, 16, `${historyGeneration}:16`))
+        : { ok: false, status };
+    });
+    elements.repository.emit("input");
+    elements["history-id"].value = "session";
+    await elements["view-history"].emit("click");
+    await elements["more-history"].emit("click");
+    assert.equal(calls.length, 2);
+    assert.equal(elements.history.children.length, 0);
+    assert.equal(elements["more-history"].disabled, true);
+    assert.match(elements["history-status"].textContent, /förfallit.*börja om/i);
+  }
+});
+
+test("history pagination rejects late pages after context or selection changes", async () => {
+  for (const change of ["repo", "token", "new-session", "history-id", "selected-session", "pagehide"]) {
+    let resolvePage;
+    let calls = 0;
+    const { elements, context } = setup(url => {
+      calls++;
+      if (calls === 1) return Promise.resolve(jsonResponse(historyPage("session", 0, 16, `${historyGeneration}:16`)));
+      return new Promise(resolve => { resolvePage = resolve; });
+    });
+    elements.repository.emit("input");
+    elements["history-id"].value = "session";
+    await elements["view-history"].emit("click");
+    const loading = elements["more-history"].emit("click");
+    if (change === "repo") { elements.repository.value = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"; elements.repository.emit("input"); }
+    if (change === "token") { elements.token.value = "other-token"; elements.token.emit("input"); }
+    if (change === "new-session") elements["new-session"].emit("click");
+    if (change === "history-id") { elements["history-id"].value = "other"; elements["history-id"].emit("input"); }
+    if (change === "selected-session") { elements.sessions.value = "other"; elements.sessions.emit("change"); }
+    if (change === "pagehide") context.window.emit("pagehide");
+    resolvePage(jsonResponse(historyPage("session", 16, 2, null)));
+    await loading;
+    assert.equal(calls, 2, change);
+    assert.equal(elements.history.children.length, 0, change);
+    assert.equal(elements["more-history"].disabled, true, change);
+    assert.equal(elements["history-status"].textContent, "", change);
+  }
+});
+
+test("stale first-page 404 cannot trigger a fallback in a new context", async () => {
+  let resolveResponse;
+  const calls = [];
+  const { elements } = setup(url => {
+    calls.push(url);
+    return new Promise(resolve => { resolveResponse = resolve; });
+  });
+  elements.repository.emit("input");
+  elements["history-id"].value = "session";
+  const loading = elements["view-history"].emit("click");
+  elements.token.value = "other-token";
+  elements.token.emit("input");
+  resolveResponse({ ok: false, status: 404 });
+  await loading;
+  assert.equal(calls.length, 1);
+  assert.equal(elements.history.children.length, 0);
+  assert.equal(elements["history-status"].textContent, "");
+});
+
+test("a stale history page cannot unblock or overwrite a newer selection", async () => {
+  let resolveOld, resolveNew;
+  let calls = 0;
+  const { elements } = setup(() => {
+    calls++;
+    if (calls === 1) return Promise.resolve(jsonResponse(historyPage("session", 0, 16, `${historyGeneration}:16`)));
+    if (calls === 2) return new Promise(resolve => { resolveOld = resolve; });
+    return new Promise(resolve => { resolveNew = resolve; });
+  });
+  elements.repository.emit("input");
+  elements["history-id"].value = "session";
+  await elements["view-history"].emit("click");
+  const old = elements["more-history"].emit("click");
+  elements["history-id"].value = "other";
+  elements["history-id"].emit("input");
+  const newer = elements["view-history"].emit("click");
+  resolveOld(jsonResponse(historyPage("session", 16, 1, null)));
+  await old;
+  assert.equal(elements["view-history"].disabled, true);
+  assert.match(elements["history-status"].textContent, /hämtar/i);
+  assert.equal(elements.history.children.length, 0);
+  resolveNew(jsonResponse(historyPage("other", 0, 1, null)));
+  await newer;
+  assert.equal(elements.history.children[0].textContent, "Du: turn 0");
+  assert.equal(elements["view-history"].disabled, false);
+});
+
+test("a late history response body is discarded after a repository change", async () => {
+  let releaseBody, notifyRead;
+  const reading = new Promise(resolve => { notifyRead = resolve; });
+  let calls = 0;
+  const { elements } = setup(async () => {
+    calls++;
+    if (calls === 1) return jsonResponse(historyPage("session", 0, 16, `${historyGeneration}:16`));
+    let delivered = false;
+    return {
+      ok: true, status: 200,
+      body: { getReader: () => ({
+        async read() {
+          if (delivered) return { done: true };
+          delivered = true;
+          notifyRead();
+          return new Promise(resolve => { releaseBody = resolve; });
+        },
+        releaseLock() {},
+      }) },
+    };
+  });
+  elements.repository.emit("input");
+  elements["history-id"].value = "session";
+  await elements["view-history"].emit("click");
+  const loading = elements["more-history"].emit("click");
+  await reading;
+  elements.repository.value = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
+  elements.repository.emit("input");
+  releaseBody({ done: false, value: new TextEncoder().encode(JSON.stringify(historyPage("session", 16, 1, null))) });
+  await loading;
+  assert.equal(elements.history.children.length, 0);
+  assert.equal(elements["history-status"].textContent, "");
+  assert.equal(elements["more-history"].disabled, true);
+});
+
+test("starting a new chat clears previously displayed history without sending it", async () => {
+  const calls = [];
+  const { elements } = setup(async (url, options) => {
+    calls.push({ url, options });
+    if (url === "/v1/chat") {
+      const body = JSON.parse(options.body);
+      assert.equal(body.message, "new message");
+      assert.equal(JSON.stringify(body).includes("turn 0"), false);
+      return jsonResponse({ sessionId: body.sessionId, reply: "answer", error: null });
+    }
+    return jsonResponse(historyPage("session", 0, 16, `${historyGeneration}:16`));
+  });
+  elements.repository.emit("input");
+  elements["history-id"].value = "session";
+  await elements["view-history"].emit("click");
+  elements.message.value = "new message";
+  await elements["chat-form"].emit("submit");
+  assert.equal(elements.history.children.length, 0);
+  assert.equal(elements["more-history"].disabled, true);
+  assert.equal(calls.length, 2);
+});
+
+test("history display stops at 256 turns even if an agent offers more", async () => {
+  let count = 0;
+  const { elements } = setup(async () => {
+    const start = count;
+    count += 16;
+    return jsonResponse(historyPage("session", start, 16, `${historyGeneration}:${count}`));
+  });
+  elements.repository.emit("input");
+  elements["history-id"].value = "session";
+  await elements["view-history"].emit("click");
+  for (let i = 0; i < 15; i++) await elements["more-history"].emit("click");
+  assert.equal(elements.history.children.length, 256);
+  assert.equal(elements["more-history"].disabled, true);
+  assert.match(elements["history-status"].textContent, /begränsad till 256/i);
+  await elements["more-history"].emit("click");
+  assert.equal(count, 256);
 });
 
 test("project selection reads back an uncertain binding and renders names as text", async () => {
