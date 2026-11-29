@@ -134,3 +134,14 @@ lokal konfiguration är godkänd och `USE_LLM` inte är false. Timeout begränsa
 fem sekunder eller ett lägre positivt `OLLAMA_TIMEOUT_MS`. Proxy och omdirigeringar
 används inte. Ingen modell körs och MCP/modelM8/2c8 kontaktas inte. Fel skrivs utan
 konfigurationsvärden, svar eller hemligheter.
+
+`bin/jaine-agent doctor --modelm8` läser uttryckligen modelM8:s MCP-resurs för
+diagnostikdeklaration utan att anropa verktyg eller 2c8. Äldre servrar, inklusive
+den låsta medföljande modelM8 2.0.2, saknar resursen och ger `FAIL`. HTTP kan
+betjäna olika instanser och STDIO startar en separat process med syntetisk backend
+och platshållarnyckel; ingen konfigurerad hemlighet skickas vidare. Processen är
+inte sandboxad och launchern måste vara betrodd. En giltig deklaration bevisar
+varken identitet eller beteende och aktiverar inte 2c8-kontrollen. Se
+[diagnostik](README.md#diagnostik) för begränsningar och detaljer.
+Transporten begränsar enskilda STDIO-rader, HTTP-JSON-svar och SSE-händelser till
+64 KiB före JSON-tolkning, men inte den totala trafikvolymen eller processens resurser.

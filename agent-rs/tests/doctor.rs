@@ -780,7 +780,412 @@ fn cli_rejects_doctor_arguments_without_starting_the_server() {
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(2));
-    assert!(text(&output).contains("Usage: jaine-agent [setup|doctor [--ollama]]"));
+    assert!(text(&output).contains("Usage: jaine-agent [setup|doctor [--ollama|--modelm8]]"));
+}
+
+fn synthetic_declaration() -> serde_json::Value {
+    serde_json::json!({
+        "schemaVersion": 1,
+        "server": {"name": "modelM8", "version": "2.0.2"},
+        "diagnostics": {
+            "offlineDoctor": {"interface": "cli", "default": true},
+            "backendCheck": {"interface": "cli", "optIn": true, "method": "GET"},
+            "mcpBackendCheck": false
+        },
+        "backendRedirects": {
+            "scope": ["2c8-api-client", "cli-backend-check"],
+            "fetchMode": "manual",
+            "response": "reject-3xx"
+        }
+    })
+}
+
+#[cfg(unix)]
+#[test]
+fn modelm8_stdio_probe_uses_placeholder_environment_and_no_tools() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = Fixture::new();
+    let launcher = fixture.root.join("diagnostic-launcher");
+    let requests = fixture.root.join("methods");
+    let legacy = fixture.root.join("legacy");
+    let oversized = fixture.root.join("oversized");
+    let content = serde_json::json!({
+        "contents": [{
+            "uri": "modelm8://diagnostics/capabilities",
+            "mimeType": "application/json",
+            "text": synthetic_declaration().to_string()
+        }]
+    });
+    let script = format!(
+        r#"#!/bin/sh
+test "${{AGENT_TOKEN-unset}}" = unset || exit 1
+test "$TWO_C8_API_KEY" = jaine-doctor-placeholder || exit 1
+test "$TWO_C8_BASE_URL" = http://127.0.0.1:1 || exit 1
+test "$TWO_C8_ALLOW_WRITES" = false || exit 1
+test "$TWO_C8_ALLOW_DELETES" = false || exit 1
+printf 'synthetic-stderr-secret\n' >&2
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"initialize"'*)
+      printf 'initialize\n' >> '{requests}'
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":"2025-11-25","capabilities":{{"resources":{{}}}},"serverInfo":{{"name":"modelM8","version":"2.0.2"}}}}}}\n' "$id" ;;
+    *'"resources/read"'*)
+      printf 'resources/read\n' >> '{requests}'
+      if [ -f '{legacy}' ]; then
+        printf '{{"jsonrpc":"2.0","id":%s,"error":{{"code":-32002,"message":"synthetic-error-secret"}}}}\n' "$id"
+        continue
+      fi
+      if [ -f '{oversized}' ]; then
+        printf '{{"jsonrpc":"2.0","id":%s,"result":%s,"padding":"' "$id" '{content}'
+        head -c 70000 /dev/zero | tr '\000' x
+        printf '"}}\n'
+        continue
+      fi
+      printf '{{"jsonrpc":"2.0","id":%s,"result":%s}}\n' "$id" '{content}' ;;
+    *'"tools/call"'*) printf 'tools/call\n' >> '{requests}' ;;
+  esac
+done
+"#,
+        requests = requests.display(),
+        legacy = legacy.display(),
+        oversized = oversized.display(),
+        content = content
+    );
+    fs::write(&launcher, script).unwrap();
+    fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755)).unwrap();
+    let env = [
+        ("MODELM8_TRANSPORT", "stdio"),
+        ("MODELM8_COMMAND", launcher.to_str().unwrap()),
+        ("TWO_C8_API_KEY", "synthetic-real-key-not-forwarded"),
+        ("TWO_C8_BASE_URL", "https://synthetic.invalid"),
+        ("USE_LLM", "false"),
+    ];
+    let offline = fixture.run(&env);
+    assert!(offline.status.success(), "{}", text(&offline));
+    assert!(!requests.exists());
+    let output = fixture.run_args(&["doctor", "--modelm8"], &env);
+    assert!(output.status.success(), "{}", text(&output));
+    let output_text = text(&output);
+    assert!(output_text.contains("reported version 2.0.2"));
+    assert!(output_text.contains("not the agent's process"));
+    assert!(output_text.contains("not proof of identity"));
+    assert!(!output_text.contains("synthetic-stderr-secret"));
+    assert!(!output_text.contains("synthetic-real-key-not-forwarded"));
+    assert_eq!(
+        fs::read_to_string(&requests).unwrap(),
+        "initialize\nresources/read\n"
+    );
+    fs::write(&legacy, "").unwrap();
+    let old = fixture.run_args(&["doctor", "--modelm8"], &env);
+    assert!(!old.status.success());
+    assert!(text(&old).contains("older versions may not support it"));
+    assert!(!text(&old).contains("synthetic-error-secret"));
+    assert_eq!(
+        fs::read_to_string(&requests).unwrap(),
+        "initialize\nresources/read\ninitialize\nresources/read\n"
+    );
+    fs::remove_file(legacy).unwrap();
+    fs::write(oversized, "").unwrap();
+    let mut limited_env = env.to_vec();
+    limited_env.push(("MODELM8_TIMEOUT_MS", "500"));
+    let large = fixture.run_args(&["doctor", "--modelm8"], &limited_env);
+    assert!(!large.status.success(), "{}", text(&large));
+    assert!(text(&large).contains("timed out"), "{}", text(&large));
+    assert!(!text(&large).contains(&"x".repeat(100)));
+    assert_eq!(
+        fs::read_to_string(requests).unwrap(),
+        "initialize\nresources/read\ninitialize\nresources/read\ninitialize\nresources/read\n"
+    );
+}
+
+#[tokio::test]
+async fn modelm8_http_declaration_handles_legacy_invalid_errors_and_timeout() {
+    use std::sync::{Arc, Mutex};
+
+    use axum::{
+        Json, Router,
+        extract::State,
+        http::{HeaderMap, StatusCode, header},
+        response::IntoResponse,
+        routing::post,
+    };
+    use serde_json::{Value, json};
+
+    #[derive(Clone)]
+    struct Mock {
+        mode: &'static str,
+        methods: Arc<Mutex<Vec<String>>>,
+    }
+
+    async fn handler(
+        State(mock): State<Mock>,
+        headers: HeaderMap,
+        Json(body): Json<Value>,
+    ) -> axum::response::Response {
+        assert!(headers.get("authorization").is_none());
+        assert!(headers.get("x-api-key").is_none());
+        let method = body["method"].as_str().unwrap().to_owned();
+        mock.methods.lock().unwrap().push(method.clone());
+        if method == "notifications/initialized" {
+            return StatusCode::ACCEPTED.into_response();
+        }
+        if method == "initialize" && mock.mode == "session-expired" {
+            return (
+                [(
+                    header::HeaderName::from_static("mcp-session-id"),
+                    "synthetic-session",
+                )],
+                Json(json!({"jsonrpc": "2.0", "id": body["id"], "result": {
+                    "protocolVersion": "2025-11-25",
+                    "capabilities": {"resources": {}},
+                    "serverInfo": {"name": "modelM8", "version": "2.0.2"}
+                }})),
+            )
+                .into_response();
+        }
+        let result = match method.as_str() {
+            "initialize" => json!({
+                "protocolVersion": "2025-11-25",
+                "capabilities": {"resources": {}},
+                "serverInfo": {"name": "modelM8", "version": "2.0.2"}
+            }),
+            "resources/read" => {
+                assert_eq!(body["params"]["uri"], "modelm8://diagnostics/capabilities");
+                if mock.mode == "session-expired" {
+                    return StatusCode::NOT_FOUND.into_response();
+                }
+                if mock.mode == "legacy" || mock.mode == "rpc-error" {
+                    return Json(json!({
+                        "jsonrpc": "2.0", "id": body["id"],
+                        "error": {"code": if mock.mode == "legacy" { -32002 } else { -32603 },
+                            "message": "synthetic-error-secret"}
+                    }))
+                    .into_response();
+                }
+                if mock.mode == "timeout" {
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                }
+                let mut declaration = synthetic_declaration();
+                if mock.mode == "mismatch" {
+                    declaration["server"]["version"] = json!("2.0.1");
+                }
+                let result = json!({"contents": [{
+                    "uri": "modelm8://diagnostics/capabilities",
+                    "mimeType": "application/json",
+                    "text": declaration.to_string()
+                }]});
+                if matches!(mock.mode, "large-json" | "large-sse" | "small-padding") {
+                    let size = if mock.mode == "small-padding" {
+                        32_000
+                    } else {
+                        70_000
+                    };
+                    let response = json!({"jsonrpc": "2.0", "id": body["id"], "result": result,
+                        "padding": "x".repeat(size)})
+                    .to_string();
+                    if mock.mode == "large-sse" {
+                        return (
+                            [(header::CONTENT_TYPE, "text/event-stream")],
+                            format!("data: {response}\n\n"),
+                        )
+                            .into_response();
+                    }
+                    return ([(header::CONTENT_TYPE, "application/json")], response)
+                        .into_response();
+                }
+                result
+            }
+            _ => panic!("unexpected MCP method: {method}"),
+        };
+        Json(json!({"jsonrpc": "2.0", "id": body["id"], "result": result})).into_response()
+    }
+
+    for (mode, succeeds, expected) in [
+        ("valid", true, "reported version 2.0.2"),
+        ("legacy", false, "older versions may not support it"),
+        ("rpc-error", false, "resource request failed"),
+        ("mismatch", false, "invalid or unsupported"),
+        ("timeout", false, "timed out"),
+        ("small-padding", true, "reported version 2.0.2"),
+        ("large-json", false, "resource request failed"),
+        ("large-sse", false, ""),
+        ("session-expired", false, "resource request failed"),
+    ] {
+        let fixture = Fixture::new();
+        let methods = Arc::new(Mutex::new(Vec::new()));
+        let mock = Mock {
+            mode,
+            methods: methods.clone(),
+        };
+        let router = Router::new().route("/mcp", post(handler)).with_state(mock);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let output = tokio::process::Command::new(&fixture.agent)
+            .args(["doctor", "--modelm8"])
+            .current_dir(fixture.root.join("work"))
+            .env_clear()
+            .env("HOME", fixture.root.join("home"))
+            .env("AGENT_TOKEN", "synthetic-agent-secret")
+            .env("USE_LLM", "false")
+            .env("MODELM8_URL", &url)
+            .env(
+                "MODELM8_TIMEOUT_MS",
+                if mode == "timeout" {
+                    "100"
+                } else if mode == "large-sse" {
+                    "1000"
+                } else {
+                    "5000"
+                },
+            )
+            .output()
+            .await
+            .unwrap();
+        task.abort();
+        assert_eq!(output.status.success(), succeeds, "{}", text(&output));
+        assert!(text(&output).contains(expected), "{}", text(&output));
+        if mode == "large-sse" {
+            assert!(
+                text(&output).contains("resource request failed")
+                    || text(&output).contains("timed out"),
+                "{}",
+                text(&output)
+            );
+        }
+        assert!(text(&output).contains("different instances"));
+        assert!(!text(&output).contains("synthetic-error-secret"));
+        assert!(!text(&output).contains("synthetic-agent-secret"));
+        assert!(!text(&output).contains(&url));
+        assert!(!text(&output).contains(&"x".repeat(100)));
+        let methods = methods.lock().unwrap();
+        assert!(methods.iter().any(|method| method == "initialize"));
+        assert!(methods.iter().any(|method| method == "resources/read"));
+        assert!(!methods.iter().any(|method| method.starts_with("tools/")));
+        if mode == "session-expired" {
+            assert_eq!(
+                methods
+                    .iter()
+                    .filter(|method| *method == "initialize")
+                    .count(),
+                1
+            );
+            assert_eq!(
+                methods
+                    .iter()
+                    .filter(|method| *method == "resources/read")
+                    .count(),
+                1
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn modelm8_http_offline_and_redirect_do_not_contact_destination() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    use axum::{Router, http::StatusCode, routing::any};
+
+    let fixture = Fixture::new();
+    let target_hits = Arc::new(AtomicUsize::new(0));
+    let hits = target_hits.clone();
+    let target = Router::new().fallback(any(move || {
+        let hits = hits.clone();
+        async move {
+            hits.fetch_add(1, Ordering::SeqCst);
+            StatusCode::OK
+        }
+    }));
+    let target_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let location = format!("http://{}/mcp", target_listener.local_addr().unwrap());
+    let target_task =
+        tokio::spawn(async move { axum::serve(target_listener, target).await.unwrap() });
+
+    let source_hits = Arc::new(AtomicUsize::new(0));
+    let hits = source_hits.clone();
+    let source = Router::new().fallback(any(move || {
+        let hits = hits.clone();
+        let location = location.clone();
+        async move {
+            hits.fetch_add(1, Ordering::SeqCst);
+            (StatusCode::TEMPORARY_REDIRECT, [("location", location)])
+        }
+    }));
+    let source_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/mcp", source_listener.local_addr().unwrap());
+    let source_task =
+        tokio::spawn(async move { axum::serve(source_listener, source).await.unwrap() });
+    for (args, expected_success) in [(vec!["doctor"], true), (vec!["doctor", "--modelm8"], false)] {
+        let output = tokio::process::Command::new(&fixture.agent)
+            .args(args)
+            .current_dir(fixture.root.join("work"))
+            .env_clear()
+            .env("HOME", fixture.root.join("home"))
+            .env("AGENT_TOKEN", "test-token")
+            .env("USE_LLM", "false")
+            .env("MODELM8_URL", &url)
+            .env("MODELM8_TIMEOUT_MS", "5000")
+            .output()
+            .await
+            .unwrap();
+        assert_eq!(
+            output.status.success(),
+            expected_success,
+            "{}",
+            text(&output)
+        );
+        if expected_success {
+            assert_eq!(source_hits.load(Ordering::SeqCst), 0);
+        } else {
+            assert!(text(&output).contains("initialization failed"));
+        }
+        assert_eq!(target_hits.load(Ordering::SeqCst), 0);
+    }
+    assert!(source_hits.load(Ordering::SeqCst) > 0);
+    source_task.abort();
+    target_task.abort();
+}
+
+#[cfg(unix)]
+#[test]
+fn modelm8_stdio_timeout_reaps_the_diagnostic_process() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = Fixture::new();
+    let launcher = fixture.root.join("slow-launcher");
+    let pid_path = fixture.root.join("pid");
+    fs::write(
+        &launcher,
+        format!(
+            "#!/bin/sh\nprintf '%s' $$ > '{}'\nexec /bin/sleep 30\n",
+            pid_path.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755)).unwrap();
+    let output = fixture.run_args(
+        &["doctor", "--modelm8"],
+        &[
+            ("MODELM8_TRANSPORT", "stdio"),
+            ("MODELM8_COMMAND", launcher.to_str().unwrap()),
+            ("MODELM8_TIMEOUT_MS", "1000"),
+            ("USE_LLM", "false"),
+        ],
+    );
+    assert!(!output.status.success());
+    assert!(text(&output).contains("timed out"), "{}", text(&output));
+    let pid: libc::pid_t = fs::read_to_string(pid_path).unwrap().parse().unwrap();
+    assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+    assert_eq!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::ESRCH)
+    );
 }
 
 #[cfg(any(
