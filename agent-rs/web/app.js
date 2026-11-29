@@ -20,6 +20,12 @@
   const selectProject = document.getElementById("select-project");
   const currentProject = document.getElementById("current-project");
   const projectStatus = document.getElementById("project-status");
+  const loadArtifacts = document.getElementById("load-artifacts");
+  const artifacts = document.getElementById("artifacts");
+  const moreArtifacts = document.getElementById("more-artifacts");
+  const viewArtifact = document.getElementById("view-artifact");
+  const artifactStatus = document.getElementById("artifact-status");
+  const artifactContent = document.getElementById("artifact-content");
   const loadSessions = document.getElementById("load-sessions");
   const sessions = document.getElementById("sessions");
   const moreSessions = document.getElementById("more-sessions");
@@ -38,6 +44,8 @@
   let availableProjects = new Set();
   let projectCursor = null;
   let projectBinding = undefined;
+  let availableArtifacts = new Map();
+  let artifactCursor = null;
 
   function controls() {
     send.disabled = Boolean(pending);
@@ -49,6 +57,10 @@
     moreProjects.disabled = Boolean(pending) || projectCursor === null || availableProjects.size >= 5000;
     selectProject.disabled = Boolean(pending) || !sessionReady || projectBinding !== null ||
       availableProjects.size === 0;
+    loadArtifacts.disabled = Boolean(pending) || !sessionReady || typeof projectBinding !== "string";
+    artifacts.disabled = Boolean(pending) || availableArtifacts.size === 0;
+    moreArtifacts.disabled = Boolean(pending) || artifactCursor === null || availableArtifacts.size >= 5000;
+    viewArtifact.disabled = Boolean(pending) || availableArtifacts.size === 0;
     loadSessions.disabled = Boolean(pending) || !token.value || !uuid.test(repository.value);
     sessions.disabled = Boolean(pending) || availableSessions.size === 0;
     historyId.disabled = Boolean(pending);
@@ -73,6 +85,7 @@
     projects.replaceChildren();
     currentProject.textContent = "Aktuellt projekt: okänt";
     projectStatus.textContent = "";
+    clearArtifacts();
     availableSessions = new Set();
     sessionCursor = null;
     sessions.replaceChildren();
@@ -150,9 +163,18 @@
   }
 
   function showProjectBinding(value) {
+    if (projectBinding !== value) clearArtifacts();
     projectBinding = value;
     currentProject.textContent = value === undefined ? "Aktuellt projekt: okänt"
       : value === null ? "Aktuellt projekt: inget" : `Aktuellt projekt: ${value}`;
+  }
+
+  function clearArtifacts() {
+    availableArtifacts = new Map();
+    artifactCursor = null;
+    artifacts.replaceChildren();
+    artifactContent.textContent = "";
+    artifactStatus.textContent = "";
   }
 
   token.addEventListener("input", reset);
@@ -359,6 +381,114 @@
       if (generationAtStart === generation) {
         showProjectBinding(undefined);
         projectStatus.textContent = "Kopplingens utfall är okänt. Hämta projekt igen.";
+      }
+    } finally {
+      if (generationAtStart === generation) {
+        pending = null;
+        controls();
+      }
+    }
+  });
+  async function loadArtifactPage(after) {
+    if (pending || !sessionReady || typeof projectBinding !== "string") return;
+    const generationAtStart = generation;
+    const id = session;
+    const project = projectBinding;
+    const controller = new AbortController();
+    pending = controller;
+    if (after === null) clearArtifacts();
+    controls();
+    artifactStatus.textContent = "Hämtar artefakter …";
+    try {
+      const current = await readCurrentProject(id, controller.signal);
+      if (generationAtStart !== generation) return;
+      if (current !== project) throw new Error("project binding changed");
+      const query = `limit=50${after === null ? "" : `&after=${encodeURIComponent(after)}`}`;
+      const response = await api(`/v1/projects/${project}/artifact-pages?${query}`, { signal: controller.signal });
+      if (!response.ok) throw new Error("artifact discovery failed");
+      const result = await readJson(response);
+      if (generationAtStart !== generation) return;
+      if (!Array.isArray(result.artifacts) || result.artifacts.length > 50 || !("next_cursor" in result)) {
+        throw new Error("invalid artifact page");
+      }
+      let previous = after;
+      for (const artifact of result.artifacts) {
+        if (!artifact || typeof artifact.name !== "string" ||
+            !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(artifact.name) ||
+            typeof artifact.revision !== "string" || !uuid.test(artifact.revision) ||
+            artifact.revision !== artifact.revision.toLowerCase() ||
+            (previous !== null && artifact.name <= previous)) throw new Error("invalid artifact");
+        previous = artifact.name;
+      }
+      if (result.next_cursor !== null &&
+          (result.artifacts.length !== 50 || result.next_cursor !== previous)) {
+        throw new Error("invalid artifact cursor");
+      }
+      for (const artifact of result.artifacts) {
+        const option = document.createElement("option");
+        option.value = artifact.name;
+        option.textContent = `${artifact.name} (${artifact.revision})`;
+        artifacts.appendChild(option);
+        availableArtifacts.set(artifact.name, artifact.revision);
+      }
+      artifactCursor = result.next_cursor;
+      artifactStatus.textContent = availableArtifacts.size >= 5000 && artifactCursor
+        ? "Visningen är begränsad till 5 000 artefakter."
+        : availableArtifacts.size ? "" : "Inga artefakter hittades.";
+    } catch {
+      controller.abort();
+      if (generationAtStart === generation) {
+        showProjectBinding(undefined);
+        artifactStatus.textContent = "Artefakterna eller projektkopplingen kunde inte hämtas.";
+      }
+    } finally {
+      if (generationAtStart === generation) {
+        pending = null;
+        controls();
+      }
+    }
+  }
+  loadArtifacts.addEventListener("click", () => loadArtifactPage(null));
+  moreArtifacts.addEventListener("click", () => {
+    if (artifactCursor !== null && availableArtifacts.size < 5000) return loadArtifactPage(artifactCursor);
+  });
+  artifacts.addEventListener("change", () => {
+    artifactContent.textContent = "";
+    artifactStatus.textContent = "";
+  });
+  viewArtifact.addEventListener("click", async () => {
+    if (pending || !sessionReady || typeof projectBinding !== "string" ||
+        !availableArtifacts.has(artifacts.value)) return;
+    const generationAtStart = generation;
+    const id = session;
+    const project = projectBinding;
+    const name = artifacts.value;
+    const revision = availableArtifacts.get(name);
+    const controller = new AbortController();
+    pending = controller;
+    artifactContent.textContent = "";
+    controls();
+    artifactStatus.textContent = "Hämtar artefakt …";
+    try {
+      const current = await readCurrentProject(id, controller.signal);
+      if (generationAtStart !== generation) return;
+      if (current !== project) throw new Error("project binding changed");
+      const response = await api(`/v1/projects/${project}/artifacts/${encodeURIComponent(name)}/revisions/${revision}`, {
+        signal: controller.signal,
+      });
+      if (!response.ok) throw new Error("artifact read failed");
+      const result = await readJson(response);
+      if (generationAtStart !== generation) return;
+      if (result.version !== 1 || result.project_id !== project || result.name !== name ||
+          result.revision !== revision || typeof result.text !== "string" ||
+          new TextEncoder().encode(result.text).length > 4096) throw new Error("invalid artifact");
+      artifactContent.textContent = result.text;
+      artifactStatus.textContent = `Visar revision ${revision}.`;
+    } catch {
+      controller.abort();
+      if (generationAtStart === generation) {
+        showProjectBinding(undefined);
+        artifactStatus.textContent = "Artefakten eller projektkopplingen kunde inte läsas.";
       }
     } finally {
       if (generationAtStart === generation) {

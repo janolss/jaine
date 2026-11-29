@@ -6,4 +6,5 @@ textarea { min-height: 7rem; }
 button { margin-top: .75rem; padding: .6rem 1rem; font: inherit; cursor: pointer; }
 #conversation { margin-top: 1rem; }
 #conversation p, #history p { white-space: pre-wrap; overflow-wrap: anywhere; padding: .75rem; background: white; border-radius: .4rem; }
+#artifact-content { white-space: pre-wrap; overflow-wrap: anywhere; }
 #status { min-height: 1.5rem; }
