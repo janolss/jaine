@@ -59,12 +59,14 @@ impl ModelSelection {
         {
             return Err("Invalid model");
         }
-        pub fn is_copilot_provider(provider: &str) -> bool {
-            matches!(provider, "copilot-chat-only" | "copilot-2c8-grounded")
-        }
         Ok(())
     }
 }
+
+pub fn is_copilot_provider(provider: &str) -> bool {
+    matches!(provider, "copilot-chat-only" | "copilot-2c8-grounded")
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SessionRecord {
