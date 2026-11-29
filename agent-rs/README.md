@@ -31,6 +31,13 @@ modellen som okänd. Modellistan är begränsad till 1 000 namn och API-svar til
 1 MiB. Byte av repo eller token rensar listan och sessionen. Agentadress och
 token bevisar inte samma agent eller lagring efter omstart.
 
+Sessionshistorik kan listas för det angivna repot, 100 sessioner per sida och
+högst 5 000 per bläddring, eller hämtas med ett manuellt sessions-ID. Agenten
+kontrollerar repobindningen; äldre obundna sessioner kan inte läsas. Historiken
+visas separat och återöppnar inte sessionen eller lägger till turer i chatten.
+Listan är inte en ögonblicksbild, och försenade svar kastas vid byte av token
+eller repo. Delad agenttoken ger inte fleranvändarisolering.
+
 Funktionen är ännu inte full pluginparitet:
 projekt, källor och konfiguration av Copilot och 2c8-nyckel saknas.
 Inga modelländringar tillåts utöver agentens befintliga verktygspolicy.

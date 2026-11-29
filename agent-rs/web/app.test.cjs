@@ -26,6 +26,7 @@ function setup(fetch) {
   const elements = Object.fromEntries(
     ["token", "repository", "message", "chat-form", "send", "conversation", "status", "new-session",
       "load-models", "models", "select-model", "current-model", "model-status"]
+      .concat(["load-sessions", "sessions", "more-sessions", "view-history", "history-status", "history", "history-id"])
       .map(id => [id, new Element()])
   );
   const window = new Element();
@@ -232,4 +233,102 @@ test("model responses from an old repository cannot update the new context", asy
   assert.equal(elements.models.children.length, 0);
   assert.equal(elements["current-model"].textContent, "Aktuell modell: okänd");
   assert.equal(staleRequests, 0);
+});
+
+test("session discovery and repository-verified history remain separate from chat", async () => {
+  const id = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+  const { elements } = setup(async url => {
+    if (url.startsWith("/v1/session/repository-sessions?")) {
+      return jsonResponse({ repositoryId: repo, sessionIds: [id], nextCursor: null });
+    }
+    if (url.startsWith("/v1/session/repository-history?")) {
+      return jsonResponse({ repositoryId: repo, sessionId: id, turns: [{ role: "assistant", content: "<img onerror=alert(1)>" }] });
+    }
+    throw new Error("unexpected request");
+  });
+  elements.repository.emit("input");
+  await elements["load-sessions"].emit("click");
+  elements.sessions.value = id;
+  await elements["view-history"].emit("click");
+  assert.equal(elements.history.children[0].textContent, "JAIne: <img onerror=alert(1)>");
+  assert.equal(elements.conversation.children.length, 0);
+  elements.token.emit("input");
+  assert.equal(elements.history.children.length, 0);
+  assert.equal(elements.sessions.children.length, 0);
+});
+
+test("session discovery rejects responses from another repository", async () => {
+  const { elements } = setup(async () => jsonResponse({
+    repositoryId: "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
+    sessionIds: ["aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"],
+    nextCursor: null,
+  }));
+  elements.repository.emit("input");
+  await elements["load-sessions"].emit("click");
+  assert.equal(elements.sessions.children.length, 0);
+  assert.match(elements["history-status"].textContent, /kunde inte hämtas/i);
+});
+
+test("session discovery advances only validated cursors", async () => {
+  const ids = Array.from({ length: 101 }, (_, index) =>
+    `00000000-0000-0000-0000-${(index + 1).toString(16).padStart(12, "0")}`);
+  const paths = [];
+  const { elements } = setup(async url => {
+    paths.push(url);
+    if (paths.length === 1) return jsonResponse({ repositoryId: repo, sessionIds: ids.slice(0, 100), nextCursor: ids[99] });
+    return jsonResponse({ repositoryId: repo, sessionIds: [ids[100]], nextCursor: null });
+  });
+  elements.repository.emit("input");
+  await elements["load-sessions"].emit("click");
+  assert.equal(new URLSearchParams(paths[0].split("?")[1]).has("limit"), false);
+  assert.equal(elements["more-sessions"].disabled, false);
+  await elements["more-sessions"].emit("click");
+  assert.match(paths[1], new RegExp(`after=${ids[99]}`));
+  assert.equal(elements.sessions.children.length, 101);
+  assert.equal(elements["more-sessions"].disabled, true);
+});
+
+test("manual history lookup verifies the repository without opening a session", async () => {
+  const paths = [];
+  const id = "legacy/session";
+  const { elements } = setup(async url => {
+    paths.push(url);
+    return jsonResponse({ repositoryId: repo, sessionId: id, turns: [{ role: "user", content: "tidigare" }] });
+  });
+  elements.repository.emit("input");
+  elements["history-id"].value = id;
+  elements["history-id"].emit("input");
+  assert.equal(elements["view-history"].disabled, false);
+  await elements["view-history"].emit("click");
+  const query = new URLSearchParams(paths[0].split("?")[1]);
+  assert.equal(query.get("sessionId"), id);
+  assert.equal(query.get("repositoryId"), repo);
+  assert.equal(elements.history.children[0].textContent, "Du: tidigare");
+  assert.equal(elements.conversation.children.length, 0);
+  elements.token.emit("input");
+  assert.equal(elements["history-id"].value, "");
+});
+
+test("invalid cursors and late history responses are rejected", async () => {
+  let resolveHistory;
+  let requests = 0;
+  const { elements } = setup(url => {
+    requests++;
+    if (url.startsWith("/v1/session/repository-sessions?")) {
+      return Promise.resolve(jsonResponse({ repositoryId: repo, sessionIds: [], nextCursor: "invalid" }));
+    }
+    return new Promise(resolve => { resolveHistory = resolve; });
+  });
+  elements.repository.emit("input");
+  await elements["load-sessions"].emit("click");
+  assert.match(elements["history-status"].textContent, /kunde inte hämtas/i);
+  assert.equal(elements["more-sessions"].disabled, true);
+  elements["history-id"].value = "session";
+  const loading = elements["view-history"].emit("click");
+  elements.repository.value = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
+  elements.repository.emit("input");
+  resolveHistory(jsonResponse({ repositoryId: repo, sessionId: "session", turns: [{ role: "user", content: "old" }] }));
+  await loading;
+  assert.equal(requests, 2);
+  assert.equal(elements.history.children.length, 0);
 });
