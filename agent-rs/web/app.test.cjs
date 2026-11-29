@@ -28,6 +28,7 @@ function setup(fetch) {
       "load-models", "models", "select-model", "current-model", "model-status"]
       .concat(["load-sessions", "sessions", "more-sessions", "view-history", "history-status", "history", "history-id"])
       .concat(["load-projects", "projects", "more-projects", "select-project", "current-project", "project-status"])
+      .concat(["load-artifacts", "artifacts", "more-artifacts", "view-artifact", "artifact-status", "artifact-content"])
       .map(id => [id, new Element()])
   );
   const window = new Element();
@@ -483,4 +484,201 @@ test("project discovery stops at 5000 entries and advances the returned cursor",
   assert.match(elements["project-status"].textContent, /5 000/);
   await elements["more-projects"].emit("click");
   assert.equal(pages, 500);
+});
+
+test("artifact reader verifies project binding and renders the listed revision as text", async () => {
+  const projectId = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+  const revision = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
+  let session;
+  const requests = [];
+  const { elements } = setup(async (url, options) => {
+    requests.push(url);
+    if (url === "/v1/chat") {
+      session = JSON.parse(options.body).sessionId;
+      return jsonResponse({ sessionId: session, reply: "Svar", error: null });
+    }
+    if (url.startsWith("/v1/project-pages?")) return jsonResponse({
+      projects: [{ version: 1, id: projectId, definition: { name: "Synthetic", description: "" } }],
+      nextCursor: null,
+    });
+    if (url.startsWith("/v1/session/project?")) return jsonResponse({ sessionId: session, projectId });
+    if (url.includes("/artifact-pages?")) return jsonResponse({
+      artifacts: [{ name: "state", revision }], next_cursor: null,
+    });
+    if (url.endsWith(`/artifacts/state/revisions/${revision}`)) return jsonResponse({
+      version: 1, project_id: projectId, name: "state", revision, text: "<img onerror=alert(1)>",
+    });
+    throw new Error("unexpected request");
+  });
+  elements.message.value = "Hej";
+  await elements["chat-form"].emit("submit");
+  await elements["load-projects"].emit("click");
+  await elements["load-artifacts"].emit("click");
+  elements.artifacts.value = "state";
+  await elements["view-artifact"].emit("click");
+  assert.equal(elements["artifact-content"].textContent, "<img onerror=alert(1)>");
+  assert.equal(elements.conversation.children.length, 2);
+  assert.equal(requests.filter(url => url.startsWith("/v1/session/project?")).length, 3);
+  elements.repository.emit("input");
+  assert.equal(elements["artifact-content"].textContent, "");
+  assert.equal(elements.artifacts.children.length, 0);
+});
+
+test("artifact reader rejects changed bindings before accessing project content", async () => {
+  const projectId = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+  let session;
+  let binding = projectId;
+  let artifactRequests = 0;
+  const { elements } = setup(async (url, options) => {
+    if (url === "/v1/chat") {
+      session = JSON.parse(options.body).sessionId;
+      return jsonResponse({ sessionId: session, reply: "Svar", error: null });
+    }
+    if (url.startsWith("/v1/project-pages?")) return jsonResponse({
+      projects: [{ version: 1, id: projectId, definition: { name: "Synthetic", description: "" } }],
+      nextCursor: null,
+    });
+    if (url.startsWith("/v1/session/project?")) return jsonResponse({ sessionId: session, projectId: binding });
+    artifactRequests++;
+    throw new Error("unexpected request");
+  });
+  elements.message.value = "Hej";
+  await elements["chat-form"].emit("submit");
+  await elements["load-projects"].emit("click");
+  binding = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
+  await elements["load-artifacts"].emit("click");
+  assert.equal(artifactRequests, 0);
+  assert.match(elements["artifact-status"].textContent, /kunde inte hämtas/i);
+});
+
+test("artifact reader rejects mismatched revision data", async () => {
+  const projectId = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+  const revision = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
+  let session;
+  const { elements } = setup(async (url, options) => {
+    if (url === "/v1/chat") {
+      session = JSON.parse(options.body).sessionId;
+      return jsonResponse({ sessionId: session, reply: "Svar", error: null });
+    }
+    if (url.startsWith("/v1/project-pages?")) return jsonResponse({
+      projects: [{ version: 1, id: projectId, definition: { name: "Synthetic", description: "" } }],
+      nextCursor: null,
+    });
+    if (url.startsWith("/v1/session/project?")) return jsonResponse({ sessionId: session, projectId });
+    if (url.includes("/artifact-pages?")) return jsonResponse({
+      artifacts: [{ name: "state", revision }], next_cursor: null,
+    });
+    return jsonResponse({ version: 1, project_id: projectId, name: "other", revision, text: "private" });
+  });
+  elements.message.value = "Hej";
+  await elements["chat-form"].emit("submit");
+  await elements["load-projects"].emit("click");
+  await elements["load-artifacts"].emit("click");
+  elements.artifacts.value = "state";
+  await elements["view-artifact"].emit("click");
+  assert.equal(elements["artifact-content"].textContent, "");
+  assert.match(elements["artifact-status"].textContent, /kunde inte läsas/i);
+});
+
+test("artifact reader limits displayed text to 4096 UTF-8 bytes", async () => {
+  const projectId = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+  const revision = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
+  let session;
+  let text = "😀".repeat(1024);
+  const { elements } = setup(async (url, options) => {
+    if (url === "/v1/chat") {
+      session = JSON.parse(options.body).sessionId;
+      return jsonResponse({ sessionId: session, reply: "Svar", error: null });
+    }
+    if (url.startsWith("/v1/project-pages?")) return jsonResponse({
+      projects: [{ version: 1, id: projectId, definition: { name: "Synthetic", description: "" } }],
+      nextCursor: null,
+    });
+    if (url.startsWith("/v1/session/project?")) return jsonResponse({ sessionId: session, projectId });
+    if (url.includes("/artifact-pages?")) return jsonResponse({
+      artifacts: [{ name: "state", revision }], next_cursor: null,
+    });
+    return jsonResponse({ version: 1, project_id: projectId, name: "state", revision, text });
+  });
+  elements.message.value = "Hej";
+  await elements["chat-form"].emit("submit");
+  await elements["load-projects"].emit("click");
+  await elements["load-artifacts"].emit("click");
+  elements.artifacts.value = "state";
+  await elements["view-artifact"].emit("click");
+  assert.equal(elements["artifact-content"].textContent, text);
+  text += "x";
+  await elements["view-artifact"].emit("click");
+  assert.equal(elements["artifact-content"].textContent, "");
+  assert.match(elements["artifact-status"].textContent, /kunde inte läsas/i);
+});
+
+test("late project verification cannot request artifacts with a changed token", async () => {
+  const projectId = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+  let session;
+  let verificationCount = 0;
+  let resolveVerification;
+  let artifactRequests = 0;
+  const { elements } = setup((url, options) => {
+    if (url === "/v1/chat") {
+      session = JSON.parse(options.body).sessionId;
+      return Promise.resolve(jsonResponse({ sessionId: session, reply: "Svar", error: null }));
+    }
+    if (url.startsWith("/v1/project-pages?")) return Promise.resolve(jsonResponse({
+      projects: [{ version: 1, id: projectId, definition: { name: "Synthetic", description: "" } }],
+      nextCursor: null,
+    }));
+    if (url.startsWith("/v1/session/project?")) {
+      verificationCount++;
+      if (verificationCount === 1) return Promise.resolve(jsonResponse({ sessionId: session, projectId }));
+      return new Promise(resolve => { resolveVerification = resolve; });
+    }
+    artifactRequests++;
+    throw new Error("unexpected request");
+  });
+  elements.message.value = "Hej";
+  await elements["chat-form"].emit("submit");
+  await elements["load-projects"].emit("click");
+  const loading = elements["load-artifacts"].emit("click");
+  elements.token.value = "new-secret";
+  elements.token.emit("input");
+  resolveVerification(jsonResponse({ sessionId: session, projectId }));
+  await loading;
+  assert.equal(artifactRequests, 0);
+  assert.equal(elements.artifacts.children.length, 0);
+});
+
+test("artifact discovery stops at 5000 entries using validated cursors", async () => {
+  const projectId = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+  const revision = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
+  const name = index => `item${index.toString().padStart(5, "0")}`;
+  let session;
+  let pages = 0;
+  const { elements } = setup(async (url, options) => {
+    if (url === "/v1/chat") {
+      session = JSON.parse(options.body).sessionId;
+      return jsonResponse({ sessionId: session, reply: "Svar", error: null });
+    }
+    if (url.startsWith("/v1/project-pages?")) return jsonResponse({
+      projects: [{ version: 1, id: projectId, definition: { name: "Synthetic", description: "" } }],
+      nextCursor: null,
+    });
+    if (url.startsWith("/v1/session/project?")) return jsonResponse({ sessionId: session, projectId });
+    const query = new URLSearchParams(url.split("?")[1]);
+    assert.equal(query.get("after"), pages === 0 ? null : name(pages * 50));
+    const list = Array.from({ length: 50 }, (_, index) => ({ name: name(pages * 50 + index + 1), revision }));
+    pages++;
+    return jsonResponse({ artifacts: list, next_cursor: list[49].name });
+  });
+  elements.message.value = "Hej";
+  await elements["chat-form"].emit("submit");
+  await elements["load-projects"].emit("click");
+  await elements["load-artifacts"].emit("click");
+  for (let page = 1; page < 100; page++) await elements["more-artifacts"].emit("click");
+  assert.equal(pages, 100);
+  assert.equal(elements.artifacts.children.length, 5000);
+  assert.equal(elements["more-artifacts"].disabled, true);
+  assert.match(elements["artifact-status"].textContent, /5 000/);
+  await elements["more-artifacts"].emit("click");
+  assert.equal(pages, 100);
 });
