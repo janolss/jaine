@@ -4995,7 +4995,7 @@ async fn explicit_process_review_is_denied_during_web_key_gate() {
     let response = reqwest::Client::new()
         .post(format!("{}/v1/process-model/review", agent.url))
         .bearer_auth("test-token")
-        .json(&json!({"sessionId":session,"repositoryId":REPO_ID,"modelId":uuid::Uuid::new_v4()}))
+        .json(&json!({"sessionId":session,"repositoryId":REPO_ID,"modelId":uuid::Uuid::new_v4().to_string()}))
         .send()
         .await
         .unwrap();
