@@ -314,6 +314,181 @@ async fn select_model(
     )
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct BindProjectRequest {
+    session_id: String,
+    project_id: String,
+}
+
+async fn read_session_project(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> Response {
+    if !auth_ok(
+        headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok()),
+        &state.config.agent_token,
+    ) {
+        return model_selection_response(StatusCode::UNAUTHORIZED, json!({"error":"Unauthorized"}));
+    }
+    let request = match Query::<ReadModelRequest>::try_from_uri(&uri) {
+        Ok(Query(request)) if !request.session_id.is_empty() => request,
+        _ => {
+            return model_selection_response(
+                StatusCode::BAD_REQUEST,
+                json!({"error":"Invalid sessionId"}),
+            );
+        }
+    };
+    match sessions::read_project(&request.session_id) {
+        Ok(Some((_, project_id))) => model_selection_response(
+            StatusCode::OK,
+            json!({"sessionId":request.session_id,"projectId":project_id}),
+        ),
+        Ok(None) => {
+            model_selection_response(StatusCode::NOT_FOUND, json!({"error":"Session not found"}))
+        }
+        Err(_) => model_selection_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error":"Session storage unavailable"}),
+        ),
+    }
+}
+
+async fn bind_session_project(
+    State(state): State<Arc<AppState>>,
+    request: axum::extract::Request,
+) -> Response {
+    if !auth_ok(
+        request
+            .headers()
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok()),
+        &state.config.agent_token,
+    ) {
+        return model_selection_response(StatusCode::UNAUTHORIZED, json!({"error":"Unauthorized"}));
+    }
+    let body = match axum::body::to_bytes(request.into_body(), 32 * 1024).await {
+        Ok(body) => body,
+        Err(_) => {
+            return model_selection_response(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                json!({"error":"Invalid request body"}),
+            );
+        }
+    };
+    let request: BindProjectRequest = match serde_json::from_slice(&body) {
+        Ok(request) => request,
+        Err(_) => {
+            return model_selection_response(
+                StatusCode::BAD_REQUEST,
+                json!({"error":"Invalid request"}),
+            );
+        }
+    };
+    if request.session_id.is_empty() {
+        return model_selection_response(
+            StatusCode::BAD_REQUEST,
+            json!({"error":"Invalid sessionId"}),
+        );
+    }
+    let project_id = match uuid::Uuid::parse_str(&request.project_id) {
+        Ok(id) if id.to_string() == request.project_id => id,
+        _ => {
+            return model_selection_response(
+                StatusCode::BAD_REQUEST,
+                json!({"error":"Invalid project ID"}),
+            );
+        }
+    };
+    let generation = match sessions::read_project(&request.session_id) {
+        Ok(Some((generation, _))) => generation,
+        Ok(None) => {
+            return model_selection_response(
+                StatusCode::NOT_FOUND,
+                json!({"error":"Session not found"}),
+            );
+        }
+        Err(_) => {
+            return model_selection_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({"error":"Session storage unavailable"}),
+            );
+        }
+    };
+    let Some(data) = state.project_data.clone() else {
+        return model_selection_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error":"Project storage unavailable"}),
+        );
+    };
+    let session_id = request.session_id;
+    let canonical_id = request.project_id;
+    let outcome = tokio::task::spawn_blocking(move || {
+        match projects::lookup(&data, project_id) {
+            projects::ProjectLookup::Found => {}
+            projects::ProjectLookup::NotFound => {
+                return (StatusCode::NOT_FOUND, json!({"error":"Project not found"}));
+            }
+            projects::ProjectLookup::Corrupt => {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    json!({"error":"Project data is corrupt"}),
+                );
+            }
+            projects::ProjectLookup::Unavailable => {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    json!({"error":"Project storage unavailable"}),
+                );
+            }
+        }
+        match sessions::bind_project(&session_id, generation, &canonical_id) {
+            Ok(sessions::BindProject::Bound) => (
+                StatusCode::OK,
+                json!({"sessionId":session_id,"projectId":canonical_id}),
+            ),
+            Ok(sessions::BindProject::NotFound) => {
+                (StatusCode::NOT_FOUND, json!({"error":"Session not found"}))
+            }
+            Ok(sessions::BindProject::Conflict) => (
+                StatusCode::CONFLICT,
+                json!({"error":"Session already bound to another project"}),
+            ),
+            Err(_) => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({"error":"Session storage unavailable; outcome may be unknown"}),
+            ),
+        }
+    })
+    .await;
+    match outcome {
+        Ok((status, body)) => model_selection_response(status, body),
+        Err(_) => model_selection_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error":"Session project operation failed; outcome may be unknown"}),
+        ),
+    }
+}
+
+async fn session_project_no_store(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let project_route = request.uri().path() == "/v1/session/project";
+    let mut response = next.run(request).await;
+    if project_route {
+        response.headers_mut().insert(
+            header::CACHE_CONTROL,
+            header::HeaderValue::from_static("no-store"),
+        );
+    }
+    response
+}
+
 fn router(config: config::Config) -> Router {
     router_with_project_data(config, paths::user_directories().data)
 }
@@ -331,10 +506,15 @@ fn router_with_project_data(
         .route("/v1/providers", get(providers_handler))
         .route("/v1/chat", post(chat_handler))
         .route("/v1/session/model", post(select_model).get(read_model))
+        .route(
+            "/v1/session/project",
+            post(bind_session_project).get(read_session_project),
+        )
         .route("/v1/projects", post(projects::create).get(projects::list))
         .route("/v1/projects/{id}", get(projects::get))
         .layer(DefaultBodyLimit::max(32 * 1024))
         .layer(CorsLayer::permissive())
+        .layer(axum::middleware::from_fn(session_project_no_store))
         .with_state(state)
 }
 

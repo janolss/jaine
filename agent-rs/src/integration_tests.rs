@@ -201,6 +201,20 @@ async fn project_api_child() {
         return;
     };
     use std::io::Write;
+    if std::env::var_os("JAINE_PROJECT_API_PERSIST").is_some() {
+        crate::sessions::enable_persistence(std::path::Path::new(&data)).unwrap();
+        if crate::sessions::read_project("synthetic-restart")
+            .unwrap()
+            .is_none()
+        {
+            crate::sessions::append_session_turn(
+                "synthetic-restart",
+                crate::sessions::TurnRole::User,
+                "synthetic",
+            )
+            .unwrap();
+        }
+    }
     let config = test_config("http://127.0.0.1:1", 5000, false, 1);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     println!("PROJECT_URL=http://{}", listener.local_addr().unwrap());
@@ -239,6 +253,7 @@ async fn project_api_survives_process_restart() {
                 "--nocapture",
             ])
             .env("JAINE_PROJECT_API_CHILD_DATA", root.join("Data"))
+            .env("JAINE_PROJECT_API_PERSIST", "1")
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
@@ -270,8 +285,29 @@ async fn project_api_survives_process_restart() {
         .unwrap();
     assert_eq!(created.status(), StatusCode::CREATED);
     let project: Value = created.json().await.unwrap();
+    let response = client
+        .post(format!("{url}/v1/session/project"))
+        .bearer_auth("test-token")
+        .json(&json!({"sessionId":"synthetic-restart","projectId":project["id"]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
     drop(server);
     let (server, url) = start();
+    let response = client
+        .get(format!(
+            "{url}/v1/session/project?sessionId=synthetic-restart"
+        ))
+        .bearer_auth("test-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.json::<Value>().await.unwrap()["projectId"],
+        project["id"]
+    );
     let retry = client
         .post(format!("{url}/v1/projects"))
         .bearer_auth("test-token")
@@ -305,6 +341,210 @@ async fn project_api_survives_process_restart() {
     );
     drop(server);
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn session_project_api_validates_and_binds_without_network() {
+    use std::fs;
+    use std::path::PathBuf;
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join(format!("session-project-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&root).unwrap();
+    let data = root.join("Data");
+    let mock_state = Arc::new(Mutex::new(MockState::default()));
+    let mock = serve(
+        Router::new()
+            .route("/api/tags", get(tags))
+            .route("/mcp", post(mcp))
+            .with_state(mock_state.clone()),
+    )
+    .await;
+    let agent = serve(crate::router_with_project_data(
+        test_config(&mock.url, 1000, true, 1),
+        Some(data.clone()),
+    ))
+    .await;
+    let client = reqwest::Client::new();
+    let endpoint = format!("{}/v1/session/project", agent.url);
+    let id = format!("synthetic-{}", uuid::Uuid::new_v4());
+    crate::sessions::append_session_turn(&id, crate::sessions::TurnRole::User, "synthetic")
+        .unwrap();
+
+    let unauthorized = client.post(&endpoint).body("secret").send().await.unwrap();
+    assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(unauthorized.headers()[header::CACHE_CONTROL], "no-store");
+    let unauthorized_get = client.get(&endpoint).send().await.unwrap();
+    assert_eq!(unauthorized_get.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        unauthorized_get.headers()[header::CACHE_CONTROL],
+        "no-store"
+    );
+    let unsupported = client.put(&endpoint).send().await.unwrap();
+    assert_eq!(unsupported.status(), StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(unsupported.headers()[header::CACHE_CONTROL], "no-store");
+    let preflight = client
+        .request(reqwest::Method::OPTIONS, &endpoint)
+        .header(header::ORIGIN, "http://synthetic.invalid")
+        .header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(preflight.headers()[header::CACHE_CONTROL], "no-store");
+    let invalid_query = client
+        .get(format!("{endpoint}?sessionId=x&sessionId=y"))
+        .bearer_auth("test-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(invalid_query.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(invalid_query.headers()[header::CACHE_CONTROL], "no-store");
+    let oversized = client
+        .post(&endpoint)
+        .bearer_auth("test-token")
+        .body("x".repeat(33_000))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(oversized.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(oversized.headers()[header::CACHE_CONTROL], "no-store");
+
+    let read = || {
+        client
+            .get(format!("{endpoint}?sessionId={id}"))
+            .bearer_auth("test-token")
+    };
+    let initial = read().send().await.unwrap();
+    assert_eq!(initial.status(), StatusCode::OK);
+    assert_eq!(initial.headers()[header::CACHE_CONTROL], "no-store");
+    assert!(initial.json::<Value>().await.unwrap()["projectId"].is_null());
+    let unknown = client
+        .get(format!("{endpoint}?sessionId=unknown"))
+        .bearer_auth("test-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
+
+    let post = |session: &str, project: &str| {
+        client
+            .post(&endpoint)
+            .bearer_auth("test-token")
+            .json(&json!({"sessionId":session,"projectId":project}))
+    };
+    let nonexistent = uuid::Uuid::new_v4().to_string();
+    assert_eq!(
+        post("unknown", &nonexistent).send().await.unwrap().status(),
+        StatusCode::NOT_FOUND
+    );
+    assert!(!data.exists());
+    assert_eq!(
+        post(&id, "NOT-A-UUID").send().await.unwrap().status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        post(&id, &nonexistent).send().await.unwrap().status(),
+        StatusCode::NOT_FOUND
+    );
+    assert!(read().send().await.unwrap().json::<Value>().await.unwrap()["projectId"].is_null());
+    let projects = format!("{}/v1/projects", agent.url);
+    let mut ids = Vec::new();
+    for name in ["synthetic one", "synthetic two"] {
+        let response = client
+            .post(&projects)
+            .bearer_auth("test-token")
+            .json(&json!({"name":name}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        ids.push(
+            response.json::<Value>().await.unwrap()["id"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+        );
+    }
+    assert_eq!(
+        post(&id, &ids[0].to_uppercase())
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    let (a, b) = tokio::join!(post(&id, &ids[0]).send(), post(&id, &ids[1]).send());
+    let statuses = [a.unwrap().status(), b.unwrap().status()];
+    assert_eq!(statuses.iter().filter(|s| **s == StatusCode::OK).count(), 1);
+    assert_eq!(
+        statuses
+            .iter()
+            .filter(|s| **s == StatusCode::CONFLICT)
+            .count(),
+        1
+    );
+    let chosen = read().send().await.unwrap().json::<Value>().await.unwrap()["projectId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        post(&id, &chosen).send().await.unwrap().status(),
+        StatusCode::OK
+    );
+    let other = ids.iter().find(|p| **p != chosen).unwrap();
+    assert_eq!(
+        post(&id, other).send().await.unwrap().status(),
+        StatusCode::CONFLICT
+    );
+
+    fs::write(
+        data.join("projects").join(format!("{chosen}.json")),
+        b"{synthetic-corrupt",
+    )
+    .unwrap();
+    let corrupted = post(&id, &chosen).send().await.unwrap();
+    assert_eq!(corrupted.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(corrupted.headers()[header::CACHE_CONTROL], "no-store");
+    assert!(
+        !corrupted
+            .text()
+            .await
+            .unwrap()
+            .contains("synthetic-corrupt")
+    );
+    assert_eq!(
+        read().send().await.unwrap().json::<Value>().await.unwrap()["projectId"],
+        chosen
+    );
+    fs::remove_file(data.join("projects").join(format!("{chosen}.json"))).unwrap();
+    assert_eq!(
+        post(&id, &chosen).send().await.unwrap().status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        read().send().await.unwrap().json::<Value>().await.unwrap()["projectId"],
+        chosen
+    );
+    let unavailable = serve(crate::router_with_project_data(
+        test_config("http://secret.invalid", 1000, true, 1),
+        None,
+    ))
+    .await;
+    let failed = client
+        .post(format!("{}/v1/session/project", unavailable.url))
+        .bearer_auth("test-token")
+        .json(&json!({"sessionId": id, "projectId": chosen}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(failed.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(failed.headers()[header::CACHE_CONTROL], "no-store");
+    assert!(!failed.text().await.unwrap().contains("secret"));
+    assert_eq!(mock_state.lock().unwrap().tag_requests, 0);
+    assert!(mock_state.lock().unwrap().mcp_methods.is_empty());
+    crate::sessions::clear_session(&id).unwrap();
+    fs::remove_dir_all(root).unwrap();
 }
 
 #[cfg(unix)]
