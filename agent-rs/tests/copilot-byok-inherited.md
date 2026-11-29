@@ -5,14 +5,15 @@ ARM64. Den startar ingen extra sandbox: hela testprocessen, modellservern
 och den verifierade CLI:n måste ärva **en** förberedd OS-sandbox. Inga
 produktionsinställningar ändras.
 
-Fixturen skapar två skilda JAIne-sessioner med varsin syntetisk prompt,
-startar en färsk CLI-process för varje och skickar endast till en syntetisk
-modell på en bestämd loopbackport. Modellservern kräver rätt prompt i varje
-request, avvisar den andra sessionens prompt och repository-ID i meddelandena
-och accepterar inga verktyg. Den returnerar endast ett syntetiskt svar.
-Varje session ska innehålla exakt sin egen prompt och sitt svar. Testet
-verifierar alltså isolering mellan två första turer; det verifierar inte
-historikimport eller fortsatt konversation i samma session.
+Fixturen skapar två skilda JAIne-sessioner och interfolierar två turer per
+session (A1, B1, A2, B2). Varje prompt och svar är unikt och syntetiskt.
+En färsk CLI-process startas per tur och skickar endast till en syntetisk
+modell på en bestämd loopbackport. Modellservern kräver aktuell prompt och
+tidigare egna turer med rätt roller och ordning, avvisar alla andra syntetiska
+turmarkörer och repository-ID i hela förfrågan och accepterar inga verktyg.
+Den returnerar turens eget syntetiska svar. Efter varje tur och vid avslut
+kontrolleras sparad historik. Provet är utformat för att pröva historikimport
+och isolering mellan interfolierade sessioner.
 
 Providerkonfigurationen är testendast lokal BYOK; ingen PAT eller annan
 autentisering används. Ett lyckat prov visar **inte** Copilot-inloggning,
@@ -23,14 +24,15 @@ textchattvägen direkt, inte webb- eller HTTP-API:t.
 Ordinarie CI kör inte denna ignorerade CLI-fixture. Dess separat filtrerade
 prov av paketerad modelM8 påverkar inte denna fixture.
 
-## Verifierat syntetiskt runnerprov
+## Tidigare verifierat syntetiskt runnerprov
 
 [GitHub Actions-run 46273602785](https://github.com/janolss/jaine/actions/runs/46273602785)
 passerade på en separat GitHub-hostad macOS ARM64-VM. Runnerjobbet byggde och
 körde exakt fixture-head `938dd9e3cb75e8244617f88d94d80175c647137a`;
 runnerworkflow och förberedelse kom från separat head
 `21cae049c905c54a860345c935505d397540347d`. Provets källkod var alltså
-inte samma commit som denna senare dokumentationsändring.
+inte samma commit som den senare utökade fixturen. Den utökade fixturen
+har inte verifierats av detta prov.
 
 - CLI-arkiv och binär hashverifierades enligt grinden ovan. Provet använde
   en syntetisk lokal BYOK-modell, utan PAT eller annan auth, med avskalad
@@ -55,7 +57,7 @@ bevisar inte allmän nätverks- eller filisolering. En trasig sandbox skulle
 kunna låta den externa sonden skicka ett SYN innan den stoppas. Policyn
 tillåter metadata generellt och läsningar utanför `/Users`; `localhost`-filtrets
 fulla innebörd, inklusive IPv6, testades inte. Samma-användarprocesser och
-lokala klienter isoleras inte fullständigt. Provet bevisar inte Copilot-
+lokala klienter isoleras inte fullständigt. Det tidigare provet bevisar inte Copilot-
 autentisering, konto-/modellåtkomst, fortsatt historik, webb-API,
 JAIne-ägd provider-/verktygsloop eller produktionssäkerhet. Se även
 städningsbegränsningarna nedan. Fixturen förblir ignorerad i ordinarie CI.

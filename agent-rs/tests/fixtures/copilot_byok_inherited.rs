@@ -12,10 +12,90 @@ use tokio::{
     time::{sleep, timeout},
 };
 
-const FIRST: &str = "synthetic-session-alpha";
-const SECOND: &str = "synthetic-session-beta";
-const ANSWER: &str = "synthetic answer";
+const PROMPTS: [[&str; 2]; 2] = [
+    ["synthetic-alpha-prompt-one", "synthetic-alpha-prompt-two"],
+    ["synthetic-beta-prompt-one", "synthetic-beta-prompt-two"],
+];
+const ANSWERS: [[&str; 2]; 2] = [
+    ["synthetic-alpha-answer-one", "synthetic-alpha-answer-two"],
+    ["synthetic-beta-answer-one", "synthetic-beta-answer-two"],
+];
 const REPO: &str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+
+fn valid_request(request: &serde_json::Value, session: usize, turn: usize) -> bool {
+    let Some(messages) = request["messages"].as_array() else {
+        return false;
+    };
+    let text = request.to_string();
+    if text.contains(REPO)
+        || !(request["tools"].is_null() || request["tools"] == serde_json::json!([]))
+    {
+        return false;
+    }
+    let markers: Vec<_> = (0..2)
+        .flat_map(|s| (0..2).flat_map(move |t| [PROMPTS[s][t], ANSWERS[s][t]]))
+        .collect();
+    let mut expected = Vec::new();
+    for t in 0..=turn {
+        expected.push(("user", PROMPTS[session][t]));
+        if t < turn {
+            expected.push(("assistant", ANSWERS[session][t]));
+        }
+    }
+    for marker in &markers {
+        let count = text.matches(*marker).count();
+        if count != usize::from(expected.iter().any(|(_, value)| value == marker)) {
+            return false;
+        }
+    }
+    let observed: Vec<_> = messages
+        .iter()
+        .filter_map(|message| {
+            let content = message["content"].to_string();
+            markers
+                .iter()
+                .find(|marker| content.contains(**marker))
+                .map(|marker| (message["role"].as_str(), *marker))
+        })
+        .collect();
+    observed.len() == expected.len()
+        && observed.iter().zip(expected).all(
+            |((role, marker), (expected_role, expected_marker))| {
+                *role == Some(expected_role) && *marker == expected_marker
+            },
+        )
+}
+
+#[test]
+fn request_validation_rejects_missing_misordered_or_foreign_history() {
+    let valid = serde_json::json!({"messages": [
+        {"role": "user", "content": PROMPTS[0][0]},
+        {"role": "assistant", "content": ANSWERS[0][0]},
+        {"role": "user", "content": PROMPTS[0][1]}
+    ]});
+    assert!(valid_request(&valid, 0, 1));
+    let mut missing = valid.clone();
+    missing["messages"].as_array_mut().unwrap().remove(1);
+    assert!(!valid_request(&missing, 0, 1));
+    let mut wrong_role = valid.clone();
+    wrong_role["messages"][1]["role"] = "user".into();
+    assert!(!valid_request(&wrong_role, 0, 1));
+    let mut reversed = valid.clone();
+    reversed["messages"].as_array_mut().unwrap().swap(0, 1);
+    assert!(!valid_request(&reversed, 0, 1));
+    let mut foreign = valid.clone();
+    foreign["messages"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({"role": "assistant", "content": ANSWERS[1][0]}));
+    assert!(!valid_request(&foreign, 0, 1));
+    let mut duplicate = valid.clone();
+    duplicate["messages"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({"role": "user", "content": PROMPTS[0][0]}));
+    assert!(!valid_request(&duplicate, 0, 1));
+}
 
 struct Cleanup {
     root: Option<PathBuf>,
@@ -133,7 +213,21 @@ async fn probe(port: u16) {
         .expect("BLOCKED: fixture loopback port unavailable");
     cleanup.server = Some(tokio::spawn(serve_model(listener)));
     let identity = uuid::Uuid::new_v4();
-    for prompt in [FIRST, SECOND] {
+    for _ in 0..2 {
+        let id = sessions::create_copilot_session(
+            REPO,
+            "synthetic-model",
+            sessions::CopilotBinding::Server(identity),
+        )
+        .expect("BLOCKED: synthetic session unavailable");
+        cleanup.sessions.push(id);
+    }
+    assert!(
+        cleanup.sessions[0] != cleanup.sessions[1],
+        "BLOCKED: sessions were not distinct"
+    );
+    for (session, turn) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+        let prompt = PROMPTS[session][turn];
         let observer = Arc::new(TestObserver::default());
         cleanup.observers.push(observer.clone());
         let config = Config {
@@ -147,27 +241,24 @@ async fn probe(port: u16) {
             verify_runtime: true,
             observer: Some(observer.clone()),
         };
-        let id = sessions::create_copilot_session(
-            REPO,
-            &config.model,
-            sessions::CopilotBinding::Server(identity),
-        )
-        .expect("BLOCKED: synthetic session unavailable");
-        cleanup.sessions.push(id.clone());
+        let id = cleanup.sessions[session].clone();
         let lease = sessions::bind_chat(&id, REPO)
             .unwrap_or_else(|_| panic!("BLOCKED: synthetic session unavailable"));
         let reply = chat(config, id.clone(), prompt.into(), lease)
             .await
             .unwrap_or_else(|_| panic!("BLOCKED: synthetic chat failed"));
-        assert!(reply == ANSWER, "BLOCKED: unexpected synthetic answer");
+        assert!(
+            reply == ANSWERS[session][turn],
+            "BLOCKED: unexpected synthetic answer"
+        );
         let turns = sessions::get_session_turns(&id)
             .unwrap_or_else(|_| panic!("BLOCKED: synthetic history unavailable"));
         assert!(
-            turns.len() == 2
-                && turns[0].role == TurnRole::User
-                && turns[0].content == prompt
-                && turns[1].role == TurnRole::Assistant
-                && turns[1].content == ANSWER,
+            turns.len() == 2 * (turn + 1)
+                && (0..=turn).all(|t| turns[2 * t].role == TurnRole::User
+                    && turns[2 * t].content == PROMPTS[session][t]
+                    && turns[2 * t + 1].role == TurnRole::Assistant
+                    && turns[2 * t + 1].content == ANSWERS[session][t]),
             "BLOCKED: unexpected synthetic history"
         );
         let pid = libc::pid_t::try_from(observer.pid.load(Ordering::SeqCst))
@@ -198,19 +289,15 @@ async fn probe(port: u16) {
             "BLOCKED: runtime state remained"
         );
     }
-    assert!(
-        cleanup.sessions[0] != cleanup.sessions[1],
-        "BLOCKED: sessions were not distinct"
-    );
-    for (id, prompt) in cleanup.sessions.iter().zip([FIRST, SECOND]) {
+    for (session, id) in cleanup.sessions.iter().enumerate() {
         let turns = sessions::get_session_turns(id)
             .unwrap_or_else(|_| panic!("BLOCKED: synthetic history unavailable"));
         assert!(
-            turns.len() == 2
-                && turns[0].role == TurnRole::User
-                && turns[0].content == prompt
-                && turns[1].role == TurnRole::Assistant
-                && turns[1].content == ANSWER,
+            turns.len() == 4
+                && (0..2).all(|t| turns[2 * t].role == TurnRole::User
+                    && turns[2 * t].content == PROMPTS[session][t]
+                    && turns[2 * t + 1].role == TurnRole::Assistant
+                    && turns[2 * t + 1].content == ANSWERS[session][t]),
             "BLOCKED: synthetic histories changed across sessions"
         );
     }
@@ -233,7 +320,7 @@ async fn probe(port: u16) {
 }
 
 async fn serve_model(listener: TcpListener) -> Result<(), &'static str> {
-    for (expected, forbidden) in [(FIRST, SECOND), (SECOND, FIRST)] {
+    for (session, turn) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
         let (mut socket, _) = listener.accept().await.map_err(|_| "accept")?;
         let mut bytes = Vec::new();
         let header_end = loop {
@@ -276,23 +363,19 @@ async fn serve_model(listener: TcpListener) -> Result<(), &'static str> {
         }
         let request: serde_json::Value =
             serde_json::from_slice(&bytes[header_end..header_end + length]).map_err(|_| "json")?;
-        let messages = request["messages"].to_string();
-        if !messages.contains(expected)
-            || messages.contains(forbidden)
-            || messages.contains(REPO)
-            || !(request["tools"].is_null() || request["tools"] == serde_json::json!([]))
-        {
+        if !valid_request(&request, session, turn) {
             return Err("isolation");
         }
+        let answer = ANSWERS[session][turn];
         let stream = request["stream"] == true;
         let payload = if stream {
             format!(
                 "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
-                serde_json::json!({"id":"fixture","object":"chat.completion.chunk","created":0,"model":"synthetic-model","choices":[{"index":0,"delta":{"role":"assistant","content":ANSWER},"finish_reason":null}]}),
+                serde_json::json!({"id":"fixture","object":"chat.completion.chunk","created":0,"model":"synthetic-model","choices":[{"index":0,"delta":{"role":"assistant","content":answer},"finish_reason":null}]}),
                 serde_json::json!({"id":"fixture","object":"chat.completion.chunk","created":0,"model":"synthetic-model","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]})
             )
         } else {
-            serde_json::json!({"id":"fixture","object":"chat.completion","created":0,"model":"synthetic-model","choices":[{"index":0,"message":{"role":"assistant","content":ANSWER},"finish_reason":"stop"}]}).to_string()
+            serde_json::json!({"id":"fixture","object":"chat.completion","created":0,"model":"synthetic-model","choices":[{"index":0,"message":{"role":"assistant","content":answer},"finish_reason":"stop"}]}).to_string()
         };
         let response = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
