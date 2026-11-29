@@ -4,12 +4,15 @@ mod config;
 mod grounded;
 mod mcp;
 mod ollama;
+mod paths;
+mod provider;
 mod sessions;
 mod tools;
 
 #[cfg(test)]
 mod integration_tests;
 
+use crate::provider::LlmProvider;
 use axum::{
     Router,
     extract::{DefaultBodyLimit, State},
@@ -35,7 +38,7 @@ fn auth_ok(header: Option<&str>, token: &str) -> bool {
 }
 
 async fn health(State(state): State<Arc<AppState>>) -> Json<Value> {
-    let models = match ollama::OllamaClient::new(&state.config) {
+    let models = match provider::ollama(&state.config) {
         Ok(client) => client.list_models().await,
         Err(err) => Err(err),
     };

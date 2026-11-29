@@ -15,8 +15,23 @@ HTTP är fortsatt standard. För att använda den medföljande modelM8-processen
 `MODELM8_TRANSPORT=bundled`. Agenten hittar launchern relativt sin egen körbara fil;
 `MODELM8_COMMAND` används inte i detta läge. Ange även `TWO_C8_BASE_URL`, `TWO_C8_API_KEY` och en
 egen `AGENT_TOKEN`. Se `bin/.env.example`; redan satta miljövariabler har företräde. Agenten
-läser den första `.env` som finns i arbetskatalogen eller bredvid agentens körbara fil.
-Inkludera aldrig en ifylld `.env` eller autentiseringsuppgifter när distributionen delas.
+läser endast den första `.env` som finns: i arbetskatalogen, bredvid agentens körbara fil
+eller sist i `~/Library/Application Support/JAIne/Config/.env`. Filerna slås inte ihop.
+En oläsbar eller ogiltig fil stoppar starten. Använd en betrodd arbetskatalog.
+
+För användarkonfiguration utanför distributionen kan filen skapas på macOS:
+
+```bash
+mkdir -p "$HOME/Library/Application Support/JAIne/Config"
+umask 077
+cp -n bin/.env.example "$HOME/Library/Application Support/JAIne/Config/.env"
+```
+
+Redigera sedan filen. En befintlig `.env` i arbetskatalogen eller bredvid binären har
+fortfarande företräde. Agenten skapar inga användarkataloger automatiskt. Framtida
+användardata är avsedda för `~/Library/Application Support/JAIne/Data/`; sessioner är
+ännu bara i minnet. Inkludera aldrig en ifylld `.env` eller autentiseringsuppgifter när
+distributionen delas.
 
 Starta `bin/jaine-agent` efter konfigurationen. Hela katalogen kan flyttas utan att ändra
 konfigurationen för modelM8. Ollama och en lämplig modell krävs om inte

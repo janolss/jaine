@@ -1,9 +1,10 @@
 use std::time::Duration;
 
-use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value, json};
+use serde::Deserialize;
+use serde_json::{Value, json};
 
 use crate::config::Config;
+use crate::provider::{LlmProvider, Message};
 
 #[derive(Debug, thiserror::Error)]
 pub enum OllamaError {
@@ -11,61 +12,6 @@ pub enum OllamaError {
     Http(#[from] reqwest::Error),
     #[error("{0}")]
     Response(String),
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Message {
-    pub role: String,
-    #[serde(default)]
-    pub content: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub thinking: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub tool_calls: Vec<ToolCall>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub tool_name: Option<String>,
-}
-
-impl Message {
-    pub fn new(role: &str, content: impl Into<String>) -> Self {
-        Self {
-            role: role.to_string(),
-            content: content.into(),
-            thinking: None,
-            tool_calls: Vec::new(),
-            tool_name: None,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ToolCall {
-    #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
-    pub kind: Option<String>,
-    pub function: ToolFunction,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ToolFunction {
-    pub name: String,
-    pub arguments: Value,
-}
-
-impl ToolCall {
-    pub fn arguments(&self) -> Result<Map<String, Value>, OllamaError> {
-        let value = match &self.function.arguments {
-            Value::String(s) => serde_json::from_str(s).map_err(|e| {
-                OllamaError::Response(format!("Ogiltiga argument för {}: {e}", self.function.name))
-            })?,
-            value => value.clone(),
-        };
-        value.as_object().cloned().ok_or_else(|| {
-            OllamaError::Response(format!(
-                "Argument för {} måste vara ett objekt",
-                self.function.name
-            ))
-        })
-    }
 }
 
 pub struct OllamaClient {
@@ -84,8 +30,12 @@ impl OllamaClient {
             model: config.ollama_model.clone(),
         })
     }
+}
 
-    pub async fn list_models(&self) -> Result<Vec<String>, OllamaError> {
+impl LlmProvider for OllamaClient {
+    type Error = OllamaError;
+
+    async fn list_models(&self) -> Result<Vec<String>, OllamaError> {
         #[derive(Deserialize)]
         struct Model {
             name: Option<String>,
@@ -114,7 +64,7 @@ impl OllamaClient {
             .collect())
     }
 
-    pub async fn chat(&self, messages: &[Message], tools: &Value) -> Result<Message, OllamaError> {
+    async fn send(&self, messages: &[Message], tools: &Value) -> Result<Message, OllamaError> {
         #[derive(Deserialize)]
         struct ChatResponse {
             message: Message,
@@ -140,32 +90,5 @@ impl OllamaClient {
             )));
         }
         Ok(response.json::<ChatResponse>().await?.message)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn tool_arguments_accept_objects_and_json_strings() {
-        for arguments in [json!({"query": "hej"}), json!("{\"query\":\"hej\"}")] {
-            let call: ToolCall = serde_json::from_value(json!({
-                "function": {"name": "find_models", "arguments": arguments}
-            }))
-            .unwrap();
-            assert_eq!(call.arguments().unwrap()["query"], "hej");
-        }
-    }
-
-    #[test]
-    fn tool_arguments_reject_invalid_json_and_non_objects() {
-        for arguments in [json!("{"), json!("[1]"), json!(null)] {
-            let call: ToolCall = serde_json::from_value(json!({
-                "function": {"name": "find_models", "arguments": arguments}
-            }))
-            .unwrap();
-            assert!(call.arguments().is_err());
-        }
     }
 }

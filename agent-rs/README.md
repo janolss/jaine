@@ -6,7 +6,40 @@ Rust-port av JAIne-agenten. Stöder `/health`, `/v1/chat`, rule-based-flöde (`U
 
 Rust 1.98.1 eller senare krävs.
 
-Miljövariabler som redan är satta har företräde. Agenten läser den första `.env` som finns: i arbetskatalogen, bredvid binären eller i `agent-rs/` för binärer byggda där.
+Miljövariabler som redan är satta har företräde. Agenten läser endast den första `.env` som
+finns: i arbetskatalogen, bredvid binären, i `agent-rs/` för binärer byggda där, eller sist i
+användarens konfigurationskatalog nedan. Filerna slås inte ihop. En oläsbar eller ogiltig fil
+stoppar starten; agenten faller inte vidare till nästa.
+
+## Installations- och användarkataloger
+
+Installationsfilerna ligger i agentdistributionen; den medföljande modelM8 hittas relativt
+agentens binär och dess launcher ansvarar för sin Node-runtime. Konfiguration och framtida
+användardata hålls separata från installationen:
+
+- macOS: `~/Library/Application Support/JAIne/Config/.env` och `~/Library/Application Support/JAIne/Data/`.
+- Linux: `${XDG_CONFIG_HOME:-~/.config}/jaine/.env` och `${XDG_DATA_HOME:-~/.local/share}/jaine/`.
+  Relativa eller tomma XDG-värden ignoreras.
+- Windows: `%APPDATA%\JAIne\.env` och `%LOCALAPPDATA%\JAIne\`.
+
+Endast absoluta miljösökvägar används. Om en relevant hem- eller OS-katalog saknas hoppas den
+konfigurationsplatsen över; befintlig konfiguration och miljövariabler fungerar fortfarande.
+Agenten skapar inte katalogerna automatiskt och skriver ännu ingen användardata dit:
+sessioner ligger bara i minnet. Inga filer migreras eller kopieras automatiskt. Lägg själv
+`.env` i konfigurationskatalogen med lämpliga ägarbehörigheter, till exempel från `agent-rs/`
+på macOS:
+
+```bash
+mkdir -p "$HOME/Library/Application Support/JAIne/Config"
+umask 077
+cp -n .env.example "$HOME/Library/Application Support/JAIne/Config/.env"
+```
+
+En äldre `.env` i en katalog med högre prioritet fortsätter att användas även om
+användarkonfigurationen finns. Se till att startens arbetskatalog är betrodd eftersom dess
+`.env` har högst filprioritet. Hantering av cache, loggar, beständiga sessioner och
+installationsprogram ingår inte ännu. Distributionen stöds för närvarande bara på macOS ARM64;
+katalogkonventionerna i sig innebär inte att kompletta paket för andra OS finns.
 
 ```bash
 cd agent-rs
@@ -129,6 +162,11 @@ Dokumentfrågor och modellgranskningar stöds ännu inte i källstyrt läge. `SO
 
 ## Kontrakt
 
+- Ett internt, tunt LLM-providerkontrakt används för modellista och fullständiga svar; den enda
+  implementeringen är Ollama. JAIne äger historik, agentloop, verktygspolicy och exekvering.
+  Ollama skickar hela meddelandelistan med `stream: false`; streaming, providerbyte per session
+  och ett gemensamt fel- eller avbrottskontrakt är inte implementerade. Modellval och timeout
+  använder fortsatt de befintliga Ollama-inställningarna; genereringsparametrar skickas inte.
 - `GET /health` → `{"ok": true, ...}`
 - `POST /v1/chat` (Bearer `AGENT_TOKEN`) → `{"sessionId","reply","toolsUsed","error"}`; 503 vid fel, 400 vid ogiltig request, 401 utan token
 - Med `USE_LLM=true` krävs Ollama och den konfigurerade modellen. `/health` visar tillgängliga modeller eller ett anslutningsfel.
