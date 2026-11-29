@@ -20,10 +20,13 @@ Releaseflödet publicerar endast macOS.
   1.0.117 och dess separata licens, endast macOS ARM64. Arkiv och körbar fil
   verifieras med låsta SHA-256 vid paketering och filen på nytt före varje användning.
 
-Copilot är avstängt som standard. För separat textchatt utan 2c8, konfigurera
-`JAINE_COPILOT_CHAT=true`, `JAINE_COPILOT_MODEL`, `JAINE_COPILOT_TOKEN` och en
-befintlig privat `JAINE_COPILOT_STATE`-katalog. Välj sedan **Ny Copilot-chatt**
-i webbgränssnittet; medföljande CLI hittas automatiskt. State-katalogen ska ägas
+Copilot är avstängt som standard. För separat experimentell textchatt utan 2c8,
+konfigurera `JAINE_COPILOT_CHAT=true`, `JAINE_COPILOT_MODEL` och en befintlig
+privat `JAINE_COPILOT_STATE`-katalog. Välj sedan **Ny Copilot-chatt** i
+webbgränssnittet; medföljande CLI hittas automatiskt. För serverns token krävs
+även `JAINE_COPILOT_TOKEN`; alternativet **Egen PAT** finns i webbvyn.
+Använd inte riktiga uppgifter innan faktisk autentisering och CLI:ns
+statehantering har verifierats. State-katalogen ska ägas
 av agentanvändaren, ha högst 0700 och sakna utökad ACL. Överordnade kataloger
 måste ägas av root eller agentanvändaren, sakna grupp-/världsskrivning och
 ACL-bidrag; symlänkar avvisas. Skydda binär och kataloger mot ändring: de
@@ -31,7 +34,8 @@ kontrolleras men används sedan via sökväg, så ett byte mellan kontroll och
 användning kan inte uteslutas. CLI:n är inte OS-sandboxad. Efter krasch kan
 privata runtime-data bli kvar; stoppa alla agent- och CLI-processer innan
 state-katalogens innehåll raderas manuellt. Riktig GitHub-autentisering och
-Copilot-modellåtkomst har inte verifierats. Linux Copilot stöds inte ännu.
+Copilot-modellåtkomst har inte verifierats. Copilot-läget använder inga
+2c8-verktyg och kräver inte Ollama. Linux Copilot stöds inte ännu.
 
 Kör `bin/jaine-agent setup` i en betrodd terminal för att skapa användarkonfigurationen.
 Välj medföljande modelM8, ange 2c8-backendens URL och API-nyckel (inmatningen döljs),
@@ -41,7 +45,7 @@ För en befintlig modelM8-server kan HTTP väljas i stället. Setup verifierar i
 
 För manuell konfiguration är HTTP fortsatt standard. `MODELM8_TRANSPORT=bundled` väljer
 den medföljande processen, och `TWO_C8_BASE_URL`, `TWO_C8_API_KEY` och `AGENT_TOKEN`
-behöver anges. Agenten hittar launchern relativt sin egen körbara fil;
+behöver anges vid vanlig start. Agenten hittar launchern relativt sin egen körbara fil;
 `MODELM8_COMMAND` används inte i detta läge. Se `bin/.env.example`. Agenten
 förmedlar inställningarna till modelM8 `v2.0.2`, vars paketerade launcher inte
 läser arbetskatalogens `.env` själv. Agenten
@@ -53,6 +57,17 @@ Miljövariabler har företräde. Setup varnar om en fil med högre prioritet fin
 ersätter aldrig en befintlig användarfil. En oläsbar eller ogiltig fil stoppar starten.
 Använd en betrodd arbetskatalog och skydda befintliga överordnade kataloger. Nya
 konfigurationskataloger skapas med högst `0700` och filen med högst `0600`.
+
+För uttrycklig engångsinmatning av 2c8-nyckeln via webben, ange i den privata
+agentkonfigurationen `MODELM8_TRANSPORT=bundled`, `JAINE_WEB_MODELM8_KEY=true`,
+`JAINE_PERSIST_SESSIONS=false`, en unik hemlig `AGENT_TOKEN` och en
+`TWO_C8_BASE_URL` med HTTPS utan inloggningsuppgifter, query eller fragment.
+Numerisk loopback-HTTP tillåts för lokal testning. Starta agenten och bekräfta
+**Starta med 2c8-nyckel** i webbvyn. Ett accepterat startanrop eller en
+lyckad MCP-handshake verifierar inte 2c8-autentisering. Alla med agenttoken
+delar konfigurationen; byte av nyckel kräver omstart. Nyckeln finns i minne
+och processmiljö och kan exponeras för lokala processer med samma behörighet.
+En separat Copilot-textsession kan användas medan modelM8 väntar på nyckel.
 
 Som standard är sessioner bara i minnet. Med uttryckligt `JAINE_PERSIST_SESSIONS=true`
 sparas de i klartext under `~/Library/Application Support/JAIne/Data/sessions/` på macOS
@@ -77,16 +92,17 @@ ett separat godkänt serverflöde; för lokala fil-repon kan `ext-local/` använ
 Katalogerna varierar med installation och version. Paketet installerar inte själv pluginet.
 
 Starta `bin/jaine-agent` efter konfigurationen. Hela katalogen kan flyttas utan att ändra
-konfigurationen för modelM8. Ollama och en lämplig modell krävs om inte
-`USE_LLM=false`. Detta är ett preliminärt paket, inte en komplett JAIne-installation.
+konfigurationen för modelM8. Ollama och en lämplig modell krävs för Ollama-chatten
+om inte `USE_LLM=false`. Detta är ett preliminärt katalogbaserat paket som startas
+från terminalen, inte en macOS `.app` eller en komplett JAIne-installation.
 
 Agenten innehåller en första webbchatt på `http://127.0.0.1:8787/ui/` (anpassa
 porten till konfigurationen). Ange den hemliga agenttoken och ett repository-UUID.
 Utvecklingstoken `dev-change-me` avvisas av webbgränssnittet. Gränssnittet kräver
 ingen separat tjänst. Efter första lyckade chattmeddelandet kan användaren
-hämta och välja Ollama-modell för sessionen. Gränssnittet är ännu inte
-likvärdigt med pluginet: källor och inställningar för Copilot och
-2c8-nyckel saknas. Agentens befintliga
+hämta och välja Ollama-modell för sessionen. Gränssnittet har även projekt-,
+artefakt- och källfunktioner samt uttryckliga Copilot- och 2c8-nyckelval enligt
+begränsningarna ovan, men är ännu inte likvärdigt med pluginet. Agentens befintliga
 skrivpolicy gäller. Token och visad chatt sparas inte av vyn i webbläsarlagring;
 skydda agenttoken och tänk på att en redan skickad begäran kan slutföras även om
 vyn stängs eller kontexten ändras.
