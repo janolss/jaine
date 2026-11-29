@@ -487,6 +487,19 @@ impl GroundedPlanner {
                 .as_ref()
                 .is_some_and(|key| key.contains_in(text))
     }
+
+    fn contains_secret_value(&self, value: &serde_json::Value) -> bool {
+        match value {
+            serde_json::Value::String(text) => self.contains_secret(text),
+            serde_json::Value::Array(items) => {
+                items.iter().any(|item| self.contains_secret_value(item))
+            }
+            serde_json::Value::Object(items) => items
+                .iter()
+                .any(|(key, value)| self.contains_secret(key) || self.contains_secret_value(value)),
+            _ => false,
+        }
+    }
 }
 
 #[derive(serde::Deserialize)]
@@ -621,6 +634,9 @@ impl crate::provider::LlmProvider for ToolLoopPlanner {
         tools: &serde_json::Value,
     ) -> Result<crate::provider::Message, Self::Error> {
         let payload = serde_json::json!({"messages": messages, "tools": tools});
+        if self.0.contains_secret_value(&payload) {
+            return Err(PlannerError::Safety);
+        }
         let data = serde_json::to_string(&payload).map_err(|_| PlannerError::InvalidPlan)?;
         if self.0.contains_secret(&data) {
             return Err(PlannerError::Safety);
@@ -651,8 +667,13 @@ impl crate::provider::LlmProvider for ToolLoopPlanner {
         if reply.len() > 1024 * 1024 {
             return Err(PlannerError::InvalidPlan);
         }
-        let reply: ToolLoopReply =
+        let value: serde_json::Value =
             serde_json::from_str(&reply).map_err(|_| PlannerError::InvalidPlan)?;
+        if self.0.contains_secret_value(&value) {
+            return Err(PlannerError::Safety);
+        }
+        let reply: ToolLoopReply =
+            serde_json::from_value(value).map_err(|_| PlannerError::InvalidPlan)?;
         if reply.role != "assistant" || reply.tool_calls.len() > 16 {
             return Err(PlannerError::InvalidPlan);
         }
