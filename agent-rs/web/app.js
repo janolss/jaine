@@ -8,6 +8,8 @@
   const send = document.getElementById("send");
   const conversation = document.getElementById("conversation");
   const status = document.getElementById("status");
+  const stopModelm8 = document.getElementById("stop-modelm8");
+  const stopModelm8Status = document.getElementById("stop-modelm8-status");
   const newSession = document.getElementById("new-session");
   const newCopilot = document.getElementById("new-copilot");
   const copilotModel = document.getElementById("copilot-model");
@@ -85,6 +87,7 @@
   let importController = null;
 
   function controls() {
+    stopModelm8.disabled = Boolean(pending) || !token.value;
     send.disabled = Boolean(pending) || (copilotPatSession && sessionPat === null);
     newCopilot.disabled = Boolean(pending);
     clearCopilot.disabled = Boolean(pending) || !copilot || !sessionReady;
@@ -170,6 +173,7 @@
     conversation.replaceChildren();
     message.value = "";
     status.textContent = "";
+    stopModelm8Status.textContent = "";
     controls();
   }
 
@@ -291,6 +295,42 @@
   token.addEventListener("input", reset);
   repository.addEventListener("input", reset);
   newSession.addEventListener("click", reset);
+  stopModelm8.addEventListener("click", async () => {
+    if (pending || !token.value) return;
+    if (location.protocol !== "http:" || location.hostname !== "127.0.0.1") {
+      stopModelm8Status.textContent = "Öppna JAIne via http://127.0.0.1 och försök igen.";
+      return;
+    }
+    if (!window.confirm("Stoppa den delade lokala modelM8-processen för alla sessioner? Pågående anrop kan få okänt utfall. Agenten måste startas om.")) return;
+    const current = generation;
+    const controller = new AbortController();
+    pending = controller;
+    controls();
+    stopModelm8Status.textContent = "Begär stopp …";
+    const timer = setTimeout(() => controller.abort(), 20000);
+    try {
+      const response = await api("/v1/modelm8/stop", { method: "POST", signal: controller.signal });
+      if (current !== generation) return;
+      if (controller.signal.aborted) throw new Error("uncertain");
+      if (response.status === 202) {
+        stopModelm8Status.textContent = "Stopp begärt. Nya anrop nekas; kontrollera modelm8Process i /health. Starta om agenten för att återansluta.";
+      } else if (response.status === 409) {
+        stopModelm8Status.textContent = "Separat HTTP-server: ingen process stoppades.";
+      } else if (response.status === 401) {
+        stopModelm8Status.textContent = "Agenten avvisade autentiseringen; inget stopp begärdes.";
+      } else {
+        throw new Error("uncertain");
+      }
+    } catch {
+      if (current === generation) stopModelm8Status.textContent = "Stoppets utfall är okänt. Kontrollera modelm8Process i /health innan du fortsätter.";
+    } finally {
+      clearTimeout(timer);
+      if (current === generation) {
+        pending = null;
+        controls();
+      }
+    }
+  });
   newCopilot.addEventListener("click", async () => {
     if (pending) return;
     if (location.protocol !== "http:" || location.hostname !== "127.0.0.1" ||

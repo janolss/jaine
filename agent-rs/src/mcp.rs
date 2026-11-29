@@ -123,6 +123,7 @@ impl ProcessStatus {
 #[derive(Debug)]
 struct ProcessState {
     status: ProcessStatus,
+    accepting: bool,
     peer: Option<Peer<rmcp::RoleClient>>,
     tools: Value,
     #[cfg(test)]
@@ -225,12 +226,17 @@ impl StdioConnection {
     }
 
     async fn close(mut self, name: &'static str, redact_errors: bool) -> Result<(), McpError> {
-        let close = match self.client.close().await.map_err(|e| {
-            McpError::Rpc(format!(
-                "{name} cleanup failed: {}",
-                diagnostic_error(redact_errors, &e)
-            ))
-        }) {
+        let close = match tokio::time::timeout(Duration::from_secs(5), self.client.close())
+            .await
+            .map_err(|_| McpError::Rpc(format!("{name} cleanup timed out")))
+            .and_then(|result| {
+                result.map_err(|e| {
+                    McpError::Rpc(format!(
+                        "{name} cleanup failed: {}",
+                        diagnostic_error(redact_errors, &e)
+                    ))
+                })
+            }) {
             Ok(QuitReason::Cancelled | QuitReason::Closed) => Ok(()),
             Ok(other) => Err(McpError::Rpc(format!(
                 "Unexpected {name} shutdown: {}",
@@ -265,6 +271,7 @@ impl StdioManager {
                 restart_attempts: 0,
                 last_error: None,
             },
+            accepting: true,
             peer: Some(connection.peer.clone()),
             tools: connection.tools.clone(),
             #[cfg(test)]
@@ -290,6 +297,10 @@ impl StdioManager {
     pub fn status(&self) -> ProcessStatus {
         let state = self.state.read().expect("MCP process state lock poisoned");
         let mut status = state.status.clone();
+        if !state.accepting && !matches!(status.state, "stopped" | "failed") {
+            status.state = "stopping";
+            return status;
+        }
         if status.state == "running" && state.peer.as_ref().is_none_or(Peer::is_transport_closed) {
             status.state = "disconnected";
             status.last_error = Some("transport_closed");
@@ -304,10 +315,13 @@ impl StdioManager {
 
     pub fn tools(&self) -> Result<Value, McpError> {
         let state = self.state.read().expect("MCP process state lock poisoned");
-        if state.status.state != "running"
+        if !state.accepting
+            || state.status.state != "running"
             || state.peer.as_ref().is_none_or(Peer::is_transport_closed)
         {
-            let status = if state.status.state == "running" {
+            let status = if !state.accepting {
+                "stopping"
+            } else if state.status.state == "running" {
                 "disconnected"
             } else {
                 state.status.state
@@ -322,6 +336,12 @@ impl StdioManager {
 
     fn peer_for_tool(&self, name: &str) -> Result<Peer<rmcp::RoleClient>, McpError> {
         let state = self.state.read().expect("MCP process state lock poisoned");
+        if !state.accepting {
+            return Err(McpError::Unavailable {
+                server: self.name,
+                state: "stopping",
+            });
+        }
         if state.status.state != "running" {
             return Err(McpError::Unavailable {
                 server: self.name,
@@ -362,18 +382,48 @@ impl StdioManager {
             })
     }
 
-    pub async fn close(&self) -> Result<(), McpError> {
-        self.shutdown.send_replace(true);
-        if let Some(supervisor) = self.supervisor.lock().await.take() {
-            supervisor
-                .await
-                .map_err(|e| McpError::Rpc(format!("{} supervisor failed: {e}", self.name)))??;
+    pub fn begin_stop(self: &Arc<Self>) {
+        {
+            let mut state = self.state.write().expect("MCP process state lock poisoned");
+            if !state.accepting {
+                return;
+            }
+            state.accepting = false;
         }
+        self.shutdown.send_replace(true);
+        let manager = self.clone();
+        tokio::spawn(async move {
+            if manager.close().await.is_err() {
+                tracing::error!("{} process stop failed", manager.name);
+            }
+        });
+    }
+
+    pub async fn close(&self) -> Result<(), McpError> {
         self.state
             .write()
             .expect("MCP process state lock poisoned")
-            .status
-            .state = "stopped";
+            .accepting = false;
+        self.shutdown.send_replace(true);
+        let mut supervisor = self.supervisor.lock().await;
+        if let Some(handle) = supervisor.as_mut() {
+            let result = handle
+                .await
+                .map_err(|_| McpError::Rpc(format!("{} supervisor failed", self.name)))
+                .and_then(|result| result);
+            supervisor.take();
+            if let Err(error) = result {
+                let mut state = self.state.write().expect("MCP process state lock poisoned");
+                state.status.state = "failed";
+                state.status.last_error = Some("cleanup_failed");
+                return Err(error);
+            }
+        }
+        let mut state = self.state.write().expect("MCP process state lock poisoned");
+        if state.status.last_error == Some("cleanup_failed") {
+            return Err(McpError::Rpc(format!("{} cleanup failed", self.name)));
+        }
+        state.status.state = "stopped";
         Ok(())
     }
 }
@@ -395,7 +445,7 @@ async fn supervise(
                 _ = shutdown.changed() => {
                     {
                         let mut current = state.write().expect("MCP process state lock poisoned");
-                        current.status.state = "stopped";
+                        current.status.state = "stopping";
                         current.peer = None;
                     }
                     return connection.close(spec.name, spec.redact_errors).await;
@@ -442,7 +492,7 @@ async fn supervise(
             tokio::select! {
                 biased;
                 _ = shutdown.changed() => {
-                    state.write().expect("MCP process state lock poisoned").status.state = "stopped";
+                    state.write().expect("MCP process state lock poisoned").status.state = "stopping";
                     return Ok(());
                 }
                 _ = tokio::time::sleep(delay) => {}
@@ -466,7 +516,7 @@ async fn supervise(
                         .write()
                         .expect("MCP process state lock poisoned")
                         .status
-                        .state = "stopped";
+                        .state = "stopping";
                     return Ok(());
                 }
                 Err(error @ McpError::Cleanup { .. }) => {
@@ -800,7 +850,9 @@ mod tests {
     #[cfg(unix)]
     fn mock_command() -> std::path::PathBuf {
         use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!("jaine-mcp-{}", uuid::Uuid::new_v4()));
+        let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+        std::fs::create_dir_all(&parent).unwrap();
+        let dir = parent.join(format!("jaine-mcp-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&dir).unwrap();
         let path = dir.join("server");
         std::fs::write(&path, r#"#!/bin/sh
@@ -1247,6 +1299,155 @@ done
         tokio::time::sleep(Duration::from_millis(1100)).await;
         assert_eq!(manager.status().state, "stopped");
         assert_eq!(std::fs::read(dir.join("starts")).unwrap().len(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn explicit_stop_denies_new_calls_and_survives_request_completion() {
+        let command = mock_command();
+        let dir = command.parent().unwrap();
+        let manager = Arc::new(StdioManager::start(&command, 5000).await.unwrap());
+        let mut config = stdio_config(&command, manager.clone());
+        config.agent_token = "test-token".into();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server_config = config.clone();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, crate::router(server_config))
+                .await
+                .unwrap()
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let url = format!("http://{address}/v1/modelm8/stop");
+        let unauthorized = client.post(&url).send().await.unwrap();
+        assert_eq!(unauthorized.status(), axum::http::StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            unauthorized.headers()[axum::http::header::CACHE_CONTROL],
+            "no-store"
+        );
+        assert_eq!(
+            client
+                .post(&url)
+                .bearer_auth("test-token")
+                .body("synthetic-secret")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            axum::http::StatusCode::BAD_REQUEST
+        );
+        assert!(manager.connected());
+        let in_flight = tokio::spawn(async move {
+            call_modelm8_tool(&config, "list_repositories", json!({"query":"delay"})).await
+        });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !dir.join("calls").exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let response = client
+            .post(&url)
+            .bearer_auth("test-token")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::ACCEPTED);
+        assert_eq!(
+            response.headers()[axum::http::header::CACHE_CONTROL],
+            "no-store"
+        );
+        assert!(!response.text().await.unwrap().contains("test-token"));
+        assert!(manager.tools().is_err());
+        for _ in 0..8 {
+            assert!(
+                manager
+                    .call_tool("list_repositories", Default::default())
+                    .await
+                    .is_err()
+            );
+        }
+        assert_eq!(
+            client
+                .post(&url)
+                .bearer_auth("test-token")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            axum::http::StatusCode::ACCEPTED
+        );
+        let _ = in_flight.await.unwrap();
+        wait_for_state(&manager, "stopped", Duration::from_secs(12)).await;
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        assert_eq!(std::fs::read(dir.join("starts")).unwrap().len(), 1);
+        assert_eq!(std::fs::read(dir.join("calls")).unwrap().len(), 1);
+        assert!(manager.tools().is_err());
+        server.abort();
+        manager.close().await.unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn explicit_stop_during_backoff_prevents_restart() {
+        let command = mock_command();
+        let dir = command.parent().unwrap();
+        let manager = Arc::new(StdioManager::start(&command, 5000).await.unwrap());
+        let config = stdio_config(&command, manager.clone());
+        assert!(
+            call_modelm8_tool(&config, "list_repositories", json!({"query":"exit"}))
+                .await
+                .is_err()
+        );
+        wait_for_state(&manager, "restarting", Duration::from_secs(2)).await;
+        manager.begin_stop();
+        assert!(manager.tools().is_err());
+        wait_for_state(&manager, "stopped", Duration::from_secs(2)).await;
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        assert_eq!(std::fs::read(dir.join("starts")).unwrap().len(), 1);
+        manager.close().await.unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn explicit_stop_during_hung_restart_reaps_child() {
+        let command = mock_command();
+        let dir = command.parent().unwrap();
+        let manager = Arc::new(StdioManager::start(&command, 5000).await.unwrap());
+        let config = stdio_config(&command, manager.clone());
+        std::fs::write(dir.join("hang-start"), "").unwrap();
+        assert!(
+            call_modelm8_tool(&config, "list_repositories", json!({"query":"exit"}))
+                .await
+                .is_err()
+        );
+        let pidfile = dir.join("pid");
+        tokio::time::timeout(Duration::from_secs(4), async {
+            while !pidfile.exists() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let pid = std::fs::read_to_string(pidfile).unwrap();
+        manager.begin_stop();
+        wait_for_state(&manager, "stopped", Duration::from_secs(3)).await;
+        assert!(
+            !std::process::Command::new("/bin/kill")
+                .args(["-0", &pid])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert!(manager.tools().is_err());
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        assert_eq!(std::fs::read(dir.join("starts")).unwrap().len(), 2);
+        manager.close().await.unwrap();
         std::fs::remove_dir_all(dir).unwrap();
     }
 

@@ -175,6 +175,42 @@ async fn capabilities_handler(State(state): State<Arc<AppState>>, headers: Heade
         .into_response()
 }
 
+async fn stop_modelm8(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let auth = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok());
+    let (status, error) = if state.config.agent_token == "dev-change-me"
+        || !auth_ok(auth, &state.config.agent_token)
+    {
+        (StatusCode::UNAUTHORIZED, Some("Unauthorized"))
+    } else if !body.is_empty() {
+        (StatusCode::BAD_REQUEST, Some("Request body must be empty"))
+    } else if state.config.modelm8_command.is_none() {
+        (
+            StatusCode::CONFLICT,
+            Some("HTTP modelM8 is not managed by the agent"),
+        )
+    } else if let Some(process) = &state.config.modelm8_process {
+        process.begin_stop();
+        (StatusCode::ACCEPTED, None)
+    } else {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Some("modelM8 process is not initialized"),
+        )
+    };
+    (
+        status,
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(json!({ "error": error })),
+    )
+        .into_response()
+}
+
 async fn chat_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -939,6 +975,7 @@ fn router_with_project_data(
         .route("/ui/style.css", get(web::style))
         .route("/health", get(health))
         .route("/v1/capabilities", get(capabilities_handler))
+        .route("/v1/modelm8/stop", post(stop_modelm8))
         .route("/v1/providers", get(providers_handler))
         .route("/v1/chat", post(chat_handler))
         .route("/v1/copilot/sessions", post(create_copilot_session))

@@ -761,6 +761,33 @@ async fn capabilities_are_authenticated_and_not_cached() {
     );
 }
 
+#[tokio::test]
+async fn stop_modelm8_rejects_http_and_default_token() {
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let config = test_config("http://127.0.0.1:1", 5000, false, 1);
+    let agent = serve(crate::router(config.clone())).await;
+    let url = format!("{}/v1/modelm8/stop", agent.url);
+    let response = client
+        .post(&url)
+        .bearer_auth("test-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    let mut default = config;
+    default.agent_token = "dev-change-me".into();
+    let agent = serve(crate::router(default)).await;
+    let response = client
+        .post(format!("{}/v1/modelm8/stop", agent.url))
+        .bearer_auth("dev-change-me")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+}
+
 #[derive(Default)]
 struct MockState {
     replies: VecDeque<Value>,
