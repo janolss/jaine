@@ -31,6 +31,7 @@ pub enum ConfigError {
 pub struct Config {
     pub port: u16,
     pub agent_token: String,
+    pub cors_origin: Option<axum::http::HeaderValue>,
     pub modelm8_url: String,
     pub modelm8_command: Option<PathBuf>,
     pub modelm8_process: Option<Arc<crate::mcp::StdioManager>>,
@@ -104,6 +105,19 @@ fn required(name: &str, fallback: Option<&str>) -> Result<String, ConfigError> {
     value.ok_or(ConfigError::Missing(name.to_string()))
 }
 
+fn cors_origin(value: &str) -> Result<axum::http::HeaderValue, ConfigError> {
+    let invalid = || ConfigError::Invalid("JAINE_CORS_ORIGIN".into());
+    let url = reqwest::Url::parse(value).map_err(|_| invalid())?;
+    if !matches!(url.scheme(), "http" | "https")
+        || url.origin().ascii_serialization() != value
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return Err(invalid());
+    }
+    value.parse().map_err(|_| invalid())
+}
+
 pub fn persist_sessions_enabled() -> Result<bool, ()> {
     match env::var("JAINE_PERSIST_SESSIONS").as_deref() {
         Err(env::VarError::NotPresent) | Ok("false") => Ok(false),
@@ -151,6 +165,13 @@ pub fn load() -> Result<Config, ConfigError> {
 fn load_from_env() -> Result<Config, ConfigError> {
     let port = parse_u16("PORT", "8787")?;
     let agent_token = required("AGENT_TOKEN", Some("dev-change-me"))?;
+    let cors_origin = match env::var("JAINE_CORS_ORIGIN") {
+        Ok(value) => Some(cors_origin(&value)?),
+        Err(env::VarError::NotPresent) => None,
+        Err(env::VarError::NotUnicode(_)) => {
+            return Err(ConfigError::Invalid("JAINE_CORS_ORIGIN".into()));
+        }
+    };
     let modelm8_url = required("MODELM8_URL", Some("http://127.0.0.1:3028/mcp"))?;
     let modelm8_command = match env::var("MODELM8_TRANSPORT").as_deref().unwrap_or("http") {
         "http" => None,
@@ -186,6 +207,7 @@ fn load_from_env() -> Result<Config, ConfigError> {
     Ok(Config {
         port,
         agent_token,
+        cors_origin,
         modelm8_url,
         modelm8_command,
         modelm8_process: None,
@@ -211,6 +233,70 @@ pub fn get() -> &'static Config {
 mod tests {
     use super::*;
     use std::process::Command;
+
+    #[test]
+    fn cors_origin_requires_a_canonical_http_origin() {
+        for value in [
+            "https://example.com",
+            "http://127.0.0.1:3000",
+            "http://[::1]:8080",
+        ] {
+            assert_eq!(cors_origin(value).unwrap(), value);
+        }
+        for value in [
+            "",
+            "*",
+            "null",
+            "file:///tmp",
+            "https://example.com/",
+            "https://example.com/path",
+            "https://user@example.com",
+            "https://example.com?x=1",
+            "https://example.com#fragment",
+            "https://EXAMPLE.com",
+            "http://example.com:80",
+        ] {
+            assert!(cors_origin(value).is_err(), "{value}");
+        }
+    }
+
+    #[test]
+    fn cors_origin_is_loaded_from_environment() {
+        const CHILD: &str = "JAINE_CORS_TEST_CHILD";
+        if let Ok(case) = env::var(CHILD) {
+            let result = load_from_env();
+            match case.as_str() {
+                "unset" => assert!(result.unwrap().cors_origin.is_none()),
+                "valid" => assert_eq!(
+                    result.unwrap().cors_origin.unwrap(),
+                    "https://trusted.example"
+                ),
+                "invalid" => assert!(
+                    matches!(result, Err(ConfigError::Invalid(name)) if name == "JAINE_CORS_ORIGIN")
+                ),
+                _ => panic!("unexpected case"),
+            }
+            return;
+        }
+        for (case, origin) in [
+            ("unset", None),
+            ("valid", Some("https://trusted.example")),
+            ("invalid", Some("*")),
+        ] {
+            let mut child = Command::new(env::current_exe().unwrap());
+            child
+                .args([
+                    "--exact",
+                    "config::tests::cors_origin_is_loaded_from_environment",
+                ])
+                .env_clear()
+                .env(CHILD, case);
+            if let Some(origin) = origin {
+                child.env("JAINE_CORS_ORIGIN", origin);
+            }
+            assert!(child.status().unwrap().success(), "{case}");
+        }
+    }
 
     #[test]
     fn dotenv_search_order_and_development_fallback() {

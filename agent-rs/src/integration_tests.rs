@@ -932,6 +932,7 @@ fn test_config(url: &str, mcp_timeout_ms: u64, use_llm: bool, max_tool_rounds: u
     Config {
         port: 0,
         agent_token: "test-token".into(),
+        cors_origin: None,
         modelm8_url: format!("{url}/mcp"),
         modelm8_command: None,
         modelm8_process: None,
@@ -942,6 +943,82 @@ fn test_config(url: &str, mcp_timeout_ms: u64, use_llm: bool, max_tool_rounds: u
         use_llm,
         max_tool_rounds,
         source_grounded: false,
+    }
+}
+
+#[tokio::test]
+async fn browser_origins_require_explicit_cors_configuration() {
+    let client = reqwest::Client::new();
+    for configured in [None, Some("https://trusted.example")] {
+        let mut config = test_config("http://127.0.0.1:1", 5000, false, 1);
+        config.cors_origin = configured.map(|origin| origin.parse().unwrap());
+        let agent = serve(crate::router(config)).await;
+        let url = format!("{}/v1/capabilities", agent.url);
+        let native = client
+            .get(&url)
+            .bearer_auth("test-token")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(native.status(), StatusCode::OK);
+        for origin in ["https://trusted.example", "https://untrusted.example"] {
+            let preflight = client
+                .request(reqwest::Method::OPTIONS, &url)
+                .header(header::ORIGIN, origin)
+                .header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
+                .header(
+                    header::ACCESS_CONTROL_REQUEST_HEADERS,
+                    "authorization,content-type,idempotency-key",
+                )
+                .send()
+                .await
+                .unwrap();
+            let allowed = configured == Some(origin);
+            assert_eq!(
+                preflight
+                    .headers()
+                    .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                    .and_then(|value| value.to_str().ok()),
+                configured
+            );
+            if allowed {
+                assert_eq!(
+                    preflight.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN],
+                    origin
+                );
+                assert!(
+                    preflight.headers()[header::ACCESS_CONTROL_ALLOW_METHODS]
+                        .to_str()
+                        .unwrap()
+                        .contains("POST")
+                );
+                let headers = preflight.headers()[header::ACCESS_CONTROL_ALLOW_HEADERS]
+                    .to_str()
+                    .unwrap();
+                for name in ["authorization", "content-type", "idempotency-key"] {
+                    assert!(headers.contains(name));
+                }
+            }
+            let response = client
+                .get(&url)
+                .header(header::ORIGIN, origin)
+                .bearer_auth("test-token")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                response
+                    .headers()
+                    .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                    .and_then(|value| value.to_str().ok()),
+                configured
+            );
+        }
+        assert_eq!(
+            client.get(&url).send().await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
     }
 }
 

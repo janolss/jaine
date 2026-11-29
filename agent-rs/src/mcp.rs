@@ -836,6 +836,7 @@ done
         Config {
             port: 0,
             agent_token: String::new(),
+            cors_origin: None,
             modelm8_url: String::new(),
             modelm8_command: Some(command.to_path_buf()),
             modelm8_process: Some(manager),
@@ -1300,6 +1301,7 @@ done
         let config = Config {
             port: 0,
             agent_token: "do-not-inherit".into(),
+            cors_origin: None,
             modelm8_url: String::new(),
             modelm8_command: Some(command.clone()),
             modelm8_process: Some(manager.clone()),
@@ -1342,6 +1344,7 @@ done
         let mut config = Config {
             port: 0,
             agent_token: String::new(),
+            cors_origin: None,
             modelm8_url: String::new(),
             modelm8_command: Some(command.clone()),
             modelm8_process: Some(manager.clone()),
@@ -1484,6 +1487,7 @@ done
         let config = Config {
             port: 0,
             agent_token: "integration-token".into(),
+            cors_origin: None,
             modelm8_url: String::new(),
             modelm8_command: Some(command.into()),
             modelm8_process: Some(manager.clone()),
@@ -1574,6 +1578,7 @@ done
         let config = Config {
             port: 0,
             agent_token: String::new(),
+            cors_origin: None,
             modelm8_url: std::env::var("MODELM8_SMOKE_URL").expect("Set MODELM8_SMOKE_URL"),
             modelm8_command: None,
             modelm8_process: None,
