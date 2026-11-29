@@ -777,6 +777,68 @@ pub async fn list(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Res
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ProjectPageQuery {
+    after: Option<String>,
+    limit: Option<usize>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ProjectPage {
+    projects: Vec<Project>,
+    next_cursor: Option<String>,
+}
+
+pub async fn list_page(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    query: Result<Query<ProjectPageQuery>, QueryRejection>,
+) -> Response {
+    if !authorized(&headers, &state) {
+        return response(StatusCode::UNAUTHORIZED, json!({"error": "Unauthorized"}));
+    }
+    let Ok(Query(query)) = query else {
+        return response(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "Invalid project page query"}),
+        );
+    };
+    let limit = query.limit.unwrap_or(50);
+    if limit == 0
+        || limit > 100
+        || query
+            .after
+            .as_deref()
+            .is_some_and(|id| canonical_uuid(id).is_none())
+    {
+        return response(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "Invalid project page query"}),
+        );
+    }
+    let Some(data) = state.project_data.clone() else {
+        return response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error": "Project storage unavailable"}),
+        );
+    };
+    match tokio::task::spawn_blocking(move || disk::list_page(&data, query.after.as_deref(), limit))
+        .await
+    {
+        Ok(Ok(page)) => response(StatusCode::OK, json!(page)),
+        Ok(Err(GetError::Corrupt)) => response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error": "Project data is corrupt"}),
+        ),
+        _ => response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error": "Project storage failed"}),
+        ),
+    }
+}
+
 #[cfg(unix)]
 mod disk {
     use super::*;
@@ -2770,6 +2832,51 @@ mod disk {
         Ok(projects)
     }
 
+    pub(super) fn list_page(
+        data: &Path,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<ProjectPage, GetError> {
+        let store = Store::open(data).map_err(|_| GetError::Storage)?;
+        let mut ids = std::collections::BinaryHeap::new();
+        for entry in fs::read_dir(&store.dir).map_err(|_| GetError::Storage)? {
+            let entry = entry.map_err(|_| GetError::Storage)?;
+            let name = entry.file_name();
+            if name == "lock" {
+                continue;
+            }
+            let name = name.to_str().ok_or(GetError::Corrupt)?;
+            let raw_id = name.strip_suffix(".json").ok_or(GetError::Corrupt)?;
+            let id = Uuid::parse_str(raw_id).map_err(|_| GetError::Corrupt)?;
+            if id.to_string() != raw_id {
+                return Err(GetError::Corrupt);
+            }
+            if after.is_some_and(|cursor| raw_id <= cursor) {
+                continue;
+            }
+            ids.push(id.to_string());
+            if ids.len() > limit + 1 {
+                ids.pop();
+            }
+        }
+        let mut ids = ids.into_sorted_vec();
+        let more = ids.len() > limit;
+        ids.truncate(limit);
+        let next_cursor = more.then(|| ids.last().expect("nonzero page limit").clone());
+        let projects = ids
+            .into_iter()
+            .map(|id| {
+                let uuid = Uuid::parse_str(&id).map_err(|_| GetError::Corrupt)?;
+                read_project(&store.dir.join(format!("{id}.json")), uuid)
+                    .map(StoredProject::project)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(ProjectPage {
+            projects,
+            next_cursor,
+        })
+    }
+
     fn read_all(store: &Store) -> Result<Vec<StoredProject>, GetError> {
         let mut projects = Vec::new();
         let mut entries = fs::read_dir(&store.dir)
@@ -2828,6 +2935,9 @@ mod disk {
         Err(GetError::Storage)
     }
     pub(super) fn list(_: &Path) -> Result<Vec<Project>, GetError> {
+        Err(GetError::Storage)
+    }
+    pub(super) fn list_page(_: &Path, _: Option<&str>, _: usize) -> Result<ProjectPage, GetError> {
         Err(GetError::Storage)
     }
     pub(super) fn artifact_get(
