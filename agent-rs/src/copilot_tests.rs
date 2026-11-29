@@ -20,6 +20,7 @@ fn fixture() -> Config {
         timeout: Duration::from_secs(30),
         provider_url: None,
         verify_runtime: false,
+        observer: None,
     }
 }
 
@@ -607,6 +608,153 @@ async fn authenticated_api_routes_chat_without_repository_context_or_tools() {
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 #[tokio::test]
 #[ignore = "requires verified CLI in runtime-test-scratch/copilot/bin/copilot and macOS sandbox-exec"]
+async fn real_runtime_pat_offline_fails_safely() {
+    use axum::{
+        body::{Bytes, to_bytes},
+        extract::State,
+        http::{HeaderMap, HeaderValue, StatusCode},
+    };
+    use std::sync::{Arc, atomic::Ordering};
+
+    let cwd = std::env::current_dir().unwrap().canonicalize().unwrap();
+    let scratch = cwd.join("runtime-test-scratch");
+    let cli = scratch.join("copilot/bin/copilot");
+    assert!(verified_cli(&cli), "verified CLI is required");
+
+    if std::env::var_os("JAINE_OFFLINE_PAT_CHILD").is_none() {
+        let exe = std::env::current_exe().unwrap().canonicalize().unwrap();
+        let run = scratch.join(format!("pat-offline-{}", uuid::Uuid::new_v4()));
+        std::fs::DirBuilder::new().mode(0o700).create(&run).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(run.clone());
+        let state = run.join("state");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&state)
+            .unwrap();
+        for path in [&cwd, &exe, &run] {
+            assert!(!path.to_string_lossy().contains(['"', '\\']));
+        }
+        let parents = cwd
+            .ancestors()
+            .filter(|path| path.starts_with("/Users"))
+            .map(|path| {
+                format!(
+                    r#"(allow file-read-metadata (literal "{}"))"#,
+                    path.display()
+                )
+            })
+            .collect::<String>();
+        let profile = format!(
+            r#"(version 1)(allow default)(deny network*)(deny file-read* (subpath "/Users"))(allow file-read* (subpath "{}"))(allow file-read* (literal "{}"))(deny file-write*)(allow file-write* (subpath "{}"))(allow file-write* (literal "/dev/null")){}"#,
+            cwd.display(),
+            exe.display(),
+            run.display(),
+            parents
+        );
+        let status = std::process::Command::new("/usr/bin/sandbox-exec")
+            .args(["-p", &profile])
+            .arg(&exe)
+            .args([
+                "--exact",
+                "copilot::tests::real_runtime_pat_offline_fails_safely",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env_clear()
+            .env("JAINE_OFFLINE_PAT_CHILD", "1")
+            .env("JAINE_OFFLINE_PAT_STATE", &state)
+            .env("HOME", &run)
+            .env("TMPDIR", &run)
+            .env("PATH", "/usr/bin:/bin")
+            .status()
+            .unwrap();
+        assert!(status.success(), "sandboxed offline test failed");
+        return;
+    }
+
+    // The parent applies the full deny-network profile; also check inherited loopback denial.
+    let denied = std::net::TcpStream::connect_timeout(
+        &"127.0.0.1:9".parse().unwrap(),
+        Duration::from_secs(1),
+    )
+    .unwrap_err();
+    assert_eq!(denied.raw_os_error(), Some(libc::EPERM));
+    let state_dir = PathBuf::from(std::env::var_os("JAINE_OFFLINE_PAT_STATE").unwrap());
+    assert!(private_directory(&state_dir));
+    let observer = Arc::new(TestObserver::default());
+    let copilot = Config {
+        identity: uuid::Uuid::new_v4(),
+        cli,
+        state: state_dir.clone(),
+        model: "synthetic-model".into(),
+        token: None,
+        timeout: Duration::from_secs(45),
+        provider_url: None,
+        verify_runtime: true,
+        observer: Some(observer.clone()),
+    };
+    let state = api_state(copilot);
+    let repo = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    let pat = "fixture-offline-pat-only";
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        "authorization",
+        HeaderValue::from_static("Bearer agent-secret"),
+    );
+    headers.insert("host", HeaderValue::from_static("127.0.0.1:18787"));
+    headers.insert("origin", HeaderValue::from_static("http://127.0.0.1:18787"));
+    headers.insert("content-type", HeaderValue::from_static("application/json"));
+    headers.insert("x-jaine-copilot-pat", HeaderValue::from_static(pat));
+    let create =
+        serde_json::json!({"repositoryId": repo, "model": "synthetic-model", "authMode": "pat"});
+    let response = crate::create_copilot_session(
+        State(state.clone()),
+        headers.clone(),
+        Bytes::from(create.to_string()),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+    assert!(!String::from_utf8_lossy(&bytes).contains(pat));
+    let result: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let id = result["sessionId"].as_str().unwrap();
+    let body = serde_json::json!({"sessionId": id, "message": "synthetic offline prompt", "expectedProvider": "copilot-chat-only", "context": {"repositoryId": repo}});
+    let response = crate::chat_handler(State(state), headers, Bytes::from(body.to_string())).await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+    let text = String::from_utf8(bytes.to_vec()).unwrap();
+    assert!(!text.contains(pat));
+    let result: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(result["error"], "Copilot chat failed or timed out");
+    assert_eq!(result["reply"], "");
+    assert_eq!(result["toolsUsed"], serde_json::json!([]));
+    assert!(observer.session_create_failed.load(Ordering::SeqCst));
+    let pid = observer.pid.load(Ordering::SeqCst) as libc::pid_t;
+    assert!(pid > 0);
+    assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+    assert_eq!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::ESRCH)
+    );
+    assert_eq!(unsafe { libc::kill(-pid, 0) }, -1);
+    assert_eq!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::ESRCH)
+    );
+    assert_eq!(std::fs::read_dir(&state_dir).unwrap().count(), 0);
+    assert!(sessions::get_session_turns(id).unwrap().is_empty());
+    sessions::clear_session(id).unwrap();
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[tokio::test]
+#[ignore = "requires verified CLI in runtime-test-scratch/copilot/bin/copilot and macOS sandbox-exec"]
 async fn real_runtime_uses_local_model_without_tools_or_cross_session_history() {
     use std::os::unix::fs::PermissionsExt;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -668,6 +816,7 @@ async fn real_runtime_uses_local_model_without_tools_or_cross_session_history() 
         timeout: Duration::from_secs(60),
         provider_url: Some(format!("http://127.0.0.1:{port}/v1")),
         verify_runtime: false,
+        observer: None,
     };
     let server = tokio::spawn(async move {
         let mut requests = Vec::new();

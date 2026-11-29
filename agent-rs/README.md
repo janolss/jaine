@@ -804,8 +804,8 @@ Detta första stöd kräver `USE_LLM=true`, hanterar en modell åt gången och a
 ## Copilot: separat textchatt (opt-in)
 
 > PAT-flödet i denna arbetskopia är en overifierad prototyp. Använd inga riktiga
-> uppgifter innan syntetiska tester och CLI:ns hantering av token och state verifierats
-> i en isolerad miljö.
+> uppgifter innan integrationen, faktisk autentisering och CLI:ns hantering av state
+> verifierats i en isolerad miljö.
 
 Detta experimentella läge skickar användarens text och denna Copilot-sessions egna tidigare
 meddelanden till GitHub. Det har inga 2c8-verktyg, källor eller projektsammanhang och kan inte
@@ -839,9 +839,14 @@ Serveroperatören måste uttryckligen konfigurera alla följande värden:
 
 Webben erbjuder ett uttryckligt PAT-val men ingen interaktiv kontoinloggning. Den paketerade
 [CLI-versionen dokumenterar](https://github.com/github/copilot-cli/blob/v1.0.117/README.md#authenticate-with-a-personal-access-token-pat)
-fine-grained PAT med rättigheten `Copilot Requests`. Denna integrations
-`--auth-token-env`-väg, verklig kontoåtkomst och modellrättigheter är däremot inte
-verifierade; CLI körs med `--no-auto-login`. Att en token anges innebär inte att den
+fine-grained PAT med rättigheten `Copilot Requests`. Ett separat offlineexperiment med
+CLI 1.0.117 och syntetisk token visade att `--auth-token-env` accepteras och att
+den angivna variabeln läses: vid sessionsskapande försökte CLI validera token mot
+GitHub, vilket sandboxens nätverksförbud stoppade. Ingen exakt syntetisk token
+hittades i de undersökta temporära filerna; detta utesluter inte annan kodning,
+kortvarig lagring eller minneskopior. Experimentet körde inte JAIne-flödet och
+verifierade inte JAIne:s städning. Verklig autentisering, kontoåtkomst och
+modellrättigheter är inte verifierade; CLI körs med `--no-auto-login`. Att en token anges innebär inte att den
 fungerar. Välj **Egen PAT** och ange en PAT endast i den lokala vyn på `127.0.0.1`;
 ange aldrig agenttoken som PAT. PAT skickas till den lokala agenten vid skapande och varje
 tur, endast för denna session, och används aldrig som reserv för en annan session.
@@ -890,6 +895,24 @@ packa upp `copilot` till `agent-rs/runtime-test-scratch/copilot/bin/copilot` och
 Testet verifierar även binärens hash; ta bort testkatalogen efteråt.
 GitHub-inloggning, kontoåtkomst och riktiga Copilot-modeller har inte testats; läget
 garanterar inte att ett visst konto eller modell fungerar.
+
+Ett separat ignorerat test, `copilot::tests::real_runtime_pat_offline_fails_safely`,
+är avsett att prova JAIne:s API- och PAT-sessionsflöde med samma verifierade CLI
+och en inbyggd syntetisk PAT. Det startar en testprocess i macOS `sandbox-exec`
+med allt nätverk nekat, tom ärvd miljö och skrivning begränsad till en unik
+testkatalog. Testet kräver fel vid CLI:ns sessionsskapande, ett sanerat API-svar,
+tom sessionshistorik, borttagen state samt avslutad direkt process och processgrupp.
+Det verifierar inte orsaken till CLI-felet, autentisering, kodade tokenkopior,
+processer som lämnat gruppen eller städning efter en krasch. Testet är ännu inte
+kört på denna ändring. Bygg först testbinären offline i en isolerad byggmiljö med
+resursgränser och `cargo test --locked --offline --no-run`, och kör därefter den
+exakta byggda testbinären från `agent-rs` med
+`--exact copilot::tests::real_runtime_pat_offline_fails_safely --ignored --nocapture`.
+Förbered den verifierade binären på samma plats som ovan och en privat
+`runtime-test-scratch`; kör inga andra ignorerade tester. Sätt inte de interna
+`JAINE_OFFLINE_PAT_*`-variablerna. En redan aktiverad macOS-sandbox kan neka
+den nästlade sandboxen; då måste testet köras i en miljö som kan ge motsvarande
+isolering och resursgränser utan att nätverksförbudet kringgås.
 
 ## Kontrakt
 

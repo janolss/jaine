@@ -25,6 +25,15 @@ pub struct Config {
     provider_url: Option<String>,
     #[cfg(test)]
     verify_runtime: bool,
+    #[cfg(test)]
+    observer: Option<std::sync::Arc<TestObserver>>,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct TestObserver {
+    pid: std::sync::atomic::AtomicU32,
+    session_create_failed: std::sync::atomic::AtomicBool,
 }
 
 impl std::fmt::Debug for Config {
@@ -96,6 +105,8 @@ pub fn config_from_env() -> Result<Option<Config>, ConfigError> {
         provider_url: None,
         #[cfg(test)]
         verify_runtime: true,
+        #[cfg(test)]
+        observer: None,
     }))
 }
 
@@ -367,6 +378,12 @@ async fn run_in_dir(
     #[cfg(unix)]
     command.process_group(0);
     let mut child = command.spawn().map_err(|_| "Copilot runtime unavailable")?;
+    #[cfg(test)]
+    if let Some(observer) = &config.observer
+        && let Some(pid) = child.id()
+    {
+        observer.pid.store(pid, std::sync::atomic::Ordering::SeqCst);
+    }
     let (stdout, stdin) = match (child.stdout.take(), child.stdin.take()) {
         (Some(stdout), Some(stdin)) => (stdout, stdin),
         _ => {
@@ -408,7 +425,14 @@ async fn run_in_dir(
         } else {
             options
         };
-        let session = client.create_session(options).await.map_err(|_| ())?;
+        let session = client.create_session(options).await.map_err(|_| {
+            #[cfg(test)]
+            if let Some(observer) = &config.observer {
+                observer
+                    .session_create_failed
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        })?;
         if !history.is_empty() {
             let events = history
                 .into_iter()
