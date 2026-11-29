@@ -903,9 +903,13 @@ med allt nätverk nekat, tom ärvd miljö och skrivning begränsad till en unik
 testkatalog. Testet kräver fel vid CLI:ns sessionsskapande, ett sanerat API-svar,
 tom sessionshistorik, borttagen state samt avslutad direkt process och processgrupp.
 Det verifierar inte orsaken till CLI-felet, autentisering, kodade tokenkopior,
-processer som lämnat gruppen eller städning efter en krasch. Testet är ännu inte
-kört på denna ändring. Bygg först testbinären offline i en isolerad byggmiljö med
-resursgränser och `cargo test --locked --offline --no-run`, och kör därefter den
+processer som lämnat gruppen eller städning efter en krasch. Testet passerade
+lokalt på macOS ARM64 med CLI 1.0.117 och en syntetisk PAT. Sandboxen nekade
+allt nätverk och skrivning utanför testkatalogen; läsning av användarfiler var
+begränsad till arbetskopian, testbinären och arbetskatalogens överordnade
+kataloger. Körningen hade CPU- och filstorleksgränser, men ingen minnesgräns.
+Bygg först testbinären offline, exempelvis med
+`cargo test --locked --offline --bin jaine-agent --no-run`, och kör därefter den
 exakta byggda testbinären från `agent-rs` med
 `--exact copilot::tests::real_runtime_pat_offline_fails_safely --ignored --nocapture`.
 Förbered den verifierade binären på samma plats som ovan och en privat

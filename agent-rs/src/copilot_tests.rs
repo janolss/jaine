@@ -640,15 +640,11 @@ async fn real_runtime_pat_offline_fails_safely() {
         for path in [&cwd, &exe, &run] {
             assert!(!path.to_string_lossy().contains(['"', '\\']));
         }
+        // Runtime verification opens each ancestor directory without following symlinks.
         let parents = cwd
             .ancestors()
             .filter(|path| path.starts_with("/Users"))
-            .map(|path| {
-                format!(
-                    r#"(allow file-read-metadata (literal "{}"))"#,
-                    path.display()
-                )
-            })
+            .map(|path| format!(r#"(allow file-read* (literal "{}"))"#, path.display()))
             .collect::<String>();
         let profile = format!(
             r#"(version 1)(allow default)(deny network*)(deny file-read* (subpath "/Users"))(allow file-read* (subpath "{}"))(allow file-read* (literal "{}"))(deny file-write*)(allow file-write* (subpath "{}"))(allow file-write* (literal "/dev/null")){}"#,
