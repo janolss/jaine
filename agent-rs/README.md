@@ -307,19 +307,24 @@ Det är ännu inte en komplett JAIne-installation: Ollama och installationsflöd
 ### Valfritt: med egenbyggt plugin
 
 ExtensionFramework är en externt tillhandahållen byggdependency, inte en del av detta paket.
-Pluginets `pom.xml` anger version 2026.1.1 som `provided`; bygget kräver Java 21 och en
+Pluginets `pom.xml` anger version 2026.1.1 som `provided` i standardläget och som
+extern system-JAR vid explicit `EF_JAR`; bygget kräver Java 21 och en
 lokalt tillgänglig, behörigt tillhandahållen ExtensionFramework-JAR. GitHub CI antas inte
 ha tillgång till den. Bygg lokalt från reproten och inkludera enbart JAIne-JAR:en:
 
 ```bash
-EF_JAR=/path/to/ExtensionFrameworkMaven-2026.1.1.jar ./plugin/scripts/build.sh
+./plugin/scripts/build.sh
 python3 agent-rs/scripts/build_distribution.py /absolute/path/to/new-jaine-directory \
   --plugin-jar plugin/target/jaine-0.1.0-SNAPSHOT.jar
 ```
 
+Standardbygget använder Maven-repons framework. Alternativt anger man en befintlig fil med
+`EF_JAR=/path/to/ExtensionFrameworkMaven-2026.1.1.jar ./plugin/scripts/build.sh`;
+den används direkt utan installation eller kopiering till Maven-cachen.
+
 Byggsteget kopierar varken ExtensionFramework eller annan 2c8-installationskod. Inmatningen
 måste vara en betrodd JAR byggd av detta repos `plugin/scripts/build.sh` med
-standardkonfiguration; Maven-paketeringens extra metadata stöds inte här. Kontroll av tillåtna
+standardkonfiguration med relokerad Jackson. Kontroll av tillåtna
 JAR-poster, manifest, tjänstedeklaration och exakt standard-`jaine.properties` stoppar vanliga
 oavsiktliga extrafiler och personliga inställningar, men bevisar inte kodens ursprung eller
 att klassfilerna är fria från hemligheter. Granska källkod och JAR före delning.

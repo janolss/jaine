@@ -41,7 +41,7 @@ Rust 1.98.1 eller senare krävs. Se [agent-rs/README.md](agent-rs/README.md) fö
 
 På server-repo (t.ex. `https://406olsson.2c8.com`) synkar MT `ext/` mot serverns **active plugins**. Egna jar-filer som inte finns i den listan **raderas** när repot öppnas. Därför:
 
-1. Bygg: `cd plugin && ./scripts/build.sh`  
+1. Bygg: `cd plugin && ./scripts/build.sh` (Maven kör testerna och paketerar pluginet).
 2. Öppna MT + önskat repo  
 3. Kopiera jar **medan MT redan har repot öppet**:
 
@@ -59,12 +59,15 @@ Lokalt fil-repo (`isRemote=false`): jar kan ligga i `ext-local/` och kopieras in
 
 Pluginet hämtar aktivt repos namn och UUID från 2c8, och stoppar förfrågan om inget giltigt repo är öppet. Vid repo- eller workspacebyte startas en ny chattsession. `jaine.properties` / system properties `jaine.agent.*` används för agentadress och token, inte för repoval. modelM8 måste vara ansluten till en server där samma repo finns; aktivt workspace innebär inte nödvändigtvis att osparade ändringar syns i modelM8.
 
-Pluginets repokontexttest kan köras från reproten efter bygget:
+Efter första chattmeddelandet visar pluginet agentens faktiska sessionsmodell. Med **Välj modell** kan en tillgänglig Ollama-modell väljas för den aktuella sessionen; listan och valet hämtas via agentens autentiserade API, inte direkt från Ollama. Inget modellval görs automatiskt och ingen session skapas av modellväljaren. Vid inaktiv eller otillgänglig provider kan inget val göras. Vid avvisat val eller osäker utgång läses sessionen på nytt; om läsningen misslyckas visas modellen som okänd. Ny session, repo- eller workspacebyte återställer visningen. Modellvalet kräver en agent med `/v1/providers` och GET/POST `/v1/session/model`.
+
+Bygget kräver Java 21+, Maven och ett behörigt Extension Framework 2026.1.1. Normalt hämtas framework från den lokala Maven-repon, men `EF_JAR=/sökväg/till/ExtensionFrameworkMaven-2026.1.1.jar ./plugin/scripts/build.sh` använder den angivna filen direkt utan att installera eller kopiera den till Maven-cachen. Skriptet respekterar `JAVA_HOME` och söker annars lokalt efter Java som tidigare. Maven paketerar och relokerar Jackson 2.18.4, men inte Extension Framework; Apache 2.0-licens och Jacksons samt FastDoubleParsers notices och licenser ingår under `META-INF/`. Standardtoken `dev-change-me` är en offentlig utvecklingsdefault, inte en hemlighet; ange produktionsinställningar vid körning och lägg dem inte i byggda JAR-filer.
+
+Pluginets tester använder endast en syntetisk lokal agent. Kör från reproten:
 
 ```bash
-mkdir -p plugin/target/test-classes
-javac --release 21 --add-modules jdk.httpserver -cp "plugin/target/classes:$HOME/.m2/repository/se/conciliate/ExtensionFrameworkMaven/2026.1.1/ExtensionFrameworkMaven-2026.1.1.jar" -d plugin/target/test-classes plugin/src/test/java/se/jaine/RepositoryContextTest.java
-java -Djava.awt.headless=true --add-modules jdk.httpserver -cp "plugin/target/test-classes:plugin/target/classes:$HOME/.m2/repository/se/conciliate/ExtensionFrameworkMaven/2026.1.1/ExtensionFrameworkMaven-2026.1.1.jar" se.jaine.RepositoryContextTest
+mvn -f plugin/pom.xml test
+mvn -f plugin/pom.xml clean package
 ```
 
 ### Agent-smoke

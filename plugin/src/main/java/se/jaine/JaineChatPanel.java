@@ -10,6 +10,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import javax.swing.BorderFactory;
 import javax.swing.JButton;
 import javax.swing.JLabel;
+import javax.swing.JOptionPane;
 import javax.swing.JPanel;
 import javax.swing.JScrollPane;
 import javax.swing.JTextArea;
@@ -28,22 +29,38 @@ public final class JaineChatPanel extends JPanel {
   private final AgentClient client = new AgentClient();
   private final JLabel status = new JLabel("…");
   private final JLabel contextLabel = new JLabel();
+  private final JLabel modelLabel = new JLabel("Modell: ingen session");
   private final JTextArea history = new JTextArea();
   private final JTextField input = new JTextField();
   private final JButton send = new JButton("Skicka");
   private final JButton newSession = new JButton("Ny session");
+  private final JButton chooseModel = new JButton("Välj modell");
   private final AtomicBoolean busy = new AtomicBoolean(false);
   private final MTStore store;
+  private final ModelChooser modelChooser;
   private final MTRepositoryStateListener repositoryListener;
   private volatile boolean repositoryClosing;
   private final AtomicLong contextGeneration = new AtomicLong();
+  private final AtomicLong modelGeneration = new AtomicLong();
   private boolean disposed;
   private String sessionRepositoryId;
   private String sessionId;
 
   public JaineChatPanel(MTStore store) {
+    this(store, (panel, models, initial) -> JOptionPane.showInputDialog(panel,
+        "Välj modell för den aktuella sessionen:", "Ollama-modell",
+        JOptionPane.PLAIN_MESSAGE, null, models, initial));
+  }
+
+  @FunctionalInterface
+  interface ModelChooser {
+    Object choose(JPanel panel, Object[] models, Object initial);
+  }
+
+  JaineChatPanel(MTStore store, ModelChooser modelChooser) {
     super(new BorderLayout(8, 8));
     this.store = java.util.Objects.requireNonNull(store, "MTStore saknas");
+    this.modelChooser = java.util.Objects.requireNonNull(modelChooser);
     repositoryListener = new MTRepositoryStateListener() {
       @Override
       public void repositoryOpened(MTRepositoryHeader repository, MTWorkspaceHeader workspace) {
@@ -75,7 +92,10 @@ public final class JaineChatPanel extends JPanel {
 
     JPanel header = new JPanel(new BorderLayout());
     header.add(top, BorderLayout.NORTH);
-    header.add(contextLabel, BorderLayout.SOUTH);
+    JPanel details = new JPanel(new BorderLayout());
+    details.add(contextLabel, BorderLayout.NORTH);
+    details.add(modelLabel, BorderLayout.SOUTH);
+    header.add(details, BorderLayout.SOUTH);
 
     history.setEditable(false);
     history.setLineWrap(true);
@@ -86,6 +106,7 @@ public final class JaineChatPanel extends JPanel {
     bottom.add(input, BorderLayout.CENTER);
     JPanel buttons = new JPanel(new FlowLayout(FlowLayout.RIGHT, 4, 0));
     buttons.add(newSession);
+    buttons.add(chooseModel);
     buttons.add(send);
     bottom.add(buttons, BorderLayout.EAST);
 
@@ -95,9 +116,12 @@ public final class JaineChatPanel extends JPanel {
 
     send.addActionListener(e -> sendMessage());
     input.addActionListener(e -> sendMessage());
+    chooseModel.addActionListener(e -> chooseModel());
     newSession.addActionListener(
         e -> {
           sessionId = null;
+          modelGeneration.incrementAndGet();
+          modelLabel.setText("Modell: ingen session");
           history.setText("");
           appendSystem("Ny session.");
         });
@@ -116,11 +140,167 @@ public final class JaineChatPanel extends JPanel {
         "Repo: "
             + (context == null ? "(inget aktivt repo)"
                 : (context.name().isBlank() ? "(okänt namn)" : context.name()) + " [" + context.id() + "]")
-            + "  |  Agent: "
-            + JaineConfig.agentBaseUrl());
+            + "  |  Agent: konfigurerad");
   }
 
   private record RepositoryContext(String id, String name) {}
+  private record ModelRead(AgentClient.ModelSelection selection, boolean ok, int status) {}
+  private record ModelOptions(ModelRead current, AgentClient.Provider provider, int errorStatus) {}
+  private record ModelUpdate(ModelRead current, int postStatus, boolean postOk) {}
+
+  private ModelRead readModel(String sid) {
+    try {
+      return new ModelRead(client.readModel(sid), true, 200);
+    } catch (AgentClient.ApiException ex) {
+      return new ModelRead(null, false, ex.status());
+    } catch (Exception ex) {
+      return new ModelRead(null, false, 0);
+    }
+  }
+
+  private void showModel(ModelRead read) {
+    if (!read.ok()) {
+      modelLabel.setText("Modell: okänd (kunde inte läsa sessionen)");
+    } else if (read.selection() == null) {
+      modelLabel.setText("Modell: inget sessionsval");
+    } else {
+      modelLabel.setText("Modell: " + read.selection().provider() + " / " + read.selection().model());
+    }
+  }
+
+  private boolean sameSession(long generation, String sid, String repo) {
+    RepositoryContext current = currentRepository();
+    return !disposed && generation == contextGeneration.get() && sid.equals(sessionId)
+        && current != null && repo.equals(current.id());
+  }
+
+  private void finishOperation() {
+    setBusyUi(false);
+    busy.set(false);
+  }
+
+  private void refreshSessionModel(long generation, String sid, String repo) {
+    long modelVersion = modelGeneration.incrementAndGet();
+    modelLabel.setText("Modell: läser sessionen…");
+    CompletableFuture.supplyAsync(() -> readModel(sid)).whenComplete((read, error) ->
+        SwingUtilities.invokeLater(() -> {
+          if (!sameSession(generation, sid, repo) || modelGeneration.get() != modelVersion) return;
+          showModel(error == null && read != null ? read : new ModelRead(null, false, 0));
+        }));
+  }
+
+  private void chooseModel() {
+    if (!busy.compareAndSet(false, true)) return;
+    RepositoryContext context = currentRepository();
+    String sid = sessionId;
+    long generation = contextGeneration.get();
+    if (sid == null || context == null || !context.id().equals(sessionRepositoryId)) {
+      appendSystem("Skicka först ett meddelande för att skapa en session innan du väljer modell.");
+      busy.set(false);
+      return;
+    }
+    modelGeneration.incrementAndGet();
+    setBusyUi(true);
+    CompletableFuture.supplyAsync(() -> {
+      ModelRead read = readModel(sid);
+      if (!read.ok()) return new ModelOptions(read, null, read.status());
+      try {
+        return new ModelOptions(read, client.ollamaProvider(), 200);
+      } catch (AgentClient.ApiException ex) {
+        return new ModelOptions(read, null, ex.status());
+      } catch (Exception ex) {
+        return new ModelOptions(read, null, 0);
+      }
+    }).whenComplete((options, error) -> SwingUtilities.invokeLater(() -> {
+      if (disposed) return;
+      if (!sameSession(generation, sid, context.id())) {
+        finishOperation();
+        return;
+      }
+      if (error != null || options == null) {
+        appendSystem("Kunde inte läsa modellinformationen från agenten.");
+        finishOperation();
+        return;
+      }
+      showModel(options.current());
+      if (!options.current().ok()) {
+        appendSystem(options.errorStatus() == 404
+            ? "Sessionen finns inte längre. Starta en ny chatt."
+            : "Kunde inte läsa sessionens modell" + apiStatus(options.errorStatus()) + ".");
+        finishOperation();
+        return;
+      }
+      AgentClient.Provider provider = options.provider();
+      if (provider == null) {
+        appendSystem("Kunde inte läsa providers" + apiStatus(options.errorStatus()) + ".");
+        finishOperation();
+        return;
+      }
+      if (!provider.enabled()) {
+        appendSystem("Ollama-provider är inte aktiv i agenten; inget modellval ändrades.");
+        finishOperation();
+        return;
+      }
+      if (!"reachable".equals(provider.status())) {
+        appendSystem("Ollama-provider är inte tillgänglig; inget modellval ändrades.");
+        finishOperation();
+        return;
+      }
+      if (provider.models().isEmpty()) {
+        appendSystem("Ollama-provider har inga tillgängliga modeller.");
+        finishOperation();
+        return;
+      }
+      Object initial = options.current().selection() == null ? provider.models().get(0)
+          : options.current().selection().model();
+      Object chosen = modelChooser.choose(this, provider.models().toArray(), initial);
+      if (chosen == null || !sameSession(generation, sid, context.id())) {
+        finishOperation();
+        return;
+      }
+      String model = (String) chosen;
+      CompletableFuture.supplyAsync(() -> {
+        int postStatus = 0;
+        boolean postOk = false;
+        try {
+          AgentClient.ModelSelection response = client.selectModel(sid, model);
+          postOk = response != null && "ollama".equals(response.provider()) && model.equals(response.model());
+        } catch (AgentClient.ApiException ex) {
+          postStatus = ex.status();
+        } catch (Exception ignored) {
+          // A failed request may still have reached the agent.
+        }
+        return new ModelUpdate(readModel(sid), postStatus, postOk);
+      }).whenComplete((update, updateError) -> SwingUtilities.invokeLater(() -> {
+        if (disposed) return;
+        finishOperation();
+        if (!sameSession(generation, sid, context.id())) return;
+        if (updateError != null || update == null) {
+          modelLabel.setText("Modell: okänd (kunde inte läsa sessionen)");
+          appendSystem("Modellvalets utgång är okänd. Läs sessionens modell igen.");
+          return;
+        }
+        showModel(update.current());
+        if (!update.postOk()) {
+          appendSystem(update.postStatus() >= 400 && update.postStatus() < 500
+              ? "Modellvalet avvisades" + apiStatus(update.postStatus()) + "; kontrollera sessionens visade val."
+              : "Modellvalets utgång är okänd" + apiStatus(update.postStatus()) + "; kontrollera sessionens val.");
+        } else if (!update.current().ok()) {
+          appendSystem("Valet skickades, men sessionens faktiska modell kunde inte läsas.");
+        } else if (update.current().selection() == null
+            || !"ollama".equals(update.current().selection().provider())
+            || !model.equals(update.current().selection().model())) {
+          appendSystem("Sessionens faktiska modell skiljer sig från det begärda valet.");
+        } else {
+          appendSystem("Sessionens modell har ändrats.");
+        }
+      }));
+    }));
+  }
+
+  private static String apiStatus(int status) {
+    return status == 0 ? "" : " (HTTP " + status + ")";
+  }
 
   private RepositoryContext currentRepository() {
     if (repositoryClosing) {
@@ -147,10 +327,12 @@ public final class JaineChatPanel extends JPanel {
 
   private void contextChanged() {
     contextGeneration.incrementAndGet();
+    modelGeneration.incrementAndGet();
     SwingUtilities.invokeLater(() -> {
       if (!disposed) {
         sessionId = null;
         sessionRepositoryId = null;
+        modelLabel.setText("Modell: ingen session");
         refreshContextLabel();
         appendSystem("Repo eller workspace har ändrats. Ny session.");
       }
@@ -183,6 +365,7 @@ public final class JaineChatPanel extends JPanel {
     if (!context.id().equals(sessionRepositoryId)) {
       sessionId = null;
       sessionRepositoryId = context.id();
+      modelLabel.setText("Modell: ingen session");
     }
 
     input.setText("");
@@ -196,7 +379,7 @@ public final class JaineChatPanel extends JPanel {
                 return client.chat(message, sid, context.id(), context.name());
               } catch (Exception ex) {
                 return new AgentClient.ChatResult(
-                    0, sid == null ? "" : sid, "", java.util.List.of(), ex.getMessage());
+                    0, sid == null ? "" : sid, "", java.util.List.of(), "Kunde inte kontakta agenten");
               }
             })
         .whenComplete(
@@ -217,12 +400,13 @@ public final class JaineChatPanel extends JPanel {
                         return;
                       }
                       if (err != null) {
-                        appendSystem("Fel: " + err.getMessage());
+                        appendSystem("Fel: kunde inte kontakta agenten.");
                         status.setText("agent: fel");
                         return;
                       }
                       if (result.sessionId() != null && !result.sessionId().isBlank()) {
                         sessionId = result.sessionId();
+                        refreshSessionModel(generation, sessionId, context.id());
                       }
                       if (result.httpStatus() == 0) {
                         appendSystem("Fel: " + result.error());
@@ -234,7 +418,7 @@ public final class JaineChatPanel extends JPanel {
                             "HTTP "
                                 + result.httpStatus()
                                 + " error: "
-                                + result.error()
+                                + result.error().replace(JaineConfig.agentToken(), "[token]")
                                 + (result.toolsUsed().isEmpty()
                                     ? ""
                                     : " (tools: " + result.toolsUsed() + ")"));
@@ -242,7 +426,8 @@ public final class JaineChatPanel extends JPanel {
                         return;
                       }
                       if (result.httpStatus() < 200 || result.httpStatus() >= 300) {
-                        appendSystem("HTTP " + result.httpStatus() + " — " + result.reply());
+                        appendSystem("HTTP " + result.httpStatus() + " — "
+                            + result.reply().replace(JaineConfig.agentToken(), "[token]"));
                         status.setText("agent: HTTP " + result.httpStatus());
                         return;
                       }
@@ -257,6 +442,8 @@ public final class JaineChatPanel extends JPanel {
   private void setBusyUi(boolean on) {
     send.setEnabled(!on);
     input.setEnabled(!on);
+    newSession.setEnabled(!on);
+    chooseModel.setEnabled(!on);
     status.setText(on ? "agent: väntar…" : status.getText());
   }
 

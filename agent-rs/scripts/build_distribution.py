@@ -24,6 +24,25 @@ PLUGIN_DIR = AGENT_DIR.parent / "plugin"
 PLUGIN_CLASSES = ("AgentClient", "JaineChatPanel", "JaineConfig", "JaineSidebar")
 STOCK_CONFIG = b"jaine.agent.baseUrl=http://127.0.0.1:8787\njaine.agent.token=dev-change-me\n"
 MAX_JAR_SIZE = 16 * 1024 * 1024
+SHADED_ROOT = "se/jaine/internal/jackson/"
+SHADED_CLASSES = {
+    SHADED_ROOT + "core/JsonFactory.class",
+    SHADED_ROOT + "databind/ObjectMapper.class",
+    SHADED_ROOT + "annotation/JsonProperty.class",
+}
+SHADED_RESOURCES = {
+    "META-INF/LICENSE",
+    "META-INF/NOTICE",
+    "META-INF/FastDoubleParser-LICENSE",
+    "META-INF/FastDoubleParser-NOTICE",
+    "META-INF/thirdparty-LICENSE",
+}
+SHADED_SERVICES = {
+    "META-INF/services/se.jaine.internal.jackson.core.ObjectCodec":
+        b"se.jaine.internal.jackson.databind.ObjectMapper\n",
+    "META-INF/services/se.jaine.internal.jackson.core.JsonFactory":
+        b"se.jaine.internal.jackson.core.JsonFactory\n",
+}
 
 
 def manifest_attributes(data):
@@ -58,26 +77,39 @@ def read_plugin_jar(path):
     try:
         with zipfile.ZipFile(io.BytesIO(data)) as jar:
             entries = jar.infolist()
-            if len(entries) > 512 or any(entry.flag_bits & 1 for entry in entries):
+            if len(entries) > 2048 or any(entry.flag_bits & 1 for entry in entries):
                 raise ValueError("Invalid plugin JAR entries")
             names = [entry.filename for entry in entries]
             if len(names) != len(set(names)):
                 raise ValueError("Duplicate plugin JAR entry")
-            directories = {"META-INF/", "OSGI-INF/", "se/", "se/jaine/"}
+            directories = {"META-INF/", "META-INF/services/", "OSGI-INF/", "se/", "se/jaine/",
+                           "se/jaine/internal/"}
             resources = {"META-INF/MANIFEST.MF", "OSGI-INF/service-declaration.xml",
                          "jaine.properties"}
             class_pattern = re.compile(
                 r"se/jaine/(?:{})(?:\$[A-Za-z0-9_$]+)?\.class".format("|".join(PLUGIN_CLASSES))
             )
+            shaded_pattern = re.compile(
+                r"se/jaine/internal/jackson/(?:[A-Za-z0-9_$]+/)*(?:(?:[A-Za-z0-9_$]+|package-info)\.class)?"
+            )
             if any(name not in directories and name not in resources
-                   and not class_pattern.fullmatch(name) for name in names):
+                   and name not in SHADED_RESOURCES and name not in SHADED_SERVICES
+                   and not class_pattern.fullmatch(name) and not shaded_pattern.fullmatch(name)
+                   for name in names):
                 raise ValueError("Unexpected plugin JAR entry")
             required = resources | {"se/jaine/{}.class".format(name) for name in PLUGIN_CLASSES}
+            shaded = any(name.startswith(SHADED_ROOT) for name in names)
+            if shaded:
+                required |= SHADED_CLASSES | SHADED_RESOURCES | SHADED_SERVICES.keys()
+            elif any(name in SHADED_RESOURCES or name in SHADED_SERVICES for name in names):
+                raise ValueError("Incomplete shaded plugin JAR")
             if not required.issubset(names):
                 raise ValueError("Missing plugin JAR entry")
             if sum(entry.file_size for entry in entries) > MAX_JAR_SIZE:
                 raise ValueError("Unpacked plugin JAR is too large")
             contents = {entry.filename: jar.read(entry) for entry in entries if not entry.is_dir()}
+            if shaded and any(contents[name] != data for name, data in SHADED_SERVICES.items()):
+                raise ValueError("Unexpected plugin service provider")
             if contents["jaine.properties"] != STOCK_CONFIG:
                 raise ValueError("Plugin JAR must contain the stock jaine.properties")
             if contents["OSGI-INF/service-declaration.xml"] != (
