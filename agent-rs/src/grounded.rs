@@ -43,6 +43,20 @@ fn planner_tools() -> Value {
         {
             "type": "function",
             "function": {
+                "name": "source_review",
+                "description": "Granska en processmodell endast på uttrycklig begäran om granskning. Ange modellnamn eller UUID ordagrant, eller tom query för aktuell eller föregående modell.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": { "type": "string" }
+                    },
+                    "required": ["query"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
                 "name": "source_models",
                 "description": "Lista processmodeller, eventuellt filtrerat på namn. Beskriv inte en enskild modell.",
                 "parameters": {
@@ -165,9 +179,36 @@ fn refers_to_current_model(message: &str) -> bool {
         "den modellen",
         "denna process",
         "den här processen",
+        "aktuell modell",
+        "aktuella modellen",
+        "aktuell processmodell",
+        "aktuella processmodellen",
+        "granska modellen",
+        "granskning av modellen",
     ]
     .iter()
     .any(|phrase| message.contains(phrase))
+}
+
+fn asks_for_review(message: &str) -> bool {
+    let message = message.to_lowercase();
+    let words: Vec<_> = message.split(|c: char| !c.is_alphanumeric()).collect();
+    !words
+        .iter()
+        .any(|word| matches!(*word, "inte" | "aldrig" | "not" | "never"))
+        && words.into_iter().any(|word| {
+            matches!(
+                word,
+                "granska"
+                    | "granskar"
+                    | "granskning"
+                    | "granskningen"
+                    | "granskningsresultat"
+                    | "kvalitetsgranska"
+                    | "kvalitetsgranskning"
+                    | "review"
+            )
+        })
 }
 
 fn asks_for_model_roles(message: &str) -> bool {
@@ -483,6 +524,115 @@ async fn load_process(
     Ok((result, source))
 }
 
+async fn render_review(
+    config: &Config,
+    source: Source,
+    tools_used: &mut Vec<String>,
+) -> Result<(String, Source), String> {
+    let (description, source) = load_process(config, source, tools_used).await?;
+    tools_used.push("review_process_model".into());
+    let result = payload(
+        call_modelm8_tool(
+            config,
+            "review_process_model",
+            json!({"repositoryId": source.repository_id, "modelId": source.id}),
+        )
+        .await
+        .map_err(|e| e.to_string())?,
+    )?;
+    if !required_text(&result, "modelId")?.eq_ignore_ascii_case(&source.id) {
+        return Err("modelM8 returnerade granskning för en annan modell".into());
+    }
+    let model_kind = required_text(&result, "modelKind")?;
+    let kind_name = match model_kind {
+        "process" => "processmodell",
+        "process-map" => "processkarta",
+        "unknown" => return Err("modelM8 kunde inte avgöra modellens granskningsomfattning; granskningen är ofullständig".into()),
+        _ => return Err("modelM8 returnerade en okänd modelltyp för granskningen".into()),
+    };
+    if matches!(
+        (description["kind"].as_str(), model_kind),
+        (Some("process-map-candidate"), "process") | (Some("activity-process"), "process-map")
+    ) {
+        return Err("Modellens typ skiljer sig mellan hämtning och granskning; försök igen".into());
+    }
+    let findings = result["findings"]
+        .as_array()
+        .ok_or("modelM8:s granskningsresultat saknar fynd")?;
+    let mut counts = [0_u64; 3];
+    let mut lines = vec![format!("Granskning av {} ({kind_name}):", source.title)];
+    for finding in findings {
+        let id = required_text(finding, "id")?;
+        let severity = required_text(finding, "severity")?;
+        let category = required_text(finding, "category")?;
+        let message = required_text(finding, "message")?;
+        let index = match severity {
+            "error" => 0,
+            "warning" => 1,
+            "info" => 2,
+            _ => return Err("modelM8:s fynd har okänd allvarlighetsgrad".into()),
+        };
+        if !matches!(category, "methodology" | "layout") {
+            return Err("modelM8:s fynd har okänd kategori".into());
+        }
+        counts[index] += 1;
+        lines.push(format!("- [{severity}/{category}] {id}: {message}"));
+        if let Some(suggestion) = finding.get("suggestion") {
+            let suggestion = suggestion
+                .as_str()
+                .ok_or("modelM8:s fynd har ogiltigt förslag")?;
+            if !suggestion.is_empty() {
+                lines.push(format!("  Förslag: {suggestion}"));
+            }
+        }
+        for (field, label) in [("titles", "Objekt"), ("vertexIds", "Vertex-id")] {
+            if let Some(value) = finding.get(field) {
+                let values = value
+                    .as_array()
+                    .ok_or("modelM8:s fynd har ogiltiga objektreferenser")?;
+                let values = values
+                    .iter()
+                    .map(|v| {
+                        v.as_str()
+                            .ok_or("modelM8:s fynd har ogiltiga objektreferenser")
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                if !values.is_empty() {
+                    lines.push(format!("  {label}: {}", values.join(", ")));
+                }
+            }
+        }
+    }
+    let summary = &result["summary"];
+    for (field, count) in ["errorCount", "warningCount", "infoCount"]
+        .iter()
+        .zip(counts)
+    {
+        if summary[*field].as_u64() != Some(count) {
+            return Err(
+                "modelM8:s granskningssammanfattning är ofullständig eller motsägelsefull".into(),
+            );
+        }
+    }
+    if summary["ok"].as_bool() != Some(counts[0] == 0)
+        || result["ok"].as_bool() != Some(counts[0] == 0)
+    {
+        return Err("modelM8:s granskningsstatus är ofullständig eller motsägelsefull".into());
+    }
+    if findings.is_empty() {
+        lines.push("Inga fynd rapporterades av de utförda kontrollerna.".into());
+    }
+    lines.push(format!(
+        "Fynd: {} fel, {} varningar, {} information.",
+        counts[0], counts[1], counts[2]
+    ));
+    lines.push(format!(
+        "Källa: modelM8 review_process_model, 2c8-repo {}, modell {}. Kontrollerna avser metodik och layout, inte källtrohet eller ett godkännande. Detaljmodeller och särskilt layoutläge har inte angetts; omfattningskontroller för processkartor ingår inte.",
+        source.repository_id, source.id
+    ));
+    Ok((lines.join("\n"), source))
+}
+
 async fn render_role_in_process(
     config: &Config,
     role: &Source,
@@ -699,7 +849,7 @@ pub async fn handle_chat(
             Message::new(
                 "system",
                 format!(
-                    "Välj exakt ett verktyg för att hitta underlag i 2c8. Kopiera objektets namn eller UUID ordagrant från användarens fråga till query. För en fråga om en namngiven roll finns i en namngiven modell välj source_role_in_model, med modellnamnet i query och rollnamnet i role_query, båda ordagrant från frågan. För en lista över modeller välj source_models. För roller i en modell välj source_model_roles och ange modellnamnet, inte ett rollnamn. För 'denna modell' använd tom query. Om frågan gäller vad en tidigare roll (hen, hon eller han) gör i en namngiven process, välj source_process med processens namn som query; agenten använder den tidigare rollen. Om ett processval väntar och användaren anger ett UUID, välj source_process med detta UUID. Processval väntar: {pending_process}. För en uttrycklig följdfråga om föregående objekt kan query vara tom. Välj inget verktyg för granskning, dokument, allmän kunskap eller oklara frågor. Skriv inte ett faktasvar. {previous_info}"
+                    "Välj exakt ett verktyg för att hitta underlag i 2c8. Kopiera objektets namn eller UUID ordagrant från användarens fråga till query. Vid uttrycklig begäran att granska en modell välj source_review. För en fråga om en namngiven roll finns i en namngiven modell välj source_role_in_model, med modellnamnet i query och rollnamnet i role_query, båda ordagrant från frågan. För en lista över modeller välj source_models. För roller i en modell välj source_model_roles och ange modellnamnet, inte ett rollnamn. För 'denna modell' använd tom query. Om frågan gäller vad en tidigare roll (hen, hon eller han) gör i en namngiven process, välj source_process med processens namn som query; agenten använder den tidigare rollen. Om ett processval väntar och användaren anger ett UUID, välj source_process med detta UUID. Processval väntar: {pending_process}. För en uttrycklig följdfråga om föregående objekt kan query vara tom. Välj inget verktyg för dokument, allmän kunskap eller oklara frågor. Skriv inte ett faktasvar. {previous_info}"
                 ),
             ),
             Message::new("user", req.message.clone()),
@@ -726,18 +876,75 @@ pub async fn handle_chat(
             None
         }
     };
-    let selection = selection.map(|(name, query, role_query)| {
-        if asks_for_model_roles(&req.message) {
-            ("source_model_roles".to_string(), query, role_query)
+    let selection = selection.and_then(|(name, query, role_query)| {
+        if name == "source_review" && !asks_for_review(&req.message) {
+            None
+        } else if asks_for_review(&req.message)
+            && (name == "source_review" || name == "source_process")
+        {
+            Some(("source_review".to_string(), query, role_query))
+        } else if asks_for_model_roles(&req.message) {
+            Some(("source_model_roles".to_string(), query, role_query))
         } else if asks_for_models(&req.message) {
-            ("source_models".to_string(), query, role_query)
+            Some(("source_models".to_string(), query, role_query))
         } else if asks_if_role_is_in_model(&req.message) && name != "source_role_in_model" {
-            ("source_role_in_model".to_string(), query, String::new())
+            Some(("source_role_in_model".to_string(), query, String::new()))
         } else {
-            (name, query, role_query)
+            Some((name, query, role_query))
         }
     });
     let reply = match selection {
+        Some((name, query, _)) if name == "source_review" => {
+            let current_reference =
+                query.trim().is_empty() && refers_to_current_model(&req.message);
+            let selected = if current_reference && req.context.model_id.is_some() {
+                let id = req.context.model_id.as_deref().unwrap_or_default();
+                match Uuid::parse_str(id) {
+                    Ok(id) => Ok(Source {
+                        repository_id: req.context.repository_id.clone(),
+                        kind: SourceKind::Process,
+                        id: id.to_string(),
+                        title: String::new(),
+                    }),
+                    Err(_) => Err(
+                        "Aktuell modell har ett ogiltigt UUID. Ange en modell med giltigt UUID."
+                            .into(),
+                    ),
+                }
+            } else if current_reference {
+                previous
+                    .as_ref()
+                    .filter(|source| source.kind == SourceKind::Process)
+                    .cloned()
+                    .ok_or_else(|| {
+                        "Ange namnet på processmodellen eller välj en aktuell modell.".to_string()
+                    })
+            } else {
+                select_source(
+                    config,
+                    req,
+                    session_id,
+                    SourceKind::Process,
+                    &query,
+                    &mut tools_used,
+                )
+                .await?
+            };
+            match selected {
+                Ok(source) => {
+                    set_session_source(session_id, None)?;
+                    let (reply, source) = render_review(config, source, &mut tools_used).await?;
+                    set_session_source(session_id, Some(source))?;
+                    reply
+                }
+                Err(message) => {
+                    if !query.trim().is_empty() {
+                        set_session_source(session_id, None)?;
+                    }
+                    message
+                }
+            }
+        }
         Some((name, _, _)) if name == "source_repositories" => {
             set_session_source(session_id, None)?;
             tools_used.push("list_repositories".into());
@@ -916,7 +1123,7 @@ pub async fn handle_chat(
         _ => {
             set_session_source(session_id, None)?;
             if config.use_llm {
-                "Jag kan ännu bara ge källstyrda svar om roller, processmodeller och repolistor. Ange ett objekt i 2c8; jag kan inte besvara frågan med generell kunskap.".into()
+                "Jag kan ge källstyrda svar om roller, processmodeller, modellgranskning och repolistor. Ange ett objekt i 2c8; jag kan inte besvara frågan med generell kunskap.".into()
             } else {
                 "Källstyrda frågor om roller och processmodeller kräver USE_LLM=true. Jag kan inte besvara frågan med generell kunskap.".into()
             }
