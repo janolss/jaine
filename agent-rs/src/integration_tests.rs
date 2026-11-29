@@ -3189,10 +3189,7 @@ async fn ollama_provider_contract_preserves_request_response_and_error() {
         assert_eq!(response.thinking.as_deref(), Some("tanke"));
         assert_eq!(response.tool_calls[0].arguments().unwrap()["query"], "hej");
         let error = provider.send(&messages, &tools).await.unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "Ollama /api/chat HTTP 500: {\"error\":\"No mock reply\"}"
-        );
+        assert_eq!(error.to_string(), "Ollama /api/chat HTTP 500");
     }
 
     let state = Arc::new(Mutex::new(MockState {
@@ -4857,6 +4854,129 @@ async fn unavailable_ollama_is_reported_in_health_and_chat() {
     let (status, result) = send(&client, &agent, request("Test")).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert!(result["error"].as_str().is_some_and(|s| !s.is_empty()));
+}
+
+#[tokio::test]
+async fn ollama_errors_do_not_expose_url_credentials_or_server_body() {
+    let mut stopped = serve(Router::new()).await;
+    stopped.task.abort();
+    let _ = (&mut stopped.task).await;
+    let secret_url = stopped
+        .url
+        .replace("http://", "http://synthetic-user:synthetic-password@")
+        + "/synthetic-path?token=synthetic-query";
+    for source_grounded in [false, true] {
+        let mut config = test_config(&stopped.url, 5000, true, 6);
+        config.ollama_base_url = secret_url.clone();
+        config.source_grounded = source_grounded;
+        let agent = serve(crate::router(config)).await;
+        let client = reqwest::Client::new();
+        let health: Value = client
+            .get(format!("{}/health", agent.url))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let session_id = format!("ollama-redaction-unavailable-{source_grounded}");
+        let mut body = request("Test");
+        body["sessionId"] = json!(session_id);
+        let (status, response) = send(&client, &agent, body).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        for value in [
+            health["ollama"]["error"].as_str(),
+            response["error"].as_str(),
+        ] {
+            let error = value.unwrap();
+            assert!(error.contains("anslutningen misslyckades"));
+            for secret in [
+                "synthetic-user",
+                "synthetic-password",
+                "synthetic-path",
+                "synthetic-query",
+            ] {
+                assert!(!error.contains(secret));
+            }
+        }
+        crate::sessions::clear_session(&session_id).unwrap();
+    }
+
+    let mock = serve(
+        Router::new()
+            .route(
+                "/api/tags",
+                get(|| async { Json(json!({"models": [{"name": "test-model"}]})) }),
+            )
+            .route(
+                "/api/chat",
+                post(|| async {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "synthetic-secret-in-body",
+                    )
+                }),
+            ),
+    )
+    .await;
+    let agent = serve(crate::router(test_config(&mock.url, 5000, true, 6))).await;
+    let mut body = request("Test");
+    body["sessionId"] = json!("ollama-redaction-server-body");
+    let (status, response) = send(&reqwest::Client::new(), &agent, body).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    let error = response["error"].as_str().unwrap();
+    assert!(error.contains("Ollama /api/chat HTTP 500"));
+    assert!(!error.contains("synthetic-secret-in-body"));
+    crate::sessions::clear_session("ollama-redaction-server-body").unwrap();
+}
+
+#[tokio::test]
+async fn ollama_timeout_error_does_not_expose_url() {
+    let mock = serve(Router::new().fallback(|| async {
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        "late"
+    }))
+    .await;
+    let mut config = test_config(&mock.url, 5000, true, 6);
+    config.ollama_base_url = mock
+        .url
+        .replace("http://", "http://synthetic-user:synthetic-password@")
+        + "/synthetic-path?token=synthetic-query";
+    config.ollama_timeout_ms = 50;
+    let agent = serve(crate::router(config)).await;
+    let health: Value = reqwest::Client::new()
+        .get(format!("{}/health", agent.url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let error = health["ollama"]["error"].as_str().unwrap();
+    assert!(error.contains("tidsgränsen överskreds"));
+    for secret in [
+        "synthetic-user",
+        "synthetic-password",
+        "synthetic-path",
+        "synthetic-query",
+    ] {
+        assert!(!error.contains(secret));
+    }
+    let mut body = request("Test");
+    body["sessionId"] = json!("ollama-redaction-timeout");
+    let (status, response) = send(&reqwest::Client::new(), &agent, body).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    let error = response["error"].as_str().unwrap();
+    assert!(error.contains("tidsgränsen överskreds"));
+    for secret in [
+        "synthetic-user",
+        "synthetic-password",
+        "synthetic-path",
+        "synthetic-query",
+    ] {
+        assert!(!error.contains(secret));
+    }
+    crate::sessions::clear_session("ollama-redaction-timeout").unwrap();
 }
 
 #[tokio::test]
