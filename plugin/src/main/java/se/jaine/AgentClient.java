@@ -11,6 +11,7 @@ import java.net.URLEncoder;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.net.http.HttpTimeoutException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
@@ -77,6 +78,10 @@ public final class AgentClient {
 
   private final HttpClient http =
       HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).build();
+  private final Duration artifactTimeout;
+
+  public AgentClient() { this(Duration.ofSeconds(20)); }
+  AgentClient(Duration artifactTimeout) { this.artifactTimeout = Objects.requireNonNull(artifactTimeout); }
 
   private Map<?, ?> modelRequest(String path, String body) throws IOException, InterruptedException {
     HttpRequest.Builder builder = HttpRequest.newBuilder(URI.create(JaineConfig.agentBaseUrl() + path))
@@ -162,22 +167,38 @@ public final class AgentClient {
   }
 
   private static final int MAX_ARTIFACT_RESPONSE = 128 * 1024;
-  private static final int MAX_ARTIFACTS = 512;
+  private static final int MAX_LEGACY_ARTIFACTS = 512;
+  private static final int ARTIFACT_PAGE_SIZE = 50;
   private static final int HISTORY_PAGE_SIZE = 50;
+
+  private static final class ArtifactResponseTooLargeException extends IOException {}
+  private static final class InvalidArtifactResponseException extends IOException {}
+  static final class ArtifactTransportException extends IOException {
+    ArtifactTransportException() { super("Anslutningen till agenten misslyckades"); }
+  }
+
+  private static final class StatusOnlyBody implements HttpResponse.BodySubscriber<byte[]> {
+    public CompletionStage<byte[]> getBody() { return CompletableFuture.completedFuture(new byte[0]); }
+    public void onSubscribe(Flow.Subscription value) { value.cancel(); }
+    public void onNext(List<ByteBuffer> buffers) {}
+    public void onError(Throwable error) {}
+    public void onComplete() {}
+  }
 
   private static final class LimitedBody implements HttpResponse.BodySubscriber<byte[]> {
     private final CompletableFuture<byte[]> result = new CompletableFuture<>();
     private final ByteArrayOutputStream bytes = new ByteArrayOutputStream();
     private final int limit;
+    private final IOException tooLarge;
     private Flow.Subscription subscription;
-    LimitedBody(int limit) { this.limit = limit; }
+    LimitedBody(int limit, IOException tooLarge) { this.limit = limit; this.tooLarge = tooLarge; }
     public CompletionStage<byte[]> getBody() { return result; }
     public void onSubscribe(Flow.Subscription value) { subscription = value; value.request(1); }
     public void onNext(List<ByteBuffer> buffers) {
       for (ByteBuffer buffer : buffers) {
         if (buffer.remaining() > limit - bytes.size()) {
           subscription.cancel();
-          result.completeExceptionally(new IOException("Agentsvaret är för stort"));
+          result.completeExceptionally(tooLarge);
           return;
         }
         byte[] chunk = new byte[buffer.remaining()];
@@ -193,9 +214,20 @@ public final class AgentClient {
   private Map<?, ?> artifactRequest(AgentTarget target, String path) throws IOException, InterruptedException {
     if (!target.isCurrent()) throw new IOException("Agentens konfiguration har ändrats");
     HttpRequest request = HttpRequest.newBuilder(URI.create(target.baseUrl() + path))
-        .timeout(Duration.ofSeconds(20)).header("Authorization", "Bearer " + target.token())
+        .timeout(artifactTimeout).header("Authorization", "Bearer " + target.token())
         .header("Cache-Control", "no-store").GET().build();
-    HttpResponse<byte[]> response = http.send(request, info -> new LimitedBody(MAX_ARTIFACT_RESPONSE));
+    HttpResponse<byte[]> response;
+    try {
+      response = http.send(request, info -> info.statusCode() == 200
+          ? new LimitedBody(MAX_ARTIFACT_RESPONSE, new ArtifactResponseTooLargeException())
+          : new StatusOnlyBody());
+    } catch (IOException ex) {
+      for (Throwable cause = ex; cause != null; cause = cause.getCause()) {
+        if (cause instanceof ArtifactResponseTooLargeException) throw new ArtifactResponseTooLargeException();
+      }
+      if (ex instanceof HttpTimeoutException) throw new HttpTimeoutException("Agentens tidsgräns överskreds");
+      throw new ArtifactTransportException();
+    }
     if (response.statusCode() != 200) throw new ApiException(response.statusCode());
     try {
       String json = StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(response.body())).toString();
@@ -204,7 +236,7 @@ public final class AgentClient {
     } catch (IOException ignored) {
       // Do not expose untrusted response bodies.
     }
-    throw new IOException("Ogiltigt artefaktsvar");
+    throw new InvalidArtifactResponseException();
   }
 
   List<HistoryTurn> repositoryHistory(AgentTarget target, String sessionId, String repositoryId)
@@ -217,7 +249,8 @@ public final class AgentClient {
         + "&repositoryId=" + repositoryId))
         .timeout(Duration.ofSeconds(20)).header("Authorization", "Bearer " + target.token())
         .header("Cache-Control", "no-store").GET().build();
-    HttpResponse<byte[]> response = http.send(request, info -> new LimitedBody(1024 * 1024));
+    HttpResponse<byte[]> response = http.send(request, info -> new LimitedBody(1024 * 1024,
+        new IOException("Agentsvaret är för stort")));
     if (response.statusCode() != 200) throw new ApiException(response.statusCode());
     try {
       String json = StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(response.body())).toString();
@@ -249,20 +282,64 @@ public final class AgentClient {
         + URLEncoder.encode(sessionId, StandardCharsets.UTF_8)), sessionId);
   }
 
-  List<ArtifactSummary> artifacts(AgentTarget target, String projectId) throws IOException, InterruptedException {
+  record ArtifactListPage(List<ArtifactSummary> artifacts, String nextCursor, boolean legacy) {}
+
+  static final class LegacyArtifactListException extends IOException {
+    LegacyArtifactListException() {
+      super("Den äldre agentens lista kunde inte läsas; högst 512 artefakter och 128 KiB stöds.");
+    }
+  }
+
+  ArtifactListPage artifacts(AgentTarget target, String projectId, String after)
+      throws IOException, InterruptedException {
     if (!canonicalUuid(projectId)) throw new IllegalArgumentException("Ogiltigt projekt");
-    Map<?, ?> response = artifactRequest(target, "/v1/projects/" + projectId + "/artifacts");
-    if (!(response.get("artifacts") instanceof List<?> list) || list.size() > MAX_ARTIFACTS)
+    if (after != null && !artifactName(after)) throw new IllegalArgumentException("Ogiltig sidmarkör");
+    Map<?, ?> response;
+    try {
+      response = artifactRequest(target, "/v1/projects/" + projectId + "/artifact-pages?limit="
+          + ARTIFACT_PAGE_SIZE + (after == null ? "" : "&after=" + after));
+    } catch (ApiException ex) {
+      if (ex.status() != 404 || after != null) throw ex;
+      return legacyArtifacts(target, projectId);
+    }
+    if (!(response.get("artifacts") instanceof List<?> list) || list.size() > ARTIFACT_PAGE_SIZE
+        || !response.containsKey("next_cursor"))
       throw new IOException("Ogiltig eller för stor artefaktlista");
     List<ArtifactSummary> result = new ArrayList<>();
+    String previous = after;
+    for (Object item : list) {
+      if (!(item instanceof Map<?, ?> entry) || !artifactName(entry.get("name"))
+          || !canonicalUuid(entry.get("revision"))
+          || (previous != null && previous.compareTo((String) entry.get("name")) >= 0))
+        throw new IOException("Ogiltig artefaktlista");
+      previous = (String) entry.get("name");
+      result.add(new ArtifactSummary(previous, (String) entry.get("revision")));
+    }
+    Object cursor = response.get("next_cursor");
+    if (cursor != null && (list.size() != ARTIFACT_PAGE_SIZE || !cursor.equals(previous)))
+      throw new IOException("Ogiltig artefaktlista");
+    return new ArtifactListPage(List.copyOf(result), (String) cursor, false);
+  }
+
+  private ArtifactListPage legacyArtifacts(AgentTarget target, String projectId)
+      throws IOException, InterruptedException {
+    Map<?, ?> response;
+    try {
+      response = artifactRequest(target, "/v1/projects/" + projectId + "/artifacts");
+    } catch (ArtifactResponseTooLargeException | InvalidArtifactResponseException ex) {
+      throw new LegacyArtifactListException();
+    }
+    if (!(response.get("artifacts") instanceof List<?> list) || list.size() > MAX_LEGACY_ARTIFACTS)
+      throw new LegacyArtifactListException();
+    var result = new ArrayList<ArtifactSummary>();
     var names = new HashSet<String>();
     for (Object item : list) {
       if (!(item instanceof Map<?, ?> entry) || !artifactName(entry.get("name"))
           || !canonicalUuid(entry.get("revision")) || !names.add((String) entry.get("name")))
-        throw new IOException("Ogiltig artefaktlista");
+        throw new LegacyArtifactListException();
       result.add(new ArtifactSummary((String) entry.get("name"), (String) entry.get("revision")));
     }
-    return List.copyOf(result);
+    return new ArtifactListPage(List.copyOf(result), null, true);
   }
 
   private static String artifactPath(String projectId, String name) {

@@ -98,6 +98,7 @@ pub(crate) fn lookup(data: &std::path::Path, id: Uuid) -> ProjectLookup {
 
 const MAX_ARTIFACT_TEXT: usize = 4096;
 const MAX_HISTORY_PAGE: usize = 100;
+const MAX_ARTIFACT_PAGE: usize = 100;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -145,6 +146,19 @@ struct HistoryPage {
 struct ArtifactSummary {
     name: String,
     revision: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ArtifactListQuery {
+    after: Option<String>,
+    limit: Option<usize>,
+}
+
+#[derive(Serialize)]
+struct ArtifactListPage {
+    artifacts: Vec<ArtifactSummary>,
+    next_cursor: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -310,6 +324,66 @@ pub async fn list_artifacts(
     };
     match tokio::task::spawn_blocking(move || disk::artifact_list(&data, id)).await {
         Ok(Ok(artifacts)) => response(StatusCode::OK, json!({"artifacts": artifacts})),
+        Ok(Err(ArtifactError::ProjectNotFound)) => {
+            response(StatusCode::NOT_FOUND, json!({"error": "Project not found"}))
+        }
+        Ok(Err(ArtifactError::Corrupt)) => response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error": "Artifact or project data is corrupt"}),
+        ),
+        _ => response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error": "Artifact storage failed"}),
+        ),
+    }
+}
+
+pub async fn list_artifact_page(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    ApiPath(id): ApiPath<String>,
+    query: Result<Query<ArtifactListQuery>, QueryRejection>,
+) -> Response {
+    if !authorized(&headers, &state) {
+        return response(StatusCode::UNAUTHORIZED, json!({"error": "Unauthorized"}));
+    }
+    let Some(id) = canonical_uuid(&id) else {
+        return response(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "Invalid project ID"}),
+        );
+    };
+    let Ok(Query(query)) = query else {
+        return response(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "Invalid artifact page query"}),
+        );
+    };
+    let limit = query.limit.unwrap_or(50);
+    if limit == 0
+        || limit > MAX_ARTIFACT_PAGE
+        || query
+            .after
+            .as_deref()
+            .is_some_and(|s| !valid_artifact_name(s))
+    {
+        return response(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "Invalid artifact page query"}),
+        );
+    }
+    let Some(data) = state.project_data.clone() else {
+        return response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error": "Project storage unavailable"}),
+        );
+    };
+    match tokio::task::spawn_blocking(move || {
+        disk::artifact_page(&data, id, query.after.as_deref(), limit)
+    })
+    .await
+    {
+        Ok(Ok(page)) => response(StatusCode::OK, json!(page)),
         Ok(Err(ArtifactError::ProjectNotFound)) => {
             response(StatusCode::NOT_FOUND, json!({"error": "Project not found"}))
         }
@@ -1852,6 +1926,50 @@ mod disk {
         Ok(artifacts)
     }
 
+    pub(super) fn artifact_page(
+        data: &Path,
+        id: Uuid,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<ArtifactListPage, ArtifactError> {
+        let store = Store::open(data).map_err(|_| ArtifactError::Storage)?;
+        let dir = artifact_dir(data, &store, id)?;
+        let mut names = std::collections::BTreeSet::new();
+        for entry in fs::read_dir(&dir).map_err(|_| ArtifactError::Storage)? {
+            let entry = entry.map_err(|_| ArtifactError::Storage)?;
+            let filename = entry.file_name();
+            let name = artifact_name(filename.to_str().ok_or(ArtifactError::Corrupt)?)
+                .ok_or(ArtifactError::Corrupt)?;
+            if after.is_none_or(|cursor| name.as_str() > cursor) {
+                names.insert(name);
+                if names.len() > limit + 1 {
+                    names.pop_last();
+                }
+            }
+        }
+        let more = names.len() > limit;
+        if more {
+            names.pop_last();
+        }
+        let mut artifacts = Vec::with_capacity(names.len());
+        for name in names {
+            let history = load_history(data, &dir, id, &name)?.ok_or(ArtifactError::Storage)?;
+            artifacts.push(ArtifactSummary {
+                name,
+                revision: current(&history).revision.clone(),
+            });
+        }
+        let next_cursor = if more {
+            artifacts.last().map(|a| a.name.clone())
+        } else {
+            None
+        };
+        Ok(ArtifactListPage {
+            artifacts,
+            next_cursor,
+        })
+    }
+
     fn write_record(
         dir: &Path,
         artifact: Artifact,
@@ -2047,6 +2165,14 @@ mod disk {
         Err(ArtifactError::Storage)
     }
     pub(super) fn artifact_list(_: &Path, _: Uuid) -> Result<Vec<ArtifactSummary>, ArtifactError> {
+        Err(ArtifactError::Storage)
+    }
+    pub(super) fn artifact_page(
+        _: &Path,
+        _: Uuid,
+        _: Option<&str>,
+        _: usize,
+    ) -> Result<ArtifactListPage, ArtifactError> {
         Err(ArtifactError::Storage)
     }
     pub(super) fn artifact_history(

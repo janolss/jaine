@@ -1320,6 +1320,90 @@ async fn artifact_api_is_isolated_bounded_and_fail_closed() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn artifact_pages_cross_old_client_limit() {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use uuid::Uuid;
+
+    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join(format!("artifact-pages-{}", Uuid::new_v4()));
+    fs::create_dir_all(&root).unwrap();
+    let data = root.join("Data");
+    let agent = serve(crate::router_with_project_data(
+        test_config("http://127.0.0.1:1", 5000, false, 1),
+        Some(data.clone()),
+    ))
+    .await;
+    let client = reqwest::Client::new();
+    let projects = format!("{}/v1/projects", agent.url);
+    let project: Value = client
+        .post(&projects)
+        .bearer_auth("test-token")
+        .json(&json!({"name":"Synthetic"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let id = project["id"].as_str().unwrap();
+    let pages = format!("{projects}/{id}/artifact-pages");
+    assert_eq!(
+        client
+            .get(&pages)
+            .bearer_auth("test-token")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    let dir = data.join("workspace").join(id);
+    for i in 0..551 {
+        let name = format!("item{i:04}");
+        let filename = name
+            .as_bytes()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>();
+        let path = dir.join(format!("{filename}.json"));
+        fs::write(&path, serde_json::to_vec(&json!({
+            "version":1,"project_id":id,"name":name,"revision":Uuid::new_v4().to_string(),"text":""
+        })).unwrap()).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let mut after = None;
+    let mut count = 0;
+    loop {
+        let url = match after.as_deref() {
+            Some(cursor) => format!("{pages}?limit=50&after={cursor}"),
+            None => format!("{pages}?limit=50"),
+        };
+        let request = client.get(url).bearer_auth("test-token");
+        let page: Value = request.send().await.unwrap().json().await.unwrap();
+        let items = page["artifacts"].as_array().unwrap();
+        assert!(items.len() <= 50);
+        for item in items {
+            assert!(count < 551);
+            assert_eq!(item["name"], format!("item{count:04}"));
+            count += 1;
+        }
+        let next = page["next_cursor"].as_str().map(str::to_owned);
+        if let Some(cursor) = &next {
+            assert!(after.as_ref().is_none_or(|old| cursor > old));
+        }
+        after = next;
+        if after.is_none() {
+            break;
+        }
+    }
+    assert_eq!(count, 551);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn artifact_list_is_private_consistent_and_fail_closed() {
     use std::fs;
     use std::os::unix::fs::{PermissionsExt, symlink};
@@ -1414,6 +1498,122 @@ async fn artifact_list_is_private_consistent_and_fail_closed() {
         expected.push(json!({"name": name, "revision": artifact["revision"]}));
     }
     expected.sort_unstable_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+    let pages = format!("{projects}/{}/artifact-pages", ids[0]);
+    assert_eq!(
+        client.get(&pages).send().await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        client
+            .get(format!("{projects}/{}/artifact-pages", Uuid::new_v4()))
+            .bearer_auth("test-token")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    for query in [
+        "limit=0",
+        "limit=101",
+        "limit=abc",
+        "after=",
+        "after=../bad",
+        "after=a%2Fb",
+        "after=a&after=b",
+        "unknown=1",
+    ] {
+        assert_eq!(
+            client
+                .get(format!("{pages}?{query}"))
+                .bearer_auth("test-token")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::BAD_REQUEST,
+            "{query}"
+        );
+    }
+    let first = client
+        .get(format!("{pages}?limit=2"))
+        .bearer_auth("test-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(first.headers()[header::CACHE_CONTROL], "no-store");
+    let first: Value = first.json().await.unwrap();
+    assert_eq!(first["artifacts"], json!(&expected[..2]));
+    assert_eq!(first["next_cursor"], expected[1]["name"]);
+    let last: Value = client
+        .get(format!(
+            "{pages}?limit=2&after={}",
+            first["next_cursor"].as_str().unwrap()
+        ))
+        .bearer_auth("test-token")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(last["artifacts"], json!(&expected[2..]));
+    assert_eq!(last["next_cursor"], Value::Null);
+    let empty: Value = client
+        .get(format!("{pages}?after=zzzz"))
+        .bearer_auth("test-token")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(empty, json!({"artifacts": [], "next_cursor": null}));
+
+    // Keyset pages are live: insertions behind the cursor are missed, later ones appear.
+    for name in ["AB", "ZZ"] {
+        assert_eq!(
+            client
+                .put(format!("{list}/{name}"))
+                .bearer_auth("test-token")
+                .json(&json!({"revision":"new","text":"synthetic"}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+    }
+    let changed: Value = client
+        .get(format!("{pages}?limit=100&after=STATE.md"))
+        .bearer_auth("test-token")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let names: Vec<_> = changed["artifacts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["name"].as_str().unwrap())
+        .collect();
+    assert!(!names.contains(&"AB"));
+    assert!(names.contains(&"ZZ"));
+    for name in ["AB", "ZZ"] {
+        let filename = name
+            .as_bytes()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>();
+        fs::remove_file(
+            data.join("workspace")
+                .join(&ids[0])
+                .join(format!("{filename}.json")),
+        )
+        .unwrap();
+    }
     let response = client
         .get(&list)
         .bearer_auth("test-token")
@@ -1463,6 +1663,24 @@ async fn artifact_list_is_private_consistent_and_fail_closed() {
         .await
         .unwrap();
     assert_ne!(updated["revision"], old);
+    let updated_page: Value = client
+        .get(format!("{pages}?after=STATE.md"))
+        .bearer_auth("test-token")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        updated_page["artifacts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["name"] == "state.md")
+            .unwrap()["revision"],
+        updated["revision"]
+    );
     assert_eq!(
         listing["artifacts"]
             .as_array()

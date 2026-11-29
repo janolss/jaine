@@ -83,10 +83,18 @@ final class ArtifactPanelTest {
         });
     List<String> revisions = new ArrayList<>();
     for (int i = 0; i < 50; i++) revisions.add(String.format("00000000-0000-4000-8000-%012d", i));
+    List<String> artifacts = new ArrayList<>();
+    for (int i = 0; i < 50; i++)
+      artifacts.add("{\"name\":\"A" + String.format("%02d", i) + "\",\"revision\":\"" + REV + "\"}");
     AtomicInteger reads = new AtomicInteger(), choices = new AtomicInteger();
+    AtomicInteger legacyStatus = new AtomicInteger(200);
     AtomicReference<AgentClient.Artifact> shown = new AtomicReference<>();
     AtomicReference<String> project = new AtomicReference<>(PROJECT);
     AtomicBoolean changeBinding = new AtomicBoolean();
+    AtomicBoolean changeBetweenPages = new AtomicBoolean();
+    AtomicBoolean legacy = new AtomicBoolean();
+    AtomicBoolean legacyBroken = new AtomicBoolean();
+    AtomicBoolean blockNext = new AtomicBoolean();
     AtomicReference<CountDownLatch> started = new AtomicReference<>(), release = new AtomicReference<>();
     var executor = Executors.newCachedThreadPool();
     HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
@@ -94,6 +102,7 @@ final class ArtifactPanelTest {
     server.createContext("/", e -> {
       try {
         String path = e.getRequestURI().getPath(), response;
+        int status = 200;
         if (!path.equals("/health")) assertEquals("Bearer " + TOKEN, e.getRequestHeaders().getFirst("Authorization"));
         switch (path) {
           case "/health" -> response = "{\"ok\":true}";
@@ -103,10 +112,23 @@ final class ArtifactPanelTest {
               + (project.get() == null ? "null" : "\"" + project.get() + "\"") + "}";
           default -> {
             assertEquals("GET", e.getRequestMethod());
-            if (path.endsWith("/artifacts")) {
-              if (started.get() != null) {
+            if (path.endsWith("/artifact-pages")) {
+              boolean next = e.getRequestURI().getRawQuery().contains("after=");
+              if (started.get() != null && (!blockNext.get() || next)) {
                 started.get().countDown(); assertTrue(release.get().await(5, TimeUnit.SECONDS));
               }
+              response = next
+                  ? "{\"artifacts\":[{\"name\":\"STATE.md\",\"revision\":\"" + revisions.get(0) + "\"}],\"next_cursor\":null}"
+                  : "{\"artifacts\":[" + String.join(",", artifacts) + "],\"next_cursor\":\"A49\"}";
+              if (legacy.get()) status = 404;
+              if (!next && changeBetweenPages.get()) project.set(null);
+            } else if (path.endsWith("/artifacts")) {
+              if (legacyBroken.get()) {
+                e.sendResponseHeaders(200, 100);
+                e.getResponseBody().write("synthetic-private-error".getBytes(StandardCharsets.UTF_8));
+                e.close(); return;
+              }
+              status = legacyStatus.get();
               response = "{\"artifacts\":[{\"name\":\"STATE.md\",\"revision\":\"" + revisions.get(0) + "\"}]}";
             } else if (path.endsWith("/revisions")) {
               response = e.getRequestURI().getRawQuery().contains("before=")
@@ -122,7 +144,7 @@ final class ArtifactPanelTest {
           }
         }
         byte[] bytes = response.getBytes(StandardCharsets.UTF_8);
-        e.sendResponseHeaders(200, bytes.length); e.getResponseBody().write(bytes); e.close();
+        e.sendResponseHeaders(status, bytes.length); e.getResponseBody().write(bytes); e.close();
       } catch (Exception ex) { e.close(); }
     });
     server.start();
@@ -137,8 +159,7 @@ final class ArtifactPanelTest {
               assertTrue(SwingUtilities.isEventDispatchThread());
               assertTrue(message.contains(PROJECT));
               return switch (choices.getAndIncrement()) {
-                case 0 -> options[0];
-                case 1 -> options[options.length - 1];
+                case 0, 2 -> options[options.length - 1];
                 default -> options[0];
               };
             }
@@ -154,20 +175,40 @@ final class ArtifactPanelTest {
       click(panel, "browseArtifacts"); ready(panel);
       assertNotNull(shown.get()); assertEquals(REV, shown.get().revision());
       assertEquals("private synthetic content", shown.get().text());
-      assertEquals(3, choices.get()); assertEquals(1, reads.get());
+      assertEquals(4, choices.get()); assertEquals(1, reads.get());
       assertFalse(((JTextArea) field(panel, "history")).getText().contains("private synthetic content"));
+      legacy.set(true); choices.set(1);
+      click(panel, "browseArtifacts"); awaitText(panel, "Äldre agent: artefaktlistan"); ready(panel);
+      assertEquals(2, reads.get()); assertEquals(REV, shown.get().revision());
+      int previousChoices = choices.get();
+      legacyStatus.set(404);
+      click(panel, "browseArtifacts"); awaitText(panel, "Kunde inte läsa projektartefakter (HTTP 404)"); ready(panel);
+      assertEquals(previousChoices, choices.get()); assertEquals(2, reads.get());
+      legacyStatus.set(200);
+      legacyBroken.set(true);
+      click(panel, "browseArtifacts"); awaitText(panel, "Anslutningen till agenten misslyckades"); ready(panel);
+      assertFalse(((JTextArea) field(panel, "history")).getText().contains("synthetic-private-error"));
+      assertEquals(previousChoices, choices.get()); assertEquals(2, reads.get());
+      legacyBroken.set(false);
+      legacy.set(false);
+      choices.set(0);
+      changeBetweenPages.set(true);
+      click(panel, "browseArtifacts"); awaitText(panel, "Kunde inte läsa projektartefakter"); ready(panel);
+      assertEquals(1, choices.get()); assertEquals(2, reads.get());
+      changeBetweenPages.set(false); project.set(PROJECT);
       changeBinding.set(true);
       click(panel, "browseArtifacts"); awaitText(panel, "Kunde inte läsa projektartefakter"); ready(panel);
-      assertEquals(1, reads.get());
+      assertEquals(2, reads.get());
       changeBinding.set(false);
       project.set(null); click(panel, "browseArtifacts"); awaitText(panel, "ingen projektkoppling"); ready(panel);
       project.set(PROJECT);
-      int previousChoices = choices.get();
+      choices.set(0);
+      blockNext.set(true);
       started.set(new CountDownLatch(1)); release.set(new CountDownLatch(1));
       click(panel, "browseArtifacts"); assertTrue(started.get().await(5, TimeUnit.SECONDS));
       SwingUtilities.invokeAndWait(() -> listener.get().workspaceOpened(null));
       release.get().countDown(); ready(panel);
-      assertEquals(previousChoices, choices.get()); assertEquals(1, reads.get());
+      assertEquals(1, choices.get()); assertEquals(2, reads.get());
     } finally {
       if (release.get() != null) release.get().countDown();
       if (ref.get() != null) SwingUtilities.invokeAndWait(ref.get()::dispose);

@@ -285,7 +285,10 @@ public final class JaineChatPanel extends JPanel {
   private record ProjectUpdate(ProjectRead current, int postStatus, boolean postOk) {}
   private record ArtifactContext(long generation, String sessionId, String repo, long projectVersion,
       AgentClient.AgentTarget target, String projectId) {}
-  private record ArtifactOptions(String projectId, java.util.List<AgentClient.ArtifactSummary> artifacts) {}
+  private enum NextArtifactPage {
+    INSTANCE;
+    @Override public String toString() { return "Visa fler artefakter…"; }
+  }
   private enum OlderPage {
     INSTANCE;
     @Override public String toString() { return "Visa äldre revisioner…"; }
@@ -439,9 +442,20 @@ public final class JaineChatPanel extends JPanel {
       if (!sameArtifactContext(context)) { finishOperation(); return; }
       if (error != null) {
         Throwable cause = error.getCause();
+        if (cause instanceof AgentClient.LegacyArtifactListException) {
+          appendSystem(cause.getMessage()); finishOperation(); return;
+        }
+        if (cause instanceof java.net.http.HttpTimeoutException) {
+          appendSystem("Agenten svarade inte inom tidsgränsen för projektartefakter.");
+          finishOperation(); return;
+        }
+        if (cause instanceof AgentClient.ArtifactTransportException) {
+          appendSystem("Anslutningen till agenten misslyckades vid läsning av projektartefakter.");
+          finishOperation(); return;
+        }
         int status = cause instanceof AgentClient.ApiException api ? api.status() : 0;
         appendSystem("Kunde inte läsa projektartefakter" + apiStatus(status)
-            + ". Kontrollera koppling, agentversion och lagring.");
+            + ". Kontrollera anslutning, koppling, agentversion och lagring.");
         finishOperation(); return;
       }
       success.accept(value);
@@ -462,25 +476,38 @@ public final class JaineChatPanel extends JPanel {
     ArtifactContext context = new ArtifactContext(contextGeneration.get(), sid, repo.id(), version,
         AgentClient.AgentTarget.current(), null);
     setBusyUi(true);
-    artifactOperation(context, () -> {
-      String project = client.artifactProject(context.target(), sid);
-      return new ArtifactOptions(project, project == null ? java.util.List.of()
-          : client.artifacts(context.target(), project));
-    }, options -> {
-      if (options.projectId() == null) {
+    artifactOperation(context, () -> client.artifactProject(context.target(), sid), project -> {
+      if (project == null) {
         appendSystem("Sessionen har ingen projektkoppling."); finishOperation(); return;
       }
-      if (options.artifacts().isEmpty()) {
-        appendSystem("Projektet har inga artefakter."); finishOperation(); return;
-      }
       ArtifactContext selectedContext = new ArtifactContext(context.generation(), sid, repo.id(), version,
-          context.target(), options.projectId());
+          context.target(), project);
+      browseArtifactListPage(selectedContext, null);
+    });
+  }
+
+  private void browseArtifactListPage(ArtifactContext context, String after) {
+    artifactOperation(context, () -> {
+      verifyArtifactProject(context);
+      return client.artifacts(context.target(), context.projectId(), after);
+    }, page -> {
+      if (page.legacy())
+        appendSystem("Äldre agent: artefaktlistan stöder högst 512 namn och 128 KiB.");
+      if (page.artifacts().isEmpty()) {
+        appendSystem(after == null ? "Projektet har inga artefakter." : "Inga fler artefakter.");
+        finishOperation(); return;
+      }
+      java.util.List<Object> choices = new java.util.ArrayList<>(page.artifacts());
+      if (page.nextCursor() != null) choices.add(NextArtifactPage.INSTANCE);
       Object selected = artifactDialog.choose(this,
-          "Projekt " + options.projectId() + "\nVälj artefakt (endast läsning):",
-          options.artifacts().toArray());
-      if (!sameArtifactContext(selectedContext) || !(selected instanceof AgentClient.ArtifactSummary artifact)
-          || !options.artifacts().contains(artifact)) { finishOperation(); return; }
-      browseArtifactPage(selectedContext, artifact.name(), null, new java.util.HashSet<>());
+          "Projekt " + context.projectId() + "\nVälj artefakt (endast läsning):", choices.toArray());
+      if (!sameArtifactContext(context)) { finishOperation(); return; }
+      if (selected == NextArtifactPage.INSTANCE && page.nextCursor() != null) {
+        browseArtifactListPage(context, page.nextCursor()); return;
+      }
+      if (!(selected instanceof AgentClient.ArtifactSummary artifact)
+          || !page.artifacts().contains(artifact)) { finishOperation(); return; }
+      browseArtifactPage(context, artifact.name(), null, new java.util.HashSet<>());
     });
   }
 
