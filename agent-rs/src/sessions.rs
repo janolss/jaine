@@ -584,6 +584,7 @@ mod tests {
 mod persistence_tests {
     use super::*;
     use std::fs;
+    use std::os::fd::AsRawFd;
     use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
     use std::path::PathBuf;
     use std::process::Command;
@@ -673,7 +674,10 @@ mod persistence_tests {
                 for worker in workers {
                     worker.join().unwrap();
                 }
-                assert!(crate::session_disk::Disk::open(&data).is_err());
+                assert_eq!(
+                    crate::session_disk::Disk::open(&data).err().as_deref(),
+                    Some("session store is already in use or cannot be locked")
+                );
             }
             "read" => {
                 assert_eq!(
@@ -860,10 +864,106 @@ mod persistence_tests {
             disk.save(&HashMap::from([("session".into(), record)]))
                 .unwrap();
             drop(disk);
-            assert!(crate::session_disk::Disk::open(&data).is_err());
+            assert_eq!(
+                crate::session_disk::Disk::open(&data).err().as_deref(),
+                Some("invalid session data")
+            );
             fs::remove_file(data.join("sessions/sessions.json")).unwrap();
         }
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn lock_release_is_not_delayed_by_a_forked_child() {
+        const CHILD: &str = "JAINE_TEST_FORKED_LOCK";
+        if std::env::var_os(CHILD).is_none() {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "sessions::persistence_tests::lock_release_is_not_delayed_by_a_forked_child",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "isolated test failed: {}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let root = root();
+        let data = root.join("Data");
+        let (disk, _) = crate::session_disk::Disk::open(&data).unwrap();
+        let fork_holding_descriptors = || {
+            let mut fds = [-1; 2];
+            assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+            let pid = unsafe { libc::fork() };
+            assert!(pid >= 0);
+            if pid == 0 {
+                unsafe {
+                    libc::close(fds[1]);
+                    let mut byte = 0u8;
+                    libc::read(fds[0], (&mut byte as *mut u8).cast(), 1);
+                    libc::execl(
+                        c"/usr/bin/true".as_ptr(),
+                        c"true".as_ptr(),
+                        std::ptr::null::<libc::c_char>(),
+                    );
+                    libc::_exit(127);
+                }
+            }
+            unsafe { libc::close(fds[0]) };
+            (pid, fds[1])
+        };
+        disk.save(&HashMap::new()).unwrap();
+        let (pid, release) = fork_holding_descriptors();
+        let conflict = crate::session_disk::Disk::open(&data).err();
+        drop(disk);
+        let reopened = crate::session_disk::Disk::open(&data);
+        let error = reopened.as_ref().err().cloned();
+        drop(reopened);
+        unsafe { libc::close(release) };
+        let mut status = 0;
+        let waited = unsafe { libc::waitpid(pid, &mut status, 0) };
+
+        assert_eq!(
+            conflict.as_deref(),
+            Some("session store is already in use or cannot be locked")
+        );
+        assert!(error.is_none(), "released lock remained held: {error:?}");
+        assert_eq!(waited, pid);
+        assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0);
+
+        fs::write(data.join("sessions/sessions.json"), b"{broken").unwrap();
+        let mut child = None;
+        let invalid = crate::session_disk::Disk::open_with_lock_hook(&data, |lock| {
+            let flags = unsafe { libc::fcntl(lock.as_raw_fd(), libc::F_GETFD) };
+            assert!(flags >= 0 && flags & libc::FD_CLOEXEC != 0);
+            child = Some(fork_holding_descriptors());
+        })
+        .err();
+        let (pid, release) = child.unwrap();
+        let invalid_again = crate::session_disk::Disk::open(&data).err();
+        fs::remove_file(data.join("sessions/sessions.json")).unwrap();
+        let recovered = crate::session_disk::Disk::open(&data);
+        let recovery_error = recovered.as_ref().err().cloned();
+        drop(recovered);
+        unsafe { libc::close(release) };
+        let mut status = 0;
+        let waited = unsafe { libc::waitpid(pid, &mut status, 0) };
+        fs::remove_dir_all(root).unwrap();
+        assert_eq!(invalid.as_deref(), Some("invalid session data"));
+        assert_eq!(invalid_again.as_deref(), Some("invalid session data"));
+        assert!(
+            recovery_error.is_none(),
+            "error path retained lock: {recovery_error:?}"
+        );
+        assert_eq!(waited, pid);
+        assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0);
     }
 
     #[test]

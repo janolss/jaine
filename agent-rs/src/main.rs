@@ -589,6 +589,14 @@ fn router_with_project_data(
             "/v1/projects/{id}/artifacts/{name}",
             get(projects::get_artifact).put(projects::put_artifact),
         )
+        .route(
+            "/v1/projects/{id}/artifacts/{name}/revisions",
+            get(projects::list_artifact_history),
+        )
+        .route(
+            "/v1/projects/{id}/artifacts/{name}/revisions/{revision}",
+            get(projects::get_artifact_revision),
+        )
         .layer(DefaultBodyLimit::max(32 * 1024))
         .layer(CorsLayer::permissive())
         .layer(axum::middleware::from_fn(session_project_no_store))
