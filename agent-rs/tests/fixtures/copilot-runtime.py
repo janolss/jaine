@@ -59,6 +59,21 @@ while True:
             send({"jsonrpc": "2.0", "id": request["id"], "error": {"code": -32000, "message": "synthetic-secret-error"}})
             continue
         content = "fixture-pat-a" if params["prompt"] == "fixture-reflect-token" else "synthetic answer"
+        if params["prompt"].startswith("synthetic-host-loop:"):
+            envelope = json.loads(params["prompt"].removeprefix("synthetic-host-loop:"))
+            messages = envelope["messages"]
+            user = next(m["content"] for m in messages if m["role"] == "user")
+            if any(m["role"] == "tool" for m in messages):
+                content = json.dumps({"role": "assistant", "content": "synthetic final answer"})
+            elif user == "synthetic malformed":
+                content = "not json"
+            else:
+                tool = ("delete_model" if user == "synthetic forbidden" else
+                        "find_models" if user == "synthetic foreign repo" else "list_repositories")
+                arguments = {"repositoryId": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"} if user == "synthetic foreign repo" else {}
+                content = json.dumps({"role": "assistant", "content": "", "tool_calls": [
+                    {"function": {"name": tool, "arguments": arguments}}
+                ]})
         result = {"aborted": False, "messageId": "u1", "response": {
             "id": "answer", "timestamp": "2026-01-01T00:00:00Z",
             "type": "assistant.message", "data": {"messageId": "a1", "originatingMessageId": "u1", "content": content}

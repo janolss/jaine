@@ -5,6 +5,9 @@ use std::os::unix::fs::DirBuilderExt;
 #[path = "../tests/fixtures/copilot_byok_inherited.rs"]
 mod byok_inherited;
 
+#[path = "../tests/fixtures/copilot_host_loop_probe.rs"]
+mod host_loop_probe;
+
 fn fixture() -> Config {
     let state = std::env::current_dir()
         .unwrap()
