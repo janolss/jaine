@@ -476,7 +476,7 @@ async fn provider_double_runs_tool_cycle_under_jaine_policy() {
     assert_eq!(state.tools[0]["name"], "search_documents");
     drop(state);
     drop(requests);
-    crate::sessions::clear_session(session);
+    crate::sessions::clear_session(session).unwrap();
 }
 
 #[tokio::test]
@@ -547,7 +547,7 @@ async fn source_role_uses_selected_symbol_and_renders_evidence() {
     );
     assert_eq!(state.tools[1]["arguments"]["maxModels"], 200);
     drop(state);
-    crate::sessions::clear_session("source-role");
+    crate::sessions::clear_session("source-role").unwrap();
 }
 
 #[tokio::test]
@@ -585,7 +585,7 @@ async fn source_role_accepts_older_usage_results_and_reports_unknown_scope() {
     assert!(reply.contains("Antal genomsökta modeller: okänt"));
     assert!(reply.contains("Sökningens omfattning är okänd"));
     assert!(reply.contains("Källa: 2c8"));
-    crate::sessions::clear_session("source-role-legacy");
+    crate::sessions::clear_session("source-role-legacy").unwrap();
 }
 
 #[tokio::test]
@@ -624,7 +624,7 @@ async fn source_role_rejects_invalid_usage_scope_fields() {
         .await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert!(result["error"].as_str().unwrap().contains("ogiltig"));
-        crate::sessions::clear_session(session);
+        crate::sessions::clear_session(session).unwrap();
     }
 }
 
@@ -687,7 +687,7 @@ async fn source_process_uses_selected_model_and_renders_evidence() {
         "33333333-3333-3333-3333-333333333333"
     );
     drop(state);
-    crate::sessions::clear_session("source-process");
+    crate::sessions::clear_session("source-process").unwrap();
 }
 
 #[tokio::test]
@@ -764,7 +764,7 @@ async fn source_model_list_and_role_followup_use_model_context() {
         roles["toolsUsed"],
         json!(["describe_process", "get_roles_and_responsibilities"])
     );
-    crate::sessions::clear_session(session);
+    crate::sessions::clear_session(session).unwrap();
 }
 
 #[tokio::test]
@@ -827,7 +827,7 @@ async fn source_roles_in_named_model_does_not_search_model_name_as_role() {
             .iter()
             .all(|tool| tool["name"] != "search_symbols")
     );
-    crate::sessions::clear_session(session);
+    crate::sessions::clear_session(session).unwrap();
 }
 
 #[tokio::test]
@@ -875,7 +875,7 @@ async fn source_model_list_with_multiple_matches_does_not_choose_for_followup() 
     assert!(roles["reply"].as_str().unwrap().contains("Ange namnet"));
     assert_eq!(roles["toolsUsed"], json!([]));
     assert_eq!(state.lock().unwrap().tools.len(), 1);
-    crate::sessions::clear_session(session);
+    crate::sessions::clear_session(session).unwrap();
 }
 
 #[tokio::test]
@@ -951,7 +951,7 @@ async fn source_named_role_in_model_uses_exact_model_underlay() {
         if session == "role-in-model-absent" {
             assert!(result["reply"].as_str().unwrap().contains("annan version"));
         }
-        crate::sessions::clear_session(session);
+        crate::sessions::clear_session(session).unwrap();
     }
 }
 
@@ -999,7 +999,7 @@ async fn source_named_role_in_model_rejects_unsafe_planner_selection() {
                 .contains("identifiera både rollen och modellen säkert")
         );
         assert_eq!(result["toolsUsed"], json!([]));
-        crate::sessions::clear_session(session);
+        crate::sessions::clear_session(session).unwrap();
     }
 }
 
@@ -1040,7 +1040,7 @@ async fn source_mode_rejects_free_text_and_query_not_in_question() {
             state.tools
         );
         drop(state);
-        crate::sessions::clear_session(session);
+        crate::sessions::clear_session(session).unwrap();
     }
 }
 
@@ -1089,7 +1089,7 @@ async fn source_role_empty_ambiguous_and_tool_errors_do_not_invent_facts() {
             state.tools
         );
         drop(state);
-        crate::sessions::clear_session(session);
+        crate::sessions::clear_session(session).unwrap();
     }
 }
 
@@ -1131,7 +1131,7 @@ async fn source_process_empty_and_ambiguous_do_not_describe_a_model() {
         assert_eq!(state.chats.len(), 1);
         assert!(state.tools.iter().all(|t| t["name"] != "describe_process"));
         drop(state);
-        crate::sessions::clear_session(session);
+        crate::sessions::clear_session(session).unwrap();
     }
 }
 
@@ -1200,7 +1200,7 @@ async fn source_mode_rejects_truncated_or_mismatched_results() {
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(result["reply"], "");
         assert!(result["error"].as_str().is_some_and(|s| !s.is_empty()));
-        crate::sessions::clear_session(session);
+        crate::sessions::clear_session(session).unwrap();
     }
 }
 
@@ -1266,7 +1266,7 @@ async fn source_process_repo_switch_uses_current_context() {
             .all(|t| t["arguments"]["repositoryId"] == OTHER_REPO)
     );
     drop(state);
-    crate::sessions::clear_session("source-switch");
+    crate::sessions::clear_session("source-switch").unwrap();
 }
 
 #[tokio::test]
@@ -1344,7 +1344,7 @@ async fn source_followup_refetches_and_cannot_reuse_source_after_repo_switch() {
             .all(|t| t["arguments"]["repositoryId"] == REPO_ID)
     );
     drop(state);
-    crate::sessions::clear_session("source-followup");
+    crate::sessions::clear_session("source-followup").unwrap();
 }
 
 #[tokio::test]
@@ -1435,7 +1435,7 @@ async fn source_role_followup_finds_unique_process_and_uses_its_raci() {
     let state = state.lock().unwrap();
     assert_eq!(state.tools.last().unwrap()["name"], "find_symbol_usage");
     drop(state);
-    crate::sessions::clear_session(session);
+    crate::sessions::clear_session(session).unwrap();
 }
 
 #[tokio::test]
@@ -1486,7 +1486,7 @@ async fn source_person_reference_requires_a_role_in_current_repo() {
             .iter()
             .all(|tool| tool["name"] != "find_models")
     );
-    crate::sessions::clear_session(session);
+    crate::sessions::clear_session(session).unwrap();
 }
 
 #[tokio::test]
@@ -1551,7 +1551,7 @@ async fn source_role_process_reports_unidentified_responsibility_links() {
     let reply = result["reply"].as_str().unwrap();
     assert!(reply.contains("saknar giltigt symbol-id"));
     assert!(!reply.contains("- Kontrollera"));
-    crate::sessions::clear_session(session);
+    crate::sessions::clear_session(session).unwrap();
 }
 
 #[tokio::test]
@@ -1646,7 +1646,7 @@ async fn source_role_process_keeps_role_while_user_disambiguates() {
             .unwrap()
             .contains("Generell beskrivning")
     );
-    crate::sessions::clear_session(session);
+    crate::sessions::clear_session(session).unwrap();
 }
 
 #[tokio::test]
@@ -1717,7 +1717,7 @@ async fn chat_runs_tools_and_preserves_session_history() {
     assert_eq!(state.chats[2]["messages"][2]["content"], "Dokument A");
     assert_eq!(state.chats[2]["messages"][3]["content"], "Berätta mer");
     drop(state);
-    crate::sessions::clear_session("integration-test");
+    crate::sessions::clear_session("integration-test").unwrap();
 }
 
 #[tokio::test]
@@ -1751,7 +1751,7 @@ async fn write_blocked_hint_is_sent_to_ollama() {
     );
     assert_eq!(tool_result["repositoryIdUsed"], REPO_ID);
     drop(state);
-    crate::sessions::clear_session("write-blocked-test");
+    crate::sessions::clear_session("write-blocked-test").unwrap();
 }
 
 #[tokio::test]
@@ -1777,7 +1777,7 @@ async fn review_tool_result_is_forwarded_to_ollama() {
     );
     assert_eq!(state.chats[1]["messages"][3]["content"], "Metodfel");
     drop(state);
-    crate::sessions::clear_session("review-test");
+    crate::sessions::clear_session("review-test").unwrap();
 }
 
 #[tokio::test]
@@ -1807,7 +1807,7 @@ async fn unknown_tool_is_reported_and_round_limit_returns_503() {
     assert_eq!(tool_result["error"], "Unknown tool: list_documents");
     assert!(state.tools.is_empty());
     drop(state);
-    crate::sessions::clear_session("round-limit-test");
+    crate::sessions::clear_session("round-limit-test").unwrap();
 }
 
 #[tokio::test]
@@ -1848,7 +1848,7 @@ async fn missing_model_and_invalid_tool_arguments_return_503() {
             .contains("Ogiltiga argument")
     );
     assert!(state.lock().unwrap().tools.is_empty());
-    crate::sessions::clear_session("invalid-arguments-test");
+    crate::sessions::clear_session("invalid-arguments-test").unwrap();
 }
 
 #[tokio::test]
@@ -1889,7 +1889,7 @@ async fn empty_assistant_reply_returns_503() {
     let (status, result) = send(&reqwest::Client::new(), &agent, body).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert!(result["error"].as_str().unwrap().contains("tomt svar"));
-    crate::sessions::clear_session("empty-reply-test");
+    crate::sessions::clear_session("empty-reply-test").unwrap();
 }
 
 #[tokio::test]
