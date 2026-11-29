@@ -26,6 +26,10 @@ import se.conciliate.extensions.store.event.MTRepositoryStateListener;
 final class ProjectCreationTest {
   private static final String ID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
   private static final String CAPABILITIES = "{\"version\":1,\"projectCreation\":{\"idempotencyKey\":true}}";
+  private static final String EXTENDED_CAPABILITIES =
+      "{\"version\":1,\"projectCreation\":{\"idempotencyKey\":true},"
+          + "\"providers\":{\"copilotChatOnly\":{\"experimental\":true,\"enabled\":true,"
+          + "\"serverTokenConfigured\":false,\"verification\":\"not_checked\"}}}";
 
   private static Object field(Object o, String name) throws Exception {
     Field f = o.getClass().getDeclaredField(name);
@@ -99,7 +103,7 @@ final class ProjectCreationTest {
           assertEquals("GET", e.getRequestMethod());
           assertEquals("Bearer synthetic-token", e.getRequestHeaders().getFirst("Authorization"));
           checks.incrementAndGet();
-          byte[] bytes = CAPABILITIES.getBytes(StandardCharsets.UTF_8);
+          byte[] bytes = EXTENDED_CAPABILITIES.getBytes(StandardCharsets.UTF_8);
           e.sendResponseHeaders(200, bytes.length); e.getResponseBody().write(bytes); e.close(); return;
         }
         if (!e.getRequestURI().getPath().equals("/v1/projects")

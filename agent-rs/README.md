@@ -249,7 +249,7 @@ Alla klienter med samma agenttoken kan lista projekten; detta är inte
 fleranvändarisolering.
 
 Autentiserat `GET /v1/capabilities` returnerar `200`, `Cache-Control: no-store` och
-`{"version":1,"projectCreation":{"idempotencyKey":true}}`. Svaret annonserar API-stöd,
+bland annat `{"version":1,"projectCreation":{"idempotencyKey":true}}`. Svaret annonserar API-stöd,
 inte att lagringen är tillgänglig eller identisk med en tidigare agentinstans;
 på andra plattformar än Unix är värdet `false`.
 Utan giltig bearer-token returneras `401`. Klienter som behöver säker återupprepning
@@ -1033,6 +1033,16 @@ isolering och resursgränser utan att nätverksförbudet kringgås.
   inte. Anslutningsfel ger fortfarande HTTP 200 med status i svaret; fel token ger 401.
   Översikten gäller hela agentprocessen, inte en session. Copilot och streaming finns
   inte genom detta API.
+- `GET /v1/capabilities` har separat `providers.copilotChatOnly` för den experimentella
+  Copilot-textchatten, utan ytterligare poster i `/v1/providers` eller påverkan på äldre
+  modellväljare. `enabled` visar om konfigurationen aktiverades vid agentstart;
+  `serverTokenConfigured` är enbart en boolean för förekomst av server-token och är
+  `null` när Copilot inte är aktiverat. `experimental` är `true` och `verification`
+  är `not_checked`: inget konto, modellåtkomst, runtime i nuläget eller GitHub-anslutning
+  kontrolleras av detta anrop. Ingen modell, sökväg, token eller PAT returneras.
+  Aktiverad men ogiltig konfiguration hindrar agentens start; den visas inte som
+  avstängd. Webben har en uttrycklig knapp för att läsa status; ett gammalt eller
+  ogiltigt svar visas som okänt och leder inte till providerbyte eller fallback.
 - `POST /v1/copilot/sessions` (Bearer `AGENT_TOKEN`) med `{"repositoryId":"uuid","model":"modellnamn"}` skapar
   en ny separat Copilot-session och returnerar 201 samt `sessionId`, `provider` och `model`.
   Den kan inte byta provider och samtidiga chattar i den avvisas. Den vanliga `/v1/chat`

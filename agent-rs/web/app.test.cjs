@@ -27,7 +27,7 @@ function setup(fetch) {
     ["token", "repository", "message", "chat-form", "send", "conversation", "status", "new-session",
       "load-models", "models", "select-model", "current-model", "model-status", "new-copilot", "copilot-model", "copilot-auth", "copilot-pat", "clear-copilot",
       "stop-modelm8", "stop-modelm8-status", "modelm8-key", "start-modelm8-key", "start-modelm8-key-status",
-      "review-model-id", "review-model", "review-status", "review-result"]
+      "review-model-id", "review-model", "review-status", "review-result", "load-copilot-status", "copilot-status"]
       .concat(["load-sessions", "sessions", "more-sessions", "view-history", "history-status", "history", "history-id"])
       .concat(["load-projects", "projects", "more-projects", "select-project", "current-project", "project-status"])
       .concat(["project-name", "create-project", "abandon-project", "creation-status"])
@@ -277,6 +277,172 @@ function jsonResponse(body) {
     },
   };
 }
+
+test("Copilot status reports local configuration without claiming verification", async () => {
+  for (const [enabled, serverToken, expected] of [
+    [false, null, /inte aktiverat/],
+    [true, false, /Server-token är inte konfigurerad/],
+    [true, true, /Server-token är konfigurerad/],
+  ]) {
+    const calls = [];
+    const {elements} = setup(async (url, options) => {
+      calls.push({url, options});
+      return jsonResponse({version: 1, providers: {copilotChatOnly: {
+        experimental: true, enabled, serverTokenConfigured: serverToken, verification: "not_checked",
+        ignored: "synthetic-secret",
+      }}});
+    });
+    elements.token.emit("input");
+    await elements["load-copilot-status"].emit("click");
+    assert.deepEqual(calls.map(call => call.url), ["/v1/capabilities"]);
+    assert.equal(calls[0].options.cache, "no-store");
+    assert.equal(calls[0].options.headers["X-JAIne-Copilot-PAT"], undefined);
+    assert.match(elements["copilot-status"].textContent, expected);
+    assert.match(elements["copilot-status"].textContent, /GitHub-anslutning, konto och modellåtkomst har inte kontrollerats/);
+    assert.doesNotMatch(elements["copilot-status"].textContent, /synthetic-secret/);
+  }
+});
+
+test("missing, malformed and failed Copilot status stay unknown", async () => {
+  for (const capability of [
+    undefined,
+    {experimental: true, enabled: true, serverTokenConfigured: "true", verification: "not_checked"},
+    {experimental: true, enabled: false, serverTokenConfigured: false, verification: "not_checked"},
+    {experimental: true, enabled: true, serverTokenConfigured: true, verification: "verified"},
+    "fail",
+  ]) {
+    const calls = [];
+    const {elements} = setup(async (url, options) => {
+      calls.push({url, options});
+      if (capability === "fail") throw new Error("synthetic-secret-error");
+      return jsonResponse({version: 1, providers: {copilotChatOnly: capability}});
+    });
+    await elements["load-copilot-status"].emit("click");
+    assert.equal(calls.length, 1);
+    assert.match(elements["copilot-status"].textContent, /status är okänd/);
+    assert.doesNotMatch(elements["copilot-status"].textContent, /synthetic-secret-error/);
+  }
+});
+
+test("Copilot status times out and releases controls even during response reading", async () => {
+  for (const phase of ["fetch", "body", "late-response"]) {
+    let timer;
+    let cleared = 0;
+    let signal;
+    let finish;
+    let calls = 0;
+    const result = () => jsonResponse({version: 1, providers: {copilotChatOnly: {
+      experimental: true, enabled: true, serverTokenConfigured: false, verification: "not_checked",
+    }}});
+    const {elements, context} = setup((_url, options) => {
+      calls++;
+      if (calls > 1) return Promise.resolve(result());
+      signal = options.signal;
+      const hanging = () => new Promise((resolve, reject) => {
+        finish = () => resolve(result());
+        if (phase !== "late-response") signal.addEventListener("abort", () => reject(new Error("aborted")));
+      });
+      if (phase !== "body") return hanging();
+      return Promise.resolve({
+        ok: true,
+        body: {getReader: () => ({read: hanging, releaseLock() {}})},
+      });
+    });
+    context.setTimeout = (callback, delay) => {
+      assert.equal(delay, 20000);
+      timer = callback;
+      return 123;
+    };
+    context.clearTimeout = id => { assert.equal(id, 123); cleared++; };
+    elements.token.emit("input");
+    const request = elements["load-copilot-status"].emit("click");
+    while (!finish) await new Promise(resolve => setImmediate(resolve));
+    assert.equal(elements["load-copilot-status"].disabled, true);
+    assert.equal(elements["send"].disabled, true);
+    timer();
+    assert.equal(signal.aborted, true);
+    if (phase === "late-response") finish();
+    await request;
+    assert.match(elements["copilot-status"].textContent, /status är okänd/);
+    assert.equal(elements["load-copilot-status"].disabled, false);
+    assert.equal(elements["send"].disabled, false);
+    assert.equal(cleared, 1);
+    await elements["load-copilot-status"].emit("click");
+    assert.match(elements["copilot-status"].textContent, /aktiverades/);
+    assert.equal(cleared, 2);
+  }
+});
+
+test("stale Copilot status cannot cross a token or repository change", async () => {
+  for (const field of ["token", "repository"]) {
+    let resolve;
+    let signal;
+    const {elements} = setup((_url, options) => {
+      signal = options.signal;
+      return new Promise(r => { resolve = r; });
+    });
+    const request = elements["load-copilot-status"].emit("click");
+    elements[field].value = field === "token" ? "another-secret" : randomUUID();
+    elements[field].emit("input");
+    assert.equal(signal.aborted, true);
+    resolve(jsonResponse({version: 1, providers: {copilotChatOnly: {
+      experimental: true, enabled: true, serverTokenConfigured: true, verification: "not_checked",
+    }}}));
+    await request;
+    assert.match(elements["copilot-status"].textContent, /inte kontrollerats/);
+    assert.doesNotMatch(elements["copilot-status"].textContent, /aktiverades/);
+  }
+});
+
+test("stale Copilot status cleanup does not unblock a newer request", async () => {
+  const replies = [];
+  const cleared = [];
+  let nextTimer = 0;
+  const {elements, context} = setup(() => new Promise(resolve => replies.push(resolve)));
+  context.setTimeout = () => ++nextTimer;
+  context.clearTimeout = id => cleared.push(id);
+  elements.token.emit("input");
+  const oldRequest = elements["load-copilot-status"].emit("click");
+  elements.token.value = "another-secret";
+  elements.token.emit("input");
+  const newRequest = elements["load-copilot-status"].emit("click");
+  replies[0](jsonResponse({version: 1}));
+  await oldRequest;
+  assert.equal(elements["load-copilot-status"].disabled, true);
+  assert.deepEqual(cleared, [1]);
+  replies[1](jsonResponse({version: 1, providers: {copilotChatOnly: {
+    experimental: true, enabled: false, serverTokenConfigured: null, verification: "not_checked",
+  }}}));
+  await newRequest;
+  assert.equal(elements["load-copilot-status"].disabled, false);
+  assert.match(elements["copilot-status"].textContent, /inte aktiverat/);
+  assert.deepEqual(cleared, [1, 2]);
+});
+
+test("Copilot status never sends PAT or changes the active PAT session", async () => {
+  const calls = [];
+  const id = randomUUID();
+  const {elements} = setup(async (url, options) => {
+    calls.push({url, options});
+    if (url === "/v1/copilot/sessions") return jsonResponse({
+      sessionId: id, provider: "copilot-chat-only", model: "synthetic",
+    });
+    if (url === "/v1/capabilities") return jsonResponse({version: 1, providers: {copilotChatOnly: {
+      experimental: true, enabled: true, serverTokenConfigured: false, verification: "not_checked",
+    }}});
+    return jsonResponse({sessionId: id, reply: "synthetic"});
+  });
+  elements["copilot-auth"].value = "pat";
+  elements["copilot-pat"].value = "fixture-pat-a";
+  await elements["new-copilot"].emit("click");
+  await elements["load-copilot-status"].emit("click");
+  elements.message.value = "synthetic prompt";
+  await elements["chat-form"].emit("submit");
+  assert.equal(calls[1].url, "/v1/capabilities");
+  assert.equal(calls[1].options.headers["X-JAIne-Copilot-PAT"], undefined);
+  assert.equal(calls[2].options.headers["X-JAIne-Copilot-PAT"], "fixture-pat-a");
+  assert.equal(JSON.parse(calls[2].options.body).sessionId, id);
+});
 
 test("explicit model review uses the exact session, repository and model without Copilot", async () => {
   const calls = [];

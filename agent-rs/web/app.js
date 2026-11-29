@@ -16,6 +16,8 @@
   const newSession = document.getElementById("new-session");
   const newCopilot = document.getElementById("new-copilot");
   const copilotModel = document.getElementById("copilot-model");
+  const loadCopilotStatus = document.getElementById("load-copilot-status");
+  const copilotStatus = document.getElementById("copilot-status");
   const copilotAuth = document.getElementById("copilot-auth");
   const copilotPat = document.getElementById("copilot-pat");
   const clearCopilot = document.getElementById("clear-copilot");
@@ -100,6 +102,7 @@
     startModelm8Key.disabled = Boolean(pending) || !token.value;
     modelm8Key.disabled = Boolean(pending);
     send.disabled = Boolean(pending) || (copilotPatSession && sessionPat === null);
+    loadCopilotStatus.disabled = Boolean(pending) || !token.value;
     newCopilot.disabled = Boolean(pending);
     clearCopilot.disabled = Boolean(pending) || !copilot || !sessionReady;
     loadModels.disabled = Boolean(pending) || !sessionReady || copilot;
@@ -164,6 +167,7 @@
     sessionPat = null;
     copilotPatSession = false;
     copilotPat.value = "";
+    copilotStatus.textContent = "Copilot-konfigurationen har inte kontrollerats.";
     availableModels = new Set();
     models.replaceChildren();
     currentModel.textContent = "Aktuell modell: okänd";
@@ -315,6 +319,45 @@
   token.addEventListener("input", reset);
   repository.addEventListener("input", reset);
   newSession.addEventListener("click", reset);
+  loadCopilotStatus.addEventListener("click", async () => {
+    if (pending) return;
+    if (location.protocol !== "http:" || location.hostname !== "127.0.0.1" || !token.value) {
+      copilotStatus.textContent = "Ange agenttoken och öppna JAIne via http://127.0.0.1.";
+      return;
+    }
+    const current = generation;
+    const controller = new AbortController();
+    pending = controller;
+    copilotStatus.textContent = "Kontrollerar agentens lokala konfiguration …";
+    controls();
+    const timer = setTimeout(() => controller.abort(), 20000);
+    try {
+      const response = await api("/v1/capabilities", { signal: controller.signal });
+      if (!response.ok) throw new Error("unavailable");
+      const result = await readJson(response, 16384);
+      if (current !== generation) return;
+      if (controller.signal.aborted) throw new Error("aborted");
+      const capability = result?.providers?.copilotChatOnly;
+      if (result?.version !== 1 || capability?.experimental !== true ||
+          capability.verification !== "not_checked" ||
+          typeof capability.enabled !== "boolean" ||
+          (capability.enabled ? typeof capability.serverTokenConfigured !== "boolean" :
+            capability.serverTokenConfigured !== null)) throw new Error("invalid capability");
+      const configured = capability.enabled
+        ? `Experimentellt Copilot-läge aktiverades vid agentstart. Server-token är ${capability.serverTokenConfigured ? "konfigurerad" : "inte konfigurerad"}; egen PAT kan väljas separat.`
+        : "Experimentellt Copilot-läge är inte aktiverat.";
+      copilotStatus.textContent = `${configured} GitHub-anslutning, konto och modellåtkomst har inte kontrollerats. Runtime kan ha ändrats efter agentstart.`;
+    } catch {
+      controller.abort();
+      if (current === generation) copilotStatus.textContent = "Copilot-konfigurationen kunde inte kontrolleras; status är okänd.";
+    } finally {
+      clearTimeout(timer);
+      if (current === generation && pending === controller) {
+        pending = null;
+        controls();
+      }
+    }
+  });
   reviewModelId.addEventListener("input", () => {
     reviewSelection += 1;
     if (reviewController) reviewController.abort();
