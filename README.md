@@ -124,6 +124,28 @@ fleranvändarisolering: alla med token kan läsa källor i andra projekt.
 Funktionen och storleksgränserna är endast testade syntetiskt; ingen verklig
 2c8, agentlagring eller LLM används i testerna.
 
+Med **Välj källa för nästa tur** väljs en listad källa i sessionens kopplade
+projekt och en separat varning måste bekräftas. Knappen kan därefter rensa
+valet. Vid sändning förbrukas valet även vid fel; inget val innebär oförändrad
+chatt. Källturen är en separat verktygsfri Ollama-tur även i det källstyrda
+standardläget: svaret är inte verifierat mot modelM8. Ollama måste vara
+aktiverat, och Copilot-sessioner avvisas av agenten. Lagringen läser hela
+källan (högst 1 MiB); högst 16 KiB läggs till i modellbegäran. Endast detta
+tillägg gäller en tur: assistentens svar kan återge källan och sparas i
+historiken. Det kan ingå i senare modellkontext och påverka senare
+verktygsförfrågningar.
+
+Pluginet skickar bara projekt- och käll-ID och kontrollerar agentens
+`selectedProjectSourceChat`-kapabilitet och projektkopplingen före sändning;
+äldre agenter utan kapabiliteten får ingen källtursbegäran och ingen fallback
+görs. Repo, session, projektgeneration, adress och token kontrolleras; vid
+ändrad kontext skickas inte meddelandet eller kastas det försenade svaret.
+Kontroller och nätverksanrop är inte atomiska: en redan skickad begäran kan
+slutföras och agenten eller lagringen kan bytas efter kontrollen även med samma
+adress och token. Kontrollera agentversion och lagring innan användning. Delad
+token ger ingen fleranvändarisolering. Funktionen är endast syntetiskt testad,
+inte i Modeling Tool eller mot verkliga källor.
+
 **Importera källa** läser endast en vanlig lokal fil, högst 1 MiB, med strikt
 UTF-8-avkodning; användaren måste bekräfta innehållsbyteantal och projekt före
 överföringen. Storlek, filidentitet och ändringstid jämförs före och efter

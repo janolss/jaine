@@ -330,6 +330,10 @@ Utan giltig bearer-token returneras `401`. Klienter som behöver säker återupp
 ska kontrollera kapabiliteten före varje POST och avstå om svaret saknas eller är okänt.
 Kontrollen och POST är separata anrop: användaren måste säkerställa att båda når en
 kompatibel agent och samma intakta projektlagring, även vid omstart eller proxybyte.
+`selectedProjectSourceChat: true` annonserar stöd för det separata verktygsfria
+källvalet i `/v1/chat`, inte att Ollama eller projektlagringen är tillgänglig.
+Klienter ska kontrollera stödet före varje sådan tur och inte falla tillbaka till
+vanlig chatt om det saknas; kontroll och chattanrop är inte atomiska.
 
 För säker återupprepning kan klienten skicka en enda `Idempotency-Key`-header.
 Välj en unik, slumpmässig nyckel per avsiktligt nytt projekt och spara den före

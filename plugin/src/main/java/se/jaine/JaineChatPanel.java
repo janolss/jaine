@@ -35,6 +35,7 @@ public final class JaineChatPanel extends JPanel {
   private final JLabel contextLabel = new JLabel();
   private final JLabel modelLabel = new JLabel("Modell: ingen session");
   private final JLabel projectLabel = new JLabel("Projekt: ingen session");
+  private final JLabel sourceLabel = new JLabel("Källa för nästa tur: ingen");
   private final JTextArea history = new JTextArea();
   private final JTextField input = new JTextField();
   private final JButton send = new JButton("Skicka");
@@ -43,6 +44,7 @@ public final class JaineChatPanel extends JPanel {
   private final JButton chooseProject = new JButton("Välj projekt");
   private final JButton browseArtifacts = new JButton("Artefakter");
   private final JButton browseSources = new JButton("Källor");
+  private final JButton selectChatSource = new JButton("Välj källa för nästa tur");
   private final JButton importSource = new JButton("Importera källa");
   private final JButton abandonSourceImport = new JButton("Överge import");
   private final JButton browseHistory = new JButton("Sessionshistorik");
@@ -70,6 +72,7 @@ public final class JaineChatPanel extends JPanel {
   private boolean pendingUncertain;
   private PendingSourceImport pendingSourceImport;
   private boolean pendingSourceImportUnknown;
+  private SelectedChatSource selectedChatSource;
   interface HistoryDialog {
     default Object choosePage(JPanel panel, String message, Object[] options) { return ManualSession.INSTANCE; }
     String choose(JPanel panel, String current);
@@ -459,6 +462,7 @@ public final class JaineChatPanel extends JPanel {
     JPanel selections = new JPanel(new java.awt.GridLayout(0, 1));
     selections.add(modelLabel);
     selections.add(projectLabel);
+    selections.add(sourceLabel);
     details.add(selections, BorderLayout.SOUTH);
     header.add(details, BorderLayout.SOUTH);
 
@@ -475,6 +479,7 @@ public final class JaineChatPanel extends JPanel {
     buttons.add(chooseProject);
     buttons.add(browseArtifacts);
     buttons.add(browseSources);
+    buttons.add(selectChatSource);
     buttons.add(importSource);
     buttons.add(abandonSourceImport);
     buttons.add(browseHistory);
@@ -494,6 +499,10 @@ public final class JaineChatPanel extends JPanel {
     chooseProject.addActionListener(e -> chooseProject());
     browseArtifacts.addActionListener(e -> browseArtifacts());
     browseSources.addActionListener(e -> browseSources());
+    selectChatSource.addActionListener(e -> {
+      if (selectedChatSource != null) clearChatSource();
+      else browseChatSources();
+    });
     importSource.addActionListener(e -> importSource());
     abandonSourceImport.addActionListener(e -> abandonSourceImport());
     browseHistory.addActionListener(e -> browseHistory());
@@ -505,6 +514,7 @@ public final class JaineChatPanel extends JPanel {
           sessionId = null;
           modelGeneration.incrementAndGet();
           projectGeneration.incrementAndGet();
+          clearChatSource();
           modelLabel.setText("Modell: ingen session");
           projectLabel.setText("Projekt: ingen session");
           history.setText("");
@@ -537,6 +547,11 @@ public final class JaineChatPanel extends JPanel {
   private record ProjectUpdate(ProjectRead current, int postStatus, boolean postOk) {}
   private record ArtifactContext(long generation, String sessionId, String repo, long projectVersion,
       AgentClient.AgentTarget target, String projectId) {}
+  private record SelectedChatSource(ArtifactContext context, String sourceId) {}
+  private enum SourceConsent {
+    CANCEL, CONFIRM;
+    @Override public String toString() { return this == CANCEL ? "Avbryt" : "Välj för nästa tur"; }
+  }
   private record SourceImportContext(long generation, String sessionId, String repo, long projectVersion,
       AgentClient.AgentTarget target, String projectId) {}
   private record PendingSourceImport(String repo, AgentClient.SourceImportAttempt attempt) {}
@@ -725,6 +740,7 @@ public final class JaineChatPanel extends JPanel {
   private void browseArtifacts() {
     applyPendingContextChange();
     if (!busy.compareAndSet(false, true)) return;
+    clearChatSource();
     RepositoryContext repo = currentRepository();
     String sid = sessionId;
     if (sid == null || repo == null || !repo.id().equals(sessionRepositoryId)) {
@@ -1026,6 +1042,7 @@ public final class JaineChatPanel extends JPanel {
     applyPendingContextChange();
     if (pendingSourceImport != null) { retrySourceImport(); return; }
     if (!busy.compareAndSet(false, true)) return;
+    clearChatSource();
     RepositoryContext repo = currentRepository();
     String sid = sessionId;
     if (sid == null || repo == null || !repo.id().equals(sessionRepositoryId)) {
@@ -1085,6 +1102,7 @@ public final class JaineChatPanel extends JPanel {
   private void retrySourceImport() {
     PendingSourceImport pending = pendingSourceImport;
     if (pending == null || !busy.compareAndSet(false, true)) return;
+    clearChatSource();
     RepositoryContext repo = currentRepository();
     String sid = sessionId;
     AgentClient.AgentTarget target = AgentClient.AgentTarget.current();
@@ -1241,6 +1259,7 @@ public final class JaineChatPanel extends JPanel {
   private void chooseProject() {
     applyPendingContextChange();
     if (!busy.compareAndSet(false, true)) return;
+    clearChatSource();
     RepositoryContext context = currentRepository();
     String sid = sessionId;
     long generation = contextGeneration.get();
@@ -1379,8 +1398,17 @@ public final class JaineChatPanel extends JPanel {
   }
 
   private void browseSources() {
+    browseSources(false);
+  }
+
+  private void browseChatSources() {
+    browseSources(true);
+  }
+
+  private void browseSources(boolean forChat) {
     applyPendingContextChange();
     if (!busy.compareAndSet(false, true)) return;
+    clearChatSource();
     RepositoryContext repo = currentRepository();
     String sid = sessionId;
     if (sid == null || repo == null || !repo.id().equals(sessionRepositoryId)) {
@@ -1398,11 +1426,11 @@ public final class JaineChatPanel extends JPanel {
       }
       ArtifactContext selectedContext = new ArtifactContext(context.generation(), sid, repo.id(), version,
           context.target(), project);
-      browseSourceListPage(selectedContext, null, 0);
+      browseSourceListPage(selectedContext, null, 0, forChat);
     });
   }
 
-  private void browseSourceListPage(ArtifactContext context, String after, int count) {
+  private void browseSourceListPage(ArtifactContext context, String after, int count, boolean forChat) {
     sourceOperation(context, () -> {
       verifyProjectBinding(context);
       return client.sources(context.target(), context.projectId(), after);
@@ -1415,7 +1443,9 @@ public final class JaineChatPanel extends JPanel {
       java.util.List<Object> choices = new java.util.ArrayList<>(page.sources());
       if (page.nextCursor() != null && total < 5000) choices.add(NextSourcePage.INSTANCE);
       String message = "Projekt " + context.projectId()
-          + "\nVälj en sparad källa (endast läsning; UUID-listan är inte en ögonblicksbild):";
+          + (forChat ? "\nVälj en källa att eventuellt använda i nästa meddelande (ingen text hämtas"
+              : "\nVälj en sparad källa (endast läsning")
+          + "; UUID-listan är inte en ögonblicksbild):";
       if (page.nextCursor() != null && total >= 5000)
         message += "\nVisningsgränsen 5 000 källor har nåtts.";
       String dialogMessage = message;
@@ -1423,15 +1453,33 @@ public final class JaineChatPanel extends JPanel {
           () -> sourceDialog.choose(this, dialogMessage, choices.toArray()));
       if (!sameSourceContext(context)) { finishOperation(); return; }
       if (selected == NextSourcePage.INSTANCE && page.nextCursor() != null && total < 5000) {
-        browseSourceListPage(context, page.nextCursor(), total); return;
+        browseSourceListPage(context, page.nextCursor(), total, forChat); return;
       }
       if (!(selected instanceof AgentClient.SourceSummary source) || !page.sources().contains(source)) {
         finishOperation(); return;
       }
       sourceOperation(context, () -> {
         verifyProjectBinding(context);
+        if (forChat) return null;
         return client.source(context.target(), context.projectId(), source.sourceId());
       }, value -> {
+        if (forChat) {
+          Object consent = withSourceDialog(context, () -> sourceDialog.choose(this,
+              "Källa " + source.sourceId() + "\nNästa meddelande blir en separat verktygsfri Ollama-tur"
+                  + " även i standardläget; svaret är inte verifierat mot modelM8.\n"
+                  + "Lagringen läser hela källan (högst 1 MiB); högst 16 KiB läggs till i modellbegäran."
+                  + " Endast tillägget gäller en tur.\n"
+                  + "Assistentens svar kan återge källan, sparas i historiken, ingå i senare modellkontext"
+                  + " och påverka senare verktygsförfrågningar.\n"
+                  + "Välj uttryckligen för att använda källan i nästa meddelande.",
+              new Object[]{SourceConsent.CANCEL, SourceConsent.CONFIRM}));
+          if (consent == SourceConsent.CONFIRM && sameSourceContext(context)) {
+            selectedChatSource = new SelectedChatSource(context, source.sourceId());
+            sourceLabel.setText("Källa för nästa tur: " + source.sourceId());
+            selectChatSource.setText("Rensa källval");
+          }
+          finishOperation(); return;
+        }
         withSourceDialog(context, () -> { sourceDialog.show(this, value); return null; });
         finishOperation();
       });
@@ -1465,6 +1513,23 @@ public final class JaineChatPanel extends JPanel {
         && current != null && repo.equals(current.id());
   }
 
+  private void clearChatSource() {
+    selectedChatSource = null;
+    sourceLabel.setText("Källa för nästa tur: ingen");
+    selectChatSource.setText("Välj källa för nästa tur");
+  }
+
+  private boolean sourceEpochCurrent(ArtifactContext context) {
+    if (SwingUtilities.isEventDispatchThread()) return sameSourceContext(context);
+    boolean[] current = {false};
+    try {
+      SwingUtilities.invokeAndWait(() -> current[0] = sameSourceContext(context));
+    } catch (Exception ex) {
+      return false;
+    }
+    return current[0];
+  }
+
   private void finishOperation() {
     busy.set(false);
     setBusyUi(false);
@@ -1483,6 +1548,7 @@ public final class JaineChatPanel extends JPanel {
   private void chooseModel() {
     applyPendingContextChange();
     if (!busy.compareAndSet(false, true)) return;
+    clearChatSource();
     RepositoryContext context = currentRepository();
     String sid = sessionId;
     long generation = contextGeneration.get();
@@ -1638,6 +1704,7 @@ public final class JaineChatPanel extends JPanel {
     closeArtifactDialog();
     closeSourceDialog();
     closeSourceImportDialog();
+    clearChatSource();
     sessionId = null;
     sessionRepositoryId = null;
     modelLabel.setText("Modell: ingen session");
@@ -1659,6 +1726,7 @@ public final class JaineChatPanel extends JPanel {
     pendingSourceImportUnknown = false;
     Runnable closeDialogs = () -> {
       closeHistoryDialog(); closeArtifactDialog(); closeSourceDialog(); closeSourceImportDialog();
+      clearChatSource();
     };
     if (SwingUtilities.isEventDispatchThread()) closeDialogs.run();
     else SwingUtilities.invokeLater(closeDialogs);
@@ -1672,6 +1740,13 @@ public final class JaineChatPanel extends JPanel {
     }
     String message = input.getText().trim();
     if (message.isEmpty()) {
+      busy.set(false);
+      return;
+    }
+    SelectedChatSource source = selectedChatSource;
+    if (source != null && !sameSourceContext(source.context())) {
+      clearChatSource();
+      appendSystem("Källvalets kontext har ändrats. Meddelandet skickades inte; välj källan på nytt.");
       busy.set(false);
       return;
     }
@@ -1714,13 +1789,21 @@ public final class JaineChatPanel extends JPanel {
 
     final String sid = sessionId;
     final long requestGeneration = generation;
+    clearChatSource();
     CompletableFuture.supplyAsync(
             () -> {
               try {
-                return client.chat(message, sid, context.id(), context.name());
+                if (source == null) return client.chat(message, sid, context.id(), context.name());
+                return client.chatWithSource(message, sid, context.id(), context.name(),
+                    source.context().target(), source.context().projectId(), source.sourceId(),
+                    () -> sourceEpochCurrent(source.context()));
+              } catch (AgentClient.PreflightException ex) {
+                return new AgentClient.ChatResult(0, "", "", java.util.List.of(), ex.getMessage());
               } catch (Exception ex) {
                 return new AgentClient.ChatResult(
-                    0, sid == null ? "" : sid, "", java.util.List.of(), "Kunde inte kontakta agenten");
+                    0, source == null && sid != null ? sid : "", "", java.util.List.of(),
+                    source == null ? "Kunde inte kontakta agenten"
+                        : "Källturen kunde inte slutföras. Utfallet kan vara okänt.");
               }
             })
         .whenComplete(
@@ -1741,8 +1824,21 @@ public final class JaineChatPanel extends JPanel {
                         appendSystem("Repo eller workspace ändrades under förfrågan. Svaret visas inte; skicka frågan igen.");
                         return;
                       }
+                      if (source != null && !sameSourceContext(source.context())) {
+                        appendSystem("Källturens kontext har ändrats. Svaret visas inte; utfallet kan vara okänt.");
+                        return;
+                      }
                       if (err != null) {
                         appendSystem("Fel: kunde inte kontakta agenten.");
+                        status.setText("agent: fel");
+                        return;
+                      }
+                      if (source != null && result.httpStatus() != 0
+                          && (result.httpStatus() < 200 || result.httpStatus() >= 300
+                          || !sid.equals(result.sessionId()) || result.error() != null
+                          || !result.toolsUsed().isEmpty())) {
+                        appendSystem("Källturen avvisades eller misslyckades" + apiStatus(result.httpStatus())
+                            + ". Utfallet kan vara okänt; välj källan på nytt för ett nytt försök.");
                         status.setText("agent: fel");
                         return;
                       }
@@ -1790,6 +1886,7 @@ public final class JaineChatPanel extends JPanel {
     chooseProject.setEnabled(!on);
     browseArtifacts.setEnabled(!on);
     browseSources.setEnabled(!on);
+    selectChatSource.setEnabled(!on);
     refreshSourceImportControls();
     browseHistory.setEnabled(!on);
     createProject.setEnabled(!on);
