@@ -205,11 +205,17 @@ pub async fn run(check_ollama: bool) -> bool {
                     "2c8 backend URL is configured",
                     "check TWO_C8_BASE_URL; use HTTP(S) without credentials, query or fragment",
                 );
-                report.check(
-                    std::env::var("TWO_C8_API_KEY").is_ok_and(|value| !value.trim().is_empty()),
-                    "2c8 API key is configured",
-                    "TWO_C8_API_KEY is missing or empty",
-                );
+                if crate::config::web_modelm8_key_enabled().unwrap_or(false) {
+                    println!(
+                        "INFO 2c8 key must be supplied in the local web UI after agent startup"
+                    );
+                } else {
+                    report.check(
+                        std::env::var("TWO_C8_API_KEY").is_ok_and(|value| !value.trim().is_empty()),
+                        "2c8 API key is configured",
+                        "TWO_C8_API_KEY is missing or empty",
+                    );
+                }
             } else {
                 report.warn("external launcher configuration and dependencies were not inspected");
             }

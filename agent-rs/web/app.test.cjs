@@ -26,7 +26,7 @@ function setup(fetch) {
   const elements = Object.fromEntries(
     ["token", "repository", "message", "chat-form", "send", "conversation", "status", "new-session",
       "load-models", "models", "select-model", "current-model", "model-status", "new-copilot", "copilot-model", "copilot-auth", "copilot-pat", "clear-copilot",
-      "stop-modelm8", "stop-modelm8-status"]
+      "stop-modelm8", "stop-modelm8-status", "modelm8-key", "start-modelm8-key", "start-modelm8-key-status"]
       .concat(["load-sessions", "sessions", "more-sessions", "view-history", "history-status", "history", "history-id"])
       .concat(["load-projects", "projects", "more-projects", "select-project", "current-project", "project-status"])
       .concat(["project-name", "create-project", "abandon-project", "creation-status"])
@@ -65,6 +65,75 @@ function setup(fetch) {
   elements["copilot-auth"].value = "server";
   return { elements, context };
 }
+
+test("web key start requires confirmation and capability before sending", async () => {
+  const calls = [];
+  const { elements, context } = setup(async (url, options) => {
+    calls.push({url, options});
+    return url === "/v1/capabilities"
+      ? jsonResponse({version: 1, modelm8: {webKeyStart: true}})
+      : {status: 202};
+  });
+  elements.token.emit("input");
+  elements["modelm8-key"].value = "synthetic-web-key";
+  context.window.confirm = () => false;
+  await elements["start-modelm8-key"].emit("click");
+  assert.equal(calls.length, 0);
+  assert.equal(elements["modelm8-key"].value, "");
+  context.window.confirm = () => true;
+  elements["modelm8-key"].value = "synthetic-web-key";
+  await elements["start-modelm8-key"].emit("click");
+  assert.deepEqual(calls.map(call => call.url), ["/v1/capabilities", "/v1/modelm8/api-key"]);
+  assert.equal(calls[1].options.method, "POST");
+  assert.equal(calls[1].options.cache, "no-store");
+  assert.equal(JSON.parse(calls[1].options.body).apiKey, "synthetic-web-key");
+  assert.equal(elements["modelm8-key"].value, "");
+  assert.match(elements["start-modelm8-key-status"].textContent, /inte verifierats/);
+  assert.doesNotMatch(elements["start-modelm8-key-status"].textContent, /synthetic-web-key/);
+});
+
+test("web key start fails closed before sending and discards stale preflight", async () => {
+  for (const result of [{version: 1}, {version: 1, modelm8: {webKeyStart: false}}]) {
+    let calls = 0;
+    const {elements} = setup(async () => { calls++; return jsonResponse(result); });
+    elements.token.emit("input");
+    elements["modelm8-key"].value = "synthetic-web-key";
+    await elements["start-modelm8-key"].emit("click");
+    assert.equal(calls, 1);
+    assert.match(elements["start-modelm8-key-status"].textContent, /ingen nyckel skickades/);
+  }
+  let resolveResponse;
+  let calls = 0;
+  const {elements} = setup(() => { calls++; return new Promise(resolve => {resolveResponse = resolve;}); });
+  elements.token.emit("input");
+  elements["modelm8-key"].value = "synthetic-web-key";
+  const request = elements["start-modelm8-key"].emit("click");
+  elements.token.value = "other-token";
+  elements.token.emit("input");
+  resolveResponse(jsonResponse({version: 1, modelm8: {webKeyStart: true}}));
+  await request;
+  assert.equal(calls, 1);
+  assert.equal(elements["start-modelm8-key-status"].textContent, "");
+  assert.equal(elements["modelm8-key"].value, "");
+});
+
+test("web key start rejects unsafe input and reports ambiguous submission", async () => {
+  let calls = 0;
+  const {elements} = setup(async url => {
+    calls++;
+    if (url === "/v1/capabilities") return jsonResponse({version: 1, modelm8: {webKeyStart: true}});
+    throw new Error("synthetic-web-key");
+  });
+  elements.token.emit("input");
+  elements["modelm8-key"].value = "invalid\nkey";
+  await elements["start-modelm8-key"].emit("click");
+  assert.equal(calls, 0);
+  elements["modelm8-key"].value = "synthetic-web-key";
+  await elements["start-modelm8-key"].emit("click");
+  assert.equal(calls, 2);
+  assert.match(elements["start-modelm8-key-status"].textContent, /utfall är okänt/);
+  assert.doesNotMatch(elements["start-modelm8-key-status"].textContent, /synthetic-web-key/);
+});
 
 test("stopping modelM8 needs explicit confirmation and sends no secret body", async () => {
   const calls = [];
@@ -153,6 +222,40 @@ test("modelM8 stop stays separate from a PAT session, including after failed ses
   await elements["stop-modelm8"].emit("click");
   assert.equal(calls[4].options.headers["X-JAIne-Copilot-PAT"], undefined);
   assert.equal(elements.send.disabled, true);
+});
+
+test("web key and PAT stay separate across configuration, chat, and pagehide", async () => {
+  const calls = [];
+  const id = randomUUID();
+  const { elements, context } = setup(async (url, options) => {
+    calls.push({ url, options });
+    if (url === "/v1/copilot/sessions") return jsonResponse({
+      sessionId: id, provider: "copilot-chat-only", model: "synthetic",
+    });
+    if (url === "/v1/capabilities") return jsonResponse({ version: 1, modelm8: { webKeyStart: true } });
+    if (url === "/v1/modelm8/api-key") return { status: 202 };
+    if (url === "/v1/chat") return jsonResponse({ sessionId: id, reply: "synthetic reply" });
+    throw new Error("unexpected request");
+  });
+  elements["copilot-auth"].value = "pat";
+  elements["copilot-pat"].value = "fixture-pat-a";
+  await elements["new-copilot"].emit("click");
+  elements["modelm8-key"].value = "synthetic-web-key";
+  await elements["start-modelm8-key"].emit("click");
+  for (const call of calls.slice(1)) {
+    assert.equal(call.options.headers["X-JAIne-Copilot-PAT"], undefined);
+  }
+  assert.equal(JSON.parse(calls[2].options.body).apiKey, "synthetic-web-key");
+  assert.equal(elements["modelm8-key"].value, "");
+  elements.message.value = "synthetic prompt";
+  await elements["chat-form"].emit("submit");
+  assert.equal(calls[3].options.headers["X-JAIne-Copilot-PAT"], "fixture-pat-a");
+  assert.equal(calls[3].options.body.includes("synthetic-web-key"), false);
+  elements["modelm8-key"].value = "unused-key";
+  elements["copilot-pat"].value = "unused-pat";
+  context.window.emit("pagehide");
+  assert.equal(elements["modelm8-key"].value, "");
+  assert.equal(elements["copilot-pat"].value, "");
 });
 
 function jsonResponse(body) {

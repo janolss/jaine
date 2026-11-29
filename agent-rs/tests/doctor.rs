@@ -88,6 +88,155 @@ fn text(output: &Output) -> String {
     )
 }
 
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
+#[test]
+fn web_key_doctor_does_not_require_a_stored_key() {
+    let fixture = Fixture::new();
+    fixture.bundle();
+    let output = fixture.run(&[
+        ("MODELM8_TRANSPORT", "bundled"),
+        ("JAINE_WEB_MODELM8_KEY", "true"),
+        ("TWO_C8_BASE_URL", "http://127.0.0.1:1"),
+        ("USE_LLM", "false"),
+    ]);
+    assert!(output.status.success(), "{}", text(&output));
+    assert!(text(&output).contains("key must be supplied"));
+    assert!(!fixture.root.join("ran").exists());
+}
+
+#[test]
+fn web_key_agent_rejects_unsafe_modes_before_start() {
+    let fixture = Fixture::new();
+    for settings in [
+        vec![
+            ("MODELM8_TRANSPORT", "http"),
+            ("JAINE_WEB_MODELM8_KEY", "true"),
+            ("TWO_C8_BASE_URL", "https://example.test"),
+        ],
+        vec![
+            ("MODELM8_TRANSPORT", "bundled"),
+            ("JAINE_WEB_MODELM8_KEY", "true"),
+            ("JAINE_PERSIST_SESSIONS", "true"),
+            ("TWO_C8_BASE_URL", "https://example.test"),
+        ],
+        vec![
+            ("MODELM8_TRANSPORT", "bundled"),
+            ("JAINE_WEB_MODELM8_KEY", "true"),
+            ("TWO_C8_BASE_URL", "http://example.test"),
+        ],
+        vec![
+            ("MODELM8_TRANSPORT", "bundled"),
+            ("JAINE_WEB_MODELM8_KEY", "true"),
+            ("AGENT_TOKEN", "dev-change-me"),
+            ("TWO_C8_BASE_URL", "https://example.test"),
+        ],
+        vec![("JAINE_WEB_MODELM8_KEY", "maybe")],
+    ] {
+        let output = fixture.run_args(&[], &settings);
+        assert!(!output.status.success());
+        assert!(text(&output).contains("config error"));
+    }
+    assert!(!fixture.root.join("ran").exists());
+}
+
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
+#[tokio::test]
+async fn web_key_agent_waits_for_explicit_request_without_logging_key() {
+    use std::io::BufRead;
+    use std::process::Stdio;
+    use std::sync::mpsc;
+
+    let fixture = Fixture::new();
+    fixture.bundle();
+    struct ChildGuard(std::process::Child);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let mut child = ChildGuard(
+        Command::new(&fixture.agent)
+            .current_dir(fixture.root.join("work"))
+            .env_clear()
+            .env("HOME", fixture.root.join("home"))
+            .env("PORT", "0")
+            .env("AGENT_TOKEN", "test-token")
+            .env("MODELM8_TRANSPORT", "bundled")
+            .env("JAINE_WEB_MODELM8_KEY", "true")
+            .env("TWO_C8_BASE_URL", "http://127.0.0.1:1")
+            .env("USE_LLM", "false")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let stdout = child.0.stdout.take().unwrap();
+    let (sender, receiver) = mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        let mut output = String::new();
+        for line in std::io::BufReader::new(stdout).lines() {
+            let line = line.unwrap();
+            if line.contains("JAIne agent on http://") {
+                let address = line.split("http://").nth(1).unwrap().trim().to_string();
+                sender.send(address).unwrap();
+            }
+            output.push_str(&line);
+            output.push('\n');
+        }
+        output
+    });
+    let address = receiver.recv_timeout(Duration::from_secs(10)).unwrap();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    assert!(!fixture.root.join("ran").exists());
+    let capabilities: serde_json::Value = client
+        .get(format!("http://{address}/v1/capabilities"))
+        .bearer_auth("test-token")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(capabilities["modelm8"]["webKeyStart"], true);
+    let response = client
+        .post(format!("http://{address}/v1/modelm8/api-key"))
+        .bearer_auth("test-token")
+        .json(&serde_json::json!({"apiKey":"synthetic-web-key"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::ACCEPTED);
+    assert!(!response.text().await.unwrap().contains("synthetic-web-key"));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !fixture.root.join("ran").exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    child.0.kill().unwrap();
+    child.0.wait().unwrap();
+    let mut stderr = String::new();
+    child
+        .0
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    let stdout = reader.join().unwrap();
+    assert!(!stdout.contains("synthetic-web-key"));
+    assert!(!stderr.contains("synthetic-web-key"));
+}
+
 #[test]
 fn startup_log_omits_ollama_url() {
     use std::io::BufRead;

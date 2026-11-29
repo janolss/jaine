@@ -296,6 +296,34 @@ pub fn bind_chat(id: &str, repository_id: &str) -> Result<ChatLease, ChatBinding
         generation,
     })
 }
+
+pub fn bind_existing_copilot_chat(
+    id: &str,
+    repository_id: &str,
+    binding: &CopilotBinding,
+) -> Result<Option<ChatLease>, String> {
+    let generation = update(|s| {
+        let record = s.map.get_mut(id)?;
+        if record.repository_id.as_deref() != Some(repository_id)
+            || record.copilot_binding.as_ref() != Some(binding)
+            || !record
+                .model_selection
+                .as_ref()
+                .is_some_and(|selection| selection.provider == "copilot-chat-only")
+            || record.active_chats != 0
+        {
+            return None;
+        }
+        record.active_chats = 1;
+        record.touch();
+        Some(record.generation)
+    })?;
+    Ok(generation.map(|generation| ChatLease {
+        id: id.to_owned(),
+        generation,
+    }))
+}
+
 pub fn get_session_turns(id: &str) -> Result<Vec<ChatTurn>, String> {
     update(|s| s.map.get(id).map(|r| r.turns.clone()).unwrap_or_default())
 }

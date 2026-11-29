@@ -502,13 +502,40 @@ pub async fn handle_chat(config: &Config, req: &ChatRequest, pat: Option<&str>) 
     let repository_id = Uuid::parse_str(&req.context.repository_id)
         .expect("validated repository UUID")
         .to_string();
-    let _lease = match crate::sessions::bind_chat(&session_id, &repository_id) {
+    let gated = config
+        .modelm8_process
+        .as_ref()
+        .is_some_and(|process| process.web_key_gated());
+    let copilot_binding = config.copilot.as_ref().and_then(|copilot| match pat {
+        Some(pat) => Some(crate::sessions::CopilotBinding::Pat(
+            copilot.identity(),
+            crate::copilot::pat_fingerprint(copilot.identity(), pat),
+        )),
+        None if copilot.has_server_token() => {
+            Some(crate::sessions::CopilotBinding::Server(copilot.identity()))
+        }
+        None => None,
+    });
+    let binding = if gated {
+        match (&req.session_id, &copilot_binding) {
+            (Some(id), Some(binding)) => {
+                crate::sessions::bind_existing_copilot_chat(id, &repository_id, binding)
+                    .map_err(crate::sessions::ChatBindingError::Storage)
+                    .and_then(|lease| lease.ok_or(crate::sessions::ChatBindingError::Conflict))
+            }
+            _ => Err(crate::sessions::ChatBindingError::Conflict),
+        }
+    } else {
+        crate::sessions::bind_chat(&session_id, &repository_id)
+    };
+    let _lease = match binding {
         Ok(lease) => lease,
         Err(error) => {
-            let error = match error {
-                crate::sessions::ChatBindingError::Conflict => "__SESSION_CONFLICT__:Session belongs to another repository; start a new session".into(),
-                crate::sessions::ChatBindingError::Legacy => "__SESSION_CONFLICT__:Legacy session repository is unknown; start a new session".into(),
-                crate::sessions::ChatBindingError::Storage(error) => error,
+            let error = match (gated, error) {
+                (true, _) => "modelM8 web key start is not ready".into(),
+                (false, crate::sessions::ChatBindingError::Conflict) => "__SESSION_CONFLICT__:Session belongs to another repository; start a new session".into(),
+                (false, crate::sessions::ChatBindingError::Legacy) => "__SESSION_CONFLICT__:Legacy session repository is unknown; start a new session".into(),
+                (false, crate::sessions::ChatBindingError::Storage(error)) => error,
             };
             return ChatResponse {
                 session_id,
@@ -541,16 +568,9 @@ pub async fn handle_chat(config: &Config, req: &ChatRequest, pat: Option<&str>) 
                     error: Some("Copilot chat is not enabled".into()),
                 };
             };
-            let binding = match pat {
-                Some(pat) => crate::sessions::CopilotBinding::Pat(
-                    copilot.identity(),
-                    crate::copilot::pat_fingerprint(copilot.identity(), pat),
-                ),
-                None => crate::sessions::CopilotBinding::Server(copilot.identity()),
-            };
-            if (pat.is_none() && !copilot.has_server_token())
-                || !crate::sessions::copilot_config_matches(&session_id, &binding).unwrap_or(false)
-            {
+            if !copilot_binding.as_ref().is_some_and(|binding| {
+                crate::sessions::copilot_config_matches(&session_id, binding).unwrap_or(false)
+            }) {
                 return ChatResponse {
                     session_id,
                     reply: String::new(),

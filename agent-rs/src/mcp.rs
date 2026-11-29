@@ -95,6 +95,15 @@ pub(crate) struct StdioProcessSpec {
     pub(crate) redact_errors: bool,
     // Must authorize tools and return function schemas; called again on every restart.
     pub(crate) select_tools: fn(Vec<rmcp::model::Tool>) -> Result<Value, McpError>,
+    web_key: Option<Arc<WebKey>>,
+}
+
+struct WebKey(String);
+
+impl std::fmt::Debug for WebKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("[redacted]")
+    }
 }
 
 #[derive(Debug)]
@@ -124,6 +133,8 @@ impl ProcessStatus {
 struct ProcessState {
     status: ProcessStatus,
     accepting: bool,
+    stop_requested: bool,
+    web_key_gated: bool,
     peer: Option<Peer<rmcp::RoleClient>>,
     tools: Value,
     #[cfg(test)]
@@ -153,6 +164,9 @@ impl StdioConnection {
     ) -> Result<Self, McpError> {
         let timeout = Duration::from_millis(timeout_ms);
         let mut process = (spec.prepare)(&spec.command)?;
+        if let Some(key) = &spec.web_key {
+            process.env("TWO_C8_API_KEY", &key.0);
+        }
         process
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -260,6 +274,96 @@ impl StdioConnection {
 }
 
 impl StdioManager {
+    pub fn pending_web_key() -> Self {
+        let (shutdown, _) = watch::channel(false);
+        Self {
+            state: Arc::new(RwLock::new(ProcessState {
+                status: ProcessStatus {
+                    state: "awaiting_key",
+                    restart_attempts: 0,
+                    last_error: None,
+                },
+                accepting: false,
+                stop_requested: false,
+                web_key_gated: true,
+                peer: None,
+                tools: Value::Null,
+                #[cfg(test)]
+                child_id: None,
+            })),
+            shutdown,
+            supervisor: Mutex::new(None),
+            name: "modelM8",
+            redact_errors: true,
+        }
+    }
+
+    pub fn web_key_gated(&self) -> bool {
+        self.state
+            .read()
+            .expect("MCP process state lock poisoned")
+            .web_key_gated
+    }
+
+    pub fn awaits_web_key(&self) -> bool {
+        let state = self.state.read().expect("MCP process state lock poisoned");
+        state.web_key_gated && !state.stop_requested && state.status.state == "awaiting_key"
+    }
+
+    pub async fn start_with_web_key(
+        &self,
+        command: &Path,
+        timeout_ms: u64,
+        key: String,
+    ) -> Result<(), ()> {
+        let mut supervisor = self.supervisor.lock().await;
+        let mut state = self.state.write().expect("MCP process state lock poisoned");
+        if state.stop_requested || state.status.state != "awaiting_key" || supervisor.is_some() {
+            return Err(());
+        }
+        state.status.state = "starting";
+        let mut receiver = self.shutdown.subscribe();
+        let state_ref = self.state.clone();
+        let mut spec = modelm8_process_spec(command);
+        spec.web_key = Some(Arc::new(WebKey(key)));
+        *supervisor = Some(tokio::spawn(async move {
+            let connection = match StdioConnection::start(&spec, timeout_ms, Some(&mut receiver))
+                .await
+            {
+                Ok(connection) => connection,
+                Err(McpError::Shutdown(_)) => return Ok(()),
+                Err(error) => {
+                    let mut current = state_ref.write().expect("MCP process state lock poisoned");
+                    current.status.state = "failed";
+                    current.status.last_error = Some(error.restart_reason());
+                    return Err(error);
+                }
+            };
+            let accepting = {
+                let mut current = state_ref.write().expect("MCP process state lock poisoned");
+                if current.stop_requested {
+                    false
+                } else {
+                    current.peer = Some(connection.peer.clone());
+                    current.tools = connection.tools.clone();
+                    #[cfg(test)]
+                    {
+                        current.child_id = connection.child.id();
+                    }
+                    current.web_key_gated = false;
+                    current.accepting = true;
+                    current.status.state = "running";
+                    true
+                }
+            };
+            if !accepting {
+                return connection.close(spec.name, spec.redact_errors).await;
+            }
+            supervise(connection, spec, timeout_ms, state_ref, receiver).await
+        }));
+        Ok(())
+    }
+
     pub(crate) async fn start_with_spec(
         spec: StdioProcessSpec,
         timeout_ms: u64,
@@ -272,6 +376,8 @@ impl StdioManager {
                 last_error: None,
             },
             accepting: true,
+            stop_requested: false,
+            web_key_gated: false,
             peer: Some(connection.peer.clone()),
             tools: connection.tools.clone(),
             #[cfg(test)]
@@ -297,7 +403,7 @@ impl StdioManager {
     pub fn status(&self) -> ProcessStatus {
         let state = self.state.read().expect("MCP process state lock poisoned");
         let mut status = state.status.clone();
-        if !state.accepting && !matches!(status.state, "stopped" | "failed") {
+        if state.stop_requested && !matches!(status.state, "stopped" | "failed") {
             status.state = "stopping";
             return status;
         }
@@ -319,8 +425,10 @@ impl StdioManager {
             || state.status.state != "running"
             || state.peer.as_ref().is_none_or(Peer::is_transport_closed)
         {
-            let status = if !state.accepting {
+            let status = if state.stop_requested {
                 "stopping"
+            } else if !state.accepting {
+                state.status.state
             } else if state.status.state == "running" {
                 "disconnected"
             } else {
@@ -339,7 +447,11 @@ impl StdioManager {
         if !state.accepting {
             return Err(McpError::Unavailable {
                 server: self.name,
-                state: "stopping",
+                state: if state.stop_requested {
+                    "stopping"
+                } else {
+                    state.status.state
+                },
             });
         }
         if state.status.state != "running" {
@@ -385,10 +497,11 @@ impl StdioManager {
     pub fn begin_stop(self: &Arc<Self>) {
         {
             let mut state = self.state.write().expect("MCP process state lock poisoned");
-            if !state.accepting {
+            if state.stop_requested {
                 return;
             }
             state.accepting = false;
+            state.stop_requested = true;
         }
         self.shutdown.send_replace(true);
         let manager = self.clone();
@@ -400,10 +513,11 @@ impl StdioManager {
     }
 
     pub async fn close(&self) -> Result<(), McpError> {
-        self.state
-            .write()
-            .expect("MCP process state lock poisoned")
-            .accepting = false;
+        {
+            let mut state = self.state.write().expect("MCP process state lock poisoned");
+            state.accepting = false;
+            state.stop_requested = true;
+        }
         self.shutdown.send_replace(true);
         let mut supervisor = self.supervisor.lock().await;
         if let Some(handle) = supervisor.as_mut() {
@@ -568,6 +682,7 @@ fn modelm8_process_spec(command: &Path) -> StdioProcessSpec {
         prepare: prepare_modelm8_command,
         redact_errors: true,
         select_tools: select_modelm8_tools,
+        web_key: None,
     }
 }
 
@@ -872,6 +987,7 @@ while IFS= read -r line; do
       case "$line" in
         *'"exit"'*) exit 1 ;;
         *'"delay"'*) sleep 1 ;;
+        *'"key-check"'*) case "${TWO_C8_API_KEY-unset}" in synthetic-key-one) marker=one ;; synthetic-key-two) marker=two ;; *) marker=other ;; esac; printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"%s"}]}}\n' "$id" "$marker"; continue ;;
         *'"secret-error"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"isError":true,"content":[{"type":"text","text":"2c8 API GET /secret-stdio failed with 403: secret-stdio"}],"structuredContent":{"secret":"secret-stdio"}}}\n' "$id"; continue ;;
         *'"secret-rpc"'*) printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32603,"message":"secret-rpc"}}\n' "$id"; continue ;;
       esac
@@ -991,6 +1107,7 @@ done
                 prepare,
                 select_tools: select,
                 redact_errors: false,
+                web_key: None,
             },
             5000,
         )
@@ -1453,6 +1570,244 @@ done
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn web_key_start_is_one_shot_authenticated_and_preserved_on_restart() {
+        let command = mock_command();
+        let dir = command.parent().unwrap();
+        let manager = Arc::new(StdioManager::pending_web_key());
+        let mut config = stdio_config(&command, manager.clone());
+        config.agent_token = "test-token".into();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server_config = config.clone();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, crate::router(server_config))
+                .await
+                .unwrap()
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let url = format!("http://{address}/v1/modelm8/api-key");
+        let unauthorized = client
+            .post(&url)
+            .json(&json!({"apiKey":"synthetic-key-one"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauthorized.status(), axum::http::StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            unauthorized.headers()[axum::http::header::CACHE_CONTROL],
+            "no-store"
+        );
+        let invalid = client
+            .post(&url)
+            .bearer_auth("test-token")
+            .body(r#"{"apiKey":"bad\nkey"}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(invalid.status(), axum::http::StatusCode::BAD_REQUEST);
+        assert_eq!(
+            invalid.headers()[axum::http::header::CACHE_CONTROL],
+            "no-store"
+        );
+        let oversized = client
+            .post(&url)
+            .bearer_auth("test-token")
+            .body("x".repeat(9000))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(oversized.status(), axum::http::StatusCode::BAD_REQUEST);
+        assert_eq!(
+            oversized.headers()[axum::http::header::CACHE_CONTROL],
+            "no-store"
+        );
+        assert!(!dir.join("starts").exists());
+        assert_eq!(manager.status().state, "awaiting_key");
+        assert!(manager.tools().is_err());
+        let chat = client
+            .post(format!("http://{address}/v1/chat"))
+            .bearer_auth("test-token")
+            .json(&json!({"message":"synthetic", "context":{"repositoryId":"12345678-1234-1234-1234-123456789abc"}}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(chat.status(), axum::http::StatusCode::SERVICE_UNAVAILABLE);
+        let request = |key| {
+            client
+                .post(&url)
+                .bearer_auth("test-token")
+                .json(&json!({"apiKey":key}))
+                .send()
+        };
+        let (one, two) = tokio::join!(request("synthetic-key-one"), request("synthetic-key-two"));
+        let (one, two) = (one.unwrap(), two.unwrap());
+        let winning_marker = if one.status() == axum::http::StatusCode::ACCEPTED {
+            assert_eq!(two.status(), axum::http::StatusCode::CONFLICT);
+            "one"
+        } else {
+            assert_eq!(one.status(), axum::http::StatusCode::CONFLICT);
+            assert_eq!(two.status(), axum::http::StatusCode::ACCEPTED);
+            "two"
+        };
+        for response in [one, two] {
+            assert_eq!(
+                response.headers()[axum::http::header::CACHE_CONTROL],
+                "no-store"
+            );
+            let body = response.text().await.unwrap();
+            assert!(!body.contains("synthetic-key"));
+        }
+        wait_for_state(&manager, "running", Duration::from_secs(5)).await;
+        assert!(!manager.web_key_gated());
+        let replacement = client
+            .post(&url)
+            .bearer_auth("test-token")
+            .json(&json!({"apiKey":"synthetic-replacement"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(replacement.status(), axum::http::StatusCode::CONFLICT);
+        assert!(
+            !replacement
+                .text()
+                .await
+                .unwrap()
+                .contains("synthetic-replacement")
+        );
+        let result = call_modelm8_tool(&config, "list_repositories", json!({"query":"key-check"}))
+            .await
+            .unwrap();
+        assert_eq!(result.text, winning_marker);
+        assert!(
+            call_modelm8_tool(&config, "list_repositories", json!({"query":"exit"}))
+                .await
+                .is_err()
+        );
+        wait_for_state(&manager, "restarting", Duration::from_secs(2)).await;
+        wait_for_state(&manager, "running", Duration::from_secs(5)).await;
+        let result = call_modelm8_tool(&config, "list_repositories", json!({"query":"key-check"}))
+            .await
+            .unwrap();
+        assert_eq!(result.text, winning_marker);
+        assert_eq!(std::fs::read(dir.join("starts")).unwrap().len(), 2);
+        let health: Value = client
+            .get(format!("http://{address}/health"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(!health.to_string().contains("synthetic-key"));
+        manager.close().await.unwrap();
+        server.abort();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn web_key_start_failure_and_stop_never_allow_a_second_key() {
+        for stop_during_start in [false, true] {
+            let command = mock_command();
+            let dir = command.parent().unwrap();
+            std::fs::write(
+                dir.join(if stop_during_start {
+                    "hang-start"
+                } else {
+                    "fail-start"
+                }),
+                "",
+            )
+            .unwrap();
+            let manager = Arc::new(StdioManager::pending_web_key());
+            manager
+                .start_with_web_key(&command, 5000, "synthetic-key-one".into())
+                .await
+                .unwrap();
+            if stop_during_start {
+                let pidfile = dir.join("pid");
+                tokio::time::timeout(Duration::from_secs(3), async {
+                    while !pidfile.exists() {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .unwrap();
+                let pid = std::fs::read_to_string(pidfile).unwrap();
+                manager.begin_stop();
+                wait_for_state(&manager, "stopped", Duration::from_secs(3)).await;
+                assert!(
+                    !std::process::Command::new("/bin/kill")
+                        .args(["-0", &pid])
+                        .output()
+                        .unwrap()
+                        .status
+                        .success()
+                );
+            } else {
+                wait_for_state(&manager, "failed", Duration::from_secs(3)).await;
+            }
+            assert!(manager.web_key_gated());
+            assert!(
+                manager
+                    .start_with_web_key(&command, 5000, "synthetic-key-two".into())
+                    .await
+                    .is_err()
+            );
+            assert!(manager.tools().is_err());
+            let _ = manager.close().await;
+            assert_eq!(std::fs::read(dir.join("starts")).unwrap().len(), 1);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn web_key_cannot_replace_an_already_active_process() {
+        let command = mock_command();
+        let dir = command.parent().unwrap();
+        let manager = Arc::new(StdioManager::start(&command, 5000).await.unwrap());
+        let mut config = stdio_config(&command, manager.clone());
+        config.agent_token = "test-token".into();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server_config = config.clone();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, crate::router(server_config))
+                .await
+                .unwrap()
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let response = client
+            .post(format!("http://{address}/v1/modelm8/api-key"))
+            .bearer_auth("test-token")
+            .json(&json!({"apiKey":"synthetic-key-one"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::CONFLICT);
+        assert!(!response.text().await.unwrap().contains("synthetic-key-one"));
+        assert_eq!(std::fs::read(dir.join("starts")).unwrap().len(), 1);
+        assert!(manager.connected());
+        assert!(
+            call_modelm8_tool(&config, "list_repositories", json!({}))
+                .await
+                .is_ok()
+        );
+        manager.close().await.unwrap();
+        server.abort();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn web_key_is_redacted_from_process_spec_debug() {
+        let mut spec = modelm8_process_spec(Path::new("/synthetic/launcher"));
+        spec.web_key = Some(Arc::new(WebKey("synthetic-web-key".into())));
+        assert!(!format!("{spec:?}").contains("synthetic-web-key"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn shutdown_cancels_a_hung_restart_and_reaps_child() {
         let command = mock_command();
         let dir = command.parent().unwrap();
@@ -1626,6 +1981,111 @@ done
             "timed-out modelM8 child still runs"
         );
         std::fs::remove_dir_all(command.parent().unwrap()).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[ignore = "requires JAINE_TEST_MODELM8_COMMAND pointing to an unpacked modelM8 package"]
+    async fn packaged_web_key_start_with_local_backend() {
+        const CHILD: &str = "JAINE_WEB_KEY_PACKAGED_TEST_CHILD";
+        const KEY: &str = "synthetic-local-key";
+        if std::env::var_os(CHILD).is_none() {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            let requests = Arc::new(AtomicUsize::new(0));
+            let seen = requests.clone();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let router = axum::Router::new().route(
+                "/api/v1/repositories",
+                axum::routing::get(move |headers: axum::http::HeaderMap| {
+                    let seen = seen.clone();
+                    async move {
+                        if headers.get("x-api-key").and_then(|v| v.to_str().ok()) != Some(KEY) {
+                            return (axum::http::StatusCode::FORBIDDEN, axum::Json(json!([])));
+                        }
+                        seen.fetch_add(1, Ordering::SeqCst);
+                        (
+                            axum::http::StatusCode::OK,
+                            axum::Json(json!([{"uuid":"test-repo", "name":"Test Repo"}])),
+                        )
+                    }
+                }),
+            );
+            let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "mcp::tests::packaged_web_key_start_with_local_backend",
+                    "--ignored",
+                ])
+                .env_clear()
+                .env(CHILD, "1")
+                .env(
+                    "JAINE_TEST_MODELM8_COMMAND",
+                    std::env::var_os("JAINE_TEST_MODELM8_COMMAND").unwrap(),
+                )
+                .env("TWO_C8_BASE_URL", format!("http://{address}"))
+                .env("TWO_C8_API_KEY", "synthetic-obsolete-key")
+                .output()
+                .await
+                .unwrap();
+            server.abort();
+            assert!(output.status.success(), "packaged web-key child failed");
+            assert!(!String::from_utf8_lossy(&output.stdout).contains(KEY));
+            assert!(!String::from_utf8_lossy(&output.stderr).contains(KEY));
+            assert_eq!(requests.load(Ordering::SeqCst), 2);
+            return;
+        }
+        let command =
+            std::path::PathBuf::from(std::env::var_os("JAINE_TEST_MODELM8_COMMAND").unwrap());
+        let manager = Arc::new(StdioManager::pending_web_key());
+        let mut config = stdio_config(&command, manager.clone());
+        config.agent_token = "test-token".into();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server_config = config.clone();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, crate::router(server_config))
+                .await
+                .unwrap()
+        });
+        let response = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .post(format!("http://{address}/v1/modelm8/api-key"))
+            .bearer_auth("test-token")
+            .json(&json!({"apiKey":KEY}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::ACCEPTED);
+        assert!(!response.text().await.unwrap().contains(KEY));
+        wait_for_state(&manager, "running", Duration::from_secs(10)).await;
+        for iteration in 0..2 {
+            let result = call_modelm8_tool(
+                &config,
+                "list_repositories",
+                json!({"maxResults":"50", "projection":"SIMPLE"}),
+            )
+            .await
+            .unwrap();
+            assert!(!result.text.contains(KEY));
+            if iteration == 0 {
+                let pid = manager.state.read().unwrap().child_id.unwrap();
+                assert!(
+                    std::process::Command::new("/bin/kill")
+                        .args(["-TERM", &pid.to_string()])
+                        .status()
+                        .unwrap()
+                        .success()
+                );
+                wait_for_state(&manager, "restarting", Duration::from_secs(3)).await;
+                wait_for_state(&manager, "running", Duration::from_secs(10)).await;
+            }
+        }
+        manager.close().await.unwrap();
+        server.abort();
     }
 
     #[tokio::test]

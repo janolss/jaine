@@ -605,6 +605,289 @@ async fn authenticated_api_routes_chat_without_repository_context_or_tools() {
     std::fs::remove_dir_all(copilot.state).unwrap();
 }
 
+#[tokio::test]
+async fn web_key_gate_allows_only_verified_dedicated_copilot_sessions() {
+    use axum::{
+        body::{Bytes, to_bytes},
+        extract::State,
+        http::{HeaderMap, HeaderValue, StatusCode},
+    };
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    let requests = Arc::new(AtomicUsize::new(0));
+    let seen = requests.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let mock = axum::Router::new().fallback(move || {
+        let seen = seen.clone();
+        async move {
+            seen.fetch_add(1, Ordering::SeqCst);
+            StatusCode::INTERNAL_SERVER_ERROR
+        }
+    });
+    let server = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+    let copilot = fixture();
+    let manager = Arc::new(crate::mcp::StdioManager::pending_web_key());
+    let config = crate::config::Config {
+        port: 0,
+        agent_token: "agent-secret".into(),
+        cors_origin: None,
+        modelm8_url: format!("http://{address}/mcp"),
+        modelm8_command: Some("/synthetic/modelm8".into()),
+        modelm8_process: Some(manager.clone()),
+        mcp_timeout_ms: 100,
+        ollama_base_url: format!("http://{address}"),
+        ollama_model: "synthetic-ollama".into(),
+        ollama_timeout_ms: 100,
+        use_llm: true,
+        max_tool_rounds: 1,
+        source_grounded: true,
+        copilot: Some(copilot.clone()),
+    };
+    let state = Arc::new(crate::AppState {
+        config,
+        project_data: None,
+    });
+    let repo = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        "authorization",
+        HeaderValue::from_static("Bearer agent-secret"),
+    );
+    let create = serde_json::json!({"repositoryId": repo, "model": "synthetic-model"});
+    let response = crate::create_copilot_session(
+        State(state.clone()),
+        headers.clone(),
+        Bytes::from(create.to_string()),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let created: serde_json::Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
+    let id = created["sessionId"].as_str().unwrap();
+    let missing = uuid::Uuid::new_v4().to_string();
+    let ollama = uuid::Uuid::new_v4().to_string();
+    drop(sessions::bind_chat(&ollama, repo).unwrap());
+    sessions::set_model_selection(
+        &ollama,
+        sessions::ModelSelection {
+            provider: "ollama".into(),
+            model: "synthetic-ollama".into(),
+        },
+    )
+    .unwrap();
+    let body = |session: Option<&str>, repository: &str, expected: bool| {
+        let mut value =
+            serde_json::json!({"message":"synthetic", "context":{"repositoryId":repository}});
+        if let Some(session) = session {
+            value["sessionId"] = session.into();
+        }
+        if expected {
+            value["expectedProvider"] = "copilot-chat-only".into();
+        }
+        Bytes::from(value.to_string())
+    };
+    let mut pat_headers = headers.clone();
+    pat_headers.insert("host", HeaderValue::from_static("127.0.0.1:0"));
+    pat_headers.insert("origin", HeaderValue::from_static("http://127.0.0.1:0"));
+    pat_headers.insert("content-type", HeaderValue::from_static("application/json"));
+    pat_headers.insert(
+        "x-jaine-copilot-pat",
+        HeaderValue::from_static("fixture-pat-a"),
+    );
+    let pat_create = serde_json::json!({
+        "repositoryId": repo, "model": "synthetic-model", "authMode": "pat"
+    });
+    let response = crate::create_copilot_session(
+        State(state.clone()),
+        pat_headers.clone(),
+        Bytes::from(pat_create.to_string()),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let pat_created: serde_json::Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
+    let pat_id = pat_created["sessionId"].as_str().unwrap();
+    let mut wrong_pat = pat_headers.clone();
+    wrong_pat.insert(
+        "x-jaine-copilot-pat",
+        HeaderValue::from_static("fixture-pat-b"),
+    );
+    for (request_headers, request) in [
+        (wrong_pat, body(Some(pat_id), repo, true)),
+        (headers.clone(), body(Some(pat_id), repo, true)),
+        (pat_headers.clone(), body(Some(id), repo, true)),
+        (pat_headers.clone(), body(None, repo, true)),
+        (pat_headers.clone(), body(Some(&missing), repo, true)),
+        (pat_headers.clone(), body(Some(&ollama), repo, true)),
+        (
+            pat_headers.clone(),
+            body(Some(pat_id), "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", true),
+        ),
+    ] {
+        let response = crate::chat_handler(State(state.clone()), request_headers, request).await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(!copilot.state.join("receipt.json").exists());
+    }
+    let mut no_server_token = state.config.clone();
+    no_server_token.copilot.as_mut().unwrap().token = None;
+    let no_server_token = Arc::new(crate::AppState {
+        config: no_server_token,
+        project_data: None,
+    });
+    let response = crate::chat_handler(
+        State(no_server_token),
+        headers.clone(),
+        body(Some(id), repo, true),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(!copilot.state.join("receipt.json").exists());
+    let mut wrong_pat_config = state.config.clone();
+    wrong_pat_config.copilot.as_mut().unwrap().identity = uuid::Uuid::new_v4();
+    let wrong_pat_state = Arc::new(crate::AppState {
+        config: wrong_pat_config,
+        project_data: None,
+    });
+    let response = crate::chat_handler(
+        State(wrong_pat_state),
+        pat_headers.clone(),
+        body(Some(pat_id), repo, true),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let pat_lease = sessions::bind_chat(pat_id, repo).unwrap();
+    let response = crate::chat_handler(
+        State(state.clone()),
+        pat_headers.clone(),
+        body(Some(pat_id), repo, true),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    drop(pat_lease);
+    assert!(!copilot.state.join("receipt.json").exists());
+    let response = crate::chat_handler(
+        State(state.clone()),
+        pat_headers,
+        body(Some(pat_id), repo, true),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let receipt: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(copilot.state.join("receipt.json")).unwrap())
+            .unwrap();
+    assert_eq!(receipt[0]["fixture_pat_a"], true);
+    assert!(!receipt.to_string().contains("fixture-pat-a"));
+    std::fs::remove_file(copilot.state.join("receipt.json")).unwrap();
+    for request in [
+        body(None, repo, false),
+        body(Some(&missing), repo, true),
+        body(Some(&ollama), repo, true),
+        body(Some(&ollama), repo, false),
+        body(Some(id), "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", true),
+    ] {
+        let response = crate::chat_handler(State(state.clone()), headers.clone(), request).await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(!copilot.state.join("receipt.json").exists());
+    }
+    assert!(sessions::read_model_selection(&missing).unwrap().is_none());
+    let mut wrong_config = state.config.clone();
+    wrong_config.copilot.as_mut().unwrap().identity = uuid::Uuid::new_v4();
+    let wrong = Arc::new(crate::AppState {
+        config: wrong_config,
+        project_data: None,
+    });
+    let response =
+        crate::chat_handler(State(wrong), headers.clone(), body(Some(id), repo, true)).await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let mut disabled_config = state.config.clone();
+    disabled_config.copilot = None;
+    let disabled = Arc::new(crate::AppState {
+        config: disabled_config,
+        project_data: None,
+    });
+    let response =
+        crate::chat_handler(State(disabled), headers.clone(), body(Some(id), repo, true)).await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let lease = sessions::bind_chat(id, repo).unwrap();
+    let response = crate::chat_handler(
+        State(state.clone()),
+        headers.clone(),
+        body(Some(id), repo, true),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    drop(lease);
+    assert!(!copilot.state.join("receipt.json").exists());
+    assert_eq!(requests.load(Ordering::SeqCst), 0);
+
+    for stopped in [false, true] {
+        if stopped {
+            manager.close().await.unwrap();
+            assert!(manager.web_key_gated());
+        }
+        let response = crate::chat_handler(
+            State(state.clone()),
+            headers.clone(),
+            body(Some(id), repo, false),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let result: serde_json::Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(result["reply"], "synthetic answer");
+        assert_eq!(result["toolsUsed"], serde_json::json!([]));
+        let receipt = std::fs::read_to_string(copilot.state.join("receipt.json")).unwrap();
+        assert!(!receipt.contains(repo));
+        assert!(!receipt.contains("agent-secret"));
+        std::fs::remove_file(copilot.state.join("receipt.json")).unwrap();
+    }
+    let failed_manager = Arc::new(crate::mcp::StdioManager::pending_web_key());
+    failed_manager
+        .start_with_web_key(
+            std::path::Path::new("/synthetic/no-launcher"),
+            100,
+            "synthetic-key".into(),
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while serde_json::to_value(failed_manager.status()).unwrap()["state"] != "failed" {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let mut failed_config = state.config.clone();
+    failed_config.modelm8_process = Some(failed_manager.clone());
+    let failed_state = Arc::new(crate::AppState {
+        config: failed_config,
+        project_data: None,
+    });
+    let response = crate::chat_handler(
+        State(failed_state),
+        headers.clone(),
+        body(Some(id), repo, false),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    std::fs::remove_file(copilot.state.join("receipt.json")).unwrap();
+    let _ = failed_manager.close().await;
+    assert!(sessions::clear_copilot_config(id, repo).unwrap());
+    let response = crate::chat_handler(State(state), headers, body(Some(id), repo, true)).await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(!copilot.state.join("receipt.json").exists());
+    assert_eq!(requests.load(Ordering::SeqCst), 0);
+    sessions::clear_session(id).unwrap();
+    sessions::clear_session(pat_id).unwrap();
+    sessions::clear_session(&ollama).unwrap();
+    server.abort();
+    std::fs::remove_dir_all(copilot.state).unwrap();
+}
+
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 #[tokio::test]
 #[ignore = "requires verified CLI in runtime-test-scratch/copilot/bin/copilot and macOS sandbox-exec"]
