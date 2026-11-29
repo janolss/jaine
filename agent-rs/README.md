@@ -137,6 +137,29 @@ för antalet artefakter: tidsåtgång, minne och låstid ökar med antalet, så
 funktionen är avsedd för små lokala projekt. Revisionen kan ändras efter svaret;
 PUT kontrollerar alltid revisionen på nytt.
 
+`GET /v1/projects/<uuid>/artifacts/<namn>/revisions` returnerar
+`{"revisions":["<uuid>",...]}` i skrivordning, äldst först. En enskild
+revision läses med `GET .../revisions/<uuid>` och har samma svar som vanlig
+artefaktläsning. Båda kräver agenttoken; saknad artefakt, revision eller
+projekt ger `404`, ogiltiga värden `400` och korrupt eller osäker lagring `503`.
+Alla revisioners texter sparas i klartext. Ingen radering, beskärning eller
+paginering finns. En artefakt får ha högst **64 revisioner**, inklusive den
+aktuella: därefter ger PUT `507` utan skrivning eller historikförlust. En
+inaktuell revision ger fortfarande `409`. Gränsen gäller även oförändrad text.
+Den serialiserade filen är begränsad till 2 MiB; ett större eller ogiltigt
+innehåll behandlas som korrupt. Lista och läsning validerar hela historiken.
+
+En äldre version-1-fil kan läsas utan ändring och dess aktuella revision blir
+historikens första post vid nästa lyckade skrivning; äldre revisioner som aldrig
+lagrades kan inte återskapas. Alla nya och uppdaterade artefakter lagras i ett
+version-2-format där hela historiken och aktuell revision publiceras tillsammans
+med en atomisk rename under projektlåset. Äldre agenter avvisar detta format:
+nedgradera inte agenten för att skriva dessa artefakter. Vid avbrott kan den
+gamla eller nya fullständiga historiken synas; efter förlorat svar eller `503`
+kontrollera historiken innan nytt försök. Katalogen synkroniseras vid återhämtning
+och före framgångsrikt skrivsvar. Garantin förutsätter ett filsystem som faktiskt
+respekterar dessa synkroniserings- och rename-operationer.
+
 Artefakterna ligger i klartext i privata `Data/workspace/<uuid>/` och överlever
 omstart. De använder samma lås och krav på betrodda överordnade kataloger som
 projektlagringen. Filsystemet måste stödja atomisk rename och katalogsynkronisering.
@@ -146,8 +169,8 @@ Revisioner är inte kryptografiskt integritetsskydd. Alla med agenttoken kommer 
 alla projekt; projektisolering skiljer endast lagringsnycklar, inte användare.
 Namnets versaler och gemener skiljs åt även på skiftlägesokänsliga filsystem:
 namnens ASCII-byte kodas som gemen hexadecimal text i lagringsfilnamnen.
-Ingen artefakttext loggas. Detta är inte dokumentuppladdning, central lagring,
-historik/versionering eller radering, och ingen projektmotor eller
+Ingen artefakttext loggas. Detta är inte dokumentuppladdning, central lagring
+eller radering, och ingen projektmotor eller
 2c8-operation ingår.
 
 ## Beständiga sessioner (tillval)

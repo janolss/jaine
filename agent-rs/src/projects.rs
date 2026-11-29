@@ -97,8 +97,10 @@ pub(crate) fn lookup(data: &std::path::Path, id: Uuid) -> ProjectLookup {
 }
 
 const MAX_ARTIFACT_TEXT: usize = 4096;
+const MAX_ARTIFACT_REVISIONS: usize = 64;
+const MAX_ARTIFACT_FILE: usize = 2 * 1024 * 1024;
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Artifact {
     version: u8,
@@ -106,6 +108,13 @@ struct Artifact {
     name: String,
     revision: String,
     text: String,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct ArtifactHistory {
+    version: u8,
+    revisions: Vec<Artifact>,
 }
 
 #[derive(Serialize)]
@@ -127,6 +136,7 @@ enum ArtifactError {
     Corrupt,
     ProjectNotFound,
     Conflict,
+    HistoryFull,
 }
 
 fn valid_artifact_name(name: &str) -> bool {
@@ -161,6 +171,10 @@ fn artifact_result(result: Result<Option<Artifact>, ArtifactError>) -> Response 
             StatusCode::CONFLICT,
             json!({"error": "Artifact revision conflict"}),
         ),
+        Err(ArtifactError::HistoryFull) => response(
+            StatusCode::INSUFFICIENT_STORAGE,
+            json!({"error": "Artifact history limit reached; no write performed"}),
+        ),
         Err(ArtifactError::Corrupt) => response(
             StatusCode::SERVICE_UNAVAILABLE,
             json!({"error": "Artifact or project data is corrupt"}),
@@ -170,6 +184,68 @@ fn artifact_result(result: Result<Option<Artifact>, ArtifactError>) -> Response 
             json!({"error": "Artifact storage failed; write outcome may be unknown"}),
         ),
     }
+}
+
+pub async fn list_artifact_history(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    ApiPath((id, name)): ApiPath<(String, String)>,
+) -> Response {
+    if !authorized(&headers, &state) {
+        return response(StatusCode::UNAUTHORIZED, json!({"error": "Unauthorized"}));
+    }
+    let Some(id) = artifact_path(&id, &name) else {
+        return response(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "Invalid project ID or artifact name"}),
+        );
+    };
+    let Some(data) = state.project_data.clone() else {
+        return response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error": "Project storage unavailable"}),
+        );
+    };
+    match tokio::task::spawn_blocking(move || disk::artifact_history(&data, id, &name)).await {
+        Ok(Ok(Some(history))) => response(
+            StatusCode::OK,
+            json!({"revisions": history.iter().map(|a| &a.revision).collect::<Vec<_>>()}),
+        ),
+        Ok(Ok(None)) => artifact_result(Ok(None)),
+        Ok(Err(error)) => artifact_result(Err(error)),
+        Err(_) => artifact_result(Err(ArtifactError::Storage)),
+    }
+}
+
+pub async fn get_artifact_revision(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    ApiPath((id, name, revision)): ApiPath<(String, String, String)>,
+) -> Response {
+    if !authorized(&headers, &state) {
+        return response(StatusCode::UNAUTHORIZED, json!({"error": "Unauthorized"}));
+    }
+    let Some(id) = artifact_path(&id, &name).filter(|_| canonical_uuid(&revision).is_some()) else {
+        return response(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "Invalid project ID, artifact name or revision"}),
+        );
+    };
+    let Some(data) = state.project_data.clone() else {
+        return response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error": "Project storage unavailable"}),
+        );
+    };
+    artifact_result(
+        tokio::task::spawn_blocking(move || {
+            disk::artifact_history(&data, id, &name).map(|history| {
+                history.and_then(|items| items.into_iter().find(|item| item.revision == revision))
+            })
+        })
+        .await
+        .unwrap_or(Err(ArtifactError::Storage)),
+    )
 }
 
 fn artifact_path(id: &str, name: &str) -> Option<Uuid> {
@@ -547,6 +623,22 @@ mod disk {
                     )
                     .unwrap();
                 }
+                "write-artifact-fail" => {
+                    let id =
+                        Uuid::parse_str(&std::env::var("JAINE_PROJECT_TEST_ID").unwrap()).unwrap();
+                    assert!(matches!(
+                        disk::artifact_put(
+                            &data,
+                            id,
+                            "state",
+                            ArtifactUpdate {
+                                revision: std::env::var("JAINE_ARTIFACT_TEST_REVISION").unwrap(),
+                                text: "after".into(),
+                            }
+                        ),
+                        Err(ArtifactError::Storage)
+                    ));
+                }
                 _ => panic!("unknown mode"),
             }
         }
@@ -579,7 +671,14 @@ mod disk {
             )
             .unwrap()
             .unwrap();
-            for (stage, expected) in [("before_rename", "before"), ("after_rename", "after")] {
+            // Start from a version-1 artifact to exercise interrupted migration.
+            let path = artifact_file(&data.join("workspace").join(id.to_string()), "state");
+            for (stage, expected) in [
+                ("before_rename", "before"),
+                ("after_rename", "after"),
+                ("after_sync", "after"),
+            ] {
+                fs::write(&path, serde_json::to_vec(&initial).unwrap()).unwrap();
                 let result = Command::new(std::env::current_exe().unwrap())
                     .args(["--exact", "projects::disk::tests::child", "--nocapture"])
                     .env("JAINE_PROJECT_TEST_DATA", &data)
@@ -596,6 +695,10 @@ mod disk {
                 let recovered = disk::artifact_get(&data, id, "state").unwrap().unwrap();
                 assert_eq!(recovered.text, expected);
                 assert_eq!(listed[0].revision, recovered.revision);
+                let history = disk::artifact_history(&data, id, "state").unwrap().unwrap();
+                assert_eq!(history.len(), if stage == "before_rename" { 1 } else { 2 });
+                assert_eq!(history[0].revision, initial.revision);
+                assert_eq!(history.last().unwrap().revision, recovered.revision);
                 assert_eq!(
                     recovered.revision == initial.revision,
                     stage == "before_rename"
@@ -610,6 +713,164 @@ mod disk {
                             .ends_with(".new"))
                 );
             }
+            for stage in ["before_rename", "after_rename"] {
+                fs::write(&path, serde_json::to_vec(&initial).unwrap()).unwrap();
+                let second = disk::artifact_put(
+                    &data,
+                    id,
+                    "state",
+                    ArtifactUpdate {
+                        revision: initial.revision.clone(),
+                        text: "middle".into(),
+                    },
+                )
+                .unwrap()
+                .unwrap();
+                let result = Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "projects::disk::tests::child", "--nocapture"])
+                    .env("JAINE_PROJECT_TEST_DATA", &data)
+                    .env("JAINE_PROJECT_TEST_MODE", "write-artifact")
+                    .env("JAINE_PROJECT_TEST_ID", id.to_string())
+                    .env("JAINE_ARTIFACT_TEST_REVISION", &second.revision)
+                    .env("JAINE_ARTIFACT_TEST_CRASH", stage)
+                    .output()
+                    .unwrap();
+                assert_eq!(result.status.code(), Some(79));
+                let history = disk::artifact_history(&data, id, "state").unwrap().unwrap();
+                assert_eq!(history.len(), if stage == "before_rename" { 2 } else { 3 });
+                assert_eq!(history[0].revision, initial.revision);
+                assert_eq!(history[1].revision, second.revision);
+                assert_eq!(
+                    history.last().unwrap().text,
+                    if stage == "before_rename" {
+                        "middle"
+                    } else {
+                        "after"
+                    }
+                );
+            }
+            fs::write(&path, serde_json::to_vec(&initial).unwrap()).unwrap();
+            let result = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "projects::disk::tests::child", "--nocapture"])
+                .env("JAINE_PROJECT_TEST_DATA", &data)
+                .env("JAINE_PROJECT_TEST_MODE", "write-artifact-fail")
+                .env("JAINE_PROJECT_TEST_ID", id.to_string())
+                .env("JAINE_ARTIFACT_TEST_REVISION", &initial.revision)
+                .env("JAINE_ARTIFACT_TEST_FAIL_SYNC", "1")
+                .output()
+                .unwrap();
+            assert!(result.status.success());
+            let history = disk::artifact_history(&data, id, "state").unwrap().unwrap();
+            assert_eq!(history.len(), 2);
+            assert_eq!(history[0].revision, initial.revision);
+            assert_eq!(history[1].text, "after");
+            fs::remove_dir_all(root).unwrap();
+        }
+
+        #[test]
+        fn history_preserves_legacy_rejects_full_and_corrupt_data() {
+            let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("target")
+                .join(format!("artifact-history-{}", Uuid::new_v4()));
+            fs::create_dir_all(&root).unwrap();
+            let data = root.join("Data");
+            let id = Uuid::parse_str(
+                &disk::create(
+                    &data,
+                    Definition {
+                        name: "Synthetic".into(),
+                        description: String::new(),
+                    },
+                    None,
+                )
+                .unwrap()
+                .id,
+            )
+            .unwrap();
+            let initial = disk::artifact_put(
+                &data,
+                id,
+                "state",
+                ArtifactUpdate {
+                    revision: "new".into(),
+                    text: "legacy".into(),
+                },
+            )
+            .unwrap()
+            .unwrap();
+            let path = artifact_file(&data.join("workspace").join(id.to_string()), "state");
+            fs::write(&path, serde_json::to_vec(&initial).unwrap()).unwrap();
+            assert_eq!(
+                disk::artifact_history(&data, id, "state").unwrap().unwrap()[0].text,
+                "legacy"
+            );
+            let mut revision = initial.revision.clone();
+            for _ in 1..MAX_ARTIFACT_REVISIONS {
+                revision = disk::artifact_put(
+                    &data,
+                    id,
+                    "state",
+                    ArtifactUpdate {
+                        revision,
+                        text: "\0".repeat(MAX_ARTIFACT_TEXT),
+                    },
+                )
+                .unwrap()
+                .unwrap()
+                .revision;
+            }
+            let history = disk::artifact_history(&data, id, "state").unwrap().unwrap();
+            assert_eq!(history.len(), MAX_ARTIFACT_REVISIONS);
+            assert_eq!(history[0].revision, initial.revision);
+            // Version-1 readers must reject the new file rather than overwrite history.
+            assert!(serde_json::from_slice::<Artifact>(&fs::read(&path).unwrap()).is_err());
+            assert!(matches!(
+                disk::artifact_put(
+                    &data,
+                    id,
+                    "state",
+                    ArtifactUpdate {
+                        revision: initial.revision.clone(),
+                        text: "stale".into(),
+                    }
+                ),
+                Err(ArtifactError::Conflict)
+            ));
+            let original = fs::read(&path).unwrap();
+            assert!(matches!(
+                disk::artifact_put(
+                    &data,
+                    id,
+                    "state",
+                    ArtifactUpdate {
+                        revision,
+                        text: "full".into(),
+                    }
+                ),
+                Err(ArtifactError::HistoryFull)
+            ));
+            assert_eq!(fs::read(&path).unwrap(), original);
+            let mut invalid: serde_json::Value = serde_json::from_slice(&original).unwrap();
+            invalid["revisions"][1]["revision"] = invalid["revisions"][0]["revision"].clone();
+            fs::write(&path, serde_json::to_vec(&invalid).unwrap()).unwrap();
+            let corrupt = fs::read(&path).unwrap();
+            assert!(matches!(
+                disk::artifact_history(&data, id, "state"),
+                Err(ArtifactError::Corrupt)
+            ));
+            assert!(matches!(
+                disk::artifact_put(
+                    &data,
+                    id,
+                    "state",
+                    ArtifactUpdate {
+                        revision: "new".into(),
+                        text: "x".into(),
+                    }
+                ),
+                Err(ArtifactError::Corrupt)
+            ));
+            assert_eq!(fs::read(&path).unwrap(), corrupt);
             fs::remove_dir_all(root).unwrap();
         }
 
@@ -1058,6 +1319,9 @@ mod disk {
                     .map_err(|_| ArtifactError::Storage)?;
             }
         }
+        File::open(&dir)
+            .and_then(|f| f.sync_all())
+            .map_err(|_| ArtifactError::Storage)?;
         Ok(dir)
     }
 
@@ -1092,7 +1356,11 @@ mod disk {
         valid_artifact_name(&name).then_some(name)
     }
 
-    fn read_artifact(dir: &Path, id: Uuid, name: &str) -> Result<Option<Artifact>, ArtifactError> {
+    fn read_history(
+        dir: &Path,
+        id: Uuid,
+        name: &str,
+    ) -> Result<Option<Vec<Artifact>>, ArtifactError> {
         let path = artifact_file(dir, name);
         match fs::symlink_metadata(&path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -1100,28 +1368,45 @@ mod disk {
             Ok(_) => {}
         }
         let mut file = open_private(&path, false).map_err(|_| ArtifactError::Storage)?;
-        if file.metadata().map_err(|_| ArtifactError::Storage)?.len() > 32 * 1024 {
+        if file.metadata().map_err(|_| ArtifactError::Storage)?.len() > MAX_ARTIFACT_FILE as u64 {
             return Err(ArtifactError::Corrupt);
         }
         let mut bytes = Vec::new();
         Read::by_ref(&mut file)
-            .take(32 * 1024 + 1)
+            .take(MAX_ARTIFACT_FILE as u64 + 1)
             .read_to_end(&mut bytes)
             .map_err(|_| ArtifactError::Storage)?;
-        if bytes.len() > 32 * 1024 {
+        if bytes.len() > MAX_ARTIFACT_FILE {
             return Err(ArtifactError::Corrupt);
         }
-        let artifact: Artifact =
+        let value: serde_json::Value =
             serde_json::from_slice(&bytes).map_err(|_| ArtifactError::Corrupt)?;
-        if artifact.version != 1
-            || artifact.project_id != id.to_string()
-            || artifact.name != name
-            || canonical_uuid(&artifact.revision).is_none()
-            || artifact.text.len() > MAX_ARTIFACT_TEXT
+        let revisions = match value.get("version").and_then(|v| v.as_u64()) {
+            Some(1) if bytes.len() <= 32 * 1024 => vec![
+                serde_json::from_slice::<Artifact>(&bytes).map_err(|_| ArtifactError::Corrupt)?,
+            ],
+            Some(2) => {
+                serde_json::from_slice::<ArtifactHistory>(&bytes)
+                    .map_err(|_| ArtifactError::Corrupt)?
+                    .revisions
+            }
+            _ => return Err(ArtifactError::Corrupt),
+        };
+        let mut seen = std::collections::HashSet::new();
+        if revisions.is_empty()
+            || revisions.len() > MAX_ARTIFACT_REVISIONS
+            || revisions.iter().any(|artifact| {
+                artifact.version != 1
+                    || artifact.project_id != id.to_string()
+                    || artifact.name != name
+                    || canonical_uuid(&artifact.revision).is_none()
+                    || artifact.text.len() > MAX_ARTIFACT_TEXT
+                    || !seen.insert(&artifact.revision)
+            })
         {
             return Err(ArtifactError::Corrupt);
         }
-        Ok(Some(artifact))
+        Ok(Some(revisions))
     }
 
     pub(super) fn artifact_get(
@@ -1131,7 +1416,17 @@ mod disk {
     ) -> Result<Option<Artifact>, ArtifactError> {
         let store = Store::open(data).map_err(|_| ArtifactError::Storage)?;
         let dir = artifact_dir(data, &store, id)?;
-        read_artifact(&dir, id, name)
+        Ok(read_history(&dir, id, name)?.and_then(|mut history| history.pop()))
+    }
+
+    pub(super) fn artifact_history(
+        data: &Path,
+        id: Uuid,
+        name: &str,
+    ) -> Result<Option<Vec<Artifact>>, ArtifactError> {
+        let store = Store::open(data).map_err(|_| ArtifactError::Storage)?;
+        let dir = artifact_dir(data, &store, id)?;
+        read_history(&dir, id, name)
     }
 
     pub(super) fn artifact_list(
@@ -1146,7 +1441,9 @@ mod disk {
             let filename = entry.file_name();
             let name = artifact_name(filename.to_str().ok_or(ArtifactError::Corrupt)?)
                 .ok_or(ArtifactError::Corrupt)?;
-            let artifact = read_artifact(&dir, id, &name)?.ok_or(ArtifactError::Storage)?;
+            let artifact = read_history(&dir, id, &name)?
+                .and_then(|mut history| history.pop())
+                .ok_or(ArtifactError::Storage)?;
             artifacts.push(ArtifactSummary {
                 name,
                 revision: artifact.revision,
@@ -1164,22 +1461,39 @@ mod disk {
     ) -> Result<Option<Artifact>, ArtifactError> {
         let store = Store::open(data).map_err(|_| ArtifactError::Storage)?;
         let dir = artifact_dir(data, &store, id)?;
-        let current = read_artifact(&dir, id, name)?;
-        let matches = match current {
-            Some(ref existing) => update.revision == existing.revision,
+        let mut history = read_history(&dir, id, name)?.unwrap_or_default();
+        let matches = match history.last() {
+            Some(existing) => update.revision == existing.revision,
             None => update.revision == "new",
         };
         if !matches {
             return Err(ArtifactError::Conflict);
         }
+        if history.len() >= MAX_ARTIFACT_REVISIONS {
+            return Err(ArtifactError::HistoryFull);
+        }
+        let revision = loop {
+            let revision = Uuid::new_v4().to_string();
+            if history.iter().all(|item| item.revision != revision) {
+                break revision;
+            }
+        };
         let artifact = Artifact {
             version: 1,
             project_id: id.to_string(),
             name: name.to_owned(),
-            revision: Uuid::new_v4().to_string(),
+            revision,
             text: update.text,
         };
-        let bytes = serde_json::to_vec(&artifact).map_err(|_| ArtifactError::Storage)?;
+        history.push(artifact.clone());
+        let bytes = serde_json::to_vec(&ArtifactHistory {
+            version: 2,
+            revisions: history,
+        })
+        .map_err(|_| ArtifactError::Storage)?;
+        if bytes.len() > MAX_ARTIFACT_FILE {
+            return Err(ArtifactError::Storage);
+        }
         let tmp = dir.join(format!(".{}.new", Uuid::new_v4()));
         let mut file = OpenOptions::new()
             .write(true)
@@ -1205,9 +1519,17 @@ mod disk {
         if std::env::var("JAINE_ARTIFACT_TEST_CRASH").as_deref() == Ok("after_rename") {
             unsafe { libc::_exit(79) }
         }
+        #[cfg(test)]
+        if std::env::var("JAINE_ARTIFACT_TEST_FAIL_SYNC").as_deref() == Ok("1") {
+            return Err(ArtifactError::Storage);
+        }
         File::open(&dir)
             .and_then(|f| f.sync_all())
             .map_err(|_| ArtifactError::Storage)?;
+        #[cfg(test)]
+        if std::env::var("JAINE_ARTIFACT_TEST_CRASH").as_deref() == Ok("after_sync") {
+            unsafe { libc::_exit(79) }
+        }
         Ok(Some(artifact))
     }
 
@@ -1270,6 +1592,13 @@ mod disk {
         Err(ArtifactError::Storage)
     }
     pub(super) fn artifact_list(_: &Path, _: Uuid) -> Result<Vec<ArtifactSummary>, ArtifactError> {
+        Err(ArtifactError::Storage)
+    }
+    pub(super) fn artifact_history(
+        _: &Path,
+        _: Uuid,
+        _: &str,
+    ) -> Result<Option<Vec<Artifact>>, ArtifactError> {
         Err(ArtifactError::Storage)
     }
     pub(super) fn artifact_put(
