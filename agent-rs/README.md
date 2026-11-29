@@ -63,9 +63,9 @@ säkerhetskopia kan också förlora redan publicerade nycklar och projekt.
 Lagring skapas först vid ett autentiserat projektanrop, i `Data/projects/` enligt
 OS-datakatalogen ovan. Varje projekt har en egen privat fil; namn och beskrivning
 är endast text och blir aldrig sökvägar. En genererad UUID ger identitet, inte
-behörighet. Befintliga chatt- och sessionsbeteenden ändras inte och inget projekt
-kopplas till chatt, 2c8, repository eller modelM8. Projektdefinitioner kan ännu
-inte ändras eller raderas.
+behörighet. En session kan valfritt kopplas till ett projekt enligt API:et nedan;
+kopplingen ändrar inte chatten och kopplar inte projektet till 2c8, repository
+eller modelM8. Projektdefinitioner kan ännu inte ändras eller raderas.
 
 Lokala data lagras i klartext. Samma befintliga agenttoken ger åtkomst till alla
 projekt: detta är **inte** användar-, organisations- eller fleranvändarisolering.
@@ -447,6 +447,30 @@ Dokumentfrågor och modellgranskningar stöds ännu inte i källstyrt läge. `SO
   sessionsbeständighet. Äldre snapshots utan modellval får standardval vid nästa LLM-anrop; äldre
   agentversioner kan däremot inte läsa snapshots som innehåller ett explicit val.
   Valet används inte när `USE_LLM=false`; `/health` visar fortfarande den globala standardmodellen.
+- `GET /v1/session/project?sessionId=...` och `POST /v1/session/project` kräver
+  Bearer `AGENT_TOKEN` och returnerar `Cache-Control: no-store`, även vid fel.
+  GET ger `{"sessionId":"...","projectId":null}` för en befintlig session utan
+  projekt, annars det sparade kanoniska UUID:t. Läsningen skapar ingenting, förlänger
+  inte TTL och kontrollerar inte om projektet fortfarande finns eller är läsbart.
+  URL-koda sessions-ID; querysträngen kan förekomma i loggar.
+  POST med `{"sessionId":"...","projectId":"<kanoniskt-uuid>"}` kopplar en
+  befintlig, ännu inte utgången session till en befintlig lokal projektdefinition.
+  Projektet kontrolleras lokalt utan Ollama eller modelM8 och skapas aldrig av anropet.
+  Samma val kan upprepas; ett annat giltigt val ger 409 och ändrar inte kopplingen.
+  Byte och bortkoppling stöds inte. 400 betyder ogiltigt fält/UUID, 401 fel token,
+  404 okänd/utgången session eller okänt projekt, 413 för stor body och 503
+  otillgänglig eller korrupt lagring. Okänd session kontrolleras före projektuppslag.
+  Vid sessionslagringsfel kan utfallet vara okänt; starta om och läs valet igen.
+  En ny koppling förlänger sessionens vanliga en timmes inaktivitetstid; GET och
+  upprepning av samma val förlänger den inte. Projektdefinitioner har ingen TTL.
+  Projektkontrollen och sessionsskrivningen är separata operationer utan gemensam
+  transaktion: definitionerna saknar idag borttagnings-/ändrings-API, men externa
+  filändringar kan göra en referens inaktuell. GET återger då fortfarande referensen.
+  Beständighet kräver `JAINE_PERSIST_SESSIONS`; äldre snapshots utan `project_id`
+  läses som okopplade, medan äldre agentversioner inte kan läsa det nya fältet.
+  Kopplingen är endast metadata: den ändrar inte chatthistorik eller verktygspolicy.
+  En session måste redan ha skapats i sessionslagret; ett regelbaserat chattsvar
+  utan lagrad sessionspost räcker inte. Gemensam token ger ingen fleranvändarisolering.
 - Med `USE_LLM=true` krävs Ollama och den konfigurerade modellen. `/health` visar tillgängliga modeller eller ett anslutningsfel.
 - Ogiltiga verktygsargument från Ollama ger ett tydligt fel i stället för att köras med tomma argument.
 - modelM8 anropas via `rmcp`. HTTP använder en separat MCP-anslutning per verktygsanrop; STDIO återanvänder en gemensam process. `MODELM8_TIMEOUT_MS` begränsar hela anropet.
