@@ -33,13 +33,20 @@ impl Fixture {
         command.output().unwrap()
     }
 
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[cfg(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    ))]
     fn bundle(&self) {
         let root = self.root.join("modelm8");
         fs::create_dir_all(root.join("bin")).unwrap();
         fs::create_dir_all(root.join("runtime")).unwrap();
         let launcher = root.join("bin/modelm8");
-        fs::write(&launcher, "#!/bin/sh\nexit 99\n").unwrap();
+        fs::write(
+            &launcher,
+            format!("#!/bin/sh\ntouch '{}'\n", self.root.join("ran").display()),
+        )
+        .unwrap();
         fs::write(root.join("runtime/node"), "not a runtime").unwrap();
         #[cfg(unix)]
         {
@@ -51,7 +58,8 @@ impl Fixture {
         fs::write(
             root.join("manifest.json"),
             format!(
-                r#"{{"name":"modelM8","target":"macos-arm64","mcp":{{"transports":["stdio"]}},"compatibility":{{"jaine":"={}","jaineRevision":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}}}"#,
+                r#"{{"name":"modelM8","target":"{}","mcp":{{"transports":["stdio"]}},"compatibility":{{"jaine":"={}","jaineRevision":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}}}"#,
+                if cfg!(target_os = "linux") { "linux-x64" } else { "macos-arm64" },
                 env!("CARGO_PKG_VERSION")
             ),
         )
@@ -228,7 +236,10 @@ fn cli_rejects_doctor_arguments_without_starting_the_server() {
     assert!(text(&output).contains("Usage: jaine-agent [setup|doctor]"));
 }
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
 #[test]
 fn bundled_checks_are_offline_and_validate_layout_and_secrets() {
     let fixture = Fixture::new();
@@ -241,6 +252,27 @@ fn bundled_checks_are_offline_and_validate_layout_and_secrets() {
     let valid = fixture.run(&env);
     assert!(valid.status.success(), "{}", text(&valid));
     assert!(!text(&valid).contains("backend-secret"));
+    assert!(!fixture.root.join("ran").exists());
+    let manifest_path = fixture.root.join("modelm8/manifest.json");
+    let original = fs::read_to_string(&manifest_path).unwrap();
+    let other_target = if cfg!(target_os = "linux") {
+        "macos-arm64"
+    } else {
+        "linux-x64"
+    };
+    let mut manifest: serde_json::Value = serde_json::from_str(&original).unwrap();
+    manifest["target"] = other_target.into();
+    fs::write(&manifest_path, manifest.to_string()).unwrap();
+    let wrong_platform = fixture.run(&env);
+    assert!(!wrong_platform.status.success());
+    assert!(text(&wrong_platform).contains("manifest missing, invalid or incompatible"));
+    manifest = serde_json::from_str(&original).unwrap();
+    manifest["compatibility"]["jaine"] = "=9.0.0".into();
+    fs::write(&manifest_path, manifest.to_string()).unwrap();
+    let wrong_version = fixture.run(&env);
+    assert!(!wrong_version.status.success());
+    assert!(text(&wrong_version).contains("manifest missing, invalid or incompatible"));
+    fs::write(&manifest_path, original).unwrap();
     fs::remove_file(fixture.root.join("modelm8/runtime/node")).unwrap();
     let missing = fixture.run(&env);
     assert!(!missing.status.success());

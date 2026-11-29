@@ -233,6 +233,10 @@ anges före användning. Version, tagg och plattform jämförs med låsfilen. Sa
 uppgifter avbryter bygget. CI kör även
 integrationstestet nedan mot paketet. Checksumman är tillitsankaret; den verifierar inte en
 signatur. För närvarande finns bara `macos-arm64` med i låsfilen och distributionsjobbet.
+Agentens och doctors manifestkontroll godtar dessutom `linux-x64` endast på Linux x86_64,
+med samma krav på namn, STDIO och exakt testad JAIne-version och revision. Det innebär
+inte att Linux-paket hämtas, byggs, integreras eller publiceras av JAIne: downloader,
+låsfil, distribution och release behöver separat Linux-stöd och verifiering.
 
 Lokalt kan samma paket hämtas till en ny katalog med Python 3 och `tar`:
 
