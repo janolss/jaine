@@ -3,6 +3,7 @@ mod compatibility;
 mod config;
 mod copilot;
 mod doctor;
+mod doctor_modelm8;
 mod grounded;
 mod mcp;
 mod ollama;
@@ -1306,22 +1307,27 @@ async fn main() {
                 }
             }
             [arg] if arg == "doctor" => {
-                if !doctor::run(false).await {
+                if !doctor::run(false, false).await {
                     std::process::exit(1);
                 }
             }
             [arg, flag] if arg == "doctor" && flag == "--ollama" => {
-                if !doctor::run(true).await {
+                if !doctor::run(true, false).await {
+                    std::process::exit(1);
+                }
+            }
+            [arg, flag] if arg == "doctor" && flag == "--modelm8" => {
+                if !doctor::run(false, true).await {
                     std::process::exit(1);
                 }
             }
             [arg] if arg == "--help" || arg == "-h" => {
                 println!(
-                    "Usage: jaine-agent [setup|doctor [--ollama]]\n\nWithout arguments, start the agent. Doctor is offline unless --ollama is specified."
+                    "Usage: jaine-agent [setup|doctor [--ollama|--modelm8]]\n\nWithout arguments, start the agent. Doctor is offline unless a diagnostic option is specified."
                 );
             }
             _ => {
-                eprintln!("Usage: jaine-agent [setup|doctor [--ollama]]");
+                eprintln!("Usage: jaine-agent [setup|doctor [--ollama|--modelm8]]");
                 std::process::exit(2);
             }
         }

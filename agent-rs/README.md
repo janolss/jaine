@@ -805,6 +805,39 @@ felinformation som kan innehålla hemligheter. URL med inloggningsuppgifter, que
 eller fragment avvisas innan anslutning. Kontrollen testar inte modellkörning eller
 autentisering och startar eller kontaktar inte MCP, modelM8 eller 2c8.
 
+`bin/jaine-agent doctor --modelm8` är ett separat, uttryckligt tillval. När de
+lokala kontrollerna lyckas initierar det MCP och läser enbart resursen
+`modelm8://diagnostics/capabilities`; inga verktyg eller 2c8-kontroller anropas.
+Det kontrollerar schema 1, deklarerad diagnostik och redirect-policy, samt att
+resursens namn och numeriska paketversion överensstämmer med MCP-handshake.
+Äldre servrar utan resursen, okänt schema, avvikande värden, timeout och transportfel
+ger `FAIL` utan råa svar. Den medföljande låsta modelM8 2.0.2 saknar resursen;
+en versionssträng ensam bevisar inte att den finns. Ingen automatisk fallback sker.
+
+Resultatet är **serverns deklaration**, inte verifierad identitet, filintegritet,
+faktisk redirect-policy eller backendautentisering. HTTP-kontrollen använder varken
+proxy eller omdirigeringar och kan nå olika instanser mellan handshake och läsning
+eller senare anrop. STDIO-kontrollen startar en separat process, inte agentens
+befintliga process; en omstart kan ge ett annat resultat. Den vidarebefordrar inga
+konfigurerade hemligheter utan använder en syntetisk loopback-backend, platshållarnyckel
+och avstängda skrivflaggor. Launchern måste ändå vara betrodd: JAIne sandboxar den
+inte, kan inte hindra egna nätverksanrop eller skrivningar och kan inte garantera
+städning av processens eventuella barn. Anpassad launcher-konfiguration och
+`KNOWLEDGE_DIR` vidarebefordras inte. HTTP-servern kan likaså utföra egna handlingar.
+Timeout är högst fem sekunder eller ett lägre positivt `MODELM8_TIMEOUT_MS`. Inga
+credentials skickas till HTTP-servern; servrar som kräver separat MCP-autentisering
+kan därför inte kontrolleras. Kontrollens resultat låser inte upp JAIne:s spärrade
+2c8-diagnostik och visar inte att backend eller nyckel fungerar.
+
+Den använda rmcp-transporten begränsar före JSON-tolkning varje STDIO-rad, varje
+HTTP-JSON-svar och varje SSE-händelse till 64 KiB; HTTP-feltext som inte behandlas
+som JSON begränsas till 4 KiB. Därefter begränsar doctor själva deklarationstexten
+till 16 KiB. Stora men annars giltiga handshakes och svar kan därför avvisas.
+STDIO slänger för stora rader och kan sedan ge timeout; gränserna gäller per meddelande
+eller händelse, inte sammanlagd trafik eller processens minnesanvändning. Timeout
+begränsar kontrollens längd, men är inte en sandbox eller en total resurskvot.
+HTTP återinitierar inte en utgången session och återansluter inte SSE för denna kontroll.
+
 En äldre `.env` i en katalog med högre prioritet fortsätter att användas även om
 användarkonfigurationen finns. Se till att startens arbetskatalog är betrodd eftersom dess
 `.env` har högst filprioritet. Hantering av cache, loggar och
