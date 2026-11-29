@@ -246,10 +246,43 @@ test("experimental Copilot 2c8 mode is selected explicitly and never falls back"
   elements["copilot-mode"].value = "copilot-2c8-grounded";
   await elements["new-copilot"].emit("click");
   assert.equal(JSON.parse(calls[0].options.body).provider, "copilot-2c8-grounded");
+  assert.equal(calls.length, 1);
+  assert.match(elements.status.textContent, /Lokal Copilot-session skapad/);
+  assert.match(elements.status.textContent, /Autentisering och modellåtkomst är inte kontrollerade/);
   assert.match(elements["current-model"].textContent, /experimentellt/);
   elements.message.value = "synthetic question";
   await elements["chat-form"].emit("submit");
   assert.equal(JSON.parse(calls[1].options.body).expectedProvider, "copilot-2c8-grounded");
+});
+
+test("experimental Copilot 2c8 displays only recognized safe error categories", async () => {
+  const id = randomUUID();
+  let code = "planner_failed";
+  const { elements } = setup(async url => {
+    if (url === "/v1/copilot/sessions") return jsonResponse({
+      sessionId: id, provider: "copilot-2c8-grounded", model: "synthetic",
+    });
+    if (url === "/v1/chat") return {
+      ...jsonResponse({errorCode: code, error: "synthetic-private-sdk-error"}),
+      ok: false, status: 503,
+    };
+    throw new Error("unexpected request");
+  });
+  elements["copilot-mode"].value = "copilot-2c8-grounded";
+  await elements["new-copilot"].emit("click");
+  for (const [value, expected] of [
+    ["planner_failed", /autentisering.*inte verifierad/],
+    ["planner_timeout", /för lång tid/],
+    ["modelm8", /modelM8.*anslutning/],
+    ["session_storage", /Sessionslagringen/],
+    ["__proto__", /Utfallet kan vara okänt/],
+  ]) {
+    code = value;
+    elements.message.value = "synthetic question";
+    await elements["chat-form"].emit("submit");
+    assert.match(elements.status.textContent, expected);
+    assert.doesNotMatch(elements.status.textContent, /synthetic-private-sdk-error/);
+  }
 });
 
 test("web key and PAT stay separate across configuration, chat, and pagehide", async () => {
@@ -1152,6 +1185,9 @@ test("Copilot opt-in starts a fresh separate session before sending", async () =
   await elements["new-copilot"].emit("click");
   assert.equal(requests[0].url, "/v1/copilot/sessions");
   assert.deepEqual(requests[0].body, { repositoryId: repo, model: "synthetic", authMode: "server" });
+  assert.equal(requests.length, 1);
+  assert.match(elements.status.textContent, /Lokal Copilot-session skapad/);
+  assert.match(elements.status.textContent, /Autentisering och modellåtkomst är inte kontrollerade/);
   assert.equal(elements["load-models"].disabled, true);
   assert.equal(elements["load-projects"].disabled, true);
   assert.equal(elements["load-artifacts"].disabled, true);
@@ -1294,7 +1330,7 @@ test("Copilot model is explicit and clearing ends only the current session", asy
 test("Copilot rejects a mismatched model response", async () => {
   const { elements } = setup(async () => jsonResponse({ sessionId: randomUUID(), provider: "copilot-chat-only", model: "other" }));
   await elements["new-copilot"].emit("click");
-  assert.match(elements.status.textContent, /kunde inte startas/);
+  assert.match(elements.status.textContent, /lokala Copilot-sessionen kunde inte skapas/);
   assert.equal(elements["clear-copilot"].disabled, true);
 });
 

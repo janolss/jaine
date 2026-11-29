@@ -404,12 +404,19 @@ async fn chat_handler(
             .into_response();
     }
 
-    let body = json!({
+    let mut body = json!({
         "sessionId": result.session_id,
         "reply": result.reply,
         "toolsUsed": result.tools_used,
         "error": result.error,
     });
+    if let Some(code) = result
+        .error
+        .as_deref()
+        .and_then(copilot::grounded_failure_code)
+    {
+        body["errorCode"] = json!(code);
+    }
 
     if result.error.is_some() {
         return (StatusCode::SERVICE_UNAVAILABLE, Json(body)).into_response();

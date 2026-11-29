@@ -1067,6 +1067,16 @@ Faktisk Copilot-autentisering, modellbehörighet, villkor och skydd för
 produktionsdata är ännu inte verifierade; använd inte riktiga credentials
 eller produktionsdata i detta experiment.
 
+Vid fel i den experimentella `/v1/chat`-turen ger HTTP 503 en säker, fast
+`error`-text och, för klassificerade fel, `errorCode`: `session_storage`,
+`modelm8`, `planner_unavailable`, `planner_failed`, `planner_timeout`,
+`planner_invalid`, `safety_blocked`, `runtime_cleanup` eller `internal`.
+`planner_failed` kan bero på exempelvis runtime, autentisering eller
+modellåtkomst; ingen specifik orsak har därmed verifierats. Server- och SDK-fel
+återges inte. Lagrings- och interna fel kan ha okänt utfall: kontrollera
+historiken innan ett nytt försök. Befintliga validerings- och sessionsspärrar
+ger fortsatt sina vanliga HTTP-statuskoder.
+
 Följdfrågor om ett verifierat objekt hämtar underlaget igen. Frågor om vad en tidigare roll gör i en process besvaras med rollens RACI-ansvar i den valda modellen. En enda matchande delträff kan väljas automatiskt; vid flera möjliga träffar efterfrågas UUID. Vid byte av repo krävs en ny session. För frågor om roller och processer krävs `USE_LLM=true`; med `USE_LLM=false` stöds bara enkla repolistor i källstyrt läge.
 
 En namngiven rolls förekomst i en namngiven processmodell jämförs med exakta rollnamn i modellens returnerade underlag. En utebliven träff bevisar inte att rollen saknas i andra versioner eller i data som inte returnerats.
@@ -1118,6 +1128,10 @@ artefakt- och källvisningen rensas. Ingen projektkoppling eller källvisning ä
 i Copilot-sessionen. Modellnamnet är låst för sessionen; ett annat namn kräver en ny
 session. För Ollama, välj **Ny session**.
 Även i Copilot-läget kräver nuvarande API ett repository-UUID för lokal sessionsbindning.
+Sessionsskapandet kontrollerar bara lokal konfiguration och bindning: det startar
+inte CLI:n och bekräftar inte autentisering, kontoåtkomst eller modellåtkomst.
+En chattur startar CLI:n och kan fortfarande misslyckas. Detta gäller båda
+Copilot-lägena.
 
 Serveroperatören måste uttryckligen konfigurera alla följande värden:
 

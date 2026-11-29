@@ -605,7 +605,7 @@
     const controller = new AbortController();
     pending = controller;
     controls();
-    status.textContent = "Startar separat Copilot-chatt …";
+    status.textContent = "Skapar lokal Copilot-session …";
     try {
       const response = await api("/v1/copilot/sessions", {
         method: "POST", body: JSON.stringify({ repositoryId: repository.value, model, authMode,
@@ -624,12 +624,13 @@
       sessionPat = pat;
       sessionReady = true;
       currentModel.textContent = `Aktuell modell: Copilot (${result.model}), ${provider === "copilot-chat-only" ? "endast text" : "experimentellt källgrundat 2c8"}`;
-      status.textContent = provider === "copilot-chat-only"
-        ? "Copilot är aktivt. Dina meddelanden skickas till GitHub; inga 2c8-verktyg används."
-        : "Experimentellt 2c8-läge: frågan skickas till GitHub, JAIne styr lokala läsverktyg. Inga skrivverktyg.";
+      status.textContent = "Lokal Copilot-session skapad. Autentisering och modellåtkomst är inte kontrollerade. " +
+        (provider === "copilot-chat-only"
+          ? "Meddelanden skickas till GitHub; inga 2c8-verktyg används."
+          : "Experimentellt 2c8-läge: frågan skickas till GitHub, JAIne styr lokala läsverktyg. Inga skrivverktyg.");
     } catch {
       controller.abort();
-      if (current === generation) status.textContent = "Copilot kunde inte startas. Kontrollera serverns konfiguration.";
+      if (current === generation) status.textContent = "Den lokala Copilot-sessionen kunde inte skapas. Kontrollera serverns konfiguration.";
     } finally {
       if (current === generation) {
         pending = null;
@@ -1972,6 +1973,25 @@
       }
       if (response.status === 503 && useSource) {
         status.textContent = "Källturen misslyckades. Utfallet kan vara okänt; välj källan på nytt för ett nytt försök.";
+        return;
+      }
+      if (response.status === 503 && copilotProvider === "copilot-2c8-grounded") {
+        const messages = {
+          session_storage: "Sessionslagringen misslyckades. Kontrollera lagring och åtkomst; kontrollera historiken innan du försöker igen.",
+          modelm8: "modelM8 kunde inte leverera giltigt underlag. Kontrollera modelM8 och dess anslutning.",
+          planner_unavailable: "Copilot-runtime är inte tillgänglig. Kontrollera CLI-installationen och konfigurationen.",
+          planner_failed: "Copilot-planeringen misslyckades. Kontrollera runtime, autentisering och modellåtkomst; orsaken är inte verifierad.",
+          planner_timeout: "Copilot-planeringen tog för lång tid. Kontrollera runtime och modellåtkomst.",
+          planner_invalid: "Copilot returnerade ingen giltig plan. Formulera om frågan och försök igen.",
+          safety_blocked: "En säkerhetskontroll stoppade begäran. Ta bort eventuella nycklar och förkorta frågan.",
+          runtime_cleanup: "Copilot-runtime kunde inte städas säkert. Avbryt användningen och kontrollera runtime-miljön.",
+          internal: "Copilot 2c8 avbröts oväntat. Utfallet är okänt; kontrollera sessionshistoriken.",
+        };
+        const body = await readJson(response, 16 * 1024);
+        if (current !== generation) return;
+        status.textContent = Object.hasOwn(messages, body.errorCode)
+          ? messages[body.errorCode]
+          : "Copilot 2c8 misslyckades. Utfallet kan vara okänt; kontrollera sessionshistoriken.";
         return;
       }
       if (!response.ok) throw new Error("request failed");

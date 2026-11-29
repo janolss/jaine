@@ -178,6 +178,11 @@ fn sessions() -> std::sync::MutexGuard<'static, Sessions> {
     SESSIONS.lock().expect("sessions mutex poisoned")
 }
 
+#[cfg(test)]
+pub(crate) fn fail_storage_for_test() {
+    sessions().failed = true;
+}
+
 pub fn enable_persistence(data: &std::path::Path, extended_history: bool) -> Result<(), String> {
     let (disk, map) = crate::session_disk::Disk::open_mode(data, extended_history)?;
     let mut guard = sessions();

@@ -61,7 +61,14 @@ while True:
         content = "fixture-pat-a" if params["prompt"] == "fixture-reflect-token" else "synthetic answer"
         if params["prompt"].startswith("Välj en plan, kör inga verktyg"):
             query = json.loads(params["prompt"].split("Fråga som JSON-data: ", 1)[1])
-            if query == "synthetic malformed plan":
+            if query == "synthetic planner timeout":
+                time.sleep(60)
+            if query == "synthetic planner failure":
+                send({"jsonrpc": "2.0", "id": request["id"], "error": {"code": -32000, "message": "synthetic-private-sdk-error"}})
+                continue
+            if query == "synthetic response secret":
+                content = '{"tool":"source_repositories","query":"synthetic-token","role_query":""}'
+            elif query == "synthetic malformed plan":
                 content = "not json"
             else:
                 tool = "delete_model" if query == "synthetic forbidden plan" else "source_repositories"

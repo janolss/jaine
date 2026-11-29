@@ -73,8 +73,13 @@ async fn mcp(State(calls): State<Arc<AtomicUsize>>, Json(body): Json<Value>) -> 
             "serverInfo": {"name": "synthetic-modelm8", "version": "1"}
         }),
         "tools/call" => {
-            calls.fetch_add(1, Ordering::SeqCst);
+            let count = calls.fetch_add(1, Ordering::SeqCst);
             assert_eq!(body["params"]["name"], "list_repositories");
+            if count >= 100 {
+                return Json(json!({"jsonrpc": "2.0", "id": body["id"],
+                    "error": {"code": -32000, "message": "synthetic-private-modelm8-error"}}))
+                .into_response();
+            }
             json!({"content": [{"type": "text", "text": "synthetic repository"}]})
         }
         _ => json!({}),
@@ -191,6 +196,7 @@ async fn experimental_grounded_web_flow_uses_modelm8_and_fails_closed() {
     server.abort();
 
     copilot.grounded_2c8 = true;
+    copilot.timeout = std::time::Duration::from_secs(3);
     config.copilot = Some(copilot.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
@@ -211,13 +217,43 @@ async fn experimental_grounded_web_flow_uses_modelm8_and_fails_closed() {
         json!({"sessionId": id, "message": message,
         "expectedProvider": provider, "context": {"repositoryId": repo}})
     };
-    for (message, provider, success) in [
-        ("synthetic list", "copilot-2c8-grounded", true),
-        ("synthetic forbidden plan", "copilot-2c8-grounded", false),
-        ("synthetic malformed plan", "copilot-2c8-grounded", false),
-        ("synthetic-token", "copilot-2c8-grounded", false),
-        ("agent-secret", "copilot-2c8-grounded", false),
-        ("synthetic list", "copilot-chat-only", false),
+    for (message, provider, expected) in [
+        ("synthetic list", "copilot-2c8-grounded", None),
+        (
+            "synthetic forbidden plan",
+            "copilot-2c8-grounded",
+            Some("planner_invalid"),
+        ),
+        (
+            "synthetic malformed plan",
+            "copilot-2c8-grounded",
+            Some("planner_invalid"),
+        ),
+        (
+            "synthetic-token",
+            "copilot-2c8-grounded",
+            Some("safety_blocked"),
+        ),
+        (
+            "agent-secret",
+            "copilot-2c8-grounded",
+            Some("safety_blocked"),
+        ),
+        (
+            "synthetic response secret",
+            "copilot-2c8-grounded",
+            Some("safety_blocked"),
+        ),
+        (
+            "synthetic planner failure",
+            "copilot-2c8-grounded",
+            Some("planner_failed"),
+        ),
+        (
+            "synthetic planner timeout",
+            "copilot-2c8-grounded",
+            Some("planner_timeout"),
+        ),
     ] {
         let response = client
             .post(format!("{base}/v1/chat"))
@@ -226,9 +262,19 @@ async fn experimental_grounded_web_flow_uses_modelm8_and_fails_closed() {
             .send()
             .await
             .unwrap();
-        assert_eq!(response.status().is_success(), success);
-        if success {
-            let body: Value = response.json().await.unwrap();
+        assert_eq!(response.status().is_success(), expected.is_none());
+        let body: Value = response.json().await.unwrap();
+        if let Some(expected) = expected {
+            assert_eq!(body["errorCode"], expected);
+            let serialized = body.to_string();
+            for secret in [
+                "synthetic-token",
+                "agent-secret",
+                "synthetic-private-sdk-error",
+            ] {
+                assert!(!serialized.contains(secret));
+            }
+        } else {
             assert!(
                 body["reply"]
                     .as_str()
@@ -239,6 +285,48 @@ async fn experimental_grounded_web_flow_uses_modelm8_and_fails_closed() {
         }
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
+    let response = client
+        .post(format!("{base}/v1/chat"))
+        .bearer_auth("agent-secret")
+        .json(&send("synthetic list", "copilot-chat-only"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::CONFLICT);
+    calls.store(100, Ordering::SeqCst);
+    let response = client
+        .post(format!("{base}/v1/chat"))
+        .bearer_auth("agent-secret")
+        .json(&send("synthetic list", "copilot-2c8-grounded"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["errorCode"], "modelm8");
+    assert!(!body.to_string().contains("synthetic-private-modelm8-error"));
+    assert_eq!(calls.load(Ordering::SeqCst), 101);
+    let mut missing_runtime = config.clone();
+    missing_runtime.copilot.as_mut().unwrap().cli = copilot.state.join("missing-cli");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let missing_base = format!("http://{}", listener.local_addr().unwrap());
+    let missing_server = tokio::spawn(async move {
+        axum::serve(listener, crate::router(missing_runtime))
+            .await
+            .unwrap()
+    });
+    let response = client
+        .post(format!("{missing_base}/v1/chat"))
+        .bearer_auth("agent-secret")
+        .json(&send("synthetic list", "copilot-2c8-grounded"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["errorCode"], "planner_unavailable");
+    assert!(!body.to_string().contains("missing-cli"));
+    missing_server.abort();
     let mut gated_config = config;
     gated_config.modelm8_process = Some(Arc::new(crate::mcp::StdioManager::pending_web_key()));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -256,7 +344,7 @@ async fn experimental_grounded_web_flow_uses_modelm8_and_fails_closed() {
         .await
         .unwrap();
     assert!(!response.status().is_success());
-    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(calls.load(Ordering::SeqCst), 101);
     gated_server.abort();
     let receipt: Value =
         serde_json::from_slice(&std::fs::read(copilot.state.join("receipt.json")).unwrap())
@@ -265,5 +353,54 @@ async fn experimental_grounded_web_flow_uses_modelm8_and_fails_closed() {
     sessions::clear_session(id).unwrap();
     server.abort();
     mcp_server.abort();
+    std::fs::remove_dir_all(copilot.state).unwrap();
+}
+
+#[tokio::test]
+async fn experimental_grounded_storage_failure_is_safe() {
+    if std::env::var_os("JAINE_TEST_GROUNDED_STORAGE_FAILURE").is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "copilot::tests::host_loop_probe::experimental_grounded_storage_failure_is_safe",
+            ])
+            .env("JAINE_TEST_GROUNDED_STORAGE_FAILURE", "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "isolated storage test failed: {output:?}"
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        return;
+    }
+
+    let copilot = fixture();
+    let config = super::api_state(copilot.clone()).config.clone();
+    let request: crate::chat::ChatRequest = serde_json::from_value(json!({
+        "sessionId": uuid::Uuid::new_v4().to_string(), "message": "synthetic",
+        "expectedProvider": "copilot-2c8-grounded",
+        "context": {"repositoryId": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"}
+    }))
+    .unwrap();
+    sessions::fail_storage_for_test();
+    let result = crate::chat::handle_chat(&config, &request, None, None).await;
+    assert_eq!(
+        super::grounded_failure_code(result.error.as_deref().unwrap()),
+        Some("session_storage")
+    );
+    let error = crate::grounded::handle_chat_with_planner::<crate::ollama::OllamaClient>(
+        &config,
+        &request,
+        request.session_id.as_deref().unwrap(),
+        None,
+        false,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        super::classify_grounded_error(&error).code(),
+        "session_storage"
+    );
     std::fs::remove_dir_all(copilot.state).unwrap();
 }

@@ -641,6 +641,11 @@ pub async fn handle_chat(
                 (true, _) => "modelM8 web key start is not ready".into(),
                 (false, crate::sessions::ChatBindingError::Conflict) => "__SESSION_CONFLICT__:Session belongs to another repository; start a new session".into(),
                 (false, crate::sessions::ChatBindingError::Legacy) => "__SESSION_CONFLICT__:Legacy session repository is unknown; start a new session".into(),
+                (false, crate::sessions::ChatBindingError::Storage(_))
+                    if req.expected_provider.as_deref() == Some("copilot-2c8-grounded") =>
+                {
+                    crate::copilot::GroundedFailure::Session.message().into()
+                }
                 (false, crate::sessions::ChatBindingError::Storage(error)) => error,
             };
             return ChatResponse {
@@ -652,6 +657,14 @@ pub async fn handle_chat(
         }
     };
     let selection = crate::sessions::read_model_selection(&session_id);
+    if selection.is_err() && req.expected_provider.as_deref() == Some("copilot-2c8-grounded") {
+        return ChatResponse {
+            session_id,
+            reply: String::new(),
+            tools_used: vec![],
+            error: Some(crate::copilot::GroundedFailure::Session.message().into()),
+        };
+    }
     if req.expected_provider.as_deref().is_some_and(
         |expected| !matches!(&selection, Ok(Some(Some(selected))) if selected.provider == expected),
     ) {
@@ -695,9 +708,20 @@ pub async fn handle_chat(
                     error: Some("Copilot chat is not enabled".into()),
                 };
             };
-            if !copilot_binding.as_ref().is_some_and(|binding| {
-                crate::sessions::copilot_config_matches(&session_id, binding).unwrap_or(false)
-            }) {
+            let config_matches = copilot_binding
+                .as_ref()
+                .map(|binding| crate::sessions::copilot_config_matches(&session_id, binding));
+            if selection.provider == "copilot-2c8-grounded"
+                && config_matches.as_ref().is_some_and(Result::is_err)
+            {
+                return ChatResponse {
+                    session_id,
+                    reply: String::new(),
+                    tools_used: vec![],
+                    error: Some(crate::copilot::GroundedFailure::Session.message().into()),
+                };
+            }
+            if !matches!(config_matches, Some(Ok(true))) {
                 return ChatResponse {
                     session_id,
                     reply: String::new(),
@@ -727,7 +751,7 @@ pub async fn handle_chat(
                 let result = tokio::spawn(async move {
                     let _lease = _lease;
                     let planner = crate::copilot::GroundedPlanner::new(copilot, &selected)
-                        .map_err(|_| "Copilot 2c8 unavailable".to_string())?;
+                        .map_err(|_| crate::grounded::GroundedError::Modelm8(String::new()))?;
                     crate::grounded::handle_chat_with_planner(
                         &selected,
                         &request,
@@ -740,11 +764,21 @@ pub async fn handle_chat(
                 .await;
                 return match result {
                     Ok(Ok(response)) => response,
-                    _ => ChatResponse {
+                    Ok(Err(error)) => ChatResponse {
                         session_id,
                         reply: String::new(),
                         tools_used: vec![],
-                        error: Some("Copilot 2c8 request failed".into()),
+                        error: Some(
+                            crate::copilot::classify_grounded_error(&error)
+                                .message()
+                                .into(),
+                        ),
+                    },
+                    Err(_) => ChatResponse {
+                        session_id,
+                        reply: String::new(),
+                        tools_used: vec![],
+                        error: Some(crate::copilot::GroundedFailure::Internal.message().into()),
                     },
                 };
             }

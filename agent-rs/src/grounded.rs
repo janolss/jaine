@@ -4,11 +4,34 @@ use uuid::Uuid;
 use crate::chat::{ChatRequest, ChatResponse, format_repo_list, resolve_repository_id};
 use crate::config::Config;
 use crate::mcp::{McpTextResult, call_modelm8_tool};
-use crate::provider::{self, LlmProvider, Message};
+use crate::provider::{self, LlmProvider, Message, ProviderError, ProviderErrorKind};
 use crate::sessions::{
     Source, SourceKind, TurnRole, append_session_turn, get_session_source, pending_role_process,
     set_pending_role_process, set_session_source,
 };
+
+#[derive(Debug)]
+pub(crate) enum GroundedError {
+    Session(String),
+    Modelm8(String),
+    Planner(ProviderErrorKind, String),
+}
+
+impl std::fmt::Display for GroundedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Session(message) | Self::Modelm8(message) | Self::Planner(_, message) => {
+                f.write_str(message)
+            }
+        }
+    }
+}
+
+impl From<String> for GroundedError {
+    fn from(message: String) -> Self {
+        Self::Session(message)
+    }
+}
 
 fn planner_tools() -> Value {
     json!([
@@ -317,7 +340,7 @@ async fn select_source(
     kind: SourceKind,
     query: &str,
     tools_used: &mut Vec<String>,
-) -> Result<Result<Source, String>, String> {
+) -> Result<Result<Source, String>, GroundedError> {
     let repo = &req.context.repository_id;
     let query = query.trim();
     if query.is_empty() {
@@ -344,7 +367,9 @@ async fn select_source(
             title: String::new(),
         }));
     }
-    let mut candidates = search_sources(config, repo, kind, query, tools_used).await?;
+    let mut candidates = search_sources(config, repo, kind, query, tools_used)
+        .await
+        .map_err(GroundedError::Modelm8)?;
     let exact: Vec<_> = candidates
         .iter()
         .filter(|s| s.title.to_lowercase() == query.to_lowercase())
@@ -810,10 +835,13 @@ pub async fn handle_chat(
 ) -> Result<ChatResponse, String> {
     if config.use_llm {
         let client = provider::ollama(config).map_err(|e| e.to_string())?;
-        handle_chat_with_planner(config, req, session_id, Some(&client), true).await
+        handle_chat_with_planner(config, req, session_id, Some(&client), true)
+            .await
+            .map_err(|error| error.to_string())
     } else {
         handle_chat_with_planner::<crate::ollama::OllamaClient>(config, req, session_id, None, true)
             .await
+            .map_err(|error| error.to_string())
     }
 }
 
@@ -823,16 +851,20 @@ pub(crate) async fn handle_chat_with_planner<P: LlmProvider>(
     session_id: &str,
     client: Option<&P>,
     include_previous_info: bool,
-) -> Result<ChatResponse, String> {
+) -> Result<ChatResponse, GroundedError> {
     let mut tools_used = Vec::new();
     let mut resolved_request = req.clone();
     if Uuid::parse_str(&req.context.repository_id).is_err() {
         tools_used.push("list_repositories".into());
         resolved_request.context.repository_id =
             resolve_repository_id(config, &req.context.repository_id)
-                .await?
+                .await
+                .map_err(GroundedError::Modelm8)?
                 .ok_or_else(|| {
-                    format!("Hittade inte repositoriet: {}", req.context.repository_id)
+                    GroundedError::Modelm8(format!(
+                        "Hittade inte repositoriet: {}",
+                        req.context.repository_id
+                    ))
                 })?;
     }
     let req = &resolved_request;
@@ -852,10 +884,18 @@ pub(crate) async fn handle_chat_with_planner<P: LlmProvider>(
             None
         }
     } else {
-        let client = client.ok_or("Planner unavailable")?;
-        let models = client.list_models().await.map_err(|e| e.to_string())?;
+        let client = client.ok_or_else(|| {
+            GroundedError::Planner(ProviderErrorKind::Unavailable, "Planner unavailable".into())
+        })?;
+        let models = client
+            .list_models()
+            .await
+            .map_err(|e| GroundedError::Planner(e.kind(), e.to_string()))?;
         if !models.contains(&config.ollama_model) {
-            return Err(format!("Ollama-modell saknas: {}", config.ollama_model));
+            return Err(GroundedError::Planner(
+                ProviderErrorKind::Unavailable,
+                format!("Ollama-modell saknas: {}", config.ollama_model),
+            ));
         }
         let previous_info = if include_previous_info {
             previous
@@ -877,10 +917,12 @@ pub(crate) async fn handle_chat_with_planner<P: LlmProvider>(
         let response = client
             .send(&messages, &planner_tools())
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| GroundedError::Planner(e.kind(), e.to_string()))?;
         if response.tool_calls.len() == 1 {
             let call = &response.tool_calls[0];
-            let args = call.arguments().map_err(|e| e.to_string())?;
+            let args = call.arguments().map_err(|e| {
+                GroundedError::Planner(ProviderErrorKind::InvalidResponse, e.to_string())
+            })?;
             Some((
                 call.function.name.clone(),
                 args.get("query")
@@ -953,7 +995,9 @@ pub(crate) async fn handle_chat_with_planner<P: LlmProvider>(
             match selected {
                 Ok(source) => {
                     set_session_source(session_id, None)?;
-                    let (reply, source) = render_review(config, source, &mut tools_used).await?;
+                    let (reply, source) = render_review(config, source, &mut tools_used)
+                        .await
+                        .map_err(GroundedError::Modelm8)?;
                     set_session_source(session_id, Some(source))?;
                     reply
                 }
@@ -976,7 +1020,7 @@ pub(crate) async fn handle_chat_with_planner<P: LlmProvider>(
                 }),
             )
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| GroundedError::Modelm8(e.to_string()))?;
             format!(
                 "{}\nKälla: modelM8, list_repositories.",
                 format_repo_list(
@@ -999,7 +1043,8 @@ pub(crate) async fn handle_chat_with_planner<P: LlmProvider>(
                     query,
                     &mut tools_used,
                 )
-                .await?;
+                .await
+                .map_err(GroundedError::Modelm8)?;
                 let details = if models.is_empty() {
                     "Inga modeller hittades i det returnerade sökresultatet.".to_string()
                 } else {
@@ -1044,8 +1089,9 @@ pub(crate) async fn handle_chat_with_planner<P: LlmProvider>(
             .await?
             {
                 Ok(source) => {
-                    let (reply, source) =
-                        render_model_roles(config, source, &mut tools_used).await?;
+                    let (reply, source) = render_model_roles(config, source, &mut tools_used)
+                        .await
+                        .map_err(GroundedError::Modelm8)?;
                     set_session_source(session_id, Some(source))?;
                     reply
                 }
@@ -1078,7 +1124,8 @@ pub(crate) async fn handle_chat_with_planner<P: LlmProvider>(
                     Ok(source) => {
                         let (reply, source) =
                             render_role_presence(config, source, role_query, &mut tools_used)
-                                .await?;
+                                .await
+                                .map_err(GroundedError::Modelm8)?;
                         set_session_source(session_id, Some(source))?;
                         reply
                     }
@@ -1119,13 +1166,15 @@ pub(crate) async fn handle_chat_with_planner<P: LlmProvider>(
                 Ok(source) => {
                     if role_in_process {
                         let role = previous.as_ref().expect("role checked above");
-                        let reply =
-                            render_role_in_process(config, role, source, &mut tools_used).await?;
+                        let reply = render_role_in_process(config, role, source, &mut tools_used)
+                            .await
+                            .map_err(GroundedError::Modelm8)?;
                         set_session_source(session_id, Some(role.clone()))?;
                         reply
                     } else {
-                        let (reply, source) =
-                            render_source(config, source, &mut tools_used).await?;
+                        let (reply, source) = render_source(config, source, &mut tools_used)
+                            .await
+                            .map_err(GroundedError::Modelm8)?;
                         set_session_source(session_id, Some(source))?;
                         reply
                     }

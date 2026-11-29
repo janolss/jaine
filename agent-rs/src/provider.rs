@@ -16,6 +16,8 @@ pub enum ProviderErrorKind {
     PermissionDenied,
     RateLimited,
     ServiceUnavailable,
+    SafetyBlocked,
+    CleanupFailed,
     Other,
 }
 

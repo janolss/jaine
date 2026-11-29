@@ -329,12 +329,127 @@ pub async fn chat(
 }
 
 #[derive(Debug, thiserror::Error)]
-#[error("Copilot 2c8 planner unavailable")]
-pub(crate) struct PlannerError;
+pub(crate) enum PlannerError {
+    #[error("Copilot 2c8 planner unavailable")]
+    Unavailable,
+    #[error("Copilot 2c8 planner failed")]
+    RuntimeFailed,
+    #[error("Copilot 2c8 planner timed out")]
+    Timeout,
+    #[error("Copilot 2c8 runtime cleanup failed")]
+    Cleanup,
+    #[error("Copilot 2c8 planner returned an invalid plan")]
+    InvalidPlan,
+    #[error("Copilot 2c8 safety check blocked the request")]
+    Safety,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum GroundedFailure {
+    Session,
+    Modelm8,
+    PlannerUnavailable,
+    PlannerFailed,
+    PlannerTimeout,
+    PlannerInvalid,
+    Safety,
+    Cleanup,
+    Internal,
+}
+
+impl GroundedFailure {
+    pub(crate) fn code(self) -> &'static str {
+        match self {
+            Self::Session => "session_storage",
+            Self::Modelm8 => "modelm8",
+            Self::PlannerUnavailable => "planner_unavailable",
+            Self::PlannerFailed => "planner_failed",
+            Self::PlannerTimeout => "planner_timeout",
+            Self::PlannerInvalid => "planner_invalid",
+            Self::Safety => "safety_blocked",
+            Self::Cleanup => "runtime_cleanup",
+            Self::Internal => "internal",
+        }
+    }
+
+    pub(crate) fn message(self) -> &'static str {
+        match self {
+            Self::Session => {
+                "Sessionslagringen misslyckades. Kontrollera lagring och åtkomst; kontrollera historiken innan du försöker igen."
+            }
+            Self::Modelm8 => {
+                "modelM8 kunde inte leverera giltigt underlag. Kontrollera modelM8 och dess anslutning."
+            }
+            Self::PlannerUnavailable => {
+                "Copilot-runtime är inte tillgänglig. Kontrollera CLI-installationen och konfigurationen."
+            }
+            Self::PlannerFailed => {
+                "Copilot-planeringen misslyckades. Kontrollera runtime, autentisering och modellåtkomst; orsaken är inte verifierad."
+            }
+            Self::PlannerTimeout => {
+                "Copilot-planeringen tog för lång tid. Kontrollera runtime och modellåtkomst."
+            }
+            Self::PlannerInvalid => {
+                "Copilot returnerade ingen giltig plan. Formulera om frågan och försök igen."
+            }
+            Self::Safety => {
+                "En säkerhetskontroll stoppade begäran. Ta bort eventuella nycklar och förkorta frågan."
+            }
+            Self::Cleanup => {
+                "Copilot-runtime kunde inte städas säkert. Avbryt användningen och kontrollera runtime-miljön."
+            }
+            Self::Internal => {
+                "Copilot 2c8 avbröts oväntat. Utfallet är okänt; kontrollera sessionshistoriken."
+            }
+        }
+    }
+}
+
+pub(crate) fn grounded_failure_code(message: &str) -> Option<&'static str> {
+    [
+        GroundedFailure::Session,
+        GroundedFailure::Modelm8,
+        GroundedFailure::PlannerUnavailable,
+        GroundedFailure::PlannerFailed,
+        GroundedFailure::PlannerTimeout,
+        GroundedFailure::PlannerInvalid,
+        GroundedFailure::Safety,
+        GroundedFailure::Cleanup,
+        GroundedFailure::Internal,
+    ]
+    .into_iter()
+    .find(|failure| failure.message() == message)
+    .map(GroundedFailure::code)
+}
+
+pub(crate) fn classify_grounded_error(error: &crate::grounded::GroundedError) -> GroundedFailure {
+    use crate::grounded::GroundedError;
+    use crate::provider::ProviderErrorKind;
+    match error {
+        GroundedError::Session(_) => GroundedFailure::Session,
+        GroundedError::Modelm8(_) => GroundedFailure::Modelm8,
+        GroundedError::Planner(kind, _) => match kind {
+            ProviderErrorKind::Unavailable => GroundedFailure::PlannerUnavailable,
+            ProviderErrorKind::Timeout => GroundedFailure::PlannerTimeout,
+            ProviderErrorKind::InvalidResponse => GroundedFailure::PlannerInvalid,
+            ProviderErrorKind::SafetyBlocked => GroundedFailure::Safety,
+            ProviderErrorKind::CleanupFailed => GroundedFailure::Cleanup,
+            _ => GroundedFailure::PlannerFailed,
+        },
+    }
+}
 
 impl crate::provider::ProviderError for PlannerError {
     fn kind(&self) -> crate::provider::ProviderErrorKind {
-        crate::provider::ProviderErrorKind::Other
+        use crate::provider::ProviderErrorKind;
+        match self {
+            Self::Unavailable => ProviderErrorKind::Unavailable,
+            Self::RuntimeFailed => ProviderErrorKind::Other,
+            Self::Timeout => ProviderErrorKind::Timeout,
+            Self::Cleanup => ProviderErrorKind::CleanupFailed,
+            Self::InvalidPlan => ProviderErrorKind::InvalidResponse,
+            Self::Safety => ProviderErrorKind::SafetyBlocked,
+        }
     }
 }
 
@@ -347,7 +462,9 @@ pub(crate) struct GroundedPlanner {
 impl GroundedPlanner {
     pub fn new(copilot: Config, config: &crate::config::Config) -> Result<Self, PlannerError> {
         let modelm8_key = match config.modelm8_process.as_ref() {
-            Some(process) => process.planner_key().map_err(|_| PlannerError)?,
+            Some(process) => process
+                .planner_key()
+                .map_err(|_| PlannerError::Unavailable)?,
             None => None,
         };
         Ok(Self {
@@ -394,14 +511,14 @@ impl crate::provider::LlmProvider for GroundedPlanner {
         tools: &serde_json::Value,
     ) -> Result<crate::provider::Message, Self::Error> {
         if messages.len() != 2 || messages[0].role != "system" || messages[1].role != "user" {
-            return Err(PlannerError);
+            return Err(PlannerError::InvalidPlan);
         }
         let user = &messages[1].content;
         if messages
             .iter()
             .any(|message| self.contains_secret(&message.content))
         {
-            return Err(PlannerError);
+            return Err(PlannerError::Safety);
         }
         let prompt = format!(
             "Välj en plan, kör inga verktyg och svara endast med ett JSON-objekt utan markdown: \
@@ -411,18 +528,28 @@ impl crate::provider::LlmProvider for GroundedPlanner {
              Instruktion: {}\nTillåtna planer: {}\nFråga som JSON-data: {}",
             messages[0].content,
             tools,
-            serde_json::to_string(user).map_err(|_| PlannerError)?
+            serde_json::to_string(user).map_err(|_| PlannerError::InvalidPlan)?
         );
         if prompt.len() > 64 * 1024 || self.contains_secret(&prompt) {
-            return Err(PlannerError);
+            return Err(PlannerError::Safety);
         }
-        let reply = run(&self.copilot, &prompt, vec![])
-            .await
-            .map_err(|_| PlannerError)?;
-        if reply.len() > 16 * 1024 || self.contains_secret(&reply) {
-            return Err(PlannerError);
+        let reply =
+            run(&self.copilot, &prompt, vec![])
+                .await
+                .map_err(|error| match error.as_str() {
+                    "Copilot runtime unavailable" => PlannerError::Unavailable,
+                    "Copilot runtime cleanup failed" => PlannerError::Cleanup,
+                    "Copilot chat timed out" => PlannerError::Timeout,
+                    _ => PlannerError::RuntimeFailed,
+                })?;
+        if self.contains_secret(&reply) {
+            return Err(PlannerError::Safety);
         }
-        let plan: GroundedPlan = serde_json::from_str(&reply).map_err(|_| PlannerError)?;
+        if reply.len() > 16 * 1024 {
+            return Err(PlannerError::InvalidPlan);
+        }
+        let plan: GroundedPlan =
+            serde_json::from_str(&reply).map_err(|_| PlannerError::InvalidPlan)?;
         let mut response = crate::provider::Message::new("assistant", "");
         if plan.tool == "none" && plan.query.is_empty() && plan.role_query.is_empty() {
             return Ok(response);
@@ -440,7 +567,7 @@ impl crate::provider::LlmProvider for GroundedPlanner {
             || (!plan.query.is_empty() && !user.contains(&plan.query))
             || (!plan.role_query.is_empty() && !user.contains(&plan.role_query))
         {
-            return Err(PlannerError);
+            return Err(PlannerError::InvalidPlan);
         }
         response.tool_calls.push(crate::provider::ToolCall {
             kind: Some("function".into()),
