@@ -2892,6 +2892,97 @@ async fn read_selection(
 }
 
 #[tokio::test]
+async fn repository_session_discovery_is_bounded_and_read_only() {
+    let state = Arc::new(Mutex::new(MockState::default()));
+    let (_mock, agent) = setup(state.clone(), 6).await;
+    let client = reqwest::Client::new();
+    let repo = uuid::Uuid::new_v4().to_string();
+    let other = uuid::Uuid::new_v4().to_string();
+    let endpoint = format!("{}/v1/session/repository-sessions", agent.url);
+    let mut ids: Vec<_> = (0..103).map(|_| uuid::Uuid::new_v4().to_string()).collect();
+    ids.sort();
+    for id in &ids {
+        drop(crate::sessions::bind_chat(id, &repo).unwrap());
+    }
+    let other_id = uuid::Uuid::new_v4().to_string();
+    drop(crate::sessions::bind_chat(&other_id, &other).unwrap());
+    let legacy_id = uuid::Uuid::new_v4().to_string();
+    crate::sessions::append_session_turn(&legacy_id, crate::sessions::TurnRole::User, "private")
+        .unwrap();
+    let non_uuid = format!("discovery-non-uuid-{repo}");
+    drop(crate::sessions::bind_chat(&non_uuid, &repo).unwrap());
+    let url = |query_repo: &str, after: Option<&str>| {
+        let mut url = reqwest::Url::parse(&endpoint).unwrap();
+        url.query_pairs_mut()
+            .append_pair("repositoryId", query_repo);
+        if let Some(after) = after {
+            url.query_pairs_mut().append_pair("after", after);
+        }
+        url
+    };
+    let unauthorized = client.get(url(&repo, None)).send().await.unwrap();
+    assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(unauthorized.headers()[header::CACHE_CONTROL], "no-store");
+    for query in ["", "?repositoryId=bad", "?repositoryId=bad&extra=x"] {
+        let response = client
+            .get(format!("{endpoint}{query}"))
+            .bearer_auth("test-token")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    }
+    let invalid = client
+        .get(url(&repo, Some("bad")))
+        .bearer_auth("test-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+    let response = client
+        .get(url(&repo.to_uppercase(), None))
+        .bearer_auth("test-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    let first: Value = response.json().await.unwrap();
+    assert_eq!(
+        first,
+        json!({"repositoryId": repo, "sessionIds": ids[..100], "nextCursor": ids[99]})
+    );
+    let second: Value = client
+        .get(url(&repo, Some(&ids[99])))
+        .bearer_auth("test-token")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        second,
+        json!({"repositoryId": repo, "sessionIds": ids[100..], "nextCursor": null})
+    );
+    let other_page: Value = client
+        .get(url(&other, None))
+        .bearer_auth("test-token")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(other_page["sessionIds"], json!([other_id]));
+    assert_eq!(state.lock().unwrap().tag_requests, 0);
+    for id in ids.iter().chain([&other_id, &legacy_id, &non_uuid]) {
+        crate::sessions::clear_session(id).unwrap();
+    }
+}
+
+#[tokio::test]
 async fn repository_history_requires_proven_binding_and_preserves_old_api() {
     let state = Arc::new(Mutex::new(MockState::default()));
     let (_mock, agent) = setup(state.clone(), 6).await;
@@ -3372,7 +3463,13 @@ async fn selection_restart_child() {
     let agent = serve(crate::router(test_config(&url, 5000, true, 6))).await;
     let client = reqwest::Client::new();
     let session = "selection-restart";
+    let discovered = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    let discovery = format!(
+        "{}/v1/session/repository-sessions?repositoryId={REPO_ID}",
+        agent.url
+    );
     if mode == "write" {
+        drop(crate::sessions::bind_chat(discovered, REPO_ID).unwrap());
         crate::sessions::append_session_turn(
             "selection-restart-legacy",
             crate::sessions::TurnRole::User,
@@ -3418,6 +3515,13 @@ async fn selection_restart_child() {
                 json!({"error":"session storage unavailable; restart required"})
             )
         );
+        let response = client
+            .get(&discovery)
+            .bearer_auth("test-token")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     } else {
         let offline = serve(crate::router(test_config(
             "http://user:synthetic-secret@127.0.0.1:1",
@@ -3441,6 +3545,19 @@ async fn selection_restart_child() {
                 StatusCode::OK,
                 json!({"sessionId":"selection-restart-legacy","provider":null,"model":null})
             )
+        );
+        let response = client
+            .get(&discovery)
+            .bearer_auth("test-token")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.json::<Value>().await.unwrap(),
+            json!({
+                "repositoryId": REPO_ID, "sessionIds": [discovered], "nextCursor": null
+            })
         );
         assert_eq!(std::fs::read(path).unwrap(), before);
         let mut switched = source_request(session, "wrong repository after restart");

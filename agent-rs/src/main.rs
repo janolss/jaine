@@ -256,6 +256,70 @@ struct ReadRepositoryHistoryRequest {
     repository_id: String,
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct DiscoverSessionsRequest {
+    repository_id: String,
+    after: Option<String>,
+}
+
+async fn discover_repository_sessions(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> Response {
+    if !auth_ok(
+        headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok()),
+        &state.config.agent_token,
+    ) {
+        return model_selection_response(
+            StatusCode::UNAUTHORIZED,
+            json!({"error": "Unauthorized"}),
+        );
+    }
+    let request = match Query::<DiscoverSessionsRequest>::try_from_uri(&uri) {
+        Ok(Query(request)) => request,
+        _ => {
+            return model_selection_response(
+                StatusCode::BAD_REQUEST,
+                json!({"error": "Invalid request"}),
+            );
+        }
+    };
+    let repository_id = match uuid::Uuid::parse_str(&request.repository_id) {
+        Ok(id) => id.to_string(),
+        Err(_) => {
+            return model_selection_response(
+                StatusCode::BAD_REQUEST,
+                json!({"error": "Invalid repositoryId"}),
+            );
+        }
+    };
+    if request
+        .after
+        .as_ref()
+        .is_some_and(|id| !uuid::Uuid::parse_str(id).is_ok_and(|parsed| parsed.to_string() == *id))
+    {
+        return model_selection_response(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "Invalid cursor"}),
+        );
+    }
+    match sessions::discover_repository_sessions(&repository_id, request.after.as_deref()) {
+        Ok((ids, next)) => model_selection_response(
+            StatusCode::OK,
+            json!({
+                "repositoryId": repository_id, "sessionIds": ids, "nextCursor": next
+            }),
+        ),
+        Err(error) => {
+            model_selection_response(StatusCode::SERVICE_UNAVAILABLE, json!({"error": error}))
+        }
+    }
+}
+
 async fn read_repository_history(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -662,6 +726,10 @@ fn router_with_project_data(
         .route("/v1/chat", post(chat_handler))
         .route("/v1/session/model", post(select_model).get(read_model))
         .route("/v1/session/history", get(read_session_history))
+        .route(
+            "/v1/session/repository-sessions",
+            get(discover_repository_sessions),
+        )
         .route(
             "/v1/session/repository-history",
             get(read_repository_history),

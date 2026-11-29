@@ -245,6 +245,25 @@ avsiktligt sitt kontrakt och gör **inte** denna repokontroll. Ingen av
 ändpunkterna ger användarisolering: en klient med delad token kan själv ange
 ett annat repo eller använda det äldre API:et.
 
+`GET /v1/session/repository-sessions?repositoryId=<uuid>&after=<cursor>` är
+en begränsad upptäcktsgrund, inte återöppning. Med agenttoken returneras
+`{"repositoryId":"...","sessionIds":[...],"nextCursor":...}` med högst 100
+kanoniska sessions-UUID:n i lexikografisk ordning. `after` utelämnas på första
+sidan och är därefter föregående sidas `nextCursor`; `null` betyder sista sidan.
+Endast oförfallna sessioner med exakt repobindning och kanoniskt UUID som
+sessions-ID ingår. Äldre, obundna och övriga ID-format visas inte, även om de
+fortfarande kan läsas via äldre API. Inga turer eller annan metadata returneras.
+Varje sida är en separat ögonblicksbild under sessionslåset; samtidiga ändringar
+och utgång kan göra att en genomgång missar poster. Listning skapar, rensar eller
+förlänger inte sessioner och har `no-store`; ogiltig fråga ger `400`, saknad
+token `401` och lagringsfel `503`. Den fungerar även med enbart minneslagring.
+Ett listat ID är inte en rättighet, ett bevis på oförändrad session eller en
+garanti för att den fortfarande finns. Ingen UI-integration eller automatisk
+återöppning ingår. Den delade token ger tillgång till alla repon; använd separata
+agenter och lagring för olika användare. Repobindningen bygger på stabila UUID:n,
+inte verifierad identitet för agent, lagring eller 2c8-server; vid miljöbyte eller
+återanvänt repo-UUID är listan inte säker grund för återöppning.
+
 Varje chattsession binds atomärt till `context.repositoryId` vid första giltiga
 chattförfrågan, även om efterföljande provideranrop misslyckas. Fältet måste nu
 vara ett UUID, inte ett reponamn; olika UUID-format normaliseras. Ett annat repo
