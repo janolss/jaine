@@ -899,77 +899,6 @@ async fn modelm8_http_declaration_handles_legacy_invalid_errors_and_timeout() {
         methods: Arc<Mutex<Vec<String>>>,
     }
 
-    #[tokio::test]
-    async fn modelm8_http_offline_and_redirect_do_not_contact_destination() {
-        use std::sync::{
-            Arc,
-            atomic::{AtomicUsize, Ordering},
-        };
-
-        use axum::{Router, http::StatusCode, routing::any};
-
-        let fixture = Fixture::new();
-        let target_hits = Arc::new(AtomicUsize::new(0));
-        let hits = target_hits.clone();
-        let target = Router::new().fallback(any(move || {
-            let hits = hits.clone();
-            async move {
-                hits.fetch_add(1, Ordering::SeqCst);
-                StatusCode::OK
-            }
-        }));
-        let target_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let location = format!("http://{}/mcp", target_listener.local_addr().unwrap());
-        let target_task =
-            tokio::spawn(async move { axum::serve(target_listener, target).await.unwrap() });
-
-        let source_hits = Arc::new(AtomicUsize::new(0));
-        let hits = source_hits.clone();
-        let source = Router::new().fallback(any(move || {
-            let hits = hits.clone();
-            let location = location.clone();
-            async move {
-                hits.fetch_add(1, Ordering::SeqCst);
-                (StatusCode::TEMPORARY_REDIRECT, [("location", location)])
-            }
-        }));
-        let source_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}/mcp", source_listener.local_addr().unwrap());
-        let source_task =
-            tokio::spawn(async move { axum::serve(source_listener, source).await.unwrap() });
-        for (args, expected_success) in
-            [(vec!["doctor"], true), (vec!["doctor", "--modelm8"], false)]
-        {
-            let output = tokio::process::Command::new(&fixture.agent)
-                .args(args)
-                .current_dir(fixture.root.join("work"))
-                .env_clear()
-                .env("HOME", fixture.root.join("home"))
-                .env("AGENT_TOKEN", "test-token")
-                .env("USE_LLM", "false")
-                .env("MODELM8_URL", &url)
-                .env("MODELM8_TIMEOUT_MS", "5000")
-                .output()
-                .await
-                .unwrap();
-            assert_eq!(
-                output.status.success(),
-                expected_success,
-                "{}",
-                text(&output)
-            );
-            if expected_success {
-                assert_eq!(source_hits.load(Ordering::SeqCst), 0);
-            } else {
-                assert!(text(&output).contains("initialization failed"));
-            }
-            assert_eq!(target_hits.load(Ordering::SeqCst), 0);
-        }
-        assert!(source_hits.load(Ordering::SeqCst) > 0);
-        source_task.abort();
-        target_task.abort();
-    }
-
     async fn handler(
         State(mock): State<Mock>,
         headers: HeaderMap,
@@ -1016,42 +945,6 @@ async fn modelm8_http_declaration_handles_legacy_invalid_errors_and_timeout() {
         Json(json!({"jsonrpc": "2.0", "id": body["id"], "result": result})).into_response()
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn modelm8_stdio_timeout_reaps_the_diagnostic_process() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let fixture = Fixture::new();
-        let launcher = fixture.root.join("slow-launcher");
-        let pid_path = fixture.root.join("pid");
-        fs::write(
-            &launcher,
-            format!(
-                "#!/bin/sh\nprintf '%s' $$ > '{}'\nexec /bin/sleep 30\n",
-                pid_path.display()
-            ),
-        )
-        .unwrap();
-        fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755)).unwrap();
-        let output = fixture.run_args(
-            &["doctor", "--modelm8"],
-            &[
-                ("MODELM8_TRANSPORT", "stdio"),
-                ("MODELM8_COMMAND", launcher.to_str().unwrap()),
-                ("MODELM8_TIMEOUT_MS", "1000"),
-                ("USE_LLM", "false"),
-            ],
-        );
-        assert!(!output.status.success());
-        assert!(text(&output).contains("timed out"), "{}", text(&output));
-        let pid: libc::pid_t = fs::read_to_string(pid_path).unwrap().parse().unwrap();
-        assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
-        assert_eq!(
-            std::io::Error::last_os_error().raw_os_error(),
-            Some(libc::ESRCH)
-        );
-    }
-
     for (mode, succeeds, expected) in [
         ("valid", true, "reported version 2.0.2"),
         ("legacy", false, "older versions may not support it"),
@@ -1096,6 +989,111 @@ async fn modelm8_http_declaration_handles_legacy_invalid_errors_and_timeout() {
         assert!(methods.iter().any(|method| method == "resources/read"));
         assert!(!methods.iter().any(|method| method.starts_with("tools/")));
     }
+}
+
+#[tokio::test]
+async fn modelm8_http_offline_and_redirect_do_not_contact_destination() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    use axum::{Router, http::StatusCode, routing::any};
+
+    let fixture = Fixture::new();
+    let target_hits = Arc::new(AtomicUsize::new(0));
+    let hits = target_hits.clone();
+    let target = Router::new().fallback(any(move || {
+        let hits = hits.clone();
+        async move {
+            hits.fetch_add(1, Ordering::SeqCst);
+            StatusCode::OK
+        }
+    }));
+    let target_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let location = format!("http://{}/mcp", target_listener.local_addr().unwrap());
+    let target_task =
+        tokio::spawn(async move { axum::serve(target_listener, target).await.unwrap() });
+
+    let source_hits = Arc::new(AtomicUsize::new(0));
+    let hits = source_hits.clone();
+    let source = Router::new().fallback(any(move || {
+        let hits = hits.clone();
+        let location = location.clone();
+        async move {
+            hits.fetch_add(1, Ordering::SeqCst);
+            (StatusCode::TEMPORARY_REDIRECT, [("location", location)])
+        }
+    }));
+    let source_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/mcp", source_listener.local_addr().unwrap());
+    let source_task =
+        tokio::spawn(async move { axum::serve(source_listener, source).await.unwrap() });
+    for (args, expected_success) in [(vec!["doctor"], true), (vec!["doctor", "--modelm8"], false)] {
+        let output = tokio::process::Command::new(&fixture.agent)
+            .args(args)
+            .current_dir(fixture.root.join("work"))
+            .env_clear()
+            .env("HOME", fixture.root.join("home"))
+            .env("AGENT_TOKEN", "test-token")
+            .env("USE_LLM", "false")
+            .env("MODELM8_URL", &url)
+            .env("MODELM8_TIMEOUT_MS", "5000")
+            .output()
+            .await
+            .unwrap();
+        assert_eq!(
+            output.status.success(),
+            expected_success,
+            "{}",
+            text(&output)
+        );
+        if expected_success {
+            assert_eq!(source_hits.load(Ordering::SeqCst), 0);
+        } else {
+            assert!(text(&output).contains("initialization failed"));
+        }
+        assert_eq!(target_hits.load(Ordering::SeqCst), 0);
+    }
+    assert!(source_hits.load(Ordering::SeqCst) > 0);
+    source_task.abort();
+    target_task.abort();
+}
+
+#[cfg(unix)]
+#[test]
+fn modelm8_stdio_timeout_reaps_the_diagnostic_process() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = Fixture::new();
+    let launcher = fixture.root.join("slow-launcher");
+    let pid_path = fixture.root.join("pid");
+    fs::write(
+        &launcher,
+        format!(
+            "#!/bin/sh\nprintf '%s' $$ > '{}'\nexec /bin/sleep 30\n",
+            pid_path.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755)).unwrap();
+    let output = fixture.run_args(
+        &["doctor", "--modelm8"],
+        &[
+            ("MODELM8_TRANSPORT", "stdio"),
+            ("MODELM8_COMMAND", launcher.to_str().unwrap()),
+            ("MODELM8_TIMEOUT_MS", "1000"),
+            ("USE_LLM", "false"),
+        ],
+    );
+    assert!(!output.status.success());
+    assert!(text(&output).contains("timed out"), "{}", text(&output));
+    let pid: libc::pid_t = fs::read_to_string(pid_path).unwrap().parse().unwrap();
+    assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+    assert_eq!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::ESRCH)
+    );
 }
 
 #[cfg(any(
