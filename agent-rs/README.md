@@ -492,6 +492,13 @@ Dokumentfrågor och modellgranskningar stöds ännu inte i källstyrt läge. `SO
 
 ## Tester
 
+Den tidigare verktygsloopens interaktiva modellgranskning (`SOURCE_GROUNDED=false`)
+kan testas separat med `cargo test interactive_review_`. Testerna använder syntetiska
+HTTP-dubbler för både Ollama och MCP och kontrollerar att ett konkret fynd respektive
+ett verktygsfel går genom Agent API och verktygscykeln. Providersvaren är skriptade:
+testerna verifierar inte en riktig modells tolkning, verklig 2c8 eller granskning i
+standardläget `SOURCE_GROUNDED=true`.
+
 ```bash
 cargo test
 cargo clippy --all-targets -- -D warnings
