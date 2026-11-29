@@ -4,6 +4,8 @@ use std::sync::{Arc, OnceLock};
 
 use thiserror::Error;
 
+const DEFAULT_OLLAMA_TIMEOUT_MS: u64 = 120_000;
+
 #[derive(Debug, Error)]
 pub enum ConfigError {
     #[error("Missing env {0}")]
@@ -282,7 +284,8 @@ pub(crate) fn simple_web() -> Result<Config, String> {
         mcp_timeout_ms: 60_000,
         ollama_base_url: "http://127.0.0.1:11434".into(),
         ollama_model: "gpt-4.1".into(),
-        ollama_timeout_ms: 1000,
+        // Covers loading a local model, not only reaching the Ollama server.
+        ollama_timeout_ms: DEFAULT_OLLAMA_TIMEOUT_MS,
         use_llm: true,
         max_tool_rounds: 12,
         source_grounded: true,
@@ -332,7 +335,7 @@ fn load_from_env() -> Result<Config, ConfigError> {
         .trim_end_matches('/')
         .to_string();
     let ollama_model = env::var("OLLAMA_MODEL").unwrap_or_else(|_| "gemma4:12b-mlx".to_string());
-    let ollama_timeout_ms = parse_u64("OLLAMA_TIMEOUT_MS", "120000")?;
+    let ollama_timeout_ms = parse_u64("OLLAMA_TIMEOUT_MS", &DEFAULT_OLLAMA_TIMEOUT_MS.to_string())?;
     let use_llm = env::var("USE_LLM")
         .map(|v| !matches!(v.to_ascii_lowercase().as_str(), "false" | "0" | "no"))
         .unwrap_or(true);

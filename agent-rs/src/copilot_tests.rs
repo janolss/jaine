@@ -9,8 +9,8 @@ mod byok_inherited;
 mod host_loop_probe;
 
 fn fixture() -> Config {
-    let state = std::env::temp_dir()
-        .canonicalize()
+    // The state directory must not have a world-writable parent such as /tmp.
+    let state = std::env::current_dir()
         .unwrap()
         .join(format!("copilot-fixture-{}", uuid::Uuid::new_v4()));
     std::fs::DirBuilder::new()
