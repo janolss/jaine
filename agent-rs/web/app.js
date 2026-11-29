@@ -43,6 +43,10 @@
   const viewSource = document.getElementById("view-source");
   const sourceStatus = document.getElementById("source-status");
   const sourceContent = document.getElementById("source-content");
+  const sourceFile = document.getElementById("source-file");
+  const importSource = document.getElementById("import-source");
+  const abandonSourceImport = document.getElementById("abandon-source-import");
+  const importStatus = document.getElementById("import-status");
   const loadSessions = document.getElementById("load-sessions");
   const sessions = document.getElementById("sessions");
   const moreSessions = document.getElementById("more-sessions");
@@ -72,6 +76,9 @@
   let availableSources = new Set();
   let sourceCursor = null;
   let sourceSelection = 0;
+  let fileSelection = 0;
+  let sourceImport = null;
+  let importController = null;
 
   function controls() {
     send.disabled = Boolean(pending);
@@ -104,6 +111,11 @@
     sources.disabled = Boolean(pending) || copilot || availableSources.size === 0;
     moreSources.disabled = Boolean(pending) || copilot || sourceCursor === null || availableSources.size >= 5000;
     viewSource.disabled = Boolean(pending) || copilot || !availableSources.has(sources.value);
+    sourceFile.disabled = Boolean(pending) || copilot || !sessionReady || typeof projectBinding !== "string" || Boolean(sourceImport);
+    importSource.disabled = Boolean(pending) || copilot || !sessionReady || typeof projectBinding !== "string" ||
+      (sourceImport ? !sameImportContext(sourceImport) : !sourceFile.files || sourceFile.files.length !== 1);
+    importSource.textContent = sourceImport ? "Återuppta import" : "Importera vald fil";
+    abandonSourceImport.disabled = Boolean(pending) || !sourceImport;
     loadSessions.disabled = Boolean(pending) || !token.value || !uuid.test(repository.value);
     sessions.disabled = Boolean(pending) || availableSessions.size === 0;
     historyId.disabled = Boolean(pending);
@@ -136,6 +148,12 @@
     projectStatus.textContent = "";
     clearArtifacts();
     clearSources();
+    fileSelection += 1;
+    sourceFile.value = "";
+    if (sourceImport && !sourceImport.uncertain) sourceImport = null;
+    importStatus.textContent = sourceImport
+      ? `Importens utfall är okänt (käll-ID ${sourceImport.id}). Kontexten har ändrats; kontrollera källan och överge försöket innan en ny import.`
+      : "";
     availableSessions = new Set();
     sessionCursor = null;
     sessions.replaceChildren();
@@ -216,10 +234,23 @@
     if (projectBinding !== value) {
       clearArtifacts();
       clearSources();
+      fileSelection += 1;
+      sourceFile.value = "";
+      if (sourceImport) {
+        importStatus.textContent = `Projektkontexten ändrades. Kontrollera käll-ID ${sourceImport.id} och överge försöket.`;
+      } else {
+        importStatus.textContent = "";
+      }
     }
+
     projectBinding = value;
     currentProject.textContent = value === undefined ? "Aktuellt projekt: okänt"
       : value === null ? "Aktuellt projekt: inget" : `Aktuellt projekt: ${value}`;
+  }
+
+  function sameImportContext(attempt) {
+    return attempt.generation === generation && attempt.fileSelection === fileSelection &&
+      attempt.session === session && attempt.project === projectBinding && !copilot && sessionReady;
   }
 
   function clearArtifacts() {
@@ -321,7 +352,135 @@
     copilotModel.value = "";
     reset();
     creation = null;
+    sourceImport = null;
     controls();
+  });
+  sourceFile.addEventListener("change", () => {
+    fileSelection += 1;
+    if (importController) importController.abort();
+    importStatus.textContent = sourceImport
+      ? `Filvalet ändrades. Kontrollera käll-ID ${sourceImport.id} och överge försöket innan en ny import.`
+      : "";
+    controls();
+  });
+  abandonSourceImport.addEventListener("click", () => {
+    if (pending || !sourceImport) return;
+    const attempt = sourceImport;
+    if (!window.confirm(`Källa ${attempt.id} kan redan finnas. Överge det lokala försöket? En ny import får ett nytt ID.`)) return;
+    if (sourceImport !== attempt) return;
+    sourceImport = null;
+    sourceFile.value = "";
+    fileSelection += 1;
+    importStatus.textContent = `Försöket övergavs. Kontrollera käll-ID ${attempt.id} om utfallet var okänt.`;
+    controls();
+  });
+  importSource.addEventListener("click", async () => {
+    if (pending || copilot || !sessionReady || typeof projectBinding !== "string" ||
+        (sourceImport && !sameImportContext(sourceImport))) return;
+    if (location.protocol !== "http:" || location.hostname !== "127.0.0.1") {
+      importStatus.textContent = "Öppna JAIne via http://127.0.0.1 och försök igen.";
+      return;
+    }
+    const context = { generation, fileSelection, session, project: projectBinding };
+    const file = sourceImport ? null : sourceFile.files && sourceFile.files[0];
+    if (!sourceImport && (!file || sourceFile.files.length !== 1)) return;
+    const controller = new AbortController();
+    importController = controller;
+    pending = controller;
+    controls();
+    let timer = setTimeout(() => controller.abort(), 20000);
+    let attempt = sourceImport;
+    try {
+      if (!attempt) {
+        if (file.size > 1024 * 1024) {
+          importStatus.textContent = "Filen är större än 1 MiB.";
+          return;
+        }
+        const bytes = new Uint8Array(await file.arrayBuffer());
+        if (!sameImportContext(context)) return;
+        if (controller.signal.aborted) throw new Error("aborted");
+        if (bytes.length !== file.size || bytes.length > 1024 * 1024) throw new Error("file size");
+        let text;
+        try {
+          text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+        } catch {
+          importStatus.textContent = "Filen är inte giltig UTF-8.";
+          return;
+        }
+        const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+        if (!sameImportContext(context)) return;
+        if (controller.signal.aborted) throw new Error("aborted");
+        attempt = { ...context, id: crypto.randomUUID(), bytes, text,
+          sha256: Array.from(digest, byte => byte.toString(16).padStart(2, "0")).join(""), uncertain: false };
+      }
+      if (!window.confirm(`Importera ${attempt.bytes.length} byte som lokal källa i projekt ${attempt.project}?\nKäll-ID: ${attempt.id}. Ingen modell eller 2c8 används.`)) return;
+      if (!sameImportContext(attempt)) return;
+      if (controller.signal.aborted) throw new Error("aborted");
+      sourceImport = attempt;
+      importStatus.textContent = "Kontrollerar sessionens projekt …";
+      const current = await readCurrentProject(attempt.session, controller.signal);
+      if (!sameImportContext(attempt)) return;
+      if (controller.signal.aborted) throw new Error("aborted");
+      if (current !== attempt.project) {
+        showProjectBinding(undefined);
+        importStatus.textContent = "Projektkopplingen har ändrats; importen stoppades före överföring. Hämta projekt igen.";
+        throw new Error("project changed");
+      }
+      clearTimeout(timer);
+      timer = setTimeout(() => controller.abort(), 20000);
+      attempt.uncertain = true;
+      importStatus.textContent = `Importerar källa ${attempt.id} …`;
+      const response = await api(`/v1/projects/${attempt.project}/sources/${attempt.id}`, {
+        method: "PUT", headers: { "Content-Type": "text/plain; charset=utf-8" },
+        body: attempt.bytes, signal: controller.signal,
+      });
+      if (!sameImportContext(attempt)) return;
+      if (controller.signal.aborted) throw new Error("aborted");
+      if (response.status !== 200) {
+        const explanation = {
+          400: "Agenten avvisade källan (HTTP 400).",
+          401: "Agenten avvisade token (HTTP 401).",
+          404: "Projektet eller käll-API:t saknas (HTTP 404).",
+          409: "Käll-ID används redan för annat innehåll (HTTP 409).",
+          413: "Agenten avvisade en för stor källa (HTTP 413).",
+          503: "Källagringen är otillgänglig (HTTP 503).",
+        }[response.status] || "Agenten kunde inte bekräfta importen.";
+        importStatus.textContent = `${explanation} Utfallet kan vara okänt för käll-ID ${attempt.id}. Återuppta med samma ID eller kontrollera och överge försöket.`;
+        return;
+      }
+      const result = await readJson(response, 6 * 1024 * 1024 + 1024);
+      if (!sameImportContext(attempt)) return;
+      if (controller.signal.aborted) throw new Error("aborted");
+      if (!result || Object.keys(result).length !== 5 || result.version !== 1 ||
+          result.project_id !== attempt.project || result.source_id !== attempt.id ||
+          result.sha256 !== attempt.sha256 || result.text !== attempt.text) throw new Error("invalid response");
+      sourceImport = null;
+      sourceFile.value = "";
+      fileSelection += 1;
+      clearSources();
+      importStatus.textContent = `Källa ${attempt.id} importerades lokalt. Ingen modell eller 2c8 användes.`;
+    } catch {
+      controller.abort();
+      if (sameImportContext(context)) {
+        importStatus.textContent = attempt && attempt.uncertain
+          ? `Importens utfall är okänt för käll-ID ${attempt.id}. Återuppta med samma ID och innehåll eller kontrollera källan och överge försöket.`
+          : "Importen stoppades före överföring. Kontrollera filen och sessionens projekt.";
+      }
+    } finally {
+      clearTimeout(timer);
+      if (importController === controller) importController = null;
+      if (attempt && sourceImport === attempt && attempt.uncertain && !sameImportContext(attempt)) {
+        importStatus.textContent = `Importens utfall är okänt för käll-ID ${attempt.id}. Kontexten har ändrats; kontrollera källan och överge försöket.`;
+      } else if (attempt && sourceImport === attempt && attempt.uncertain && controller.signal.aborted) {
+        importStatus.textContent = `Importens utfall är okänt för käll-ID ${attempt.id}. Återuppta med samma ID och innehåll eller kontrollera källan och överge försöket.`;
+      } else if (attempt && sourceImport === attempt && !attempt.uncertain && !sameImportContext(attempt)) {
+        sourceImport = null;
+      }
+      if (context.generation === generation) {
+        pending = null;
+        controls();
+      }
+    }
   });
   abandonProject.addEventListener("click", () => {
     if (pending || !creation) return;
@@ -918,7 +1077,8 @@
           typeof result.sha256 !== "string" || !/^[0-9a-f]{64}$/.test(result.sha256) ||
           typeof result.text !== "string") throw new Error("invalid source");
       const bytes = new TextEncoder().encode(result.text);
-      if (bytes.length > 1024 * 1024 || new TextDecoder("utf-8", { fatal: true }).decode(bytes) !== result.text) {
+      if (bytes.length > 1024 * 1024 ||
+          new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes) !== result.text) {
         throw new Error("invalid source text");
       }
       const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
