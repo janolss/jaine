@@ -74,6 +74,9 @@ final class SessionDiscoveryTest {
       String body;
       int code = 200;
       if (path.equals("/health")) body = "{}";
+      else if (path.equals("/v1/session/repository-history-pages")) {
+        e.sendResponseHeaders(404, -1); e.close(); return;
+      }
       else if (path.equals("/v1/session/repository-sessions")) {
         query.set(e.getRequestURI().getRawQuery());
         if (!"Bearer synthetic".equals(e.getRequestHeaders().getFirst("Authorization"))) {

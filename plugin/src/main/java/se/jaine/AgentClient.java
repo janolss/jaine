@@ -78,6 +78,9 @@ public final class AgentClient {
   public record HistoryTurn(String role, String content) {
     @Override public String toString() { return "HistoryTurn[redacted]"; }
   }
+  record HistoryPage(List<HistoryTurn> turns, String nextCursor) {
+    @Override public String toString() { return "HistoryPage[redacted]"; }
+  }
   record SessionPage(List<String> sessionIds, String nextCursor) {}
   record AgentTarget(String baseUrl, String token) {
     @Override public String toString() { return "AgentTarget[redacted]"; }
@@ -375,12 +378,52 @@ public final class AgentClient {
 
   List<HistoryTurn> repositoryHistory(AgentTarget target, String sessionId, String repositoryId)
       throws IOException, InterruptedException {
+    return historyTurns(historyRequest(target, sessionId, repositoryId, false, null), sessionId, repositoryId);
+  }
+
+  private static int historyCursorOffset(String cursor) {
+    if (cursor == null) return 0;
+    String[] parts = cursor.split(":", -1);
+    if (parts.length != 2 || !canonicalUuid(parts[0]) || !parts[1].matches("[1-9][0-9]{0,2}"))
+      throw new IllegalArgumentException("Ogiltig sidmarkör");
+    int offset = Integer.parseInt(parts[1]);
+    if (offset > 256 || offset % 16 != 0) throw new IllegalArgumentException("Ogiltig sidmarkör");
+    return offset;
+  }
+
+  HistoryPage repositoryHistoryPage(AgentTarget target, String sessionId, String repositoryId, String after)
+      throws IOException, InterruptedException {
+    int offset = historyCursorOffset(after);
+    if (offset >= 256) throw new IllegalArgumentException("Visningsgränsen har nåtts");
+    Map<?, ?> map = historyRequest(target, sessionId, repositoryId, true, after);
+    List<HistoryTurn> turns = historyTurns(map, sessionId, repositoryId);
+    if (offset + turns.size() > 256 || (after != null && turns.isEmpty()) || !map.containsKey("nextCursor"))
+      throw new IOException("Ogiltig historiksida");
+    Object next = map.get("nextCursor");
+    if (next != null) {
+      if (!(next instanceof String cursor)) throw new IOException("Ogiltig historiksida");
+      try {
+        int nextOffset = historyCursorOffset(cursor);
+        if (turns.size() != 16 || nextOffset != offset + turns.size()
+            || (after != null && !cursor.substring(0, 36).equals(after.substring(0, 36))))
+          throw new IOException("Ogiltig historiksida");
+      } catch (IllegalArgumentException ex) {
+        throw new IOException("Ogiltig historiksida");
+      }
+    }
+    return new HistoryPage(turns, (String) next);
+  }
+
+  private Map<?, ?> historyRequest(AgentTarget target, String sessionId, String repositoryId,
+      boolean paged, String after) throws IOException, InterruptedException {
     if (sessionId == null || sessionId.isBlank() || sessionId.length() > 256 || !canonicalUuid(repositoryId))
       throw new IllegalArgumentException("Ogiltig session eller repo");
     if (!target.isCurrent()) throw new IOException("Agentens konfiguration har ändrats");
     HttpRequest request = HttpRequest.newBuilder(URI.create(target.baseUrl()
-        + "/v1/session/repository-history?sessionId=" + URLEncoder.encode(sessionId, StandardCharsets.UTF_8)
-        + "&repositoryId=" + repositoryId))
+        + (paged ? "/v1/session/repository-history-pages?sessionId=" : "/v1/session/repository-history?sessionId=")
+        + URLEncoder.encode(sessionId, StandardCharsets.UTF_8)
+        + "&repositoryId=" + repositoryId
+        + (after == null ? "" : "&after=" + URLEncoder.encode(after, StandardCharsets.UTF_8))))
         .timeout(Duration.ofSeconds(20)).header("Authorization", "Bearer " + target.token())
         .header("Cache-Control", "no-store").GET().build();
     HttpResponse<byte[]> response = http.send(request, info -> info.statusCode() == 200
@@ -390,25 +433,31 @@ public final class AgentClient {
     try {
       String json = StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(response.body())).toString();
       Object value = JSON.readValue(json, Object.class);
-      if (!(value instanceof Map<?, ?> map) || !sessionId.equals(map.get("sessionId"))
-          || !repositoryId.equals(map.get("repositoryId"))
-          || !(map.get("turns") instanceof List<?> turns) || turns.size() > 16)
-        throw new IOException("Ogiltig sessionshistorik");
-      List<HistoryTurn> result = new ArrayList<>();
-      for (Object turn : turns) {
-        if (!(turn instanceof Map<?, ?> entry) || !(entry.get("role") instanceof String role)
-            || !(role.equals("user") || role.equals("assistant"))
-            || !(entry.get("content") instanceof String content))
-          throw new IOException("Ogiltig sessionshistorik");
-        String base = content.endsWith("\n…[truncated]")
-            ? content.substring(0, content.length() - "\n…[truncated]".length()) : content;
-        if (base.length() > 6000) throw new IOException("Ogiltig sessionshistorik");
-        result.add(new HistoryTurn(role, content));
-      }
-      return List.copyOf(result);
+      if (value instanceof Map<?, ?> map) return map;
     } catch (IOException ignored) {
-      throw new IOException("Ogiltig sessionshistorik");
+      // Do not expose untrusted response bodies.
     }
+    throw new IOException("Ogiltig sessionshistorik");
+  }
+
+  private static List<HistoryTurn> historyTurns(Map<?, ?> map, String sessionId, String repositoryId)
+      throws IOException {
+    if (!sessionId.equals(map.get("sessionId"))
+        || !repositoryId.equals(map.get("repositoryId"))
+        || !(map.get("turns") instanceof List<?> turns) || turns.size() > 16)
+      throw new IOException("Ogiltig sessionshistorik");
+    List<HistoryTurn> result = new ArrayList<>();
+    for (Object turn : turns) {
+      if (!(turn instanceof Map<?, ?> entry) || !(entry.get("role") instanceof String role)
+          || !(role.equals("user") || role.equals("assistant"))
+          || !(entry.get("content") instanceof String content))
+        throw new IOException("Ogiltig sessionshistorik");
+      String base = content.endsWith("\n…[truncated]")
+          ? content.substring(0, content.length() - "\n…[truncated]".length()) : content;
+      if (base.length() > 6000) throw new IOException("Ogiltig sessionshistorik");
+      result.add(new HistoryTurn(role, content));
+    }
+    return List.copyOf(result);
   }
 
   String artifactProject(AgentTarget target, String sessionId) throws IOException, InterruptedException {
