@@ -154,11 +154,90 @@ async fn chat_handler(
     Json(body).into_response()
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SelectModelRequest {
+    session_id: String,
+    provider: String,
+    model: String,
+}
+
+async fn select_model(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if !auth_ok(
+        headers.get("authorization").and_then(|v| v.to_str().ok()),
+        &state.config.agent_token,
+    ) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"error": "Unauthorized"})),
+        )
+            .into_response();
+    }
+    let request: SelectModelRequest = match serde_json::from_slice(&body) {
+        Ok(request) => request,
+        Err(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": "Invalid request"})),
+            )
+                .into_response();
+        }
+    };
+    if request.session_id.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "Invalid sessionId"})),
+        )
+            .into_response();
+    }
+    let selection = sessions::ModelSelection {
+        provider: request.provider,
+        model: request.model,
+    };
+    if let Err(error) = selection.validate() {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": error}))).into_response();
+    }
+    let models = match provider::ollama(&state.config) {
+        Ok(client) => client.list_models().await,
+        Err(error) => Err(error),
+    };
+    match models {
+        Ok(models) if !models.contains(&selection.model) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": "Ollama model not available"})),
+            )
+                .into_response();
+        }
+        Err(error) => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({"error": error.to_string()})),
+            )
+                .into_response();
+        }
+        _ => {}
+    }
+    if let Err(error) = sessions::set_model_selection(&request.session_id, selection.clone()) {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error": error})),
+        )
+            .into_response();
+    }
+    Json(json!({"sessionId": request.session_id, "provider": selection.provider, "model": selection.model})).into_response()
+}
+
 fn router(config: config::Config) -> Router {
     let state = Arc::new(AppState { config });
     Router::new()
         .route("/health", get(health))
         .route("/v1/chat", post(chat_handler))
+        .route("/v1/session/model", post(select_model))
         .layer(DefaultBodyLimit::max(32 * 1024))
         .layer(CorsLayer::permissive())
         .with_state(state)

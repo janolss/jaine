@@ -30,10 +30,34 @@ pub enum SourceKind {
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct ModelSelection {
+    pub provider: String,
+    pub model: String,
+}
+
+impl ModelSelection {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.provider != "ollama" {
+            return Err("Unknown provider");
+        }
+        if self.model.is_empty()
+            || self.model.len() > 512
+            || self.model.trim() != self.model
+            || self.model.chars().any(char::is_control)
+        {
+            return Err("Invalid model");
+        }
+        Ok(())
+    }
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct SessionRecord {
     turns: Vec<ChatTurn>,
     source: Option<Source>,
     pending_role_process: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    model_selection: Option<ModelSelection>,
     updated_at: SystemTime,
     #[serde(skip, default = "Instant::now")]
     monotonic_updated_at: Instant,
@@ -62,12 +86,17 @@ impl SessionRecord {
                 .source
                 .as_ref()
                 .is_none_or(|source| !source.repository_id.is_empty() && !source.id.is_empty())
+            && self
+                .model_selection
+                .as_ref()
+                .is_none_or(|s| s.validate().is_ok())
     }
     fn new() -> Self {
         Self {
             turns: Vec::new(),
             source: None,
             pending_role_process: false,
+            model_selection: None,
             updated_at: SystemTime::now(),
             monotonic_updated_at: Instant::now(),
             age_at_load: Duration::ZERO,
@@ -165,6 +194,20 @@ fn trim_content(text: &str) -> String {
 pub fn get_session_turns(id: &str) -> Result<Vec<ChatTurn>, String> {
     update(|s| s.map.get(id).map(|r| r.turns.clone()).unwrap_or_default())
 }
+pub fn get_model_selection(id: &str) -> Result<Option<ModelSelection>, String> {
+    update(|s| s.map.get(id).and_then(|r| r.model_selection.clone()))
+}
+pub fn set_model_selection(id: &str, selection: ModelSelection) -> Result<(), String> {
+    selection.validate().map_err(str::to_string)?;
+    update(|s| {
+        let rec = s
+            .map
+            .entry(id.to_string())
+            .or_insert_with(SessionRecord::new);
+        rec.model_selection = Some(selection);
+        rec.touch();
+    })
+}
 pub fn append_session_turn(id: &str, role: TurnRole, content: &str) -> Result<(), String> {
     update(|s| {
         let rec = s
@@ -254,6 +297,14 @@ mod tests {
     fn expired_sessions_are_pruned() {
         let id = "test-prune";
         append_session_turn(id, TurnRole::User, "hello").unwrap();
+        set_model_selection(
+            id,
+            ModelSelection {
+                provider: "ollama".into(),
+                model: "selected".into(),
+            },
+        )
+        .unwrap();
         {
             let mut guard = sessions();
             if let Some(rec) = guard.map.get_mut(id) {
@@ -261,6 +312,7 @@ mod tests {
             }
         }
         assert!(get_session_turns(id).unwrap().is_empty());
+        assert_eq!(get_model_selection(id).unwrap(), None);
     }
 
     #[test]
@@ -270,6 +322,7 @@ mod tests {
             turns: Vec::new(),
             source: None,
             pending_role_process: false,
+            model_selection: None,
             updated_at: SystemTime::now(),
             monotonic_updated_at: updated_at,
             age_at_load: Duration::ZERO,
@@ -368,6 +421,14 @@ mod persistence_tests {
         match mode.as_str() {
             "write" => {
                 append_session_turn("../../outside", TurnRole::User, "persisted").unwrap();
+                set_model_selection(
+                    "../../outside",
+                    ModelSelection {
+                        provider: "ollama".into(),
+                        model: "chosen-model".into(),
+                    },
+                )
+                .unwrap();
                 set_session_source(
                     "../../outside",
                     Some(Source {
@@ -394,6 +455,14 @@ mod persistence_tests {
             }
             "read" => {
                 assert_eq!(
+                    get_model_selection("../../outside").unwrap(),
+                    Some(ModelSelection {
+                        provider: "ollama".into(),
+                        model: "chosen-model".into(),
+                    })
+                );
+                assert_eq!(get_model_selection("another").unwrap(), None);
+                assert_eq!(
                     get_session_turns("../../outside").unwrap()[0].content,
                     "persisted"
                 );
@@ -418,7 +487,16 @@ mod persistence_tests {
             }
             "fault" => {
                 fs::rename(data.join("sessions"), data.join("moved")).unwrap();
-                assert!(append_session_turn("x", TurnRole::User, "private").is_err());
+                assert!(
+                    set_model_selection(
+                        "x",
+                        ModelSelection {
+                            provider: "ollama".into(),
+                            model: "model".into(),
+                        }
+                    )
+                    .is_err()
+                );
                 assert!(get_session_turns("x").is_err());
             }
             "write-expired" => {
@@ -454,8 +532,60 @@ mod persistence_tests {
                 );
                 assert!(pending_role_process("non-uuid").unwrap());
             }
+            "read-legacy" => {
+                assert_eq!(get_model_selection("legacy").unwrap(), None);
+                assert_eq!(get_session_turns("legacy").unwrap()[0].content, "old");
+                set_model_selection(
+                    "legacy",
+                    ModelSelection {
+                        provider: "ollama".into(),
+                        model: "new".into(),
+                    },
+                )
+                .unwrap();
+                assert_eq!(get_session_turns("legacy").unwrap()[0].content, "old");
+            }
             _ => panic!("unknown test mode"),
         }
+    }
+
+    #[test]
+    fn legacy_snapshot_without_selection_is_readable() {
+        let root = root();
+        let data = root.join("Data");
+        let (disk, _) = crate::session_disk::Disk::open(&data).unwrap();
+        let mut record = SessionRecord::new();
+        record.turns.push(ChatTurn {
+            role: TurnRole::User,
+            content: "old".into(),
+        });
+        disk.save(&HashMap::from([("legacy".into(), record)]))
+            .unwrap();
+        drop(disk);
+        let snapshot = fs::read_to_string(data.join("sessions/sessions.json")).unwrap();
+        assert!(!snapshot.contains("model_selection"));
+        child(&root, "read-legacy");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn invalid_persisted_selection_is_rejected() {
+        let root = root();
+        let data = root.join("Data");
+        for (provider, model) in [("unknown", "model"), ("ollama", ""), ("ollama", " model ")] {
+            let (disk, _) = crate::session_disk::Disk::open(&data).unwrap();
+            let mut record = SessionRecord::new();
+            record.model_selection = Some(ModelSelection {
+                provider: provider.into(),
+                model: model.into(),
+            });
+            disk.save(&HashMap::from([("session".into(), record)]))
+                .unwrap();
+            drop(disk);
+            assert!(crate::session_disk::Disk::open(&data).is_err());
+            fs::remove_file(data.join("sessions/sessions.json")).unwrap();
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

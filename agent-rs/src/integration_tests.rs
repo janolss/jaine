@@ -23,6 +23,7 @@ struct MockState {
     tools: Vec<Value>,
     write_blocked: bool,
     missing_model: bool,
+    extra_model: bool,
     sse_tools: bool,
     malformed_tool: bool,
     tool_delay_ms: u64,
@@ -36,6 +37,8 @@ async fn tags(State(state): State<Shared>) -> Json<Value> {
     let state = state.lock().unwrap();
     Json(if state.missing_model {
         json!({"models": []})
+    } else if state.extra_model {
+        json!({"models": [{"name": "test-model"}, {"name": "other-model"}]})
     } else {
         json!({"models": [{"name": "test-model"}]})
     })
@@ -230,6 +233,331 @@ async fn send(client: &reqwest::Client, agent: &TestServer, body: Value) -> (Sta
         .unwrap();
     let status = response.status();
     (status, response.json().await.unwrap())
+}
+
+async fn select(client: &reqwest::Client, agent: &TestServer, body: Value) -> (StatusCode, Value) {
+    let response = client
+        .post(format!("{}/v1/session/model", agent.url))
+        .bearer_auth("test-token")
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    (response.status(), response.json().await.unwrap())
+}
+
+#[tokio::test]
+async fn session_model_selection_isolated_switchable_and_preserves_history_and_policy() {
+    let state = Arc::new(Mutex::new(MockState {
+        extra_model: true,
+        replies: VecDeque::from([
+            json!({"role":"assistant","content":"one"}),
+            json!({"role":"assistant","content":"two"}),
+            json!({"role":"assistant","content":"three"}),
+            call("not_allowed", json!({})),
+            call("search_documents", json!({"query":"hej"})),
+            json!({"role":"assistant","content":"four"}),
+            json!({"role":"assistant","content":"five"}),
+        ]),
+        ..Default::default()
+    }));
+    let (_mock, agent) = setup(state.clone(), 6).await;
+    let client = reqwest::Client::new();
+    let a = "selection-a";
+    let b = "selection-b";
+    assert_eq!(
+        send(&client, &agent, source_request(a, "first")).await.0,
+        StatusCode::OK
+    );
+    let choice = json!({"sessionId":a,"provider":"ollama","model":"other-model"});
+    let unauthorized = client
+        .post(format!("{}/v1/session/model", agent.url))
+        .json(&choice)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(select(&client, &agent, choice).await.0, StatusCode::OK);
+    assert_eq!(
+        send(&client, &agent, source_request(a, "second")).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        send(&client, &agent, source_request(b, "isolated")).await.0,
+        StatusCode::OK
+    );
+    let (status, response) = send(&client, &agent, source_request(a, "tools")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        response["toolsUsed"],
+        json!(["not_allowed", "search_documents"])
+    );
+    assert_eq!(
+        select(
+            &client,
+            &agent,
+            json!({"sessionId":a,"provider":"ollama","model":"test-model"})
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        send(&client, &agent, source_request(a, "after switch"))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let state = state.lock().unwrap();
+    assert_eq!(
+        state
+            .chats
+            .iter()
+            .map(|c| c["model"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        [
+            "test-model",
+            "other-model",
+            "test-model",
+            "other-model",
+            "other-model",
+            "other-model",
+            "test-model"
+        ]
+    );
+    assert!(
+        state.chats[1]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["content"] == "first")
+    );
+    assert!(
+        state.chats[6]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["content"] == "four")
+    );
+    assert_eq!(state.tools.len(), 1);
+    assert_eq!(state.tools[0]["name"], "search_documents");
+    drop(state);
+    crate::sessions::clear_session(a).unwrap();
+    crate::sessions::clear_session(b).unwrap();
+}
+
+#[tokio::test]
+async fn selection_errors_do_not_change_existing_choice() {
+    let state = Arc::new(Mutex::new(MockState {
+        extra_model: true,
+        replies: VecDeque::from([json!({"role":"assistant","content":"ok"})]),
+        ..Default::default()
+    }));
+    let (_mock, agent) = setup(state.clone(), 6).await;
+    let client = reqwest::Client::new();
+    let id = "selection-errors";
+    assert_eq!(
+        select(
+            &client,
+            &agent,
+            json!({"sessionId":id,"provider":"ollama","model":"other-model"})
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    for body in [
+        json!({"sessionId":id,"provider":"copilot","model":"other-model"}),
+        json!({"sessionId":id,"provider":"ollama","model":""}),
+        json!({"sessionId":id,"provider":"ollama","model":" missing "}),
+        json!({"sessionId":id,"provider":"ollama","model":"missing"}),
+        json!({"sessionId":"","provider":"ollama","model":"test-model"}),
+        json!({"sessionId":id,"provider":"ollama","model":null}),
+    ] {
+        let (status, response) = select(&client, &agent, body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(response["error"].as_str().is_some_and(|s| !s.is_empty()));
+    }
+    state.lock().unwrap().missing_model = true;
+    assert_eq!(
+        select(
+            &client,
+            &agent,
+            json!({"sessionId":id,"provider":"ollama","model":"test-model"})
+        )
+        .await
+        .0,
+        StatusCode::BAD_REQUEST
+    );
+    let (status, response) = send(&client, &agent, source_request(id, "unavailable")).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(response["error"].as_str().unwrap().contains("other-model"));
+    state.lock().unwrap().missing_model = false;
+    assert_eq!(
+        send(&client, &agent, source_request(id, "check")).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(state.lock().unwrap().chats[0]["model"], "other-model");
+    crate::sessions::clear_session(id).unwrap();
+}
+
+#[tokio::test]
+async fn selection_applies_to_grounded_planner() {
+    let state = Arc::new(Mutex::new(MockState {
+        extra_model: true,
+        replies: VecDeque::from([json!({"role":"assistant","content":"no tool"})]),
+        ..Default::default()
+    }));
+    let (_mock, agent) = setup_source(state.clone()).await;
+    let client = reqwest::Client::new();
+    let id = "selection-grounded";
+    assert_eq!(
+        select(
+            &client,
+            &agent,
+            json!({"sessionId":id,"provider":"ollama","model":"other-model"})
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        send(&client, &agent, source_request(id, "question"))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert_eq!(state.lock().unwrap().chats[0]["model"], "other-model");
+    crate::sessions::clear_session(id).unwrap();
+}
+
+#[tokio::test]
+async fn selection_reports_ollama_unavailable_without_changing_choice() {
+    let state = Arc::new(Mutex::new(MockState {
+        extra_model: true,
+        ..Default::default()
+    }));
+    let (mock, agent) = setup(state, 6).await;
+    let client = reqwest::Client::new();
+    let id = "selection-offline";
+    assert_eq!(
+        select(
+            &client,
+            &agent,
+            json!({"sessionId":id,"provider":"ollama","model":"other-model"})
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    drop(mock);
+    let (status, error) = select(
+        &client,
+        &agent,
+        json!({"sessionId":id,"provider":"ollama","model":"test-model"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(error["error"].as_str().is_some_and(|s| !s.is_empty()));
+    assert_eq!(
+        crate::sessions::get_model_selection(id)
+            .unwrap()
+            .unwrap()
+            .model,
+        "other-model"
+    );
+    crate::sessions::clear_session(id).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn selection_restart_child() {
+    let Some(data) = std::env::var_os("JAINE_SELECTION_TEST_DATA") else {
+        return;
+    };
+    crate::sessions::enable_persistence(std::path::Path::new(&data)).unwrap();
+    let url = std::env::var("JAINE_SELECTION_TEST_URL").unwrap();
+    let mode = std::env::var("JAINE_SELECTION_TEST_MODE").unwrap();
+    let agent = serve(crate::router(test_config(&url, 5000, true, 6))).await;
+    let client = reqwest::Client::new();
+    let session = "selection-restart";
+    if mode == "write" {
+        assert_eq!(
+            send(&client, &agent, source_request(session, "before restart"))
+                .await
+                .0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            select(
+                &client,
+                &agent,
+                json!({"sessionId":session,"provider":"ollama","model":"other-model"})
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+    } else {
+        assert_eq!(
+            send(&client, &agent, source_request(session, "after restart"))
+                .await
+                .0,
+            StatusCode::OK
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn selected_model_and_history_survive_process_restart() {
+    let state = Arc::new(Mutex::new(MockState {
+        extra_model: true,
+        replies: VecDeque::from([
+            json!({"role":"assistant","content":"before reply"}),
+            json!({"role":"assistant","content":"after reply"}),
+        ]),
+        ..Default::default()
+    }));
+    let mock = serve(
+        Router::new()
+            .route("/api/tags", get(tags))
+            .route("/api/chat", post(chat))
+            .with_state(state.clone()),
+    )
+    .await;
+    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join(format!("selection-test-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&root).unwrap();
+    for mode in ["write", "read"] {
+        let output = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "integration_tests::selection_restart_child"])
+            .env("JAINE_SELECTION_TEST_DATA", root.join("Data"))
+            .env("JAINE_SELECTION_TEST_URL", &mock.url)
+            .env("JAINE_SELECTION_TEST_MODE", mode)
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "child failed: {} {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let guard = state.lock().unwrap();
+    assert_eq!(guard.chats[0]["model"], "test-model");
+    assert_eq!(guard.chats[1]["model"], "other-model");
+    assert!(
+        guard.chats[1]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["content"] == "before restart")
+    );
+    drop(guard);
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 fn source_result(value: Value) -> Value {
