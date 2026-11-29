@@ -2749,6 +2749,432 @@ fn source_request(session: &str, message: &str) -> Value {
     body
 }
 
+fn review_results() -> HashMap<String, Value> {
+    HashMap::from([
+        (
+            "find_models".into(),
+            source_result(json!({"models": [
+                {"uuid": "33333333-3333-3333-3333-333333333333", "title": "Ärendeprocess"}
+            ]})),
+        ),
+        (
+            "describe_process".into(),
+            source_result(json!({
+                "overview": {"uuid": "33333333-3333-3333-3333-333333333333", "title": "Ärendeprocess", "modelType": "PROCESS"},
+                "kind": "process", "summaryText": "En process."
+            })),
+        ),
+        (
+            "review_process_model".into(),
+            source_result(json!({
+                "modelId": "33333333-3333-3333-3333-333333333333",
+                "modelKind": "process", "ok": false,
+                "summary": {"errorCount": 1, "warningCount": 1, "infoCount": 0, "ok": false},
+                "findings": [
+                    {"id": "activity-missing-input-bo", "severity": "error", "category": "methodology",
+                     "message": "Indata saknas.", "suggestion": "Lägg till indata.",
+                     "titles": ["Registrera"], "vertexIds": ["vertex-1"]},
+                    {"id": "overlap", "severity": "warning", "category": "layout", "message": "Överlapp."}
+                ]
+            })),
+        ),
+    ])
+}
+
+#[tokio::test]
+async fn source_review_reports_structured_findings_and_current_model() {
+    let state = Arc::new(Mutex::new(MockState {
+        replies: VecDeque::from([
+            call("source_review", json!({"query": "Ärendeprocess"})),
+            call("source_review", json!({"query": ""})),
+        ]),
+        source_results: review_results(),
+        ..Default::default()
+    }));
+    let (_mock, agent) = setup_source(state.clone()).await;
+    let client = reqwest::Client::new();
+    let (status, result) = send(
+        &client,
+        &agent,
+        source_request("review-success", "Granska modellen Ärendeprocess"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    let reply = result["reply"].as_str().unwrap();
+    for evidence in [
+        "activity-missing-input-bo",
+        "error/methodology",
+        "Indata saknas",
+        "Lägg till indata",
+        "Registrera",
+        "vertex-1",
+        "warning/layout",
+        "Överlapp",
+        REPO_ID,
+        "33333333-3333-3333-3333-333333333333",
+        "inte källtrohet",
+    ] {
+        assert!(reply.contains(evidence), "missing {evidence}: {reply}");
+    }
+    assert_eq!(
+        result["toolsUsed"],
+        json!(["find_models", "describe_process", "review_process_model"])
+    );
+    let mut current = source_request("review-current", "Granska den här modellen");
+    current["context"]["modelId"] = json!("33333333-3333-3333-3333-333333333333");
+    let (status, result) = send(&client, &agent, current).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(
+        result["toolsUsed"],
+        json!(["describe_process", "review_process_model"])
+    );
+    let guard = state.lock().unwrap();
+    for tool in &guard.tools {
+        assert_eq!(tool["arguments"]["repositoryId"], REPO_ID);
+        assert!(
+            ["find_models", "describe_process", "review_process_model"]
+                .contains(&tool["name"].as_str().unwrap())
+        );
+        if tool["name"] == "review_process_model" {
+            assert_eq!(
+                tool["arguments"],
+                json!({"repositoryId": REPO_ID, "modelId": "33333333-3333-3333-3333-333333333333"})
+            );
+        }
+    }
+    drop(guard);
+    for session in ["review-success", "review-current"] {
+        crate::sessions::clear_session(session).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn source_review_rejects_errors_incomplete_and_wrong_model() {
+    for (index, bad) in [
+        json!({"isError": true, "content": [{"type": "text", "text": "synthetic failure"}]}),
+        source_result(json!({"modelId": "33333333-3333-3333-3333-333333333333", "ok": true})),
+        source_result(json!({"modelId": "44444444-4444-4444-4444-444444444444", "findings": [], "ok": true, "summary": {"errorCount":0, "warningCount":0, "infoCount":0, "ok":true}})),
+        source_result(json!({"modelId": "33333333-3333-3333-3333-333333333333", "modelKind": "process", "findings": [], "ok": true, "summary": {"errorCount":1, "warningCount":0, "infoCount":0, "ok":true}})),
+    ].into_iter().enumerate() {
+        let session = format!("review-error-{index}");
+        let mut results = review_results();
+        results.insert("review_process_model".into(), bad);
+        let state = Arc::new(Mutex::new(MockState {
+            replies: VecDeque::from([call("source_review", json!({"query": "Ärendeprocess"}))]),
+            source_results: results, ..Default::default()
+        }));
+        let (_mock, agent) = setup_source(state).await;
+        let (status, result) = send(&reqwest::Client::new(), &agent, source_request(&session, "Granska Ärendeprocess")).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{result}");
+        assert_eq!(result["reply"], "");
+        assert!(result["error"].as_str().is_some_and(|s| !s.is_empty()));
+        crate::sessions::clear_session(&session).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn source_review_is_explicit_and_session_and_repo_scoped() {
+    let state = Arc::new(Mutex::new(MockState {
+        replies: VecDeque::from([
+            call("source_review", json!({"query": "Ärendeprocess"})),
+            call("source_review", json!({"query": ""})),
+            call("source_review", json!({"query": ""})),
+            call("source_review", json!({"query": ""})),
+            call("source_review", json!({"query": "Ärendeprocess"})),
+            call("source_review", json!({"query": "Ärendeprocess"})),
+        ]),
+        source_results: review_results(),
+        ..Default::default()
+    }));
+    let (_mock, agent) = setup_source(state.clone()).await;
+    let client = reqwest::Client::new();
+    let (status, _) = send(
+        &client,
+        &agent,
+        source_request("review-isolation-a", "Granska Ärendeprocess"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, result) = send(
+        &client,
+        &agent,
+        source_request("review-isolation-a", "Granska den"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(
+        result["toolsUsed"],
+        json!(["describe_process", "review_process_model"])
+    );
+    let (status, result) = send(
+        &client,
+        &agent,
+        source_request("review-isolation-b", "Granska den"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert!(result["reply"].as_str().unwrap().contains("Ange namnet"));
+    let mut switched = source_request("review-isolation-a", "Granska den");
+    switched["context"]["repositoryId"] = json!("87654321-4321-4321-4321-cba987654321");
+    let (status, result) = send(&client, &agent, switched).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert!(result["reply"].as_str().unwrap().contains("Ange namnet"));
+    let (_, result) = send(
+        &client,
+        &agent,
+        source_request("review-isolation-b", "Beskriv Ärendeprocess"),
+    )
+    .await;
+    assert_eq!(result["toolsUsed"], json!([]));
+    let (_, result) = send(
+        &client,
+        &agent,
+        source_request("review-isolation-b", "Granska inte Ärendeprocess"),
+    )
+    .await;
+    assert_eq!(result["toolsUsed"], json!([]));
+    let guard = state.lock().unwrap();
+    assert_eq!(
+        guard
+            .tools
+            .iter()
+            .filter(|t| t["name"] == "review_process_model")
+            .count(),
+        2
+    );
+    assert!(
+        guard
+            .tools
+            .iter()
+            .all(|t| t["arguments"]["repositoryId"] == REPO_ID)
+    );
+    drop(guard);
+    for session in ["review-isolation-a", "review-isolation-b"] {
+        crate::sessions::clear_session(session).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn source_review_empty_findings_are_not_approval_and_missing_model_is_explicit() {
+    let mut results = review_results();
+    results.insert(
+        "review_process_model".into(),
+        source_result(json!({
+            "modelId": "33333333-3333-3333-3333-333333333333", "modelKind": "process", "ok": true,
+            "summary": {"errorCount": 0, "warningCount": 0, "infoCount": 0, "ok": true},
+            "findings": []
+        })),
+    );
+    let state = Arc::new(Mutex::new(MockState {
+        replies: VecDeque::from([
+            call("source_review", json!({"query": "Ärendeprocess"})),
+            call("source_review", json!({"query": ""})),
+            call("source_review", json!({"query": "Saknad"})),
+        ]),
+        source_results: results,
+        ..Default::default()
+    }));
+    let (_mock, agent) = setup_source(state.clone()).await;
+    let client = reqwest::Client::new();
+    let (status, result) = send(
+        &client,
+        &agent,
+        source_request("review-empty", "Granska Ärendeprocess"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    let reply = result["reply"].as_str().unwrap();
+    assert!(reply.contains("Inga fynd rapporterades"));
+    assert!(reply.contains("inte källtrohet eller ett godkännande"));
+    let mut no_model = source_request("review-missing", "Granska modellen");
+    no_model["context"]
+        .as_object_mut()
+        .unwrap()
+        .remove("modelId");
+    let (status, result) = send(&client, &agent, no_model).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert!(result["reply"].as_str().unwrap().contains("Ange namnet"));
+    state
+        .lock()
+        .unwrap()
+        .source_results
+        .insert("find_models".into(), source_result(json!({"models": []})));
+    let (status, result) = send(
+        &client,
+        &agent,
+        source_request("review-missing", "Granska Saknad"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert!(result["reply"].as_str().unwrap().contains("Ingen träff"));
+    let guard = state.lock().unwrap();
+    assert_eq!(
+        guard
+            .tools
+            .iter()
+            .filter(|t| t["name"] == "review_process_model")
+            .count(),
+        1
+    );
+    drop(guard);
+    for session in ["review-empty", "review-missing"] {
+        crate::sessions::clear_session(session).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn source_review_process_map_accepts_omitted_optional_finding_fields() {
+    let mut results = review_results();
+    results.insert(
+        "describe_process".into(),
+        source_result(json!({
+            "overview": {"uuid": "33333333-3333-3333-3333-333333333333", "title": "Karta", "modelType": "PROCESS"},
+            "kind": "process-map-candidate"
+        })),
+    );
+    results.insert(
+        "review_process_model".into(),
+        source_result(json!({
+            "modelId": "33333333-3333-3333-3333-333333333333", "modelKind": "process-map",
+            "ok": true, "summary": {"errorCount": 0, "warningCount": 1, "infoCount": 1, "ok": true},
+            "findings": [
+                {"id": "flow-edge-crossings", "severity": "warning", "category": "layout",
+                 "message": "En korsning.", "suggestion": "Förenkla."},
+                {"id": "non-orthogonal-flow", "severity": "info", "category": "layout",
+                 "message": "Ett segment."}
+            ]
+        })),
+    );
+    let state = Arc::new(Mutex::new(MockState {
+        replies: VecDeque::from([
+            call("source_review", json!({"query": "Ärendeprocess"})),
+            call("source_review", json!({"query": "Ärendeprocess"})),
+        ]),
+        source_results: results,
+        ..Default::default()
+    }));
+    let (_mock, agent) = setup_source(state.clone()).await;
+    let (status, result) = send(
+        &reqwest::Client::new(),
+        &agent,
+        source_request("review-map", "Granska Ärendeprocess"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    let reply = result["reply"].as_str().unwrap();
+    for evidence in [
+        "processkarta",
+        "flow-edge-crossings",
+        "En korsning.",
+        "Förenkla.",
+        "non-orthogonal-flow",
+        "Ett segment.",
+        "0 fel, 1 varningar, 1 information",
+        "omfattningskontroller för processkartor ingår inte",
+    ] {
+        assert!(reply.contains(evidence), "missing {evidence}: {reply}");
+    }
+    state.lock().unwrap().source_results.insert(
+        "review_process_model".into(),
+        source_result(json!({
+            "modelId": "33333333-3333-3333-3333-333333333333", "modelKind": "process-map",
+            "ok": true, "summary": {"errorCount": 0, "warningCount": 0, "infoCount": 0, "ok": true},
+            "findings": []
+        })),
+    );
+    let (status, result) = send(
+        &reqwest::Client::new(),
+        &agent,
+        source_request("review-map", "Granska Ärendeprocess"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    let reply = result["reply"].as_str().unwrap();
+    assert!(reply.contains("Inga fynd rapporterades"));
+    assert!(reply.contains("omfattningskontroller för processkartor ingår inte"));
+    assert!(reply.contains("inte källtrohet eller ett godkännande"));
+    crate::sessions::clear_session("review-map").unwrap();
+}
+
+#[tokio::test]
+async fn source_review_rejects_null_malformed_and_incomplete_contracts() {
+    let valid = json!({
+        "modelId": "33333333-3333-3333-3333-333333333333", "modelKind": "process",
+        "ok": false, "summary": {"errorCount": 1, "warningCount": 0, "infoCount": 0, "ok": false},
+        "findings": [{"id": "activity-missing-input-bo", "severity": "error",
+            "category": "methodology", "message": "Indata saknas."}]
+    });
+    let mut cases = Vec::new();
+    for field in ["suggestion", "titles", "vertexIds"] {
+        let mut value = valid.clone();
+        value["findings"][0][field] = Value::Null;
+        cases.push(value);
+    }
+    let mut invalid_element = valid.clone();
+    invalid_element["findings"][0]["vertexIds"] = json!(["vertex-1", null]);
+    cases.push(invalid_element);
+    let mut missing_finding = valid.clone();
+    missing_finding["findings"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("message");
+    cases.push(missing_finding);
+    let mut null_summary = valid.clone();
+    null_summary["summary"] = Value::Null;
+    cases.push(null_summary);
+    let mut missing_count = valid.clone();
+    missing_count["summary"]
+        .as_object_mut()
+        .unwrap()
+        .remove("warningCount");
+    cases.push(missing_count);
+    let mut bad_ok = valid.clone();
+    bad_ok["ok"] = json!(true);
+    cases.push(bad_ok);
+    let mut unknown = valid.clone();
+    unknown["modelKind"] = json!("unknown");
+    unknown["findings"] = json!([]);
+    unknown["ok"] = json!(true);
+    unknown["summary"] = json!({"errorCount": 0, "warningCount": 0, "infoCount": 0, "ok": true});
+    cases.push(unknown);
+    let mut missing_kind = valid.clone();
+    missing_kind.as_object_mut().unwrap().remove("modelKind");
+    cases.push(missing_kind);
+    let mut mismatched_kind = valid;
+    mismatched_kind["modelKind"] = json!("process-map");
+    cases.push(mismatched_kind);
+
+    for (index, value) in cases.into_iter().enumerate() {
+        let session = format!("review-contract-{index}");
+        let mut results = review_results();
+        results.insert("describe_process".into(), source_result(json!({
+            "overview": {"uuid": "33333333-3333-3333-3333-333333333333", "title": "Ärendeprocess", "modelType": "process"},
+            "kind": "activity-process"
+        })));
+        results.insert("review_process_model".into(), source_result(value));
+        let state = Arc::new(Mutex::new(MockState {
+            replies: VecDeque::from([call("source_review", json!({"query": "Ärendeprocess"}))]),
+            source_results: results,
+            ..Default::default()
+        }));
+        let (_mock, agent) = setup_source(state).await;
+        let (status, result) = send(
+            &reqwest::Client::new(),
+            &agent,
+            source_request(&session, "Granska Ärendeprocess"),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "case {index}: {result}"
+        );
+        assert_eq!(result["reply"], "");
+        assert!(result["error"].as_str().is_some_and(|s| !s.is_empty()));
+        crate::sessions::clear_session(&session).unwrap();
+    }
+}
+
 #[tokio::test]
 async fn ollama_provider_contract_preserves_request_response_and_error() {
     async fn exercise<P: LlmProvider>(provider: &P)
@@ -4453,7 +4879,10 @@ async fn ollama_errors_do_not_expose_url_credentials_or_server_body() {
             .json()
             .await
             .unwrap();
-        let (status, response) = send(&client, &agent, request("Test")).await;
+        let session_id = format!("ollama-redaction-unavailable-{source_grounded}");
+        let mut body = request("Test");
+        body["sessionId"] = json!(session_id);
+        let (status, response) = send(&client, &agent, body).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         for value in [
             health["ollama"]["error"].as_str(),
@@ -4470,6 +4899,7 @@ async fn ollama_errors_do_not_expose_url_credentials_or_server_body() {
                 assert!(!error.contains(secret));
             }
         }
+        crate::sessions::clear_session(&session_id).unwrap();
     }
 
     let mock = serve(
@@ -4490,11 +4920,14 @@ async fn ollama_errors_do_not_expose_url_credentials_or_server_body() {
     )
     .await;
     let agent = serve(crate::router(test_config(&mock.url, 5000, true, 6))).await;
-    let (status, response) = send(&reqwest::Client::new(), &agent, request("Test")).await;
+    let mut body = request("Test");
+    body["sessionId"] = json!("ollama-redaction-server-body");
+    let (status, response) = send(&reqwest::Client::new(), &agent, body).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     let error = response["error"].as_str().unwrap();
     assert!(error.contains("Ollama /api/chat HTTP 500"));
     assert!(!error.contains("synthetic-secret-in-body"));
+    crate::sessions::clear_session("ollama-redaction-server-body").unwrap();
 }
 
 #[tokio::test]
@@ -4529,6 +4962,21 @@ async fn ollama_timeout_error_does_not_expose_url() {
     ] {
         assert!(!error.contains(secret));
     }
+    let mut body = request("Test");
+    body["sessionId"] = json!("ollama-redaction-timeout");
+    let (status, response) = send(&reqwest::Client::new(), &agent, body).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    let error = response["error"].as_str().unwrap();
+    assert!(error.contains("tidsgränsen överskreds"));
+    for secret in [
+        "synthetic-user",
+        "synthetic-password",
+        "synthetic-path",
+        "synthetic-query",
+    ] {
+        assert!(!error.contains(secret));
+    }
+    crate::sessions::clear_session("ollama-redaction-timeout").unwrap();
 }
 
 #[tokio::test]
