@@ -795,12 +795,12 @@ Serveroperatören måste uttryckligen konfigurera alla följande värden:
   Använd säker miljöhantering, inte en token i källkod eller webbläsaren.
 * `JAINE_COPILOT_TIMEOUT_MS`: valfri tidsgräns, 1000–300000 ms, standard 120000.
 
-Webben erbjuder **inte** kontoinloggning eller ett tokenfält. Det finns ingen verifierad
-inloggnings- eller tokenutbytesväg i denna integration: CLI körs med `--no-auto-login`,
-och verkliga konton, tokentyper och modellrättigheter är inte verifierade. Att en token
-anges innebär inte att den fungerar. Nästa steg för kontoinloggning är att verifiera en
-officiellt stödd autentiseringsväg och dess tokenlivscykel isolerat, innan uppgifter tas
-emot från webben. Serverns token delas av alla som kan använda agenttoken; denna är inte
+Webben erbjuder **inte** kontoinloggning eller ett tokenfält. Den paketerade
+[CLI-versionen dokumenterar](https://github.com/github/copilot-cli/blob/v1.0.117/README.md#authenticate-with-a-personal-access-token-pat)
+fine-grained PAT med rättigheten `Copilot Requests`. Denna integrations
+`--auth-token-env`-väg, verklig kontoåtkomst och modellrättigheter är däremot inte
+verifierade; CLI körs med `--no-auto-login`. Att en token anges innebär inte att den
+fungerar. Serverns token delas av alla som kan använda agenttoken; denna är inte
 fleranvändarisolering. Dela inte agenttoken mellan användare som inte litar på varandra.
 
 **Avsluta Copilot-session** spärrar vidare turer i den aktuella sessionen, men återkallar
