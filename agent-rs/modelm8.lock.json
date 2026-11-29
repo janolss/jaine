@@ -6,6 +6,9 @@
   "asset": "modelm8-2.0.1-macos-arm64.tar.gz",
   "sha256": "9e97de6fc3384cbb52fc860050bb14bebfbf70510faf4cd1221950b0ca392b38",
   "platforms": {
-    "linux-x64": null
+    "linux-x64": {
+      "asset": "modelm8-2.0.1-linux-x64.tar.gz",
+      "sha256": "cec034adf7067057f56abd3c4398f51a6eae5a6663b26190af3a0ec31ac65d10"
+    }
   }
 }
