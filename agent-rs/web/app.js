@@ -24,6 +24,10 @@
   const selectModel = document.getElementById("select-model");
   const currentModel = document.getElementById("current-model");
   const modelStatus = document.getElementById("model-status");
+  const reviewModelId = document.getElementById("review-model-id");
+  const reviewModel = document.getElementById("review-model");
+  const reviewStatus = document.getElementById("review-status");
+  const reviewResult = document.getElementById("review-result");
   const loadProjects = document.getElementById("load-projects");
   const projects = document.getElementById("projects");
   const moreProjects = document.getElementById("more-projects");
@@ -88,6 +92,8 @@
   let fileSelection = 0;
   let sourceImport = null;
   let importController = null;
+  let reviewController = null;
+  let reviewSelection = 0;
 
   function controls() {
     stopModelm8.disabled = Boolean(pending) || !token.value;
@@ -97,6 +103,8 @@
     newCopilot.disabled = Boolean(pending);
     clearCopilot.disabled = Boolean(pending) || !copilot || !sessionReady;
     loadModels.disabled = Boolean(pending) || !sessionReady || copilot;
+    reviewModel.disabled = Boolean(pending) || !sessionReady || copilot ||
+      !token.value || !uuid.test(repository.value) || !uuid.test(reviewModelId.value.trim());
     models.disabled = Boolean(pending) || availableModels.size === 0;
     selectModel.disabled = Boolean(pending) || availableModels.size === 0;
     loadProjects.disabled = Boolean(pending) || !sessionReady || copilot;
@@ -140,6 +148,11 @@
     generation += 1;
     if (pending) pending.abort();
     pending = null;
+    reviewController = null;
+    reviewSelection += 1;
+    reviewModelId.value = "";
+    reviewStatus.textContent = "";
+    reviewResult.textContent = "";
     if (creation && !creation.uncertain) creation = null;
     projectName.value = "";
     creationStatus.textContent = creation
@@ -302,6 +315,62 @@
   token.addEventListener("input", reset);
   repository.addEventListener("input", reset);
   newSession.addEventListener("click", reset);
+  reviewModelId.addEventListener("input", () => {
+    reviewSelection += 1;
+    if (reviewController) reviewController.abort();
+    reviewResult.textContent = "";
+    reviewStatus.textContent = "";
+    controls();
+  });
+  reviewModel.addEventListener("click", async () => {
+    if (pending || !sessionReady || copilot || !session) return;
+    const modelId = reviewModelId.value.trim().toLowerCase();
+    const repositoryId = repository.value.toLowerCase();
+    if (location.protocol !== "http:" || location.hostname !== "127.0.0.1" ||
+        !token.value || !uuid.test(repositoryId) || !uuid.test(modelId)) {
+      reviewStatus.textContent = "Ange giltiga UUID och öppna JAIne via http://127.0.0.1.";
+      return;
+    }
+    const current = generation;
+    const selected = reviewSelection;
+    const currentSession = session;
+    const controller = new AbortController();
+    pending = controller;
+    reviewController = controller;
+    reviewResult.textContent = "";
+    reviewStatus.textContent = "Granskar modellen …";
+    controls();
+    const timer = setTimeout(() => controller.abort(), 120000);
+    try {
+      const response = await api("/v1/process-model/review", {
+        method: "POST",
+        body: JSON.stringify({ sessionId: currentSession, repositoryId, modelId }),
+        signal: controller.signal,
+      });
+      if (!response.ok) throw new Error("review unavailable");
+      const result = await readJson(response);
+      if (current !== generation || selected !== reviewSelection || controller.signal.aborted) return;
+      if (result.sessionId !== currentSession || result.repositoryId !== repositoryId ||
+          result.modelId !== modelId || typeof result.reply !== "string" ||
+          !Array.isArray(result.toolsUsed) ||
+          result.toolsUsed.length !== 2 || result.toolsUsed[0] !== "describe_process" ||
+          result.toolsUsed[1] !== "review_process_model") throw new Error("invalid response");
+      reviewResult.textContent = result.reply;
+      reviewStatus.textContent = "Granskning klar.";
+    } catch {
+      controller.abort();
+      if (current === generation && selected === reviewSelection) {
+        reviewStatus.textContent = "Granskningen kunde inte slutföras. En avbruten läsbegäran kan fortfarande köras.";
+      }
+    } finally {
+      clearTimeout(timer);
+      if (reviewController === controller) reviewController = null;
+      if (current === generation && pending === controller) {
+        pending = null;
+        controls();
+      }
+    }
+  });
   startModelm8Key.addEventListener("click", async () => {
     if (pending || !token.value) return;
     const key = modelm8Key.value;

@@ -324,6 +324,36 @@ pub fn bind_existing_copilot_chat(
     }))
 }
 
+pub fn bind_existing_process_review(
+    id: &str,
+    repository_id: &str,
+) -> Result<Option<ChatLease>, String> {
+    let mut guard = sessions();
+    if guard.failed {
+        return Err("session storage unavailable; restart required".into());
+    }
+    let Some(record) = guard.map.get_mut(id) else {
+        return Ok(None);
+    };
+    if expired(record, Instant::now())
+        || record.repository_id.as_deref() != Some(repository_id)
+        || record.copilot_binding.is_some()
+        || record
+            .model_selection
+            .as_ref()
+            .is_some_and(|selection| selection.provider != "ollama")
+        || record.active_chats != 0
+    {
+        return Ok(None);
+    }
+    record.active_chats = 1;
+    let generation = record.generation;
+    Ok(Some(ChatLease {
+        id: id.to_owned(),
+        generation,
+    }))
+}
+
 pub fn get_session_turns(id: &str) -> Result<Vec<ChatTurn>, String> {
     update(|s| s.map.get(id).map(|r| r.turns.clone()).unwrap_or_default())
 }

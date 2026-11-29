@@ -852,9 +852,36 @@ En namngiven rolls förekomst i en namngiven processmodell jämförs med exakta 
 
 En uttrycklig begäran som ”Granska Ärendeprocess” granskar en entydigt identifierad processmodell. ”Granska den här modellen” använder aktuell modell i kontexten, annars en tidigare verifierad modell i samma session och repo. Agenten hämtar modellen på nytt och presenterar modelM8:s strukturerade metodik- och layoutfynd, inklusive eventuella förslag och objektreferenser. Verktygsfel och ofullständiga eller motsägelsefulla resultat rapporteras som fel; inga fynd betyder inte att modellen är godkänd eller källtroheten verifierad.
 
+Webbens **Granska en processmodell** använder i stället en separat, uttrycklig
+skrivskyddad väg utan LLM-planerare: starta först en vanlig session, ange
+processmodellens UUID och välj **Granska vald modell**. Det aktuella repositoryt
+och den valda modellen skickas endast till agenten. En Copilot-session kan inte
+använda funktionen. Resultatet rensas om token, repository, session eller valt
+modell-ID ändras; ett avbrutet anrop kan ändå fortsätta som en läsning på servern.
+
+API: `POST /v1/process-model/review` med agenttoken och JSON
+`{"sessionId":"…","repositoryId":"…","modelId":"…"}`. Alla tre värden måste
+vara UUID. Sessionen måste redan finnas, vara bunden till repositoryt, inte vara
+en Copilot-session och inte vara upptagen. Agenten hämtar exakt denna modell via
+`describe_process`, kontrollerar identitet och typ och kör därefter
+`review_process_model` med samma ID. Svaret har `sessionId`, `repositoryId`,
+`modelId`, `reply` och `toolsUsed`; fel ger inget granskningsresultat. Svaret är
+`no-store`. Varken chatt, LLM, modellfallback eller verktyg för ändringar används.
+Läget är oberoende av `USE_LLM` och `SOURCE_GROUNDED`, men spärras när
+webbnyckelstyrd modelM8 väntar, har stoppats eller misslyckats. En separat
+konfigurerad HTTP-server påverkas inte av denna processpärr.
+
 Fyndens valfria fält kan utelämnas enligt modelM8-kontraktet, men `null` eller fel typ avvisas. En granskning med okänd modelltyp, eller motstridig modelltyp mellan hämtning och granskning, rapporteras som ofullständig i stället för som ett lyckat resultat.
 
-Detta första stöd kräver `USE_LLM=true`, hanterar en modell åt gången och anger inte `detailModelIds` eller särskilt `layoutMode`. Granskningsavsikten kontrolleras även med ett begränsat ordval och nekas vid negation; om frågan inte känns igen, använd formuleringen ”Granska …”. Omfattningskontroller mot detaljmodeller för processkartor ingår inte. Automatiska projektgranskningar, korrigeringar och dokumentation i projektets STATE ingår inte. Dokumentfrågor stöds ännu inte i källstyrt läge. `SOURCE_GROUNDED=false` aktiverar den tidigare verktygsloopen men **garanterar inte** att svaren är baserade på 2c8.
+Chattens källstyrda granskningsstöd kräver `USE_LLM=true`. Båda vägarna hanterar
+en modell åt gången och anger inte `detailModelIds` eller särskilt `layoutMode`.
+Chattens granskningsavsikt kontrolleras även med ett begränsat ordval och nekas
+vid negation; om frågan inte känns igen, använd formuleringen ”Granska …”.
+Omfattningskontroller mot detaljmodeller för processkartor ingår inte. Automatiska
+projektgranskningar, korrigeringar och dokumentation i projektets STATE ingår inte.
+Dokumentfrågor stöds ännu inte i källstyrt läge. `SOURCE_GROUNDED=false`
+aktiverar den tidigare verktygsloopen men **garanterar inte** att svaren är
+baserade på 2c8.
 
 ## Copilot: separat textchatt (opt-in)
 

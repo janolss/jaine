@@ -541,6 +541,97 @@ fn model_selection_response(status: StatusCode, body: Value) -> Response {
 
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ReviewProcessRequest {
+    session_id: String,
+    repository_id: String,
+    model_id: String,
+}
+
+async fn review_process(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if !auth_ok(
+        headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok()),
+        &state.config.agent_token,
+    ) {
+        return model_selection_response(
+            StatusCode::UNAUTHORIZED,
+            json!({"error": "Unauthorized"}),
+        );
+    }
+    let Ok(request) = serde_json::from_slice::<ReviewProcessRequest>(&body) else {
+        return model_selection_response(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "Invalid request"}),
+        );
+    };
+    let (Ok(session_id), Ok(repository_id), Ok(model_id)) = (
+        uuid::Uuid::parse_str(&request.session_id),
+        uuid::Uuid::parse_str(&request.repository_id),
+        uuid::Uuid::parse_str(&request.model_id),
+    ) else {
+        return model_selection_response(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "Invalid request"}),
+        );
+    };
+    if state
+        .config
+        .modelm8_process
+        .as_ref()
+        .is_some_and(|process| process.web_key_gated())
+    {
+        return model_selection_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error": "Review unavailable"}),
+        );
+    }
+    let session_id = session_id.to_string();
+    let repository_id = repository_id.to_string();
+    let model_id = model_id.to_string();
+    let _lease = match sessions::bind_existing_process_review(&session_id, &repository_id) {
+        Ok(Some(lease)) => lease,
+        Ok(None) => {
+            return model_selection_response(
+                StatusCode::CONFLICT,
+                json!({"error": "Session unavailable or busy"}),
+            );
+        }
+        Err(_) => {
+            return model_selection_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({"error": "Review unavailable"}),
+            );
+        }
+    };
+    let source = sessions::Source {
+        repository_id: repository_id.clone(),
+        kind: sessions::SourceKind::Process,
+        id: model_id.clone(),
+        title: String::new(),
+    };
+    let mut tools_used = Vec::new();
+    match grounded::render_review(&state.config, source, &mut tools_used).await {
+        Ok((reply, _)) => model_selection_response(
+            StatusCode::OK,
+            json!({
+                "sessionId": session_id, "repositoryId": repository_id, "modelId": model_id,
+                "reply": reply, "toolsUsed": tools_used
+            }),
+        ),
+        Err(_) => model_selection_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error": "Review unavailable"}),
+        ),
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ReadModelRequest {
     session_id: String,
 }
@@ -1047,6 +1138,7 @@ fn router_with_project_data(
         .route("/v1/modelm8/api-key", post(start_modelm8_with_key))
         .route("/v1/providers", get(providers_handler))
         .route("/v1/chat", post(chat_handler))
+        .route("/v1/process-model/review", post(review_process))
         .route("/v1/copilot/sessions", post(create_copilot_session))
         .route("/v1/copilot/sessions/clear", post(clear_copilot_session))
         .route("/v1/session/model", post(select_model).get(read_model))
