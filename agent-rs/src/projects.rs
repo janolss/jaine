@@ -97,8 +97,6 @@ pub(crate) fn lookup(data: &std::path::Path, id: Uuid) -> ProjectLookup {
 }
 
 const MAX_ARTIFACT_TEXT: usize = 4096;
-const MAX_ARTIFACT_FILE: usize = 2 * 1024 * 1024;
-const MAX_LEGACY_REVISIONS: usize = 64;
 const MAX_HISTORY_PAGE: usize = 100;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -109,13 +107,6 @@ struct Artifact {
     name: String,
     revision: String,
     text: String,
-}
-
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct ArtifactHistory {
-    version: u8,
-    revisions: Vec<Artifact>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -822,101 +813,96 @@ mod disk {
         }
 
         #[test]
-        fn migration_preserves_inline_versions_and_rejects_corruption() {
-            for version in [1, 2] {
-                let (root, data, id, initial) = fixture();
-                let path = artifact_file(&data.join("workspace").join(id.to_string()), "state");
-                let mut legacy = vec![initial.clone()];
-                if version == 2 {
-                    let mut second = initial.clone();
-                    second.revision = Uuid::new_v4().to_string();
-                    second.text = "middle".into();
-                    legacy.push(second);
-                }
-
-                let bytes = if version == 1 {
-                    serde_json::to_vec(&initial).unwrap()
-                } else {
-                    serde_json::to_vec(&ArtifactHistory {
-                        version: 2,
-                        revisions: legacy.clone(),
-                    })
-                    .unwrap()
-                };
-                fs::write(&path, &bytes).unwrap();
-                assert_eq!(
-                    disk::artifact_get(&data, id, "state")
-                        .unwrap()
-                        .unwrap()
-                        .text,
-                    legacy.last().unwrap().text
-                );
-                assert_eq!(fs::read(&path).unwrap(), bytes);
-                let current = legacy.last().unwrap().revision.clone();
-                let updated = disk::artifact_put(
+        fn version_one_migration_preserves_data_and_rejects_corruption() {
+            let (root, data, id, initial) = fixture();
+            let path = artifact_file(&data.join("workspace").join(id.to_string()), "state");
+            let original = serde_json::to_vec(&initial).unwrap();
+            fs::write(&path, &original).unwrap();
+            let mut unknown: serde_json::Value = serde_json::from_slice(&original).unwrap();
+            unknown["version"] = serde_json::json!(4);
+            let invalid = serde_json::to_vec(&unknown).unwrap();
+            fs::write(&path, &invalid).unwrap();
+            assert!(matches!(
+                disk::artifact_put(
                     &data,
                     id,
                     "state",
                     ArtifactUpdate {
-                        revision: current,
-                        text: "after".into(),
-                    },
-                )
+                        revision: initial.revision.clone(),
+                        text: "x".into(),
+                    }
+                ),
+                Err(ArtifactError::Corrupt)
+            ));
+            assert_eq!(fs::read(&path).unwrap(), invalid);
+            fs::write(&path, &original).unwrap();
+            assert_eq!(
+                disk::artifact_get(&data, id, "state")
+                    .unwrap()
+                    .unwrap()
+                    .text,
+                initial.text
+            );
+            assert_eq!(
+                disk::artifact_history(&data, id, "state", None, 100)
+                    .unwrap()
+                    .unwrap()
+                    .revisions,
+                vec![initial.revision.clone()]
+            );
+            assert_eq!(fs::read(&path).unwrap(), original);
+            let updated = disk::artifact_put(
+                &data,
+                id,
+                "state",
+                ArtifactUpdate {
+                    revision: initial.revision.clone(),
+                    text: "after".into(),
+                },
+            )
+            .unwrap()
+            .unwrap();
+            let page = disk::artifact_history(&data, id, "state", None, 100)
                 .unwrap()
                 .unwrap();
-                let page = disk::artifact_history(&data, id, "state", None, 100)
-                    .unwrap()
-                    .unwrap();
-                let mut expected = vec![updated.revision];
-                expected.extend(legacy.iter().rev().map(|a| a.revision.clone()));
-                assert_eq!(page.revisions, expected);
-                assert!(serde_json::from_slice::<Artifact>(&fs::read(&path).unwrap()).is_err());
-                let head: ArtifactHead = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-                let hdir = history_dir(&data, id, "state", false).unwrap();
-                let record_path = hdir.join(format!("{}.json", head.record_id));
-                let record = fs::read(&record_path).unwrap();
-                fs::write(&record_path, b"broken").unwrap();
-                assert!(matches!(
-                    disk::artifact_get(&data, id, "state"),
-                    Err(ArtifactError::Corrupt)
-                ));
-                assert!(matches!(
-                    disk::artifact_put(
-                        &data,
-                        id,
-                        "state",
-                        ArtifactUpdate {
-                            revision: "new".into(),
-                            text: "x".into(),
-                        }
-                    ),
-                    Err(ArtifactError::Corrupt)
-                ));
-                assert_eq!(fs::read(&record_path).unwrap(), b"broken");
-                fs::write(&record_path, record).unwrap();
-                fs::remove_dir_all(root).unwrap();
-            }
+            assert_eq!(page.revisions, vec![updated.revision, initial.revision]);
+            assert!(serde_json::from_slice::<Artifact>(&fs::read(&path).unwrap()).is_err());
+            let head: ArtifactHead = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            let hdir = history_dir(&data, id, "state", false).unwrap();
+            let record_path = hdir.join(format!("{}.json", head.record_id));
+            fs::write(&record_path, b"broken").unwrap();
+            assert!(matches!(
+                disk::artifact_get(&data, id, "state"),
+                Err(ArtifactError::Corrupt)
+            ));
+            assert!(matches!(
+                disk::artifact_put(
+                    &data,
+                    id,
+                    "state",
+                    ArtifactUpdate {
+                        revision: "new".into(),
+                        text: "x".into(),
+                    }
+                ),
+                Err(ArtifactError::Corrupt)
+            ));
+            assert_eq!(fs::read(&record_path).unwrap(), b"broken");
+            fs::remove_dir_all(root).unwrap();
         }
 
         #[test]
-        fn interrupted_inline_v2_migration_preserves_all_original_revisions() {
-            let (root, data, id, first) = fixture();
+        fn interrupted_version_one_migration_preserves_original_revision() {
+            let (root, data, id, initial) = fixture();
             let path = artifact_file(&data.join("workspace").join(id.to_string()), "state");
-            let mut second = first.clone();
-            second.revision = Uuid::new_v4().to_string();
-            second.text = "middle".into();
-            let original = serde_json::to_vec(&ArtifactHistory {
-                version: 2,
-                revisions: vec![first.clone(), second.clone()],
-            })
-            .unwrap();
+            let original = serde_json::to_vec(&initial).unwrap();
             fs::write(&path, &original).unwrap();
             let result = Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "projects::disk::tests::child", "--nocapture"])
                 .env("JAINE_PROJECT_TEST_DATA", &data)
                 .env("JAINE_PROJECT_TEST_MODE", "write-artifact")
                 .env("JAINE_PROJECT_TEST_ID", id.to_string())
-                .env("JAINE_ARTIFACT_TEST_REVISION", &second.revision)
+                .env("JAINE_ARTIFACT_TEST_REVISION", &initial.revision)
                 .env("JAINE_ARTIFACT_TEST_CRASH", "after_record_sync")
                 .env("JAINE_ARTIFACT_TEST_CRASH_COUNT", "2")
                 .output()
@@ -928,14 +914,14 @@ mod disk {
                     .unwrap()
                     .unwrap()
                     .revisions,
-                vec![second.revision.clone(), first.revision.clone()]
+                vec![initial.revision.clone()]
             );
             let updated = disk::artifact_put(
                 &data,
                 id,
                 "state",
                 ArtifactUpdate {
-                    revision: second.revision.clone(),
+                    revision: initial.revision.clone(),
                     text: "retry".into(),
                 },
             )
@@ -946,7 +932,7 @@ mod disk {
                     .unwrap()
                     .unwrap()
                     .revisions,
-                vec![updated.revision, second.revision, first.revision]
+                vec![updated.revision, initial.revision]
             );
             fs::remove_dir_all(root).unwrap();
         }
@@ -1582,7 +1568,7 @@ mod disk {
     }
 
     enum LoadedHistory {
-        Inline(Vec<Artifact>),
+        Legacy(Artifact),
         Linked { dir: PathBuf, head: RevisionRecord },
     }
 
@@ -1701,19 +1687,19 @@ mod disk {
             Err(_) => return Err(ArtifactError::Storage),
             Ok(_) => {}
         }
-        let bytes = read_bounded(&path, MAX_ARTIFACT_FILE)?;
+        let bytes = read_bounded(&path, 32 * 1024)?;
         let value: serde_json::Value =
             serde_json::from_slice(&bytes).map_err(|_| ArtifactError::Corrupt)?;
-        let revisions = match value.get("version").and_then(|v| v.as_u64()) {
-            Some(1) if bytes.len() <= 32 * 1024 => vec![
-                serde_json::from_slice::<Artifact>(&bytes).map_err(|_| ArtifactError::Corrupt)?,
-            ],
-            Some(2) => {
-                serde_json::from_slice::<ArtifactHistory>(&bytes)
-                    .map_err(|_| ArtifactError::Corrupt)?
-                    .revisions
+        match value.get("version").and_then(|v| v.as_u64()) {
+            Some(1) => {
+                let artifact: Artifact =
+                    serde_json::from_slice(&bytes).map_err(|_| ArtifactError::Corrupt)?;
+                if !valid_artifact(&artifact, id, name) {
+                    return Err(ArtifactError::Corrupt);
+                }
+                Ok(Some(LoadedHistory::Legacy(artifact)))
             }
-            Some(3) if bytes.len() <= 32 * 1024 => {
+            Some(3) => {
                 let head: ArtifactHead =
                     serde_json::from_slice(&bytes).map_err(|_| ArtifactError::Corrupt)?;
                 if head.project_id != id.to_string()
@@ -1725,28 +1711,18 @@ mod disk {
                 let history_dir = history_dir(data, id, name, false)?;
                 let record = read_record(&history_dir, id, name, &head.record_id)?;
                 previous_record(&history_dir, id, name, &record)?;
-                return Ok(Some(LoadedHistory::Linked {
+                Ok(Some(LoadedHistory::Linked {
                     dir: history_dir,
                     head: record,
-                }));
+                }))
             }
-            _ => return Err(ArtifactError::Corrupt),
-        };
-        let mut seen = std::collections::HashSet::new();
-        if revisions.is_empty()
-            || revisions.len() > MAX_LEGACY_REVISIONS
-            || revisions
-                .iter()
-                .any(|a| !valid_artifact(a, id, name) || !seen.insert(&a.revision))
-        {
-            return Err(ArtifactError::Corrupt);
+            _ => Err(ArtifactError::Corrupt),
         }
-        Ok(Some(LoadedHistory::Inline(revisions)))
     }
 
     fn current(history: &LoadedHistory) -> &Artifact {
         match history {
-            LoadedHistory::Inline(items) => items.last().expect("validated history"),
+            LoadedHistory::Legacy(artifact) => artifact,
             LoadedHistory::Linked { head, .. } => &head.artifact,
         }
     }
@@ -1762,12 +1738,8 @@ mod disk {
         F: FnMut(Artifact) -> bool,
     {
         match history {
-            LoadedHistory::Inline(items) => {
-                for item in items.into_iter().rev() {
-                    if !visit(item) {
-                        break;
-                    }
-                }
+            LoadedHistory::Legacy(artifact) => {
+                visit(artifact);
             }
             LoadedHistory::Linked { dir, mut head } => loop {
                 if !visit(head.artifact.clone()) {
@@ -1963,12 +1935,8 @@ mod disk {
         let history_dir = history_dir(data, id, name, true)?;
         let previous = match existing {
             Some(LoadedHistory::Linked { head, .. }) => Some(head),
-            Some(LoadedHistory::Inline(items)) => {
-                let mut last = None;
-                for item in items {
-                    last = Some(write_record(&history_dir, item, last.as_ref())?);
-                }
-                last
+            Some(LoadedHistory::Legacy(artifact)) => {
+                Some(write_record(&history_dir, artifact, None)?)
             }
             None => None,
         };

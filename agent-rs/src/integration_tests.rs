@@ -1455,7 +1455,7 @@ async fn artifact_list_is_private_consistent_and_fail_closed() {
         assert!(!body.contains(root.to_str().unwrap()));
     }
     fs::write(&record_path, original_record).unwrap();
-    fs::write(&path, vec![b'x'; 2 * 1024 * 1024 + 1]).unwrap();
+    fs::write(&path, vec![b'x'; 32 * 1024 + 1]).unwrap();
     assert_eq!(
         client
             .get(&list)

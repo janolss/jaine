@@ -161,9 +161,8 @@ svaret kan ändå vara okänt efter publicering.
 
 En äldre version-1-fil kan läsas utan ändring och dess aktuella revision blir
 historikens första post vid nästa lyckade skrivning; äldre revisioner som aldrig
-lagrades kan inte återskapas. Även det tidigare lokala version-2-formatet med
-högst 64 inbäddade revisioner kan läsas och migreras utan att förlora poster.
-Vid migrering skapas privata, oföränderliga revisionsposter före atomisk
+lagrades kan inte återskapas. Vid migrering skapas privata, oföränderliga
+revisionsposter före atomisk
 publicering av version-3-huvudet. Varje post och dess katalog synkroniseras före
 publicering; huvudet och dess katalog synkroniseras före framgångsrikt svar.
 Äldre agenter avvisar version-3-huvudet: nedgradera inte för att skriva.
