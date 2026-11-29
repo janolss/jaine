@@ -4139,29 +4139,116 @@ async fn write_blocked_hint_is_sent_to_ollama() {
 }
 
 #[tokio::test]
-async fn review_tool_result_is_forwarded_to_ollama() {
+async fn interactive_review_forwards_concrete_findings_through_agent_api() {
+    let model_id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    let review = json!({
+        "modelId": model_id,
+        "modelTitle": "Hantera ansökan",
+        "modelKind": "process",
+        "ok": false,
+        "summary": {"errorCount": 1, "warningCount": 0, "infoCount": 0, "ok": false},
+        "findings": [{
+            "id": "activity-missing-input-bo",
+            "severity": "error",
+            "category": "methodology",
+            "message": "Activity \"Granska ansökan\" has no FLOW business-object input.",
+            "suggestion": "Add a value/artefact BO on the left of the activity and connect with FLOW (left-in).",
+            "titles": ["Granska ansökan"],
+            "vertexIds": []
+        }],
+        "summaryText": "Hantera ansökan — granskning (process):\n1 error(s), 0 warning(s), 0 info."
+    });
+    let reply = "Den ser ut sôm ett åkkôrspök. Granska ansökan saknar indata; lägg till ett verksamhetsobjekt och en FLOW-relation.";
     let state = Arc::new(Mutex::new(MockState {
         replies: VecDeque::from([
-            call("review_process_model", json!({"modelId": "model-1"})),
-            json!({"role": "assistant", "content": "Den ser ut sôm ett åkkôrspök"}),
+            call("review_process_model", json!({"modelId": model_id})),
+            json!({"role": "assistant", "content": reply}),
         ]),
+        source_results: HashMap::from([(
+            "review_process_model".into(),
+            json!({"content": [{"type": "text", "text": review.to_string()}]}),
+        )]),
         ..Default::default()
     }));
     let (_mock, agent) = setup(state.clone(), 6).await;
     let mut body = request("Granska modellen");
-    body["sessionId"] = json!("review-test");
+    body["sessionId"] = json!("review-findings-test");
+    body["context"]["modelId"] = json!(model_id);
+    body["context"]["modelTitle"] = json!("Hantera ansökan");
     let (status, result) = send(&reqwest::Client::new(), &agent, body).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(result["toolsUsed"], json!(["review_process_model"]));
-    assert_eq!(result["reply"], "Den ser ut sôm ett åkkôrspök");
+    assert_eq!(result["reply"], reply);
+    assert!(result["error"].is_null());
     let state = state.lock().unwrap();
+    assert_eq!(state.tools.len(), 1);
+    assert_eq!(state.tools[0]["name"], "review_process_model");
     assert_eq!(
         state.tools[0]["arguments"],
-        json!({"repositoryId": REPO_ID, "modelId": "model-1"})
+        json!({"repositoryId": REPO_ID, "modelId": model_id})
     );
-    assert_eq!(state.chats[1]["messages"][3]["content"], "Metodfel");
+    assert_eq!(state.chats.len(), 2);
+    let prompt = state.chats[0]["messages"][0]["content"].as_str().unwrap();
+    assert!(prompt.contains(model_id));
+    assert!(prompt.contains("Hantera ansökan"));
+    let tool_message = &state.chats[1]["messages"][3];
+    assert_eq!(tool_message["role"], "tool");
+    assert_eq!(tool_message["tool_name"], "review_process_model");
+    let forwarded: Value = serde_json::from_str(tool_message["content"].as_str().unwrap()).unwrap();
+    assert_eq!(forwarded, review);
     drop(state);
-    crate::sessions::clear_session("review-test").unwrap();
+    crate::sessions::clear_session("review-findings-test").unwrap();
+}
+
+#[tokio::test]
+async fn interactive_review_tool_error_reaches_provider_and_agent_remains_available() {
+    let model_id = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    let state = Arc::new(Mutex::new(MockState {
+        replies: VecDeque::from([
+            call("review_process_model", json!({"modelId": model_id})),
+            json!({"role": "assistant", "content": "Modellen kunde inte granskas: modellen finns inte."}),
+            json!({"role": "assistant", "content": "Jag kan hjälpa till igen."}),
+        ]),
+        source_results: HashMap::from([(
+            "review_process_model".into(),
+            json!({"isError": true, "content": [{"type": "text", "text": "Model not found"}]}),
+        )]),
+        ..Default::default()
+    }));
+    let (_mock, agent) = setup(state.clone(), 6).await;
+    let client = reqwest::Client::new();
+    let mut body = request("Granska modellen");
+    body["sessionId"] = json!("review-error-test");
+    body["context"]["modelId"] = json!(model_id);
+    let (status, result) = send(&client, &agent, body.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(result["toolsUsed"], json!(["review_process_model"]));
+    assert_eq!(
+        result["reply"],
+        "Modellen kunde inte granskas: modellen finns inte."
+    );
+    assert!(result["error"].is_null());
+
+    body["message"] = json!("Kan du hjälpa mig igen?");
+    let (status, result) = send(&client, &agent, body).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(result["reply"], "Jag kan hjälpa till igen.");
+    assert_eq!(result["toolsUsed"], json!([]));
+    let state = state.lock().unwrap();
+    assert_eq!(state.tools.len(), 1);
+    assert_eq!(state.tools[0]["name"], "review_process_model");
+    assert_eq!(
+        state.tools[0]["arguments"],
+        json!({"repositoryId": REPO_ID, "modelId": model_id})
+    );
+    let tool_message = &state.chats[1]["messages"][3];
+    assert_eq!(tool_message["role"], "tool");
+    assert_eq!(tool_message["tool_name"], "review_process_model");
+    let error: Value = serde_json::from_str(tool_message["content"].as_str().unwrap()).unwrap();
+    assert_eq!(error["tool"], "review_process_model");
+    assert!(error["error"].as_str().unwrap().contains("Model not found"));
+    drop(state);
+    crate::sessions::clear_session("review-error-test").unwrap();
 }
 
 #[tokio::test]
