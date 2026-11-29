@@ -263,6 +263,7 @@ async fn project_api_survives_process_restart() {
     let created = client
         .post(format!("{url}/v1/projects"))
         .bearer_auth("test-token")
+        .header("Idempotency-Key", "synthetic-restart-key")
         .json(&json!({"name":"Synthetic restart", "description":"isolated"}))
         .send()
         .await
@@ -271,6 +272,16 @@ async fn project_api_survives_process_restart() {
     let project: Value = created.json().await.unwrap();
     drop(server);
     let (server, url) = start();
+    let retry = client
+        .post(format!("{url}/v1/projects"))
+        .bearer_auth("test-token")
+        .header("Idempotency-Key", "synthetic-restart-key")
+        .json(&json!({"name":"Synthetic restart", "description":"isolated"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(retry.status(), StatusCode::CREATED);
+    assert_eq!(retry.json::<Value>().await.unwrap(), project);
     let response = client
         .get(format!(
             "{url}/v1/projects/{}",
@@ -293,6 +304,180 @@ async fn project_api_survives_process_restart() {
         json!({"projects":[project]})
     );
     drop(server);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn project_idempotency_api_is_concurrent_private_and_fail_closed() {
+    use std::{path::PathBuf, time::Duration};
+    use tokio::sync::Barrier;
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join(format!("project-idempotent-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&root).unwrap();
+    let data = root.join("Data");
+    let agent = serve(crate::router_with_project_data(
+        test_config("http://127.0.0.1:1", 5000, false, 1),
+        Some(data.clone()),
+    ))
+    .await;
+    let url = format!("{}/v1/projects", agent.url);
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .unwrap();
+    let barrier = Arc::new(Barrier::new(24));
+    let mut tasks = Vec::new();
+    for _ in 0..24 {
+        let client = client.clone();
+        let url = url.clone();
+        let barrier = barrier.clone();
+        tasks.push(tokio::spawn(async move {
+            barrier.wait().await;
+            client
+                .post(url)
+                .bearer_auth("test-token")
+                .header("Idempotency-Key", "synthetic-secret-key")
+                .json(&json!({"name":"Synthetic"}))
+                .send()
+                .await
+                .unwrap()
+        }));
+    }
+    let mut expected = None;
+    for task in tasks {
+        let res = task.await.unwrap();
+        assert_eq!(res.status(), StatusCode::CREATED);
+        assert_eq!(res.headers()[header::CACHE_CONTROL], "no-store");
+        let text = res.text().await.unwrap();
+        assert!(!text.contains("synthetic-secret-key"));
+        let project: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(project["definition"]["description"], "");
+        if let Some(expected) = &expected {
+            assert_eq!(&project, expected);
+        } else {
+            expected = Some(project);
+        }
+    }
+    let res = client
+        .post(&url)
+        .bearer_auth("test-token")
+        .header("Idempotency-Key", "synthetic-secret-key")
+        .json(&json!({"name":"Different"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CONFLICT);
+    assert!(!res.text().await.unwrap().contains("synthetic-secret-key"));
+    for invalid in ["", "has space", "a,b", &"x".repeat(129)] {
+        let res = client
+            .post(&url)
+            .bearer_auth("test-token")
+            .header("Idempotency-Key", invalid)
+            .json(&json!({"name":"Synthetic"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        assert!(!res.text().await.unwrap().contains(invalid) || invalid.is_empty());
+    }
+    let res = client
+        .post(&url)
+        .bearer_auth("test-token")
+        .header("Idempotency-Key", "one")
+        .header("Idempotency-Key", "two")
+        .json(&json!({"name":"Synthetic"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    let listed = client
+        .get(&url)
+        .bearer_auth("test-token")
+        .send()
+        .await
+        .unwrap();
+    let text = listed.text().await.unwrap();
+    assert!(!text.contains("synthetic-secret-key"));
+    assert_eq!(
+        serde_json::from_str::<Value>(&text).unwrap()["projects"],
+        json!([expected.clone().unwrap()])
+    );
+    let normalized = client
+        .post(&url)
+        .bearer_auth("test-token")
+        .header("Idempotency-Key", "synthetic-secret-key")
+        .json(&json!({"description": "", "name": "Synthetic"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(normalized.status(), StatusCode::CREATED);
+    assert_eq!(normalized.json::<Value>().await.unwrap(), expected.unwrap());
+    let distinct = client
+        .post(&url)
+        .bearer_auth("test-token")
+        .header("Idempotency-Key", "another-synthetic-key")
+        .json(&json!({"name":"Synthetic"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(distinct.status(), StatusCode::CREATED);
+    assert_ne!(
+        distinct.json::<Value>().await.unwrap()["id"],
+        serde_json::from_str::<Value>(&text).unwrap()["projects"][0]["id"]
+    );
+
+    let entries = std::fs::read_dir(data.join("projects"))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert!(entries.iter().all(|e| {
+        !e.file_name()
+            .to_string_lossy()
+            .contains("synthetic-secret-key")
+    }));
+    let res = client
+        .post(&url)
+        .bearer_auth("test-token")
+        .json(&json!({"name":"Synthetic"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let unkeyed: Value = res.json().await.unwrap();
+    let res = client
+        .post(&url)
+        .bearer_auth("test-token")
+        .json(&json!({"name":"Synthetic"}))
+        .send()
+        .await
+        .unwrap();
+    assert_ne!(res.json::<Value>().await.unwrap()["id"], unkeyed["id"]);
+
+    let corrupt = data
+        .join("projects")
+        .join(format!("{}.json", unkeyed["id"].as_str().unwrap()));
+    std::fs::write(corrupt, b"invalid").unwrap();
+    let res = client
+        .post(&url)
+        .bearer_auth("test-token")
+        .header("Idempotency-Key", "new-key")
+        .json(&json!({"name":"Synthetic"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let res = client
+        .post(&url)
+        .bearer_auth("test-token")
+        .header("Idempotency-Key", "synthetic-secret-key")
+        .json(&json!({"name":"Synthetic"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+    drop(agent);
     std::fs::remove_dir_all(root).unwrap();
 }
 

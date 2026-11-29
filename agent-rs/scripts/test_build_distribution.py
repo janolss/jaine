@@ -1,4 +1,6 @@
 import hashlib
+import io
+import json
 from pathlib import Path
 import tarfile
 import tempfile
@@ -7,6 +9,7 @@ from unittest import mock
 import zipfile
 
 import build_distribution
+import fetch_modelm8
 
 
 class BuildDistributionTests(unittest.TestCase):
@@ -125,9 +128,69 @@ class BuildDistributionTests(unittest.TestCase):
 
     def test_unsupported_platform_is_rejected(self):
         with tempfile.TemporaryDirectory() as temp:
-            with mock.patch("build_distribution.platform.system", return_value="Linux"):
-                with self.assertRaisesRegex(ValueError, "macOS ARM64"):
+            with mock.patch("build_distribution.platform.system", return_value="Linux"), \
+                    mock.patch("build_distribution.platform.machine", return_value="aarch64"):
+                with self.assertRaisesRegex(ValueError, "Linux x86_64"):
                     build_distribution.build(Path(temp) / "new")
+
+    def test_linux_build_uses_pinned_synthetic_package(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            agent = root / "agent"
+            agent.mkdir()
+            (agent / ".env.example").write_text("EXAMPLE=1\n")
+            (agent / "DISTRIBUTION.md").write_text("test\n")
+            archive_data = io.BytesIO()
+            manifest = {
+                "name": "modelM8", "version": "2.0.0", "build": "v2.0.0",
+                "target": "linux-x64", "mcp": {"transports": ["stdio"]},
+                "compatibility": {"jaine": "=" + fetch_modelm8.agent_version(), "jaineRevision": "a" * 40},
+            }
+            with tarfile.open(fileobj=archive_data, mode="w:gz") as archive:
+                for name, data, mode in (
+                    ("modelm8/bin/modelm8", b"#!/bin/sh\nexit 0\n", 0o755),
+                    ("modelm8/manifest.json", json.dumps(manifest).encode(), 0o644),
+                ):
+                    entry = tarfile.TarInfo(name)
+                    entry.size, entry.mode = len(data), mode
+                    archive.addfile(entry, io.BytesIO(data))
+            data = archive_data.getvalue()
+            lock_data = json.loads(fetch_modelm8.LOCK_PATH.read_text())
+            lock_data["platforms"]["linux-x64"] = {
+                "asset": "modelm8-2.0.0-linux-x64.tar.gz", "sha256": hashlib.sha256(data).hexdigest()}
+            lock = root / "lock.json"
+            lock.write_text(json.dumps(lock_data))
+            binary = agent / "target/x86_64-unknown-linux-gnu/release/jaine-agent"
+            binary.parent.mkdir(parents=True)
+            binary.write_bytes(b"synthetic agent")
+            with mock.patch("build_distribution.platform.system", return_value="Linux"), \
+                    mock.patch("build_distribution.platform.machine", return_value="x86_64"), \
+                    mock.patch("build_distribution.AGENT_DIR", agent), \
+                    mock.patch("build_distribution.fetch_modelm8.LOCK_PATH", lock), \
+                    mock.patch("fetch_modelm8.urllib.request.urlopen", return_value=io.BytesIO(data)), \
+                    mock.patch("build_distribution.subprocess.run", wraps=build_distribution.subprocess.run) as run:
+                # Extract with the real tar; simulate only the Rust build.
+                real_run = run._mock_wraps
+                run.side_effect = lambda command, **kwargs: (
+                    None if command[0] == "cargo" else real_run(command, **kwargs))
+                destination = build_distribution.build(root / "distribution")
+                cargo = next(call for call in run.call_args_list if call.args[0][0] == "cargo")
+                self.assertIn("x86_64-unknown-linux-gnu", cargo.args[0])
+            self.assertEqual((destination / "bin/jaine-agent").read_bytes(), b"synthetic agent")
+            self.assertTrue((destination / "modelm8/bin/modelm8").is_file())
+            self.assertEqual(json.loads((destination / "modelm8.lock.json").read_text()), lock_data)
+
+    def test_linux_build_fails_closed_without_a_release(self):
+        with tempfile.TemporaryDirectory() as temp:
+            with mock.patch("build_distribution.platform.system", return_value="Linux"), \
+                    mock.patch("build_distribution.platform.machine", return_value="x86_64"), \
+                    mock.patch("fetch_modelm8.urllib.request.urlopen") as download, \
+                    mock.patch("build_distribution.subprocess.run") as run:
+                with self.assertRaisesRegex(ValueError, "No verified.*linux-x64"):
+                    build_distribution.build(Path(temp) / "new")
+                download.assert_not_called()
+                run.assert_not_called()
+            self.assertEqual(list(Path(temp).iterdir()), [])
 
 
 if __name__ == "__main__":

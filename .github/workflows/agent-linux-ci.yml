@@ -26,5 +26,10 @@ jobs:
       - name: Test agent without external services
         run: cargo +1.98.1 test --locked
 
+      - name: Test distribution with synthetic packages
+        run: |
+          python3 -m unittest discover -s scripts -p 'test_fetch_modelm8.py'
+          python3 -m unittest discover -s scripts -p 'test_build_distribution.py'
+
       - name: Lint agent
         run: cargo +1.98.1 clippy --locked --all-targets -- -D warnings

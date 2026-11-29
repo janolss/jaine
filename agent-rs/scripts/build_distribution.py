@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build a macOS ARM64 agent distribution with the pinned modelM8 release."""
+"""Build a native agent distribution with the pinned modelM8 release."""
 
 import argparse
 import hashlib
@@ -16,6 +16,10 @@ import fetch_modelm8
 
 AGENT_DIR = Path(__file__).resolve().parent.parent
 TARGET = "aarch64-apple-darwin"
+HOSTS = {
+    ("Darwin", "arm64"): ("macos-arm64", TARGET),
+    ("Linux", "x86_64"): ("linux-x64", "x86_64-unknown-linux-gnu"),
+}
 PLUGIN_DIR = AGENT_DIR.parent / "plugin"
 PLUGIN_CLASSES = ("AgentClient", "JaineChatPanel", "JaineConfig", "JaineSidebar")
 STOCK_CONFIG = b"jaine.agent.baseUrl=http://127.0.0.1:8787\njaine.agent.token=dev-change-me\n"
@@ -97,25 +101,27 @@ def build(destination, plugin_jar=None):
         raise FileExistsError("Destination already exists: {}".format(destination))
     if not destination.parent.is_dir():
         raise ValueError("Destination parent does not exist: {}".format(destination.parent))
-    if platform.system() != "Darwin" or platform.machine() != "arm64":
-        raise ValueError("Building this distribution requires macOS ARM64")
+    host = HOSTS.get((platform.system(), platform.machine()))
+    if host is None:
+        raise ValueError("Building this distribution requires macOS ARM64 or Linux x86_64")
+    model_target, rust_target = host
 
     plugin_data = read_plugin_jar(plugin_jar) if plugin_jar is not None else None
-    lock = fetch_modelm8.load_lock(fetch_modelm8.LOCK_PATH)
+    lock = fetch_modelm8.load_lock(fetch_modelm8.LOCK_PATH, model_target)
     with tempfile.TemporaryDirectory(prefix=".jaine-dist-", dir=destination.parent) as temp:
         distribution = Path(temp) / "jaine"
         distribution.mkdir()
         fetch_modelm8.fetch(lock, distribution / "modelm8")
         target_dir = AGENT_DIR / "target"
         subprocess.run(
-            ["cargo", "build", "--locked", "--release", "--target", TARGET,
+            ["cargo", "build", "--locked", "--release", "--target", rust_target,
              "--target-dir", str(target_dir)],
             cwd=AGENT_DIR,
             check=True,
         )
         bin_dir = distribution / "bin"
         bin_dir.mkdir()
-        shutil.copy2(target_dir / TARGET / "release" / "jaine-agent", bin_dir / "jaine-agent")
+        shutil.copy2(target_dir / rust_target / "release" / "jaine-agent", bin_dir / "jaine-agent")
         shutil.copy2(AGENT_DIR / ".env.example", bin_dir / ".env.example")
         shutil.copy2(fetch_modelm8.LOCK_PATH, distribution / "modelm8.lock.json")
         shutil.copy2(AGENT_DIR / "DISTRIBUTION.md", distribution / "README.md")
