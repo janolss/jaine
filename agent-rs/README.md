@@ -417,10 +417,10 @@ enligt samma regler som vid agentstart. Version, tagg och plattform jämförs me
 Saknade eller felaktiga uppgifter avbryter bygget. CI kör även
 integrationstestet nedan mot paketet. Checksumman är tillitsankaret; den verifierar inte en
 signatur. Det ursprungliga `macos-arm64`-låset är oförändrat och äldre låsfiler fungerar.
-`platforms.linux-x64` saknar avsiktligt konfiguration i denna JAIne-release, även om
-modelM8 `v2.0.1` har ett Linux-paket. Linux-flödet stoppar därför före nätverksanrop och bygge.
-Linux-test använder syntetiska paket; ingen faktisk Linux-distribution eller publicering
-har verifierats. CI:s distributions- och releasejobb är fortfarande endast macOS.
+`platforms.linux-x64` låser det publicerade Linux-arkivet från samma release. Ubuntu-jobbet
+bygger och testar en Linux-distribution med syntetiska tjänster; kontrollera aktuellt CI-resultat.
+Detta innebär inte Linux-support eller en publicerad Linux-release.
+Releasejobbet publicerar fortfarande endast macOS.
 
 Lokalt kan samma paket hämtas till en ny katalog med Python 3 och `tar`:
 
@@ -429,8 +429,8 @@ python3 scripts/fetch_modelm8.py /absolute/path/to/new-modelm8-directory
 ```
 
 Kommandot skriver ut sökvägen till launchern och skriver inte över en befintlig katalog.
-För Linux välj `--target linux-x64`; standard är fortsatt `macos-arm64`. För att aktivera
-Linux måste ett faktiskt släppt paket för samma låsta version granskas och dess exakta
+För Linux välj `--target linux-x64`; standard är fortsatt `macos-arm64`. Vid ändring av
+Linux-låset måste ett faktiskt släppt paket för samma låsta version granskas och dess exakta
 `asset` och verifierade `sha256` anges i `platforms.linux-x64`. Manifest och kompatibilitet
 måste motsvara agenten; versioner eller taggar ska inte ändras utan samordnad release.
 Vid uppdatering ska version, releasetagg, filnamn och granskad SHA-256 i låsfilen ändras
@@ -438,7 +438,8 @@ tillsammans och integrationstestet köras igen. Den låsta releasen är `v2.0.1`
 
 ## Bygg en agentdistribution
 
-På macOS ARM64, med Rust 1.98.1 eller senare, Python 3 och `tar`, byggs en ny katalog med:
+På macOS ARM64 eller Linux x86_64, med Rust 1.98.1 eller senare, Python 3 och `tar`,
+byggs en ny katalog med:
 
 ```bash
 python3 scripts/build_distribution.py /absolute/path/to/new-jaine-directory
@@ -447,8 +448,8 @@ python3 scripts/build_distribution.py /absolute/path/to/new-jaine-directory
 Bygget hämtar och verifierar den låsta modelM8-releasen och innehåller agenten, modelM8 och dess
 Node-runtime. HTTP är fortfarande standard; se katalogens `README.md` för konfiguration av
 STDIO. Inga hemligheter eller lokala `.env`-filer kopieras med.
-På Linux x86_64 väljs `x86_64-unknown-linux-gnu` automatiskt, men bygget kräver först
-ett verifierat Linux-lås enligt ovan. Övriga plattformar avvisas; cross-compilation stöds inte.
+På Linux x86_64 väljs `x86_64-unknown-linux-gnu` automatiskt. Övriga plattformar avvisas;
+cross-compilation stöds inte.
 Den paketerade modelM8 `v2.0.1` läser inte arbetskatalogens `.env`; konfigurera
 JAIne enligt nedan så att agenten förmedlar inställningarna till processen.
 
@@ -623,12 +624,10 @@ cargo build
 python3 scripts/integration_setup.py
 ```
 
-Ett separat Ubuntu 24.04-jobb kör `cargo +1.98.1 test --locked` och Clippy
-med samma låsta toolchain som macOS-jobbet. De vanliga Rust-testerna använder
-lokala mockservrar och mockprocesser; de två testerna nedan är ignorerade och
-körs inte i Ubuntu-jobbet. Ingen 2c8, Ollama eller modelM8-installation behövs
-för dessa tester. Jobbet bygger eller verifierar ingen Linux-distribution och
-verifierar inte installation på ett rent system. Faktisk Linux-verifiering
+Ett separat Ubuntu 24.04-jobb kör låsta Rust-tester och Clippy, bygger med det publicerade
+modelM8-paketet och testar både STDIO och den uppackade distributionen mot syntetiska lokala
+2c8- och Ollama-tjänster. Det laddar upp en CI-artefakt men verifierar inte installation på
+ett rent system, verklig 2c8, plugin eller verklig modell. Faktisk Linux-verifiering
 kräver att GitHub CI kör jobbet och visar ett godkänt resultat.
 
 För ett integrationstest mot ett uppackat modelM8-paket och en simulerad lokal 2c8-server:

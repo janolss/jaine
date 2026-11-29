@@ -12,7 +12,7 @@ permissions:
 jobs:
   ubuntu:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     defaults:
       run:
         working-directory: agent-rs
@@ -33,3 +33,33 @@ jobs:
 
       - name: Lint agent
         run: cargo +1.98.1 clippy --locked --all-targets -- -D warnings
+
+      - name: Build Linux agent distribution
+        run: python3 scripts/build_distribution.py "$RUNNER_TEMP/jaine-linux-x64"
+        env:
+          RUSTUP_TOOLCHAIN: "1.98.1"
+
+      - name: Test packaged modelM8 with mock backend
+        run: cargo +1.98.1 test --locked packaged_modelm8_stdio_with_mock_backend -- --ignored
+        env:
+          JAINE_TEST_MODELM8_COMMAND: ${{ runner.temp }}/jaine-linux-x64/modelm8/bin/modelm8
+
+      - name: Archive and test Linux distribution
+        run: |
+          tar -czf "$RUNNER_TEMP/jaine-linux-x64.tar.gz" -C "$RUNNER_TEMP" jaine-linux-x64
+          mkdir "$RUNNER_TEMP/linux-distribution-test"
+          tar -xzf "$RUNNER_TEMP/jaine-linux-x64.tar.gz" -C "$RUNNER_TEMP/linux-distribution-test"
+          python3 scripts/verify_distribution.py "$RUNNER_TEMP/linux-distribution-test/jaine-linux-x64"
+          python3 scripts/verify_grounded_review.py "$RUNNER_TEMP/linux-distribution-test/jaine-linux-x64"
+          cd "$RUNNER_TEMP"
+          sha256sum jaine-linux-x64.tar.gz > jaine-linux-x64.tar.gz.sha256
+          sha256sum -c jaine-linux-x64.tar.gz.sha256
+
+      - name: Upload tested Linux CI distribution
+        uses: actions/upload-artifact@v4
+        with:
+          name: jaine-linux-x64-ci
+          path: |
+            ${{ runner.temp }}/jaine-linux-x64.tar.gz
+            ${{ runner.temp }}/jaine-linux-x64.tar.gz.sha256
+          if-no-files-found: error

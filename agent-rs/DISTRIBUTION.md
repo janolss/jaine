@@ -8,8 +8,9 @@ Vid start av den medföljande modelM8 kontrollerar agenten manifestets plattform
 och en av manifestets exakta JAIne-versioner. Manifestets testade JAIne-revisioner är
 spårbarhetsinformation och jämförs inte med agentens revision.
 Agentens och doctors kompatibilitetskontroll stöder även ett korrekt `linux-x64`-manifest
-på Linux x86_64. ModelM8 `v2.0.1` har ett Linux-paket, men Linux-hämtning och
-distribution kräver ett verifierat lås som ännu inte ingår. Releaseflödet är endast macOS.
+på Linux x86_64. Låsfilen anger även modelM8 `v2.0.1` för Linux x86_64.
+Linux-distributionen är ett CI-test, inte en publicerad eller stödd Linux-release.
+Releaseflödet publicerar endast macOS.
 
 - `bin/jaine-agent` — agentens körbara fil
 - `bin/.env.example` — exempelkonfiguration

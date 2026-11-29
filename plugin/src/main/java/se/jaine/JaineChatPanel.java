@@ -52,6 +52,7 @@ public final class JaineChatPanel extends JPanel {
   private final AtomicLong contextGeneration = new AtomicLong();
   private final AtomicLong modelGeneration = new AtomicLong();
   private final AtomicLong projectGeneration = new AtomicLong();
+  private long displayedContextGeneration;
   private boolean disposed;
   private String sessionRepositoryId;
   private String sessionId;
@@ -211,6 +212,7 @@ public final class JaineChatPanel extends JPanel {
     abandonProject.addActionListener(e -> abandonProject());
     newSession.addActionListener(
         e -> {
+          applyPendingContextChange();
           sessionId = null;
           modelGeneration.incrementAndGet();
           projectGeneration.incrementAndGet();
@@ -255,6 +257,7 @@ public final class JaineChatPanel extends JPanel {
   private record CreationResult(CreationState state, AgentClient.Project project, String message) {}
 
   private void abandonProject() {
+    applyPendingContextChange();
     if (pendingCreation == null || !busy.compareAndSet(false, true)) return;
     setBusyUi(true);
     long generation = contextGeneration.get();
@@ -270,6 +273,7 @@ public final class JaineChatPanel extends JPanel {
   }
 
   private void createProject() {
+    applyPendingContextChange();
     if (!busy.compareAndSet(false, true)) return;
     setBusyUi(true);
     long generation = contextGeneration.get();
@@ -348,7 +352,7 @@ public final class JaineChatPanel extends JPanel {
   }
 
   private boolean sameCreationContext(long generation, String sid, RepositoryContext context) {
-    return !disposed && generation == contextGeneration.get()
+    return !disposed && generation == contextGeneration.get() && generation == displayedContextGeneration
         && java.util.Objects.equals(sid, sessionId)
         && java.util.Objects.equals(context, currentRepository());
   }
@@ -408,6 +412,7 @@ public final class JaineChatPanel extends JPanel {
   }
 
   private void browseArtifacts() {
+    applyPendingContextChange();
     if (!busy.compareAndSet(false, true)) return;
     RepositoryContext repo = currentRepository();
     String sid = sessionId;
@@ -475,6 +480,7 @@ public final class JaineChatPanel extends JPanel {
   }
 
   private void chooseProject() {
+    applyPendingContextChange();
     if (!busy.compareAndSet(false, true)) return;
     RepositoryContext context = currentRepository();
     String sid = sessionId;
@@ -595,7 +601,8 @@ public final class JaineChatPanel extends JPanel {
 
   private boolean sameSession(long generation, String sid, String repo) {
     RepositoryContext current = currentRepository();
-    return !disposed && generation == contextGeneration.get() && sid.equals(sessionId)
+    return !disposed && generation == contextGeneration.get() && generation == displayedContextGeneration
+        && sid.equals(sessionId)
         && current != null && repo.equals(current.id());
   }
 
@@ -615,6 +622,7 @@ public final class JaineChatPanel extends JPanel {
   }
 
   private void chooseModel() {
+    applyPendingContextChange();
     if (!busy.compareAndSet(false, true)) return;
     RepositoryContext context = currentRepository();
     String sid = sessionId;
@@ -754,16 +762,27 @@ public final class JaineChatPanel extends JPanel {
     contextGeneration.incrementAndGet();
     modelGeneration.incrementAndGet();
     projectGeneration.incrementAndGet();
-    SwingUtilities.invokeLater(() -> {
-      if (!disposed) {
-        sessionId = null;
-        sessionRepositoryId = null;
-        modelLabel.setText("Modell: ingen session");
-        projectLabel.setText("Projekt: ingen session");
-        refreshContextLabel();
-        appendSystem("Repo eller workspace har ändrats. Ny session.");
-      }
-    });
+    if (SwingUtilities.isEventDispatchThread()) applyPendingContextChange();
+    else SwingUtilities.invokeLater(this::applyPendingContextChange);
+  }
+
+  private void applyPendingContextChange() {
+    // Events can arrive off the EDT, before their queued UI reset is processed.
+    long generation = contextGeneration.get();
+    if (disposed || displayedContextGeneration == generation) return;
+    displayedContextGeneration = generation;
+    resetContext();
+  }
+
+  private void resetContext() {
+    sessionId = null;
+    sessionRepositoryId = null;
+    modelLabel.setText("Modell: ingen session");
+    projectLabel.setText("Projekt: ingen session");
+    history.setText("");
+    input.setText("");
+    refreshContextLabel();
+    appendSystem("Repo eller workspace har ändrats. Ny session.");
   }
 
   public void dispose() {
@@ -772,6 +791,7 @@ public final class JaineChatPanel extends JPanel {
   }
 
   private void sendMessage() {
+    applyPendingContextChange();
     if (!busy.compareAndSet(false, true)) {
       return;
     }
@@ -782,7 +802,9 @@ public final class JaineChatPanel extends JPanel {
     }
     long generation = contextGeneration.get();
     RepositoryContext context = currentRepository();
-    if (context == null || generation != contextGeneration.get()) {
+    if (context == null || generation != contextGeneration.get()
+        || generation != displayedContextGeneration) {
+      applyPendingContextChange();
       refreshContextLabel();
       appendSystem("Fel: inget aktivt repo med giltigt UUID i 2c8. Meddelandet skickades inte.");
       busy.set(false);
@@ -790,11 +812,25 @@ public final class JaineChatPanel extends JPanel {
     }
     refreshContextLabel();
     if (!context.id().equals(sessionRepositoryId)) {
+      if (sessionRepositoryId != null) {
+        contextChanged();
+        appendSystem("Repo ändrades. Meddelandet skickades inte; skriv det på nytt.");
+        busy.set(false);
+        return;
+      }
       sessionId = null;
       sessionRepositoryId = context.id();
       modelLabel.setText("Modell: ingen session");
       projectGeneration.incrementAndGet();
       projectLabel.setText("Projekt: ingen session");
+    }
+    RepositoryContext confirmed = currentRepository();
+    if (generation != contextGeneration.get() || confirmed == null || !context.id().equals(confirmed.id())) {
+      if (generation == contextGeneration.get()) contextChanged();
+      else applyPendingContextChange();
+      appendSystem("Repo eller workspace ändrades. Meddelandet skickades inte.");
+      busy.set(false);
+      return;
     }
 
     input.setText("");
@@ -802,6 +838,7 @@ public final class JaineChatPanel extends JPanel {
     setBusyUi(true);
 
     final String sid = sessionId;
+    final long requestGeneration = generation;
     CompletableFuture.supplyAsync(
             () -> {
               try {
@@ -818,13 +855,14 @@ public final class JaineChatPanel extends JPanel {
                       if (disposed) {
                         return;
                       }
+                      applyPendingContextChange();
                       setBusyUi(false);
                       busy.set(false);
                       RepositoryContext current = currentRepository();
-                      if (generation != contextGeneration.get() || current == null || !context.id().equals(current.id())) {
-                        sessionId = null;
-                        sessionRepositoryId = null;
-                        refreshContextLabel();
+                      if (requestGeneration != contextGeneration.get() || current == null || !context.id().equals(current.id())) {
+                        if (requestGeneration == contextGeneration.get()) {
+                          contextChanged();
+                        }
                         appendSystem("Repo eller workspace ändrades under förfrågan. Svaret visas inte; skicka frågan igen.");
                         return;
                       }
@@ -835,8 +873,8 @@ public final class JaineChatPanel extends JPanel {
                       }
                       if (result.sessionId() != null && !result.sessionId().isBlank()) {
                         sessionId = result.sessionId();
-                        refreshSessionModel(generation, sessionId, context.id());
-                        refreshSessionProject(generation, sessionId, context.id());
+                        refreshSessionModel(requestGeneration, sessionId, context.id());
+                        refreshSessionProject(requestGeneration, sessionId, context.id());
                       }
                       if (result.httpStatus() == 0) {
                         appendSystem("Fel: " + result.error());
