@@ -34,6 +34,8 @@ fn optional_string<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<
 pub struct ChatRequest {
     #[serde(default, deserialize_with = "optional_string")]
     pub session_id: Option<String>,
+    #[serde(default, deserialize_with = "optional_string")]
+    pub expected_provider: Option<String>,
     pub message: String,
     pub context: ChatContext,
 }
@@ -55,6 +57,13 @@ pub enum ValidationError {
 
 impl ChatRequest {
     pub fn validate(&self) -> Result<(), ValidationError> {
+        if self
+            .expected_provider
+            .as_deref()
+            .is_some_and(|p| p != "copilot-chat-only")
+        {
+            return Err(ValidationError::Message("Invalid expectedProvider".into()));
+        }
         if self.session_id.as_ref().is_some_and(String::is_empty) {
             return Err(ValidationError::Message(
                 "sessionId: String must contain at least 1 character(s)".into(),
@@ -509,7 +518,20 @@ pub async fn handle_chat(config: &Config, req: &ChatRequest) -> ChatResponse {
             };
         }
     };
-    match crate::sessions::read_model_selection(&session_id) {
+    let selection = crate::sessions::read_model_selection(&session_id);
+    if req.expected_provider.is_some()
+        && !matches!(&selection, Ok(Some(Some(selected))) if selected.provider == "copilot-chat-only")
+    {
+        return ChatResponse {
+            session_id,
+            reply: String::new(),
+            tools_used: vec![],
+            error: Some(
+                "__SESSION_CONFLICT__:Copilot session unavailable; start a new session".into(),
+            ),
+        };
+    }
+    match selection {
         Ok(Some(Some(selection))) if selection.provider == "copilot-chat-only" => {
             let Some(copilot) = config.copilot.clone() else {
                 return ChatResponse {
@@ -519,23 +541,25 @@ pub async fn handle_chat(config: &Config, req: &ChatRequest) -> ChatResponse {
                     error: Some("Copilot chat is not enabled".into()),
                 };
             };
-            if selection.model != copilot.model() {
+            if !crate::sessions::copilot_config_matches(&session_id, copilot.identity())
+                .unwrap_or(false)
+            {
                 return ChatResponse {
                     session_id,
                     reply: String::new(),
                     tools_used: vec![],
                     error: Some(
-                        "Copilot session model no longer configured; start a new session".into(),
+                        "Copilot session configuration unavailable; start a new session".into(),
                     ),
                 };
             }
             let id = session_id.clone();
             let message = req.message.clone();
-            let result =
-                tokio::spawn(
-                    async move { crate::copilot::chat(copilot, id, message, _lease).await },
-                )
-                .await;
+            let result = tokio::spawn(async move {
+                crate::copilot::chat(copilot.with_model(&selection.model), id, message, _lease)
+                    .await
+            })
+            .await;
             return match result {
                 Ok(Ok(reply)) => ChatResponse {
                     session_id,
@@ -650,6 +674,7 @@ mod tests {
     fn validate_rejects_empty_message() {
         let req = ChatRequest {
             session_id: None,
+            expected_provider: None,
             message: "".into(),
             context: ChatContext {
                 repository_id: "abc".into(),
@@ -666,6 +691,7 @@ mod tests {
     fn validate_rejects_empty_repository_id() {
         let req = ChatRequest {
             session_id: None,
+            expected_provider: None,
             message: "hello".into(),
             context: ChatContext {
                 repository_id: "".into(),
@@ -682,6 +708,7 @@ mod tests {
     fn validates_session_id_and_utf16_message_length() {
         let mut req = ChatRequest {
             session_id: Some(String::new()),
+            expected_provider: None,
             message: "hej".into(),
             context: ChatContext {
                 repository_id: "12345678-1234-1234-1234-123456789abc".into(),

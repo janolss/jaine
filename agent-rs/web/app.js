@@ -10,6 +10,8 @@
   const status = document.getElementById("status");
   const newSession = document.getElementById("new-session");
   const newCopilot = document.getElementById("new-copilot");
+  const copilotModel = document.getElementById("copilot-model");
+  const clearCopilot = document.getElementById("clear-copilot");
   const loadModels = document.getElementById("load-models");
   const models = document.getElementById("models");
   const selectModel = document.getElementById("select-model");
@@ -74,6 +76,7 @@
   function controls() {
     send.disabled = Boolean(pending);
     newCopilot.disabled = Boolean(pending);
+    clearCopilot.disabled = Boolean(pending) || !copilot || !sessionReady;
     loadModels.disabled = Boolean(pending) || !sessionReady || copilot;
     models.disabled = Boolean(pending) || availableModels.size === 0;
     selectModel.disabled = Boolean(pending) || availableModels.size === 0;
@@ -257,6 +260,11 @@
       status.textContent = "Ange agenttoken och giltigt repository-UUID via http://127.0.0.1.";
       return;
     }
+    const model = copilotModel.value;
+    if (!model || model.trim() !== model || new TextEncoder().encode(model).length > 512 || /[\u0000-\u001f\u007f-\u009f]/.test(model)) {
+      status.textContent = "Ange ett giltigt Copilot-modellnamn.";
+      return;
+    }
     reset();
     const current = generation;
     const controller = new AbortController();
@@ -265,13 +273,13 @@
     status.textContent = "Startar separat Copilot-chatt …";
     try {
       const response = await api("/v1/copilot/sessions", {
-        method: "POST", body: JSON.stringify({ repositoryId: repository.value }), signal: controller.signal,
+        method: "POST", body: JSON.stringify({ repositoryId: repository.value, model }), signal: controller.signal,
       });
       if (!response.ok) throw new Error("unavailable");
       const result = await readJson(response);
       if (current !== generation) return;
       if (!uuid.test(result.sessionId) || result.provider !== "copilot-chat-only" ||
-          typeof result.model !== "string" || !result.model || result.model.length > 512) throw new Error("invalid response");
+          result.model !== model) throw new Error("invalid response");
       session = result.sessionId;
       copilot = true;
       sessionReady = true;
@@ -287,9 +295,30 @@
       }
     }
   });
+  clearCopilot.addEventListener("click", async () => {
+    if (pending || !copilot || !sessionReady) return;
+    const current = generation;
+    const controller = new AbortController();
+    pending = controller;
+    controls();
+    try {
+      const response = await api("/v1/copilot/sessions/clear", {
+        method: "POST", body: JSON.stringify({ sessionId: session, repositoryId: repository.value }), signal: controller.signal,
+      });
+      if (!response.ok || (await readJson(response)).cleared !== true) throw new Error("clear failed");
+      if (current !== generation) return;
+      reset();
+      status.textContent = "Copilot-sessionen är avslutad. Serverns token påverkas inte.";
+    } catch {
+      if (current === generation) status.textContent = "Sessionen kunde inte avslutas; försök igen när chatten är klar.";
+    } finally {
+      if (current === generation) { pending = null; controls(); }
+    }
+  });
   window.addEventListener("pagehide", () => {
     token.value = "";
     repository.value = "";
+    copilotModel.value = "";
     reset();
     creation = null;
     controls();
@@ -1051,7 +1080,8 @@
     try {
       const response = await api("/v1/chat", {
         method: "POST",
-        body: JSON.stringify({ sessionId: currentSession, message: text, context: { repositoryId: repository.value } }),
+        body: JSON.stringify({ sessionId: currentSession, message: text, context: { repositoryId: repository.value },
+          ...(copilot ? { expectedProvider: "copilot-chat-only" } : {}) }),
         signal: controller.signal,
       });
       if (current !== generation) return;

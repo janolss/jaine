@@ -16,8 +16,13 @@
     <label for="repository">Repository-UUID</label>
     <input id="repository" type="text" autocomplete="off" spellcheck="false">
     <button id="new-session" type="button">Ny session</button>
-    <button id="new-copilot" type="button">Ny Copilot-chatt (opt-in)</button>
-    <p>Copilot skickar dina meddelanden till GitHub. Detta läge är endast textchatt: inga 2c8-verktyg, källor eller projektdata används. Det kräver uttrycklig serverkonfiguration.</p>
+    <section aria-label="Copilot">
+      <label for="copilot-model">Copilot-modell för ny session</label>
+      <input id="copilot-model" type="text" maxlength="512" autocomplete="off" spellcheck="false">
+      <button id="new-copilot" type="button">Ny Copilot-chatt (opt-in)</button>
+      <button id="clear-copilot" type="button" disabled>Avsluta Copilot-session</button>
+      <p>Copilot skickar dina meddelanden till GitHub. Endast textchatt; inga 2c8-verktyg, källor eller projektdata används. Kontot bestäms av serveroperatörens token, inte webbläsaren. Inloggning här stöds inte. Modellbyte kräver en ny session.</p>
+    </section>
     <section aria-label="Modellval">
       <p id="current-model">Aktuell modell: okänd</p>
       <button id="load-models" type="button" disabled>Hämta modeller</button>
@@ -86,7 +91,7 @@
       <button id="send" type="submit">Skicka</button>
     </form>
     <p id="status" role="status"></p>
-    <p>Import av källor och webbkonfiguration av Copilot och 2c8 är ännu inte tillgängliga här.</p>
+    <p>Import av källor, Copilot-inloggning och webbkonfiguration av 2c8 är ännu inte tillgängliga här.</p>
   </main>
 </body>
 </html>

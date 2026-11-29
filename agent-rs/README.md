@@ -89,8 +89,8 @@ visas separat och återöppnar inte sessionen eller lägger till turer i chatten
 Listan är inte en ögonblicksbild, och försenade svar kastas vid byte av token
 eller repo. Delad agenttoken ger inte fleranvändarisolering.
 
-Funktionen är ännu inte full pluginparitet: källimport och webbkonfiguration av
-Copilot och 2c8-nyckel saknas.
+Funktionen är ännu inte full pluginparitet: källimport, Copilot-inloggning och
+konfiguration av 2c8-nyckel saknas.
 Inga modelländringar tillåts utöver agentens befintliga verktygspolicy.
 
 Webbläsare kan som standard inte läsa agentsvar från andra origins; begäranden
@@ -768,10 +768,11 @@ Detta första stöd kräver `USE_LLM=true`, hanterar en modell åt gången och a
 
 Detta experimentella läge skickar användarens text och denna Copilot-sessions egna tidigare
 meddelanden till GitHub. Det har inga 2c8-verktyg, källor eller projektsammanhang och kan inte
-besvara frågor utifrån 2c8-data. Välj **Ny Copilot-chatt (opt-in)** i den inbyggda vyn; en
-ny session skapas och den gamla konversationen samt projekt-, artefakt- och källvisningen
-rensas. Ingen projektkoppling eller källvisning är tillgänglig i Copilot-sessionen.
-För Ollama, välj **Ny session**.
+besvara frågor utifrån 2c8-data. Ange ett modellnamn och välj **Ny Copilot-chatt (opt-in)**
+i den inbyggda vyn; en ny session skapas och den gamla konversationen samt projekt-,
+artefakt- och källvisningen rensas. Ingen projektkoppling eller källvisning är tillgänglig
+i Copilot-sessionen. Modellnamnet är låst för sessionen; ett annat namn kräver en ny
+session. För Ollama, välj **Ny session**.
 Även i Copilot-läget kräver nuvarande API ett repository-UUID för lokal sessionsbindning.
 
 Serveroperatören måste uttryckligen konfigurera alla följande värden:
@@ -793,6 +794,23 @@ Serveroperatören måste uttryckligen konfigurera alla följande värden:
 * `JAINE_COPILOT_TOKEN`: en uttryckligt tillhandahållen GitHub-token med Copilot-åtkomst.
   Använd säker miljöhantering, inte en token i källkod eller webbläsaren.
 * `JAINE_COPILOT_TIMEOUT_MS`: valfri tidsgräns, 1000–300000 ms, standard 120000.
+
+Webben erbjuder **inte** kontoinloggning eller ett tokenfält. Den paketerade
+[CLI-versionen dokumenterar](https://github.com/github/copilot-cli/blob/v1.0.117/README.md#authenticate-with-a-personal-access-token-pat)
+fine-grained PAT med rättigheten `Copilot Requests`. Denna integrations
+`--auth-token-env`-väg, verklig kontoåtkomst och modellrättigheter är däremot inte
+verifierade; CLI körs med `--no-auto-login`. Att en token anges innebär inte att den
+fungerar. Serverns token delas av alla som kan använda agenttoken; denna är inte
+fleranvändarisolering. Dela inte agenttoken mellan användare som inte litar på varandra.
+
+**Avsluta Copilot-session** spärrar vidare turer i den aktuella sessionen, men återkallar
+inte token, rensar inte tidigare sessionshistorik och avbryter inte en pågående tur.
+Spärren misslyckas medan en tur körs; vänta och försök igen. Ett vanligt sessionsbyte eller
+stängd flik spärrar inte den gamla sessionen. En sessions konfigurationsbindning finns
+bara i agentprocessens minne, aldrig i snapshots. Efter omstart kan en gammal Copilot-session
+inte använda en ny eller ändrad serverkonfiguration; starta en ny session. För att avlägsna
+serverns token måste operatören stoppa agenten, rensa den säkra miljökonfigurationen och vid
+behov återkalla token hos GitHub. Befintlig chatt kan finnas kvar i sessionshistoriken.
 
 Varje tur startar en separat CLI-process med tom ärvd miljö, isolerad hem-, cache- och
 tempkatalog, explicit token, ingen autoinloggning eller automatisk uppdatering.
@@ -855,10 +873,15 @@ garanterar inte att ett visst konto eller modell fungerar.
   inte. Anslutningsfel ger fortfarande HTTP 200 med status i svaret; fel token ger 401.
   Översikten gäller hela agentprocessen, inte en session. Copilot och streaming finns
   inte genom detta API.
-- `POST /v1/copilot/sessions` (Bearer `AGENT_TOKEN`) med `{"repositoryId":"uuid"}` skapar
+- `POST /v1/copilot/sessions` (Bearer `AGENT_TOKEN`) med `{"repositoryId":"uuid","model":"modellnamn"}` skapar
   en ny separat Copilot-session och returnerar 201 samt `sessionId`, `provider` och `model`.
   Den kan inte byta provider och samtidiga chattar i den avvisas. Den vanliga `/v1/chat`
   används därefter med samma repository-ID; detta ID skickas inte till Copilot.
+  `model` kan utelämnas för serverns standardmodell. `POST /v1/copilot/sessions/clear`
+  med `sessionId` och `repositoryId` spärrar sessionen när ingen tur är aktiv.
+  Skicka `"expectedProvider":"copilot-chat-only"` på `/v1/chat` för att avvisa en
+  saknad eller utgången Copilot-session i stället för att falla tillbaka till vanlig chatt;
+  webbgränssnittet gör detta automatiskt. Äldre API-klienter måste själva ange fältet.
   Funktionen är avstängd utan explicit serverkonfiguration; fel ger 503.
 - `POST /v1/chat` (Bearer `AGENT_TOKEN`) → `{"sessionId","reply","toolsUsed","error"}`; 409 vid repokonflikt eller äldre session med okänt repo, 503 vid fel, 400 vid ogiltig request, 401 utan token
 - `GET /v1/session/model?sessionId=...` (Bearer `AGENT_TOKEN`) läser en befintlig,
