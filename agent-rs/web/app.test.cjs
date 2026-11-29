@@ -25,7 +25,7 @@ class Element {
 function setup(fetch) {
   const elements = Object.fromEntries(
     ["token", "repository", "message", "chat-form", "send", "conversation", "status", "new-session",
-      "load-models", "models", "select-model", "current-model", "model-status"]
+      "load-models", "models", "select-model", "current-model", "model-status", "new-copilot"]
       .concat(["load-sessions", "sessions", "more-sessions", "view-history", "history-status", "history", "history-id"])
       .map(id => [id, new Element()])
   );
@@ -65,6 +65,25 @@ function jsonResponse(body) {
     },
   };
 }
+
+test("Copilot opt-in starts a fresh separate session before sending", async () => {
+  const requests = [];
+  const id = randomUUID();
+  const { elements } = setup(async (url, options) => {
+    requests.push({ url, body: JSON.parse(options.body) });
+    if (url === "/v1/copilot/sessions") return jsonResponse({ sessionId: id, provider: "copilot-chat-only", model: "synthetic" });
+    return jsonResponse({ sessionId: id, reply: "synthetic answer", error: null });
+  });
+  await elements["new-copilot"].emit("click");
+  assert.equal(requests[0].url, "/v1/copilot/sessions");
+  assert.deepEqual(requests[0].body, { repositoryId: repo });
+  assert.equal(elements["load-models"].disabled, true);
+  elements.message.value = "new prompt";
+  await elements["chat-form"].emit("submit");
+  assert.equal(requests[1].url, "/v1/chat");
+  assert.equal(requests[1].body.sessionId, id);
+  assert.equal(elements.conversation.children[1].textContent, "JAIne: synthetic answer");
+});
 
 test("chat sends only to the same-origin agent and renders untrusted text as text", async () => {
   let request;

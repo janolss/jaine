@@ -39,7 +39,7 @@ Listan är inte en ögonblicksbild, och försenade svar kastas vid byte av token
 eller repo. Delad agenttoken ger inte fleranvändarisolering.
 
 Funktionen är ännu inte full pluginparitet:
-projekt, källor och konfiguration av Copilot och 2c8-nyckel saknas.
+projekt, källor och serverkonfiguration av Copilot och 2c8-nyckel saknas.
 Inga modelländringar tillåts utöver agentens befintliga verktygspolicy.
 
 Webbläsare kan som standard inte läsa agentsvar från andra origins; begäranden
@@ -713,11 +713,61 @@ Fyndens valfria fält kan utelämnas enligt modelM8-kontraktet, men `null` eller
 
 Detta första stöd kräver `USE_LLM=true`, hanterar en modell åt gången och anger inte `detailModelIds` eller särskilt `layoutMode`. Granskningsavsikten kontrolleras även med ett begränsat ordval och nekas vid negation; om frågan inte känns igen, använd formuleringen ”Granska …”. Omfattningskontroller mot detaljmodeller för processkartor ingår inte. Automatiska projektgranskningar, korrigeringar och dokumentation i projektets STATE ingår inte. Dokumentfrågor stöds ännu inte i källstyrt läge. `SOURCE_GROUNDED=false` aktiverar den tidigare verktygsloopen men **garanterar inte** att svaren är baserade på 2c8.
 
+## Copilot: separat textchatt (opt-in)
+
+Detta experimentella läge skickar användarens text och denna Copilot-sessions egna tidigare
+meddelanden till GitHub. Det har inga 2c8-verktyg, källor eller projektsammanhang och kan inte
+besvara frågor utifrån 2c8-data. Välj **Ny Copilot-chatt (opt-in)** i den inbyggda vyn; en
+ny session skapas och den gamla konversationen rensas. För Ollama, välj **Ny session**.
+Även i Copilot-läget kräver nuvarande API ett repository-UUID för lokal sessionsbindning.
+
+Serveroperatören måste uttryckligen konfigurera alla följande värden:
+
+* `JAINE_COPILOT_CHAT=true` (standard är av).
+* `JAINE_COPILOT_CLI`: absolut sökväg till betrodd Copilot CLI 1.0.117. Första grinden
+  accepterar bara den offline-verifierade macOS arm64-binären med SHA-256
+  `154302a5260fa6970b9ff5e887bf3fbc37b42363ac2ba8a9b8ecd99ed261a13a`.
+  Andra plattformar och versioner avvisas tills de verifierats. Skydda själva binären och
+  dess katalog mot ändring medan agenten körs. **Distributionsblockerare:** runtimen
+  ingår ännu inte i JAIne-installationen utan måste tillhandahållas separat av operatören.
+  Paketering, licens och verifierade runtimeversioner per plattform återstår innan detta
+  uppfyller målet om en enda installerad JAIne-applikation.
+* `JAINE_COPILOT_STATE`: absolut sökväg till befintlig privat katalog, ägd av samma
+  användare och med behörighet högst 0700. Den måste ha tillräckligt diskutrymme.
+* `JAINE_COPILOT_MODEL`: modellnamn som kontot har rätt att använda.
+* `JAINE_COPILOT_TOKEN`: en uttryckligt tillhandahållen GitHub-token med Copilot-åtkomst.
+  Använd säker miljöhantering, inte en token i källkod eller webbläsaren.
+* `JAINE_COPILOT_TIMEOUT_MS`: valfri tidsgräns, 1000–300000 ms, standard 120000.
+
+Varje tur startar en separat CLI-process med tom ärvd miljö, isolerad hem-, cache- och
+tempkatalog, explicit token, ingen autoinloggning eller automatisk uppdatering.
+SDK:n 2.0.4 används med `ClientMode::Empty`, tom verktygslista, nekade behörigheter,
+avstängd konfigurationsupptäckt och telemetri. Endast sessionens egna tidigare turer
+importeras. Efter svar, fel eller timeout stoppas processgruppen och katalogen tas bort.
+Om serverprocessen tvångsavslutas eller datorn kraschar kan kataloger bli kvar; stoppa
+alla agent- och CLI-processer och radera då innehållet i den privata state-katalogen.
+Isoleringen är **inte en OS-sandbox**: CLI-binären körs med agentanvändarens rättigheter.
+Vanlig sessionshistorik kan dessutom sparas enligt `JAINE_PERSIST_SESSIONS`.
+
+Lokal syntetisk runtime testar API, sessionsisolering, timeout och rensning utan riktiga
+tokens. Ett separat ignorerat test kör dessutom denna chattväg med CLI 1.0.117,
+lokal syntetisk BYOK-modell och macOS-sandbox som nekar annan nätverkstrafik.
+Testet använder ett testendast provider-val och ingen autentisering, alltså inte
+produktionslägets GitHub-anslutning. För reproduktion: ladda ner det officiella
+`copilot-darwin-arm64.tar.gz` från
+[`v1.0.117`](https://github.com/github/copilot-cli/releases/tag/v1.0.117), verifiera
+arkivets SHA-256 `081e8b48ef046c7a1d1c1f3178fa0260998c2848fa720b600a27f24840e4f8bc`,
+packa upp `copilot` till `agent-rs/runtime-test-scratch/copilot` och kör från `agent-rs`:
+`cargo test real_runtime_uses_local_model_without_tools_or_cross_session_history -- --ignored`.
+Testet verifierar även binärens hash; ta bort testkatalogen efteråt.
+GitHub-inloggning, kontoåtkomst och riktiga Copilot-modeller har inte testats; läget
+garanterar inte att ett visst konto eller modell fungerar.
+
 ## Kontrakt
 
 - Ett internt, tunt LLM-providerkontrakt används för modellista och fullständiga svar; den enda
   implementeringen är Ollama. JAIne äger historik, agentloop, verktygspolicy och exekvering.
-  Ollama skickar hela meddelandelistan med `stream: false`; streaming, ytterligare providers
+  Ollama skickar hela meddelandelistan med `stream: false`; streaming, ytterligare verktygsproviders
   och ett komplett gemensamt fel- eller avbrottskontrakt är inte implementerade. Timeout använder
   befintlig Ollama-inställning; genereringsparametrar skickas inte.
 - Providerkontraktets interna felklassificering skiljer timeout, anslutningsfel, ogiltigt svar,
@@ -729,18 +779,10 @@ Detta första stöd kräver `USE_LLM=true`, hanterar en modell åt gången och a
   Ollama-transportfel i chat och health innehåller inte URL:en. För HTTP-fel
   visas status men inte serverns svarskropp. Startloggen visar inte
   Ollama-URL:en; andra konfigurationsvärden och loggar kan fortfarande innehålla känslig information.
-- Copilot är inte implementerat. [Copilot SDK:s agentloop](https://github.com/microsoft/copilot-sdk/blob/9f61dd5086c4a5886b29ce71d3bf6c51278bb32d/docs/features/agent-loop.md)
-  beskriver att runtimen kör verktyg och fortsätter modellloopen; detta uppfyller inte i sig
-  kravet att JAIne äger loopen. [Rust-SDK:n](https://github.com/microsoft/copilot-sdk/blob/24dd7260b2d24c70400bcf86bedd1b5ca6b2466c/rust/README.md)
-  beskriver `ClientMode::Empty` och egna verktygshanterare, men det visar inte att värden kan
-  stoppa efter ett modellförslag och själv mata tillbaka resultat utan konkurrerande loop.
-  Dokumentationen kontrollerades 2026-11-29, inte SDK-körning. En PoC måste verifiera
-  detta, autentisering, modellåtkomst, isolering och distribution innan integration; inga
-  SDK-verktyg eller SDK-styrd loop accepteras som ersättning för JAIne.
-  Ett [separat offlineexperiment](experiments/copilot-sdk-offline-probe/README.md)
-  undersöker även ett möjligt verktygsfritt chat-läge med en lokal syntetisk
-  modell. Det läget är inte implementerat i agenten och har inte testats med
-  Copilot-inloggning eller Copilot-modeller.
+- Copilot finns som **separat opt-in textchatt**, inte som 2c8-provider. Inga 2c8-verktyg,
+  projekt, källor eller Ollama-historik skickas. [SDK:ns agentloop](https://github.com/microsoft/copilot-sdk/blob/9f61dd5086c4a5886b29ce71d3bf6c51278bb32d/docs/features/agent-loop.md)
+  ersätter inte JAIne:s verktygsloop. Se konfigurationen ovan och det
+  [separata offlineexperimentet](experiments/copilot-sdk-offline-probe/README.md).
 - `GET /health` → `{"ok": true, ...}`
 - `GET /v1/providers` kräver Bearer `AGENT_TOKEN` och returnerar `Cache-Control: no-store`.
   Svaret innehåller bara Ollama, exempelvis:
@@ -752,8 +794,13 @@ Detta första stöd kräver `USE_LLM=true`, hanterar en modell åt gången och a
   `configuredModelPresent` är `null`; vid `USE_LLM=false` görs inget anrop och status är
   `not_checked` med samma nullvärden. URL, autentiseringsuppgifter och feldetaljer returneras
   inte. Anslutningsfel ger fortfarande HTTP 200 med status i svaret; fel token ger 401.
-  Översikten gäller hela agentprocessen, inte en session. Copilot, modell-/providerbyte och
-  streaming finns inte genom detta API.
+  Översikten gäller hela agentprocessen, inte en session. Copilot och streaming finns
+  inte genom detta API.
+- `POST /v1/copilot/sessions` (Bearer `AGENT_TOKEN`) med `{"repositoryId":"uuid"}` skapar
+  en ny separat Copilot-session och returnerar 201 samt `sessionId`, `provider` och `model`.
+  Den kan inte byta provider och samtidiga chattar i den avvisas. Den vanliga `/v1/chat`
+  används därefter med samma repository-ID; detta ID skickas inte till Copilot.
+  Funktionen är avstängd utan explicit serverkonfiguration; fel ger 503.
 - `POST /v1/chat` (Bearer `AGENT_TOKEN`) → `{"sessionId","reply","toolsUsed","error"}`; 409 vid repokonflikt eller äldre session med okänt repo, 503 vid fel, 400 vid ogiltig request, 401 utan token
 - `GET /v1/session/model?sessionId=...` (Bearer `AGENT_TOKEN`) läser en befintlig,
   ännu inte utgången sessions sparade val. HTTP 200 ger exempelvis

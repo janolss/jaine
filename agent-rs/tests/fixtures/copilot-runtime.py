@@ -1,0 +1,52 @@
+#!/usr/bin/python3
+import json
+import os
+import sys
+import time
+
+
+def send(value):
+    body = json.dumps(value).encode()
+    sys.stdout.buffer.write(b"Content-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body)
+    sys.stdout.buffer.flush()
+
+
+receipt = [{"environment_keys": sorted(os.environ), "arguments": sys.argv[1:], "pid": os.getpid()}]
+while True:
+    headers = {}
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line:
+            sys.exit(0)
+        if line == b"\r\n":
+            break
+        key, value = line.decode().split(":", 1)
+        headers[key.lower()] = value.strip()
+    request = json.loads(sys.stdin.buffer.read(int(headers["content-length"])))
+    method = request["method"]
+    params = request.get("params", {})
+    receipt.append(request)
+    with open(os.path.join(os.getcwd(), "..", "receipt.json"), "w") as out:
+        json.dump(receipt, out)
+    if method == "connect":
+        result = {"ok": True, "protocolVersion": 4, "version": "fixture"}
+    elif method == "session.create":
+        session = params["sessionId"]
+        result = {"sessionId": session, "workspacePath": os.getcwd()}
+    elif method == "session.options.update":
+        result = {"success": True}
+    elif method == "session.history.importConversation":
+        result = {}
+    elif method == "session.sendAndWait":
+        if params["prompt"] == "timeout":
+            time.sleep(60)
+        if params["prompt"] == "failure":
+            send({"jsonrpc": "2.0", "id": request["id"], "error": {"code": -32000, "message": "synthetic-secret-error"}})
+            continue
+        result = {"aborted": False, "messageId": "u1", "response": {
+            "id": "answer", "timestamp": "2026-01-01T00:00:00Z",
+            "type": "assistant.message", "data": {"messageId": "a1", "originatingMessageId": "u1", "content": "synthetic answer"}
+        }}
+    else:
+        result = {}
+    send({"jsonrpc": "2.0", "id": request["id"], "result": result})

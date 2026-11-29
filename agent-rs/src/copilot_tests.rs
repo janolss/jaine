@@ -1,0 +1,382 @@
+use super::*;
+use std::os::unix::fs::DirBuilderExt;
+
+fn fixture() -> Config {
+    let state = std::env::current_dir()
+        .unwrap()
+        .join(format!("copilot-fixture-{}", uuid::Uuid::new_v4()));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&state)
+        .unwrap();
+    Config {
+        cli: std::env::current_dir()
+            .unwrap()
+            .join("tests/fixtures/copilot-runtime.py"),
+        state,
+        model: "synthetic-model".into(),
+        token: "synthetic-token".into(),
+        timeout: Duration::from_secs(3),
+        provider_url: None,
+    }
+}
+
+#[test]
+fn private_state_rejects_wide_permissions_and_symlinks() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let config = fixture();
+    assert!(private_directory(&config.state));
+    std::fs::set_permissions(&config.state, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(!private_directory(&config.state));
+    std::fs::set_permissions(&config.state, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let link = config.state.join("link");
+    symlink(&config.state, &link).unwrap();
+    assert!(!private_directory(&link));
+    assert!(!verified_cli(&config.cli));
+    std::fs::remove_dir_all(config.state).unwrap();
+}
+
+#[tokio::test]
+async fn synthetic_runtime_receives_only_chat_and_cleans_up() {
+    let config = fixture();
+    let history = vec![sessions::ChatTurn {
+        role: TurnRole::User,
+        content: "same-session-history".into(),
+    }];
+    assert_eq!(
+        run(&config, "synthetic prompt", history).await.unwrap(),
+        "synthetic answer"
+    );
+    let receipt: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(config.state.join("receipt.json")).unwrap()).unwrap();
+    let requests = receipt.as_array().unwrap();
+    let create = requests
+        .iter()
+        .find(|v| v["method"] == "session.create")
+        .unwrap();
+    assert_eq!(
+        create["params"]["tools"]["availableTools"],
+        serde_json::json!([])
+    );
+    assert!(create["params"]["tools"]["definitions"].is_null());
+    let import = requests
+        .iter()
+        .find(|v| v["method"] == "session.history.importConversation")
+        .unwrap();
+    assert!(import.to_string().contains("same-session-history"));
+    let send = requests
+        .iter()
+        .find(|v| v["method"] == "session.sendAndWait")
+        .unwrap();
+    assert_eq!(send["params"]["prompt"], "synthetic prompt");
+    assert!(!receipt.to_string().contains("synthetic-token"));
+    assert!(
+        !requests[0]["environment_keys"]
+            .to_string()
+            .contains("AGENT_TOKEN")
+    );
+    assert_eq!(std::fs::read_dir(&config.state).unwrap().count(), 1);
+    std::fs::remove_dir_all(config.state).unwrap();
+}
+
+#[tokio::test]
+async fn timeout_kills_runtime_and_cleans_private_state() {
+    let mut config = fixture();
+    config.timeout = Duration::from_millis(500);
+    assert_eq!(
+        run(&config, "timeout", vec![]).await.unwrap_err(),
+        "Copilot chat timed out"
+    );
+    let receipt: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(config.state.join("receipt.json")).unwrap()).unwrap();
+    let pid = receipt[0]["pid"].as_i64().unwrap() as libc::pid_t;
+    assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+    assert_eq!(std::fs::read_dir(&config.state).unwrap().count(), 1);
+    std::fs::remove_dir_all(config.state).unwrap();
+}
+
+#[tokio::test]
+async fn cancelled_waiter_keeps_session_locked_until_runtime_is_reaped() {
+    let mut config = fixture();
+    config.timeout = Duration::from_millis(800);
+    let repo = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    let id = sessions::create_copilot_session(repo, &config.model).unwrap();
+    let lease = sessions::bind_chat(&id, repo).unwrap();
+    let task = tokio::spawn(chat(config.clone(), id.clone(), "timeout".into(), lease));
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !config.state.join("receipt.json").exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    drop(task);
+    assert!(matches!(
+        sessions::bind_chat(&id, repo),
+        Err(sessions::ChatBindingError::Conflict)
+    ));
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    let lease = sessions::bind_chat(&id, repo).unwrap();
+    assert!(sessions::get_session_turns(&id).unwrap().is_empty());
+    assert_eq!(std::fs::read_dir(&config.state).unwrap().count(), 1);
+    drop(lease);
+    sessions::clear_session(&id).unwrap();
+    std::fs::remove_dir_all(config.state).unwrap();
+}
+
+#[tokio::test]
+async fn runtime_errors_are_redacted_and_storage_cleaned() {
+    let config = fixture();
+    assert_eq!(
+        run(&config, "failure", vec![]).await.unwrap_err(),
+        "Copilot chat failed"
+    );
+    assert_eq!(std::fs::read_dir(&config.state).unwrap().count(), 1);
+    std::fs::remove_dir_all(config.state).unwrap();
+}
+
+#[tokio::test]
+async fn dedicated_sessions_do_not_share_history() {
+    let config = fixture();
+    let repo = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    let a = sessions::create_copilot_session(repo, &config.model).unwrap();
+    let b = sessions::create_copilot_session(repo, &config.model).unwrap();
+    let lease = sessions::bind_chat(&a, repo).unwrap();
+    chat(
+        config.clone(),
+        a.clone(),
+        "private-first-session".into(),
+        lease,
+    )
+    .await
+    .unwrap();
+    let lease = sessions::bind_chat(&b, repo).unwrap();
+    chat(config.clone(), b.clone(), "other-session".into(), lease)
+        .await
+        .unwrap();
+    let receipt = std::fs::read_to_string(config.state.join("receipt.json")).unwrap();
+    assert!(!receipt.contains("private-first-session"));
+    assert!(!receipt.contains("session.history.importConversation"));
+    let lease = sessions::bind_chat(&a, repo).unwrap();
+    chat(config.clone(), a.clone(), "follow-up".into(), lease)
+        .await
+        .unwrap();
+    let receipt = std::fs::read_to_string(config.state.join("receipt.json")).unwrap();
+    assert!(receipt.contains("private-first-session"));
+    assert!(!receipt.contains("other-session"));
+    sessions::clear_session(&a).unwrap();
+    sessions::clear_session(&b).unwrap();
+    std::fs::remove_dir_all(config.state).unwrap();
+}
+
+#[tokio::test]
+async fn authenticated_api_routes_chat_without_repository_context_or_tools() {
+    use axum::{
+        body::{Bytes, to_bytes},
+        extract::State,
+        http::{HeaderMap, HeaderValue, StatusCode},
+    };
+    use std::sync::Arc;
+    let copilot = fixture();
+    let config = crate::config::Config {
+        port: 0,
+        agent_token: "agent-secret".into(),
+        cors_origin: None,
+        modelm8_url: "http://127.0.0.1:1".into(),
+        modelm8_command: None,
+        modelm8_process: None,
+        mcp_timeout_ms: 100,
+        ollama_base_url: "http://127.0.0.1:1".into(),
+        ollama_model: "ollama".into(),
+        ollama_timeout_ms: 100,
+        use_llm: true,
+        max_tool_rounds: 1,
+        source_grounded: true,
+        copilot: Some(copilot.clone()),
+    };
+    let state = Arc::new(crate::AppState {
+        config,
+        project_data: None,
+    });
+    let repo = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    let create = || Bytes::from(format!(r#"{{"repositoryId":"{repo}"}}"#));
+    let response =
+        crate::create_copilot_session(State(state.clone()), HeaderMap::new(), create()).await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        "authorization",
+        HeaderValue::from_static("Bearer agent-secret"),
+    );
+    let mut disabled = state.config.clone();
+    disabled.copilot = None;
+    let response = crate::create_copilot_session(
+        State(Arc::new(crate::AppState {
+            config: disabled,
+            project_data: None,
+        })),
+        headers.clone(),
+        create(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let response =
+        crate::create_copilot_session(State(state.clone()), headers.clone(), create()).await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let result: serde_json::Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
+    let id = result["sessionId"].as_str().unwrap();
+    let body = serde_json::json!({"sessionId": id, "message": "synthetic", "context": {"repositoryId": repo}});
+    let response = crate::chat_handler(State(state), headers, Bytes::from(body.to_string())).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let result: serde_json::Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
+    assert_eq!(result["reply"], "synthetic answer");
+    assert_eq!(result["toolsUsed"], serde_json::json!([]));
+    let receipt = std::fs::read_to_string(copilot.state.join("receipt.json")).unwrap();
+    assert!(!receipt.contains(repo));
+    assert!(!receipt.contains("agent-secret"));
+    sessions::clear_session(id).unwrap();
+    std::fs::remove_dir_all(copilot.state).unwrap();
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[tokio::test]
+#[ignore = "requires verified CLI in runtime-test-scratch/copilot and macOS sandbox-exec"]
+async fn real_runtime_uses_local_model_without_tools_or_cross_session_history() {
+    use std::os::unix::fs::PermissionsExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let cwd = std::env::current_dir().unwrap().canonicalize().unwrap();
+    let scratch = cwd.join("runtime-test-scratch");
+    let cli = scratch.join("copilot");
+    assert!(verified_cli(&cli));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let parents = cwd
+        .ancestors()
+        .filter(|p| p.starts_with("/Users"))
+        .map(|p| format!(r#"(allow file-read-metadata (literal "{}"))"#, p.display()))
+        .collect::<String>();
+    let profile = format!(
+        r#"(version 1) (allow default) (deny network*) (allow network-outbound (remote ip "localhost:{port}")) (deny file-read* (subpath "/Users")) (allow file-read* (subpath "{}")) (deny file-write*) (allow file-write* (subpath "{}")) (allow file-write* (literal "/dev/null")) {parents}"#,
+        cwd.display(),
+        scratch.display()
+    );
+    let forbidden = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    drop(
+        tokio::net::TcpStream::connect(forbidden.local_addr().unwrap())
+            .await
+            .unwrap(),
+    );
+    let denied = std::process::Command::new("/usr/bin/sandbox-exec")
+        .args(["-p", &profile, "/usr/bin/nc", "-z", "-G", "1", "127.0.0.1"])
+        .arg(forbidden.local_addr().unwrap().port().to_string())
+        .env_clear()
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(!denied.success());
+    let wrapper = scratch.join("wrapper.sh");
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nexec /usr/bin/sandbox-exec -p '{}' '{}' \"$@\"\n",
+            profile,
+            cli.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let state = scratch.join("state");
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&state)
+        .unwrap();
+    let config = Config {
+        cli: wrapper,
+        state: state.clone(),
+        model: "synthetic-model".into(),
+        token: "synthetic-token".into(),
+        timeout: Duration::from_secs(60),
+        provider_url: Some(format!("http://127.0.0.1:{port}/v1")),
+    };
+    let server = tokio::spawn(async move {
+        let mut requests = Vec::new();
+        for _ in 0..2 {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut bytes = Vec::new();
+            let header_end = loop {
+                let mut chunk = [0; 4096];
+                let n = socket.read(&mut chunk).await.unwrap();
+                assert!(n > 0 && bytes.len() < 1_000_000);
+                bytes.extend_from_slice(&chunk[..n]);
+                if let Some(pos) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            };
+            let headers = String::from_utf8_lossy(&bytes[..header_end]);
+            assert!(headers.starts_with("POST /v1/chat/completions "));
+            let length: usize = headers
+                .lines()
+                .find_map(|line| {
+                    let (key, value) = line.split_once(':')?;
+                    key.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse().unwrap())
+                })
+                .unwrap();
+            while bytes.len() < header_end + length {
+                let mut chunk = [0; 4096];
+                let n = socket.read(&mut chunk).await.unwrap();
+                assert!(n > 0 && bytes.len() < 1_000_000);
+                bytes.extend_from_slice(&chunk[..n]);
+            }
+            let request: serde_json::Value =
+                serde_json::from_slice(&bytes[header_end..header_end + length]).unwrap();
+            assert!(request["tools"].is_null() || request["tools"] == serde_json::json!([]));
+            let stream = request["stream"] == true;
+            requests.push(request);
+            let payload = if stream {
+                format!(
+                    "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+                    serde_json::json!({"id":"fixture","object":"chat.completion.chunk","created":0,"model":"synthetic-model","choices":[{"index":0,"delta":{"role":"assistant","content":"synthetic answer"},"finish_reason":null}]}),
+                    serde_json::json!({"id":"fixture","object":"chat.completion.chunk","created":0,"model":"synthetic-model","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]})
+                )
+            } else {
+                serde_json::json!({"id":"fixture","object":"chat.completion","created":0,"model":"synthetic-model","choices":[{"index":0,"message":{"role":"assistant","content":"synthetic answer"},"finish_reason":"stop"}]}).to_string()
+            };
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                if stream {
+                    "text/event-stream"
+                } else {
+                    "application/json"
+                },
+                payload.len(),
+                payload
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        }
+        requests
+    });
+    let repo = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    let id = sessions::create_copilot_session(repo, &config.model).unwrap();
+    for prompt in ["synthetic first", "synthetic follow-up"] {
+        let lease = sessions::bind_chat(&id, repo).unwrap();
+        assert_eq!(
+            chat(config.clone(), id.clone(), prompt.into(), lease)
+                .await
+                .unwrap(),
+            "synthetic answer"
+        );
+    }
+    let requests = server.await.unwrap();
+    assert!(requests[1].to_string().contains("synthetic first"));
+    assert!(!requests[1].to_string().contains(repo));
+    sessions::clear_session(&id).unwrap();
+    assert_eq!(std::fs::read_dir(&state).unwrap().count(), 0);
+    std::fs::remove_dir(&state).unwrap();
+    std::fs::remove_file(scratch.join("wrapper.sh")).unwrap();
+}

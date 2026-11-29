@@ -847,6 +847,7 @@ done
             use_llm: false,
             max_tool_rounds: 0,
             source_grounded: false,
+            copilot: None,
         }
     }
 
@@ -1312,6 +1313,7 @@ done
             use_llm: false,
             max_tool_rounds: 0,
             source_grounded: false,
+            copilot: None,
         };
         let first = call_modelm8_tool(&config, "list_repositories", json!({}))
             .await
@@ -1355,6 +1357,7 @@ done
             use_llm: false,
             max_tool_rounds: 0,
             source_grounded: false,
+            copilot: None,
         };
         assert!(matches!(
             call_modelm8_tool(&config, "list_repositories", json!({"query":"delay"})).await,
@@ -1498,6 +1501,7 @@ done
             use_llm: false,
             max_tool_rounds: 0,
             source_grounded: false,
+            copilot: None,
         };
         for _ in 0..2 {
             let result = call_modelm8_tool(
@@ -1589,6 +1593,7 @@ done
             use_llm: false,
             max_tool_rounds: 0,
             source_grounded: false,
+            copilot: None,
         };
         fn payload(result: McpTextResult) -> Value {
             result.structured.unwrap_or_else(|| {

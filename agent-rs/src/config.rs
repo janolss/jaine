@@ -42,6 +42,7 @@ pub struct Config {
     pub use_llm: bool,
     pub max_tool_rounds: usize,
     pub source_grounded: bool,
+    pub copilot: Option<crate::copilot::Config>,
 }
 
 fn load_dotenv() -> Result<(), ConfigError> {
@@ -218,6 +219,7 @@ fn load_from_env() -> Result<Config, ConfigError> {
         use_llm,
         max_tool_rounds,
         source_grounded,
+        copilot: crate::copilot::config_from_env()?,
     })
 }
 
