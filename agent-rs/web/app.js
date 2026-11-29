@@ -54,6 +54,8 @@
   const sources = document.getElementById("sources");
   const moreSources = document.getElementById("more-sources");
   const viewSource = document.getElementById("view-source");
+  const sourceId = document.getElementById("source-id");
+  const viewSourceId = document.getElementById("view-source-id");
   const sourceStatus = document.getElementById("source-status");
   const sourceContent = document.getElementById("source-content");
   const sourceFile = document.getElementById("source-file");
@@ -134,6 +136,8 @@
     sources.disabled = Boolean(pending) || copilot || availableSources.size === 0;
     moreSources.disabled = Boolean(pending) || copilot || sourceCursor === null || availableSources.size >= 5000;
     viewSource.disabled = Boolean(pending) || copilot || !availableSources.has(sources.value);
+    sourceId.disabled = Boolean(pending) || copilot || !sessionReady || typeof projectBinding !== "string";
+    viewSourceId.disabled = sourceId.disabled || !uuid.test(sourceId.value) || sourceId.value !== sourceId.value.toLowerCase();
     sourceFile.disabled = Boolean(pending) || copilot || !sessionReady || typeof projectBinding !== "string" || Boolean(sourceImport);
     importSource.disabled = Boolean(pending) || copilot || !sessionReady || typeof projectBinding !== "string" ||
       (sourceImport ? !sameImportContext(sourceImport) : !sourceFile.files || sourceFile.files.length !== 1);
@@ -180,6 +184,7 @@
     projectStatus.textContent = "";
     clearArtifacts();
     clearSources();
+    sourceId.value = "";
     fileSelection += 1;
     sourceFile.value = "";
     if (sourceImport && !sourceImport.uncertain) sourceImport = null;
@@ -269,6 +274,7 @@
     if (projectBinding !== value) {
       clearArtifacts();
       clearSources();
+      sourceId.value = "";
       fileSelection += 1;
       sourceFile.value = "";
       if (sourceImport) {
@@ -1283,14 +1289,19 @@
     sourceStatus.textContent = "";
     controls();
   });
-  viewSource.addEventListener("click", async () => {
+  sourceId.addEventListener("input", () => {
+    sourceSelection += 1;
+    sourceContent.textContent = "";
+    sourceStatus.textContent = "";
+    controls();
+  });
+  async function readSource(source) {
     if (pending || copilot || !sessionReady || typeof projectBinding !== "string" ||
-        !availableSources.has(sources.value)) return;
+        typeof source !== "string" || !uuid.test(source) || source !== source.toLowerCase()) return;
     const generationAtStart = generation;
     const selectionAtStart = sourceSelection;
     const id = session;
     const project = projectBinding;
-    const source = sources.value;
     const controller = new AbortController();
     pending = controller;
     sourceContent.textContent = "";
@@ -1324,7 +1335,7 @@
       controller.abort();
       if (generationAtStart === generation && selectionAtStart === sourceSelection) {
         showProjectBinding(undefined);
-        sourceStatus.textContent = "Källan eller projektkopplingen kunde inte läsas.";
+        sourceStatus.textContent = `Källan eller projektkopplingen kunde inte läsas. Käll-ID: ${source}.`;
       }
     } finally {
       if (generationAtStart === generation) {
@@ -1332,7 +1343,11 @@
         controls();
       }
     }
+  }
+  viewSource.addEventListener("click", () => {
+    if (availableSources.has(sources.value)) return readSource(sources.value);
   });
+  viewSourceId.addEventListener("click", () => readSource(sourceId.value));
   async function loadSessionPage(after) {
     if (pending || !token.value || !uuid.test(repository.value)) return;
     const generationAtStart = generation;

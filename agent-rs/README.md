@@ -105,6 +105,13 @@ eller stängning: notera käll-ID och kontrollera lagringen först. Samma adress
 och token garanterar inte samma agent eller lagring efter omstart. Copilot-läget
 kan inte importera eller använda projektkällor.
 
+Ett känt kanoniskt käll-ID kan också läsas direkt utan att bläddra i källistan,
+exempelvis för att kontrollera en osäker import. Sessionens projektkoppling
+kontrolleras före läsningen och innehållets identitet och SHA-256 verifieras.
+Ett lyckat lässvar visar aktuell lokal lagring, men bevisar inte vilket försök
+som skapade källan. Kontroll och läsning är inte atomiska; delad agenttoken ger
+inte projektisolering. Innehållet läggs inte till i modellens kontext.
+
 När en Copilot-chatt startas rensas projekt-, artefakt- och källvisning samt
 deras innehåll; dessa kontroller är spärrade i Copilot-sessionen. Lokalt
 projektskapande är fortfarande separat och kopplar inte projektet till chatten.
