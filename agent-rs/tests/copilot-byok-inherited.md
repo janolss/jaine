@@ -23,6 +23,43 @@ textchattvägen direkt, inte webb- eller HTTP-API:t.
 Ordinarie CI kör inte denna ignorerade CLI-fixture. Dess separat filtrerade
 prov av paketerad modelM8 påverkar inte denna fixture.
 
+## Verifierat syntetiskt runnerprov
+
+[GitHub Actions-run 46273602785](https://github.com/janolss/jaine/actions/runs/46273602785)
+passerade på en separat GitHub-hostad macOS ARM64-VM. Runnerjobbet byggde och
+körde exakt fixture-head `938dd9e3cb75e8244617f88d94d80175c647137a`;
+runnerworkflow och förberedelse kom från separat head
+`21cae049c905c54a860345c935505d397540347d`. Provets källkod var alltså
+inte samma commit som denna senare dokumentationsändring.
+
+- CLI-arkiv och binär hashverifierades enligt grinden ovan. Provet använde
+  en syntetisk lokal BYOK-modell, utan PAT eller annan auth, med avskalad
+  testmiljö och CLI-barnets `env_clear()`. Preflight och fixture ärvde en
+  gemensam testsandbox; byggsandboxen var separat.
+- Före CLI-start lyckades tillåten filläsning/-skrivning och loopbacktrafik
+  till `127.0.0.1:38765`. Otillåten filläsning och -skrivning nekades.
+  Anslutning till `127.0.0.1:38766`, `127.0.0.2:38765` och den externa
+  dokumentationsadressen `192.0.2.1:443` gav var och en `EPERM`.
+- Exakt den ignorerade fixturen kördes: `1 passed`, `0 failed` på 13,52 s.
+  Den kontrollerade två separata sessioners första syntetiska turer, inklusive
+  avvisande av den andra sessionens prompt och repository-ID i modellens
+  meddelanden, samt att modellförfrågningarna saknade verktyg.
+- Vid normalt avslut kontrollerade fixturen de observerade CLI-grupperna och
+  tomt state, och städade sina sessioner och sin unika katalog. Runnerns
+  saneringssteg lyckades och rapporterade borttagning av käll-, bygg-, CLI-
+  och testfiler. Det bevisar inte säker radering eller att processer som
+  lämnat sina grupper har avslutats.
+
+Preflight omfattar endast de angivna operationerna och destinationerna; den
+bevisar inte allmän nätverks- eller filisolering. En trasig sandbox skulle
+kunna låta den externa sonden skicka ett SYN innan den stoppas. Policyn
+tillåter metadata generellt och läsningar utanför `/Users`; `localhost`-filtrets
+fulla innebörd, inklusive IPv6, testades inte. Samma-användarprocesser och
+lokala klienter isoleras inte fullständigt. Provet bevisar inte Copilot-
+autentisering, konto-/modellåtkomst, fortsatt historik, webb-API,
+JAIne-ägd provider-/verktygsloop eller produktionssäkerhet. Se även
+städningsbegränsningarna nedan. Fixturen förblir ignorerad i ordinarie CI.
+
 ## Förberedelse efter samordning
 
 Kör inga andra ignorerade tester. Använd en ren separat arbetskopia utan
