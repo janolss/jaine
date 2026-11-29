@@ -110,6 +110,26 @@ Funktionen är ännu inte full pluginparitet: Copilot-inloggning och
 konfiguration av 2c8-nyckel saknas.
 Inga modelländringar tillåts utöver agentens befintliga verktygspolicy.
 
+Webben erbjuder ett uttryckligt stopp av den lokalt hanterade modelM8-processen,
+med bekräftelse och agenttoken. Alla som har agenttoken har global behörighet
+och delar samma 2c8-konfiguration; det finns ingen isolering per användare eller
+repository. Stoppet gäller alla sessioner. Nya verktygsanrop nekas omedelbart
+och automatisk återstart spärras. Redan påbörjade anrop kan avslutas eller
+avbrytas med okänt utfall på 2c8-servern; de upprepas inte automatiskt. Ett
+frånkopplat webbsvar kan innebära att stoppet ändå påbörjats.
+
+API:t `POST /v1/modelm8/stop` kräver en icke-standardiserad agenttoken och tom
+body; `202` betyder att stopp har begärts, inte att processen avslutats. Upprepade
+begäranden är ofarliga. `/health` visar `stopping`, `stopped` eller `failed`;
+`stopped` betyder att den direkt hanterade processen har avslutats, inte att
+eventuella externa tjänster, barnprocesser till en extern launcher eller redan
+skickade 2c8-förfrågningar är avslutade. Vid `failed` eller okänt utfall måste
+operatören kontrollera processen innan arbetet fortsätter. För att återansluta
+krävs agentomstart. Detta är en processhanteringsgrund, inte nyckelbyte: ingen
+nyckel kan skickas, sparas eller ändras här. En separat HTTP-server kan inte
+stoppas eller konfigureras av funktionen och påverkas inte; dess loggar, lagring,
+autentisering och pågående anrop styrs av serverns egen konfiguration.
+
 Webbläsare kan som standard inte läsa agentsvar från andra origins; begäranden
 som kräver CORS-förkontroll kan inte heller skickas utan ett tillåtet origin.
 Vanliga HTTP-klienter, inklusive pluginet, påverkas inte. För en betrodd separat
@@ -646,7 +666,7 @@ modelM8-launchern gör det inte. Fel vid start eller handshake stoppar
 agenten. `/health` visar `modelm8ProcessConnected` och `modelm8Process` för STDIO. Den senare
 innehåller `state`, `restartAttempts` och senaste process- eller återstartsfelkod i `lastError`, utan
 autentiseringsuppgifter. Felkoden finns kvar även efter en lyckad återstart. Tillstånden är
-`running`, `disconnected`, `restarting`, `failed` och `stopped`.
+`running`, `disconnected`, `restarting`, `stopping`, `failed` och `stopped`.
 Exempel på felkoder är `process_exited`, `transport_closed`, `restart_spawn_failed`,
 `restart_initialization_failed`, `restart_timeout` och `cleanup_failed`.
 

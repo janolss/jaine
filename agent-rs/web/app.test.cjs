@@ -25,7 +25,8 @@ class Element {
 function setup(fetch) {
   const elements = Object.fromEntries(
     ["token", "repository", "message", "chat-form", "send", "conversation", "status", "new-session",
-      "load-models", "models", "select-model", "current-model", "model-status", "new-copilot", "copilot-model", "clear-copilot"]
+      "load-models", "models", "select-model", "current-model", "model-status", "new-copilot", "copilot-model", "clear-copilot",
+      "stop-modelm8", "stop-modelm8-status"]
       .concat(["load-sessions", "sessions", "more-sessions", "view-history", "history-status", "history", "history-id"])
       .concat(["load-projects", "projects", "more-projects", "select-project", "current-project", "project-status"])
       .concat(["project-name", "create-project", "abandon-project", "creation-status"])
@@ -63,6 +64,64 @@ function setup(fetch) {
   elements["copilot-model"].value = "synthetic";
   return { elements, context };
 }
+
+test("stopping modelM8 needs explicit confirmation and sends no secret body", async () => {
+  const calls = [];
+  const { elements, context } = setup(async (url, options) => {
+    calls.push({ url, options });
+    return { status: 202 };
+  });
+  elements.token.emit("input");
+  context.window.confirm = () => false;
+  await elements["stop-modelm8"].emit("click");
+  assert.equal(calls.length, 0);
+  context.window.confirm = () => true;
+  await elements["stop-modelm8"].emit("click");
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, "/v1/modelm8/stop");
+  assert.equal(calls[0].options.method, "POST");
+  assert.equal(calls[0].options.body, undefined);
+  assert.equal(calls[0].options.headers.Authorization, "Bearer secret");
+  assert.match(elements["stop-modelm8-status"].textContent, /Stopp begärt/);
+});
+
+test("stopping modelM8 reports HTTP mode and uncertain outcomes without raw errors", async () => {
+  for (const [result, expected] of [[{ status: 409 }, /HTTP-server/], [{ status: 401 }, /avvisade autentiseringen/], [{ status: 500 }, /utfall är okänt/]]) {
+    const { elements } = setup(async () => result);
+    elements.token.emit("input");
+    await elements["stop-modelm8"].emit("click");
+    assert.match(elements["stop-modelm8-status"].textContent, expected);
+  }
+  let resolveResponse;
+  const { elements } = setup(() => new Promise(resolve => { resolveResponse = resolve; }));
+  elements.token.emit("input");
+  const request = elements["stop-modelm8"].emit("click");
+  elements.token.value = "new-token";
+  elements.token.emit("input");
+  resolveResponse({ status: 202 });
+  await request;
+  assert.equal(elements["stop-modelm8-status"].textContent, "");
+});
+
+test("stopping modelM8 rejects non-loopback origins and concurrent clicks", async () => {
+  let resolveResponse;
+  let calls = 0;
+  const { elements, context } = setup(() => {
+    calls++;
+    return new Promise(resolve => { resolveResponse = resolve; });
+  });
+  elements.token.emit("input");
+  context.location.hostname = "localhost";
+  await elements["stop-modelm8"].emit("click");
+  assert.equal(calls, 0);
+  assert.match(elements["stop-modelm8-status"].textContent, /127\.0\.0\.1/);
+  context.location.hostname = "127.0.0.1";
+  const request = elements["stop-modelm8"].emit("click");
+  await elements["stop-modelm8"].emit("click");
+  assert.equal(calls, 1);
+  resolveResponse({ status: 202 });
+  await request;
+});
 
 function jsonResponse(body) {
   const bytes = new TextEncoder().encode(JSON.stringify(body));

@@ -16,6 +16,12 @@
     <label for="repository">Repository-UUID</label>
     <input id="repository" type="text" autocomplete="off" spellcheck="false">
     <button id="new-session" type="button">Ny session</button>
+    <section aria-label="Lokal modelM8">
+      <h2>Lokal modelM8</h2>
+      <p>Alla med agenttoken delar 2c8-konfigurationen. Stopp påverkar alla sessioner; pågående anrop kan få okänt utfall. Starta om agenten för att använda 2c8 igen. En separat HTTP-server påverkas inte.</p>
+      <button id="stop-modelm8" type="button" disabled>Stoppa lokal modelM8</button>
+      <p id="stop-modelm8-status" role="status"></p>
+    </section>
     <section aria-label="Copilot">
       <label for="copilot-model">Copilot-modell för ny session</label>
       <input id="copilot-model" type="text" maxlength="512" autocomplete="off" spellcheck="false">
