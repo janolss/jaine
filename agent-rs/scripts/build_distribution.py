@@ -2,19 +2,96 @@
 """Build a macOS ARM64 agent distribution with the pinned modelM8 release."""
 
 import argparse
+import hashlib
+import io
 from pathlib import Path
 import platform
+import re
 import shutil
 import subprocess
 import tempfile
+import zipfile
 
 import fetch_modelm8
 
 AGENT_DIR = Path(__file__).resolve().parent.parent
 TARGET = "aarch64-apple-darwin"
+PLUGIN_DIR = AGENT_DIR.parent / "plugin"
+PLUGIN_CLASSES = ("AgentClient", "JaineChatPanel", "JaineConfig", "JaineSidebar")
+STOCK_CONFIG = b"jaine.agent.baseUrl=http://127.0.0.1:8787\njaine.agent.token=dev-change-me\n"
+MAX_JAR_SIZE = 16 * 1024 * 1024
 
 
-def build(destination):
+def manifest_attributes(data):
+    lines = data.decode("utf-8").replace("\r\n", "\n").split("\n")
+    unfolded = []
+    for line in lines:
+        if line.startswith(" ") and unfolded:
+            unfolded[-1] += line[1:]
+        else:
+            unfolded.append(line)
+    attributes = {}
+    ended = False
+    for line in unfolded:
+        if not line:
+            ended = True
+            continue
+        if ended:
+            raise ValueError("Unexpected plugin manifest section")
+        key, separator, value = line.partition(": ")
+        if not separator or key.lower() in attributes:
+            raise ValueError("Invalid plugin manifest")
+        attributes[key.lower()] = value
+    return attributes
+
+
+def read_plugin_jar(path):
+    # Validate exactly the bytes later written to the distribution.
+    with Path(path).open("rb") as file:
+        data = file.read(MAX_JAR_SIZE + 1)
+    if len(data) > MAX_JAR_SIZE:
+        raise ValueError("Plugin JAR is too large")
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as jar:
+            entries = jar.infolist()
+            if len(entries) > 512 or any(entry.flag_bits & 1 for entry in entries):
+                raise ValueError("Invalid plugin JAR entries")
+            names = [entry.filename for entry in entries]
+            if len(names) != len(set(names)):
+                raise ValueError("Duplicate plugin JAR entry")
+            directories = {"META-INF/", "OSGI-INF/", "se/", "se/jaine/"}
+            resources = {"META-INF/MANIFEST.MF", "OSGI-INF/service-declaration.xml",
+                         "jaine.properties"}
+            class_pattern = re.compile(
+                r"se/jaine/(?:{})(?:\$[A-Za-z0-9_$]+)?\.class".format("|".join(PLUGIN_CLASSES))
+            )
+            if any(name not in directories and name not in resources
+                   and not class_pattern.fullmatch(name) for name in names):
+                raise ValueError("Unexpected plugin JAR entry")
+            required = resources | {"se/jaine/{}.class".format(name) for name in PLUGIN_CLASSES}
+            if not required.issubset(names):
+                raise ValueError("Missing plugin JAR entry")
+            if sum(entry.file_size for entry in entries) > MAX_JAR_SIZE:
+                raise ValueError("Unpacked plugin JAR is too large")
+            contents = {entry.filename: jar.read(entry) for entry in entries if not entry.is_dir()}
+            if contents["jaine.properties"] != STOCK_CONFIG:
+                raise ValueError("Plugin JAR must contain the stock jaine.properties")
+            if contents["OSGI-INF/service-declaration.xml"] != (
+                    PLUGIN_DIR / "src/main/resources/OSGI-INF/service-declaration.xml").read_bytes():
+                raise ValueError("Unexpected plugin service declaration")
+            expected = manifest_attributes(
+                (PLUGIN_DIR / "src/main/resources/META-INF/MANIFEST.MF").read_bytes()
+            )
+            actual = manifest_attributes(contents["META-INF/MANIFEST.MF"])
+            actual.pop("created-by", None)
+            if actual != expected:
+                raise ValueError("Unexpected plugin manifest")
+    except (zipfile.BadZipFile, UnicodeError, KeyError, NotImplementedError) as error:
+        raise ValueError("Invalid plugin JAR: {}".format(error)) from error
+    return data
+
+
+def build(destination, plugin_jar=None):
     destination = Path(destination).absolute()
     if destination.exists() or destination.is_symlink():
         raise FileExistsError("Destination already exists: {}".format(destination))
@@ -23,6 +100,7 @@ def build(destination):
     if platform.system() != "Darwin" or platform.machine() != "arm64":
         raise ValueError("Building this distribution requires macOS ARM64")
 
+    plugin_data = read_plugin_jar(plugin_jar) if plugin_jar is not None else None
     lock = fetch_modelm8.load_lock(fetch_modelm8.LOCK_PATH)
     with tempfile.TemporaryDirectory(prefix=".jaine-dist-", dir=destination.parent) as temp:
         distribution = Path(temp) / "jaine"
@@ -41,6 +119,13 @@ def build(destination):
         shutil.copy2(AGENT_DIR / ".env.example", bin_dir / ".env.example")
         shutil.copy2(fetch_modelm8.LOCK_PATH, distribution / "modelm8.lock.json")
         shutil.copy2(AGENT_DIR / "DISTRIBUTION.md", distribution / "README.md")
+        if plugin_data is not None:
+            plugin_dir = distribution / "plugin"
+            plugin_dir.mkdir()
+            (plugin_dir / "jaine.jar").write_bytes(plugin_data)
+            (plugin_dir / "jaine.jar.sha256").write_text(
+                "{}  jaine.jar\n".format(hashlib.sha256(plugin_data).hexdigest()), encoding="ascii"
+            )
         distribution.rename(destination)
     return destination
 
@@ -48,9 +133,10 @@ def build(destination):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("destination", type=Path, help="New directory for the distribution")
+    parser.add_argument("--plugin-jar", type=Path, help="Trusted JAIne JAR built with plugin/scripts/build.sh")
     args = parser.parse_args()
     try:
-        result = build(args.destination)
+        result = build(args.destination, args.plugin_jar)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         parser.exit(1, "Distribution build failed: {}\n".format(error))
     print(result)
