@@ -83,7 +83,7 @@ python3 scripts/fetch_modelm8.py /absolute/path/to/new-modelm8-directory
 
 Kommandot skriver ut sökvägen till launchern och skriver inte över en befintlig katalog.
 Vid uppdatering ska version, releasetagg, filnamn och granskad SHA-256 i låsfilen ändras
-tillsammans och integrationstestet köras igen. Den låsta releasen är `v1.6.1`.
+tillsammans och integrationstestet köras igen. Den låsta releasen är `v1.6.2`.
 
 ## Bygg en agentdistribution
 
@@ -111,7 +111,7 @@ När den medföljande modelM8-launchern används kontrollerar agenten före star
 plattform, STDIO-stöd och exakta JAIne-versionskrav. Saknad eller inkompatibel metadata stoppar
 starten. Utöver den ursprungliga `jaine`/`jaineRevision`-posten kan manifestet ange fler
 exakta, testade versioner i `additionalJaine`, med samma två fält per post. Intervall och
-felaktiga poster avvisas. Den låsta releasen `v1.6.1` anger fortfarande bara `=0.3.0`.
+felaktiga poster avvisas. Den låsta releasen `v1.6.2` anger `=0.3.0` och `=0.3.1`.
 Manifestets JAIne-revisioner identifierar källrevisioner som modelM8 testades mot;
 de jämförs inte med agentens aktuella revision. JAIne:s CI testar i stället den aktuella
 agenten tillsammans med det låsta paketet. En matchande version ensam bevisar inte att andra

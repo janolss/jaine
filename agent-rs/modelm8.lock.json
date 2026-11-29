@@ -1,8 +1,8 @@
 {
   "repository": "janolss/modelM8",
-  "version": "1.6.1",
-  "releaseTag": "v1.6.1",
+  "version": "1.6.2",
+  "releaseTag": "v1.6.2",
   "target": "macos-arm64",
-  "asset": "modelm8-1.6.1-macos-arm64.tar.gz",
-  "sha256": "a97bee99119e777c3bb1ddb39c9e494d8425fe1d1e7b375821ad7bf723cac133"
+  "asset": "modelm8-1.6.2-macos-arm64.tar.gz",
+  "sha256": "a297b16ab3168a7895ef2ef50780268193ecf42e03f5088721a7504827c16b2d"
 }
