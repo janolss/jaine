@@ -26,7 +26,8 @@ function setup(fetch) {
   const elements = Object.fromEntries(
     ["token", "repository", "message", "chat-form", "send", "conversation", "status", "new-session",
       "load-models", "models", "select-model", "current-model", "model-status", "new-copilot", "copilot-model", "copilot-auth", "copilot-pat", "clear-copilot",
-      "stop-modelm8", "stop-modelm8-status", "modelm8-key", "start-modelm8-key", "start-modelm8-key-status"]
+      "stop-modelm8", "stop-modelm8-status", "modelm8-key", "start-modelm8-key", "start-modelm8-key-status",
+      "review-model-id", "review-model", "review-status", "review-result"]
       .concat(["load-sessions", "sessions", "more-sessions", "view-history", "history-status", "history", "history-id"])
       .concat(["load-projects", "projects", "more-projects", "select-project", "current-project", "project-status"])
       .concat(["project-name", "create-project", "abandon-project", "creation-status"])
@@ -276,6 +277,106 @@ function jsonResponse(body) {
     },
   };
 }
+
+test("explicit model review uses the exact session, repository and model without Copilot", async () => {
+  const calls = [];
+  const modelId = randomUUID();
+  const { elements } = setup(async (url, options) => {
+    calls.push({url, options});
+    const body = JSON.parse(options.body);
+    if (url === "/v1/chat") return jsonResponse({sessionId: body.sessionId, reply: "session"});
+    if (url === "/v1/process-model/review") return jsonResponse({
+      ...body, reply: "<img>synthetic finding", toolsUsed: ["describe_process", "review_process_model"],
+    });
+    throw new Error("unexpected request");
+  });
+  elements["review-model-id"].value = modelId;
+  await elements["review-model"].emit("click");
+  assert.equal(calls.length, 0);
+  elements.message.value = "start";
+  await elements["chat-form"].emit("submit");
+  elements["review-model-id"].value = modelId.toUpperCase();
+  elements["review-model-id"].emit("input");
+  assert.equal(elements["review-model"].disabled, false);
+  await elements["review-model"].emit("click");
+  assert.equal(calls[1].url, "/v1/process-model/review");
+  assert.deepEqual(JSON.parse(calls[1].options.body), {
+    sessionId: JSON.parse(calls[0].options.body).sessionId, repositoryId: repo, modelId,
+  });
+  assert.equal(calls[1].options.headers["X-JAIne-Copilot-PAT"], undefined);
+  assert.equal(elements["review-result"].textContent, "<img>synthetic finding");
+  assert.equal(elements["review-result"].children.length, 0);
+});
+
+test("model review rejects failed and mismatched responses without exposing errors", async () => {
+  for (const mode of ["http", "identity", "tools"]) {
+    const {elements} = setup(async (url, options) => {
+      const body = JSON.parse(options.body);
+      if (url === "/v1/chat") return jsonResponse({sessionId: body.sessionId, reply: "session"});
+      if (mode === "http") throw new Error("synthetic-secret-error");
+      return jsonResponse({
+        ...body, modelId: mode === "identity" ? randomUUID() : body.modelId,
+        reply: "must not appear",
+        toolsUsed: mode === "tools" ? ["review_process_model"] : ["describe_process", "review_process_model"],
+      });
+    });
+    elements.message.value = "start";
+    await elements["chat-form"].emit("submit");
+    elements["review-model-id"].value = randomUUID();
+    elements["review-model-id"].emit("input");
+    await elements["review-model"].emit("click");
+    assert.equal(elements["review-result"].textContent, "");
+    assert.match(elements["review-status"].textContent, /kunde inte/);
+    assert.doesNotMatch(elements["review-status"].textContent, /synthetic-secret-error/);
+  }
+});
+
+test("changed session, repository, token or model aborts and discards a late review", async () => {
+  for (const change of ["new-session", "repository", "token", "review-model-id"]) {
+    let resolveReview;
+    let reviewSignal;
+    const {elements} = setup(async (url, options) => {
+      const body = JSON.parse(options.body);
+      if (url === "/v1/chat") return jsonResponse({sessionId: body.sessionId, reply: "session"});
+      reviewSignal = options.signal;
+      return new Promise(resolve => {
+        resolveReview = () => resolve(jsonResponse({
+          ...body, reply: "stale result", toolsUsed: ["describe_process", "review_process_model"],
+        }));
+      });
+    });
+    elements.message.value = "start";
+    await elements["chat-form"].emit("submit");
+    elements["review-model-id"].value = randomUUID();
+    elements["review-model-id"].emit("input");
+    const running = elements["review-model"].emit("click");
+    assert.ok(resolveReview);
+    if (change === "new-session") elements[change].emit("click");
+    else {
+      elements[change].value = change === "token" ? "another-token" : randomUUID();
+      elements[change].emit("input");
+    }
+    assert.equal(reviewSignal.aborted, true);
+    resolveReview();
+    await running;
+    assert.equal(elements["review-result"].textContent, "");
+    assert.doesNotMatch(elements["review-status"].textContent, /Granskning klar/);
+  }
+});
+
+test("Copilot sessions cannot trigger a model review", async () => {
+  const calls = [];
+  const {elements} = setup(async (url, options) => {
+    calls.push({url, options});
+    return jsonResponse({sessionId: randomUUID(), provider: "copilot-chat-only", model: "synthetic"});
+  });
+  await elements["new-copilot"].emit("click");
+  elements["review-model-id"].value = randomUUID();
+  elements["review-model-id"].emit("input");
+  assert.equal(elements["review-model"].disabled, true);
+  await elements["review-model"].emit("click");
+  assert.equal(calls.length, 1);
+});
 
 function chooseFile(elements, bytes) {
   const data = Uint8Array.from(bytes);

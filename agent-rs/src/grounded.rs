@@ -524,7 +524,7 @@ async fn load_process(
     Ok((result, source))
 }
 
-async fn render_review(
+pub(crate) async fn render_review(
     config: &Config,
     source: Source,
     tools_used: &mut Vec<String>,

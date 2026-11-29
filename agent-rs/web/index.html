@@ -108,6 +108,15 @@
       <div id="history" aria-live="polite"></div>
       <p>Historiken visas separat och återöppnar inte sessionen.</p>
     </section>
+    <section aria-label="Granskning av processmodell">
+      <h2>Granska en processmodell</h2>
+      <p>Starta först en vanlig session. Ange modellens UUID och begär en skrivskyddad granskning i aktuellt repository. Kontrollerna avser metodik och layout, inte godkännande eller källtrohet.</p>
+      <label for="review-model-id">Processmodellens UUID</label>
+      <input id="review-model-id" type="text" autocomplete="off" spellcheck="false">
+      <button id="review-model" type="button" disabled>Granska vald modell</button>
+      <p id="review-status" role="status"></p>
+      <pre id="review-result"></pre>
+    </section>
     <section id="conversation" aria-label="Konversation" aria-live="polite"></section>
     <form id="chat-form">
       <label for="message">Meddelande</label>

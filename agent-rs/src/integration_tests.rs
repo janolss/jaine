@@ -4748,6 +4748,263 @@ fn review_results() -> HashMap<String, Value> {
 }
 
 #[tokio::test]
+async fn explicit_process_review_binds_session_and_exact_ids_without_provider_or_writes() {
+    let state = Arc::new(Mutex::new(MockState {
+        source_results: review_results(),
+        ..Default::default()
+    }));
+    let (_mock, agent) = setup_with_llm(state.clone(), 1, false).await;
+    let client = reqwest::Client::new();
+    let session = uuid::Uuid::new_v4().to_string();
+    let other_session = uuid::Uuid::new_v4().to_string();
+    let model = "33333333-3333-3333-3333-333333333333";
+    let other_repo = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    drop(crate::sessions::bind_chat(&session, REPO_ID).unwrap());
+    let copilot = crate::sessions::create_copilot_session(
+        REPO_ID,
+        "synthetic",
+        crate::sessions::CopilotBinding::Server(uuid::Uuid::new_v4()),
+    )
+    .unwrap();
+    let url = format!("{}/v1/process-model/review", agent.url);
+    let body = json!({"sessionId":session,"repositoryId":REPO_ID,"modelId":model});
+    let unauthorized = client.post(&url).json(&body).send().await.unwrap();
+    assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(unauthorized.headers()[header::CACHE_CONTROL], "no-store");
+    for (request, expected) in [
+        (
+            json!({"sessionId":other_session,"repositoryId":REPO_ID,"modelId":model}),
+            StatusCode::CONFLICT,
+        ),
+        (
+            json!({"sessionId":session,"repositoryId":other_repo,"modelId":model}),
+            StatusCode::CONFLICT,
+        ),
+        (
+            json!({"sessionId":copilot,"repositoryId":REPO_ID,"modelId":model}),
+            StatusCode::CONFLICT,
+        ),
+        (
+            json!({"sessionId":session,"repositoryId":REPO_ID,"modelId":"invalid"}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            json!({"sessionId":session,"repositoryId":REPO_ID,"modelId":model,"unexpected":true}),
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        let response = client
+            .post(&url)
+            .bearer_auth("test-token")
+            .json(&request)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected);
+    }
+    let lease = crate::sessions::bind_chat(&session, REPO_ID).unwrap();
+    let response = client
+        .post(&url)
+        .bearer_auth("test-token")
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    drop(lease);
+    assert!(state.lock().unwrap().tools.is_empty());
+
+    let response = client
+        .post(&url)
+        .bearer_auth("test-token")
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    let result: Value = response.json().await.unwrap();
+    assert_eq!(result["sessionId"], session);
+    assert_eq!(result["repositoryId"], REPO_ID);
+    assert_eq!(result["modelId"], model);
+    assert!(result["reply"].as_str().unwrap().contains("Indata saknas"));
+    assert_eq!(
+        result["toolsUsed"],
+        json!(["describe_process", "review_process_model"])
+    );
+    assert!(
+        crate::sessions::get_session_turns(&session)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        crate::sessions::get_session_source(&session, REPO_ID)
+            .unwrap()
+            .is_none()
+    );
+    {
+        let guard = state.lock().unwrap();
+        assert_eq!(guard.tag_requests, 0);
+        assert!(guard.chats.is_empty());
+        assert_eq!(guard.tools.len(), 2);
+        for tool in &guard.tools {
+            assert_eq!(
+                tool["arguments"],
+                json!({"repositoryId":REPO_ID,"modelId":model})
+            );
+        }
+    }
+    let mut bad = review_results();
+    bad.insert(
+        "review_process_model".into(),
+        source_result(json!({
+            "modelId":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+            "modelKind":"process", "ok":true,
+            "summary":{"errorCount":0,"warningCount":0,"infoCount":0,"ok":true},
+            "findings":[]
+        })),
+    );
+    state.lock().unwrap().source_results = bad;
+    let response = client
+        .post(&url)
+        .bearer_auth("test-token")
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let result: Value = response.json().await.unwrap();
+    assert_eq!(result, json!({"error":"Review unavailable"}));
+    let mut bad = review_results();
+    bad.insert("describe_process".into(), source_result(json!({
+        "overview": {"uuid":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","title":"Wrong","modelType":"PROCESS"}
+    })));
+    {
+        let mut guard = state.lock().unwrap();
+        guard.tools.clear();
+        guard.source_results = bad;
+    }
+    let response = client
+        .post(&url)
+        .bearer_auth("test-token")
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    {
+        let guard = state.lock().unwrap();
+        assert_eq!(guard.tools.len(), 1);
+        assert_eq!(guard.tools[0]["name"], "describe_process");
+    }
+    state.lock().unwrap().rpc_error = Some("synthetic-secret-error".into());
+    let response = client
+        .post(&url)
+        .bearer_auth("test-token")
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(
+        !response
+            .text()
+            .await
+            .unwrap()
+            .contains("synthetic-secret-error")
+    );
+    crate::sessions::clear_session(&session).unwrap();
+    crate::sessions::clear_session(&copilot).unwrap();
+}
+
+#[tokio::test]
+async fn cancelled_explicit_process_review_releases_session_lease() {
+    let state = Arc::new(Mutex::new(MockState {
+        source_results: review_results(),
+        tool_delay_ms: 10_000,
+        ..Default::default()
+    }));
+    let mock = serve(
+        Router::new()
+            .route("/mcp", post(mcp))
+            .with_state(state.clone()),
+    )
+    .await;
+    let config = test_config(&mock.url, 15_000, false, 1);
+    let agent_state = Arc::new(crate::AppState {
+        config,
+        project_data: None,
+    });
+    let session = uuid::Uuid::new_v4().to_string();
+    drop(crate::sessions::bind_chat(&session, REPO_ID).unwrap());
+    let request = json!({
+        "sessionId":session, "repositoryId":REPO_ID,
+        "modelId":"33333333-3333-3333-3333-333333333333"
+    });
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(header::AUTHORIZATION, "Bearer test-token".parse().unwrap());
+    let task = tokio::spawn(async move {
+        crate::review_process(
+            State(agent_state),
+            headers,
+            axum::body::Bytes::from(request.to_string()),
+        )
+        .await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while !state
+            .lock()
+            .unwrap()
+            .mcp_methods
+            .iter()
+            .any(|m| m == "tools/call")
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        crate::sessions::bind_existing_process_review(&session, REPO_ID)
+            .unwrap()
+            .is_none()
+    );
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    let lease = crate::sessions::bind_existing_process_review(&session, REPO_ID)
+        .unwrap()
+        .unwrap();
+    drop(lease);
+    crate::sessions::clear_session(&session).unwrap();
+}
+
+#[tokio::test]
+async fn explicit_process_review_is_denied_during_web_key_gate() {
+    let state = Arc::new(Mutex::new(MockState::default()));
+    let mock = serve(
+        Router::new()
+            .route("/mcp", post(mcp))
+            .with_state(state.clone()),
+    )
+    .await;
+    let mut config = test_config(&mock.url, 5000, false, 1);
+    config.modelm8_process = Some(Arc::new(crate::mcp::StdioManager::pending_web_key()));
+    let agent = serve(crate::router(config)).await;
+    let session = uuid::Uuid::new_v4().to_string();
+    drop(crate::sessions::bind_chat(&session, REPO_ID).unwrap());
+    let response = reqwest::Client::new()
+        .post(format!("{}/v1/process-model/review", agent.url))
+        .bearer_auth("test-token")
+        .json(&json!({"sessionId":session,"repositoryId":REPO_ID,"modelId":uuid::Uuid::new_v4()}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(state.lock().unwrap().mcp_methods.is_empty());
+    crate::sessions::clear_session(&session).unwrap();
+}
+
+#[tokio::test]
 async fn source_review_reports_structured_findings_and_current_model() {
     let state = Arc::new(Mutex::new(MockState {
         replies: VecDeque::from([
