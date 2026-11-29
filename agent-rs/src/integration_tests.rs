@@ -393,7 +393,7 @@ async fn project_api_survives_process_restart() {
         .unwrap();
     assert_eq!(
         history["revisions"],
-        json!([update["revision"], updated["revision"]])
+        json!([updated["revision"], update["revision"]])
     );
     let revision_url = format!(
         "{url}/v1/projects/{id}/artifacts/state/revisions/{}",
@@ -831,14 +831,21 @@ async fn artifact_api_is_isolated_bounded_and_fail_closed() {
         upper_path.file_name().unwrap().to_ascii_lowercase(),
         lower_path.file_name().unwrap().to_ascii_lowercase()
     );
-    assert_eq!(
-        serde_json::from_slice::<Value>(&fs::read(&upper_path).unwrap()).unwrap()["revisions"][0],
-        upper
-    );
-    assert_eq!(
-        serde_json::from_slice::<Value>(&fs::read(&lower_path).unwrap()).unwrap()["revisions"][0],
-        lower
-    );
+    for (path, filename, artifact) in [
+        (&upper_path, "53544154452e6d64.json", &upper),
+        (&lower_path, "73746174652e6d64.json", &lower),
+    ] {
+        let head: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        let record = data
+            .join("workspace-history")
+            .join(&ids[0])
+            .join(filename)
+            .join(format!("{}.json", head["record_id"].as_str().unwrap()));
+        assert_eq!(
+            serde_json::from_slice::<Value>(&fs::read(record).unwrap()).unwrap()["artifact"],
+            *artifact
+        );
+    }
     let updated = client
         .put(&lower_url)
         .bearer_auth("test-token")
@@ -963,7 +970,8 @@ async fn artifact_api_is_isolated_bounded_and_fail_closed() {
     assert_eq!(created["text"].as_str().unwrap().len(), 4096);
     let bounded = format!("{projects}/{}/artifacts/bounded", ids[0]);
     let mut revision = "new".to_owned();
-    for _ in 0..64 {
+    let mut written = Vec::new();
+    for _ in 0..130 {
         let response = client
             .put(&bounded)
             .bearer_auth("test-token")
@@ -976,25 +984,83 @@ async fn artifact_api_is_isolated_bounded_and_fail_closed() {
             .as_str()
             .unwrap()
             .to_owned();
+        written.push(revision.clone());
     }
+    written.reverse();
+    let mut seen = Vec::new();
+    let mut cursor = None::<String>;
+    loop {
+        let query = cursor
+            .as_ref()
+            .map(|value| format!("&before={value}"))
+            .unwrap_or_default();
+        let response = client
+            .get(format!("{bounded}/revisions?limit=17{query}"))
+            .bearer_auth("test-token")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let page: Value = response.json().await.unwrap();
+        seen.extend(
+            page["revisions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| r.as_str().unwrap().to_owned()),
+        );
+        cursor = page["next_cursor"].as_str().map(str::to_owned);
+        if cursor.is_none() {
+            break;
+        }
+        if seen.len() == 17 {
+            let response = client
+                .put(&bounded)
+                .bearer_auth("test-token")
+                .json(&json!({"revision":revision,"text":"concurrent append"}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+    }
+    assert_eq!(seen, written);
     let response = client
         .put(&bounded)
         .bearer_auth("test-token")
-        .json(&json!({"revision":revision,"text":"overflow"}))
+        .json(&json!({"revision":revision,"text":"stale"}))
         .send()
         .await
         .unwrap();
-    assert_eq!(response.status(), StatusCode::INSUFFICIENT_STORAGE);
-    let history: Value = client
-        .get(format!("{bounded}/revisions"))
-        .bearer_auth("test-token")
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(history["revisions"].as_array().unwrap().len(), 64);
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    for query in [
+        "limit=0",
+        "limit=101",
+        "before=bad",
+        "extra=1",
+        "limit=1&limit=2",
+    ] {
+        assert_eq!(
+            client
+                .get(format!("{bounded}/revisions?{query}"))
+                .bearer_auth("test-token")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    assert_eq!(
+        client
+            .get(format!("{bounded}/revisions?before={}", Uuid::new_v4()))
+            .bearer_auth("test-token")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
     assert_eq!(
         client
             .get(format!(
@@ -1358,14 +1424,21 @@ async fn artifact_list_is_private_consistent_and_fail_closed() {
     let dir = data.join("workspace").join(&ids[0]);
     let path = dir.join("73746174652e6d64.json");
     let original = fs::read(&path).unwrap();
+    let head: Value = serde_json::from_slice(&original).unwrap();
+    let record_path = data
+        .join("workspace-history")
+        .join(&ids[0])
+        .join("73746174652e6d64.json")
+        .join(format!("{}.json", head["record_id"].as_str().unwrap()));
+    let original_record = fs::read(&record_path).unwrap();
     for field in ["name", "project_id", "revision", "version", "text"] {
-        let mut bad: Value = serde_json::from_slice(&original).unwrap();
-        bad["revisions"][0][field] = match field {
+        let mut bad: Value = serde_json::from_slice(&original_record).unwrap();
+        bad["artifact"][field] = match field {
             "version" => json!(2),
             "text" => json!("x".repeat(4097)),
             _ => json!("invalid"),
         };
-        fs::write(&path, serde_json::to_vec(&bad).unwrap()).unwrap();
+        fs::write(&record_path, serde_json::to_vec(&bad).unwrap()).unwrap();
         let response = client
             .get(&list)
             .bearer_auth("test-token")
@@ -1381,6 +1454,7 @@ async fn artifact_list_is_private_consistent_and_fail_closed() {
         assert!(!body.contains("artifacts"));
         assert!(!body.contains(root.to_str().unwrap()));
     }
+    fs::write(&record_path, original_record).unwrap();
     fs::write(&path, vec![b'x'; 2 * 1024 * 1024 + 1]).unwrap();
     assert_eq!(
         client

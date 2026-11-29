@@ -131,36 +131,53 @@ En för stor HTTP-body avvisas av servern med `413` innan anropet behandlas.
 sorterade efter namn: `{"artifacts":[{"name":"state","revision":"<uuid>"}]}`.
 Listan är tom för ett projekt utan artefakter; saknat projekt ger `404`, ogiltigt
 id `400` och korrupta, oväntade eller osäkra katalogposter `503` utan dellista.
-Listningen läser och validerar alla artefakter under projektlåset, utan att
-returnera text eller lokala sökvägar. Det finns ingen paginering eller gräns
+Listningen kontrollerar varje aktuellt huvud och dess närmaste föregångare under
+projektlåset, utan att returnera text eller lokala sökvägar. Det finns ingen paginering eller gräns
 för antalet artefakter: tidsåtgång, minne och låstid ökar med antalet, så
 funktionen är avsedd för små lokala projekt. Revisionen kan ändras efter svaret;
 PUT kontrollerar alltid revisionen på nytt.
 
-`GET /v1/projects/<uuid>/artifacts/<namn>/revisions` returnerar
-`{"revisions":["<uuid>",...]}` i skrivordning, äldst först. En enskild
-revision läses med `GET .../revisions/<uuid>` och har samma svar som vanlig
-artefaktläsning. Båda kräver agenttoken; saknad artefakt, revision eller
-projekt ger `404`, ogiltiga värden `400` och korrupt eller osäker lagring `503`.
-Alla revisioners texter sparas i klartext. Ingen radering, beskärning eller
-paginering finns. En artefakt får ha högst **64 revisioner**, inklusive den
-aktuella: därefter ger PUT `507` utan skrivning eller historikförlust. En
-inaktuell revision ger fortfarande `409`. Gränsen gäller även oförändrad text.
-Den serialiserade filen är begränsad till 2 MiB; ett större eller ogiltigt
-innehåll behandlas som korrupt. Lista och läsning validerar hela historiken.
+`GET /v1/projects/<uuid>/artifacts/<namn>/revisions` ger en sida
+`{"revisions":["<uuid>",...],"next_cursor":"<uuid>"}` med nyaste revisionen
+först. `next_cursor` är `null` vid slutet; hämta nästa sida med
+`?before=<next_cursor>&limit=50`. `limit` är 1–100, standard 50. En skrivning
+mellan sidor påverkar inte vilka äldre revisioner som följer efter markören.
+En enskild revision läses med `GET .../revisions/<uuid>` och har samma svar som
+vanlig artefaktläsning. Båda kräver agenttoken; saknad artefakt, revision,
+markör eller projekt ger `404`, ogiltiga värden `400` och korrupt eller osäker
+lagring `503`. Svar innehåller inte lokala sökvägar.
+
+Varje sida har begränsat minne, men markören och revisionsuppslag valideras
+genom att följa kedjan från aktuellt huvud: äldre uppslag tar linjär tid och
+håller projektlåset längre. En full genomgång med många sidor kan därför ta
+kvadratisk tid. PUT skriver däremot inte om hela historiken. Aktuellt
+huvud och närmaste föregångare valideras vid läsning och PUT; äldre länkar
+kontrolleras när de traverseras och fel ger `503`, aldrig en tyst avkortad sida.
+Formatets 64-bitars sekvensnummer har en teoretisk övre gräns på 2⁶⁴−1
+revisioner; lagringsutrymme och filsystemets gränser nås långt tidigare.
+Det finns ingen praktisk 64-skrivningarsgräns, automatisk beskärning eller
+radering. Faktiska lagrings- och synkroniseringsfel ger `503`, inte framgång;
+svaret kan ändå vara okänt efter publicering.
 
 En äldre version-1-fil kan läsas utan ändring och dess aktuella revision blir
 historikens första post vid nästa lyckade skrivning; äldre revisioner som aldrig
-lagrades kan inte återskapas. Alla nya och uppdaterade artefakter lagras i ett
-version-2-format där hela historiken och aktuell revision publiceras tillsammans
-med en atomisk rename under projektlåset. Äldre agenter avvisar detta format:
-nedgradera inte agenten för att skriva dessa artefakter. Vid avbrott kan den
-gamla eller nya fullständiga historiken synas; efter förlorat svar eller `503`
-kontrollera historiken innan nytt försök. Katalogen synkroniseras vid återhämtning
-och före framgångsrikt skrivsvar. Garantin förutsätter ett filsystem som faktiskt
-respekterar dessa synkroniserings- och rename-operationer.
+lagrades kan inte återskapas. Även det tidigare lokala version-2-formatet med
+högst 64 inbäddade revisioner kan läsas och migreras utan att förlora poster.
+Vid migrering skapas privata, oföränderliga revisionsposter före atomisk
+publicering av version-3-huvudet. Varje post och dess katalog synkroniseras före
+publicering; huvudet och dess katalog synkroniseras före framgångsrikt svar.
+Äldre agenter avvisar version-3-huvudet: nedgradera inte för att skriva.
+Vid avbrott kan gammalt eller nytt huvud synas; efter förlorat svar eller `503`
+kontrollera historiken innan nytt försök. Filsystemet måste faktiskt respektera
+synkronisering och atomisk rename.
 
-Artefakterna ligger i klartext i privata `Data/workspace/<uuid>/` och överlever
+Avbrutna skrivningar kan lämna privata, oåtkomliga revisionsposter, även
+ofullständiga. De tas inte automatiskt bort och kan förbruka diskutrymme; de
+returneras aldrig som historik och återanvänds inte. Ingen automatisk säker
+skräpstädning finns: stoppa agenten och bevara data vid manuell undersökning.
+Alla revisionstexter och eventuella mellanresultat sparas i klartext i privata
+`Data/workspace-history/<uuid>/`; aktuella huvuden finns i `Data/workspace/<uuid>/`.
+De överlever
 omstart. De använder samma lås och krav på betrodda överordnade kataloger som
 projektlagringen. Filsystemet måste stödja atomisk rename och katalogsynkronisering.
 Avbrutna privata temporärfiler `.<uuid>.new` städas under låset; osäkra
