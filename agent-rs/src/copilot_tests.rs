@@ -1,6 +1,10 @@
 use super::*;
 use std::os::unix::fs::DirBuilderExt;
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[path = "../tests/fixtures/copilot_byok_inherited.rs"]
+mod byok_inherited;
+
 fn fixture() -> Config {
     let state = std::env::current_dir()
         .unwrap()

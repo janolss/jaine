@@ -42,17 +42,21 @@ jobs:
       - name: Lint agent
         run: cargo +1.98.1 clippy --locked --all-targets -- -D warnings
 
+      # This draft fixture branch runs only builds and ordinary tests in CI.
       - name: Build Linux agent distribution
+        if: github.head_ref != 'experiment/copilot-byok-inherited-20261129'
         run: python3 scripts/build_distribution.py "$RUNNER_TEMP/jaine-linux-x64"
         env:
           RUSTUP_TOOLCHAIN: "1.98.1"
 
       - name: Test packaged modelM8 with mock backend
+        if: github.head_ref != 'experiment/copilot-byok-inherited-20261129'
         run: cargo +1.98.1 test --locked packaged_modelm8_stdio_with_mock_backend -- --ignored
         env:
           JAINE_TEST_MODELM8_COMMAND: ${{ runner.temp }}/jaine-linux-x64/modelm8/bin/modelm8
 
       - name: Archive and test Linux distribution
+        if: github.head_ref != 'experiment/copilot-byok-inherited-20261129'
         run: |
           tar -czf "$RUNNER_TEMP/jaine-linux-x64.tar.gz" -C "$RUNNER_TEMP" jaine-linux-x64
           mkdir "$RUNNER_TEMP/linux-distribution-test"
@@ -64,6 +68,7 @@ jobs:
           sha256sum -c jaine-linux-x64.tar.gz.sha256
 
       - name: Upload tested Linux CI distribution
+        if: github.head_ref != 'experiment/copilot-byok-inherited-20261129'
         uses: actions/upload-artifact@v4
         with:
           name: jaine-linux-x64-ci

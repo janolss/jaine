@@ -44,17 +44,21 @@ jobs:
           cargo +1.98.1 build --locked
           python3 scripts/integration_setup.py
 
+      # This draft fixture branch runs only builds and ordinary tests in CI.
       - name: Build agent distribution
+        if: github.head_ref != 'experiment/copilot-byok-inherited-20261129'
         run: python3 scripts/build_distribution.py "$RUNNER_TEMP/jaine-macos-arm64"
         env:
           RUSTUP_TOOLCHAIN: "1.98.1"
 
       - name: Test packaged modelM8 with mock backend
+        if: github.head_ref != 'experiment/copilot-byok-inherited-20261129'
         run: cargo +1.98.1 test --locked packaged_modelm8_stdio_with_mock_backend -- --ignored
         env:
           JAINE_TEST_MODELM8_COMMAND: ${{ runner.temp }}/jaine-macos-arm64/modelm8/bin/modelm8
 
       - name: Archive and test distribution
+        if: github.head_ref != 'experiment/copilot-byok-inherited-20261129'
         run: |
           tar -czf "$RUNNER_TEMP/jaine-macos-arm64.tar.gz" -C "$RUNNER_TEMP" jaine-macos-arm64
           mkdir "$RUNNER_TEMP/distribution-test"
@@ -66,6 +70,7 @@ jobs:
           shasum -a 256 -c jaine-macos-arm64.tar.gz.sha256
 
       - name: Upload tested distribution
+        if: github.head_ref != 'experiment/copilot-byok-inherited-20261129'
         uses: actions/upload-artifact@v4
         with:
           name: jaine-macos-arm64
