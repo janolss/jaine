@@ -350,7 +350,7 @@ async fn chat_handler(
             );
         }
     };
-    let result = chat::handle_chat(&state.config, &parsed, pat).await;
+    let result = chat::handle_chat(&state.config, &parsed, pat, state.project_data.clone()).await;
 
     if let Some(err) = &result.error
         && let Some(msg) = err.strip_prefix("__VALIDATION__:")
@@ -372,6 +372,21 @@ async fn chat_handler(
     {
         return (
             StatusCode::CONFLICT,
+            Json(json!({
+                "sessionId": result.session_id,
+                "reply": "",
+                "toolsUsed": [],
+                "error": msg,
+            })),
+        )
+            .into_response();
+    }
+
+    if let Some(err) = &result.error
+        && let Some(msg) = err.strip_prefix("__SOURCE_NOT_FOUND__:")
+    {
+        return (
+            StatusCode::NOT_FOUND,
             Json(json!({
                 "sessionId": result.session_id,
                 "reply": "",

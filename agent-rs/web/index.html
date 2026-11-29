@@ -111,12 +111,13 @@
       <select id="sources" disabled></select>
       <button id="more-sources" type="button" disabled>Nästa källsida</button>
       <button id="view-source" type="button" disabled>Visa vald källa</button>
+      <label><input id="include-source" type="checkbox" disabled> Använd vald källa i nästa Ollama-meddelande (högst 16 KiB, endast denna tur)</label>
       <label for="source-id">Eller ange käll-ID för direkt läsning</label>
       <input id="source-id" type="text" maxlength="36" autocomplete="off" spellcheck="false" disabled>
       <button id="view-source-id" type="button" disabled>Visa källa med ID</button>
       <p id="source-status" role="status"></p>
       <pre id="source-content" aria-live="polite"></pre>
-      <p>Direkt läsning kan användas för att kontrollera en import med okänt utfall. Visningen lägger inte innehållet till i chatten.</p>
+      <p>Att visa eller importera en källa skickar den inte till en modell. Endast när du uttryckligen markerar rutan och skickar ett vanligt Ollama-meddelande läses den valda källan in (högst 16 KiB, endast för den turen och inte i historiken). Projektartefakter och Copilot-sessioner påverkas inte. Direkt läsning kan användas för att kontrollera en import med okänt utfall; visningen lägger inte innehållet till i chatten.</p>
     </section>
     <section aria-label="Sessionshistorik">
       <button id="load-sessions" type="button" disabled>Hämta sessioner</button>

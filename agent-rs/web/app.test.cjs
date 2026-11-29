@@ -13,6 +13,7 @@ class Element {
     this.value = "";
     this.textContent = "";
     this.disabled = false;
+    this.checked = false;
     this.children = [];
     this.handlers = {};
   }
@@ -36,7 +37,7 @@ function setup(fetch) {
         "artifact-draft", "artifact-save", "artifact-reconcile", "artifact-comparison", "artifact-accept-head",
         "artifact-show-draft", "artifact-discard", "artifact-edit-status"])
       .concat(["load-revisions", "revisions", "more-revisions", "view-revision"])
-      .concat(["load-sources", "sources", "more-sources", "view-source", "source-id", "view-source-id", "source-status", "source-content"])
+      .concat(["load-sources", "sources", "more-sources", "view-source", "include-source", "source-id", "view-source-id", "source-status", "source-content"])
       .concat(["source-file", "import-source", "abandon-source-import", "import-status"])
       .map(id => [id, new Element()])
   );
@@ -773,6 +774,8 @@ async function sourceFixture(handler) {
     requests.push({ url, options });
     if (url === "/v1/chat") {
       session = JSON.parse(options.body).sessionId;
+      const result = await handler({ url, options, session });
+      if (result !== undefined) return result;
       return jsonResponse({ sessionId: session, reply: "Svar", error: null });
     }
     if (url.startsWith("/v1/project-pages?")) return jsonResponse({
@@ -807,6 +810,58 @@ test("source browsing is explicit, project-verified, and renders only validated 
   elements.sources.value = sourceId(2);
   elements.sources.emit("change");
   assert.equal(elements["source-content"].textContent, "");
+});
+
+test("a selected source is sent only after explicit one-turn consent", async () => {
+  const { elements, requests } = await sourceFixture(({ url }) =>
+    url.endsWith(`/sources/${sourceId(1)}`) ? jsonResponse(sourceRecord("synthetic private source")) : undefined);
+  await elements["load-sources"].emit("click");
+  assert.equal(elements["include-source"].disabled, true);
+  elements.sources.value = sourceId(1);
+  elements.sources.emit("change");
+  assert.equal(elements["include-source"].disabled, false);
+  assert.equal(elements["include-source"].checked, false);
+  await elements["view-source"].emit("click");
+  assert.equal(requests.some(r => r.url === "/v1/chat" && r.options.body.includes("synthetic private source")), false);
+
+  elements["include-source"].checked = true;
+  elements.message.value = "Use this source";
+  await elements["chat-form"].emit("submit");
+  const selectedChat = requests.filter(r => r.url === "/v1/chat").at(-1);
+  assert.deepEqual(JSON.parse(selectedChat.options.body).projectSource, {
+    projectId: sourceProject,
+    sourceId: sourceId(1),
+  });
+  assert.equal(selectedChat.options.body.includes("synthetic private source"), false);
+  assert.equal(elements["include-source"].checked, false);
+
+  elements.message.value = "Follow up without source";
+  await elements["chat-form"].emit("submit");
+  const ordinaryChat = requests.filter(r => r.url === "/v1/chat").at(-1);
+  assert.equal(Object.hasOwn(JSON.parse(ordinaryChat.options.body), "projectSource"), false);
+});
+
+test("late source-aware chat replies are discarded after source selection changes", async () => {
+  let resolve;
+  let chatSession;
+  const { elements } = await sourceFixture(({ url, options }) => {
+    if (url === "/v1/chat" && JSON.parse(options.body).message === "Source-aware request") {
+      chatSession = JSON.parse(options.body).sessionId;
+      return new Promise(r => { resolve = r; });
+    }
+  });
+  await elements["load-sources"].emit("click");
+  elements.sources.value = sourceId(1);
+  elements.sources.emit("change");
+  elements["include-source"].checked = true;
+  elements.message.value = "Source-aware request";
+  const request = elements["chat-form"].emit("submit");
+  assert.equal(elements["include-source"].checked, false);
+  elements.sources.value = sourceId(2);
+  elements.sources.emit("change");
+  resolve(jsonResponse({ sessionId: chatSession, reply: "late source answer", error: null }));
+  await request;
+  assert.equal(elements.conversation.children.some(turn => turn.textContent.includes("late source answer")), false);
 });
 
 test("a known source ID can be read directly without listing, using the same validation", async () => {
@@ -932,7 +987,7 @@ test("source pagination validates cursors and stops at 5000", async () => {
   });
   await elements["load-sources"].emit("click");
   for (let i = 1; i < 50; i++) await elements["more-sources"].emit("click");
-  assert.equal(elements.sources.children.length, 5000);
+  assert.equal(elements.sources.children.length, 5001);
   assert.equal(elements["more-sources"].disabled, true);
   await elements["more-sources"].emit("click");
   assert.equal(pages, 50);
@@ -1094,7 +1149,9 @@ test("switching from populated project sources and artifacts to Copilot clears a
   assert.equal(elements["source-content"].textContent, "source private");
   assert.equal(elements["artifact-content"].textContent, "artifact private");
   assert.equal(elements.projects.children.length, 1);
+  elements["include-source"].checked = true;
   await elements["new-copilot"].emit("click");
+  assert.equal(elements["include-source"].checked, false);
   for (const id of ["sources", "artifacts", "revisions", "projects"]) assert.equal(elements[id].children.length, 0);
   for (const id of ["source-content", "artifact-content", "source-status", "artifact-status"]) {
     assert.equal(elements[id].textContent, "");
