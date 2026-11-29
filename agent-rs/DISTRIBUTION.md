@@ -23,6 +23,8 @@ För manuell konfiguration är HTTP fortsatt standard. `MODELM8_TRANSPORT=bundle
 den medföljande processen, och `TWO_C8_BASE_URL`, `TWO_C8_API_KEY` och `AGENT_TOKEN`
 behöver anges. Agenten hittar launchern relativt sin egen körbara fil;
 `MODELM8_COMMAND` används inte i detta läge. Se `bin/.env.example`. Agenten
+förmedlar inställningarna till modelM8 `v2.0.0`, vars paketerade launcher inte
+läser arbetskatalogens `.env` själv. Agenten
 läser endast den första `.env` som finns: i arbetskatalogen, bredvid agentens körbara fil
 eller sist i `~/Library/Application Support/JAIne/Config/.env`. Filerna slås inte ihop.
 Miljövariabler har företräde. Setup varnar om en fil med högre prioritet finns, men

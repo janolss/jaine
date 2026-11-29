@@ -129,7 +129,8 @@ modelM8:s miljöbegränsning, läspolicy och krav på `list_repositories` gälle
 Processen får en begränsad miljö: `PATH`, `NODE_ENV`, `TWO_C8_BASE_URL`, `TWO_C8_API_KEY`,
 `KNOWLEDGE_DIR` och modelM8:s `TWO_C8_ALLOW_*`/`TWO_C8_WRITE_*`-inställningar. Andra
 agenthemligheter skickas inte vidare. Processens arbetskatalog är launcherns katalog, som därför
-måste vara betrodd; modelM8 kan själv läsa en `.env` där. Fel vid start eller handshake stoppar
+måste vara betrodd; en extern launcher kan själv läsa en `.env` där, men den medföljande
+modelM8-launchern gör det inte. Fel vid start eller handshake stoppar
 agenten. `/health` visar `modelm8ProcessConnected` och `modelm8Process` för STDIO. Den senare
 innehåller `state`, `restartAttempts` och senaste process- eller återstartsfelkod i `lastError`, utan
 autentiseringsuppgifter. Felkoden finns kvar även efter en lyckad återstart. Tillstånden är
@@ -163,7 +164,7 @@ python3 scripts/fetch_modelm8.py /absolute/path/to/new-modelm8-directory
 
 Kommandot skriver ut sökvägen till launchern och skriver inte över en befintlig katalog.
 Vid uppdatering ska version, releasetagg, filnamn och granskad SHA-256 i låsfilen ändras
-tillsammans och integrationstestet köras igen. Den låsta releasen är `v1.6.2`.
+tillsammans och integrationstestet köras igen. Den låsta releasen är `v2.0.0`.
 
 ## Bygg en agentdistribution
 
@@ -176,6 +177,8 @@ python3 scripts/build_distribution.py /absolute/path/to/new-jaine-directory
 Bygget hämtar och verifierar den låsta modelM8-releasen och innehåller agenten, modelM8 och dess
 Node-runtime. HTTP är fortfarande standard; se katalogens `README.md` för konfiguration av
 STDIO. Inga hemligheter eller lokala `.env`-filer kopieras med.
+Den paketerade modelM8 `v2.0.0` läser inte arbetskatalogens `.env`; konfigurera
+JAIne enligt nedan så att agenten förmedlar inställningarna till processen.
 
 CI arkiverar katalogen, packar upp den på en annan plats och testar den faktiska agentbinären
 mot modelM8 och en simulerad 2c8-server. Därefter laddas arkivet och dess SHA-256-checksumma
@@ -217,7 +220,7 @@ När den medföljande modelM8-launchern används kontrollerar agenten före star
 plattform, STDIO-stöd och exakta JAIne-versionskrav. Saknad eller inkompatibel metadata stoppar
 starten. Utöver den ursprungliga `jaine`/`jaineRevision`-posten kan manifestet ange fler
 exakta, testade versioner i `additionalJaine`, med samma två fält per post. Intervall och
-felaktiga poster avvisas. Den låsta releasen `v1.6.2` anger `=0.3.0` och `=0.3.1`.
+felaktiga poster avvisas. Den låsta releasen `v2.0.0` anger `=0.3.0` och `=0.3.1`.
 Manifestets JAIne-revisioner identifierar källrevisioner som modelM8 testades mot;
 de jämförs inte med agentens aktuella revision. JAIne:s CI testar i stället den aktuella
 agenten tillsammans med det låsta paketet. En matchande version ensam bevisar inte att andra
@@ -241,6 +244,18 @@ Dokumentfrågor och modellgranskningar stöds ännu inte i källstyrt läge. `SO
   och ett gemensamt fel- eller avbrottskontrakt är inte implementerade. Modellval och timeout
   använder fortsatt de befintliga Ollama-inställningarna; genereringsparametrar skickas inte.
 - `GET /health` → `{"ok": true, ...}`
+- `GET /v1/providers` kräver Bearer `AGENT_TOKEN` och returnerar `Cache-Control: no-store`.
+  Svaret innehåller bara Ollama, exempelvis:
+  `{"providers":[{"id":"ollama","enabled":true,"configuredModel":"gemma4:12b-mlx","status":"reachable","models":["gemma4:12b-mlx"],"configuredModelPresent":true}]}`
+  `enabled` återspeglar `USE_LLM`. När det är aktiverat hämtas modellistan vid varje anrop
+  från konfigurerade `OLLAMA_BASE_URL` med `OLLAMA_TIMEOUT_MS`. `reachable` betyder att
+  modellistan kunde läsas, inte att modellen har provkörts. `configuredModelPresent` är en
+  exakt namnmatchning mot listan. Vid fel är `status` `unavailable` och både `models` och
+  `configuredModelPresent` är `null`; vid `USE_LLM=false` görs inget anrop och status är
+  `not_checked` med samma nullvärden. URL, autentiseringsuppgifter och feldetaljer returneras
+  inte. Anslutningsfel ger fortfarande HTTP 200 med status i svaret; fel token ger 401.
+  Översikten gäller hela agentprocessen, inte en session. Copilot, modell-/providerbyte och
+  streaming finns inte genom detta API.
 - `POST /v1/chat` (Bearer `AGENT_TOKEN`) → `{"sessionId","reply","toolsUsed","error"}`; 503 vid fel, 400 vid ogiltig request, 401 utan token
 - Med `USE_LLM=true` krävs Ollama och den konfigurerade modellen. `/health` visar tillgängliga modeller eller ett anslutningsfel.
 - Ogiltiga verktygsargument från Ollama ger ett tydligt fel i stället för att köras med tomma argument.
