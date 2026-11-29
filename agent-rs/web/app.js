@@ -21,6 +21,7 @@
   const copilotAuth = document.getElementById("copilot-auth");
   const copilotPat = document.getElementById("copilot-pat");
   const clearCopilot = document.getElementById("clear-copilot");
+  const readModel = document.getElementById("read-model");
   const loadModels = document.getElementById("load-models");
   const models = document.getElementById("models");
   const selectModel = document.getElementById("select-model");
@@ -105,6 +106,7 @@
     loadCopilotStatus.disabled = Boolean(pending) || !token.value;
     newCopilot.disabled = Boolean(pending);
     clearCopilot.disabled = Boolean(pending) || !copilot || !sessionReady;
+    readModel.disabled = Boolean(pending) || !sessionReady || copilot;
     loadModels.disabled = Boolean(pending) || !sessionReady || copilot;
     reviewModel.disabled = Boolean(pending) || !sessionReady || copilot ||
       !token.value || !uuid.test(repository.value) || !uuid.test(reviewModelId.value.trim());
@@ -249,7 +251,7 @@
         !(result.provider === "ollama" && typeof result.model === "string" && result.model.length <= 512)) {
       throw new Error("invalid model response");
     }
-    return result.model === null ? "Aktuell modell: ingen" : `Aktuell modell: ${result.model}`;
+    return result.model === null ? "Aktuell modell: inget sessionsval" : `Aktuell modell: ${result.model}`;
   }
 
   async function readCurrentProject(id, signal) {
@@ -815,6 +817,35 @@
     } finally {
       clearTimeout(timer);
       if (current === generation) {
+        pending = null;
+        controls();
+      }
+    }
+  });
+  readModel.addEventListener("click", async () => {
+    if (pending || !sessionReady || copilot || !session) return;
+    const generationAtStart = generation;
+    const id = session;
+    const controller = new AbortController();
+    pending = controller;
+    currentModel.textContent = "Aktuell modell: läser …";
+    modelStatus.textContent = "";
+    controls();
+    const timer = setTimeout(() => controller.abort(), 20000);
+    try {
+      const current = await readCurrentModel(id, controller.signal);
+      if (generationAtStart !== generation) return;
+      if (controller.signal.aborted) throw new Error("aborted");
+      currentModel.textContent = current;
+    } catch {
+      controller.abort();
+      if (generationAtStart === generation) {
+        currentModel.textContent = "Aktuell modell: okänd";
+        modelStatus.textContent = "Sessionens modellval kunde inte läsas.";
+      }
+    } finally {
+      clearTimeout(timer);
+      if (generationAtStart === generation && pending === controller) {
         pending = null;
         controls();
       }

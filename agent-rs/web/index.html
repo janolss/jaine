@@ -45,11 +45,13 @@
     </section>
     <section aria-label="Modellval">
       <p id="current-model">Aktuell modell: okänd</p>
+      <button id="read-model" type="button" disabled>Läs sessionens modellval</button>
       <button id="load-models" type="button" disabled>Hämta modeller</button>
       <label for="models">Tillgängliga Ollama-modeller</label>
       <select id="models" disabled></select>
       <button id="select-model" type="button" disabled>Välj modell</button>
       <p id="model-status" role="status"></p>
+      <p>Sessionsvalet kan läsas utan att hämta Ollamas modellista. Det visar inte om modellen är tillgänglig.</p>
     </section>
     <section aria-label="Projektval">
       <label for="project-name">Namn på nytt lokalt projekt</label>

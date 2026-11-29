@@ -27,7 +27,16 @@ slutföras och finnas i agentens sessionshistorik. Ett nätverksfel kan innebär
 okänt utfall. Efter ett lyckat chattmeddelande kan användaren hämta tillgängliga
 Ollama-modeller och uttryckligen välja en modell för sessionen. Modellen läses
 om även efter avvisat val eller okänt POST-utfall; misslyckas läsningen visas
-modellen som okänd. Modellistan är begränsad till 1 000 namn och API-svar till
+modellen som okänd. Liksom pluginet kan webbklienten läsa sessionens modellval
+oberoende av modellistan: använd **Läs sessionens modellval** efter ett lyckat
+chattmeddelande. Det är en autentiserad lokal sessionsläsning, inte en kontroll
+av att Ollama eller modellen är tillgänglig. Ett tomt val betyder inget sparat
+sessionsval, inte att en modell nödvändigtvis saknas i agentens konfiguration.
+Läsningen är separat från Copilot-textchatt och misslyckanden visas som okänt.
+Svaret är en ögonblicksbild och kan bli inaktuellt. Agentens sessionsmodell-API
+kontrollerar agenttoken men inte repo i samma anrop; delad token ger inte
+fleranvändarisolering. Vid byte av token, repo eller session kastas sena svar.
+Modellistan är begränsad till 1 000 namn och API-svar till
 1 MiB. Byte av repo eller token rensar listan och sessionen. Agentadress och
 token bevisar inte samma agent eller lagring efter omstart.
 
