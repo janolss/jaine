@@ -23,6 +23,14 @@ jobs:
       - name: Install Rust
         run: rustup toolchain install 1.98.1 --profile minimal --component clippy
 
+      - name: Install Node.js for web tests
+        uses: actions/setup-node@v4
+        with:
+          node-version: "26"
+
+      - name: Test web client
+        run: node --test web/app.test.cjs
+
       - name: Test agent without external services
         run: cargo +1.98.1 test --locked
 

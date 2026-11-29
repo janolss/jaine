@@ -1,0 +1,175 @@
+const assert = require("node:assert/strict");
+const { readFileSync } = require("node:fs");
+const { join } = require("node:path");
+const test = require("node:test");
+const vm = require("node:vm");
+const { randomUUID } = require("node:crypto");
+
+const source = readFileSync(join(__dirname, "app.js"), "utf8");
+const repo = "12345678-1234-1234-1234-123456789abc";
+
+class Element {
+  constructor() {
+    this.value = "";
+    this.textContent = "";
+    this.disabled = false;
+    this.children = [];
+    this.handlers = {};
+  }
+  addEventListener(name, callback) { this.handlers[name] = callback; }
+  appendChild(element) { this.children.push(element); }
+  replaceChildren() { this.children = []; }
+  emit(name) { return this.handlers[name]({ preventDefault() {} }); }
+}
+
+function setup(fetch) {
+  const elements = Object.fromEntries(
+    ["token", "repository", "message", "chat-form", "send", "conversation", "status", "new-session"]
+      .map(id => [id, new Element()])
+  );
+  const window = new Element();
+  const context = {
+    document: {
+      getElementById: id => elements[id],
+      createElement: () => new Element(),
+    },
+    location: { protocol: "http:", hostname: "127.0.0.1" },
+    crypto: { randomUUID },
+    window,
+    TextDecoder,
+    AbortController,
+    fetch,
+  };
+  vm.runInNewContext(source, context);
+  elements.token.value = "secret";
+  elements.repository.value = repo;
+  return { elements, context };
+}
+
+function jsonResponse(body) {
+  const bytes = new TextEncoder().encode(JSON.stringify(body));
+  let delivered = false;
+  return {
+    ok: true,
+    body: {
+      getReader: () => ({
+        async read() {
+          if (delivered) return { done: true };
+          delivered = true;
+          return { done: false, value: bytes };
+        },
+        releaseLock() {},
+      }),
+    },
+  };
+}
+
+test("chat sends only to the same-origin agent and renders untrusted text as text", async () => {
+  let request;
+  const { elements } = setup(async (url, options) => {
+    request = { url, options, body: JSON.parse(options.body) };
+    return jsonResponse({ sessionId: request.body.sessionId, reply: "<img src=x onerror=alert(1)>", error: null });
+  });
+  elements.message.value = "Hej";
+  await elements["chat-form"].emit("submit");
+  assert.equal(request.url, "/v1/chat");
+  assert.equal(request.options.mode, "same-origin");
+  assert.equal(request.options.redirect, "error");
+  assert.equal(request.options.credentials, "omit");
+  assert.equal(request.options.headers.Authorization, "Bearer secret");
+  assert.equal(request.body.context.repositoryId, repo);
+  assert.equal(elements.conversation.children[1].textContent, "JAIne: <img src=x onerror=alert(1)>");
+  assert.equal(elements.status.textContent, "");
+});
+
+test("context changes discard pending responses and start a different session", async () => {
+  const requests = [];
+  let resolveFirst;
+  const { elements } = setup((url, options) => {
+    const body = JSON.parse(options.body);
+    requests.push({ body, signal: options.signal });
+    if (requests.length === 1) return new Promise(resolve => { resolveFirst = resolve; });
+    return Promise.resolve(jsonResponse({ sessionId: body.sessionId, reply: "new", error: null }));
+  });
+  elements.message.value = "old";
+  const first = elements["chat-form"].emit("submit");
+  elements.repository.value = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
+  elements.repository.emit("input");
+  assert.equal(requests[0].signal.aborted, true);
+  elements.message.value = "new";
+  await elements["chat-form"].emit("submit");
+  resolveFirst(jsonResponse({ sessionId: requests[0].body.sessionId, reply: "old response", error: null }));
+  await first;
+  assert.notEqual(requests[0].body.sessionId, requests[1].body.sessionId);
+  assert.deepEqual(elements.conversation.children.map(e => e.textContent), ["Du: new", "JAIne: new"]);
+});
+
+test("invalid context and failed responses never expose raw errors", async () => {
+  let calls = 0;
+  const { elements, context } = setup(async () => { calls++; throw new Error("secret transport detail"); });
+  elements.message.value = "Hej";
+  context.location.hostname = "attacker.example";
+  await elements["chat-form"].emit("submit");
+  assert.equal(calls, 0);
+  context.location.hostname = "127.0.0.1";
+  elements.repository.value = "invalid";
+  await elements["chat-form"].emit("submit");
+  assert.equal(calls, 0);
+  elements.repository.value = repo;
+  await elements["chat-form"].emit("submit");
+  assert.equal(calls, 1);
+  assert.match(elements.status.textContent, /utfallet kan vara okänt/i);
+  assert.doesNotMatch(elements.status.textContent, /secret/);
+});
+
+test("rejected authentication and oversized responses fail explicitly", async () => {
+  let response = { ok: false, status: 401 };
+  const { elements } = setup(async () => response);
+  elements.message.value = "Hej";
+  await elements["chat-form"].emit("submit");
+  assert.equal(elements.status.textContent, "Agenten avvisade token.");
+  response = {
+    ok: true,
+    body: {
+      getReader: () => ({
+        async read() { return { done: false, value: new Uint8Array(1024 * 1024 + 1) }; },
+        releaseLock() {},
+      }),
+    },
+  };
+  elements.message.value = "Hej igen";
+  await elements["chat-form"].emit("submit");
+  assert.match(elements.status.textContent, /utfallet kan vara okänt/i);
+});
+
+test("pagehide clears credentials and conversation", async () => {
+  const { elements, context } = setup(async (url, options) => {
+    const body = JSON.parse(options.body);
+    return jsonResponse({ sessionId: body.sessionId, reply: "Svar", error: null });
+  });
+  elements.message.value = "Hej";
+  await elements["chat-form"].emit("submit");
+  context.window.emit("pagehide");
+  assert.equal(elements.token.value, "");
+  assert.equal(elements.repository.value, "");
+  assert.equal(elements.conversation.children.length, 0);
+});
+
+test("an uncertain response keeps the session identity until explicitly reset", async () => {
+  const sessions = [];
+  const { elements } = setup(async (url, options) => {
+    const body = JSON.parse(options.body);
+    sessions.push(body.sessionId);
+    if (sessions.length === 1) throw new Error("lost response");
+    return jsonResponse({ sessionId: body.sessionId, reply: "Svar", error: null });
+  });
+  elements.message.value = "Första";
+  await elements["chat-form"].emit("submit");
+  elements.message.value = "Nästa";
+  await elements["chat-form"].emit("submit");
+  assert.equal(sessions[0], sessions[1]);
+  elements["new-session"].emit("click");
+  elements.message.value = "Ny";
+  await elements["chat-form"].emit("submit");
+  assert.notEqual(sessions[1], sessions[2]);
+});
