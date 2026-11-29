@@ -43,6 +43,15 @@ UUID som ASCII-text; en tom lista är `{"projects":[]}`. Listningen är en kompl
 UUID:er accepteras. Projekt saknas ger `404`, ogiltig inmatning `400`,
 korrupt projekt eller lagringsfel `503`. Projektdata och fel skickas med `no-store`.
 
+Autentiserat `GET /v1/capabilities` returnerar `200`, `Cache-Control: no-store` och
+`{"version":1,"projectCreation":{"idempotencyKey":true}}`. Svaret annonserar API-stöd,
+inte att lagringen är tillgänglig eller identisk med en tidigare agentinstans;
+på andra plattformar än Unix är värdet `false`.
+Utan giltig bearer-token returneras `401`. Klienter som behöver säker återupprepning
+ska kontrollera kapabiliteten före varje POST och avstå om svaret saknas eller är okänt.
+Kontrollen och POST är separata anrop: användaren måste säkerställa att båda når en
+kompatibel agent och samma intakta projektlagring, även vid omstart eller proxybyte.
+
 För säker återupprepning kan klienten skicka en enda `Idempotency-Key`-header.
 Välj en unik, slumpmässig nyckel per avsiktligt nytt projekt och spara den före
 första anropet. Nyckeln ska innehålla 1–128 ASCII-tecken ur `A–Z`, `a–z`,
@@ -390,6 +399,15 @@ JAIne enligt nedan så att agenten förmedlar inställningarna till processen.
 CI arkiverar katalogen, packar upp den på en annan plats och testar den faktiska agentbinären
 mot modelM8 och en simulerad 2c8-server. Därefter laddas arkivet och dess SHA-256-checksumma
 upp som en CI-artefakt.
+`python3 scripts/verify_grounded_review.py /sökväg/till/uppackad-distribution` testar även
+autentiserad `/v1/chat` i källstyrt läge med den medföljande modelM8-processen. En
+syntetisk Ollama väljer aktuell modell för granskning och en syntetisk 2c8-backend ger
+modell och canvas. Testet kontrollerar faktiska metodikfynd, en 503 från canvas vid
+granskningen och lyckad återhämtning; bara specificerade läsoperationer tillåts. Det
+prövar varken en riktig modells verktygsval, verkliga 2c8-kontrakt, data eller behörigheter,
+eller skrivningar, plugin och detaljmodellers omfattning. Den låsta modelM8 `v2.0.0`
+inkluderar backendens svarskropp i fel; testfelet innehåller endast syntetiska data och
+testet kräver inte att svarskroppen exponeras och verifierar inte sekretess för verkliga fel.
 Det är ännu inte en komplett JAIne-installation: Ollama och installationsflöde saknas.
 
 ### Valfritt: med egenbyggt plugin

@@ -115,6 +115,25 @@ async fn providers_handler(State(state): State<Arc<AppState>>, headers: HeaderMa
         .into_response()
 }
 
+async fn capabilities_handler(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let auth = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok());
+    if !auth_ok(auth, &state.config.agent_token) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(json!({ "error": "Unauthorized" })),
+        )
+            .into_response();
+    }
+    (
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(json!({ "version": 1, "projectCreation": { "idempotencyKey": cfg!(unix) } })),
+    )
+        .into_response()
+}
+
 async fn chat_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -503,6 +522,7 @@ fn router_with_project_data(
     });
     Router::new()
         .route("/health", get(health))
+        .route("/v1/capabilities", get(capabilities_handler))
         .route("/v1/providers", get(providers_handler))
         .route("/v1/chat", post(chat_handler))
         .route("/v1/session/model", post(select_model).get(read_model))

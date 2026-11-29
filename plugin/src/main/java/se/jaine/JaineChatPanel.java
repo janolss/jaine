@@ -37,10 +37,14 @@ public final class JaineChatPanel extends JPanel {
   private final JButton newSession = new JButton("Ny session");
   private final JButton chooseModel = new JButton("Välj modell");
   private final JButton chooseProject = new JButton("Välj projekt");
+  private final JButton createProject = new JButton("Skapa projekt");
+  private final JButton abandonProject = new JButton("Överge försök");
   private final AtomicBoolean busy = new AtomicBoolean(false);
   private final MTStore store;
   private final ModelChooser modelChooser;
   private final ProjectChooser projectChooser;
+  private final ProjectCreationDialog projectCreationDialog;
+  private final java.util.function.Predicate<JPanel> abandonConfirmation;
   private final MTRepositoryStateListener repositoryListener;
   private volatile boolean repositoryClosing;
   private final AtomicLong contextGeneration = new AtomicLong();
@@ -49,6 +53,8 @@ public final class JaineChatPanel extends JPanel {
   private boolean disposed;
   private String sessionRepositoryId;
   private String sessionId;
+  private AgentClient.ProjectCreation pendingCreation;
+  private boolean pendingUncertain;
 
   public JaineChatPanel(MTStore store) {
     this(store, (panel, models, initial) -> JOptionPane.showInputDialog(panel,
@@ -73,10 +79,42 @@ public final class JaineChatPanel extends JPanel {
   }
 
   JaineChatPanel(MTStore store, ModelChooser modelChooser, ProjectChooser projectChooser) {
+    this(store, modelChooser, projectChooser, (panel, retry) -> {
+      if (retry) return JOptionPane.showConfirmDialog(panel,
+          "Föregående utfall är okänt. Försök igen med samma namn och nyckel?\n"
+              + "Samma adress och token bevisar inte samma lagring efter omstart eller byte.\n"
+              + "Återuppta endast om agenten använder samma projektlagring.",
+          "Återuppta projektskapande", JOptionPane.OK_CANCEL_OPTION) == JOptionPane.OK_OPTION ? "" : null;
+      return JOptionPane.showInputDialog(panel,
+          "Skapa ett lokalt JAIne-projekt (endast namn). Ingen session eller 2c8-koppling skapas.\n"
+              + "Agenten måste stödja idempotent projektskapande. Ange namn:",
+          "Skapa JAIne-projekt", JOptionPane.PLAIN_MESSAGE);
+    });
+  }
+
+  @FunctionalInterface
+  interface ProjectCreationDialog {
+    String choose(JPanel panel, boolean retry);
+  }
+
+  JaineChatPanel(MTStore store, ModelChooser modelChooser, ProjectChooser projectChooser,
+      ProjectCreationDialog projectCreationDialog) {
+    this(store, modelChooser, projectChooser, projectCreationDialog, panel ->
+        JOptionPane.showConfirmDialog(panel,
+            "Försöket kan redan ha skapat ett projekt. Om du överger det förloras nyckeln;\n"
+                + "ett nytt försök kan skapa en dubblett. Vill du ändå överge försöket?",
+            "Överge projektskapande", JOptionPane.YES_NO_OPTION, JOptionPane.WARNING_MESSAGE)
+            == JOptionPane.YES_OPTION);
+  }
+
+  JaineChatPanel(MTStore store, ModelChooser modelChooser, ProjectChooser projectChooser,
+      ProjectCreationDialog projectCreationDialog, java.util.function.Predicate<JPanel> abandonConfirmation) {
     super(new BorderLayout(8, 8));
     this.store = java.util.Objects.requireNonNull(store, "MTStore saknas");
     this.modelChooser = java.util.Objects.requireNonNull(modelChooser);
     this.projectChooser = java.util.Objects.requireNonNull(projectChooser);
+    this.projectCreationDialog = java.util.Objects.requireNonNull(projectCreationDialog);
+    this.abandonConfirmation = java.util.Objects.requireNonNull(abandonConfirmation);
     repositoryListener = new MTRepositoryStateListener() {
       @Override
       public void repositoryOpened(MTRepositoryHeader repository, MTWorkspaceHeader workspace) {
@@ -127,6 +165,9 @@ public final class JaineChatPanel extends JPanel {
     buttons.add(newSession);
     buttons.add(chooseModel);
     buttons.add(chooseProject);
+    buttons.add(createProject);
+    buttons.add(abandonProject);
+    abandonProject.setEnabled(false);
     buttons.add(send);
     bottom.add(buttons, BorderLayout.EAST);
 
@@ -138,6 +179,8 @@ public final class JaineChatPanel extends JPanel {
     input.addActionListener(e -> sendMessage());
     chooseModel.addActionListener(e -> chooseModel());
     chooseProject.addActionListener(e -> chooseProject());
+    createProject.addActionListener(e -> createProject());
+    abandonProject.addActionListener(e -> abandonProject());
     newSession.addActionListener(
         e -> {
           sessionId = null;
@@ -173,6 +216,107 @@ public final class JaineChatPanel extends JPanel {
   private record ProjectRead(String id, boolean ok, int status) {}
   private record ProjectOptions(ProjectRead current, java.util.List<AgentClient.Project> projects, int status) {}
   private record ProjectUpdate(ProjectRead current, int postStatus, boolean postOk) {}
+  private enum CreationState { SUCCESS, NO_POST, REJECTED, UNKNOWN }
+  private record CreationResult(CreationState state, AgentClient.Project project, String message) {}
+
+  private void abandonProject() {
+    if (pendingCreation == null || !busy.compareAndSet(false, true)) return;
+    setBusyUi(true);
+    long generation = contextGeneration.get();
+    String sid = sessionId;
+    RepositoryContext context = currentRepository();
+    if (abandonConfirmation.test(this) && sameCreationContext(generation, sid, context)) {
+      pendingCreation = null;
+      pendingUncertain = false;
+      createProject.setText("Skapa projekt");
+      appendSystem("Försöket har övergetts. Ett nytt försök kan skapa en dubblett.");
+    }
+    finishOperation();
+  }
+
+  private void createProject() {
+    if (!busy.compareAndSet(false, true)) return;
+    setBusyUi(true);
+    long generation = contextGeneration.get();
+    String sid = sessionId;
+    RepositoryContext context = currentRepository();
+    String chosen = projectCreationDialog.choose(this, pendingCreation != null);
+    if (chosen == null || !sameCreationContext(generation, sid, context)) {
+      finishOperation();
+      return;
+    }
+    if (pendingCreation == null) {
+      try {
+        pendingCreation = AgentClient.ProjectCreation.start(chosen);
+      } catch (IllegalArgumentException ex) {
+        appendSystem(ex.getMessage());
+        finishOperation();
+        return;
+      }
+    }
+    AgentClient.ProjectCreation attempt = pendingCreation;
+    CompletableFuture.supplyAsync(() -> {
+      try {
+        AgentClient.Project project = client.createProject(attempt,
+            () -> contextGeneration.get() == generation);
+        return new CreationResult(CreationState.SUCCESS, project, "");
+      } catch (AgentClient.PreflightException ex) {
+        return new CreationResult(CreationState.NO_POST, null, ex.getMessage());
+      } catch (AgentClient.ApiException ex) {
+        int code = ex.status();
+        String message = switch (code) {
+          case 400 -> "Agenten avvisade projektdefinitionen eller nyckeln (HTTP 400).";
+          case 401 -> "Agenten avvisade autentiseringen (HTTP 401).";
+          case 409 -> "Nyckeln används redan för en annan projektdefinition (HTTP 409).";
+          default -> "Agenten svarade HTTP " + code + ".";
+        };
+        return new CreationResult(code == 400 || code == 401 || code == 409
+            ? CreationState.REJECTED : CreationState.UNKNOWN, null, message);
+      } catch (Exception ignored) {
+        return new CreationResult(CreationState.UNKNOWN, null, "");
+      }
+    }).whenComplete((result, error) -> SwingUtilities.invokeLater(() -> {
+      if (disposed) return;
+      CreationResult outcome = error != null || result == null
+          ? new CreationResult(CreationState.UNKNOWN, null, "") : result;
+      boolean sameContext = sameCreationContext(generation, sid, context);
+      if (!sameContext) {
+        if (outcome.state() == CreationState.UNKNOWN || outcome.state() == CreationState.SUCCESS)
+          pendingUncertain = true;
+        createProject.setText("Återuppta projekt");
+        finishOperation();
+        return;
+      }
+      if (outcome.state() == CreationState.SUCCESS) {
+        pendingCreation = null;
+        pendingUncertain = false;
+        createProject.setText("Skapa projekt");
+        appendSystem("Lokalt JAIne-projekt skapat: " + outcome.project().name() + " [" + outcome.project().id()
+            + "]. Ingen session eller 2c8-koppling skapades.");
+      } else if (outcome.state() == CreationState.NO_POST || outcome.state() == CreationState.REJECTED) {
+        appendSystem(outcome.message());
+        if (!pendingUncertain) {
+          pendingCreation = null;
+          createProject.setText("Skapa projekt");
+        } else {
+          createProject.setText("Återuppta projekt");
+          appendSystem("Ett tidigare försöks utfall är fortfarande okänt; återuppta eller överge uttryckligen.");
+        }
+      } else {
+        pendingUncertain = true;
+        createProject.setText("Återuppta projekt");
+        appendSystem(outcome.message() + " Projektskapandets utfall är okänt. Återuppta med samma nyckel; "
+            + "stäng inte panelen innan utfallet är bekräftat.");
+      }
+      finishOperation();
+    }));
+  }
+
+  private boolean sameCreationContext(long generation, String sid, RepositoryContext context) {
+    return !disposed && generation == contextGeneration.get()
+        && java.util.Objects.equals(sid, sessionId)
+        && java.util.Objects.equals(context, currentRepository());
+  }
 
   private ProjectRead readProject(String sid) {
     try {
@@ -600,6 +744,8 @@ public final class JaineChatPanel extends JPanel {
     newSession.setEnabled(!on);
     chooseModel.setEnabled(!on);
     chooseProject.setEnabled(!on);
+    createProject.setEnabled(!on);
+    abandonProject.setEnabled(!on && pendingCreation != null);
     status.setText(on ? "agent: väntar…" : status.getText());
   }
 
