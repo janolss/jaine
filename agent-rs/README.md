@@ -229,14 +229,15 @@ via Ctrl-C eller SIGTERM avbryts pågående återstart och processen stängs kon
 `modelm8.lock.json` låser release, plattform och SHA-256 för modelM8. CI hämtar paketet
 från GitHub, kontrollerar arkivet mot den incheckade checksumman **innan** det packas upp och
 kontrollerar sedan manifestets namn, version, releasetagg och målplattform samt att STDIO-stöd
-anges före användning. Version, tagg och plattform jämförs med låsfilen. Saknade eller felaktiga
-uppgifter avbryter bygget. CI kör även
+anges före användning. Manifestets exakta JAIne-version och testrevision kontrolleras också
+enligt samma regler som vid agentstart. Version, tagg och plattform jämförs med låsfilen.
+Saknade eller felaktiga uppgifter avbryter bygget. CI kör även
 integrationstestet nedan mot paketet. Checksumman är tillitsankaret; den verifierar inte en
-signatur. För närvarande finns bara `macos-arm64` med i låsfilen och distributionsjobbet.
-Agentens och doctors manifestkontroll godtar dessutom `linux-x64` endast på Linux x86_64,
-med samma krav på namn, STDIO och exakt testad JAIne-version och revision. Det innebär
-inte att Linux-paket hämtas, byggs, integreras eller publiceras av JAIne: downloader,
-låsfil, distribution och release behöver separat Linux-stöd och verifiering.
+signatur. Det ursprungliga `macos-arm64`-låset är oförändrat och äldre låsfiler fungerar.
+`platforms.linux-x64` saknar avsiktligt konfiguration: modelM8 `v2.0.0` har inget
+publicerat Linux-paket. Linux-flödet stoppar därför före nätverksanrop och bygge.
+Linux-test använder syntetiska paket; ingen faktisk Linux-distribution eller publicering
+har verifierats. CI:s distributions- och releasejobb är fortfarande endast macOS.
 
 Lokalt kan samma paket hämtas till en ny katalog med Python 3 och `tar`:
 
@@ -245,6 +246,10 @@ python3 scripts/fetch_modelm8.py /absolute/path/to/new-modelm8-directory
 ```
 
 Kommandot skriver ut sökvägen till launchern och skriver inte över en befintlig katalog.
+För Linux välj `--target linux-x64`; standard är fortsatt `macos-arm64`. För att aktivera
+Linux måste ett faktiskt släppt paket för samma låsta version granskas och dess exakta
+`asset` och verifierade `sha256` anges i `platforms.linux-x64`. Manifest och kompatibilitet
+måste motsvara agenten; versioner eller taggar ska inte ändras utan samordnad release.
 Vid uppdatering ska version, releasetagg, filnamn och granskad SHA-256 i låsfilen ändras
 tillsammans och integrationstestet köras igen. Den låsta releasen är `v2.0.0`.
 
@@ -259,6 +264,8 @@ python3 scripts/build_distribution.py /absolute/path/to/new-jaine-directory
 Bygget hämtar och verifierar den låsta modelM8-releasen och innehåller agenten, modelM8 och dess
 Node-runtime. HTTP är fortfarande standard; se katalogens `README.md` för konfiguration av
 STDIO. Inga hemligheter eller lokala `.env`-filer kopieras med.
+På Linux x86_64 väljs `x86_64-unknown-linux-gnu` automatiskt, men bygget kräver först
+ett verifierat Linux-lås enligt ovan. Övriga plattformar avvisas; cross-compilation stöds inte.
 Den paketerade modelM8 `v2.0.0` läser inte arbetskatalogens `.env`; konfigurera
 JAIne enligt nedan så att agenten förmedlar inställningarna till processen.
 

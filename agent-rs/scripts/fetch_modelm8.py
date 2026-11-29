@@ -12,9 +12,11 @@ import tempfile
 import urllib.request
 
 LOCK_PATH = Path(__file__).resolve().parent.parent / "modelm8.lock.json"
+AGENT_MANIFEST = LOCK_PATH.parent / "Cargo.toml"
+TARGETS = ("macos-arm64", "linux-x64")
 
 
-def load_lock(path):
+def load_lock(path, target="macos-arm64"):
     with path.open(encoding="utf-8") as file:
         lock = json.load(file)
     if not isinstance(lock, dict):
@@ -22,16 +24,41 @@ def load_lock(path):
     version = lock.get("version")
     if not isinstance(version, str) or not re.fullmatch(r"\d+\.\d+\.\d+", version):
         raise ValueError("Invalid modelM8 version in lock file")
-    if (
-        lock.get("repository") != "janolss/modelM8"
-        or lock.get("target") != "macos-arm64"
-        or lock.get("releaseTag") != "v" + version
-        or lock.get("asset") != "modelm8-{}-macos-arm64.tar.gz".format(version)
-        or not isinstance(lock.get("sha256"), str)
-        or not re.fullmatch(r"[0-9a-f]{64}", lock["sha256"])
-    ):
+    if target not in TARGETS:
+        raise ValueError("Unsupported modelM8 target: {}".format(target))
+    if lock.get("repository") != "janolss/modelM8" or lock.get("releaseTag") != "v" + version:
         raise ValueError("Invalid modelM8 release metadata in lock file")
-    return lock
+    platforms = lock.get("platforms", {})
+    if not isinstance(platforms, dict) or set(platforms) - {"linux-x64"}:
+        raise ValueError("Invalid modelM8 platforms in lock file")
+    if target == "macos-arm64":
+        entry = lock
+    else:
+        entry = platforms.get(target)
+        if entry is None:
+            raise ValueError("No verified modelM8 release configured for {}".format(target))
+    if (
+        not isinstance(entry, dict)
+        or (target == "macos-arm64" and entry.get("target") != target)
+        or entry.get("asset") != "modelm8-{}-{}.tar.gz".format(version, target)
+        or not isinstance(entry.get("sha256"), str)
+        or not re.fullmatch(r"[0-9a-f]{64}", entry["sha256"])
+    ):
+        raise ValueError("Invalid modelM8 release metadata for {} in lock file".format(target))
+    return {
+        "repository": lock["repository"], "version": version,
+        "releaseTag": lock["releaseTag"], "target": target,
+        "asset": entry["asset"], "sha256": entry["sha256"],
+    }
+
+
+def agent_version():
+    text = AGENT_MANIFEST.read_text(encoding="utf-8")
+    package = re.search(r"(?ms)^\[package\]\s*\n(.*?)(?=^\[|\Z)", text)
+    versions = re.findall(r'(?m)^version\s*=\s*"([^"]+)"\s*$', package.group(1) if package else "")
+    if len(versions) != 1 or not re.fullmatch(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)", versions[0]):
+        raise ValueError("Cannot determine exact JAIne package version")
+    return versions[0]
 
 
 def validate_manifest(package, lock):
@@ -53,8 +80,28 @@ def validate_manifest(package, lock):
             raise ValueError("modelM8 manifest {} does not match {}".format(field, expected))
     mcp = manifest.get("mcp")
     transports = mcp.get("transports") if isinstance(mcp, dict) else None
-    if not isinstance(transports, list) or "stdio" not in transports:
+    if (not isinstance(transports, list) or "stdio" not in transports
+            or any(not isinstance(transport, str) for transport in transports)):
         raise ValueError("modelM8 manifest does not declare STDIO transport")
+    compatibility = manifest.get("compatibility")
+    if not isinstance(compatibility, dict):
+        raise ValueError("Invalid modelM8 manifest compatibility")
+    additional = compatibility.get("additionalJaine", [])
+    if not isinstance(additional, list):
+        raise ValueError("Invalid modelM8 manifest compatibility")
+    matched = False
+    required = "=" + agent_version()
+    for entry in [compatibility] + additional:
+        if not isinstance(entry, dict):
+            raise ValueError("Invalid modelM8 manifest compatibility")
+        constraint, revision = entry.get("jaine"), entry.get("jaineRevision")
+        if (not isinstance(constraint, str) or not re.fullmatch(
+                r"=(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)", constraint)
+                or not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{40}", revision)):
+            raise ValueError("Invalid modelM8 manifest compatibility")
+        matched |= constraint == required
+    if not matched:
+        raise ValueError("modelM8 manifest does not cover this JAIne version")
 
 
 def fetch(lock, destination):
@@ -95,9 +142,11 @@ def fetch(lock, destination):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("destination", type=Path, help="New directory for the extracted package")
+    parser.add_argument("--target", choices=TARGETS, default="macos-arm64",
+                        help="Package target (default: macos-arm64)")
     args = parser.parse_args()
     try:
-        launcher = fetch(load_lock(LOCK_PATH), args.destination)
+        launcher = fetch(load_lock(LOCK_PATH, args.target), args.destination)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         parser.exit(1, "modelM8 download failed: {}\n".format(error))
     print(launcher)
