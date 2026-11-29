@@ -6,6 +6,7 @@ mod mcp;
 mod ollama;
 mod paths;
 mod provider;
+mod session_disk;
 mod sessions;
 mod setup;
 mod tools;
@@ -190,6 +191,24 @@ async fn main() {
         eprintln!("jaine-agent: config error: {}", e);
         std::process::exit(1);
     });
+
+    match std::env::var("JAINE_PERSIST_SESSIONS").as_deref() {
+        Err(std::env::VarError::NotPresent) | Ok("false") => {}
+        Ok("true") => {
+            let data = paths::user_directories().data.unwrap_or_else(|| {
+                eprintln!("jaine-agent: session storage: OS data directory unavailable");
+                std::process::exit(1);
+            });
+            sessions::enable_persistence(&data).unwrap_or_else(|e| {
+                eprintln!("jaine-agent: session storage: {e}");
+                std::process::exit(1);
+            });
+        }
+        _ => {
+            eprintln!("jaine-agent: invalid JAINE_PERSIST_SESSIONS (expected true or false)");
+            std::process::exit(1);
+        }
+    }
 
     tracing_subscriber::fmt()
         .with_env_filter(

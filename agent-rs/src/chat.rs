@@ -380,14 +380,14 @@ pub(crate) async fn handle_chat_with_provider<P: LlmProvider>(
         "system",
         system_prompt(&req.context, &tool_schemas),
     )];
-    messages.extend(get_session_turns(session_id).into_iter().map(|turn| {
+    messages.extend(get_session_turns(session_id)?.into_iter().map(|turn| {
         let role = match turn.role {
             TurnRole::User => "user",
             TurnRole::Assistant => "assistant",
         };
         Message::new(role, turn.content)
     }));
-    append_session_turn(session_id, TurnRole::User, &req.message);
+    append_session_turn(session_id, TurnRole::User, &req.message)?;
     messages.push(Message::new("user", &req.message));
     let mut tools_used = Vec::new();
 
@@ -403,7 +403,7 @@ pub(crate) async fn handle_chat_with_provider<P: LlmProvider>(
             if reply.is_empty() {
                 return Err("Ollama returnerade tomt svar (inga tool_calls, ingen content)".into());
             }
-            append_session_turn(session_id, TurnRole::Assistant, &reply);
+            append_session_turn(session_id, TurnRole::Assistant, &reply)?;
             return Ok(ChatResponse {
                 session_id: session_id.to_string(),
                 reply,

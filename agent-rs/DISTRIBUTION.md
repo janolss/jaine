@@ -30,10 +30,12 @@ ersätter aldrig en befintlig användarfil. En oläsbar eller ogiltig fil stoppa
 Använd en betrodd arbetskatalog och skydda befintliga överordnade kataloger. Nya
 konfigurationskataloger skapas med högst `0700` och filen med högst `0600`.
 
-Agenten skapar inga användarkataloger vid vanlig start. Framtida
-användardata är avsedda för `~/Library/Application Support/JAIne/Data/`; sessioner är
-ännu bara i minnet. Inkludera aldrig en ifylld `.env` eller autentiseringsuppgifter när
-distributionen delas.
+Som standard är sessioner bara i minnet. Med uttryckligt `JAINE_PERSIST_SESSIONS=true`
+sparas de i klartext under `~/Library/Application Support/JAIne/Data/sessions/` med
+privata filbehörigheter. En enda agent får använda lagret åt gången. Stoppa agenten
+och radera katalogen för att ta bort lagrade sessioner; även säkerhetskopior kan
+innehålla texten. Se agentens README för TTL, felhantering och begränsningar.
+Inkludera aldrig en ifylld `.env` eller autentiseringsuppgifter när distributionen delas.
 
 Om `plugin/jaine.jar` finns, kontrollera först dess checksumma med
 `(cd plugin && shasum -a 256 -c jaine.jar.sha256)` och installera den manuellt i den
