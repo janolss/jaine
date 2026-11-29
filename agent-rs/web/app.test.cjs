@@ -32,9 +32,15 @@ function setup(fetch) {
       .concat(["load-artifacts", "artifacts", "more-artifacts", "view-artifact", "artifact-status", "artifact-content"])
       .concat(["load-revisions", "revisions", "more-revisions", "view-revision"])
       .concat(["load-sources", "sources", "more-sources", "view-source", "source-status", "source-content"])
+      .concat(["source-file", "import-source", "abandon-source-import", "import-status"])
       .map(id => [id, new Element()])
   );
   const window = new Element();
+  elements["source-file"].files = [];
+  Object.defineProperty(elements["source-file"], "value", {
+    get() { return ""; },
+    set(value) { if (value === "") this.files = []; },
+  });
   window.confirm = () => true;
   const context = {
     document: {
@@ -64,6 +70,7 @@ function jsonResponse(body) {
   let delivered = false;
   return {
     ok: true,
+    status: 200,
     body: {
       getReader: () => ({
         async read() {
@@ -76,6 +83,219 @@ function jsonResponse(body) {
     },
   };
 }
+
+function chooseFile(elements, bytes) {
+  const data = Uint8Array.from(bytes);
+  elements["source-file"].files = [{ size: data.length, arrayBuffer: async () => data.buffer }];
+  elements["source-file"].emit("change");
+}
+
+test("import explicitly sends exact UTF-8 bytes and verifies the returned identity", async () => {
+  const bytes = Buffer.from("\ufeffsynthetic å\0");
+  let puts = 0;
+  const { elements, requests } = await sourceFixture(({ url, options }) => {
+    if (options.method !== "PUT") return;
+    puts++;
+    assert.deepEqual(Buffer.from(options.body), bytes);
+    assert.equal(options.headers["Content-Type"], "text/plain; charset=utf-8");
+    const id = url.split("/").at(-1);
+    return jsonResponse(sourceRecord(bytes.toString("utf8"), { source_id: id }));
+  });
+  chooseFile(elements, bytes);
+  assert.equal(puts, 0);
+  await elements["import-source"].emit("click");
+  assert.equal(puts, 1);
+  assert.match(elements["import-status"].textContent, /importerades lokalt/);
+  assert.equal(requests.at(-2).url.startsWith("/v1/session/project?"), true);
+  assert.equal(requests.at(-1).options.method, "PUT");
+  assert.equal(elements.conversation.children.length, 2);
+});
+
+test("import rejects invalid and oversized files without sending", async () => {
+  for (const [bytes, error] of [[Buffer.from([0xc3, 0x28]), /giltig UTF-8/],
+    [Buffer.alloc(1024 * 1024 + 1), /större än 1 MiB/]]) {
+    const { elements, requests } = await sourceFixture(() => {});
+    chooseFile(elements, bytes);
+    await elements["import-source"].emit("click");
+    assert.match(elements["import-status"].textContent, error);
+    assert.equal(requests.some(r => r.options.method === "PUT"), false);
+  }
+});
+
+test("import accepts an empty file and rejects mismatched success data", async () => {
+  for (const mismatch of [false, true]) {
+    const { elements } = await sourceFixture(({ url, options }) => {
+      if (options.method !== "PUT") return;
+      return jsonResponse(sourceRecord("", {
+        source_id: url.split("/").at(-1),
+        sha256: mismatch ? "0".repeat(64) : createHash("sha256").update("").digest("hex"),
+      }));
+    });
+    chooseFile(elements, Buffer.alloc(0));
+    await elements["import-source"].emit("click");
+    assert.match(elements["import-status"].textContent, mismatch ? /utfall är okänt/ : /importerades lokalt/);
+  }
+});
+
+test("import accepts exactly 1 MiB and retains identity and bytes after uncertain outcomes", async () => {
+  const bytes = Buffer.alloc(1024 * 1024, 97);
+  const puts = [];
+  const { elements } = await sourceFixture(({ url, options }) => {
+    if (options.method !== "PUT") return;
+    puts.push({ url, bytes: Buffer.from(options.body) });
+    if (puts.length === 1) throw new Error("lost response");
+    return jsonResponse(sourceRecord(bytes.toString(), { source_id: url.split("/").at(-1) }));
+  });
+  chooseFile(elements, bytes);
+  await elements["import-source"].emit("click");
+  assert.match(elements["import-status"].textContent, /utfall är okänt/);
+  await elements["import-source"].emit("click");
+  assert.equal(puts.length, 2);
+  assert.equal(puts[0].url, puts[1].url);
+  assert.deepEqual(puts[0].bytes, puts[1].bytes);
+  assert.match(elements["import-status"].textContent, /importerades lokalt/);
+});
+
+test("invalid import response and context changes never claim success or retry automatically", async () => {
+  for (const change of ["invalid", "token", "repository", "session", "file"]) {
+    let resolve;
+    let putUrl;
+    const { elements, requests } = await sourceFixture(({ url, options }) => {
+      if (options.method !== "PUT") return;
+      putUrl = url;
+      return new Promise(r => { resolve = r; });
+    });
+    chooseFile(elements, Buffer.from("synthetic"));
+    const importing = elements["import-source"].emit("click");
+    while (!resolve) await new Promise(r => setImmediate(r));
+    if (change === "token" || change === "repository") elements[change].emit("input");
+    if (change === "session") elements["new-session"].emit("click");
+    if (change === "file") chooseFile(elements, Buffer.from("other"));
+    resolve(jsonResponse(sourceRecord("synthetic", {
+      source_id: change === "invalid" ? sourceId(1) : putUrl.split("/").at(-1),
+    })));
+    await importing;
+    assert.match(elements["import-status"].textContent, /utfall är okänt/);
+    assert.equal(requests.filter(r => r.options.method === "PUT").length, 1);
+    if (change !== "invalid") assert.equal(elements["import-source"].disabled, true);
+    await elements["abandon-source-import"].emit("click");
+    assert.match(elements["import-status"].textContent, /övergavs/);
+  }
+});
+
+test("import requires confirmation and a freshly verified session project", async () => {
+  let binding = sourceProject;
+  const { elements, context, requests, session } = await sourceFixture(({ url, session }) =>
+    url.startsWith("/v1/session/project?") ? jsonResponse({ sessionId: session, projectId: binding }) : undefined);
+  chooseFile(elements, Buffer.from("synthetic"));
+  context.window.confirm = () => false;
+  await elements["import-source"].emit("click");
+  assert.equal(requests.some(r => r.options.method === "PUT"), false);
+  context.window.confirm = () => true;
+  binding = sourceId(2);
+  await elements["import-source"].emit("click");
+  assert.equal(requests.some(r => r.options.method === "PUT"), false);
+  assert.match(elements["import-status"].textContent, /före överföring/);
+  assert.ok(session);
+});
+
+test("changed context during file read or project preflight never starts a PUT", async () => {
+  for (const stage of ["file", "project"]) {
+    let resolve;
+    let verifying = false;
+    const { elements, requests, session } = await sourceFixture(({ url }) => {
+      if (verifying && url.startsWith("/v1/session/project?")) return new Promise(r => { resolve = r; });
+    });
+    chooseFile(elements, Buffer.from("synthetic"));
+    if (stage === "file") {
+      elements["source-file"].files[0].arrayBuffer = () => new Promise(r => { resolve = r; });
+    } else verifying = true;
+    const importing = elements["import-source"].emit("click");
+    while (!resolve) await new Promise(r => setImmediate(r));
+    if (stage === "file") chooseFile(elements, Buffer.from("other"));
+    else elements.repository.emit("input");
+    resolve(stage === "file" ? Uint8Array.from(Buffer.from("synthetic")).buffer
+      : jsonResponse({ sessionId: session, projectId: sourceProject }));
+    await importing;
+    assert.equal(requests.some(r => r.options.method === "PUT"), false);
+  }
+});
+
+test("Copilot cannot import and a project reload invalidates an uncertain retry", async () => {
+  const { elements, requests } = await sourceFixture(({ url, options }) => {
+    if (options.method === "PUT") throw new Error("lost");
+    if (url === "/v1/copilot/sessions") return jsonResponse({
+      sessionId: sourceId(3), provider: "copilot-chat-only", model: "synthetic",
+    });
+    if (url === "/v1/copilot/sessions/clear") return jsonResponse({ cleared: true });
+  });
+  chooseFile(elements, Buffer.from("synthetic"));
+  await elements["import-source"].emit("click");
+  await elements["load-projects"].emit("click");
+  assert.equal(elements["import-source"].disabled, true);
+  await elements["import-source"].emit("click");
+  assert.equal(requests.filter(r => r.options.method === "PUT").length, 1);
+  await elements["new-copilot"].emit("click");
+  assert.equal(elements["clear-copilot"].disabled, false);
+  assert.deepEqual(JSON.parse(requests.at(-1).options.body), { repositoryId: repo, model: "synthetic", authMode: "server" });
+  assert.equal(elements["import-source"].disabled, true);
+  await elements["import-source"].emit("click");
+  assert.equal(requests.filter(r => r.options.method === "PUT").length, 1);
+  await elements["clear-copilot"].emit("click");
+  assert.equal(elements["clear-copilot"].disabled, true);
+  assert.match(elements["import-status"].textContent, /utfall är okänt/);
+  assert.match(elements.status.textContent, /avslutad/);
+  assert.deepEqual(JSON.parse(requests.at(-1).options.body), { sessionId: sourceId(3), repositoryId: repo });
+  assert.equal(requests.filter(r => r.options.method === "PUT").length, 1);
+});
+
+test("PAT Copilot keeps uncertain imported content separate from credentials and chat", async () => {
+  const { elements, requests } = await sourceFixture(({ url, options }) => {
+    if (options.method === "PUT") throw new Error("lost");
+    if (url === "/v1/copilot/sessions") return jsonResponse({
+      sessionId: sourceId(3), provider: "copilot-chat-only", model: "synthetic",
+    });
+    if (url === "/v1/copilot/sessions/clear") return jsonResponse({ cleared: true });
+  });
+  chooseFile(elements, Buffer.from("fixture-source-content"));
+  await elements["import-source"].emit("click");
+  const sourcePut = requests.find(r => r.options.method === "PUT");
+  assert.equal(sourcePut.options.headers["X-JAIne-Copilot-PAT"], undefined);
+  assert.match(elements["import-status"].textContent, /utfall är okänt/);
+  elements["copilot-auth"].value = "pat";
+  elements["copilot-pat"].value = "fixture-pat-a";
+  await elements["new-copilot"].emit("click");
+  const created = requests.at(-1);
+  assert.equal(created.options.headers["X-JAIne-Copilot-PAT"], "fixture-pat-a");
+  assert.deepEqual(JSON.parse(created.options.body), { repositoryId: repo, model: "synthetic", authMode: "pat" });
+  assert.equal(created.options.body.includes("fixture-source-content"), false);
+  assert.equal(elements["import-source"].disabled, true);
+  const count = requests.length;
+  await elements["import-source"].emit("click");
+  assert.equal(requests.length, count);
+  elements.message.value = "fixture-chat";
+  await elements["chat-form"].emit("submit");
+  const chat = requests.at(-1);
+  assert.equal(chat.options.headers["X-JAIne-Copilot-PAT"], "fixture-pat-a");
+  assert.deepEqual(JSON.parse(chat.options.body), {
+    sessionId: sourceId(3), message: "fixture-chat", context: { repositoryId: repo }, expectedProvider: "copilot-chat-only",
+  });
+  assert.equal(chat.options.body.includes("fixture-source-content"), false);
+  await elements["clear-copilot"].emit("click");
+  assert.equal(requests.at(-1).options.headers["X-JAIne-Copilot-PAT"], undefined);
+  assert.match(elements["import-status"].textContent, /utfall är okänt/);
+  assert.equal(requests.filter(r => r.options.method === "PUT").length, 1);
+});
+
+test("reloading a project clears a selected file before a new import", async () => {
+  const { elements, requests } = await sourceFixture(() => {});
+  chooseFile(elements, Buffer.from("synthetic"));
+  await elements["load-projects"].emit("click");
+  assert.equal(elements["source-file"].files.length, 0);
+  assert.equal(elements["import-source"].disabled, true);
+  await elements["import-source"].emit("click");
+  assert.equal(requests.some(r => r.options.method === "PUT"), false);
+});
 
 const sourceProject = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
 const sourceId = n => `00000000-0000-0000-0000-${n.toString(16).padStart(12, "0")}`;
@@ -167,6 +387,7 @@ test("source pagination validates cursors and stops at 5000", async () => {
 test("source reads enforce identities, digest, valid UTF-8 and exact byte limit", async () => {
   const valid = "😀".repeat(262144);
   for (const [record, accepted] of [
+    [sourceRecord("\ufeffsynthetic"), true],
     [sourceRecord(valid), true],
     [sourceRecord("\0".repeat(1024 * 1024)), true],
     [sourceRecord(valid + "x"), false],

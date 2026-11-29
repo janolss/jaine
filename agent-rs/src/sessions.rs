@@ -588,6 +588,36 @@ pub fn clear_session(id: &str) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    fn isolated_expiry_test(mode: &str) {
+        // Any update in this process can prune another test's expired record.
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "sessions::tests::isolated_expiry_child",
+                "--nocapture",
+            ])
+            .env("JAINE_TEST_SESSION_EXPIRY", mode)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "isolated session test failed:\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn isolated_expiry_child() {
+        match std::env::var("JAINE_TEST_SESSION_EXPIRY").as_deref() {
+            Ok("read-selection") => read_selection_expiry_case(),
+            Ok("project-binding") => project_binding_expiry_case(),
+            Ok("concurrent-prune") => concurrent_prune_case(),
+            Err(_) => {}
+            Ok(_) => panic!("unknown isolated session test"),
+        }
+    }
+
     #[test]
     fn copilot_config_is_process_bound_and_clear_respects_active_chat() {
         let repo = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
@@ -929,6 +959,10 @@ mod tests {
 
     #[test]
     fn read_selection_does_not_touch_or_prune() {
+        isolated_expiry_test("read-selection");
+    }
+
+    fn read_selection_expiry_case() {
         let id = "test-read-expiry";
         set_model_selection(
             id,
@@ -963,6 +997,10 @@ mod tests {
 
     #[test]
     fn project_binding_is_atomic_and_rejects_replaced_or_expired_session() {
+        isolated_expiry_test("project-binding");
+    }
+
+    fn project_binding_expiry_case() {
         let id = "test-project-concurrent";
         append_session_turn(id, TurnRole::User, "synthetic").unwrap();
         let generation = read_project(id).unwrap().unwrap().0;
@@ -1018,6 +1056,26 @@ mod tests {
             BindProject::NotFound
         );
         clear_session(id).unwrap();
+    }
+
+    #[test]
+    fn another_update_prunes_expired_sessions() {
+        isolated_expiry_test("concurrent-prune");
+    }
+
+    fn concurrent_prune_case() {
+        let id = "test-prune-by-other-session";
+        append_session_turn(id, TurnRole::User, "synthetic").unwrap();
+        {
+            let mut guard = sessions();
+            guard.map.get_mut(id).unwrap().age_at_load = SESSION_TTL + Duration::from_secs(1);
+        }
+        std::thread::spawn(|| append_session_turn("other-session", TurnRole::User, "synthetic"))
+            .join()
+            .unwrap()
+            .unwrap();
+        assert!(!sessions().map.contains_key(id));
+        clear_session("other-session").unwrap();
     }
 
     #[test]

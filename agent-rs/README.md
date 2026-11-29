@@ -67,8 +67,8 @@ läggs inte till i chatten och kan inte ändras här. Sidorna är inte
 artefakt-/revisionsval. Delad agenttoken ger inte fleranvändarisolering.
 
 Projektets befintliga källor kan uttryckligen listas, 100 ID:n per sida och
-högst 5 000 per bläddring, och en listad källa kan läsas separat. Ingen import,
-skrivning eller överföring till chatten sker. Källans projekt-ID, käll-ID,
+högst 5 000 per bläddring, och en listad källa kan läsas separat. Ingen
+överföring till chatten sker. Källans projekt-ID, käll-ID,
 UTF-8-storlek (högst 1 MiB) och SHA-256 kontrolleras innan texten visas;
 checksumma är inte autentisering. Projektkopplingen kontrolleras före varje
 hämtning men kan ändras därefter; externa ändringar upptäcks vid nästa hämtning.
@@ -77,6 +77,23 @@ repo, session, projekt eller källval. Äldre agenter utan käll-API ger fel uta
 fallback. API:ets lagringsläsning kan återhämta avbrutna lokala filer och
 källistning läser igenom alla projektets källor under lås, även utanför sidan.
 Delad agenttoken ger inte fleranvändarisolering.
+
+I en aktiv Ollama-session med läst projektkoppling kan användaren välja en lokal
+fil och uttryckligen bekräfta import. Endast giltig UTF-8 på högst 1 MiB
+godtas; även tom fil och UTF-8-BOM bevaras. Projektkopplingen läses om före
+PUT och svarets projekt-ID, nya käll-ID, innehåll och SHA-256 verifieras.
+Det är en lokal oföränderlig ögonblicksbild, inte en överföring till modell,
+chatt eller 2c8. Filnamnet skickas inte. Projektkopplingen kan ändras efter
+kontrollen; kontroll och PUT är inte atomiska.
+
+Vid avbrott, fel eller ogiltigt svar efter påbörjad PUT kan källan redan finnas.
+Återuppta uttryckligen med samma ID och byte, eller kontrollera käll-ID och
+överge försöket. Vid token-, repo-, sessions-, projekt- eller filbyte spärras
+återupptagning; övergivande raderar ingen källa och en ny import skapar ett nytt
+ID. Försök och innehåll finns endast i sidans minne och försvinner vid omladdning
+eller stängning: notera käll-ID och kontrollera lagringen först. Samma adress
+och token garanterar inte samma agent eller lagring efter omstart. Copilot-läget
+kan inte importera eller använda projektkällor.
 
 När en Copilot-chatt startas rensas projekt-, artefakt- och källvisning samt
 deras innehåll; dessa kontroller är spärrade i Copilot-sessionen. Lokalt
@@ -89,7 +106,7 @@ visas separat och återöppnar inte sessionen eller lägger till turer i chatten
 Listan är inte en ögonblicksbild, och försenade svar kastas vid byte av token
 eller repo. Delad agenttoken ger inte fleranvändarisolering.
 
-Funktionen är ännu inte full pluginparitet: källimport, interaktiv Copilot-inloggning och
+Funktionen är ännu inte full pluginparitet: interaktiv Copilot-inloggning och
 konfiguration av 2c8-nyckel saknas.
 Inga modelländringar tillåts utöver agentens befintliga verktygspolicy.
 
