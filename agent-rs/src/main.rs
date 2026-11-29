@@ -12,6 +12,7 @@ mod session_disk;
 mod sessions;
 mod setup;
 mod tools;
+mod web;
 
 #[cfg(test)]
 mod integration_tests;
@@ -736,6 +737,9 @@ fn router_with_project_data(
         project_data,
     });
     Router::new()
+        .route("/ui/", get(web::index))
+        .route("/ui/app.js", get(web::script))
+        .route("/ui/style.css", get(web::style))
         .route("/health", get(health))
         .route("/v1/capabilities", get(capabilities_handler))
         .route("/v1/providers", get(providers_handler))

@@ -13,6 +13,21 @@ stoppar starten; agenten faller inte vidare till nästa.
 
 ## Webbläsare och CORS
 
+Agenten innehåller en första chattvy på `http://127.0.0.1:8787/ui/` (använd
+det konfigurerade `PORT` om det skiljer sig). Vyn levereras av samma agentbinär
+och kräver ingen separat tjänst. Ange agenttoken och repository-UUID manuellt.
+För säkerhet avvisas sidan när agenten använder den offentliga
+utvecklingstoken `dev-change-me`; konfigurera först en unik hemlig token.
+Använd exakt `127.0.0.1`, inte ett värdnamn eller en proxyadress.
+
+Vyn sparar inte token eller konversation i webbläsarens beständiga lagring.
+Byte av token eller repo och knappen Ny session rensar visad chatt och oskickat
+utkast samt avbryter väntan på svar; en begäran som redan skickats kan ändå
+slutföras och finnas i agentens sessionshistorik. Ett nätverksfel kan innebära
+okänt utfall. Funktionen är en första chattvy, inte full pluginparitet:
+projekt, källor, modellval och konfiguration av Copilot och 2c8-nyckel saknas.
+Inga modelländringar tillåts utöver agentens befintliga verktygspolicy.
+
 Webbläsare kan som standard inte läsa agentsvar från andra origins; begäranden
 som kräver CORS-förkontroll kan inte heller skickas utan ett tillåtet origin.
 Vanliga HTTP-klienter, inklusive pluginet, påverkas inte. För en betrodd separat
@@ -29,6 +44,9 @@ Ett betrott origin får
 tillgång till samma API-behörigheter som token ger; tillåt inte en klient som
 kan köra opålitlig kod. Att agenten lyssnar på loopback är inte i sig ett skydd
 mot lokala klienter, stulen token eller DNS-omdirigering.
+Kontrollen av `Host` gäller bara webbgränssnittets resurser och är inte ett
+generellt DNS-rebinding-skydd för äldre API-klienter. Skydda därför agenttoken
+och använd inte den offentliga utvecklingstoken.
 
 ## Installations- och användarkataloger
 

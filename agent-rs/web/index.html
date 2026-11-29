@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="sv">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>JAIne</title>
+  <link rel="stylesheet" href="/ui/style.css">
+  <script src="/ui/app.js" defer></script>
+</head>
+<body>
+  <main>
+    <h1>JAIne</h1>
+    <p>En första chattvy. Ange agenttoken och repository-UUID. De sparas inte i webbläsaren.</p>
+    <label for="token">Agenttoken</label>
+    <input id="token" type="password" autocomplete="off" spellcheck="false">
+    <label for="repository">Repository-UUID</label>
+    <input id="repository" type="text" autocomplete="off" spellcheck="false">
+    <button id="new-session" type="button">Ny session</button>
+    <section id="conversation" aria-label="Konversation" aria-live="polite"></section>
+    <form id="chat-form">
+      <label for="message">Meddelande</label>
+      <textarea id="message" maxlength="8000" required></textarea>
+      <button id="send" type="submit">Skicka</button>
+    </form>
+    <p id="status" role="status"></p>
+    <p>Projekt, källor, modellval och konfiguration av Copilot och 2c8 är ännu inte tillgängliga här.</p>
+  </main>
+</body>
+</html>
