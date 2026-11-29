@@ -23,6 +23,8 @@ struct MockState {
     tools: Vec<Value>,
     write_blocked: bool,
     missing_model: bool,
+    tag_requests: usize,
+    tags_response: Option<(StatusCode, Value)>,
     sse_tools: bool,
     malformed_tool: bool,
     tool_delay_ms: u64,
@@ -32,13 +34,20 @@ struct MockState {
 
 type Shared = Arc<Mutex<MockState>>;
 
-async fn tags(State(state): State<Shared>) -> Json<Value> {
-    let state = state.lock().unwrap();
-    Json(if state.missing_model {
-        json!({"models": []})
-    } else {
-        json!({"models": [{"name": "test-model"}]})
-    })
+async fn tags(State(state): State<Shared>) -> (StatusCode, Json<Value>) {
+    let mut state = state.lock().unwrap();
+    state.tag_requests += 1;
+    if let Some((status, body)) = &state.tags_response {
+        return (*status, Json(body.clone()));
+    }
+    (
+        StatusCode::OK,
+        Json(if state.missing_model {
+            json!({"models": []})
+        } else {
+            json!({"models": [{"name": "test-model"}]})
+        }),
+    )
 }
 
 async fn chat(State(state): State<Shared>, Json(body): Json<Value>) -> (StatusCode, Json<Value>) {
@@ -180,6 +189,119 @@ fn test_config(url: &str, mcp_timeout_ms: u64, use_llm: bool, max_tool_rounds: u
         max_tool_rounds,
         source_grounded: false,
     }
+}
+
+#[tokio::test]
+async fn provider_overview_requires_auth_and_reports_model_presence() {
+    let state = Arc::new(Mutex::new(MockState::default()));
+    let (_mock, agent) = setup(state.clone(), 6).await;
+    let client = reqwest::Client::new();
+    let url = format!("{}/v1/providers", agent.url);
+    for token in [None, Some("wrong")] {
+        let mut request = client.get(&url);
+        if let Some(token) = token {
+            request = request.bearer_auth(token);
+        }
+        let response = request.send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    }
+    assert_eq!(state.lock().unwrap().tag_requests, 0);
+
+    for (missing, present, models) in [
+        (false, true, json!(["test-model"])),
+        (true, false, json!([])),
+    ] {
+        state.lock().unwrap().missing_model = missing;
+        let response = client
+            .get(&url)
+            .bearer_auth("test-token")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(
+            body,
+            json!({"providers": [{
+                "id": "ollama", "enabled": true, "configuredModel": "test-model",
+                "status": "reachable", "models": models, "configuredModelPresent": present
+            }]})
+        );
+    }
+    assert_eq!(state.lock().unwrap().tag_requests, 2);
+}
+
+#[tokio::test]
+async fn provider_overview_handles_disabled_and_failed_checks_without_leaking_details() {
+    let state = Arc::new(Mutex::new(MockState::default()));
+    let (_mock, agent) = setup_with_llm(state.clone(), 6, false).await;
+    let client = reqwest::Client::new();
+    let response: Value = client
+        .get(format!("{}/v1/providers", agent.url))
+        .bearer_auth("test-token")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        response,
+        json!({"providers": [{
+            "id": "ollama", "enabled": false, "configuredModel": "test-model",
+            "status": "not_checked", "models": null, "configuredModelPresent": null
+        }]})
+    );
+    assert_eq!(state.lock().unwrap().tag_requests, 0);
+
+    let (_mock, agent) = setup(state.clone(), 6).await;
+    for (status, body) in [
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!({"error": "secret-from-server"}),
+        ),
+        (StatusCode::OK, json!({"unexpected": "secret-from-server"})),
+        (StatusCode::OK, json!({"models": [{}]})),
+        (StatusCode::OK, json!({"models": [{"name": ""}]})),
+    ] {
+        state.lock().unwrap().tags_response = Some((status, body));
+        let response: Value = client
+            .get(format!("{}/v1/providers", agent.url))
+            .bearer_auth("test-token")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            response,
+            json!({"providers": [{
+                "id": "ollama", "enabled": true, "configuredModel": "test-model",
+                "status": "unavailable", "models": null, "configuredModelPresent": null
+            }]})
+        );
+    }
+    assert_eq!(state.lock().unwrap().tag_requests, 4);
+
+    let unreachable = serve(Router::new()).await;
+    let url = unreachable.url.replace("http://", "http://user:secret@");
+    drop(unreachable);
+    let agent = serve(crate::router(test_config(&url, 5000, true, 6))).await;
+    let response: Value = client
+        .get(format!("{}/v1/providers", agent.url))
+        .bearer_auth("test-token")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(response["providers"][0]["status"], "unavailable");
+    assert!(!response.to_string().contains("secret"));
+    assert!(!response.to_string().contains("user"));
 }
 
 #[tokio::test]
