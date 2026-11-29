@@ -14,6 +14,13 @@ import java.net.http.HttpResponse;
 import java.net.http.HttpTimeoutException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.nio.channels.FileChannel;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.CodingErrorAction;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.time.Duration;
@@ -24,6 +31,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.Flow;
@@ -55,6 +63,17 @@ public final class AgentClient {
   public record SourcePage(List<SourceSummary> sources, String nextCursor) {}
   public record Source(String projectId, String sourceId, String sha256, String text) {
     @Override public String toString() { return "Source[redacted]"; }
+  }
+  record SourceImportAttempt(AgentTarget target, String projectId, String sourceId, String text) {
+    @Override public String toString() { return "SourceImportAttempt[redacted]"; }
+
+    static SourceImportAttempt create(AgentTarget target, String projectId, String text) {
+      if (target == null || !canonicalUuid(projectId) || text == null
+          || !StandardCharsets.UTF_8.newEncoder().canEncode(text)
+          || text.getBytes(StandardCharsets.UTF_8).length > MAX_SOURCE_BYTES)
+        throw new IllegalArgumentException("Ogiltig källtext eller projektkoppling");
+      return new SourceImportAttempt(target, projectId, UUID.randomUUID().toString(), text);
+    }
   }
   public record HistoryTurn(String role, String content) {
     @Override public String toString() { return "HistoryTurn[redacted]"; }
@@ -88,7 +107,8 @@ public final class AgentClient {
   }
 
   private final HttpClient http =
-      HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).build();
+      HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10))
+          .followRedirects(HttpClient.Redirect.NEVER).build();
   private final Duration artifactTimeout;
 
   public AgentClient() { this(Duration.ofSeconds(20)); }
@@ -179,7 +199,7 @@ public final class AgentClient {
 
   private static final int MAX_ARTIFACT_RESPONSE = 128 * 1024;
   private static final int MAX_SOURCE_PAGE_RESPONSE = 16 * 1024;
-  private static final int MAX_SOURCE_BYTES = 1024 * 1024;
+  static final int MAX_SOURCE_BYTES = 1024 * 1024;
   private static final int MAX_SOURCE_RESPONSE = MAX_SOURCE_BYTES * 6 + 1024;
   private static final int MAX_LEGACY_ARTIFACTS = 512;
   private static final int ARTIFACT_PAGE_SIZE = 50;
@@ -188,6 +208,12 @@ public final class AgentClient {
 
   private static final class ArtifactResponseTooLargeException extends IOException {}
   private static final class InvalidArtifactResponseException extends IOException {}
+  static final class SourceFileException extends IOException {
+    SourceFileException(String message) { super(message); }
+  }
+  static final class SourceImportPreflightException extends IOException {
+    SourceImportPreflightException() { super("Importen stoppades före överföring"); }
+  }
   static final class SourceResponseTooLargeException extends IOException {
     SourceResponseTooLargeException() { super("Källsvaret är för stort"); }
   }
@@ -284,6 +310,43 @@ public final class AgentClient {
       // Do not expose untrusted response bodies.
     }
     throw new IOException("Ogiltigt källsvar");
+  }
+
+  static String readLocalSource(Path path) throws IOException {
+    try {
+      BasicFileAttributes attributes =
+          Files.readAttributes(path, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+      if (!attributes.isRegularFile()) throw new SourceFileException("Välj en vanlig lokal fil.");
+      if (attributes.size() > MAX_SOURCE_BYTES) throw new SourceFileException("Källfilen är större än 1 MiB.");
+      try (FileChannel channel = FileChannel.open(path, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS)) {
+        long length = channel.size();
+        if (length != attributes.size() || length > MAX_SOURCE_BYTES)
+          throw new SourceFileException("Källfilen ändrades eller är större än 1 MiB.");
+        ByteBuffer bytes = ByteBuffer.allocate((int) length);
+        while (bytes.hasRemaining()) {
+          if (channel.read(bytes) < 0) throw new SourceFileException("Källfilen ändrades under läsning.");
+        }
+        BasicFileAttributes after =
+            Files.readAttributes(path, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+        if (channel.size() != length || !after.isRegularFile() || after.size() != length
+            || !Objects.equals(attributes.fileKey(), after.fileKey())
+            || !attributes.lastModifiedTime().equals(after.lastModifiedTime()))
+          throw new SourceFileException("Källfilen ändrades under läsning.");
+        bytes.flip();
+        try {
+          return StandardCharsets.UTF_8.newDecoder()
+              .onMalformedInput(CodingErrorAction.REPORT)
+              .onUnmappableCharacter(CodingErrorAction.REPORT)
+              .decode(bytes).toString();
+        } catch (CharacterCodingException ex) {
+          throw new SourceFileException("Källfilen är inte giltig UTF-8.");
+        }
+      }
+    } catch (SourceFileException ex) {
+      throw ex;
+    } catch (IOException | SecurityException ex) {
+      throw new SourceFileException("Källfilen kunde inte läsas.");
+    }
   }
 
   SessionPage repositorySessions(AgentTarget target, String repositoryId, String after)
@@ -484,6 +547,10 @@ public final class AgentClient {
       throw new IllegalArgumentException("Ogiltigt projekt eller käll-ID");
     Map<?, ?> response = sourceRequest(target,
         "/v1/projects/" + projectId + "/sources/" + sourceId, MAX_SOURCE_RESPONSE);
+    return parseSource(response, projectId, sourceId);
+  }
+
+  private Source parseSource(Map<?, ?> response, String projectId, String sourceId) throws IOException {
     if (response.size() != 5 || !(response.get("version") instanceof Integer version) || version != 1
         || !projectId.equals(response.get("project_id")) || !sourceId.equals(response.get("source_id"))
         || !(response.get("sha256") instanceof String sha256) || !sha256.matches("[0-9a-f]{64}")
@@ -500,6 +567,52 @@ public final class AgentClient {
       throw new IOException("Ogiltig källpost");
     }
     return new Source(projectId, sourceId, sha256, text);
+  }
+
+  Source putSource(SourceImportAttempt attempt, BooleanSupplier currentContext)
+      throws IOException, InterruptedException {
+    if (attempt == null || currentContext == null
+        || !canonicalUuid(attempt.projectId()) || !canonicalUuid(attempt.sourceId())
+        || !StandardCharsets.UTF_8.newEncoder().canEncode(attempt.text()))
+      throw new IllegalArgumentException("Ogiltigt källimportförsök");
+    byte[] utf8 = attempt.text().getBytes(StandardCharsets.UTF_8);
+    if (utf8.length > MAX_SOURCE_BYTES) throw new IllegalArgumentException("Källfilen är större än 1 MiB.");
+    if (!attempt.target().isCurrent() || !currentContext.getAsBoolean())
+      throw new SourceImportPreflightException();
+    HttpRequest request = HttpRequest.newBuilder(URI.create(attempt.target().baseUrl()
+        + "/v1/projects/" + attempt.projectId() + "/sources/" + attempt.sourceId()))
+        .timeout(artifactTimeout)
+        .header("Authorization", "Bearer " + attempt.target().token())
+        .header("Cache-Control", "no-store")
+        .header("Content-Type", "text/plain; charset=utf-8")
+        .PUT(HttpRequest.BodyPublishers.ofByteArray(utf8)).build();
+    if (!attempt.target().isCurrent() || !currentContext.getAsBoolean())
+      throw new SourceImportPreflightException();
+    HttpResponse<byte[]> response;
+    try {
+      response = http.send(request, info -> info.statusCode() == 200
+          ? new LimitedBody(MAX_SOURCE_RESPONSE, new SourceResponseTooLargeException())
+          : new StatusOnlyBody());
+    } catch (IOException ex) {
+      for (Throwable cause = ex; cause != null; cause = cause.getCause()) {
+        if (cause instanceof SourceResponseTooLargeException) throw new SourceResponseTooLargeException();
+      }
+      if (ex instanceof HttpTimeoutException) throw new HttpTimeoutException("Agentens tidsgräns överskreds");
+      throw new ArtifactTransportException();
+    }
+    if (response.statusCode() != 200) throw new ApiException(response.statusCode());
+    final Map<?, ?> body;
+    try {
+      String json = StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(response.body())).toString();
+      Object value = JSON.readValue(json, Object.class);
+      if (value instanceof Map<?, ?> map) body = map;
+      else throw new IOException("Ogiltigt källsvar");
+    } catch (IOException ignored) {
+      throw new IOException("Ogiltigt källsvar");
+    }
+    Source source = parseSource(body, attempt.projectId(), attempt.sourceId());
+    if (!attempt.text().equals(source.text())) throw new IOException("Ogiltigt källsvar");
+    return source;
   }
 
   public List<Project> projects() throws IOException, InterruptedException {
