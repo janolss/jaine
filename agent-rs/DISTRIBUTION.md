@@ -13,24 +13,24 @@ spårbarhetsinformation och jämförs inte med agentens revision.
 - `modelm8/bin/modelm8` — startkommando för modelM8
 - `modelm8.lock.json` — modelM8-release och verifierad arkivchecksumma
 
-HTTP är fortsatt standard. För att använda den medföljande modelM8-processen, ange
-`MODELM8_TRANSPORT=bundled`. Agenten hittar launchern relativt sin egen körbara fil;
-`MODELM8_COMMAND` används inte i detta läge. Ange även `TWO_C8_BASE_URL`, `TWO_C8_API_KEY` och en
-egen `AGENT_TOKEN`. Se `bin/.env.example`; redan satta miljövariabler har företräde. Agenten
+Kör `bin/jaine-agent setup` i en betrodd terminal för att skapa användarkonfigurationen.
+Välj medföljande modelM8, ange 2c8-backendens URL och API-nyckel (inmatningen döljs),
+och välj Ollama-modell. Flödet genererar `AGENT_TOKEN`; ange samma token i klienten/pluginet
+genom att läsa den privata konfigurationsfilen. Ollama och modellen installeras separat.
+För en befintlig modelM8-server kan HTTP väljas i stället. Setup verifierar inte anslutningen.
+
+För manuell konfiguration är HTTP fortsatt standard. `MODELM8_TRANSPORT=bundled` väljer
+den medföljande processen, och `TWO_C8_BASE_URL`, `TWO_C8_API_KEY` och `AGENT_TOKEN`
+behöver anges. Agenten hittar launchern relativt sin egen körbara fil;
+`MODELM8_COMMAND` används inte i detta läge. Se `bin/.env.example`. Agenten
 läser endast den första `.env` som finns: i arbetskatalogen, bredvid agentens körbara fil
 eller sist i `~/Library/Application Support/JAIne/Config/.env`. Filerna slås inte ihop.
-En oläsbar eller ogiltig fil stoppar starten. Använd en betrodd arbetskatalog.
+Miljövariabler har företräde. Setup varnar om en fil med högre prioritet finns, men
+ersätter aldrig en befintlig användarfil. En oläsbar eller ogiltig fil stoppar starten.
+Använd en betrodd arbetskatalog och skydda befintliga överordnade kataloger. Nya
+konfigurationskataloger skapas med högst `0700` och filen med högst `0600`.
 
-För användarkonfiguration utanför distributionen kan filen skapas på macOS:
-
-```bash
-mkdir -p "$HOME/Library/Application Support/JAIne/Config"
-umask 077
-cp -n bin/.env.example "$HOME/Library/Application Support/JAIne/Config/.env"
-```
-
-Redigera sedan filen. En befintlig `.env` i arbetskatalogen eller bredvid binären har
-fortfarande företräde. Agenten skapar inga användarkataloger automatiskt. Framtida
+Agenten skapar inga användarkataloger vid vanlig start. Framtida
 användardata är avsedda för `~/Library/Application Support/JAIne/Data/`; sessioner är
 ännu bara i minnet. Inkludera aldrig en ifylld `.env` eller autentiseringsuppgifter när
 distributionen delas.
