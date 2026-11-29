@@ -3004,6 +3004,177 @@ async fn project_api_serializes_parallel_creates_and_gets() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn project_pages_are_bounded_authenticated_and_validate_cursors() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::{fs, path::PathBuf};
+    use uuid::Uuid;
+
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join(format!("project-page-{}", Uuid::new_v4()));
+    fs::create_dir_all(&root).unwrap();
+    let data = root.join("Data");
+    let config = test_config("http://127.0.0.1:1", 5000, false, 1);
+    let agent = serve(crate::router_with_project_data(config, Some(data.clone()))).await;
+    let client = reqwest::Client::new();
+    let pages = format!("{}/v1/project-pages", agent.url);
+    assert_eq!(
+        client.get(&pages).send().await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert!(!data.exists());
+    for query in [
+        "limit=0",
+        "limit=101",
+        "limit=1&limit=2",
+        "after=INVALID",
+        "extra=1",
+    ] {
+        assert_eq!(
+            client
+                .get(format!("{pages}?{query}"))
+                .bearer_auth("test-token")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    let empty = client
+        .get(&pages)
+        .bearer_auth("test-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(empty.headers()[header::CACHE_CONTROL], "no-store");
+    assert_eq!(
+        empty.json::<Value>().await.unwrap(),
+        json!({"projects": [], "nextCursor": null})
+    );
+
+    let mut ids = Vec::new();
+    for name in ["First", "Second", "Third"] {
+        let project: Value = client
+            .post(format!("{}/v1/projects", agent.url))
+            .bearer_auth("test-token")
+            .header("idempotency-key", format!("create-{name}"))
+            .json(&json!({"name": name}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        ids.push(project["id"].as_str().unwrap().to_string());
+    }
+    ids.sort();
+    let first: Value = client
+        .get(format!("{pages}?limit=2"))
+        .bearer_auth("test-token")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(first["projects"].as_array().unwrap().len(), 2);
+    assert_eq!(first["projects"][0]["id"], ids[0]);
+    assert_eq!(first["projects"][1]["id"], ids[1]);
+    assert!(first["projects"][0].get("idempotency_key").is_none());
+    assert_eq!(first["nextCursor"], ids[1]);
+    let last: Value = client
+        .get(format!("{pages}?limit=2&after={}", ids[1]))
+        .bearer_auth("test-token")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(last["projects"].as_array().unwrap().len(), 1);
+    assert_eq!(last["projects"][0]["id"], ids[2]);
+    assert!(last["nextCursor"].is_null());
+
+    let maximum: Value = client
+        .get(format!("{pages}?limit=100"))
+        .bearer_auth("test-token")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(maximum["projects"].as_array().unwrap().len(), 3);
+    assert!(maximum["nextCursor"].is_null());
+
+    fs::write(data.join("projects/unexpected"), b"invalid").unwrap();
+    assert_eq!(
+        client
+            .get(format!("{pages}?after={}", ids[2]))
+            .bearer_auth("test-token")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    fs::remove_file(data.join("projects/unexpected")).unwrap();
+    let corrupt_path = data.join("projects").join(format!("{}.json", ids[2]));
+    let original = fs::read(&corrupt_path).unwrap();
+    fs::write(&corrupt_path, b"invalid").unwrap();
+    assert_eq!(
+        client
+            .get(format!("{pages}?after={}", ids[1]))
+            .bearer_auth("test-token")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    fs::write(corrupt_path, original).unwrap();
+
+    for number in 0..101 {
+        let id = Uuid::from_u128(number + 1).to_string();
+        let path = data.join("projects").join(format!("{id}.json"));
+        let record = json!({
+            "version": 1,
+            "id": id,
+            "definition": {"name": "Synthetic", "description": ""}
+        });
+        fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let first: Value = client
+        .get(format!("{pages}?limit=100"))
+        .bearer_auth("test-token")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(first["projects"].as_array().unwrap().len(), 100);
+    let cursor = first["nextCursor"].as_str().unwrap();
+    assert_eq!(cursor, first["projects"][99]["id"].as_str().unwrap());
+    let second: Value = client
+        .get(format!("{pages}?limit=100&after={cursor}"))
+        .bearer_auth("test-token")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(second["projects"].as_array().unwrap().len(), 4);
+    assert!(second["nextCursor"].is_null());
+    drop(agent);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn projects_are_authenticated_persistent_isolated_and_fail_closed() {
     use std::fs;
     use std::os::fd::AsRawFd;
