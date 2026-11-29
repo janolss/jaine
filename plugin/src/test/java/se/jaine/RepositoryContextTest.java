@@ -54,6 +54,29 @@ public final class RepositoryContextTest {
     });
   }
 
+  private static void setDraft(JaineChatPanel panel, String message) throws Exception {
+    SwingUtilities.invokeAndWait(() -> {
+      try { ((JTextField) field(panel, "input")).setText(message); }
+      catch (Exception ex) { throw new RuntimeException(ex); }
+    });
+  }
+
+  private static String draft(JaineChatPanel panel) throws Exception {
+    AtomicReference<String> text = new AtomicReference<>();
+    SwingUtilities.invokeAndWait(() -> {
+      try { text.set(((JTextField) field(panel, "input")).getText()); }
+      catch (Exception ex) { throw new RuntimeException(ex); }
+    });
+    return text.get();
+  }
+
+  private static void sendDraft(JaineChatPanel panel) throws Exception {
+    SwingUtilities.invokeAndWait(() -> {
+      try { ((JButton) field(panel, "send")).doClick(); }
+      catch (Exception ex) { throw new RuntimeException(ex); }
+    });
+  }
+
   private static void waitFor(JaineChatPanel panel, String text) throws Exception {
     for (int i = 0; i < 200; i++) {
       AtomicReference<String> history = new AtomicReference<>();
@@ -190,22 +213,29 @@ public final class RepositoryContextTest {
       check(followup != null && followup.contains("\"sessionId\":\"session-1\""), "Sessionen återanvändes inte");
       waitUntilReady(panel);
       check(history(panel).contains("första") && history(panel).contains("följdfråga"), "Turer i samma session försvann");
+      setDraft(panel, "utkast från workspace A");
       listener.get().workspaceOpened(null);
       SwingUtilities.invokeAndWait(() -> {});
       check(!history(panel).contains("första") && !history(panel).contains("Klart"), "Workspacebytet rensade inte chatten");
+      check(draft(panel).isEmpty(), "Workspacebytet rensade inte utkastet");
+      sendDraft(panel);
+      check(requests.poll(200, TimeUnit.MILLISECONDS) == null, "Utkast skickades efter workspacebyte");
       send(panel, "nytt workspace");
       String workspace = requests.poll(5, TimeUnit.SECONDS);
       check(workspace != null && workspace.contains(A) && !workspace.contains("\"sessionId\""), "Gammal session användes efter workspacebyte");
       waitUntilReady(panel);
 
+      setDraft(panel, "utkast från repo A");
       listener.get().repositoryClosing(active.get(), null);
       SwingUtilities.invokeAndWait(() -> {});
       check(!history(panel).contains("nytt workspace"), "Stängning rensade inte chatten");
+      check(draft(panel).isEmpty(), "Stängning rensade inte utkastet");
       send(panel, "stänger");
       check(requests.poll(200, TimeUnit.MILLISECONDS) == null, "Begäran skickades medan repot stängs");
       active.set(repository(B, "Repo B"));
       listener.get().repositoryOpened(active.get(), null);
       SwingUtilities.invokeAndWait(() -> {});
+      check(draft(panel).isEmpty(), "Repoöppning rensade inte utkastet");
       check(((JLabel) field(panel, "contextLabel")).getText().contains(B), "Headern visar inte aktivt repo");
       send(panel, "andra");
       String second = requests.poll(5, TimeUnit.SECONDS);
@@ -232,16 +262,24 @@ public final class RepositoryContextTest {
       check(afterSwitch != null && afterSwitch.contains(A) && !afterSwitch.contains("\"sessionId\""),
           "Gammal session återanvändes efter sent svar");
       waitUntilReady(panel);
+      setDraft(panel, "utkast i samma repo");
       SwingUtilities.invokeAndWait(() -> {
         try { ((JButton) field(panel, "newSession")).doClick(); }
         catch (Exception ex) { throw new RuntimeException(ex); }
       });
       check(!history(panel).contains("efter byte") && history(panel).contains("Ny session."), "Ny session rensade inte chatten");
+      check(draft(panel).equals("utkast i samma repo"), "Ny session ändrade utkastet utan kontextbyte");
 
       send(panel, "före tyst byte");
       check(requests.poll(5, TimeUnit.SECONDS) != null, "Begäran saknas");
       waitUntilReady(panel);
+      setDraft(panel, "gammalt utkast vid tyst byte");
       active.set(repository(B, "Repo B"));
+      sendDraft(panel);
+      check(requests.poll(200, TimeUnit.MILLISECONDS) == null, "Gammalt utkast skickades vid tyst repobyte");
+      check(draft(panel).isEmpty() && !history(panel).contains("före tyst byte"),
+          "Tyst repobyte rensade inte historik och utkast");
+      check(history(panel).contains("Meddelandet skickades inte"), "Avbruten sändning rapporterades inte");
       send(panel, "efter tyst byte");
       String silentSwitch = requests.poll(5, TimeUnit.SECONDS);
       check(silentSwitch != null && silentSwitch.contains(B) && !silentSwitch.contains("\"sessionId\""),
@@ -252,21 +290,25 @@ public final class RepositoryContextTest {
 
       CountDownLatch edtBlocked = new CountDownLatch(1);
       CountDownLatch proceed = new CountDownLatch(1);
+      setDraft(panel, "utkast före köad reset");
       SwingUtilities.invokeLater(() -> {
         edtBlocked.countDown();
         try {
           if (!proceed.await(5, TimeUnit.SECONDS)) throw new IllegalStateException("timeout");
-          ((JTextField) field(panel, "input")).setText("ny tur före köad reset");
           ((JButton) field(panel, "send")).doClick();
         } catch (Exception ex) { throw new RuntimeException(ex); }
       });
       check(edtBlocked.await(5, TimeUnit.SECONDS), "EDT blockerades inte");
       listener.get().workspaceOpened(null);
       proceed.countDown();
+      SwingUtilities.invokeAndWait(() -> {});
+      check(requests.poll(200, TimeUnit.MILLISECONDS) == null, "Köad reset skickade gammalt utkast");
+      check(draft(panel).isEmpty(), "Köad reset rensade inte utkastet");
+      send(panel, "ny tur efter köad reset");
       String queued = requests.poll(5, TimeUnit.SECONDS);
       check(queued != null && !queued.contains("\"sessionId\""), "Köad reset återanvände sessionen");
       waitUntilReady(panel);
-      check(history(panel).contains("ny tur före köad reset") && !history(panel).contains("efter tyst byte"),
+      check(history(panel).contains("ny tur efter köad reset") && !history(panel).contains("efter tyst byte"),
           "Köad reset raderade ny tur eller behöll gammal text");
 
       send(panel, "tyst race");
@@ -276,7 +318,7 @@ public final class RepositoryContextTest {
       silentRelease.countDown();
       waitFor(panel, "Svaret visas inte");
       String silentRace = history(panel);
-      check(!silentRace.contains("tyst race") && !silentRace.contains("ny tur före köad reset")
+      check(!silentRace.contains("tyst race") && !silentRace.contains("ny tur efter köad reset")
           && !silentRace.contains("SENT GAMMALT SVAR"), "Tyst byte med sent svar behöll gammal chatt");
 
       send(panel, "köat svar");

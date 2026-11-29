@@ -780,6 +780,7 @@ public final class JaineChatPanel extends JPanel {
     modelLabel.setText("Modell: ingen session");
     projectLabel.setText("Projekt: ingen session");
     history.setText("");
+    input.setText("");
     refreshContextLabel();
     appendSystem("Repo eller workspace har ändrats. Ny session.");
   }
@@ -813,7 +814,9 @@ public final class JaineChatPanel extends JPanel {
     if (!context.id().equals(sessionRepositoryId)) {
       if (sessionRepositoryId != null) {
         contextChanged();
-        generation = displayedContextGeneration;
+        appendSystem("Repo ändrades. Meddelandet skickades inte; skriv det på nytt.");
+        busy.set(false);
+        return;
       }
       sessionId = null;
       sessionRepositoryId = context.id();
