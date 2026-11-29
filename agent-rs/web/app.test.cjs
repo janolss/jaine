@@ -29,6 +29,7 @@ function setup(fetch) {
       .concat(["load-sessions", "sessions", "more-sessions", "view-history", "history-status", "history", "history-id"])
       .concat(["load-projects", "projects", "more-projects", "select-project", "current-project", "project-status"])
       .concat(["load-artifacts", "artifacts", "more-artifacts", "view-artifact", "artifact-status", "artifact-content"])
+      .concat(["load-revisions", "revisions", "more-revisions", "view-revision"])
       .map(id => [id, new Element()])
   );
   const window = new Element();
@@ -684,4 +685,243 @@ test("artifact discovery stops at 5000 entries using validated cursors", async (
   assert.match(elements["artifact-status"].textContent, /5 000/);
   await elements["more-artifacts"].emit("click");
   assert.equal(pages, 100);
+});
+
+async function revisionFixture(handler) {
+  const projectId = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+  const listed = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
+  let session;
+  const requests = [];
+  const fixture = setup(async (url, options) => {
+    requests.push({ url, options });
+    if (url === "/v1/chat") {
+      session = JSON.parse(options.body).sessionId;
+      return jsonResponse({ sessionId: session, reply: "Svar", error: null });
+    }
+    if (url.startsWith("/v1/project-pages?")) return jsonResponse({
+      projects: [{ version: 1, id: projectId, definition: { name: "Synthetic", description: "" } }],
+      nextCursor: null,
+    });
+    if (url.startsWith("/v1/session/project?")) {
+      const override = await handler({ url, options, session, projectId, listed });
+      return override ?? jsonResponse({ sessionId: session, projectId });
+    }
+    if (url.includes("/artifact-pages?")) return jsonResponse({
+      artifacts: [{ name: "state", revision: listed }, { name: "other", revision: listed }].sort((a, b) => a.name.localeCompare(b.name)),
+      next_cursor: null,
+    });
+    return handler({ url, options, session, projectId, listed });
+  });
+  const { elements } = fixture;
+  elements.message.value = "Hej";
+  await elements["chat-form"].emit("submit");
+  await elements["load-projects"].emit("click");
+  await elements["load-artifacts"].emit("click");
+  elements.artifacts.value = "state";
+  elements.artifacts.emit("change");
+  return { ...fixture, projectId, listed, requests };
+}
+
+test("revision history pages and explicitly reads a selected historical identity as text", async () => {
+  const older = "cccccccc-cccc-cccc-cccc-cccccccccccc";
+  const { elements, projectId, listed, requests } = await revisionFixture(({ url, projectId, listed }) => {
+    if (url.includes("/revisions?")) return jsonResponse({ revisions: [listed, older], next_cursor: null });
+    if (url.endsWith(`/revisions/${older}`)) return jsonResponse({
+      version: 1, project_id: projectId, name: "state", revision: older, text: "<script>old</script>",
+    });
+  });
+  await elements["load-revisions"].emit("click");
+  assert.deepEqual(elements.revisions.children.map(e => e.value), [listed, older]);
+  assert.equal(elements["more-revisions"].disabled, true);
+  elements.revisions.value = older;
+  elements.revisions.emit("change");
+  await elements["view-revision"].emit("click");
+  assert.equal(elements["artifact-content"].textContent, "<script>old</script>");
+  assert.match(elements["artifact-status"].textContent, new RegExp(older));
+  assert.equal(requests.at(-2).url.startsWith("/v1/session/project?"), true);
+  assert.equal(requests.at(-1).url, `/v1/projects/${projectId}/artifacts/state/revisions/${older}`);
+  assert.equal(requests.at(-1).options.headers.Authorization, "Bearer secret");
+  elements.artifacts.value = "other";
+  elements.artifacts.emit("change");
+  assert.equal(elements.revisions.children.length, 0);
+  assert.equal(elements["artifact-content"].textContent, "");
+  const count = requests.length;
+  await elements["view-revision"].emit("click");
+  assert.equal(requests.length, count);
+});
+
+test("revision history validates cursors, duplicates and canonical identities across pages", async () => {
+  const revision = index => `00000000-0000-0000-0000-${index.toString(16).padStart(12, "0")}`;
+  let page = 0;
+  const { elements } = await revisionFixture(({ url }) => {
+    if (!url.includes("/revisions?")) return;
+    const query = new URLSearchParams(url.split("?")[1]);
+    assert.equal(query.get("limit"), "50");
+    assert.equal(query.get("before"), page ? revision(50) : null);
+    if (page++ === 0) return jsonResponse({
+      revisions: Array.from({ length: 50 }, (_, i) => revision(i + 1)), next_cursor: revision(50),
+    });
+    return jsonResponse({ revisions: [revision(1)], next_cursor: null });
+  });
+  await elements["load-revisions"].emit("click");
+  assert.equal(elements["more-revisions"].disabled, false);
+  await elements["more-revisions"].emit("click");
+  assert.match(elements["artifact-status"].textContent, /kunde inte hämtas/i);
+  assert.equal(elements.revisions.children.length, 0);
+
+  for (const body of [
+    { revisions: [], next_cursor: null },
+    { revisions: ["BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB"], next_cursor: null },
+    { revisions: [revision(1), revision(1)], next_cursor: null },
+    { revisions: [revision(1)], next_cursor: revision(1) },
+    { revisions: [revision(1)] },
+  ]) {
+    const fixture = await revisionFixture(({ url }) => url.includes("/revisions?") ? jsonResponse(body) : undefined);
+    await fixture.elements["load-revisions"].emit("click");
+    assert.match(fixture.elements["artifact-status"].textContent, /kunde inte hämtas/i);
+    assert.equal(fixture.elements.revisions.children.length, 0);
+  }
+});
+
+test("revision history appends an older page and reads its selected revision", async () => {
+  const revision = index => `00000000-0000-0000-0000-${index.toString(16).padStart(12, "0")}`;
+  let page = 0;
+  const { elements } = await revisionFixture(({ url, projectId }) => {
+    if (url.startsWith("/v1/session/project?")) return;
+    if (url.includes("/revisions?")) {
+      const query = new URLSearchParams(url.split("?")[1]);
+      assert.equal(query.get("before"), page ? revision(50) : null);
+      if (page++ === 0) return jsonResponse({
+        revisions: Array.from({ length: 50 }, (_, i) => revision(i + 1)), next_cursor: revision(50),
+      });
+      return jsonResponse({ revisions: [revision(51)], next_cursor: null });
+    }
+    return jsonResponse({ version: 1, project_id: projectId, name: "state", revision: revision(51), text: "older" });
+  });
+  await elements["load-revisions"].emit("click");
+  await elements["more-revisions"].emit("click");
+  assert.equal(elements.revisions.children.length, 51);
+  assert.equal(elements["more-revisions"].disabled, true);
+  elements.revisions.value = revision(51);
+  await elements["view-revision"].emit("click");
+  assert.equal(elements["artifact-content"].textContent, "older");
+});
+
+test("revision history stops at 5000 entries with validated before cursors", async () => {
+  const revision = index => `00000000-0000-0000-0000-${index.toString(16).padStart(12, "0")}`;
+  let page = 0;
+  const { elements } = await revisionFixture(({ url }) => {
+    if (!url.includes("/revisions?")) return;
+    const query = new URLSearchParams(url.split("?")[1]);
+    assert.equal(query.get("before"), page ? revision(page * 50) : null);
+    const list = Array.from({ length: 50 }, (_, i) => revision(page * 50 + i + 1));
+    page++;
+    return jsonResponse({ revisions: list, next_cursor: list[49] });
+  });
+  await elements["load-revisions"].emit("click");
+  for (let i = 1; i < 100; i++) await elements["more-revisions"].emit("click");
+  assert.equal(elements.revisions.children.length, 5000);
+  assert.equal(elements["more-revisions"].disabled, true);
+  assert.match(elements["artifact-status"].textContent, /5 000/);
+  await elements["more-revisions"].emit("click");
+  assert.equal(page, 100);
+});
+
+test("revision reads reject wrong identity and changed project binding", async () => {
+  for (const mode of ["revision", "name", "project", "binding"]) {
+    let checks = 0;
+    let contentRequests = 0;
+    const { elements, listed } = await revisionFixture(({ url, session, projectId, listed }) => {
+      if (url.startsWith("/v1/session/project?")) {
+        checks++;
+        if (mode === "binding" && checks === 4) return jsonResponse({ sessionId: session, projectId: null });
+        return;
+      }
+      if (url.includes("/revisions?")) return jsonResponse({ revisions: [listed], next_cursor: null });
+      contentRequests++;
+      return jsonResponse({
+        version: 1, project_id: mode === "project" ? "wrong" : projectId,
+        name: mode === "name" ? "other" : "state",
+        revision: mode === "revision" ? "wrong" : listed, text: "private",
+      });
+    });
+    await elements["load-revisions"].emit("click");
+    elements.revisions.value = listed;
+    await elements["view-revision"].emit("click");
+    assert.equal(elements["artifact-content"].textContent, "");
+    assert.match(elements["artifact-status"].textContent, /kunde inte läsas/i);
+    assert.equal(contentRequests, mode === "binding" ? 0 : 1);
+  }
+});
+
+test("late history and revision responses cannot cross token, repo, session or selection changes", async () => {
+  for (const change of ["token", "repository", "session", "artifact", "revision"]) {
+    let resolveResponse;
+    let stage = "history";
+    const { elements, listed, requests } = await revisionFixture(({ url, projectId, listed }) => {
+      if (url.includes("/revisions?")) {
+        if (stage === "history") return new Promise(resolve => { resolveResponse = resolve; });
+        return jsonResponse({ revisions: [listed], next_cursor: null });
+      }
+      if (url.endsWith(`/revisions/${listed}`)) {
+        return new Promise(resolve => { resolveResponse = resolve; });
+      }
+    });
+
+    if (change === "revision") {
+      stage = "read";
+      await elements["load-revisions"].emit("click");
+      elements.revisions.value = listed;
+    }
+    const loading = elements[change === "revision" ? "view-revision" : "load-revisions"].emit("click");
+    while (!resolveResponse) await new Promise(resolve => setImmediate(resolve));
+    if (change === "token" || change === "repository") elements[change].emit("input");
+    if (change === "session") elements["new-session"].emit("click");
+    if (change === "artifact") {
+      elements.artifacts.value = "other";
+      elements.artifacts.emit("change");
+    }
+    if (change === "revision") elements.revisions.emit("change");
+    const count = requests.length;
+    resolveResponse(change === "revision"
+      ? jsonResponse({ version: 1, project_id: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", name: "state", revision: listed, text: "private" })
+      : jsonResponse({ revisions: [listed], next_cursor: null }));
+    await loading;
+    assert.equal(requests.length, count);
+    assert.equal(elements["artifact-content"].textContent, "");
+    if (change !== "revision") assert.equal(elements.revisions.children.length, 0);
+  }
+});
+
+test("late project verification never sends history or revision requests in a changed context", async () => {
+  for (const change of ["token", "repository", "session", "artifact", "revision"]) {
+    let suspend = false;
+    let resolveVerification;
+    const { elements, listed, projectId, requests } = await revisionFixture(({ url }) => {
+      if (url.startsWith("/v1/session/project?") && suspend) {
+        return new Promise(resolve => { resolveVerification = resolve; });
+      }
+      if (url.includes("/revisions?")) return jsonResponse({ revisions: [listed], next_cursor: null });
+    });
+    if (change === "revision") {
+      await elements["load-revisions"].emit("click");
+      elements.revisions.value = listed;
+    }
+    const sessionId = new URLSearchParams(requests.find(r => r.url.startsWith("/v1/session/project?")).url.split("?")[1]).get("sessionId");
+    suspend = true;
+    const loading = elements[change === "revision" ? "view-revision" : "load-revisions"].emit("click");
+    while (!resolveVerification) await new Promise(resolve => setImmediate(resolve));
+    if (change === "token" || change === "repository") elements[change].emit("input");
+    if (change === "session") elements["new-session"].emit("click");
+    if (change === "artifact") {
+      elements.artifacts.value = "other";
+      elements.artifacts.emit("change");
+    }
+    if (change === "revision") elements.revisions.emit("change");
+    const count = requests.length;
+    resolveVerification(jsonResponse({ sessionId, projectId }));
+    await loading;
+    assert.equal(requests.length, count);
+    assert.equal(elements["artifact-content"].textContent, "");
+  }
 });
