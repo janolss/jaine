@@ -1,0 +1,219 @@
+#!/usr/bin/env python3
+"""Exercise source-grounded review through a distribution with synthetic services."""
+
+import json
+from pathlib import Path
+import signal
+import socket
+import subprocess
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+
+REPOSITORY = "11111111-1111-4111-8111-111111111111"
+MODEL = "22222222-2222-4222-8222-222222222222"
+KEY = "synthetic-review-key"
+TOKEN = "integration-token"
+MODEL_PATH = "/api/v1/repositories/{}/models/{}".format(REPOSITORY, MODEL)
+CONFIG_PATH = "/api/v1/repositories/{}/configuration".format(REPOSITORY)
+
+
+class Fixture(BaseHTTPRequestHandler):
+    def respond(self, status, payload):
+        body = json.dumps(payload).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        self.server.requests.append(("GET", self.path, self.headers.get("x-api-key")))
+        if self.path == "/api/tags":
+            return self.respond(200, {"models": [{"name": "synthetic-model"}]})
+        if self.headers.get("x-api-key") != KEY:
+            return self.respond(403, {"error": "invalid synthetic key"})
+        if self.path == MODEL_PATH + "?projection=ALL":
+            return self.respond(200, {
+                "uuid": MODEL, "modelType": "process",
+                "titles": {"lang": {"title": "Order"}},
+            })
+        if self.path == MODEL_PATH + "/layers":
+            return self.respond(200, [])
+        if self.path == CONFIG_PATH:
+            return self.respond(200, {})
+        if self.path == MODEL_PATH + "/canvas":
+            self.server.canvas_count += 1
+            if self.server.fail_canvas == self.server.canvas_count:
+                return self.respond(503, {"error": "synthetic canvas unavailable"})
+            return self.respond(200, {
+                "vertices": [{
+                    "uuid": "activity-vertex", "objectType": "activity",
+                    "x": 200, "y": 120, "width": 75, "height": 50,
+                    "labels": {"lang": {"title": "Registrera order"}},
+                }],
+                "edges": [],
+            })
+        self.server.unexpected.append(("GET", self.path))
+        return self.respond(404, {"error": "unexpected path"})
+
+    def do_POST(self):
+        if self.path != "/api/chat":
+            self.server.unexpected.append(("POST", self.path))
+            return self.respond(403, {"error": "write forbidden"})
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        self.server.planner_requests.append(body)
+        return self.respond(200, {"message": {
+            "role": "assistant", "content": "",
+            "tool_calls": [{"function": {"name": "source_review", "arguments": {"query": ""}}}],
+        }})
+
+    def do_PUT(self):
+        self.server.unexpected.append(("PUT", self.path))
+        self.respond(403, {"error": "write forbidden"})
+
+    def do_DELETE(self):
+        self.server.unexpected.append(("DELETE", self.path))
+        self.respond(403, {"error": "write forbidden"})
+
+    def do_PATCH(self):
+        self.server.unexpected.append(("PATCH", self.path))
+        self.respond(403, {"error": "write forbidden"})
+
+    def send_error(self, code, message=None, explain=None):
+        self.server.unexpected.append((self.command, self.path))
+        super().send_error(code, message, explain)
+
+    def log_message(self, format, *args):
+        pass
+
+
+def request(url, body=None):
+    headers = {"Authorization": "Bearer " + TOKEN}
+    if body is not None:
+        headers["Content-Type"] = "application/json"
+        body = json.dumps(body).encode()
+    req = urllib.request.Request(url, data=body, headers=headers)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        response = opener.open(req, timeout=15)
+    except urllib.error.HTTPError as error:
+        response = error
+    with response:
+        return response.status, json.load(response)
+
+
+def verify(distribution):
+    distribution = Path(distribution).resolve(strict=True)
+    agent = distribution / "bin" / "jaine-agent"
+    modelm8 = distribution / "modelm8" / "bin" / "modelm8"
+    fixture = ThreadingHTTPServer(("127.0.0.1", 0), Fixture)
+    fixture.requests, fixture.planner_requests, fixture.unexpected = [], [], []
+    fixture.canvas_count, fixture.fail_canvas = 0, None
+    thread = threading.Thread(target=fixture.serve_forever)
+    thread.start()
+    try:
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        base = "http://127.0.0.1:{}".format(port)
+        fixture_url = "http://127.0.0.1:{}".format(fixture.server_port)
+        env = {
+            "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
+            "PORT": str(port), "AGENT_TOKEN": TOKEN,
+            "MODELM8_TRANSPORT": "bundled", "MODELM8_TIMEOUT_MS": "10000",
+            "TWO_C8_BASE_URL": fixture_url, "TWO_C8_API_KEY": KEY,
+            "TWO_C8_ALLOW_WRITES": "false", "TWO_C8_ALLOW_DELETES": "false",
+            "OLLAMA_BASE_URL": fixture_url, "OLLAMA_MODEL": "synthetic-model",
+            "USE_LLM": "true", "SOURCE_GROUNDED": "true",
+        }
+        with tempfile.TemporaryDirectory(prefix="jaine-review-test-") as cwd, \
+                tempfile.TemporaryFile(mode="w+") as log:
+            env["HOME"] = cwd
+            env["XDG_CONFIG_HOME"] = cwd
+            env["XDG_DATA_HOME"] = cwd
+            process = subprocess.Popen([str(agent)], cwd=cwd, env=env, stdout=log, stderr=log)
+            try:
+                deadline = time.monotonic() + 30
+                while True:
+                    if process.poll() is not None:
+                        raise RuntimeError("Bundled agent exited before becoming ready")
+                    try:
+                        _, health = request(base + "/health")
+                        break
+                    except urllib.error.URLError:
+                        if time.monotonic() >= deadline:
+                            raise RuntimeError("Bundled agent did not become ready")
+                        time.sleep(0.1)
+                assert health["modelm8ProcessConnected"]
+                assert health["modelm8"] == "stdio: {}".format(modelm8)
+                body = {
+                    "sessionId": "synthetic-review",
+                    "message": "Granska den här modellen",
+                    "context": {"repositoryId": REPOSITORY, "modelId": MODEL},
+                }
+                status, result = request(base + "/v1/chat", body)
+                assert status == 200 and result["error"] is None, (status, result)
+                assert result["toolsUsed"] == ["describe_process", "review_process_model"], result
+                reply = result["reply"]
+                for evidence in (
+                    "activity-missing-input-bo", "activity-missing-output-bo",
+                    "activity-missing-performer", "error/methodology", "warning/methodology",
+                    "Registrera order", "activity-vertex", "Fynd: 2 fel, 1 varningar",
+                    REPOSITORY, MODEL,
+                ):
+                    assert evidence in reply, (evidence, result)
+                assert fixture.canvas_count == 2, fixture.requests
+                fixture.fail_canvas = fixture.canvas_count + 2
+                status, result = request(base + "/v1/chat", body)
+                assert status == 503 and result["reply"] == "", (status, result)
+                assert "/canvas failed with 503" in result["error"], result
+                assert KEY not in result["error"], result
+                assert fixture.canvas_count == 4, fixture.requests
+                fixture.fail_canvas = None
+                status, result = request(base + "/v1/chat", body)
+                assert status == 200 and "activity-missing-input-bo" in result["reply"], result
+                assert result["toolsUsed"] == ["describe_process", "review_process_model"], result
+                assert process.poll() is None
+                assert len(fixture.planner_requests) == 3
+                for plan in fixture.planner_requests:
+                    assert plan["model"] == "synthetic-model" and plan["stream"] is False
+                    assert any(tool["function"]["name"] == "source_review" for tool in plan["tools"])
+                assert not fixture.unexpected, fixture.unexpected
+                allowed = {MODEL_PATH + "?projection=ALL", MODEL_PATH + "/canvas",
+                           MODEL_PATH + "/layers", CONFIG_PATH}
+                backend_requests = [r for r in fixture.requests if r[1] != "/api/tags"]
+                assert backend_requests and all(
+                    method == "GET" and path in allowed and key == KEY
+                    for method, path, key in backend_requests
+                ), backend_requests
+                process.send_signal(signal.SIGTERM)
+                assert process.wait(timeout=10) == 0
+            except Exception:
+                log.seek(0)
+                print(log.read()[-12000:])
+                raise
+            finally:
+                if process.poll() is None:
+                    process.terminate()
+                    try:
+                        process.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.wait()
+    finally:
+        fixture.shutdown()
+        thread.join()
+        fixture.server_close()
+
+
+if __name__ == "__main__":
+    import argparse
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("distribution", type=Path)
+    verify(parser.parse_args().distribution)
+    print("Synthetic source-grounded packaged review passed")
