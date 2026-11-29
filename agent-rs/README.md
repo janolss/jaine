@@ -152,7 +152,7 @@ Setup varnar om en befintlig fil har högre prioritet. Miljövariabler har ocks�
 företräde och filer slås inte ihop. Om fel konfiguration används, kontrollera dessa
 platser och startens arbetskatalog; setup skriver inte över eller migrerar dem.
 
-## Offline-diagnostik
+## Diagnostik
 
 Kör `bin/jaine-agent doctor` i samma arbetskatalog och miljö som vid start. Kommandot
 läser konfigurationen med samma fil- och miljöprioritet som agenten, men ändrar inga
@@ -174,6 +174,17 @@ Ollama-modell, faktisk körbarhet, innehållsintegritet och modelM8:s kunskapspa
 verifieras inte. Extern STDIO-launchers egen konfiguration och beroenden granskas
 inte. Backend-kontrollerna för paketläget avser bara miljön agenten skickar vidare,
 inte eventuella separata `.env`-filer som en launcher själv läser.
+
+Med det uttryckliga valet `bin/jaine-agent doctor --ollama` görs dessutom en
+HTTP(S)-förfrågan till konfigurerade Ollamas `/api/tags`, endast om alla lokala
+kontroller lyckats och LLM är aktiverat. Med `USE_LLM=false` hoppas förfrågan över.
+Timeout är lägsta av `OLLAMA_TIMEOUT_MS` och fem sekunder; värdet måste vara större
+än noll. Proxy och omdirigeringar används inte. Svaret måste vara en giltig modellista
+som innehåller `OLLAMA_MODEL` med exakt namn. Otillgänglig server, timeout, ogiltigt
+svar och saknad modell ger `FAIL`, utan att skriva URL, modellnamn, svar eller
+felinformation som kan innehålla hemligheter. URL med inloggningsuppgifter, query
+eller fragment avvisas innan anslutning. Kontrollen testar inte modellkörning eller
+autentisering och startar eller kontaktar inte MCP, modelM8 eller 2c8.
 
 En äldre `.env` i en katalog med högre prioritet fortsätter att användas även om
 användarkonfigurationen finns. Se till att startens arbetskatalog är betrodd eftersom dess

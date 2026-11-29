@@ -72,3 +72,10 @@ inloggningsuppgifter, query eller fragment och är striktare än vanlig start.
 Separata STDIO-launchers konfiguration och beroenden granskas inte.
 Doctor validerar även `JAINE_PERSIST_SESSIONS`, men öppnar eller ändrar inte lagret
 och kontrollerar inte dess behörigheter. Vid aktiverad lagring visas en varning.
+
+`bin/jaine-agent doctor --ollama` är ett separat, uttryckligt tillval som kontaktar
+konfigurerade Ollamas `/api/tags` och kontrollerar exakt modellnamn, men bara om
+lokal konfiguration är godkänd och `USE_LLM` inte är false. Timeout begränsas till
+fem sekunder eller ett lägre positivt `OLLAMA_TIMEOUT_MS`. Proxy och omdirigeringar
+används inte. Ingen modell körs och MCP/modelM8/2c8 kontaktas inte. Fel skrivs utan
+konfigurationsvärden, svar eller hemligheter.

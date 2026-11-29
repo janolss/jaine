@@ -1,4 +1,7 @@
 use std::path::Path;
+use std::time::Duration;
+
+const OLLAMA_DIAGNOSTIC_TIMEOUT: Duration = Duration::from_secs(5);
 
 struct Report {
     ok: bool,
@@ -86,7 +89,7 @@ fn inspect_config_file(report: &Report, executable: &Path) {
     report.warn("no .env found; environment variables and defaults are used");
 }
 
-pub fn run() -> bool {
+pub async fn run(check_ollama: bool) -> bool {
     let mut report = Report { ok: true };
     let executable = match std::env::current_exe() {
         Ok(path) => path,
@@ -151,6 +154,13 @@ pub fn run() -> bool {
             "Ollama URL and model are configured",
             "check OLLAMA_BASE_URL and OLLAMA_MODEL; URL must be HTTP(S) without credentials, query or fragment",
         );
+        if check_ollama {
+            report.check(
+                config.ollama_timeout_ms > 0,
+                "Ollama timeout is configured",
+                "OLLAMA_TIMEOUT_MS must be greater than zero for diagnostics",
+            );
+        }
     } else {
         println!("OK LLM disabled; Ollama settings not checked");
     }
@@ -205,6 +215,47 @@ pub fn run() -> bool {
             }
         }
     }
-    println!("INFO offline checks only; no service, authentication or runtime was tested");
+    if !check_ollama {
+        println!("INFO offline checks only; no service, authentication or runtime was tested");
+    } else if !config.use_llm {
+        println!("INFO USE_LLM=false; Ollama connectivity check skipped");
+    } else if !report.ok {
+        println!("INFO Ollama connectivity check skipped due to local configuration failure");
+    } else {
+        let timeout =
+            Duration::from_millis(config.ollama_timeout_ms).min(OLLAMA_DIAGNOSTIC_TIMEOUT);
+        println!(
+            "INFO checking Ollama /api/tags with timeout {} ms; no MCP or 2c8 connection",
+            timeout.as_millis()
+        );
+        let result = match crate::ollama::OllamaClient::for_diagnostics(&config, timeout) {
+            Ok(client) => client.list_models_strict().await,
+            Err(error) => Err(error),
+        };
+        match result {
+            Ok(models) => {
+                println!("OK Ollama server responded with a valid model list");
+                report.check(
+                    models.contains(&config.ollama_model),
+                    "configured Ollama model is present",
+                    "configured Ollama model is missing from the server model list",
+                );
+            }
+            Err(crate::ollama::OllamaError::Http(error)) if error.is_timeout() => {
+                report.check(false, "", "Ollama server request timed out");
+            }
+            Err(crate::ollama::OllamaError::Http(error)) if error.is_connect() => {
+                report.check(false, "", "Ollama server is unreachable");
+            }
+            Err(_) => {
+                report.check(
+                    false,
+                    "",
+                    "Ollama server request failed or returned an invalid response",
+                );
+            }
+        }
+        println!("INFO model inference, authentication and runtime were not tested");
+    }
     report.ok
 }
