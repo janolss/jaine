@@ -183,6 +183,18 @@ Dokumentfrågor och modellgranskningar stöds ännu inte i källstyrt läge. `SO
   och ett gemensamt fel- eller avbrottskontrakt är inte implementerade. Modellval och timeout
   använder fortsatt de befintliga Ollama-inställningarna; genereringsparametrar skickas inte.
 - `GET /health` → `{"ok": true, ...}`
+- `GET /v1/providers` kräver Bearer `AGENT_TOKEN` och returnerar `Cache-Control: no-store`.
+  Svaret innehåller bara Ollama, exempelvis:
+  `{"providers":[{"id":"ollama","enabled":true,"configuredModel":"gemma4:12b-mlx","status":"reachable","models":["gemma4:12b-mlx"],"configuredModelPresent":true}]}`
+  `enabled` återspeglar `USE_LLM`. När det är aktiverat hämtas modellistan vid varje anrop
+  från konfigurerade `OLLAMA_BASE_URL` med `OLLAMA_TIMEOUT_MS`. `reachable` betyder att
+  modellistan kunde läsas, inte att modellen har provkörts. `configuredModelPresent` är en
+  exakt namnmatchning mot listan. Vid fel är `status` `unavailable` och både `models` och
+  `configuredModelPresent` är `null`; vid `USE_LLM=false` görs inget anrop och status är
+  `not_checked` med samma nullvärden. URL, autentiseringsuppgifter och feldetaljer returneras
+  inte. Anslutningsfel ger fortfarande HTTP 200 med status i svaret; fel token ger 401.
+  Översikten gäller hela agentprocessen, inte en session. Copilot, modell-/providerbyte och
+  streaming finns inte genom detta API.
 - `POST /v1/chat` (Bearer `AGENT_TOKEN`) → `{"sessionId","reply","toolsUsed","error"}`; 503 vid fel, 400 vid ogiltig request, 401 utan token
 - Med `USE_LLM=true` krävs Ollama och den konfigurerade modellen. `/health` visar tillgängliga modeller eller ett anslutningsfel.
 - Ogiltiga verktygsargument från Ollama ger ett tydligt fel i stället för att köras med tomma argument.
