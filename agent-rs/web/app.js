@@ -15,6 +15,12 @@
   const selectModel = document.getElementById("select-model");
   const currentModel = document.getElementById("current-model");
   const modelStatus = document.getElementById("model-status");
+  const loadProjects = document.getElementById("load-projects");
+  const projects = document.getElementById("projects");
+  const moreProjects = document.getElementById("more-projects");
+  const selectProject = document.getElementById("select-project");
+  const currentProject = document.getElementById("current-project");
+  const projectStatus = document.getElementById("project-status");
   const loadSessions = document.getElementById("load-sessions");
   const sessions = document.getElementById("sessions");
   const moreSessions = document.getElementById("more-sessions");
@@ -31,6 +37,9 @@
   let availableSessions = new Set();
   let sessionCursor = null;
   let copilot = false;
+  let availableProjects = new Set();
+  let projectCursor = null;
+  let projectBinding = undefined;
 
   function controls() {
     send.disabled = Boolean(pending);
@@ -38,8 +47,14 @@
     loadModels.disabled = Boolean(pending) || !sessionReady || copilot;
     models.disabled = Boolean(pending) || availableModels.size === 0;
     selectModel.disabled = Boolean(pending) || availableModels.size === 0;
+    loadProjects.disabled = Boolean(pending) || !sessionReady || copilot;
+    projects.disabled = Boolean(pending) || availableProjects.size === 0;
+    moreProjects.disabled = Boolean(pending) || projectCursor === null || availableProjects.size >= 5000;
+    selectProject.disabled = Boolean(pending) || !sessionReady || projectBinding !== null ||
+      availableProjects.size === 0;
     loadSessions.disabled = Boolean(pending) || !token.value || !uuid.test(repository.value);
     sessions.disabled = Boolean(pending) || availableSessions.size === 0;
+    historyId.disabled = Boolean(pending);
     moreSessions.disabled = Boolean(pending) || sessionCursor === null || availableSessions.size >= 5000;
     viewHistory.disabled = Boolean(pending) || !token.value || !uuid.test(repository.value) ||
       (availableSessions.size === 0 && !historyId.value.trim());
@@ -56,6 +71,12 @@
     models.replaceChildren();
     currentModel.textContent = "Aktuell modell: okänd";
     modelStatus.textContent = "";
+    availableProjects = new Set();
+    projectCursor = null;
+    projectBinding = undefined;
+    projects.replaceChildren();
+    currentProject.textContent = "Aktuellt projekt: okänt";
+    projectStatus.textContent = "";
     availableSessions = new Set();
     sessionCursor = null;
     sessions.replaceChildren();
@@ -117,6 +138,25 @@
       throw new Error("invalid model response");
     }
     return result.model === null ? "Aktuell modell: ingen" : `Aktuell modell: ${result.model}`;
+  }
+
+  async function readCurrentProject(id, signal) {
+    const response = await api(`/v1/session/project?sessionId=${encodeURIComponent(id)}`, { signal });
+    if (!response.ok) throw new Error("project lookup failed");
+    const result = await readJson(response);
+    if (result.sessionId !== id ||
+        !(result.projectId === null ||
+          (typeof result.projectId === "string" && uuid.test(result.projectId) &&
+            result.projectId === result.projectId.toLowerCase()))) {
+      throw new Error("invalid project binding");
+    }
+    return result.projectId;
+  }
+
+  function showProjectBinding(value) {
+    projectBinding = value;
+    currentProject.textContent = value === undefined ? "Aktuellt projekt: okänt"
+      : value === null ? "Aktuellt projekt: inget" : `Aktuellt projekt: ${value}`;
   }
 
   token.addEventListener("input", reset);
@@ -243,6 +283,123 @@
       if (generationAtStart === generation) {
         currentModel.textContent = "Aktuell modell: okänd";
         modelStatus.textContent = "Modellvalets utfall är okänt. Hämta modeller igen för att läsa aktuell modell.";
+      }
+    } finally {
+      if (generationAtStart === generation) {
+        pending = null;
+        controls();
+      }
+    }
+  });
+  async function loadProjectPage(after) {
+    if (pending || !sessionReady || copilot) return;
+    const generationAtStart = generation;
+    const id = session;
+    const controller = new AbortController();
+    pending = controller;
+    if (after === null) {
+      availableProjects = new Set();
+      projectCursor = null;
+      projects.replaceChildren();
+      showProjectBinding(undefined);
+    }
+    controls();
+    projectStatus.textContent = "Hämtar projekt …";
+    try {
+      const query = `limit=10${after === null ? "" : `&after=${encodeURIComponent(after)}`}`;
+      const response = await api(`/v1/project-pages?${query}`, { signal: controller.signal });
+      if (!response.ok) throw new Error("project list failed");
+      const result = await readJson(response);
+      if (generationAtStart !== generation) return;
+      if (!Array.isArray(result.projects) || result.projects.length > 10 || !("nextCursor" in result)) {
+        throw new Error("invalid project page");
+      }
+      let previous = after;
+      const encoder = new TextEncoder();
+      for (const project of result.projects) {
+        if (!project || project.version !== 1 || typeof project.id !== "string" ||
+            !uuid.test(project.id) || project.id !== project.id.toLowerCase() ||
+            (previous !== null && project.id <= previous) || !project.definition ||
+            typeof project.definition.name !== "string" || !project.definition.name.trim() ||
+            encoder.encode(project.definition.name).length > 256 ||
+            typeof project.definition.description !== "string" ||
+            encoder.encode(project.definition.description).length > 8192) {
+          throw new Error("invalid project");
+        }
+        previous = project.id;
+      }
+      if (result.nextCursor !== null &&
+          (result.projects.length !== 10 || result.nextCursor !== previous)) {
+        throw new Error("invalid project cursor");
+      }
+      const binding = await readCurrentProject(id, controller.signal);
+      if (generationAtStart !== generation) return;
+      for (const project of result.projects) {
+        const option = document.createElement("option");
+        option.value = project.id;
+        option.textContent = `${project.definition.name} (${project.id})`;
+        projects.appendChild(option);
+        availableProjects.add(project.id);
+      }
+      projectCursor = result.nextCursor;
+      showProjectBinding(binding);
+      projectStatus.textContent = availableProjects.size >= 5000 && projectCursor
+        ? "Visningen är begränsad till 5 000 projekt."
+        : availableProjects.size ? "" : "Inga projekt hittades.";
+    } catch {
+      controller.abort();
+      if (generationAtStart === generation) {
+        projectCursor = null;
+        showProjectBinding(undefined);
+        projectStatus.textContent = "Projekt eller sessionskoppling kunde inte hämtas.";
+      }
+    } finally {
+      if (generationAtStart === generation) {
+        pending = null;
+        controls();
+      }
+    }
+  }
+  loadProjects.addEventListener("click", () => loadProjectPage(null));
+  moreProjects.addEventListener("click", () => {
+    if (projectCursor !== null && availableProjects.size < 5000) return loadProjectPage(projectCursor);
+  });
+  selectProject.addEventListener("click", async () => {
+    if (pending || !sessionReady || projectBinding !== null || !availableProjects.has(projects.value)) return;
+    const generationAtStart = generation;
+    const id = session;
+    const projectId = projects.value;
+    const controller = new AbortController();
+    pending = controller;
+    controls();
+    projectStatus.textContent = "Kopplar projekt …";
+    try {
+      let accepted = null;
+      try {
+        const response = await api("/v1/session/project", {
+          method: "POST",
+          body: JSON.stringify({ sessionId: id, projectId }),
+          signal: controller.signal,
+        });
+        if (response.ok) accepted = true;
+        else if (response.status < 500) accepted = false;
+      } catch {
+        // The server may have applied the binding before the response was lost.
+      }
+      if (generationAtStart !== generation) return;
+      const binding = await readCurrentProject(id, controller.signal);
+      if (generationAtStart !== generation) return;
+      showProjectBinding(binding);
+      projectStatus.textContent = accepted === true && binding === projectId ? "" : accepted === true
+        ? "Kopplingen kunde inte bekräftas. Den aktuella kopplingen har lästs om."
+        : accepted === false
+        ? "Kopplingen avvisades. Den aktuella kopplingen har lästs om."
+        : "Kopplingens utfall var osäkert. Den aktuella kopplingen har lästs om.";
+    } catch {
+      controller.abort();
+      if (generationAtStart === generation) {
+        showProjectBinding(undefined);
+        projectStatus.textContent = "Kopplingens utfall är okänt. Hämta projekt igen.";
       }
     } finally {
       if (generationAtStart === generation) {

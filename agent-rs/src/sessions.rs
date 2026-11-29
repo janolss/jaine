@@ -402,6 +402,13 @@ pub fn bind_project(
         let Some(record) = s.map.get_mut(id).filter(|r| r.generation == generation) else {
             return BindProject::NotFound;
         };
+        if record
+            .model_selection
+            .as_ref()
+            .is_some_and(|s| s.provider == "copilot-chat-only")
+        {
+            return BindProject::Conflict;
+        }
         match record.project_id.as_deref() {
             Some(existing) if existing == project_id => BindProject::Bound,
             Some(_) => BindProject::Conflict,
@@ -539,6 +546,11 @@ mod tests {
         let repo = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
         let id = create_copilot_session(repo, "synthetic-model").unwrap();
         assert!(get_session_turns(&id).unwrap().is_empty());
+        let (generation, _) = read_project(&id).unwrap().unwrap();
+        assert_eq!(
+            bind_project(&id, generation, "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb").unwrap(),
+            BindProject::Conflict
+        );
         let lease = bind_chat(&id, repo).unwrap();
         assert!(matches!(
             bind_chat(&id, repo),
