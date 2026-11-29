@@ -25,7 +25,7 @@ class Element {
 function setup(fetch) {
   const elements = Object.fromEntries(
     ["token", "repository", "message", "chat-form", "send", "conversation", "status", "new-session",
-      "load-models", "models", "select-model", "current-model", "model-status"]
+      "load-models", "models", "select-model", "current-model", "model-status", "new-copilot"]
       .concat(["load-sessions", "sessions", "more-sessions", "view-history", "history-status", "history", "history-id"])
       .concat(["load-projects", "projects", "more-projects", "select-project", "current-project", "project-status"])
       .concat(["project-name", "create-project", "abandon-project", "creation-status"])
@@ -90,7 +90,10 @@ async function sourceFixture(handler) {
       session = JSON.parse(options.body).sessionId;
       return jsonResponse({ sessionId: session, reply: "Svar", error: null });
     }
-    if (url.startsWith("/v1/project-pages?")) return jsonResponse({ projects: [], nextCursor: null });
+    if (url.startsWith("/v1/project-pages?")) return jsonResponse({
+      projects: [{ version: 1, id: sourceProject, definition: { name: "Synthetic", description: "" } }],
+      nextCursor: null,
+    });
     const result = await handler({ url, options, session });
     if (result !== undefined) return result;
     if (url.startsWith("/v1/session/project?")) return jsonResponse({ sessionId: session, projectId: sourceProject });
@@ -252,6 +255,156 @@ test("late source verification and reads are discarded on context or selection c
       if (stage === "verification") assert.equal(contentRequests, 0);
     }
   }
+});
+
+test("Copilot opt-in starts a fresh separate session before sending", async () => {
+  const requests = [];
+  const id = randomUUID();
+  const { elements } = setup(async (url, options) => {
+    requests.push({ url, body: JSON.parse(options.body) });
+    if (url === "/v1/copilot/sessions") return jsonResponse({ sessionId: id, provider: "copilot-chat-only", model: "synthetic" });
+    return jsonResponse({ sessionId: id, reply: "synthetic answer", error: null });
+  });
+  elements["artifact-content"].textContent = "old project content";
+  elements.revisions.appendChild(new Element());
+  await elements["new-copilot"].emit("click");
+  assert.equal(requests[0].url, "/v1/copilot/sessions");
+  assert.deepEqual(requests[0].body, { repositoryId: repo });
+  assert.equal(elements["load-models"].disabled, true);
+  assert.equal(elements["load-projects"].disabled, true);
+  assert.equal(elements["load-artifacts"].disabled, true);
+  assert.equal(elements["load-sources"].disabled, true);
+  assert.equal(elements["load-revisions"].disabled, true);
+  assert.equal(elements.revisions.children.length, 0);
+  assert.equal(elements["artifact-content"].textContent, "");
+  elements.message.value = "new prompt";
+  await elements["chat-form"].emit("submit");
+  assert.equal(requests[1].url, "/v1/chat");
+  assert.equal(requests[1].body.sessionId, id);
+  assert.equal(elements.conversation.children[1].textContent, "JAIne: synthetic answer");
+  assert.equal(elements["load-projects"].disabled, true);
+  assert.equal(elements["load-artifacts"].disabled, true);
+  assert.equal(elements["load-sources"].disabled, true);
+});
+
+test("switching from populated project sources and artifacts to Copilot clears and isolates them", async () => {
+  const copilotId = randomUUID();
+  const revision = randomUUID();
+  const { elements, requests } = await sourceFixture(({ url }) => {
+    if (url.includes("/artifact-pages?")) return jsonResponse({
+      artifacts: [{ name: "state", revision }], next_cursor: null,
+    });
+    if (url.endsWith(`/artifacts/state/revisions/${revision}`)) {
+      return jsonResponse({ version: 1, project_id: sourceProject, name: "state", revision, text: "artifact private" });
+    }
+    if (url.endsWith(`/sources/${sourceId(1)}`)) return jsonResponse(sourceRecord("source private"));
+    if (url === "/v1/copilot/sessions") {
+      return jsonResponse({ sessionId: copilotId, provider: "copilot-chat-only", model: "synthetic" });
+    }
+  });
+  await elements["load-sources"].emit("click");
+  elements.sources.value = sourceId(1);
+  await elements["view-source"].emit("click");
+  await elements["load-artifacts"].emit("click");
+  elements.artifacts.value = "state";
+  await elements["view-artifact"].emit("click");
+  assert.equal(elements["source-content"].textContent, "source private");
+  assert.equal(elements["artifact-content"].textContent, "artifact private");
+  assert.equal(elements.projects.children.length, 1);
+  await elements["new-copilot"].emit("click");
+  for (const id of ["sources", "artifacts", "revisions", "projects"]) assert.equal(elements[id].children.length, 0);
+  for (const id of ["source-content", "artifact-content", "source-status", "artifact-status"]) {
+    assert.equal(elements[id].textContent, "");
+  }
+  for (const id of ["load-sources", "more-sources", "view-source", "sources", "load-projects",
+    "select-project", "load-artifacts", "view-artifact", "load-revisions", "view-revision"]) {
+    assert.equal(elements[id].disabled, true);
+  }
+  assert.match(elements["current-project"].textContent, /okänt/);
+  const count = requests.length;
+  for (const id of ["load-sources", "more-sources", "view-source", "load-projects", "select-project",
+    "load-artifacts", "more-artifacts", "view-artifact", "load-revisions", "more-revisions", "view-revision"]) {
+    await elements[id].emit("click");
+  }
+  assert.equal(requests.length, count);
+  assert.deepEqual(JSON.parse(requests.at(-1).options.body), { repositoryId: repo });
+  elements.message.value = "synthetic message";
+  await elements["chat-form"].emit("submit");
+  assert.deepEqual(JSON.parse(requests.at(-1).options.body), {
+    sessionId: copilotId, message: "synthetic message", context: { repositoryId: repo },
+  });
+  assert.equal(elements["load-sources"].disabled, true);
+  assert.equal(elements["load-artifacts"].disabled, true);
+  assert.equal(elements["load-projects"].disabled, true);
+});
+
+test("late source work cannot cross a reset into a Copilot session", async () => {
+  for (const stage of ["verification", "page", "read", "digest"]) {
+    let active = false;
+    let resolve;
+    const copilotId = randomUUID();
+    const { elements, requests, context, session } = await sourceFixture(({ url }) => {
+      if (url === "/v1/copilot/sessions") return jsonResponse({
+        sessionId: copilotId, provider: "copilot-chat-only", model: "synthetic",
+      });
+      if (active && ((stage === "verification" && url.startsWith("/v1/session/project?")) ||
+          (stage === "page" && url.includes("/sources?")) ||
+          (stage === "read" && url.endsWith(`/sources/${sourceId(1)}`)))) {
+        return new Promise(r => { resolve = r; });
+      }
+      if (url.endsWith(`/sources/${sourceId(1)}`)) return jsonResponse(sourceRecord("source private"));
+    });
+    if (stage !== "page") {
+      await elements["load-sources"].emit("click");
+      elements.sources.value = sourceId(1);
+    }
+    if (stage === "digest") context.crypto.subtle = { digest: () => new Promise(r => { resolve = r; }) };
+    active = true;
+    const waiting = elements[stage === "page" ? "load-sources" : "view-source"].emit("click");
+    while (!resolve) await new Promise(r => setTimeout(r, 0));
+    const prior = requests.length;
+    await elements["new-copilot"].emit("click");
+    assert.equal(requests.length, prior);
+    elements["new-session"].emit("click");
+    await elements["new-copilot"].emit("click");
+    const count = requests.length;
+    if (stage === "verification") resolve(jsonResponse({ sessionId: session, projectId: sourceProject }));
+    if (stage === "page") resolve(jsonResponse({ sources: [sourceId(1)], next_cursor: null }));
+    if (stage === "read") resolve(jsonResponse(sourceRecord("source private")));
+    if (stage === "digest") resolve(await webcrypto.subtle.digest("SHA-256", new TextEncoder().encode("source private")));
+    await waiting;
+    assert.equal(requests.length, count);
+    assert.equal(elements.sources.children.length, 0);
+    assert.equal(elements["source-content"].textContent, "");
+    assert.equal(elements["source-status"].textContent, "");
+    assert.equal(elements["load-sources"].disabled, true);
+    assert.match(elements["current-model"].textContent, /Copilot/);
+  }
+});
+
+test("local project creation stays separate from a Copilot conversation", async () => {
+  const calls = [];
+  const sessionId = randomUUID();
+  const projectId = randomUUID();
+  const { elements } = setup(async (url, options) => {
+    calls.push({ url, body: options.body ? JSON.parse(options.body) : null });
+    if (url === "/v1/capabilities") return jsonResponse({ version: 1, projectCreation: { idempotencyKey: true } });
+    if (url === "/v1/projects") return {
+      ...jsonResponse({ version: 1, id: projectId, definition: { name: "private project", description: "" } }), status: 201,
+    };
+    if (url === "/v1/copilot/sessions") return jsonResponse({ sessionId, provider: "copilot-chat-only", model: "synthetic" });
+    return jsonResponse({ sessionId, reply: "synthetic answer", error: null });
+  });
+  elements["project-name"].value = "private project";
+  await elements["create-project"].emit("click");
+  await elements["new-copilot"].emit("click");
+  elements.message.value = "hello";
+  await elements["chat-form"].emit("submit");
+  assert.deepEqual(calls.map(call => call.url), ["/v1/capabilities", "/v1/projects", "/v1/copilot/sessions", "/v1/chat"]);
+  assert.deepEqual(calls[2].body, { repositoryId: repo });
+  assert.deepEqual(calls[3].body, { sessionId, message: "hello", context: { repositoryId: repo } });
+  assert.equal(elements["load-projects"].disabled, true);
+  assert.equal(elements["select-project"].disabled, true);
 });
 
 test("project creation is explicit, capability-gated and independent of a session", async () => {

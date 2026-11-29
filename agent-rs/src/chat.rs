@@ -509,6 +509,58 @@ pub async fn handle_chat(config: &Config, req: &ChatRequest) -> ChatResponse {
             };
         }
     };
+    match crate::sessions::read_model_selection(&session_id) {
+        Ok(Some(Some(selection))) if selection.provider == "copilot-chat-only" => {
+            let Some(copilot) = config.copilot.clone() else {
+                return ChatResponse {
+                    session_id,
+                    reply: String::new(),
+                    tools_used: vec![],
+                    error: Some("Copilot chat is not enabled".into()),
+                };
+            };
+            if selection.model != copilot.model() {
+                return ChatResponse {
+                    session_id,
+                    reply: String::new(),
+                    tools_used: vec![],
+                    error: Some(
+                        "Copilot session model no longer configured; start a new session".into(),
+                    ),
+                };
+            }
+            let id = session_id.clone();
+            let message = req.message.clone();
+            let result =
+                tokio::spawn(
+                    async move { crate::copilot::chat(copilot, id, message, _lease).await },
+                )
+                .await;
+            return match result {
+                Ok(Ok(reply)) => ChatResponse {
+                    session_id,
+                    reply,
+                    tools_used: vec![],
+                    error: None,
+                },
+                _ => ChatResponse {
+                    session_id,
+                    reply: String::new(),
+                    tools_used: vec![],
+                    error: Some("Copilot chat failed or timed out".into()),
+                },
+            };
+        }
+        Err(error) => {
+            return ChatResponse {
+                session_id,
+                reply: String::new(),
+                tools_used: vec![],
+                error: Some(error),
+            };
+        }
+        _ => {}
+    }
     let mut resolved_request = req.clone();
     resolved_request.context.repository_id = repository_id;
     let req = &resolved_request;

@@ -32,6 +32,43 @@ mod platform {
         true
     }
 
+    #[cfg(target_os = "macos")]
+    pub(crate) fn no_acl_grants(file: &File) -> bool {
+        unsafe extern "C" {
+            fn acl_get_fd_np(fd: libc::c_int, kind: libc::c_int) -> *mut libc::c_void;
+            fn acl_get_entry(
+                acl: *mut libc::c_void,
+                index: libc::c_int,
+                entry: *mut *mut libc::c_void,
+            ) -> libc::c_int;
+            fn acl_get_tag_type(entry: *mut libc::c_void, tag: *mut libc::c_int) -> libc::c_int;
+            fn acl_free(acl: *mut libc::c_void) -> libc::c_int;
+        }
+        let acl = unsafe { acl_get_fd_np(file.as_raw_fd(), 0x100) };
+        if acl.is_null() {
+            return std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT);
+        }
+        let mut index = 0;
+        let safe = loop {
+            let mut entry = std::ptr::null_mut();
+            if unsafe { acl_get_entry(acl, index, &mut entry) } != 0 {
+                break std::io::Error::last_os_error().raw_os_error() == Some(libc::EINVAL);
+            }
+            let mut tag = 0;
+            if unsafe { acl_get_tag_type(entry, &mut tag) } != 0 || tag != 2 {
+                break false;
+            }
+            index = -1;
+        };
+        unsafe { acl_free(acl) };
+        safe
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub(crate) fn no_acl_grants(_: &File) -> bool {
+        true
+    }
+
     pub(crate) fn private(metadata: &fs::Metadata, directory: bool) -> bool {
         let kind = if directory {
             metadata.is_dir()
@@ -389,7 +426,9 @@ struct SnapshotRef<'a> {
 #[cfg(unix)]
 pub use platform::Disk;
 #[cfg(unix)]
-pub(crate) use platform::{create_parents, no_extended_acl, open_private, private, private_dir};
+pub(crate) use platform::{
+    create_parents, no_acl_grants, no_extended_acl, open_private, private, private_dir,
+};
 
 #[cfg(not(unix))]
 pub struct Disk;

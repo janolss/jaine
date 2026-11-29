@@ -37,7 +37,7 @@ pub struct ModelSelection {
 
 impl ModelSelection {
     pub fn validate(&self) -> Result<(), &'static str> {
-        if self.provider != "ollama" {
+        if self.provider != "ollama" && self.provider != "copilot-chat-only" {
             return Err("Unknown provider");
         }
         if self.model.is_empty()
@@ -244,6 +244,14 @@ pub fn bind_chat(id: &str, repository_id: &str) -> Result<ChatLease, ChatBinding
             .map
             .entry(id.to_owned())
             .or_insert_with(SessionRecord::new);
+        if record
+            .model_selection
+            .as_ref()
+            .is_some_and(|s| s.provider == "copilot-chat-only")
+            && record.active_chats != 0
+        {
+            return Err(ChatBindingError::Conflict);
+        }
         match record.repository_id.as_deref() {
             Some(existing) if existing != repository_id => {
                 return Err(ChatBindingError::Conflict);
@@ -394,6 +402,13 @@ pub fn bind_project(
         let Some(record) = s.map.get_mut(id).filter(|r| r.generation == generation) else {
             return BindProject::NotFound;
         };
+        if record
+            .model_selection
+            .as_ref()
+            .is_some_and(|s| s.provider == "copilot-chat-only")
+        {
+            return BindProject::Conflict;
+        }
         match record.project_id.as_deref() {
             Some(existing) if existing == project_id => BindProject::Bound,
             Some(_) => BindProject::Conflict,
@@ -425,14 +440,45 @@ pub fn model_selection_or_default(
 }
 pub fn set_model_selection(id: &str, selection: ModelSelection) -> Result<(), String> {
     selection.validate().map_err(str::to_string)?;
+    if selection.provider != "ollama" {
+        return Err("Copilot requires a new dedicated session".into());
+    }
     update(|s| {
         let rec = s
             .map
             .entry(id.to_string())
             .or_insert_with(SessionRecord::new);
+        if rec
+            .model_selection
+            .as_ref()
+            .is_some_and(|s| s.provider == "copilot-chat-only")
+        {
+            return Err("Copilot sessions cannot change provider".to_string());
+        }
         rec.model_selection = Some(selection);
         rec.touch();
-    })
+        Ok(())
+    })?
+}
+
+pub fn create_copilot_session(repository_id: &str, model: &str) -> Result<String, String> {
+    let selection = ModelSelection {
+        provider: "copilot-chat-only".into(),
+        model: model.into(),
+    };
+    selection.validate().map_err(str::to_string)?;
+    update(|s| {
+        let id = uuid::Uuid::new_v4().to_string();
+        if s.map.contains_key(&id) {
+            return Err("Session collision".to_string());
+        }
+        let mut record = SessionRecord::new();
+        record.repository_id = Some(repository_id.to_string());
+        record.repository_unbound = false;
+        record.model_selection = Some(selection);
+        s.map.insert(id.clone(), record);
+        Ok(id)
+    })?
 }
 pub fn append_session_turn(id: &str, role: TurnRole, content: &str) -> Result<(), String> {
     update(|s| {
@@ -494,6 +540,56 @@ pub fn clear_session(id: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copilot_sessions_are_new_immutable_and_exclusive() {
+        let repo = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+        let id = create_copilot_session(repo, "synthetic-model").unwrap();
+        assert!(get_session_turns(&id).unwrap().is_empty());
+        let (generation, _) = read_project(&id).unwrap().unwrap();
+        assert_eq!(
+            bind_project(&id, generation, "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb").unwrap(),
+            BindProject::Conflict
+        );
+        let lease = bind_chat(&id, repo).unwrap();
+        assert!(matches!(
+            bind_chat(&id, repo),
+            Err(ChatBindingError::Conflict)
+        ));
+        assert!(
+            set_model_selection(
+                &id,
+                ModelSelection {
+                    provider: "ollama".into(),
+                    model: "synthetic".into()
+                }
+            )
+            .is_err()
+        );
+        drop(lease);
+        assert!(
+            set_model_selection(
+                &id,
+                ModelSelection {
+                    provider: "ollama".into(),
+                    model: "synthetic".into()
+                }
+            )
+            .is_err()
+        );
+        let other = uuid::Uuid::new_v4().to_string();
+        assert!(
+            set_model_selection(
+                &other,
+                ModelSelection {
+                    provider: "copilot-chat-only".into(),
+                    model: "synthetic".into()
+                }
+            )
+            .is_err()
+        );
+        clear_session(&id).unwrap();
+    }
 
     #[test]
     fn discovery_excludes_expired_without_touching_or_pruning() {

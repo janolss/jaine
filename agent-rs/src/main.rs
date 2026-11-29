@@ -1,6 +1,7 @@
 mod chat;
 mod compatibility;
 mod config;
+mod copilot;
 mod doctor;
 mod grounded;
 mod mcp;
@@ -238,6 +239,56 @@ struct SelectModelRequest {
     session_id: String,
     provider: String,
     model: String,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CreateCopilotRequest {
+    repository_id: String,
+}
+
+async fn create_copilot_session(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if !auth_ok(
+        headers.get("authorization").and_then(|v| v.to_str().ok()),
+        &state.config.agent_token,
+    ) {
+        return model_selection_response(
+            StatusCode::UNAUTHORIZED,
+            json!({"error": "Unauthorized"}),
+        );
+    }
+    let Some(copilot) = &state.config.copilot else {
+        return model_selection_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error": "Copilot chat is not enabled"}),
+        );
+    };
+    let Ok(request) = serde_json::from_slice::<CreateCopilotRequest>(&body) else {
+        return model_selection_response(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "Invalid request"}),
+        );
+    };
+    let Ok(repo) = uuid::Uuid::parse_str(&request.repository_id) else {
+        return model_selection_response(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "Invalid repositoryId"}),
+        );
+    };
+    match sessions::create_copilot_session(&repo.to_string(), copilot.model()) {
+        Ok(id) => model_selection_response(
+            StatusCode::CREATED,
+            json!({"sessionId": id, "provider": "copilot-chat-only", "model": copilot.model()}),
+        ),
+        Err(_) => model_selection_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error": "Session unavailable"}),
+        ),
+    }
 }
 
 fn model_selection_response(status: StatusCode, body: Value) -> Response {
@@ -505,6 +556,12 @@ async fn select_model(
         provider: request.provider,
         model: request.model,
     };
+    if selection.provider != "ollama" {
+        return model_selection_response(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "Copilot requires a new dedicated session"}),
+        );
+    }
     if let Err(error) = selection.validate() {
         return model_selection_response(StatusCode::BAD_REQUEST, json!({"error": error}));
     }
@@ -744,6 +801,7 @@ fn router_with_project_data(
         .route("/v1/capabilities", get(capabilities_handler))
         .route("/v1/providers", get(providers_handler))
         .route("/v1/chat", post(chat_handler))
+        .route("/v1/copilot/sessions", post(create_copilot_session))
         .route("/v1/session/model", post(select_model).get(read_model))
         .route("/v1/session/history", get(read_session_history))
         .route(

@@ -47,17 +47,25 @@ class BuildDistributionTests(unittest.TestCase):
             def fake_fetch(_lock, path):
                 path.mkdir()
 
+            def fake_copilot(path):
+                (path / "bin").mkdir(parents=True)
+                (path / "bin/copilot").write_bytes(b"synthetic cli")
+                (path / "LICENSE.md").write_bytes(b"synthetic license")
+
             with mock.patch("build_distribution.platform.system", return_value="Darwin"), \
                     mock.patch("build_distribution.platform.machine", return_value="arm64"), \
                     mock.patch("build_distribution.AGENT_DIR", agent), \
                     mock.patch("build_distribution.fetch_modelm8.LOCK_PATH", lock), \
                     mock.patch("build_distribution.fetch_modelm8.load_lock", return_value={}), \
                     mock.patch("build_distribution.fetch_modelm8.fetch", side_effect=fake_fetch), \
+                    mock.patch("build_distribution.fetch_copilot.fetch", side_effect=fake_copilot), \
                     mock.patch("build_distribution.subprocess.run"):
                 build_distribution.build(destination, jar)
                 build_distribution.build(root / "agent-only")
 
             self.assertFalse((root / "agent-only" / "plugin").exists())
+            self.assertEqual((destination / "copilot/bin/copilot").read_bytes(), b"synthetic cli")
+            self.assertEqual((destination / "copilot/LICENSE.md").read_bytes(), b"synthetic license")
             archive = root / "distribution.tar.gz"
             with tarfile.open(archive, "w:gz") as tar:
                 tar.add(destination, arcname="distribution")
