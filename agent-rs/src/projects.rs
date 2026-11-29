@@ -6,6 +6,7 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -97,6 +98,113 @@ pub(crate) fn lookup(data: &std::path::Path, id: Uuid) -> ProjectLookup {
 }
 
 const MAX_ARTIFACT_TEXT: usize = 4096;
+pub(crate) const MAX_SOURCE_BYTES: usize = 1024 * 1024;
+const MAX_SOURCE_RECORD: usize = MAX_SOURCE_BYTES * 6 + 1024;
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Source {
+    version: u8,
+    project_id: String,
+    source_id: String,
+    sha256: String,
+    text: String,
+}
+
+fn source_digest(text: &str) -> String {
+    use std::fmt::Write as _;
+    let mut digest = String::with_capacity(64);
+    for byte in Sha256::digest(text.as_bytes()) {
+        write!(&mut digest, "{byte:02x}").expect("writing to a string cannot fail");
+    }
+    digest
+}
+
+fn source_result(result: Result<Option<Source>, ArtifactError>) -> Response {
+    match result {
+        Ok(Some(source)) => response(StatusCode::OK, json!(source)),
+        Ok(None) => response(StatusCode::NOT_FOUND, json!({"error": "Source not found"})),
+        Err(ArtifactError::ProjectNotFound) => {
+            response(StatusCode::NOT_FOUND, json!({"error": "Project not found"}))
+        }
+        Err(ArtifactError::Conflict) => response(
+            StatusCode::CONFLICT,
+            json!({"error": "Source ID already contains different content"}),
+        ),
+        Err(ArtifactError::Corrupt) => response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error": "Source or project data is corrupt"}),
+        ),
+        Err(ArtifactError::Storage) => response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error": "Source storage failed; write outcome may be unknown"}),
+        ),
+    }
+}
+
+pub async fn get_source(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    ApiPath((id, source_id)): ApiPath<(String, String)>,
+) -> Response {
+    if !authorized(&headers, &state) {
+        return response(StatusCode::UNAUTHORIZED, json!({"error": "Unauthorized"}));
+    }
+    let (Some(id), Some(source_id)) = (canonical_uuid(&id), canonical_uuid(&source_id)) else {
+        return response(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "Invalid project or source ID"}),
+        );
+    };
+    let Some(data) = state.project_data.clone() else {
+        return response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error": "Project storage unavailable"}),
+        );
+    };
+    source_result(
+        tokio::task::spawn_blocking(move || disk::source_get(&data, id, source_id))
+            .await
+            .unwrap_or(Err(ArtifactError::Storage)),
+    )
+}
+
+pub async fn put_source(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    ApiPath((id, source_id)): ApiPath<(String, String)>,
+    body: Bytes,
+) -> Response {
+    if !authorized(&headers, &state) {
+        return response(StatusCode::UNAUTHORIZED, json!({"error": "Unauthorized"}));
+    }
+    let (Some(id), Some(source_id)) = (canonical_uuid(&id), canonical_uuid(&source_id)) else {
+        return response(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "Invalid project or source ID"}),
+        );
+    };
+    let text = match std::str::from_utf8(&body) {
+        Ok(text) if text.len() <= MAX_SOURCE_BYTES => text.to_owned(),
+        _ => {
+            return response(
+                StatusCode::BAD_REQUEST,
+                json!({"error": "Source must be UTF-8"}),
+            );
+        }
+    };
+    let Some(data) = state.project_data.clone() else {
+        return response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error": "Project storage unavailable"}),
+        );
+    };
+    source_result(
+        tokio::task::spawn_blocking(move || disk::source_put(&data, id, source_id, text))
+            .await
+            .unwrap_or(Err(ArtifactError::Storage)),
+    )
+}
 const MAX_HISTORY_PAGE: usize = 100;
 const MAX_ARTIFACT_PAGE: usize = 100;
 
@@ -688,6 +796,35 @@ mod disk {
             };
             let data = PathBuf::from(data);
             match std::env::var("JAINE_PROJECT_TEST_MODE").unwrap().as_str() {
+                "write-source" => {
+                    let id =
+                        Uuid::parse_str(&std::env::var("JAINE_PROJECT_TEST_ID").unwrap()).unwrap();
+                    let source_id =
+                        Uuid::parse_str(&std::env::var("JAINE_SOURCE_TEST_ID").unwrap()).unwrap();
+                    disk::source_put(&data, id, source_id, "synthetic source".repeat(500)).unwrap();
+                }
+                "write-source-fail" => {
+                    let id =
+                        Uuid::parse_str(&std::env::var("JAINE_PROJECT_TEST_ID").unwrap()).unwrap();
+                    let source_id =
+                        Uuid::parse_str(&std::env::var("JAINE_SOURCE_TEST_ID").unwrap()).unwrap();
+                    assert!(matches!(
+                        disk::source_put(&data, id, source_id, "synthetic source".repeat(500)),
+                        Err(ArtifactError::Storage)
+                    ));
+                }
+                "race-source" => {
+                    let id =
+                        Uuid::parse_str(&std::env::var("JAINE_PROJECT_TEST_ID").unwrap()).unwrap();
+                    let source_id =
+                        Uuid::parse_str(&std::env::var("JAINE_SOURCE_TEST_ID").unwrap()).unwrap();
+                    let text = std::env::var("JAINE_SOURCE_TEST_TEXT").unwrap();
+                    match disk::source_put(&data, id, source_id, text) {
+                        Ok(Some(_)) => println!("SOURCE_WIN"),
+                        Err(ArtifactError::Conflict) => println!("SOURCE_CONFLICT"),
+                        other => panic!("unexpected source result: {other:?}"),
+                    }
+                }
                 "write" => {
                     let project = disk::create(
                         &data,
@@ -700,6 +837,7 @@ mod disk {
                     .unwrap();
                     println!("PROJECT_ID={}", project.id);
                 }
+
                 "write-keyed" => {
                     let project = disk::create(
                         &data,
@@ -751,6 +889,206 @@ mod disk {
                 }
                 _ => panic!("unknown mode"),
             }
+        }
+
+        #[test]
+        fn source_recovers_at_publication_stages() {
+            for stage in [
+                "after_create",
+                "after_write",
+                "before_rename",
+                "after_rename",
+                "after_sync",
+            ] {
+                let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .join("target")
+                    .join(format!("source-crash-{}", Uuid::new_v4()));
+                fs::create_dir_all(&root).unwrap();
+                let data = root.join("Data");
+                let project = disk::create(
+                    &data,
+                    Definition {
+                        name: "Synthetic".into(),
+                        description: String::new(),
+                    },
+                    None,
+                )
+                .unwrap();
+                let id = Uuid::parse_str(&project.id).unwrap();
+                let source_id = Uuid::new_v4();
+                let child = Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "projects::disk::tests::child", "--nocapture"])
+                    .env("JAINE_PROJECT_TEST_DATA", &data)
+                    .env("JAINE_PROJECT_TEST_MODE", "write-source")
+                    .env("JAINE_PROJECT_TEST_ID", id.to_string())
+                    .env("JAINE_SOURCE_TEST_ID", source_id.to_string())
+                    .env("JAINE_SOURCE_TEST_CRASH", stage)
+                    .output()
+                    .unwrap();
+                assert_eq!(child.status.code(), Some(79));
+                let found = disk::source_get(&data, id, source_id).unwrap();
+                assert_eq!(
+                    found.is_some(),
+                    matches!(stage, "after_rename" | "after_sync")
+                );
+                let source = disk::source_put(&data, id, source_id, "synthetic source".repeat(500))
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(source.text, "synthetic source".repeat(500));
+                assert_eq!(
+                    disk::source_get(&data, id, source_id)
+                        .unwrap()
+                        .unwrap()
+                        .sha256,
+                    source.sha256
+                );
+                fs::remove_dir_all(root).unwrap();
+            }
+        }
+
+        #[test]
+        fn source_sync_failures_are_recoverable_without_overwrite() {
+            for stage in ["file", "directory"] {
+                let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .join("target")
+                    .join(format!("source-fail-{}", Uuid::new_v4()));
+                fs::create_dir_all(&root).unwrap();
+                let data = root.join("Data");
+                let project = disk::create(
+                    &data,
+                    Definition {
+                        name: "Synthetic".into(),
+                        description: String::new(),
+                    },
+                    None,
+                )
+                .unwrap();
+                let id = Uuid::parse_str(&project.id).unwrap();
+                let source_id = Uuid::new_v4();
+                let child = Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "projects::disk::tests::child", "--nocapture"])
+                    .env("JAINE_PROJECT_TEST_DATA", &data)
+                    .env("JAINE_PROJECT_TEST_MODE", "write-source-fail")
+                    .env("JAINE_PROJECT_TEST_ID", id.to_string())
+                    .env("JAINE_SOURCE_TEST_ID", source_id.to_string())
+                    .env("JAINE_SOURCE_TEST_FAIL_SYNC", stage)
+                    .output()
+                    .unwrap();
+                assert!(child.status.success(), "{child:?}");
+                let found = disk::source_get(&data, id, source_id).unwrap();
+                assert_eq!(found.is_some(), stage == "directory");
+                let result = disk::source_put(&data, id, source_id, "synthetic source".repeat(500))
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(result.text, "synthetic source".repeat(500));
+                assert!(matches!(
+                    disk::source_put(&data, id, source_id, "other".into()),
+                    Err(ArtifactError::Conflict)
+                ));
+                fs::remove_dir_all(root).unwrap();
+            }
+        }
+
+        #[test]
+        fn source_parent_sync_failures_prevent_publication_even_on_retry() {
+            for stage in ["data-parent", "data", "source-root"] {
+                let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .join("target")
+                    .join(format!("source-parent-sync-{}", Uuid::new_v4()));
+                fs::create_dir_all(&root).unwrap();
+                let data = root.join("Data");
+                let project = disk::create(
+                    &data,
+                    Definition {
+                        name: "Synthetic".into(),
+                        description: String::new(),
+                    },
+                    None,
+                )
+                .unwrap();
+                let id = Uuid::parse_str(&project.id).unwrap();
+                let source_id = Uuid::new_v4();
+                let source_dir = data.join("workspace-sources").join(id.to_string());
+                for _ in 0..2 {
+                    let child = Command::new(std::env::current_exe().unwrap())
+                        .args(["--exact", "projects::disk::tests::child", "--nocapture"])
+                        .env("JAINE_PROJECT_TEST_DATA", &data)
+                        .env("JAINE_PROJECT_TEST_MODE", "write-source-fail")
+                        .env("JAINE_PROJECT_TEST_ID", id.to_string())
+                        .env("JAINE_SOURCE_TEST_ID", source_id.to_string())
+                        .env("JAINE_SOURCE_TEST_FAIL_SYNC", stage)
+                        .output()
+                        .unwrap();
+                    assert!(child.status.success(), "{child:?}");
+                    assert!(source_dir.is_dir());
+                    assert!(!source_dir.join(format!("{source_id}.json")).exists());
+                }
+                assert!(disk::source_get(&data, id, source_id).unwrap().is_none());
+                let saved = disk::source_put(&data, id, source_id, "synthetic source".repeat(500))
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    disk::source_get(&data, id, source_id)
+                        .unwrap()
+                        .unwrap()
+                        .text,
+                    saved.text
+                );
+                fs::remove_dir_all(root).unwrap();
+            }
+        }
+
+        #[test]
+        fn source_concurrency_across_processes() {
+            let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("target")
+                .join(format!("source-race-{}", Uuid::new_v4()));
+            fs::create_dir_all(&root).unwrap();
+            let data = root.join("Data");
+            let project = disk::create(
+                &data,
+                Definition {
+                    name: "Synthetic".into(),
+                    description: String::new(),
+                },
+                None,
+            )
+            .unwrap();
+            let id = Uuid::parse_str(&project.id).unwrap();
+            let source_id = Uuid::new_v4();
+            let mut children = Vec::new();
+            for i in 0..8 {
+                children.push(
+                    Command::new(std::env::current_exe().unwrap())
+                        .args(["--exact", "projects::disk::tests::child", "--nocapture"])
+                        .env("JAINE_PROJECT_TEST_DATA", &data)
+                        .env("JAINE_PROJECT_TEST_MODE", "race-source")
+                        .env("JAINE_PROJECT_TEST_ID", id.to_string())
+                        .env("JAINE_SOURCE_TEST_ID", source_id.to_string())
+                        .env("JAINE_SOURCE_TEST_TEXT", format!("content-{i}"))
+                        .stdout(std::process::Stdio::piped())
+                        .spawn()
+                        .unwrap(),
+                );
+            }
+            let mut wins = 0;
+            let mut conflicts = 0;
+            for child in children {
+                let result = child.wait_with_output().unwrap();
+                assert!(result.status.success(), "{result:?}");
+                let out = String::from_utf8(result.stdout).unwrap();
+                wins += usize::from(out.contains("SOURCE_WIN"));
+                conflicts += usize::from(out.contains("SOURCE_CONFLICT"));
+            }
+            assert_eq!((wins, conflicts), (1, 7));
+            assert!(
+                disk::source_get(&data, id, source_id)
+                    .unwrap()
+                    .unwrap()
+                    .text
+                    .starts_with("content-")
+            );
+            fs::remove_dir_all(root).unwrap();
         }
 
         fn fixture() -> (PathBuf, PathBuf, Uuid, Artifact) {
@@ -1610,6 +1948,167 @@ mod disk {
         Ok(dir)
     }
 
+    fn source_dir(data: &Path, store: &Store, id: Uuid) -> Result<PathBuf, ArtifactError> {
+        let project_path = store.dir.join(format!("{id}.json"));
+        match fs::symlink_metadata(&project_path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(ArtifactError::ProjectNotFound);
+            }
+            Err(_) => return Err(ArtifactError::Storage),
+            Ok(_) => {}
+        }
+        read_project(&project_path, id).map_err(|e| match e {
+            GetError::Storage => ArtifactError::Storage,
+            GetError::Corrupt => ArtifactError::Corrupt,
+        })?;
+        let root = data.join("workspace-sources");
+        private_dir(&root).map_err(|_| ArtifactError::Storage)?;
+        let dir = root.join(id.to_string());
+        private_dir(&dir).map_err(|_| ArtifactError::Storage)?;
+        for (parent, _stage) in [
+            (data.parent().ok_or(ArtifactError::Storage)?, "data-parent"),
+            (data, "data"),
+            (root.as_path(), "source-root"),
+        ] {
+            #[cfg(test)]
+            if std::env::var("JAINE_SOURCE_TEST_FAIL_SYNC").as_deref() == Ok(_stage) {
+                return Err(ArtifactError::Storage);
+            }
+            File::open(parent)
+                .and_then(|f| f.sync_all())
+                .map_err(|_| ArtifactError::Storage)?;
+        }
+        for entry in fs::read_dir(&dir).map_err(|_| ArtifactError::Storage)? {
+            let entry = entry.map_err(|_| ArtifactError::Storage)?;
+            let filename = entry.file_name();
+            let filename = filename.to_str().ok_or(ArtifactError::Corrupt)?;
+            if let Some(raw) = filename
+                .strip_prefix('.')
+                .and_then(|s| s.strip_suffix(".new"))
+            {
+                if canonical_uuid(raw).is_none() {
+                    return Err(ArtifactError::Corrupt);
+                }
+                open_private(&entry.path(), false).map_err(|_| ArtifactError::Storage)?;
+                fs::remove_file(entry.path()).map_err(|_| ArtifactError::Storage)?;
+            } else if filename
+                .strip_suffix(".json")
+                .and_then(canonical_uuid)
+                .is_none()
+            {
+                return Err(ArtifactError::Corrupt);
+            }
+        }
+        File::open(&dir)
+            .and_then(|f| f.sync_all())
+            .map_err(|_| ArtifactError::Storage)?;
+        Ok(dir)
+    }
+
+    fn read_source(dir: &Path, id: Uuid, source_id: Uuid) -> Result<Option<Source>, ArtifactError> {
+        let path = dir.join(format!("{source_id}.json"));
+        match fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(ArtifactError::Storage),
+            Ok(_) => {}
+        }
+        let source: Source = serde_json::from_slice(&read_bounded(&path, MAX_SOURCE_RECORD)?)
+            .map_err(|_| ArtifactError::Corrupt)?;
+        if source.version != 1
+            || source.project_id != id.to_string()
+            || source.source_id != source_id.to_string()
+            || source.text.len() > MAX_SOURCE_BYTES
+            || source.sha256 != source_digest(&source.text)
+        {
+            return Err(ArtifactError::Corrupt);
+        }
+        Ok(Some(source))
+    }
+
+    pub(super) fn source_get(
+        data: &Path,
+        id: Uuid,
+        source_id: Uuid,
+    ) -> Result<Option<Source>, ArtifactError> {
+        let store = Store::open(data).map_err(|_| ArtifactError::Storage)?;
+        let dir = source_dir(data, &store, id)?;
+        read_source(&dir, id, source_id)
+    }
+
+    pub(super) fn source_put(
+        data: &Path,
+        id: Uuid,
+        source_id: Uuid,
+        text: String,
+    ) -> Result<Option<Source>, ArtifactError> {
+        let store = Store::open(data).map_err(|_| ArtifactError::Storage)?;
+        let dir = source_dir(data, &store, id)?;
+        if let Some(existing) = read_source(&dir, id, source_id)? {
+            return if existing.text == text {
+                Ok(Some(existing))
+            } else {
+                Err(ArtifactError::Conflict)
+            };
+        }
+        let source = Source {
+            version: 1,
+            project_id: id.to_string(),
+            source_id: source_id.to_string(),
+            sha256: source_digest(&text),
+            text,
+        };
+        let bytes = serde_json::to_vec(&source).map_err(|_| ArtifactError::Storage)?;
+        if bytes.len() > MAX_SOURCE_RECORD {
+            return Err(ArtifactError::Storage);
+        }
+        let tmp = dir.join(format!(".{}.new", Uuid::new_v4()));
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&tmp)
+            .map_err(|_| ArtifactError::Storage)?;
+        if !private(&file.metadata().map_err(|_| ArtifactError::Storage)?, false)
+            || !no_extended_acl(&file)
+        {
+            return Err(ArtifactError::Storage);
+        }
+        #[cfg(test)]
+        source_crash("after_create");
+        file.write_all(&bytes).map_err(|_| ArtifactError::Storage)?;
+        #[cfg(test)]
+        source_crash("after_write");
+        #[cfg(test)]
+        if std::env::var("JAINE_SOURCE_TEST_FAIL_SYNC").as_deref() == Ok("file") {
+            return Err(ArtifactError::Storage);
+        }
+        file.sync_all().map_err(|_| ArtifactError::Storage)?;
+        #[cfg(test)]
+        source_crash("before_rename");
+        fs::rename(&tmp, dir.join(format!("{source_id}.json")))
+            .map_err(|_| ArtifactError::Storage)?;
+        #[cfg(test)]
+        source_crash("after_rename");
+        #[cfg(test)]
+        if std::env::var("JAINE_SOURCE_TEST_FAIL_SYNC").as_deref() == Ok("directory") {
+            return Err(ArtifactError::Storage);
+        }
+        File::open(&dir)
+            .and_then(|f| f.sync_all())
+            .map_err(|_| ArtifactError::Storage)?;
+        #[cfg(test)]
+        source_crash("after_sync");
+        Ok(Some(source))
+    }
+
+    #[cfg(test)]
+    fn source_crash(stage: &str) {
+        if std::env::var("JAINE_SOURCE_TEST_CRASH").as_deref() == Ok(stage) {
+            unsafe { libc::_exit(79) }
+        }
+    }
+
     fn artifact_file(dir: &Path, name: &str) -> PathBuf {
         const HEX: &[u8; 16] = b"0123456789abcdef";
         let mut encoded = String::with_capacity(name.len() * 2 + 5);
@@ -2144,6 +2643,17 @@ mod disk {
 mod disk {
     use super::*;
     use std::path::Path;
+    pub(super) fn source_get(_: &Path, _: Uuid, _: Uuid) -> Result<Option<Source>, ArtifactError> {
+        Err(ArtifactError::Storage)
+    }
+    pub(super) fn source_put(
+        _: &Path,
+        _: Uuid,
+        _: Uuid,
+        _: String,
+    ) -> Result<Option<Source>, ArtifactError> {
+        Err(ArtifactError::Storage)
+    }
     pub(super) fn create(
         _: &Path,
         _: Definition,
