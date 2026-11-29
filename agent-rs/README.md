@@ -133,7 +133,33 @@ STDIO. Inga hemligheter eller lokala `.env`-filer kopieras med.
 CI arkiverar katalogen, packar upp den på en annan plats och testar den faktiska agentbinären
 mot modelM8 och en simulerad 2c8-server. Därefter laddas arkivet och dess SHA-256-checksumma
 upp som en CI-artefakt.
-Det är ännu inte en komplett JAIne-installation: plugin, Ollama och installationsflöde saknas.
+Det är ännu inte en komplett JAIne-installation: Ollama och installationsflöde saknas.
+
+### Valfritt: med egenbyggt plugin
+
+ExtensionFramework är en externt tillhandahållen byggdependency, inte en del av detta paket.
+Pluginets `pom.xml` anger version 2026.1.1 som `provided`; bygget kräver Java 21 och en
+lokalt tillgänglig, behörigt tillhandahållen ExtensionFramework-JAR. GitHub CI antas inte
+ha tillgång till den. Bygg lokalt från reproten och inkludera enbart JAIne-JAR:en:
+
+```bash
+EF_JAR=/path/to/ExtensionFrameworkMaven-2026.1.1.jar ./plugin/scripts/build.sh
+python3 agent-rs/scripts/build_distribution.py /absolute/path/to/new-jaine-directory \
+  --plugin-jar plugin/target/jaine-0.1.0-SNAPSHOT.jar
+```
+
+Byggsteget kopierar varken ExtensionFramework eller annan 2c8-installationskod. Inmatningen
+måste vara en betrodd JAR byggd av detta repos `plugin/scripts/build.sh` med
+standardkonfiguration; Maven-paketeringens extra metadata stöds inte här. Kontroll av tillåtna
+JAR-poster, manifest, tjänstedeklaration och exakt standard-`jaine.properties` stoppar vanliga
+oavsiktliga extrafiler och personliga inställningar, men bevisar inte kodens ursprung eller
+att klassfilerna är fria från hemligheter. Granska källkod och JAR före delning.
+`plugin/jaine.jar.sha256` identifierar de kopierade byten, men är inte en signatur.
+
+Inkludering bygger inte pluginet automatiskt, aktiverar det inte i Modeling Tool och bevisar
+inte kompatibilitet med en viss installation. Testa och installera manuellt enligt paketets
+`README.md`. Alternativet påverkar inte standard-CI eller publiceringsflödet, som fortsatt
+endast producerar agentdistributionen.
 
 En tagg `v<version>` som matchar versionen i `Cargo.toml` startar releaseflödet. Det kör samma
 CI-kontroller och publicerar den testade macOS ARM64-agentdistributionen med checksumma.
