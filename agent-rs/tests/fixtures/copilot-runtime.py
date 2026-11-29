@@ -1,6 +1,7 @@
 #!/usr/bin/python3
 import json
 import os
+import subprocess
 import sys
 import time
 
@@ -40,6 +41,18 @@ while True:
     elif method == "session.history.importConversation":
         result = {}
     elif method == "session.sendAndWait":
+        if params["prompt"] in ("cleanup-abort", "cleanup-normal"):
+            with open("synthetic-pat-marker", "w") as out:
+                out.write(os.environ.get("COPILOT_SDK_AUTH_TOKEN", ""))
+            helper = subprocess.Popen(
+                [sys.executable, "-c", "import time; time.sleep(60)"],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            receipt.append({"helper_pid": helper.pid})
+            with open(os.path.join(os.getcwd(), "..", "receipt.json"), "w") as out:
+                json.dump(receipt, out)
+            if params["prompt"] == "cleanup-abort":
+                time.sleep(60)
         if params["prompt"] == "timeout":
             time.sleep(60)
         if params["prompt"] == "failure":

@@ -954,9 +954,15 @@ Varje tur startar en separat CLI-process med tom ärvd miljö, isolerad hem-, ca
 tempkatalog, explicit token, ingen autoinloggning eller automatisk uppdatering.
 SDK:n 2.0.4 används med `ClientMode::Empty`, tom verktygslista, nekade behörigheter,
 avstängd konfigurationsupptäckt och telemetri. Endast sessionens egna tidigare turer
-importeras. Efter svar, fel eller timeout stoppas processgruppen och katalogen tas bort.
-Om serverprocessen tvångsavslutas eller datorn kraschar kan kataloger bli kvar; stoppa
-alla agent- och CLI-processer och radera då innehållet i den privata state-katalogen.
+importeras. Efter svar, fel eller timeout skickas en stoppsignal till processgruppen,
+direktprocessen inväntas i högst fem sekunder och katalogen tas bort. Signal- eller städfel ger ett
+generiskt fel. Om själva chattuppgiften avbryts försöker drop-skydd stoppa samma
+processgrupp och radera katalogen; misslyckanden ger en generell varning. Det är
+best effort: skyddet kan inte invänta alla hjälpprocesser vid avbrott, hanterar
+inte processer som lämnat gruppen och garanterar inte borttagning vid exempelvis
+behörighetsfel. Om serverprocessen tvångsavslutas eller datorn kraschar körs inte
+skyddet alls. Stoppa då alla agent- och CLI-processer och radera innehållet i den
+privata state-katalogen; kontrollera även detta efter en städvarning.
 Isoleringen är **inte en OS-sandbox**: CLI-binären körs med agentanvändarens rättigheter.
 Sökvägar kontrolleras via katalogdeskriptorer och CLI-filen hashas före varje tur, men
 används sedan via sökväg. Ett samtidigt byte av fil/katalog mellan kontroll och användning
@@ -965,7 +971,11 @@ Skydda binär, state-katalog och överordnade kataloger medan agenten körs.
 Vanlig sessionshistorik kan dessutom sparas enligt `JAINE_PERSIST_SESSIONS`.
 
 Lokal syntetisk runtime testar API, sessionsisolering, timeout och rensning utan riktiga
-tokens. Ett separat ignorerat test kör dessutom denna chattväg med CLI 1.0.117,
+tokens. Ett fokuserat offlineprov kontrollerar avbruten chattuppgift och normalt
+avslut med en syntetisk PAT-markör och hjälpprocess i den skapade processgruppen:
+`cargo test --locked --offline --bin jaine-agent runtime_worker_abort_and_normal_completion_clean_group_and_state`.
+Det använder bara den syntetiska CLI-fixturen, inte verklig autentisering; kör det
+efter byggsamordning. Ett separat ignorerat test kör dessutom denna chattväg med CLI 1.0.117,
 lokal syntetisk BYOK-modell och macOS-sandbox som nekar annan nätverkstrafik.
 Testet använder ett testendast provider-val och ingen autentisering, alltså inte
 produktionslägets GitHub-anslutning. För reproduktion: ladda ner det officiella

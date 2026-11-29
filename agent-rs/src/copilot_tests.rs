@@ -386,6 +386,124 @@ async fn timeout_kills_runtime_and_cleans_private_state() {
     std::fs::remove_dir_all(config.state).unwrap();
 }
 
+struct CleanupFixture {
+    state: PathBuf,
+    observer: std::sync::Arc<TestObserver>,
+    task: tokio::task::JoinHandle<Result<String, String>>,
+    group_gone: bool,
+}
+
+impl Drop for CleanupFixture {
+    fn drop(&mut self) {
+        self.task.abort();
+        let mut failed = false;
+        let pid = self.observer.pid.load(std::sync::atomic::Ordering::SeqCst);
+        if !self.group_gone && pid > 0 {
+            if let Ok(pid) = libc::pid_t::try_from(pid) {
+                if unsafe { libc::kill(-pid, libc::SIGKILL) } != 0
+                    && std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+                {
+                    failed = true;
+                }
+            } else {
+                failed = true;
+            }
+        }
+        if std::fs::remove_dir_all(&self.state).is_err() {
+            failed = true;
+        }
+        if failed {
+            if std::thread::panicking() {
+                eprintln!("synthetic fixture cleanup failed");
+            } else {
+                panic!("synthetic fixture cleanup failed");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn runtime_worker_abort_and_normal_completion_clean_group_and_state() {
+    use std::sync::{Arc, atomic::Ordering};
+
+    for (prompt, abort) in [("cleanup-abort", true), ("cleanup-normal", false)] {
+        let mut config = fixture();
+        config.token = Some("fixture-cleanup-pat".into());
+        let observer = Arc::new(TestObserver::default());
+        config.observer = Some(observer.clone());
+        let state = config.state.clone();
+        let task = tokio::spawn(async move { run(&config, prompt, vec![]).await });
+        let mut cleanup = CleanupFixture {
+            state: state.clone(),
+            observer,
+            task,
+            group_gone: false,
+        };
+        let helper_pid = tokio::time::timeout(Duration::from_secs(12), async {
+            loop {
+                if let Ok(receipt) = std::fs::read(state.join("receipt.json"))
+                    && let Ok(receipt) = serde_json::from_slice::<serde_json::Value>(&receipt)
+                    && let Some(pid) = receipt.as_array().and_then(|entries| {
+                        entries
+                            .iter()
+                            .find_map(|entry| entry["helper_pid"].as_i64())
+                    })
+                {
+                    break libc::pid_t::try_from(pid).unwrap();
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("synthetic runtime did not start its helper");
+        let pid = libc::pid_t::try_from(cleanup.observer.pid.load(Ordering::SeqCst)).unwrap();
+        assert!(pid > 0 && helper_pid > 0);
+
+        if abort {
+            assert_eq!(unsafe { libc::getpgid(pid) }, pid);
+            assert_eq!(unsafe { libc::getpgid(helper_pid) }, pid);
+            let dirs: Vec<_> = std::fs::read_dir(&state)
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+                .collect();
+            assert_eq!(dirs.len(), 1);
+            assert!(
+                std::fs::read(dirs[0].path().join("synthetic-pat-marker")).unwrap()
+                    == b"fixture-cleanup-pat"
+            );
+            cleanup.task.abort();
+            assert!((&mut cleanup.task).await.unwrap_err().is_cancelled());
+        } else {
+            assert_eq!(
+                (&mut cleanup.task).await.unwrap().unwrap(),
+                "synthetic answer"
+            );
+        }
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if unsafe { libc::kill(-pid, 0) } == -1
+                    && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("synthetic process group did not exit");
+        cleanup.group_gone = true;
+        assert_eq!(unsafe { libc::kill(helper_pid, 0) }, -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ESRCH)
+        );
+        assert_eq!(std::fs::read_dir(&state).unwrap().count(), 1);
+        assert!(state.join("receipt.json").is_file());
+    }
+}
+
 #[tokio::test]
 async fn cancelled_waiter_keeps_session_locked_until_runtime_is_reaped() {
     let mut config = fixture();
