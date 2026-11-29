@@ -36,3 +36,11 @@ distributionen delas.
 Starta `bin/jaine-agent` efter konfigurationen. Hela katalogen kan flyttas utan att ändra
 konfigurationen för modelM8. Ollama och en lämplig modell krävs om inte
 `USE_LLM=false`. Detta är ett preliminärt agentpaket, inte en komplett JAIne-installation.
+
+Kör `bin/jaine-agent doctor` från samma arbetskatalog och med samma miljö som vid start
+för lokal diagnostik. `FAIL` ger exitkod 1; varningar ensamma ger 0. Den kontrollerar
+konfiguration, launcher, manifest och Node-fil utan att skriva ut värden eller hemligheter.
+Den startar inga processer, kontaktar inga tjänster och verifierar inte autentisering,
+modell, kunskapspaket eller filintegritet. URL-kontrollen kräver HTTP(S) utan
+inloggningsuppgifter, query eller fragment och är striktare än vanlig start.
+Separata STDIO-launchers konfiguration och beroenden granskas inte.

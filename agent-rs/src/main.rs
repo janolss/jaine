@@ -1,6 +1,7 @@
 mod chat;
 mod compatibility;
 mod config;
+mod doctor;
 mod grounded;
 mod mcp;
 mod ollama;
@@ -174,13 +175,18 @@ async fn main() {
                     std::process::exit(1);
                 }
             }
+            [arg] if arg == "doctor" => {
+                if !doctor::run() {
+                    std::process::exit(1);
+                }
+            }
             [arg] if arg == "--help" || arg == "-h" => {
                 println!(
-                    "Usage: jaine-agent [setup]\n\nWithout arguments, start the agent. Use setup to create user configuration."
+                    "Usage: jaine-agent [setup|doctor]\n\nWithout arguments, start the agent. Use setup to create user configuration or doctor for offline checks."
                 );
             }
             _ => {
-                eprintln!("Usage: jaine-agent [setup]");
+                eprintln!("Usage: jaine-agent [setup|doctor]");
                 std::process::exit(2);
             }
         }
