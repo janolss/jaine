@@ -2854,7 +2854,7 @@ async fn source_review_rejects_errors_incomplete_and_wrong_model() {
         json!({"isError": true, "content": [{"type": "text", "text": "synthetic failure"}]}),
         source_result(json!({"modelId": "33333333-3333-3333-3333-333333333333", "ok": true})),
         source_result(json!({"modelId": "44444444-4444-4444-4444-444444444444", "findings": [], "ok": true, "summary": {"errorCount":0, "warningCount":0, "infoCount":0, "ok":true}})),
-        source_result(json!({"modelId": "33333333-3333-3333-3333-333333333333", "findings": [], "ok": true, "summary": {"errorCount":1, "warningCount":0, "infoCount":0, "ok":true}})),
+        source_result(json!({"modelId": "33333333-3333-3333-3333-333333333333", "modelKind": "process", "findings": [], "ok": true, "summary": {"errorCount":1, "warningCount":0, "infoCount":0, "ok":true}})),
     ].into_iter().enumerate() {
         let session = format!("review-error-{index}");
         let mut results = review_results();
@@ -2960,7 +2960,7 @@ async fn source_review_empty_findings_are_not_approval_and_missing_model_is_expl
     results.insert(
         "review_process_model".into(),
         source_result(json!({
-            "modelId": "33333333-3333-3333-3333-333333333333", "ok": true,
+            "modelId": "33333333-3333-3333-3333-333333333333", "modelKind": "process", "ok": true,
             "summary": {"errorCount": 0, "warningCount": 0, "infoCount": 0, "ok": true},
             "findings": []
         })),
@@ -3019,6 +3019,159 @@ async fn source_review_empty_findings_are_not_approval_and_missing_model_is_expl
     drop(guard);
     for session in ["review-empty", "review-missing"] {
         crate::sessions::clear_session(session).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn source_review_process_map_accepts_omitted_optional_finding_fields() {
+    let mut results = review_results();
+    results.insert(
+        "describe_process".into(),
+        source_result(json!({
+            "overview": {"uuid": "33333333-3333-3333-3333-333333333333", "title": "Karta", "modelType": "PROCESS"},
+            "kind": "process-map-candidate"
+        })),
+    );
+    results.insert(
+        "review_process_model".into(),
+        source_result(json!({
+            "modelId": "33333333-3333-3333-3333-333333333333", "modelKind": "process-map",
+            "ok": true, "summary": {"errorCount": 0, "warningCount": 1, "infoCount": 1, "ok": true},
+            "findings": [
+                {"id": "flow-edge-crossings", "severity": "warning", "category": "layout",
+                 "message": "En korsning.", "suggestion": "Förenkla."},
+                {"id": "non-orthogonal-flow", "severity": "info", "category": "layout",
+                 "message": "Ett segment."}
+            ]
+        })),
+    );
+    let state = Arc::new(Mutex::new(MockState {
+        replies: VecDeque::from([
+            call("source_review", json!({"query": "Ärendeprocess"})),
+            call("source_review", json!({"query": "Ärendeprocess"})),
+        ]),
+        source_results: results,
+        ..Default::default()
+    }));
+    let (_mock, agent) = setup_source(state.clone()).await;
+    let (status, result) = send(
+        &reqwest::Client::new(),
+        &agent,
+        source_request("review-map", "Granska Ärendeprocess"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    let reply = result["reply"].as_str().unwrap();
+    for evidence in [
+        "processkarta",
+        "flow-edge-crossings",
+        "En korsning.",
+        "Förenkla.",
+        "non-orthogonal-flow",
+        "Ett segment.",
+        "0 fel, 1 varningar, 1 information",
+        "omfattningskontroller för processkartor ingår inte",
+    ] {
+        assert!(reply.contains(evidence), "missing {evidence}: {reply}");
+    }
+    state.lock().unwrap().source_results.insert(
+        "review_process_model".into(),
+        source_result(json!({
+            "modelId": "33333333-3333-3333-3333-333333333333", "modelKind": "process-map",
+            "ok": true, "summary": {"errorCount": 0, "warningCount": 0, "infoCount": 0, "ok": true},
+            "findings": []
+        })),
+    );
+    let (status, result) = send(
+        &reqwest::Client::new(),
+        &agent,
+        source_request("review-map", "Granska Ärendeprocess"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    let reply = result["reply"].as_str().unwrap();
+    assert!(reply.contains("Inga fynd rapporterades"));
+    assert!(reply.contains("omfattningskontroller för processkartor ingår inte"));
+    assert!(reply.contains("inte källtrohet eller ett godkännande"));
+    crate::sessions::clear_session("review-map").unwrap();
+}
+
+#[tokio::test]
+async fn source_review_rejects_null_malformed_and_incomplete_contracts() {
+    let valid = json!({
+        "modelId": "33333333-3333-3333-3333-333333333333", "modelKind": "process",
+        "ok": false, "summary": {"errorCount": 1, "warningCount": 0, "infoCount": 0, "ok": false},
+        "findings": [{"id": "activity-missing-input-bo", "severity": "error",
+            "category": "methodology", "message": "Indata saknas."}]
+    });
+    let mut cases = Vec::new();
+    for field in ["suggestion", "titles", "vertexIds"] {
+        let mut value = valid.clone();
+        value["findings"][0][field] = Value::Null;
+        cases.push(value);
+    }
+    let mut invalid_element = valid.clone();
+    invalid_element["findings"][0]["vertexIds"] = json!(["vertex-1", null]);
+    cases.push(invalid_element);
+    let mut missing_finding = valid.clone();
+    missing_finding["findings"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("message");
+    cases.push(missing_finding);
+    let mut null_summary = valid.clone();
+    null_summary["summary"] = Value::Null;
+    cases.push(null_summary);
+    let mut missing_count = valid.clone();
+    missing_count["summary"]
+        .as_object_mut()
+        .unwrap()
+        .remove("warningCount");
+    cases.push(missing_count);
+    let mut bad_ok = valid.clone();
+    bad_ok["ok"] = json!(true);
+    cases.push(bad_ok);
+    let mut unknown = valid.clone();
+    unknown["modelKind"] = json!("unknown");
+    unknown["findings"] = json!([]);
+    unknown["ok"] = json!(true);
+    unknown["summary"] = json!({"errorCount": 0, "warningCount": 0, "infoCount": 0, "ok": true});
+    cases.push(unknown);
+    let mut missing_kind = valid.clone();
+    missing_kind.as_object_mut().unwrap().remove("modelKind");
+    cases.push(missing_kind);
+    let mut mismatched_kind = valid;
+    mismatched_kind["modelKind"] = json!("process-map");
+    cases.push(mismatched_kind);
+
+    for (index, value) in cases.into_iter().enumerate() {
+        let session = format!("review-contract-{index}");
+        let mut results = review_results();
+        results.insert("describe_process".into(), source_result(json!({
+            "overview": {"uuid": "33333333-3333-3333-3333-333333333333", "title": "Ärendeprocess", "modelType": "process"},
+            "kind": "activity-process"
+        })));
+        results.insert("review_process_model".into(), source_result(value));
+        let state = Arc::new(Mutex::new(MockState {
+            replies: VecDeque::from([call("source_review", json!({"query": "Ärendeprocess"}))]),
+            source_results: results,
+            ..Default::default()
+        }));
+        let (_mock, agent) = setup_source(state).await;
+        let (status, result) = send(
+            &reqwest::Client::new(),
+            &agent,
+            source_request(&session, "Granska Ärendeprocess"),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "case {index}: {result}"
+        );
+        assert_eq!(result["reply"], "");
+        assert!(result["error"].as_str().is_some_and(|s| !s.is_empty()));
+        crate::sessions::clear_session(&session).unwrap();
     }
 }
 

@@ -529,7 +529,7 @@ async fn render_review(
     source: Source,
     tools_used: &mut Vec<String>,
 ) -> Result<(String, Source), String> {
-    let (_, source) = load_process(config, source, tools_used).await?;
+    let (description, source) = load_process(config, source, tools_used).await?;
     tools_used.push("review_process_model".into());
     let result = payload(
         call_modelm8_tool(
@@ -543,11 +543,24 @@ async fn render_review(
     if !required_text(&result, "modelId")?.eq_ignore_ascii_case(&source.id) {
         return Err("modelM8 returnerade granskning för en annan modell".into());
     }
+    let model_kind = required_text(&result, "modelKind")?;
+    let kind_name = match model_kind {
+        "process" => "processmodell",
+        "process-map" => "processkarta",
+        "unknown" => return Err("modelM8 kunde inte avgöra modellens granskningsomfattning; granskningen är ofullständig".into()),
+        _ => return Err("modelM8 returnerade en okänd modelltyp för granskningen".into()),
+    };
+    if matches!(
+        (description["kind"].as_str(), model_kind),
+        (Some("process-map-candidate"), "process") | (Some("activity-process"), "process-map")
+    ) {
+        return Err("Modellens typ skiljer sig mellan hämtning och granskning; försök igen".into());
+    }
     let findings = result["findings"]
         .as_array()
         .ok_or("modelM8:s granskningsresultat saknar fynd")?;
     let mut counts = [0_u64; 3];
-    let mut lines = vec![format!("Granskning av {}:", source.title)];
+    let mut lines = vec![format!("Granskning av {} ({kind_name}):", source.title)];
     for finding in findings {
         let id = required_text(finding, "id")?;
         let severity = required_text(finding, "severity")?;

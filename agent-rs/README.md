@@ -409,6 +409,8 @@ En namngiven rolls förekomst i en namngiven processmodell jämförs med exakta 
 
 En uttrycklig begäran som ”Granska Ärendeprocess” granskar en entydigt identifierad processmodell. ”Granska den här modellen” använder aktuell modell i kontexten, annars en tidigare verifierad modell i samma session och repo. Agenten hämtar modellen på nytt och presenterar modelM8:s strukturerade metodik- och layoutfynd, inklusive eventuella förslag och objektreferenser. Verktygsfel och ofullständiga eller motsägelsefulla resultat rapporteras som fel; inga fynd betyder inte att modellen är godkänd eller källtroheten verifierad.
 
+Fyndens valfria fält kan utelämnas enligt modelM8-kontraktet, men `null` eller fel typ avvisas. En granskning med okänd modelltyp, eller motstridig modelltyp mellan hämtning och granskning, rapporteras som ofullständig i stället för som ett lyckat resultat.
+
 Detta första stöd kräver `USE_LLM=true`, hanterar en modell åt gången och anger inte `detailModelIds` eller särskilt `layoutMode`. Granskningsavsikten kontrolleras även med ett begränsat ordval och nekas vid negation; om frågan inte känns igen, använd formuleringen ”Granska …”. Omfattningskontroller mot detaljmodeller för processkartor ingår inte. Automatiska projektgranskningar, korrigeringar och dokumentation i projektets STATE ingår inte. Dokumentfrågor stöds ännu inte i källstyrt läge. `SOURCE_GROUNDED=false` aktiverar den tidigare verktygsloopen men **garanterar inte** att svaren är baserade på 2c8.
 
 ## Kontrakt
