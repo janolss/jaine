@@ -519,6 +519,9 @@ test("artifact reader verifies project binding and renders the listed revision a
   assert.equal(elements["artifact-content"].textContent, "<img onerror=alert(1)>");
   assert.equal(elements.conversation.children.length, 2);
   assert.equal(requests.filter(url => url.startsWith("/v1/session/project?")).length, 3);
+  elements.artifacts.emit("change");
+  assert.equal(elements["artifact-content"].textContent, "");
+  assert.equal(elements["artifact-status"].textContent, "");
   elements.repository.emit("input");
   assert.equal(elements["artifact-content"].textContent, "");
   assert.equal(elements.artifacts.children.length, 0);

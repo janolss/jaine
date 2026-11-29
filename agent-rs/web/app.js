@@ -452,7 +452,10 @@
   moreArtifacts.addEventListener("click", () => {
     if (artifactCursor !== null && availableArtifacts.size < 5000) return loadArtifactPage(artifactCursor);
   });
-  artifacts.addEventListener("change", () => { artifactContent.textContent = ""; });
+  artifacts.addEventListener("change", () => {
+    artifactContent.textContent = "";
+    artifactStatus.textContent = "";
+  });
   viewArtifact.addEventListener("click", async () => {
     if (pending || !sessionReady || typeof projectBinding !== "string" ||
         !availableArtifacts.has(artifacts.value)) return;
