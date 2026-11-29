@@ -187,6 +187,10 @@ genomför MCP-handshake och hämtar verktyg och scheman från servern. Bara verk
 befintliga läspolicy exponeras till Ollama. Alla sessioner delar processen; anrop och initiering
 begränsas av `MODELM8_TIMEOUT_MS`. I HTTP-läget används den befintliga statiska verktygslistan.
 
+Internt kan STDIO-hanteraren återanvändas med en separat process- och verktygspolicy.
+modelM8:s miljöbegränsning, läspolicy och krav på `list_repositories` gäller även vid
+återstart. Detta inför ingen konfiguration eller något stöd för ytterligare servrar.
+
 Processen får en begränsad miljö: `PATH`, `NODE_ENV`, `TWO_C8_BASE_URL`, `TWO_C8_API_KEY`,
 `KNOWLEDGE_DIR` och modelM8:s `TWO_C8_ALLOW_*`/`TWO_C8_WRITE_*`-inställningar. Andra
 agenthemligheter skickas inte vidare. Processens arbetskatalog är launcherns katalog, som därför
