@@ -1,4 +1,4 @@
-# JAIne-agentdistribution (macOS ARM64)
+# JAIne-agentdistribution
 
 Den här katalogen innehåller Rust-agenten och den låsta modelM8-releasen, inklusive dess
 Node.js-runtime. En lokalt byggd distribution kan valfritt även innehålla JAIne-pluginet
@@ -8,8 +8,8 @@ Vid start av den medföljande modelM8 kontrollerar agenten manifestets plattform
 och en av manifestets exakta JAIne-versioner. Manifestets testade JAIne-revisioner är
 spårbarhetsinformation och jämförs inte med agentens revision.
 Agentens och doctors kompatibilitetskontroll stöder även ett korrekt `linux-x64`-manifest
-på Linux x86_64, men detta är inte en Linux-distribution: låsfil, hämtning, paketering,
-integration och release är fortfarande begränsade till macOS ARM64.
+på Linux x86_64. ModelM8 `v2.0.0` har inget släppt Linux-paket: Linux-hämtning och
+distribution kräver ett verifierat lås, och releaseflödet är fortfarande endast macOS.
 
 - `bin/jaine-agent` — agentens körbara fil
 - `bin/.env.example` — exempelkonfiguration
@@ -29,14 +29,17 @@ behöver anges. Agenten hittar launchern relativt sin egen körbara fil;
 förmedlar inställningarna till modelM8 `v2.0.0`, vars paketerade launcher inte
 läser arbetskatalogens `.env` själv. Agenten
 läser endast den första `.env` som finns: i arbetskatalogen, bredvid agentens körbara fil
-eller sist i `~/Library/Application Support/JAIne/Config/.env`. Filerna slås inte ihop.
+eller sist i användarens konfigurationskatalog. På macOS är den
+`~/Library/Application Support/JAIne/Config/.env`, på Linux
+`${XDG_CONFIG_HOME:-~/.config}/jaine/.env`. Filerna slås inte ihop.
 Miljövariabler har företräde. Setup varnar om en fil med högre prioritet finns, men
 ersätter aldrig en befintlig användarfil. En oläsbar eller ogiltig fil stoppar starten.
 Använd en betrodd arbetskatalog och skydda befintliga överordnade kataloger. Nya
 konfigurationskataloger skapas med högst `0700` och filen med högst `0600`.
 
 Som standard är sessioner bara i minnet. Med uttryckligt `JAINE_PERSIST_SESSIONS=true`
-sparas de i klartext under `~/Library/Application Support/JAIne/Data/sessions/` med
+sparas de i klartext under `~/Library/Application Support/JAIne/Data/sessions/` på macOS
+eller `${XDG_DATA_HOME:-~/.local/share}/jaine/sessions/` på Linux, med
 privata filbehörigheter. En enda agent får använda lagret åt gången. Stoppa agenten
 och radera katalogen för att ta bort lagrade sessioner; även säkerhetskopior kan
 innehålla texten. Se agentens README för TTL, felhantering och begränsningar.

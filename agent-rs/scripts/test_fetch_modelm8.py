@@ -24,6 +24,10 @@ class FetchModelM8Tests(unittest.TestCase):
             "build": self.lock["releaseTag"],
             "target": self.lock["target"],
             "mcp": {"transports": ["stdio", "http"]},
+            "compatibility": {
+                "jaine": "=" + fetch_modelm8.agent_version(),
+                "jaineRevision": "a" * 40,
+            },
         }
 
     def archive(self, manifest=True):
@@ -101,6 +105,60 @@ class FetchModelM8Tests(unittest.TestCase):
         path.write_text(json.dumps(self.lock), encoding="utf-8")
         with self.assertRaisesRegex(ValueError, "release metadata"):
             fetch_modelm8.load_lock(path)
+
+    def test_linux_lock_requires_complete_verified_metadata(self):
+        path = Path(self.temp.name) / "lock.json"
+        original = json.loads(fetch_modelm8.LOCK_PATH.read_text())
+        legacy = dict(original)
+        del legacy["platforms"]
+        path.write_text(json.dumps(legacy))
+        self.assertEqual(fetch_modelm8.load_lock(path), self.lock)
+        with self.assertRaisesRegex(ValueError, "No verified.*linux-x64"):
+            fetch_modelm8.load_lock(path, "linux-x64")
+        with self.assertRaisesRegex(ValueError, "No verified.*linux-x64"):
+            fetch_modelm8.load_lock(fetch_modelm8.LOCK_PATH, "linux-x64")
+        for entry in ({}, {"asset": "modelm8-2.0.0-linux-x64.tar.gz", "sha256": "bad"},
+                      {"asset": "../modelm8-2.0.0-linux-x64.tar.gz", "sha256": "a" * 64}):
+            original["platforms"] = {"linux-x64": entry}
+            path.write_text(json.dumps(original))
+            with self.subTest(entry=entry), self.assertRaisesRegex(ValueError, "release metadata"):
+                fetch_modelm8.load_lock(path, "linux-x64")
+
+    def test_linux_synthetic_archive_has_same_guarantees(self):
+        path = Path(self.temp.name) / "lock.json"
+        original = json.loads(fetch_modelm8.LOCK_PATH.read_text())
+        original["platforms"] = {"linux-x64": {
+            "asset": "modelm8-2.0.0-linux-x64.tar.gz", "sha256": "a" * 64}}
+        path.write_text(json.dumps(original))
+        self.lock = fetch_modelm8.load_lock(path, "linux-x64")
+        self.assertEqual(fetch_modelm8.load_lock(path)["target"], "macos-arm64")
+        manifest = self.manifest()
+        manifest["compatibility"]["jaine"] = "=9.0.0"
+        manifest["compatibility"]["additionalJaine"] = [{
+            "jaine": "=" + fetch_modelm8.agent_version(), "jaineRevision": "b" * 40}]
+        self.assertTrue(self.fetch_archive(self.archive(manifest)).is_file())
+        self.destination.rename(Path(self.temp.name) / "saved")
+        for field, value in (("target", "macos-arm64"), ("mcp", {"transports": ["http"]}),
+                             ("compatibility", {"jaine": "=9.0.0", "jaineRevision": "a" * 40}),
+                             ("compatibility", {"jaine": ">=0.3.1", "jaineRevision": "a" * 40}),
+                             ("compatibility", {"jaine": "=" + fetch_modelm8.agent_version(),
+                                                "jaineRevision": "bad"}),
+                             ("compatibility", {"jaine": "=" + fetch_modelm8.agent_version(),
+                                                "jaineRevision": "a" * 40,
+                                                "additionalJaine": [{"jaine": "=1.2.3",
+                                                                     "jaineRevision": "bad"}]})):
+            invalid = dict(manifest)
+            invalid[field] = value
+            with self.subTest(field=field, value=value), self.assertRaisesRegex(ValueError, "manifest"):
+                self.fetch_archive(self.archive(invalid))
+            self.assertFalse(self.destination.exists())
+        with mock.patch("fetch_modelm8.urllib.request.urlopen", return_value=io.BytesIO(self.archive())):
+            self.lock["sha256"] = "0" * 64
+            with mock.patch("fetch_modelm8.subprocess.run") as extract:
+                with self.assertRaisesRegex(ValueError, "SHA-256"):
+                    fetch_modelm8.fetch(self.lock, self.destination)
+                extract.assert_not_called()
+        self.assertFalse(self.destination.exists())
 
     def test_does_not_replace_existing_destination(self):
         self.destination.mkdir()
