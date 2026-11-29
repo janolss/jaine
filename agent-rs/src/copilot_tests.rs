@@ -47,6 +47,68 @@ fn api_state(copilot: Config) -> std::sync::Arc<crate::AppState> {
 }
 
 #[tokio::test]
+async fn copilot_capability_is_authenticated_local_and_redacted() {
+    use axum::{
+        body::to_bytes,
+        extract::State,
+        http::{HeaderMap, HeaderValue, StatusCode, header},
+    };
+    use std::sync::Arc;
+    let mut copilot = fixture();
+    copilot.model = "synthetic-private-model".into();
+    copilot.token = Some("synthetic-server-token".into());
+    let configured = api_state(copilot.clone());
+    let response = crate::capabilities_handler(State(configured.clone()), HeaderMap::new()).await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::AUTHORIZATION,
+        HeaderValue::from_static("Bearer agent-secret"),
+    );
+    let mut no_token = configured.config.clone();
+    no_token.copilot.as_mut().unwrap().token = None;
+    let mut disabled = configured.config.clone();
+    disabled.copilot = None;
+    for (config, enabled, token_configured) in [
+        (configured.config.clone(), true, serde_json::json!(true)),
+        (no_token, true, serde_json::json!(false)),
+        (disabled, false, serde_json::Value::Null),
+    ] {
+        let response = crate::capabilities_handler(
+            State(Arc::new(crate::AppState {
+                config,
+                project_data: None,
+            })),
+            headers.clone(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        let body = to_bytes(response.into_body(), 16_384).await.unwrap();
+        let text = std::str::from_utf8(&body).unwrap();
+        for secret in [
+            "synthetic-server-token",
+            "synthetic-private-model",
+            "agent-secret",
+            copilot.state.to_str().unwrap(),
+            copilot.cli.to_str().unwrap(),
+        ] {
+            assert!(!text.contains(secret));
+        }
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            value["providers"]["copilotChatOnly"],
+            serde_json::json!({
+                "experimental": true, "enabled": enabled,
+                "serverTokenConfigured": token_configured, "verification": "not_checked"
+            })
+        );
+    }
+    std::fs::remove_dir_all(copilot.state).unwrap();
+}
+
+#[tokio::test]
 async fn credential_in_message_history_or_reply_is_not_sent_or_persisted() {
     let mut config = fixture();
     config.token = Some("fixture-pat-a".into());
