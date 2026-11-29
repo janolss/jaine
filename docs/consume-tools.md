@@ -2,7 +2,7 @@
 
 Alla anrop går via modelM8 MCP. JAIne exponerar endast consume-tools (se `agent-rs/src/tools.rs`).
 
-Rust-agentens källstyrda läge är standard och stöder för närvarande roller, processbeskrivningar och repolistor. Tabellen nedan beskriver verktygen i den tidigare LLM-loopen; dokumentfrågor och granskningar kräver tills vidare `SOURCE_GROUNDED=false`, vilket inte garanterar källstyrda svar.
+Rust-agentens källstyrda läge är standard och stöder bland annat användarinitierad granskning av en processmodell med metodik- och layoutfynd. Se agentens README för avgränsningar; detaljmodellernas omfattning och källtrohet kontrolleras inte. Tabellen nedan beskriver verktygen i den tidigare LLM-loopen; dokumentfrågor kräver tills vidare `SOURCE_GROUNDED=false`, vilket inte garanterar källstyrda svar.
 
 | Användarfråga | Primära tools |
 |---|---|

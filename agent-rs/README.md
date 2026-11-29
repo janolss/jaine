@@ -407,7 +407,9 @@ Följdfrågor om ett verifierat objekt hämtar underlaget igen. Frågor om vad e
 
 En namngiven rolls förekomst i en namngiven processmodell jämförs med exakta rollnamn i modellens returnerade underlag. En utebliven träff bevisar inte att rollen saknas i andra versioner eller i data som inte returnerats.
 
-Dokumentfrågor och modellgranskningar stöds ännu inte i källstyrt läge. `SOURCE_GROUNDED=false` aktiverar den tidigare verktygsloopen, inklusive granskningar, men **garanterar inte** att svaren är baserade på 2c8.
+En uttrycklig begäran som ”Granska Ärendeprocess” granskar en entydigt identifierad processmodell. ”Granska den här modellen” använder aktuell modell i kontexten, annars en tidigare verifierad modell i samma session och repo. Agenten hämtar modellen på nytt och presenterar modelM8:s strukturerade metodik- och layoutfynd, inklusive eventuella förslag och objektreferenser. Verktygsfel och ofullständiga eller motsägelsefulla resultat rapporteras som fel; inga fynd betyder inte att modellen är godkänd eller källtroheten verifierad.
+
+Detta första stöd kräver `USE_LLM=true`, hanterar en modell åt gången och anger inte `detailModelIds` eller särskilt `layoutMode`. Granskningsavsikten kontrolleras även med ett begränsat ordval och nekas vid negation; om frågan inte känns igen, använd formuleringen ”Granska …”. Omfattningskontroller mot detaljmodeller för processkartor ingår inte. Automatiska projektgranskningar, korrigeringar och dokumentation i projektets STATE ingår inte. Dokumentfrågor stöds ännu inte i källstyrt läge. `SOURCE_GROUNDED=false` aktiverar den tidigare verktygsloopen men **garanterar inte** att svaren är baserade på 2c8.
 
 ## Kontrakt
 
