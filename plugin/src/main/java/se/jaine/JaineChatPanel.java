@@ -148,16 +148,45 @@ public final class JaineChatPanel extends JPanel {
   JaineChatPanel(MTStore store, ModelChooser modelChooser, ProjectChooser projectChooser,
       ProjectCreationDialog projectCreationDialog, java.util.function.Predicate<JPanel> abandonConfirmation) {
     this(store, modelChooser, projectChooser, projectCreationDialog, abandonConfirmation, new ArtifactDialog() {
+      private JDialog dialog;
+      private JOptionPane pane;
+      private JTextArea text;
       public Object choose(JPanel panel, String message, Object[] options) {
-        return JOptionPane.showInputDialog(panel, message, "Projektartefakter",
-            JOptionPane.PLAIN_MESSAGE, null, options, options[0]);
+        pane = new JOptionPane(message, JOptionPane.PLAIN_MESSAGE, JOptionPane.OK_CANCEL_OPTION);
+        pane.setWantsInput(true);
+        pane.setSelectionValues(options);
+        pane.setInitialSelectionValue(options[0]);
+        JOptionPane currentPane = pane;
+        dialog = pane.createDialog(panel, "Projektartefakter");
+        try {
+          dialog.setVisible(true);
+          Object selected = currentPane.getInputValue();
+          return selected == JOptionPane.UNINITIALIZED_VALUE ? null : selected;
+        } finally {
+          close();
+        }
       }
       public void show(JPanel panel, AgentClient.Artifact artifact) {
-        JTextArea text = new JTextArea(artifact.text(), 20, 60);
+        text = new JTextArea(artifact.text(), 20, 60);
         text.setEditable(false);
         text.setCaretPosition(0);
-        JOptionPane.showMessageDialog(panel, new JScrollPane(text),
-            artifact.name() + " — " + artifact.revision(), JOptionPane.PLAIN_MESSAGE);
+        pane = new JOptionPane(new JScrollPane(text), JOptionPane.PLAIN_MESSAGE);
+        dialog = pane.createDialog(panel, artifact.name() + " — " + artifact.revision());
+        try {
+          dialog.setVisible(true);
+        } finally {
+          close();
+        }
+      }
+      public void close() {
+        if (text != null) { text.setText(""); text = null; }
+        if (pane != null) {
+          pane.setInputValue(JOptionPane.UNINITIALIZED_VALUE);
+          pane.setSelectionValues(null);
+          pane.setMessage(null);
+          pane = null;
+        }
+        if (dialog != null) { dialog.dispose(); dialog = null; }
       }
     });
   }
@@ -165,7 +194,10 @@ public final class JaineChatPanel extends JPanel {
   interface ArtifactDialog {
     Object choose(JPanel panel, String message, Object[] options);
     void show(JPanel panel, AgentClient.Artifact artifact);
+    void close();
   }
+
+  private boolean artifactDialogOpen;
 
   JaineChatPanel(MTStore store, ModelChooser modelChooser, ProjectChooser projectChooser,
       ProjectCreationDialog projectCreationDialog, java.util.function.Predicate<JPanel> abandonConfirmation,
@@ -499,8 +531,8 @@ public final class JaineChatPanel extends JPanel {
       }
       java.util.List<Object> choices = new java.util.ArrayList<>(page.artifacts());
       if (page.nextCursor() != null) choices.add(NextArtifactPage.INSTANCE);
-      Object selected = artifactDialog.choose(this,
-          "Projekt " + context.projectId() + "\nVälj artefakt (endast läsning):", choices.toArray());
+      Object selected = withArtifactDialog(context, () -> artifactDialog.choose(this,
+          "Projekt " + context.projectId() + "\nVälj artefakt (endast läsning):", choices.toArray()));
       if (!sameArtifactContext(context)) { finishOperation(); return; }
       if (selected == NextArtifactPage.INSTANCE && page.nextCursor() != null) {
         browseArtifactListPage(context, page.nextCursor()); return;
@@ -585,6 +617,29 @@ public final class JaineChatPanel extends JPanel {
     }
   }
 
+  private <T> T withArtifactDialog(ArtifactContext context, java.util.function.Supplier<T> action) {
+    artifactDialogOpen = true;
+    Timer guard = new Timer(100, e -> {
+      if (!sameArtifactContext(context)) closeArtifactDialog();
+    });
+    guard.start();
+    try {
+      if (!sameArtifactContext(context)) return null;
+      T result = action.get();
+      return artifactDialogOpen && sameArtifactContext(context) ? result : null;
+    } finally {
+      guard.stop();
+      closeArtifactDialog();
+    }
+  }
+
+  private void closeArtifactDialog() {
+    if (artifactDialogOpen) {
+      artifactDialogOpen = false;
+      artifactDialog.close();
+    }
+  }
+
   private void browseArtifactPage(ArtifactContext context, String name, String before, java.util.Set<String> seen) {
     if (seen.size() >= 5000) {
       appendSystem("Visningsgränsen på 5 000 revisioner har nåtts."); finishOperation(); return;
@@ -599,8 +654,9 @@ public final class JaineChatPanel extends JPanel {
       seen.addAll(page.revisions());
       java.util.List<Object> choices = new java.util.ArrayList<>(page.revisions());
       if (page.nextCursor() != null) choices.add(OlderPage.INSTANCE);
-      Object selected = artifactDialog.choose(this, "Projekt " + context.projectId() + " / " + name
-          + "\nVälj revision (nyast först):", choices.toArray());
+      Object selected = withArtifactDialog(context, () -> artifactDialog.choose(this,
+          "Projekt " + context.projectId() + " / " + name
+              + "\nVälj revision (nyast först):", choices.toArray()));
       if (!sameArtifactContext(context) || selected == null) { finishOperation(); return; }
       if (selected == OlderPage.INSTANCE && page.nextCursor() != null) {
         browseArtifactPage(context, name, page.nextCursor(), seen); return;
@@ -612,7 +668,7 @@ public final class JaineChatPanel extends JPanel {
         verifyArtifactProject(context);
         return client.artifactRevision(context.target(), context.projectId(), name, revision);
       }, artifact -> {
-        artifactDialog.show(this, artifact);
+        withArtifactDialog(context, () -> { artifactDialog.show(this, artifact); return null; });
         finishOperation();
       });
     });
@@ -915,6 +971,7 @@ public final class JaineChatPanel extends JPanel {
 
   private void resetContext() {
     closeHistoryDialog();
+    closeArtifactDialog();
     sessionId = null;
     sessionRepositoryId = null;
     modelLabel.setText("Modell: ingen session");
@@ -927,8 +984,9 @@ public final class JaineChatPanel extends JPanel {
 
   public void dispose() {
     disposed = true;
-    if (SwingUtilities.isEventDispatchThread()) closeHistoryDialog();
-    else SwingUtilities.invokeLater(this::closeHistoryDialog);
+    Runnable closeDialogs = () -> { closeHistoryDialog(); closeArtifactDialog(); };
+    if (SwingUtilities.isEventDispatchThread()) closeDialogs.run();
+    else SwingUtilities.invokeLater(closeDialogs);
     store.removeRepositoryStateListener(repositoryListener);
   }
 
