@@ -10,6 +10,7 @@ fn fixture() -> Config {
         .create(&state)
         .unwrap();
     Config {
+        identity: uuid::Uuid::new_v4(),
         cli: std::env::current_dir()
             .unwrap()
             .join("tests/fixtures/copilot-runtime.py"),
@@ -157,7 +158,7 @@ async fn cancelled_waiter_keeps_session_locked_until_runtime_is_reaped() {
     let mut config = fixture();
     config.timeout = Duration::from_secs(15);
     let repo = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
-    let id = sessions::create_copilot_session(repo, &config.model).unwrap();
+    let id = sessions::create_copilot_session(repo, &config.model, config.identity()).unwrap();
     let lease = sessions::bind_chat(&id, repo).unwrap();
     let task = tokio::spawn(chat(config.clone(), id.clone(), "timeout".into(), lease));
     tokio::time::timeout(Duration::from_secs(12), async {
@@ -174,6 +175,7 @@ async fn cancelled_waiter_keeps_session_locked_until_runtime_is_reaped() {
         sessions::bind_chat(&id, repo),
         Err(sessions::ChatBindingError::Conflict)
     ));
+    assert!(sessions::clear_copilot_config(&id, repo).is_err());
     let lease = tokio::time::timeout(Duration::from_secs(20), async {
         loop {
             match sessions::bind_chat(&id, repo) {
@@ -209,8 +211,8 @@ async fn runtime_errors_are_redacted_and_storage_cleaned() {
 async fn dedicated_sessions_do_not_share_history() {
     let config = fixture();
     let repo = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
-    let a = sessions::create_copilot_session(repo, &config.model).unwrap();
-    let b = sessions::create_copilot_session(repo, &config.model).unwrap();
+    let a = sessions::create_copilot_session(repo, &config.model, config.identity()).unwrap();
+    let b = sessions::create_copilot_session(repo, &config.model, config.identity()).unwrap();
     let lease = sessions::bind_chat(&a, repo).unwrap();
     chat(
         config.clone(),
@@ -269,7 +271,11 @@ async fn authenticated_api_routes_chat_without_repository_context_or_tools() {
         project_data: None,
     });
     let repo = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
-    let create = || Bytes::from(format!(r#"{{"repositoryId":"{repo}"}}"#));
+    let create = || {
+        Bytes::from(format!(
+            r#"{{"repositoryId":"{repo}","model":"different-synthetic-model"}}"#
+        ))
+    };
     let response =
         crate::create_copilot_session(State(state.clone()), HeaderMap::new(), create()).await;
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
@@ -296,8 +302,39 @@ async fn authenticated_api_routes_chat_without_repository_context_or_tools() {
     let result: serde_json::Value =
         serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
     let id = result["sessionId"].as_str().unwrap();
-    let body = serde_json::json!({"sessionId": id, "message": "synthetic", "context": {"repositoryId": repo}});
-    let response = crate::chat_handler(State(state), headers, Bytes::from(body.to_string())).await;
+    assert_eq!(result["model"], "different-synthetic-model");
+    let body = serde_json::json!({"sessionId": id, "message": "synthetic", "expectedProvider": "copilot-chat-only", "context": {"repositoryId": repo}});
+    let missing = uuid::Uuid::new_v4().to_string();
+    let missing_body = serde_json::json!({"sessionId": missing, "message": "synthetic", "expectedProvider": "copilot-chat-only", "context": {"repositoryId": repo}});
+    let response = crate::chat_handler(
+        State(state.clone()),
+        headers.clone(),
+        Bytes::from(missing_body.to_string()),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert!(!copilot.state.join("receipt.json").exists());
+    sessions::clear_session(&missing).unwrap();
+    let mut changed_config = state.config.clone();
+    changed_config.copilot.as_mut().unwrap().identity = uuid::Uuid::new_v4();
+    let changed = Arc::new(crate::AppState {
+        config: changed_config,
+        project_data: None,
+    });
+    let response = crate::chat_handler(
+        State(changed),
+        headers.clone(),
+        Bytes::from(body.to_string()),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(!copilot.state.join("receipt.json").exists());
+    let response = crate::chat_handler(
+        State(state.clone()),
+        headers.clone(),
+        Bytes::from(body.to_string()),
+    )
+    .await;
     assert_eq!(response.status(), StatusCode::OK);
     let result: serde_json::Value =
         serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
@@ -306,6 +343,16 @@ async fn authenticated_api_routes_chat_without_repository_context_or_tools() {
     let receipt = std::fs::read_to_string(copilot.state.join("receipt.json")).unwrap();
     assert!(!receipt.contains(repo));
     assert!(!receipt.contains("agent-secret"));
+    let clear = serde_json::json!({"sessionId": id, "repositoryId": repo});
+    let response = crate::clear_copilot_session(
+        State(state.clone()),
+        headers.clone(),
+        Bytes::from(clear.to_string()),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = crate::chat_handler(State(state), headers, Bytes::from(body.to_string())).await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     sessions::clear_session(id).unwrap();
     std::fs::remove_dir_all(copilot.state).unwrap();
 }
@@ -366,6 +413,7 @@ async fn real_runtime_uses_local_model_without_tools_or_cross_session_history() 
         .create(&state)
         .unwrap();
     let config = Config {
+        identity: uuid::Uuid::new_v4(),
         cli: wrapper,
         state: state.clone(),
         model: "synthetic-model".into(),
@@ -433,7 +481,7 @@ async fn real_runtime_uses_local_model_without_tools_or_cross_session_history() 
         requests
     });
     let repo = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
-    let id = sessions::create_copilot_session(repo, &config.model).unwrap();
+    let id = sessions::create_copilot_session(repo, &config.model, config.identity()).unwrap();
     for prompt in ["synthetic first", "synthetic follow-up"] {
         let lease = sessions::bind_chat(&id, repo).unwrap();
         assert_eq!(

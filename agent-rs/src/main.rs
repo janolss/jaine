@@ -245,6 +245,7 @@ struct SelectModelRequest {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct CreateCopilotRequest {
     repository_id: String,
+    model: Option<String>,
 }
 
 async fn create_copilot_session(
@@ -279,14 +280,76 @@ async fn create_copilot_session(
             json!({"error": "Invalid repositoryId"}),
         );
     };
-    match sessions::create_copilot_session(&repo.to_string(), copilot.model()) {
+    let model = request.model.as_deref().unwrap_or_else(|| copilot.model());
+    if (sessions::ModelSelection {
+        provider: "copilot-chat-only".into(),
+        model: model.into(),
+    })
+    .validate()
+    .is_err()
+    {
+        return model_selection_response(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "Invalid model"}),
+        );
+    }
+    match sessions::create_copilot_session(&repo.to_string(), model, copilot.identity()) {
         Ok(id) => model_selection_response(
             StatusCode::CREATED,
-            json!({"sessionId": id, "provider": "copilot-chat-only", "model": copilot.model()}),
+            json!({"sessionId": id, "provider": "copilot-chat-only", "model": model}),
         ),
         Err(_) => model_selection_response(
             StatusCode::SERVICE_UNAVAILABLE,
             json!({"error": "Session unavailable"}),
+        ),
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ClearCopilotRequest {
+    session_id: String,
+    repository_id: String,
+}
+
+async fn clear_copilot_session(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if !auth_ok(
+        headers.get("authorization").and_then(|v| v.to_str().ok()),
+        &state.config.agent_token,
+    ) {
+        return model_selection_response(
+            StatusCode::UNAUTHORIZED,
+            json!({"error": "Unauthorized"}),
+        );
+    }
+    let Ok(request) = serde_json::from_slice::<ClearCopilotRequest>(&body) else {
+        return model_selection_response(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "Invalid request"}),
+        );
+    };
+    let (Ok(id), Ok(repo)) = (
+        uuid::Uuid::parse_str(&request.session_id),
+        uuid::Uuid::parse_str(&request.repository_id),
+    ) else {
+        return model_selection_response(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "Invalid request"}),
+        );
+    };
+    match sessions::clear_copilot_config(&id.to_string(), &repo.to_string()) {
+        Ok(true) => model_selection_response(StatusCode::OK, json!({"cleared": true})),
+        Ok(false) => model_selection_response(
+            StatusCode::NOT_FOUND,
+            json!({"error": "Session unavailable"}),
+        ),
+        Err(_) => model_selection_response(
+            StatusCode::CONFLICT,
+            json!({"error": "Session unavailable or busy"}),
         ),
     }
 }
@@ -802,6 +865,7 @@ fn router_with_project_data(
         .route("/v1/providers", get(providers_handler))
         .route("/v1/chat", post(chat_handler))
         .route("/v1/copilot/sessions", post(create_copilot_session))
+        .route("/v1/copilot/sessions/clear", post(clear_copilot_session))
         .route("/v1/session/model", post(select_model).get(read_model))
         .route("/v1/session/history", get(read_session_history))
         .route(
