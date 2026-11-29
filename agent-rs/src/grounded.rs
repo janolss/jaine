@@ -4,7 +4,7 @@ use uuid::Uuid;
 use crate::chat::{ChatRequest, ChatResponse, format_repo_list, resolve_repository_id};
 use crate::config::Config;
 use crate::mcp::{McpTextResult, call_modelm8_tool};
-use crate::ollama::{Message, OllamaClient};
+use crate::provider::{self, LlmProvider, Message};
 use crate::sessions::{
     Source, SourceKind, TurnRole, append_session_turn, get_session_source, pending_role_process,
     set_pending_role_process, set_session_source,
@@ -686,7 +686,7 @@ pub async fn handle_chat(
             None
         }
     } else {
-        let client = OllamaClient::new(config).map_err(|e| e.to_string())?;
+        let client = provider::ollama(config).map_err(|e| e.to_string())?;
         let models = client.list_models().await.map_err(|e| e.to_string())?;
         if !models.contains(&config.ollama_model) {
             return Err(format!("Ollama-modell saknas: {}", config.ollama_model));
@@ -705,7 +705,7 @@ pub async fn handle_chat(
             Message::new("user", req.message.clone()),
         ];
         let response = client
-            .chat(&messages, &planner_tools())
+            .send(&messages, &planner_tools())
             .await
             .map_err(|e| e.to_string())?;
         if response.tool_calls.len() == 1 {

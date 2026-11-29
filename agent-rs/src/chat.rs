@@ -4,7 +4,7 @@ use uuid::Uuid;
 
 use crate::config::Config;
 use crate::mcp::{McpTextResult, call_modelm8_tool};
-use crate::ollama::{Message, OllamaClient};
+use crate::provider::{self, LlmProvider, Message};
 use crate::sessions::{TurnRole, append_session_turn, get_session_turns};
 use crate::tools::{self, CONSUME_TOOL_NAMES};
 
@@ -349,7 +349,16 @@ async fn handle_chat_with_llm(
     req: &ChatRequest,
     session_id: &str,
 ) -> Result<ChatResponse, String> {
-    let client = OllamaClient::new(config).map_err(|e| e.to_string())?;
+    let client = provider::ollama(config).map_err(|e| e.to_string())?;
+    handle_chat_with_provider(config, req, session_id, &client).await
+}
+
+pub(crate) async fn handle_chat_with_provider<P: LlmProvider>(
+    config: &Config,
+    req: &ChatRequest,
+    session_id: &str,
+    client: &P,
+) -> Result<ChatResponse, String> {
     let models = client.list_models().await.map_err(|e| e.to_string())?;
     if !models.contains(&config.ollama_model) {
         let available = if models.is_empty() {
@@ -384,7 +393,7 @@ async fn handle_chat_with_llm(
 
     for _ in 0..config.max_tool_rounds {
         let assistant = client
-            .chat(&messages, &tool_schemas)
+            .send(&messages, &tool_schemas)
             .await
             .map_err(|e| e.to_string())?;
         let calls = assistant.tool_calls.clone();

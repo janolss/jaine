@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 use tokio::task::JoinHandle;
 
 use crate::config::Config;
+use crate::provider::{self, LlmProvider, Message};
 
 const REPO_ID: &str = "12345678-1234-1234-1234-123456789abc";
 
@@ -240,6 +241,120 @@ fn source_request(session: &str, message: &str) -> Value {
     body["sessionId"] = json!(session);
     body["context"]["repositoryName"] = json!("Test Repo");
     body
+}
+
+#[tokio::test]
+async fn ollama_provider_contract_preserves_request_response_and_error() {
+    async fn exercise<P: LlmProvider>(provider: &P)
+    where
+        P::Error: std::fmt::Debug,
+    {
+        assert_eq!(provider.list_models().await.unwrap(), ["test-model"]);
+        let messages = vec![Message::new("user", "Hej")];
+        let tools = json!([{"type": "function", "function": {"name": "find_models"}}]);
+        let response = provider.send(&messages, &tools).await.unwrap();
+        assert_eq!(response.content, "Svar");
+        assert_eq!(response.thinking.as_deref(), Some("tanke"));
+        assert_eq!(response.tool_calls[0].arguments().unwrap()["query"], "hej");
+        let error = provider.send(&messages, &tools).await.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Ollama /api/chat HTTP 500: {\"error\":\"No mock reply\"}"
+        );
+    }
+
+    let state = Arc::new(Mutex::new(MockState {
+        replies: VecDeque::from([json!({
+            "role": "assistant", "content": "Svar", "thinking": "tanke",
+            "tool_calls": [{"function": {"name": "find_models", "arguments": "{\"query\":\"hej\"}"}}]
+        })]),
+        ..Default::default()
+    }));
+    let mock = serve(
+        Router::new()
+            .route("/api/tags", get(tags))
+            .route("/api/chat", post(chat))
+            .with_state(state.clone()),
+    )
+    .await;
+    let config = test_config(&mock.url, 5000, true, 6);
+    let provider = provider::ollama(&config).unwrap();
+    exercise(&provider).await;
+    let state = state.lock().unwrap();
+    assert_eq!(
+        state.chats[0],
+        json!({
+            "model": "test-model",
+            "stream": false,
+            "messages": [{"role": "user", "content": "Hej"}],
+            "tools": [{"type": "function", "function": {"name": "find_models"}}]
+        })
+    );
+    assert_eq!(state.chats[1], state.chats[0]);
+}
+
+#[tokio::test]
+async fn provider_double_runs_tool_cycle_under_jaine_policy() {
+    struct FakeProvider {
+        replies: Mutex<VecDeque<Message>>,
+        requests: Mutex<Vec<Vec<Message>>>,
+    }
+
+    impl LlmProvider for FakeProvider {
+        type Error = String;
+
+        async fn list_models(&self) -> Result<Vec<String>, Self::Error> {
+            Ok(vec!["test-model".into()])
+        }
+
+        async fn send(&self, messages: &[Message], _tools: &Value) -> Result<Message, Self::Error> {
+            self.requests.lock().unwrap().push(messages.to_vec());
+            self.replies
+                .lock()
+                .unwrap()
+                .pop_front()
+                .ok_or_else(|| "No reply".into())
+        }
+    }
+
+    let state = Arc::new(Mutex::new(MockState::default()));
+    let mock = serve(
+        Router::new()
+            .route("/mcp", post(mcp))
+            .with_state(state.clone()),
+    )
+    .await;
+    let config = test_config(&mock.url, 5000, true, 6);
+    let provider = FakeProvider {
+        replies: Mutex::new(VecDeque::from([
+            serde_json::from_value(call("not_allowed", json!({}))).unwrap(),
+            serde_json::from_value(call("search_documents", json!({"query": "hej"}))).unwrap(),
+            Message::new("assistant", "Klart"),
+        ])),
+        requests: Mutex::new(Vec::new()),
+    };
+    let request = serde_json::from_value(request("Visa dokument")).unwrap();
+    let session = "fake-provider-cycle";
+    let result = crate::chat::handle_chat_with_provider(&config, &request, session, &provider)
+        .await
+        .unwrap();
+    assert_eq!(result.reply, "Klart");
+    assert_eq!(result.tools_used, ["not_allowed", "search_documents"]);
+    let requests = provider.requests.lock().unwrap();
+    let rejected: Value = serde_json::from_str(&requests[1][3].content).unwrap();
+    assert_eq!(rejected["error"], "Unknown tool: not_allowed");
+    assert_eq!(requests[2][5].role, "tool");
+    assert_eq!(
+        requests[2][5].tool_name.as_deref(),
+        Some("search_documents")
+    );
+    assert_eq!(requests[2][5].content, "Dokument A");
+    let state = state.lock().unwrap();
+    assert_eq!(state.tools.len(), 1);
+    assert_eq!(state.tools[0]["name"], "search_documents");
+    drop(state);
+    drop(requests);
+    crate::sessions::clear_session(session);
 }
 
 #[tokio::test]
@@ -1457,6 +1572,10 @@ async fn chat_runs_tools_and_preserves_session_history() {
         json!({"repositoryId": REPO_ID, "query": "-"})
     );
     assert_eq!(state.chats.len(), 3);
+    for chat in &state.chats {
+        assert_eq!(chat["model"], "test-model");
+        assert_eq!(chat["stream"], false);
+    }
     let prompt = state.chats[0]["messages"][0]["content"].as_str().unwrap();
     assert!(prompt.contains("Den ser ut sôm ett åkkôrspök"));
     assert!(prompt.contains("Den ä att uschlig men den dôger"));

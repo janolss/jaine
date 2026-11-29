@@ -105,12 +105,13 @@ fn validate_compatibility(
 }
 
 pub fn bundled_paths(executable: &Path) -> Result<(PathBuf, PathBuf), CompatibilityError> {
-    let Some(root) = executable.parent().and_then(Path::parent) else {
+    let Some(root) = crate::paths::distribution_root(executable) else {
         return Err(CompatibilityError::Incompatible(
             "cannot locate the agent distribution directory".into(),
         ));
     };
-    Ok((root.to_path_buf(), root.join("modelm8/bin/modelm8")))
+    let launcher = crate::paths::modelm8_launcher(&root);
+    Ok((root, launcher))
 }
 
 pub fn validate_bundled(command: &Path, executable: &Path) -> Result<(), CompatibilityError> {

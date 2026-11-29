@@ -47,13 +47,35 @@ fn load_dotenv() -> Result<(), ConfigError> {
     let cwd = env::current_dir().map_err(ConfigError::Location)?;
     let exe = env::current_exe().map_err(ConfigError::Location)?;
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let user_config = crate::paths::user_directories().config;
+    load_dotenv_paths(dotenv_paths(
+        &cwd,
+        &exe,
+        &manifest_dir,
+        user_config.as_deref(),
+    ))
+}
+
+fn dotenv_paths(
+    cwd: &Path,
+    exe: &Path,
+    manifest_dir: &Path,
+    user_config: Option<&Path>,
+) -> Vec<PathBuf> {
     let mut paths = vec![cwd.join(".env")];
     if let Some(exe_dir) = exe.parent() {
         paths.push(exe_dir.join(".env"));
     }
-    if exe.starts_with(&manifest_dir) {
+    if exe.starts_with(manifest_dir) {
         paths.push(manifest_dir.join(".env"));
     }
+    if let Some(config_dir) = user_config {
+        paths.push(config_dir.join(".env"));
+    }
+    paths
+}
+
+fn load_dotenv_paths(paths: Vec<PathBuf>) -> Result<(), ConfigError> {
     for path in paths {
         match dotenvy::from_path(&path) {
             Ok(()) => return Ok(()),
@@ -181,6 +203,122 @@ pub fn get() -> &'static Config {
 mod tests {
     use super::*;
     use std::process::Command;
+
+    #[test]
+    fn dotenv_search_order_and_development_fallback() {
+        let paths = dotenv_paths(
+            Path::new("/work"),
+            Path::new("/source/target/agent"),
+            Path::new("/source"),
+            Some(Path::new("/user/config")),
+        );
+        assert_eq!(
+            paths,
+            [
+                "/work/.env",
+                "/source/target/.env",
+                "/source/.env",
+                "/user/config/.env"
+            ]
+            .map(PathBuf::from)
+        );
+        assert_eq!(
+            dotenv_paths(
+                Path::new("/work"),
+                Path::new("/installed/bin/agent"),
+                Path::new("/source"),
+                None,
+            ),
+            ["/work/.env", "/installed/bin/.env"].map(PathBuf::from)
+        );
+    }
+
+    #[test]
+    fn dotenv_legacy_precedence_and_user_config() {
+        const CHILD: &str = "JAINE_DOTENV_TEST_CHILD";
+        if let Ok(case) = env::var(CHILD) {
+            let result = load_dotenv();
+            if case == "invalid" {
+                assert!(matches!(result, Err(ConfigError::Dotenv { .. })));
+            } else {
+                result.unwrap();
+                assert_eq!(env::var("JAINE_DOTENV_SOURCE").unwrap(), case);
+                assert_eq!(env::var("JAINE_DOTENV_EXISTING").unwrap(), "environment");
+                assert!(env::var_os("JAINE_DOTENV_NOT_MERGED").is_none());
+            }
+            return;
+        }
+
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join(format!("jaine-path-test-{}", uuid::Uuid::new_v4()));
+        let bin = root.join("bin");
+        let work = root.join("work");
+        let home = root.join("home");
+        let appdata = root.join("roaming");
+        let local = root.join("local");
+        let xdg_config = root.join("xdg-config");
+        let xdg_data = root.join("xdg-data");
+        let dirs = crate::paths::user_directories_from_test(
+            &home,
+            &appdata,
+            &local,
+            &xdg_config,
+            &xdg_data,
+        );
+        let config = dirs.config.unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(&config).unwrap();
+        let agent = bin.join(format!("agent-test{}", env::consts::EXE_SUFFIX));
+        std::fs::copy(env::current_exe().unwrap(), &agent).unwrap();
+        let write = |path: &Path, source: &str| {
+            std::fs::write(
+                path,
+                format!("JAINE_DOTENV_SOURCE={source}\nJAINE_DOTENV_EXISTING=file\n"),
+            )
+            .unwrap();
+        };
+        write(&config.join(".env"), "user");
+        std::fs::write(
+            bin.join(".env"),
+            "JAINE_DOTENV_SOURCE=bin\nJAINE_DOTENV_NOT_MERGED=bin\n",
+        )
+        .unwrap();
+        write(&work.join(".env"), "work");
+        let run = |case: &str| {
+            assert!(
+                Command::new(&agent)
+                    .args([
+                        "--exact",
+                        "config::tests::dotenv_legacy_precedence_and_user_config"
+                    ])
+                    .current_dir(&work)
+                    .env_clear()
+                    .env(CHILD, case)
+                    .env("HOME", &home)
+                    .env("APPDATA", &appdata)
+                    .env("LOCALAPPDATA", &local)
+                    .env("XDG_CONFIG_HOME", &xdg_config)
+                    .env("XDG_DATA_HOME", &xdg_data)
+                    .env("JAINE_DOTENV_EXISTING", "environment")
+                    .status()
+                    .unwrap()
+                    .success(),
+                "case {case}"
+            );
+        };
+        run("work");
+        std::fs::remove_file(work.join(".env")).unwrap();
+        write(&bin.join(".env"), "bin");
+        run("bin");
+        std::fs::remove_file(bin.join(".env")).unwrap();
+        run("user");
+        std::fs::write(config.join(".env"), "not valid!\n").unwrap();
+        run("invalid");
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn defaults_when_env_absent() {
