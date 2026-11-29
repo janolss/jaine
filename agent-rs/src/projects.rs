@@ -80,6 +80,22 @@ enum GetError {
     Corrupt,
 }
 
+pub(crate) enum ProjectLookup {
+    Found,
+    NotFound,
+    Corrupt,
+    Unavailable,
+}
+
+pub(crate) fn lookup(data: &std::path::Path, id: Uuid) -> ProjectLookup {
+    match disk::get(data, id) {
+        Ok(Some(_)) => ProjectLookup::Found,
+        Ok(None) => ProjectLookup::NotFound,
+        Err(GetError::Corrupt) => ProjectLookup::Corrupt,
+        Err(GetError::Storage) => ProjectLookup::Unavailable,
+    }
+}
+
 const MAX_ARTIFACT_TEXT: usize = 4096;
 
 #[derive(Debug, Deserialize, Serialize)]
