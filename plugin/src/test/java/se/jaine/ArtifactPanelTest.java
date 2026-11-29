@@ -164,6 +164,7 @@ final class ArtifactPanelTest {
               };
             }
             public void show(JPanel p, AgentClient.Artifact value) { shown.set(value); }
+            public void close() {}
           })));
       JaineChatPanel panel = ref.get();
       click(panel, "browseArtifacts"); awaitText(panel, "session med projektkoppling krävs");
