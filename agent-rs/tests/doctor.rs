@@ -112,6 +112,8 @@ fn serve_once(
                 Err(error) => panic!("loopback accept failed: {error}"),
             }
         };
+        // Accepted sockets can inherit nonblocking mode from the listener.
+        stream.set_nonblocking(false).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();

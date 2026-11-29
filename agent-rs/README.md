@@ -63,9 +63,9 @@ säkerhetskopia kan också förlora redan publicerade nycklar och projekt.
 Lagring skapas först vid ett autentiserat projektanrop, i `Data/projects/` enligt
 OS-datakatalogen ovan. Varje projekt har en egen privat fil; namn och beskrivning
 är endast text och blir aldrig sökvägar. En genererad UUID ger identitet, inte
-behörighet. Befintliga chatt- och sessionsbeteenden ändras inte och inget projekt
-kopplas till chatt, 2c8, repository eller modelM8. Det finns ännu ingen
-ändring, radering, uppladdning, godkännande eller projektmotor.
+behörighet. En session kan valfritt kopplas till ett projekt enligt API:et nedan;
+kopplingen ändrar inte chatten och kopplar inte projektet till 2c8, repository
+eller modelM8. Projektdefinitioner kan ännu inte ändras eller raderas.
 
 Lokala data lagras i klartext. Samma befintliga agenttoken ger åtkomst till alla
 projekt: detta är **inte** användar-, organisations- eller fleranvändarisolering.
@@ -100,6 +100,45 @@ sökvägar eller filinnehåll. Åtgärda problemet manuellt med agenten stoppad.
 Kontroll av
 format och id är inte kryptografiskt integritetsskydd och skyddar inte mot en
 betrodd lokal användare som medvetet ändrar data.
+
+## Lokala textartefakter
+
+På Unix kan en klient med samma agenttoken läsa och skriva små textartefakter
+för ett existerande projekt via `GET` respektive `PUT
+/v1/projects/<uuid>/artifacts/<namn>`. Namnet är 1–64 ASCII-tecken, börjar
+med `A–Z`, `a–z` eller `0–9` och innehåller därefter endast ASCII-bokstäver,
+siffror, `.`, `-` och `_`. Det är ett enskilt namn, inte en filsökväg.
+Exempel är `CATALOG.md`, `SOURCE-MAP.md`, `STATE.md` och `GAPS.md`.
+Texten är UTF-8 och högst **4096 byte per artefakt**, räknat i byte och inte
+tecken. Gränsen avser denna lilla lokala grund och innebär att större texter
+inte kan lagras här. Begärans JSON är begränsad till 32 KiB och okända fält
+avvisas.
+
+Skapa med `{"revision":"new","text":"exempel"}`. Svaret är `200` med
+`{"version":1,"project_id":"<uuid>","name":"state","revision":"<uuid>","text":"exempel"}`.
+Spara revisionen och ange den vid nästa PUT. Varje lyckad PUT ger en ny revision,
+även om texten är oförändrad. Skapande med `new` avvisas om artefakten redan
+finns; ändring med inaktuell revision avvisas med `409`. Under det gemensamma
+projektlåset jämförs revisionen och filen publiceras atomärt: samtidiga klienter
+och agentprocesser kan inte tyst skriva över varandra. Vid `409`, läs igen och
+avgör själv hur ändringarna ska förenas. Vid förlorat svar eller `503` kan
+utfallet vara okänt; läs först och stäm av i stället för att skriva över blint.
+`GET` ger `404` om projekt eller artefakt saknas; ogiltiga värden ger `400`,
+osäker eller korrupt lagring `503`. API:ets JSON-svar har `Cache-Control: no-store`.
+En för stor HTTP-body avvisas av servern med `413` innan anropet behandlas.
+
+Artefakterna ligger i klartext i privata `Data/workspace/<uuid>/` och överlever
+omstart. De använder samma lås och krav på betrodda överordnade kataloger som
+projektlagringen. Filsystemet måste stödja atomisk rename och katalogsynkronisering.
+Avbrutna privata temporärfiler `.<uuid>.new` städas under låset; osäkra
+filer följs eller raderas inte. Stoppa agenten och undersök lagringsfel manuellt.
+Revisioner är inte kryptografiskt integritetsskydd. Alla med agenttoken kommer åt
+alla projekt; projektisolering skiljer endast lagringsnycklar, inte användare.
+Namnets versaler och gemener skiljs åt även på skiftlägesokänsliga filsystem:
+namnens ASCII-byte kodas som gemen hexadecimal text i lagringsfilnamnen.
+Ingen artefakttext loggas. Detta är inte dokumentuppladdning, central lagring,
+historik/versionering, listning eller radering, och ingen projektmotor eller
+2c8-operation ingår.
 
 ## Beständiga sessioner (tillval)
 

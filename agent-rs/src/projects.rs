@@ -96,6 +96,149 @@ pub(crate) fn lookup(data: &std::path::Path, id: Uuid) -> ProjectLookup {
     }
 }
 
+const MAX_ARTIFACT_TEXT: usize = 4096;
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Artifact {
+    version: u8,
+    project_id: String,
+    name: String,
+    revision: String,
+    text: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ArtifactUpdate {
+    revision: String,
+    text: String,
+}
+
+#[derive(Debug)]
+enum ArtifactError {
+    Storage,
+    Corrupt,
+    ProjectNotFound,
+    Conflict,
+}
+
+fn valid_artifact_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphanumeric())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+}
+
+fn canonical_uuid(value: &str) -> Option<Uuid> {
+    Uuid::parse_str(value)
+        .ok()
+        .filter(|id| id.to_string() == value)
+}
+
+fn artifact_result(result: Result<Option<Artifact>, ArtifactError>) -> Response {
+    match result {
+        Ok(Some(artifact)) => response(StatusCode::OK, json!(artifact)),
+        Ok(None) => response(
+            StatusCode::NOT_FOUND,
+            json!({"error": "Artifact not found"}),
+        ),
+        Err(ArtifactError::ProjectNotFound) => {
+            response(StatusCode::NOT_FOUND, json!({"error": "Project not found"}))
+        }
+        Err(ArtifactError::Conflict) => response(
+            StatusCode::CONFLICT,
+            json!({"error": "Artifact revision conflict"}),
+        ),
+        Err(ArtifactError::Corrupt) => response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error": "Artifact or project data is corrupt"}),
+        ),
+        Err(ArtifactError::Storage) => response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error": "Artifact storage failed; write outcome may be unknown"}),
+        ),
+    }
+}
+
+fn artifact_path(id: &str, name: &str) -> Option<Uuid> {
+    canonical_uuid(id).filter(|_| valid_artifact_name(name))
+}
+
+pub async fn get_artifact(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    ApiPath((id, name)): ApiPath<(String, String)>,
+) -> Response {
+    if !authorized(&headers, &state) {
+        return response(StatusCode::UNAUTHORIZED, json!({"error": "Unauthorized"}));
+    }
+    let Some(id) = artifact_path(&id, &name) else {
+        return response(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "Invalid project ID or artifact name"}),
+        );
+    };
+    let Some(data) = state.project_data.clone() else {
+        return response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error": "Project storage unavailable"}),
+        );
+    };
+    artifact_result(
+        tokio::task::spawn_blocking(move || disk::artifact_get(&data, id, &name))
+            .await
+            .unwrap_or(Err(ArtifactError::Storage)),
+    )
+}
+
+pub async fn put_artifact(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    ApiPath((id, name)): ApiPath<(String, String)>,
+    body: Bytes,
+) -> Response {
+    if !authorized(&headers, &state) {
+        return response(StatusCode::UNAUTHORIZED, json!({"error": "Unauthorized"}));
+    }
+    let Some(id) = artifact_path(&id, &name) else {
+        return response(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "Invalid project ID or artifact name"}),
+        );
+    };
+    let update: ArtifactUpdate = match serde_json::from_slice::<ArtifactUpdate>(&body) {
+        Ok(update)
+            if update.text.len() <= MAX_ARTIFACT_TEXT
+                && (update.revision == "new" || canonical_uuid(&update.revision).is_some()) =>
+        {
+            update
+        }
+        _ => {
+            return response(
+                StatusCode::BAD_REQUEST,
+                json!({"error": "Invalid artifact update"}),
+            );
+        }
+    };
+    let Some(data) = state.project_data.clone() else {
+        return response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error": "Project storage unavailable"}),
+        );
+    };
+    artifact_result(
+        tokio::task::spawn_blocking(move || disk::artifact_put(&data, id, &name, update))
+            .await
+            .unwrap_or(Err(ArtifactError::Storage)),
+    )
+}
+
 fn response(status: StatusCode, value: serde_json::Value) -> Response {
     (status, [(header::CACHE_CONTROL, "no-store")], Json(value)).into_response()
 }
@@ -348,8 +491,80 @@ mod disk {
                     assert_eq!(project.definition.name, "Synthetic");
                     assert_eq!(project.definition.description, "restart");
                 }
+                "write-artifact" => {
+                    let id =
+                        Uuid::parse_str(&std::env::var("JAINE_PROJECT_TEST_ID").unwrap()).unwrap();
+                    disk::artifact_put(
+                        &data,
+                        id,
+                        "state",
+                        ArtifactUpdate {
+                            revision: std::env::var("JAINE_ARTIFACT_TEST_REVISION").unwrap(),
+                            text: "after".into(),
+                        },
+                    )
+                    .unwrap();
+                }
                 _ => panic!("unknown mode"),
             }
+        }
+
+        #[test]
+        fn interrupted_artifact_update_is_atomic_and_recoverable() {
+            let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("target")
+                .join(format!("artifact-crash-{}", Uuid::new_v4()));
+            fs::create_dir_all(&root).unwrap();
+            let data = root.join("Data");
+            let project = disk::create(
+                &data,
+                Definition {
+                    name: "Synthetic".into(),
+                    description: String::new(),
+                },
+                None,
+            )
+            .unwrap();
+            let id = Uuid::parse_str(&project.id).unwrap();
+            let initial = disk::artifact_put(
+                &data,
+                id,
+                "state",
+                ArtifactUpdate {
+                    revision: "new".into(),
+                    text: "before".into(),
+                },
+            )
+            .unwrap()
+            .unwrap();
+            for (stage, expected) in [("before_rename", "before"), ("after_rename", "after")] {
+                let result = Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "projects::disk::tests::child", "--nocapture"])
+                    .env("JAINE_PROJECT_TEST_DATA", &data)
+                    .env("JAINE_PROJECT_TEST_MODE", "write-artifact")
+                    .env("JAINE_PROJECT_TEST_ID", id.to_string())
+                    .env("JAINE_ARTIFACT_TEST_REVISION", &initial.revision)
+                    .env("JAINE_ARTIFACT_TEST_CRASH", stage)
+                    .output()
+                    .unwrap();
+                assert_eq!(result.status.code(), Some(79));
+                let recovered = disk::artifact_get(&data, id, "state").unwrap().unwrap();
+                assert_eq!(recovered.text, expected);
+                assert_eq!(
+                    recovered.revision == initial.revision,
+                    stage == "before_rename"
+                );
+                assert!(
+                    fs::read_dir(data.join("workspace").join(id.to_string()))
+                        .unwrap()
+                        .all(|entry| !entry
+                            .unwrap()
+                            .file_name()
+                            .to_string_lossy()
+                            .ends_with(".new"))
+                );
+            }
+            fs::remove_dir_all(root).unwrap();
         }
 
         #[test]
@@ -761,6 +976,153 @@ mod disk {
         Ok(project)
     }
 
+    fn artifact_dir(data: &Path, store: &Store, id: Uuid) -> Result<PathBuf, ArtifactError> {
+        let project_path = store.dir.join(format!("{id}.json"));
+        match fs::symlink_metadata(&project_path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(ArtifactError::ProjectNotFound);
+            }
+            Err(_) => return Err(ArtifactError::Storage),
+            Ok(_) => {}
+        }
+        read_project(&project_path, id).map_err(|e| match e {
+            GetError::Storage => ArtifactError::Storage,
+            GetError::Corrupt => ArtifactError::Corrupt,
+        })?;
+        let root = data.join("workspace");
+        private_dir(&root).map_err(|_| ArtifactError::Storage)?;
+        let dir = root.join(id.to_string());
+        private_dir(&dir).map_err(|_| ArtifactError::Storage)?;
+        // Only our reserved temporary names are removed, after checking ownership, type,
+        // link count and ACL. A partial write is never interpreted as an artifact.
+        for entry in fs::read_dir(&dir).map_err(|_| ArtifactError::Storage)? {
+            let entry = entry.map_err(|_| ArtifactError::Storage)?;
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                return Err(ArtifactError::Corrupt);
+            };
+            if let Some(raw) = name.strip_prefix('.').and_then(|n| n.strip_suffix(".new")) {
+                if canonical_uuid(raw).is_none() {
+                    return Err(ArtifactError::Corrupt);
+                }
+                open_private(&entry.path(), false).map_err(|_| ArtifactError::Storage)?;
+                fs::remove_file(entry.path()).map_err(|_| ArtifactError::Storage)?;
+                File::open(&dir)
+                    .and_then(|f| f.sync_all())
+                    .map_err(|_| ArtifactError::Storage)?;
+            }
+        }
+        Ok(dir)
+    }
+
+    fn artifact_file(dir: &Path, name: &str) -> PathBuf {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut encoded = String::with_capacity(name.len() * 2 + 5);
+        for byte in name.bytes() {
+            encoded.push(HEX[(byte >> 4) as usize] as char);
+            encoded.push(HEX[(byte & 15) as usize] as char);
+        }
+        encoded.push_str(".json");
+        dir.join(encoded)
+    }
+
+    fn read_artifact(dir: &Path, id: Uuid, name: &str) -> Result<Option<Artifact>, ArtifactError> {
+        let path = artifact_file(dir, name);
+        match fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(ArtifactError::Storage),
+            Ok(_) => {}
+        }
+        let mut file = open_private(&path, false).map_err(|_| ArtifactError::Storage)?;
+        if file.metadata().map_err(|_| ArtifactError::Storage)?.len() > 32 * 1024 {
+            return Err(ArtifactError::Corrupt);
+        }
+        let mut bytes = Vec::new();
+        Read::by_ref(&mut file)
+            .take(32 * 1024 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| ArtifactError::Storage)?;
+        if bytes.len() > 32 * 1024 {
+            return Err(ArtifactError::Corrupt);
+        }
+        let artifact: Artifact =
+            serde_json::from_slice(&bytes).map_err(|_| ArtifactError::Corrupt)?;
+        if artifact.version != 1
+            || artifact.project_id != id.to_string()
+            || artifact.name != name
+            || canonical_uuid(&artifact.revision).is_none()
+            || artifact.text.len() > MAX_ARTIFACT_TEXT
+        {
+            return Err(ArtifactError::Corrupt);
+        }
+        Ok(Some(artifact))
+    }
+
+    pub(super) fn artifact_get(
+        data: &Path,
+        id: Uuid,
+        name: &str,
+    ) -> Result<Option<Artifact>, ArtifactError> {
+        let store = Store::open(data).map_err(|_| ArtifactError::Storage)?;
+        let dir = artifact_dir(data, &store, id)?;
+        read_artifact(&dir, id, name)
+    }
+
+    pub(super) fn artifact_put(
+        data: &Path,
+        id: Uuid,
+        name: &str,
+        update: ArtifactUpdate,
+    ) -> Result<Option<Artifact>, ArtifactError> {
+        let store = Store::open(data).map_err(|_| ArtifactError::Storage)?;
+        let dir = artifact_dir(data, &store, id)?;
+        let current = read_artifact(&dir, id, name)?;
+        let matches = match current {
+            Some(ref existing) => update.revision == existing.revision,
+            None => update.revision == "new",
+        };
+        if !matches {
+            return Err(ArtifactError::Conflict);
+        }
+        let artifact = Artifact {
+            version: 1,
+            project_id: id.to_string(),
+            name: name.to_owned(),
+            revision: Uuid::new_v4().to_string(),
+            text: update.text,
+        };
+        let bytes = serde_json::to_vec(&artifact).map_err(|_| ArtifactError::Storage)?;
+        let tmp = dir.join(format!(".{}.new", Uuid::new_v4()));
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&tmp)
+            .map_err(|_| ArtifactError::Storage)?;
+        if !private(&file.metadata().map_err(|_| ArtifactError::Storage)?, false)
+            || !no_extended_acl(&file)
+        {
+            return Err(ArtifactError::Storage);
+        }
+        file.write_all(&bytes)
+            .and_then(|_| file.sync_all())
+            .map_err(|_| ArtifactError::Storage)?;
+        #[cfg(test)]
+        if std::env::var("JAINE_ARTIFACT_TEST_CRASH").as_deref() == Ok("before_rename") {
+            unsafe { libc::_exit(79) }
+        }
+        fs::rename(&tmp, artifact_file(&dir, name)).map_err(|_| ArtifactError::Storage)?;
+        #[cfg(test)]
+        if std::env::var("JAINE_ARTIFACT_TEST_CRASH").as_deref() == Ok("after_rename") {
+            unsafe { libc::_exit(79) }
+        }
+        File::open(&dir)
+            .and_then(|f| f.sync_all())
+            .map_err(|_| ArtifactError::Storage)?;
+        Ok(Some(artifact))
+    }
+
     pub(super) fn list(data: &Path) -> Result<Vec<Project>, GetError> {
         let store = Store::open(data).map_err(|_| GetError::Storage)?;
         let mut projects = read_all(&store)?
@@ -811,5 +1173,20 @@ mod disk {
     }
     pub(super) fn list(_: &Path) -> Result<Vec<Project>, GetError> {
         Err(GetError::Storage)
+    }
+    pub(super) fn artifact_get(
+        _: &Path,
+        _: Uuid,
+        _: &str,
+    ) -> Result<Option<Artifact>, ArtifactError> {
+        Err(ArtifactError::Storage)
+    }
+    pub(super) fn artifact_put(
+        _: &Path,
+        _: Uuid,
+        _: &str,
+        _: ArtifactUpdate,
+    ) -> Result<Option<Artifact>, ArtifactError> {
+        Err(ArtifactError::Storage)
     }
 }

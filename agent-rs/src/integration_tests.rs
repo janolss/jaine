@@ -245,18 +245,22 @@ async fn project_api_survives_process_restart() {
         .join("target")
         .join(format!("project-api-restart-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&root).unwrap();
-    let start = || {
-        let mut child = Command::new(std::env::current_exe().unwrap())
+    let start = |persist: bool| {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
             .args([
                 "--exact",
                 "integration_tests::project_api_child",
                 "--nocapture",
             ])
             .env("JAINE_PROJECT_API_CHILD_DATA", root.join("Data"))
-            .env("JAINE_PROJECT_API_PERSIST", "1")
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
+            .stdout(Stdio::piped());
+        if persist {
+            command.env("JAINE_PROJECT_API_PERSIST", "1");
+        } else {
+            command.env_remove("JAINE_PROJECT_API_PERSIST");
+        }
+        let mut child = command.spawn().unwrap();
         let output = child.stdout.take().unwrap();
         let mut reader = BufReader::new(output);
         let mut line = String::new();
@@ -274,7 +278,7 @@ async fn project_api_survives_process_restart() {
         (Server(child), url)
     };
     let client = reqwest::Client::new();
-    let (server, url) = start();
+    let (server, url) = start(true);
     let created = client
         .post(format!("{url}/v1/projects"))
         .bearer_auth("test-token")
@@ -293,8 +297,69 @@ async fn project_api_survives_process_restart() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
+    let id = project["id"].as_str().unwrap();
+    let artifact_url = format!("{url}/v1/projects/{id}/artifacts/state");
+    let artifact: Value = client
+        .put(&artifact_url)
+        .bearer_auth("test-token")
+        .json(&json!({"revision":"new","text":"synthetic"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let (other_server, other_url) = start(false);
+    let other_artifact_url = format!("{other_url}/v1/projects/{id}/artifacts/state");
+    let first_new = format!("{url}/v1/projects/{id}/artifacts/race");
+    let second_new = format!("{other_url}/v1/projects/{id}/artifacts/race");
+    let create = json!({"revision":"new","text":"synthetic"});
+    let (a, b) = tokio::join!(
+        client
+            .put(&first_new)
+            .bearer_auth("test-token")
+            .json(&create)
+            .send(),
+        client
+            .put(&second_new)
+            .bearer_auth("test-token")
+            .json(&create)
+            .send()
+    );
+    let statuses = [a.unwrap().status(), b.unwrap().status()];
+    assert_eq!(statuses.iter().filter(|s| **s == StatusCode::OK).count(), 1);
+    assert_eq!(
+        statuses
+            .iter()
+            .filter(|s| **s == StatusCode::CONFLICT)
+            .count(),
+        1
+    );
+    let update = json!({"revision":artifact["revision"],"text":"updated"});
+    let (a, b) = tokio::join!(
+        client
+            .put(&artifact_url)
+            .bearer_auth("test-token")
+            .json(&update)
+            .send(),
+        client
+            .put(&other_artifact_url)
+            .bearer_auth("test-token")
+            .json(&update)
+            .send()
+    );
+    let statuses = [a.unwrap().status(), b.unwrap().status()];
+    assert_eq!(statuses.iter().filter(|s| **s == StatusCode::OK).count(), 1);
+    assert_eq!(
+        statuses
+            .iter()
+            .filter(|s| **s == StatusCode::CONFLICT)
+            .count(),
+        1
+    );
+    drop(other_server);
     drop(server);
-    let (server, url) = start();
+    let (server, url) = start(true);
     let response = client
         .get(format!(
             "{url}/v1/session/project?sessionId=synthetic-restart"
@@ -308,6 +373,14 @@ async fn project_api_survives_process_restart() {
         response.json::<Value>().await.unwrap()["projectId"],
         project["id"]
     );
+    let artifact = client
+        .get(format!("{url}/v1/projects/{id}/artifacts/state"))
+        .bearer_auth("test-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(artifact.status(), StatusCode::OK);
+    assert_eq!(artifact.json::<Value>().await.unwrap()["text"], "updated");
     let retry = client
         .post(format!("{url}/v1/projects"))
         .bearer_auth("test-token")
@@ -544,6 +617,459 @@ async fn session_project_api_validates_and_binds_without_network() {
     assert_eq!(mock_state.lock().unwrap().tag_requests, 0);
     assert!(mock_state.lock().unwrap().mcp_methods.is_empty());
     crate::sessions::clear_session(&id).unwrap();
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn artifact_api_is_isolated_bounded_and_fail_closed() {
+    use std::fs;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::path::PathBuf;
+    use uuid::Uuid;
+
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join(format!("artifact-api-{}", Uuid::new_v4()));
+    fs::create_dir_all(&root).unwrap();
+    let data = root.join("Data");
+    let agent = serve(crate::router_with_project_data(
+        test_config("http://127.0.0.1:1", 5000, false, 1),
+        Some(data.clone()),
+    ))
+    .await;
+    let client = reqwest::Client::new();
+    let projects = format!("{}/v1/projects", agent.url);
+    let mut ids = Vec::new();
+    for name in ["one", "two"] {
+        let project: Value = client
+            .post(&projects)
+            .bearer_auth("test-token")
+            .json(&json!({"name":name}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        ids.push(project["id"].as_str().unwrap().to_owned());
+    }
+    let url = format!("{projects}/{}/artifacts/state", ids[0]);
+    assert_eq!(
+        client.get(&url).send().await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        client
+            .put(&url)
+            .json(&json!({"revision":"new","text":"private"}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        client
+            .get(&url)
+            .bearer_auth("wrong-token")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        client
+            .get(&url)
+            .bearer_auth("test-token")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    for name in ["CATALOG.md", "SOURCE-MAP.md", "STATE.md", "GAPS.md"] {
+        let artifact_url = format!("{projects}/{}/artifacts/{name}", ids[0]);
+        let created = client
+            .put(&artifact_url)
+            .bearer_auth("test-token")
+            .json(&json!({"revision":"new","text":format!("synthetic {name}")}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(created.status(), StatusCode::OK, "{name}");
+        let created: Value = created.json().await.unwrap();
+        assert_eq!(created["name"], name);
+        assert_eq!(created["text"], format!("synthetic {name}"));
+        let fetched = client
+            .get(&artifact_url)
+            .bearer_auth("test-token")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(fetched.status(), StatusCode::OK, "{name}");
+        assert_eq!(fetched.json::<Value>().await.unwrap(), created);
+    }
+    let upper_url = format!("{projects}/{}/artifacts/STATE.md", ids[0]);
+    let lower_url = format!("{projects}/{}/artifacts/state.md", ids[0]);
+    let upper = client
+        .get(&upper_url)
+        .bearer_auth("test-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(upper.status(), StatusCode::OK);
+    let upper: Value = upper.json().await.unwrap();
+    let lower = client
+        .put(&lower_url)
+        .bearer_auth("test-token")
+        .json(&json!({"revision":"new","text":"lower"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(lower.status(), StatusCode::OK);
+    let lower: Value = lower.json().await.unwrap();
+    assert_eq!(lower["text"], "lower");
+    assert_eq!(
+        client
+            .get(&upper_url)
+            .bearer_auth("test-token")
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap(),
+        upper
+    );
+    assert_eq!(
+        client
+            .get(&lower_url)
+            .bearer_auth("test-token")
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap(),
+        lower
+    );
+    let dir = data.join("workspace").join(&ids[0]);
+    let upper_path = dir.join("53544154452e6d64.json");
+    let lower_path = dir.join("73746174652e6d64.json");
+    assert_ne!(
+        upper_path.file_name().unwrap().to_ascii_lowercase(),
+        lower_path.file_name().unwrap().to_ascii_lowercase()
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(&upper_path).unwrap()).unwrap(),
+        upper
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(&lower_path).unwrap()).unwrap(),
+        lower
+    );
+    let updated = client
+        .put(&lower_url)
+        .bearer_auth("test-token")
+        .json(&json!({"revision":lower["revision"],"text":"updated lower"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(updated.status(), StatusCode::OK);
+    assert_eq!(
+        updated.json::<Value>().await.unwrap()["text"],
+        "updated lower"
+    );
+    assert_eq!(
+        client
+            .get(&upper_url)
+            .bearer_auth("test-token")
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap(),
+        upper
+    );
+    let longest = "Z".repeat(64);
+    let longest_url = format!("{projects}/{}/artifacts/{longest}", ids[0]);
+    assert_eq!(
+        client
+            .put(&longest_url)
+            .bearer_auth("test-token")
+            .json(&json!({"revision":"new","text":"long name"}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert!(dir.join(format!("{}.json", "5a".repeat(64))).is_file());
+    for suffix in [
+        "%2e%2e",
+        ".hidden",
+        "_hidden",
+        "-hidden",
+        "%2e%2e%2Foutside",
+        "nested%2Ffile",
+        "%2Fetc%2Fpasswd",
+        "a%5cb",
+        "A%3Ab",
+        "a%00b",
+        "%C3%A5",
+        &"a".repeat(65),
+    ] {
+        let result = client
+            .put(format!("{projects}/{}/artifacts/{suffix}", ids[0]))
+            .bearer_auth("test-token")
+            .json(&json!({"revision":"new","text":"x"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            result.status(),
+            if suffix == "%2e%2e" {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::BAD_REQUEST
+            },
+            "{suffix}"
+        );
+    }
+    let missing = format!("{projects}/{}/artifacts/state", Uuid::new_v4());
+    assert_eq!(
+        client
+            .put(&missing)
+            .bearer_auth("test-token")
+            .json(&json!({"revision":"new","text":"x"}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    for body in [
+        json!({"text":"x"}),
+        json!({"revision":"bad","text":"x"}),
+        json!({"revision":"new","text":"x".repeat(4097)}),
+        json!({"revision":"new","text":"å".repeat(2049)}),
+        json!({"revision":"new","text":"x","path":"/etc/passwd"}),
+    ] {
+        assert_eq!(
+            client
+                .put(&url)
+                .bearer_auth("test-token")
+                .json(&body)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    assert_eq!(
+        client
+            .put(&url)
+            .bearer_auth("test-token")
+            .body("x".repeat(32769))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::PAYLOAD_TOO_LARGE
+    );
+    let created = client
+        .put(&url)
+        .bearer_auth("test-token")
+        .json(&json!({"revision":"new","text":"x".repeat(4096)}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), StatusCode::OK);
+    assert_eq!(created.headers()[header::CACHE_CONTROL], "no-store");
+    let created: Value = created.json().await.unwrap();
+    assert_eq!(created["text"].as_str().unwrap().len(), 4096);
+    assert_eq!(
+        client
+            .put(&url)
+            .bearer_auth("test-token")
+            .json(&json!({"revision":"new","text":"overwrite"}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CONFLICT
+    );
+    let second = format!("{projects}/{}/artifacts/state", ids[1]);
+    assert_eq!(
+        client
+            .get(&second)
+            .bearer_auth("test-token")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        client
+            .put(&second)
+            .bearer_auth("test-token")
+            .json(&json!({"revision":created["revision"],"text":"x"}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        client
+            .put(&second)
+            .bearer_auth("test-token")
+            .json(&json!({"revision":"new","text":"other"}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        client
+            .get(&url)
+            .bearer_auth("test-token")
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap(),
+        created
+    );
+
+    let path = data.join("workspace").join(&ids[0]).join("7374617465.json");
+    let original = fs::read(&path).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(
+        client
+            .get(&url)
+            .bearer_auth("test-token")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(
+        client
+            .put(&url)
+            .bearer_auth("test-token")
+            .json(&json!({"revision":created["revision"],"text":"x"}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::write(&path, b"corrupt").unwrap();
+    assert_eq!(
+        client
+            .put(&url)
+            .bearer_auth("test-token")
+            .json(&json!({"revision":"new","text":"x"}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(fs::read(&path).unwrap(), b"corrupt");
+    fs::write(&path, &original).unwrap();
+    let outside = root.join("outside");
+    fs::write(&outside, b"sentinel").unwrap();
+    fs::remove_file(&path).unwrap();
+    symlink(&outside, &path).unwrap();
+    assert_eq!(
+        client
+            .put(&url)
+            .bearer_auth("test-token")
+            .json(&json!({"revision":"new","text":"x"}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(fs::read(&outside).unwrap(), b"sentinel");
+    fs::remove_file(&path).unwrap();
+    fs::set_permissions(&outside, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::hard_link(&outside, &path).unwrap();
+    assert_eq!(
+        client
+            .get(&url)
+            .bearer_auth("test-token")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    fs::remove_file(&path).unwrap();
+    let stale = path
+        .parent()
+        .unwrap()
+        .join(format!(".{}.new", Uuid::new_v4()));
+    symlink(&outside, &stale).unwrap();
+    assert_eq!(
+        client
+            .get(&url)
+            .bearer_auth("test-token")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert!(
+        fs::symlink_metadata(&stale)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(fs::read(&outside).unwrap(), b"sentinel");
+    fs::remove_file(&stale).unwrap();
+    fs::write(&stale, b"partial").unwrap();
+    fs::set_permissions(&stale, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(
+        client
+            .get(&url)
+            .bearer_auth("test-token")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert!(!stale.exists());
+    fs::write(
+        data.join("projects").join(format!("{}.json", ids[0])),
+        b"bad",
+    )
+    .unwrap();
+    assert_eq!(
+        client
+            .get(&url)
+            .bearer_auth("test-token")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    drop(agent);
     fs::remove_dir_all(root).unwrap();
 }
 
