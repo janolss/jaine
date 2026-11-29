@@ -14,7 +14,10 @@ use std::{
 use copilot_sdk::{
     CapiSessionOptions, Client, ClientMode, CreateSessionOptions, Error, ErrorKind,
     NamedProviderConfig, ProviderModelConfig,
-    rpc::{ProviderEndpointTransport, ProviderEndpointType, ProviderEndpointWireApi},
+    rpc::{
+        ProviderEndpointTransport, ProviderEndpointType, ProviderEndpointWireApi,
+        ProviderGetEndpointRequest,
+    },
     session_events::SessionEventType,
 };
 use serde_json::{Value, json};
@@ -29,6 +32,21 @@ use tokio::{
 const CLI_HASH: &str = "154302a5260fa6970b9ff5e887bf3fbc37b42363ac2ba8a9b8ecd99ed261a13a";
 const TOOL: &str = "synthetic_lookup";
 const TOOL_ID: &str = "synthetic-call";
+const BARE_MODEL: &str = "synthetic-model";
+const QUALIFIED_MODEL: &str = "fixture/synthetic-model";
+
+#[derive(Clone, Copy)]
+enum EndpointScope {
+    Implicit,
+    Bare,
+    Qualified,
+}
+
+#[derive(Clone, Copy)]
+struct EndpointCase {
+    qualified_selection: bool,
+    scope: EndpointScope,
+}
 
 unsafe extern "C" {
     fn kill(pid: i32, signal: i32) -> i32;
@@ -62,6 +80,64 @@ impl Drop for AbortTask {
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires verified CLI 1.0.117 and inherited OS sandbox; see README"]
 async fn byok_endpoint_one_host_owned_step() {
+    guarded_probe(EndpointCase {
+        qualified_selection: false,
+        scope: EndpointScope::Implicit,
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires verified CLI 1.0.117 and inherited OS sandbox; see README"]
+async fn byok_bare_selection_bare_scope() {
+    guarded_probe(EndpointCase {
+        qualified_selection: false,
+        scope: EndpointScope::Bare,
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires verified CLI 1.0.117 and inherited OS sandbox; see README"]
+async fn byok_bare_selection_explicit_scope() {
+    guarded_probe(EndpointCase {
+        qualified_selection: false,
+        scope: EndpointScope::Qualified,
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires verified CLI 1.0.117 and inherited OS sandbox; see README"]
+async fn byok_qualified_selection_implicit_scope() {
+    guarded_probe(EndpointCase {
+        qualified_selection: true,
+        scope: EndpointScope::Implicit,
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires verified CLI 1.0.117 and inherited OS sandbox; see README"]
+async fn byok_qualified_selection_bare_scope() {
+    guarded_probe(EndpointCase {
+        qualified_selection: true,
+        scope: EndpointScope::Bare,
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires verified CLI 1.0.117 and inherited OS sandbox; see README"]
+async fn byok_qualified_selection_explicit_scope() {
+    guarded_probe(EndpointCase {
+        qualified_selection: true,
+        scope: EndpointScope::Qualified,
+    })
+    .await;
+}
+
+async fn guarded_probe(case: EndpointCase) {
     assert!(
         std::env::var_os("JAINE_PROBE_INHERITED_SANDBOX").is_some(),
         "BLOCKED: launch under documented inherited sandbox"
@@ -90,12 +166,12 @@ async fn byok_endpoint_one_host_owned_step() {
         Some(1),
         "BLOCKED: loopback denial not verified"
     );
-    timeout(Duration::from_secs(60), probe(port))
+    timeout(Duration::from_secs(60), probe(port, case))
         .await
         .expect("BLOCKED: endpoint probe exceeded timeout");
 }
 
-async fn probe(port: u16) {
+async fn probe(port: u16, case: EndpointCase) {
     let cwd = std::env::current_dir().unwrap().canonicalize().unwrap();
     let scratch = cwd.join("scratch");
     let cli = scratch.join("copilot");
@@ -157,7 +233,7 @@ async fn probe(port: u16) {
     client
         .verify_protocol_version()
         .await
-        .expect("BLOCKED: CLI protocol mismatch");
+        .unwrap_or_else(|_| panic!("BLOCKED: CLI protocol mismatch"));
     let expected_base = format!("http://127.0.0.1:{port}/v1");
     let provider = NamedProviderConfig::new("fixture", expected_base.clone())
         .with_provider_type("openai")
@@ -169,7 +245,11 @@ async fn probe(port: u16) {
     let session = client
         .create_session(
             CreateSessionOptions::default()
-                .with_model("synthetic-model")
+                .with_model(if case.qualified_selection {
+                    QUALIFIED_MODEL
+                } else {
+                    BARE_MODEL
+                })
                 .with_working_directory(&run)
                 .with_config_directory(&run)
                 .with_enable_config_discovery(false)
@@ -188,7 +268,7 @@ async fn probe(port: u16) {
                 }),
         )
         .await
-        .expect("BLOCKED: synthetic session could not be created");
+        .unwrap_or_else(|_| panic!("BLOCKED: synthetic session could not be created"));
 
     let mut events = session.subscribe();
     let bad_event = Arc::new(AtomicBool::new(false));
@@ -215,10 +295,27 @@ async fn probe(port: u16) {
         }
     }));
 
-    let endpoint = timeout(
-        Duration::from_secs(10),
-        session.rpc().provider().get_endpoint(),
-    )
+    let endpoint = timeout(Duration::from_secs(10), async {
+        match case.scope {
+            EndpointScope::Implicit => session.rpc().provider().get_endpoint().await,
+            scope => {
+                session
+                    .rpc()
+                    .provider()
+                    .get_endpoint_with_params(ProviderGetEndpointRequest {
+                        model_id: Some(
+                            match scope {
+                                EndpointScope::Bare => BARE_MODEL,
+                                EndpointScope::Qualified => QUALIFIED_MODEL,
+                                EndpointScope::Implicit => unreachable!(),
+                            }
+                            .to_owned(),
+                        ),
+                    })
+                    .await
+            }
+        }
+    })
     .await
     .expect("BLOCKED: endpoint RPC timed out")
     .unwrap_or_else(|error| panic!("BLOCKED: endpoint RPC ({})", endpoint_error_class(&error)));
@@ -294,8 +391,11 @@ async fn probe(port: u16) {
     session
         .disconnect()
         .await
-        .expect("BLOCKED: disconnect failed");
-    client.stop().await.expect("BLOCKED: client stop failed");
+        .unwrap_or_else(|_| panic!("BLOCKED: disconnect failed"));
+    client
+        .stop()
+        .await
+        .unwrap_or_else(|_| panic!("BLOCKED: client stop failed"));
     unsafe {
         kill(-group.0, 9);
     }

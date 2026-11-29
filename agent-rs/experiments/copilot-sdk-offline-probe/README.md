@@ -157,6 +157,52 @@ En andra isolerad körning med sanerad felklassificering rapporterades ge
 utfördes. Även detta är en **blockerad verifieringsgrind**, inte bevis för
 felorsaken, för att metoden saknas eller för fungerande Copilot-åtkomst.
 
+### Syntetiskt kontrollprov för modellidentifierare
+
+SDK 2.0.4 beskriver i `src/types.rs`, `ProviderModelConfig`, att `id` är
+providerlokalt och att det valbara sessions-ID:t är `provider/id`; `wireModel`
+är däremot namnet som skickas till modellservern, och `modelId` på själva
+modellkonfigurationen är enligt SDK ett välkänt modell-ID för uppslag av
+agentkonfiguration och standardgränser. Fixturens värde är syntetiskt, inte
+bevisat känt för CLI:n. Det experimentella
+`ProviderGetEndpointRequest.modelId` beskrivs separat som valfri avgränsning
+för endpointens wireformat; den utelämnade varianten använder sessionens val
+(`src/generated/api_domain_models.rs`; `src/generated/rpc.rs`,
+`get_endpoint_with_params`). Källan bevisar inte vilken identifierare CLI
+1.0.117 accepterar i endpoint-RPC:n eller att detta orsakade `-32603`;
+någon implementeringskälla för den verifierade CLI:n har inte belagt det.
+
+Fixturen har därför, utöver ursprungsfallet, fem separata tester. Alla
+använder samma syntetiska provider `fixture`, samma
+providerlokala ID och wiremodell `synthetic-model`, samma sandbox och en ny
+session per fall:
+
+* `byok_endpoint_one_host_owned_step`: sessionsval `synthetic-model`,
+  utelämnad endpoint-`modelId` — tidigare blockerad baseline.
+* `byok_bare_selection_bare_scope`: samma sessionsval, endpoint-`modelId`
+  `synthetic-model`.
+* `byok_bare_selection_explicit_scope`: samma sessionsval, endpoint-`modelId`
+  `fixture/synthetic-model`.
+* `byok_qualified_selection_implicit_scope`: sessionsval
+  `fixture/synthetic-model`, utelämnad endpoint-`modelId`.
+* `byok_qualified_selection_bare_scope`: kvalificerat sessionsval,
+  endpoint-`modelId` `synthetic-model`.
+* `byok_qualified_selection_explicit_scope`: kvalificerat sessionsval och
+  samma explicita endpoint-`modelId`.
+
+Användaren rapporterade en seriell körning av alla sex med verifierad CLI
+1.0.117 och portbegränsad sandbox: samtliga nådde endpoint-RPC:n och gav
+`rpc-internal-error` (JSON-RPC `-32603`), utan inferens. Den totala tiden var
+14,86 s. Alla sex verifieringsgrindar är därmed blockerade; resultatet
+fastställer varken felorsak eller metodstöd.
+
+Jämförelsen isolerar dessa två skillnader i den syntetiska konfigurationen.
+Om någon variant når en matchande, autentiseringsfri loopbackend kontrollerar
+den samma enstegsgrind som baseline. Ett ändrat utfall identifierar inte
+ensamt mekanismen och säger inget om en verklig Copilot-endpoint, villkor,
+tokenrotation eller produktionsstöd. Ett fel eller en timeout är fortfarande
+`BLOCKED`; ingen hemlighet, rå RPC-feltext eller okänd endpoint loggas.
+
 Fixturen skapar en `Empty`-session med syntetisk lokal BYOK och anropar
 enbart `getEndpoint`, inte `session.send`. Svaret avvisas innan
 inferens om det innehåller API-nyckel, sessionstoken eller några headers,
@@ -199,6 +245,11 @@ env -i HOME="$PWD/sandbox-home" TMPDIR="$PWD/scratch" PATH=/usr/bin:/bin \
   "(version 1)(allow default)(deny network*)(allow network-inbound (local ip \"localhost:$TEST_PORT\"))(allow network-outbound (remote ip \"localhost:$TEST_PORT\"))(deny file-read* (subpath \"/Users\"))(allow file-read-metadata)(allow file-read* (subpath \"$PWD\"))(allow file-read* (literal \"$TEST_BIN\"))(deny file-write*)(allow file-write* (subpath \"$PWD/scratch\"))(allow file-write* (subpath \"$PWD/sandbox-home\"))(allow file-write* (literal \"/dev/null\"))" \
   "$TEST_BIN" --exact byok_endpoint_one_host_owned_step --ignored --nocapture
 ```
+
+För att reproducera jämförelsen: använd samma profil och variabler men ersätt
+testbinärens argument med `--ignored --nocapture --test-threads=1`. Kör
+fallen seriellt eftersom de använder samma fasta port. Ett fall som
+misslyckas fortsätter inte inom den sessionen; övriga testfall är separata.
 
 Testet har 60 sekunders yttre testtimeout, avgränsar request och svar till
 64 KiB och avbryter processgruppen samt raderar sin privata katalog vid
