@@ -62,7 +62,7 @@ Listan är inte en ögonblicksbild, och försenade svar kastas vid byte av token
 eller repo. Delad agenttoken ger inte fleranvändarisolering.
 
 Funktionen är ännu inte full pluginparitet:
-projektskapande, artefakthistorik, källor och serverkonfiguration av Copilot och 2c8-nyckel saknas.
+projektskapande, källor och serverkonfiguration av Copilot och 2c8-nyckel saknas.
 Inga modelländringar tillåts utöver agentens befintliga verktygspolicy.
 
 Webbläsare kan som standard inte läsa agentsvar från andra origins; begäranden
