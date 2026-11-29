@@ -758,6 +758,7 @@ fn router_with_project_data(
             "/v1/projects/{id}/artifacts/{name}/revisions/{revision}",
             get(projects::get_artifact_revision),
         )
+        .route("/v1/projects/{id}/sources", get(projects::list_source_page))
         .route(
             "/v1/projects/{id}/sources/{source_id}",
             get(projects::get_source)

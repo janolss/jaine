@@ -127,7 +127,7 @@ Käll-ID:t är en oföränderlig revisionsidentitet, inte ett uppdaterbart namn:
 en PUT med samma ID och exakt samma byte är idempotent; olika byte ger `409`.
 Nya versioner kräver nytt ID. Det finns ingen automatisk versionskedja,
 senaste-version-pekare eller konfliktsammanslagning; klienten måste själv
-behålla ID:n och eventuell relation mellan versioner. Projektlåset serialiserar
+behålla eventuell relation mellan versioner. Projektlåset serialiserar
 kontrollen och publiceringen även mellan samverkande agentprocesser. Vid
 timeout eller `503` är utfallet okänt: gör GET eller upprepa samma PUT med
 samma ID och byte, inte ett annat innehåll. En lyckad PUT synkroniserar filen
@@ -144,12 +144,33 @@ filer ger fel. Äldre artefakt-API och lagring är oförändrade. Äldre agenter
 saknar käll-API:t; UUID är inte en åtkomstkontroll och delad agenttoken ger inte
 fleranvändarisolering. Ändringar utanför agenternas lås kan inte garanteras.
 
+`GET /v1/projects/<projekt-uuid>/sources?limit=50&after=<käll-uuid>`
+listar endast käll-ID:n: `{"sources":["<uuid>"],"next_cursor":"<uuid>"}`.
+Anropet kräver agenttoken och returnerar inget innehåll, checksumma eller lokal
+sökväg. `limit` är 1–100, standard 50; utelämna `after` på första sidan och
+använd sedan `next_cursor` som `after`. `null` betyder slut. Markören kan vara
+vilket kanoniskt UUID som helst och behöver inte finnas i projektet. Ogiltig
+fråga eller projekt-ID ger `400`, saknat projekt `404`, och osäker, korrupt eller
+otillgänglig lagring `503` utan dellista. Svar cachas inte.
+
+ID:n sorteras i kanonisk lexikal ordning. Varje sida läses under projektlåset,
+men sidorna tillsammans är **inte en ögonblicksbild**. Nya källor före eller
+vid markören kan missas, och nya källor efter den kan tillkomma. Börja om för
+en ny genomgång. Listningen verifierar varje källfil i projektet, även utanför
+sidan, inklusive dess checksumma och privata filskydd; en enda korrupt eller
+osäker fil ger fel. Minnet begränsas av sidstorleken och en källpost åt gången,
+men varje sida läser igenom samtliga källor under låset, så tidsåtgång och
+I/O växer med projektet. Privata kvarlämnade `.new`-filer ignoreras efter
+säkerhetskontroll utan att listas eller raderas; normal projektlagrings-
+återhämtning kan fortfarande utföras under låset.
+
 Detta är en begränsad lokal lagringsgrund, inte full dokumenthantering: det
-finns ingen listning, radering, retention, kvot, metadata, filuppladdning,
+finns ingen radering, retention, kvot, metadata, filuppladdning,
 binärformat, extraktion, indexering, sökning eller UI. Antal och total lagring
 är inte begränsade; bevaka diskutrymme. En katalog med många källor innebär en
 kataloggenomsökning under projektlåset. Innehållet skickas och returneras helt
-i minnet. Klienten måste spara käll-ID:n separat.
+i minnet vid PUT och enskild GET. Listan identifierar inte versioners relation,
+ursprung eller relevans; ingen automatisk rensning eller retention finns.
 
 ## Lokala textartefakter
 

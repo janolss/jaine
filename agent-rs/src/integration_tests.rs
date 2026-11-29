@@ -18,6 +18,431 @@ const REPO_ID: &str = "12345678-1234-1234-1234-123456789abc";
 
 #[cfg(unix)]
 #[tokio::test]
+async fn source_pages_are_bounded_isolated_and_fail_closed() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::{fs, path::PathBuf};
+    use uuid::Uuid;
+
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join(format!("source-pages-{}", Uuid::new_v4()));
+    fs::create_dir_all(&root).unwrap();
+    let data = root.join("Data");
+    let make_router = || {
+        crate::router_with_project_data(
+            test_config("http://127.0.0.1:1", 5000, false, 1),
+            Some(data.clone()),
+        )
+    };
+    let agent = serve(make_router()).await;
+    let client = reqwest::Client::new();
+    let projects = format!("{}/v1/projects", agent.url);
+    let mut ids = Vec::new();
+    for name in ["one", "two"] {
+        let project: Value = client
+            .post(&projects)
+            .bearer_auth("test-token")
+            .json(&json!({"name": name}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        ids.push(project["id"].as_str().unwrap().to_owned());
+    }
+    let pages = format!("{projects}/{}/sources", ids[0]);
+    for token in [None, Some("wrong")] {
+        let mut req = client.get(&pages);
+        if let Some(token) = token {
+            req = req.bearer_auth(token);
+        }
+        let resp = req.send().await.unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(resp.headers()[header::CACHE_CONTROL], "no-store");
+    }
+    for query in [
+        "?limit=0",
+        "?limit=101",
+        "?limit=x",
+        "?after=bad",
+        "?after=",
+        "?other=x",
+        "?limit=1&limit=2",
+    ] {
+        assert_eq!(
+            client
+                .get(format!("{pages}{query}"))
+                .bearer_auth("test-token")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    assert_eq!(
+        client
+            .get(format!("{projects}/invalid/sources"))
+            .bearer_auth("test-token")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        client
+            .get(format!("{projects}/{}/sources", Uuid::new_v4()))
+            .bearer_auth("test-token")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        client
+            .get(&pages)
+            .bearer_auth("test-token")
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap(),
+        json!({"sources":[],"next_cursor":null})
+    );
+    assert!(!data.join("workspace-sources").exists());
+    let source = |n: u128| Uuid::from_u128(n).to_string();
+    for n in [1, 3, 5, 7] {
+        let response = client
+            .put(format!("{pages}/{}", source(n)))
+            .bearer_auth("test-token")
+            .body(format!("private synthetic content {n}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+    let other_pages = format!("{projects}/{}/sources", ids[1]);
+    assert_eq!(
+        client
+            .get(&other_pages)
+            .bearer_auth("test-token")
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap(),
+        json!({"sources":[],"next_cursor":null})
+    );
+    assert_eq!(
+        client
+            .put(format!("{other_pages}/{}", source(3)))
+            .bearer_auth("test-token")
+            .body("other project")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        client
+            .get(&other_pages)
+            .bearer_auth("test-token")
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap(),
+        json!({"sources":[source(3)],"next_cursor":null})
+    );
+    let response = client
+        .get(format!("{pages}?limit=2"))
+        .bearer_auth("test-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    let first = response.text().await.unwrap();
+    assert!(!first.contains("private synthetic"));
+    assert_eq!(
+        serde_json::from_str::<Value>(&first).unwrap(),
+        json!({"sources":[source(1),source(3)],"next_cursor":source(3)})
+    );
+    for n in [2, 4] {
+        assert_eq!(
+            client
+                .put(format!("{pages}/{}", source(n)))
+                .bearer_auth("test-token")
+                .body("new")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+    }
+    assert_eq!(
+        client
+            .get(format!("{pages}?limit=2&after={}", source(3)))
+            .bearer_auth("test-token")
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap(),
+        json!({"sources":[source(4),source(5)],"next_cursor":source(5)})
+    );
+    assert_eq!(
+        client
+            .get(format!("{pages}?limit=2&after={}", source(5)))
+            .bearer_auth("test-token")
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap(),
+        json!({"sources":[source(7)],"next_cursor":null})
+    );
+    assert_eq!(
+        client
+            .get(format!("{pages}?after={}", source(100)))
+            .bearer_auth("test-token")
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap(),
+        json!({"sources":[],"next_cursor":null})
+    );
+
+    let dir = data.join("workspace-sources").join(&ids[0]);
+    let path = dir.join(format!("{}.json", source(7)));
+    let original = fs::read(&path).unwrap();
+    fs::write(&path, b"private synthetic corrupt").unwrap();
+    let response = client
+        .get(format!("{pages}?limit=1&after={}", source(100)))
+        .bearer_auth("test-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body = response.text().await.unwrap();
+    assert!(!body.contains("private synthetic"));
+    assert!(!body.contains("sources"));
+    assert_eq!(
+        client
+            .get(&other_pages)
+            .bearer_auth("test-token")
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap(),
+        json!({"sources":[source(3)],"next_cursor":null})
+    );
+    let mut invalid: Value = serde_json::from_slice(&original).unwrap();
+    invalid["text"] = json!("checksum mismatch");
+    fs::write(&path, serde_json::to_vec(&invalid).unwrap()).unwrap();
+    assert_eq!(
+        client
+            .get(format!("{pages}?limit=1"))
+            .bearer_auth("test-token")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    invalid = serde_json::from_slice(&original).unwrap();
+    invalid["project_id"] = json!(ids[1]);
+    fs::write(&path, serde_json::to_vec(&invalid).unwrap()).unwrap();
+    assert_eq!(
+        client
+            .get(&pages)
+            .bearer_auth("test-token")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    fs::write(&path, &original).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(
+        client
+            .get(&pages)
+            .bearer_auth("test-token")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::remove_file(&path).unwrap();
+    let outside = root.join("outside");
+    fs::write(&outside, b"sentinel").unwrap();
+    symlink(&outside, &path).unwrap();
+    assert_eq!(
+        client
+            .get(&pages)
+            .bearer_auth("test-token")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(fs::read(&outside).unwrap(), b"sentinel");
+    fs::remove_file(&path).unwrap();
+    fs::write(&path, &original).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    let stale = dir.join(format!(".{}.new", Uuid::new_v4()));
+    fs::write(&stale, b"partial").unwrap();
+    fs::set_permissions(&stale, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(
+        client
+            .get(&pages)
+            .bearer_auth("test-token")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert!(stale.exists());
+    fs::remove_file(&stale).unwrap();
+    symlink(&outside, &stale).unwrap();
+    assert_eq!(
+        client
+            .get(&pages)
+            .bearer_auth("test-token")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert!(
+        fs::symlink_metadata(&stale)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    fs::remove_file(&stale).unwrap();
+    fs::write(dir.join("unexpected"), b"x").unwrap();
+    assert_eq!(
+        client
+            .get(&pages)
+            .bearer_auth("test-token")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    fs::remove_file(dir.join("unexpected")).unwrap();
+    let source_root = data.join("workspace-sources");
+    let moved_root = data.join("saved-sources");
+    fs::rename(&source_root, &moved_root).unwrap();
+    symlink(&moved_root, &source_root).unwrap();
+    assert_eq!(
+        client
+            .get(&pages)
+            .bearer_auth("test-token")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    fs::remove_file(&source_root).unwrap();
+    symlink(data.join("nonexistent"), &source_root).unwrap();
+    assert_eq!(
+        client
+            .get(&pages)
+            .bearer_auth("test-token")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    fs::remove_file(&source_root).unwrap();
+    fs::rename(&moved_root, &source_root).unwrap();
+    drop(agent);
+    let restarted = serve(make_router()).await;
+    let restarted_pages = format!("{}/v1/projects/{}/sources", restarted.url, ids[0]);
+    assert_eq!(
+        client
+            .get(&restarted_pages)
+            .bearer_auth("test-token")
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap(),
+        json!({"sources":[source(1),source(2),source(3),source(4),source(5),source(7)],"next_cursor":null})
+    );
+    let template: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    for n in 100..205 {
+        let mut item = template.clone();
+        item["source_id"] = json!(source(n));
+        let file = dir.join(format!("{}.json", source(n)));
+        fs::write(&file, serde_json::to_vec(&item).unwrap()).unwrap();
+        fs::set_permissions(file, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let default_page: Value = client
+        .get(&restarted_pages)
+        .bearer_auth("test-token")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(default_page["sources"].as_array().unwrap().len(), 50);
+    let page: Value = client
+        .get(format!("{restarted_pages}?limit=100"))
+        .bearer_auth("test-token")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(page["sources"].as_array().unwrap().len(), 100);
+    let last: Value = client
+        .get(format!(
+            "{restarted_pages}?limit=100&after={}",
+            page["next_cursor"].as_str().unwrap()
+        ))
+        .bearer_auth("test-token")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(last["sources"].as_array().unwrap().len(), 11);
+    assert_eq!(last["next_cursor"], Value::Null);
+    drop(restarted);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn source_snapshots_are_private_bounded_immutable_and_persistent() {
     use std::os::unix::fs::symlink;
     use std::{fs, path::PathBuf};
@@ -624,6 +1049,18 @@ async fn project_api_survives_process_restart() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     let id = project["id"].as_str().unwrap();
+    let source_id = uuid::Uuid::new_v4().to_string();
+    assert_eq!(
+        client
+            .put(format!("{url}/v1/projects/{id}/sources/{source_id}"))
+            .bearer_auth("test-token")
+            .body("synthetic process restart")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
     let artifact_url = format!("{url}/v1/projects/{id}/artifacts/state");
     let artifact: Value = client
         .put(&artifact_url)
@@ -686,6 +1123,18 @@ async fn project_api_survives_process_restart() {
     drop(other_server);
     drop(server);
     let (server, url) = start(true);
+    assert_eq!(
+        client
+            .get(format!("{url}/v1/projects/{id}/sources"))
+            .bearer_auth("test-token")
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap(),
+        json!({"sources":[source_id],"next_cursor":null})
+    );
     let response = client
         .get(format!(
             "{url}/v1/session/history?sessionId=synthetic-restart"
