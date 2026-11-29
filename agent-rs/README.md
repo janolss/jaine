@@ -31,6 +31,14 @@ modellen som okänd. Modellistan är begränsad till 1 000 namn och API-svar til
 1 MiB. Byte av repo eller token rensar listan och sessionen. Agentadress och
 token bevisar inte samma agent eller lagring efter omstart.
 
+Efter första chattmeddelandet kan användaren lista lokala projekt, tio per sida
+och högst 5 000 per bläddring, och uttryckligen koppla ett till sessionen.
+Sidorna är inte ögonblicksbilder. Kopplingen läses om efter varje försök, även
+vid okänt utfall. En befintlig koppling kan inte bytas; starta en ny session.
+Kopplingen är endast metadata och tillämpar inte projektpolicy, ändrar inte
+chatten och ger inte fleranvändarisolering. Visningen kräver det sidindelade
+projekt-API:et; äldre agenter ger fel i stället för en obegränsad fallback.
+
 Sessionshistorik kan listas för det angivna repot, 100 sessioner per sida och
 högst 5 000 per bläddring, eller hämtas med ett manuellt sessions-ID. Agenten
 kontrollerar repobindningen; äldre obundna sessioner kan inte läsas. Historiken
@@ -39,7 +47,7 @@ Listan är inte en ögonblicksbild, och försenade svar kastas vid byte av token
 eller repo. Delad agenttoken ger inte fleranvändarisolering.
 
 Funktionen är ännu inte full pluginparitet:
-projekt, källor och konfiguration av Copilot och 2c8-nyckel saknas.
+projektskapande, artefakter, källor och konfiguration av Copilot och 2c8-nyckel saknas.
 Inga modelländringar tillåts utöver agentens befintliga verktygspolicy.
 
 Webbläsare kan som standard inte läsa agentsvar från andra origins; begäranden
