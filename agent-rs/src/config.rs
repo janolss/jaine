@@ -127,6 +127,63 @@ pub fn persist_sessions_enabled() -> Result<bool, ()> {
     }
 }
 
+pub fn web_modelm8_key_enabled() -> Result<bool, ConfigError> {
+    match env::var("JAINE_WEB_MODELM8_KEY").as_deref() {
+        Err(env::VarError::NotPresent) | Ok("false") => Ok(false),
+        Ok("true") => Ok(true),
+        _ => Err(ConfigError::Invalid("JAINE_WEB_MODELM8_KEY".into())),
+    }
+}
+
+fn safe_web_key_backend(value: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(value) else {
+        return false;
+    };
+    let local = url
+        .host_str()
+        .and_then(|host| {
+            host.trim_matches(['[', ']'])
+                .parse::<std::net::IpAddr>()
+                .ok()
+        })
+        .is_some_and(|ip| ip.is_loopback());
+    (url.scheme() == "https" || url.scheme() == "http" && local)
+        && url.host().is_some()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none()
+}
+
+fn validate_web_key_mode(
+    transport: &str,
+    token: &str,
+    persist: bool,
+    backend: &str,
+) -> Result<(), ConfigError> {
+    if transport != "bundled" {
+        return Err(ConfigError::Invalid(
+            "JAINE_WEB_MODELM8_KEY requires bundled transport".into(),
+        ));
+    }
+    if token.trim().is_empty() || token == "dev-change-me" {
+        return Err(ConfigError::Invalid(
+            "JAINE_WEB_MODELM8_KEY requires a private agent token".into(),
+        ));
+    }
+    if persist {
+        return Err(ConfigError::Invalid(
+            "JAINE_WEB_MODELM8_KEY requires session persistence disabled".into(),
+        ));
+    }
+    if !safe_web_key_backend(backend) {
+        return Err(ConfigError::Invalid(
+            "TWO_C8_BASE_URL for JAINE_WEB_MODELM8_KEY".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn parse_u16(name: &str, fallback: &str) -> Result<u16, ConfigError> {
     let raw = env::var(name).unwrap_or_else(|_| fallback.to_string());
     raw.parse()
@@ -166,6 +223,13 @@ pub fn load() -> Result<Config, ConfigError> {
 fn load_from_env() -> Result<Config, ConfigError> {
     let port = parse_u16("PORT", "8787")?;
     let agent_token = required("AGENT_TOKEN", Some("dev-change-me"))?;
+    if web_modelm8_key_enabled()? {
+        let transport = env::var("MODELM8_TRANSPORT").unwrap_or_default();
+        let backend = env::var("TWO_C8_BASE_URL").unwrap_or_default();
+        let persist = persist_sessions_enabled()
+            .map_err(|_| ConfigError::Invalid("JAINE_PERSIST_SESSIONS".into()))?;
+        validate_web_key_mode(&transport, &agent_token, persist, &backend)?;
+    }
     let cors_origin = match env::var("JAINE_CORS_ORIGIN") {
         Ok(value) => Some(cors_origin(&value)?),
         Err(env::VarError::NotPresent) => None,
@@ -235,6 +299,66 @@ pub fn get() -> &'static Config {
 mod tests {
     use super::*;
     use std::process::Command;
+
+    #[test]
+    fn web_key_mode_requires_bundled_private_ephemeral_safe_backend() {
+        assert!(
+            validate_web_key_mode(
+                "bundled",
+                "private-token",
+                false,
+                "https://example.test/mt-backend"
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_web_key_mode(
+                "bundled",
+                "private-token",
+                false,
+                "http://127.0.0.1:1234/mt-backend"
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_web_key_mode(
+                "bundled",
+                "private-token",
+                false,
+                "http://[::1]:1234/mt-backend"
+            )
+            .is_ok()
+        );
+        for transport in ["http", "stdio", ""] {
+            assert!(
+                validate_web_key_mode(transport, "private-token", false, "https://example.test")
+                    .is_err()
+            );
+        }
+        for token in ["", " ", "dev-change-me"] {
+            assert!(
+                validate_web_key_mode("bundled", token, false, "https://example.test").is_err()
+            );
+        }
+        assert!(
+            validate_web_key_mode("bundled", "private-token", true, "https://example.test")
+                .is_err()
+        );
+        for url in [
+            "",
+            "http://example.test",
+            "http://localhost:3000",
+            "https://user:pass@example.test",
+            "https://example.test/?key=x",
+            "https://example.test/#secret",
+            "file:///local",
+        ] {
+            assert!(
+                validate_web_key_mode("bundled", "private-token", false, url).is_err(),
+                "{url}"
+            );
+        }
+    }
 
     #[test]
     fn cors_origin_requires_a_canonical_http_origin() {

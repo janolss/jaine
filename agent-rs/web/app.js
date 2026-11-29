@@ -10,6 +10,9 @@
   const status = document.getElementById("status");
   const stopModelm8 = document.getElementById("stop-modelm8");
   const stopModelm8Status = document.getElementById("stop-modelm8-status");
+  const modelm8Key = document.getElementById("modelm8-key");
+  const startModelm8Key = document.getElementById("start-modelm8-key");
+  const startModelm8KeyStatus = document.getElementById("start-modelm8-key-status");
   const newSession = document.getElementById("new-session");
   const newCopilot = document.getElementById("new-copilot");
   const copilotModel = document.getElementById("copilot-model");
@@ -84,6 +87,8 @@
 
   function controls() {
     stopModelm8.disabled = Boolean(pending) || !token.value;
+    startModelm8Key.disabled = Boolean(pending) || !token.value;
+    modelm8Key.disabled = Boolean(pending);
     send.disabled = Boolean(pending);
     newCopilot.disabled = Boolean(pending);
     clearCopilot.disabled = Boolean(pending) || !copilot || !sessionReady;
@@ -167,6 +172,8 @@
     message.value = "";
     status.textContent = "";
     stopModelm8Status.textContent = "";
+    modelm8Key.value = "";
+    startModelm8KeyStatus.textContent = "";
     controls();
   }
 
@@ -288,6 +295,57 @@
   token.addEventListener("input", reset);
   repository.addEventListener("input", reset);
   newSession.addEventListener("click", reset);
+  startModelm8Key.addEventListener("click", async () => {
+    if (pending || !token.value) return;
+    const key = modelm8Key.value;
+    modelm8Key.value = "";
+    if (location.protocol !== "http:" || location.hostname !== "127.0.0.1") {
+      startModelm8KeyStatus.textContent = "Öppna JAIne via http://127.0.0.1 och försök igen.";
+      return;
+    }
+    if (!/^[\x21-\x7e]{1,4096}$/.test(key)) {
+      startModelm8KeyStatus.textContent = "Nyckeln måste innehålla 1–4096 synliga ASCII-tecken utan blanksteg.";
+      return;
+    }
+    if (!window.confirm("Starta den delade medföljande modelM8-processen med denna nyckel? Den används av alla med agenttoken och skickas till den förkonfigurerade 2c8-servern.")) return;
+    const current = generation;
+    const controller = new AbortController();
+    pending = controller;
+    controls();
+    let sent = false;
+    startModelm8KeyStatus.textContent = "Kontrollerar agentens tillval …";
+    const timer = setTimeout(() => controller.abort(), 20000);
+    try {
+      const preflight = await api("/v1/capabilities", { signal: controller.signal });
+      if (!preflight.ok) throw new Error("preflight");
+      const capabilities = await readJson(preflight, 16384);
+      if (current !== generation) return;
+      if (controller.signal.aborted || capabilities?.version !== 1 || capabilities.modelm8?.webKeyStart !== true) throw new Error("preflight");
+      sent = true;
+      const response = await api("/v1/modelm8/api-key", {
+        method: "POST",
+        body: JSON.stringify({ apiKey: key }),
+        signal: controller.signal,
+      });
+      if (current !== generation) return;
+      if (controller.signal.aborted) throw new Error("uncertain");
+      if (response.status === 202) {
+        startModelm8KeyStatus.textContent = "Start begärd. Kontrollera modelm8Process i /health; nyckel och 2c8-åtkomst har inte verifierats.";
+      } else if (response.status === 409 || response.status === 401 || response.status === 400) {
+        startModelm8KeyStatus.textContent = "Agenten avvisade denna startbegäran. En annan start kan redan ha påbörjats; kontrollera modelm8Process i /health.";
+      } else throw new Error("uncertain");
+    } catch {
+      if (current === generation) startModelm8KeyStatus.textContent = sent
+        ? "Startens utfall är okänt. Kontrollera modelm8Process i /health; skicka inte nyckeln igen utan att kontrollera."
+        : "Tillvalet kunde inte verifieras; ingen nyckel skickades.";
+    } finally {
+      clearTimeout(timer);
+      if (current === generation) {
+        pending = null;
+        controls();
+      }
+    }
+  });
   stopModelm8.addEventListener("click", async () => {
     if (pending || !token.value) return;
     if (location.protocol !== "http:" || location.hostname !== "127.0.0.1") {

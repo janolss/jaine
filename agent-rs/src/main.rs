@@ -131,7 +131,11 @@ async fn capabilities_handler(State(state): State<Arc<AppState>>, headers: Heade
     }
     (
         [(header::CACHE_CONTROL, "no-store")],
-        Json(json!({ "version": 1, "projectCreation": { "idempotencyKey": cfg!(unix) } })),
+        Json(json!({
+            "version": 1,
+            "projectCreation": { "idempotencyKey": cfg!(unix) },
+            "modelm8": { "webKeyStart": state.config.modelm8_process.as_ref().is_some_and(|process| process.awaits_web_key()) }
+        })),
     )
         .into_response()
 }
@@ -172,6 +176,71 @@ async fn stop_modelm8(
         .into_response()
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct WebModelm8Key {
+    api_key: String,
+}
+
+async fn start_modelm8_with_key(
+    State(state): State<Arc<AppState>>,
+    request: axum::extract::Request,
+) -> Response {
+    let auth = request
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok());
+    let outcome = if state.config.agent_token == "dev-change-me"
+        || !auth_ok(auth, &state.config.agent_token)
+    {
+        (StatusCode::UNAUTHORIZED, "Unauthorized")
+    } else if let (Some(process), Some(command)) =
+        (&state.config.modelm8_process, &state.config.modelm8_command)
+    {
+        if !process.awaits_web_key() {
+            return (
+                StatusCode::CONFLICT,
+                [(header::CACHE_CONTROL, "no-store")],
+                Json(json!({ "status": "web key start unavailable" })),
+            )
+                .into_response();
+        }
+        let body = axum::body::to_bytes(request.into_body(), 8192).await;
+        match body
+            .ok()
+            .and_then(|body| serde_json::from_slice::<WebModelm8Key>(&body).ok())
+        {
+            Some(request)
+                if !request.api_key.is_empty()
+                    && request.api_key.len() <= 4096
+                    && request
+                        .api_key
+                        .bytes()
+                        .all(|byte| (0x21..=0x7e).contains(&byte)) =>
+            {
+                if process
+                    .start_with_web_key(command, state.config.mcp_timeout_ms, request.api_key)
+                    .await
+                    .is_ok()
+                {
+                    (StatusCode::ACCEPTED, "start requested")
+                } else {
+                    (StatusCode::CONFLICT, "web key start unavailable")
+                }
+            }
+            _ => (StatusCode::BAD_REQUEST, "invalid request"),
+        }
+    } else {
+        (StatusCode::CONFLICT, "web key start unavailable")
+    };
+    (
+        outcome.0,
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(json!({ "status": outcome.1 })),
+    )
+        .into_response()
+}
+
 async fn chat_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -182,6 +251,18 @@ async fn chat_handler(
         return (
             StatusCode::UNAUTHORIZED,
             Json(json!({ "error": "Unauthorized" })),
+        )
+            .into_response();
+    }
+    if state
+        .config
+        .modelm8_process
+        .as_ref()
+        .is_some_and(|process| process.web_key_gated())
+    {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "modelM8 web key start is not ready" })),
         )
             .into_response();
     }
@@ -899,6 +980,7 @@ fn router_with_project_data(
         .route("/health", get(health))
         .route("/v1/capabilities", get(capabilities_handler))
         .route("/v1/modelm8/stop", post(stop_modelm8))
+        .route("/v1/modelm8/api-key", post(start_modelm8_with_key))
         .route("/v1/providers", get(providers_handler))
         .route("/v1/chat", post(chat_handler))
         .route("/v1/copilot/sessions", post(create_copilot_session))
@@ -1029,12 +1111,16 @@ async fn main() {
             eprintln!("jaine-agent: modelM8 compatibility error: {e}");
             std::process::exit(1);
         });
-        let process = mcp::StdioManager::start(command, config.mcp_timeout_ms)
-            .await
-            .unwrap_or_else(|e| {
-                eprintln!("jaine-agent: modelM8 startup error: {e}");
-                std::process::exit(1);
-            });
+        let process = if config::web_modelm8_key_enabled().expect("validated web key option") {
+            mcp::StdioManager::pending_web_key()
+        } else {
+            mcp::StdioManager::start(command, config.mcp_timeout_ms)
+                .await
+                .unwrap_or_else(|e| {
+                    eprintln!("jaine-agent: modelM8 startup error: {e}");
+                    std::process::exit(1);
+                })
+        };
         config.modelm8_process = Some(Arc::new(process));
     }
 

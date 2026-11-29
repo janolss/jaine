@@ -18,6 +18,11 @@
     <button id="new-session" type="button">Ny session</button>
     <section aria-label="Lokal modelM8">
       <h2>Lokal modelM8</h2>
+      <p>För att aktivera nyckelinmatning krävs uttryckligt tillval vid agentstart. Nyckeln används globalt av den medföljande processen och skickas till den förkonfigurerade 2c8-servern. Den sparas inte här; nästa agentstart kräver ny inmatning. Även ett avbrutet svar kan betyda att start har påbörjats.</p>
+      <label for="modelm8-key">2c8 API-nyckel för första start</label>
+      <input id="modelm8-key" type="password" autocomplete="off" spellcheck="false" maxlength="4096">
+      <button id="start-modelm8-key" type="button" disabled>Starta med 2c8-nyckel</button>
+      <p id="start-modelm8-key-status" role="status"></p>
       <p>Alla med agenttoken delar 2c8-konfigurationen. Stopp påverkar alla sessioner; pågående anrop kan få okänt utfall. Starta om agenten för att använda 2c8 igen. En separat HTTP-server påverkas inte.</p>
       <button id="stop-modelm8" type="button" disabled>Stoppa lokal modelM8</button>
       <p id="stop-modelm8-status" role="status"></p>
@@ -103,7 +108,7 @@
       <button id="send" type="submit">Skicka</button>
     </form>
     <p id="status" role="status"></p>
-    <p>Copilot-inloggning och webbkonfiguration av 2c8 är ännu inte tillgängliga här.</p>
+    <p>Copilot-inloggning är ännu inte tillgänglig här.</p>
   </main>
 </body>
 </html>

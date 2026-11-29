@@ -106,9 +106,57 @@ visas separat och återöppnar inte sessionen eller lägger till turer i chatten
 Listan är inte en ögonblicksbild, och försenade svar kastas vid byte av token
 eller repo. Delad agenttoken ger inte fleranvändarisolering.
 
-Funktionen är ännu inte full pluginparitet: Copilot-inloggning och
-konfiguration av 2c8-nyckel saknas.
+Funktionen är ännu inte full pluginparitet: Copilot-inloggning saknas.
 Inga modelländringar tillåts utöver agentens befintliga verktygspolicy.
+
+### Tillfällig 2c8-nyckel via webben
+
+Detta är ett uttryckligt tillval för en lokal enanvändarinstallation. Ange i
+agentens privata konfiguration före start:
+
+```dotenv
+MODELM8_TRANSPORT=bundled
+JAINE_WEB_MODELM8_KEY=true
+JAINE_PERSIST_SESSIONS=false
+TWO_C8_BASE_URL=https://example.com/mt-backend
+AGENT_TOKEN=replace-with-a-unique-secret
+```
+
+Endast medföljande modelM8 stöds, inte extern STDIO eller HTTP. Backend måste vara
+HTTPS utan inloggningsuppgifter, query eller fragment; HTTP till en numerisk
+loopback-adress är tillåtet för lokala installationer. Agenttoken måste vara
+unik och hemlig. Sessionspersistens måste vara avstängd, så äldre snapshots
+läses inte in i detta läge; de tas inte bort. Miljövariabler och konfigurationsfil
+följer agentens vanliga prioritet. En eventuell `TWO_C8_API_KEY` i agentens miljö
+åsidosätts för den webbstyrda processen.
+
+Agenten startar utan modelM8 och avvisar chatt tills användaren via
+`http://127.0.0.1` och agenttoken uttryckligen bekräftar **Starta med 2c8-nyckel**.
+Den lokala webben kontrollerar först agentens kapabilitet; den skickar sedan
+nyckeln i en autentiserad POST-body, aldrig i URL. API:t
+`POST /v1/modelm8/api-key` accepterar enbart `{"apiKey":"..."}` med 1–4096
+synliga ASCII-tecken utan blanksteg. Svar är `no-store` och innehåller inte
+nyckeln. `202` betyder att starten begärts, inte att 2c8-autentisering lyckats.
+`/health` visar `awaiting_key`, `starting`, `running` eller `failed`; en lyckad
+MCP-handshake verifierar inte nyckeln eller åtkomst till 2c8.
+
+Nyckeln hålls i webbläsarens och agentens minne samt skickas i processmiljön till
+modelM8 och vidare till den förkonfigurerade 2c8-servern. Den sparas inte av
+detta flöde i webbläsarlagring, konfigurationsfil eller sessionssnapshots och
+visas inte i svar eller loggas av agenten. Inmatningsfältet töms direkt. Minnet,
+processmiljön, OS-kraschdumpar och åtkomst av lokala processer med samma
+användarbehörighet är inte isolerade eller krypterade; skydda datorn och backend.
+Ange aldrig nyckeln i chatten. Extern server och lyckade verktygssvar kan ha
+egna loggar eller innehåll som agenten inte kontrollerar.
+
+Alla med agenttoken delar konfigurationen och kan initiera eller stoppa den.
+Två samtidiga startförsök konkurrerar; högst ett godtas. Den aktiva processen
+kan inte få en annan nyckel via detta API. Om starten misslyckas tillåts inget
+nytt försök i samma agentprocess; kontrollera status och starta om agenten.
+Vid automatisk återstart används samma nyckel och avbrutna anrop upprepas inte.
+Ett förlorat svar kan innebära att start ändå har påbörjats. Efter agentstopp
+måste nyckeln anges igen. För byte, stoppa agenten, kontrollera att processen
+har avslutats och starta en ny agent; använd nya sessioner vid miljöbyte.
 
 Webben erbjuder ett uttryckligt stopp av den lokalt hanterade modelM8-processen,
 med bekräftelse och agenttoken. Alla som har agenttoken har global behörighet
@@ -125,8 +173,7 @@ begäranden är ofarliga. `/health` visar `stopping`, `stopped` eller `failed`;
 eventuella externa tjänster, barnprocesser till en extern launcher eller redan
 skickade 2c8-förfrågningar är avslutade. Vid `failed` eller okänt utfall måste
 operatören kontrollera processen innan arbetet fortsätter. För att återansluta
-krävs agentomstart. Detta är en processhanteringsgrund, inte nyckelbyte: ingen
-nyckel kan skickas, sparas eller ändras här. En separat HTTP-server kan inte
+krävs agentomstart. Stoppet ändrar inte någon nyckel. En separat HTTP-server kan inte
 stoppas eller konfigureras av funktionen och påverkas inte; dess loggar, lagring,
 autentisering och pågående anrop styrs av serverns egen konfiguration.
 
@@ -563,7 +610,8 @@ läser konfigurationen med samma fil- och miljöprioritet som agenten, men ändr
 filer och skriver inte ut konfigurationsvärden eller hemligheter. Det kontrollerar
 bland annat agentinställningar, en icke-standardiserad agenttoken, URL-format,
 vald launcher och, för medföljande modelM8, manifestkompatibilitet, Node-filen och
-att backend-URL och API-nyckel är satta. URL-kontrollerna är medvetet striktare
+att backend-URL och API-nyckel är satta. I webbnyckelläget krävs i stället att
+nyckeln anges efter start; doctor verifierar den inte. URL-kontrollerna är medvetet striktare
 än startens parser: HTTP(S) utan inloggningsuppgifter, query eller fragment krävs.
 På Unix varnas för grupp-/världsläsbar `.env` och symbolisk länk; behörigheter,
 ägare och föräldrakataloger säkerhetsgranskas inte fullständigt.
@@ -666,7 +714,7 @@ modelM8-launchern gör det inte. Fel vid start eller handshake stoppar
 agenten. `/health` visar `modelm8ProcessConnected` och `modelm8Process` för STDIO. Den senare
 innehåller `state`, `restartAttempts` och senaste process- eller återstartsfelkod i `lastError`, utan
 autentiseringsuppgifter. Felkoden finns kvar även efter en lyckad återstart. Tillstånden är
-`running`, `disconnected`, `restarting`, `stopping`, `failed` och `stopped`.
+`awaiting_key`, `starting`, `running`, `disconnected`, `restarting`, `stopping`, `failed` och `stopped`.
 Exempel på felkoder är `process_exited`, `transport_closed`, `restart_spawn_failed`,
 `restart_initialization_failed`, `restart_timeout` och `cleanup_failed`.
 
@@ -1002,6 +1050,14 @@ För ett integrationstest mot ett uppackat modelM8-paket och en simulerad lokal 
 ```bash
 JAINE_TEST_MODELM8_COMMAND=/absolute/path/to/modelm8/bin/modelm8 \
   cargo test packaged_modelm8_stdio_with_mock_backend -- --ignored
+```
+
+För webbnyckelflödets start och återstart med syntetisk nyckel och lokal
+2c8-dubbel, utan kontakt med en extern 2c8-tjänst:
+
+```bash
+JAINE_TEST_MODELM8_COMMAND=/absolute/path/to/modelm8/bin/modelm8 \
+  cargo test packaged_web_key_start_with_local_backend -- --ignored
 ```
 
 För ett läsprov av `find_models`, `describe_process` och `review_process_model` mot en startad, skrivskyddad modelM8 med åtkomst till minst en processmodell:
