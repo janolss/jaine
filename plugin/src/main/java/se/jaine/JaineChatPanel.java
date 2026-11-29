@@ -405,6 +405,9 @@ public final class JaineChatPanel extends JPanel {
       if (!sameArtifactContext(context)) { finishOperation(); return; }
       if (error != null) {
         Throwable cause = error.getCause();
+        if (cause instanceof AgentClient.LegacyArtifactListException) {
+          appendSystem(cause.getMessage()); finishOperation(); return;
+        }
         int status = cause instanceof AgentClient.ApiException api ? api.status() : 0;
         appendSystem("Kunde inte läsa projektartefakter" + apiStatus(status)
             + ". Kontrollera koppling, agentversion och lagring.");
@@ -442,6 +445,8 @@ public final class JaineChatPanel extends JPanel {
       verifyArtifactProject(context);
       return client.artifacts(context.target(), context.projectId(), after);
     }, page -> {
+      if (page.legacy())
+        appendSystem("Äldre agent: artefaktlistan stöder högst 512 namn och 128 KiB.");
       if (page.artifacts().isEmpty()) {
         appendSystem(after == null ? "Projektet har inga artefakter." : "Inga fler artefakter.");
         finishOperation(); return;

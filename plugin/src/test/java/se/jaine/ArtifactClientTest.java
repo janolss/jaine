@@ -134,4 +134,73 @@ final class ArtifactClientTest {
       restore("jaine.agent.baseUrl", url); restore("jaine.agent.token", token);
     }
   }
+
+  @Test void legacyFallbackOnlyOnFirstPage404AndPreservesLegacyErrors() throws Exception {
+    AtomicInteger pageStatus = new AtomicInteger(404), legacyStatus = new AtomicInteger(200);
+    AtomicInteger pageRequests = new AtomicInteger(), legacyRequests = new AtomicInteger();
+    AtomicReference<String> legacyBody = new AtomicReference<>("{\"artifacts\":[]}");
+    HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+    server.createContext("/", e -> {
+      try {
+        assertEquals("Bearer " + TOKEN, e.getRequestHeaders().getFirst("Authorization"));
+        assertEquals("no-store", e.getRequestHeaders().getFirst("Cache-Control"));
+        boolean page = e.getRequestURI().getPath().endsWith("/artifact-pages");
+        if (page) pageRequests.incrementAndGet(); else {
+          assertEquals("/v1/projects/" + PROJECT + "/artifacts", e.getRequestURI().getPath());
+          legacyRequests.incrementAndGet();
+        }
+        byte[] bytes = (page ? "{}" : legacyBody.get()).getBytes(StandardCharsets.UTF_8);
+        e.sendResponseHeaders(page ? pageStatus.get() : legacyStatus.get(), bytes.length);
+        e.getResponseBody().write(bytes); e.close();
+      } catch (IOException ignored) { e.close(); }
+    });
+    server.start();
+    String url = System.getProperty("jaine.agent.baseUrl"), token = System.getProperty("jaine.agent.token");
+    System.setProperty("jaine.agent.baseUrl", "http://127.0.0.1:" + server.getAddress().getPort());
+    System.setProperty("jaine.agent.token", TOKEN);
+    try {
+      AgentClient client = new AgentClient();
+      AgentClient.AgentTarget target = AgentClient.AgentTarget.current();
+      List<String> entries = new ArrayList<>();
+      for (int i = 0; i < 513; i++)
+        entries.add("{\"name\":\"a" + String.format("%03d", i) + "\",\"revision\":\"" + REV + "\"}");
+      legacyBody.set("{\"artifacts\":[" + String.join(",", entries.subList(0, 512)) + "]}");
+      AgentClient.ArtifactListPage result = client.artifacts(target, PROJECT, null);
+      assertTrue(result.legacy()); assertNull(result.nextCursor()); assertEquals(512, result.artifacts().size());
+      assertEquals("a511", result.artifacts().get(511).name());
+      legacyBody.set("{\"artifacts\":[" + String.join(",", entries) + "]}");
+      assertThrows(AgentClient.LegacyArtifactListException.class, () -> client.artifacts(target, PROJECT, null));
+      legacyBody.set("{\"artifacts\":[],\"padding\":\"" + "x".repeat(132000) + "\"}");
+      assertThrows(AgentClient.LegacyArtifactListException.class, () -> client.artifacts(target, PROJECT, null));
+      legacyBody.set("{\"artifacts\":[" + entries.get(0) + "," + entries.get(0) + "]}");
+      assertThrows(AgentClient.LegacyArtifactListException.class, () -> client.artifacts(target, PROJECT, null));
+      legacyBody.set("{\"artifacts\":[]}");
+      for (int code : new int[]{401, 404, 503}) {
+        legacyStatus.set(code);
+        AgentClient.ApiException error = assertThrows(AgentClient.ApiException.class,
+            () -> client.artifacts(target, PROJECT, null));
+        assertEquals(code, error.status());
+      }
+      legacyStatus.set(200);
+      int previous = legacyRequests.get();
+      for (int code : new int[]{302, 400, 401, 403, 500, 503}) {
+        pageStatus.set(code);
+        AgentClient.ApiException error = assertThrows(AgentClient.ApiException.class,
+            () -> client.artifacts(target, PROJECT, null));
+        assertEquals(code, error.status());
+      }
+      assertEquals(previous, legacyRequests.get());
+      pageStatus.set(200);
+      assertThrows(IOException.class, () -> client.artifacts(target, PROJECT, null));
+      assertEquals(previous, legacyRequests.get());
+      pageStatus.set(404);
+      assertEquals(404, assertThrows(AgentClient.ApiException.class,
+          () -> client.artifacts(target, PROJECT, "a000")).status());
+      assertEquals(previous, legacyRequests.get());
+      assertTrue(pageRequests.get() > legacyRequests.get());
+    } finally {
+      server.stop(0);
+      restore("jaine.agent.baseUrl", url); restore("jaine.agent.token", token);
+    }
+  }
 }

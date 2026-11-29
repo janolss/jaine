@@ -87,10 +87,12 @@ final class ArtifactPanelTest {
     for (int i = 0; i < 50; i++)
       artifacts.add("{\"name\":\"A" + String.format("%02d", i) + "\",\"revision\":\"" + REV + "\"}");
     AtomicInteger reads = new AtomicInteger(), choices = new AtomicInteger();
+    AtomicInteger legacyStatus = new AtomicInteger(200);
     AtomicReference<AgentClient.Artifact> shown = new AtomicReference<>();
     AtomicReference<String> project = new AtomicReference<>(PROJECT);
     AtomicBoolean changeBinding = new AtomicBoolean();
     AtomicBoolean changeBetweenPages = new AtomicBoolean();
+    AtomicBoolean legacy = new AtomicBoolean();
     AtomicBoolean blockNext = new AtomicBoolean();
     AtomicReference<CountDownLatch> started = new AtomicReference<>(), release = new AtomicReference<>();
     var executor = Executors.newCachedThreadPool();
@@ -99,6 +101,7 @@ final class ArtifactPanelTest {
     server.createContext("/", e -> {
       try {
         String path = e.getRequestURI().getPath(), response;
+        int status = 200;
         if (!path.equals("/health")) assertEquals("Bearer " + TOKEN, e.getRequestHeaders().getFirst("Authorization"));
         switch (path) {
           case "/health" -> response = "{\"ok\":true}";
@@ -116,7 +119,11 @@ final class ArtifactPanelTest {
               response = next
                   ? "{\"artifacts\":[{\"name\":\"STATE.md\",\"revision\":\"" + revisions.get(0) + "\"}],\"next_cursor\":null}"
                   : "{\"artifacts\":[" + String.join(",", artifacts) + "],\"next_cursor\":\"A49\"}";
+              if (legacy.get()) status = 404;
               if (!next && changeBetweenPages.get()) project.set(null);
+            } else if (path.endsWith("/artifacts")) {
+              status = legacyStatus.get();
+              response = "{\"artifacts\":[{\"name\":\"STATE.md\",\"revision\":\"" + revisions.get(0) + "\"}]}";
             } else if (path.endsWith("/revisions")) {
               response = e.getRequestURI().getRawQuery().contains("before=")
                   ? "{\"revisions\":[\"" + REV + "\"],\"next_cursor\":null}"
@@ -131,7 +138,7 @@ final class ArtifactPanelTest {
           }
         }
         byte[] bytes = response.getBytes(StandardCharsets.UTF_8);
-        e.sendResponseHeaders(200, bytes.length); e.getResponseBody().write(bytes); e.close();
+        e.sendResponseHeaders(status, bytes.length); e.getResponseBody().write(bytes); e.close();
       } catch (Exception ex) { e.close(); }
     });
     server.start();
@@ -164,14 +171,23 @@ final class ArtifactPanelTest {
       assertEquals("private synthetic content", shown.get().text());
       assertEquals(4, choices.get()); assertEquals(1, reads.get());
       assertFalse(((JTextArea) field(panel, "history")).getText().contains("private synthetic content"));
+      legacy.set(true); choices.set(1);
+      click(panel, "browseArtifacts"); awaitText(panel, "Äldre agent: artefaktlistan"); ready(panel);
+      assertEquals(2, reads.get()); assertEquals(REV, shown.get().revision());
+      int previousChoices = choices.get();
+      legacyStatus.set(404);
+      click(panel, "browseArtifacts"); awaitText(panel, "Kunde inte läsa projektartefakter (HTTP 404)"); ready(panel);
+      assertEquals(previousChoices, choices.get()); assertEquals(2, reads.get());
+      legacyStatus.set(200);
+      legacy.set(false);
       choices.set(0);
       changeBetweenPages.set(true);
       click(panel, "browseArtifacts"); awaitText(panel, "Kunde inte läsa projektartefakter"); ready(panel);
-      assertEquals(1, choices.get()); assertEquals(1, reads.get());
+      assertEquals(1, choices.get()); assertEquals(2, reads.get());
       changeBetweenPages.set(false); project.set(PROJECT);
       changeBinding.set(true);
       click(panel, "browseArtifacts"); awaitText(panel, "Kunde inte läsa projektartefakter"); ready(panel);
-      assertEquals(1, reads.get());
+      assertEquals(2, reads.get());
       changeBinding.set(false);
       project.set(null); click(panel, "browseArtifacts"); awaitText(panel, "ingen projektkoppling"); ready(panel);
       project.set(PROJECT);
@@ -181,7 +197,7 @@ final class ArtifactPanelTest {
       click(panel, "browseArtifacts"); assertTrue(started.get().await(5, TimeUnit.SECONDS));
       SwingUtilities.invokeAndWait(() -> listener.get().workspaceOpened(null));
       release.get().countDown(); ready(panel);
-      assertEquals(1, choices.get()); assertEquals(1, reads.get());
+      assertEquals(1, choices.get()); assertEquals(2, reads.get());
     } finally {
       if (release.get() != null) release.get().countDown();
       if (ref.get() != null) SwingUtilities.invokeAndWait(ref.get()::dispose);
