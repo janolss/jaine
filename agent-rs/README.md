@@ -127,6 +127,16 @@ utfallet vara okänt; läs först och stäm av i stället för att skriva över 
 osäker eller korrupt lagring `503`. API:ets JSON-svar har `Cache-Control: no-store`.
 En för stor HTTP-body avvisas av servern med `413` innan anropet behandlas.
 
+`GET /v1/projects/<uuid>/artifacts` listar enbart namn och aktuell revision,
+sorterade efter namn: `{"artifacts":[{"name":"state","revision":"<uuid>"}]}`.
+Listan är tom för ett projekt utan artefakter; saknat projekt ger `404`, ogiltigt
+id `400` och korrupta, oväntade eller osäkra katalogposter `503` utan dellista.
+Listningen läser och validerar alla artefakter under projektlåset, utan att
+returnera text eller lokala sökvägar. Det finns ingen paginering eller gräns
+för antalet artefakter: tidsåtgång, minne och låstid ökar med antalet, så
+funktionen är avsedd för små lokala projekt. Revisionen kan ändras efter svaret;
+PUT kontrollerar alltid revisionen på nytt.
+
 Artefakterna ligger i klartext i privata `Data/workspace/<uuid>/` och överlever
 omstart. De använder samma lås och krav på betrodda överordnade kataloger som
 projektlagringen. Filsystemet måste stödja atomisk rename och katalogsynkronisering.
@@ -137,7 +147,7 @@ alla projekt; projektisolering skiljer endast lagringsnycklar, inte användare.
 Namnets versaler och gemener skiljs åt även på skiftlägesokänsliga filsystem:
 namnens ASCII-byte kodas som gemen hexadecimal text i lagringsfilnamnen.
 Ingen artefakttext loggas. Detta är inte dokumentuppladdning, central lagring,
-historik/versionering, listning eller radering, och ingen projektmotor eller
+historik/versionering eller radering, och ingen projektmotor eller
 2c8-operation ingår.
 
 ## Beständiga sessioner (tillval)

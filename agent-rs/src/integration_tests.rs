@@ -831,6 +831,317 @@ async fn artifact_api_is_isolated_bounded_and_fail_closed() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn artifact_list_is_private_consistent_and_fail_closed() {
+    use std::fs;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::path::PathBuf;
+    use uuid::Uuid;
+
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join(format!("artifact-list-{}", Uuid::new_v4()));
+    fs::create_dir_all(&root).unwrap();
+    let data = root.join("Data");
+    let agent = serve(crate::router_with_project_data(
+        test_config("http://127.0.0.1:1", 5000, false, 1),
+        Some(data.clone()),
+    ))
+    .await;
+    let client = reqwest::Client::new();
+    let projects = format!("{}/v1/projects", agent.url);
+    let mut ids = Vec::new();
+    for name in ["first", "second"] {
+        let project: Value = client
+            .post(&projects)
+            .bearer_auth("test-token")
+            .json(&json!({"name": name}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        ids.push(project["id"].as_str().unwrap().to_owned());
+    }
+    let list = format!("{projects}/{}/artifacts", ids[0]);
+    assert_eq!(
+        client.get(&list).send().await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        client
+            .get(&list)
+            .bearer_auth("wrong")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        client
+            .get(format!("{projects}/invalid/artifacts"))
+            .bearer_auth("test-token")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        client
+            .get(format!("{projects}/{}/artifacts", Uuid::new_v4()))
+            .bearer_auth("test-token")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    let empty = client
+        .get(&list)
+        .bearer_auth("test-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(empty.headers()[header::CACHE_CONTROL], "no-store");
+    assert_eq!(
+        empty.json::<Value>().await.unwrap(),
+        json!({"artifacts": []})
+    );
+
+    let mut expected = Vec::new();
+    for name in ["state.md", "STATE.md", "A", &"Z".repeat(64)] {
+        let artifact: Value = client
+            .put(format!("{list}/{name}"))
+            .bearer_auth("test-token")
+            .json(&json!({"revision": "new", "text": "PRIVATE-SYNTHETIC-CONTENT"}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        expected.push(json!({"name": name, "revision": artifact["revision"]}));
+    }
+    expected.sort_unstable_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+    let response = client
+        .get(&list)
+        .bearer_auth("test-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.text().await.unwrap();
+    assert!(!body.contains("PRIVATE-SYNTHETIC-CONTENT"));
+    assert!(!body.contains(root.to_str().unwrap()));
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap(),
+        json!({"artifacts": expected})
+    );
+    let second = format!("{projects}/{}/artifacts", ids[1]);
+    assert_eq!(
+        client
+            .get(&second)
+            .bearer_auth("test-token")
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap(),
+        json!({"artifacts": []})
+    );
+
+    let old = expected.iter().find(|e| e["name"] == "state.md").unwrap()["revision"].clone();
+    let updated: Value = client
+        .put(format!("{list}/state.md"))
+        .bearer_auth("test-token")
+        .json(&json!({"revision": old, "text": "changed"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let listing: Value = client
+        .get(&list)
+        .bearer_auth("test-token")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_ne!(updated["revision"], old);
+    assert_eq!(
+        listing["artifacts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["name"] == "state.md")
+            .unwrap()["revision"],
+        updated["revision"]
+    );
+
+    let dir = data.join("workspace").join(&ids[0]);
+    let path = dir.join("73746174652e6d64.json");
+    let original = fs::read(&path).unwrap();
+    for field in ["name", "project_id", "revision", "version", "text"] {
+        let mut bad: Value = serde_json::from_slice(&original).unwrap();
+        bad[field] = match field {
+            "version" => json!(2),
+            "text" => json!("x".repeat(4097)),
+            _ => json!("invalid"),
+        };
+        fs::write(&path, serde_json::to_vec(&bad).unwrap()).unwrap();
+        let response = client
+            .get(&list)
+            .bearer_auth("test-token")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{field}"
+        );
+        let body = response.text().await.unwrap();
+        assert!(!body.contains("artifacts"));
+        assert!(!body.contains(root.to_str().unwrap()));
+    }
+    fs::write(&path, vec![b'x'; 32 * 1024 + 1]).unwrap();
+    assert_eq!(
+        client
+            .get(&list)
+            .bearer_auth("test-token")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    fs::write(&path, &original).unwrap();
+    for filename in [
+        "4A.json",
+        "7.json",
+        "ff.json",
+        "2e.json",
+        "other",
+        "6162.JSON",
+    ] {
+        let bad = dir.join(filename);
+        fs::write(&bad, b"private").unwrap();
+        fs::set_permissions(&bad, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            client
+                .get(&list)
+                .bearer_auth("test-token")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{filename}"
+        );
+        fs::remove_file(bad).unwrap();
+    }
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(
+        client
+            .get(&list)
+            .bearer_auth("test-token")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::remove_file(&path).unwrap();
+    let outside = root.join("outside");
+    fs::write(&outside, b"sentinel").unwrap();
+    symlink(&outside, &path).unwrap();
+    assert_eq!(
+        client
+            .get(&list)
+            .bearer_auth("test-token")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(fs::read(&outside).unwrap(), b"sentinel");
+    fs::remove_file(&path).unwrap();
+    fs::set_permissions(&outside, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::hard_link(&outside, &path).unwrap();
+    assert_eq!(
+        client
+            .get(&list)
+            .bearer_auth("test-token")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    fs::remove_file(&path).unwrap();
+    fs::write(&path, &original).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    let stale = dir.join(format!(".{}.new", Uuid::new_v4()));
+    fs::write(&stale, b"partial").unwrap();
+    fs::set_permissions(&stale, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(
+        client
+            .get(&list)
+            .bearer_auth("test-token")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert!(!stale.exists());
+    symlink(&outside, &stale).unwrap();
+    assert_eq!(
+        client
+            .get(&list)
+            .bearer_auth("test-token")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert!(
+        fs::symlink_metadata(&stale)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    fs::remove_file(&stale).unwrap();
+    fs::write(
+        data.join("projects").join(format!("{}.json", ids[0])),
+        b"bad",
+    )
+    .unwrap();
+    assert_eq!(
+        client
+            .get(&list)
+            .bearer_auth("test-token")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    drop(agent);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn project_idempotency_api_is_concurrent_private_and_fail_closed() {
     use std::{path::PathBuf, time::Duration};
     use tokio::sync::Barrier;

@@ -92,6 +92,12 @@ struct Artifact {
     text: String,
 }
 
+#[derive(Serialize)]
+struct ArtifactSummary {
+    name: String,
+    revision: String,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ArtifactUpdate {
@@ -152,6 +158,42 @@ fn artifact_result(result: Result<Option<Artifact>, ArtifactError>) -> Response 
 
 fn artifact_path(id: &str, name: &str) -> Option<Uuid> {
     canonical_uuid(id).filter(|_| valid_artifact_name(name))
+}
+
+pub async fn list_artifacts(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    ApiPath(id): ApiPath<String>,
+) -> Response {
+    if !authorized(&headers, &state) {
+        return response(StatusCode::UNAUTHORIZED, json!({"error": "Unauthorized"}));
+    }
+    let Some(id) = canonical_uuid(&id) else {
+        return response(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "Invalid project ID"}),
+        );
+    };
+    let Some(data) = state.project_data.clone() else {
+        return response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error": "Project storage unavailable"}),
+        );
+    };
+    match tokio::task::spawn_blocking(move || disk::artifact_list(&data, id)).await {
+        Ok(Ok(artifacts)) => response(StatusCode::OK, json!({"artifacts": artifacts})),
+        Ok(Err(ArtifactError::ProjectNotFound)) => {
+            response(StatusCode::NOT_FOUND, json!({"error": "Project not found"}))
+        }
+        Ok(Err(ArtifactError::Corrupt)) => response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error": "Artifact or project data is corrupt"}),
+        ),
+        _ => response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error": "Artifact storage failed"}),
+        ),
+    }
 }
 
 pub async fn get_artifact(
@@ -532,8 +574,12 @@ mod disk {
                     .output()
                     .unwrap();
                 assert_eq!(result.status.code(), Some(79));
+                let listed = disk::artifact_list(&data, id).unwrap();
+                assert_eq!(listed.len(), 1);
+                assert_eq!(listed[0].name, "state");
                 let recovered = disk::artifact_get(&data, id, "state").unwrap().unwrap();
                 assert_eq!(recovered.text, expected);
+                assert_eq!(listed[0].revision, recovered.revision);
                 assert_eq!(
                     recovered.revision == initial.revision,
                     stage == "before_rename"
@@ -1010,6 +1056,26 @@ mod disk {
         dir.join(encoded)
     }
 
+    fn artifact_name(filename: &str) -> Option<String> {
+        let hex = filename.strip_suffix(".json")?.as_bytes();
+        if hex.is_empty() || hex.len() > 128 || hex.len() % 2 != 0 {
+            return None;
+        }
+        let digit = |b: u8| match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            _ => None,
+        };
+        let bytes = hex
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| Some(digit(pair[0])? * 16 + digit(pair[1])?))
+            .collect::<Option<Vec<_>>>()?;
+        let name = String::from_utf8(bytes).ok()?;
+        valid_artifact_name(&name).then_some(name)
+    }
+
     fn read_artifact(dir: &Path, id: Uuid, name: &str) -> Result<Option<Artifact>, ArtifactError> {
         let path = artifact_file(dir, name);
         match fs::symlink_metadata(&path) {
@@ -1050,6 +1116,28 @@ mod disk {
         let store = Store::open(data).map_err(|_| ArtifactError::Storage)?;
         let dir = artifact_dir(data, &store, id)?;
         read_artifact(&dir, id, name)
+    }
+
+    pub(super) fn artifact_list(
+        data: &Path,
+        id: Uuid,
+    ) -> Result<Vec<ArtifactSummary>, ArtifactError> {
+        let store = Store::open(data).map_err(|_| ArtifactError::Storage)?;
+        let dir = artifact_dir(data, &store, id)?;
+        let mut artifacts = Vec::new();
+        for entry in fs::read_dir(&dir).map_err(|_| ArtifactError::Storage)? {
+            let entry = entry.map_err(|_| ArtifactError::Storage)?;
+            let filename = entry.file_name();
+            let name = artifact_name(filename.to_str().ok_or(ArtifactError::Corrupt)?)
+                .ok_or(ArtifactError::Corrupt)?;
+            let artifact = read_artifact(&dir, id, &name)?.ok_or(ArtifactError::Storage)?;
+            artifacts.push(ArtifactSummary {
+                name,
+                revision: artifact.revision,
+            });
+        }
+        artifacts.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+        Ok(artifacts)
     }
 
     pub(super) fn artifact_put(
@@ -1163,6 +1251,9 @@ mod disk {
         _: Uuid,
         _: &str,
     ) -> Result<Option<Artifact>, ArtifactError> {
+        Err(ArtifactError::Storage)
+    }
+    pub(super) fn artifact_list(_: &Path, _: Uuid) -> Result<Vec<ArtifactSummary>, ArtifactError> {
         Err(ArtifactError::Storage)
     }
     pub(super) fn artifact_put(
