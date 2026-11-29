@@ -7,6 +7,9 @@ CI-distributionen innehåller inte pluginet. Ollama och autentiseringsuppgifter 
 Vid start av den medföljande modelM8 kontrollerar agenten manifestets plattform, STDIO-stöd
 och en av manifestets exakta JAIne-versioner. Manifestets testade JAIne-revisioner är
 spårbarhetsinformation och jämförs inte med agentens revision.
+Agentens och doctors kompatibilitetskontroll stöder även ett korrekt `linux-x64`-manifest
+på Linux x86_64, men detta är inte en Linux-distribution: låsfil, hämtning, paketering,
+integration och release är fortfarande begränsade till macOS ARM64.
 
 - `bin/jaine-agent` — agentens körbara fil
 - `bin/.env.example` — exempelkonfiguration

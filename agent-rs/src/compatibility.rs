@@ -57,6 +57,36 @@ struct TestedJaine {
     jaine_revision: String,
 }
 
+fn validate_manifest(
+    manifest: &Manifest,
+    os: &str,
+    arch: &str,
+    agent_version: &str,
+) -> Result<(), CompatibilityError> {
+    let target = match (os, arch) {
+        ("macos", "aarch64") => "macos-arm64",
+        ("linux", "x86_64") => "linux-x64",
+        _ => {
+            return Err(CompatibilityError::Incompatible(
+                "the bundled modelM8 package requires macOS ARM64 or Linux x86_64".into(),
+            ));
+        }
+    };
+    if manifest.name != "modelM8"
+        || manifest.target != target
+        || !manifest
+            .mcp
+            .transports
+            .iter()
+            .any(|transport| transport == "stdio")
+    {
+        return Err(CompatibilityError::Incompatible(
+            "unexpected name, platform, or missing STDIO transport".into(),
+        ));
+    }
+    validate_compatibility(&manifest.compatibility, agent_version)
+}
+
 fn validate_compatibility(
     compatibility: &Compatibility,
     agent_version: &str,
@@ -150,24 +180,12 @@ pub fn validate_bundled(command: &Path, executable: &Path) -> Result<(), Compati
     })?;
     let manifest: Manifest = serde_json::from_slice(&bytes)
         .map_err(|source| CompatibilityError::Manifest { path, source })?;
-    if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-        return Err(CompatibilityError::Incompatible(
-            "the bundled modelM8 package requires macOS ARM64".into(),
-        ));
-    }
-    if manifest.name != "modelM8"
-        || manifest.target != "macos-arm64"
-        || !manifest
-            .mcp
-            .transports
-            .iter()
-            .any(|transport| transport == "stdio")
-    {
-        return Err(CompatibilityError::Incompatible(
-            "unexpected name, platform, or missing STDIO transport".into(),
-        ));
-    }
-    validate_compatibility(&manifest.compatibility, env!("CARGO_PKG_VERSION"))
+    validate_manifest(
+        &manifest,
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        env!("CARGO_PKG_VERSION"),
+    )
 }
 
 #[cfg(test)]
@@ -204,7 +222,11 @@ mod tests {
         fn valid_manifest() -> Value {
             json!({
                 "name": "modelM8",
-                "target": "macos-arm64",
+                "target": if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+                    "linux-x64"
+                } else {
+                    "macos-arm64"
+                },
                 "mcp": {"transports": ["stdio", "http"]},
                 "compatibility": {
                     "jaine": format!("={}", env!("CARGO_PKG_VERSION")),
@@ -221,7 +243,10 @@ mod tests {
     }
 
     #[test]
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[cfg(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    ))]
     fn bundled_manifest_accepts_tested_version() {
         let fixture = Fixture::new();
         fixture.manifest(&Fixture::valid_manifest());
@@ -229,12 +254,88 @@ mod tests {
     }
 
     #[test]
-    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    #[cfg(not(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    )))]
     fn bundled_manifest_rejects_unsupported_host() {
         let fixture = Fixture::new();
         fixture.manifest(&Fixture::valid_manifest());
         let error = validate_bundled(&fixture.command, &fixture.executable).unwrap_err();
         assert!(error.to_string().contains("requires macOS ARM64"));
+    }
+
+    #[test]
+    fn manifest_platforms_are_exact_and_host_specific() {
+        let mut value = Fixture::valid_manifest();
+        for (os, arch, target) in [
+            ("macos", "aarch64", "macos-arm64"),
+            ("linux", "x86_64", "linux-x64"),
+        ] {
+            value["target"] = json!(target);
+            let manifest: Manifest = serde_json::from_value(value.clone()).unwrap();
+            validate_manifest(&manifest, os, arch, env!("CARGO_PKG_VERSION")).unwrap();
+            for (other_os, other_arch) in [
+                ("macos", "x86_64"),
+                ("linux", "aarch64"),
+                ("linux", "x86"),
+                ("windows", "x86_64"),
+                (
+                    if os == "linux" { "macos" } else { "linux" },
+                    if os == "linux" { "aarch64" } else { "x86_64" },
+                ),
+            ] {
+                assert!(
+                    validate_manifest(&manifest, other_os, other_arch, env!("CARGO_PKG_VERSION"))
+                        .is_err()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn linux_manifest_requires_all_existing_compatibility_checks() {
+        let mut value = Fixture::valid_manifest();
+        value["target"] = json!("linux-x64");
+        let check = |value: &Value| {
+            serde_json::from_value::<Manifest>(value.clone())
+                .map_err(|_| ())
+                .and_then(|manifest| {
+                    validate_manifest(&manifest, "linux", "x86_64", env!("CARGO_PKG_VERSION"))
+                        .map_err(|_| ())
+                })
+        };
+        assert!(check(&value).is_ok());
+        let mut additional = value.clone();
+        additional["compatibility"]["jaine"] = json!("=9.0.0");
+        additional["compatibility"]["additionalJaine"] = json!([{
+            "jaine": format!("={}", env!("CARGO_PKG_VERSION")),
+            "jaineRevision": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        }]);
+        assert!(check(&additional).is_ok());
+        for (section, field, invalid) in [
+            ("", "name", json!("other")),
+            ("", "target", json!("linux-arm64")),
+            ("mcp", "transports", json!(["http"])),
+            ("compatibility", "jaine", json!("=9.0.0")),
+            ("compatibility", "jaine", json!(">=0.3.0")),
+            ("compatibility", "jaineRevision", json!("bad")),
+            (
+                "compatibility",
+                "additionalJaine",
+                json!([{"jaine": "=1.2.3", "jaineRevision": "bad"}]),
+            ),
+        ] {
+            let mut invalid_value = value.clone();
+            if section.is_empty() {
+                invalid_value[field] = invalid;
+            } else {
+                invalid_value[section][field] = invalid;
+            }
+            assert!(check(&invalid_value).is_err(), "{section}.{field}");
+        }
+        value.as_object_mut().unwrap().remove("mcp");
+        assert!(check(&value).is_err());
     }
 
     #[test]
