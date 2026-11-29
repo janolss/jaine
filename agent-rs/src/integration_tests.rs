@@ -16,6 +16,294 @@ use crate::provider::{self, LlmProvider, Message};
 
 const REPO_ID: &str = "12345678-1234-1234-1234-123456789abc";
 
+#[cfg(unix)]
+#[tokio::test]
+async fn source_snapshots_are_private_bounded_immutable_and_persistent() {
+    use std::os::unix::fs::symlink;
+    use std::{fs, path::PathBuf};
+    use uuid::Uuid;
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join(format!("source-api-{}", Uuid::new_v4()));
+    fs::create_dir_all(&root).unwrap();
+    let data = root.join("Data");
+    let make_router = || {
+        crate::router_with_project_data(
+            test_config("http://127.0.0.1:1", 5000, false, 1),
+            Some(data.clone()),
+        )
+    };
+    let agent = serve(make_router()).await;
+    let other = serve(make_router()).await;
+    let client = reqwest::Client::new();
+    let projects = format!("{}/v1/projects", agent.url);
+    let project: Value = client
+        .post(&projects)
+        .bearer_auth("test-token")
+        .json(&json!({"name":"Synthetic"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let id = project["id"].as_str().unwrap();
+    let another: Value = client
+        .post(&projects)
+        .bearer_auth("test-token")
+        .json(&json!({"name":"Other"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let source_id = Uuid::new_v4();
+    let url = format!("{projects}/{id}/sources/{source_id}");
+    let other_url = format!("{}/v1/projects/{id}/sources/{source_id}", other.url);
+    for request in [client.get(&url), client.put(&url).body("secret")] {
+        let response = request.send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    }
+    assert_eq!(
+        client
+            .get(format!("{projects}/{id}/sources/not-a-uuid"))
+            .bearer_auth("test-token")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        client
+            .get(format!("{projects}/{id}/sources/%2e%2e%2fother"))
+            .bearer_auth("test-token")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        client
+            .get(format!("{projects}/{}/sources/{source_id}", Uuid::new_v4()))
+            .bearer_auth("test-token")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        client
+            .get(&url)
+            .bearer_auth("test-token")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        client
+            .put(&url)
+            .bearer_auth("test-token")
+            .body(vec![255])
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    let oversized = client
+        .put(&url)
+        .bearer_auth("test-token")
+        .body(vec![b'x'; 1024 * 1024 + 1])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(oversized.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(oversized.headers()[header::CACHE_CONTROL], "no-store");
+    let text = "\0".repeat(1024 * 1024);
+    let known_url = format!("{projects}/{id}/sources/{}", Uuid::new_v4());
+    let known: Value = client
+        .put(&known_url)
+        .bearer_auth("test-token")
+        .body("abc")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        known["sha256"],
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+    let max_url = format!("{projects}/{id}/sources/{}", Uuid::new_v4());
+    let max_result: Value = client
+        .put(&max_url)
+        .bearer_auth("test-token")
+        .body(text.clone())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(max_result["text"], text);
+    assert_eq!(
+        client
+            .get(&max_url)
+            .bearer_auth("test-token")
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap(),
+        max_result
+    );
+    let (a, b) = tokio::join!(
+        client
+            .put(&url)
+            .bearer_auth("test-token")
+            .body(text.clone())
+            .send(),
+        client
+            .put(&other_url)
+            .bearer_auth("test-token")
+            .body("different")
+            .send()
+    );
+    let mut statuses = [a.unwrap().status(), b.unwrap().status()];
+    statuses.sort();
+    assert_eq!(statuses, [StatusCode::OK, StatusCode::CONFLICT]);
+    let first: Value = client
+        .get(&url)
+        .bearer_auth("test-token")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let stored = first["text"].as_str().unwrap();
+    assert!(stored == text || stored == "different");
+    assert_eq!(
+        client
+            .get(format!(
+                "{projects}/{}/sources/{source_id}",
+                another["id"].as_str().unwrap()
+            ))
+            .bearer_auth("test-token")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    let retry: Value = client
+        .put(&url)
+        .bearer_auth("test-token")
+        .body(stored.to_owned())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(first, retry);
+    assert_eq!(first["sha256"].as_str().unwrap().len(), 64);
+    drop(agent);
+    drop(other);
+    let restarted = serve(make_router()).await;
+    let restarted_url = format!("{}/v1/projects/{id}/sources/{source_id}", restarted.url);
+    assert_eq!(
+        client
+            .get(&restarted_url)
+            .bearer_auth("test-token")
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap(),
+        first
+    );
+    let path = data
+        .join("workspace-sources")
+        .join(id)
+        .join(format!("{source_id}.json"));
+    let mut corrupt = first.clone();
+    corrupt["text"] = json!("tampered");
+    fs::write(&path, serde_json::to_vec(&corrupt).unwrap()).unwrap();
+    assert_eq!(
+        client
+            .get(&restarted_url)
+            .bearer_auth("test-token")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(
+        client
+            .put(&restarted_url)
+            .bearer_auth("test-token")
+            .body("replacement")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    fs::remove_file(&path).unwrap();
+    let outside = root.join("outside");
+    fs::write(&outside, "sentinel").unwrap();
+    symlink(&outside, &path).unwrap();
+    assert_eq!(
+        client
+            .put(&restarted_url)
+            .bearer_auth("test-token")
+            .body("replacement")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(fs::read_to_string(&outside).unwrap(), "sentinel");
+    fs::remove_file(&path).unwrap();
+    let temp_path = path
+        .parent()
+        .unwrap()
+        .join(format!(".{}.new", Uuid::new_v4()));
+    symlink(&outside, &temp_path).unwrap();
+    assert_eq!(
+        client
+            .get(&restarted_url)
+            .bearer_auth("test-token")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert!(
+        fs::symlink_metadata(&temp_path)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(fs::read_to_string(&outside).unwrap(), "sentinel");
+    drop(restarted);
+    fs::remove_dir_all(root).unwrap();
+}
+
 #[tokio::test]
 async fn capabilities_are_authenticated_and_not_cached() {
     let agent = serve(crate::router_with_project_data(

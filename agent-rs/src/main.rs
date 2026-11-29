@@ -696,7 +696,8 @@ async fn session_project_no_store(
     request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
-    let project_route = request.uri().path() == "/v1/session/project";
+    let project_route = request.uri().path() == "/v1/session/project"
+        || request.uri().path().starts_with("/v1/projects/");
     let mut response = next.run(request).await;
     if project_route {
         response.headers_mut().insert(
@@ -756,6 +757,12 @@ fn router_with_project_data(
         .route(
             "/v1/projects/{id}/artifacts/{name}/revisions/{revision}",
             get(projects::get_artifact_revision),
+        )
+        .route(
+            "/v1/projects/{id}/sources/{source_id}",
+            get(projects::get_source)
+                .put(projects::put_source)
+                .layer(DefaultBodyLimit::max(projects::MAX_SOURCE_BYTES)),
         )
         .layer(DefaultBodyLimit::max(32 * 1024))
         .layer(CorsLayer::permissive())

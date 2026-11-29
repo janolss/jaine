@@ -662,6 +662,7 @@ dependencies = [
  "rpassword",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror",
  "tokio",
  "tower-http 0.7.1",

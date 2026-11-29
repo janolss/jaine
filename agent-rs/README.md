@@ -110,6 +110,45 @@ Kontroll av
 format och id är inte kryptografiskt integritetsskydd och skyddar inte mot en
 betrodd lokal användare som medvetet ändrar data.
 
+## Oföränderliga lokala textkällor
+
+På Unix kan en klient lagra en UTF-8-ögonblicksbild på högst **1 048 576 byte**
+via `PUT /v1/projects/<projekt-uuid>/sources/<käll-uuid>`. HTTP-kroppen är
+textens exakta UTF-8-byte, inte JSON. Tom text är tillåten. Klienten genererar
+och sparar ett nytt kanoniskt UUID för varje ny version. Båda anropen kräver
+agenttoken och ett befintligt projekt; ingen provider, modell eller 2c8 anropas.
+`GET` på samma adress läser tillbaka den. PUT och GET returnerar `200` med
+`{"version":1,"project_id":"<uuid>","source_id":"<uuid>","sha256":"<hex>","text":"..."}`.
+SHA-256 beräknas över de exakta UTF-8-bytena och kontrolleras vid varje läsning.
+Den upptäcker oavsiktlig korruption, men är inte en signatur, MAC, kryptering
+eller skydd mot någon som kan ändra både fil och checksumma.
+
+Käll-ID:t är en oföränderlig revisionsidentitet, inte ett uppdaterbart namn:
+en PUT med samma ID och exakt samma byte är idempotent; olika byte ger `409`.
+Nya versioner kräver nytt ID. Det finns ingen automatisk versionskedja,
+senaste-version-pekare eller konfliktsammanslagning; klienten måste själv
+behålla ID:n och eventuell relation mellan versioner. Projektlåset serialiserar
+kontrollen och publiceringen även mellan samverkande agentprocesser. Vid
+timeout eller `503` är utfallet okänt: gör GET eller upprepa samma PUT med
+samma ID och byte, inte ett annat innehåll. En lyckad PUT synkroniserar filen
+och katalogen; vid avbrott kan källan saknas eller vara komplett.
+
+Ogiltigt UUID eller ogiltig UTF-8 ger `400`, för stor kropp `413`, saknat projekt
+eller källa `404`, konflikt `409`, och osäker, korrupt eller otillgänglig lagring
+`503`. Fel innehåller inte innehåll eller lokala sökvägar. Svar cachas inte.
+Filer ligger privat i en separat katalog under projektets genererade UUID:n;
+reserverade privata temporära filer återhämtas under låset. Osäkra länkar och
+filer ger fel. Äldre artefakt-API och lagring är oförändrade. Äldre agenter
+saknar käll-API:t; UUID är inte en åtkomstkontroll och delad agenttoken ger inte
+fleranvändarisolering. Ändringar utanför agenternas lås kan inte garanteras.
+
+Detta är en begränsad lokal lagringsgrund, inte full dokumenthantering: det
+finns ingen listning, radering, retention, kvot, metadata, filuppladdning,
+binärformat, extraktion, indexering, sökning eller UI. Antal och total lagring
+är inte begränsade; bevaka diskutrymme. En katalog med många källor innebär en
+kataloggenomsökning under projektlåset. Innehållet skickas och returneras helt
+i minnet. Klienten måste spara käll-ID:n separat.
+
 ## Lokala textartefakter
 
 På Unix kan en klient med samma agenttoken läsa och skriva små textartefakter
@@ -120,7 +159,7 @@ siffror, `.`, `-` och `_`. Det är ett enskilt namn, inte en filsökväg.
 Exempel är `CATALOG.md`, `SOURCE-MAP.md`, `STATE.md` och `GAPS.md`.
 Texten är UTF-8 och högst **4096 byte per artefakt**, räknat i byte och inte
 tecken. Gränsen avser denna lilla lokala grund och innebär att större texter
-inte kan lagras här. Begärans JSON är begränsad till 32 KiB och okända fält
+inte kan lagras som textartefakter. Begärans JSON är begränsad till 32 KiB och okända fält
 avvisas.
 
 Skapa med `{"revision":"new","text":"exempel"}`. Svaret är `200` med
