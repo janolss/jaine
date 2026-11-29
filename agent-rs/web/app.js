@@ -51,6 +51,18 @@
   const viewRevision = document.getElementById("view-revision");
   const artifactStatus = document.getElementById("artifact-status");
   const artifactContent = document.getElementById("artifact-content");
+  const artifactEditName = document.getElementById("artifact-edit-name");
+  const artifactEditSelected = document.getElementById("artifact-edit-selected");
+  const artifactEditOpen = document.getElementById("artifact-edit-open");
+  const artifactEditNew = document.getElementById("artifact-edit-new");
+  const artifactDraftText = document.getElementById("artifact-draft");
+  const artifactSave = document.getElementById("artifact-save");
+  const artifactReconcile = document.getElementById("artifact-reconcile");
+  const artifactComparison = document.getElementById("artifact-comparison");
+  const artifactAcceptHead = document.getElementById("artifact-accept-head");
+  const artifactShowDraft = document.getElementById("artifact-show-draft");
+  const artifactDiscard = document.getElementById("artifact-discard");
+  const artifactEditStatus = document.getElementById("artifact-edit-status");
   const loadSources = document.getElementById("load-sources");
   const sources = document.getElementById("sources");
   const moreSources = document.getElementById("more-sources");
@@ -91,6 +103,8 @@
   let revisionCursor = null;
   let historyArtifact = null;
   let artifactSelection = 0;
+  let artifactDraft = null;
+  let artifactEditSelection = 0;
   let availableSources = new Set();
   let sourceCursor = null;
   let sourceSelection = 0;
@@ -134,6 +148,17 @@
       revisionCursor === null || availableRevisions.size >= 5000;
     viewRevision.disabled = Boolean(pending) || copilot || historyArtifact !== artifacts.value ||
       !availableRevisions.has(revisions.value);
+    const editAvailable = !pending && !copilot && sessionReady && typeof projectBinding === "string";
+    artifactEditName.disabled = !editAvailable || Boolean(artifactDraft);
+    artifactEditSelected.disabled = !editAvailable || Boolean(artifactDraft) || !availableArtifacts.has(artifacts.value);
+    artifactEditOpen.disabled = !editAvailable || Boolean(artifactDraft) || !validArtifactName(artifactEditName.value);
+    artifactEditNew.disabled = artifactEditOpen.disabled;
+    artifactDraftText.readOnly = Boolean(pending) || !artifactDraft || artifactDraft.state === "suspended";
+    artifactSave.disabled = !editAvailable || !sameArtifactDraftContext(artifactDraft) || artifactDraft.state !== "ready";
+    artifactReconcile.disabled = !editAvailable || !sameArtifactDraftContext(artifactDraft) || artifactDraft.state !== "reconcile";
+    artifactAcceptHead.disabled = artifactReconcile.disabled || !artifactDraft.comparison;
+    artifactShowDraft.disabled = Boolean(pending) || copilot || !artifactDraft || artifactDraft.state !== "suspended";
+    artifactDiscard.disabled = Boolean(pending) || !artifactDraft;
     loadSources.disabled = Boolean(pending) || copilot || !sessionReady || typeof projectBinding !== "string";
     sources.disabled = Boolean(pending) || copilot || availableSources.size === 0;
     moreSources.disabled = Boolean(pending) || copilot || sourceCursor === null || availableSources.size >= 5000;
@@ -154,6 +179,7 @@
   }
 
   function reset() {
+    suspendArtifactDraft();
     generation += 1;
     if (pending) pending.abort();
     pending = null;
@@ -274,6 +300,7 @@
 
   function showProjectBinding(value) {
     if (projectBinding !== value) {
+      suspendArtifactDraft();
       clearArtifacts();
       clearSources();
       sourceId.value = "";
@@ -294,6 +321,25 @@
   function sameImportContext(attempt) {
     return attempt.generation === generation && attempt.fileSelection === fileSelection &&
       attempt.session === session && attempt.project === projectBinding && !copilot && sessionReady;
+  }
+
+  function validArtifactName(name) {
+    return /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(name);
+  }
+
+  function sameArtifactDraftContext(draft) {
+    return Boolean(draft && draft.state !== "suspended" && draft.generation === generation &&
+      draft.session === session && draft.project === projectBinding && sessionReady && !copilot);
+  }
+
+  function suspendArtifactDraft() {
+    if (!artifactDraft) return;
+    artifactDraft.state = "suspended";
+    artifactDraft.comparison = null;
+    artifactDraftText.value = "";
+    artifactComparison.textContent = "";
+    artifactEditName.value = "";
+    artifactEditStatus.textContent = "Kontexten ändrades. Ett tidigare utkast är spärrat; en påbörjad skrivning kan ha genomförts. Visa utkastet för kopiering eller överge det.";
   }
 
   function clearArtifacts() {
@@ -593,6 +639,9 @@
     reset();
     creation = null;
     sourceImport = null;
+    artifactDraft = null;
+    artifactDraftText.value = "";
+    artifactEditStatus.textContent = "";
     controls();
   });
   sourceFile.addEventListener("change", () => {
@@ -1126,6 +1175,244 @@
   });
   artifacts.addEventListener("change", () => {
     clearRevisions();
+    controls();
+  });
+  artifactEditName.addEventListener("input", () => {
+    artifactEditSelection += 1;
+    controls();
+  });
+  artifactDraftText.addEventListener("input", () => {
+    if (artifactDraft && artifactDraft.state !== "suspended" && !pending) {
+      artifactDraft.text = artifactDraftText.value;
+    } else if (artifactDraft) {
+      artifactDraftText.value = artifactDraft.state === "suspended" ? "" : artifactDraft.text;
+    }
+  });
+
+  function artifactDraftRecord(name, revision, text) {
+    return { generation, session, project: projectBinding, name, revision, text,
+      state: "ready", comparison: null, uncertain: false };
+  }
+
+  function validArtifactText(text) {
+    if (typeof text !== "string") return false;
+    const bytes = new TextEncoder().encode(text);
+    return bytes.length <= 4096 && new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes) === text;
+  }
+
+  function parseArtifact(result, project, name) {
+    if (!result || result.version !== 1 || result.project_id !== project || result.name !== name ||
+        typeof result.revision !== "string" || !uuid.test(result.revision) ||
+        result.revision !== result.revision.toLowerCase() || !validArtifactText(result.text)) {
+      throw new Error("invalid artifact");
+    }
+    return result;
+  }
+
+  async function editArtifact(name) {
+    if (pending || artifactDraft || copilot || !sessionReady ||
+        typeof projectBinding !== "string" || !validArtifactName(name)) return;
+    const currentGeneration = generation;
+    const selection = artifactEditSelection;
+    const selected = artifactSelection;
+    const id = session;
+    const project = projectBinding;
+    const controller = new AbortController();
+    pending = controller;
+    controls();
+    artifactEditStatus.textContent = "Läser aktuellt huvud …";
+    const timer = setTimeout(() => controller.abort(), 20000);
+    try {
+      const binding = await readCurrentProject(id, controller.signal);
+      if (currentGeneration !== generation || selection !== artifactEditSelection || selected !== artifactSelection) return;
+      if (controller.signal.aborted) throw new Error("aborted");
+      if (binding !== project) {
+        showProjectBinding(undefined);
+        artifactEditStatus.textContent = "Projektkopplingen kunde inte läsas eller har ändrats; öppna projektet igen.";
+        return;
+      }
+      const response = await api(`/v1/projects/${project}/artifacts/${encodeURIComponent(name)}`, { signal: controller.signal });
+      if (currentGeneration !== generation || selection !== artifactEditSelection || selected !== artifactSelection) return;
+      if (controller.signal.aborted || !response.ok) throw new Error("read");
+      const result = parseArtifact(await readJson(response, 32768), project, name);
+      if (currentGeneration !== generation || selection !== artifactEditSelection || selected !== artifactSelection) return;
+      if (controller.signal.aborted) throw new Error("aborted");
+      artifactDraft = artifactDraftRecord(name, result.revision, result.text);
+      artifactEditName.value = name;
+      artifactDraftText.value = result.text;
+      artifactDraft.normalized = artifactDraftText.value !== result.text;
+      artifactDraft.text = artifactDraftText.value;
+      artifactEditStatus.textContent = `Redigerar ${name}, revision ${result.revision}.` +
+        (artifactDraft.normalized ? " Webbläsaren normaliserade radslut i utkastet; kontrollera före sparande." : "");
+    } catch {
+      controller.abort();
+      if (currentGeneration === generation && selection === artifactEditSelection && selected === artifactSelection) {
+        artifactEditStatus.textContent = "Aktuellt huvud eller projektkopplingen kunde inte läsas. 404 kan betyda att projektet eller artefakten saknas.";
+      }
+    } finally {
+      clearTimeout(timer);
+      if (currentGeneration === generation && pending === controller) {
+        pending = null;
+        controls();
+      }
+    }
+  }
+  artifactEditSelected.addEventListener("click", () => {
+    if (availableArtifacts.has(artifacts.value)) return editArtifact(artifacts.value);
+  });
+  artifactEditOpen.addEventListener("click", () => editArtifact(artifactEditName.value));
+  artifactEditNew.addEventListener("click", () => {
+    if (pending || artifactDraft || copilot || !sessionReady ||
+        typeof projectBinding !== "string" || !validArtifactName(artifactEditName.value)) return;
+    artifactDraft = artifactDraftRecord(artifactEditName.value, "new", "");
+    artifactDraftText.value = "";
+    artifactEditStatus.textContent = `Nytt utkast för ${artifactDraft.name}; sparandet avvisas om namnet redan finns.`;
+    controls();
+  });
+  artifactDiscard.addEventListener("click", () => {
+    if (pending || !artifactDraft ||
+        !window.confirm("Överge utkastet? En tidigare osäker skrivning kan redan ha genomförts.")) return;
+    artifactDraft = null;
+    artifactDraftText.value = "";
+    artifactComparison.textContent = "";
+    artifactEditName.value = "";
+    artifactEditStatus.textContent = "Utkastet övergavs. Kontrollera lagringen om ett sparande hade okänt utfall.";
+    controls();
+  });
+  artifactShowDraft.addEventListener("click", () => {
+    if (pending || copilot || !artifactDraft || artifactDraft.state !== "suspended" ||
+        !window.confirm("Visa det tidigare utkastet för kopiering? Det hör inte till den aktuella sessionen.")) return;
+    artifactDraftText.value = artifactDraft.text;
+    artifactEditStatus.textContent = `Tidigare utkast för ${artifactDraft.name} i projekt ${artifactDraft.project} visas endast för kopiering; det kan inte sparas i denna kontext.`;
+    controls();
+  });
+  artifactSave.addEventListener("click", async () => {
+    const draft = artifactDraft;
+    if (pending || !sameArtifactDraftContext(draft) || draft.state !== "ready") return;
+    if (location.protocol !== "http:" || location.hostname !== "127.0.0.1") {
+      artifactEditStatus.textContent = "Öppna JAIne via http://127.0.0.1 före sparande.";
+      return;
+    }
+    if (!validArtifactText(draft.text)) {
+      artifactEditStatus.textContent = "Utkastet måste vara giltig UTF-8 och högst 4 096 byte.";
+      return;
+    }
+    if (!window.confirm(`Spara ${draft.name} lokalt i projekt ${draft.project} med revision ${draft.revision}? Ingen modell eller 2c8 används.` +
+        (draft.normalized ? "\nRadsluten normaliserades i utkastet." : ""))) return;
+    if (!sameArtifactDraftContext(draft)) return;
+    const controller = new AbortController();
+    const currentGeneration = generation;
+    const submitted = draft.text;
+    const revision = draft.revision;
+    pending = controller;
+    controls();
+    artifactEditStatus.textContent = "Kontrollerar sessionens projekt …";
+    let timer = setTimeout(() => controller.abort(), 20000);
+    try {
+      const binding = await readCurrentProject(draft.session, controller.signal);
+      if (!sameArtifactDraftContext(draft) || artifactDraft !== draft) return;
+      if (controller.signal.aborted) throw new Error("aborted");
+      if (binding !== draft.project) {
+        showProjectBinding(undefined);
+        throw new Error("binding");
+      }
+      clearTimeout(timer);
+      timer = setTimeout(() => controller.abort(), 20000);
+      draft.state = "reconcile";
+      draft.uncertain = true;
+      draft.comparison = null;
+      artifactComparison.textContent = "";
+      artifactEditStatus.textContent = "Sparar lokalt …";
+      const response = await api(`/v1/projects/${draft.project}/artifacts/${encodeURIComponent(draft.name)}`, {
+        method: "PUT", body: JSON.stringify({ revision, text: submitted }), signal: controller.signal,
+      });
+      if (!sameArtifactDraftContext(draft) || artifactDraft !== draft) return;
+      if (controller.signal.aborted) throw new Error("aborted");
+      if (response.status === 409) {
+        draft.uncertain = false;
+        artifactEditStatus.textContent = "Revisionskonflikt. Utkastet är kvar; läs aktuellt huvud och stäm av manuellt.";
+        return;
+      }
+      if (!response.ok) throw new Error("write");
+      const result = parseArtifact(await readJson(response, 32768), draft.project, draft.name);
+      if (!sameArtifactDraftContext(draft) || artifactDraft !== draft) return;
+      if (controller.signal.aborted || result.text !== submitted || result.revision === revision) throw new Error("write");
+      draft.revision = result.revision;
+      draft.state = "ready";
+      draft.uncertain = false;
+      artifactEditStatus.textContent = `Sparad lokalt som revision ${result.revision}.`;
+    } catch {
+      controller.abort();
+      if (sameArtifactDraftContext(draft) && artifactDraft === draft) {
+        artifactEditStatus.textContent = draft.uncertain
+          ? "Sparandets utfall är okänt. Utkastet är kvar; läs aktuellt huvud och stäm av manuellt innan ett nytt sparande."
+          : "Projektkopplingen kunde inte kontrolleras; ingen skrivning skickades. Utkastet är kvar.";
+      }
+    } finally {
+      clearTimeout(timer);
+      if (currentGeneration === generation && pending === controller) {
+        pending = null;
+        controls();
+      }
+    }
+  });
+  artifactReconcile.addEventListener("click", async () => {
+    const draft = artifactDraft;
+    if (pending || !sameArtifactDraftContext(draft) || draft.state !== "reconcile") return;
+    const controller = new AbortController();
+    const currentGeneration = generation;
+    pending = controller;
+    draft.comparison = null;
+    artifactComparison.textContent = "";
+    artifactEditStatus.textContent = "Läser aktuellt huvud för avstämning …";
+    controls();
+    const timer = setTimeout(() => controller.abort(), 20000);
+    try {
+      const binding = await readCurrentProject(draft.session, controller.signal);
+      if (!sameArtifactDraftContext(draft) || artifactDraft !== draft) return;
+      if (controller.signal.aborted) throw new Error("aborted");
+      if (binding !== draft.project) {
+        showProjectBinding(undefined);
+        throw new Error("binding");
+      }
+      const response = await api(`/v1/projects/${draft.project}/artifacts/${encodeURIComponent(draft.name)}`, { signal: controller.signal });
+      if (!sameArtifactDraftContext(draft) || artifactDraft !== draft) return;
+      if (controller.signal.aborted) throw new Error("aborted");
+      if (response.status === 404) {
+        draft.comparison = { revision: "new" };
+        artifactComparison.textContent = "404: projektet eller artefakten saknas. Ett nytt sparande med new skapar aldrig över en befintlig artefakt.";
+      } else {
+        if (!response.ok) throw new Error("read");
+        const result = parseArtifact(await readJson(response, 32768), draft.project, draft.name);
+        if (!sameArtifactDraftContext(draft) || artifactDraft !== draft) return;
+        if (controller.signal.aborted) throw new Error("aborted");
+        draft.comparison = { revision: result.revision };
+        artifactComparison.textContent = `Aktuell revision ${result.revision}:\n${result.text}`;
+      }
+      artifactEditStatus.textContent = "Jämför aktuellt huvud med utkastet. Samma text bevisar inte vilket försök som skrev den.";
+    } catch {
+      controller.abort();
+      if (sameArtifactDraftContext(draft) && artifactDraft === draft) {
+        artifactEditStatus.textContent = "Aktuellt huvud eller projektkopplingen kunde inte läsas. Utkastet är kvar och sparandet spärrat.";
+      }
+    } finally {
+      clearTimeout(timer);
+      if (currentGeneration === generation && pending === controller) {
+        pending = null;
+        controls();
+      }
+    }
+  });
+  artifactAcceptHead.addEventListener("click", () => {
+    const draft = artifactDraft;
+    if (pending || !sameArtifactDraftContext(draft) || draft.state !== "reconcile" || !draft.comparison ||
+        !window.confirm("Har du jämfört utkastet med aktuellt huvud och själv avgjort hur det ska förenas? Ett tidigare osäkert sparande kan fortfarande ha genomförts.")) return;
+    draft.revision = draft.comparison.revision;
+    draft.comparison = null;
+    draft.state = "ready";
+    draft.uncertain = false;
+    artifactComparison.textContent = "";
+    artifactEditStatus.textContent = "Avstämningen bekräftades. Spara kräver ett separat uttryckligt val.";
     controls();
   });
   revisions.addEventListener("change", () => {

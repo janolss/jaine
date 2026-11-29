@@ -81,9 +81,42 @@ revisionskedjan från aktuell revision; en full genomgång kan ta kvadratisk tid
 Projektkopplingen verifieras på nytt före varje hämtning; den kan ändå ändras
 efter kontrollen och en extern ändring upptäcks först vid nästa hämtning.
 Innehållet visas separat, högst 4 096 UTF-8-byte,
-läggs inte till i chatten och kan inte ändras här. Sidorna är inte
+och läggs inte till i chatten. Sidorna är inte
 ögonblicksbilder. Försenade svar kastas vid byte av token, repo, session eller
 artefakt-/revisionsval. Delad agenttoken ger inte fleranvändarisolering.
+
+En aktiv vanlig session (inte Copilot) med läst projektkoppling kan även redigera lokala
+textartefakter. Välj en listad artefakt eller ange ett giltigt namn och öppna
+det **aktuella huvudet**; den listade eller en historisk revision används inte
+som redigeringsgrund. Alternativt kan ett nytt tomt utkast startas med ett
+giltigt namn. Utkastet är högst 4 096 giltiga UTF-8-byte. Ett uttryckligt,
+bekräftat sparande kontrollerar först sessionens projekt och skickar därefter
+en enda PUT med huvudets revision, respektive `new` för ett nytt namn.
+`new` kan inte skriva över en befintlig artefakt. Lyckat svar kontrolleras
+mot projekt, namn, text och ny revision. Äldre agenter utan API:t ger fel.
+Webbläsarens textruta kan normalisera CR/CRLF-radslut till LF; gränssnittet
+varnar vid öppning och sparbekräftelse om den öppnade texten ändrats så.
+
+Vid revisionskonflikt eller okänt utfall efter påbörjad PUT behålls utkastet
+och sparande spärras. Användaren kan läsa aktuellt huvud bredvid utkastet,
+jämföra och uttryckligen bekräfta avstämningen; därefter kräver ett nytt
+sparande en separat bekräftelse. Ingen automatisk upprepning eller
+sammanslagning sker. `404` vid avstämning kan betyda att projektet **eller**
+artefakten saknas; efter uttrycklig avstämning kan `new` användas, men en
+befintlig artefakt kan fortfarande ge konflikt. Att samma text finns i huvudet
+bevisar inte vilket försök som skrev den. En avbruten PUT kan fortfarande
+genomföras; revisionskontrollen avvisar en konkurrerande inaktuell skrivning.
+Historiken kan användas för ytterligare manuell undersökning.
+
+Vid token-, repo-, sessions- eller projektbyte spärras och döljs utkastet;
+det kan på användarens uttryckliga begäran visas enbart för kopiering, inte
+sparas i den nya kontexten. Det måste överges innan ett annat utkast öppnas.
+En påbörjad skrivning kan ändå ha genomförts i det tidigare projektet.
+Utkastet finns bara i sidans minne och försvinner vid sidstängning eller
+omladdning; kopiera det först om det behövs. Projektkontroll och PUT är inte
+atomiska, och adress/token bevisar inte samma agent eller lagring efter omstart.
+Den lokala skrivningen lägger inte text i modellkontext eller chatt, beviljar
+inte 2c8-skrivningar och ger ingen fleranvändarisolering.
 
 Projektets befintliga källor kan uttryckligen listas, 100 ID:n per sida och
 högst 5 000 per bläddring, och en listad källa kan läsas separat. Ingen
