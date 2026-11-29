@@ -4,12 +4,14 @@ import com.fasterxml.jackson.core.JsonFactory;
 import com.fasterxml.jackson.core.StreamReadFeature;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.net.URI;
 import java.net.URLEncoder;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -18,6 +20,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionStage;
+import java.util.concurrent.Flow;
 import java.util.function.BooleanSupplier;
 
 /** HTTP client for the JAIne agent. */
@@ -32,6 +37,18 @@ public final class AgentClient {
   public record ModelSelection(String provider, String model) {}
   public record Project(String id, String name) {
     @Override public String toString() { return "Projekt: " + name + " [" + id + "]"; }
+  }
+  public record ArtifactSummary(String name, String revision) {
+    @Override public String toString() { return name + " [" + revision + "]"; }
+  }
+  public record ArtifactPage(List<String> revisions, String nextCursor) {}
+  public record Artifact(String projectId, String name, String revision, String text) {
+    @Override public String toString() { return "Artifact[redacted]"; }
+  }
+  record AgentTarget(String baseUrl, String token) {
+    @Override public String toString() { return "AgentTarget[redacted]"; }
+    static AgentTarget current() { return new AgentTarget(JaineConfig.agentBaseUrl(), JaineConfig.agentToken()); }
+    boolean isCurrent() { return equals(current()); }
   }
   public record ProjectCreation(String baseUrl, String token, String name, String key) {
     @Override public String toString() { return "ProjectCreation[redacted]"; }
@@ -135,6 +152,116 @@ public final class AgentClient {
     if (!(value instanceof String id)) return false;
     try { return UUID.fromString(id).toString().equals(id); }
     catch (IllegalArgumentException ex) { return false; }
+  }
+
+  private static boolean artifactName(Object value) {
+    return value instanceof String name && name.matches("[A-Za-z0-9][A-Za-z0-9._-]{0,63}");
+  }
+
+  private static final int MAX_ARTIFACT_RESPONSE = 128 * 1024;
+  private static final int MAX_ARTIFACTS = 512;
+  private static final int HISTORY_PAGE_SIZE = 50;
+
+  private static final class LimitedBody implements HttpResponse.BodySubscriber<byte[]> {
+    private final CompletableFuture<byte[]> result = new CompletableFuture<>();
+    private final ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+    private Flow.Subscription subscription;
+    public CompletionStage<byte[]> getBody() { return result; }
+    public void onSubscribe(Flow.Subscription value) { subscription = value; value.request(1); }
+    public void onNext(List<ByteBuffer> buffers) {
+      for (ByteBuffer buffer : buffers) {
+        if (buffer.remaining() > MAX_ARTIFACT_RESPONSE - bytes.size()) {
+          subscription.cancel();
+          result.completeExceptionally(new IOException("Agentsvaret är för stort"));
+          return;
+        }
+        byte[] chunk = new byte[buffer.remaining()];
+        buffer.get(chunk);
+        bytes.writeBytes(chunk);
+      }
+      subscription.request(1);
+    }
+    public void onError(Throwable error) { result.completeExceptionally(error); }
+    public void onComplete() { result.complete(bytes.toByteArray()); }
+  }
+
+  private Map<?, ?> artifactRequest(AgentTarget target, String path) throws IOException, InterruptedException {
+    if (!target.isCurrent()) throw new IOException("Agentens konfiguration har ändrats");
+    HttpRequest request = HttpRequest.newBuilder(URI.create(target.baseUrl() + path))
+        .timeout(Duration.ofSeconds(20)).header("Authorization", "Bearer " + target.token())
+        .header("Cache-Control", "no-store").GET().build();
+    HttpResponse<byte[]> response = http.send(request, info -> new LimitedBody());
+    if (response.statusCode() != 200) throw new ApiException(response.statusCode());
+    try {
+      String json = StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(response.body())).toString();
+      Object value = JSON.readValue(json, Object.class);
+      if (value instanceof Map<?, ?> map) return map;
+    } catch (IOException ignored) {
+      // Do not expose untrusted response bodies.
+    }
+    throw new IOException("Ogiltigt artefaktsvar");
+  }
+
+  String artifactProject(AgentTarget target, String sessionId) throws IOException, InterruptedException {
+    if (sessionId == null || sessionId.isBlank()) throw new IllegalArgumentException("sessionId saknas");
+    return parseProject(artifactRequest(target, "/v1/session/project?sessionId="
+        + URLEncoder.encode(sessionId, StandardCharsets.UTF_8)), sessionId);
+  }
+
+  List<ArtifactSummary> artifacts(AgentTarget target, String projectId) throws IOException, InterruptedException {
+    if (!canonicalUuid(projectId)) throw new IllegalArgumentException("Ogiltigt projekt");
+    Map<?, ?> response = artifactRequest(target, "/v1/projects/" + projectId + "/artifacts");
+    if (!(response.get("artifacts") instanceof List<?> list) || list.size() > MAX_ARTIFACTS)
+      throw new IOException("Ogiltig eller för stor artefaktlista");
+    List<ArtifactSummary> result = new ArrayList<>();
+    var names = new HashSet<String>();
+    for (Object item : list) {
+      if (!(item instanceof Map<?, ?> entry) || !artifactName(entry.get("name"))
+          || !canonicalUuid(entry.get("revision")) || !names.add((String) entry.get("name")))
+        throw new IOException("Ogiltig artefaktlista");
+      result.add(new ArtifactSummary((String) entry.get("name"), (String) entry.get("revision")));
+    }
+    return List.copyOf(result);
+  }
+
+  private static String artifactPath(String projectId, String name) {
+    if (!canonicalUuid(projectId) || !artifactName(name)) throw new IllegalArgumentException("Ogiltig artefakt");
+    return "/v1/projects/" + projectId + "/artifacts/" + name;
+  }
+
+  ArtifactPage artifactHistory(AgentTarget target, String projectId, String name, String before)
+      throws IOException, InterruptedException {
+    if (before != null && !canonicalUuid(before)) throw new IllegalArgumentException("Ogiltig sidmarkör");
+    Map<?, ?> response = artifactRequest(target, artifactPath(projectId, name) + "/revisions?limit="
+        + HISTORY_PAGE_SIZE + (before == null ? "" : "&before=" + before));
+    if (!(response.get("revisions") instanceof List<?> list) || list.isEmpty()
+        || list.size() > HISTORY_PAGE_SIZE || !response.containsKey("next_cursor"))
+      throw new IOException("Ogiltig revisionshistorik");
+    var revisions = new ArrayList<String>();
+    var seen = new HashSet<String>();
+    for (Object item : list) {
+      if (!canonicalUuid(item) || !seen.add((String) item) || item.equals(before))
+        throw new IOException("Ogiltig revisionshistorik");
+      revisions.add((String) item);
+    }
+    Object cursor = response.get("next_cursor");
+    if (cursor != null && (!canonicalUuid(cursor) || list.size() != HISTORY_PAGE_SIZE
+        || !cursor.equals(revisions.get(revisions.size() - 1))))
+      throw new IOException("Ogiltig revisionshistorik");
+    return new ArtifactPage(List.copyOf(revisions), (String) cursor);
+  }
+
+  Artifact artifactRevision(AgentTarget target, String projectId, String name, String revision)
+      throws IOException, InterruptedException {
+    if (!canonicalUuid(revision)) throw new IllegalArgumentException("Ogiltig revision");
+    Map<?, ?> response = artifactRequest(target, artifactPath(projectId, name) + "/revisions/" + revision);
+    if (!(response.get("version") instanceof Integer version) || version != 1
+        || !projectId.equals(response.get("project_id")) || !name.equals(response.get("name"))
+        || !revision.equals(response.get("revision")) || !(response.get("text") instanceof String text)
+        || !StandardCharsets.UTF_8.newEncoder().canEncode(text)
+        || text.getBytes(StandardCharsets.UTF_8).length > 4096)
+      throw new IOException("Ogiltig artefaktrevision");
+    return new Artifact(projectId, name, revision, text);
   }
 
   public List<Project> projects() throws IOException, InterruptedException {
