@@ -27,6 +27,48 @@ konfigurationsplatsen över; befintlig konfiguration och miljövariabler fungera
 Utan uttryckligt tillval skapar agenten inga användarkataloger vid start och sessioner
 ligger bara i minnet. Inga filer migreras eller kopieras automatiskt.
 
+## Lokal projektdefinition
+
+På Unix finns en liten lokal grund, separat från sessionerna. Ett autentiserat
+`POST /v1/projects` med `Authorization: Bearer <AGENT_TOKEN>` och exempelvis
+`{"name":"Exempel","description":"Beskrivning"}` skapar en definition. `description`
+är valfri; `name` måste innehålla något annat än blanktecken och är högst 256 byte,
+beskrivningen högst 8192 byte. Okända fält avvisas. Svaret är `201` med
+`{"version":1,"id":"<uuid>","definition":{...}}`. Spara id:t; ett autentiserat
+`GET /v1/projects/<uuid>` hämtar samma definition även efter omstart. Bara kanoniska
+UUID:er accepteras. Projekt saknas ger `404`, ogiltig inmatning `400`,
+korrupt projekt eller lagringsfel `503`. Projektdata och fel skickas med `no-store`.
+
+Lagring skapas först vid ett autentiserat projektanrop, i `Data/projects/` enligt
+OS-datakatalogen ovan. Varje projekt har en egen privat fil; namn och beskrivning
+är endast text och blir aldrig sökvägar. En genererad UUID ger identitet, inte
+behörighet. Befintliga chatt- och sessionsbeteenden ändras inte och inget projekt
+kopplas till chatt, 2c8, repository eller modelM8. Det finns ännu ingen listning,
+ändring, radering, uppladdning, godkännande eller projektmotor.
+
+Lokala data lagras i klartext. Samma befintliga agenttoken ger åtkomst till alla
+projekt: detta är **inte** användar-, organisations- eller fleranvändarisolering.
+Ingen 2c8-behörighet eller skrivomfattning härleds från en definition. Skydda
+token, disk, säkerhetskopior och betrodda överordnade kataloger. Ingen extern
+kommunikation sker i projektanropen. På Windows ger projektanrop `503`; annan
+funktionalitet påverkas inte.
+
+Kataloger och filer kräver samma ägarskap, privata behörigheter, skydd mot
+symboliska länkar och macOS-ACL-kontroller som sessionslagringen. Filsystemet
+måste stödja hårda länkar och katalogsynkronisering. En låsfil serialiserar
+lagringsanrop mellan processer; samtidiga anrop väntar på låset. Nya projekt publiceras atomärt utan att skriva
+över befintliga filer och data synkroniseras före lyckat svar. Om ett skapande
+ger `503` kan resultatet vara okänt; upprepa inte blint, eftersom ett nytt id då
+kan skapas. Vid nästa lagringsanrop städas avbrutna, privata `.new`-filer under
+lås. Namnformen `.<uuid>.new` är reserverad för projektlagringens tillfälliga
+filer; lägg inte egna filer där. En fil med två länkar städas bara om den andra länken är den giltiga
+projektfil som innehållet anger; katalogen synkroniseras. Osäkra filer, länkar
+eller inkonsekventa data raderas inte utan ger lagringsfel; stoppa agenten och
+undersök dem manuellt. Vid korruption
+returneras fel utan att data skrivs över; andra projekt är oberoende. Kontroll av
+format och id är inte kryptografiskt integritetsskydd och skyddar inte mot en
+betrodd lokal användare som medvetet ändrar data.
+
 ## Beständiga sessioner (tillval)
 
 Sätt `JAINE_PERSIST_SESSIONS=true` i den valda `.env`-filen eller miljön och starta om

@@ -14,7 +14,7 @@ mod platform {
     use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 
     #[cfg(target_os = "macos")]
-    fn no_extended_acl(file: &File) -> bool {
+    pub(crate) fn no_extended_acl(file: &File) -> bool {
         unsafe extern "C" {
             fn acl_get_fd_np(fd: libc::c_int, kind: libc::c_int) -> *mut libc::c_void;
             fn acl_free(acl: *mut libc::c_void) -> libc::c_int;
@@ -28,11 +28,11 @@ mod platform {
     }
 
     #[cfg(not(target_os = "macos"))]
-    fn no_extended_acl(_: &File) -> bool {
+    pub(crate) fn no_extended_acl(_: &File) -> bool {
         true
     }
 
-    fn private(metadata: &fs::Metadata, directory: bool) -> bool {
+    pub(crate) fn private(metadata: &fs::Metadata, directory: bool) -> bool {
         let kind = if directory {
             metadata.is_dir()
         } else {
@@ -50,7 +50,7 @@ mod platform {
             .map_err(|_| "cannot sync session directory parent".into())
     }
 
-    fn private_dir(path: &Path) -> Result<(), String> {
+    pub(crate) fn private_dir(path: &Path) -> Result<(), String> {
         match fs::symlink_metadata(path) {
             Ok(m) if private(&m, true) => {
                 let dir = OpenOptions::new()
@@ -66,10 +66,11 @@ mod platform {
             }
             Ok(_) => Err("session directory is not private or is a symlink".into()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                fs::DirBuilder::new()
-                    .mode(0o700)
-                    .create(path)
-                    .map_err(|_| "cannot create session directory")?;
+                match fs::DirBuilder::new().mode(0o700).create(path) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(_) => return Err("cannot create session directory".into()),
+                }
                 sync_parent(path)?;
                 private_dir(path)
             }
@@ -77,7 +78,7 @@ mod platform {
         }
     }
 
-    fn create_parents(path: &Path) -> Result<(), String> {
+    pub(crate) fn create_parents(path: &Path) -> Result<(), String> {
         let mut current = PathBuf::new();
         for component in path.components() {
             match component {
@@ -90,10 +91,19 @@ mod platform {
                 Ok(m) if m.is_dir() => {}
                 Ok(_) => return Err("OS data path contains a symlink or non-directory".into()),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    fs::DirBuilder::new()
-                        .mode(0o700)
-                        .create(&current)
-                        .map_err(|_| "cannot create OS data directory")?;
+                    match fs::DirBuilder::new().mode(0o700).create(&current) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                            let m = fs::symlink_metadata(&current)
+                                .map_err(|_| "cannot inspect OS data path")?;
+                            if !m.is_dir() {
+                                return Err(
+                                    "OS data path contains a symlink or non-directory".into()
+                                );
+                            }
+                        }
+                        Err(_) => return Err("cannot create OS data directory".into()),
+                    }
                     sync_parent(&current)?;
                 }
                 Err(_) => return Err("cannot inspect OS data path".into()),
@@ -102,7 +112,7 @@ mod platform {
         Ok(())
     }
 
-    fn open_private(path: &Path, create: bool) -> Result<File, String> {
+    pub(crate) fn open_private(path: &Path, create: bool) -> Result<File, String> {
         let file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -253,6 +263,8 @@ struct SnapshotRef<'a> {
 
 #[cfg(unix)]
 pub use platform::Disk;
+#[cfg(unix)]
+pub(crate) use platform::{create_parents, no_extended_acl, open_private, private, private_dir};
 
 #[cfg(not(unix))]
 pub struct Disk;
