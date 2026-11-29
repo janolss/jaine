@@ -16,6 +16,22 @@ Releaseflödet publicerar endast macOS.
 - `bin/.env.example` — exempelkonfiguration
 - `modelm8/bin/modelm8` — startkommando för modelM8
 - `modelm8.lock.json` — modelM8-release och verifierad arkivchecksumma
+- `copilot/bin/copilot` och `copilot/LICENSE.md` — oförändrad GitHub Copilot CLI
+  1.0.117 och dess separata licens, endast macOS ARM64. Arkiv och körbar fil
+  verifieras med låsta SHA-256 vid paketering och filen på nytt före varje användning.
+
+Copilot är avstängt som standard. För separat textchatt utan 2c8, konfigurera
+`JAINE_COPILOT_CHAT=true`, `JAINE_COPILOT_MODEL`, `JAINE_COPILOT_TOKEN` och en
+befintlig privat `JAINE_COPILOT_STATE`-katalog. Välj sedan **Ny Copilot-chatt**
+i webbgränssnittet; medföljande CLI hittas automatiskt. State-katalogen ska ägas
+av agentanvändaren, ha högst 0700 och sakna utökad ACL. Överordnade kataloger
+måste ägas av root eller agentanvändaren, sakna grupp-/världsskrivning och
+ACL-bidrag; symlänkar avvisas. Skydda binär och kataloger mot ändring: de
+kontrolleras men används sedan via sökväg, så ett byte mellan kontroll och
+användning kan inte uteslutas. CLI:n är inte OS-sandboxad. Efter krasch kan
+privata runtime-data bli kvar; stoppa alla agent- och CLI-processer innan
+state-katalogens innehåll raderas manuellt. Riktig GitHub-autentisering och
+Copilot-modellåtkomst har inte verifierats. Linux Copilot stöds inte ännu.
 
 Kör `bin/jaine-agent setup` i en betrodd terminal för att skapa användarkonfigurationen.
 Välj medföljande modelM8, ange 2c8-backendens URL och API-nyckel (inmatningen döljs),
@@ -69,7 +85,7 @@ porten till konfigurationen). Ange den hemliga agenttoken och ett repository-UUI
 Utvecklingstoken `dev-change-me` avvisas av webbgränssnittet. Gränssnittet kräver
 ingen separat tjänst. Efter första lyckade chattmeddelandet kan användaren
 hämta och välja Ollama-modell för sessionen. Gränssnittet är ännu inte
-likvärdigt med pluginet: projekt, källor och inställningar för Copilot och
+likvärdigt med pluginet: källor och inställningar för Copilot och
 2c8-nyckel saknas. Agentens befintliga
 skrivpolicy gäller. Token och visad chatt sparas inte av vyn i webbläsarlagring;
 skydda agenttoken och tänk på att en redan skickad begäran kan slutföras även om

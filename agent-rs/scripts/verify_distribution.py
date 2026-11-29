@@ -2,9 +2,11 @@
 """Exercise a built distribution against a local simulated 2c8 server."""
 
 import argparse
+import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
+import platform
 from pathlib import Path
 import shlex
 import shutil
@@ -16,6 +18,8 @@ import threading
 import time
 import urllib.error
 import urllib.request
+
+import fetch_copilot
 
 
 REPOSITORY = "11111111-1111-4111-8111-111111111111"
@@ -105,8 +109,27 @@ def verify_missing_bundled_launcher(agent):
             raise RuntimeError("Missing bundled modelM8 was not reported: {}".format(result.stderr))
 
 
+def verify_bundled_copilot(distribution):
+    root = Path(distribution) / "copilot"
+    cli = root / "bin/copilot"
+    license_path = root / "LICENSE.md"
+    if not cli.is_file() or cli.is_symlink() or not os.access(cli, os.X_OK):
+        raise ValueError("Missing bundled Copilot CLI")
+    for path, expected in ((cli, fetch_copilot.CLI_SHA256), (license_path, fetch_copilot.LICENSE_SHA256)):
+        if path.is_symlink() or not path.is_file():
+            raise ValueError("Missing Copilot distribution file")
+        digest = hashlib.sha256()
+        with path.open("rb") as file:
+            for chunk in iter(lambda: file.read(1024 * 1024), b""):
+                digest.update(chunk)
+        if digest.hexdigest() != expected:
+            raise ValueError("Copilot distribution checksum mismatch")
+
+
 def verify(distribution):
     distribution = Path(distribution).resolve(strict=True)
+    if (platform.system(), platform.machine()) == ("Darwin", "arm64"):
+        verify_bundled_copilot(distribution)
     agent = distribution / "bin" / "jaine-agent"
     modelm8 = distribution / "modelm8" / "bin" / "modelm8"
     for executable in (agent, modelm8):

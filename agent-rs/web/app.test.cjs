@@ -25,7 +25,7 @@ class Element {
 function setup(fetch) {
   const elements = Object.fromEntries(
     ["token", "repository", "message", "chat-form", "send", "conversation", "status", "new-session",
-      "load-models", "models", "select-model", "current-model", "model-status"]
+      "load-models", "models", "select-model", "current-model", "model-status", "new-copilot"]
       .concat(["load-sessions", "sessions", "more-sessions", "view-history", "history-status", "history", "history-id"])
       .concat(["load-projects", "projects", "more-projects", "select-project", "current-project", "project-status"])
       .concat(["project-name", "create-project", "abandon-project", "creation-status"])
@@ -73,6 +73,59 @@ function jsonResponse(body) {
     },
   };
 }
+
+test("Copilot opt-in starts a fresh separate session before sending", async () => {
+  const requests = [];
+  const id = randomUUID();
+  const { elements } = setup(async (url, options) => {
+    requests.push({ url, body: JSON.parse(options.body) });
+    if (url === "/v1/copilot/sessions") return jsonResponse({ sessionId: id, provider: "copilot-chat-only", model: "synthetic" });
+    return jsonResponse({ sessionId: id, reply: "synthetic answer", error: null });
+  });
+  elements["artifact-content"].textContent = "old project content";
+  elements.revisions.appendChild(new Element());
+  await elements["new-copilot"].emit("click");
+  assert.equal(requests[0].url, "/v1/copilot/sessions");
+  assert.deepEqual(requests[0].body, { repositoryId: repo });
+  assert.equal(elements["load-models"].disabled, true);
+  assert.equal(elements["load-projects"].disabled, true);
+  assert.equal(elements["load-artifacts"].disabled, true);
+  assert.equal(elements["load-revisions"].disabled, true);
+  assert.equal(elements.revisions.children.length, 0);
+  assert.equal(elements["artifact-content"].textContent, "");
+  elements.message.value = "new prompt";
+  await elements["chat-form"].emit("submit");
+  assert.equal(requests[1].url, "/v1/chat");
+  assert.equal(requests[1].body.sessionId, id);
+  assert.equal(elements.conversation.children[1].textContent, "JAIne: synthetic answer");
+  assert.equal(elements["load-projects"].disabled, true);
+  assert.equal(elements["load-artifacts"].disabled, true);
+});
+
+test("local project creation stays separate from a Copilot conversation", async () => {
+  const calls = [];
+  const sessionId = randomUUID();
+  const projectId = randomUUID();
+  const { elements } = setup(async (url, options) => {
+    calls.push({ url, body: options.body ? JSON.parse(options.body) : null });
+    if (url === "/v1/capabilities") return jsonResponse({ version: 1, projectCreation: { idempotencyKey: true } });
+    if (url === "/v1/projects") return {
+      ...jsonResponse({ version: 1, id: projectId, definition: { name: "private project", description: "" } }), status: 201,
+    };
+    if (url === "/v1/copilot/sessions") return jsonResponse({ sessionId, provider: "copilot-chat-only", model: "synthetic" });
+    return jsonResponse({ sessionId, reply: "synthetic answer", error: null });
+  });
+  elements["project-name"].value = "private project";
+  await elements["create-project"].emit("click");
+  await elements["new-copilot"].emit("click");
+  elements.message.value = "hello";
+  await elements["chat-form"].emit("submit");
+  assert.deepEqual(calls.map(call => call.url), ["/v1/capabilities", "/v1/projects", "/v1/copilot/sessions", "/v1/chat"]);
+  assert.deepEqual(calls[2].body, { repositoryId: repo });
+  assert.deepEqual(calls[3].body, { sessionId, message: "hello", context: { repositoryId: repo } });
+  assert.equal(elements["load-projects"].disabled, true);
+  assert.equal(elements["select-project"].disabled, true);
+});
 
 test("project creation is explicit, capability-gated and independent of a session", async () => {
   const calls = [];

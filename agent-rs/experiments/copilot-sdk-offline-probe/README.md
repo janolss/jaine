@@ -26,15 +26,12 @@ externa modellförfrågningar behövs.
   verktygsförslag, verklig autentisering, modellåtkomst eller produktionens
   isolering. Testet körs inte i vanlig CI.
 
-Ett avskilt chat-only-läge är tekniskt tänkbart, men ännu inte säkert inkopplat:
-modellvalet och kontrollen av modellistan är i dag specifika för Ollama,
-`source_grounded` kan starta modelM8 och sessionsval kan ändras även under aktiv
-chatt. Innan en extern provider kan användas behöver agenten bland annat
-uttryckligt opt-in, atomiskt sessionsbyte och en policy som hindrar att tidigare
-historik eller projektkontext skickas till molnet utan avsiktligt medgivande.
-SDK:ns timeout på `send_and_wait` avbryter inte i sig arbetet; abort, processtopp,
-hemligheter, lokal runtime-lagring och rensning måste hanteras. En tom verktygslista
-och ett lyckat syntetiskt svar ensamma bevisar inte dessa egenskaper.
+Agentens senare avskilda chat-only-läge beskrivs i [agentens README](../../README.md).
+Det använder separata sessioner och processer och är inte kopplat till JAIne:s
+2c8-verktygsloop. SDK:ns timeout på `send_and_wait` avbryter inte i sig arbetet;
+agenten måste själv stoppa processen och rensa lokal runtime-lagring. En tom
+verktygslista och ett lyckat syntetiskt svar ensamma bevisar inte säkerhet,
+verklig Copilot-inloggning eller modellåtkomst.
 
 SDK:ns [manuella verktygsexempel](https://github.com/microsoft/copilot-sdk/blob/b37e9a311f9fb6a7c31a568af13369ea059aa3e9/rust/examples/manual_tool_resume.rs)
 låter värden svara på ett väntande verktygsanrop, men runtimen fortsätter

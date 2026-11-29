@@ -9,6 +9,7 @@
   const conversation = document.getElementById("conversation");
   const status = document.getElementById("status");
   const newSession = document.getElementById("new-session");
+  const newCopilot = document.getElementById("new-copilot");
   const loadModels = document.getElementById("load-models");
   const models = document.getElementById("models");
   const selectModel = document.getElementById("select-model");
@@ -49,6 +50,7 @@
   let sessionReady = false;
   let availableSessions = new Set();
   let sessionCursor = null;
+  let copilot = false;
   let availableProjects = new Set();
   let projectCursor = null;
   let projectBinding = undefined;
@@ -62,10 +64,11 @@
 
   function controls() {
     send.disabled = Boolean(pending);
-    loadModels.disabled = Boolean(pending) || !sessionReady;
+    newCopilot.disabled = Boolean(pending);
+    loadModels.disabled = Boolean(pending) || !sessionReady || copilot;
     models.disabled = Boolean(pending) || availableModels.size === 0;
     selectModel.disabled = Boolean(pending) || availableModels.size === 0;
-    loadProjects.disabled = Boolean(pending) || !sessionReady;
+    loadProjects.disabled = Boolean(pending) || !sessionReady || copilot;
     projects.disabled = Boolean(pending) || availableProjects.size === 0;
     moreProjects.disabled = Boolean(pending) || projectCursor === null || availableProjects.size >= 5000;
     selectProject.disabled = Boolean(pending) || !sessionReady || projectBinding !== null ||
@@ -104,6 +107,7 @@
       : "";
     session = null;
     sessionReady = false;
+    copilot = false;
     availableModels = new Set();
     models.replaceChildren();
     currentModel.textContent = "Aktuell modell: okänd";
@@ -220,6 +224,43 @@
   token.addEventListener("input", reset);
   repository.addEventListener("input", reset);
   newSession.addEventListener("click", reset);
+  newCopilot.addEventListener("click", async () => {
+    if (pending) return;
+    if (location.protocol !== "http:" || location.hostname !== "127.0.0.1" ||
+        !token.value || !uuid.test(repository.value)) {
+      status.textContent = "Ange agenttoken och giltigt repository-UUID via http://127.0.0.1.";
+      return;
+    }
+    reset();
+    const current = generation;
+    const controller = new AbortController();
+    pending = controller;
+    controls();
+    status.textContent = "Startar separat Copilot-chatt …";
+    try {
+      const response = await api("/v1/copilot/sessions", {
+        method: "POST", body: JSON.stringify({ repositoryId: repository.value }), signal: controller.signal,
+      });
+      if (!response.ok) throw new Error("unavailable");
+      const result = await readJson(response);
+      if (current !== generation) return;
+      if (!uuid.test(result.sessionId) || result.provider !== "copilot-chat-only" ||
+          typeof result.model !== "string" || !result.model || result.model.length > 512) throw new Error("invalid response");
+      session = result.sessionId;
+      copilot = true;
+      sessionReady = true;
+      currentModel.textContent = `Aktuell modell: Copilot (${result.model}), endast text`;
+      status.textContent = "Copilot är aktivt. Dina meddelanden skickas till GitHub; inga 2c8-verktyg används.";
+    } catch {
+      controller.abort();
+      if (current === generation) status.textContent = "Copilot kunde inte startas. Kontrollera serverns konfiguration.";
+    } finally {
+      if (current === generation) {
+        pending = null;
+        controls();
+      }
+    }
+  });
   window.addEventListener("pagehide", () => {
     token.value = "";
     repository.value = "";
@@ -421,7 +462,7 @@
     }
   });
   async function loadProjectPage(after) {
-    if (pending || !sessionReady) return;
+    if (pending || !sessionReady || copilot) return;
     const generationAtStart = generation;
     const id = session;
     const controller = new AbortController();

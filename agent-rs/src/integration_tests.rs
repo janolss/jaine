@@ -943,6 +943,7 @@ fn test_config(url: &str, mcp_timeout_ms: u64, use_llm: bool, max_tool_rounds: u
         use_llm,
         max_tool_rounds,
         source_grounded: false,
+        copilot: None,
     }
 }
 
