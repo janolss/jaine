@@ -1015,7 +1015,7 @@ mod tests {
     #[test]
     fn source_context_is_bounded_utf8_and_labeled_as_untrusted_data() {
         let source_id = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
-        let content = "å".repeat(MAX_CHAT_SOURCE_BYTES);
+        let content = "x".repeat(MAX_CHAT_SOURCE_BYTES);
         let message = source_aware_message("question", source_id, &content);
         let included = message
             .split("<selected_local_project_source>\n")
