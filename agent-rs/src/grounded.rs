@@ -835,13 +835,27 @@ pub async fn handle_chat(
 ) -> Result<ChatResponse, String> {
     if config.use_llm {
         let client = provider::ollama(config).map_err(|e| e.to_string())?;
-        handle_chat_with_planner(config, req, session_id, Some(&client), true)
-            .await
-            .map_err(|error| error.to_string())
+        handle_chat_with_planner(
+            config,
+            req,
+            session_id,
+            &config.ollama_model,
+            Some(&client),
+            true,
+        )
+        .await
+        .map_err(|error| error.to_string())
     } else {
-        handle_chat_with_planner::<crate::ollama::OllamaClient>(config, req, session_id, None, true)
-            .await
-            .map_err(|error| error.to_string())
+        handle_chat_with_planner::<crate::ollama::OllamaClient>(
+            config,
+            req,
+            session_id,
+            &config.ollama_model,
+            None,
+            true,
+        )
+        .await
+        .map_err(|error| error.to_string())
     }
 }
 
@@ -849,6 +863,7 @@ pub(crate) async fn handle_chat_with_planner<P: LlmProvider>(
     config: &Config,
     req: &ChatRequest,
     session_id: &str,
+    model: &str,
     client: Option<&P>,
     include_previous_info: bool,
 ) -> Result<ChatResponse, GroundedError> {
@@ -891,10 +906,10 @@ pub(crate) async fn handle_chat_with_planner<P: LlmProvider>(
             .list_models()
             .await
             .map_err(|e| GroundedError::Planner(e.kind(), e.to_string()))?;
-        if !models.contains(&config.ollama_model) {
+        if !models.iter().any(|available| available == model) {
             return Err(GroundedError::Planner(
                 ProviderErrorKind::Unavailable,
-                format!("Ollama-modell saknas: {}", config.ollama_model),
+                format!("Modell saknas: {model}"),
             ));
         }
         let previous_info = if include_previous_info {

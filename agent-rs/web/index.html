@@ -47,17 +47,17 @@
       <input id="copilot-pat" type="password" maxlength="4096" autocomplete="off" spellcheck="false">
       <button id="new-copilot" type="button">Ny Copilot-chatt (opt-in)</button>
       <button id="clear-copilot" type="button" disabled>Avsluta Copilot-session</button>
-      <p>Standardläget är endast text utan 2c8 eller projektkällor. Det experimentella 2c8-testläget använder JAIne-styrda verktyg inklusive skrivning och radering, men inte projektkällor. Välj uttryckligen serverns token eller en egen PAT; byte kräver en ny session. Sessionsskapande kontrollerar inte autentisering eller modellåtkomst.</p>
+      <p>Det äldre textläget saknar 2c8 och projektkällor. 2c8-läget använder agentens verktygspolicy och stöder projektkällor; i testläge kan verktyg även ändra och radera. Välj serverns token eller en egen PAT; byte kräver en ny session. Modellvalet kontrolleras mot providerns aktuella modellkatalog.</p>
     </section>
     <section aria-label="Modellval">
       <p id="current-model">Aktuell modell: okänd</p>
       <button id="read-model" type="button" disabled>Läs sessionens modellval</button>
       <button id="load-models" type="button" disabled>Hämta modeller</button>
-      <label for="models">Tillgängliga Ollama-modeller</label>
+      <label for="models">Tillgängliga modeller för sessionens provider</label>
       <select id="models" disabled></select>
       <button id="select-model" type="button" disabled>Välj modell</button>
       <p id="model-status" role="status"></p>
-      <p>Sessionsvalet kan läsas utan att hämta Ollamas modellista. Det visar inte om modellen är tillgänglig.</p>
+      <p>Sessionsvalet kan läsas utan att hämta modellistan. Det visar inte om modellen är tillgänglig.</p>
     </section>
     <section aria-label="Projektval">
       <label for="project-name">Namn på nytt lokalt projekt</label>
@@ -117,13 +117,13 @@
       <select id="sources" disabled></select>
       <button id="more-sources" type="button" disabled>Nästa källsida</button>
       <button id="view-source" type="button" disabled>Visa vald källa</button>
-      <label><input id="include-source" type="checkbox" disabled> Använd vald källa i nästa Ollama-meddelande (separat verktygsfri tur, högst 16 KiB)</label>
+      <label><input id="include-source" type="checkbox" disabled> Skicka vald källa till vald modell i nästa meddelande (verktygsfri tur, högst 16 KiB)</label>
       <label for="source-id">Eller ange käll-ID för direkt läsning</label>
       <input id="source-id" type="text" maxlength="36" autocomplete="off" spellcheck="false" disabled>
       <button id="view-source-id" type="button" disabled>Visa källa med ID</button>
       <p id="source-status" role="status"></p>
       <pre id="source-content" aria-live="polite"></pre>
-      <p>Att visa eller importera en källa skickar den inte till en modell. Markerar du rutan skickas nästa meddelande som en separat verktygsfri Ollama-tur, även i standardläget med källstyrda svar; svaret är inte verifierat mot modelM8. Lagringen läser hela källan (högst 1 MiB), men högst 16 KiB läggs till i modellbegäran endast för den turen. Källtexten läggs inte direkt i historiken, men assistentens svar kan återge den och sparas där. Sådana svar kan ingå i senare modellkontext och påverka senare verktygsförfrågningar; begränsningen till en tur gäller inte innehåll som assistenten återger. Projektartefakter och Copilot-sessioner påverkas inte. Direkt läsning kan användas för att kontrollera en import med okänt utfall; visningen lägger inte innehållet till i chatten.</p>
+      <p>Att visa eller importera en källa skickar den inte till en modell. Markerar du rutan skickas nästa meddelande som en separat verktygsfri tur till vald provider. Källtexten kan lämna datorn, exempelvis till GitHub Copilot. Svaret är inte verifierat mot modelM8. Lagringen läser hela källan (högst 1 MiB), men högst 16 KiB läggs till i modellbegäran endast för den turen. Källtexten läggs inte direkt i historiken, men assistentens svar kan återge den och sparas där. Sådana svar kan ingå i senare modellkontext och påverka senare verktygsförfrågningar; begränsningen till en tur gäller inte innehåll som assistenten återger. Direkt läsning kan användas för att kontrollera en import med okänt utfall; visningen lägger inte innehållet till i chatten.</p>
     </section>
     <section aria-label="Sessionshistorik">
       <button id="load-sessions" type="button" disabled>Hämta sessioner</button>

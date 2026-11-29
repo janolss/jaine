@@ -33,7 +33,7 @@ pub struct Config {
 
 #[derive(Debug, serde::Serialize)]
 pub(crate) struct AvailableModel {
-    id: String,
+    pub(crate) id: String,
     name: String,
     metadata: Model,
 }
@@ -333,10 +333,9 @@ impl Config {
     }
 
     async fn browser_info(&self, list_models: bool) -> Result<Vec<AvailableModel>, String> {
-        let home = self
-            .interactive_home
-            .as_ref()
-            .ok_or("Copilot-inloggning är inte tillgänglig")?;
+        if self.token.is_none() && self.interactive_home.is_none() {
+            return Err("Copilot-inloggning är inte tillgänglig".into());
+        }
         #[cfg(test)]
         let verify_runtime = self.verify_runtime;
         #[cfg(not(test))]
@@ -362,14 +361,25 @@ impl Config {
             .args(["--server", "--stdio", "--no-auto-update"])
             .current_dir(&dir)
             .env_clear()
-            .env("HOME", home)
-            .env("COPILOT_HOME", &self.state)
+            .env("HOME", &dir)
+            .env("COPILOT_HOME", &dir)
+            .env("XDG_CONFIG_HOME", dir.join("config"))
+            .env("XDG_CACHE_HOME", dir.join("cache"))
+            .env("TMPDIR", &dir)
             .env("PATH", "/usr/bin:/bin")
             .env("COPILOT_TELEMETRY_DISABLED", "true")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true);
+        if let Some(token) = &self.token {
+            command
+                .arg("--no-auto-login")
+                .args(["--auth-token-env", "COPILOT_SDK_AUTH_TOKEN"])
+                .env("COPILOT_SDK_AUTH_TOKEN", token);
+        } else if let Some(home) = &self.interactive_home {
+            command.env("HOME", home).env("COPILOT_HOME", &self.state);
+        }
         #[cfg(unix)]
         command.process_group(0);
         let mut child = command.spawn().map_err(|error| error.to_string())?;
@@ -458,6 +468,16 @@ impl Config {
 
     pub fn has_server_token(&self) -> bool {
         self.token.is_some() || self.interactive_home.is_some()
+    }
+
+    pub(crate) fn requires_interactive_login(&self) -> bool {
+        self.token.is_none() && self.interactive_home.is_some()
+    }
+
+    pub(crate) fn contains_token(&self, text: &str) -> bool {
+        self.token
+            .as_ref()
+            .is_some_and(|token| !token.is_empty() && text.contains(token))
     }
 
     pub fn with_model_and_pat(&self, model: &str, pat: Option<&str>) -> Self {
@@ -657,6 +677,14 @@ impl GroundedPlanner {
         })
     }
 
+    pub(crate) fn check_message(&self, message: &str) -> Result<(), PlannerError> {
+        if self.contains_secret(message) {
+            Err(PlannerError::Safety)
+        } else {
+            Ok(())
+        }
+    }
+
     fn contains_secret(&self, text: &str) -> bool {
         let contains = |secret: &str| !secret.is_empty() && text.contains(secret);
         contains(&self.agent_token)
@@ -787,11 +815,7 @@ impl ToolLoopPlanner {
     }
 
     pub(crate) fn check_message(&self, message: &str) -> Result<(), PlannerError> {
-        if self.0.contains_secret(message) {
-            Err(PlannerError::Safety)
-        } else {
-            Ok(())
-        }
+        self.0.check_message(message)
     }
 }
 

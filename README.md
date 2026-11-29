@@ -98,7 +98,16 @@ Full återöppning, äldre sessioner och säker identifiering av agent/lagring
 behöver separat design; återöppna inte automatiskt utifrån ID.
 Uppföljning: [issue #40](https://github.com/janolss/jaine/issues/40).
 
-Efter första chattmeddelandet visar pluginet agentens faktiska sessionsmodell. Med **Välj modell** kan en tillgänglig Ollama-modell väljas för den aktuella sessionen; listan och valet hämtas via agentens autentiserade API, inte direkt från Ollama. Inget modellval görs automatiskt och ingen session skapas av modellväljaren. Vid inaktiv eller otillgänglig provider kan inget val göras. Vid avvisat val eller osäker utgång läses sessionen på nytt; om läsningen misslyckas visas modellen som okänd. Ny session, repo- eller workspacebyte återställer visningen. Modellvalet kräver en agent med `/v1/providers` och GET/POST `/v1/session/model`.
+Efter första chattmeddelandet visar pluginet agentens faktiska sessionsmodell. Med **Välj modell** kan en tillgänglig modell från sessionens provider väljas; listan och valet hämtas via agentens autentiserade API. Providerbyte kräver en ny session. Inget modellval görs automatiskt och ingen session skapas av modellväljaren. Vid inaktiv eller otillgänglig provider kan inget val göras. Vid avvisat val eller osäker utgång läses sessionen på nytt; om läsningen misslyckas visas modellen som okänd. Ny session, repo- eller workspacebyte återställer visningen. Modellvalet kräver en agent med `/v1/providers` och GET/POST `/v1/session/model`.
+
+Med **Välj provider och modell** skapas i stället en ny session via agentens
+gemensamma provider-API. Välj provider, logga in om den kräver det och välj en
+modell. Den tidigare chatten lämnas efter bekräftelse. Både agentens adress och
+token måste vara konfigurerade i pluginet; de är samma som för webbklienten.
+För en agent startad med `jaine-agent web`, välj **Anslut agent** och ange
+adressen och token från länken som agenten skriver ut: adressen är delen före
+`/simple/`, token är delen efter `#`. Token sparas bara i processens minne och
+måste anges igen efter omstart. Behandla hela länken som en hemlighet.
 
 Med **Välj projekt** listas lokala JAIne-projekt via agentens autentiserade `GET /v1/projects`, och en befintlig chattsession kan kopplas via GET/POST `/v1/session/project`. Väljaren skapar varken session eller projekt. En befintlig koppling kan inte bytas; starta i så fall en ny session. Efter varje försök återläses kopplingen även vid fel eller okänt POST-utfall; misslyckas återläsningen visas den som okänd. Repo- eller workspacebyte återställer sessionsvisningen; en redan skickad begäran kan ändå slutföras för den tidigare sessionen, men dess svar visas inte i den nya kontexten. Kopplingen ändrar inte chatten, projektpolicy, 2c8-repot eller modelM8 och ger ingen ytterligare behörhetsisolering. Projekten delas av klienter med samma agenttoken. Funktionen är testad mot en syntetisk lokal agent, inte i en verklig Modeling Tool-installation.
 
@@ -136,9 +145,9 @@ Funktionen och storleksgränserna är endast testade syntetiskt; ingen verklig
 Med **Välj källa för nästa tur** väljs en listad källa i sessionens kopplade
 projekt och en separat varning måste bekräftas. Knappen kan därefter rensa
 valet. Vid sändning förbrukas valet även vid fel; inget val innebär oförändrad
-chatt. Källturen är en separat verktygsfri Ollama-tur även i det källstyrda
-standardläget: svaret är inte verifierat mot modelM8. Ollama måste vara
-aktiverat, och Copilot-sessioner avvisas av agenten. Lagringen läser hela
+chatt. Källturen är en separat verktygsfri tur med den valda providern även i
+det källstyrda standardläget: svaret är inte verifierat mot modelM8.
+Källtexten kan lämna datorn, exempelvis till GitHub Copilot. Lagringen läser hela
 källan (högst 1 MiB); högst 16 KiB läggs till i modellbegäran. Endast detta
 tillägg gäller en tur: assistentens svar kan återge källan och sparas i
 historiken. Det kan ingå i senare modellkontext och påverka senare

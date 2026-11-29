@@ -81,8 +81,6 @@ while True:
         content = "fixture-pat-a" if params["prompt"] == "fixture-reflect-token" else "synthetic answer"
         if params["prompt"].startswith("Du är JAIne i experimentellt verktygsläge."):
             envelope = json.loads(params["prompt"].split("\nJSON-data: ", 1)[1])
-            assert len(envelope["tools"]) >= 100
-            assert len(params["prompt"]) > 64 * 1024
             messages = envelope["messages"]
             user_index = max(i for i, message in enumerate(messages) if message["role"] == "user")
             query = messages[user_index]["content"]
@@ -92,7 +90,10 @@ while True:
             if query == "synthetic planner failure":
                 send({"jsonrpc": "2.0", "id": request["id"], "error": {"code": -32000, "message": "synthetic-private-sdk-error"}})
                 continue
-            if query == "synthetic malformed plan":
+            if not envelope["tools"]:
+                assert "<selected_local_project_source>" in query
+                content = json.dumps({"role": "assistant", "content": "synthetic source answer", "tool_calls": []})
+            elif query == "synthetic malformed plan":
                 content = "not json"
             elif query == "synthetic response secret":
                 content = '{"role":"assistant","content":"synthetic-token","tool_calls":[]}'

@@ -149,10 +149,16 @@ async fn synthetic_sdk_text_plan_uses_existing_host_tool_gate() {
             "sessionId": id, "message": prompt, "context": {"repositoryId": repo}
         }))
         .unwrap();
-        let response =
-            crate::chat::handle_chat_with_provider(&config, &request, &id, &provider, None)
-                .await
-                .unwrap();
+        let response = crate::chat::handle_chat_with_provider(
+            &config,
+            &request,
+            &id,
+            "synthetic-model",
+            &provider,
+            None,
+        )
+        .await
+        .unwrap();
         assert_eq!(response.reply, "synthetic final answer");
         assert_eq!(calls.load(Ordering::SeqCst), expected_calls);
         let receipt: Value =
@@ -186,9 +192,16 @@ async fn synthetic_sdk_text_plan_uses_existing_host_tool_gate() {
         }))
         .unwrap();
         assert!(
-            crate::chat::handle_chat_with_provider(&config, &request, &id, &provider, None)
-                .await
-                .is_err()
+            crate::chat::handle_chat_with_provider(
+                &config,
+                &request,
+                &id,
+                "synthetic-model",
+                &provider,
+                None,
+            )
+            .await
+            .is_err()
         );
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         drop(lease);
@@ -199,7 +212,108 @@ async fn synthetic_sdk_text_plan_uses_existing_host_tool_gate() {
 }
 
 #[tokio::test]
-async fn experimental_grounded_web_flow_uses_modelm8_and_fails_closed() {
+async fn grounded_copilot_source_turn_uses_bound_project_without_tools() {
+    let mut copilot = fixture();
+    copilot.grounded_2c8 = true;
+    let config = super::api_state(copilot.clone()).config.clone();
+    let root = std::env::temp_dir()
+        .canonicalize()
+        .unwrap()
+        .join(format!("jaine-copilot-source-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&root).unwrap();
+    let data = root.join("Data");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let app = crate::router_with_project_data(config, Some(data.clone()));
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let repo = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    let response = client
+        .post(format!("{base}/v1/projects"))
+        .bearer_auth("agent-secret")
+        .json(&json!({"name": "Synthetic"}))
+        .send()
+        .await
+        .unwrap();
+    let status = response.status();
+    let project: Value = response.json().await.unwrap();
+    assert_eq!(status, StatusCode::CREATED, "{project}");
+    let project_id = project["id"].as_str().unwrap();
+    let source_id = uuid::Uuid::new_v4().to_string();
+    assert_eq!(
+        client
+            .put(format!(
+                "{base}/v1/projects/{project_id}/sources/{source_id}"
+            ))
+            .bearer_auth("agent-secret")
+            .body("synthetic private source")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    let id = sessions::create_copilot_session_with_provider(
+        repo,
+        "synthetic-model",
+        sessions::ProviderBinding::Server(copilot.identity()),
+        "copilot-2c8-grounded",
+    )
+    .unwrap();
+    assert_eq!(
+        client
+            .post(format!("{base}/v1/session/project"))
+            .bearer_auth("agent-secret")
+            .json(&json!({"sessionId": id, "projectId": project_id}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    let request = json!({"sessionId": id, "message": "summarize", "expectedProvider": "copilot-2c8-grounded",
+        "context": {"repositoryId": repo}, "projectSource": {"projectId": project_id, "sourceId": source_id}});
+    let response = client
+        .post(format!("{base}/v1/chat"))
+        .bearer_auth("agent-secret")
+        .json(&request)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["reply"], "synthetic source answer");
+    assert_eq!(body["toolsUsed"], json!([]));
+    let receipt = std::fs::read_to_string(copilot.state.join("receipt.json")).unwrap();
+    assert!(receipt.contains("synthetic private source"));
+    assert!(
+        !sessions::get_session_turns(&id)
+            .unwrap()
+            .iter()
+            .any(|turn| turn.content.contains("synthetic private source"))
+    );
+
+    let mut wrong = request.clone();
+    wrong["projectSource"]["projectId"] = json!(uuid::Uuid::new_v4().to_string());
+    assert_eq!(
+        client
+            .post(format!("{base}/v1/chat"))
+            .bearer_auth("agent-secret")
+            .json(&wrong)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CONFLICT
+    );
+    sessions::clear_session(&id).unwrap();
+    server.abort();
+    std::fs::remove_dir_all(root).unwrap();
+    std::fs::remove_dir_all(copilot.state).unwrap();
+}
+
+#[tokio::test]
+async fn grounded_copilot_uses_normal_tool_policy_and_fails_closed() {
     let calls = Arc::new(AtomicUsize::new(0));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -233,7 +347,7 @@ async fn experimental_grounded_web_flow_uses_modelm8_and_fails_closed() {
     server.abort();
 
     copilot.grounded_2c8 = true;
-    copilot.timeout = std::time::Duration::from_secs(3);
+    copilot.timeout = std::time::Duration::from_secs(15);
     config.copilot = Some(copilot.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
@@ -337,14 +451,10 @@ async fn experimental_grounded_web_flow_uses_modelm8_and_fails_closed() {
         .send()
         .await
         .unwrap();
-    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    assert_eq!(response.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
     let body: Value = response.json().await.unwrap();
-    assert_eq!(
-        body["toolsUsed"],
-        json!(["lock_write_repository", "create_process_model"])
-    );
-    assert_eq!(body["reply"], "synthetic write complete");
-    assert_eq!(calls.load(Ordering::SeqCst), 13);
+    assert_eq!(body["errorCode"], "planner_invalid");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
     calls.store(100, Ordering::SeqCst);
     let response = client
         .post(format!("{base}/v1/chat"))
@@ -353,10 +463,10 @@ async fn experimental_grounded_web_flow_uses_modelm8_and_fails_closed() {
         .send()
         .await
         .unwrap();
-    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    assert_eq!(response.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
     let body: Value = response.json().await.unwrap();
     assert!(!body.to_string().contains("synthetic-private-modelm8-error"));
-    assert!(body["reply"].as_str().unwrap().contains("error"));
+    assert_eq!(body["errorCode"], "modelm8");
     assert_eq!(calls.load(Ordering::SeqCst), 101);
     let mut missing_runtime = config.clone();
     missing_runtime.copilot.as_mut().unwrap().cli = copilot.state.join("missing-cli");
@@ -398,13 +508,86 @@ async fn experimental_grounded_web_flow_uses_modelm8_and_fails_closed() {
     assert!(!response.status().is_success());
     assert_eq!(calls.load(Ordering::SeqCst), 101);
     gated_server.abort();
+    calls.store(0, Ordering::SeqCst);
+    let mut source_config = super::api_state(copilot.clone()).config.clone();
+    source_config.modelm8_url = format!("http://{address}/mcp");
+    source_config.mcp_timeout_ms = 5000;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let source_base = format!("http://{}", listener.local_addr().unwrap());
+    let source_server = tokio::spawn(async move {
+        axum::serve(listener, crate::router(source_config))
+            .await
+            .unwrap()
+    });
+    let response = client
+        .post(format!("{source_base}/v1/chat"))
+        .bearer_auth("agent-secret")
+        .json(&send("synthetic list", "copilot-2c8-grounded"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["toolsUsed"], json!(["list_repositories"]));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    source_server.abort();
     let receipt: Value =
         serde_json::from_slice(&std::fs::read(copilot.state.join("receipt.json")).unwrap())
             .unwrap();
     assert!(!receipt.to_string().contains("synthetic-token"));
+    assert!(
+        receipt
+            .to_string()
+            .contains("Välj en plan, kör inga verktyg")
+    );
     sessions::clear_session(id).unwrap();
     server.abort();
     mcp_server.abort();
+    std::fs::remove_dir_all(copilot.state).unwrap();
+}
+
+#[tokio::test]
+async fn experimental_tool_policy_retains_discovered_write_tools() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let app = Router::new()
+        .route("/mcp", post(mcp))
+        .with_state(calls.clone());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let copilot = fixture();
+    let mut config = super::api_state(copilot.clone()).config.clone();
+    config.modelm8_url = format!("http://{address}/mcp");
+    config.mcp_timeout_ms = 5000;
+    config.max_tool_rounds = 3;
+    let repo = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    let id = uuid::Uuid::new_v4().to_string();
+    let lease = sessions::bind_chat(&id, repo).unwrap();
+    let request: crate::chat::ChatRequest = serde_json::from_value(json!({
+        "sessionId": id, "message": "synthetic write", "context": {"repositoryId": repo}
+    }))
+    .unwrap();
+    let planner = crate::copilot::ToolLoopPlanner::new(copilot.clone(), &config).unwrap();
+    let result = crate::chat::handle_agent_tool_loop(
+        &config,
+        &request,
+        &id,
+        "synthetic-model",
+        &planner,
+        None,
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        result.tools_used,
+        ["lock_write_repository", "create_process_model"]
+    );
+    assert_eq!(result.reply, "synthetic write complete");
+    assert_eq!(calls.load(Ordering::SeqCst), 12);
+    drop(lease);
+    sessions::clear_session(&id).unwrap();
+    server.abort();
     std::fs::remove_dir_all(copilot.state).unwrap();
 }
 
@@ -445,6 +628,7 @@ async fn experimental_grounded_storage_failure_is_safe() {
         &config,
         &request,
         request.session_id.as_deref().unwrap(),
+        &config.ollama_model,
         None,
         false,
     )

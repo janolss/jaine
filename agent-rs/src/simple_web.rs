@@ -1,8 +1,9 @@
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use axum::{
     Json, Router,
-    extract::State,
+    extract::{Path, State},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -10,7 +11,7 @@ use axum::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::{auth_ok, chat, config, mcp};
+use crate::{auth_ok, chat, config, mcp, provider};
 
 struct SimpleState {
     config: config::Config,
@@ -23,6 +24,134 @@ enum Login {
     Pending,
     Ready,
     Failed(String),
+}
+
+struct ProviderState {
+    config: config::Config,
+    logins: Mutex<HashMap<String, Login>>,
+}
+
+pub(crate) fn provider_router(config: config::Config) -> Router {
+    let state = Arc::new(ProviderState {
+        config,
+        logins: Mutex::new(HashMap::new()),
+    });
+    Router::new()
+        .route(
+            "/v1/providers/{id}/login",
+            post(provider_login).get(provider_login_status),
+        )
+        .route(
+            "/v1/providers/{id}/models",
+            get(provider_models).post(provider_models),
+        )
+        .with_state(state)
+}
+
+fn provider_authorized(headers: &HeaderMap, state: &ProviderState) -> bool {
+    auth_ok(
+        headers
+            .get(header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok()),
+        &state.config.agent_token,
+    )
+}
+
+async fn provider_login(
+    State(state): State<Arc<ProviderState>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if !provider_authorized(&headers, &state) {
+        return reply(StatusCode::UNAUTHORIZED, json!({"error":"Obehörig"}));
+    }
+    let Some(provider) = provider::registered_provider(&id) else {
+        return reply(StatusCode::NOT_FOUND, json!({"error":"Okänd provider"}));
+    };
+    if !provider.enabled(&state.config) || !provider.requires_login(&state.config) {
+        return reply(
+            StatusCode::BAD_REQUEST,
+            json!({"error":"Inloggning är inte tillgänglig för denna provider"}),
+        );
+    }
+    {
+        let mut logins = state.logins.lock().expect("login lock poisoned");
+        if matches!(logins.get(&id), Some(Login::Pending)) {
+            return reply(
+                StatusCode::CONFLICT,
+                json!({"error":"Inloggning pågår redan"}),
+            );
+        }
+        logins.insert(id.clone(), Login::Pending);
+    }
+    let background = state.clone();
+    tokio::spawn(async move {
+        let status = match provider.login(&background.config).await {
+            Ok(()) => Login::Ready,
+            Err(_) => Login::Failed("Inloggningen misslyckades eller är inte tillgänglig".into()),
+        };
+        background
+            .logins
+            .lock()
+            .expect("login lock poisoned")
+            .insert(id, status);
+    });
+    reply(StatusCode::ACCEPTED, json!({"status":"pending"}))
+}
+
+async fn provider_login_status(
+    State(state): State<Arc<ProviderState>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if !provider_authorized(&headers, &state) {
+        return reply(StatusCode::UNAUTHORIZED, json!({"error":"Obehörig"}));
+    }
+    if provider::registered_provider(&id).is_none() {
+        return reply(StatusCode::NOT_FOUND, json!({"error":"Okänd provider"}));
+    }
+    let logins = state.logins.lock().expect("login lock poisoned");
+    let status = match logins.get(&id) {
+        None | Some(Login::NotStarted) => json!({"status":"not_started"}),
+        Some(Login::Pending) => json!({"status":"pending"}),
+        Some(Login::Ready) => json!({"status":"ready"}),
+        Some(Login::Failed(error)) => json!({"status":"failed","error":error}),
+    };
+    reply(StatusCode::OK, status)
+}
+
+async fn provider_models(
+    State(state): State<Arc<ProviderState>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if !provider_authorized(&headers, &state) {
+        return reply(StatusCode::UNAUTHORIZED, json!({"error":"Obehörig"}));
+    }
+    let credential = match crate::browser_pat(&headers, &state.config) {
+        Ok(credential) => credential,
+        Err(()) => {
+            return reply(
+                StatusCode::BAD_REQUEST,
+                json!({"error":"Ogiltig autentisering"}),
+            );
+        }
+    };
+    let Some(provider) = provider::registered_provider(&id) else {
+        return reply(StatusCode::NOT_FOUND, json!({"error":"Okänd provider"}));
+    };
+    let models = if credential.is_some() {
+        provider.session_models(&state.config, credential).await
+    } else {
+        provider.models(&state.config).await
+    };
+    match models {
+        Ok(models) => reply(StatusCode::OK, json!({"models":models})),
+        Err(_) => reply(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error":"Kunde inte hämta providerns modeller; kontrollera anslutning och inloggning"}),
+        ),
+    }
 }
 
 pub(crate) fn router(config: config::Config) -> Router {

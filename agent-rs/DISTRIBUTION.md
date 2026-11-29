@@ -4,8 +4,8 @@
 
 Starta `bin/jaine-agent web`. Webbläsaren öppnas med en enkel testvy;
 om den inte öppnas, använd länken som skrivs i terminalen.
-Logga in med GitHub, ange 2c8-backendens adress och API-nyckel, välj
-ett repo och en av Copilot-kontots tillgängliga modeller i listorna och
+Välj provider och logga in om den kräver det. Ange 2c8-backendens adress
+och API-nyckel, välj ett repo och en tillgänglig modell i listorna och
 starta chatten. Ingen repo-UUID eller agenttoken
 behöver matas in. Ändringar och radering kan aktiveras i vyn och utförs
 utan bekräftelse per verktygsanrop; använd en testmiljö.

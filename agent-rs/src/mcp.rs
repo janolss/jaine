@@ -102,6 +102,11 @@ pub(crate) struct StdioProcessSpec {
 pub(crate) struct WebKey(String);
 
 impl WebKey {
+    #[cfg(test)]
+    pub(crate) fn for_test(value: &str) -> Self {
+        Self(value.into())
+    }
+
     pub(crate) fn contains_in(&self, text: &str) -> bool {
         !self.0.is_empty() && text.contains(&self.0)
     }
@@ -1379,6 +1384,96 @@ done
                 .await
                 .is_err()
         );
+        manager.close().await.unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn web_test_ollama_uses_discovered_tools_and_blocks_secrets() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let command = mock_command();
+        let dir = command.parent().unwrap();
+        let manager = Arc::new(StdioManager::pending_web_key());
+        manager
+            .start_with_web_key(&command, 5000, "web-secret".into())
+            .await
+            .unwrap();
+        wait_for_state(&manager, "running", Duration::from_secs(10)).await;
+        let count = Arc::new(AtomicUsize::new(0));
+        let app = axum::Router::new()
+            .route(
+                "/api/tags",
+                axum::routing::get(|| async {
+                    axum::Json(json!({"models":[{"name":"test-model"}]}))
+                }),
+            )
+            .route(
+                "/api/chat",
+                axum::routing::post({
+                    let count = count.clone();
+                    move |axum::Json(body): axum::Json<Value>| {
+                        let count = count.clone();
+                        async move {
+                            assert!(
+                                body["tools"]
+                                    .as_array()
+                                    .unwrap()
+                                    .iter()
+                                    .any(|tool| tool["function"]["name"] == "delete_model")
+                            );
+                            let reply = if count.fetch_add(1, Ordering::SeqCst) == 0 {
+                                json!({"role":"assistant","content":"","tool_calls":[
+                                {"function":{"name":"delete_model","arguments":{}}}]})
+                            } else {
+                                json!({"role":"assistant","content":"Klart"})
+                            };
+                            axum::Json(json!({"message":reply}))
+                        }
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut config = stdio_config(&command, manager.clone());
+        config.agent_token = "agent-secret".into();
+        config.ollama_base_url = format!("http://{address}");
+        config.ollama_model = "test-model".into();
+        config.ollama_timeout_ms = 10_000;
+        config.use_llm = true;
+        config.max_tool_rounds = 3;
+        config.source_grounded = true;
+        let request = |session: &str, message: &str| {
+            serde_json::from_value(json!({
+                "sessionId":session, "message":message,
+                "context":{"repositoryId":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"}
+            }))
+            .unwrap()
+        };
+        let blocked = crate::chat::handle_chat(
+            &config,
+            &request("web-secret-test", "web-secret"),
+            None,
+            None,
+        )
+        .await;
+        assert!(blocked.error.is_some());
+        assert_eq!(count.load(Ordering::SeqCst), 0);
+        let response = crate::chat::handle_chat(
+            &config,
+            &request("web-tools-test", "Ta bort modellen"),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(response.error, None);
+        assert_eq!(response.reply, "Klart");
+        assert_eq!(response.tools_used, ["delete_model"]);
+        assert_eq!(count.load(Ordering::SeqCst), 2);
+        crate::sessions::clear_session("web-secret-test").unwrap();
+        crate::sessions::clear_session("web-tools-test").unwrap();
+        server.abort();
         manager.close().await.unwrap();
         std::fs::remove_dir_all(dir).unwrap();
     }

@@ -11,9 +11,12 @@
   <main>
     <header><h1>JAIne</h1><p>Chatta med dina modeller i 2c8</p></header>
     <section class="setup">
-      <h2>1. Logga in på GitHub Copilot</h2>
-      <button id="login">Logga in med GitHub</button>
-      <p id="login-status" role="status">En GitHub-sida öppnas för inloggning.</p>
+      <h2>1. Välj provider</h2>
+      <label for="provider">Provider</label>
+      <select id="provider" disabled><option value="">Hämtar providers …</option></select>
+      <p>Frågor och verktygsresultat skickas till den valda modellen och kan lämna datorn, exempelvis med GitHub Copilot.</p>
+      <button id="login" disabled>Logga in</button>
+      <p id="login-status" role="status"></p>
     </section>
     <section class="setup">
       <h2>2. Anslut till 2c8</h2>
@@ -29,16 +32,17 @@
       <h2>3. Välj repo och börja chatta</h2>
       <label for="repository">2c8-repo</label>
       <select id="repository" disabled><option>Hämta repon först</option></select>
-      <label for="model">Copilot-modell</label>
-      <select id="model" disabled><option value="">Logga in för att hämta modeller</option></select>
+      <label for="model">Modell</label>
+      <select id="model" disabled><option value="">Välj provider för att hämta modeller</option></select>
       <div id="model-details-container" hidden>
-        <p>Modelldata från Copilot</p>
+        <p>Modelldata från providern</p>
         <pre id="model-details"></pre>
       </div>
       <p id="models-status" role="status"></p>
       <button id="retry-models" type="button" hidden>Försök hämta modeller igen</button>
       <button id="start" disabled>Starta chatt</button>
       <p id="session-status" role="status"></p>
+      <button id="open-workspace" type="button" disabled>Öppna projekt och källor i denna session</button>
     </section>
     <section class="chat">
       <h2>Chatt</h2>

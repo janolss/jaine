@@ -129,31 +129,15 @@ async fn providers_handler(State(state): State<Arc<AppState>>, headers: HeaderMa
             .into_response();
     }
 
-    let models = if state.config.use_llm {
-        Some(provider::ollama_overview(&state.config).await)
-    } else {
-        None
-    };
-    let (status, models, present) = match models {
-        Some(Ok(models)) => {
-            let present = models.contains(&state.config.ollama_model);
-            ("reachable", Some(models), Some(present))
+    let mut providers = Vec::new();
+    for registered in provider::registered_providers() {
+        if registered.visible(&state.config) {
+            providers.push(registered.overview(&state.config).await);
         }
-        Some(Err(_)) => ("unavailable", None, None),
-        None => ("not_checked", None, None),
-    };
+    }
     (
         [(header::CACHE_CONTROL, "no-store")],
-        Json(json!({
-            "providers": [{
-                "id": "ollama",
-                "enabled": state.config.use_llm,
-                "configuredModel": state.config.ollama_model,
-                "status": status,
-                "models": models,
-                "configuredModelPresent": present,
-            }]
-        })),
+        Json(json!({ "providers": providers })),
     )
         .into_response()
 }
@@ -443,6 +427,112 @@ struct CreateCopilotRequest {
     provider: Option<String>,
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CreateProviderSessionRequest {
+    repository_id: String,
+    provider: String,
+    model: String,
+    auth_mode: Option<String>,
+}
+
+async fn create_provider_session(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if !auth_ok(
+        headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok()),
+        &state.config.agent_token,
+    ) {
+        return model_selection_response(
+            StatusCode::UNAUTHORIZED,
+            json!({"error": "Unauthorized"}),
+        );
+    }
+    let Ok(request) = serde_json::from_slice::<CreateProviderSessionRequest>(&body) else {
+        return model_selection_response(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "Invalid request"}),
+        );
+    };
+    let selection = sessions::ModelSelection {
+        provider: request.provider,
+        model: request.model,
+    };
+    if selection.validate().is_err()
+        || (!state.config.agent_token.is_empty()
+            && selection.model.contains(&state.config.agent_token))
+        || state
+            .config
+            .copilot
+            .as_ref()
+            .is_some_and(|copilot| copilot.contains_token(&selection.model))
+    {
+        return model_selection_response(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "Invalid request"}),
+        );
+    }
+    let Ok(repository) = uuid::Uuid::parse_str(&request.repository_id) else {
+        return model_selection_response(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "Invalid repositoryId"}),
+        );
+    };
+    let Some(registered) = provider::registered_provider(&selection.provider) else {
+        return model_selection_response(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "Unknown provider"}),
+        );
+    };
+    let credential = match browser_pat(&headers, &state.config) {
+        Ok(credential) => credential,
+        Err(_) => {
+            return model_selection_response(
+                StatusCode::BAD_REQUEST,
+                json!({"error": "Invalid request"}),
+            );
+        }
+    };
+    if credential.is_some_and(|credential| selection.model.contains(credential)) {
+        return model_selection_response(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "Invalid request"}),
+        );
+    }
+    let repository = repository.to_string();
+    let authentication = provider::SessionAuthentication {
+        mode: request.auth_mode.as_deref(),
+        credential,
+    };
+    match registered
+        .open_session(&state.config, &repository, &selection.model, authentication)
+        .await
+    {
+        Ok(id) => model_selection_response(
+            StatusCode::CREATED,
+            json!({
+                "sessionId": id, "provider": selection.provider, "model": selection.model
+            }),
+        ),
+        Err(provider::AccessError::Invalid) => model_selection_response(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "Invalid provider authentication"}),
+        ),
+        Err(provider::AccessError::ModelUnavailable) => model_selection_response(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "Model unavailable"}),
+        ),
+        Err(provider::AccessError::Unavailable) => model_selection_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error": "Session unavailable"}),
+        ),
+    }
+}
+
 async fn create_copilot_session(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -489,9 +579,9 @@ async fn create_copilot_session(
     };
     let binding = match (request.auth_mode.as_deref(), pat) {
         (None | Some("server"), None) if copilot.has_server_token() => {
-            sessions::CopilotBinding::Server(copilot.identity())
+            sessions::ProviderBinding::Server(copilot.identity())
         }
-        (Some("pat"), Some(pat)) => sessions::CopilotBinding::Pat(
+        (Some("pat"), Some(pat)) => sessions::ProviderBinding::Credential(
             copilot.identity(),
             copilot::pat_fingerprint(copilot.identity(), pat),
         ),
@@ -1022,33 +1112,90 @@ async fn select_model(
         provider: request.provider,
         model: request.model,
     };
-    if selection.provider != "ollama" {
-        return model_selection_response(
-            StatusCode::BAD_REQUEST,
-            json!({"error": "Copilot requires a new dedicated session"}),
-        );
-    }
     if let Err(error) = selection.validate() {
         return model_selection_response(StatusCode::BAD_REQUEST, json!({"error": error}));
     }
-    let models = provider::ollama_overview(&state.config).await;
-    match models {
-        Ok(models) if !models.contains(&selection.model) => {
+    let registered =
+        provider::registered_provider(&selection.provider).expect("validated provider");
+    let credential = match browser_pat(&headers, &state.config) {
+        Ok(credential) => credential,
+        Err(_) => {
             return model_selection_response(
                 StatusCode::BAD_REQUEST,
-                json!({"error": "Ollama model not available"}),
+                json!({"error": "Invalid request"}),
+            );
+        }
+    };
+    if (!state.config.agent_token.is_empty() && selection.model.contains(&state.config.agent_token))
+        || state
+            .config
+            .copilot
+            .as_ref()
+            .is_some_and(|copilot| copilot.contains_token(&selection.model))
+        || credential.is_some_and(|credential| selection.model.contains(credential))
+    {
+        return model_selection_response(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "Invalid request"}),
+        );
+    }
+    let binding = registered.session_binding(&state.config, credential);
+    if registered.requires_binding() {
+        let matches = match binding.as_ref() {
+            Some(binding) => sessions::provider_binding_matches(&request.session_id, binding),
+            None => Ok(false),
+        };
+        match matches {
+            Ok(true) => {}
+            Ok(false) => {
+                return model_selection_response(
+                    StatusCode::CONFLICT,
+                    json!({"error": "Session authentication unavailable"}),
+                );
+            }
+            Err(_) => {
+                return model_selection_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    json!({"error": "Session storage unavailable"}),
+                );
+            }
+        }
+    }
+    match registered.session_models(&state.config, credential).await {
+        Ok(models)
+            if !models
+                .iter()
+                .any(|model| model["id"].as_str() == Some(&selection.model)) =>
+        {
+            return model_selection_response(
+                StatusCode::BAD_REQUEST,
+                json!({"error": "Model not available"}),
             );
         }
         Err(_) => {
             return model_selection_response(
                 StatusCode::SERVICE_UNAVAILABLE,
-                json!({"error": "Ollama model list unavailable"}),
+                json!({"error": "Provider model list unavailable"}),
             );
         }
         _ => {}
     }
-    if let Err(error) = sessions::set_model_selection(&request.session_id, selection.clone()) {
-        return model_selection_response(StatusCode::SERVICE_UNAVAILABLE, json!({"error": error}));
+    if let Err(error) = sessions::set_model_selection_authenticated(
+        &request.session_id,
+        selection.clone(),
+        binding.as_ref(),
+    ) {
+        let status = if matches!(
+            error.as_str(),
+            "Changing provider requires a new session"
+                | "Session authentication unavailable"
+                | "Session busy"
+        ) {
+            StatusCode::CONFLICT
+        } else {
+            StatusCode::SERVICE_UNAVAILABLE
+        };
+        return model_selection_response(status, json!({"error": error}));
     }
     model_selection_response(
         StatusCode::OK,
@@ -1255,6 +1402,7 @@ fn router_with_project_data(
                 header::HeaderName::from_static("idempotency-key"),
             ]);
     }
+    let provider_routes = simple_web::provider_router(config.clone());
     let state = Arc::new(AppState {
         config,
         project_data,
@@ -1269,6 +1417,7 @@ fn router_with_project_data(
         .route("/v1/modelm8/api-key", post(start_modelm8_with_key))
         .route("/v1/providers", get(providers_handler))
         .route("/v1/chat", post(chat_handler))
+        .route("/v1/sessions", post(create_provider_session))
         .route("/v1/process-model/review", post(review_process))
         .route("/v1/copilot/sessions", post(create_copilot_session))
         .route("/v1/copilot/sessions/clear", post(clear_copilot_session))
@@ -1317,10 +1466,11 @@ fn router_with_project_data(
                 .put(projects::put_source)
                 .layer(DefaultBodyLimit::max(projects::MAX_SOURCE_BYTES)),
         )
+        .with_state(state)
+        .merge(provider_routes)
         .layer(DefaultBodyLimit::max(32 * 1024))
         .layer(cors)
         .layer(axum::middleware::from_fn(session_project_no_store))
-        .with_state(state)
 }
 
 #[tokio::main]

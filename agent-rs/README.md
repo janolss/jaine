@@ -28,15 +28,22 @@ Vyn sparar inte token eller konversation i webbläsarens beständiga lagring.
 Byte av token eller repo och knappen Ny session rensar visad chatt och oskickat
 utkast samt avbryter väntan på svar; en begäran som redan skickats kan ändå
 slutföras och finnas i agentens sessionshistorik. Ett nätverksfel kan innebära
-okänt utfall. Efter ett lyckat chattmeddelande kan användaren hämta tillgängliga
-Ollama-modeller och uttryckligen välja en modell för sessionen. Modellen läses
+okänt utfall. Efter att en session startats kan användaren hämta tillgängliga
+modeller för sessionens provider och uttryckligen välja en modell. Modellen läses
 om även efter avvisat val eller okänt POST-utfall; misslyckas läsningen visas
 modellen som okänd. Liksom pluginet kan webbklienten läsa sessionens modellval
 oberoende av modellistan: använd **Läs sessionens modellval** efter ett lyckat
 chattmeddelande. Det är en autentiserad lokal sessionsläsning, inte en kontroll
-av att Ollama eller modellen är tillgänglig. Ett tomt val betyder inget sparat
+av att providern eller modellen är tillgänglig. Ett tomt val betyder inget sparat
 sessionsval, inte att en modell nödvändigtvis saknas i agentens konfiguration.
-Läsningen är separat från Copilot-textchatt och misslyckanden visas som okänt.
+
+I den enkla vyn kan **Öppna projekt och källor i denna session** öppna den
+avancerade vyn med samma session och provider. Agenttoken och sessionsuppgifter
+överförs i URL-fragmentet och tas omedelbart bort ur adressen; de skickas inte i
+HTTP-URL:en eller sparas i webbläsarens lagring. Den avancerade vyn kontrollerar
+sessionens provider och repobindning mot agenten innan den återanvänds. Tidigare
+meddelanden kan visas separat med sessionshistoriken.
+Misslyckanden visas som okänt.
 Svaret är en ögonblicksbild och kan bli inaktuellt. Agentens sessionsmodell-API
 kontrollerar agenttoken men inte repo i samma anrop; delad token ger inte
 fleranvändarisolering. Vid byte av token, repo eller session kastas sena svar.
@@ -54,7 +61,7 @@ sessions-PAT utelämnas inte enskilt utan gör hela listan ogiltig. Listan
 rensas med chatten och sparas inte i webbläsaren; sessionshistorik innehåller
 inte verktygsmeddelanden. Copilot-textchatt har inga 2c8-verktyg.
 
-Efter första Ollama-chattmeddelandet kan användaren lista lokala projekt, tio per sida
+Efter att en session startats kan användaren lista lokala projekt, tio per sida
 och högst 5 000 per bläddring, och uttryckligen koppla ett till sessionen.
 Sidorna är inte ögonblicksbilder. Kopplingen läses om efter varje försök, även
 vid okänt utfall. En befintlig koppling kan inte bytas; starta en ny session.
@@ -89,7 +96,7 @@ och läggs inte till i chatten. Sidorna är inte
 ögonblicksbilder. Försenade svar kastas vid byte av token, repo, session eller
 artefakt-/revisionsval. Delad agenttoken ger inte fleranvändarisolering.
 
-En aktiv vanlig session (inte Copilot) med läst projektkoppling kan även redigera lokala
+En aktiv session med läst projektkoppling kan även redigera lokala
 textartefakter. Välj en listad artefakt eller ange ett giltigt namn och öppna
 det **aktuella huvudet**; den listade eller en historisk revision används inte
 som redigeringsgrund. Alternativt kan ett nytt tomt utkast startas med ett
@@ -134,7 +141,8 @@ fallback. API:ets lagringsläsning kan återhämta avbrutna lokala filer och
 källistning läser igenom alla projektets källor under lås, även utanför sidan.
 Delad agenttoken ger inte fleranvändarisolering.
 
-En lokal källa kan uttryckligen väljas för nästa Ollama-meddelande. Endast
+En lokal källa kan uttryckligen väljas för nästa meddelande till den valda
+providern. Källtexten kan lämna datorn, exempelvis när GitHub Copilot används. Endast
 projektets och källans UUID skickas från webbläsaren; agenten verifierar
 sessionens projekt- och repokoppling. Lagringen läser hela den valda källan
 (högst 1 MiB); högst 16 KiB skickas till modellen som engångstillägg för
@@ -144,12 +152,11 @@ och därigenom påverka senare verktygsförfrågningar. Begränsningen till en t
 gäller själva källtexttillägget, inte innehåll som assistenten återger.
 Utan den separata kryssrutan ändras inte standardbeteendet;
 byte av källa eller session rensar samtycket. Den valda turen går separat och
-verktygsfritt till Ollama även när `SOURCE_GROUNDED=true` är standard: svaret
-verifieras inte mot modelM8. Ollama måste vara aktiverat. Projektartefakter och
-Copilot berörs inte. Detta är inte en säkerhetsgräns mot betrodda lokala
+verktygsfritt till den valda modellen även när `SOURCE_GROUNDED=true` är standard: svaret
+verifieras inte mot modelM8. Projektartefakter skickas inte med. Detta är inte en säkerhetsgräns mot betrodda lokala
 användare eller delade agenttoken.
 
-I en aktiv Ollama-session med läst projektkoppling kan användaren välja en lokal
+I en aktiv session med läst projektkoppling kan användaren välja en lokal
 fil och uttryckligen bekräfta import. Endast giltig UTF-8 på högst 1 MiB
 godtas; även tom fil och UTF-8-BOM bevaras. Projektkopplingen läses om före
 PUT och svarets projekt-ID, nya käll-ID, innehåll och SHA-256 verifieras.
@@ -163,8 +170,7 @@ Vid avbrott, fel eller ogiltigt svar efter påbörjad PUT kan källan redan finn
 återupptagning; övergivande raderar ingen källa och en ny import skapar ett nytt
 ID. Försök och innehåll finns endast i sidans minne och försvinner vid omladdning
 eller stängning: notera käll-ID och kontrollera lagringen först. Samma adress
-och token garanterar inte samma agent eller lagring efter omstart. Copilot-läget
-kan inte importera eller använda projektkällor.
+och token garanterar inte samma agent eller lagring efter omstart.
 
 Ett känt kanoniskt käll-ID kan också läsas direkt utan att bläddra i källistan,
 exempelvis för att kontrollera en osäker import. Sessionens projektkoppling
@@ -173,9 +179,9 @@ Ett lyckat lässvar visar aktuell lokal lagring, men bevisar inte vilket försö
 som skapade källan. Kontroll och läsning är inte atomiska; delad agenttoken ger
 inte projektisolering. Innehållet läggs inte till i modellens kontext.
 
-När en Copilot-chatt startas rensas projekt-, artefakt- och källvisning samt
-deras innehåll; dessa kontroller är spärrade i Copilot-sessionen. Lokalt
-projektskapande är fortfarande separat och kopplar inte projektet till chatten.
+När en ny chatt startas rensas tidigare projekt-, artefakt- och källvisning.
+Lokalt projektskapande är separat och kopplar inte projektet till chatten.
+Det äldre Copilot-läget `copilot-chat-only` saknar projektstöd.
 
 Sessionshistorik kan listas för det angivna repot, 100 sessioner per sida och
 högst 5 000 per bläddring, eller hämtas med ett manuellt sessions-ID. Agenten
@@ -204,7 +210,8 @@ visningen och försenade svar avvisas. Skyddet bygger på webbläsarens händels
 en agent eller lagring som byts bakom samma adress och token kan inte verifieras.
 Delad agenttoken ger inte fleranvändarisolering.
 
-Funktionen är ännu inte full pluginparitet: interaktiv Copilot-inloggning saknas.
+Interaktiv Copilot-inloggning finns i den enkla webbvyn och pluginet, men inte i
+den äldre avancerade vyn.
 Inga modelländringar tillåts utöver agentens befintliga verktygspolicy.
 
 ### Tillfällig 2c8-nyckel via webben
@@ -1041,7 +1048,7 @@ utvecklingsrevisioner fungerar. Externa STDIO-kommandon och HTTP påverkas inte 
 
 ## Källstyrda svar
 
-`SOURCE_GROUNDED=true` är standard. Ollama väljer fråga och objekt, men faktasvaret byggs av agenten från modelM8-resultat och visar repo och objekt. Första versionen stöder roller, processbeskrivningar, modellistor, roller i en modell och repolistor. Vid saknat eller tvetydigt underlag ber agenten om förtydligande; verktygsfel rapporteras i stället för att ersättas med ett LLM-svar. Rollsökning och genomsökning av modeller kan vara ofullständiga. Om modelM8 inte anger sökningens omfattning visas den som okänd.
+`SOURCE_GROUNDED=true` är standard. Den valda modellen väljer fråga och objekt, men faktasvaret byggs av agenten från modelM8-resultat och visar repo och objekt. Första versionen stöder roller, processbeskrivningar, modellistor, roller i en modell och repolistor. Vid saknat eller tvetydigt underlag ber agenten om förtydligande; verktygsfel rapporteras i stället för att ersättas med ett LLM-svar. Rollsökning och genomsökning av modeller kan vara ofullständiga. Om modelM8 inte anger sökningens omfattning visas den som okänd.
 
 ### Experimentellt Copilot–2c8-läge
 
@@ -1051,12 +1058,14 @@ vid skapande av en ny Copilot-session i webbgränssnittet; standardvalet är
 fortfarande separat verktygsfri textchatt. Ett avstängt läge eller en felaktig
 sessionsbindning ger fel, aldrig fallback till Ollama eller textchatt.
 
-Detta är ett **testläge med skrivning och radering**, oberoende av Ollamas
-`SOURCE_GROUNDED`. JAIne upptäcker hela modelM8-katalogen via STDIO eller HTTP
-och kör sin egen flerturnsverktygsloop. SDK:n får inga inbyggda verktyg eller
+Ollama och Copilot använder samma agentstyrda arbetsflöde och verktygspolicy.
+Med `SOURCE_GROUNDED=true` används den källstyrda vägen; med `false` används
+agentens befintliga läsverktyg. I det separata webbstyrda testläget med
+2c8-nyckel upptäcker JAIne hela modelM8-katalogen och skrivning och radering
+kan tillåtas. JAIne kör sin egen verktygsloop. SDK:n får inga inbyggda verktyg eller
 MCP-servrar: Copilot får i stället scheman, meddelanden och verktygsresultat
 som JSON-text och föreslår nästa verktyg eller slutsvar. JAIne validerar
-verktygsnamn mot den upptäckta katalogen och kör anropet. Felaktiga svar
+verktygsnamn mot den aktuella policyn och kör anropet. Felaktiga svar
 stoppas; modellen kan välja fel och faktisk Copilot-modellföljsamhet är inte
 verifierad. `MAX_TOOL_ROUNDS` begränsar loopen.
 
@@ -1068,7 +1077,7 @@ läckage. Skicka inte konfidentiell information utan separat godkännande.
 ModelM8:s start-/nyckelspärrar gäller fortfarande. För verktyg med
 `repositoryId` binds argumentet till sessionens repo; vissa globala verktyg
 saknar detta argument och omfattas av modelM8:s egen policy. Lokala
-projektkällor stöds inte. Agenten utför föreslagna ändringar utan separat
+projektkällor kan uttryckligen skickas i en verktygsfri tur. I testläge kan agenten utföra föreslagna ändringar utan separat
 bekräftelse för varje anrop; välj endast ett isolerat testrepo.
 Faktisk Copilot-autentisering, modellbehörighet, villkor och skydd för
 produktionsdata är ännu inte verifierade. Detta är inte produktionsklart: börja
@@ -1105,7 +1114,7 @@ modellåtkomst; ingen specifik orsak har därmed verifierats. Server- och SDK-fe
 historiken innan ett nytt försök. Befintliga validerings- och sessionsspärrar
 ger fortsatt sina vanliga HTTP-statuskoder.
 
-### Ollamas källstyrda läge
+### Källstyrt läge
 
 Följdfrågor om ett verifierat objekt hämtar underlaget igen. Frågor om vad en tidigare roll gör i en process besvaras med rollens RACI-ansvar i den valda modellen. En enda matchande delträff kan väljas automatiskt; vid flera möjliga träffar efterfrågas UUID. Vid byte av repo krävs en ny session. För frågor om roller och processer krävs `USE_LLM=true`; med `USE_LLM=false` stöds bara enkla repolistor i källstyrt läge.
 
@@ -1116,14 +1125,14 @@ En uttrycklig begäran som ”Granska Ärendeprocess” granskar en entydigt ide
 Webbens **Granska en processmodell** använder i stället en separat, uttrycklig
 skrivskyddad väg utan LLM-planerare: starta först en vanlig session, ange
 processmodellens UUID och välj **Granska vald modell**. Det aktuella repositoryt
-och den valda modellen skickas endast till agenten. En Copilot-session kan inte
-använda funktionen. Resultatet rensas om token, repository, session eller valt
+och den valda modellen skickas endast till agenten, oavsett provider. Resultatet
+rensas om token, repository, session eller valt
 modell-ID ändras; ett avbrutet anrop kan ändå fortsätta som en läsning på servern.
 
 API: `POST /v1/process-model/review` med agenttoken och JSON
 `{"sessionId":"…","repositoryId":"…","modelId":"…"}`. Alla tre värden måste
-vara UUID. Sessionen måste redan finnas, vara bunden till repositoryt, inte vara
-en Copilot-session och inte vara upptagen. Agenten hämtar exakt denna modell via
+vara UUID. Sessionen måste redan finnas, vara bunden till repositoryt och inte
+vara upptagen. Agenten hämtar exakt denna modell via
 `describe_process`, kontrollerar identitet och typ och kör därefter
 `review_process_model` med samma ID. Svaret har `sessionId`, `repositoryId`,
 `modelId`, `reply` och `toolsUsed`; fel ger inget granskningsresultat. Svaret är
@@ -1155,8 +1164,8 @@ meddelanden till GitHub. Det har inga 2c8-verktyg, källor eller projektsammanha
 besvara frågor utifrån 2c8-data. Ange ett modellnamn och välj **Ny Copilot-chatt (opt-in)**
 i den inbyggda vyn; en ny session skapas och den gamla konversationen samt projekt-,
 artefakt- och källvisningen rensas. Ingen projektkoppling eller källvisning är tillgänglig
-i Copilot-sessionen. Modellnamnet är låst för sessionen; ett annat namn kräver en ny
-session. För Ollama, välj **Ny session**.
+i denna äldre textsession. En tillgänglig modell kan bytas inom samma provider;
+providerbyte kräver en ny session. För Ollama, välj **Ny session**.
 Även i Copilot-läget kräver nuvarande API ett repository-UUID för lokal sessionsbindning.
 Sessionsskapandet kontrollerar bara lokal konfiguration och bindning: det startar
 inte CLI:n och bekräftar inte autentisering, kontoåtkomst eller modellåtkomst.
@@ -1283,8 +1292,8 @@ isolering och resursgränser utan att nätverksförbudet kringgås.
 ## Kontrakt
 
 - Ett internt, tunt LLM-providerkontrakt används för modellista och fullständiga svar.
-  Ollama används i den generella loopen och den experimentella Copilot-planeraren
-  använder kontraktet för den separata källstyrda vägen. JAIne äger historik,
+  Ollama och Copilot använder kontraktet i både den generella och den källstyrda
+  vägen. JAIne äger historik,
   verktygspolicy och exekvering i dessa vägar.
   Ollama skickar hela meddelandelistan med `stream: false`; streaming, ytterligare verktygsproviders
   och ett komplett gemensamt fel- eller avbrottskontrakt är inte implementerade. Timeout använder
@@ -1309,8 +1318,9 @@ isolering och resursgränser utan att nätverksförbudet kringgås.
   [separata offlineexperimentet](experiments/copilot-sdk-offline-probe/README.md).
 - `GET /health` → `{"ok": true, ...}`
 - `GET /v1/providers` kräver Bearer `AGENT_TOKEN` och returnerar `Cache-Control: no-store`.
-  Svaret innehåller bara Ollama, exempelvis:
-  `{"providers":[{"id":"ollama","enabled":true,"configuredModel":"gemma4:12b-mlx","status":"reachable","models":["gemma4:12b-mlx"],"configuredModelPresent":true}]}`
+  Svaret innehåller Ollama och, om konfigurerat, Copilot. Varje post anger
+  `id`, `enabled`, `status` och om `requiresLogin` behövs. Ollama innehåller
+  även `configuredModel`, `models` och `configuredModelPresent`.
   `enabled` återspeglar `USE_LLM`. När det är aktiverat hämtas modellistan vid varje anrop
   från konfigurerade `OLLAMA_BASE_URL` med `OLLAMA_TIMEOUT_MS`. `reachable` betyder att
   modellistan kunde läsas, inte att modellen har provkörts. `configuredModelPresent` är en
@@ -1318,10 +1328,20 @@ isolering och resursgränser utan att nätverksförbudet kringgås.
   `configuredModelPresent` är `null`; vid `USE_LLM=false` görs inget anrop och status är
   `not_checked` med samma nullvärden. URL, autentiseringsuppgifter och feldetaljer returneras
   inte. Anslutningsfel ger fortfarande HTTP 200 med status i svaret; fel token ger 401.
-  Översikten gäller hela agentprocessen, inte en session. Copilot och streaming finns
-  inte genom detta API.
+  Översikten gäller hela agentprocessen, inte en session. Streaming ingår inte.
+- `POST /v1/providers/{id}/login` startar eventuell interaktiv inloggning;
+  `GET` på samma adress visar `pending`, `ready`, `failed` eller `not_started`.
+  `GET /v1/providers/{id}/models` hämtar modell-ID, namn och metadata från
+  providern. För en webbaserad PAT-session kan samma endpoint anropas med POST
+  och PAT-header under samma lokala Host-/Origin-krav som sessionsskapande.
+  Serverkonfigurerad Copilot-token kräver inte interaktiv inloggning.
+- `POST /v1/sessions` med `repositoryId`, `provider`, `model` och valfritt
+  `authMode` skapar en repo- och providerbunden session och returnerar
+  `sessionId`, `provider` och `model`. Skicka sedan samma `sessionId`,
+  `repositoryId` och `expectedProvider` till `/v1/chat`. De äldre
+  Copilot-endpointsen finns kvar för kompatibilitet.
 - `GET /v1/capabilities` har separat `providers.copilotChatOnly` för den experimentella
-  Copilot-textchatten, utan ytterligare poster i `/v1/providers` eller påverkan på äldre
+  Copilot-textchatten, separat från översikten i `/v1/providers` och utan påverkan på äldre
   modellväljare. `enabled` visar om konfigurationen aktiverades vid agentstart;
   `serverTokenConfigured` är enbart en boolean för förekomst av server-token och är
   `null` när Copilot inte är aktiverat. `experimental` är `true` och `verification`
@@ -1359,13 +1379,16 @@ isolering och resursgränser utan att nätverksförbudet kringgås.
   inga provider-URL:er eller autentiseringsuppgifter.
 - `POST /v1/session/model` (samma Bearer-token) med
   `{"sessionId":"...","provider":"ollama","model":"modellnamn"}` väljer en modell
-  för sessionen. Svaret innehåller samma tre fält. Namnet måste exakt matcha en modell
-  i Ollamas `/api/tags`; okänd provider, ogiltig eller saknad modell ger 400, Ollama-
-  eller lagringsfel 503 och felaktig token 401. Ett avvisat val ändrar inte sessionen.
+  för sessionens befintliga provider. Svaret innehåller samma tre fält. Modell-ID måste
+  exakt matcha providerns katalog; okänd provider eller modell ger 400, provider-
+  eller lagringsfel 503 och felaktig agenttoken 401. Providerbyte, aktiv chatt eller
+  felaktig sessionsautentisering ger 409; skapa en ny session för providerbyte.
+  En PAT-bunden Copilot-session kräver samma PAT-header som vid chatt.
+  Ett avvisat val ändrar inte sessionen.
   Vid lagringsfel krävs omstart och det senaste valet kan redan ha skrivits till disk.
   Välj med ett eget icke-tomt sessionId eller använd sessionId från ett chattsvar.
   Vid första LLM-anropet låses aktuell `OLLAMA_MODEL` som sessionens standardval; ett val påverkar nästa
-  chattanrop, inte redan pågående anrop. Historik och verktygspolicy ändras inte vid byte.
+  chattanrop. Historik och verktygspolicy ändras inte vid byte.
   Valet följer sessionens vanliga en timmes livslängd och sparas vid aktiverad
   sessionsbeständighet. Äldre snapshots utan modellval får standardval vid nästa LLM-anrop; äldre
   agentversioner kan däremot inte läsa snapshots som innehåller ett explicit val.
@@ -1380,7 +1403,7 @@ isolering och resursgränser utan att nätverksförbudet kringgås.
   befintlig, ännu inte utgången session till en befintlig lokal projektdefinition.
   Projektet kontrolleras lokalt utan Ollama eller modelM8 och skapas aldrig av anropet.
   Samma val kan upprepas; ett annat giltigt val ger 409 och ändrar inte kopplingen.
-  Copilot-sessioner kan inte kopplas till projekt och ger 409.
+  Det äldre `copilot-chat-only`-läget kan inte kopplas till projekt och ger 409.
   Byte och bortkoppling stöds inte. 400 betyder ogiltigt fält/UUID, 401 fel token,
   404 okänd/utgången session eller okänt projekt, 413 för stor body och 503
   otillgänglig eller korrupt lagring. Okänd session kontrolleras före projektuppslag.

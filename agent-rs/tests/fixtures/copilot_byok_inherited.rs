@@ -217,7 +217,7 @@ async fn probe(port: u16) {
         let id = sessions::create_copilot_session(
             REPO,
             "synthetic-model",
-            sessions::CopilotBinding::Server(identity),
+            sessions::ProviderBinding::Server(identity),
         )
         .expect("BLOCKED: synthetic session unavailable");
         cleanup.sessions.push(id);
