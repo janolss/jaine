@@ -1252,8 +1252,10 @@ isolering och resursgränser utan att nätverksförbudet kringgås.
 
 ## Kontrakt
 
-- Ett internt, tunt LLM-providerkontrakt används för modellista och fullständiga svar; den enda
-  implementeringen är Ollama. JAIne äger historik, agentloop, verktygspolicy och exekvering.
+- Ett internt, tunt LLM-providerkontrakt används för modellista och fullständiga svar.
+  Ollama används i den generella loopen och den experimentella Copilot-planeraren
+  använder kontraktet för den separata källstyrda vägen. JAIne äger historik,
+  verktygspolicy och exekvering i dessa vägar.
   Ollama skickar hela meddelandelistan med `stream: false`; streaming, ytterligare verktygsproviders
   och ett komplett gemensamt fel- eller avbrottskontrakt är inte implementerade. Timeout använder
   befintlig Ollama-inställning; genereringsparametrar skickas inte.
@@ -1261,13 +1263,17 @@ isolering och resursgränser utan att nätverksförbudet kringgås.
   autentiseringsfel, nekad behörighet, hastighetsbegränsning, otillgänglig tjänst och övriga
   fel. Ollama klassificerar HTTP 401, 403, 429 och 502–504 efter status, utan att läsa
   felkroppen; avkodningsfel och strikt ogiltig modellista är ogiltiga svar. Doctor använder
-  klassificeringen med oförändrade meddelanden. Kategorierna exponeras inte i Agent API
-  och innebär inte automatisk retry eller avbrott. Kontraktet är inte komplett.
+  klassificeringen med oförändrade meddelanden. De generella providerkategorierna
+  exponeras inte i Agent API; det experimentella Copilot–2c8-läget har separata
+  säkra felkoder enligt ovan. Ingen automatisk retry görs. Kontraktet är inte komplett.
   Ollama-transportfel i chat och health innehåller inte URL:en. För HTTP-fel
   visas status men inte serverns svarskropp. Startloggen visar inte
   Ollama-URL:en; andra konfigurationsvärden och loggar kan fortfarande innehålla känslig information.
-- Copilot finns som **separat opt-in textchatt**, inte som 2c8-provider. Inga 2c8-verktyg,
-  projekt, källor eller Ollama-historik skickas. [SDK:ns agentloop](https://github.com/microsoft/copilot-sdk/blob/9f61dd5086c4a5886b29ce71d3bf6c51278bb32d/docs/features/agent-loop.md)
+- Copilot finns som separat opt-in textchatt och som ett ytterligare explicit
+  experimentellt källgrundat 2c8-läge. I textläget används inga 2c8-verktyg
+  eller projektkällor. I 2c8-läget lämnar Copilot en textplan och JAIne utför
+  skrivskyddad källhämtning. Ingetdera läget skickar Ollama-historik.
+  [SDK:ns agentloop](https://github.com/microsoft/copilot-sdk/blob/9f61dd5086c4a5886b29ce71d3bf6c51278bb32d/docs/features/agent-loop.md)
   ersätter inte JAIne:s verktygsloop. Se konfigurationen ovan och det
   [separata offlineexperimentet](experiments/copilot-sdk-offline-probe/README.md).
 - `GET /health` → `{"ok": true, ...}`
