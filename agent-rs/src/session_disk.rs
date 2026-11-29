@@ -1,0 +1,267 @@
+use std::collections::HashMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+
+use crate::sessions::SessionRecord;
+
+const MAX_FILE_SIZE: u64 = 64 * 1024 * 1024;
+
+#[cfg(unix)]
+mod platform {
+    use super::*;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+
+    #[cfg(target_os = "macos")]
+    fn no_extended_acl(file: &File) -> bool {
+        unsafe extern "C" {
+            fn acl_get_fd_np(fd: libc::c_int, kind: libc::c_int) -> *mut libc::c_void;
+            fn acl_free(acl: *mut libc::c_void) -> libc::c_int;
+        }
+        let acl = unsafe { acl_get_fd_np(file.as_raw_fd(), 0x100) };
+        if acl.is_null() {
+            return std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT);
+        }
+        unsafe { acl_free(acl) };
+        false
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn no_extended_acl(_: &File) -> bool {
+        true
+    }
+
+    fn private(metadata: &fs::Metadata, directory: bool) -> bool {
+        let kind = if directory {
+            metadata.is_dir()
+        } else {
+            metadata.is_file()
+        };
+        kind && metadata.uid() == unsafe { libc::geteuid() }
+            && metadata.mode() & 0o077 == 0
+            && (directory || metadata.nlink() == 1)
+    }
+
+    fn sync_parent(path: &Path) -> Result<(), String> {
+        let parent = path.parent().ok_or("invalid session directory")?;
+        File::open(parent)
+            .and_then(|dir| dir.sync_all())
+            .map_err(|_| "cannot sync session directory parent".into())
+    }
+
+    fn private_dir(path: &Path) -> Result<(), String> {
+        match fs::symlink_metadata(path) {
+            Ok(m) if private(&m, true) => {
+                let dir = OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+                    .open(path)
+                    .map_err(|_| "cannot inspect session directory")?;
+                if no_extended_acl(&dir) {
+                    Ok(())
+                } else {
+                    Err("session directory has an unsafe ACL".into())
+                }
+            }
+            Ok(_) => Err("session directory is not private or is a symlink".into()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                fs::DirBuilder::new()
+                    .mode(0o700)
+                    .create(path)
+                    .map_err(|_| "cannot create session directory")?;
+                sync_parent(path)?;
+                private_dir(path)
+            }
+            Err(_) => Err("cannot inspect session directory".into()),
+        }
+    }
+
+    fn create_parents(path: &Path) -> Result<(), String> {
+        let mut current = PathBuf::new();
+        for component in path.components() {
+            match component {
+                std::path::Component::RootDir | std::path::Component::Normal(_) => {
+                    current.push(component)
+                }
+                _ => return Err("invalid OS data path".into()),
+            }
+            match fs::symlink_metadata(&current) {
+                Ok(m) if m.is_dir() => {}
+                Ok(_) => return Err("OS data path contains a symlink or non-directory".into()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    fs::DirBuilder::new()
+                        .mode(0o700)
+                        .create(&current)
+                        .map_err(|_| "cannot create OS data directory")?;
+                    sync_parent(&current)?;
+                }
+                Err(_) => return Err("cannot inspect OS data path".into()),
+            }
+        }
+        Ok(())
+    }
+
+    fn open_private(path: &Path, create: bool) -> Result<File, String> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(create)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+            .map_err(|_| "cannot open session file")?;
+        if !private(
+            &file.metadata().map_err(|_| "cannot inspect session file")?,
+            false,
+        ) || !no_extended_acl(&file)
+        {
+            return Err("session file is not private or is not a regular file".into());
+        }
+        Ok(file)
+    }
+
+    pub struct Disk {
+        dir: PathBuf,
+        _lock: File,
+    }
+
+    impl Disk {
+        pub fn open(data: &Path) -> Result<(Self, HashMap<String, SessionRecord>), String> {
+            let parent = data.parent().ok_or("invalid data directory")?;
+            create_parents(parent)?;
+            private_dir(data)?;
+            let dir = data.join("sessions");
+            private_dir(&dir)?;
+            let lock = open_private(&dir.join("lock"), true)?;
+            if unsafe {
+                libc::flock(
+                    std::os::fd::AsRawFd::as_raw_fd(&lock),
+                    libc::LOCK_EX | libc::LOCK_NB,
+                )
+            } != 0
+            {
+                return Err("session store is already in use or cannot be locked".into());
+            }
+            for entry in fs::read_dir(&dir).map_err(|_| "cannot inspect session directory")? {
+                let entry = entry.map_err(|_| "cannot inspect session directory")?;
+                let name = entry.file_name();
+                if let Some(id) = name
+                    .to_str()
+                    .and_then(|s| s.strip_prefix('.'))
+                    .and_then(|s| s.strip_suffix(".new"))
+                    && uuid::Uuid::parse_str(id).is_ok()
+                {
+                    let metadata = fs::symlink_metadata(entry.path())
+                        .map_err(|_| "cannot inspect stale session data")?;
+                    if !private(&metadata, false) {
+                        return Err("unsafe stale session data".into());
+                    }
+                    fs::remove_file(entry.path())
+                        .map_err(|_| "cannot remove stale session data")?;
+                }
+            }
+            let path = dir.join("sessions.json");
+            let records = match fs::symlink_metadata(&path) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => HashMap::new(),
+                Err(_) => return Err("cannot inspect session data".into()),
+                Ok(_) => {
+                    let mut file = open_private(&path, false)?;
+                    if file
+                        .metadata()
+                        .map_err(|_| "cannot inspect session data")?
+                        .len()
+                        > MAX_FILE_SIZE
+                    {
+                        return Err("session data exceeds size limit".into());
+                    }
+                    let mut bytes = Vec::new();
+                    Read::by_ref(&mut file)
+                        .take(MAX_FILE_SIZE + 1)
+                        .read_to_end(&mut bytes)
+                        .map_err(|_| "cannot read session data")?;
+                    if bytes.len() as u64 > MAX_FILE_SIZE {
+                        return Err("session data exceeds size limit".into());
+                    }
+                    let snapshot: Snapshot =
+                        serde_json::from_slice(&bytes).map_err(|_| "invalid session data")?;
+                    if snapshot.version != 1 || !snapshot.records.values().all(SessionRecord::valid)
+                    {
+                        return Err("invalid session data".into());
+                    }
+                    snapshot.records
+                }
+            };
+            Ok((Self { dir, _lock: lock }, records))
+        }
+
+        pub fn save(&self, records: &HashMap<String, SessionRecord>) -> Result<(), String> {
+            let bytes = serde_json::to_vec(&SnapshotRef {
+                version: 1,
+                records,
+            })
+            .map_err(|_| "cannot encode session data")?;
+            if bytes.len() as u64 > MAX_FILE_SIZE {
+                return Err("session data exceeds size limit".into());
+            }
+            let tmp = self.dir.join(format!(".{}.new", uuid::Uuid::new_v4()));
+            let result = (|| {
+                let mut file = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .custom_flags(libc::O_NOFOLLOW)
+                    .open(&tmp)
+                    .map_err(|_| "cannot create session data")?;
+                if !private(
+                    &file.metadata().map_err(|_| "cannot inspect session data")?,
+                    false,
+                ) || !no_extended_acl(&file)
+                {
+                    return Err("new session data is not private".into());
+                }
+                file.write_all(&bytes)
+                    .and_then(|_| file.sync_all())
+                    .map_err(|_| "cannot write session data")?;
+                fs::rename(&tmp, self.dir.join("sessions.json"))
+                    .map_err(|_| "cannot replace session data")?;
+                File::open(&self.dir)
+                    .and_then(|f| f.sync_all())
+                    .map_err(|_| "cannot sync session directory")?;
+                Ok(())
+            })();
+            if result.is_err() {
+                let _ = fs::remove_file(&tmp);
+            }
+            result
+        }
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Snapshot {
+    version: u8,
+    records: HashMap<String, SessionRecord>,
+}
+
+#[derive(serde::Serialize)]
+struct SnapshotRef<'a> {
+    version: u8,
+    records: &'a HashMap<String, SessionRecord>,
+}
+
+#[cfg(unix)]
+pub use platform::Disk;
+
+#[cfg(not(unix))]
+pub struct Disk;
+#[cfg(not(unix))]
+impl Disk {
+    pub fn open(_: &Path) -> Result<(Self, HashMap<String, SessionRecord>), String> {
+        Err("persistent sessions are not supported on this platform".into())
+    }
+    pub fn save(&self, _: &HashMap<String, SessionRecord>) -> Result<(), String> {
+        Err("persistent sessions are not supported on this platform".into())
+    }
+}

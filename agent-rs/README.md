@@ -24,8 +24,36 @@ användardata hålls separata från installationen:
 
 Endast absoluta miljösökvägar används. Om en relevant hem- eller OS-katalog saknas hoppas den
 konfigurationsplatsen över; befintlig konfiguration och miljövariabler fungerar fortfarande.
-Agenten skapar inga kataloger vid vanlig start och skriver ännu ingen användardata dit:
-sessioner ligger bara i minnet. Inga filer migreras eller kopieras automatiskt.
+Utan uttryckligt tillval skapar agenten inga användarkataloger vid start och sessioner
+ligger bara i minnet. Inga filer migreras eller kopieras automatiskt.
+
+## Beständiga sessioner (tillval)
+
+Sätt `JAINE_PERSIST_SESSIONS=true` i den valda `.env`-filen eller miljön och starta om
+agenten. Endast `true` eller `false` accepteras; standard är `false`. På Unix lagras
+sessioner i användardatakatalogens `sessions/sessions.json`, inte i installationen.
+Windows stöds inte för detta tillval och ger startfel. Sessionstext, vald källa och
+väntande följdfråga sparas i klartext: slå bara på funktionen om lokal lagring och
+eventuell säkerhetskopiering är acceptabel. Lagringen skickar inte data över nätverket;
+agentens befintliga anrop till den konfigurerade Ollama/modelM8 påverkas inte.
+
+Nya kataloger och filer skapas med högst `0700` respektive `0600`. Befintliga
+datakataloger och filer måste ägas av användaren och vara privata; symboliska länkar
+avvisas. På macOS avvisas även utökade ACL:er, och filsystemet måste kunna kontrollera
+dem. Skydda överordnade kataloger och välj en betrodd lokal disk. En process åt
+gången får använda samma datakatalog. Den andra stoppas, inte blandas ihop. Skrivning
+sker atomärt med synkronisering; lagringsfel ger fel i anropet och kräver omstart.
+Korrupt, oläsbar, osäker eller alltför stor data (över 64 MiB) stoppar starten utan
+tyst återställning. Åtgärda orsaken eller flytta/radera lagret manuellt när agenten är
+stoppad; exportera inte innehållet till felsökningsloggar.
+
+Samma gränser gäller som tidigare: högst 16 turer och 6 000 UTF-16-enheter per tur,
+och sessioner går ut efter en timmes inaktivitet. Utgångna poster rensas vid nästa
+start eller sessionstillgång, inte av en bakgrundsprocess; medan agenten är stoppad
+kan de därför fortfarande finnas på disk. Ett avbrott kan lämna en privat tillfällig
+fil som städas vid nästa start. Tillvalet avstängt läser eller raderar inte äldre data.
+För att ta bort dem, stoppa agenten och radera `sessions` under datakatalogen, även
+eventuella säkerhetskopior enligt lokal policy. Filsystemskydd är inte kryptering.
 
 ## Första konfigurationen
 
@@ -52,7 +80,7 @@ platser och startens arbetskatalog; setup skriver inte över eller migrerar dem.
 
 En äldre `.env` i en katalog med högre prioritet fortsätter att användas även om
 användarkonfigurationen finns. Se till att startens arbetskatalog är betrodd eftersom dess
-`.env` har högst filprioritet. Hantering av cache, loggar, beständiga sessioner och
+`.env` har högst filprioritet. Hantering av cache, loggar och
 installationsprogram ingår inte ännu. Distributionen stöds för närvarande bara på macOS ARM64;
 katalogkonventionerna i sig innebär inte att kompletta paket för andra OS finns.
 

@@ -281,7 +281,7 @@ async fn select_source(
     let query = query.trim();
     if query.is_empty() {
         if follow_up(&req.message)
-            && let Some(source) = get_session_source(session_id, repo)
+            && let Some(source) = get_session_source(session_id, repo)?
             && source.kind == kind
         {
             return Ok(Ok(source));
@@ -670,8 +670,8 @@ pub async fn handle_chat(
                 })?;
     }
     let req = &resolved_request;
-    let previous = get_session_source(session_id, &req.context.repository_id);
-    let pending_process = pending_role_process(session_id);
+    let previous = get_session_source(session_id, &req.context.repository_id)?;
+    let pending_process = pending_role_process(session_id)?;
     let selection = if !config.use_llm {
         if matches!(
             req.message.trim().to_lowercase().as_str(),
@@ -739,7 +739,7 @@ pub async fn handle_chat(
     });
     let reply = match selection {
         Some((name, _, _)) if name == "source_repositories" => {
-            set_session_source(session_id, None);
+            set_session_source(session_id, None)?;
             tools_used.push("list_repositories".into());
             let result = call_modelm8_tool(
                 config,
@@ -762,7 +762,7 @@ pub async fn handle_chat(
         Some((name, query, _)) if name == "source_models" => {
             let query = query.trim();
             if !query.is_empty() && !req.message.to_lowercase().contains(&query.to_lowercase()) {
-                set_session_source(session_id, None);
+                set_session_source(session_id, None)?;
                 "Jag kunde inte identifiera modellnamnet säkert. Ange det i frågan.".into()
             } else {
                 let models = search_sources(
@@ -789,7 +789,7 @@ pub async fn handle_chat(
                     } else {
                         None
                     },
-                );
+                )?;
                 format!(
                     "Modeller:\n{details}\nKälla: 2c8-repo {}. Sökresultatet kan vara ofullständigt.",
                     req.context.repository_id
@@ -819,12 +819,12 @@ pub async fn handle_chat(
                 Ok(source) => {
                     let (reply, source) =
                         render_model_roles(config, source, &mut tools_used).await?;
-                    set_session_source(session_id, Some(source));
+                    set_session_source(session_id, Some(source))?;
                     reply
                 }
                 Err(message) => {
                     if !query.trim().is_empty() {
-                        set_session_source(session_id, None);
+                        set_session_source(session_id, None)?;
                     }
                     message
                 }
@@ -852,7 +852,7 @@ pub async fn handle_chat(
                         let (reply, source) =
                             render_role_presence(config, source, role_query, &mut tools_used)
                                 .await?;
-                        set_session_source(session_id, Some(source));
+                        set_session_source(session_id, Some(source))?;
                         reply
                     }
                     Err(message) => message,
@@ -879,8 +879,8 @@ pub async fn handle_chat(
                     .is_some_and(|s| s.kind == SourceKind::Role)
             {
                 let reply = "Vilken roll syftar du på? Ange rollen innan du frågar om dess uppgifter i processen.".to_string();
-                append_session_turn(session_id, TurnRole::User, &req.message);
-                append_session_turn(session_id, TurnRole::Assistant, &reply);
+                append_session_turn(session_id, TurnRole::User, &req.message)?;
+                append_session_turn(session_id, TurnRole::Assistant, &reply)?;
                 return Ok(ChatResponse {
                     session_id: session_id.into(),
                     reply,
@@ -894,27 +894,27 @@ pub async fn handle_chat(
                         let role = previous.as_ref().expect("role checked above");
                         let reply =
                             render_role_in_process(config, role, source, &mut tools_used).await?;
-                        set_session_source(session_id, Some(role.clone()));
+                        set_session_source(session_id, Some(role.clone()))?;
                         reply
                     } else {
                         let (reply, source) =
                             render_source(config, source, &mut tools_used).await?;
-                        set_session_source(session_id, Some(source));
+                        set_session_source(session_id, Some(source))?;
                         reply
                     }
                 }
                 Err(message) => {
                     if role_in_process {
-                        set_pending_role_process(session_id, true);
+                        set_pending_role_process(session_id, true)?;
                     } else if !query.trim().is_empty() {
-                        set_session_source(session_id, None);
+                        set_session_source(session_id, None)?;
                     }
                     message
                 }
             }
         }
         _ => {
-            set_session_source(session_id, None);
+            set_session_source(session_id, None)?;
             if config.use_llm {
                 "Jag kan ännu bara ge källstyrda svar om roller, processmodeller och repolistor. Ange ett objekt i 2c8; jag kan inte besvara frågan med generell kunskap.".into()
             } else {
@@ -922,8 +922,8 @@ pub async fn handle_chat(
             }
         }
     };
-    append_session_turn(session_id, TurnRole::User, &req.message);
-    append_session_turn(session_id, TurnRole::Assistant, &reply);
+    append_session_turn(session_id, TurnRole::User, &req.message)?;
+    append_session_turn(session_id, TurnRole::Assistant, &reply)?;
     Ok(ChatResponse {
         session_id: session_id.into(),
         reply,
