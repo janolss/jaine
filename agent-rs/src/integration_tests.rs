@@ -7569,7 +7569,6 @@ async fn selected_local_source_is_one_turn_only_and_ollama_only() {
         StatusCode::CONFLICT
     );
 
-    let before_rejected = state.lock().unwrap().chats.len();
     let unbound_session = Uuid::new_v4().to_string();
     let mut unbound_project = request("must not reach model");
     unbound_project["sessionId"] = json!(unbound_session);
@@ -7593,15 +7592,102 @@ async fn selected_local_source_is_one_turn_only_and_ollama_only() {
     let mut grounded_config = test_config(&mock.url, 5000, true, 1);
     grounded_config.source_grounded = true;
     let grounded_agent = serve(crate::router_with_project_data(
-        grounded_config,
+        grounded_config.clone(),
         Some(root.join("Data")),
     ))
     .await;
-    let mut grounded = request("must not enter grounded planner");
+    {
+        let mut state = state.lock().unwrap();
+        state.replies.extend([
+            call("source_repositories", json!({})),
+            json!({"role":"assistant","content":format!("Answer: {source_text}")}),
+            call("source_repositories", json!({})),
+            call("search_documents", json!({"query": source_text})),
+        ]);
+    }
+    let before_grounded = {
+        let state = state.lock().unwrap();
+        (state.chats.len(), state.tools.len())
+    };
+    let mut normal_grounded = request("lista repon");
+    normal_grounded["sessionId"] = json!(session_id);
+    let (status, response) = send(&client, &grounded_agent, normal_grounded.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(response["toolsUsed"], json!(["list_repositories"]));
+
+    let mut grounded = request("summarize the selected source");
     grounded["sessionId"] = json!(session_id);
     grounded["projectSource"] = json!({"projectId":project_id,"sourceId":source_id});
+    let (status, response) = send(&client, &grounded_agent, grounded.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(response["reply"], format!("Answer: {source_text}"));
+    assert_eq!(response["toolsUsed"], json!([]));
+    {
+        let state = state.lock().unwrap();
+        assert_eq!(state.tools.len(), before_grounded.1 + 1);
+        assert!(
+            !state.chats[before_grounded.0]["tools"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        let selected = &state.chats[before_grounded.0 + 1];
+        assert_eq!(selected["tools"], json!([]));
+        assert!(selected["messages"].to_string().contains(source_text));
+    }
+    let turns = crate::sessions::get_session_turns(&session_id).unwrap();
+    assert!(
+        turns
+            .iter()
+            .any(|turn| turn.role == crate::sessions::TurnRole::Assistant
+                && turn.content.contains(source_text))
+    );
+    let (status, response) = send(&client, &grounded_agent, normal_grounded).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(response["toolsUsed"], json!(["list_repositories"]));
+    let before_failure = {
+        let state = state.lock().unwrap();
+        assert!(
+            !state
+                .chats
+                .last()
+                .unwrap()
+                .to_string()
+                .contains(source_text)
+        );
+        (state.chats.len(), state.tools.len())
+    };
     assert_eq!(
-        send(&client, &grounded_agent, grounded).await.0,
+        send(&client, &grounded_agent, grounded.clone()).await.0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    {
+        let state = state.lock().unwrap();
+        assert_eq!(state.chats.len(), before_failure.0 + 1);
+        assert_eq!(state.chats.last().unwrap()["tools"], json!([]));
+        assert_eq!(state.tools.len(), before_failure.1);
+    }
+    // Exhausted mock replies simulate an Ollama failure.
+    assert_eq!(
+        send(&client, &grounded_agent, grounded.clone()).await.0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    let before_rejected = state.lock().unwrap().chats.len();
+    grounded["projectSource"]["sourceId"] = json!(Uuid::new_v4().to_string());
+    assert_eq!(
+        send(&client, &grounded_agent, grounded.clone()).await.0,
+        StatusCode::NOT_FOUND
+    );
+    let mut disabled_config = grounded_config;
+    disabled_config.use_llm = false;
+    let disabled_agent = serve(crate::router_with_project_data(
+        disabled_config,
+        Some(root.join("Data")),
+    ))
+    .await;
+    grounded["projectSource"]["sourceId"] = json!(source_id);
+    assert_eq!(
+        send(&client, &disabled_agent, grounded).await.0,
         StatusCode::BAD_REQUEST
     );
 
@@ -7625,6 +7711,7 @@ async fn selected_local_source_is_one_turn_only_and_ollama_only() {
     crate::sessions::clear_session(&copilot_session).unwrap();
     crate::sessions::clear_session(&unbound_session).unwrap();
     drop(grounded_agent);
+    drop(disabled_agent);
     drop(agent);
     drop(mock);
     fs::remove_dir_all(root).unwrap();

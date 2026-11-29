@@ -841,6 +841,32 @@ test("a selected source is sent only after explicit one-turn consent", async () 
   assert.equal(Object.hasOwn(JSON.parse(ordinaryChat.options.body), "projectSource"), false);
 });
 
+test("source turn errors consume consent and report actionable failures", async () => {
+  for (const [status, message] of [
+    [400, /Ollama är aktiverat/],
+    [404, /källan kunde inte hittas/],
+    [409, /sessionskontexten/],
+    [503, /Utfallet kan vara okänt/],
+  ]) {
+    const { elements, requests } = await sourceFixture(({ url, options }) => {
+      if (url === "/v1/chat" && JSON.parse(options.body).projectSource)
+        return { ok: false, status };
+    });
+    await elements["load-sources"].emit("click");
+    elements.sources.value = sourceId(1);
+    elements.sources.emit("change");
+    elements["include-source"].checked = true;
+    elements.message.value = "Use source";
+    await elements["chat-form"].emit("submit");
+    assert.match(elements.status.textContent, message);
+    assert.equal(elements["include-source"].checked, false);
+    elements.message.value = "Retry without consent";
+    await elements["chat-form"].emit("submit");
+    const retry = requests.filter(r => r.url === "/v1/chat").at(-1);
+    assert.equal(Object.hasOwn(JSON.parse(retry.options.body), "projectSource"), false);
+  }
+});
+
 test("late source-aware chat replies are discarded after source selection changes", async () => {
   let resolve;
   let chatSession;

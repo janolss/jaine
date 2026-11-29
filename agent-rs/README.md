@@ -130,15 +130,18 @@ fallback. API:ets lagringsläsning kan återhämta avbrutna lokala filer och
 källistning läser igenom alla projektets källor under lås, även utanför sidan.
 Delad agenttoken ger inte fleranvändarisolering.
 
-En lokal källa kan uttryckligen väljas för nästa vanliga Ollama-meddelande.
-Endast källans UUID skickas från webbläsaren; agenten verifierar sessionens
-projektkoppling och läser högst 16 KiB av just den källan innan Ollama-anropet.
-Källtexten är ett engångstillägg till aktuell modellbegäran och sparas inte i
-sessionshistoriken. Utan den separata kryssrutan ändras inte modellkontexten;
-byte av källa eller session rensar valet. Projektartefakter och Copilot berörs
-inte. ModellM8-verktyg stängs av för den valda källans tur och källval avvisas i
-grounded-läget. Detta är inte en säkerhetsgräns mot betrodda lokala användare
-eller delade agenttoken.
+En lokal källa kan uttryckligen väljas för nästa Ollama-meddelande. Endast
+projektets och källans UUID skickas från webbläsaren; agenten verifierar
+sessionens projekt- och repokoppling. Lagringen läser hela den valda källan
+(högst 1 MiB); högst 16 KiB skickas till modellen som engångstillägg för
+aktuell tur. Källtexten sparas inte direkt i sessionshistoriken, men assistentens
+svar kan återge den och sparas där; sparade svar kan ingå i senare
+modellbegäranden. Utan den separata kryssrutan ändras inte standardbeteendet;
+byte av källa eller session rensar samtycket. Den valda turen går separat och
+verktygsfritt till Ollama även när `SOURCE_GROUNDED=true` är standard: svaret
+verifieras inte mot modelM8. Ollama måste vara aktiverat. Projektartefakter och
+Copilot berörs inte. Detta är inte en säkerhetsgräns mot betrodda lokala
+användare eller delade agenttoken.
 
 I en aktiv Ollama-session med läst projektkoppling kan användaren välja en lokal
 fil och uttryckligen bekräfta import. Endast giltig UTF-8 på högst 1 MiB

@@ -1847,12 +1847,20 @@
         status.textContent = "Agenten avvisade token.";
         return;
       }
+      if (useSource && response.status === 400) {
+        status.textContent = "Källturen avvisades. Kontrollera källvalet och att Ollama är aktiverat; välj källan på nytt för ett nytt försök.";
+        return;
+      }
       if (response.status === 400 || response.status === 409) {
         status.textContent = "Agenten avvisade begäran eller sessionskontexten. Kontrollera inmatningen eller starta en ny session.";
         return;
       }
       if (response.status === 404 && useSource) {
         status.textContent = "Den valda källan kunde inte hittas. Inget svar skapades.";
+        return;
+      }
+      if (response.status === 503 && useSource) {
+        status.textContent = "Källturen misslyckades. Utfallet kan vara okänt; välj källan på nytt för ett nytt försök.";
         return;
       }
       if (!response.ok) throw new Error("request failed");

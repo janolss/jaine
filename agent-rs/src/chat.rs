@@ -740,15 +740,12 @@ pub async fn handle_chat(
     }
     let config = &selected_config;
     let source_context = if let Some(source) = req.project_source.as_ref() {
-        if config.source_grounded || !config.use_llm {
+        if !config.use_llm {
             return ChatResponse {
                 session_id,
                 reply: String::new(),
                 tools_used: vec![],
-                error: Some(
-                    "__VALIDATION__:Selected local project sources are available only in ordinary Ollama chat"
-                        .into(),
-                ),
+                error: Some("__VALIDATION__:Selected local project sources require Ollama".into()),
             };
         }
         let session_project = match crate::sessions::read_project(&session_id) {
@@ -820,7 +817,7 @@ pub async fn handle_chat(
     } else {
         None
     };
-    if config.source_grounded {
+    if config.source_grounded && source_context.is_none() {
         return match crate::grounded::handle_chat(config, req, &session_id).await {
             Ok(response) => response,
             Err(error) => ChatResponse {
