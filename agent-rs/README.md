@@ -219,7 +219,7 @@ kontrollerar sedan manifestets namn, version, releasetagg och målplattform samt
 anges före användning. Version, tagg och plattform jämförs med låsfilen. Saknade eller felaktiga
 uppgifter avbryter bygget. CI kör även
 integrationstestet nedan mot paketet. Checksumman är tillitsankaret; den verifierar inte en
-signatur. För närvarande finns bara `macos-arm64` med i låsfilen och CI-jobbet.
+signatur. För närvarande finns bara `macos-arm64` med i låsfilen och distributionsjobbet.
 
 Lokalt kan samma paket hämtas till en ny katalog med Python 3 och `tar`:
 
@@ -334,6 +334,14 @@ cargo clippy --all-targets -- -D warnings
 cargo build
 python3 scripts/integration_setup.py
 ```
+
+Ett separat Ubuntu 24.04-jobb kör `cargo +1.98.1 test --locked` och Clippy
+med samma låsta toolchain som macOS-jobbet. De vanliga Rust-testerna använder
+lokala mockservrar och mockprocesser; de två testerna nedan är ignorerade och
+körs inte i Ubuntu-jobbet. Ingen 2c8, Ollama eller modelM8-installation behövs
+för dessa tester. Jobbet bygger eller verifierar ingen Linux-distribution och
+verifierar inte installation på ett rent system. Faktisk Linux-verifiering
+kräver att GitHub CI kör jobbet och visar ett godkänt resultat.
 
 För ett integrationstest mot ett uppackat modelM8-paket och en simulerad lokal 2c8-server:
 
