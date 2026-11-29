@@ -467,6 +467,108 @@ fn offline_disabled_and_invalid_config_never_contact_ollama() {
 }
 
 #[test]
+fn copilot_doctor_is_offline_and_reports_sanitized_local_errors() {
+    let fixture = Fixture::new();
+    let (listener, url) = loopback();
+    listener.set_nonblocking(true).unwrap();
+    let cli = fixture.root.join("fake-secret-cli");
+    fs::write(
+        &cli,
+        format!(
+            "#!/bin/sh\ntouch '{}'\n",
+            fixture.root.join("ran").display()
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let cli = cli.to_str().unwrap();
+    let state = fixture.root.join("secret-state");
+    let state = state.to_str().unwrap();
+    for (settings, succeeds, expected) in [
+        (vec![], true, "Copilot chat disabled"),
+        (
+            vec![("JAINE_COPILOT_CHAT", "secret-invalid")],
+            false,
+            "use true or false",
+        ),
+        (
+            vec![("JAINE_COPILOT_CHAT", "true")],
+            false,
+            "existing private directory",
+        ),
+        (
+            vec![
+                ("JAINE_COPILOT_CHAT", "true"),
+                ("JAINE_COPILOT_STATE", state),
+            ],
+            false,
+            "valid non-empty Copilot model name",
+        ),
+        (
+            vec![
+                ("JAINE_COPILOT_CHAT", "true"),
+                ("JAINE_COPILOT_STATE", state),
+                ("JAINE_COPILOT_MODEL", "secret-model"),
+                ("JAINE_COPILOT_TOKEN", ""),
+            ],
+            false,
+            "omit the server token",
+        ),
+        (
+            vec![
+                ("JAINE_COPILOT_CHAT", "true"),
+                ("JAINE_COPILOT_STATE", state),
+                ("JAINE_COPILOT_MODEL", "secret-model"),
+                ("JAINE_COPILOT_TOKEN", "secret-token"),
+                ("JAINE_COPILOT_CLI", cli),
+            ],
+            false,
+            "trusted, verified macOS ARM64 Copilot CLI",
+        ),
+    ] {
+        let mut env = settings;
+        env.push(("OLLAMA_BASE_URL", &url));
+        env.push(("MODELM8_URL", &url));
+        let output = fixture.run(&env);
+        let output_text = text(&output);
+        assert_eq!(output.status.success(), succeeds, "{output_text}");
+        assert!(output_text.contains(expected), "{output_text}");
+        for secret in [
+            "secret-invalid",
+            "secret-state",
+            "secret-model",
+            "secret-token",
+            "fake-secret-cli",
+        ] {
+            assert!(!output_text.contains(secret), "{output_text}");
+        }
+        assert!(!fixture.root.join("ran").exists());
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+    let output = fixture.run_args(
+        &["doctor", "--ollama"],
+        &[
+            ("OLLAMA_BASE_URL", &url),
+            ("JAINE_COPILOT_CHAT", "secret-invalid"),
+        ],
+    );
+    assert!(!output.status.success());
+    assert!(text(&output).contains("use true or false"));
+    assert!(!text(&output).contains("secret-invalid"));
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[test]
 fn ollama_redirect_is_not_followed() {
     let fixture = Fixture::new();
     let (target, target_url) = loopback();

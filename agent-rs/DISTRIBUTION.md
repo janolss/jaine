@@ -111,11 +111,18 @@ Kör `bin/jaine-agent doctor` från samma arbetskatalog och med samma miljö som
 för lokal diagnostik. `FAIL` ger exitkod 1; varningar ensamma ger 0. Den kontrollerar
 konfiguration, launcher, manifest och Node-fil utan att skriva ut värden eller hemligheter.
 Den startar inga processer, kontaktar inga tjänster och verifierar inte autentisering,
-modell, kunskapspaket eller filintegritet. URL-kontrollen kräver HTTP(S) utan
+modell, kunskapspaket eller allmän filintegritet. URL-kontrollen kräver HTTP(S) utan
 inloggningsuppgifter, query eller fragment och är striktare än vanlig start.
 Separata STDIO-launchers konfiguration och beroenden granskas inte.
 Doctor validerar även `JAINE_PERSIST_SESSIONS`, men öppnar eller ändrar inte lagret
 och kontrollerar inte dess behörigheter. Vid aktiverad lagring visas en varning.
+För aktiverad Copilot används startens lokala kontroller av inställningar, CLI-filens
+betrodda sökväg och hash samt state-katalogens behörigheter. Doctor rapporterar första
+konfigurationsfelet med generell vägledning utan värden, kör inte Copilot CLI och
+verifierar varken autentisering eller modellåtkomst. Är Copilot avstängt hoppas
+kontrollerna över. En servertoken kan utelämnas för PAT per session; en angiven
+servertoken kontrolleras bara för att vara icke-tom. Hashkontrollen gäller endast
+Copilot-CLI-filen, inte övriga distributionsfiler.
 
 `bin/jaine-agent doctor --ollama` är ett separat, uttryckligt tillval som kontaktar
 konfigurerade Ollamas `/api/tags` och kontrollerar exakt modellnamn, men bara om

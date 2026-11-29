@@ -626,12 +626,23 @@ Doctor kontrollerar även att `JAINE_PERSIST_SESSIONS` har ett värde som agente
 accepterar. Om lagring är aktiverad varnar den uttryckligen för att öppning av lagret
 och dess behörigheter inte verifieras; den skapar eller ändrar inga sessionsdata.
 
+Doctor använder även startens lokala Copilot-konfigurationskontroller. Är Copilot
+avstängt anges att dess förutsättningar inte kontrollerades. Är det aktiverat
+kontrolleras inställningarna, CLI-filens betrodda sökväg och fastställda hash samt
+state-katalogens behörigheter enligt startens regler. Vid fel visas bara
+inställningens namn och en allmän åtgärd; kontrollen avbryts vid första
+konfigurationsfelet, även om andra fel återstår. En accepterad servertoken är
+bara icke-tom; token kan också utelämnas för PAT per session. Kontrollen läser
+konfigurationen och CLI-filen men skriver inte ut deras innehåll, startar inte CLI:n
+och testar varken autentisering, kontobehörighet eller modellåtkomst.
+
 `FAIL` ger exitkod 1, varningar ensamma ger 0 och felaktig CLI-användning ger 2.
 Ett godkänt resultat garanterar inte att installationen fungerar eller är säker:
 inga processer startas, ingen nätverksanslutning görs och autentisering, tjänster,
-Ollama-modell, faktisk körbarhet, innehållsintegritet och modelM8:s kunskapspaket
-verifieras inte. Extern STDIO-launchers egen konfiguration och beroenden granskas
-inte. Backend-kontrollerna för paketläget avser bara miljön agenten skickar vidare,
+Ollama-modell, faktisk körbarhet, allmän innehållsintegritet och modelM8:s
+kunskapspaket verifieras inte. Copilot-CLI-filens hash kontrolleras enligt ovan.
+Extern STDIO-launchers egen konfiguration och beroenden granskas inte.
+Backend-kontrollerna för paketläget avser bara miljön agenten skickar vidare,
 inte eventuella separata `.env`-filer som en launcher själv läser.
 
 Med det uttryckliga valet `bin/jaine-agent doctor --ollama` görs dessutom en

@@ -89,6 +89,18 @@ fn inspect_config_file(report: &Report, executable: &Path) {
     report.warn("no .env found; environment variables and defaults are used");
 }
 
+fn copilot_setting_hint(name: &str) -> Option<&'static str> {
+    match name {
+        "JAINE_COPILOT_CHAT" => Some("use true or false to enable or disable Copilot chat"),
+        "JAINE_COPILOT_CLI" => Some("use an absolute path to the trusted, verified macOS ARM64 Copilot CLI 1.0.117; check file and directory permissions"),
+        "JAINE_COPILOT_STATE" => Some("use an absolute path to an existing private directory with trusted, non-symlink parents"),
+        "JAINE_COPILOT_MODEL" => Some("set a valid non-empty Copilot model name"),
+        "JAINE_COPILOT_TOKEN" => Some("omit the server token for per-session PAT, or set a non-empty server token"),
+        "JAINE_COPILOT_TIMEOUT_MS" => Some("set a timeout between 1000 and 300000 ms"),
+        _ => None,
+    }
+}
+
 pub async fn run(check_ollama: bool) -> bool {
     let mut report = Report { ok: true };
     let executable = match std::env::current_exe() {
@@ -110,6 +122,10 @@ pub async fn run(check_ollama: bool) -> bool {
                 crate::config::ConfigError::Missing(name)
                 | crate::config::ConfigError::Invalid(name) => {
                     println!("FAIL invalid or missing agent setting: {name}");
+                    if let Some(hint) = copilot_setting_hint(&name) {
+                        println!("INFO Copilot: {hint}");
+                        println!("INFO Copilot checks stop at the first configuration error; authentication and model access were not tested");
+                    }
                 }
                 crate::config::ConfigError::Dotenv { .. } => {
                     println!(
@@ -128,6 +144,13 @@ pub async fn run(check_ollama: bool) -> bool {
             return false;
         }
     };
+
+    if config.copilot.is_some() {
+        println!("OK Copilot local configuration accepted, including CLI trust and state directory checks");
+        println!("INFO Copilot authentication, model access and CLI execution were not tested");
+    } else {
+        println!("INFO Copilot chat disabled; Copilot prerequisites not checked");
+    }
 
     match crate::config::persist_sessions_enabled() {
         Ok(false) => println!("OK persistent sessions disabled"),
