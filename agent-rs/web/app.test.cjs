@@ -1330,6 +1330,69 @@ test("chat sends only to the same-origin agent and renders untrusted text as tex
   assert.equal(elements.status.textContent, "");
 });
 
+test("successful chat displays the agent's tool names in order without another request", async () => {
+  let calls = 0;
+  const { elements } = setup(async (url, options) => {
+    calls++;
+    const body = JSON.parse(options.body);
+    return jsonResponse({ sessionId: body.sessionId, reply: "Svar", error: null,
+      toolsUsed: ["find_models", "describe_process", "find_models"] });
+  });
+  elements.message.value = "Hej";
+  await elements["chat-form"].emit("submit");
+  assert.equal(calls, 1);
+  assert.deepEqual(elements.conversation.children.map(e => e.textContent),
+    ["Du: Hej", "JAIne: Svar", "Agenten rapporterar verktyg: find_models, describe_process, find_models"]);
+  elements["new-session"].emit("click");
+  assert.equal(elements.conversation.children.length, 0);
+});
+
+test("empty, absent, malformed or sensitive tool metadata never becomes a misleading list", async () => {
+  for (const [toolsUsed, expected] of [
+    [undefined, null], [[], null], [null, "Verktygsinformationen kunde inte visas."],
+    [["<img src=x>"], "Verktygsinformationen kunde inte visas."],
+    [["find_models", 7], "Verktygsinformationen kunde inte visas."],
+    [[`prefix_secret_suffix`], "Verktygsinformationen kunde inte visas."],
+    [Array(101).fill("find_models"), "Verktygsinformationen kunde inte visas."],
+    [["x".repeat(129)], "Verktygsinformationen kunde inte visas."],
+  ]) {
+    const { elements } = setup(async (url, options) => {
+      const body = JSON.parse(options.body);
+      return jsonResponse({ sessionId: body.sessionId, reply: "Svar", error: null, toolsUsed });
+    });
+    elements.message.value = "Hej";
+    await elements["chat-form"].emit("submit");
+    const turns = elements.conversation.children.map(e => e.textContent);
+    assert.equal(turns[1], "JAIne: Svar");
+    assert.equal(turns.length, expected ? 3 : 2);
+    if (expected) assert.equal(turns[2], `Agenten: ${expected}`);
+    assert.equal(elements.status.textContent, "");
+  }
+});
+
+test("chat hides PAT-bearing tool metadata and never displays tool names from failed responses", async () => {
+  const id = randomUUID();
+  let failed = false;
+  const { elements } = setup(async (url, options) => {
+    if (url === "/v1/copilot/sessions") {
+      return jsonResponse({ sessionId: id, provider: "copilot-chat-only", model: "synthetic" });
+    }
+    if (failed) return { ...jsonResponse({ toolsUsed: ["failed_tool"] }), ok: false, status: 503 };
+    return jsonResponse({ sessionId: id, reply: "Svar", error: null, toolsUsed: ["fixture-pat-a"] });
+  });
+  elements["copilot-auth"].value = "pat";
+  elements["copilot-pat"].value = "fixture-pat-a";
+  await elements["new-copilot"].emit("click");
+  elements.message.value = "Hej";
+  await elements["chat-form"].emit("submit");
+  assert.equal(elements.conversation.children[2].textContent, "Agenten: Verktygsinformationen kunde inte visas.");
+  failed = true;
+  elements.message.value = "Igen";
+  await elements["chat-form"].emit("submit");
+  assert.equal(elements.conversation.children.some(e => e.textContent.includes("failed_tool")), false);
+  assert.equal(elements.conversation.children.some(e => e.textContent.includes("fixture-pat-a")), false);
+});
+
 test("context changes discard pending responses and start a different session", async () => {
   const requests = [];
   let resolveFirst;
@@ -1346,7 +1409,8 @@ test("context changes discard pending responses and start a different session", 
   assert.equal(requests[0].signal.aborted, true);
   elements.message.value = "new";
   await elements["chat-form"].emit("submit");
-  resolveFirst(jsonResponse({ sessionId: requests[0].body.sessionId, reply: "old response", error: null }));
+  resolveFirst(jsonResponse({ sessionId: requests[0].body.sessionId, reply: "old response", error: null,
+    toolsUsed: ["old_tool"] }));
   await first;
   assert.notEqual(requests[0].body.sessionId, requests[1].body.sessionId);
   assert.deepEqual(elements.conversation.children.map(e => e.textContent), ["Du: new", "JAIne: new"]);

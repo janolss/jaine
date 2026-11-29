@@ -31,6 +31,16 @@ modellen som okänd. Modellistan är begränsad till 1 000 namn och API-svar til
 1 MiB. Byte av repo eller token rensar listan och sessionen. Agentadress och
 token bevisar inte samma agent eller lagring efter omstart.
 
+Liksom pluginet visar webbchatten de verktygsnamn som agenten rapporterar för
+ett lyckat svar, i ordning och utan extra API-anrop. Namnen är inte bevis på
+att varje anrop lyckades eller en fullständig revisionslogg; argument och resultat
+visas inte. Fel- och äldre svar utan `toolsUsed` ger ingen verktygslista.
+Ogiltiga listor visas inte: högst 100 namn, vart och ett högst 128 ASCII-tecken
+(`a-z`, `A-Z`, siffror, `_`, `-`, `.`); namn som innehåller aktuell token eller
+sessions-PAT utelämnas inte enskilt utan gör hela listan ogiltig. Listan
+rensas med chatten och sparas inte i webbläsaren; sessionshistorik innehåller
+inte verktygsmeddelanden. Copilot-textchatt har inga 2c8-verktyg.
+
 Efter första Ollama-chattmeddelandet kan användaren lista lokala projekt, tio per sida
 och högst 5 000 per bläddring, och uttryckligen koppla ett till sessionen.
 Sidorna är inte ögonblicksbilder. Kopplingen läses om efter varje försök, även
