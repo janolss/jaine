@@ -16,6 +16,38 @@ use crate::provider::{self, LlmProvider, Message};
 
 const REPO_ID: &str = "12345678-1234-1234-1234-123456789abc";
 
+#[tokio::test]
+async fn capabilities_are_authenticated_and_not_cached() {
+    let agent = serve(crate::router_with_project_data(
+        test_config("http://127.0.0.1:1", 5000, false, 1),
+        None,
+    ))
+    .await;
+    let client = reqwest::Client::new();
+    let url = format!("{}/v1/capabilities", agent.url);
+    for token in [None, Some("wrong")] {
+        let mut request = client.get(&url);
+        if let Some(token) = token {
+            request = request.bearer_auth(token);
+        }
+        let response = request.send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    }
+    let response = client
+        .get(url)
+        .bearer_auth("test-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    assert_eq!(
+        response.json::<Value>().await.unwrap(),
+        json!({"version": 1, "projectCreation": {"idempotencyKey": cfg!(unix)}})
+    );
+}
+
 #[derive(Default)]
 struct MockState {
     replies: VecDeque<Value>,
