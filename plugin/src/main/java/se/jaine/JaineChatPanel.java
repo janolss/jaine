@@ -332,19 +332,22 @@ public final class JaineChatPanel extends JPanel {
           JDialog createDialogFor(JPanel parent) { return super.createDialog(parent); }
         }
         ManagedChooser managed = new ManagedChooser();
-        chooser = managed;
-        chooser.setMultiSelectionEnabled(false);
-        chooser.setFileSelectionMode(javax.swing.JFileChooser.FILES_ONLY);
-        chooser.setDialogTitle("Välj lokal UTF-8-källfil");
+        javax.swing.JFileChooser currentChooser = managed;
+        chooser = currentChooser;
+        currentChooser.setMultiSelectionEnabled(false);
+        currentChooser.setFileSelectionMode(javax.swing.JFileChooser.FILES_ONLY);
+        currentChooser.setDialogTitle("Välj lokal UTF-8-källfil");
         boolean[] approved = {false};
-        dialog = managed.createDialogFor(panel);
-        bindSourceChooserActions(chooser, value -> approved[0] = value,
-            () -> { if (dialog != null) dialog.setVisible(false); });
-        dialog.setTitle("Importera källfil till projekt " + projectId);
+        JDialog currentDialog = managed.createDialogFor(panel);
+        dialog = currentDialog;
+        bindSourceChooserActions(currentChooser, value -> approved[0] = value,
+            () -> { if (dialog == currentDialog) currentDialog.setVisible(false); });
+        currentDialog.setTitle("Importera källfil till projekt " + projectId);
         try {
-          dialog.setVisible(true);
-          if (!approved[0] || chooser.getSelectedFile() == null) return null;
-          return chooser.getSelectedFile().toPath();
+          currentDialog.setVisible(true);
+          if (dialog != currentDialog || chooser != currentChooser || !approved[0]
+              || currentChooser.getSelectedFile() == null) return null;
+          return currentChooser.getSelectedFile().toPath();
         } finally {
           close();
         }

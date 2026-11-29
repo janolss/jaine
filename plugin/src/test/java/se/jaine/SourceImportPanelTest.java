@@ -9,6 +9,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.util.HexFormat;
+import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -23,6 +24,7 @@ import javax.swing.JTextArea;
 import javax.swing.JTextField;
 import javax.swing.SwingUtilities;
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import se.conciliate.extensions.store.MTRepository;
 import se.conciliate.extensions.store.MTStore;
@@ -34,8 +36,8 @@ final class SourceImportPanelTest {
   private static final String PROJECT = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
   private static final String TOKEN = "synthetic-import-token";
   private static final String TEXT = "synthetic import source Å\n";
-  private static final Path FIXTURES = Path.of("target", "source-import-fixtures");
-  private static final Path INPUT = FIXTURES.resolve("panel.txt");
+  private Path fixtures;
+  private Path input;
 
   private static String digest(String text) throws Exception {
     return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256")
@@ -107,13 +109,15 @@ final class SourceImportPanelTest {
     if (old == null) System.clearProperty(key); else System.setProperty(key, old);
   }
 
+  @BeforeEach void createFixtureDirectory() throws Exception {
+    Files.createDirectories(Path.of("target"));
+    fixtures = Files.createDirectory(Path.of("target", "source-import-panel-" + UUID.randomUUID()));
+    input = fixtures.resolve("panel.txt");
+  }
+
   @AfterEach void cleanFixture() throws Exception {
-    if (Files.exists(FIXTURES)) {
-      try (var files = Files.list(FIXTURES)) {
-        for (Path path : files.toList()) Files.deleteIfExists(path);
-      }
-      Files.deleteIfExists(FIXTURES);
-    }
+    if (input != null) Files.deleteIfExists(input);
+    if (fixtures != null) Files.deleteIfExists(fixtures);
   }
 
   @Test void standardChooserApproveAndCancelDismissModalFlow() {
@@ -122,11 +126,11 @@ final class SourceImportPanelTest {
     AtomicBoolean modalVisible = new AtomicBoolean(true);
     JaineChatPanel.bindSourceChooserActions(chooser, approved::set, () -> modalVisible.set(false));
 
-    chooser.setSelectedFile(INPUT.toFile());
+    chooser.setSelectedFile(input.toFile());
     chooser.approveSelection();
     assertTrue(approved.get());
     assertFalse(modalVisible.get());
-    assertEquals(INPUT.toFile(), chooser.getSelectedFile());
+    assertEquals(input.toFile(), chooser.getSelectedFile());
 
     modalVisible.set(true);
     chooser.cancelSelection();
@@ -135,8 +139,7 @@ final class SourceImportPanelTest {
   }
 
   @Test void importsExplicitlyRetriesSameAttemptAndProtectsContextAndTokenChanges() throws Exception {
-    Files.createDirectories(FIXTURES);
-    Files.writeString(INPUT, TEXT, StandardCharsets.UTF_8);
+    Files.writeString(input, TEXT, StandardCharsets.UTF_8);
     AtomicReference<MTRepositoryStateListener> listener = new AtomicReference<>();
     MTRepository repo = (MTRepository) Proxy.newProxyInstance(MTRepository.class.getClassLoader(),
         new Class<?>[]{MTRepository.class}, (p, m, a) -> switch (m.getName()) {
@@ -261,7 +264,7 @@ final class SourceImportPanelTest {
             public Path chooseFile(JPanel p, String projectId) {
               assertEquals(PROJECT, projectId);
               if (changeContextDuringChoose.compareAndSet(true, false)) listener.get().workspaceOpened(null);
-              return INPUT;
+              return input;
             }
             public boolean confirmImport(JPanel p, String fileName, int bytes, String projectId) {
               assertEquals("panel.txt", fileName);
