@@ -399,8 +399,15 @@ Dokumentfrågor och modellgranskningar stöds ännu inte i källstyrt läge. `SO
 - Ett internt, tunt LLM-providerkontrakt används för modellista och fullständiga svar; den enda
   implementeringen är Ollama. JAIne äger historik, agentloop, verktygspolicy och exekvering.
   Ollama skickar hela meddelandelistan med `stream: false`; streaming, ytterligare providers
-  och ett gemensamt fel- eller avbrottskontrakt är inte implementerade. Timeout använder
+  och ett komplett gemensamt fel- eller avbrottskontrakt är inte implementerade. Timeout använder
   befintlig Ollama-inställning; genereringsparametrar skickas inte.
+- En intern, detaljfri felklassificering skiljer timeout, anslutningsfel, ogiltigt svar
+  och övriga fel. Ollama mappar avkodningsfel och strikt ogiltig modellista till ogiltigt
+  svar; HTTP-felstatus och övriga transportfel räknas som övriga fel. Doctor använder
+  klassificeringen men behåller sina tidigare meddelanden. Den ändrar inte providertrait,
+  Agent API, retry eller avbrott och utgör inte ett komplett felkontrakt. De ursprungliga
+  felen finns kvar för bakåtkompatibilitet; befintlig feltext i chat/health och startloggning
+  kan innehålla URL-information och är inte en säker plats för URL-hemligheter.
 - `GET /health` → `{"ok": true, ...}`
 - `GET /v1/providers` kräver Bearer `AGENT_TOKEN` och returnerar `Cache-Control: no-store`.
   Svaret innehåller bara Ollama, exempelvis:

@@ -2245,6 +2245,91 @@ async fn ollama_provider_contract_preserves_request_response_and_error() {
 }
 
 #[tokio::test]
+async fn ollama_error_kinds_are_safe_and_preserve_existing_responses() {
+    use crate::provider::ProviderErrorKind;
+
+    let slow = serve(Router::new().route(
+        "/api/tags",
+        get(|| async {
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            Json(json!({"models": []}))
+        }),
+    ))
+    .await;
+    let mut config = test_config(&slow.url, 5000, true, 6);
+    config.ollama_timeout_ms = 50;
+    let client = crate::ollama::OllamaClient::new(&config).unwrap();
+    assert_eq!(
+        client.list_models().await.unwrap_err().kind(),
+        ProviderErrorKind::Timeout
+    );
+
+    let mut stopped = serve(Router::new()).await;
+    stopped.task.abort();
+    let _ = (&mut stopped.task).await;
+    config.ollama_base_url = format!("{}/secret-url-component", stopped.url);
+    config.ollama_timeout_ms = 5000;
+    let error = crate::ollama::OllamaClient::new(&config)
+        .unwrap()
+        .list_models()
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), ProviderErrorKind::Unavailable);
+    assert!(!format!("{:?}", error.kind()).contains("secret-url-component"));
+
+    let invalid = serve(
+        Router::new()
+            .route("/api/tags", get(|| async { "{invalid" }))
+            .route("/api/chat", post(|| async { Json(json!({})) })),
+    )
+    .await;
+    config.ollama_base_url = invalid.url.clone();
+    let client = crate::ollama::OllamaClient::new(&config).unwrap();
+    assert_eq!(
+        client.list_models().await.unwrap_err().kind(),
+        ProviderErrorKind::InvalidResponse
+    );
+    assert_eq!(
+        client.send(&[], &json!([])).await.unwrap_err().kind(),
+        ProviderErrorKind::InvalidResponse
+    );
+
+    let state = Arc::new(Mutex::new(MockState {
+        tags_response: Some((StatusCode::OK, json!({"models": [{"name": ""}]}))),
+        ..Default::default()
+    }));
+    let mock = serve(
+        Router::new()
+            .route("/api/tags", get(tags))
+            .with_state(state),
+    )
+    .await;
+    config.ollama_base_url = mock.url.clone();
+    let client = crate::ollama::OllamaClient::new(&config).unwrap();
+    assert!(client.list_models().await.unwrap().is_empty());
+    let error = client.list_models_strict().await.unwrap_err();
+    assert_eq!(error.kind(), ProviderErrorKind::InvalidResponse);
+    assert_eq!(
+        error.to_string(),
+        "Ollama /api/tags returned an empty model name"
+    );
+
+    let server_error = serve(Router::new().route(
+        "/api/tags",
+        get(|| async { StatusCode::INTERNAL_SERVER_ERROR }),
+    ))
+    .await;
+    config.ollama_base_url = server_error.url.clone();
+    let error = crate::ollama::OllamaClient::new(&config)
+        .unwrap()
+        .list_models()
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), ProviderErrorKind::Other);
+    assert_eq!(error.to_string(), "Ollama /api/tags HTTP 500");
+}
+
+#[tokio::test]
 async fn provider_double_runs_tool_cycle_under_jaine_policy() {
     struct FakeProvider {
         replies: Mutex<VecDeque<Message>>,

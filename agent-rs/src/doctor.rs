@@ -241,19 +241,19 @@ pub async fn run(check_ollama: bool) -> bool {
                     "configured Ollama model is missing from the server model list",
                 );
             }
-            Err(crate::ollama::OllamaError::Http(error)) if error.is_timeout() => {
-                report.check(false, "", "Ollama server request timed out");
-            }
-            Err(crate::ollama::OllamaError::Http(error)) if error.is_connect() => {
-                report.check(false, "", "Ollama server is unreachable");
-            }
-            Err(_) => {
-                report.check(
+            Err(error) => match error.kind() {
+                crate::provider::ProviderErrorKind::Timeout => {
+                    report.check(false, "", "Ollama server request timed out");
+                }
+                crate::provider::ProviderErrorKind::Unavailable => {
+                    report.check(false, "", "Ollama server is unreachable");
+                }
+                _ => report.check(
                     false,
                     "",
                     "Ollama server request failed or returned an invalid response",
-                );
-            }
+                ),
+            },
         }
         println!("INFO model inference, authentication and runtime were not tested");
     }

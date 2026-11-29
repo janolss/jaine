@@ -7,6 +7,14 @@ use serde_json::{Map, Value};
 use crate::config::Config;
 use crate::ollama::{OllamaClient, OllamaError};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProviderErrorKind {
+    Timeout,
+    Unavailable,
+    InvalidResponse,
+    Other,
+}
+
 pub trait LlmProvider {
     type Error: Display;
 
