@@ -23,6 +23,9 @@
 ## Status
 
 Rust-agenten är JAIne:s agent. Se [agent-rs/README.md](agent-rs/README.md) för konfiguration.
+En lokalt byggd agentdistribution kan valfritt innehålla den egenbyggda plugin-JAR:en;
+se [agent-rs/README.md](agent-rs/README.md#valfritt-med-egenbyggt-plugin). Det är inte
+automatisk installation, och CI-distributionen innehåller inte pluginet.
 
 ### Startordning (PoC)
 
