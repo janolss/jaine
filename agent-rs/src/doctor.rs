@@ -126,6 +126,20 @@ pub fn run() -> bool {
         }
     };
 
+    match crate::config::persist_sessions_enabled() {
+        Ok(false) => println!("OK persistent sessions disabled"),
+        Ok(true) => {
+            println!("OK persistent session setting accepted");
+            report.warn(
+                "persistent sessions enabled; storage opening and permissions were not verified",
+            );
+        }
+        Err(()) => report.check(
+            false,
+            "",
+            "invalid JAINE_PERSIST_SESSIONS; expected true or false",
+        ),
+    }
     report.check(
         !config.agent_token.trim().is_empty() && config.agent_token.trim() != "dev-change-me",
         "agent token is configured",

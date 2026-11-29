@@ -89,6 +89,9 @@ att backend-URL och API-nyckel är satta. URL-kontrollerna är medvetet striktar
 än startens parser: HTTP(S) utan inloggningsuppgifter, query eller fragment krävs.
 På Unix varnas för grupp-/världsläsbar `.env` och symbolisk länk; behörigheter,
 ägare och föräldrakataloger säkerhetsgranskas inte fullständigt.
+Doctor kontrollerar även att `JAINE_PERSIST_SESSIONS` har ett värde som agenten
+accepterar. Om lagring är aktiverad varnar den uttryckligen för att öppning av lagret
+och dess behörigheter inte verifieras; den skapar eller ändrar inga sessionsdata.
 
 `FAIL` ger exitkod 1, varningar ensamma ger 0 och felaktig CLI-användning ger 2.
 Ett godkänt resultat garanterar inte att installationen fungerar eller är säker:

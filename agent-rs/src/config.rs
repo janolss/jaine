@@ -104,6 +104,14 @@ fn required(name: &str, fallback: Option<&str>) -> Result<String, ConfigError> {
     value.ok_or(ConfigError::Missing(name.to_string()))
 }
 
+pub fn persist_sessions_enabled() -> Result<bool, ()> {
+    match env::var("JAINE_PERSIST_SESSIONS").as_deref() {
+        Err(env::VarError::NotPresent) | Ok("false") => Ok(false),
+        Ok("true") => Ok(true),
+        _ => Err(()),
+    }
+}
+
 fn parse_u16(name: &str, fallback: &str) -> Result<u16, ConfigError> {
     let raw = env::var(name).unwrap_or_else(|_| fallback.to_string());
     raw.parse()

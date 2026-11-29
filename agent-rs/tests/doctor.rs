@@ -115,6 +115,108 @@ fn invalid_dotenv_and_default_token_are_safe_failures() {
 }
 
 #[test]
+fn persistent_session_flag_is_validated_without_touching_user_data() {
+    let fixture = Fixture::new();
+    let home = fixture.root.join("home");
+    fs::create_dir(&home).unwrap();
+    fs::write(home.join("sentinel"), "unchanged").unwrap();
+
+    let unset = fixture.run(&[]);
+    assert!(unset.status.success(), "{}", text(&unset));
+    assert!(text(&unset).contains("persistent sessions disabled"));
+
+    for (value, enabled) in [("false", false), ("true", true)] {
+        let output = fixture.run(&[("JAINE_PERSIST_SESSIONS", value)]);
+        assert!(output.status.success(), "{}", text(&output));
+        assert_eq!(
+            text(&output).contains("storage opening and permissions were not verified"),
+            enabled
+        );
+    }
+
+    for value in ["", "TRUE", " true ", "synthetic-invalid-secret"] {
+        let output = fixture.run(&[("JAINE_PERSIST_SESSIONS", value)]);
+        assert_eq!(output.status.code(), Some(1));
+        assert!(text(&output).contains("invalid JAINE_PERSIST_SESSIONS"));
+        if value == "synthetic-invalid-secret" {
+            assert!(!text(&output).contains(value));
+        }
+    }
+
+    fs::write(
+        fixture.root.join("work/.env"),
+        "JAINE_PERSIST_SESSIONS=synthetic-dotenv-secret\n",
+    )
+    .unwrap();
+    let invalid = fixture.run(&[]);
+    assert_eq!(invalid.status.code(), Some(1));
+    assert!(!text(&invalid).contains("synthetic-dotenv-secret"));
+    let overridden = fixture.run(&[("JAINE_PERSIST_SESSIONS", "false")]);
+    assert!(overridden.status.success(), "{}", text(&overridden));
+    fs::write(
+        fixture.root.join("work/.env"),
+        "JAINE_PERSIST_SESSIONS=true\n",
+    )
+    .unwrap();
+    let enabled_from_file = fixture.run(&[]);
+    assert!(
+        enabled_from_file.status.success(),
+        "{}",
+        text(&enabled_from_file)
+    );
+    assert!(text(&enabled_from_file).contains("storage opening and permissions were not verified"));
+    let invalid_override = fixture.run(&[("JAINE_PERSIST_SESSIONS", "synthetic-override-secret")]);
+    assert_eq!(invalid_override.status.code(), Some(1));
+    assert!(!text(&invalid_override).contains("synthetic-override-secret"));
+    assert_eq!(
+        fs::read_to_string(home.join("sentinel")).unwrap(),
+        "unchanged"
+    );
+    assert_eq!(fs::read_dir(&home).unwrap().count(), 1);
+
+    #[cfg(unix)]
+    {
+        #[cfg(target_os = "macos")]
+        let sessions = home.join("Library/Application Support/JAIne/Data/sessions");
+        #[cfg(not(target_os = "macos"))]
+        let sessions = home.join(".local/share/jaine/sessions");
+        fs::create_dir_all(&sessions).unwrap();
+        let data = sessions.join("sessions.json");
+        fs::write(&data, "synthetic session data").unwrap();
+        let modified = fs::metadata(&data).unwrap().modified().unwrap();
+        let output = fixture.run(&[("JAINE_PERSIST_SESSIONS", "true")]);
+        assert!(output.status.success(), "{}", text(&output));
+        assert_eq!(fs::read_to_string(&data).unwrap(), "synthetic session data");
+        assert_eq!(fs::metadata(&data).unwrap().modified().unwrap(), modified);
+        assert_eq!(fs::read_dir(&sessions).unwrap().count(), 1);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn non_unicode_persistent_session_flag_is_rejected_without_printing_it() {
+    use std::os::unix::ffi::OsStringExt;
+
+    let fixture = Fixture::new();
+    let output = Command::new(&fixture.agent)
+        .arg("doctor")
+        .current_dir(fixture.root.join("work"))
+        .env_clear()
+        .env("HOME", fixture.root.join("home"))
+        .env("AGENT_TOKEN", "test-token")
+        .env(
+            "JAINE_PERSIST_SESSIONS",
+            std::ffi::OsString::from_vec(b"invalid-secret-\xff".to_vec()),
+        )
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(text(&output).contains("invalid JAINE_PERSIST_SESSIONS"));
+    assert!(!text(&output).contains("invalid-secret"));
+    assert!(!fixture.root.join("home").exists());
+}
+
+#[test]
 fn cli_rejects_doctor_arguments_without_starting_the_server() {
     let fixture = Fixture::new();
     let output = Command::new(&fixture.agent)

@@ -62,3 +62,5 @@ Den startar inga processer, kontaktar inga tjänster och verifierar inte autenti
 modell, kunskapspaket eller filintegritet. URL-kontrollen kräver HTTP(S) utan
 inloggningsuppgifter, query eller fragment och är striktare än vanlig start.
 Separata STDIO-launchers konfiguration och beroenden granskas inte.
+Doctor validerar även `JAINE_PERSIST_SESSIONS`, men öppnar eller ändrar inte lagret
+och kontrollerar inte dess behörigheter. Vid aktiverad lagring visas en varning.

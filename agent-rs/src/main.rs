@@ -198,9 +198,9 @@ async fn main() {
         std::process::exit(1);
     });
 
-    match std::env::var("JAINE_PERSIST_SESSIONS").as_deref() {
-        Err(std::env::VarError::NotPresent) | Ok("false") => {}
-        Ok("true") => {
+    match config::persist_sessions_enabled() {
+        Ok(false) => {}
+        Ok(true) => {
             let data = paths::user_directories().data.unwrap_or_else(|| {
                 eprintln!("jaine-agent: session storage: OS data directory unavailable");
                 std::process::exit(1);
@@ -210,7 +210,7 @@ async fn main() {
                 std::process::exit(1);
             });
         }
-        _ => {
+        Err(()) => {
             eprintln!("jaine-agent: invalid JAINE_PERSIST_SESSIONS (expected true or false)");
             std::process::exit(1);
         }
