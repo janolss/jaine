@@ -126,14 +126,19 @@ Funktionen och storleksgränserna är endast testade syntetiskt; ingen verklig
 
 **Importera källa** läser endast en vanlig lokal fil, högst 1 MiB, med strikt
 UTF-8-avkodning; användaren måste bekräfta innehållsbyteantal och projekt före
-överföringen. Pluginet skickar oförändrade byte med agentens autentiserade,
+överföringen. Storlek, filidentitet och ändringstid jämförs före och efter
+läsningen. En samtidig omskrivning med samma längd kan ändå undgå upptäckt på
+filsystem med grov tidsupplösning eller utan filidentitet; ändra inte filen
+under importen. Pluginet skickar de avlästa UTF-8-byten med agentens autentiserade,
 immutabla `PUT /v1/projects/{id}/sources/{source_id}`-API. Försöket får ett
 slumpmässigt UUID och behåller exakt samma UUID och text vid **Återuppta
 import**; en möjlig konflikt ger 409 och kan inte skriva över befintligt
 innehåll. Återuppta kräver en ny bekräftelse och varnar att deduplicering är
 säker endast mot samma agent och lagring. Samma adress och token räcker inte
-för att verifiera identiteten. Efter okänt utfall (till exempel nätverksfel
-eller serverfel) bör lagringen verifieras innan återupptagning. **Överge
+för att verifiera identiteten. Den sista repo-, session- och konfigurationskontrollen
+görs på Swing-tråden precis före PUT, men en ändring kan fortfarande ske efter
+kontrollen och innan nätverksanropet når agenten. Efter okänt utfall (till
+exempel nätverksfel eller serverfel) bör lagringen verifieras innan återupptagning. **Överge
 försök** raderar inte en källa som redan sparats; ett nytt försök kan därför
 skapa en dubblett. Försökets text och UUID finns bara i panelens minne:
 kontextbyte behåller försöket men blockerar överföring till ny kontext, medan

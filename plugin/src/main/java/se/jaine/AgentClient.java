@@ -326,7 +326,12 @@ public final class AgentClient {
         while (bytes.hasRemaining()) {
           if (channel.read(bytes) < 0) throw new SourceFileException("Källfilen ändrades under läsning.");
         }
-        if (channel.size() != length) throw new SourceFileException("Källfilen ändrades under läsning.");
+        BasicFileAttributes after =
+            Files.readAttributes(path, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+        if (channel.size() != length || !after.isRegularFile() || after.size() != length
+            || !Objects.equals(attributes.fileKey(), after.fileKey())
+            || !attributes.lastModifiedTime().equals(after.lastModifiedTime()))
+          throw new SourceFileException("Källfilen ändrades under läsning.");
         bytes.flip();
         try {
           return StandardCharsets.UTF_8.newDecoder()

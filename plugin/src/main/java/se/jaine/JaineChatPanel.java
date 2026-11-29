@@ -8,6 +8,7 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Consumer;
 import javax.swing.BorderFactory;
 import javax.swing.JButton;
 import javax.swing.JDialog;
@@ -336,9 +337,9 @@ public final class JaineChatPanel extends JPanel {
         chooser.setFileSelectionMode(javax.swing.JFileChooser.FILES_ONLY);
         chooser.setDialogTitle("Välj lokal UTF-8-källfil");
         boolean[] approved = {false};
-        chooser.addActionListener(event -> approved[0] =
-            javax.swing.JFileChooser.APPROVE_SELECTION.equals(event.getActionCommand()));
         dialog = managed.createDialogFor(panel);
+        bindSourceChooserActions(chooser, value -> approved[0] = value,
+            () -> { if (dialog != null) dialog.setVisible(false); });
         dialog.setTitle("Importera källfil till projekt " + projectId);
         try {
           dialog.setVisible(true);
@@ -397,6 +398,14 @@ public final class JaineChatPanel extends JPanel {
         if (dialog != null) { dialog.dispose(); dialog = null; }
       }
     };
+  }
+
+  static void bindSourceChooserActions(javax.swing.JFileChooser chooser, Consumer<Boolean> decision,
+      Runnable dismissDialog) {
+    chooser.addActionListener(event -> {
+      decision.accept(javax.swing.JFileChooser.APPROVE_SELECTION.equals(event.getActionCommand()));
+      dismissDialog.run();
+    });
   }
 
   JaineChatPanel(MTStore store, ModelChooser modelChooser, ProjectChooser projectChooser,
@@ -978,8 +987,17 @@ public final class JaineChatPanel extends JPanel {
   }
 
   private boolean sourceImportEpochCurrent(SourceImportContext context) {
-    return !disposed && contextGeneration.get() == context.generation()
-        && projectGeneration.get() == context.projectVersion() && context.target().isCurrent();
+    if (SwingUtilities.isEventDispatchThread()) return sameSourceImportContext(context);
+    boolean[] current = {false};
+    try {
+      SwingUtilities.invokeAndWait(() -> current[0] = sameSourceImportContext(context));
+      return current[0];
+    } catch (InterruptedException ex) {
+      Thread.currentThread().interrupt();
+      return false;
+    } catch (java.lang.reflect.InvocationTargetException ex) {
+      return false;
+    }
   }
 
   private <T> void sourceImportRead(SourceImportContext context, java.util.concurrent.Callable<T> operation,

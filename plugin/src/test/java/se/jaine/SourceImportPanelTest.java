@@ -16,6 +16,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import javax.swing.JButton;
+import javax.swing.JFileChooser;
 import javax.swing.JLabel;
 import javax.swing.JPanel;
 import javax.swing.JTextArea;
@@ -115,6 +116,24 @@ final class SourceImportPanelTest {
     }
   }
 
+  @Test void standardChooserApproveAndCancelDismissModalFlow() {
+    JFileChooser chooser = new JFileChooser();
+    AtomicBoolean approved = new AtomicBoolean();
+    AtomicBoolean modalVisible = new AtomicBoolean(true);
+    JaineChatPanel.bindSourceChooserActions(chooser, approved::set, () -> modalVisible.set(false));
+
+    chooser.setSelectedFile(INPUT.toFile());
+    chooser.approveSelection();
+    assertTrue(approved.get());
+    assertFalse(modalVisible.get());
+    assertEquals(INPUT.toFile(), chooser.getSelectedFile());
+
+    modalVisible.set(true);
+    chooser.cancelSelection();
+    assertFalse(approved.get());
+    assertFalse(modalVisible.get());
+  }
+
   @Test void importsExplicitlyRetriesSameAttemptAndProtectsContextAndTokenChanges() throws Exception {
     Files.createDirectories(FIXTURES);
     Files.writeString(INPUT, TEXT, StandardCharsets.UTF_8);
@@ -125,9 +144,16 @@ final class SourceImportPanelTest {
           case "getTitle" -> "Synthetic";
           default -> throw new UnsupportedOperationException(m.getName());
         });
+    MTRepository otherRepo = (MTRepository) Proxy.newProxyInstance(MTRepository.class.getClassLoader(),
+        new Class<?>[]{MTRepository.class}, (p, m, a) -> switch (m.getName()) {
+          case "getUUID" -> "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+          case "getTitle" -> "Silent change";
+          default -> throw new UnsupportedOperationException(m.getName());
+        });
+    AtomicReference<MTRepository> currentRepo = new AtomicReference<>(repo);
     MTStore store = (MTStore) Proxy.newProxyInstance(MTStore.class.getClassLoader(),
         new Class<?>[]{MTStore.class}, (p, m, a) -> switch (m.getName()) {
-          case "getCurrentRepository" -> repo;
+          case "getCurrentRepository" -> currentRepo.get();
           case "addRepositoryStateListener" -> { listener.set((MTRepositoryStateListener) a[0]); yield null; }
           case "removeRepositoryStateListener" -> { listener.set(null); yield null; }
           default -> throw new UnsupportedOperationException(m.getName());
@@ -138,6 +164,10 @@ final class SourceImportPanelTest {
     AtomicReference<byte[]> firstBody = new AtomicReference<>(), thirdBody = new AtomicReference<>();
     AtomicReference<CountDownLatch> firstStarted = new AtomicReference<>(new CountDownLatch(1));
     AtomicReference<CountDownLatch> releaseFirst = new AtomicReference<>(new CountDownLatch(1));
+    AtomicBoolean holdProjectCheckAfterConfirm = new AtomicBoolean();
+    AtomicBoolean holdNextProjectCheck = new AtomicBoolean();
+    CountDownLatch projectCheckStarted = new CountDownLatch(1);
+    CountDownLatch releaseProjectCheck = new CountDownLatch(1);
     AtomicBoolean returnErrorOnThird = new AtomicBoolean(true);
     var executor = Executors.newCachedThreadPool();
     HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
@@ -154,6 +184,10 @@ final class SourceImportPanelTest {
           } else if (path.equals("/v1/session/model")) {
             response = "{\"sessionId\":\"s1\",\"provider\":null,\"model\":null}";
           } else if (path.equals("/v1/session/project")) {
+            if (holdNextProjectCheck.compareAndSet(true, false)) {
+              projectCheckStarted.countDown();
+              assertTrue(releaseProjectCheck.await(5, TimeUnit.SECONDS));
+            }
             response = "{\"sessionId\":\"s1\",\"projectId\":\"" + PROJECT + "\"}";
           } else if (path.startsWith("/v1/projects/" + PROJECT + "/sources/")) {
             assertEquals("PUT", e.getRequestMethod());
@@ -210,6 +244,7 @@ final class SourceImportPanelTest {
     AtomicReference<JaineChatPanel> panelRef = new AtomicReference<>();
     AtomicBoolean changeContextDuringChoose = new AtomicBoolean(true);
     AtomicBoolean changeTokenDuringRetry = new AtomicBoolean();
+    AtomicBoolean expectedUnknown = new AtomicBoolean(false);
     AtomicInteger dialogCloses = new AtomicInteger();
     try {
       SwingUtilities.invokeAndWait(() -> panelRef.set(new JaineChatPanel(store, (p, m, i) -> null,
@@ -232,11 +267,13 @@ final class SourceImportPanelTest {
               assertEquals("panel.txt", fileName);
               assertEquals(TEXT.getBytes(StandardCharsets.UTF_8).length, bytes);
               assertEquals(PROJECT, projectId);
+              if (holdProjectCheckAfterConfirm.compareAndSet(true, false))
+                holdNextProjectCheck.set(true);
               return true;
             }
             public boolean confirmRetry(JPanel p, String sourceId, int bytes, boolean outcomeUnknown) {
               assertEquals(TEXT.getBytes(StandardCharsets.UTF_8).length, bytes);
-              assertTrue(outcomeUnknown);
+              assertEquals(expectedUnknown.get(), outcomeUnknown);
               if (changeTokenDuringRetry.compareAndSet(true, false))
                 System.setProperty("jaine.agent.token", "changed-token");
               return true;
@@ -257,6 +294,16 @@ final class SourceImportPanelTest {
       assertTrue(dialogCloses.get() > 0);
 
       send(panel);
+      holdProjectCheckAfterConfirm.set(true);
+      click(panel, "importSource");
+      assertTrue(projectCheckStarted.await(5, TimeUnit.SECONDS));
+      currentRepo.set(otherRepo);
+      releaseProjectCheck.countDown();
+      awaitEnabled(panel, "importSource");
+      assertEquals(0, puts.get());
+      assertEquals("Återuppta import", text(panel, "importSource"));
+      currentRepo.set(repo);
+
       click(panel, "importSource");
       assertTrue(firstStarted.get().await(5, TimeUnit.SECONDS));
       SwingUtilities.invokeAndWait(() -> listener.get().workspaceOpened(null));
@@ -264,6 +311,7 @@ final class SourceImportPanelTest {
       awaitEnabled(panel, "importSource");
       assertEquals("Återuppta import", text(panel, "importSource"));
       assertEquals(1, puts.get());
+      expectedUnknown.set(true);
       assertFalse(text(panel, "history").contains("Källa importerad"));
 
       send(panel);
@@ -296,6 +344,7 @@ final class SourceImportPanelTest {
       assertEquals("Importera källa", text(panel, "importSource"));
     } finally {
       releaseFirst.get().countDown();
+      releaseProjectCheck.countDown();
       if (panelRef.get() != null) SwingUtilities.invokeAndWait(panelRef.get()::dispose);
       server.stop(0);
       executor.shutdownNow();
