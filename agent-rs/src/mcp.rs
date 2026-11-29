@@ -92,6 +92,7 @@ pub(crate) struct StdioProcessSpec {
     pub(crate) name: &'static str,
     pub(crate) command: PathBuf,
     pub(crate) prepare: fn(&Path) -> Result<Command, McpError>,
+    pub(crate) redact_errors: bool,
     // Must authorize tools and return function schemas; called again on every restart.
     pub(crate) select_tools: fn(Vec<rmcp::model::Tool>) -> Result<Value, McpError>,
 }
@@ -102,6 +103,7 @@ pub struct StdioManager {
     shutdown: watch::Sender<bool>,
     supervisor: Mutex<Option<JoinHandle<Result<(), McpError>>>>,
     name: &'static str,
+    redact_errors: bool,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -153,7 +155,11 @@ impl StdioConnection {
         process
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
+            .stderr(if spec.redact_errors {
+                Stdio::null()
+            } else {
+                Stdio::inherit()
+            })
             .kill_on_drop(true);
         let mut child = process.spawn().map_err(|error| McpError::Start {
             server: spec.name,
@@ -171,7 +177,7 @@ impl StdioConnection {
             let client = client_info().serve((stdout, stdin)).await.map_err(|e| {
                 McpError::Initialization {
                     server: spec.name,
-                    error: e.to_string(),
+                    error: diagnostic_error(spec.redact_errors, &e),
                 }
             })?;
             let discovered = client
@@ -179,7 +185,7 @@ impl StdioConnection {
                 .await
                 .map_err(|e| McpError::Discovery {
                     server: spec.name,
-                    error: e.to_string(),
+                    error: diagnostic_error(spec.redact_errors, &e),
                 })?;
             Ok((client, (spec.select_tools)(discovered)?))
         });
@@ -218,16 +224,17 @@ impl StdioConnection {
         }
     }
 
-    async fn close(mut self, name: &'static str) -> Result<(), McpError> {
-        let close = match self
-            .client
-            .close()
-            .await
-            .map_err(|e| McpError::Rpc(format!("{name} cleanup failed: {e}")))
-        {
+    async fn close(mut self, name: &'static str, redact_errors: bool) -> Result<(), McpError> {
+        let close = match self.client.close().await.map_err(|e| {
+            McpError::Rpc(format!(
+                "{name} cleanup failed: {}",
+                diagnostic_error(redact_errors, &e)
+            ))
+        }) {
             Ok(QuitReason::Cancelled | QuitReason::Closed) => Ok(()),
             Ok(other) => Err(McpError::Rpc(format!(
-                "Unexpected {name} shutdown: {other:?}"
+                "Unexpected {name} shutdown: {}",
+                diagnostic_error(redact_errors, &format!("{other:?}"))
             ))),
             Err(error) => Err(error),
         };
@@ -276,6 +283,7 @@ impl StdioManager {
             shutdown,
             supervisor: Mutex::new(Some(supervisor)),
             name: spec.name,
+            redact_errors: spec.redact_errors,
         })
     }
 
@@ -350,7 +358,7 @@ impl StdioManager {
             .await
             .map_err(|error| McpError::Transport {
                 server: self.name,
-                error: error.to_string(),
+                error: diagnostic_error(self.redact_errors, &error),
             })
     }
 
@@ -390,7 +398,7 @@ async fn supervise(
                         current.status.state = "stopped";
                         current.peer = None;
                     }
-                    return connection.close(spec.name).await;
+                    return connection.close(spec.name, spec.redact_errors).await;
                 }
                 result = connection.child.wait() => {
                     break if result.is_ok() { "process_exited" } else { "process_wait_failed" };
@@ -411,7 +419,7 @@ async fn supervise(
             current.tools = Value::Null;
         }
         tracing::warn!(reason, "{} process disconnected", spec.name);
-        if let Err(error) = connection.close(spec.name).await {
+        if let Err(error) = connection.close(spec.name, spec.redact_errors).await {
             tracing::error!("{} process cleanup failed: {error}", spec.name);
             let mut current = state.write().expect("MCP process state lock poisoned");
             current.status.state = "failed";
@@ -495,11 +503,20 @@ fn client_info() -> ClientConfig {
     .with_protocol_version(ProtocolVersion::V_2025_11_25)
 }
 
+fn diagnostic_error(redact: bool, error: &impl std::fmt::Display) -> String {
+    if redact {
+        "details omitted".into()
+    } else {
+        error.to_string()
+    }
+}
+
 fn modelm8_process_spec(command: &Path) -> StdioProcessSpec {
     StdioProcessSpec {
         name: "modelM8",
         command: command.to_path_buf(),
         prepare: prepare_modelm8_command,
+        redact_errors: true,
         select_tools: select_modelm8_tools,
     }
 }
@@ -578,6 +595,7 @@ pub async fn call_modelm8_tool(
     name: &str,
     args: Value,
 ) -> Result<McpTextResult, McpError> {
+    let safe_name = trusted_tool_name(name);
     let arguments = args
         .as_object()
         .cloned()
@@ -585,7 +603,19 @@ pub async fn call_modelm8_tool(
     let timeout = Duration::from_millis(config.mcp_timeout_ms);
     let operation = async {
         if let Some(manager) = &config.modelm8_process {
-            let result = manager.call_tool(name, arguments).await?;
+            let result = manager
+                .call_tool(name, arguments)
+                .await
+                .map_err(|error| match error {
+                    McpError::Transport { server, .. } => McpError::Transport {
+                        server,
+                        error: format!("tool {safe_name} failed (details omitted)"),
+                    },
+                    McpError::Rpc(_) if safe_name == "unknown tool" => {
+                        McpError::Rpc("Tool is unavailable or not permitted".into())
+                    }
+                    other => other,
+                })?;
             return tool_result(name, result);
         }
         if config.modelm8_command.is_some() {
@@ -594,7 +624,7 @@ pub async fn call_modelm8_tool(
         let http_client = reqwest::Client::builder()
             .timeout(timeout)
             .build()
-            .map_err(|e| McpError::Rpc(e.to_string()))?;
+            .map_err(|_| McpError::Rpc("modelM8 HTTP client setup failed".into()))?;
         let transport = StreamableHttpClientTransport::with_client(
             http_client,
             StreamableHttpClientTransportConfig::with_uri(config.modelm8_url.clone()),
@@ -602,23 +632,27 @@ pub async fn call_modelm8_tool(
         let client = client_info()
             .serve(transport)
             .await
-            .map_err(|e| McpError::Rpc(e.to_string()))?;
+            .map_err(|_| McpError::Rpc("modelM8 initialization failed (details omitted)".into()))?;
         let result = client
             .call_tool(CallToolRequestParams::new(name.to_string()).with_arguments(arguments))
             .await
-            .map_err(|e| McpError::Rpc(e.to_string()));
+            .map_err(|_| {
+                McpError::Rpc(format!(
+                    "modelM8 request failed for {safe_name} (details omitted)"
+                ))
+            });
         let close = client
             .cancel()
             .await
-            .map_err(|e| McpError::Rpc(format!("Client cleanup failed: {e}")))
+            .map_err(|_| McpError::Rpc("modelM8 client cleanup failed (details omitted)".into()))
             .and_then(|reason| match reason {
-                QuitReason::JoinError(e) => {
-                    Err(McpError::Rpc(format!("Client cleanup failed: {e}")))
-                }
+                QuitReason::JoinError(_) => Err(McpError::Rpc(
+                    "modelM8 client cleanup failed (details omitted)".into(),
+                )),
                 QuitReason::Cancelled | QuitReason::Closed => Ok(()),
-                other => Err(McpError::Rpc(format!(
-                    "Unexpected client shutdown: {other:?}"
-                ))),
+                _ => Err(McpError::Rpc(
+                    "Unexpected modelM8 client shutdown (details omitted)".into(),
+                )),
             });
         let result = match (result, close) {
             (Err(err), Err(close_err)) => {
@@ -636,28 +670,126 @@ pub async fn call_modelm8_tool(
 }
 
 fn tool_result(name: &str, result: rmcp::model::CallToolResult) -> Result<McpTextResult, McpError> {
+    if result.is_error.unwrap_or(false) {
+        return Err(modelm8_tool_error(name, &result));
+    }
     let content =
         serde_json::to_value(&result.content).map_err(|e| McpError::Rpc(e.to_string()))?;
     let text = text_from_content(&content)?;
-    if result.is_error.unwrap_or(false) {
-        return Err(McpError::Rpc(
-            if text.trim().is_empty() || result.content.is_empty() {
-                format!("Tool {name} returned isError")
-            } else {
-                text
-            },
-        ));
-    }
     Ok(McpTextResult {
         text,
         structured: result.structured_content,
     })
 }
 
+fn trusted_tool_name(name: &str) -> &'static str {
+    crate::tools::CONSUME_TOOL_NAMES
+        .iter()
+        .copied()
+        .find(|candidate| *candidate == name)
+        .unwrap_or("unknown tool")
+}
+
+fn modelm8_tool_error(name: &str, result: &rmcp::model::CallToolResult) -> McpError {
+    let name = trusted_tool_name(name);
+    let mut class = "tool error";
+    let mut status = None;
+    for content in &result.content {
+        if let Some(text) = content.as_text().map(|text| text.text.as_str()) {
+            if text.to_ascii_lowercase().starts_with("write blocked") {
+                class = "write blocked";
+                break;
+            }
+            if let Some(rest) = text.strip_prefix("2c8 API ")
+                && let Some((method, path)) = rest.split_once(' ')
+                && ["GET", "POST", "PUT", "PATCH", "DELETE"].contains(&method)
+                && path.starts_with('/')
+                && let Some((_, suffix)) = path.split_once(" failed with ")
+            {
+                let bytes = suffix.as_bytes();
+                if bytes.len() >= 4
+                    && bytes[..3].iter().all(u8::is_ascii_digit)
+                    && matches!(bytes[3], b':' | b' ')
+                    && let Ok(code) = suffix[..3].parse::<u16>()
+                    && (100..=599).contains(&code)
+                {
+                    class = "2c8 API error";
+                    status = Some(code);
+                    break;
+                }
+            }
+        }
+    }
+    let status = status
+        .map(|code| format!(" (HTTP {code}, reported)"))
+        .unwrap_or_default();
+    McpError::Rpc(format!(
+        "modelM8 {class} in {name}{status}; details omitted"
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn modelm8_error_boundary_discards_all_untrusted_content() {
+        let secret = "synthetic-token-123";
+        for (text, expected) in [
+            (
+                format!("2c8 API GET /repo/{secret} failed with 503: {secret}"),
+                "2c8 API error in find_models (HTTP 503, reported)",
+            ),
+            (
+                format!("Write blocked: {secret}"),
+                "write blocked in find_models",
+            ),
+            (format!("other error {secret}"), "tool error in find_models"),
+            (
+                format!("2c8 API GET /repo failed with 999: {secret}"),
+                "tool error in find_models",
+            ),
+            (
+                format!("2c8 API GET /repo failed with 50é: {secret}"),
+                "tool error in find_models",
+            ),
+            (String::new(), "tool error in find_models"),
+        ] {
+            let result = serde_json::from_value(json!({
+                "isError": true,
+                "content": [{"type":"text","text":text}],
+                "structuredContent": {"secret": secret}
+            }))
+            .unwrap();
+            let error = tool_result("find_models", result).unwrap_err().to_string();
+            assert!(error.contains(expected), "{error}");
+            assert!(!error.contains(secret), "{error}");
+        }
+        let result = serde_json::from_value(json!({
+            "isError": true, "content": [], "structuredContent": {"secret":secret}
+        }))
+        .unwrap();
+        let error = tool_result(secret, result).unwrap_err().to_string();
+        assert!(error.contains("unknown tool"));
+        assert!(!error.contains(secret));
+    }
+
+    #[test]
+    fn modelm8_success_preserves_text_and_structured_content() {
+        let result = serde_json::from_value(json!({
+            "isError": false,
+            "content": [{"type":"text", "text":"2c8 API GET /x failed with 500: success data"}],
+            "structuredContent": {"value":"synthetic-success"}
+        }))
+        .unwrap();
+        let result = tool_result("find_models", result).unwrap();
+        assert_eq!(result.text, "2c8 API GET /x failed with 500: success data");
+        assert_eq!(
+            result.structured,
+            Some(json!({"value":"synthetic-success"}))
+        );
+    }
 
     #[test]
     fn restart_budget_resets_only_after_stable_uptime() {
@@ -674,6 +806,7 @@ mod tests {
         std::fs::write(&path, r#"#!/bin/sh
 dir=${0%/*}
 printf x >> "$dir/starts"
+if [ -f "$dir/secret-stderr" ]; then printf 'synthetic-server-stderr-secret\n' >&2; fi
 if [ -f "$dir/fail-start" ]; then exit 1; fi
 if [ -f "$dir/hang-start" ]; then printf '%s' "$$" > "$dir/pid"; exec /bin/sleep 30; fi
 generation=$(wc -c < "$dir/starts" | tr -d ' ')
@@ -684,7 +817,12 @@ while IFS= read -r line; do
     *'"tools/list"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"list_repositories","description":"discovered schema %s","inputSchema":{"type":"object","properties":{"query":{"type":"string"}}}},{"name":"find_models","inputSchema":{"type":"object"}},{"name":"delete_model","inputSchema":{"type":"object"}}]}}\n' "$id" "$generation"; if [ "$generation" -gt 1 ] && [ -f "$dir/crash-after-init" ]; then exit 1; fi ;;
     *'"tools/call"'*)
       printf x >> "$dir/calls"
-      case "$line" in *'"exit"'*) exit 1 ;; *'"delay"'*) sleep 1 ;; esac
+      case "$line" in
+        *'"exit"'*) exit 1 ;;
+        *'"delay"'*) sleep 1 ;;
+        *'"secret-error"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"isError":true,"content":[{"type":"text","text":"2c8 API GET /secret-stdio failed with 403: secret-stdio"}],"structuredContent":{"secret":"secret-stdio"}}}\n' "$id"; continue ;;
+        *'"secret-rpc"'*) printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32603,"message":"secret-rpc"}}\n' "$id"; continue ;;
+      esac
       printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"pid:%s agent_token:%s"}]}}\n' "$id" "$$" "${AGENT_TOKEN-unset}" ;;
   esac
 done
@@ -709,6 +847,57 @@ done
             max_tool_rounds: 0,
             source_grounded: false,
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn modelm8_stdio_errors_are_redacted_before_return() {
+        let command = mock_command();
+        let manager = Arc::new(StdioManager::start(&command, 5000).await.unwrap());
+        let config = stdio_config(&command, manager.clone());
+        for (query, expected, secret) in [
+            ("secret-error", "HTTP 403", "secret-stdio"),
+            ("secret-rpc", "request failed", "secret-rpc"),
+        ] {
+            let error = call_modelm8_tool(&config, "list_repositories", json!({"query": query}))
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(expected), "{error}");
+            assert!(!error.contains(secret), "{error}");
+        }
+        manager.close().await.unwrap();
+        std::fs::remove_dir_all(command.parent().unwrap()).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn modelm8_stdio_stderr_is_not_inherited() {
+        const MARKER: &str = "JAINE_TEST_SECRET_STDERR_CHILD";
+        if std::env::var_os(MARKER).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "mcp::tests::modelm8_stdio_stderr_is_not_inherited",
+                    "--nocapture",
+                ])
+                .env(MARKER, "1")
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            assert!(
+                !String::from_utf8_lossy(&output.stderr).contains("synthetic-server-stderr-secret")
+            );
+            assert!(
+                !String::from_utf8_lossy(&output.stdout).contains("synthetic-server-stderr-secret")
+            );
+            return;
+        }
+        let command = mock_command();
+        std::fs::write(command.parent().unwrap().join("secret-stderr"), "").unwrap();
+        let manager = StdioManager::start(&command, 5000).await.unwrap();
+        manager.close().await.unwrap();
+        std::fs::remove_dir_all(command.parent().unwrap()).unwrap();
     }
 
     #[cfg(unix)]
@@ -747,6 +936,7 @@ done
                 command: command.clone(),
                 prepare,
                 select_tools: select,
+                redact_errors: false,
             },
             5000,
         )
@@ -762,6 +952,29 @@ done
                 .await
                 .is_err()
         );
+        let error_result = manager
+            .call_tool(
+                "find_models",
+                json!({"query":"secret-error"}).as_object().unwrap().clone(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(error_result.is_error, Some(true));
+        assert!(
+            error_result.content[0]
+                .as_text()
+                .unwrap()
+                .text
+                .contains("secret-stdio")
+        );
+        let rpc_error = manager
+            .call_tool(
+                "find_models",
+                json!({"query":"secret-rpc"}).as_object().unwrap().clone(),
+            )
+            .await
+            .unwrap_err();
+        assert!(rpc_error.to_string().contains("secret-rpc"));
         let _ = manager
             .call_tool(
                 "find_models",
@@ -789,7 +1002,7 @@ done
                 .await
                 .is_err()
         );
-        assert_eq!(std::fs::read(dir.join("calls")).unwrap().len(), 2);
+        assert_eq!(std::fs::read(dir.join("calls")).unwrap().len(), 4);
         manager.close().await.unwrap();
         std::fs::remove_dir_all(dir).unwrap();
     }
