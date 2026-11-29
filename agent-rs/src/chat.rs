@@ -519,23 +519,25 @@ pub async fn handle_chat(config: &Config, req: &ChatRequest) -> ChatResponse {
                     error: Some("Copilot chat is not enabled".into()),
                 };
             };
-            if selection.model != copilot.model() {
+            if !crate::sessions::copilot_config_matches(&session_id, copilot.identity())
+                .unwrap_or(false)
+            {
                 return ChatResponse {
                     session_id,
                     reply: String::new(),
                     tools_used: vec![],
                     error: Some(
-                        "Copilot session model no longer configured; start a new session".into(),
+                        "Copilot session configuration unavailable; start a new session".into(),
                     ),
                 };
             }
             let id = session_id.clone();
             let message = req.message.clone();
-            let result =
-                tokio::spawn(
-                    async move { crate::copilot::chat(copilot, id, message, _lease).await },
-                )
-                .await;
+            let result = tokio::spawn(async move {
+                crate::copilot::chat(copilot.with_model(&selection.model), id, message, _lease)
+                    .await
+            })
+            .await;
             return match result {
                 Ok(Ok(reply)) => ChatResponse {
                     session_id,

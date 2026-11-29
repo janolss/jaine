@@ -74,6 +74,8 @@ pub(crate) struct SessionRecord {
     generation: uuid::Uuid,
     #[serde(skip)]
     active_chats: usize,
+    #[serde(skip)]
+    copilot_config_identity: Option<uuid::Uuid>,
 }
 const MAX_TURNS: usize = 16;
 const MAX_TURN_CHARS: usize = 6_000;
@@ -121,6 +123,7 @@ impl SessionRecord {
             age_at_load: Duration::ZERO,
             generation: uuid::Uuid::new_v4(),
             active_chats: 0,
+            copilot_config_identity: None,
         }
     }
     fn touch(&mut self) {
@@ -461,7 +464,11 @@ pub fn set_model_selection(id: &str, selection: ModelSelection) -> Result<(), St
     })?
 }
 
-pub fn create_copilot_session(repository_id: &str, model: &str) -> Result<String, String> {
+pub fn create_copilot_session(
+    repository_id: &str,
+    model: &str,
+    config_identity: uuid::Uuid,
+) -> Result<String, String> {
     let selection = ModelSelection {
         provider: "copilot-chat-only".into(),
         model: model.into(),
@@ -476,8 +483,37 @@ pub fn create_copilot_session(repository_id: &str, model: &str) -> Result<String
         record.repository_id = Some(repository_id.to_string());
         record.repository_unbound = false;
         record.model_selection = Some(selection);
+        record.copilot_config_identity = Some(config_identity);
         s.map.insert(id.clone(), record);
         Ok(id)
+    })?
+}
+pub fn copilot_config_matches(id: &str, identity: uuid::Uuid) -> Result<bool, String> {
+    update(|s| {
+        s.map
+            .get(id)
+            .is_some_and(|r| r.copilot_config_identity == Some(identity))
+    })
+}
+
+pub fn clear_copilot_config(id: &str, repository_id: &str) -> Result<bool, String> {
+    update(|s| {
+        let Some(record) = s.map.get_mut(id) else {
+            return Ok(false);
+        };
+        if record.repository_id.as_deref() != Some(repository_id)
+            || !record
+                .model_selection
+                .as_ref()
+                .is_some_and(|v| v.provider == "copilot-chat-only")
+        {
+            return Ok(false);
+        }
+        if record.active_chats != 0 {
+            return Err("Session busy".to_string());
+        }
+        record.copilot_config_identity = None;
+        Ok(true)
     })?
 }
 pub fn append_session_turn(id: &str, role: TurnRole, content: &str) -> Result<(), String> {
@@ -542,9 +578,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn copilot_config_is_process_bound_and_clear_respects_active_chat() {
+        let repo = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+        let identity = uuid::Uuid::new_v4();
+        let id = create_copilot_session(repo, "synthetic", identity).unwrap();
+        assert!(copilot_config_matches(&id, identity).unwrap());
+        assert!(!copilot_config_matches(&id, uuid::Uuid::new_v4()).unwrap());
+        let record = sessions().map.get(&id).unwrap().clone();
+        let snapshot = serde_json::to_string(&record).unwrap();
+        assert!(!snapshot.contains(&identity.to_string()));
+        let restored: SessionRecord = serde_json::from_str(&snapshot).unwrap();
+        assert_eq!(restored.copilot_config_identity, None);
+        assert!(!clear_copilot_config(&id, "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb").unwrap());
+        let lease = bind_chat(&id, repo).unwrap();
+        assert!(clear_copilot_config(&id, repo).is_err());
+        assert!(copilot_config_matches(&id, identity).unwrap());
+        drop(lease);
+        assert!(clear_copilot_config(&id, repo).unwrap());
+        assert!(!copilot_config_matches(&id, identity).unwrap());
+        clear_session(&id).unwrap();
+    }
+
+    #[test]
     fn copilot_sessions_are_new_immutable_and_exclusive() {
         let repo = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
-        let id = create_copilot_session(repo, "synthetic-model").unwrap();
+        let id = create_copilot_session(repo, "synthetic-model", uuid::Uuid::new_v4()).unwrap();
         assert!(get_session_turns(&id).unwrap().is_empty());
         let (generation, _) = read_project(&id).unwrap().unwrap();
         assert_eq!(
@@ -793,6 +851,7 @@ mod tests {
             age_at_load: Duration::ZERO,
             generation: uuid::Uuid::new_v4(),
             active_chats: 0,
+            copilot_config_identity: None,
         };
         let mut sessions = Sessions {
             disk: None,

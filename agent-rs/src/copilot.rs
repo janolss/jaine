@@ -15,6 +15,7 @@ use crate::{
 
 #[derive(Clone)]
 pub struct Config {
+    identity: uuid::Uuid,
     cli: PathBuf,
     state: PathBuf,
     model: String,
@@ -81,6 +82,7 @@ pub fn config_from_env() -> Result<Option<Config>, ConfigError> {
         return Err(invalid("JAINE_COPILOT_TIMEOUT_MS"));
     }
     Ok(Some(Config {
+        identity: uuid::Uuid::new_v4(),
         cli,
         state,
         model,
@@ -223,6 +225,16 @@ fn private_directory(_: &std::path::Path) -> bool {
 impl Config {
     pub fn model(&self) -> &str {
         &self.model
+    }
+
+    pub fn identity(&self) -> uuid::Uuid {
+        self.identity
+    }
+
+    pub fn with_model(&self, model: &str) -> Self {
+        let mut config = self.clone();
+        config.model = model.to_owned();
+        config
     }
 }
 
