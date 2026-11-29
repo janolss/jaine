@@ -411,7 +411,7 @@ async fn run_experimental_tool(
         .as_object()
         .is_some_and(|properties| properties.contains_key("repositoryId"));
     if has_repository || args.contains_key("repositoryId") {
-        if let Some(value) = args.get("repositoryId") {
+        if let Some(value) = args.get("repositoryId").filter(|value| !value.is_null()) {
             let supplied = value.as_str().ok_or("Invalid tool repository")?;
             if Uuid::parse_str(supplied).ok() != Uuid::parse_str(repository).ok() {
                 return Err("Tool repository differs from the session repository".into());
