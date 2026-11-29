@@ -67,8 +67,10 @@ konfigurationen för modelM8. Ollama och en lämplig modell krävs om inte
 Agenten innehåller en första webbchatt på `http://127.0.0.1:8787/ui/` (anpassa
 porten till konfigurationen). Ange den hemliga agenttoken och ett repository-UUID.
 Utvecklingstoken `dev-change-me` avvisas av webbgränssnittet. Gränssnittet kräver
-ingen separat tjänst och är ännu inte likvärdigt med pluginet: projekt, källor,
-modellval och inställningar för Copilot och 2c8-nyckel saknas. Agentens befintliga
+ingen separat tjänst. Efter första lyckade chattmeddelandet kan användaren
+hämta och välja Ollama-modell för sessionen. Gränssnittet är ännu inte
+likvärdigt med pluginet: projekt, källor och inställningar för Copilot och
+2c8-nyckel saknas. Agentens befintliga
 skrivpolicy gäller. Token och visad chatt sparas inte av vyn i webbläsarlagring;
 skydda agenttoken och tänk på att en redan skickad begäran kan slutföras även om
 vyn stängs eller kontexten ändras.

@@ -1,7 +1,7 @@
 body { font: 16px system-ui, sans-serif; color: #20232a; background: #f5f6f8; margin: 0; }
 main { max-width: 760px; margin: auto; padding: 1.5rem; }
 label { display: block; margin-top: 1rem; font-weight: 600; }
-input, textarea { box-sizing: border-box; width: 100%; padding: .6rem; font: inherit; }
+input, textarea, select { box-sizing: border-box; width: 100%; padding: .6rem; font: inherit; }
 textarea { min-height: 7rem; }
 button { margin-top: .75rem; padding: .6rem 1rem; font: inherit; cursor: pointer; }
 #conversation { margin-top: 1rem; }
