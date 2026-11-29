@@ -25,7 +25,7 @@ class Element {
 function setup(fetch) {
   const elements = Object.fromEntries(
     ["token", "repository", "message", "chat-form", "send", "conversation", "status", "new-session",
-      "load-models", "models", "select-model", "current-model", "model-status", "new-copilot", "copilot-model", "clear-copilot",
+      "load-models", "models", "select-model", "current-model", "model-status", "new-copilot", "copilot-model", "copilot-auth", "copilot-pat", "clear-copilot",
       "stop-modelm8", "stop-modelm8-status", "modelm8-key", "start-modelm8-key", "start-modelm8-key-status"]
       .concat(["load-sessions", "sessions", "more-sessions", "view-history", "history-status", "history", "history-id"])
       .concat(["load-projects", "projects", "more-projects", "select-project", "current-project", "project-status"])
@@ -62,6 +62,7 @@ function setup(fetch) {
   elements.token.value = "secret";
   elements.repository.value = repo;
   elements["copilot-model"].value = "synthetic";
+  elements["copilot-auth"].value = "server";
   return { elements, context };
 }
 
@@ -190,6 +191,71 @@ test("stopping modelM8 rejects non-loopback origins and concurrent clicks", asyn
   assert.equal(calls, 1);
   resolveResponse({ status: 202 });
   await request;
+});
+
+test("modelM8 stop stays separate from a PAT session, including after failed session clear", async () => {
+  const calls = [];
+  const id = randomUUID();
+  const { elements } = setup(async (url, options) => {
+    calls.push({ url, options });
+    if (url === "/v1/copilot/sessions") return jsonResponse({
+      sessionId: id, provider: "copilot-chat-only", model: "synthetic",
+    });
+    if (url === "/v1/modelm8/stop") return { status: 202 };
+    if (url === "/v1/chat") return jsonResponse({ sessionId: id, reply: "synthetic reply" });
+    if (url === "/v1/copilot/sessions/clear") return { ok: false, status: 409 };
+    throw new Error("unexpected request");
+  });
+  elements["copilot-auth"].value = "pat";
+  elements["copilot-pat"].value = "fixture-pat-a";
+  await elements["new-copilot"].emit("click");
+  await elements["stop-modelm8"].emit("click");
+  assert.equal(calls[1].url, "/v1/modelm8/stop");
+  assert.equal(calls[1].options.body, undefined);
+  assert.equal(calls[1].options.headers["X-JAIne-Copilot-PAT"], undefined);
+  elements.message.value = "synthetic prompt";
+  await elements["chat-form"].emit("submit");
+  assert.equal(calls[2].options.headers["X-JAIne-Copilot-PAT"], "fixture-pat-a");
+  await elements["clear-copilot"].emit("click");
+  assert.equal(elements.send.disabled, true);
+  assert.equal(elements["stop-modelm8"].disabled, false);
+  await elements["stop-modelm8"].emit("click");
+  assert.equal(calls[4].options.headers["X-JAIne-Copilot-PAT"], undefined);
+  assert.equal(elements.send.disabled, true);
+});
+
+test("web key and PAT stay separate across configuration, chat, and pagehide", async () => {
+  const calls = [];
+  const id = randomUUID();
+  const { elements, context } = setup(async (url, options) => {
+    calls.push({ url, options });
+    if (url === "/v1/copilot/sessions") return jsonResponse({
+      sessionId: id, provider: "copilot-chat-only", model: "synthetic",
+    });
+    if (url === "/v1/capabilities") return jsonResponse({ version: 1, modelm8: { webKeyStart: true } });
+    if (url === "/v1/modelm8/api-key") return { status: 202 };
+    if (url === "/v1/chat") return jsonResponse({ sessionId: id, reply: "synthetic reply" });
+    throw new Error("unexpected request");
+  });
+  elements["copilot-auth"].value = "pat";
+  elements["copilot-pat"].value = "fixture-pat-a";
+  await elements["new-copilot"].emit("click");
+  elements["modelm8-key"].value = "synthetic-web-key";
+  await elements["start-modelm8-key"].emit("click");
+  for (const call of calls.slice(1)) {
+    assert.equal(call.options.headers["X-JAIne-Copilot-PAT"], undefined);
+  }
+  assert.equal(JSON.parse(calls[2].options.body).apiKey, "synthetic-web-key");
+  assert.equal(elements["modelm8-key"].value, "");
+  elements.message.value = "synthetic prompt";
+  await elements["chat-form"].emit("submit");
+  assert.equal(calls[3].options.headers["X-JAIne-Copilot-PAT"], "fixture-pat-a");
+  assert.equal(calls[3].options.body.includes("synthetic-web-key"), false);
+  elements["modelm8-key"].value = "unused-key";
+  elements["copilot-pat"].value = "unused-pat";
+  context.window.emit("pagehide");
+  assert.equal(elements["modelm8-key"].value, "");
+  assert.equal(elements["copilot-pat"].value, "");
 });
 
 function jsonResponse(body) {
@@ -364,7 +430,7 @@ test("Copilot cannot import and a project reload invalidates an uncertain retry"
   assert.equal(requests.filter(r => r.options.method === "PUT").length, 1);
   await elements["new-copilot"].emit("click");
   assert.equal(elements["clear-copilot"].disabled, false);
-  assert.deepEqual(JSON.parse(requests.at(-1).options.body), { repositoryId: repo, model: "synthetic" });
+  assert.deepEqual(JSON.parse(requests.at(-1).options.body), { repositoryId: repo, model: "synthetic", authMode: "server" });
   assert.equal(elements["import-source"].disabled, true);
   await elements["import-source"].emit("click");
   assert.equal(requests.filter(r => r.options.method === "PUT").length, 1);
@@ -373,6 +439,44 @@ test("Copilot cannot import and a project reload invalidates an uncertain retry"
   assert.match(elements["import-status"].textContent, /utfall är okänt/);
   assert.match(elements.status.textContent, /avslutad/);
   assert.deepEqual(JSON.parse(requests.at(-1).options.body), { sessionId: sourceId(3), repositoryId: repo });
+  assert.equal(requests.filter(r => r.options.method === "PUT").length, 1);
+});
+
+test("PAT Copilot keeps uncertain imported content separate from credentials and chat", async () => {
+  const { elements, requests } = await sourceFixture(({ url, options }) => {
+    if (options.method === "PUT") throw new Error("lost");
+    if (url === "/v1/copilot/sessions") return jsonResponse({
+      sessionId: sourceId(3), provider: "copilot-chat-only", model: "synthetic",
+    });
+    if (url === "/v1/copilot/sessions/clear") return jsonResponse({ cleared: true });
+  });
+  chooseFile(elements, Buffer.from("fixture-source-content"));
+  await elements["import-source"].emit("click");
+  const sourcePut = requests.find(r => r.options.method === "PUT");
+  assert.equal(sourcePut.options.headers["X-JAIne-Copilot-PAT"], undefined);
+  assert.match(elements["import-status"].textContent, /utfall är okänt/);
+  elements["copilot-auth"].value = "pat";
+  elements["copilot-pat"].value = "fixture-pat-a";
+  await elements["new-copilot"].emit("click");
+  const created = requests.at(-1);
+  assert.equal(created.options.headers["X-JAIne-Copilot-PAT"], "fixture-pat-a");
+  assert.deepEqual(JSON.parse(created.options.body), { repositoryId: repo, model: "synthetic", authMode: "pat" });
+  assert.equal(created.options.body.includes("fixture-source-content"), false);
+  assert.equal(elements["import-source"].disabled, true);
+  const count = requests.length;
+  await elements["import-source"].emit("click");
+  assert.equal(requests.length, count);
+  elements.message.value = "fixture-chat";
+  await elements["chat-form"].emit("submit");
+  const chat = requests.at(-1);
+  assert.equal(chat.options.headers["X-JAIne-Copilot-PAT"], "fixture-pat-a");
+  assert.deepEqual(JSON.parse(chat.options.body), {
+    sessionId: sourceId(3), message: "fixture-chat", context: { repositoryId: repo }, expectedProvider: "copilot-chat-only",
+  });
+  assert.equal(chat.options.body.includes("fixture-source-content"), false);
+  await elements["clear-copilot"].emit("click");
+  assert.equal(requests.at(-1).options.headers["X-JAIne-Copilot-PAT"], undefined);
+  assert.match(elements["import-status"].textContent, /utfall är okänt/);
   assert.equal(requests.filter(r => r.options.method === "PUT").length, 1);
 });
 
@@ -581,7 +685,7 @@ test("Copilot opt-in starts a fresh separate session before sending", async () =
   elements.revisions.appendChild(new Element());
   await elements["new-copilot"].emit("click");
   assert.equal(requests[0].url, "/v1/copilot/sessions");
-  assert.deepEqual(requests[0].body, { repositoryId: repo, model: "synthetic" });
+  assert.deepEqual(requests[0].body, { repositoryId: repo, model: "synthetic", authMode: "server" });
   assert.equal(elements["load-models"].disabled, true);
   assert.equal(elements["load-projects"].disabled, true);
   assert.equal(elements["load-artifacts"].disabled, true);
@@ -639,7 +743,7 @@ test("switching from populated project sources and artifacts to Copilot clears a
     await elements[id].emit("click");
   }
   assert.equal(requests.length, count);
-  assert.deepEqual(JSON.parse(requests.at(-1).options.body), { repositoryId: repo, model: "synthetic" });
+  assert.deepEqual(JSON.parse(requests.at(-1).options.body), { repositoryId: repo, model: "synthetic", authMode: "server" });
   elements.message.value = "synthetic message";
   await elements["chat-form"].emit("submit");
   assert.deepEqual(JSON.parse(requests.at(-1).options.body), {
@@ -721,6 +825,53 @@ test("Copilot rejects a mismatched model response", async () => {
   assert.equal(elements["clear-copilot"].disabled, true);
 });
 
+test("PAT is opt-in, kept per session, and never sent on unrelated requests", async () => {
+  const calls = [];
+  const id = randomUUID();
+  const { elements } = setup(async (url, options) => {
+    calls.push({ url, options });
+    if (url === "/v1/copilot/sessions") return jsonResponse({ sessionId: id, provider: "copilot-chat-only", model: "synthetic" });
+    if (url === "/v1/copilot/sessions/clear") return jsonResponse({ cleared: true });
+    return jsonResponse({ sessionId: id, reply: "synthetic answer", error: null });
+  });
+  elements["copilot-auth"].value = "pat";
+  elements["copilot-pat"].value = "fixture-pat-a";
+  await elements["new-copilot"].emit("click");
+  assert.equal(elements["copilot-pat"].value, "");
+  assert.equal(calls[0].options.headers["X-JAIne-Copilot-PAT"], "fixture-pat-a");
+  assert.equal(calls[0].options.body.includes("fixture-pat-a"), false);
+  elements.message.value = "fixture-pat-a";
+  await elements["chat-form"].emit("submit");
+  assert.equal(calls.length, 1);
+  assert.match(elements.status.textContent, /skickades inte/);
+  elements["copilot-pat"].value = "fixture-pat-b";
+  elements.message.value = "synthetic prompt";
+  await elements["chat-form"].emit("submit");
+  assert.equal(calls[1].options.headers["X-JAIne-Copilot-PAT"], "fixture-pat-a");
+  await elements["clear-copilot"].emit("click");
+  assert.equal(elements["copilot-pat"].value, "");
+  assert.equal(calls[2].options.headers["X-JAIne-Copilot-PAT"], undefined);
+  elements.message.value = "local prompt";
+  await elements["chat-form"].emit("submit");
+  assert.equal(calls[3].options.headers["X-JAIne-Copilot-PAT"], undefined);
+});
+
+test("PAT selection rejects wrong credentials without requests", async () => {
+  const calls = [];
+  const { elements } = setup(async (url, options) => { calls.push({ url, options }); });
+  for (const [mode, pat] of [["pat", ""], ["pat", "secret"], ["pat", "bad token"], ["pat", "synthetic"], ["server", "fixture-pat-a"]]) {
+    elements["copilot-auth"].value = mode;
+    elements["copilot-pat"].value = pat;
+    await elements["new-copilot"].emit("click");
+    assert.equal(elements["copilot-pat"].value, "");
+  }
+  elements["copilot-auth"].value = "pat";
+  elements["copilot-model"].value = "prefix-fixture-pat-a";
+  elements["copilot-pat"].value = "fixture-pat-a";
+  await elements["new-copilot"].emit("click");
+  assert.equal(calls.length, 0);
+});
+
 test("local project creation stays separate from a Copilot conversation", async () => {
   const calls = [];
   const sessionId = randomUUID();
@@ -740,7 +891,7 @@ test("local project creation stays separate from a Copilot conversation", async 
   elements.message.value = "hello";
   await elements["chat-form"].emit("submit");
   assert.deepEqual(calls.map(call => call.url), ["/v1/capabilities", "/v1/projects", "/v1/copilot/sessions", "/v1/chat"]);
-  assert.deepEqual(calls[2].body, { repositoryId: repo, model: "synthetic" });
+  assert.deepEqual(calls[2].body, { repositoryId: repo, model: "synthetic", authMode: "server" });
   assert.deepEqual(calls[3].body, { sessionId, message: "hello", context: { repositoryId: repo }, expectedProvider: "copilot-chat-only" });
   assert.equal(elements["load-projects"].disabled, true);
   assert.equal(elements["select-project"].disabled, true);

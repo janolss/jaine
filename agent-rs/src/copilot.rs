@@ -19,12 +19,21 @@ pub struct Config {
     cli: PathBuf,
     state: PathBuf,
     model: String,
-    token: String,
+    token: Option<String>,
     timeout: Duration,
     #[cfg(test)]
     provider_url: Option<String>,
     #[cfg(test)]
     verify_runtime: bool,
+    #[cfg(test)]
+    observer: Option<std::sync::Arc<TestObserver>>,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct TestObserver {
+    pid: std::sync::atomic::AtomicU32,
+    session_create_failed: std::sync::atomic::AtomicBool,
 }
 
 impl std::fmt::Debug for Config {
@@ -61,7 +70,11 @@ pub fn config_from_env() -> Result<Option<Config>, ConfigError> {
     };
     let state = PathBuf::from(required("JAINE_COPILOT_STATE")?);
     let model = required("JAINE_COPILOT_MODEL")?;
-    let token = required("JAINE_COPILOT_TOKEN")?;
+    let token = match std::env::var("JAINE_COPILOT_TOKEN") {
+        Ok(value) if !value.is_empty() => Some(value),
+        Err(std::env::VarError::NotPresent) => None,
+        _ => return Err(invalid("JAINE_COPILOT_TOKEN")),
+    };
     if !cli.is_absolute() || !verified_cli(&cli) {
         return Err(invalid("JAINE_COPILOT_CLI"));
     }
@@ -92,6 +105,8 @@ pub fn config_from_env() -> Result<Option<Config>, ConfigError> {
         provider_url: None,
         #[cfg(test)]
         verify_runtime: true,
+        #[cfg(test)]
+        observer: None,
     }))
 }
 
@@ -231,11 +246,34 @@ impl Config {
         self.identity
     }
 
-    pub fn with_model(&self, model: &str) -> Self {
+    pub fn has_server_token(&self) -> bool {
+        self.token.is_some()
+    }
+
+    pub fn with_model_and_pat(&self, model: &str, pat: Option<&str>) -> Self {
         let mut config = self.clone();
         config.model = model.to_owned();
+        if let Some(pat) = pat {
+            config.token = Some(pat.to_owned());
+        }
         config
     }
+}
+
+pub fn valid_pat(pat: &str, agent_token: &str) -> bool {
+    !pat.is_empty()
+        && pat.len() <= 4096
+        && pat != agent_token
+        && pat.bytes().all(|byte| (0x21..=0x7e).contains(&byte))
+}
+
+pub fn pat_fingerprint(identity: uuid::Uuid, pat: &str) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update(b"jaine-copilot-pat-session-v1");
+    hash.update(identity.as_bytes());
+    hash.update(pat.as_bytes());
+    hash.finalize().into()
 }
 
 pub async fn chat(
@@ -245,7 +283,19 @@ pub async fn chat(
     _lease: ChatLease,
 ) -> Result<String, String> {
     let history = sessions::get_session_turns(&session_id)?;
+    let contains_token = |text: &str| {
+        config
+            .token
+            .as_deref()
+            .is_some_and(|token| !token.is_empty() && text.contains(token))
+    };
+    if contains_token(&message) || history.iter().any(|turn| contains_token(&turn.content)) {
+        return Err("Copilot chat unavailable".into());
+    }
     let result = run(&config, &message, history).await?;
+    if contains_token(&result) {
+        return Err("Copilot chat unavailable".into());
+    }
     sessions::append_session_turn(&session_id, TurnRole::User, &message)?;
     sessions::append_session_turn(&session_id, TurnRole::Assistant, &result)?;
     Ok(result)
@@ -317,13 +367,23 @@ async fn run_in_dir(
     #[cfg(not(test))]
     let authenticate = true;
     if authenticate {
+        let token = config
+            .token
+            .as_deref()
+            .ok_or("Copilot runtime unavailable")?;
         command
             .args(["--auth-token-env", "COPILOT_SDK_AUTH_TOKEN"])
-            .env("COPILOT_SDK_AUTH_TOKEN", &config.token);
+            .env("COPILOT_SDK_AUTH_TOKEN", token);
     }
     #[cfg(unix)]
     command.process_group(0);
     let mut child = command.spawn().map_err(|_| "Copilot runtime unavailable")?;
+    #[cfg(test)]
+    if let Some(observer) = &config.observer
+        && let Some(pid) = child.id()
+    {
+        observer.pid.store(pid, std::sync::atomic::Ordering::SeqCst);
+    }
     let (stdout, stdin) = match (child.stdout.take(), child.stdin.take()) {
         (Some(stdout), Some(stdin)) => (stdout, stdin),
         _ => {
@@ -365,7 +425,14 @@ async fn run_in_dir(
         } else {
             options
         };
-        let session = client.create_session(options).await.map_err(|_| ())?;
+        let session = client.create_session(options).await.map_err(|_| {
+            #[cfg(test)]
+            if let Some(observer) = &config.observer {
+                observer
+                    .session_create_failed
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        })?;
         if !history.is_empty() {
             let events = history
                 .into_iter()

@@ -486,7 +486,7 @@ async fn handle_chat_rule_based(
     }
 }
 
-pub async fn handle_chat(config: &Config, req: &ChatRequest) -> ChatResponse {
+pub async fn handle_chat(config: &Config, req: &ChatRequest, pat: Option<&str>) -> ChatResponse {
     if let Err(e) = req.validate() {
         return ChatResponse {
             session_id: req.session_id.clone().unwrap_or_default(),
@@ -506,10 +506,20 @@ pub async fn handle_chat(config: &Config, req: &ChatRequest) -> ChatResponse {
         .modelm8_process
         .as_ref()
         .is_some_and(|process| process.web_key_gated());
+    let copilot_binding = config.copilot.as_ref().and_then(|copilot| match pat {
+        Some(pat) => Some(crate::sessions::CopilotBinding::Pat(
+            copilot.identity(),
+            crate::copilot::pat_fingerprint(copilot.identity(), pat),
+        )),
+        None if copilot.has_server_token() => {
+            Some(crate::sessions::CopilotBinding::Server(copilot.identity()))
+        }
+        None => None,
+    });
     let binding = if gated {
-        match (&req.session_id, &config.copilot) {
-            (Some(id), Some(copilot)) => {
-                crate::sessions::bind_existing_copilot_chat(id, &repository_id, copilot.identity())
+        match (&req.session_id, &copilot_binding) {
+            (Some(id), Some(binding)) => {
+                crate::sessions::bind_existing_copilot_chat(id, &repository_id, binding)
                     .map_err(crate::sessions::ChatBindingError::Storage)
                     .and_then(|lease| lease.ok_or(crate::sessions::ChatBindingError::Conflict))
             }
@@ -558,9 +568,9 @@ pub async fn handle_chat(config: &Config, req: &ChatRequest) -> ChatResponse {
                     error: Some("Copilot chat is not enabled".into()),
                 };
             };
-            if !crate::sessions::copilot_config_matches(&session_id, copilot.identity())
-                .unwrap_or(false)
-            {
+            if !copilot_binding.as_ref().is_some_and(|binding| {
+                crate::sessions::copilot_config_matches(&session_id, binding).unwrap_or(false)
+            }) {
                 return ChatResponse {
                     session_id,
                     reply: String::new(),
@@ -572,11 +582,12 @@ pub async fn handle_chat(config: &Config, req: &ChatRequest) -> ChatResponse {
             }
             let id = session_id.clone();
             let message = req.message.clone();
-            let result = tokio::spawn(async move {
-                crate::copilot::chat(copilot.with_model(&selection.model), id, message, _lease)
-                    .await
-            })
-            .await;
+            let copilot = copilot.with_model_and_pat(&selection.model, pat);
+            let result =
+                tokio::spawn(
+                    async move { crate::copilot::chat(copilot, id, message, _lease).await },
+                )
+                .await;
             return match result {
                 Ok(Ok(reply)) => ChatResponse {
                     session_id,

@@ -11,7 +11,9 @@ def send(value):
     sys.stdout.buffer.flush()
 
 
-receipt = [{"environment_keys": sorted(os.environ), "arguments": sys.argv[1:], "pid": os.getpid()}]
+receipt = [{"environment_keys": sorted(os.environ), "arguments": sys.argv[1:], "pid": os.getpid(),
+            "fixture_pat_a": os.environ.get("COPILOT_SDK_AUTH_TOKEN") == "fixture-pat-a",
+            "fixture_pat_b": os.environ.get("COPILOT_SDK_AUTH_TOKEN") == "fixture-pat-b"}]
 while True:
     headers = {}
     while True:
@@ -43,9 +45,10 @@ while True:
         if params["prompt"] == "failure":
             send({"jsonrpc": "2.0", "id": request["id"], "error": {"code": -32000, "message": "synthetic-secret-error"}})
             continue
+        content = "fixture-pat-a" if params["prompt"] == "fixture-reflect-token" else "synthetic answer"
         result = {"aborted": False, "messageId": "u1", "response": {
             "id": "answer", "timestamp": "2026-01-01T00:00:00Z",
-            "type": "assistant.message", "data": {"messageId": "a1", "originatingMessageId": "u1", "content": "synthetic answer"}
+            "type": "assistant.message", "data": {"messageId": "a1", "originatingMessageId": "u1", "content": content}
         }}
     else:
         result = {}
