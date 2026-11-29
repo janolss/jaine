@@ -2,6 +2,7 @@
 """Exercise a built distribution against a local simulated 2c8 server."""
 
 import argparse
+import contextlib
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -150,8 +151,9 @@ def verify_web(base, assets=UI_ASSETS):
                 raise RuntimeError("Packaged web asset mismatch: {}".format(route))
 
 
-def verify_simple_web(agent, directory):
-    """Start `jaine-agent web` and check its assets and private Copilot directory."""
+@contextlib.contextmanager
+def web_agent(agent, directory, extra_env=None):
+    """Run `jaine-agent web` in an empty home; yield its address, token and home."""
     with tempfile.TemporaryDirectory(prefix=".jaine-web-test-", dir=directory) as temp:
         home = Path(temp)
         # The agent opens a browser with `open`; replace it so the test never does.
@@ -161,15 +163,15 @@ def verify_simple_web(agent, directory):
         browser.write_text("#!/bin/sh\nexit 0\n")
         browser.chmod(0o755)
         log_path = home / "agent.log"
+        env = dict(extra_env or {}, PATH=str(stubs), HOME=str(home))
         with log_path.open("wb") as log:
             process = subprocess.Popen(
-                [str(agent), "web"], cwd=home, env={"PATH": str(stubs), "HOME": str(home)},
-                stdout=log, stderr=log,
+                [str(agent), "web"], cwd=home, env=env, stdout=log, stderr=log,
             )
         try:
             deadline = time.monotonic() + 30
             while True:
-                started = re.search(r"(http://127\.0\.0\.1:\d+)/simple/#",
+                started = re.search(r"(http://127\.0\.0\.1:\d+)/simple/#(\S+)",
                                     log_path.read_text(encoding="utf-8", errors="replace"))
                 if started:
                     break
@@ -178,10 +180,7 @@ def verify_simple_web(agent, directory):
                 if time.monotonic() >= deadline:
                     raise RuntimeError("Web mode did not become ready")
                 time.sleep(0.1)
-            verify_web(started.group(1), SIMPLE_ASSETS + UI_ASSETS)
-            state = home / "Library/Application Support/JAIne/Data/copilot-web"
-            if not state.is_dir() or list(home.glob(".jaine-copilot-*")):
-                raise RuntimeError("Web mode did not use the fixed Copilot directory")
+            yield started.group(1), started.group(2), home
             process.send_signal(signal.SIGTERM)
             if process.wait(timeout=10) != 0:
                 raise RuntimeError("Web mode did not shut down cleanly")
@@ -192,6 +191,15 @@ def verify_simple_web(agent, directory):
             if process.poll() is None:
                 process.kill()
                 process.wait()
+
+
+def verify_simple_web(agent, directory):
+    """Start `jaine-agent web` and check its assets and private Copilot directory."""
+    with web_agent(agent, directory) as (base, _, home):
+        verify_web(base, SIMPLE_ASSETS + UI_ASSETS)
+        state = home / "Library/Application Support/JAIne/Data/copilot-web"
+        if not state.is_dir() or list(home.glob(".jaine-copilot-*")):
+            raise RuntimeError("Web mode did not use the fixed Copilot directory")
 
 
 def verify(distribution):

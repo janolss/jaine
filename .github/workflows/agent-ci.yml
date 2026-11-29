@@ -61,6 +61,7 @@ jobs:
           tar -xzf "$RUNNER_TEMP/jaine-macos-arm64.tar.gz" -C "$RUNNER_TEMP/distribution-test"
           python3 scripts/verify_distribution.py "$RUNNER_TEMP/distribution-test/jaine-macos-arm64"
           python3 scripts/verify_grounded_review.py "$RUNNER_TEMP/distribution-test/jaine-macos-arm64"
+          python3 scripts/verify_web_writes.py "$RUNNER_TEMP/distribution-test/jaine-macos-arm64"
           cd "$RUNNER_TEMP"
           shasum -a 256 jaine-macos-arm64.tar.gz > jaine-macos-arm64.tar.gz.sha256
           shasum -a 256 -c jaine-macos-arm64.tar.gz.sha256

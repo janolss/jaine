@@ -266,6 +266,13 @@ fn ollama_model() -> String {
     env::var("OLLAMA_MODEL").unwrap_or_else(|_| DEFAULT_OLLAMA_MODEL.to_string())
 }
 
+fn ollama_base_url(default: &str) -> String {
+    env::var("OLLAMA_BASE_URL")
+        .unwrap_or_else(|_| default.to_string())
+        .trim_end_matches('/')
+        .to_string()
+}
+
 pub(crate) fn simple_web() -> Result<Config, String> {
     let executable = env::current_exe().map_err(|error| error.to_string())?;
     let root =
@@ -287,7 +294,7 @@ pub(crate) fn simple_web() -> Result<Config, String> {
         modelm8_command: Some(crate::paths::modelm8_launcher(&root)),
         modelm8_process: None,
         mcp_timeout_ms: 60_000,
-        ollama_base_url: "http://127.0.0.1:11434".into(),
+        ollama_base_url: ollama_base_url("http://127.0.0.1:11434"),
         ollama_model: ollama_model(),
         // Covers loading a local model, not only reaching the Ollama server.
         ollama_timeout_ms: DEFAULT_OLLAMA_TIMEOUT_MS,
@@ -335,10 +342,7 @@ fn load_from_env() -> Result<Config, ConfigError> {
         _ => return Err(ConfigError::Invalid("MODELM8_TRANSPORT".into())),
     };
     let mcp_timeout_ms = parse_u64("MODELM8_TIMEOUT_MS", "60000")?;
-    let ollama_base_url = env::var("OLLAMA_BASE_URL")
-        .unwrap_or_else(|_| "http://localhost:11434".to_string())
-        .trim_end_matches('/')
-        .to_string();
+    let ollama_base_url = ollama_base_url("http://localhost:11434");
     let ollama_model = ollama_model();
     let ollama_timeout_ms = parse_u64("OLLAMA_TIMEOUT_MS", &DEFAULT_OLLAMA_TIMEOUT_MS.to_string())?;
     let use_llm = env::var("USE_LLM")
