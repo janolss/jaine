@@ -202,6 +202,21 @@ async fn chat_handler(
             .into_response();
     }
 
+    if let Some(err) = &result.error
+        && let Some(msg) = err.strip_prefix("__SESSION_CONFLICT__:")
+    {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "sessionId": result.session_id,
+                "reply": "",
+                "toolsUsed": [],
+                "error": msg,
+            })),
+        )
+            .into_response();
+    }
+
     let body = json!({
         "sessionId": result.session_id,
         "reply": result.reply,

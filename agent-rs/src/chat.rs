@@ -76,6 +76,11 @@ impl ChatRequest {
                 "context.repositoryId: String must contain at least 1 character(s)".into(),
             ));
         }
+        if Uuid::parse_str(&self.context.repository_id).is_err() {
+            return Err(ValidationError::Message(
+                "context.repositoryId must be a repository UUID".into(),
+            ));
+        }
         Ok(())
     }
 }
@@ -171,17 +176,18 @@ fn resolve_repo_from_result(name: &str, result: &McpTextResult) -> Option<String
         rows
     };
     let needle = name.trim().to_lowercase();
-    rows.iter()
-        .find(|row| {
-            row.get("name")
-                .and_then(Value::as_str)
-                .is_some_and(|n| n.to_lowercase() == needle)
-        })
-        .and_then(|row| {
-            row.get("uuid")
-                .and_then(Value::as_str)
-                .or_else(|| row.get("id").and_then(Value::as_str))
-        })
+    let mut matching = rows.iter().filter(|row| {
+        row.get("name")
+            .and_then(Value::as_str)
+            .is_some_and(|n| n.to_lowercase() == needle)
+    });
+    let row = matching.next()?;
+    if matching.next().is_some() {
+        return None;
+    }
+    row.get("uuid")
+        .and_then(Value::as_str)
+        .or_else(|| row.get("id").and_then(Value::as_str))
         .map(str::to_string)
 }
 
@@ -249,6 +255,12 @@ async fn run_tool(
         if repo.is_empty() {
             repo = default_repo.to_string();
         }
+        if Uuid::parse_str(&repo).ok() != Uuid::parse_str(default_repo).ok()
+            || Uuid::parse_str(&repo).is_err()
+        {
+            return Err("Tool repository differs from the session repository".into());
+        }
+        repo = default_repo.to_string();
         args.insert("repositoryId".into(), json!(repo));
     }
 
@@ -478,6 +490,28 @@ pub async fn handle_chat(config: &Config, req: &ChatRequest) -> ChatResponse {
         .session_id
         .clone()
         .unwrap_or_else(|| Uuid::new_v4().to_string());
+    let repository_id = Uuid::parse_str(&req.context.repository_id)
+        .expect("validated repository UUID")
+        .to_string();
+    let _lease = match crate::sessions::bind_chat(&session_id, &repository_id) {
+        Ok(lease) => lease,
+        Err(error) => {
+            let error = match error {
+                crate::sessions::ChatBindingError::Conflict => "__SESSION_CONFLICT__:Session belongs to another repository; start a new session".into(),
+                crate::sessions::ChatBindingError::Legacy => "__SESSION_CONFLICT__:Legacy session repository is unknown; start a new session".into(),
+                crate::sessions::ChatBindingError::Storage(error) => error,
+            };
+            return ChatResponse {
+                session_id,
+                reply: String::new(),
+                tools_used: Vec::new(),
+                error: Some(error),
+            };
+        }
+    };
+    let mut resolved_request = req.clone();
+    resolved_request.context.repository_id = repository_id;
+    let req = &resolved_request;
     let mut selected_config = config.clone();
     if config.use_llm {
         let default = crate::sessions::ModelSelection {
@@ -598,7 +632,7 @@ mod tests {
             session_id: Some(String::new()),
             message: "hej".into(),
             context: ChatContext {
-                repository_id: "repo".into(),
+                repository_id: "12345678-1234-1234-1234-123456789abc".into(),
                 repository_name: None,
                 model_id: None,
                 model_title: None,
@@ -630,6 +664,11 @@ mod tests {
             structured: None,
         };
         assert_eq!(resolve_repo_from_result("repo", &text).as_deref(), Some(id));
+        let ambiguous = McpTextResult {
+            text: String::new(),
+            structured: Some(json!([{"name":"Repo","uuid":id}, {"name":"repo","uuid":id}])),
+        };
+        assert_eq!(resolve_repo_from_result("repo", &ambiguous), None);
         assert!(is_repo_id(id));
         assert!(!is_repo_id("Repo"));
     }
