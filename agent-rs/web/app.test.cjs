@@ -2157,6 +2157,41 @@ test("a stale history page cannot unblock or overwrite a newer selection", async
   assert.equal(elements["view-history"].disabled, false);
 });
 
+test("a late history response body is discarded after a repository change", async () => {
+  let releaseBody, notifyRead;
+  const reading = new Promise(resolve => { notifyRead = resolve; });
+  let calls = 0;
+  const { elements } = setup(async () => {
+    calls++;
+    if (calls === 1) return jsonResponse(historyPage("session", 0, 16, `${historyGeneration}:16`));
+    let delivered = false;
+    return {
+      ok: true, status: 200,
+      body: { getReader: () => ({
+        async read() {
+          if (delivered) return { done: true };
+          delivered = true;
+          notifyRead();
+          return new Promise(resolve => { releaseBody = resolve; });
+        },
+        releaseLock() {},
+      }) },
+    };
+  });
+  elements.repository.emit("input");
+  elements["history-id"].value = "session";
+  await elements["view-history"].emit("click");
+  const loading = elements["more-history"].emit("click");
+  await reading;
+  elements.repository.value = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
+  elements.repository.emit("input");
+  releaseBody({ done: false, value: new TextEncoder().encode(JSON.stringify(historyPage("session", 16, 1, null))) });
+  await loading;
+  assert.equal(elements.history.children.length, 0);
+  assert.equal(elements["history-status"].textContent, "");
+  assert.equal(elements["more-history"].disabled, true);
+});
+
 test("starting a new chat clears previously displayed history without sending it", async () => {
   const calls = [];
   const { elements } = setup(async (url, options) => {
