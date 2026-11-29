@@ -6,6 +6,7 @@ mod grounded;
 mod mcp;
 mod ollama;
 mod paths;
+mod projects;
 mod provider;
 mod session_disk;
 mod sessions;
@@ -31,6 +32,7 @@ use tower_http::cors::CorsLayer;
 #[derive(Clone)]
 struct AppState {
     config: config::Config,
+    project_data: Option<std::path::PathBuf>,
 }
 
 fn auth_ok(header: Option<&str>, token: &str) -> bool {
@@ -196,11 +198,23 @@ async fn chat_handler(
 }
 
 fn router(config: config::Config) -> Router {
-    let state = Arc::new(AppState { config });
+    router_with_project_data(config, paths::user_directories().data)
+}
+
+fn router_with_project_data(
+    config: config::Config,
+    project_data: Option<std::path::PathBuf>,
+) -> Router {
+    let state = Arc::new(AppState {
+        config,
+        project_data,
+    });
     Router::new()
         .route("/health", get(health))
         .route("/v1/providers", get(providers_handler))
         .route("/v1/chat", post(chat_handler))
+        .route("/v1/projects", post(projects::create))
+        .route("/v1/projects/{id}", get(projects::get))
         .layer(DefaultBodyLimit::max(32 * 1024))
         .layer(CorsLayer::permissive())
         .with_state(state)

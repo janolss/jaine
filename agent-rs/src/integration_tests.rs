@@ -191,6 +191,403 @@ fn test_config(url: &str, mcp_timeout_ms: u64, use_llm: bool, max_tool_rounds: u
     }
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn project_api_child() {
+    let Some(data) = std::env::var_os("JAINE_PROJECT_API_CHILD_DATA") else {
+        return;
+    };
+    use std::io::Write;
+    let config = test_config("http://127.0.0.1:1", 5000, false, 1);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    println!("PROJECT_URL=http://{}", listener.local_addr().unwrap());
+    std::io::stdout().flush().unwrap();
+    axum::serve(
+        listener,
+        crate::router_with_project_data(config, Some(data.into())),
+    )
+    .await
+    .unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn project_api_survives_process_restart() {
+    use std::io::{BufRead, BufReader};
+    use std::path::PathBuf;
+    use std::process::{Child, Command, Stdio};
+
+    struct Server(Child);
+    impl Drop for Server {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join(format!("project-api-restart-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&root).unwrap();
+    let start = || {
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "integration_tests::project_api_child",
+                "--nocapture",
+            ])
+            .env("JAINE_PROJECT_API_CHILD_DATA", root.join("Data"))
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let output = child.stdout.take().unwrap();
+        let mut reader = BufReader::new(output);
+        let mut line = String::new();
+        let url = loop {
+            line.clear();
+            assert_ne!(
+                reader.read_line(&mut line).unwrap(),
+                0,
+                "server did not start"
+            );
+            if let Some((_, url)) = line.split_once("PROJECT_URL=") {
+                break url.trim().to_owned();
+            }
+        };
+        (Server(child), url)
+    };
+    let client = reqwest::Client::new();
+    let (server, url) = start();
+    let created = client
+        .post(format!("{url}/v1/projects"))
+        .bearer_auth("test-token")
+        .json(&json!({"name":"Synthetic restart", "description":"isolated"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let project: Value = created.json().await.unwrap();
+    drop(server);
+    let (server, url) = start();
+    let response = client
+        .get(format!(
+            "{url}/v1/projects/{}",
+            project["id"].as_str().unwrap()
+        ))
+        .bearer_auth("test-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.json::<Value>().await.unwrap(), project);
+    drop(server);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn project_api_serializes_parallel_creates_and_gets() {
+    use std::{collections::HashSet, path::PathBuf, time::Duration};
+    use tokio::sync::Barrier;
+    use uuid::Uuid;
+
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join(format!("project-parallel-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&root).unwrap();
+    let config = test_config("http://127.0.0.1:1", 5000, false, 1);
+    let agent = serve(crate::router_with_project_data(
+        config,
+        Some(root.join("Data")),
+    ))
+    .await;
+    let url = format!("{}/v1/projects", agent.url);
+    let client = reqwest::Client::new();
+    let barrier = Arc::new(Barrier::new(32));
+    let mut tasks = Vec::new();
+    for i in 0..32 {
+        let client = client.clone();
+        let barrier = barrier.clone();
+        let url = url.clone();
+        tasks.push(tokio::spawn(async move {
+            barrier.wait().await;
+            if i < 16 {
+                let name = format!("Synthetic {i}");
+                let response = client
+                    .post(&url)
+                    .bearer_auth("test-token")
+                    .json(&json!({"name":name}))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::CREATED);
+                let project: Value = response.json().await.unwrap();
+                assert_eq!(project["definition"]["name"], name);
+                Some((project["id"].as_str().unwrap().to_string(), name))
+            } else {
+                let response = client
+                    .get(format!("{url}/{}", Uuid::new_v4()))
+                    .bearer_auth("test-token")
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::NOT_FOUND);
+                None
+            }
+        }));
+    }
+    let mut ids = HashSet::new();
+    for task in tasks {
+        if let Some((id, name)) = tokio::time::timeout(Duration::from_secs(30), task)
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            assert!(ids.insert(id.clone()));
+            let response = client
+                .get(format!("{url}/{id}"))
+                .bearer_auth("test-token")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                response.json::<Value>().await.unwrap()["definition"]["name"],
+                name
+            );
+        }
+    }
+    assert_eq!(ids.len(), 16);
+    drop(agent);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn projects_are_authenticated_persistent_isolated_and_fail_closed() {
+    use std::fs;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::path::PathBuf;
+    use uuid::Uuid;
+
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join(format!("project-api-{}", Uuid::new_v4()));
+    fs::create_dir_all(&root).unwrap();
+    let data = root.join("Data");
+    let config = test_config("http://127.0.0.1:1", 5000, false, 1);
+    let agent = serve(crate::router_with_project_data(
+        config.clone(),
+        Some(data.clone()),
+    ))
+    .await;
+    let client = reqwest::Client::new();
+    let projects = format!("{}/v1/projects", agent.url);
+    for token in [None, Some("wrong")] {
+        let mut request = client.post(&projects).json(&json!({"name":"unauthorized"}));
+        if let Some(token) = token {
+            request = request.bearer_auth(token);
+        }
+        let response = request.send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    }
+    let response = client
+        .get(format!("{projects}/{}", Uuid::new_v4()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    assert!(!data.exists());
+    for invalid in [
+        json!({"name": ""}),
+        json!({"name": "a", "path": "../outside"}),
+        json!({"name": "a".repeat(257)}),
+    ] {
+        assert_eq!(
+            client
+                .post(&projects)
+                .bearer_auth("test-token")
+                .json(&invalid)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    assert!(!data.exists());
+
+    let mut ids = Vec::new();
+    for name in ["../../outside", "Second project"] {
+        let response = client
+            .post(&projects)
+            .bearer_auth("test-token")
+            .json(&json!({"name": name, "description": "synthetic"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let project: Value = response.json().await.unwrap();
+        assert_eq!(project["definition"]["name"], name);
+        ids.push(project["id"].as_str().unwrap().to_string());
+    }
+    assert_ne!(ids[0], ids[1]);
+    let escaped = "\u{0001}".repeat(3000);
+    let response = client
+        .post(&projects)
+        .bearer_auth("test-token")
+        .json(&json!({"name":"Escaped", "description":escaped}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let escaped_id = response.json::<Value>().await.unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let response = client
+        .get(format!("{projects}/{escaped_id}"))
+        .bearer_auth("test-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        response.json::<Value>().await.unwrap()["definition"]["description"],
+        escaped
+    );
+    assert!(!root.join("outside").exists());
+    assert_eq!(
+        fs::metadata(data.join("projects"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+    let path = data.join("projects").join(format!("{}.json", ids[0]));
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    drop(agent);
+    let agent = serve(crate::router_with_project_data(config, Some(data.clone()))).await;
+    let projects = format!("{}/v1/projects", agent.url);
+    let get = |id: String| {
+        client
+            .get(format!("{projects}/{id}"))
+            .bearer_auth("test-token")
+    };
+    for (id, name) in ids.iter().zip(["../../outside", "Second project"]) {
+        let response = get(id.clone()).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.json::<Value>().await.unwrap()["definition"]["name"],
+            name
+        );
+    }
+    assert_eq!(
+        get(Uuid::new_v4().to_string())
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    for id in [
+        "..%2Foutside".to_string(),
+        ids[0].to_uppercase(),
+        "not-a-uuid".into(),
+    ] {
+        assert_eq!(
+            get(id).send().await.unwrap().status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+
+    let original = fs::read(&path).unwrap();
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(data.join("projects/lock"))
+        .unwrap();
+    assert_eq!(
+        unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+        0
+    );
+    let request = get(ids[0].clone());
+    let waiting = tokio::spawn(async move { request.send().await.unwrap() });
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(!waiting.is_finished());
+    drop(lock);
+    let unlocked = tokio::time::timeout(std::time::Duration::from_secs(5), waiting)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(unlocked.status(), StatusCode::OK);
+    fs::write(&path, b"{corrupt").unwrap();
+    let corrupt = get(ids[0].clone()).send().await.unwrap();
+    assert_eq!(corrupt.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        corrupt.json::<Value>().await.unwrap()["error"],
+        "Project data is corrupt"
+    );
+    assert_eq!(
+        get(ids[1].clone()).send().await.unwrap().status(),
+        StatusCode::OK
+    );
+    assert_eq!(fs::read(&path).unwrap(), b"{corrupt");
+    let mut mismatched: Value = serde_json::from_slice(&original).unwrap();
+    mismatched["id"] = json!(ids[1]);
+    fs::write(&path, serde_json::to_vec(&mismatched).unwrap()).unwrap();
+    assert_eq!(
+        get(ids[0].clone()).send().await.unwrap().status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    fs::write(&path, vec![b'x'; 64 * 1024 + 1]).unwrap();
+    let oversized = get(ids[0].clone()).send().await.unwrap();
+    assert_eq!(oversized.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        oversized.json::<Value>().await.unwrap()["error"],
+        "Project data is corrupt"
+    );
+    fs::write(&path, &original).unwrap();
+    fs::hard_link(&path, root.join("extra-link")).unwrap();
+    assert_eq!(
+        get(ids[0].clone()).send().await.unwrap().status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    fs::remove_file(root.join("extra-link")).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(
+        get(ids[0].clone()).send().await.unwrap().status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    fs::remove_file(&path).unwrap();
+    symlink(root.join("outside"), &path).unwrap();
+    assert_eq!(
+        get(ids[0].clone()).send().await.unwrap().status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert!(!root.join("outside").exists());
+    fs::remove_file(&path).unwrap();
+    fs::rename(data.join("projects"), data.join("saved-projects")).unwrap();
+    fs::write(data.join("projects"), b"not a directory").unwrap();
+    assert_eq!(
+        client
+            .post(&projects)
+            .bearer_auth("test-token")
+            .json(&json!({"name":"fail"}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    drop(agent);
+    fs::remove_dir_all(root).unwrap();
+}
+
 #[tokio::test]
 async fn provider_overview_requires_auth_and_reports_model_presence() {
     let state = Arc::new(Mutex::new(MockState::default()));
