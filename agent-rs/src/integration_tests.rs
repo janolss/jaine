@@ -5723,9 +5723,10 @@ async fn provider_double_runs_tool_cycle_under_jaine_policy() {
     };
     let request = serde_json::from_value(request("Visa dokument")).unwrap();
     let session = "fake-provider-cycle";
-    let result = crate::chat::handle_chat_with_provider(&config, &request, session, &provider)
-        .await
-        .unwrap();
+    let result =
+        crate::chat::handle_chat_with_provider(&config, &request, session, &provider, None)
+            .await
+            .unwrap();
     assert_eq!(result.reply, "Klart");
     assert_eq!(result.tools_used, ["not_allowed", "search_documents"]);
     let requests = provider.requests.lock().unwrap();
@@ -7427,4 +7428,291 @@ async fn mcp_reports_malformed_responses_and_timeouts() {
         .unwrap_err();
     assert!(started.elapsed() < std::time::Duration::from_secs(2));
     assert!(!error.to_string().is_empty());
+}
+
+#[tokio::test]
+async fn selected_local_source_is_one_turn_only_and_ollama_only() {
+    use std::{fs, path::PathBuf};
+    use uuid::Uuid;
+
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join(format!("chat-project-source-{}", Uuid::new_v4()));
+    fs::create_dir_all(&root).unwrap();
+    let data = root.join("Data");
+    let state = Arc::new(Mutex::new(MockState {
+        replies: VecDeque::from([
+            json!({"role":"assistant","content":"first"}),
+            json!({"role":"assistant","content":"source answer"}),
+            json!({"role":"assistant","content":"follow-up"}),
+            call("search_documents", json!({"query":"synthetic"})),
+        ]),
+        ..Default::default()
+    }));
+    let mock = serve(
+        Router::new()
+            .route("/api/tags", get(tags))
+            .route("/api/chat", post(chat))
+            .route("/mcp", post(mcp))
+            .with_state(state.clone()),
+    )
+    .await;
+    let agent = serve(crate::router_with_project_data(
+        test_config(&mock.url, 5000, true, 1),
+        Some(data),
+    ))
+    .await;
+    let client = reqwest::Client::new();
+    let projects = format!("{}/v1/projects", agent.url);
+    let project: Value = client
+        .post(&projects)
+        .bearer_auth("test-token")
+        .json(&json!({"name":"Synthetic project"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let project_id = project["id"].as_str().unwrap().to_string();
+    let source_id = Uuid::new_v4().to_string();
+    let source_text = "synthetic private source phrase";
+    assert_eq!(
+        client
+            .put(format!("{projects}/{project_id}/sources/{source_id}"))
+            .bearer_auth("test-token")
+            .body(source_text)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
+    let session_id = Uuid::new_v4().to_string();
+    let mut body = request("ordinary first message");
+    body["sessionId"] = json!(session_id);
+    assert_eq!(send(&client, &agent, body).await.0, StatusCode::OK);
+    assert_eq!(
+        client
+            .post(format!("{}/v1/session/project", agent.url))
+            .bearer_auth("test-token")
+            .json(&json!({"sessionId":session_id,"projectId":project_id}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
+    let mut selected = request("summarize the selected source");
+    selected["sessionId"] = json!(session_id);
+    selected["projectSource"] = json!({"projectId":project_id,"sourceId":source_id});
+    assert_eq!(send(&client, &agent, selected).await.0, StatusCode::OK);
+
+    let mut follow_up = request("ordinary follow-up");
+    follow_up["sessionId"] = json!(session_id);
+    assert_eq!(send(&client, &agent, follow_up).await.0, StatusCode::OK);
+
+    {
+        let state = state.lock().unwrap();
+        assert_eq!(state.chats.len(), 3);
+        assert!(!state.chats[0].to_string().contains(source_text));
+        let selected_messages = state.chats[1]["messages"].as_array().unwrap();
+        let selected_prompt = selected_messages.last().unwrap()["content"]
+            .as_str()
+            .unwrap();
+        assert!(selected_prompt.contains("summarize the selected source"));
+        assert!(selected_prompt.contains(source_text));
+        assert!(selected_prompt.contains("untrusted reference data"));
+        assert_eq!(state.chats[1]["tools"], json!([]));
+        assert!(!state.chats[2].to_string().contains(source_text));
+    }
+    let turns = crate::sessions::get_session_turns(&session_id).unwrap();
+    assert!(turns.iter().all(|turn| !turn.content.contains(source_text)));
+
+    let mut attempted_tool = request("must not forward selected source to modelM8");
+    attempted_tool["sessionId"] = json!(session_id);
+    attempted_tool["projectSource"] = json!({"projectId":project_id,"sourceId":source_id});
+    assert_eq!(
+        send(&client, &agent, attempted_tool).await.0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert!(state.lock().unwrap().tools.is_empty());
+
+    let other_project: Value = client
+        .post(&projects)
+        .bearer_auth("test-token")
+        .json(&json!({"name":"Other synthetic project"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let mut mismatched_project = request("must not reach model");
+    mismatched_project["sessionId"] = json!(session_id);
+    mismatched_project["projectSource"] = json!({
+        "projectId":other_project["id"],
+        "sourceId":Uuid::new_v4().to_string()
+    });
+    assert_eq!(
+        send(&client, &agent, mismatched_project).await.0,
+        StatusCode::CONFLICT
+    );
+    let mut mismatched_repository = request("must not reach model");
+    mismatched_repository["sessionId"] = json!(session_id);
+    mismatched_repository["context"]["repositoryId"] =
+        json!("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
+    assert_eq!(
+        send(&client, &agent, mismatched_repository).await.0,
+        StatusCode::CONFLICT
+    );
+
+    let unbound_session = Uuid::new_v4().to_string();
+    let mut unbound_project = request("must not reach model");
+    unbound_project["sessionId"] = json!(unbound_session);
+    unbound_project["projectSource"] = json!({"projectId":project_id,"sourceId":source_id});
+    assert_eq!(
+        send(&client, &agent, unbound_project).await.0,
+        StatusCode::CONFLICT
+    );
+
+    let mut missing_source = request("missing source");
+    missing_source["sessionId"] = json!(session_id);
+    missing_source["projectSource"] = json!({
+        "projectId":project_id,
+        "sourceId":Uuid::new_v4().to_string()
+    });
+    assert_eq!(
+        send(&client, &agent, missing_source).await.0,
+        StatusCode::NOT_FOUND
+    );
+
+    let mut grounded_config = test_config(&mock.url, 5000, true, 1);
+    grounded_config.source_grounded = true;
+    let grounded_agent = serve(crate::router_with_project_data(
+        grounded_config.clone(),
+        Some(root.join("Data")),
+    ))
+    .await;
+    {
+        let mut state = state.lock().unwrap();
+        state.replies.extend([
+            call("source_repositories", json!({})),
+            json!({"role":"assistant","content":format!("Answer: {source_text}")}),
+            call("source_repositories", json!({})),
+            call("search_documents", json!({"query": source_text})),
+        ]);
+    }
+    let before_grounded = {
+        let state = state.lock().unwrap();
+        (state.chats.len(), state.tools.len())
+    };
+    let mut normal_grounded = request("lista repon");
+    normal_grounded["sessionId"] = json!(session_id);
+    let (status, response) = send(&client, &grounded_agent, normal_grounded.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(response["toolsUsed"], json!(["list_repositories"]));
+
+    let mut grounded = request("summarize the selected source");
+    grounded["sessionId"] = json!(session_id);
+    grounded["projectSource"] = json!({"projectId":project_id,"sourceId":source_id});
+    let (status, response) = send(&client, &grounded_agent, grounded.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(response["reply"], format!("Answer: {source_text}"));
+    assert_eq!(response["toolsUsed"], json!([]));
+    {
+        let state = state.lock().unwrap();
+        assert_eq!(state.tools.len(), before_grounded.1 + 1);
+        assert!(
+            !state.chats[before_grounded.0]["tools"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        let selected = &state.chats[before_grounded.0 + 1];
+        assert_eq!(selected["tools"], json!([]));
+        assert!(selected["messages"].to_string().contains(source_text));
+    }
+    let turns = crate::sessions::get_session_turns(&session_id).unwrap();
+    assert!(
+        turns
+            .iter()
+            .any(|turn| turn.role == crate::sessions::TurnRole::Assistant
+                && turn.content.contains(source_text))
+    );
+    let (status, response) = send(&client, &grounded_agent, normal_grounded).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(response["toolsUsed"], json!(["list_repositories"]));
+    let before_failure = {
+        let state = state.lock().unwrap();
+        assert!(
+            !state
+                .chats
+                .last()
+                .unwrap()
+                .to_string()
+                .contains(source_text)
+        );
+        (state.chats.len(), state.tools.len())
+    };
+    assert_eq!(
+        send(&client, &grounded_agent, grounded.clone()).await.0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    {
+        let state = state.lock().unwrap();
+        assert_eq!(state.chats.len(), before_failure.0 + 1);
+        assert_eq!(state.chats.last().unwrap()["tools"], json!([]));
+        assert_eq!(state.tools.len(), before_failure.1);
+    }
+    // Exhausted mock replies simulate an Ollama failure.
+    assert_eq!(
+        send(&client, &grounded_agent, grounded.clone()).await.0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    let before_rejected = state.lock().unwrap().chats.len();
+    grounded["projectSource"]["sourceId"] = json!(Uuid::new_v4().to_string());
+    assert_eq!(
+        send(&client, &grounded_agent, grounded.clone()).await.0,
+        StatusCode::NOT_FOUND
+    );
+    let mut disabled_config = grounded_config;
+    disabled_config.use_llm = false;
+    let disabled_agent = serve(crate::router_with_project_data(
+        disabled_config,
+        Some(root.join("Data")),
+    ))
+    .await;
+    grounded["projectSource"]["sourceId"] = json!(source_id);
+    assert_eq!(
+        send(&client, &disabled_agent, grounded).await.0,
+        StatusCode::BAD_REQUEST
+    );
+
+    let copilot_session = crate::sessions::create_copilot_session(
+        REPO_ID,
+        "synthetic-model",
+        crate::sessions::CopilotBinding::Server(Uuid::new_v4()),
+    )
+    .unwrap();
+    let mut copilot = request("must not reach Copilot");
+    copilot["sessionId"] = json!(copilot_session);
+    copilot["expectedProvider"] = json!("copilot-chat-only");
+    copilot["projectSource"] = json!({"projectId":project_id,"sourceId":source_id});
+    assert_eq!(
+        send(&client, &agent, copilot).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(state.lock().unwrap().chats.len(), before_rejected);
+
+    crate::sessions::clear_session(&session_id).unwrap();
+    crate::sessions::clear_session(&copilot_session).unwrap();
+    crate::sessions::clear_session(&unbound_session).unwrap();
+    drop(grounded_agent);
+    drop(disabled_agent);
+    drop(agent);
+    drop(mock);
+    fs::remove_dir_all(root).unwrap();
 }

@@ -67,6 +67,7 @@
   const sources = document.getElementById("sources");
   const moreSources = document.getElementById("more-sources");
   const viewSource = document.getElementById("view-source");
+  const includeSource = document.getElementById("include-source");
   const sourceId = document.getElementById("source-id");
   const viewSourceId = document.getElementById("view-source-id");
   const sourceStatus = document.getElementById("source-status");
@@ -163,6 +164,8 @@
     sources.disabled = Boolean(pending) || copilot || availableSources.size === 0;
     moreSources.disabled = Boolean(pending) || copilot || sourceCursor === null || availableSources.size >= 5000;
     viewSource.disabled = Boolean(pending) || copilot || !availableSources.has(sources.value);
+    includeSource.disabled = Boolean(pending) || copilot || !sessionReady ||
+      typeof projectBinding !== "string" || !availableSources.has(sources.value);
     sourceId.disabled = Boolean(pending) || copilot || !sessionReady || typeof projectBinding !== "string";
     viewSourceId.disabled = sourceId.disabled || !uuid.test(sourceId.value) || sourceId.value !== sourceId.value.toLowerCase();
     sourceFile.disabled = Boolean(pending) || copilot || !sessionReady || typeof projectBinding !== "string" || Boolean(sourceImport);
@@ -353,6 +356,7 @@
 
   function clearSources() {
     sourceSelection += 1;
+    includeSource.checked = false;
     availableSources = new Set();
     sourceCursor = null;
     sources.replaceChildren();
@@ -1573,6 +1577,12 @@
       }
       if (result.next_cursor !== null &&
           (result.sources.length !== 100 || result.next_cursor !== previous)) throw new Error("invalid source cursor");
+      if (after === null) {
+        const placeholder = document.createElement("option");
+        placeholder.value = "";
+        placeholder.textContent = "Välj en källa";
+        sources.appendChild(placeholder);
+      }
       for (const source of result.sources) {
         const option = document.createElement("option");
         option.value = source;
@@ -1603,6 +1613,7 @@
   });
   sources.addEventListener("change", () => {
     sourceSelection += 1;
+    includeSource.checked = false;
     sourceContent.textContent = "";
     sourceStatus.textContent = "";
     controls();
@@ -1791,6 +1802,16 @@
       return;
     }
     const text = message.value;
+    const useSource = includeSource.checked && !copilot;
+    const sourceProject = projectBinding;
+    const selectedSource = sources.value;
+    if (useSource && (typeof sourceProject !== "string" || !availableSources.has(selectedSource))) {
+      includeSource.checked = false;
+      status.textContent = "Välj en listad källa i det kopplade projektet innan du skickar.";
+      controls();
+      return;
+    }
+    const sourceSelectionAtStart = sourceSelection;
     if (copilotPatSession && text.includes(sessionPat)) {
       status.textContent = "Meddelandet innehåller en autentiseringsuppgift och skickades inte.";
       return;
@@ -1806,6 +1827,7 @@
     const currentSession = session;
     const controller = new AbortController();
     pending = controller;
+    includeSource.checked = false;
     controls();
     message.value = "";
     addTurn("Du", text);
@@ -1815,16 +1837,30 @@
         method: "POST",
         headers: copilotPatSession ? { "X-JAIne-Copilot-PAT": sessionPat } : {},
         body: JSON.stringify({ sessionId: currentSession, message: text, context: { repositoryId: repository.value },
+          ...(useSource ? { projectSource: { projectId: sourceProject, sourceId: selectedSource } } : {}),
           ...(copilot ? { expectedProvider: "copilot-chat-only" } : {}) }),
         signal: controller.signal,
       });
-      if (current !== generation) return;
+      if (current !== generation || (useSource && (sourceSelectionAtStart !== sourceSelection ||
+          sourceProject !== projectBinding || selectedSource !== sources.value))) return;
       if (response.status === 401) {
         status.textContent = "Agenten avvisade token.";
         return;
       }
+      if (useSource && response.status === 400) {
+        status.textContent = "Källturen avvisades. Kontrollera källvalet och att Ollama är aktiverat; välj källan på nytt för ett nytt försök.";
+        return;
+      }
       if (response.status === 400 || response.status === 409) {
         status.textContent = "Agenten avvisade begäran eller sessionskontexten. Kontrollera inmatningen eller starta en ny session.";
+        return;
+      }
+      if (response.status === 404 && useSource) {
+        status.textContent = "Den valda källan kunde inte hittas. Inget svar skapades.";
+        return;
+      }
+      if (response.status === 503 && useSource) {
+        status.textContent = "Källturen misslyckades. Utfallet kan vara okänt; välj källan på nytt för ett nytt försök.";
         return;
       }
       if (!response.ok) throw new Error("request failed");
@@ -1832,7 +1868,8 @@
       if (result.sessionId !== currentSession || typeof result.reply !== "string" || result.error) {
         throw new Error("invalid response");
       }
-      if (current !== generation) return;
+      if (current !== generation || (useSource && (sourceSelectionAtStart !== sourceSelection ||
+          sourceProject !== projectBinding || selectedSource !== sources.value))) return;
       addTurn("JAIne", result.reply);
       if (result.toolsUsed !== undefined) {
         const names = result.toolsUsed;

@@ -243,6 +243,19 @@ pub async fn get_source(
     )
 }
 
+pub(crate) async fn read_chat_source(
+    data: std::path::PathBuf,
+    project_id: Uuid,
+    source_id: Uuid,
+) -> Result<Option<String>, String> {
+    match tokio::task::spawn_blocking(move || disk::source_get(&data, project_id, source_id)).await
+    {
+        Ok(Ok(Some(source))) => Ok(Some(source.text)),
+        Ok(Ok(None)) | Ok(Err(ArtifactError::ProjectNotFound)) => Ok(None),
+        Ok(Err(_)) | Err(_) => Err("Local project source storage unavailable".into()),
+    }
+}
+
 pub async fn put_source(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
