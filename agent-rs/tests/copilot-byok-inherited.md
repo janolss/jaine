@@ -24,6 +24,36 @@ textchattvägen direkt, inte webb- eller HTTP-API:t.
 Ordinarie CI kör inte denna ignorerade CLI-fixture. Dess separat filtrerade
 prov av paketerad modelM8 påverkar inte denna fixture.
 
+## Verifierat interfolierat syntetiskt runnerprov
+
+[GitHub Actions-run 46278155116](https://github.com/janolss/jaine/actions/runs/46278155116)
+passerade på en separat GitHub-hostad macOS ARM64-VM. Runnerjobbet byggde och
+körde exakt fixture-head `9878eed909269b3d736c1ed6e1b6c6646b9f975f`, inte
+den senare dokumentationscommiten. Runner-head var
+`aab111be15422a94694284f7954f392c4f46f215`; enda ändringen från den tidigare
+granskade runnern `21cae049c905c54a860345c935505d397540347d` var fixturpinnen.
+
+- CLI-arkiv och binär hashverifierades. Lokal syntetisk BYOK användes utan
+  PAT eller annan autentisering; preflight och fixture ärvde samma testsandbox.
+- Före CLI-start lyckades tillåten filläsning/-skrivning och loopbacktrafik
+  till `127.0.0.1:38765`. Otillåten filläsning och -skrivning nekades.
+  Anslutning till `127.0.0.1:38766`, `127.0.0.2:38765` och `192.0.2.1:443`
+  gav var och en `EPERM`.
+- Exakt den ignorerade fixturen passerade: `1 passed`, `0 failed` på
+  33,69 sekunder. Den körde fyra interfolierade syntetiska turer, A1, B1,
+  A2, B2, i två sessioner. Modellservern kontrollerade egen historik med
+  rätt roller och ordning, frånvaro av övriga turmarkörer och repository-ID
+  samt inga verktyg; sparad historik kontrollerades också.
+- Fixturen kontrollerade observerade processgrupper och tomt state samt
+  städade sessioner och sin unika katalog. Runnerns saneringssteg lyckades
+  och rapporterade borttagning av käll-, bygg-, CLI- och testfiler. Det
+  bevisar inte säker radering eller avslut av processer som lämnat grupperna.
+
+Preflight bevisar endast de testade operationerna och destinationerna, inte
+generell fil- eller nätverksisolering. Begränsningarna för sandbox, processer
+och städning nedan gäller även detta prov. Det bevisar inte riktig Copilot-
+autentisering, konto-/modellåtkomst, webb-API eller JAIne-ägd providerloop.
+
 ## Tidigare verifierat syntetiskt runnerprov
 
 [GitHub Actions-run 46273602785](https://github.com/janolss/jaine/actions/runs/46273602785)
