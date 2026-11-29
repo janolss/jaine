@@ -330,11 +330,13 @@
     pending = controller;
     copilotStatus.textContent = "Kontrollerar agentens lokala konfiguration …";
     controls();
+    const timer = setTimeout(() => controller.abort(), 20000);
     try {
       const response = await api("/v1/capabilities", { signal: controller.signal });
       if (!response.ok) throw new Error("unavailable");
       const result = await readJson(response, 16384);
-      if (current !== generation || controller.signal.aborted) return;
+      if (current !== generation) return;
+      if (controller.signal.aborted) throw new Error("aborted");
       const capability = result?.providers?.copilotChatOnly;
       if (result?.version !== 1 || capability?.experimental !== true ||
           capability.verification !== "not_checked" ||
@@ -349,6 +351,7 @@
       controller.abort();
       if (current === generation) copilotStatus.textContent = "Copilot-konfigurationen kunde inte kontrolleras; status är okänd.";
     } finally {
+      clearTimeout(timer);
       if (current === generation && pending === controller) {
         pending = null;
         controls();

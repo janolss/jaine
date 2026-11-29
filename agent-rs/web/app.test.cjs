@@ -324,6 +324,55 @@ test("missing, malformed and failed Copilot status stay unknown", async () => {
   }
 });
 
+test("Copilot status times out and releases controls even during response reading", async () => {
+  for (const phase of ["fetch", "body", "late-response"]) {
+    let timer;
+    let cleared = 0;
+    let signal;
+    let finish;
+    let calls = 0;
+    const result = () => jsonResponse({version: 1, providers: {copilotChatOnly: {
+      experimental: true, enabled: true, serverTokenConfigured: false, verification: "not_checked",
+    }}});
+    const {elements, context} = setup((_url, options) => {
+      calls++;
+      if (calls > 1) return Promise.resolve(result());
+      signal = options.signal;
+      const hanging = () => new Promise((resolve, reject) => {
+        finish = () => resolve(result());
+        if (phase !== "late-response") signal.addEventListener("abort", () => reject(new Error("aborted")));
+      });
+      if (phase !== "body") return hanging();
+      return Promise.resolve({
+        ok: true,
+        body: {getReader: () => ({read: hanging, releaseLock() {}})},
+      });
+    });
+    context.setTimeout = (callback, delay) => {
+      assert.equal(delay, 20000);
+      timer = callback;
+      return 123;
+    };
+    context.clearTimeout = id => { assert.equal(id, 123); cleared++; };
+    elements.token.emit("input");
+    const request = elements["load-copilot-status"].emit("click");
+    while (!finish) await new Promise(resolve => setImmediate(resolve));
+    assert.equal(elements["load-copilot-status"].disabled, true);
+    assert.equal(elements["send"].disabled, true);
+    timer();
+    assert.equal(signal.aborted, true);
+    if (phase === "late-response") finish();
+    await request;
+    assert.match(elements["copilot-status"].textContent, /status är okänd/);
+    assert.equal(elements["load-copilot-status"].disabled, false);
+    assert.equal(elements["send"].disabled, false);
+    assert.equal(cleared, 1);
+    await elements["load-copilot-status"].emit("click");
+    assert.match(elements["copilot-status"].textContent, /aktiverades/);
+    assert.equal(cleared, 2);
+  }
+});
+
 test("stale Copilot status cannot cross a token or repository change", async () => {
   for (const field of ["token", "repository"]) {
     let resolve;
@@ -343,6 +392,31 @@ test("stale Copilot status cannot cross a token or repository change", async () 
     assert.match(elements["copilot-status"].textContent, /inte kontrollerats/);
     assert.doesNotMatch(elements["copilot-status"].textContent, /aktiverades/);
   }
+});
+
+test("stale Copilot status cleanup does not unblock a newer request", async () => {
+  const replies = [];
+  const cleared = [];
+  let nextTimer = 0;
+  const {elements, context} = setup(() => new Promise(resolve => replies.push(resolve)));
+  context.setTimeout = () => ++nextTimer;
+  context.clearTimeout = id => cleared.push(id);
+  elements.token.emit("input");
+  const oldRequest = elements["load-copilot-status"].emit("click");
+  elements.token.value = "another-secret";
+  elements.token.emit("input");
+  const newRequest = elements["load-copilot-status"].emit("click");
+  replies[0](jsonResponse({version: 1}));
+  await oldRequest;
+  assert.equal(elements["load-copilot-status"].disabled, true);
+  assert.deepEqual(cleared, [1]);
+  replies[1](jsonResponse({version: 1, providers: {copilotChatOnly: {
+    experimental: true, enabled: false, serverTokenConfigured: null, verification: "not_checked",
+  }}}));
+  await newRequest;
+  assert.equal(elements["load-copilot-status"].disabled, false);
+  assert.match(elements["copilot-status"].textContent, /inte aktiverat/);
+  assert.deepEqual(cleared, [1, 2]);
 });
 
 test("Copilot status never sends PAT or changes the active PAT session", async () => {
