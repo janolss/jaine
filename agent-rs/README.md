@@ -233,6 +233,31 @@ användartur medan chatten pågår eller efter ett fel. Historiken innehåller i
 verktygsmeddelanden. Alla klienter med den delade agenttoken kan läsa den; detta
 ger inte fleranvändarisolering.
 
+Varje chattsession binds atomärt till `context.repositoryId` vid första giltiga
+chattförfrågan, även om efterföljande provideranrop misslyckas. Fältet måste nu
+vara ett UUID, inte ett reponamn; olika UUID-format normaliseras. Ett annat repo
+med samma sessions-ID avvisas med `409`, utan att använda tidigare turer eller
+källor; starta en ny session vid repobyte. Samtidiga förfrågningar kan inte binda
+samma ID till olika repon, och en pågående chatt hindrar att sessionen förfaller
+och återanvänds tills alla dess chattanrop har avslutats. En LLM-verktygsbegäran
+om ett annat repo avvisas också; repolistan är fortsatt tillgänglig. Detta är
+en avsiktlig kompatibilitetsändring för klienter som återanvänt ID vid repobyte
+eller skickat reponamn. Modellval före första chatten bevaras och binds vid chatten.
+
+Äldre sparade sessioner saknar en tillförlitlig repokoppling: även en sparad källa
+bevisar inte att tidigare turer tillhör samma repo. De får därför inte fortsätta
+chatta (`409`); använd ett nytt sessions-ID. De raderas inte av denna kontroll och
+kan fortfarande läsas via befintliga autentiserade sessions-API:er tills de förfaller.
+Nyare snapshots innehåller nya fält som äldre agenter inte kan läsa; säkerhetskopiera
+innan uppgradering och återställ inte ett äldre program mot det nya lagret.
+
+Bindningen förutsätter att repo-UUID:n identifierar samma repo i den konfigurerade
+modelM8/2c8-miljön under sessionens livstid. Serverbyte, återställning eller klon med
+återanvänt UUID kan inte upptäckas av agenten; använd nya sessioner då. Detta är
+ingen auktorisationsgräns: alla klienter med samma agenttoken kan läsa sessioner
+och välja godtyckliga repo-UUID:n. Använd separata agenter, tokens och lagring för
+separata användare.
+
 Sätt `JAINE_PERSIST_SESSIONS=true` i den valda `.env`-filen eller miljön och starta om
 agenten. Endast `true` eller `false` accepteras; standard är `false`. På Unix lagras
 sessioner i användardatakatalogens `sessions/sessions.json`, inte i installationen.
@@ -252,7 +277,7 @@ tyst återställning. Åtgärda orsaken eller flytta/radera lagret manuellt när
 stoppad; exportera inte innehållet till felsökningsloggar.
 
 Samma gränser gäller som tidigare: högst 16 turer och 6 000 UTF-16-enheter per tur,
-och sessioner går ut efter en timmes inaktivitet. Utgångna poster rensas vid nästa
+och sessioner går ut efter en timmes inaktivitet, dock inte medan en chatt pågår. Utgångna poster rensas vid nästa
 start eller sessionstillgång, inte av en bakgrundsprocess; medan agenten är stoppad
 kan de därför fortfarande finnas på disk. Ett avbrott kan lämna en privat tillfällig
 fil som städas vid nästa start. Tillvalet avstängt läser eller raderar inte äldre data.
@@ -514,7 +539,7 @@ utvecklingsrevisioner fungerar. Externa STDIO-kommandon och HTTP påverkas inte 
 
 `SOURCE_GROUNDED=true` är standard. Ollama väljer fråga och objekt, men faktasvaret byggs av agenten från modelM8-resultat och visar repo och objekt. Första versionen stöder roller, processbeskrivningar, modellistor, roller i en modell och repolistor. Vid saknat eller tvetydigt underlag ber agenten om förtydligande; verktygsfel rapporteras i stället för att ersättas med ett LLM-svar. Rollsökning och genomsökning av modeller kan vara ofullständiga. Om modelM8 inte anger sökningens omfattning visas den som okänd.
 
-Följdfrågor om ett verifierat objekt hämtar underlaget igen. Frågor om vad en tidigare roll gör i en process besvaras med rollens RACI-ansvar i den valda modellen. En enda matchande delträff kan väljas automatiskt; vid flera möjliga träffar efterfrågas UUID. Vid byte av repo återanvänds inte det tidigare objektet. För frågor om roller och processer krävs `USE_LLM=true`; med `USE_LLM=false` stöds bara enkla repolistor i källstyrt läge.
+Följdfrågor om ett verifierat objekt hämtar underlaget igen. Frågor om vad en tidigare roll gör i en process besvaras med rollens RACI-ansvar i den valda modellen. En enda matchande delträff kan väljas automatiskt; vid flera möjliga träffar efterfrågas UUID. Vid byte av repo krävs en ny session. För frågor om roller och processer krävs `USE_LLM=true`; med `USE_LLM=false` stöds bara enkla repolistor i källstyrt läge.
 
 En namngiven rolls förekomst i en namngiven processmodell jämförs med exakta rollnamn i modellens returnerade underlag. En utebliven träff bevisar inte att rollen saknas i andra versioner eller i data som inte returnerats.
 
@@ -551,7 +576,7 @@ Detta första stöd kräver `USE_LLM=true`, hanterar en modell åt gången och a
   inte. Anslutningsfel ger fortfarande HTTP 200 med status i svaret; fel token ger 401.
   Översikten gäller hela agentprocessen, inte en session. Copilot, modell-/providerbyte och
   streaming finns inte genom detta API.
-- `POST /v1/chat` (Bearer `AGENT_TOKEN`) → `{"sessionId","reply","toolsUsed","error"}`; 503 vid fel, 400 vid ogiltig request, 401 utan token
+- `POST /v1/chat` (Bearer `AGENT_TOKEN`) → `{"sessionId","reply","toolsUsed","error"}`; 409 vid repokonflikt eller äldre session med okänt repo, 503 vid fel, 400 vid ogiltig request, 401 utan token
 - `GET /v1/session/model?sessionId=...` (Bearer `AGENT_TOKEN`) läser en befintlig,
   ännu inte utgången sessions sparade val. HTTP 200 ger exempelvis
   `{"sessionId":"...","provider":"ollama","model":"modellnamn"}`. För en äldre session
@@ -599,8 +624,8 @@ Detta första stöd kräver `USE_LLM=true`, hanterar en modell åt gången och a
   Beständighet kräver `JAINE_PERSIST_SESSIONS`; äldre snapshots utan `project_id`
   läses som okopplade, medan äldre agentversioner inte kan läsa det nya fältet.
   Kopplingen är endast metadata: den ändrar inte chatthistorik eller verktygspolicy.
-  En session måste redan ha skapats i sessionslagret; ett regelbaserat chattsvar
-  utan lagrad sessionspost räcker inte. Gemensam token ger ingen fleranvändarisolering.
+  En session måste redan ha skapats i sessionslagret. Även en regelbaserad chatt
+  skapar numera en repobunden sessionspost. Gemensam token ger ingen fleranvändarisolering.
 - Med `USE_LLM=true` krävs Ollama och den konfigurerade modellen. `/health` visar tillgängliga modeller eller ett anslutningsfel.
 - Ogiltiga verktygsargument från Ollama ger ett tydligt fel i stället för att köras med tomma argument.
 - modelM8 anropas via `rmcp`. HTTP använder en separat MCP-anslutning per verktygsanrop; STDIO återanvänder en gemensam process. `MODELM8_TIMEOUT_MS` begränsar hela anropet.

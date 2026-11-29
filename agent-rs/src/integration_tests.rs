@@ -2710,6 +2710,147 @@ fn request(message: &str) -> Value {
     })
 }
 
+#[tokio::test]
+async fn repository_binding_protects_every_chat_mode() {
+    let other = "87654321-4321-4321-4321-cba987654321";
+    for (use_llm, grounded) in [(false, false), (false, true), (true, false), (true, true)] {
+        let state = Arc::new(Mutex::new(MockState {
+            replies: VecDeque::from([if grounded {
+                call("source_repositories", json!({}))
+            } else {
+                json!({"role":"assistant","content":"synthetic answer"})
+            }]),
+            ..Default::default()
+        }));
+        let mock = serve(
+            Router::new()
+                .route("/api/tags", get(tags))
+                .route("/api/chat", post(chat))
+                .route("/mcp", post(mcp))
+                .with_state(state.clone()),
+        )
+        .await;
+        let mut config = test_config(&mock.url, 5000, use_llm, 6);
+        config.source_grounded = grounded;
+        let agent = serve(crate::router(config)).await;
+        let client = reqwest::Client::new();
+        let id = format!("mode-binding-{use_llm}-{grounded}");
+        let mut first = request("lista repon");
+        first["sessionId"] = json!(id);
+        assert_eq!(send(&client, &agent, first.clone()).await.0, StatusCode::OK);
+        let before_turns = crate::sessions::read_session_turns(&id).unwrap();
+        let (before_tools, before_chats) = {
+            let s = state.lock().unwrap();
+            (s.tools.len(), s.chats.len())
+        };
+        first["context"]["repositoryId"] = json!(other);
+        let (status, body) = send(&client, &agent, first).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["reply"], "");
+        assert_eq!(body["toolsUsed"], json!([]));
+        assert_eq!(
+            crate::sessions::read_session_turns(&id).unwrap(),
+            before_turns
+        );
+        let s = state.lock().unwrap();
+        assert_eq!((s.tools.len(), s.chats.len()), (before_tools, before_chats));
+        drop(s);
+        crate::sessions::clear_session(&id).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn chat_rejects_names_and_normalizes_repository_uuids() {
+    let state = Arc::new(Mutex::new(MockState {
+        replies: VecDeque::from([
+            json!({"role":"assistant","content":"first"}),
+            json!({"role":"assistant","content":"second"}),
+        ]),
+        ..Default::default()
+    }));
+    let (_mock, agent) = setup(state.clone(), 6).await;
+    let client = reqwest::Client::new();
+    let mut req = request("first");
+    req["sessionId"] = json!("uuid-normalization");
+    req["context"]["repositoryId"] = json!("Test Repo");
+    assert_eq!(
+        send(&client, &agent, req.clone()).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    assert!(state.lock().unwrap().chats.is_empty());
+    req["context"]["repositoryId"] = json!(REPO_ID.to_uppercase());
+    assert_eq!(send(&client, &agent, req.clone()).await.0, StatusCode::OK);
+    req["context"]["repositoryId"] = json!(REPO_ID);
+    req["message"] = json!("second");
+    assert_eq!(send(&client, &agent, req).await.0, StatusCode::OK);
+    let state = state.lock().unwrap();
+    let messages = state.chats[1]["messages"].as_array().unwrap();
+    assert!(messages.iter().any(|message| message["content"] == "first"));
+    drop(state);
+    crate::sessions::clear_session("uuid-normalization").unwrap();
+}
+
+#[tokio::test]
+async fn concurrent_different_repositories_cannot_share_a_session() {
+    let state = Arc::new(Mutex::new(MockState {
+        replies: VecDeque::from([
+            call("search_documents", json!({"query":"synthetic"})),
+            json!({"role":"assistant","content":"synthetic result"}),
+        ]),
+        tool_delay_ms: 250,
+        ..Default::default()
+    }));
+    let (_mock, agent) = setup(state.clone(), 6).await;
+    let client = reqwest::Client::new();
+    let id = "parallel-binding-http";
+    let mut a = request("from A");
+    a["sessionId"] = json!(id);
+    let mut b = a.clone();
+    b["message"] = json!("from B");
+    b["context"]["repositoryId"] = json!("87654321-4321-4321-4321-cba987654321");
+    let (a, b) = tokio::join!(send(&client, &agent, a), send(&client, &agent, b));
+    assert!(
+        (a.0 == StatusCode::OK && b.0 == StatusCode::CONFLICT)
+            || (b.0 == StatusCode::OK && a.0 == StatusCode::CONFLICT)
+    );
+    let winner = if a.0 == StatusCode::OK {
+        "from A"
+    } else {
+        "from B"
+    };
+    let turns = crate::sessions::read_session_turns(id).unwrap().unwrap();
+    assert_eq!(turns.len(), 2);
+    assert_eq!(turns[0].content, winner);
+    assert_eq!(state.lock().unwrap().chats.len(), 2);
+    crate::sessions::clear_session(id).unwrap();
+}
+
+#[tokio::test]
+async fn llm_tool_cannot_import_a_different_repository() {
+    let state = Arc::new(Mutex::new(MockState {
+        replies: VecDeque::from([call(
+            "search_documents",
+            json!({
+                "repositoryId":"87654321-4321-4321-4321-cba987654321", "query":"secret"
+            }),
+        )]),
+        ..Default::default()
+    }));
+    let (_mock, agent) = setup(state.clone(), 6).await;
+    let mut req = request("synthetic");
+    req["sessionId"] = json!("tool-binding");
+    let (status, body) = send(&reqwest::Client::new(), &agent, req).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .contains("Tool repository differs")
+    );
+    assert!(state.lock().unwrap().tools.is_empty());
+    crate::sessions::clear_session("tool-binding").unwrap();
+}
+
 async fn send(client: &reqwest::Client, agent: &TestServer, body: Value) -> (StatusCode, Value) {
     let response = client
         .post(format!("{}/v1/chat", agent.url))
@@ -3207,6 +3348,18 @@ async fn selection_restart_child() {
             )
         );
         assert_eq!(std::fs::read(path).unwrap(), before);
+        let mut switched = source_request(session, "wrong repository after restart");
+        switched["context"]["repositoryId"] = json!("87654321-4321-4321-4321-cba987654321");
+        let (status, response) = send(&client, &agent, switched).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{response}");
+        let (status, response) = send(
+            &client,
+            &agent,
+            source_request("selection-restart-legacy", "legacy chat"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{response}");
+        assert!(response["error"].as_str().unwrap().contains("unknown"));
         assert_eq!(
             send(&client, &agent, source_request(session, "after restart"))
                 .await
@@ -3552,8 +3705,8 @@ async fn source_review_is_explicit_and_session_and_repo_scoped() {
     let mut switched = source_request("review-isolation-a", "Granska den");
     switched["context"]["repositoryId"] = json!("87654321-4321-4321-4321-cba987654321");
     let (status, result) = send(&client, &agent, switched).await;
-    assert_eq!(status, StatusCode::OK, "{result}");
-    assert!(result["reply"].as_str().unwrap().contains("Ange namnet"));
+    assert_eq!(status, StatusCode::CONFLICT, "{result}");
+    assert_eq!(result["reply"], "");
     let (_, result) = send(
         &client,
         &agent,
@@ -4732,7 +4885,7 @@ async fn source_mode_rejects_truncated_or_mismatched_results() {
 }
 
 #[tokio::test]
-async fn source_process_repo_switch_uses_current_context() {
+async fn source_process_repo_switch_requires_new_session() {
     const OTHER_REPO: &str = "87654321-4321-4321-4321-cba987654321";
     let state = Arc::new(Mutex::new(MockState {
         replies: VecDeque::from([
@@ -4769,28 +4922,19 @@ async fn source_process_repo_switch_uses_current_context() {
     second["context"]["repositoryId"] = json!(OTHER_REPO);
     second["context"]["repositoryName"] = json!("Andra repot");
     let (status, result) = send(&client, &agent, second).await;
-    assert_eq!(status, StatusCode::OK, "{result}");
-    let reply = result["reply"].as_str().unwrap();
-    assert!(
-        reply.contains("Andra repot") || reply.contains(OTHER_REPO),
-        "{reply}"
-    );
+    assert_eq!(status, StatusCode::CONFLICT, "{result}");
+    assert_eq!(result["reply"], "");
     let state = state.lock().unwrap();
     let calls: Vec<_> = state
         .tools
         .iter()
         .filter(|t| t["name"] == "find_models" || t["name"] == "describe_process")
         .collect();
-    assert_eq!(calls.len(), 4);
+    assert_eq!(calls.len(), 2);
     assert!(
         calls[..2]
             .iter()
             .all(|t| t["arguments"]["repositoryId"] == REPO_ID)
-    );
-    assert!(
-        calls[2..]
-            .iter()
-            .all(|t| t["arguments"]["repositoryId"] == OTHER_REPO)
     );
     drop(state);
     crate::sessions::clear_session("source-switch").unwrap();
@@ -4847,13 +4991,8 @@ async fn source_followup_refetches_and_cannot_reuse_source_after_repo_switch() {
     let mut switched = source_request("source-followup", "Berätta mer om den");
     switched["context"]["repositoryId"] = json!(OTHER_REPO);
     let (status, result) = send(&client, &agent, switched).await;
-    assert_eq!(status, StatusCode::OK, "{result}");
-    assert!(
-        !result["reply"]
-            .as_str()
-            .unwrap()
-            .contains("Ärendet registreras.")
-    );
+    assert_eq!(status, StatusCode::CONFLICT, "{result}");
+    assert_eq!(result["reply"], "");
     let state = state.lock().unwrap();
     let calls: Vec<_> = state
         .tools
@@ -5002,8 +5141,8 @@ async fn source_person_reference_requires_a_role_in_current_repo() {
     let mut followup = source_request(session, "Vad har hen för uppgifter i ledningens genomgång?");
     followup["context"]["repositoryId"] = json!("87654321-4321-4321-4321-cba987654321");
     let (status, result) = send(&client, &agent, followup).await;
-    assert_eq!(status, StatusCode::OK, "{result}");
-    assert!(result["reply"].as_str().unwrap().contains("Vilken roll"));
+    assert_eq!(status, StatusCode::CONFLICT, "{result}");
+    assert_eq!(result["reply"], "");
     assert!(result["toolsUsed"].as_array().unwrap().is_empty());
     assert!(
         state

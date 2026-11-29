@@ -18,10 +18,13 @@ import urllib.error
 import urllib.request
 
 
+REPOSITORY = "11111111-1111-4111-8111-111111111111"
+
+
 class MockBackend(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path.split("?", 1)[0] == "/api/v1/repositories":
-            payload = [{"uuid": "test-repo", "name": "Test Repo"}]
+            payload = [{"uuid": REPOSITORY, "name": "Test Repo"}]
         elif self.path == "/api/tags":
             payload = {"models": []}
         else:
@@ -156,9 +159,10 @@ def verify(distribution):
                     raise RuntimeError("Bundled modelM8 is not connected")
                 reply = request_json(base + "/v1/chat", {
                     "message": "lista repon",
-                    "context": {"repositoryId": "test-repo"},
+                    "context": {"repositoryId": REPOSITORY},
                 })
-                if "Test Repo" not in reply.get("reply", "") or reply.get("toolsUsed") != ["list_repositories"]:
+                if ("Test Repo ({}) ← context".format(REPOSITORY) not in reply.get("reply", "")
+                        or reply.get("toolsUsed") != ["list_repositories"]):
                     raise RuntimeError("Unexpected chat response: {}".format(reply))
                 process.send_signal(signal.SIGTERM)
                 if process.wait(timeout=10) != 0:
