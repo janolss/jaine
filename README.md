@@ -124,6 +124,22 @@ fleranvändarisolering: alla med token kan läsa källor i andra projekt.
 Funktionen och storleksgränserna är endast testade syntetiskt; ingen verklig
 2c8, agentlagring eller LLM används i testerna.
 
+**Importera källa** läser endast en vanlig lokal fil, högst 1 MiB, med strikt
+UTF-8-avkodning; användaren måste bekräfta innehållsbyteantal och projekt före
+överföringen. Pluginet skickar oförändrade byte med agentens autentiserade,
+immutabla `PUT /v1/projects/{id}/sources/{source_id}`-API. Försöket får ett
+slumpmässigt UUID och behåller exakt samma UUID och text vid **Återuppta
+import**; en möjlig konflikt ger 409 och kan inte skriva över befintligt
+innehåll. Återuppta kräver en ny bekräftelse och varnar att deduplicering är
+säker endast mot samma agent och lagring. Samma adress och token räcker inte
+för att verifiera identiteten. Efter okänt utfall (till exempel nätverksfel
+eller serverfel) bör lagringen verifieras innan återupptagning. **Överge
+försök** raderar inte en källa som redan sparats; ett nytt försök kan därför
+skapa en dubblett. Försökets text och UUID finns bara i panelens minne:
+kontextbyte behåller försöket men blockerar överföring till ny kontext, medan
+stängning av panelen förlorar retry-informationen. Importen påverkar inte
+modell-/2c8-innehåll och gör ingen automatisk överföring.
+
 Med **Skapa projekt** kan användaren uttryckligen ange ett namn och skapa ett lokalt JAIne-projekt via autentiserad `POST /v1/projects`. Det skapas ingen session, projektkoppling, 2c8-ändring eller policy. Före första POST och varje retry kontrolleras autentiserat `GET /v1/capabilities`; endast ett giltigt versions-1-svar som uttryckligen annonserar `projectCreation.idempotencyKey: true` tillåter POST. Äldre agenter, ogiltiga svar och misslyckade kontroller avvisas utan POST. Efter okänt utfall (inklusive nätverksfel, serverfel eller ogiltigt svar) behålls samma namn och slumpmässiga `Idempotency-Key` i panelen; **Återuppta projekt** skickar samma försök igen, aldrig ett nytt namn. En definitiv avvisning visas separat, men löser inte ett tidigare okänt utfall. **Överge försök** kräver uttrycklig bekräftelse och varnar för dubbletter vid ett nytt försök. En begäran som redan skickats kan slutföras efter repo- eller workspacebyte, men svaret visas inte i den nya kontexten; återuppta där för att bekräfta utfallet. Inget skickas automatiskt.
 
 **Viktig begränsning:** Kapabilitetskontrollen och POST är separata anrop; säkerheten kräver att båda når en kompatibel agent och samma intakta projektlagring. Samma adress och token bevisar inte samma lagring efter omstart, proxybyte eller återställning; återuppta inte om detta är osäkert. Ändrad agentadress eller token blockerar återupptag tills konfigurationen återställts. Nyckeln finns endast i den öppna panelens minne och går förlorad när panelen stängs eller programmet startas om. Vid okänt utfall ska panelen därför hållas öppen och försöket återupptas; efter stängning måste användaren kontrollera projektlistan manuellt innan ett nytt försök. Namn är inte unika och en lista kan inte alltid bevisa vilket försök som lyckades. Funktionen är endast testad syntetiskt; verklig installation i Modeling Tool är inte verifierad.

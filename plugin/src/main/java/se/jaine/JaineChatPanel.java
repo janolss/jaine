@@ -3,6 +3,7 @@ package se.jaine;
 import java.awt.BorderLayout;
 import java.awt.FlowLayout;
 import java.awt.Font;
+import java.nio.file.Path;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -41,6 +42,8 @@ public final class JaineChatPanel extends JPanel {
   private final JButton chooseProject = new JButton("Välj projekt");
   private final JButton browseArtifacts = new JButton("Artefakter");
   private final JButton browseSources = new JButton("Källor");
+  private final JButton importSource = new JButton("Importera källa");
+  private final JButton abandonSourceImport = new JButton("Överge import");
   private final JButton browseHistory = new JButton("Sessionshistorik");
   private final JButton createProject = new JButton("Skapa projekt");
   private final JButton abandonProject = new JButton("Överge försök");
@@ -51,6 +54,7 @@ public final class JaineChatPanel extends JPanel {
   private final ProjectCreationDialog projectCreationDialog;
   private final ArtifactDialog artifactDialog;
   private final SourceDialog sourceDialog;
+  private final SourceImportDialog sourceImportDialog;
   private final java.util.function.Predicate<JPanel> abandonConfirmation;
   private final MTRepositoryStateListener repositoryListener;
   private volatile boolean repositoryClosing;
@@ -63,6 +67,8 @@ public final class JaineChatPanel extends JPanel {
   private String sessionId;
   private AgentClient.ProjectCreation pendingCreation;
   private boolean pendingUncertain;
+  private PendingSourceImport pendingSourceImport;
+  private boolean pendingSourceImportUnknown;
   interface HistoryDialog {
     default Object choosePage(JPanel panel, String message, Object[] options) { return ManualSession.INSTANCE; }
     String choose(JPanel panel, String current);
@@ -239,6 +245,7 @@ public final class JaineChatPanel extends JPanel {
 
   private boolean artifactDialogOpen;
   private boolean sourceDialogOpen;
+  private boolean sourceImportDialogOpen;
 
   JaineChatPanel(MTStore store, ModelChooser modelChooser, ProjectChooser projectChooser,
       ProjectCreationDialog projectCreationDialog, java.util.function.Predicate<JPanel> abandonConfirmation,
@@ -301,6 +308,100 @@ public final class JaineChatPanel extends JPanel {
   JaineChatPanel(MTStore store, ModelChooser modelChooser, ProjectChooser projectChooser,
       ProjectCreationDialog projectCreationDialog, java.util.function.Predicate<JPanel> abandonConfirmation,
       ArtifactDialog artifactDialog, SourceDialog sourceDialog) {
+    this(store, modelChooser, projectChooser, projectCreationDialog, abandonConfirmation,
+        artifactDialog, sourceDialog, defaultSourceImportDialog());
+  }
+
+  interface SourceImportDialog {
+    Path chooseFile(JPanel panel, String projectId);
+    boolean confirmImport(JPanel panel, String fileName, int byteLength, String projectId);
+    boolean confirmRetry(JPanel panel, String sourceId, int byteLength, boolean outcomeUnknown);
+    boolean confirmAbandon(JPanel panel, String sourceId);
+    void close();
+  }
+
+  private static SourceImportDialog defaultSourceImportDialog() {
+    return new SourceImportDialog() {
+      private JDialog dialog;
+      private JOptionPane pane;
+      private javax.swing.JFileChooser chooser;
+
+      public Path chooseFile(JPanel panel, String projectId) {
+        class ManagedChooser extends javax.swing.JFileChooser {
+          JDialog createDialogFor(JPanel parent) { return super.createDialog(parent); }
+        }
+        ManagedChooser managed = new ManagedChooser();
+        chooser = managed;
+        chooser.setMultiSelectionEnabled(false);
+        chooser.setFileSelectionMode(javax.swing.JFileChooser.FILES_ONLY);
+        chooser.setDialogTitle("Välj lokal UTF-8-källfil");
+        boolean[] approved = {false};
+        chooser.addActionListener(event -> approved[0] =
+            javax.swing.JFileChooser.APPROVE_SELECTION.equals(event.getActionCommand()));
+        dialog = managed.createDialogFor(panel);
+        dialog.setTitle("Importera källfil till projekt " + projectId);
+        try {
+          dialog.setVisible(true);
+          if (!approved[0] || chooser.getSelectedFile() == null) return null;
+          return chooser.getSelectedFile().toPath();
+        } finally {
+          close();
+        }
+      }
+
+      public boolean confirmImport(JPanel panel, String fileName, int byteLength, String projectId) {
+        return confirm(panel, "Importera innehållet i " + fileName + " (" + byteLength + " UTF-8-byte) "
+            + "som en ny, beständig källa till projekt " + projectId + "?\n"
+            + "Endast textinnehållet skickas. Ingen 2c8- eller modellskrivning görs.\n"
+            + "Utfallet sparas bara i panelens minne; stäng inte panelen vid okänt utfall.",
+            "Bekräfta källimport");
+      }
+
+      public boolean confirmRetry(JPanel panel, String sourceId, int byteLength, boolean outcomeUnknown) {
+        return confirm(panel, (outcomeUnknown ? "Föregående PUT kan redan ha sparat källan. " : "")
+            + "Återuppta med samma source-UUID och exakt samma innehåll (" + byteLength
+            + " UTF-8-byte)? Det kan säkert dedupliceras endast om agenten använder samma lagring.\n"
+            + "Samma adress och token bevisar inte samma agent eller lagring. Fortsätt bara om du vet "
+            + "att lagringen är densamma. UUID: " + sourceId,
+            "Återuppta källimport");
+      }
+
+      public boolean confirmAbandon(JPanel panel, String sourceId) {
+        return confirm(panel, "Överge det lokala importförsöket " + sourceId + "?\n"
+            + "Källan kan redan vara sparad. Övergivning raderar inget; en ny import kan skapa en dubblett.",
+            "Överge källimport");
+      }
+
+      private boolean confirm(JPanel panel, String message, String title) {
+        pane = new JOptionPane(message, JOptionPane.WARNING_MESSAGE, JOptionPane.YES_NO_OPTION);
+        JOptionPane currentPane = pane;
+        dialog = pane.createDialog(panel, title);
+        try {
+          dialog.setVisible(true);
+          return Integer.valueOf(JOptionPane.YES_OPTION).equals(currentPane.getValue());
+        } finally {
+          close();
+        }
+      }
+
+      public void close() {
+        if (chooser != null) {
+          chooser.setSelectedFile(null);
+          chooser = null;
+        }
+        if (pane != null) {
+          pane.setInputValue(JOptionPane.UNINITIALIZED_VALUE);
+          pane.setMessage(null);
+          pane = null;
+        }
+        if (dialog != null) { dialog.dispose(); dialog = null; }
+      }
+    };
+  }
+
+  JaineChatPanel(MTStore store, ModelChooser modelChooser, ProjectChooser projectChooser,
+      ProjectCreationDialog projectCreationDialog, java.util.function.Predicate<JPanel> abandonConfirmation,
+      ArtifactDialog artifactDialog, SourceDialog sourceDialog, SourceImportDialog sourceImportDialog) {
     super(new BorderLayout(8, 8));
     this.store = java.util.Objects.requireNonNull(store, "MTStore saknas");
     this.modelChooser = java.util.Objects.requireNonNull(modelChooser);
@@ -309,6 +410,7 @@ public final class JaineChatPanel extends JPanel {
     this.abandonConfirmation = java.util.Objects.requireNonNull(abandonConfirmation);
     this.artifactDialog = java.util.Objects.requireNonNull(artifactDialog);
     this.sourceDialog = java.util.Objects.requireNonNull(sourceDialog);
+    this.sourceImportDialog = java.util.Objects.requireNonNull(sourceImportDialog);
     repositoryListener = new MTRepositoryStateListener() {
       @Override
       public void repositoryOpened(MTRepositoryHeader repository, MTWorkspaceHeader workspace) {
@@ -361,6 +463,8 @@ public final class JaineChatPanel extends JPanel {
     buttons.add(chooseProject);
     buttons.add(browseArtifacts);
     buttons.add(browseSources);
+    buttons.add(importSource);
+    buttons.add(abandonSourceImport);
     buttons.add(browseHistory);
     buttons.add(createProject);
     buttons.add(abandonProject);
@@ -378,6 +482,8 @@ public final class JaineChatPanel extends JPanel {
     chooseProject.addActionListener(e -> chooseProject());
     browseArtifacts.addActionListener(e -> browseArtifacts());
     browseSources.addActionListener(e -> browseSources());
+    importSource.addActionListener(e -> importSource());
+    abandonSourceImport.addActionListener(e -> abandonSourceImport());
     browseHistory.addActionListener(e -> browseHistory());
     createProject.addActionListener(e -> createProject());
     abandonProject.addActionListener(e -> abandonProject());
@@ -419,6 +525,10 @@ public final class JaineChatPanel extends JPanel {
   private record ProjectUpdate(ProjectRead current, int postStatus, boolean postOk) {}
   private record ArtifactContext(long generation, String sessionId, String repo, long projectVersion,
       AgentClient.AgentTarget target, String projectId) {}
+  private record SourceImportContext(long generation, String sessionId, String repo, long projectVersion,
+      AgentClient.AgentTarget target, String projectId) {}
+  private record PendingSourceImport(String repo, AgentClient.SourceImportAttempt attempt) {}
+  private record SourceImportOutcome(AgentClient.Source source, Exception error, boolean putAttempted) {}
   private enum NextArtifactPage {
     INSTANCE;
     @Override public String toString() { return "Visa fler artefakter…"; }
@@ -862,6 +972,251 @@ public final class JaineChatPanel extends JPanel {
     });
   }
 
+  private boolean sameSourceImportContext(SourceImportContext context) {
+    return sameSession(context.generation(), context.sessionId(), context.repo())
+        && projectGeneration.get() == context.projectVersion() && context.target().isCurrent();
+  }
+
+  private boolean sourceImportEpochCurrent(SourceImportContext context) {
+    return !disposed && contextGeneration.get() == context.generation()
+        && projectGeneration.get() == context.projectVersion() && context.target().isCurrent();
+  }
+
+  private <T> void sourceImportRead(SourceImportContext context, java.util.concurrent.Callable<T> operation,
+      java.util.function.Consumer<T> success) {
+    CompletableFuture.supplyAsync(() -> {
+      try { return operation.call(); }
+      catch (Exception ex) { throw new java.util.concurrent.CompletionException(ex); }
+    }).whenComplete((value, error) -> SwingUtilities.invokeLater(() -> {
+      if (disposed) return;
+      if (!sameSourceImportContext(context)) { finishOperation(); return; }
+      if (error != null) {
+        Throwable cause = error.getCause();
+        int status = cause instanceof AgentClient.ApiException api ? api.status() : 0;
+        appendSystem("Kunde inte verifiera projektkopplingen inför källimport" + apiStatus(status)
+            + ". Ingen import skickades.");
+        finishOperation(); return;
+      }
+      success.accept(value);
+    }));
+  }
+
+  private void importSource() {
+    applyPendingContextChange();
+    if (pendingSourceImport != null) { retrySourceImport(); return; }
+    if (!busy.compareAndSet(false, true)) return;
+    RepositoryContext repo = currentRepository();
+    String sid = sessionId;
+    if (sid == null || repo == null || !repo.id().equals(sessionRepositoryId)) {
+      appendSystem("En aktiv session i det kopplade projektets repo krävs för att importera en källa.");
+      busy.set(false); return;
+    }
+    long version = projectGeneration.incrementAndGet();
+    SourceImportContext context = new SourceImportContext(contextGeneration.get(), sid, repo.id(), version,
+        AgentClient.AgentTarget.current(), null);
+    setBusyUi(true);
+    sourceImportRead(context, () -> client.artifactProject(context.target(), sid), project -> {
+      if (project == null) {
+        appendSystem("Sessionen saknar projektkoppling; ingen källimport skickades.");
+        finishOperation(); return;
+      }
+      chooseSourceFile(new SourceImportContext(context.generation(), sid, repo.id(), version,
+          context.target(), project));
+    });
+  }
+
+  private void chooseSourceFile(SourceImportContext context) {
+    Path file = withSourceImportDialog(context,
+        () -> sourceImportDialog.chooseFile(this, context.projectId()));
+    if (!sameSourceImportContext(context) || file == null) { finishOperation(); return; }
+    CompletableFuture.supplyAsync(() -> {
+      try { return AgentClient.readLocalSource(file); }
+      catch (Exception ex) { throw new java.util.concurrent.CompletionException(ex); }
+    }).whenComplete((text, error) -> SwingUtilities.invokeLater(() -> {
+      if (disposed) return;
+      if (!sameSourceImportContext(context)) { finishOperation(); return; }
+      if (error != null) {
+        Throwable cause = error.getCause();
+        if (cause instanceof AgentClient.SourceFileException) appendSystem(cause.getMessage());
+        else appendSystem("Den valda källfilen kunde inte läsas.");
+        finishOperation(); return;
+      }
+      int byteLength = text.getBytes(java.nio.charset.StandardCharsets.UTF_8).length;
+      Path fileName = file.getFileName();
+      String shownName = fileName == null ? "vald fil" : fileName.toString();
+      boolean confirmed = Boolean.TRUE.equals(withSourceImportDialog(context, () ->
+          sourceImportDialog.confirmImport(this, shownName, byteLength, context.projectId())));
+      if (!confirmed || !sameSourceImportContext(context)) { finishOperation(); return; }
+      try {
+        AgentClient.SourceImportAttempt attempt =
+            AgentClient.SourceImportAttempt.create(context.target(), context.projectId(), text);
+        pendingSourceImport = new PendingSourceImport(context.repo(), attempt);
+        pendingSourceImportUnknown = false;
+        refreshSourceImportControls();
+        sendSourceImport(context, attempt);
+      } catch (IllegalArgumentException ex) {
+        appendSystem("Källfilen överskrider gränsen eller är ogiltig. Inget skickades.");
+        finishOperation();
+      }
+    }));
+  }
+
+  private void retrySourceImport() {
+    PendingSourceImport pending = pendingSourceImport;
+    if (pending == null || !busy.compareAndSet(false, true)) return;
+    RepositoryContext repo = currentRepository();
+    String sid = sessionId;
+    AgentClient.AgentTarget target = AgentClient.AgentTarget.current();
+    if (repo == null || sid == null || !repo.id().equals(sessionRepositoryId)
+        || !repo.id().equals(pending.repo())) {
+      appendSystem("Importförsöket behålls. Återuppta endast i samma repo och med en session kopplad till samma projekt.");
+      busy.set(false); return;
+    }
+    if (!target.equals(pending.attempt().target())) {
+      appendSystem("Agentadress eller token har ändrats. Ingen PUT skickades; återställ ursprunglig konfiguration "
+          + "innan du återupptar. Samma adress och token bevisar inte samma lagring.");
+      busy.set(false); return;
+    }
+    long version = projectGeneration.incrementAndGet();
+    SourceImportContext context = new SourceImportContext(contextGeneration.get(), sid, repo.id(), version,
+        target, pending.attempt().projectId());
+    setBusyUi(true);
+    sourceImportRead(context, () -> client.artifactProject(target, sid), project -> {
+      if (!pending.attempt().projectId().equals(project)) {
+        appendSystem("Aktuell session är inte kopplad till importens ursprungliga projekt. Försöket behålls; "
+            + "ingen PUT skickades.");
+        finishOperation(); return;
+      }
+      int bytes = pending.attempt().text().getBytes(java.nio.charset.StandardCharsets.UTF_8).length;
+      boolean confirmed = Boolean.TRUE.equals(withSourceImportDialog(context,
+          () -> sourceImportDialog.confirmRetry(this, pending.attempt().sourceId(), bytes,
+              pendingSourceImportUnknown)));
+      if (!confirmed || !sameSourceImportContext(context) || pendingSourceImport != pending) {
+        finishOperation(); return;
+      }
+      sendSourceImport(context, pending.attempt());
+    });
+  }
+
+  private void sendSourceImport(SourceImportContext context, AgentClient.SourceImportAttempt attempt) {
+    CompletableFuture.supplyAsync(() -> {
+      try {
+        String linked = client.artifactProject(context.target(), context.sessionId());
+        if (!context.projectId().equals(linked))
+          return new SourceImportOutcome(null, new AgentClient.SourceImportPreflightException(), false);
+      } catch (Exception ex) {
+        return new SourceImportOutcome(null, ex, false);
+      }
+      try {
+        AgentClient.Source source = client.putSource(attempt, () -> sourceImportEpochCurrent(context));
+        return new SourceImportOutcome(source, null, true);
+      } catch (AgentClient.SourceImportPreflightException ex) {
+        return new SourceImportOutcome(null, ex, false);
+      } catch (Exception ex) {
+        return new SourceImportOutcome(null, ex, true);
+      }
+    }).whenComplete((outcome, error) -> SwingUtilities.invokeLater(() -> {
+      if (disposed) return;
+      SourceImportOutcome result = error == null && outcome != null
+          ? outcome : new SourceImportOutcome(null, new java.io.IOException(), true);
+      if (!sameSourceImportContext(context)) {
+        if (result.putAttempted()) pendingSourceImportUnknown = true;
+        refreshSourceImportControls();
+        finishOperation();
+        return;
+      }
+      if (result.error() != null) {
+        if (result.putAttempted()) pendingSourceImportUnknown = true;
+        if (result.error() instanceof AgentClient.SourceImportPreflightException) {
+          appendSystem("Projektkoppling, agent eller kontext ändrades före PUT. Ingen överföring gjordes; "
+              + "samma försök behålls.");
+        } else {
+          int status = result.error() instanceof AgentClient.ApiException api ? api.status() : 0;
+          if (status == 409) {
+            appendSystem("Käll-UUID:n krockade med annat innehåll (HTTP 409). Försöket behålls; skapa inte ett nytt ID.");
+          } else {
+            appendSystem("Importens utfall är okänt" + apiStatus(status)
+                + ". Försöket behålls med samma UUID och exakt samma innehåll; återuppta endast om samma lagring "
+                + "är säkerställd.");
+          }
+        }
+        finishOperation(); return;
+      }
+      if (pendingSourceImport == null || pendingSourceImport.attempt() != attempt) {
+        finishOperation(); return;
+      }
+      pendingSourceImport = null;
+      pendingSourceImportUnknown = false;
+      refreshSourceImportControls();
+      appendSystem("Källa importerad till projekt " + attempt.projectId() + " med UUID "
+          + attempt.sourceId() + ". Ingen modell- eller 2c8-skrivning gjordes.");
+      finishOperation();
+    }));
+  }
+
+  private void abandonSourceImport() {
+    applyPendingContextChange();
+    PendingSourceImport pending = pendingSourceImport;
+    if (pending == null || !busy.compareAndSet(false, true)) return;
+    setBusyUi(true);
+    long generation = contextGeneration.get();
+    boolean confirmed = Boolean.TRUE.equals(withSourceImportAbandonDialog(generation,
+        () -> sourceImportDialog.confirmAbandon(this, pending.attempt().sourceId())));
+    if (confirmed && !disposed && generation == contextGeneration.get() && pendingSourceImport == pending) {
+      pendingSourceImport = null;
+      pendingSourceImportUnknown = false;
+      refreshSourceImportControls();
+      appendSystem("Lokalt importförsök övergivet. Ingen eventuell sparad källa raderas; ett nytt försök kan skapa en dubblett.");
+    }
+    finishOperation();
+  }
+
+  private <T> T withSourceImportDialog(SourceImportContext context, java.util.function.Supplier<T> action) {
+    sourceImportDialogOpen = true;
+    Timer guard = new Timer(100, e -> {
+      if (!sameSourceImportContext(context)) closeSourceImportDialog();
+    });
+    guard.start();
+    try {
+      if (!sameSourceImportContext(context)) return null;
+      T result = action.get();
+      return sourceImportDialogOpen && sameSourceImportContext(context) ? result : null;
+    } finally {
+      guard.stop();
+      closeSourceImportDialog();
+    }
+  }
+
+  private <T> T withSourceImportAbandonDialog(long generation, java.util.function.Supplier<T> action) {
+    sourceImportDialogOpen = true;
+    Timer guard = new Timer(100, e -> {
+      if (disposed || generation != contextGeneration.get()) closeSourceImportDialog();
+    });
+    guard.start();
+    try {
+      if (disposed || generation != contextGeneration.get()) return null;
+      T result = action.get();
+      return sourceImportDialogOpen && !disposed && generation == contextGeneration.get() ? result : null;
+    } finally {
+      guard.stop();
+      closeSourceImportDialog();
+    }
+  }
+
+  private void closeSourceImportDialog() {
+    if (sourceImportDialogOpen) {
+      sourceImportDialogOpen = false;
+      sourceImportDialog.close();
+    }
+  }
+
+  private void refreshSourceImportControls() {
+    importSource.setText(pendingSourceImport == null ? "Importera källa" : "Återuppta import");
+    boolean on = busy.get();
+    importSource.setEnabled(!on);
+    abandonSourceImport.setEnabled(!on && pendingSourceImport != null);
+  }
+
   private void chooseProject() {
     applyPendingContextChange();
     if (!busy.compareAndSet(false, true)) return;
@@ -1090,8 +1445,8 @@ public final class JaineChatPanel extends JPanel {
   }
 
   private void finishOperation() {
-    setBusyUi(false);
     busy.set(false);
+    setBusyUi(false);
   }
 
   private void refreshSessionModel(long generation, String sid, String repo) {
@@ -1261,6 +1616,7 @@ public final class JaineChatPanel extends JPanel {
     closeHistoryDialog();
     closeArtifactDialog();
     closeSourceDialog();
+    closeSourceImportDialog();
     sessionId = null;
     sessionRepositoryId = null;
     modelLabel.setText("Modell: ingen session");
@@ -1269,11 +1625,20 @@ public final class JaineChatPanel extends JPanel {
     input.setText("");
     refreshContextLabel();
     appendSystem("Repo eller workspace har ändrats. Ny session.");
+    if (pendingSourceImport != null) {
+      pendingSourceImportUnknown = true;
+      appendSystem("Importens utfall kan vara okänt. Försöket behålls med samma UUID och innehåll. Återuppta endast efter att "
+          + "ursprungligt repo, agent och lagring verifierats; adress och token räcker inte.");
+    }
   }
 
   public void dispose() {
     disposed = true;
-    Runnable closeDialogs = () -> { closeHistoryDialog(); closeArtifactDialog(); closeSourceDialog(); };
+    pendingSourceImport = null;
+    pendingSourceImportUnknown = false;
+    Runnable closeDialogs = () -> {
+      closeHistoryDialog(); closeArtifactDialog(); closeSourceDialog(); closeSourceImportDialog();
+    };
     if (SwingUtilities.isEventDispatchThread()) closeDialogs.run();
     else SwingUtilities.invokeLater(closeDialogs);
     store.removeRepositoryStateListener(repositoryListener);
@@ -1345,8 +1710,8 @@ public final class JaineChatPanel extends JPanel {
                         return;
                       }
                       applyPendingContextChange();
-                      setBusyUi(false);
                       busy.set(false);
+                      setBusyUi(false);
                       RepositoryContext current = currentRepository();
                       if (requestGeneration != contextGeneration.get() || current == null || !context.id().equals(current.id())) {
                         if (requestGeneration == contextGeneration.get()) {
@@ -1404,9 +1769,11 @@ public final class JaineChatPanel extends JPanel {
     chooseProject.setEnabled(!on);
     browseArtifacts.setEnabled(!on);
     browseSources.setEnabled(!on);
+    refreshSourceImportControls();
     browseHistory.setEnabled(!on);
     createProject.setEnabled(!on);
     abandonProject.setEnabled(!on && pendingCreation != null);
+    refreshSourceImportControls();
     status.setText(on ? "agent: väntar…" : status.getText());
   }
 
