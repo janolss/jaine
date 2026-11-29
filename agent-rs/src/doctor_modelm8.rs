@@ -1,4 +1,4 @@
-use std::{path::Path, process::Stdio, time::Duration};
+use std::{path::Path, process::Stdio, sync::Arc, time::Duration};
 
 use rmcp::{
     ServiceExt,
@@ -8,7 +8,9 @@ use rmcp::{
     },
     service::{Peer, QuitReason, ServiceError},
     transport::{
-        StreamableHttpClientTransport, streamable_http_client::StreamableHttpClientTransportConfig,
+        StreamableHttpClientTransport, async_rw::AsyncRwTransport,
+        common::client_side_sse::SseRetryPolicy,
+        streamable_http_client::StreamableHttpClientTransportConfig,
     },
 };
 use serde::Deserialize;
@@ -18,7 +20,17 @@ use crate::config::Config;
 
 const URI: &str = "modelm8://diagnostics/capabilities";
 const MAX_DECLARATION_BYTES: usize = 16 * 1024;
+const MAX_MCP_MESSAGE_BYTES: usize = 64 * 1024;
 const MAX_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Debug)]
+struct NoSseRetry;
+
+impl SseRetryPolicy for NoSseRetry {
+    fn retry(&self, _current_times: usize) -> Option<Duration> {
+        None
+    }
+}
 
 #[derive(Debug)]
 pub enum Error {
@@ -170,10 +182,13 @@ async fn http(url: &str) -> Result<String, Error> {
         .timeout(MAX_TIMEOUT + Duration::from_secs(1))
         .build()
         .map_err(|_| Error::Start)?;
-    let transport = StreamableHttpClientTransport::with_client(
-        http_client,
-        StreamableHttpClientTransportConfig::with_uri(url.to_owned()),
-    );
+    let mut transport_config = StreamableHttpClientTransportConfig::with_uri(url.to_owned())
+        .max_json_response_size(MAX_MCP_MESSAGE_BYTES)
+        .max_sse_event_size(MAX_MCP_MESSAGE_BYTES)
+        .max_error_response_size(4 * 1024)
+        .reinit_on_expired_session(false);
+    transport_config.retry_config = Arc::new(NoSseRetry);
+    let transport = StreamableHttpClientTransport::with_client(http_client, transport_config);
     let client = client_info()
         .serve(transport)
         .await
@@ -203,8 +218,10 @@ async fn stdio(command: &Path, timeout: Duration) -> Result<String, Error> {
     let stdout = child.stdout.take().ok_or(Error::Start)?;
     let stdin = child.stdin.take().ok_or(Error::Start)?;
     let operation = async {
+        let transport =
+            AsyncRwTransport::new_client(stdout, stdin).with_max_line_length(MAX_MCP_MESSAGE_BYTES);
         let client = client_info()
-            .serve((stdout, stdin))
+            .serve(transport)
             .await
             .map_err(|_| Error::Initialize)?;
         let result = read_declaration(client.peer()).await;

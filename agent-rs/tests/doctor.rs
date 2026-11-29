@@ -809,6 +809,7 @@ fn modelm8_stdio_probe_uses_placeholder_environment_and_no_tools() {
     let launcher = fixture.root.join("diagnostic-launcher");
     let requests = fixture.root.join("methods");
     let legacy = fixture.root.join("legacy");
+    let oversized = fixture.root.join("oversized");
     let content = serde_json::json!({
         "contents": [{
             "uri": "modelm8://diagnostics/capabilities",
@@ -836,6 +837,12 @@ while IFS= read -r line; do
         printf '{{"jsonrpc":"2.0","id":%s,"error":{{"code":-32002,"message":"synthetic-error-secret"}}}}\n' "$id"
         continue
       fi
+      if [ -f '{oversized}' ]; then
+        printf '{{"jsonrpc":"2.0","id":%s,"result":%s,"padding":"' "$id" '{content}'
+        head -c 70000 /dev/zero | tr '\000' x
+        printf '"}}\n'
+        continue
+      fi
       printf '{{"jsonrpc":"2.0","id":%s,"result":%s}}\n' "$id" '{content}' ;;
     *'"tools/call"'*) printf 'tools/call\n' >> '{requests}' ;;
   esac
@@ -843,6 +850,7 @@ done
 "#,
         requests = requests.display(),
         legacy = legacy.display(),
+        oversized = oversized.display(),
         content = content
     );
     fs::write(&launcher, script).unwrap();
@@ -869,14 +877,26 @@ done
         fs::read_to_string(&requests).unwrap(),
         "initialize\nresources/read\n"
     );
-    fs::write(legacy, "").unwrap();
+    fs::write(&legacy, "").unwrap();
     let old = fixture.run_args(&["doctor", "--modelm8"], &env);
     assert!(!old.status.success());
     assert!(text(&old).contains("older versions may not support it"));
     assert!(!text(&old).contains("synthetic-error-secret"));
     assert_eq!(
-        fs::read_to_string(requests).unwrap(),
+        fs::read_to_string(&requests).unwrap(),
         "initialize\nresources/read\ninitialize\nresources/read\n"
+    );
+    fs::remove_file(legacy).unwrap();
+    fs::write(oversized, "").unwrap();
+    let mut limited_env = env.to_vec();
+    limited_env.push(("MODELM8_TIMEOUT_MS", "500"));
+    let large = fixture.run_args(&["doctor", "--modelm8"], &limited_env);
+    assert!(!large.status.success(), "{}", text(&large));
+    assert!(text(&large).contains("timed out"), "{}", text(&large));
+    assert!(!text(&large).contains(&"x".repeat(100)));
+    assert_eq!(
+        fs::read_to_string(requests).unwrap(),
+        "initialize\nresources/read\ninitialize\nresources/read\ninitialize\nresources/read\n"
     );
 }
 
@@ -887,7 +907,7 @@ async fn modelm8_http_declaration_handles_legacy_invalid_errors_and_timeout() {
     use axum::{
         Json, Router,
         extract::State,
-        http::{HeaderMap, StatusCode},
+        http::{HeaderMap, StatusCode, header},
         response::IntoResponse,
         routing::post,
     };
@@ -911,6 +931,20 @@ async fn modelm8_http_declaration_handles_legacy_invalid_errors_and_timeout() {
         if method == "notifications/initialized" {
             return StatusCode::ACCEPTED.into_response();
         }
+        if method == "initialize" && mock.mode == "session-expired" {
+            return (
+                [(
+                    header::HeaderName::from_static("mcp-session-id"),
+                    "synthetic-session",
+                )],
+                Json(json!({"jsonrpc": "2.0", "id": body["id"], "result": {
+                    "protocolVersion": "2025-11-25",
+                    "capabilities": {"resources": {}},
+                    "serverInfo": {"name": "modelM8", "version": "2.0.2"}
+                }})),
+            )
+                .into_response();
+        }
         let result = match method.as_str() {
             "initialize" => json!({
                 "protocolVersion": "2025-11-25",
@@ -919,6 +953,9 @@ async fn modelm8_http_declaration_handles_legacy_invalid_errors_and_timeout() {
             }),
             "resources/read" => {
                 assert_eq!(body["params"]["uri"], "modelm8://diagnostics/capabilities");
+                if mock.mode == "session-expired" {
+                    return StatusCode::NOT_FOUND.into_response();
+                }
                 if mock.mode == "legacy" || mock.mode == "rpc-error" {
                     return Json(json!({
                         "jsonrpc": "2.0", "id": body["id"],
@@ -934,11 +971,31 @@ async fn modelm8_http_declaration_handles_legacy_invalid_errors_and_timeout() {
                 if mock.mode == "mismatch" {
                     declaration["server"]["version"] = json!("2.0.1");
                 }
-                json!({"contents": [{
+                let result = json!({"contents": [{
                     "uri": "modelm8://diagnostics/capabilities",
                     "mimeType": "application/json",
                     "text": declaration.to_string()
-                }]})
+                }]});
+                if matches!(mock.mode, "large-json" | "large-sse" | "small-padding") {
+                    let size = if mock.mode == "small-padding" {
+                        32_000
+                    } else {
+                        70_000
+                    };
+                    let response = json!({"jsonrpc": "2.0", "id": body["id"], "result": result,
+                        "padding": "x".repeat(size)})
+                    .to_string();
+                    if mock.mode == "large-sse" {
+                        return (
+                            [(header::CONTENT_TYPE, "text/event-stream")],
+                            format!("data: {response}\n\n"),
+                        )
+                            .into_response();
+                    }
+                    return ([(header::CONTENT_TYPE, "application/json")], response)
+                        .into_response();
+                }
+                result
             }
             _ => panic!("unexpected MCP method: {method}"),
         };
@@ -951,6 +1008,10 @@ async fn modelm8_http_declaration_handles_legacy_invalid_errors_and_timeout() {
         ("rpc-error", false, "resource request failed"),
         ("mismatch", false, "invalid or unsupported"),
         ("timeout", false, "timed out"),
+        ("small-padding", true, "reported version 2.0.2"),
+        ("large-json", false, "resource request failed"),
+        ("large-sse", false, ""),
+        ("session-expired", false, "resource request failed"),
     ] {
         let fixture = Fixture::new();
         let methods = Arc::new(Mutex::new(Vec::new()));
@@ -972,7 +1033,13 @@ async fn modelm8_http_declaration_handles_legacy_invalid_errors_and_timeout() {
             .env("MODELM8_URL", &url)
             .env(
                 "MODELM8_TIMEOUT_MS",
-                if mode == "timeout" { "100" } else { "5000" },
+                if mode == "timeout" {
+                    "100"
+                } else if mode == "large-sse" {
+                    "1000"
+                } else {
+                    "5000"
+                },
             )
             .output()
             .await
@@ -980,14 +1047,39 @@ async fn modelm8_http_declaration_handles_legacy_invalid_errors_and_timeout() {
         task.abort();
         assert_eq!(output.status.success(), succeeds, "{}", text(&output));
         assert!(text(&output).contains(expected), "{}", text(&output));
+        if mode == "large-sse" {
+            assert!(
+                text(&output).contains("resource request failed")
+                    || text(&output).contains("timed out"),
+                "{}",
+                text(&output)
+            );
+        }
         assert!(text(&output).contains("different instances"));
         assert!(!text(&output).contains("synthetic-error-secret"));
         assert!(!text(&output).contains("synthetic-agent-secret"));
         assert!(!text(&output).contains(&url));
+        assert!(!text(&output).contains(&"x".repeat(100)));
         let methods = methods.lock().unwrap();
         assert!(methods.iter().any(|method| method == "initialize"));
         assert!(methods.iter().any(|method| method == "resources/read"));
         assert!(!methods.iter().any(|method| method.starts_with("tools/")));
+        if mode == "session-expired" {
+            assert_eq!(
+                methods
+                    .iter()
+                    .filter(|method| *method == "initialize")
+                    .count(),
+                1
+            );
+            assert_eq!(
+                methods
+                    .iter()
+                    .filter(|method| *method == "resources/read")
+                    .count(),
+                1
+            );
+        }
     }
 }
 

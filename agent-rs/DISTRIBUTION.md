@@ -143,3 +143,5 @@ och platshållarnyckel; ingen konfigurerad hemlighet skickas vidare. Processen �
 inte sandboxad och launchern måste vara betrodd. En giltig deklaration bevisar
 varken identitet eller beteende och aktiverar inte 2c8-kontrollen. Se
 [diagnostik](README.md#diagnostik) för begränsningar och detaljer.
+Transporten begränsar enskilda STDIO-rader, HTTP-JSON-svar och SSE-händelser till
+64 KiB före JSON-tolkning, men inte den totala trafikvolymen eller processens resurser.

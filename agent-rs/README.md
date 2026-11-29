@@ -827,6 +827,15 @@ credentials skickas till HTTP-servern; servrar som kräver separat MCP-autentise
 kan därför inte kontrolleras. Kontrollens resultat låser inte upp JAIne:s spärrade
 2c8-diagnostik och visar inte att backend eller nyckel fungerar.
 
+Den använda rmcp-transporten begränsar före JSON-tolkning varje STDIO-rad, varje
+HTTP-JSON-svar och varje SSE-händelse till 64 KiB; HTTP-feltext som inte behandlas
+som JSON begränsas till 4 KiB. Därefter begränsar doctor själva deklarationstexten
+till 16 KiB. Stora men annars giltiga handshakes och svar kan därför avvisas.
+STDIO slänger för stora rader och kan sedan ge timeout; gränserna gäller per meddelande
+eller händelse, inte sammanlagd trafik eller processens minnesanvändning. Timeout
+begränsar kontrollens längd, men är inte en sandbox eller en total resurskvot.
+HTTP återinitierar inte en utgången session och återansluter inte SSE för denna kontroll.
+
 En äldre `.env` i en katalog med högre prioritet fortsätter att användas även om
 användarkonfigurationen finns. Se till att startens arbetskatalog är betrodd eftersom dess
 `.env` har högst filprioritet. Hantering av cache, loggar och
