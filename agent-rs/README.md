@@ -745,6 +745,10 @@ Detta första stöd kräver `USE_LLM=true`, hanterar en modell åt gången och a
   Dokumentationen kontrollerades 2026-11-29, inte SDK-körning. En PoC måste verifiera
   detta, autentisering, modellåtkomst, isolering och distribution innan integration; inga
   SDK-verktyg eller SDK-styrd loop accepteras som ersättning för JAIne.
+  Ett [separat offlineexperiment](experiments/copilot-sdk-offline-probe/README.md)
+  undersöker även ett möjligt verktygsfritt chat-läge med en lokal syntetisk
+  modell. Det läget är inte implementerat i agenten och har inte testats med
+  Copilot-inloggning eller Copilot-modeller.
 - `GET /health` → `{"ok": true, ...}`
 - `GET /v1/providers` kräver Bearer `AGENT_TOKEN` och returnerar `Cache-Control: no-store`.
   Svaret innehåller bara Ollama, exempelvis:
