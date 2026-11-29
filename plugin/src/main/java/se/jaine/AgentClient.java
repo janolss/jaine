@@ -13,9 +13,11 @@ import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.UUID;
 
 /** HTTP client for the JAIne agent. */
 public final class AgentClient {
@@ -27,6 +29,9 @@ public final class AgentClient {
   public record ChatResult(int httpStatus, String sessionId, String reply, List<String> toolsUsed, String error) {}
   public record Provider(boolean enabled, String status, List<String> models) {}
   public record ModelSelection(String provider, String model) {}
+  public record Project(String id, String name) {
+    @Override public String toString() { return "Projekt: " + name + " [" + id + "]"; }
+  }
 
   public static final class ApiException extends IOException {
     private final int status;
@@ -108,6 +113,50 @@ public final class AgentClient {
     if (provider instanceof String p && !p.isBlank() && model instanceof String m && !m.isBlank())
       return new ModelSelection(p, m);
     throw new IOException("Ogiltigt sessionssvar");
+  }
+
+  private static boolean canonicalUuid(Object value) {
+    if (!(value instanceof String id)) return false;
+    try { return UUID.fromString(id).toString().equals(id); }
+    catch (IllegalArgumentException ex) { return false; }
+  }
+
+  public List<Project> projects() throws IOException, InterruptedException {
+    Map<?, ?> response = modelRequest("/v1/projects", null);
+    if (!(response.get("projects") instanceof List<?> list)) throw new IOException("Ogiltigt projektsvar");
+    List<Project> projects = new ArrayList<>();
+    var ids = new HashSet<String>();
+    for (Object item : list) {
+      if (!(item instanceof Map<?, ?> project) || !canonicalUuid(project.get("id"))
+          || !(project.get("version") instanceof Integer version) || version != 1
+          || !(project.get("definition") instanceof Map<?, ?> definition)
+          || !(definition.get("name") instanceof String name) || name.isBlank())
+        throw new IOException("Ogiltigt projektsvar");
+      String id = (String) project.get("id");
+      if (!ids.add(id)) throw new IOException("Ogiltigt projektsvar");
+      projects.add(new Project(id, name));
+    }
+    return List.copyOf(projects);
+  }
+
+  public String readProject(String sessionId) throws IOException, InterruptedException {
+    if (sessionId == null || sessionId.isBlank()) throw new IllegalArgumentException("sessionId saknas");
+    return parseProject(modelRequest("/v1/session/project?sessionId="
+        + URLEncoder.encode(sessionId, StandardCharsets.UTF_8), null), sessionId);
+  }
+
+  public String bindProject(String sessionId, String projectId) throws IOException, InterruptedException {
+    if (sessionId == null || sessionId.isBlank() || !canonicalUuid(projectId))
+      throw new IllegalArgumentException("Session eller projekt saknas");
+    return parseProject(modelRequest("/v1/session/project", "{\"sessionId\":"
+        + jsonString(sessionId) + ",\"projectId\":" + jsonString(projectId) + "}"), sessionId);
+  }
+
+  private String parseProject(Map<?, ?> response, String sessionId) throws IOException {
+    Object id = response.get("projectId");
+    if (!sessionId.equals(response.get("sessionId")) || !response.containsKey("projectId")
+        || (id != null && !canonicalUuid(id))) throw new IOException("Ogiltigt sessionssvar");
+    return (String) id;
   }
 
   public ChatResult chat(String message, String sessionId, String repositoryId, String repositoryName)

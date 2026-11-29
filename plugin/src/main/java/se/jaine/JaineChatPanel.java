@@ -30,18 +30,22 @@ public final class JaineChatPanel extends JPanel {
   private final JLabel status = new JLabel("…");
   private final JLabel contextLabel = new JLabel();
   private final JLabel modelLabel = new JLabel("Modell: ingen session");
+  private final JLabel projectLabel = new JLabel("Projekt: ingen session");
   private final JTextArea history = new JTextArea();
   private final JTextField input = new JTextField();
   private final JButton send = new JButton("Skicka");
   private final JButton newSession = new JButton("Ny session");
   private final JButton chooseModel = new JButton("Välj modell");
+  private final JButton chooseProject = new JButton("Välj projekt");
   private final AtomicBoolean busy = new AtomicBoolean(false);
   private final MTStore store;
   private final ModelChooser modelChooser;
+  private final ProjectChooser projectChooser;
   private final MTRepositoryStateListener repositoryListener;
   private volatile boolean repositoryClosing;
   private final AtomicLong contextGeneration = new AtomicLong();
   private final AtomicLong modelGeneration = new AtomicLong();
+  private final AtomicLong projectGeneration = new AtomicLong();
   private boolean disposed;
   private String sessionRepositoryId;
   private String sessionId;
@@ -58,9 +62,21 @@ public final class JaineChatPanel extends JPanel {
   }
 
   JaineChatPanel(MTStore store, ModelChooser modelChooser) {
+    this(store, modelChooser, (panel, message, projects, initial) -> JOptionPane.showInputDialog(panel,
+        message, "JAIne-projekt",
+        JOptionPane.PLAIN_MESSAGE, null, projects, initial));
+  }
+
+  @FunctionalInterface
+  interface ProjectChooser {
+    Object choose(JPanel panel, String message, Object[] projects, Object initial);
+  }
+
+  JaineChatPanel(MTStore store, ModelChooser modelChooser, ProjectChooser projectChooser) {
     super(new BorderLayout(8, 8));
     this.store = java.util.Objects.requireNonNull(store, "MTStore saknas");
     this.modelChooser = java.util.Objects.requireNonNull(modelChooser);
+    this.projectChooser = java.util.Objects.requireNonNull(projectChooser);
     repositoryListener = new MTRepositoryStateListener() {
       @Override
       public void repositoryOpened(MTRepositoryHeader repository, MTWorkspaceHeader workspace) {
@@ -94,7 +110,10 @@ public final class JaineChatPanel extends JPanel {
     header.add(top, BorderLayout.NORTH);
     JPanel details = new JPanel(new BorderLayout());
     details.add(contextLabel, BorderLayout.NORTH);
-    details.add(modelLabel, BorderLayout.SOUTH);
+    JPanel selections = new JPanel(new java.awt.GridLayout(0, 1));
+    selections.add(modelLabel);
+    selections.add(projectLabel);
+    details.add(selections, BorderLayout.SOUTH);
     header.add(details, BorderLayout.SOUTH);
 
     history.setEditable(false);
@@ -107,6 +126,7 @@ public final class JaineChatPanel extends JPanel {
     JPanel buttons = new JPanel(new FlowLayout(FlowLayout.RIGHT, 4, 0));
     buttons.add(newSession);
     buttons.add(chooseModel);
+    buttons.add(chooseProject);
     buttons.add(send);
     bottom.add(buttons, BorderLayout.EAST);
 
@@ -117,11 +137,14 @@ public final class JaineChatPanel extends JPanel {
     send.addActionListener(e -> sendMessage());
     input.addActionListener(e -> sendMessage());
     chooseModel.addActionListener(e -> chooseModel());
+    chooseProject.addActionListener(e -> chooseProject());
     newSession.addActionListener(
         e -> {
           sessionId = null;
           modelGeneration.incrementAndGet();
+          projectGeneration.incrementAndGet();
           modelLabel.setText("Modell: ingen session");
+          projectLabel.setText("Projekt: ingen session");
           history.setText("");
           appendSystem("Ny session.");
         });
@@ -147,6 +170,133 @@ public final class JaineChatPanel extends JPanel {
   private record ModelRead(AgentClient.ModelSelection selection, boolean ok, int status) {}
   private record ModelOptions(ModelRead current, AgentClient.Provider provider, int errorStatus) {}
   private record ModelUpdate(ModelRead current, int postStatus, boolean postOk) {}
+  private record ProjectRead(String id, boolean ok, int status) {}
+  private record ProjectOptions(ProjectRead current, java.util.List<AgentClient.Project> projects, int status) {}
+  private record ProjectUpdate(ProjectRead current, int postStatus, boolean postOk) {}
+
+  private ProjectRead readProject(String sid) {
+    try {
+      return new ProjectRead(client.readProject(sid), true, 200);
+    } catch (AgentClient.ApiException ex) {
+      return new ProjectRead(null, false, ex.status());
+    } catch (Exception ex) {
+      return new ProjectRead(null, false, 0);
+    }
+  }
+
+  private void showProject(ProjectRead read) {
+    projectLabel.setText(!read.ok() ? "Projekt: okänt (kunde inte läsa sessionen)"
+        : read.id() == null ? "Projekt: ingen koppling" : "Projekt: " + read.id());
+  }
+
+  private void refreshSessionProject(long generation, String sid, String repo) {
+    long version = projectGeneration.incrementAndGet();
+    projectLabel.setText("Projekt: läser sessionen…");
+    CompletableFuture.supplyAsync(() -> readProject(sid)).whenComplete((read, error) ->
+        SwingUtilities.invokeLater(() -> {
+          if (!sameSession(generation, sid, repo) || projectGeneration.get() != version) return;
+          showProject(error == null && read != null ? read : new ProjectRead(null, false, 0));
+        }));
+  }
+
+  private void chooseProject() {
+    if (!busy.compareAndSet(false, true)) return;
+    RepositoryContext context = currentRepository();
+    String sid = sessionId;
+    long generation = contextGeneration.get();
+    if (sid == null || context == null || !context.id().equals(sessionRepositoryId)) {
+      appendSystem("Skicka först ett meddelande för att skapa en session innan du väljer projekt.");
+      busy.set(false);
+      return;
+    }
+    projectGeneration.incrementAndGet();
+    setBusyUi(true);
+    CompletableFuture.supplyAsync(() -> {
+      ProjectRead current = readProject(sid);
+      if (!current.ok()) return new ProjectOptions(current, null, current.status());
+      try {
+        return new ProjectOptions(current, client.projects(), 200);
+      } catch (AgentClient.ApiException ex) {
+        return new ProjectOptions(current, null, ex.status());
+      } catch (Exception ex) {
+        return new ProjectOptions(current, null, 0);
+      }
+    }).whenComplete((options, error) -> SwingUtilities.invokeLater(() -> {
+      if (disposed) return;
+      if (!sameSession(generation, sid, context.id())) { finishOperation(); return; }
+      if (error != null || options == null) {
+        showProject(new ProjectRead(null, false, 0));
+        appendSystem("Kunde inte läsa projektinformationen från agenten.");
+        finishOperation(); return;
+      }
+      showProject(options.current());
+      if (!options.current().ok()) {
+        appendSystem(options.status() == 404 ? "Sessionen finns inte längre. Starta en ny chatt."
+            : "Kunde inte läsa sessionens projekt" + apiStatus(options.status()) + ".");
+        finishOperation(); return;
+      }
+      if (options.projects() == null) {
+        appendSystem("Kunde inte lista lokala projekt" + apiStatus(options.status()) + ".");
+        finishOperation(); return;
+      }
+      if (options.projects().isEmpty()) {
+        appendSystem("Det finns inga lokala JAIne-projekt.");
+        finishOperation(); return;
+      }
+      AgentClient.Project initial = options.projects().stream()
+          .filter(p -> p.id().equals(options.current().id())).findFirst().orElse(options.projects().get(0));
+      Object chosen = projectChooser.choose(this,
+          "Lokala JAIne-projekt för den aktuella sessionen:\n"
+              + "Kopplingen är endast metadata och ändrar inte chatten, 2c8-repot eller behörigheter.",
+          options.projects().toArray(), initial);
+      if (!sameSession(generation, sid, context.id()) || chosen == null) {
+        finishOperation(); return;
+      }
+      if (!(chosen instanceof AgentClient.Project project) || !options.projects().contains(project)) {
+        finishOperation(); return;
+      }
+      if (options.current().id() != null) {
+        appendSystem(options.current().id().equals(project.id())
+            ? "Sessionen är redan kopplad till detta projekt."
+            : "Sessionen har redan en projektkoppling och kan inte kopplas om.");
+        finishOperation(); return;
+      }
+      CompletableFuture.supplyAsync(() -> {
+        int postStatus = 0;
+        boolean postOk = false;
+        try {
+          if (contextGeneration.get() != generation) return new ProjectUpdate(null, 0, false);
+          postOk = project.id().equals(client.bindProject(sid, project.id()));
+        } catch (AgentClient.ApiException ex) {
+          postStatus = ex.status();
+        } catch (Exception ignored) {
+          // A failed request may still have reached the agent.
+        }
+        return new ProjectUpdate(readProject(sid), postStatus, postOk);
+      }).whenComplete((update, updateError) -> SwingUtilities.invokeLater(() -> {
+        if (disposed) return;
+        finishOperation();
+        if (!sameSession(generation, sid, context.id())) return;
+        if (updateError != null || update == null || update.current() == null) {
+          showProject(new ProjectRead(null, false, 0));
+          appendSystem("Projektkopplingens utgång är okänd. Läs sessionens projekt igen.");
+          return;
+        }
+        showProject(update.current());
+        if (!update.current().ok()) {
+          appendSystem("Projektkopplingens utgång är okänd" + apiStatus(update.postStatus())
+              + "; sessionens koppling kunde inte läsas.");
+        } else if (project.id().equals(update.current().id())) {
+          appendSystem("Sessionens projektkoppling har bekräftats genom återläsning.");
+        } else if (!update.postOk()) {
+          appendSystem("Projektkopplingen avvisades eller har okänt utfall" + apiStatus(update.postStatus())
+              + "; sessionens återlästa koppling visas.");
+        } else {
+          appendSystem("Sessionens faktiska projektkoppling skiljer sig från den begärda.");
+        }
+      }));
+    }));
+  }
 
   private ModelRead readModel(String sid) {
     try {
@@ -328,11 +478,13 @@ public final class JaineChatPanel extends JPanel {
   private void contextChanged() {
     contextGeneration.incrementAndGet();
     modelGeneration.incrementAndGet();
+    projectGeneration.incrementAndGet();
     SwingUtilities.invokeLater(() -> {
       if (!disposed) {
         sessionId = null;
         sessionRepositoryId = null;
         modelLabel.setText("Modell: ingen session");
+        projectLabel.setText("Projekt: ingen session");
         refreshContextLabel();
         appendSystem("Repo eller workspace har ändrats. Ny session.");
       }
@@ -366,6 +518,8 @@ public final class JaineChatPanel extends JPanel {
       sessionId = null;
       sessionRepositoryId = context.id();
       modelLabel.setText("Modell: ingen session");
+      projectGeneration.incrementAndGet();
+      projectLabel.setText("Projekt: ingen session");
     }
 
     input.setText("");
@@ -407,6 +561,7 @@ public final class JaineChatPanel extends JPanel {
                       if (result.sessionId() != null && !result.sessionId().isBlank()) {
                         sessionId = result.sessionId();
                         refreshSessionModel(generation, sessionId, context.id());
+                        refreshSessionProject(generation, sessionId, context.id());
                       }
                       if (result.httpStatus() == 0) {
                         appendSystem("Fel: " + result.error());
@@ -444,6 +599,7 @@ public final class JaineChatPanel extends JPanel {
     input.setEnabled(!on);
     newSession.setEnabled(!on);
     chooseModel.setEnabled(!on);
+    chooseProject.setEnabled(!on);
     status.setText(on ? "agent: väntar…" : status.getText());
   }
 
