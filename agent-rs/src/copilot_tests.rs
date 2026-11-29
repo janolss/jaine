@@ -24,13 +24,28 @@ fn fixture() -> Config {
         state,
         model: "synthetic-model".into(),
         token: Some("synthetic-token".into()),
-        interactive_login: false,
+        interactive_home: None,
         timeout: Duration::from_secs(30),
         grounded_2c8: false,
         provider_url: None,
         verify_runtime: false,
         observer: None,
     }
+}
+
+fn expected_model() -> serde_json::Value {
+    serde_json::json!({
+        "id": "fixture-model-id",
+        "name": "Fixture Model",
+        "metadata": {
+            "id": "fixture-model-id",
+            "name": "Fixture Model",
+            "capabilities": {"limits":{"max_context_window_tokens":32000},"supports":{"vision":true}},
+            "billing": {"multiplier":1.5,"tokenPrices":{"batchSize":1000,"inputPrice":2.5}},
+            "metadata": {"fixtureDetail":{"value":"synthetic"}},
+            "vendor": "Fixture Vendor"
+        }
+    })
 }
 
 fn api_state(copilot: Config) -> std::sync::Arc<crate::AppState> {
@@ -61,22 +76,32 @@ async fn web_login_uses_isolated_state_and_propagates_failure() {
     let mut copilot = fixture();
     let cli = copilot.state.join("login-fixture");
     let receipt = copilot.state.join("login-receipt");
+    let home = copilot.state.join("test-home");
+    std::fs::create_dir(&home).unwrap();
     let runtime = std::env::current_dir()
         .unwrap()
         .join("tests/fixtures/copilot-runtime.py");
     std::fs::write(&cli, format!(
-        "#!/bin/sh\nif [ \"$1\" = login ]; then printf '%s\\n%s\\n%s\\n' \"$1\" \"$2\" \"$COPILOT_HOME\" > \"$HOME/login-receipt\"; exit 0; fi\nexec /usr/bin/python3 '{}'\n",
+        "#!/bin/sh\nif [ \"$1\" = login ]; then printf '%s\\n%s\\n%s\\n%s\\n' \"$1\" \"$2\" \"$HOME\" \"$COPILOT_HOME\" > \"$COPILOT_HOME/login-receipt\"; exit 0; fi\nexec /usr/bin/python3 '{}'\n",
         runtime.display()
     )).unwrap();
     std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
     copilot.cli = cli.clone();
-    copilot.interactive_login = true;
+    copilot.interactive_home = Some(home.clone());
     copilot.token = None;
     copilot.browser_login().await.unwrap();
     assert_eq!(
         std::fs::read_to_string(&receipt).unwrap(),
-        format!("login\n--web-flow\n{}\n", copilot.state.display())
+        format!(
+            "login\n--web-flow\n{}\n{}\n",
+            home.display(),
+            copilot.state.display()
+        )
     );
+    let verification: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(copilot.state.join("receipt.json")).unwrap())
+            .unwrap();
+    assert_eq!(verification[0]["fixture_user_home"], true);
     std::fs::write(&cli, "#!/bin/sh\nexit 1\n").unwrap();
     assert!(copilot.browser_login().await.is_err());
     std::fs::remove_dir_all(copilot.state).unwrap();
@@ -85,7 +110,9 @@ async fn web_login_uses_isolated_state_and_propagates_failure() {
 #[tokio::test]
 async fn web_login_credentials_are_available_to_the_runtime() {
     let mut copilot = fixture();
-    copilot.interactive_login = true;
+    let home = copilot.state.join("test-home");
+    std::fs::create_dir(&home).unwrap();
+    copilot.interactive_home = Some(home);
     copilot.token = None;
     assert_eq!(
         run(&copilot, "synthetic", vec![]).await.unwrap(),
@@ -94,7 +121,7 @@ async fn web_login_credentials_are_available_to_the_runtime() {
     let receipt: serde_json::Value =
         serde_json::from_slice(&std::fs::read(copilot.state.join("receipt.json")).unwrap())
             .unwrap();
-    assert_eq!(receipt[0]["fixture_shared_home"], true);
+    assert_eq!(receipt[0]["fixture_user_home"], true);
     let args = receipt[0]["arguments"].as_array().unwrap();
     assert!(!args.iter().any(|arg| arg == "--no-auto-login"));
     assert!(
@@ -104,6 +131,109 @@ async fn web_login_credentials_are_available_to_the_runtime() {
             .iter()
             .any(|key| key == "COPILOT_SDK_AUTH_TOKEN")
     );
+    std::fs::remove_dir_all(copilot.state).unwrap();
+}
+
+#[tokio::test]
+async fn web_models_use_logged_in_runtime_and_report_catalog_failures() {
+    let mut copilot = fixture();
+    let home = copilot.state.join("test-home");
+    std::fs::create_dir(&home).unwrap();
+    copilot.interactive_home = Some(home);
+    copilot.token = None;
+    let models = copilot.browser_models().await.unwrap();
+    assert_eq!(
+        serde_json::to_value(models).unwrap(),
+        serde_json::json!([expected_model()])
+    );
+    let receipt: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(copilot.state.join("receipt.json")).unwrap())
+            .unwrap();
+    assert_eq!(receipt[0]["fixture_user_home"], true);
+    assert!(
+        receipt
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["method"] == "models.list")
+    );
+    std::fs::write(copilot.state.join("model-list-failure"), "").unwrap();
+    assert!(
+        copilot
+            .browser_models()
+            .await
+            .unwrap_err()
+            .contains("hämta modeller")
+    );
+    std::fs::remove_dir_all(copilot.state).unwrap();
+}
+
+#[tokio::test]
+async fn web_model_endpoint_returns_the_logged_in_account_catalog() {
+    use axum::http::StatusCode;
+
+    let mut copilot = fixture();
+    let home = copilot.state.join("test-home");
+    std::fs::create_dir(&home).unwrap();
+    copilot.interactive_home = Some(home);
+    copilot.token = None;
+    let config = api_state(copilot.clone()).config.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        axum::serve(listener, crate::simple_web::router(config))
+            .await
+            .unwrap();
+    });
+    let client = reqwest::Client::new();
+    let login = client
+        .post(format!("{base}/simple/login"))
+        .bearer_auth("agent-secret")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(login.status(), StatusCode::ACCEPTED);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let status: serde_json::Value = client
+                .get(format!("{base}/simple/login"))
+                .bearer_auth("agent-secret")
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if status["status"] == "ready" {
+                break;
+            }
+            assert_ne!(status["status"], "failed");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let response = client
+        .get(format!("{base}/simple/models"))
+        .bearer_auth("agent-secret")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(body["models"], serde_json::json!([expected_model()]));
+    std::fs::write(copilot.state.join("model-list-failure"), "").unwrap();
+    assert_eq!(
+        client
+            .get(format!("{base}/simple/models"))
+            .bearer_auth("agent-secret")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    server.abort();
     std::fs::remove_dir_all(copilot.state).unwrap();
 }
 
@@ -316,6 +446,14 @@ async fn browser_pat_is_bound_to_session_and_local_origin() {
         serde_json::from_slice(&std::fs::read(copilot.state.join("receipt.json")).unwrap())
             .unwrap();
     assert_eq!(receipt[0]["fixture_pat_a"], true);
+    assert_eq!(receipt[0]["fixture_runtime_home"], true);
+    assert!(
+        receipt[0]["arguments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|arg| arg == "--no-auto-login")
+    );
     assert!(!receipt.to_string().contains("fixture-pat-a"));
 
     let mut other = headers.clone();
@@ -1298,7 +1436,7 @@ async fn real_runtime_pat_offline_fails_safely() {
         state: state_dir.clone(),
         model: "synthetic-model".into(),
         token: None,
-        interactive_login: false,
+        interactive_home: None,
         timeout: Duration::from_secs(45),
         grounded_2c8: false,
         provider_url: None,
@@ -1419,7 +1557,7 @@ async fn real_runtime_uses_local_model_without_tools_or_cross_session_history() 
         state: state.clone(),
         model: "synthetic-model".into(),
         token: Some("synthetic-token".into()),
-        interactive_login: false,
+        interactive_home: None,
         timeout: Duration::from_secs(60),
         grounded_2c8: false,
         provider_url: Some(format!("http://127.0.0.1:{port}/v1")),

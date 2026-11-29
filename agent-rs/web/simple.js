@@ -6,6 +6,7 @@ history.replaceState(null, "", location.pathname);
 let loggedIn = false;
 let session = null;
 let repository = null;
+let models = [];
 
 async function request(path, options = {}) {
   const headers = { Authorization: `Bearer ${token}`, ...options.headers };
@@ -17,8 +18,46 @@ async function request(path, options = {}) {
 }
 
 function updateStart() {
-  $("start").disabled = !loggedIn || !$("repository").value;
+  $("start").disabled = !loggedIn || !$("repository").value || !$("model").value;
 }
+
+function showModelDetails() {
+  const model = models.find(item => item.id === $("model").value);
+  $("model-details-container").hidden = !model;
+  $("model-details").textContent = model ? JSON.stringify(model.metadata, null, 2) : "";
+}
+
+async function loadModels() {
+  const select = $("model");
+  models = [];
+  showModelDetails();
+  select.disabled = true;
+  select.replaceChildren(new Option("Hämtar modeller …", ""));
+  $("retry-models").hidden = true;
+  $("models-status").textContent = "Hämtar tillgängliga Copilot-modeller …";
+  updateStart();
+  try {
+    const data = await request("/simple/models");
+    if (!Array.isArray(data.models) || !data.models.length) {
+      throw new Error("Inga tillgängliga Copilot-modeller hittades.");
+    }
+    models = data.models;
+    select.replaceChildren();
+    for (const model of data.models) select.add(new Option(model.name, model.id));
+    select.value = data.models[0].id;
+    select.disabled = false;
+    showModelDetails();
+    $("models-status").textContent = `${data.models.length} modeller tillgängliga.`;
+  } catch (error) {
+    select.replaceChildren(new Option("Inga modeller hämtade", ""));
+    $("models-status").textContent = error.message;
+    $("retry-models").hidden = false;
+  }
+  updateStart();
+}
+
+$("retry-models").addEventListener("click", loadModels);
+$("model").addEventListener("change", () => { showModelDetails(); updateStart(); });
 
 function showMessage(role, text) {
   const element = document.createElement("div");
@@ -43,7 +82,7 @@ $("login").addEventListener("click", async () => {
       if (result.status === "ready") {
         loggedIn = true;
         $("login-status").textContent = "Inloggad på GitHub.";
-        updateStart();
+        await loadModels();
         return;
       }
       if (result.status === "failed") throw new Error(result.error);

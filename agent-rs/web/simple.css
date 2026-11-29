@@ -15,6 +15,7 @@ input[type=checkbox] { width: auto; }
 button { font: inherit; cursor: pointer; border: 0; border-radius: 6px; padding: 10px 16px; background: #2457bd; color: white; margin-top: 16px; }
 button:disabled { cursor: not-allowed; background: #9aa8be; }
 [role=status] { color: #506079; margin: 12px 0 0; }
+#model-details { max-height: 24rem; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; background: #f0f4fa; padding: 12px; border-radius: 6px; }
 #conversation { display: grid; gap: 12px; max-height: 55vh; overflow-y: auto; }
 .message { white-space: pre-wrap; overflow-wrap: anywhere; padding: 12px 15px; border-radius: 9px; background: #f0f4fa; }
 .message.user { background: #e2edff; }

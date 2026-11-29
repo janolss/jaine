@@ -35,6 +35,7 @@ pub(crate) fn router(config: config::Config) -> Router {
         .route("/simple/app.js", get(script))
         .route("/simple/style.css", get(style))
         .route("/simple/login", post(login).get(login_status))
+        .route("/simple/models", get(models))
         .route("/simple/connect", post(connect))
         .route("/simple/repositories", get(repositories))
         .with_state(state)
@@ -141,6 +142,31 @@ async fn login_status(State(state): State<Arc<SimpleState>>, headers: HeaderMap)
         Login::Failed(error) => json!({"status":"failed","error":error}),
     };
     reply(StatusCode::OK, status)
+}
+
+async fn models(State(state): State<Arc<SimpleState>>, headers: HeaderMap) -> Response {
+    if !authorized(&headers, &state) {
+        return reply(StatusCode::UNAUTHORIZED, json!({"error":"Obehörig"}));
+    }
+    if !matches!(
+        *state.login.lock().expect("login lock poisoned"),
+        Login::Ready
+    ) {
+        return reply(
+            StatusCode::CONFLICT,
+            json!({"error":"Logga in på GitHub först"}),
+        );
+    }
+    let Some(copilot) = &state.config.copilot else {
+        return reply(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error":"Copilot är inte tillgänglig"}),
+        );
+    };
+    match copilot.browser_models().await {
+        Ok(models) => reply(StatusCode::OK, json!({"models":models})),
+        Err(error) => reply(StatusCode::SERVICE_UNAVAILABLE, json!({"error":error})),
+    }
 }
 
 #[derive(Deserialize)]
@@ -288,6 +314,12 @@ mod tests {
             login: Mutex::new(Login::NotStarted),
         });
         assert_eq!(
+            models(State(state.clone()), HeaderMap::new())
+                .await
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
             repositories(State(state.clone()), HeaderMap::new())
                 .await
                 .status(),
@@ -295,6 +327,10 @@ mod tests {
         );
         let mut headers = HeaderMap::new();
         headers.insert(header::AUTHORIZATION, "Bearer test-token".parse().unwrap());
+        assert_eq!(
+            models(State(state.clone()), headers.clone()).await.status(),
+            StatusCode::CONFLICT
+        );
         let response = repositories(State(state), headers).await;
         assert_eq!(response.status(), StatusCode::OK);
         let body = axum::body::to_bytes(response.into_body(), 4096)

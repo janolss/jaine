@@ -3,7 +3,7 @@ use std::{path::PathBuf, process::Stdio, time::Duration};
 use copilot_sdk::rpc::{
     HistoryImportAssistantMessage, HistoryImportConversationEvent,
     HistoryImportConversationEventAssistantMessage, HistoryImportConversationEventUserMessage,
-    HistoryImportUserMessage, SessionHistoryImportConversationParams,
+    HistoryImportUserMessage, Model, ModelPolicyState, SessionHistoryImportConversationParams,
 };
 use copilot_sdk::{Client, ClientMode, CreateSessionOptions};
 use tokio::process::Command;
@@ -20,7 +20,7 @@ pub struct Config {
     state: PathBuf,
     model: String,
     token: Option<String>,
-    interactive_login: bool,
+    interactive_home: Option<PathBuf>,
     timeout: Duration,
     grounded_2c8: bool,
     #[cfg(test)]
@@ -29,6 +29,13 @@ pub struct Config {
     verify_runtime: bool,
     #[cfg(test)]
     observer: Option<std::sync::Arc<TestObserver>>,
+}
+
+#[derive(Debug, serde::Serialize)]
+pub(crate) struct AvailableModel {
+    id: String,
+    name: String,
+    metadata: Model,
 }
 
 #[cfg(test)]
@@ -124,7 +131,7 @@ pub fn config_from_env() -> Result<Option<Config>, ConfigError> {
         state,
         model,
         token,
-        interactive_login: false,
+        interactive_home: None,
         timeout: Duration::from_millis(millis),
         grounded_2c8,
         #[cfg(test)]
@@ -264,8 +271,8 @@ fn private_directory(_: &std::path::Path) -> bool {
 }
 
 impl Config {
-    pub(crate) fn for_web(cli: PathBuf, state: PathBuf) -> Result<Self, String> {
-        if !verified_cli(&cli) || !private_directory(&state) {
+    pub(crate) fn for_web(cli: PathBuf, state: PathBuf, home: PathBuf) -> Result<Self, String> {
+        if !verified_cli(&cli) || !private_directory(&state) || !home.is_absolute() {
             return Err("Copilot CLI eller dess privata katalog är inte tillgänglig".into());
         }
         Ok(Self {
@@ -274,7 +281,7 @@ impl Config {
             state,
             model: "gpt-4.1".into(),
             token: None,
-            interactive_login: true,
+            interactive_home: Some(home),
             timeout: Duration::from_secs(120),
             grounded_2c8: true,
             #[cfg(test)]
@@ -291,7 +298,10 @@ impl Config {
         let verify_runtime = self.verify_runtime;
         #[cfg(not(test))]
         let verify_runtime = true;
-        if !self.interactive_login || (verify_runtime && !verified_cli(&self.cli)) {
+        let Some(home) = &self.interactive_home else {
+            return Err("Copilot-inloggning är inte tillgänglig".into());
+        };
+        if verify_runtime && !verified_cli(&self.cli) {
             return Err("Copilot CLI är inte tillgänglig".into());
         }
         let status = tokio::time::timeout(
@@ -299,7 +309,7 @@ impl Config {
             Command::new(&self.cli)
                 .args(["login", "--web-flow"])
                 .env_clear()
-                .env("HOME", &self.state)
+                .env("HOME", home)
                 .env("COPILOT_HOME", &self.state)
                 .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
                 .env("COPILOT_TELEMETRY_DISABLED", "true")
@@ -315,10 +325,25 @@ impl Config {
         if !status.success() {
             return Err("GitHub-inloggningen misslyckades eller avbröts".into());
         }
-        self.verify_browser_login().await
+        self.browser_info(false).await.map(|_| ())
     }
 
-    async fn verify_browser_login(&self) -> Result<(), String> {
+    pub(crate) async fn browser_models(&self) -> Result<Vec<AvailableModel>, String> {
+        self.browser_info(true).await
+    }
+
+    async fn browser_info(&self, list_models: bool) -> Result<Vec<AvailableModel>, String> {
+        let home = self
+            .interactive_home
+            .as_ref()
+            .ok_or("Copilot-inloggning är inte tillgänglig")?;
+        #[cfg(test)]
+        let verify_runtime = self.verify_runtime;
+        #[cfg(not(test))]
+        let verify_runtime = true;
+        if (verify_runtime && !verified_cli(&self.cli)) || !private_directory(&self.state) {
+            return Err("Copilot CLI eller dess privata katalog är inte tillgänglig".into());
+        }
         let dir = self.state.join(uuid::Uuid::new_v4().to_string());
         #[cfg(unix)]
         {
@@ -337,7 +362,7 @@ impl Config {
             .args(["--server", "--stdio", "--no-auto-update"])
             .current_dir(&dir)
             .env_clear()
-            .env("HOME", &self.state)
+            .env("HOME", home)
             .env("COPILOT_HOME", &self.state)
             .env("PATH", "/usr/bin:/bin")
             .env("COPILOT_TELEMETRY_DISABLED", "true")
@@ -357,20 +382,57 @@ impl Config {
         let result = if let (Some(stdout), Some(stdin)) = (child.stdout.take(), child.stdin.take())
         {
             tokio::time::timeout(Duration::from_secs(30), async {
-                let client =
-                    Client::from_streams(ClientMode::Empty, stdout, stdin, dir).map_err(|_| ())?;
-                client.verify_protocol_version().await.map_err(|_| ())?;
-                let status = client.get_auth_status().await.map_err(|_| ())?;
-                if status.is_authenticated {
-                    Ok(())
-                } else {
-                    Err(())
+                let client = Client::from_streams(ClientMode::Empty, stdout, stdin, dir)
+                    .map_err(|_| "Copilot kunde inte starta".to_string())?;
+                client
+                    .verify_protocol_version()
+                    .await
+                    .map_err(|_| "Copilot kunde inte starta".to_string())?;
+                let status = client.get_auth_status().await.map_err(|_| {
+                    "Copilot kunde inte kontrollera GitHub-inloggningen".to_string()
+                })?;
+                if !status.is_authenticated {
+                    return Err("Copilot kunde inte använda GitHub-inloggningen".to_string());
                 }
+                if !list_models {
+                    return Ok(Vec::new());
+                }
+                let models = client.list_models().await.map_err(|_| {
+                    "Kunde inte hämta modeller från Copilot. Försök igen.".to_string()
+                })?;
+                Ok(models
+                    .into_iter()
+                    .filter_map(|model| {
+                        if model
+                            .policy
+                            .as_ref()
+                            .is_some_and(|policy| policy.state == ModelPolicyState::Disabled)
+                            || (sessions::ModelSelection {
+                                provider: "copilot-2c8-grounded".into(),
+                                model: model.id.clone(),
+                            })
+                            .validate()
+                            .is_err()
+                        {
+                            return None;
+                        }
+                        let name = if model.name.trim().is_empty() {
+                            model.id.clone()
+                        } else {
+                            model.name.clone()
+                        };
+                        Some(AvailableModel {
+                            id: model.id.clone(),
+                            name,
+                            metadata: model,
+                        })
+                    })
+                    .collect())
             })
             .await
-            .unwrap_or(Err(()))
+            .unwrap_or_else(|_| Err("Copilot tog för lång tid att svara".into()))
         } else {
-            Err(())
+            Err("Copilot kunde inte starta".into())
         };
         #[cfg(unix)]
         let group_result = group.terminate();
@@ -380,7 +442,7 @@ impl Config {
             return Err("Kunde inte avsluta kontrollen av Copilot-inloggningen".into());
         }
         cleanup.cleanup()?;
-        result.map_err(|_| "Copilot kunde inte använda GitHub-inloggningen".into())
+        result
     }
 
     pub fn grounded_2c8_enabled(&self) -> bool {
@@ -395,7 +457,7 @@ impl Config {
     }
 
     pub fn has_server_token(&self) -> bool {
-        self.token.is_some() || self.interactive_login
+        self.token.is_some() || self.interactive_home.is_some()
     }
 
     pub fn with_model_and_pat(&self, model: &str, pat: Option<&str>) -> Self {
@@ -955,10 +1017,8 @@ async fn run_in_dir(
                 .arg("--no-auto-login")
                 .args(["--auth-token-env", "COPILOT_SDK_AUTH_TOKEN"])
                 .env("COPILOT_SDK_AUTH_TOKEN", token);
-        } else if config.interactive_login {
-            command
-                .env("HOME", &config.state)
-                .env("COPILOT_HOME", &config.state);
+        } else if let Some(home) = &config.interactive_home {
+            command.env("HOME", home).env("COPILOT_HOME", &config.state);
         } else {
             return Err("Copilot runtime unavailable".into());
         }

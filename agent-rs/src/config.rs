@@ -247,13 +247,16 @@ pub(crate) fn simple_web() -> Result<Config, String> {
     let executable = env::current_exe().map_err(|error| error.to_string())?;
     let root =
         crate::paths::distribution_root(&executable).ok_or("Kunde inte hitta JAIne-paketet")?;
-    let home = env::var_os("HOME").ok_or("Hemkatalogen saknas")?;
-    let state = PathBuf::from(home).join(format!(".jaine-copilot-{}", uuid::Uuid::new_v4()));
+    let home = PathBuf::from(env::var_os("HOME").ok_or("Hemkatalogen saknas")?);
+    if !home.is_absolute() {
+        return Err("Hemkatalogen måste vara en absolut sökväg".into());
+    }
+    let state = home.join(format!(".jaine-copilot-{}", uuid::Uuid::new_v4()));
     std::fs::DirBuilder::new()
         .mode(0o700)
         .create(&state)
         .map_err(|error| format!("Kunde inte skapa Copilot-katalog: {error}"))?;
-    let copilot = crate::copilot::Config::for_web(root.join("copilot/bin/copilot"), state)?;
+    let copilot = crate::copilot::Config::for_web(root.join("copilot/bin/copilot"), state, home)?;
     Ok(Config {
         port: 0,
         agent_token: format!("{}{}", uuid::Uuid::new_v4(), uuid::Uuid::new_v4()),

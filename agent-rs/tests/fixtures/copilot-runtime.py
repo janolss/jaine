@@ -5,6 +5,9 @@ import subprocess
 import sys
 import time
 
+if sys.argv[1:] == ["login", "--web-flow"]:
+    sys.exit(0)
+
 
 def send(value):
     body = json.dumps(value).encode()
@@ -13,7 +16,8 @@ def send(value):
 
 
 receipt = [{"environment_keys": sorted(os.environ), "arguments": sys.argv[1:], "pid": os.getpid(),
-            "fixture_shared_home": os.environ.get("HOME") == os.environ.get("COPILOT_HOME") != os.getcwd(),
+            "fixture_user_home": os.environ.get("HOME") == os.path.join(os.environ.get("COPILOT_HOME", ""), "test-home"),
+            "fixture_runtime_home": os.environ.get("HOME") == os.environ.get("COPILOT_HOME") == os.getcwd(),
             "fixture_pat_a": os.environ.get("COPILOT_SDK_AUTH_TOKEN") == "fixture-pat-a",
             "fixture_pat_b": os.environ.get("COPILOT_SDK_AUTH_TOKEN") == "fixture-pat-b"}]
 while True:
@@ -36,6 +40,19 @@ while True:
         result = {"ok": True, "protocolVersion": 4, "version": "fixture"}
     elif method == "auth.getStatus":
         result = {"isAuthenticated": True}
+    elif method == "models.list":
+        if os.path.exists(os.path.join(os.getcwd(), "..", "model-list-failure")):
+            send({"jsonrpc": "2.0", "id": request["id"], "error": {"code": -32000, "message": "synthetic catalog failure"}})
+            continue
+        result = {"models": [
+            {"id": "fixture-model-id", "name": "Fixture Model",
+             "capabilities": {"limits": {"max_context_window_tokens": 32000}, "supports": {"vision": True}},
+             "billing": {"multiplier": 1.5, "tokenPrices": {"batchSize": 1000, "inputPrice": 2.5}},
+             "metadata": {"fixtureDetail": {"value": "synthetic"}},
+             "vendor": "Fixture Vendor"},
+            {"id": "disabled-model", "name": "Disabled", "capabilities": {}, "policy": {"state": "disabled"}},
+            {"id": "", "name": "Invalid", "capabilities": {}}
+        ]}
     elif method == "session.create":
         session = params["sessionId"]
         result = {"sessionId": session, "workspacePath": os.getcwd()}

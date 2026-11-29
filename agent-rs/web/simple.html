@@ -30,7 +30,13 @@
       <label for="repository">2c8-repo</label>
       <select id="repository" disabled><option>Hämta repon först</option></select>
       <label for="model">Copilot-modell</label>
-      <input id="model" value="gpt-4.1">
+      <select id="model" disabled><option value="">Logga in för att hämta modeller</option></select>
+      <div id="model-details-container" hidden>
+        <p>Modelldata från Copilot</p>
+        <pre id="model-details"></pre>
+      </div>
+      <p id="models-status" role="status"></p>
+      <button id="retry-models" type="button" hidden>Försök hämta modeller igen</button>
       <button id="start" disabled>Starta chatt</button>
       <p id="session-status" role="status"></p>
     </section>
