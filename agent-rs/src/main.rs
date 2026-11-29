@@ -238,7 +238,7 @@ async fn chat_handler(
             );
         }
     };
-    let result = chat::handle_chat_with_pat(&state.config, &parsed, pat).await;
+    let result = chat::handle_chat(&state.config, &parsed, pat).await;
 
     if let Some(err) = &result.error
         && let Some(msg) = err.strip_prefix("__VALIDATION__:")

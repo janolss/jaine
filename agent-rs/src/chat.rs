@@ -486,15 +486,7 @@ async fn handle_chat_rule_based(
     }
 }
 
-pub async fn handle_chat(config: &Config, req: &ChatRequest) -> ChatResponse {
-    handle_chat_with_pat(config, req, None).await
-}
-
-pub async fn handle_chat_with_pat(
-    config: &Config,
-    req: &ChatRequest,
-    pat: Option<&str>,
-) -> ChatResponse {
+pub async fn handle_chat(config: &Config, req: &ChatRequest, pat: Option<&str>) -> ChatResponse {
     if let Err(e) = req.validate() {
         return ChatResponse {
             session_id: req.session_id.clone().unwrap_or_default(),

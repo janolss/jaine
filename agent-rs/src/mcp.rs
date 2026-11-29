@@ -1167,7 +1167,7 @@ done
         let request: crate::chat::ChatRequest = serde_json::from_value(json!({
             "message":"list models", "context":{"repositoryId":"12345678-1234-1234-1234-123456789abc"}
         })).unwrap();
-        let response = crate::chat::handle_chat(&config, &request).await;
+        let response = crate::chat::handle_chat(&config, &request, None).await;
         assert!(response.error.unwrap().contains(expected));
         assert_eq!(requests.load(Ordering::SeqCst), 1);
         assert_eq!(std::fs::read(dir.join("calls")).unwrap().len(), 1);
