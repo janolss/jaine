@@ -36,6 +36,16 @@
       <p id="project-status" role="status"></p>
       <p>Projektkopplingen är metadata och ändrar inte chattens innehåll eller behörigheter.</p>
     </section>
+    <section aria-label="Projektartefakter">
+      <button id="load-artifacts" type="button" disabled>Hämta artefakter</button>
+      <label for="artifacts">Projektets artefakter</label>
+      <select id="artifacts" disabled></select>
+      <button id="more-artifacts" type="button" disabled>Nästa artefaktsida</button>
+      <button id="view-artifact" type="button" disabled>Visa listad revision</button>
+      <p id="artifact-status" role="status"></p>
+      <pre id="artifact-content" aria-live="polite"></pre>
+      <p>Visningen är endast läsning och lägger inte innehållet till i chatten.</p>
+    </section>
     <section aria-label="Sessionshistorik">
       <button id="load-sessions" type="button" disabled>Hämta sessioner</button>
       <label for="sessions">Tidigare sessioner i detta repository</label>
@@ -55,7 +65,7 @@
       <button id="send" type="submit">Skicka</button>
     </form>
     <p id="status" role="status"></p>
-    <p>Projektskapande, källor och serverkonfiguration är ännu inte tillgängliga här.</p>
+    <p>Projektskapande, artefakthistorik, källor och serverkonfiguration är ännu inte tillgängliga här.</p>
   </main>
 </body>
 </html>

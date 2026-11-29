@@ -22,6 +22,8 @@ pub struct Config {
     timeout: Duration,
     #[cfg(test)]
     provider_url: Option<String>,
+    #[cfg(test)]
+    verify_runtime: bool,
 }
 
 impl std::fmt::Debug for Config {
@@ -45,7 +47,17 @@ pub fn config_from_env() -> Result<Option<Config>, ConfigError> {
             .filter(|v| !v.is_empty())
             .ok_or_else(|| ConfigError::Missing(name.into()))
     };
-    let cli = PathBuf::from(required("JAINE_COPILOT_CLI")?);
+    let cli = match std::env::var_os("JAINE_COPILOT_CLI") {
+        Some(path) => PathBuf::from(path),
+        None => {
+            let executable = std::env::current_exe().map_err(ConfigError::Location)?;
+            let root = executable
+                .parent()
+                .and_then(std::path::Path::parent)
+                .ok_or_else(|| invalid("JAINE_COPILOT_CLI"))?;
+            root.join("copilot/bin/copilot")
+        }
+    };
     let state = PathBuf::from(required("JAINE_COPILOT_STATE")?);
     let model = required("JAINE_COPILOT_MODEL")?;
     let token = required("JAINE_COPILOT_TOKEN")?;
@@ -76,6 +88,8 @@ pub fn config_from_env() -> Result<Option<Config>, ConfigError> {
         timeout: Duration::from_millis(millis),
         #[cfg(test)]
         provider_url: None,
+        #[cfg(test)]
+        verify_runtime: true,
     }))
 }
 
@@ -83,9 +97,31 @@ pub fn config_from_env() -> Result<Option<Config>, ConfigError> {
 fn verified_cli(path: &std::path::Path) -> bool {
     use sha2::{Digest, Sha256};
     use std::io::Read;
-    let Ok(mut file) = std::fs::File::open(path) else {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let Some(parent) = path.parent() else {
         return false;
     };
+    if !trusted_directory(parent, false) {
+        return false;
+    }
+    let Ok(mut file) = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    else {
+        return false;
+    };
+    let Ok(metadata) = file.metadata() else {
+        return false;
+    };
+    if !metadata.is_file()
+        || metadata.nlink() != 1
+        || ![0, unsafe { libc::geteuid() }].contains(&metadata.uid())
+        || metadata.mode() & 0o022 != 0
+        || !crate::session_disk::no_acl_grants(&file)
+    {
+        return false;
+    }
     let mut hash = Sha256::new();
     let mut buffer = [0; 65536];
     loop {
@@ -111,9 +147,72 @@ fn verified_cli(_: &std::path::Path) -> bool {
 
 #[cfg(unix)]
 fn private_directory(path: &std::path::Path) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    std::fs::symlink_metadata(path)
-        .is_ok_and(|m| m.is_dir() && m.uid() == unsafe { libc::geteuid() } && m.mode() & 0o077 == 0)
+    trusted_directory(path, true)
+}
+
+#[cfg(unix)]
+fn trusted_directory(path: &std::path::Path, private_leaf: bool) -> bool {
+    use std::{
+        ffi::CString,
+        os::{
+            fd::{AsRawFd, FromRawFd},
+            unix::{
+                ffi::OsStrExt,
+                fs::{MetadataExt, OpenOptionsExt},
+            },
+        },
+    };
+    if !path.is_absolute() {
+        return false;
+    }
+    let Ok(mut dir) = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+        .open("/")
+    else {
+        return false;
+    };
+    let check = |file: &std::fs::File| {
+        file.metadata().is_ok_and(|m| {
+            m.is_dir()
+                && [0, unsafe { libc::geteuid() }].contains(&m.uid())
+                && m.mode() & 0o022 == 0
+                && crate::session_disk::no_acl_grants(file)
+        })
+    };
+    if !check(&dir) {
+        return false;
+    }
+    for component in path.components() {
+        match component {
+            std::path::Component::RootDir => {}
+            std::path::Component::Normal(name) => {
+                let Ok(name) = CString::new(name.as_bytes()) else {
+                    return false;
+                };
+                let fd = unsafe {
+                    libc::openat(
+                        dir.as_raw_fd(),
+                        name.as_ptr(),
+                        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_CLOEXEC,
+                    )
+                };
+                if fd < 0 {
+                    return false;
+                }
+                dir = unsafe { std::fs::File::from_raw_fd(fd) };
+                if !check(&dir) {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    !private_leaf
+        || dir
+            .metadata()
+            .is_ok_and(|m| crate::session_disk::private(&m, true))
+            && crate::session_disk::no_extended_acl(&dir)
 }
 
 #[cfg(not(unix))]
@@ -145,6 +244,13 @@ async fn run(
     message: &str,
     history: Vec<sessions::ChatTurn>,
 ) -> Result<String, String> {
+    #[cfg(test)]
+    let verify_runtime = config.verify_runtime;
+    #[cfg(not(test))]
+    let verify_runtime = true;
+    if verify_runtime && !verified_cli(&config.cli) {
+        return Err("Copilot runtime unavailable".into());
+    }
     if !private_directory(&config.state) {
         return Err("Copilot runtime unavailable".into());
     }
@@ -156,6 +262,10 @@ async fn run(
             .mode(0o700)
             .create(&dir)
             .map_err(|_| "Copilot runtime unavailable")?;
+    }
+    if !private_directory(&dir) {
+        let _ = std::fs::remove_dir_all(&dir);
+        return Err("Copilot runtime unavailable".into());
     }
     #[cfg(not(unix))]
     return Err("Copilot runtime unavailable".into());

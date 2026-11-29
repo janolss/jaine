@@ -39,6 +39,15 @@ Kopplingen är endast metadata och tillämpar inte projektpolicy, ändrar inte
 chatten och ger inte fleranvändarisolering. Visningen kräver det sidindelade
 projekt-API:et; äldre agenter ger fel i stället för en obegränsad fallback.
 
+Efter att projektkopplingen lästs kan användaren lista dess artefakter, 50 per
+sida och högst 5 000 per bläddring, och läsa den revision som listades.
+Projektkopplingen verifieras på nytt före varje hämtning; den kan ändå ändras
+efter kontrollen och en extern ändring upptäcks först vid nästa hämtning.
+Innehållet visas separat, högst 4 096 UTF-8-byte,
+läggs inte till i chatten och kan inte ändras här. Sidorna är inte
+ögonblicksbilder. Försenade svar kastas vid byte av token eller repo. Delad
+agenttoken ger inte fleranvändarisolering. Att visa andra revisioner återstår.
+
 Sessionshistorik kan listas för det angivna repot, 100 sessioner per sida och
 högst 5 000 per bläddring, eller hämtas med ett manuellt sessions-ID. Agenten
 kontrollerar repobindningen; äldre obundna sessioner kan inte läsas. Historiken
@@ -47,7 +56,7 @@ Listan är inte en ögonblicksbild, och försenade svar kastas vid byte av token
 eller repo. Delad agenttoken ger inte fleranvändarisolering.
 
 Funktionen är ännu inte full pluginparitet:
-projektskapande, artefakter, källor och serverkonfiguration av Copilot och 2c8-nyckel saknas.
+projektskapande, artefakthistorik, källor och serverkonfiguration av Copilot och 2c8-nyckel saknas.
 Inga modelländringar tillåts utöver agentens befintliga verktygspolicy.
 
 Webbläsare kan som standard inte läsa agentsvar från andra origins; begäranden
@@ -732,16 +741,18 @@ ny session skapas och den gamla konversationen rensas. För Ollama, välj **Ny s
 Serveroperatören måste uttryckligen konfigurera alla följande värden:
 
 * `JAINE_COPILOT_CHAT=true` (standard är av).
-* `JAINE_COPILOT_CLI`: absolut sökväg till betrodd Copilot CLI 1.0.117. Första grinden
-  accepterar bara den offline-verifierade macOS arm64-binären med SHA-256
+* `JAINE_COPILOT_CLI`: valfri absolut sökväg till betrodd Copilot CLI 1.0.117.
+  macOS ARM64-distributionen innehåller den oförändrade CLI-binären med dess licens
+  under `copilot/`; utan variabeln används denna automatiskt. Grinden accepterar
+  bara den offline-verifierade macOS arm64-binären med SHA-256
   `154302a5260fa6970b9ff5e887bf3fbc37b42363ac2ba8a9b8ecd99ed261a13a`.
-  Andra plattformar och versioner avvisas tills de verifierats. Skydda själva binären och
-  dess katalog mot ändring medan agenten körs. **Distributionsblockerare:** runtimen
-  ingår ännu inte i JAIne-installationen utan måste tillhandahållas separat av operatören.
-  Paketering, licens och verifierade runtimeversioner per plattform återstår innan detta
-  uppfyller målet om en enda installerad JAIne-applikation.
+  Arkivet och den uppackade filen kontrolleras vid paketering, och filen kontrolleras
+  igen vid start och varje användning. Andra plattformar/versioner avvisas.
 * `JAINE_COPILOT_STATE`: absolut sökväg till befintlig privat katalog, ägd av samma
-  användare och med behörighet högst 0700. Den måste ha tillräckligt diskutrymme.
+  användare, med behörighet högst 0700 och utan utökad ACL. Överordnade kataloger
+  måste ägas av root eller agentanvändaren, sakna grupp-/världsskrivning och ACL-bidrag;
+  endast nekande ACL-poster tillåts. Symlänkar i sökvägen avvisas. Den måste ha
+  tillräckligt diskutrymme.
 * `JAINE_COPILOT_MODEL`: modellnamn som kontot har rätt att använda.
 * `JAINE_COPILOT_TOKEN`: en uttryckligt tillhandahållen GitHub-token med Copilot-åtkomst.
   Använd säker miljöhantering, inte en token i källkod eller webbläsaren.
@@ -755,6 +766,10 @@ importeras. Efter svar, fel eller timeout stoppas processgruppen och katalogen t
 Om serverprocessen tvångsavslutas eller datorn kraschar kan kataloger bli kvar; stoppa
 alla agent- och CLI-processer och radera då innehållet i den privata state-katalogen.
 Isoleringen är **inte en OS-sandbox**: CLI-binären körs med agentanvändarens rättigheter.
+Sökvägar kontrolleras via katalogdeskriptorer och CLI-filen hashas före varje tur, men
+används sedan via sökväg. Ett samtidigt byte av fil/katalog mellan kontroll och användning
+är därför fortfarande möjligt för samma användare eller en privilegierad angripare.
+Skydda binär, state-katalog och överordnade kataloger medan agenten körs.
 Vanlig sessionshistorik kan dessutom sparas enligt `JAINE_PERSIST_SESSIONS`.
 
 Lokal syntetisk runtime testar API, sessionsisolering, timeout och rensning utan riktiga
@@ -765,7 +780,7 @@ produktionslägets GitHub-anslutning. För reproduktion: ladda ner det officiell
 `copilot-darwin-arm64.tar.gz` från
 [`v1.0.117`](https://github.com/github/copilot-cli/releases/tag/v1.0.117), verifiera
 arkivets SHA-256 `081e8b48ef046c7a1d1c1f3178fa0260998c2848fa720b600a27f24840e4f8bc`,
-packa upp `copilot` till `agent-rs/runtime-test-scratch/copilot` och kör från `agent-rs`:
+packa upp `copilot` till `agent-rs/runtime-test-scratch/copilot/bin/copilot` och kör från `agent-rs`:
 `cargo test real_runtime_uses_local_model_without_tools_or_cross_session_history -- --ignored`.
 Testet verifierar även binärens hash; ta bort testkatalogen efteråt.
 GitHub-inloggning, kontoåtkomst och riktiga Copilot-modeller har inte testats; läget

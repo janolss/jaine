@@ -13,6 +13,7 @@ import tempfile
 import zipfile
 
 import fetch_modelm8
+import fetch_copilot
 
 AGENT_DIR = Path(__file__).resolve().parent.parent
 TARGET = "aarch64-apple-darwin"
@@ -144,6 +145,8 @@ def build(destination, plugin_jar=None):
         distribution = Path(temp) / "jaine"
         distribution.mkdir()
         fetch_modelm8.fetch(lock, distribution / "modelm8")
+        if model_target == "macos-arm64":
+            fetch_copilot.fetch(distribution / "copilot")
         target_dir = AGENT_DIR / "target"
         subprocess.run(
             ["cargo", "build", "--locked", "--release", "--target", rust_target,

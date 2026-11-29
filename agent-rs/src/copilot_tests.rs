@@ -18,6 +18,7 @@ fn fixture() -> Config {
         token: "synthetic-token".into(),
         timeout: Duration::from_secs(30),
         provider_url: None,
+        verify_runtime: false,
     }
 }
 
@@ -32,7 +33,62 @@ fn private_state_rejects_wide_permissions_and_symlinks() {
     let link = config.state.join("link");
     symlink(&config.state, &link).unwrap();
     assert!(!private_directory(&link));
+    let parent = config.state.join("writable");
+    let child = parent.join("private");
+    std::fs::create_dir(&parent).unwrap();
+    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o777)).unwrap();
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&child)
+        .unwrap();
+    assert!(!private_directory(&child));
+    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(private_directory(&child));
+    let intermediate = config.state.join("parent-link");
+    symlink(&parent, &intermediate).unwrap();
+    assert!(!private_directory(&intermediate.join("private")));
     assert!(!verified_cli(&config.cli));
+    std::fs::remove_dir_all(config.state).unwrap();
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn private_state_rejects_acl_grants_and_allows_ancestor_denials() {
+    let config = fixture();
+    let child = config.state.join("private");
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&child)
+        .unwrap();
+    let chmod = |args: &[&str], path: &std::path::Path| {
+        assert!(
+            std::process::Command::new("/bin/chmod")
+                .args(args)
+                .arg(path)
+                .status()
+                .unwrap()
+                .success()
+        );
+    };
+    chmod(&["+a", "everyone deny delete"], &config.state);
+    assert!(private_directory(&child));
+    chmod(&["+a", "everyone allow write"], &config.state);
+    assert!(!private_directory(&child));
+    chmod(&["-N"], &config.state);
+    chmod(&["+a", "everyone allow read"], &child);
+    assert!(!private_directory(&child));
+    std::fs::remove_dir_all(config.state).unwrap();
+}
+
+#[tokio::test]
+async fn runtime_is_verified_again_before_each_use() {
+    let mut config = fixture();
+    config.verify_runtime = true;
+    assert_eq!(
+        run(&config, "synthetic", vec![]).await.unwrap_err(),
+        "Copilot runtime unavailable"
+    );
+    assert_eq!(std::fs::read_dir(&config.state).unwrap().count(), 0);
     std::fs::remove_dir_all(config.state).unwrap();
 }
 
@@ -256,7 +312,7 @@ async fn authenticated_api_routes_chat_without_repository_context_or_tools() {
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 #[tokio::test]
-#[ignore = "requires verified CLI in runtime-test-scratch/copilot and macOS sandbox-exec"]
+#[ignore = "requires verified CLI in runtime-test-scratch/copilot/bin/copilot and macOS sandbox-exec"]
 async fn real_runtime_uses_local_model_without_tools_or_cross_session_history() {
     use std::os::unix::fs::PermissionsExt;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -264,7 +320,7 @@ async fn real_runtime_uses_local_model_without_tools_or_cross_session_history() 
 
     let cwd = std::env::current_dir().unwrap().canonicalize().unwrap();
     let scratch = cwd.join("runtime-test-scratch");
-    let cli = scratch.join("copilot");
+    let cli = scratch.join("copilot/bin/copilot");
     assert!(verified_cli(&cli));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -316,6 +372,7 @@ async fn real_runtime_uses_local_model_without_tools_or_cross_session_history() 
         token: "synthetic-token".into(),
         timeout: Duration::from_secs(60),
         provider_url: Some(format!("http://127.0.0.1:{port}/v1")),
+        verify_runtime: false,
     };
     let server = tokio::spawn(async move {
         let mut requests = Vec::new();

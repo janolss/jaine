@@ -1,4 +1,5 @@
 import json
+import hashlib
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
@@ -9,6 +10,27 @@ import verify_distribution
 
 
 class VerifyDistributionTests(unittest.TestCase):
+    def test_copilot_package_requires_exact_executable_and_license(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            package = root / "copilot"
+            (package / "bin").mkdir(parents=True)
+            cli = package / "bin/copilot"
+            license_path = package / "LICENSE.md"
+            cli.write_bytes(b"synthetic cli")
+            cli.chmod(0o755)
+            license_path.write_bytes(b"synthetic license")
+            with mock.patch("verify_distribution.fetch_copilot.CLI_SHA256", hashlib.sha256(b"synthetic cli").hexdigest()), \
+                    mock.patch("verify_distribution.fetch_copilot.LICENSE_SHA256", hashlib.sha256(b"synthetic license").hexdigest()):
+                verify_distribution.verify_bundled_copilot(root)
+                cli.write_bytes(b"modified")
+                with self.assertRaisesRegex(ValueError, "checksum"):
+                    verify_distribution.verify_bundled_copilot(root)
+                cli.write_bytes(b"synthetic cli")
+                license_path.unlink()
+                with self.assertRaisesRegex(ValueError, "Missing"):
+                    verify_distribution.verify_bundled_copilot(root)
+
     def test_incompatible_fixture_removes_additional_matches(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
