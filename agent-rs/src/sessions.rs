@@ -96,6 +96,10 @@ const HISTORY_PAGE_SIZE: usize = 16;
 const MAX_TURN_CHARS: usize = 6_000;
 const SESSION_TTL: Duration = Duration::from_secs(60 * 60);
 impl SessionRecord {
+    pub(crate) fn has_archived_turns(&self) -> bool {
+        !self.archived_turns.is_empty()
+    }
+
     pub(crate) fn valid(&self) -> bool {
         self.turns.len() <= MAX_TURNS
             && self.archived_turns.len().saturating_add(self.turns.len()) <= MAX_SAVED_TURNS
@@ -154,20 +158,22 @@ struct Sessions {
     map: HashMap<String, SessionRecord>,
     disk: Option<crate::session_disk::Disk>,
     failed: bool,
+    extended_history: bool,
 }
 static SESSIONS: LazyLock<Mutex<Sessions>> = LazyLock::new(|| {
     Mutex::new(Sessions {
         map: HashMap::new(),
         disk: None,
         failed: false,
+        extended_history: false,
     })
 });
 fn sessions() -> std::sync::MutexGuard<'static, Sessions> {
     SESSIONS.lock().expect("sessions mutex poisoned")
 }
 
-pub fn enable_persistence(data: &std::path::Path) -> Result<(), String> {
-    let (disk, map) = crate::session_disk::Disk::open(data)?;
+pub fn enable_persistence(data: &std::path::Path, extended_history: bool) -> Result<(), String> {
+    let (disk, map) = crate::session_disk::Disk::open_mode(data, extended_history)?;
     let mut guard = sessions();
     if guard.disk.is_some() || !guard.map.is_empty() {
         return Err("session store already initialized".into());
@@ -188,6 +194,7 @@ pub fn enable_persistence(data: &std::path::Path) -> Result<(), String> {
     });
     guard.disk = Some(disk);
     guard.disk.as_ref().unwrap().save(&guard.map)?;
+    guard.extended_history = extended_history;
     Ok(())
 }
 fn prune_expired(sessions: &mut Sessions, now: Instant) {
@@ -291,12 +298,13 @@ pub fn bind_chat(id: &str, repository_id: &str) -> Result<ChatLease, ChatBinding
             }
             _ => {}
         }
-        if record
-            .turns
-            .len()
-            .saturating_add(record.archived_turns.len())
-            .saturating_add(record.active_chats.saturating_add(1).saturating_mul(2))
-            > MAX_SAVED_TURNS
+        if s.extended_history
+            && record
+                .turns
+                .len()
+                .saturating_add(record.archived_turns.len())
+                .saturating_add(record.active_chats.saturating_add(1).saturating_mul(2))
+                > MAX_SAVED_TURNS
         {
             return Err(ChatBindingError::Storage(
                 "session history is full; start a new session".into(),
@@ -335,7 +343,9 @@ pub fn bind_existing_copilot_chat(
         {
             return Ok(None);
         }
-        if record.turns.len() + record.archived_turns.len() + 2 > MAX_SAVED_TURNS {
+        if s.extended_history
+            && record.turns.len() + record.archived_turns.len() + 2 > MAX_SAVED_TURNS
+        {
             return Err("session history is full; start a new session".to_string());
         }
         record.active_chats = 1;
@@ -671,7 +681,7 @@ pub fn append_session_turn(id: &str, role: TurnRole, content: &str) -> Result<()
             .map
             .entry(id.to_string())
             .or_insert_with(SessionRecord::new);
-        if rec.turns.len() + rec.archived_turns.len() >= MAX_SAVED_TURNS {
+        if s.extended_history && rec.turns.len() + rec.archived_turns.len() >= MAX_SAVED_TURNS {
             return Err("session history is full; start a new session".to_string());
         }
         rec.turns.push(ChatTurn {
@@ -679,7 +689,10 @@ pub fn append_session_turn(id: &str, role: TurnRole, content: &str) -> Result<()
             content: trim_content(content),
         });
         if rec.turns.len() > MAX_TURNS {
-            rec.archived_turns.push(rec.turns.remove(0));
+            let oldest = rec.turns.remove(0);
+            if s.extended_history {
+                rec.archived_turns.push(oldest);
+            }
         }
         rec.touch();
         Ok(())
@@ -884,6 +897,7 @@ mod tests {
             map: HashMap::from([(id.clone(), record)]),
             disk: None,
             failed: false,
+            extended_history: false,
         };
         assert_eq!(
             discovery_page(&store, &repo, None, Instant::now()),
@@ -1023,8 +1037,7 @@ mod tests {
         clear_session(id).unwrap();
     }
 
-    #[test]
-    fn history_capacity_reserves_two_turns_for_each_in_flight_chat() {
+    pub(super) fn history_capacity_reserves_two_turns_for_each_in_flight_chat() {
         let id = "test-history-capacity";
         let repo = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
         drop(bind_chat(id, repo).unwrap());
@@ -1059,8 +1072,7 @@ mod tests {
         clear_session(id).unwrap();
     }
 
-    #[test]
-    fn concurrent_capacity_checks_do_not_overbook() {
+    pub(super) fn concurrent_capacity_checks_do_not_overbook() {
         let id = "test-history-capacity-race";
         let repo = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
         drop(bind_chat(id, repo).unwrap());
@@ -1091,6 +1103,23 @@ mod tests {
                 .count(),
             1
         );
+        clear_session(id).unwrap();
+    }
+
+    #[test]
+    fn default_history_evicts_old_turns_and_never_hits_extended_quota() {
+        let id = "test-default-history-quota";
+        let repo = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+        drop(bind_chat(id, repo).unwrap());
+        for i in 0..300 {
+            append_session_turn(id, TurnRole::User, &format!("turn {i}")).unwrap();
+        }
+        let lease = bind_chat(id, repo).unwrap();
+        let turns = get_session_turns(id).unwrap();
+        assert_eq!(turns.len(), 16);
+        assert_eq!(turns[0].content, "turn 284");
+        assert!(sessions().map[id].archived_turns.is_empty());
+        drop(lease);
         clear_session(id).unwrap();
     }
 
@@ -1150,6 +1179,7 @@ mod tests {
         let mut sessions = Sessions {
             disk: None,
             failed: false,
+            extended_history: false,
             map: HashMap::from([
                 ("at-limit".into(), record(now - SESSION_TTL)),
                 (
@@ -1334,7 +1364,8 @@ mod persistence_tests {
             .unwrap();
         assert!(
             output.status.success(),
-            "child failed: {}",
+            "child failed: {}\n{}",
+            String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
     }
@@ -1346,8 +1377,13 @@ mod persistence_tests {
         };
         let data = PathBuf::from(data);
         let mode = std::env::var("JAINE_TEST_MODE").unwrap();
+        if mode == "history-disable" {
+            let error = enable_persistence(&data, false).unwrap_err();
+            assert!(error.contains("extended session history exists"));
+            return;
+        }
         if mode == "locked" {
-            assert!(enable_persistence(&data).is_err());
+            assert!(enable_persistence(&data, false).is_err());
             return;
         }
         if mode == "memory-write" {
@@ -1365,8 +1401,41 @@ mod persistence_tests {
             assert!(!data.exists());
             return;
         }
-        enable_persistence(&data).unwrap();
+        let extended = matches!(
+            mode.as_str(),
+            "history-write"
+                | "history-read"
+                | "history-upgrade"
+                | "history-upgrade-read"
+                | "history-capacity"
+                | "history-concurrency"
+        );
+        enable_persistence(&data, extended).unwrap();
         match mode.as_str() {
+            "default-history-write" => {
+                let repo = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+                drop(bind_chat("default-history", repo).unwrap());
+                for i in 0..300 {
+                    append_session_turn("default-history", TurnRole::User, &format!("turn {i}"))
+                        .unwrap();
+                }
+                drop(bind_chat("default-history", repo).unwrap());
+            }
+            "default-history-read" => {
+                let repo = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+                let turns = get_session_turns("default-history").unwrap();
+                assert_eq!(turns.len(), 16);
+                assert_eq!(turns[0].content, "turn 284");
+                assert!(matches!(
+                    read_repository_history_page("default-history", repo, None).unwrap(),
+                    HistoryPage::Page(turns, None) if turns.len() == 16 && turns[0].content == "turn 284"
+                ));
+                drop(bind_chat("default-history", repo).unwrap());
+            }
+            "history-capacity" => {
+                super::tests::history_capacity_reserves_two_turns_for_each_in_flight_chat()
+            }
+            "history-concurrency" => super::tests::concurrent_capacity_checks_do_not_overbook(),
             "history-write" => {
                 let repo = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
                 drop(bind_chat("paged", repo).unwrap());
@@ -1668,7 +1737,82 @@ mod persistence_tests {
     fn paged_history_survives_restart() {
         let root = root();
         child(&root, "history-write");
+        let data = root.join("Data");
+        let path = data.join("sessions/sessions.json");
+        let before = fs::read(&path).unwrap();
+        let stale = data
+            .join("sessions")
+            .join(format!(".{}.new", uuid::Uuid::new_v4()));
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&stale)
+            .unwrap();
+        child(&root, "history-disable");
+        assert!(enable_persistence_disabled_for_test(&data));
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert!(stale.exists());
         child(&root, "history-read");
+        assert!(!stale.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    fn enable_persistence_disabled_for_test(data: &std::path::Path) -> bool {
+        crate::session_disk::Disk::open_mode(data, false)
+            .err()
+            .is_some_and(|error| error.contains("extended session history exists"))
+    }
+
+    #[test]
+    fn default_persistent_history_keeps_only_sixteen_across_restart() {
+        let root = root();
+        child(&root, "default-history-write");
+        let snapshot = fs::read_to_string(root.join("Data/sessions/sessions.json")).unwrap();
+        assert!(!snapshot.contains("extended_history"));
+        assert!(!snapshot.contains("archived_turns"));
+        child(&root, "default-history-read");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn disabled_retention_rejects_marker_even_when_empty_or_expired_and_unmarked_archives() {
+        let root = root();
+        let data = root.join("Data");
+        let path = data.join("sessions/sessions.json");
+        for marker in [true, false] {
+            let (disk, _) = crate::session_disk::Disk::open_mode(&data, marker).unwrap();
+            let mut record = SessionRecord::new();
+            record.updated_at = SystemTime::now() - SESSION_TTL - Duration::from_secs(1);
+            if !marker {
+                for _ in 0..16 {
+                    record.turns.push(ChatTurn {
+                        role: TurnRole::User,
+                        content: "synthetic".into(),
+                    });
+                }
+                record.archived_turns.push(ChatTurn {
+                    role: TurnRole::User,
+                    content: "older".into(),
+                });
+            }
+            disk.save(&HashMap::from([("session".into(), record)]))
+                .unwrap();
+            drop(disk);
+            let before = fs::read(&path).unwrap();
+            assert!(enable_persistence_disabled_for_test(&data));
+            assert_eq!(fs::read(&path).unwrap(), before);
+            fs::remove_file(&path).unwrap();
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn extended_quota_and_concurrency() {
+        let root = root();
+        child(&root, "history-capacity");
+        child(&root, "history-concurrency");
         fs::remove_dir_all(root).unwrap();
     }
 

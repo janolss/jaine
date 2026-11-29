@@ -1117,7 +1117,7 @@ async fn project_api_child() {
     };
     use std::io::Write;
     if std::env::var_os("JAINE_PROJECT_API_PERSIST").is_some() {
-        crate::sessions::enable_persistence(std::path::Path::new(&data)).unwrap();
+        crate::sessions::enable_persistence(std::path::Path::new(&data), false).unwrap();
         if crate::sessions::read_project("synthetic-restart")
             .unwrap()
             .is_none()
@@ -4054,8 +4054,40 @@ async fn repository_session_discovery_is_bounded_and_read_only() {
     }
 }
 
+#[cfg(unix)]
+fn extended_history_test_child(test_name: &str) -> bool {
+    const DATA: &str = "JAINE_EXTENDED_HISTORY_TEST_DATA";
+    if let Some(data) = std::env::var_os(DATA) {
+        crate::sessions::enable_persistence(std::path::Path::new(&data), true).unwrap();
+        return true;
+    }
+    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join(format!("extended-history-api-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&root).unwrap();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test_name, "--nocapture"])
+        .env(DATA, root.join("Data"))
+        .output()
+        .unwrap();
+    std::fs::remove_dir_all(&root).unwrap();
+    assert!(
+        output.status.success(),
+        "child failed: {}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    false
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn repository_history_requires_proven_binding_and_preserves_old_api() {
+    if !extended_history_test_child(
+        "integration_tests::repository_history_requires_proven_binding_and_preserves_old_api",
+    ) {
+        return;
+    }
     let state = Arc::new(Mutex::new(MockState::default()));
     let (_mock, agent) = setup(state.clone(), 6).await;
     let client = reqwest::Client::new();
@@ -4611,7 +4643,7 @@ async fn selection_restart_child() {
     let Some(data) = std::env::var_os("JAINE_SELECTION_TEST_DATA") else {
         return;
     };
-    crate::sessions::enable_persistence(std::path::Path::new(&data)).unwrap();
+    crate::sessions::enable_persistence(std::path::Path::new(&data), false).unwrap();
     let url = std::env::var("JAINE_SELECTION_TEST_URL").unwrap();
     let mode = std::env::var("JAINE_SELECTION_TEST_MODE").unwrap();
     let agent = serve(crate::router(test_config(&url, 5000, true, 6))).await;
@@ -6984,8 +7016,14 @@ async fn source_role_process_keeps_role_while_user_disambiguates() {
     crate::sessions::clear_session(session).unwrap();
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn full_history_rejects_chat_before_external_calls() {
+    if !extended_history_test_child(
+        "integration_tests::full_history_rejects_chat_before_external_calls",
+    ) {
+        return;
+    }
     let state = Arc::new(Mutex::new(MockState::default()));
     let (_mock, agent) = setup(state.clone(), 6).await;
     let id = "history-full-integration";

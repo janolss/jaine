@@ -127,6 +127,27 @@ pub fn persist_sessions_enabled() -> Result<bool, ()> {
     }
 }
 
+pub fn extended_session_history_enabled() -> Result<bool, ConfigError> {
+    let enabled = match env::var("JAINE_EXTENDED_SESSION_HISTORY").as_deref() {
+        Err(env::VarError::NotPresent) | Ok("false") => false,
+        Ok("true") => true,
+        _ => {
+            return Err(ConfigError::Invalid(
+                "JAINE_EXTENDED_SESSION_HISTORY".into(),
+            ));
+        }
+    };
+    if enabled
+        && !persist_sessions_enabled()
+            .map_err(|_| ConfigError::Invalid("JAINE_PERSIST_SESSIONS".into()))?
+    {
+        return Err(ConfigError::Invalid(
+            "JAINE_EXTENDED_SESSION_HISTORY requires JAINE_PERSIST_SESSIONS=true".into(),
+        ));
+    }
+    Ok(enabled)
+}
+
 pub fn web_modelm8_key_enabled() -> Result<bool, ConfigError> {
     match env::var("JAINE_WEB_MODELM8_KEY").as_deref() {
         Err(env::VarError::NotPresent) | Ok("false") => Ok(false),
@@ -221,6 +242,7 @@ pub fn load() -> Result<Config, ConfigError> {
 }
 
 fn load_from_env() -> Result<Config, ConfigError> {
+    extended_session_history_enabled()?;
     let port = parse_u16("PORT", "8787")?;
     let agent_token = required("AGENT_TOKEN", Some("dev-change-me"))?;
     if web_modelm8_key_enabled()? {
@@ -419,6 +441,45 @@ mod tests {
                 .env(CHILD, case);
             if let Some(origin) = origin {
                 child.env("JAINE_CORS_ORIGIN", origin);
+            }
+            assert!(child.status().unwrap().success(), "{case}");
+        }
+    }
+
+    #[test]
+    fn extended_history_requires_explicit_persistent_opt_in() {
+        const CHILD: &str = "JAINE_TEST_EXTENDED_HISTORY_CONFIG";
+        if let Ok(case) = env::var(CHILD) {
+            let result = extended_session_history_enabled();
+            match case.as_str() {
+                "default" | "false" => assert!(!result.unwrap()),
+                "enabled" => assert!(result.unwrap()),
+                "no-persistence" | "invalid" | "invalid-persistence" => assert!(result.is_err()),
+                _ => panic!("unknown case"),
+            }
+            return;
+        }
+        for (case, history, persist) in [
+            ("default", None, None),
+            ("false", Some("false"), None),
+            ("enabled", Some("true"), Some("true")),
+            ("no-persistence", Some("true"), None),
+            ("invalid", Some("TRUE"), Some("true")),
+            ("invalid-persistence", Some("true"), Some("invalid")),
+        ] {
+            let mut child = std::process::Command::new(env::current_exe().unwrap());
+            child
+                .args([
+                    "--exact",
+                    "config::tests::extended_history_requires_explicit_persistent_opt_in",
+                ])
+                .env_clear()
+                .env(CHILD, case);
+            if let Some(value) = history {
+                child.env("JAINE_EXTENDED_SESSION_HISTORY", value);
+            }
+            if let Some(value) = persist {
+                child.env("JAINE_PERSIST_SESSIONS", value);
             }
             assert!(child.status().unwrap().success(), "{case}");
         }

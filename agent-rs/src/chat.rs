@@ -625,7 +625,8 @@ pub async fn handle_chat(
         Ok(lease) => lease,
         Err(error) => {
             let error = match (gated, error) {
-                (true, crate::sessions::ChatBindingError::Storage(error)) => error,
+                (true, crate::sessions::ChatBindingError::Storage(error))
+                    if error == "session history is full; start a new session" => error,
                 (true, _) => "modelM8 web key start is not ready".into(),
                 (false, crate::sessions::ChatBindingError::Conflict) => "__SESSION_CONFLICT__:Session belongs to another repository; start a new session".into(),
                 (false, crate::sessions::ChatBindingError::Legacy) => "__SESSION_CONFLICT__:Legacy session repository is unknown; start a new session".into(),

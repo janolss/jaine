@@ -1339,7 +1339,11 @@ async fn main() {
                 eprintln!("jaine-agent: session storage: OS data directory unavailable");
                 std::process::exit(1);
             });
-            sessions::enable_persistence(&data).unwrap_or_else(|e| {
+            let extended = config::extended_session_history_enabled().unwrap_or_else(|e| {
+                eprintln!("jaine-agent: config error: {e}");
+                std::process::exit(1);
+            });
+            sessions::enable_persistence(&data, extended).unwrap_or_else(|e| {
                 eprintln!("jaine-agent: session storage: {e}");
                 std::process::exit(1);
             });
