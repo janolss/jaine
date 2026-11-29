@@ -1,22 +1,114 @@
 package se.jaine;
 
+import com.fasterxml.jackson.core.JsonFactory;
+import com.fasterxml.jackson.core.StreamReadFeature;
+import com.fasterxml.jackson.databind.DeserializationFeature;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import java.io.IOException;
 import java.net.URI;
+import java.net.URLEncoder;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 
-/** Minimal HTTP client for JAIne agent POST /v1/chat (no JSON library). */
+/** HTTP client for the JAIne agent. */
 public final class AgentClient {
 
+  private static final ObjectMapper JSON = new ObjectMapper(
+      JsonFactory.builder().enable(StreamReadFeature.STRICT_DUPLICATE_DETECTION).build())
+      .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
+
   public record ChatResult(int httpStatus, String sessionId, String reply, List<String> toolsUsed, String error) {}
+  public record Provider(boolean enabled, String status, List<String> models) {}
+  public record ModelSelection(String provider, String model) {}
+
+  public static final class ApiException extends IOException {
+    private final int status;
+    ApiException(int status) { super("Agent API: HTTP " + status); this.status = status; }
+    public int status() { return status; }
+  }
 
   private final HttpClient http =
       HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).build();
+
+  private Map<?, ?> modelRequest(String path, String body) throws IOException, InterruptedException {
+    HttpRequest.Builder builder = HttpRequest.newBuilder(URI.create(JaineConfig.agentBaseUrl() + path))
+        .timeout(Duration.ofSeconds(20))
+        .header("Authorization", "Bearer " + JaineConfig.agentToken());
+    HttpRequest request = body == null ? builder.GET().build()
+        : builder.header("Content-Type", "application/json")
+            .POST(HttpRequest.BodyPublishers.ofString(body)).build();
+    HttpResponse<String> response = http.send(request, HttpResponse.BodyHandlers.ofString());
+    if (response.statusCode() < 200 || response.statusCode() >= 300) {
+      throw new ApiException(response.statusCode());
+    }
+    try {
+      Object value = JSON.readValue(response.body(), Object.class);
+      if (value instanceof Map<?, ?> map) return map;
+    } catch (IOException ignored) {
+      // The response body is untrusted and must not be included in errors.
+    }
+    throw new IOException("Ogiltigt svar från agenten");
+  }
+
+  public Provider ollamaProvider() throws IOException, InterruptedException {
+    Map<?, ?> response = modelRequest("/v1/providers", null);
+    if (!(response.get("providers") instanceof List<?> providers)) throw new IOException("Ogiltigt providersvar");
+    Map<?, ?> found = null;
+    for (Object item : providers) {
+      if (item instanceof Map<?, ?> provider && "ollama".equals(provider.get("id"))) {
+        if (found != null) throw new IOException("Ogiltigt providersvar");
+        found = provider;
+      }
+    }
+    if (found == null) return new Provider(false, "missing", List.of());
+    if (!(found.get("enabled") instanceof Boolean enabled) || !(found.get("status") instanceof String status))
+      throw new IOException("Ogiltigt providersvar");
+    List<String> models = new ArrayList<>();
+    Object rawModels = found.get("models");
+    if (rawModels instanceof List<?> list) {
+      for (Object item : list) {
+        if (!(item instanceof String model) || model.isBlank()) throw new IOException("Ogiltigt providersvar");
+        models.add(model);
+      }
+    } else if (rawModels != null) {
+      throw new IOException("Ogiltigt providersvar");
+    }
+    if (enabled && status.equals("reachable") && !(rawModels instanceof List<?>))
+      throw new IOException("Ogiltigt providersvar");
+    return new Provider(enabled, status, List.copyOf(models));
+  }
+
+  public ModelSelection readModel(String sessionId) throws IOException, InterruptedException {
+    if (sessionId == null || sessionId.isBlank()) throw new IllegalArgumentException("sessionId saknas");
+    Map<?, ?> response = modelRequest("/v1/session/model?sessionId="
+        + URLEncoder.encode(sessionId, StandardCharsets.UTF_8), null);
+    return parseSelection(response, sessionId);
+  }
+
+  public ModelSelection selectModel(String sessionId, String model) throws IOException, InterruptedException {
+    if (sessionId == null || sessionId.isBlank() || model == null || model.isBlank())
+      throw new IllegalArgumentException("Session eller modell saknas");
+    Map<?, ?> response = modelRequest("/v1/session/model", "{\"sessionId\":"
+        + jsonString(sessionId) + ",\"provider\":\"ollama\",\"model\":" + jsonString(model) + "}");
+    return parseSelection(response, sessionId);
+  }
+
+  private ModelSelection parseSelection(Map<?, ?> response, String sessionId) throws IOException {
+    if (!sessionId.equals(response.get("sessionId")) || !response.containsKey("provider") || !response.containsKey("model"))
+      throw new IOException("Ogiltigt sessionssvar");
+    Object provider = response.get("provider"), model = response.get("model");
+    if (provider == null && model == null) return null;
+    if (provider instanceof String p && !p.isBlank() && model instanceof String m && !m.isBlank())
+      return new ModelSelection(p, m);
+    throw new IOException("Ogiltigt sessionssvar");
+  }
 
   public ChatResult chat(String message, String sessionId, String repositoryId, String repositoryName)
       throws IOException, InterruptedException {

@@ -14,6 +14,7 @@ import javax.swing.JLabel;
 import javax.swing.JTextArea;
 import javax.swing.JTextField;
 import javax.swing.SwingUtilities;
+import org.junit.jupiter.api.Test;
 import se.conciliate.extensions.store.MTRepository;
 import se.conciliate.extensions.store.MTStore;
 import se.conciliate.extensions.store.event.MTRepositoryStateListener;
@@ -85,7 +86,8 @@ public final class RepositoryContextTest {
     throw new AssertionError("Förfrågan slutfördes inte");
   }
 
-  public static void main(String[] args) throws Exception {
+  @Test
+  void repositoryContextAgainstSyntheticAgent() throws Exception {
     AtomicReference<MTRepository> active = new AtomicReference<>();
     AtomicReference<MTRepositoryStateListener> listener = new AtomicReference<>();
     MTStore store = (MTStore) Proxy.newProxyInstance(
@@ -125,6 +127,7 @@ public final class RepositoryContextTest {
       exchange.close();
     });
     server.start();
+    String previousUrl = System.getProperty("jaine.agent.baseUrl");
     System.setProperty("jaine.agent.baseUrl", "http://127.0.0.1:" + server.getAddress().getPort());
     AtomicReference<JaineChatPanel> panelRef = new AtomicReference<>();
     try {
@@ -179,13 +182,14 @@ public final class RepositoryContextTest {
       waitFor(panel, "Svaret visas inte");
       SwingUtilities.invokeAndWait(panel::dispose);
       check(listener.get() == null, "Lyssnaren togs inte bort");
-      System.out.println("RepositoryContextTest OK");
     } finally {
       release.countDown();
       if (panelRef.get() != null && listener.get() != null) {
         SwingUtilities.invokeAndWait(panelRef.get()::dispose);
       }
       server.stop(0);
+      if (previousUrl == null) System.clearProperty("jaine.agent.baseUrl");
+      else System.setProperty("jaine.agent.baseUrl", previousUrl);
     }
   }
 }
