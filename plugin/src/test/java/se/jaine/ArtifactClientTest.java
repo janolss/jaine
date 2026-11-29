@@ -3,9 +3,14 @@ package se.jaine;
 import com.sun.net.httpserver.HttpServer;
 import java.io.IOException;
 import java.net.InetSocketAddress;
+import java.net.http.HttpTimeoutException;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
@@ -170,8 +175,16 @@ final class ArtifactClientTest {
       assertEquals("a511", result.artifacts().get(511).name());
       legacyBody.set("{\"artifacts\":[" + String.join(",", entries) + "]}");
       assertThrows(AgentClient.LegacyArtifactListException.class, () -> client.artifacts(target, PROJECT, null));
-      legacyBody.set("{\"artifacts\":[],\"padding\":\"" + "x".repeat(132000) + "\"}");
+      String prefix = "{\"artifacts\":[],\"padding\":\"", suffix = "\"}";
+      int padding = 128 * 1024 - prefix.length() - suffix.length();
+      legacyBody.set(prefix + "x".repeat(padding) + suffix);
+      assertTrue(client.artifacts(target, PROJECT, null).legacy());
+      legacyBody.set(prefix + "x".repeat(padding + 1) + suffix);
       assertThrows(AgentClient.LegacyArtifactListException.class, () -> client.artifacts(target, PROJECT, null));
+      legacyStatus.set(503);
+      assertEquals(503, assertThrows(AgentClient.ApiException.class,
+          () -> client.artifacts(target, PROJECT, null)).status());
+      legacyStatus.set(200);
       legacyBody.set("{\"artifacts\":[" + entries.get(0) + "," + entries.get(0) + "]}");
       assertThrows(AgentClient.LegacyArtifactListException.class, () -> client.artifacts(target, PROJECT, null));
       legacyBody.set("{\"artifacts\":[]}");
@@ -200,6 +213,57 @@ final class ArtifactClientTest {
       assertTrue(pageRequests.get() > legacyRequests.get());
     } finally {
       server.stop(0);
+      restore("jaine.agent.baseUrl", url); restore("jaine.agent.token", token);
+    }
+
+  }
+
+  @Test void legacyTransportTimeoutAndConfigurationErrorsAreNotListLimits() throws Exception {
+    AtomicInteger mode = new AtomicInteger();
+    CountDownLatch release = new CountDownLatch(1);
+    var executor = Executors.newCachedThreadPool();
+    HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+    server.setExecutor(executor);
+    server.createContext("/", e -> {
+      try {
+        if (e.getRequestURI().getPath().endsWith("/artifact-pages")) {
+          if (mode.get() == 2) System.setProperty("jaine.agent.token", "changed");
+          e.sendResponseHeaders(404, -1);
+        } else if (mode.get() == 0) {
+          release.await(5, TimeUnit.SECONDS);
+        } else {
+          e.sendResponseHeaders(200, 30);
+          e.getResponseBody().write("incomplete".getBytes(StandardCharsets.UTF_8));
+        }
+      } catch (InterruptedException ignored) {
+        Thread.currentThread().interrupt();
+      } catch (IOException ignored) {
+      } finally { e.close(); }
+    });
+    server.start();
+    String url = System.getProperty("jaine.agent.baseUrl"), token = System.getProperty("jaine.agent.token");
+    System.setProperty("jaine.agent.baseUrl", "http://127.0.0.1:" + server.getAddress().getPort());
+    System.setProperty("jaine.agent.token", TOKEN);
+    try {
+      AgentClient client = new AgentClient(Duration.ofMillis(500));
+      AgentClient.AgentTarget target = AgentClient.AgentTarget.current();
+      IOException timeout = assertThrows(IOException.class, () -> client.artifacts(target, PROJECT, null));
+      assertInstanceOf(HttpTimeoutException.class, timeout);
+      assertEquals("Agentens tidsgräns överskreds", timeout.getMessage());
+      assertNull(timeout.getCause());
+      assertFalse(timeout instanceof AgentClient.LegacyArtifactListException);
+      release.countDown();
+      mode.set(1);
+      IOException transport = assertThrows(IOException.class, () -> client.artifacts(target, PROJECT, null));
+      assertInstanceOf(AgentClient.ArtifactTransportException.class, transport);
+      assertEquals("Anslutningen till agenten misslyckades", transport.getMessage());
+      assertNull(transport.getCause());
+      mode.set(2);
+      IOException config = assertThrows(IOException.class, () -> client.artifacts(target, PROJECT, null));
+      assertEquals("Agentens konfiguration har ändrats", config.getMessage());
+      assertFalse(config instanceof AgentClient.LegacyArtifactListException);
+    } finally {
+      release.countDown(); server.stop(0); executor.shutdownNow();
       restore("jaine.agent.baseUrl", url); restore("jaine.agent.token", token);
     }
   }

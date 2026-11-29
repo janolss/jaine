@@ -93,6 +93,7 @@ final class ArtifactPanelTest {
     AtomicBoolean changeBinding = new AtomicBoolean();
     AtomicBoolean changeBetweenPages = new AtomicBoolean();
     AtomicBoolean legacy = new AtomicBoolean();
+    AtomicBoolean legacyBroken = new AtomicBoolean();
     AtomicBoolean blockNext = new AtomicBoolean();
     AtomicReference<CountDownLatch> started = new AtomicReference<>(), release = new AtomicReference<>();
     var executor = Executors.newCachedThreadPool();
@@ -122,6 +123,11 @@ final class ArtifactPanelTest {
               if (legacy.get()) status = 404;
               if (!next && changeBetweenPages.get()) project.set(null);
             } else if (path.endsWith("/artifacts")) {
+              if (legacyBroken.get()) {
+                e.sendResponseHeaders(200, 100);
+                e.getResponseBody().write("synthetic-private-error".getBytes(StandardCharsets.UTF_8));
+                e.close(); return;
+              }
               status = legacyStatus.get();
               response = "{\"artifacts\":[{\"name\":\"STATE.md\",\"revision\":\"" + revisions.get(0) + "\"}]}";
             } else if (path.endsWith("/revisions")) {
@@ -179,6 +185,11 @@ final class ArtifactPanelTest {
       click(panel, "browseArtifacts"); awaitText(panel, "Kunde inte läsa projektartefakter (HTTP 404)"); ready(panel);
       assertEquals(previousChoices, choices.get()); assertEquals(2, reads.get());
       legacyStatus.set(200);
+      legacyBroken.set(true);
+      click(panel, "browseArtifacts"); awaitText(panel, "Anslutningen till agenten misslyckades"); ready(panel);
+      assertFalse(((JTextArea) field(panel, "history")).getText().contains("synthetic-private-error"));
+      assertEquals(previousChoices, choices.get()); assertEquals(2, reads.get());
+      legacyBroken.set(false);
       legacy.set(false);
       choices.set(0);
       changeBetweenPages.set(true);

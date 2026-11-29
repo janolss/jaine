@@ -11,6 +11,7 @@ import java.net.URLEncoder;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.net.http.HttpTimeoutException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
@@ -74,6 +75,10 @@ public final class AgentClient {
 
   private final HttpClient http =
       HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).build();
+  private final Duration artifactTimeout;
+
+  public AgentClient() { this(Duration.ofSeconds(20)); }
+  AgentClient(Duration artifactTimeout) { this.artifactTimeout = Objects.requireNonNull(artifactTimeout); }
 
   private Map<?, ?> modelRequest(String path, String body) throws IOException, InterruptedException {
     HttpRequest.Builder builder = HttpRequest.newBuilder(URI.create(JaineConfig.agentBaseUrl() + path))
@@ -163,6 +168,20 @@ public final class AgentClient {
   private static final int ARTIFACT_PAGE_SIZE = 50;
   private static final int HISTORY_PAGE_SIZE = 50;
 
+  private static final class ArtifactResponseTooLargeException extends IOException {}
+  private static final class InvalidArtifactResponseException extends IOException {}
+  static final class ArtifactTransportException extends IOException {
+    ArtifactTransportException() { super("Anslutningen till agenten misslyckades"); }
+  }
+
+  private static final class StatusOnlyBody implements HttpResponse.BodySubscriber<byte[]> {
+    public CompletionStage<byte[]> getBody() { return CompletableFuture.completedFuture(new byte[0]); }
+    public void onSubscribe(Flow.Subscription value) { value.cancel(); }
+    public void onNext(List<ByteBuffer> buffers) {}
+    public void onError(Throwable error) {}
+    public void onComplete() {}
+  }
+
   private static final class LimitedBody implements HttpResponse.BodySubscriber<byte[]> {
     private final CompletableFuture<byte[]> result = new CompletableFuture<>();
     private final ByteArrayOutputStream bytes = new ByteArrayOutputStream();
@@ -173,7 +192,7 @@ public final class AgentClient {
       for (ByteBuffer buffer : buffers) {
         if (buffer.remaining() > MAX_ARTIFACT_RESPONSE - bytes.size()) {
           subscription.cancel();
-          result.completeExceptionally(new IOException("Agentsvaret är för stort"));
+          result.completeExceptionally(new ArtifactResponseTooLargeException());
           return;
         }
         byte[] chunk = new byte[buffer.remaining()];
@@ -189,9 +208,18 @@ public final class AgentClient {
   private Map<?, ?> artifactRequest(AgentTarget target, String path) throws IOException, InterruptedException {
     if (!target.isCurrent()) throw new IOException("Agentens konfiguration har ändrats");
     HttpRequest request = HttpRequest.newBuilder(URI.create(target.baseUrl() + path))
-        .timeout(Duration.ofSeconds(20)).header("Authorization", "Bearer " + target.token())
+        .timeout(artifactTimeout).header("Authorization", "Bearer " + target.token())
         .header("Cache-Control", "no-store").GET().build();
-    HttpResponse<byte[]> response = http.send(request, info -> new LimitedBody());
+    HttpResponse<byte[]> response;
+    try {
+      response = http.send(request, info -> info.statusCode() == 200 ? new LimitedBody() : new StatusOnlyBody());
+    } catch (IOException ex) {
+      for (Throwable cause = ex; cause != null; cause = cause.getCause()) {
+        if (cause instanceof ArtifactResponseTooLargeException) throw new ArtifactResponseTooLargeException();
+      }
+      if (ex instanceof HttpTimeoutException) throw new HttpTimeoutException("Agentens tidsgräns överskreds");
+      throw new ArtifactTransportException();
+    }
     if (response.statusCode() != 200) throw new ApiException(response.statusCode());
     try {
       String json = StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(response.body())).toString();
@@ -200,7 +228,7 @@ public final class AgentClient {
     } catch (IOException ignored) {
       // Do not expose untrusted response bodies.
     }
-    throw new IOException("Ogiltigt artefaktsvar");
+    throw new InvalidArtifactResponseException();
   }
 
   String artifactProject(AgentTarget target, String sessionId) throws IOException, InterruptedException {
@@ -253,9 +281,7 @@ public final class AgentClient {
     Map<?, ?> response;
     try {
       response = artifactRequest(target, "/v1/projects/" + projectId + "/artifacts");
-    } catch (ApiException ex) {
-      throw ex;
-    } catch (IOException ex) {
+    } catch (ArtifactResponseTooLargeException | InvalidArtifactResponseException ex) {
       throw new LegacyArtifactListException();
     }
     if (!(response.get("artifacts") instanceof List<?> list) || list.size() > MAX_LEGACY_ARTIFACTS)

@@ -408,9 +408,17 @@ public final class JaineChatPanel extends JPanel {
         if (cause instanceof AgentClient.LegacyArtifactListException) {
           appendSystem(cause.getMessage()); finishOperation(); return;
         }
+        if (cause instanceof java.net.http.HttpTimeoutException) {
+          appendSystem("Agenten svarade inte inom tidsgränsen för projektartefakter.");
+          finishOperation(); return;
+        }
+        if (cause instanceof AgentClient.ArtifactTransportException) {
+          appendSystem("Anslutningen till agenten misslyckades vid läsning av projektartefakter.");
+          finishOperation(); return;
+        }
         int status = cause instanceof AgentClient.ApiException api ? api.status() : 0;
         appendSystem("Kunde inte läsa projektartefakter" + apiStatus(status)
-            + ". Kontrollera koppling, agentversion och lagring.");
+            + ". Kontrollera anslutning, koppling, agentversion och lagring.");
         finishOperation(); return;
       }
       success.accept(value);
