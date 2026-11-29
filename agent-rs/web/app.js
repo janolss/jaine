@@ -20,6 +20,10 @@
   const selectProject = document.getElementById("select-project");
   const currentProject = document.getElementById("current-project");
   const projectStatus = document.getElementById("project-status");
+  const projectName = document.getElementById("project-name");
+  const createProject = document.getElementById("create-project");
+  const abandonProject = document.getElementById("abandon-project");
+  const creationStatus = document.getElementById("creation-status");
   const loadArtifacts = document.getElementById("load-artifacts");
   const artifacts = document.getElementById("artifacts");
   const moreArtifacts = document.getElementById("more-artifacts");
@@ -48,6 +52,7 @@
   let availableProjects = new Set();
   let projectCursor = null;
   let projectBinding = undefined;
+  let creation = null;
   let availableArtifacts = new Map();
   let artifactCursor = null;
   let availableRevisions = new Set();
@@ -65,6 +70,11 @@
     moreProjects.disabled = Boolean(pending) || projectCursor === null || availableProjects.size >= 5000;
     selectProject.disabled = Boolean(pending) || !sessionReady || projectBinding !== null ||
       availableProjects.size === 0;
+    createProject.disabled = Boolean(pending) || !token.value || !uuid.test(repository.value) ||
+      Boolean(creation && creation.generation !== generation);
+    createProject.textContent = creation ? "Återuppta projekt" : "Skapa projekt";
+    projectName.disabled = Boolean(pending) || Boolean(creation);
+    abandonProject.disabled = Boolean(pending) || !creation;
     loadArtifacts.disabled = Boolean(pending) || !sessionReady || typeof projectBinding !== "string";
     artifacts.disabled = Boolean(pending) || availableArtifacts.size === 0;
     moreArtifacts.disabled = Boolean(pending) || artifactCursor === null || availableArtifacts.size >= 5000;
@@ -87,6 +97,11 @@
     generation += 1;
     if (pending) pending.abort();
     pending = null;
+    if (creation && !creation.uncertain) creation = null;
+    projectName.value = "";
+    creationStatus.textContent = creation
+      ? "Ett tidigare projektskapande har okänt utfall. Kontexten har ändrats; överge uttryckligen innan ett nytt försök. Det kan skapa en dubblett."
+      : "";
     session = null;
     sessionReady = false;
     availableModels = new Set();
@@ -142,7 +157,7 @@
   function api(path, options) {
     return fetch(path, {
       ...options,
-      headers: { "Authorization": `Bearer ${token.value}`, "Content-Type": "application/json" },
+      headers: { "Authorization": `Bearer ${token.value}`, "Content-Type": "application/json", ...options.headers },
       cache: "no-store",
       credentials: "omit",
       mode: "same-origin",
@@ -209,6 +224,114 @@
     token.value = "";
     repository.value = "";
     reset();
+    creation = null;
+    controls();
+  });
+  abandonProject.addEventListener("click", () => {
+    if (pending || !creation) return;
+    if (!window.confirm("Ett projekt kan redan ha skapats. Ett nytt försök kan skapa en dubblett. Överge försöket?")) return;
+    creation = null;
+    projectName.value = "";
+    creationStatus.textContent = "Försöket övergavs. Ett nytt försök kan skapa en dubblett.";
+    controls();
+  });
+  createProject.addEventListener("click", async () => {
+    if (pending || !token.value || !uuid.test(repository.value) ||
+        (creation && creation.generation !== generation)) return;
+    if (location.protocol !== "http:" || location.hostname !== "127.0.0.1") {
+      creationStatus.textContent = "Öppna JAIne via http://127.0.0.1 och försök igen.";
+      return;
+    }
+    if (!creation) {
+      const name = projectName.value;
+      const bytes = new TextEncoder().encode(name);
+      if (!name.trim() || bytes.length > 256 || new TextDecoder().decode(bytes) !== name) {
+        creationStatus.textContent = "Projektnamnet måste innehålla 1–256 giltiga UTF-8-byte.";
+        return;
+      }
+      creation = { name, key: crypto.randomUUID(), generation, uncertain: false };
+    }
+    const attempt = creation;
+    const current = generation;
+    const controller = new AbortController();
+    pending = controller;
+    controls();
+    creationStatus.textContent = "Kontrollerar agentens kapabiliteter …";
+    let preflightError = "Agentens kapabiliteter kunde inte verifieras; inget projekt skickades.";
+    let postStarted = false;
+    let timer = setTimeout(() => controller.abort(), 20000);
+    try {
+      let response = await api("/v1/capabilities", { signal: controller.signal });
+      if (current !== generation) return;
+      if (!response.ok) {
+        preflightError = response.status === 401
+          ? "Agenten avvisade autentiseringen (HTTP 401); inget projekt skickades."
+          : "Kapabilitetskontrollen avvisades; inget projekt skickades.";
+        throw new Error("preflight");
+      }
+      const capabilities = await readJson(response);
+      if (current !== generation) return;
+      if (controller.signal.aborted) throw new Error("preflight");
+      if (!capabilities || capabilities.version !== 1 || !capabilities.projectCreation ||
+          capabilities.projectCreation.idempotencyKey !== true) {
+        preflightError = "Agenten annonserar inte idempotent projektskapande; inget projekt skickades.";
+        throw new Error("preflight");
+      }
+      clearTimeout(timer);
+      timer = setTimeout(() => controller.abort(), 20000);
+      const wasUncertain = attempt.uncertain;
+      attempt.uncertain = true;
+      postStarted = true;
+      creationStatus.textContent = "Skapar projekt …";
+      response = await api("/v1/projects", {
+        method: "POST",
+        headers: { "Idempotency-Key": attempt.key },
+        body: JSON.stringify({ name: attempt.name, description: "" }),
+        signal: controller.signal,
+      });
+      if (current !== generation) return;
+      if ([400, 401, 409].includes(response.status)) {
+        const messages = {
+          400: "Agenten avvisade projektdefinitionen eller nyckeln (HTTP 400).",
+          401: "Agenten avvisade autentiseringen (HTTP 401).",
+          409: "Nyckeln används redan för en annan projektdefinition (HTTP 409).",
+        };
+        attempt.uncertain = wasUncertain;
+        if (!attempt.uncertain) creation = null;
+        creationStatus.textContent = messages[response.status] + (attempt.uncertain
+          ? " Ett tidigare utfall är fortfarande okänt; återuppta eller överge uttryckligen." : "");
+        return;
+      }
+      if (response.status !== 201) throw new Error("post");
+      const result = await readJson(response);
+      if (current !== generation) return;
+      if (controller.signal.aborted) throw new Error("post");
+      if (!result || result.version !== 1 || typeof result.id !== "string" ||
+          !uuid.test(result.id) || result.id !== result.id.toLowerCase() ||
+          !result.definition || result.definition.name !== attempt.name || result.definition.description !== "") {
+        throw new Error("post");
+      }
+      creation = null;
+      projectName.value = "";
+      creationStatus.textContent = `Lokalt projekt skapat: ${attempt.name} [${result.id}]. Ingen session eller 2c8-koppling skapades.`;
+    } catch {
+      controller.abort();
+      if (current === generation) {
+        if (attempt.uncertain) {
+          creationStatus.textContent = (postStarted ? "" : preflightError + " ") +
+            "Projektskapandets utfall är okänt. Återuppta med samma nyckel eller överge uttryckligen; stäng inte sidan innan utfallet är bekräftat.";
+        } else {
+          creation = null;
+          creationStatus.textContent = preflightError;
+        }
+      }
+    } finally {
+      clearTimeout(timer);
+      if (current === generation) {
+        pending = null;
+        controls();
+      }
+    }
   });
   loadModels.addEventListener("click", async () => {
     if (pending || !sessionReady) return;
@@ -726,9 +849,15 @@
       status.textContent = "Ange agenttoken, giltigt repository-UUID och ett meddelande.";
       return;
     }
-    const current = generation;
     const text = message.value;
-    session ??= crypto.randomUUID();
+    if (!session) {
+      session = crypto.randomUUID();
+      if (creation) {
+        generation += 1;
+        creationStatus.textContent = "Ett tidigare projektskapande har okänt utfall. Sessionen har ändrats; överge uttryckligen innan ett nytt försök. Det kan skapa en dubblett.";
+      }
+    }
+    const current = generation;
     const currentSession = session;
     const controller = new AbortController();
     pending = controller;

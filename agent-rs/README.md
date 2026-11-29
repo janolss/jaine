@@ -39,6 +39,18 @@ Kopplingen är endast metadata och tillämpar inte projektpolicy, ändrar inte
 chatten och ger inte fleranvändarisolering. Visningen kräver det sidindelade
 projekt-API:et; äldre agenter ger fel i stället för en obegränsad fallback.
 
+Ett lokalt projekt kan också skapas uttryckligen med ett namn (högst 256
+UTF-8-byte), utan att först skapa en session. Det kopplas inte automatiskt till
+sessionen eller 2c8 och fungerar oberoende av chattens provider. Före varje
+försök kontrolleras att agenten annonserar idempotent projektskapande. Vid
+okänt utfall kan användaren återuppta samma försök med samma nyckel; det sker
+aldrig automatiskt. Efter token-, repo- eller sessionsbyte spärras återupptagning
+och försöket måste överges uttryckligen innan ett nytt skapas. Ett övergivet
+försök kan redan ha skapat ett projekt och ett nytt kan skapa en dubblett.
+Nyckeln finns bara i sidans minne och går förlorad när sidan stängs eller
+laddas om; kontrollera projektlistan innan ett nytt försök. Samma adress och
+token garanterar inte samma agent eller lagring efter en omstart.
+
 Efter att projektkopplingen lästs kan användaren lista dess artefakter, 50 per
 sida och högst 5 000 per bläddring, och läsa den revision som listades.
 För vald artefakt kan användaren också uttryckligen hämta historik, 50 revisioner
@@ -61,8 +73,8 @@ visas separat och återöppnar inte sessionen eller lägger till turer i chatten
 Listan är inte en ögonblicksbild, och försenade svar kastas vid byte av token
 eller repo. Delad agenttoken ger inte fleranvändarisolering.
 
-Funktionen är ännu inte full pluginparitet:
-projektskapande, artefakthistorik, källor och konfiguration av Copilot och 2c8-nyckel saknas.
+Funktionen är ännu inte full pluginparitet: källor och konfiguration av
+Copilot och 2c8-nyckel saknas.
 Inga modelländringar tillåts utöver agentens befintliga verktygspolicy.
 
 Webbläsare kan som standard inte läsa agentsvar från andra origins; begäranden
