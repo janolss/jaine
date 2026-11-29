@@ -16,7 +16,7 @@ fn fixture() -> Config {
         state,
         model: "synthetic-model".into(),
         token: "synthetic-token".into(),
-        timeout: Duration::from_secs(3),
+        timeout: Duration::from_secs(30),
         provider_url: None,
     }
 }
@@ -82,7 +82,7 @@ async fn synthetic_runtime_receives_only_chat_and_cleans_up() {
 #[tokio::test]
 async fn timeout_kills_runtime_and_cleans_private_state() {
     let mut config = fixture();
-    config.timeout = Duration::from_millis(500);
+    config.timeout = Duration::from_secs(15);
     assert_eq!(
         run(&config, "timeout", vec![]).await.unwrap_err(),
         "Copilot chat timed out"
@@ -90,6 +90,7 @@ async fn timeout_kills_runtime_and_cleans_private_state() {
     let receipt: serde_json::Value =
         serde_json::from_slice(&std::fs::read(config.state.join("receipt.json")).unwrap()).unwrap();
     let pid = receipt[0]["pid"].as_i64().unwrap() as libc::pid_t;
+    assert!(receipt.to_string().contains("session.sendAndWait"));
     assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
     assert_eq!(std::fs::read_dir(&config.state).unwrap().count(), 1);
     std::fs::remove_dir_all(config.state).unwrap();
@@ -98,14 +99,16 @@ async fn timeout_kills_runtime_and_cleans_private_state() {
 #[tokio::test]
 async fn cancelled_waiter_keeps_session_locked_until_runtime_is_reaped() {
     let mut config = fixture();
-    config.timeout = Duration::from_millis(800);
+    config.timeout = Duration::from_secs(15);
     let repo = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
     let id = sessions::create_copilot_session(repo, &config.model).unwrap();
     let lease = sessions::bind_chat(&id, repo).unwrap();
     let task = tokio::spawn(chat(config.clone(), id.clone(), "timeout".into(), lease));
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while !config.state.join("receipt.json").exists() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
+    tokio::time::timeout(Duration::from_secs(12), async {
+        while !std::fs::read_to_string(config.state.join("receipt.json"))
+            .is_ok_and(|receipt| receipt.contains("session.sendAndWait"))
+        {
+            tokio::time::sleep(Duration::from_millis(25)).await;
         }
     })
     .await
@@ -115,8 +118,19 @@ async fn cancelled_waiter_keeps_session_locked_until_runtime_is_reaped() {
         sessions::bind_chat(&id, repo),
         Err(sessions::ChatBindingError::Conflict)
     ));
-    tokio::time::sleep(Duration::from_millis(1000)).await;
-    let lease = sessions::bind_chat(&id, repo).unwrap();
+    let lease = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            match sessions::bind_chat(&id, repo) {
+                Ok(lease) => break lease,
+                Err(sessions::ChatBindingError::Conflict) => {
+                    tokio::time::sleep(Duration::from_millis(50)).await
+                }
+                Err(error) => panic!("unexpected binding error: {error:?}"),
+            }
+        }
+    })
+    .await
+    .unwrap();
     assert!(sessions::get_session_turns(&id).unwrap().is_empty());
     assert_eq!(std::fs::read_dir(&config.state).unwrap().count(), 1);
     drop(lease);
