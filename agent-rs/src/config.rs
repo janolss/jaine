@@ -4,6 +4,9 @@ use std::sync::{Arc, OnceLock};
 
 use thiserror::Error;
 
+const DEFAULT_OLLAMA_TIMEOUT_MS: u64 = 120_000;
+const DEFAULT_OLLAMA_MODEL: &str = "gemma4:12b-mlx";
+
 #[derive(Debug, Error)]
 pub enum ConfigError {
     #[error("Missing env {0}")]
@@ -156,7 +159,7 @@ pub fn web_modelm8_key_enabled() -> Result<bool, ConfigError> {
     }
 }
 
-fn safe_web_key_backend(value: &str) -> bool {
+pub(crate) fn safe_web_key_backend(value: &str) -> bool {
     let Ok(url) = reqwest::Url::parse(value) else {
         return false;
     };
@@ -241,6 +244,60 @@ pub fn load() -> Result<Config, ConfigError> {
     load_from_env()
 }
 
+/// One private Copilot directory per user, reused between starts so that saved
+/// login data does not accumulate in a new directory for every start.
+fn web_copilot_state(data: &Path) -> Result<PathBuf, String> {
+    let state = data.join("copilot-web");
+    data.parent()
+        .ok_or_else(|| "invalid data directory".to_string())
+        .and_then(crate::session_disk::create_parents)
+        .and_then(|()| crate::session_disk::private_dir(data))
+        .and_then(|()| crate::session_disk::private_dir(&state))
+        .map_err(|error| {
+            format!(
+                "Kunde inte förbereda Copilot-katalogen {}: {error}",
+                state.display()
+            )
+        })?;
+    Ok(state)
+}
+
+fn ollama_model() -> String {
+    env::var("OLLAMA_MODEL").unwrap_or_else(|_| DEFAULT_OLLAMA_MODEL.to_string())
+}
+
+pub(crate) fn simple_web() -> Result<Config, String> {
+    let executable = env::current_exe().map_err(|error| error.to_string())?;
+    let root =
+        crate::paths::distribution_root(&executable).ok_or("Kunde inte hitta JAIne-paketet")?;
+    let home = PathBuf::from(env::var_os("HOME").ok_or("Hemkatalogen saknas")?);
+    if !home.is_absolute() {
+        return Err("Hemkatalogen måste vara en absolut sökväg".into());
+    }
+    let data = crate::paths::user_directories()
+        .data
+        .ok_or("OS-datakatalogen saknas")?;
+    let state = web_copilot_state(&data)?;
+    let copilot = crate::copilot::Config::for_web(root.join("copilot/bin/copilot"), state, home)?;
+    Ok(Config {
+        port: 0,
+        agent_token: format!("{}{}", uuid::Uuid::new_v4(), uuid::Uuid::new_v4()),
+        cors_origin: None,
+        modelm8_url: String::new(),
+        modelm8_command: Some(crate::paths::modelm8_launcher(&root)),
+        modelm8_process: None,
+        mcp_timeout_ms: 60_000,
+        ollama_base_url: "http://127.0.0.1:11434".into(),
+        ollama_model: ollama_model(),
+        // Covers loading a local model, not only reaching the Ollama server.
+        ollama_timeout_ms: DEFAULT_OLLAMA_TIMEOUT_MS,
+        use_llm: true,
+        max_tool_rounds: 12,
+        source_grounded: true,
+        copilot: Some(copilot),
+    })
+}
+
 fn load_from_env() -> Result<Config, ConfigError> {
     extended_session_history_enabled()?;
     let port = parse_u16("PORT", "8787")?;
@@ -282,8 +339,8 @@ fn load_from_env() -> Result<Config, ConfigError> {
         .unwrap_or_else(|_| "http://localhost:11434".to_string())
         .trim_end_matches('/')
         .to_string();
-    let ollama_model = env::var("OLLAMA_MODEL").unwrap_or_else(|_| "gemma4:12b-mlx".to_string());
-    let ollama_timeout_ms = parse_u64("OLLAMA_TIMEOUT_MS", "120000")?;
+    let ollama_model = ollama_model();
+    let ollama_timeout_ms = parse_u64("OLLAMA_TIMEOUT_MS", &DEFAULT_OLLAMA_TIMEOUT_MS.to_string())?;
     let use_llm = env::var("USE_LLM")
         .map(|v| !matches!(v.to_ascii_lowercase().as_str(), "false" | "0" | "no"))
         .unwrap_or(true);
@@ -321,6 +378,32 @@ pub fn get() -> &'static Config {
 mod tests {
     use super::*;
     use std::process::Command;
+
+    #[cfg(unix)]
+    #[test]
+    fn web_copilot_state_is_private_and_reused() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("jaine-web-state-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let data = root.join("JAIne/Data");
+        let state = web_copilot_state(&data).unwrap();
+        assert_eq!(state, data.join("copilot-web"));
+        let mode = std::fs::metadata(&state).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+        std::fs::write(state.join("config.json"), "saved").unwrap();
+        assert_eq!(web_copilot_state(&data).unwrap(), state);
+        assert_eq!(
+            std::fs::read_to_string(state.join("config.json")).unwrap(),
+            "saved"
+        );
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(web_copilot_state(&data).is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn web_key_mode_requires_bundled_private_ephemeral_safe_backend() {

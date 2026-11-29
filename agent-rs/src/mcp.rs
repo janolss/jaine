@@ -96,11 +96,17 @@ pub(crate) struct StdioProcessSpec {
     // Must authorize tools and return function schemas; called again on every restart.
     pub(crate) select_tools: fn(Vec<rmcp::model::Tool>) -> Result<Value, McpError>,
     web_key: Option<Arc<WebKey>>,
+    web_settings: Option<(String, bool)>,
 }
 
 pub(crate) struct WebKey(String);
 
 impl WebKey {
+    #[cfg(test)]
+    pub(crate) fn for_test(value: &str) -> Self {
+        Self(value.into())
+    }
+
     pub(crate) fn contains_in(&self, text: &str) -> bool {
         !self.0.is_empty() && text.contains(&self.0)
     }
@@ -142,6 +148,8 @@ struct ProcessState {
     stop_requested: bool,
     web_key_gated: bool,
     web_key: Option<Arc<WebKey>>,
+    /// Set only by a web test mode start; holds its explicit write choice.
+    web_writes: Option<bool>,
     peer: Option<Peer<rmcp::RoleClient>>,
     tools: Value,
     #[cfg(test)]
@@ -154,6 +162,16 @@ struct StdioConnection {
     child: tokio::process::Child,
     peer: Peer<rmcp::RoleClient>,
     tools: Value,
+}
+
+/// Applies the web view's choices. The operator's lock and deny-list settings
+/// are left untouched, so the view can never relax them.
+fn apply_web_settings(process: &mut Command, base_url: &str, allow_writes: bool) {
+    process
+        .env("TWO_C8_BASE_URL", base_url)
+        .env("TWO_C8_ALLOW_WRITES", allow_writes.to_string())
+        .env("TWO_C8_ALLOW_DELETES", allow_writes.to_string())
+        .env("TWO_C8_WRITE_MODE", "direct");
 }
 
 const MAX_RESTART_ATTEMPTS: usize = 3;
@@ -173,6 +191,9 @@ impl StdioConnection {
         let mut process = (spec.prepare)(&spec.command)?;
         if let Some(key) = &spec.web_key {
             process.env("TWO_C8_API_KEY", &key.0);
+        }
+        if let Some((base_url, allow_writes)) = &spec.web_settings {
+            apply_web_settings(&mut process, base_url, *allow_writes);
         }
         process
             .stdin(Stdio::piped())
@@ -294,6 +315,7 @@ impl StdioManager {
                 stop_requested: false,
                 web_key_gated: true,
                 web_key: None,
+                web_writes: None,
                 peer: None,
                 tools: Value::Null,
                 #[cfg(test)]
@@ -318,15 +340,22 @@ impl StdioManager {
         state.web_key_gated && !state.stop_requested && state.status.state == "awaiting_key"
     }
 
-    pub(crate) fn planner_key(&self) -> Result<Option<Arc<WebKey>>, ()> {
-        let state = self.state.read().expect("MCP process state lock poisoned");
-        if !state.accepting
-            || state.status.state != "running"
-            || state.peer.as_ref().is_none_or(Peer::is_transport_closed)
-        {
-            return Err(());
-        }
-        Ok(state.web_key.clone())
+    /// The key entered in the web view, for keeping it out of chat content.
+    pub(crate) fn web_key(&self) -> Option<Arc<WebKey>> {
+        self.state
+            .read()
+            .expect("MCP process state lock poisoned")
+            .web_key
+            .clone()
+    }
+
+    /// `Some(allow_writes)` when the web test view started modelM8. Only that
+    /// explicit start gives chats the full tool catalog.
+    pub(crate) fn web_test_writes(&self) -> Option<bool> {
+        self.state
+            .read()
+            .expect("MCP process state lock poisoned")
+            .web_writes
     }
 
     pub async fn start_with_web_key(
@@ -334,6 +363,17 @@ impl StdioManager {
         command: &Path,
         timeout_ms: u64,
         key: String,
+    ) -> Result<(), ()> {
+        self.start_with_web_settings(command, timeout_ms, key, None)
+            .await
+    }
+
+    pub(crate) async fn start_with_web_settings(
+        &self,
+        command: &Path,
+        timeout_ms: u64,
+        key: String,
+        settings: Option<(String, bool)>,
     ) -> Result<(), ()> {
         let mut supervisor = self.supervisor.lock().await;
         let mut state = self.state.write().expect("MCP process state lock poisoned");
@@ -344,6 +384,8 @@ impl StdioManager {
         let mut receiver = self.shutdown.subscribe();
         let state_ref = self.state.clone();
         let mut spec = modelm8_process_spec(command);
+        state.web_writes = settings.as_ref().map(|(_, allow_writes)| *allow_writes);
+        spec.web_settings = settings;
         let key = Arc::new(WebKey(key));
         state.web_key = Some(key.clone());
         spec.web_key = Some(key);
@@ -401,6 +443,7 @@ impl StdioManager {
             stop_requested: false,
             web_key_gated: false,
             web_key: spec.web_key.clone(),
+            web_writes: None,
             peer: Some(connection.peer.clone()),
             tools: connection.tools.clone(),
             #[cfg(test)]
@@ -738,6 +781,7 @@ fn modelm8_process_spec(command: &Path) -> StdioProcessSpec {
         redact_errors: true,
         select_tools: select_modelm8_tools,
         web_key: None,
+        web_settings: None,
     }
 }
 
@@ -1224,6 +1268,7 @@ done
                 select_tools: select,
                 redact_errors: false,
                 web_key: None,
+                web_settings: None,
             },
             5000,
         )
@@ -1347,6 +1392,108 @@ done
                 .await
                 .is_err()
         );
+        manager.close().await.unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn web_test_ollama_uses_discovered_tools_and_blocks_secrets() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let command = mock_command();
+        let dir = command.parent().unwrap();
+        let manager = Arc::new(StdioManager::pending_web_key());
+        manager
+            .start_with_web_settings(
+                &command,
+                5000,
+                "web-secret".into(),
+                Some(("http://127.0.0.1:9".into(), true)),
+            )
+            .await
+            .unwrap();
+        wait_for_state(&manager, "running", Duration::from_secs(10)).await;
+        assert_eq!(manager.web_test_writes(), Some(true));
+        let count = Arc::new(AtomicUsize::new(0));
+        let app = axum::Router::new()
+            .route(
+                "/api/tags",
+                axum::routing::get(|| async {
+                    axum::Json(json!({"models":[{"name":"test-model"}]}))
+                }),
+            )
+            .route(
+                "/api/chat",
+                axum::routing::post({
+                    let count = count.clone();
+                    move |axum::Json(body): axum::Json<Value>| {
+                        let count = count.clone();
+                        async move {
+                            assert!(
+                                body["tools"]
+                                    .as_array()
+                                    .unwrap()
+                                    .iter()
+                                    .any(|tool| tool["function"]["name"] == "delete_model")
+                            );
+                            let reply = if count.fetch_add(1, Ordering::SeqCst) == 0 {
+                                json!({"role":"assistant","content":"","tool_calls":[
+                                {"function":{"name":"delete_model","arguments":{}}}]})
+                            } else {
+                                json!({"role":"assistant","content":"Klart"})
+                            };
+                            axum::Json(json!({"message":reply}))
+                        }
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut config = stdio_config(&command, manager.clone());
+        config.agent_token = "agent-secret".into();
+        config.ollama_base_url = format!("http://{address}");
+        config.ollama_model = "test-model".into();
+        config.ollama_timeout_ms = 10_000;
+        config.use_llm = true;
+        config.max_tool_rounds = 3;
+        config.source_grounded = true;
+        let request = |session: &str, message: &str| {
+            serde_json::from_value(json!({
+                "sessionId":session, "message":message,
+                "context":{"repositoryId":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"}
+            }))
+            .unwrap()
+        };
+        let blocked = crate::chat::handle_chat(
+            &config,
+            &request("web-secret-test", "web-secret"),
+            None,
+            None,
+        )
+        .await;
+        assert!(blocked.error.is_some());
+        assert_eq!(count.load(Ordering::SeqCst), 0);
+        // The rejected secret must not stay in history and block later turns.
+        assert!(
+            crate::sessions::get_session_turns("web-secret-test")
+                .unwrap()
+                .is_empty()
+        );
+        let response = crate::chat::handle_chat(
+            &config,
+            &request("web-tools-test", "Ta bort modellen"),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(response.error, None);
+        assert_eq!(response.reply, "Klart");
+        assert_eq!(response.tools_used, ["delete_model"]);
+        assert_eq!(count.load(Ordering::SeqCst), 2);
+        crate::sessions::clear_session("web-secret-test").unwrap();
+        crate::sessions::clear_session("web-tools-test").unwrap();
+        server.abort();
         manager.close().await.unwrap();
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -1819,7 +1966,9 @@ done
         }
         wait_for_state(&manager, "running", Duration::from_secs(5)).await;
         assert!(!manager.web_key_gated());
-        let planner_key = manager.planner_key().unwrap().unwrap();
+        let planner_key = manager.web_key().unwrap();
+        // A plain key start never enables the full test catalog.
+        assert_eq!(manager.web_test_writes(), None);
         assert!(planner_key.contains_in(&format!("prompt synthetic-key-{winning_marker}")));
         assert!(!planner_key.contains_in("synthetic-nonmatching-key"));
         let replacement = client
@@ -1850,8 +1999,7 @@ done
         wait_for_state(&manager, "running", Duration::from_secs(5)).await;
         assert!(
             manager
-                .planner_key()
-                .unwrap()
+                .web_key()
                 .unwrap()
                 .contains_in(&format!("synthetic-key-{winning_marker}"))
         );
@@ -1870,7 +2018,7 @@ done
             .unwrap();
         assert!(!health.to_string().contains("synthetic-key"));
         manager.close().await.unwrap();
-        assert!(manager.planner_key().is_err());
+        assert!(manager.web_key().is_none());
         assert!(manager.state.read().unwrap().web_key.is_none());
         server.abort();
         std::fs::remove_dir_all(dir).unwrap();
@@ -2353,6 +2501,28 @@ done
                         .is_some_and(|v| v.to_string().contains("Test Repo"))
             );
         }
+        let web_manager = Arc::new(StdioManager::pending_web_key());
+        web_manager
+            .start_with_web_settings(
+                config.modelm8_command.as_ref().unwrap(),
+                10_000,
+                "synthetic-web-key".into(),
+                Some((std::env::var("TWO_C8_BASE_URL").unwrap(), true)),
+            )
+            .await
+            .unwrap();
+        wait_for_state(&web_manager, "running", Duration::from_secs(10)).await;
+        let all_tools = web_manager.all_tools().unwrap();
+        for expected in ["create_process_model", "delete_model"] {
+            assert!(
+                all_tools
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|tool| { tool["function"]["name"] == expected })
+            );
+        }
+        web_manager.close().await.unwrap();
         #[cfg(unix)]
         {
             let pid = manager.state.read().unwrap().child_id.unwrap();
@@ -2384,6 +2554,29 @@ done
         assert_eq!(body["toolsUsed"], json!(["list_repositories"]));
         server.abort();
         manager.close().await.unwrap();
+    }
+
+    #[test]
+    fn web_settings_keep_the_operator_lock_and_deny_settings() {
+        let mut process = Command::new("modelm8");
+        for name in [
+            "TWO_C8_WRITE_REQUIRE_LOCK",
+            "TWO_C8_WRITE_DENY_REPOSITORY_IDS",
+            "TWO_C8_WRITE_DENY_REPOSITORY_NAMES",
+        ] {
+            process.env(name, "operator-choice");
+        }
+        apply_web_settings(&mut process, "https://example.test/mt-backend", false);
+        let env: std::collections::HashMap<_, _> = process
+            .as_std()
+            .get_envs()
+            .filter_map(|(name, value)| Some((name.to_str()?, value?.to_str()?)))
+            .collect();
+        assert_eq!(env["TWO_C8_WRITE_REQUIRE_LOCK"], "operator-choice");
+        assert_eq!(env["TWO_C8_WRITE_DENY_REPOSITORY_IDS"], "operator-choice");
+        assert_eq!(env["TWO_C8_WRITE_DENY_REPOSITORY_NAMES"], "operator-choice");
+        assert_eq!(env["TWO_C8_ALLOW_WRITES"], "false");
+        assert_eq!(env["TWO_C8_ALLOW_DELETES"], "false");
     }
 
     #[test]

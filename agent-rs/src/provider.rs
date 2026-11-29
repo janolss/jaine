@@ -1,11 +1,13 @@
 use std::fmt::Display;
 use std::future::Future;
+use std::pin::Pin;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::config::Config;
 use crate::ollama::{OllamaClient, OllamaError};
+use crate::sessions::{self, ModelSelection};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProviderErrorKind {
@@ -40,6 +42,458 @@ pub trait LlmProvider {
 
 pub fn ollama(config: &Config) -> Result<impl LlmProvider<Error = OllamaError>, OllamaError> {
     OllamaClient::new(config)
+}
+
+pub enum AccessError {
+    Invalid,
+    ModelUnavailable,
+    Unavailable,
+}
+
+pub struct SessionAuthentication<'a> {
+    pub mode: Option<&'a str>,
+    pub credential: Option<&'a str>,
+}
+
+type ProviderFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, AccessError>> + Send + 'a>>;
+type OverviewFuture<'a> = Pin<Box<dyn Future<Output = Value> + Send + 'a>>;
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum ModelError {
+    #[error("{0}")]
+    Ollama(#[from] OllamaError),
+    #[error("{0}")]
+    Copilot(#[from] crate::copilot::PlannerError),
+}
+
+impl ProviderError for ModelError {
+    fn kind(&self) -> ProviderErrorKind {
+        match self {
+            Self::Ollama(error) => error.kind(),
+            Self::Copilot(error) => error.kind(),
+        }
+    }
+}
+
+pub(crate) enum ModelClient {
+    Ollama(OllamaClient),
+    CopilotGrounded(crate::copilot::GroundedPlanner),
+    CopilotTools(crate::copilot::ToolLoopPlanner),
+}
+
+impl ModelClient {
+    pub(crate) fn check_message(&self, message: &str) -> Result<(), ModelError> {
+        match self {
+            Self::Ollama(_) => Ok(()),
+            Self::CopilotGrounded(planner) => planner.check_message(message).map_err(Into::into),
+            Self::CopilotTools(planner) => planner.check_message(message).map_err(Into::into),
+        }
+    }
+}
+
+impl LlmProvider for ModelClient {
+    type Error = ModelError;
+
+    async fn list_models(&self) -> Result<Vec<String>, Self::Error> {
+        match self {
+            Self::Ollama(client) => client.list_models().await.map_err(Into::into),
+            Self::CopilotGrounded(client) => client.list_models().await.map_err(Into::into),
+            Self::CopilotTools(client) => client.list_models().await.map_err(Into::into),
+        }
+    }
+
+    async fn send(&self, messages: &[Message], tools: &Value) -> Result<Message, Self::Error> {
+        match self {
+            Self::Ollama(client) => client.send(messages, tools).await.map_err(Into::into),
+            Self::CopilotGrounded(client) => client.send(messages, tools).await.map_err(Into::into),
+            Self::CopilotTools(client) => client.send(messages, tools).await.map_err(Into::into),
+        }
+    }
+}
+
+pub trait RegisteredProvider: Sync {
+    fn id(&self) -> &'static str;
+    fn requires_binding(&self) -> bool;
+    fn requires_login(&self, config: &Config) -> bool;
+    fn enabled(&self, config: &Config) -> bool;
+    fn visible(&self, config: &Config) -> bool;
+    fn session_binding(
+        &self,
+        config: &Config,
+        credential: Option<&str>,
+    ) -> Option<sessions::ProviderBinding>;
+    fn overview<'a>(&'a self, config: &'a Config) -> OverviewFuture<'a>;
+    fn login<'a>(&'a self, config: &'a Config) -> ProviderFuture<'a, ()>;
+    fn models<'a>(&'a self, config: &'a Config) -> ProviderFuture<'a, Vec<Value>>;
+    fn session_models<'a>(
+        &'a self,
+        config: &'a Config,
+        credential: Option<&'a str>,
+    ) -> ProviderFuture<'a, Vec<Value>>;
+    fn legacy_text_only(&self) -> bool;
+    fn model_client(
+        &self,
+        config: &Config,
+        model: &str,
+        credential: Option<&str>,
+        grounded: bool,
+    ) -> Result<ModelClient, ModelError>;
+    fn agent_error(&self, error: &crate::grounded::GroundedError) -> String;
+    fn open_session<'a>(
+        &'a self,
+        config: &'a Config,
+        repository: &'a str,
+        model: &'a str,
+        authentication: SessionAuthentication<'a>,
+    ) -> ProviderFuture<'a, String>;
+}
+
+struct OllamaProvider;
+struct CopilotProvider {
+    id: &'static str,
+    needs_tools: bool,
+}
+
+static OLLAMA_PROVIDER: OllamaProvider = OllamaProvider;
+static COPILOT_PROVIDER: CopilotProvider = CopilotProvider {
+    id: "copilot-2c8-grounded",
+    needs_tools: true,
+};
+static COPILOT_TEXT_PROVIDER: CopilotProvider = CopilotProvider {
+    id: "copilot-chat-only",
+    needs_tools: false,
+};
+
+pub fn registered_provider(id: &str) -> Option<&'static dyn RegisteredProvider> {
+    registered_providers()
+        .into_iter()
+        .chain(std::iter::once(
+            &COPILOT_TEXT_PROVIDER as &dyn RegisteredProvider,
+        ))
+        .find(|provider| provider.id() == id)
+}
+
+pub fn registered_providers() -> [&'static dyn RegisteredProvider; 2] {
+    [&OLLAMA_PROVIDER, &COPILOT_PROVIDER]
+}
+
+impl RegisteredProvider for OllamaProvider {
+    fn id(&self) -> &'static str {
+        "ollama"
+    }
+
+    fn requires_binding(&self) -> bool {
+        false
+    }
+
+    fn requires_login(&self, _: &Config) -> bool {
+        false
+    }
+
+    fn enabled(&self, config: &Config) -> bool {
+        config.use_llm
+    }
+
+    fn visible(&self, _: &Config) -> bool {
+        true
+    }
+
+    fn session_binding(&self, _: &Config, _: Option<&str>) -> Option<sessions::ProviderBinding> {
+        None
+    }
+
+    fn overview<'a>(&'a self, config: &'a Config) -> OverviewFuture<'a> {
+        Box::pin(async move {
+            let result = if self.enabled(config) {
+                Some(ollama_overview(config).await)
+            } else {
+                None
+            };
+            let (status, models, present) = match result {
+                Some(Ok(models)) => {
+                    let present = models.contains(&config.ollama_model);
+                    ("reachable", Some(models), Some(present))
+                }
+                Some(Err(_)) => ("unavailable", None, None),
+                None => ("not_checked", None, None),
+            };
+            serde_json::json!({
+                "id": self.id(), "enabled": self.enabled(config),
+                "configuredModel": config.ollama_model, "status": status, "models": models,
+                "configuredModelPresent": present, "requiresLogin": self.requires_login(config)
+            })
+        })
+    }
+
+    fn login<'a>(&'a self, _: &'a Config) -> ProviderFuture<'a, ()> {
+        Box::pin(async { Err(AccessError::Invalid) })
+    }
+
+    fn models<'a>(&'a self, config: &'a Config) -> ProviderFuture<'a, Vec<Value>> {
+        Box::pin(async move {
+            if !self.enabled(config) {
+                return Err(AccessError::Unavailable);
+            }
+            Ok(ollama_overview(config)
+                .await
+                .map_err(|_| AccessError::Unavailable)?
+                .into_iter()
+                .map(|name| serde_json::json!({"id": name, "name": name, "metadata": {}}))
+                .collect())
+        })
+    }
+
+    fn legacy_text_only(&self) -> bool {
+        false
+    }
+
+    fn model_client(
+        &self,
+        config: &Config,
+        model: &str,
+        _: Option<&str>,
+        _: bool,
+    ) -> Result<ModelClient, ModelError> {
+        let mut selected = config.clone();
+        selected.ollama_model = model.to_string();
+        Ok(ModelClient::Ollama(OllamaClient::new(&selected)?))
+    }
+
+    fn agent_error(&self, error: &crate::grounded::GroundedError) -> String {
+        error.to_string()
+    }
+
+    fn session_models<'a>(
+        &'a self,
+        config: &'a Config,
+        credential: Option<&'a str>,
+    ) -> ProviderFuture<'a, Vec<Value>> {
+        if credential.is_some() {
+            Box::pin(async { Err(AccessError::Invalid) })
+        } else {
+            Box::pin(async move {
+                Ok(ollama_overview(config)
+                    .await
+                    .map_err(|_| AccessError::Unavailable)?
+                    .into_iter()
+                    .map(|name| serde_json::json!({"id": name, "name": name, "metadata": {}}))
+                    .collect())
+            })
+        }
+    }
+
+    fn open_session<'a>(
+        &'a self,
+        config: &'a Config,
+        repository: &'a str,
+        model: &'a str,
+        authentication: SessionAuthentication<'a>,
+    ) -> ProviderFuture<'a, String> {
+        Box::pin(async move {
+            if authentication.credential.is_some()
+                || authentication.mode.is_some_and(|mode| mode != "server")
+            {
+                return Err(AccessError::Invalid);
+            }
+            if !config.use_llm {
+                return Err(AccessError::Unavailable);
+            }
+            let models = ollama_overview(config)
+                .await
+                .map_err(|_| AccessError::Unavailable)?;
+            if !models.iter().any(|available| available == model) {
+                return Err(AccessError::ModelUnavailable);
+            }
+            sessions::create_model_session(
+                repository,
+                ModelSelection {
+                    provider: self.id().into(),
+                    model: model.into(),
+                },
+                None,
+            )
+            .map_err(|_| AccessError::Unavailable)
+        })
+    }
+}
+
+impl RegisteredProvider for CopilotProvider {
+    fn id(&self) -> &'static str {
+        self.id
+    }
+
+    fn requires_binding(&self) -> bool {
+        true
+    }
+
+    fn requires_login(&self, config: &Config) -> bool {
+        config
+            .copilot
+            .as_ref()
+            .is_some_and(|copilot| copilot.requires_interactive_login())
+    }
+
+    fn enabled(&self, config: &Config) -> bool {
+        config
+            .copilot
+            .as_ref()
+            .is_some_and(|copilot| !self.needs_tools || copilot.grounded_2c8_enabled())
+    }
+
+    fn visible(&self, config: &Config) -> bool {
+        config.copilot.is_some()
+    }
+
+    fn session_binding(
+        &self,
+        config: &Config,
+        credential: Option<&str>,
+    ) -> Option<sessions::ProviderBinding> {
+        let copilot = config.copilot.as_ref()?;
+        match credential {
+            Some(credential) => Some(sessions::ProviderBinding::Credential(
+                copilot.identity(),
+                crate::copilot::pat_fingerprint(copilot.identity(), credential),
+            )),
+            None if copilot.has_server_token() => {
+                Some(sessions::ProviderBinding::Server(copilot.identity()))
+            }
+            None => None,
+        }
+    }
+
+    fn overview<'a>(&'a self, config: &'a Config) -> OverviewFuture<'a> {
+        Box::pin(async move {
+            serde_json::json!({
+                "id": self.id(), "enabled": self.enabled(config),
+                "status": if self.enabled(config) && self.requires_login(config) { "login_required" }
+                    else if self.enabled(config) { "available" } else { "not_checked" },
+                "models": null, "requiresLogin": self.requires_login(config)
+            })
+        })
+    }
+
+    fn login<'a>(&'a self, config: &'a Config) -> ProviderFuture<'a, ()> {
+        Box::pin(async move {
+            let copilot = config
+                .copilot
+                .as_ref()
+                .filter(|_| self.enabled(config))
+                .ok_or(AccessError::Unavailable)?;
+            copilot
+                .browser_login()
+                .await
+                .map_err(|_| AccessError::Unavailable)
+        })
+    }
+
+    fn models<'a>(&'a self, config: &'a Config) -> ProviderFuture<'a, Vec<Value>> {
+        Box::pin(async move {
+            let copilot = config
+                .copilot
+                .as_ref()
+                .filter(|_| self.enabled(config))
+                .ok_or(AccessError::Unavailable)?;
+            copilot
+                .browser_models()
+                .await
+                .map_err(|_| AccessError::Unavailable)?
+                .into_iter()
+                .map(|model| serde_json::to_value(model).map_err(|_| AccessError::Unavailable))
+                .collect()
+        })
+    }
+
+    fn legacy_text_only(&self) -> bool {
+        !self.needs_tools
+    }
+
+    fn model_client(
+        &self,
+        config: &Config,
+        model: &str,
+        credential: Option<&str>,
+        grounded: bool,
+    ) -> Result<ModelClient, ModelError> {
+        let copilot = config
+            .copilot
+            .as_ref()
+            .ok_or(crate::copilot::PlannerError::Unavailable)?
+            .with_model_and_pat(model, credential);
+        if grounded {
+            Ok(ModelClient::CopilotGrounded(
+                crate::copilot::GroundedPlanner::new(copilot, config)?,
+            ))
+        } else {
+            Ok(ModelClient::CopilotTools(
+                crate::copilot::ToolLoopPlanner::new(copilot, config)?,
+            ))
+        }
+    }
+
+    fn agent_error(&self, error: &crate::grounded::GroundedError) -> String {
+        crate::copilot::classify_grounded_error(error)
+            .message()
+            .into()
+    }
+
+    fn session_models<'a>(
+        &'a self,
+        config: &'a Config,
+        credential: Option<&'a str>,
+    ) -> ProviderFuture<'a, Vec<Value>> {
+        Box::pin(async move {
+            let copilot = config
+                .copilot
+                .as_ref()
+                .filter(|_| self.enabled(config))
+                .ok_or(AccessError::Unavailable)?;
+            let selected = copilot.with_model_and_pat(copilot.model(), credential);
+            selected
+                .browser_models()
+                .await
+                .map_err(|_| AccessError::Unavailable)?
+                .into_iter()
+                .map(|model| serde_json::to_value(model).map_err(|_| AccessError::Unavailable))
+                .collect()
+        })
+    }
+
+    fn open_session<'a>(
+        &'a self,
+        config: &'a Config,
+        repository: &'a str,
+        model: &'a str,
+        authentication: SessionAuthentication<'a>,
+    ) -> ProviderFuture<'a, String> {
+        Box::pin(async move {
+            let copilot = config.copilot.as_ref().ok_or(AccessError::Unavailable)?;
+            if self.needs_tools && !copilot.grounded_2c8_enabled() {
+                return Err(AccessError::Unavailable);
+            }
+            let binding = match (authentication.mode, authentication.credential) {
+                (None | Some("server"), None) if copilot.has_server_token() => {
+                    sessions::ProviderBinding::Server(copilot.identity())
+                }
+                (Some("pat"), Some(credential)) if !model.contains(credential) => {
+                    sessions::ProviderBinding::Credential(
+                        copilot.identity(),
+                        crate::copilot::pat_fingerprint(copilot.identity(), credential),
+                    )
+                }
+                _ => return Err(AccessError::Invalid),
+            };
+            let selected = copilot.with_model_and_pat(model, authentication.credential);
+            let models = selected
+                .browser_models()
+                .await
+                .map_err(|_| AccessError::Unavailable)?;
+            if !models.iter().any(|available| available.id == model) {
+                return Err(AccessError::ModelUnavailable);
+            }
+            sessions::create_copilot_session_with_provider(repository, model, binding, self.id())
+                .map_err(|_| AccessError::Unavailable)
+        })
+    }
 }
 
 pub async fn ollama_overview(config: &Config) -> Result<Vec<String>, OllamaError> {

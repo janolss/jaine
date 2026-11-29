@@ -976,6 +976,24 @@ fn test_config(url: &str, mcp_timeout_ms: u64, use_llm: bool, max_tool_rounds: u
 }
 
 #[tokio::test]
+async fn rejected_provider_chat_creates_no_session_record() {
+    let config = test_config("http://127.0.0.1:1", 100, true, 1);
+    let session = uuid::Uuid::new_v4().to_string();
+    let request: crate::chat::ChatRequest = serde_json::from_value(json!({
+        "sessionId": session, "message": "Hej", "expectedProvider": "ollama",
+        "context": {"repositoryId": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"}
+    }))
+    .unwrap();
+    let response = crate::chat::handle_chat(&config, &request, None, None).await;
+    assert!(response.error.unwrap().starts_with("__SESSION_CONFLICT__:"));
+    assert!(
+        crate::sessions::read_model_selection(&session)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
 async fn web_assets_require_numeric_loopback_and_a_nondefault_token() {
     let client = reqwest::Client::new();
     let mut config = test_config("http://127.0.0.1:1", 5000, false, 1);
@@ -3632,6 +3650,122 @@ async fn project_list_unsupported_platform_fails_closed() {
 }
 
 #[tokio::test]
+async fn provider_session_api_creates_ollama_session_and_rejects_unavailable_models() {
+    let state = Arc::new(Mutex::new(MockState {
+        replies: VecDeque::from([json!({"role":"assistant","content":"synthetic answer"})]),
+        ..Default::default()
+    }));
+    let (_mock, agent) = setup(state, 6).await;
+    let client = reqwest::Client::new();
+    let url = format!("{}/v1/sessions", agent.url);
+    let repo = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    let body = json!({"repositoryId": repo, "provider": "ollama", "model": "test-model"});
+    let response = client.post(&url).json(&body).send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    let response = client
+        .post(&url)
+        .bearer_auth("test-token")
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let created: Value = response.json().await.unwrap();
+    assert_eq!(created["provider"], "ollama");
+    assert_eq!(created["model"], "test-model");
+    let session = created["sessionId"].as_str().unwrap();
+    assert_eq!(
+        crate::sessions::read_model_selection(session)
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .model,
+        "test-model"
+    );
+    let (status, response) = send(
+        &client,
+        &agent,
+        json!({
+            "sessionId": session, "message": "Hej", "expectedProvider": "ollama",
+            "context": {"repositoryId": repo}
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(response["reply"], "synthetic answer");
+    let (status, _) = send(
+        &client,
+        &agent,
+        json!({
+            "sessionId": session, "message": "Hej", "expectedProvider": "copilot-2c8-grounded",
+            "context": {"repositoryId": repo}
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let mut missing = body.clone();
+    missing["model"] = json!("missing-model");
+    let response = client
+        .post(&url)
+        .bearer_auth("test-token")
+        .json(&missing)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let mut unknown = body;
+    unknown["provider"] = json!("unknown");
+    let response = client
+        .post(&url)
+        .bearer_auth("test-token")
+        .json(&unknown)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    crate::sessions::clear_session(session).unwrap();
+}
+
+#[tokio::test]
+async fn provider_model_catalog_is_authenticated_and_provider_neutral() {
+    let state = Arc::new(Mutex::new(MockState::default()));
+    let (_mock, agent) = setup(state, 6).await;
+    let client = reqwest::Client::new();
+    let url = format!("{}/v1/providers/ollama/models", agent.url);
+    assert_eq!(
+        client.get(&url).send().await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let response = client
+        .get(&url)
+        .bearer_auth("test-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(
+        body["models"],
+        json!([{"id":"test-model","name":"test-model","metadata":{}}])
+    );
+    let response = client
+        .get(format!("{}/v1/providers/unknown/models", agent.url))
+        .bearer_auth("test-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let response = client
+        .post(format!("{}/v1/providers/ollama/login", agent.url))
+        .bearer_auth("test-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
 async fn provider_overview_requires_auth_and_reports_model_presence() {
     let state = Arc::new(Mutex::new(MockState::default()));
     let (_mock, agent) = setup(state.clone(), 6).await;
@@ -3666,7 +3800,8 @@ async fn provider_overview_requires_auth_and_reports_model_presence() {
             body,
             json!({"providers": [{
                 "id": "ollama", "enabled": true, "configuredModel": "test-model",
-                "status": "reachable", "models": models, "configuredModelPresent": present
+                "status": "reachable", "models": models, "configuredModelPresent": present,
+                "requiresLogin": false
             }]})
         );
     }
@@ -3691,7 +3826,8 @@ async fn provider_overview_handles_disabled_and_failed_checks_without_leaking_de
         response,
         json!({"providers": [{
             "id": "ollama", "enabled": false, "configuredModel": "test-model",
-            "status": "not_checked", "models": null, "configuredModelPresent": null
+            "status": "not_checked", "models": null, "configuredModelPresent": null,
+            "requiresLogin": false
         }]})
     );
     assert_eq!(state.lock().unwrap().tag_requests, 0);
@@ -3720,7 +3856,8 @@ async fn provider_overview_handles_disabled_and_failed_checks_without_leaking_de
             response,
             json!({"providers": [{
                 "id": "ollama", "enabled": true, "configuredModel": "test-model",
-                "status": "unavailable", "models": null, "configuredModelPresent": null
+                "status": "unavailable", "models": null, "configuredModelPresent": null,
+                "requiresLogin": false
             }]})
         );
     }
@@ -4595,7 +4732,7 @@ async fn selection_does_not_expose_ollama_url_credentials() {
     )
     .await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(error["error"], "Ollama model list unavailable");
+    assert_eq!(error["error"], "Provider model list unavailable");
     assert!(!error.to_string().contains("synthetic-secret"));
 }
 
@@ -4878,7 +5015,7 @@ async fn explicit_process_review_binds_session_and_exact_ids_without_provider_or
     let copilot = crate::sessions::create_copilot_session(
         REPO_ID,
         "synthetic",
-        crate::sessions::CopilotBinding::Server(uuid::Uuid::new_v4()),
+        crate::sessions::ProviderBinding::Server(uuid::Uuid::new_v4()),
     )
     .unwrap();
     let url = format!("{}/v1/process-model/review", agent.url);
@@ -4893,10 +5030,6 @@ async fn explicit_process_review_binds_session_and_exact_ids_without_provider_or
         ),
         (
             json!({"sessionId":session,"repositoryId":other_repo,"modelId":model}),
-            StatusCode::CONFLICT,
-        ),
-        (
-            json!({"sessionId":copilot,"repositoryId":REPO_ID,"modelId":model}),
             StatusCode::CONFLICT,
         ),
         (
@@ -4969,6 +5102,19 @@ async fn explicit_process_review_binds_session_and_exact_ids_without_provider_or
             );
         }
     }
+    let response = client
+        .post(&url)
+        .bearer_auth("test-token")
+        .json(&json!({"sessionId":copilot,"repositoryId":REPO_ID,"modelId":model}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let result: Value = response.json().await.unwrap();
+    assert_eq!(
+        result["toolsUsed"],
+        json!(["describe_process", "review_process_model"])
+    );
     let mut bad = review_results();
     bad.insert(
         "review_process_model".into(),
@@ -5826,7 +5972,8 @@ async fn provider_double_runs_tool_cycle_under_jaine_policy() {
             .with_state(state.clone()),
     )
     .await;
-    let config = test_config(&mock.url, 5000, true, 6);
+    let mut config = test_config(&mock.url, 5000, true, 6);
+    config.ollama_model = "different-ollama-model".into();
     let provider = FakeProvider {
         replies: Mutex::new(VecDeque::from([
             serde_json::from_value(call("not_allowed", json!({}))).unwrap(),
@@ -5837,10 +5984,16 @@ async fn provider_double_runs_tool_cycle_under_jaine_policy() {
     };
     let request = serde_json::from_value(request("Visa dokument")).unwrap();
     let session = "fake-provider-cycle";
-    let result =
-        crate::chat::handle_chat_with_provider(&config, &request, session, &provider, None)
-            .await
-            .unwrap();
+    let result = crate::chat::handle_chat_with_provider(
+        &config,
+        &request,
+        session,
+        "test-model",
+        &provider,
+        None,
+    )
+    .await
+    .unwrap();
     assert_eq!(result.reply, "Klart");
     assert_eq!(result.tools_used, ["not_allowed", "search_documents"]);
     let requests = provider.requests.lock().unwrap();
@@ -7325,12 +7478,7 @@ async fn missing_model_and_invalid_tool_arguments_return_503() {
     assert_eq!(health["ollama"]["ok"], false);
     let (status, result) = send(&client, &agent, request("Test")).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-    assert!(
-        result["error"]
-            .as_str()
-            .unwrap()
-            .contains("Ollama-modell saknas")
-    );
+    assert!(result["error"].as_str().unwrap().contains("Modell saknas"));
     state.lock().unwrap().missing_model = false;
     let mut body = request("Test");
     body["sessionId"] = json!("invalid-arguments-test");
@@ -7843,7 +7991,7 @@ async fn selected_local_source_is_one_turn_only_and_ollama_only() {
     let copilot_session = crate::sessions::create_copilot_session(
         REPO_ID,
         "synthetic-model",
-        crate::sessions::CopilotBinding::Server(Uuid::new_v4()),
+        crate::sessions::ProviderBinding::Server(Uuid::new_v4()),
     )
     .unwrap();
     let mut copilot = request("must not reach Copilot");

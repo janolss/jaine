@@ -45,8 +45,18 @@ public final class AgentClient {
       .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
 
   public record ChatResult(int httpStatus, String sessionId, String reply, List<String> toolsUsed, String error) {}
-  public record Provider(boolean enabled, String status, List<String> models) {}
+  public record Provider(String id, boolean enabled, String status, List<String> models) {}
   public record ModelSelection(String provider, String model) {}
+  public record CreatedSession(String sessionId, String provider, String model) {}
+  public record AvailableProvider(String id, boolean enabled, boolean requiresLogin) {
+    @Override public String toString() { return id; }
+  }
+  public record AvailableModel(String id, String name, Object metadata) {
+    @Override public String toString() { return name; }
+  }
+  static String modelMetadata(AvailableModel model) throws IOException {
+    return JSON.writerWithDefaultPrettyPrinter().writeValueAsString(model.metadata());
+  }
   public record Project(String id, String name) {
     @Override public String toString() { return "Projekt: " + name + " [" + id + "]"; }
   }
@@ -84,7 +94,10 @@ public final class AgentClient {
   record SessionPage(List<String> sessionIds, String nextCursor) {}
   record AgentTarget(String baseUrl, String token) {
     @Override public String toString() { return "AgentTarget[redacted]"; }
-    static AgentTarget current() { return new AgentTarget(JaineConfig.agentBaseUrl(), JaineConfig.agentToken()); }
+    static AgentTarget current() {
+      JaineConfig.AgentConnection connection = JaineConfig.connection();
+      return new AgentTarget(connection.baseUrl(), connection.token());
+    }
     boolean isCurrent() { return equals(current()); }
   }
   public record ProjectCreation(String baseUrl, String token, String name, String key) {
@@ -118,9 +131,14 @@ public final class AgentClient {
   AgentClient(Duration artifactTimeout) { this.artifactTimeout = Objects.requireNonNull(artifactTimeout); }
 
   private Map<?, ?> modelRequest(String path, String body) throws IOException, InterruptedException {
-    HttpRequest.Builder builder = HttpRequest.newBuilder(URI.create(JaineConfig.agentBaseUrl() + path))
-        .timeout(Duration.ofSeconds(20))
-        .header("Authorization", "Bearer " + JaineConfig.agentToken());
+    return modelRequest(AgentTarget.current(), path, body);
+  }
+
+  private Map<?, ?> modelRequest(AgentTarget target, String path, String body) throws IOException, InterruptedException {
+    // Outlasts the agent's 30 s provider check plus cleanup, so a slow success is not reported as failure.
+    HttpRequest.Builder builder = HttpRequest.newBuilder(URI.create(target.baseUrl() + path))
+        .timeout(Duration.ofSeconds(45))
+        .header("Authorization", "Bearer " + target.token());
     HttpRequest request = body == null ? builder.GET().build()
         : builder.header("Content-Type", "application/json")
             .POST(HttpRequest.BodyPublishers.ofString(body)).build();
@@ -137,17 +155,21 @@ public final class AgentClient {
     throw new IOException("Ogiltigt svar från agenten");
   }
 
-  public Provider ollamaProvider() throws IOException, InterruptedException {
-    Map<?, ?> response = modelRequest("/v1/providers", null);
+  public Provider provider(String providerId) throws IOException, InterruptedException {
+    AgentTarget target = AgentTarget.current();
+    Map<?, ?> response = modelRequest(target, "/v1/providers", null);
     if (!(response.get("providers") instanceof List<?> providers)) throw new IOException("Ogiltigt providersvar");
     Map<?, ?> found = null;
     for (Object item : providers) {
-      if (item instanceof Map<?, ?> provider && "ollama".equals(provider.get("id"))) {
+      if (item instanceof Map<?, ?> provider && provider.get("id") instanceof String id
+          && (providerId == null || providerId.equals(id))) {
         if (found != null) throw new IOException("Ogiltigt providersvar");
         found = provider;
+        if (providerId == null) break;
       }
     }
-    if (found == null) return new Provider(false, "missing", List.of());
+    if (found == null) return null;
+    String id = (String) found.get("id");
     if (!(found.get("enabled") instanceof Boolean enabled) || !(found.get("status") instanceof String status))
       throw new IOException("Ogiltigt providersvar");
     List<String> models = new ArrayList<>();
@@ -159,10 +181,72 @@ public final class AgentClient {
       }
     } else if (rawModels != null) {
       throw new IOException("Ogiltigt providersvar");
+    } else if (enabled && !"unavailable".equals(status) && !"not_checked".equals(status)) {
+      for (AvailableModel model : providerModels(target, id)) models.add(model.id());
+      status = "reachable";
     }
-    if (enabled && status.equals("reachable") && !(rawModels instanceof List<?>))
-      throw new IOException("Ogiltigt providersvar");
-    return new Provider(enabled, status, List.copyOf(models));
+    return new Provider(id, enabled, status, List.copyOf(models));
+  }
+
+  List<AvailableProvider> providers(AgentTarget target) throws IOException, InterruptedException {
+    Map<?, ?> response = modelRequest(target, "/v1/providers", null);
+    if (!(response.get("providers") instanceof List<?> list)) throw new IOException("Ogiltigt providersvar");
+    List<AvailableProvider> result = new ArrayList<>();
+    HashSet<String> ids = new HashSet<>();
+    for (Object item : list) {
+      if (!(item instanceof Map<?, ?> provider) || !(provider.get("id") instanceof String id)
+          || id.isBlank() || !ids.add(id) || !(provider.get("enabled") instanceof Boolean enabled)
+          || !(provider.get("requiresLogin") instanceof Boolean requiresLogin))
+        throw new IOException("Ogiltigt providersvar");
+      result.add(new AvailableProvider(id, enabled, requiresLogin));
+    }
+    return List.copyOf(result);
+  }
+
+  private static String providerPath(String provider) {
+    if (provider == null || provider.isBlank()) throw new IllegalArgumentException("Provider saknas");
+    return "/v1/providers/" + URLEncoder.encode(provider, StandardCharsets.UTF_8);
+  }
+
+  List<AvailableModel> providerModels(AgentTarget target, String provider) throws IOException, InterruptedException {
+    Map<?, ?> response = modelRequest(target, providerPath(provider) + "/models", null);
+    if (!(response.get("models") instanceof List<?> list)) throw new IOException("Ogiltigt modellsvar");
+    List<AvailableModel> result = new ArrayList<>();
+    HashSet<String> ids = new HashSet<>();
+    for (Object item : list) {
+      if (!(item instanceof Map<?, ?> model) || !(model.get("id") instanceof String id) || id.isBlank()
+          || !ids.add(id) || !(model.get("name") instanceof String name) || name.isBlank()
+          || !model.containsKey("metadata")) throw new IOException("Ogiltigt modellsvar");
+      result.add(new AvailableModel(id, name, model.get("metadata")));
+    }
+    return List.copyOf(result);
+  }
+
+  void beginProviderLogin(AgentTarget target, String provider) throws IOException, InterruptedException {
+    modelRequest(target, providerPath(provider) + "/login", "{}");
+  }
+
+  String providerLoginStatus(AgentTarget target, String provider) throws IOException, InterruptedException {
+    Object status = modelRequest(target, providerPath(provider) + "/login", null).get("status");
+    if (status instanceof String value && List.of("not_started", "pending", "ready", "failed").contains(value))
+      return value;
+    throw new IOException("Ogiltigt inloggningssvar");
+  }
+
+  CreatedSession createProviderSession(AgentTarget target, String repositoryId, String provider, String model,
+      BooleanSupplier currentContext)
+      throws IOException, InterruptedException {
+    if (!canonicalUuid(repositoryId) || provider == null || provider.isBlank() || model == null || model.isBlank())
+      throw new IllegalArgumentException("Repo, provider eller modell saknas");
+    if (!target.isCurrent() || !currentContext.getAsBoolean())
+      throw new PreflightException("Kontexten har ändrats; ingen session skapades.");
+    Map<?, ?> response = modelRequest(target, "/v1/sessions", "{\"repositoryId\":" + jsonString(repositoryId)
+        + ",\"provider\":" + jsonString(provider) + ",\"model\":" + jsonString(model)
+        + ",\"authMode\":\"server\"}");
+    if (!(response.get("sessionId") instanceof String sessionId) || sessionId.isBlank()
+        || !provider.equals(response.get("provider")) || !model.equals(response.get("model")))
+      throw new IOException("Ogiltigt sessionssvar");
+    return new CreatedSession(sessionId, provider, model);
   }
 
   public ModelSelection readModel(String sessionId) throws IOException, InterruptedException {
@@ -172,11 +256,11 @@ public final class AgentClient {
     return parseSelection(response, sessionId);
   }
 
-  public ModelSelection selectModel(String sessionId, String model) throws IOException, InterruptedException {
-    if (sessionId == null || sessionId.isBlank() || model == null || model.isBlank())
+  public ModelSelection selectModel(String sessionId, String provider, String model) throws IOException, InterruptedException {
+    if (sessionId == null || sessionId.isBlank() || provider == null || provider.isBlank() || model == null || model.isBlank())
       throw new IllegalArgumentException("Session eller modell saknas");
     Map<?, ?> response = modelRequest("/v1/session/model", "{\"sessionId\":"
-        + jsonString(sessionId) + ",\"provider\":\"ollama\",\"model\":" + jsonString(model) + "}");
+        + jsonString(sessionId) + ",\"provider\":" + jsonString(provider) + ",\"model\":" + jsonString(model) + "}");
     return parseSelection(response, sessionId);
   }
 
@@ -772,11 +856,18 @@ public final class AgentClient {
 
   public ChatResult chat(String message, String sessionId, String repositoryId, String repositoryName)
       throws IOException, InterruptedException {
-    return chatRequest(message, sessionId, repositoryId, repositoryName, AgentTarget.current(), null, null, null);
+    return chat(message, sessionId, repositoryId, repositoryName, null);
+  }
+
+  public ChatResult chat(String message, String sessionId, String repositoryId, String repositoryName,
+      String expectedProvider) throws IOException, InterruptedException {
+    return chatRequest(message, sessionId, repositoryId, repositoryName, AgentTarget.current(), null, null, null,
+        expectedProvider);
   }
 
   ChatResult chatWithSource(String message, String sessionId, String repositoryId, String repositoryName,
-      AgentTarget target, String projectId, String sourceId, BooleanSupplier currentContext)
+      AgentTarget target, String projectId, String sourceId, BooleanSupplier currentContext,
+      String expectedProvider)
       throws IOException, InterruptedException {
     if (target == null || sessionId == null || sessionId.isBlank()
         || !canonicalUuid(projectId) || !canonicalUuid(sourceId) || currentContext == null)
@@ -795,17 +886,19 @@ public final class AgentClient {
     if (!projectId.equals(artifactProject(target, sessionId)))
       throw new PreflightException("Projektkopplingen har ändrats; inget meddelande skickades.");
     return chatRequest(message, sessionId, repositoryId, repositoryName, target,
-        projectId, sourceId, () -> currentContext.getAsBoolean() && target.isCurrent());
+        projectId, sourceId, () -> currentContext.getAsBoolean() && target.isCurrent(), expectedProvider);
   }
 
   private ChatResult chatRequest(String message, String sessionId, String repositoryId, String repositoryName,
-      AgentTarget target, String projectId, String sourceId, BooleanSupplier currentContext)
+      AgentTarget target, String projectId, String sourceId, BooleanSupplier currentContext,
+      String expectedProvider)
       throws IOException, InterruptedException {
     String body =
         "{"
             + (sessionId != null && !sessionId.isBlank()
                 ? "\"sessionId\":" + jsonString(sessionId) + ","
                 : "")
+            + (expectedProvider != null ? "\"expectedProvider\":" + jsonString(expectedProvider) + "," : "")
             + "\"message\":"
             + jsonString(message)
             + ","

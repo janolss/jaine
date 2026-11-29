@@ -36,19 +36,19 @@ pub struct ModelSelection {
 }
 
 #[derive(Clone, PartialEq)]
-pub enum CopilotBinding {
+pub enum ProviderBinding {
     Server(uuid::Uuid),
-    Pat(uuid::Uuid, [u8; 32]),
+    Credential(uuid::Uuid, [u8; 32]),
 }
-impl std::fmt::Debug for CopilotBinding {
+impl std::fmt::Debug for ProviderBinding {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("CopilotBinding([redacted])")
+        f.write_str("ProviderBinding([redacted])")
     }
 }
 
 impl ModelSelection {
     pub fn validate(&self) -> Result<(), &'static str> {
-        if self.provider != "ollama" && !is_copilot_provider(&self.provider) {
+        if crate::provider::registered_provider(&self.provider).is_none() {
             return Err("Unknown provider");
         }
 
@@ -94,7 +94,7 @@ pub(crate) struct SessionRecord {
     #[serde(skip)]
     active_chats: usize,
     #[serde(skip)]
-    copilot_binding: Option<CopilotBinding>,
+    provider_binding: Option<ProviderBinding>,
 }
 const MAX_TURNS: usize = 16;
 const MAX_SAVED_TURNS: usize = 256;
@@ -151,7 +151,7 @@ impl SessionRecord {
             age_at_load: Duration::ZERO,
             generation: uuid::Uuid::new_v4(),
             active_chats: 0,
-            copilot_binding: None,
+            provider_binding: None,
         }
     }
     fn touch(&mut self) {
@@ -286,7 +286,8 @@ pub fn bind_chat(id: &str, repository_id: &str) -> Result<ChatLease, ChatBinding
         if record
             .model_selection
             .as_ref()
-            .is_some_and(|s| is_copilot_provider(&s.provider))
+            .and_then(|s| crate::provider::registered_provider(&s.provider))
+            .is_some_and(|provider| provider.requires_binding())
             && record.active_chats != 0
         {
             return Err(ChatBindingError::Conflict);
@@ -335,21 +336,22 @@ pub fn bind_chat(id: &str, repository_id: &str) -> Result<ChatLease, ChatBinding
     })
 }
 
-pub fn bind_existing_copilot_chat(
+pub fn bind_existing_provider_chat(
     id: &str,
     repository_id: &str,
-    binding: &CopilotBinding,
+    provider_id: &str,
+    binding: &ProviderBinding,
 ) -> Result<Option<ChatLease>, String> {
     let generation = update(|s| {
         let Some(record) = s.map.get_mut(id) else {
             return Ok(None);
         };
         if record.repository_id.as_deref() != Some(repository_id)
-            || record.copilot_binding.as_ref() != Some(binding)
+            || record.provider_binding.as_ref() != Some(binding)
             || !record
                 .model_selection
                 .as_ref()
-                .is_some_and(|selection| is_copilot_provider(&selection.provider))
+                .is_some_and(|selection| selection.provider == provider_id)
             || record.active_chats != 0
         {
             return Ok(None);
@@ -382,11 +384,11 @@ pub fn bind_existing_process_review(
     };
     if expired(record, Instant::now())
         || record.repository_id.as_deref() != Some(repository_id)
-        || record.copilot_binding.is_some()
-        || record
-            .model_selection
-            .as_ref()
-            .is_some_and(|selection| selection.provider != "ollama")
+        || record.model_selection.as_ref().is_some_and(|selection| {
+            crate::provider::registered_provider(&selection.provider).is_none_or(|provider| {
+                provider.requires_binding() && record.provider_binding.is_none()
+            })
+        })
         || record.active_chats != 0
     {
         return Ok(None);
@@ -578,7 +580,7 @@ pub fn bind_project(
         if record
             .model_selection
             .as_ref()
-            .is_some_and(|s| is_copilot_provider(&s.provider))
+            .is_some_and(|s| s.provider == "copilot-chat-only")
         {
             return BindProject::Conflict;
         }
@@ -611,12 +613,23 @@ pub fn model_selection_or_default(
         Ok(default)
     })?
 }
+#[cfg(test)]
 pub fn set_model_selection(id: &str, selection: ModelSelection) -> Result<(), String> {
+    set_model_selection_authenticated(id, selection, None)
+}
+
+pub fn set_model_selection_authenticated(
+    id: &str,
+    selection: ModelSelection,
+    binding: Option<&ProviderBinding>,
+) -> Result<(), String> {
     selection.validate().map_err(str::to_string)?;
-    if selection.provider != "ollama" {
-        return Err("Copilot requires a new dedicated session".into());
-    }
+    let registered =
+        crate::provider::registered_provider(&selection.provider).ok_or("Unknown provider")?;
     update(|s| {
+        if registered.requires_binding() && !s.map.contains_key(id) {
+            return Err("Session authentication unavailable".into());
+        }
         let rec = s
             .map
             .entry(id.to_string())
@@ -624,9 +637,17 @@ pub fn set_model_selection(id: &str, selection: ModelSelection) -> Result<(), St
         if rec
             .model_selection
             .as_ref()
-            .is_some_and(|s| is_copilot_provider(&s.provider))
+            .is_some_and(|s| s.provider != selection.provider)
         {
-            return Err("Copilot sessions cannot change provider".to_string());
+            return Err("Changing provider requires a new session".into());
+        }
+        if registered.requires_binding()
+            && (binding.is_none() || rec.provider_binding.as_ref() != binding)
+        {
+            return Err("Session authentication unavailable".into());
+        }
+        if rec.active_chats != 0 {
+            return Err("Session busy".into());
         }
         rec.model_selection = Some(selection);
         rec.touch();
@@ -638,7 +659,7 @@ pub fn set_model_selection(id: &str, selection: ModelSelection) -> Result<(), St
 pub fn create_copilot_session(
     repository_id: &str,
     model: &str,
-    binding: CopilotBinding,
+    binding: ProviderBinding,
 ) -> Result<String, String> {
     create_copilot_session_with_provider(repository_id, model, binding, "copilot-chat-only")
 }
@@ -646,17 +667,33 @@ pub fn create_copilot_session(
 pub fn create_copilot_session_with_provider(
     repository_id: &str,
     model: &str,
-    binding: CopilotBinding,
+    binding: ProviderBinding,
     provider: &str,
 ) -> Result<String, String> {
     if !is_copilot_provider(provider) {
         return Err("Invalid Copilot provider".into());
     }
-    let selection = ModelSelection {
-        provider: provider.into(),
-        model: model.into(),
-    };
+    create_model_session(
+        repository_id,
+        ModelSelection {
+            provider: provider.into(),
+            model: model.into(),
+        },
+        Some(binding),
+    )
+}
+
+pub fn create_model_session(
+    repository_id: &str,
+    selection: ModelSelection,
+    binding: Option<ProviderBinding>,
+) -> Result<String, String> {
     selection.validate().map_err(str::to_string)?;
+    let registered =
+        crate::provider::registered_provider(&selection.provider).ok_or("Unknown provider")?;
+    if registered.requires_binding() != binding.is_some() {
+        return Err("Invalid provider authentication".into());
+    }
     update(|s| {
         let id = uuid::Uuid::new_v4().to_string();
         if s.map.contains_key(&id) {
@@ -666,16 +703,16 @@ pub fn create_copilot_session_with_provider(
         record.repository_id = Some(repository_id.to_string());
         record.repository_unbound = false;
         record.model_selection = Some(selection);
-        record.copilot_binding = Some(binding);
+        record.provider_binding = binding;
         s.map.insert(id.clone(), record);
         Ok(id)
     })?
 }
-pub fn copilot_config_matches(id: &str, binding: &CopilotBinding) -> Result<bool, String> {
+pub fn provider_binding_matches(id: &str, binding: &ProviderBinding) -> Result<bool, String> {
     update(|s| {
         s.map
             .get(id)
-            .is_some_and(|r| r.copilot_binding.as_ref() == Some(binding))
+            .is_some_and(|r| r.provider_binding.as_ref() == Some(binding))
     })
 }
 
@@ -695,7 +732,7 @@ pub fn clear_copilot_config(id: &str, repository_id: &str) -> Result<bool, Strin
         if record.active_chats != 0 {
             return Err("Session busy".to_string());
         }
-        record.copilot_binding = None;
+        record.provider_binding = None;
         Ok(true)
     })?
 }
@@ -801,24 +838,24 @@ mod tests {
     fn copilot_config_is_process_bound_and_clear_respects_active_chat() {
         let repo = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
         let identity = uuid::Uuid::new_v4();
-        let binding = CopilotBinding::Server(identity);
+        let binding = ProviderBinding::Server(identity);
         let id = create_copilot_session(repo, "synthetic", binding.clone()).unwrap();
-        assert!(copilot_config_matches(&id, &binding).unwrap());
+        assert!(provider_binding_matches(&id, &binding).unwrap());
         assert!(
-            !copilot_config_matches(&id, &CopilotBinding::Server(uuid::Uuid::new_v4())).unwrap()
+            !provider_binding_matches(&id, &ProviderBinding::Server(uuid::Uuid::new_v4())).unwrap()
         );
         let record = sessions().map.get(&id).unwrap().clone();
         let snapshot = serde_json::to_string(&record).unwrap();
         assert!(!snapshot.contains(&identity.to_string()));
         let restored: SessionRecord = serde_json::from_str(&snapshot).unwrap();
-        assert_eq!(restored.copilot_binding, None);
+        assert_eq!(restored.provider_binding, None);
         assert!(!clear_copilot_config(&id, "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb").unwrap());
         let lease = bind_chat(&id, repo).unwrap();
         assert!(clear_copilot_config(&id, repo).is_err());
-        assert!(copilot_config_matches(&id, &binding).unwrap());
+        assert!(provider_binding_matches(&id, &binding).unwrap());
         drop(lease);
         assert!(clear_copilot_config(&id, repo).unwrap());
-        assert!(!copilot_config_matches(&id, &binding).unwrap());
+        assert!(!provider_binding_matches(&id, &binding).unwrap());
         clear_session(&id).unwrap();
     }
 
@@ -826,7 +863,7 @@ mod tests {
     fn pat_binding_is_ephemeral_and_never_serialized() {
         let repo = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
         let identity = uuid::Uuid::new_v4();
-        let binding = CopilotBinding::Pat(
+        let binding = ProviderBinding::Credential(
             identity,
             crate::copilot::pat_fingerprint(identity, "fixture-pat-a"),
         );
@@ -837,13 +874,13 @@ mod tests {
         assert!(!snapshot.contains(&identity.to_string()));
         assert!(!format!("{record:?}").contains("fixture-pat-a"));
         let restored: SessionRecord = serde_json::from_str(&snapshot).unwrap();
-        assert_eq!(restored.copilot_binding, None);
-        assert!(copilot_config_matches(&id, &binding).unwrap());
-        assert!(!copilot_config_matches(&id, &CopilotBinding::Server(identity)).unwrap());
+        assert_eq!(restored.provider_binding, None);
+        assert!(provider_binding_matches(&id, &binding).unwrap());
+        assert!(!provider_binding_matches(&id, &ProviderBinding::Server(identity)).unwrap());
         assert!(
-            !copilot_config_matches(
+            !provider_binding_matches(
                 &id,
-                &CopilotBinding::Pat(
+                &ProviderBinding::Credential(
                     identity,
                     crate::copilot::pat_fingerprint(identity, "fixture-pat-b")
                 )
@@ -859,7 +896,7 @@ mod tests {
         let id = create_copilot_session(
             repo,
             "synthetic-model",
-            CopilotBinding::Server(uuid::Uuid::new_v4()),
+            ProviderBinding::Server(uuid::Uuid::new_v4()),
         )
         .unwrap();
         assert!(get_session_turns(&id).unwrap().is_empty());
@@ -1198,7 +1235,7 @@ mod tests {
             age_at_load: Duration::ZERO,
             generation: uuid::Uuid::new_v4(),
             active_chats: 0,
-            copilot_binding: None,
+            provider_binding: None,
         };
         let mut sessions = Sessions {
             disk: None,

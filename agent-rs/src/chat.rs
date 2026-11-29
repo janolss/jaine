@@ -68,11 +68,14 @@ pub enum ValidationError {
 
 impl ChatRequest {
     pub fn validate(&self) -> Result<(), ValidationError> {
-        if self
-            .expected_provider
-            .as_deref()
-            .is_some_and(|p| !crate::sessions::is_copilot_provider(p))
-        {
+        if self.expected_provider.as_deref().is_some_and(|p| {
+            crate::sessions::ModelSelection {
+                provider: p.into(),
+                model: "model".into(),
+            }
+            .validate()
+            .is_err()
+        }) {
             return Err(ValidationError::Message("Invalid expectedProvider".into()));
         }
         if self.session_id.as_ref().is_some_and(String::is_empty) {
@@ -101,14 +104,11 @@ impl ChatRequest {
                 "context.repositoryId must be a repository UUID".into(),
             ));
         }
-        if self
-            .expected_provider
-            .as_deref()
-            .is_some_and(crate::sessions::is_copilot_provider)
+        if self.expected_provider.as_deref() == Some("copilot-chat-only")
             && self.project_source.is_some()
         {
             return Err(ValidationError::Message(
-                "Local project sources are not available in Copilot chat".into(),
+                "Local project sources are not available in legacy text-only chat".into(),
             ));
         }
         if let Some(source) = &self.project_source {
@@ -165,7 +165,7 @@ fn bounded_source_content(content: &str) -> String {
     format!("{}[source truncated]", &content[..end])
 }
 
-fn extract_rows(payload: &Value) -> Vec<Value> {
+pub(crate) fn extract_rows(payload: &Value) -> Vec<Value> {
     if payload.is_null() {
         return Vec::new();
     }
@@ -473,47 +473,121 @@ async fn handle_chat_with_llm(
     source_context: Option<(String, String)>,
 ) -> Result<ChatResponse, String> {
     let client = provider::ollama(config).map_err(|e| e.to_string())?;
+    let experimental = web_test_tools(config);
     let source_context = source_context
         .as_ref()
         .map(|(source_id, content)| (source_id.as_str(), content.as_str()));
-    handle_chat_with_provider(config, req, session_id, &client, source_context).await
+    handle_agent_tool_loop(
+        config,
+        req,
+        session_id,
+        &config.ollama_model,
+        &client,
+        source_context,
+        experimental,
+    )
+    .await
+    .map_err(|error| error.to_string())
 }
 
+fn web_test_tools(config: &Config) -> bool {
+    config
+        .modelm8_process
+        .as_ref()
+        .is_some_and(|manager| manager.web_test_writes().is_some())
+}
+
+/// Rejects a message holding a protected secret before it reaches history or a model.
+fn reject_secret_message(
+    config: &Config,
+    message: &str,
+) -> Result<(), crate::grounded::GroundedError> {
+    let Some(key) = config
+        .modelm8_process
+        .as_ref()
+        .and_then(|manager| manager.web_key())
+    else {
+        return Ok(());
+    };
+    if contains_sensitive_value(&json!(message), config, Some(&key)) {
+        return Err(crate::grounded::GroundedError::Planner(
+            ProviderErrorKind::SafetyBlocked,
+            "Meddelandet innehåller skyddade uppgifter".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn contains_sensitive_value(
+    value: &Value,
+    config: &Config,
+    key: Option<&crate::mcp::WebKey>,
+) -> bool {
+    match value {
+        Value::String(text) => {
+            (!config.agent_token.is_empty() && text.contains(&config.agent_token))
+                || config
+                    .copilot
+                    .as_ref()
+                    .is_some_and(|copilot| copilot.contains_token(text))
+                || std::env::var("TWO_C8_API_KEY")
+                    .ok()
+                    .filter(|secret| !secret.is_empty())
+                    .is_some_and(|secret| text.contains(&secret))
+                || key.is_some_and(|key| key.contains_in(text))
+        }
+        Value::Array(values) => values
+            .iter()
+            .any(|value| contains_sensitive_value(value, config, key)),
+        Value::Object(values) => values.iter().any(|(name, value)| {
+            contains_sensitive_value(&Value::String(name.clone()), config, key)
+                || contains_sensitive_value(value, config, key)
+        }),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
 pub(crate) async fn handle_chat_with_provider<P: LlmProvider>(
     config: &Config,
     req: &ChatRequest,
     session_id: &str,
+    model: &str,
     client: &P,
     source_context: Option<(&str, &str)>,
 ) -> Result<ChatResponse, String> {
-    handle_chat_with_provider_inner(config, req, session_id, client, source_context, false)
-        .await
-        .map_err(|error| error.to_string())
+    handle_agent_tool_loop(
+        config,
+        req,
+        session_id,
+        model,
+        client,
+        source_context,
+        false,
+    )
+    .await
+    .map_err(|error| error.to_string())
 }
 
-pub(crate) async fn handle_experimental_copilot<P: LlmProvider>(
+pub(crate) async fn handle_agent_tool_loop<P: LlmProvider>(
     config: &Config,
     req: &ChatRequest,
     session_id: &str,
-    client: &P,
-) -> Result<ChatResponse, crate::grounded::GroundedError> {
-    handle_chat_with_provider_inner(config, req, session_id, client, None, true).await
-}
-
-async fn handle_chat_with_provider_inner<P: LlmProvider>(
-    config: &Config,
-    req: &ChatRequest,
-    session_id: &str,
+    model: &str,
     client: &P,
     source_context: Option<(&str, &str)>,
     experimental: bool,
 ) -> Result<ChatResponse, crate::grounded::GroundedError> {
     use crate::grounded::GroundedError;
+    let web_key = config
+        .modelm8_process
+        .as_ref()
+        .and_then(|manager| manager.web_key());
     let models = client
         .list_models()
         .await
         .map_err(|e| GroundedError::Planner(e.kind(), e.to_string()))?;
-    if !models.contains(&config.ollama_model) {
+    if !models.iter().any(|available| available == model) {
         let available = if models.is_empty() {
             "(inga)".to_string()
         } else {
@@ -521,10 +595,7 @@ async fn handle_chat_with_provider_inner<P: LlmProvider>(
         };
         return Err(GroundedError::Planner(
             ProviderErrorKind::Unavailable,
-            format!(
-                "Ollama-modell saknas: {}. Tillgängliga: {available}",
-                config.ollama_model
-            ),
+            format!("Modell saknas: {model}. Tillgängliga: {available}"),
         ));
     }
 
@@ -572,24 +643,52 @@ async fn handle_chat_with_provider_inner<P: LlmProvider>(
     let mut tools_used = Vec::new();
 
     for _ in 0..config.max_tool_rounds {
+        if experimental {
+            let input = serde_json::to_value((&messages, &tool_schemas)).map_err(|_| {
+                GroundedError::Planner(
+                    ProviderErrorKind::InvalidResponse,
+                    "Ogiltig modellbegäran".into(),
+                )
+            })?;
+            if contains_sensitive_value(&input, config, web_key.as_deref()) {
+                return Err(GroundedError::Planner(
+                    ProviderErrorKind::SafetyBlocked,
+                    "Modellbegäran innehåller skyddade uppgifter".into(),
+                ));
+            }
+        }
         let assistant = client
             .send(&messages, &tool_schemas)
             .await
             .map_err(|e| GroundedError::Planner(e.kind(), e.to_string()))?;
+        if experimental {
+            let output = serde_json::to_value(&assistant).map_err(|_| {
+                GroundedError::Planner(
+                    ProviderErrorKind::InvalidResponse,
+                    "Ogiltigt modellsvar".into(),
+                )
+            })?;
+            if contains_sensitive_value(&output, config, web_key.as_deref()) {
+                return Err(GroundedError::Planner(
+                    ProviderErrorKind::SafetyBlocked,
+                    "Modellsvar innehåller skyddade uppgifter".into(),
+                ));
+            }
+        }
         let calls = assistant.tool_calls.clone();
         let reply = assistant.content.trim().to_string();
         messages.push(assistant);
         if source_context.is_some() && !calls.is_empty() {
             return Err(GroundedError::Planner(
                 ProviderErrorKind::InvalidResponse,
-                "Ollama requested a tool during a selected-source turn".into(),
+                "Provider requested a tool during a selected-source turn".into(),
             ));
         }
         if calls.is_empty() {
             if reply.is_empty() {
                 return Err(GroundedError::Planner(
                     ProviderErrorKind::InvalidResponse,
-                    "Ollama returnerade tomt svar (inga tool_calls, ingen content)".into(),
+                    "Modellen returnerade tomt svar (inga tool_calls, ingen content)".into(),
                 ));
             }
             append_session_turn(session_id, TurnRole::Assistant, &reply)?;
@@ -671,6 +770,239 @@ async fn handle_chat_rule_based(
     }
 }
 
+pub(crate) struct ProviderTurn<'a> {
+    pub config: &'a Config,
+    pub request: &'a ChatRequest,
+    pub session_id: String,
+    pub repository_id: String,
+    pub selection: crate::sessions::ModelSelection,
+    pub credential: Option<&'a str>,
+    pub binding: Option<crate::sessions::ProviderBinding>,
+    pub project_data: Option<&'a std::path::Path>,
+    pub gated: bool,
+    pub lease: crate::sessions::ChatLease,
+}
+
+async fn resolve_project_source(
+    req: &ChatRequest,
+    session_id: &str,
+    data: Option<&std::path::Path>,
+) -> Result<Option<(String, String)>, ChatResponse> {
+    let Some(source) = req.project_source.as_ref() else {
+        return Ok(None);
+    };
+    let fail = |error: String| ChatResponse {
+        session_id: session_id.to_string(),
+        reply: String::new(),
+        tools_used: vec![],
+        error: Some(error),
+    };
+    let project = match crate::sessions::read_project(session_id) {
+        Ok(Some((_, Some(project)))) => project,
+        Ok(_) => return Err(fail(
+            "__SESSION_CONFLICT__:Bind a local project to this session before using its sources"
+                .into(),
+        )),
+        Err(error) => return Err(fail(error)),
+    };
+    if project != source.project_id {
+        return Err(fail(
+            "__SESSION_CONFLICT__:Selected source does not belong to this session's project".into(),
+        ));
+    }
+    let Some(data) = data else {
+        return Err(fail("Local project storage unavailable".into()));
+    };
+    match crate::projects::read_chat_source(
+        data.to_path_buf(),
+        Uuid::parse_str(&source.project_id).expect("validated project UUID"),
+        Uuid::parse_str(&source.source_id).expect("validated source UUID"),
+    )
+    .await
+    {
+        Ok(Some(content)) => Ok(Some((source.source_id.clone(), content))),
+        Ok(None) => Err(fail(
+            "__SOURCE_NOT_FOUND__:Selected local source was not found".into(),
+        )),
+        Err(error) => Err(fail(error)),
+    }
+}
+
+async fn handle_legacy_copilot_turn(turn: ProviderTurn<'_>) -> ChatResponse {
+    let ProviderTurn {
+        config,
+        request: req,
+        session_id,
+        repository_id: _,
+        selection,
+        credential: pat,
+        binding: provider_binding,
+        project_data: _,
+        gated: _,
+        lease,
+    } = turn;
+    if req.project_source.is_some() {
+        return ChatResponse {
+            session_id,
+            reply: String::new(),
+            tools_used: vec![],
+            error: Some(
+                "__SESSION_CONFLICT__:Local project sources are unavailable in Copilot chat".into(),
+            ),
+        };
+    }
+    let Some(copilot) = config.copilot.clone() else {
+        return ChatResponse {
+            session_id,
+            reply: String::new(),
+            tools_used: vec![],
+            error: Some("Copilot chat is not enabled".into()),
+        };
+    };
+    let config_matches = provider_binding
+        .as_ref()
+        .map(|binding| crate::sessions::provider_binding_matches(&session_id, binding));
+    if !matches!(config_matches, Some(Ok(true))) {
+        return ChatResponse {
+            session_id,
+            reply: String::new(),
+            tools_used: vec![],
+            error: Some("Copilot session configuration unavailable; start a new session".into()),
+        };
+    }
+    let id = session_id.clone();
+    let message = req.message.clone();
+    let copilot = copilot.with_model_and_pat(&selection.model, pat);
+    let result =
+        tokio::spawn(async move { crate::copilot::chat(copilot, id, message, lease).await }).await;
+    match result {
+        Ok(Ok(reply)) => ChatResponse {
+            session_id,
+            reply,
+            tools_used: vec![],
+            error: None,
+        },
+        _ => ChatResponse {
+            session_id,
+            reply: String::new(),
+            tools_used: vec![],
+            error: Some("Copilot chat failed or timed out".into()),
+        },
+    }
+}
+
+async fn handle_provider_turn(
+    turn: ProviderTurn<'_>,
+    registered: &'static dyn provider::RegisteredProvider,
+) -> ChatResponse {
+    if let Err(error) = reject_secret_message(turn.config, &turn.request.message) {
+        return ChatResponse {
+            session_id: turn.session_id.clone(),
+            reply: String::new(),
+            tools_used: vec![],
+            error: Some(registered.agent_error(&error)),
+        };
+    }
+    if registered.legacy_text_only() {
+        return handle_legacy_copilot_turn(turn).await;
+    }
+    let ProviderTurn {
+        config,
+        request,
+        session_id,
+        repository_id,
+        selection,
+        credential,
+        binding,
+        project_data,
+        gated,
+        lease,
+    } = turn;
+    let fail = |error: String| ChatResponse {
+        session_id: session_id.clone(),
+        reply: String::new(),
+        tools_used: vec![],
+        error: Some(error),
+    };
+    if !registered.enabled(config) {
+        return fail("Provider execution unavailable".into());
+    }
+    if registered.requires_binding() {
+        if gated || request.expected_provider.as_deref() != Some(registered.id()) {
+            return fail("__SESSION_CONFLICT__:Provider session unavailable".into());
+        }
+        let matches = binding
+            .as_ref()
+            .map(|binding| crate::sessions::provider_binding_matches(&session_id, binding));
+        if !matches!(matches, Some(Ok(true))) {
+            return fail(
+                registered.agent_error(&crate::grounded::GroundedError::Session(
+                    "Provider session configuration unavailable".into(),
+                )),
+            );
+        }
+    }
+    let source_context = match resolve_project_source(request, &session_id, project_data).await {
+        Ok(source) => source,
+        Err(response) => return response,
+    };
+    let mut selected = config.clone();
+    selected.use_llm = true;
+    let mut request = request.clone();
+    request.context.repository_id = repository_id;
+    let credential = credential.map(str::to_owned);
+    let id = session_id.clone();
+    let result = tokio::spawn(async move {
+        let _lease = lease;
+        let experimental = web_test_tools(&selected);
+        let grounded = selected.source_grounded && source_context.is_none() && !experimental;
+        let client = registered
+            .model_client(&selected, &selection.model, credential.as_deref(), grounded)
+            .map_err(|error| {
+                crate::grounded::GroundedError::Planner(error.kind(), error.to_string())
+            })?;
+        client.check_message(&request.message).map_err(|error| {
+            crate::grounded::GroundedError::Planner(error.kind(), error.to_string())
+        })?;
+        if grounded {
+            crate::grounded::handle_chat_with_planner(
+                &selected,
+                &request,
+                &id,
+                &selection.model,
+                Some(&client),
+                true,
+            )
+            .await
+        } else {
+            let source = source_context
+                .as_ref()
+                .map(|(id, content)| (id.as_str(), content.as_str()));
+            handle_agent_tool_loop(
+                &selected,
+                &request,
+                &id,
+                &selection.model,
+                &client,
+                source,
+                experimental,
+            )
+            .await
+        }
+    })
+    .await;
+    match result {
+        Ok(Ok(response)) => response,
+        Ok(Err(error)) => fail(registered.agent_error(&error)),
+        Err(_) => fail(
+            registered.agent_error(&crate::grounded::GroundedError::Planner(
+                ProviderErrorKind::Other,
+                "Provider execution failed".into(),
+            )),
+        ),
+    }
+}
+
 pub async fn handle_chat(
     config: &Config,
     req: &ChatRequest,
@@ -704,22 +1036,48 @@ pub async fn handle_chat(
             error: Some("modelM8 web key start is not ready".into()),
         };
     }
-    let copilot_binding = config.copilot.as_ref().and_then(|copilot| match pat {
-        Some(pat) => Some(crate::sessions::CopilotBinding::Pat(
-            copilot.identity(),
-            crate::copilot::pat_fingerprint(copilot.identity(), pat),
-        )),
-        None if copilot.has_server_token() => {
-            Some(crate::sessions::CopilotBinding::Server(copilot.identity()))
+    let existing_selection = match crate::sessions::read_model_selection(&session_id) {
+        Ok(None) if !gated && req.expected_provider.is_some() => {
+            return ChatResponse {
+                session_id,
+                reply: String::new(),
+                tools_used: vec![],
+                error: Some(
+                    "__SESSION_CONFLICT__:Provider session unavailable; start a new session".into(),
+                ),
+            };
         }
-        None => None,
-    });
+        Ok(selection) => selection.flatten(),
+        Err(error) => {
+            return ChatResponse {
+                session_id,
+                reply: String::new(),
+                tools_used: vec![],
+                error: Some(
+                    if req.expected_provider.as_deref() == Some("copilot-2c8-grounded") {
+                        crate::copilot::GroundedFailure::Session.message().into()
+                    } else {
+                        error
+                    },
+                ),
+            };
+        }
+    };
+    let registered = existing_selection
+        .as_ref()
+        .and_then(|selection| provider::registered_provider(&selection.provider));
+    let provider_binding = registered.and_then(|provider| provider.session_binding(config, pat));
     let binding = if gated {
-        match (&req.session_id, &copilot_binding) {
-            (Some(id), Some(binding)) => {
-                crate::sessions::bind_existing_copilot_chat(id, &repository_id, binding)
-                    .map_err(crate::sessions::ChatBindingError::Storage)
-                    .and_then(|lease| lease.ok_or(crate::sessions::ChatBindingError::Conflict))
+        match (&req.session_id, registered, &provider_binding) {
+            (Some(id), Some(registered), Some(binding)) if registered.requires_binding() => {
+                crate::sessions::bind_existing_provider_chat(
+                    id,
+                    &repository_id,
+                    registered.id(),
+                    binding,
+                )
+                .map_err(crate::sessions::ChatBindingError::Storage)
+                .and_then(|lease| lease.ok_or(crate::sessions::ChatBindingError::Conflict))
             }
             _ => Err(crate::sessions::ChatBindingError::Conflict),
         }
@@ -767,130 +1125,38 @@ pub async fn handle_chat(
             reply: String::new(),
             tools_used: vec![],
             error: Some(
-                "__SESSION_CONFLICT__:Copilot session unavailable; start a new session".into(),
+                "__SESSION_CONFLICT__:Provider session unavailable; start a new session".into(),
             ),
         };
     }
-    match selection {
-        Ok(Some(Some(selection))) if crate::sessions::is_copilot_provider(&selection.provider) => {
-            if selection.provider == "copilot-2c8-grounded"
-                && (gated || req.expected_provider.as_deref() != Some("copilot-2c8-grounded"))
-            {
+    let _lease = match selection {
+        Ok(Some(Some(selection))) => {
+            let Some(registered) = provider::registered_provider(&selection.provider) else {
                 return ChatResponse {
                     session_id,
                     reply: String::new(),
                     tools_used: vec![],
-                    error: Some("__SESSION_CONFLICT__:Copilot 2c8 session unavailable".into()),
-                };
-            }
-            if req.project_source.is_some() {
-                return ChatResponse {
-                    session_id,
-                    reply: String::new(),
-                    tools_used: vec![],
-                    error: Some(
-                        "__SESSION_CONFLICT__:Local project sources are unavailable in Copilot chat"
-                            .into(),
-                    ),
-                };
-            }
-            let Some(copilot) = config.copilot.clone() else {
-                return ChatResponse {
-                    session_id,
-                    reply: String::new(),
-                    tools_used: vec![],
-                    error: Some("Copilot chat is not enabled".into()),
+                    error: Some("Provider execution unavailable".into()),
                 };
             };
-            let config_matches = copilot_binding
-                .as_ref()
-                .map(|binding| crate::sessions::copilot_config_matches(&session_id, binding));
-            if selection.provider == "copilot-2c8-grounded"
-                && config_matches.as_ref().is_some_and(Result::is_err)
+            if selection.provider == "ollama" && !config.use_llm && req.expected_provider.is_none()
             {
-                return ChatResponse {
-                    session_id,
-                    reply: String::new(),
-                    tools_used: vec![],
-                    error: Some(crate::copilot::GroundedFailure::Session.message().into()),
+                _lease
+            } else {
+                let turn = ProviderTurn {
+                    config,
+                    request: req,
+                    session_id: session_id.clone(),
+                    repository_id: repository_id.clone(),
+                    selection,
+                    credential: pat,
+                    binding: provider_binding,
+                    project_data: project_data.as_deref(),
+                    gated,
+                    lease: _lease,
                 };
+                return handle_provider_turn(turn, registered).await;
             }
-            if !matches!(config_matches, Some(Ok(true))) {
-                return ChatResponse {
-                    session_id,
-                    reply: String::new(),
-                    tools_used: vec![],
-                    error: Some(
-                        "Copilot session configuration unavailable; start a new session".into(),
-                    ),
-                };
-            }
-            let id = session_id.clone();
-            let message = req.message.clone();
-            let copilot = copilot.with_model_and_pat(&selection.model, pat);
-            if selection.provider == "copilot-2c8-grounded" {
-                if !copilot.grounded_2c8_enabled() {
-                    return ChatResponse {
-                        session_id,
-                        reply: String::new(),
-                        tools_used: vec![],
-                        error: Some("Copilot 2c8 is not enabled".into()),
-                    };
-                }
-                let mut selected = config.clone();
-                selected.use_llm = true;
-                selected.ollama_model = selection.model;
-                let mut request = req.clone();
-                request.context.repository_id = repository_id;
-                let result = tokio::spawn(async move {
-                    let _lease = _lease;
-                    let planner = crate::copilot::ToolLoopPlanner::new(copilot, &selected)
-                        .map_err(|_| crate::grounded::GroundedError::Modelm8(String::new()))?;
-                    planner.check_message(&request.message).map_err(|error| {
-                        crate::grounded::GroundedError::Planner(error.kind(), error.to_string())
-                    })?;
-                    handle_experimental_copilot(&selected, &request, &id, &planner).await
-                })
-                .await;
-                return match result {
-                    Ok(Ok(response)) => response,
-                    Ok(Err(error)) => ChatResponse {
-                        session_id,
-                        reply: String::new(),
-                        tools_used: vec![],
-                        error: Some(
-                            crate::copilot::classify_grounded_error(&error)
-                                .message()
-                                .into(),
-                        ),
-                    },
-                    Err(_) => ChatResponse {
-                        session_id,
-                        reply: String::new(),
-                        tools_used: vec![],
-                        error: Some(crate::copilot::GroundedFailure::Internal.message().into()),
-                    },
-                };
-            }
-            let result =
-                tokio::spawn(
-                    async move { crate::copilot::chat(copilot, id, message, _lease).await },
-                )
-                .await;
-            return match result {
-                Ok(Ok(reply)) => ChatResponse {
-                    session_id,
-                    reply,
-                    tools_used: vec![],
-                    error: None,
-                },
-                _ => ChatResponse {
-                    session_id,
-                    reply: String::new(),
-                    tools_used: vec![],
-                    error: Some("Copilot chat failed or timed out".into()),
-                },
-            };
         }
         Err(error) => {
             return ChatResponse {
@@ -900,8 +1166,8 @@ pub async fn handle_chat(
                 error: Some(error),
             };
         }
-        _ => {}
-    }
+        _ => _lease,
+    };
     let mut resolved_request = req.clone();
     resolved_request.context.repository_id = repository_id;
     let req = &resolved_request;
@@ -924,85 +1190,30 @@ pub async fn handle_chat(
         }
     }
     let config = &selected_config;
-    let source_context = if let Some(source) = req.project_source.as_ref() {
-        if !config.use_llm {
-            return ChatResponse {
-                session_id,
-                reply: String::new(),
-                tools_used: vec![],
-                error: Some("__VALIDATION__:Selected local project sources require Ollama".into()),
-            };
-        }
-        let session_project = match crate::sessions::read_project(&session_id) {
-            Ok(Some((_, Some(project_id)))) => project_id,
-            Ok(Some((_, None))) | Ok(None) => {
-                return ChatResponse {
-                    session_id,
-                    reply: String::new(),
-                    tools_used: vec![],
-                    error: Some(
-                        "__SESSION_CONFLICT__:Bind a local project to this session before using its sources"
-                            .into(),
-                    ),
-                };
-            }
-            Err(error) => {
-                return ChatResponse {
-                    session_id,
-                    reply: String::new(),
-                    tools_used: vec![],
-                    error: Some(error),
-                };
-            }
+    if req.project_source.is_some() && !config.use_llm {
+        return ChatResponse {
+            session_id,
+            reply: String::new(),
+            tools_used: vec![],
+            error: Some(
+                "__VALIDATION__:Selected local project sources require a model provider".into(),
+            ),
         };
-        if session_project != source.project_id {
-            return ChatResponse {
-                session_id,
-                reply: String::new(),
-                tools_used: vec![],
-                error: Some(
-                    "__SESSION_CONFLICT__:Selected source does not belong to this session's project"
-                        .into(),
-                ),
-            };
-        }
-        let Some(data) = project_data.as_deref() else {
-            return ChatResponse {
-                session_id,
-                reply: String::new(),
-                tools_used: vec![],
-                error: Some("Local project storage unavailable".into()),
-            };
+    }
+    let source_context =
+        match resolve_project_source(req, &session_id, project_data.as_deref()).await {
+            Ok(source) => source,
+            Err(response) => return response,
         };
-        match crate::projects::read_chat_source(
-            data.to_path_buf(),
-            Uuid::parse_str(&source.project_id).expect("validated project UUID"),
-            Uuid::parse_str(&source.source_id).expect("validated source UUID"),
-        )
-        .await
-        {
-            Ok(Some(content)) => Some((source.source_id.clone(), content)),
-            Ok(None) => {
-                return ChatResponse {
-                    session_id,
-                    reply: String::new(),
-                    tools_used: vec![],
-                    error: Some("__SOURCE_NOT_FOUND__:Selected local source was not found".into()),
-                };
-            }
-            Err(error) => {
-                return ChatResponse {
-                    session_id,
-                    reply: String::new(),
-                    tools_used: vec![],
-                    error: Some(error),
-                };
-            }
-        }
-    } else {
-        None
-    };
-    if config.source_grounded && source_context.is_none() {
+    if let Err(error) = reject_secret_message(config, &req.message) {
+        return ChatResponse {
+            session_id,
+            reply: String::new(),
+            tools_used: vec![],
+            error: Some(error.to_string()),
+        };
+    }
+    if config.source_grounded && source_context.is_none() && !web_test_tools(config) {
         return match crate::grounded::handle_chat(config, req, &session_id).await {
             Ok(response) => response,
             Err(error) => ChatResponse {
@@ -1030,6 +1241,42 @@ pub async fn handle_chat(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_tool_flow_rejects_sensitive_values_even_when_nested_or_escaped() {
+        let config = Config {
+            port: 0,
+            agent_token: "agent-secret".into(),
+            cors_origin: None,
+            modelm8_url: String::new(),
+            modelm8_command: None,
+            modelm8_process: None,
+            mcp_timeout_ms: 100,
+            ollama_base_url: String::new(),
+            ollama_model: String::new(),
+            ollama_timeout_ms: 100,
+            use_llm: true,
+            max_tool_rounds: 1,
+            source_grounded: false,
+            copilot: None,
+        };
+        let key = crate::mcp::WebKey::for_test("quoted\"secret");
+        assert!(contains_sensitive_value(
+            &json!({"nested": [{"key":"quoted\"secret"}]}),
+            &config,
+            Some(&key)
+        ));
+        assert!(contains_sensitive_value(
+            &json!({"agent-secret": "value"}),
+            &config,
+            Some(&key)
+        ));
+        assert!(!contains_sensitive_value(
+            &json!({"nested": ["safe"]}),
+            &config,
+            Some(&key)
+        ));
+    }
 
     #[test]
     fn extract_rows_from_array() {
@@ -1167,7 +1414,7 @@ mod tests {
     }
 
     #[test]
-    fn selected_project_source_requires_canonical_ids_and_never_targets_copilot() {
+    fn selected_project_source_requires_canonical_ids_and_supports_grounded_copilot() {
         let mut req = ChatRequest {
             session_id: Some("session".into()),
             expected_provider: None,
@@ -1192,6 +1439,8 @@ mod tests {
             "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb".into();
         req.expected_provider = Some("copilot-chat-only".into());
         assert!(req.validate().is_err());
+        req.expected_provider = Some("copilot-2c8-grounded".into());
+        assert!(req.validate().is_ok());
     }
 
     #[test]

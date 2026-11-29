@@ -29,7 +29,7 @@ jobs:
           node-version: "26"
 
       - name: Test web client
-        run: node --test web/app.test.cjs
+        run: node --test web/app.test.cjs web/simple.test.cjs
 
       - name: Test release downloader
         run: python3 -m unittest discover -s scripts -p 'test_*.py'

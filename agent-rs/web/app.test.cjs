@@ -23,7 +23,7 @@ class Element {
   emit(name) { return this.handlers[name]({ preventDefault() {} }); }
 }
 
-function setup(fetch) {
+function setup(fetch, fragment = "") {
   const elements = Object.fromEntries(
     ["token", "repository", "message", "chat-form", "send", "conversation", "status", "new-session",
       "read-model", "load-models", "models", "select-model", "current-model", "model-status", "new-copilot", "copilot-model", "copilot-mode", "copilot-auth", "copilot-pat", "clear-copilot",
@@ -42,6 +42,7 @@ function setup(fetch) {
       .map(id => [id, new Element()])
   );
   const window = new Element();
+  window.history = { replaceState() { window.fragmentCleared = true; } };
   elements["source-file"].files = [];
   Object.defineProperty(elements["source-file"], "value", {
     get() { return ""; },
@@ -53,7 +54,7 @@ function setup(fetch) {
       getElementById: id => elements[id],
       createElement: () => new Element(),
     },
-    location: { protocol: "http:", hostname: "127.0.0.1" },
+    location: { protocol: "http:", hostname: "127.0.0.1", pathname: "/ui/", hash: fragment },
     crypto: { randomUUID, subtle: webcrypto.subtle },
     window,
     TextDecoder,
@@ -64,13 +65,55 @@ function setup(fetch) {
     fetch,
   };
   vm.runInNewContext(source, context);
-  elements.token.value = "secret";
-  elements.repository.value = repo;
+  if (!fragment) {
+    elements.token.value = "secret";
+    elements.repository.value = repo;
+  }
   elements["copilot-model"].value = "synthetic";
   elements["copilot-mode"].value = "copilot-chat-only";
   elements["copilot-auth"].value = "server";
   return { elements, context };
 }
+
+test("workspace handoff verifies session and repository before continuing", async () => {
+  for (const provider of ["ollama", "copilot-2c8-grounded", "future-provider"]) {
+    const id = randomUUID();
+    const calls = [];
+    const fragment = "#" + encodeURIComponent(JSON.stringify({
+      token: "secret", sessionId: id, repositoryId: repo, provider,
+    }));
+    const {elements, context} = setup(async (url, options) => {
+      calls.push({url, options});
+      if (url.startsWith("/v1/session/repository-history?")) return jsonResponse({sessionId: id, repositoryId: repo, turns: []});
+      if (url.startsWith("/v1/session/model?")) return jsonResponse({sessionId: id, provider, model: "test-model"});
+      if (url === "/v1/chat") return jsonResponse({sessionId: id, reply: "Svar"});
+      throw new Error("unexpected request");
+    }, fragment);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(context.window.fragmentCleared, true);
+    assert.equal(elements["load-projects"].disabled, false);
+    assert.equal(elements["history-id"].value, id);
+    elements.message.value = "Hej";
+    await elements["chat-form"].emit("submit");
+    const chat = JSON.parse(calls.find(call => call.url === "/v1/chat").options.body);
+    assert.equal(chat.sessionId, id);
+    assert.equal(chat.expectedProvider, provider);
+  }
+});
+
+test("workspace handoff rejects a mismatched repository", async () => {
+  const id = randomUUID();
+  const fragment = "#" + encodeURIComponent(JSON.stringify({
+    token: "secret", sessionId: id, repositoryId: repo, provider: "ollama",
+  }));
+  const {elements} = setup(async url => url.startsWith("/v1/session/model?")
+    ? jsonResponse({sessionId: id, provider: "ollama", model: "m"})
+    : jsonResponse({sessionId: id, repositoryId: randomUUID(), turns: []}), fragment);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(elements["load-projects"].disabled, true);
+  assert.equal(elements.token.value, "");
+  assert.match(elements.status.textContent, /kunde inte verifieras/);
+});
 
 test("web key start requires confirmation and capability before sending", async () => {
   const calls = [];
@@ -204,7 +247,7 @@ test("modelM8 stop stays separate from a PAT session, including after failed ses
   const id = randomUUID();
   const { elements } = setup(async (url, options) => {
     calls.push({ url, options });
-    if (url === "/v1/copilot/sessions") return jsonResponse({
+    if (url === "/v1/sessions") return jsonResponse({
       sessionId: id, provider: "copilot-chat-only", model: "synthetic",
     });
     if (url === "/v1/modelm8/stop") return { status: 202 };
@@ -235,7 +278,7 @@ test("experimental Copilot 2c8 mode is selected explicitly and never falls back"
   const id = randomUUID();
   const { elements } = setup(async (url, options) => {
     calls.push({ url, options });
-    if (url === "/v1/copilot/sessions") return jsonResponse({
+    if (url === "/v1/sessions") return jsonResponse({
       sessionId: id, provider: "copilot-2c8-grounded", model: "synthetic",
     });
     if (url === "/v1/chat") return jsonResponse({
@@ -248,8 +291,8 @@ test("experimental Copilot 2c8 mode is selected explicitly and never falls back"
   assert.equal(JSON.parse(calls[0].options.body).provider, "copilot-2c8-grounded");
   assert.equal(calls.length, 1);
   assert.match(elements.status.textContent, /Lokal Copilot-session skapad/);
-  assert.match(elements.status.textContent, /Autentisering och modellåtkomst är inte kontrollerade/);
-  assert.match(elements["current-model"].textContent, /experimentellt/);
+  assert.match(elements.status.textContent, /Modellen finns i providerns aktuella modellkatalog/);
+  assert.match(elements["current-model"].textContent, /2c8-läge/);
   elements.message.value = "synthetic question";
   await elements["chat-form"].emit("submit");
   assert.equal(JSON.parse(calls[1].options.body).expectedProvider, "copilot-2c8-grounded");
@@ -259,7 +302,7 @@ test("experimental Copilot 2c8 displays only recognized safe error categories", 
   const id = randomUUID();
   let code = "planner_failed";
   const { elements } = setup(async url => {
-    if (url === "/v1/copilot/sessions") return jsonResponse({
+    if (url === "/v1/sessions") return jsonResponse({
       sessionId: id, provider: "copilot-2c8-grounded", model: "synthetic",
     });
     if (url === "/v1/chat") return {
@@ -290,7 +333,7 @@ test("web key and PAT stay separate across configuration, chat, and pagehide", a
   const id = randomUUID();
   const { elements, context } = setup(async (url, options) => {
     calls.push({ url, options });
-    if (url === "/v1/copilot/sessions") return jsonResponse({
+    if (url === "/v1/sessions") return jsonResponse({
       sessionId: id, provider: "copilot-chat-only", model: "synthetic",
     });
     if (url === "/v1/capabilities") return jsonResponse({ version: 1, modelm8: { webKeyStart: true } });
@@ -484,7 +527,7 @@ test("Copilot status never sends PAT or changes the active PAT session", async (
   const id = randomUUID();
   const {elements} = setup(async (url, options) => {
     calls.push({url, options});
-    if (url === "/v1/copilot/sessions") return jsonResponse({
+    if (url === "/v1/sessions") return jsonResponse({
       sessionId: id, provider: "copilot-chat-only", model: "synthetic",
     });
     if (url === "/v1/capabilities") return jsonResponse({version: 1, providers: {copilotChatOnly: {
@@ -590,18 +633,22 @@ test("changed session, repository, token or model aborts and discards a late rev
   }
 });
 
-test("Copilot sessions cannot trigger a model review", async () => {
+test("Copilot sessions use the same model review", async () => {
   const calls = [];
+  const sessionId = randomUUID();
   const {elements} = setup(async (url, options) => {
     calls.push({url, options});
-    return jsonResponse({sessionId: randomUUID(), provider: "copilot-chat-only", model: "synthetic"});
+    if (url === "/v1/sessions") return jsonResponse({sessionId, provider: "copilot-chat-only", model: "synthetic"});
+    return jsonResponse({...JSON.parse(options.body), reply: "Finding", toolsUsed: ["describe_process", "review_process_model"]});
   });
   await elements["new-copilot"].emit("click");
   elements["review-model-id"].value = randomUUID();
   elements["review-model-id"].emit("input");
-  assert.equal(elements["review-model"].disabled, true);
+  assert.equal(elements["review-model"].disabled, false);
   await elements["review-model"].emit("click");
-  assert.equal(calls.length, 1);
+  assert.equal(calls[1].url, "/v1/process-model/review");
+  assert.equal(JSON.parse(calls[1].options.body).sessionId, sessionId);
+  assert.equal(elements["review-result"].textContent, "Finding");
 });
 
 function chooseFile(elements, bytes) {
@@ -744,7 +791,7 @@ test("changed context during file read or project preflight never starts a PUT",
 test("Copilot cannot import and a project reload invalidates an uncertain retry", async () => {
   const { elements, requests } = await sourceFixture(({ url, options }) => {
     if (options.method === "PUT") throw new Error("lost");
-    if (url === "/v1/copilot/sessions") return jsonResponse({
+    if (url === "/v1/sessions") return jsonResponse({
       sessionId: sourceId(3), provider: "copilot-chat-only", model: "synthetic",
     });
     if (url === "/v1/copilot/sessions/clear") return jsonResponse({ cleared: true });
@@ -757,7 +804,7 @@ test("Copilot cannot import and a project reload invalidates an uncertain retry"
   assert.equal(requests.filter(r => r.options.method === "PUT").length, 1);
   await elements["new-copilot"].emit("click");
   assert.equal(elements["clear-copilot"].disabled, false);
-  assert.deepEqual(JSON.parse(requests.at(-1).options.body), { repositoryId: repo, model: "synthetic", authMode: "server" });
+  assert.deepEqual(JSON.parse(requests.at(-1).options.body), { repositoryId: repo, model: "synthetic", authMode: "server", provider: "copilot-chat-only" });
   assert.equal(elements["import-source"].disabled, true);
   await elements["import-source"].emit("click");
   assert.equal(requests.filter(r => r.options.method === "PUT").length, 1);
@@ -772,7 +819,7 @@ test("Copilot cannot import and a project reload invalidates an uncertain retry"
 test("PAT Copilot keeps uncertain imported content separate from credentials and chat", async () => {
   const { elements, requests } = await sourceFixture(({ url, options }) => {
     if (options.method === "PUT") throw new Error("lost");
-    if (url === "/v1/copilot/sessions") return jsonResponse({
+    if (url === "/v1/sessions") return jsonResponse({
       sessionId: sourceId(3), provider: "copilot-chat-only", model: "synthetic",
     });
     if (url === "/v1/copilot/sessions/clear") return jsonResponse({ cleared: true });
@@ -787,7 +834,7 @@ test("PAT Copilot keeps uncertain imported content separate from credentials and
   await elements["new-copilot"].emit("click");
   const created = requests.at(-1);
   assert.equal(created.options.headers["X-JAIne-Copilot-PAT"], "fixture-pat-a");
-  assert.deepEqual(JSON.parse(created.options.body), { repositoryId: repo, model: "synthetic", authMode: "pat" });
+  assert.deepEqual(JSON.parse(created.options.body), { repositoryId: repo, model: "synthetic", authMode: "pat", provider: "copilot-chat-only" });
   assert.equal(created.options.body.includes("fixture-source-content"), false);
   assert.equal(elements["import-source"].disabled, true);
   const count = requests.length;
@@ -897,9 +944,41 @@ test("a selected source is sent only after explicit one-turn consent", async () 
   assert.equal(Object.hasOwn(JSON.parse(ordinaryChat.options.body), "projectSource"), false);
 });
 
+test("grounded Copilot can use an explicitly selected project source", async () => {
+  const session = randomUUID();
+  const requests = [];
+  const { elements } = setup(async (url, options) => {
+    requests.push({ url, options });
+    if (url === "/v1/sessions") return jsonResponse({
+      sessionId: session, provider: "copilot-2c8-grounded", model: "synthetic",
+    });
+    if (url.startsWith("/v1/project-pages?")) return jsonResponse({
+      projects: [{ version: 1, id: sourceProject, definition: { name: "Synthetic", description: "" } }],
+      nextCursor: null,
+    });
+    if (url.startsWith("/v1/session/project?")) return jsonResponse({sessionId: session, projectId: sourceProject});
+    if (url.includes("/sources?")) return jsonResponse({sources: [sourceId(1)], next_cursor: null});
+    if (url === "/v1/chat") return jsonResponse({sessionId: session, reply: "Svar", error: null});
+    throw new Error("unexpected request");
+  });
+  elements["copilot-mode"].value = "copilot-2c8-grounded";
+  await elements["new-copilot"].emit("click");
+  await elements["load-projects"].emit("click");
+  await elements["load-sources"].emit("click");
+  elements.sources.value = sourceId(1);
+  elements.sources.emit("change");
+  assert.equal(elements["include-source"].disabled, false);
+  elements["include-source"].checked = true;
+  elements.message.value = "Use source";
+  await elements["chat-form"].emit("submit");
+  const body = JSON.parse(requests.find(r => r.url === "/v1/chat").options.body);
+  assert.equal(body.expectedProvider, "copilot-2c8-grounded");
+  assert.deepEqual(body.projectSource, {projectId: sourceProject, sourceId: sourceId(1)});
+});
+
 test("source turn errors consume consent and report actionable failures", async () => {
   for (const [status, message] of [
-    [400, /Ollama är aktiverat/],
+    [400, /källvalet och providern/],
     [404, /källan kunde inte hittas/],
     [409, /sessionskontexten/],
     [503, /Utfallet kan vara okänt/],
@@ -1177,18 +1256,18 @@ test("Copilot opt-in starts a fresh separate session before sending", async () =
   const id = randomUUID();
   const { elements } = setup(async (url, options) => {
     requests.push({ url, body: JSON.parse(options.body) });
-    if (url === "/v1/copilot/sessions") return jsonResponse({ sessionId: id, provider: "copilot-chat-only", model: "synthetic" });
+    if (url === "/v1/sessions") return jsonResponse({ sessionId: id, provider: "copilot-chat-only", model: "synthetic" });
     return jsonResponse({ sessionId: id, reply: "synthetic answer", error: null });
   });
   elements["artifact-content"].textContent = "old project content";
   elements.revisions.appendChild(new Element());
   await elements["new-copilot"].emit("click");
-  assert.equal(requests[0].url, "/v1/copilot/sessions");
-  assert.deepEqual(requests[0].body, { repositoryId: repo, model: "synthetic", authMode: "server" });
+  assert.equal(requests[0].url, "/v1/sessions");
+  assert.deepEqual(requests[0].body, { repositoryId: repo, model: "synthetic", authMode: "server", provider: "copilot-chat-only" });
   assert.equal(requests.length, 1);
   assert.match(elements.status.textContent, /Lokal Copilot-session skapad/);
-  assert.match(elements.status.textContent, /Autentisering och modellåtkomst är inte kontrollerade/);
-  assert.equal(elements["load-models"].disabled, true);
+  assert.match(elements.status.textContent, /Modellen finns i providerns aktuella modellkatalog/);
+  assert.equal(elements["load-models"].disabled, false);
   assert.equal(elements["load-projects"].disabled, true);
   assert.equal(elements["load-artifacts"].disabled, true);
   assert.equal(elements["load-sources"].disabled, true);
@@ -1221,7 +1300,7 @@ test("switching from populated project sources and artifacts to Copilot clears a
       return jsonResponse({ version: 1, project_id: sourceProject, name: "state", revision, text: "artifact private" });
     }
     if (url.endsWith(`/sources/${sourceId(1)}`)) return jsonResponse(sourceRecord("source private"));
-    if (url === "/v1/copilot/sessions") {
+    if (url === "/v1/sessions") {
       return jsonResponse({ sessionId: copilotId, provider: "copilot-chat-only", model: "synthetic" });
     }
   });
@@ -1252,7 +1331,7 @@ test("switching from populated project sources and artifacts to Copilot clears a
     await elements[id].emit("click");
   }
   assert.equal(requests.length, count);
-  assert.deepEqual(JSON.parse(requests.at(-1).options.body), { repositoryId: repo, model: "synthetic", authMode: "server" });
+  assert.deepEqual(JSON.parse(requests.at(-1).options.body), { repositoryId: repo, model: "synthetic", authMode: "server", provider: "copilot-chat-only" });
   elements.message.value = "synthetic message";
   await elements["chat-form"].emit("submit");
   assert.deepEqual(JSON.parse(requests.at(-1).options.body), {
@@ -1269,7 +1348,7 @@ test("late source work cannot cross a reset into a Copilot session", async () =>
     let resolve;
     const copilotId = randomUUID();
     const { elements, requests, context, session } = await sourceFixture(({ url }) => {
-      if (url === "/v1/copilot/sessions") return jsonResponse({
+      if (url === "/v1/sessions") return jsonResponse({
         sessionId: copilotId, provider: "copilot-chat-only", model: "synthetic",
       });
       if (active && ((stage === "verification" && url.startsWith("/v1/session/project?")) ||
@@ -1312,7 +1391,7 @@ test("Copilot model is explicit and clearing ends only the current session", asy
   const id = randomUUID();
   const { elements } = setup(async (url, options) => {
     calls.push({ url, body: JSON.parse(options.body) });
-    if (url === "/v1/copilot/sessions") return jsonResponse({ sessionId: id, provider: "copilot-chat-only", model: "synthetic" });
+    if (url === "/v1/sessions") return jsonResponse({ sessionId: id, provider: "copilot-chat-only", model: "synthetic" });
     return jsonResponse({ cleared: true });
   });
   elements["copilot-model"].value = " invalid ";
@@ -1339,7 +1418,7 @@ test("PAT is opt-in, kept per session, and never sent on unrelated requests", as
   const id = randomUUID();
   const { elements } = setup(async (url, options) => {
     calls.push({ url, options });
-    if (url === "/v1/copilot/sessions") return jsonResponse({ sessionId: id, provider: "copilot-chat-only", model: "synthetic" });
+    if (url === "/v1/sessions") return jsonResponse({ sessionId: id, provider: "copilot-chat-only", model: "synthetic" });
     if (url === "/v1/copilot/sessions/clear") return jsonResponse({ cleared: true });
     return jsonResponse({ sessionId: id, reply: "synthetic answer", error: null });
   });
@@ -1391,7 +1470,7 @@ test("local project creation stays separate from a Copilot conversation", async 
     if (url === "/v1/projects") return {
       ...jsonResponse({ version: 1, id: projectId, definition: { name: "private project", description: "" } }), status: 201,
     };
-    if (url === "/v1/copilot/sessions") return jsonResponse({ sessionId, provider: "copilot-chat-only", model: "synthetic" });
+    if (url === "/v1/sessions") return jsonResponse({ sessionId, provider: "copilot-chat-only", model: "synthetic" });
     return jsonResponse({ sessionId, reply: "synthetic answer", error: null });
   });
   elements["project-name"].value = "private project";
@@ -1399,8 +1478,8 @@ test("local project creation stays separate from a Copilot conversation", async 
   await elements["new-copilot"].emit("click");
   elements.message.value = "hello";
   await elements["chat-form"].emit("submit");
-  assert.deepEqual(calls.map(call => call.url), ["/v1/capabilities", "/v1/projects", "/v1/copilot/sessions", "/v1/chat"]);
-  assert.deepEqual(calls[2].body, { repositoryId: repo, model: "synthetic", authMode: "server" });
+  assert.deepEqual(calls.map(call => call.url), ["/v1/capabilities", "/v1/projects", "/v1/sessions", "/v1/chat"]);
+  assert.deepEqual(calls[2].body, { repositoryId: repo, model: "synthetic", authMode: "server", provider: "copilot-chat-only" });
   assert.deepEqual(calls[3].body, { sessionId, message: "hello", context: { repositoryId: repo }, expectedProvider: "copilot-chat-only" });
   assert.equal(elements["load-projects"].disabled, true);
   assert.equal(elements["select-project"].disabled, true);
@@ -1616,7 +1695,7 @@ test("chat hides PAT-bearing tool metadata and never displays tool names from fa
   const id = randomUUID();
   let failed = false;
   const { elements } = setup(async (url, options) => {
-    if (url === "/v1/copilot/sessions") {
+    if (url === "/v1/sessions") {
       return jsonResponse({ sessionId: id, provider: "copilot-chat-only", model: "synthetic" });
     }
     if (failed) return { ...jsonResponse({ toolsUsed: ["failed_tool"] }), ok: false, status: 503 };
@@ -1737,7 +1816,7 @@ test("session model can be read independently when the provider list is unavaila
       session = JSON.parse(options.body).sessionId;
       return jsonResponse({sessionId: session, reply: "Svar", error: null});
     }
-    if (url === "/v1/providers") return {ok: false, status: 503};
+    if (url === "/v1/providers/ollama/models") return {ok: false, status: 503};
     if (url.startsWith("/v1/session/model?")) {
       return jsonResponse({sessionId: session, provider: "ollama", model: "<synthetic>"});
     }
@@ -1752,7 +1831,7 @@ test("session model can be read independently when the provider list is unavaila
   assert.equal(elements["current-model"].textContent, "Aktuell modell: <synthetic>");
   assert.equal(elements["model-status"].textContent, "");
   assert.deepEqual(calls.map(call => call.url), [
-    "/v1/chat", "/v1/providers", `/v1/session/model?sessionId=${session}`,
+    "/v1/chat", "/v1/providers/ollama/models", `/v1/session/model?sessionId=${session}`,
   ]);
   assert.equal(calls[2].options.headers.Authorization, "Bearer secret");
   assert.equal(calls[2].options.headers["X-JAIne-Copilot-PAT"], undefined);
@@ -1826,19 +1905,30 @@ test("late session model reads cannot cross context changes or unblock newer wor
   }
 });
 
-test("Copilot sessions cannot request the Ollama session model", async () => {
+test("Copilot sessions use the provider model APIs and retain PAT isolation", async () => {
   const id = randomUUID();
   const calls = [];
-  const {elements} = setup(async (url) => {
-    calls.push(url);
+  const {elements} = setup(async (url, options) => {
+    calls.push({url, options});
+    if (url.endsWith("/models")) return jsonResponse({models: [{id: "other"}]});
+    if (url === "/v1/session/model") return jsonResponse({ok: true});
     return jsonResponse({sessionId: id, provider: "copilot-chat-only", model: "synthetic"});
   });
   elements["copilot-auth"].value = "pat";
   elements["copilot-pat"].value = "synthetic-pat";
   await elements["new-copilot"].emit("click");
-  assert.equal(elements["read-model"].disabled, true);
+  assert.equal(elements["read-model"].disabled, false);
   await elements["read-model"].emit("click");
-  assert.deepEqual(calls, ["/v1/copilot/sessions"]);
+  assert.equal(elements["current-model"].textContent, "Aktuell modell: synthetic");
+  await elements["load-models"].emit("click");
+  assert.equal(calls[2].url, "/v1/providers/copilot-chat-only/models");
+  assert.equal(calls[2].options.method, "POST");
+  assert.equal(calls[2].options.headers["X-JAIne-Copilot-PAT"], "synthetic-pat");
+  elements.models.value = "other";
+  await elements["select-model"].emit("click");
+  assert.equal(JSON.parse(calls[4].options.body).provider, "copilot-chat-only");
+  assert.equal(calls[4].options.headers["X-JAIne-Copilot-PAT"], "synthetic-pat");
+  assert.equal(calls[5].options.headers["X-JAIne-Copilot-PAT"], undefined);
 });
 
 test("model selection uses the agent and reads back after an uncertain outcome", async () => {
@@ -1850,8 +1940,8 @@ test("model selection uses the agent and reads back after an uncertain outcome",
       session = JSON.parse(options.body).sessionId;
       return jsonResponse({ sessionId: session, reply: "Svar", error: null });
     }
-    if (url === "/v1/providers") {
-      return jsonResponse({ providers: [{ id: "ollama", status: "reachable", models: ["<script>bad</script>", "test-model"] }] });
+    if (url === "/v1/providers/ollama/models") {
+      return jsonResponse({ models: [{id: "<script>bad</script>"}, {id: "test-model"}] });
     }
     if (url === "/v1/session/model") throw new Error("response lost");
     if (url.startsWith("/v1/session/model?")) {
@@ -1884,7 +1974,7 @@ test("model responses from an old repository cannot update the new context", asy
       const body = JSON.parse(options.body);
       return Promise.resolve(jsonResponse({ sessionId: body.sessionId, reply: "Svar", error: null }));
     }
-    if (url === "/v1/providers") return new Promise(resolve => { resolveProviders = resolve; });
+    if (url === "/v1/providers/ollama/models") return new Promise(resolve => { resolveProviders = resolve; });
     staleRequests++;
     throw new Error("unexpected request");
   });
@@ -1893,7 +1983,7 @@ test("model responses from an old repository cannot update the new context", asy
   const loading = elements["load-models"].emit("click");
   elements.repository.value = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
   elements.repository.emit("input");
-  resolveProviders(jsonResponse({ providers: [{ id: "ollama", status: "reachable", models: ["old-model"] }] }));
+  resolveProviders(jsonResponse({ models: [{id: "old-model"}] }));
   await loading;
   assert.equal(elements.models.children.length, 0);
   assert.equal(elements["current-model"].textContent, "Aktuell modell: okänd");
@@ -2719,7 +2809,7 @@ test("pagehide clears even quarantined artifact drafts", async () => {
 test("Copilot session cannot expose or send a quarantined project draft", async () => {
   const copilotId = randomUUID();
   const { elements, requests } = await sourceFixture(({ url }) =>
-    url === "/v1/copilot/sessions"
+    url === "/v1/sessions"
       ? jsonResponse({ sessionId: copilotId, provider: "copilot-chat-only", model: "synthetic" })
       : undefined);
   elements["artifact-edit-name"].value = "state";

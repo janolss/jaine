@@ -196,8 +196,16 @@ final class SourceChatPanelTest {
       assertTrue(warning.get().contains("verktygsfri"));
       assertTrue(warning.get().contains("16 KiB"));
       assertTrue(warning.get().contains("senare verktygsförfrågningar"));
+      assertTrue(warning.get().contains("GitHub Copilot"));
 
       confirm.set(true);
+      SwingUtilities.invokeAndWait(() -> {
+        try {
+          Field provider = panel.getClass().getDeclaredField("sessionProvider");
+          provider.setAccessible(true);
+          provider.set(panel, "copilot-2c8-grounded");
+        } catch (Exception ex) { throw new RuntimeException(ex); }
+      });
       click(panel, "selectChatSource");
       awaitText(panel, "sourceLabel", SOURCE);
       ready(panel);
@@ -206,6 +214,7 @@ final class SourceChatPanelTest {
       ready(panel);
       assertEquals(PROJECT, chats.get(1).path("projectSource").path("projectId").asText());
       assertEquals(SOURCE, chats.get(1).path("projectSource").path("sourceId").asText());
+      assertEquals("copilot-2c8-grounded", chats.get(1).path("expectedProvider").asText());
       assertTrue(text(panel, "sourceLabel").contains("ingen"));
       send(panel, "ordinary");
       ready(panel);

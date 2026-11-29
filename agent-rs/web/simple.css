@@ -1,0 +1,22 @@
+:root { color-scheme: light; font-family: -apple-system, BlinkMacSystemFont, sans-serif; color: #17243b; background: #edf2f8; }
+* { box-sizing: border-box; }
+body { margin: 0; }
+main { max-width: 860px; padding: 28px 20px 60px; margin: auto; }
+header { margin-bottom: 24px; }
+h1 { margin: 0; font-size: 32px; }
+h2 { font-size: 18px; margin: 0 0 18px; }
+p { line-height: 1.5; }
+header p { color: #506079; margin: 6px 0; }
+section { background: white; border: 1px solid #d5deeb; border-radius: 12px; padding: 22px; margin: 16px 0; box-shadow: 0 4px 20px #17304a0a; }
+label { display: block; font-weight: 600; margin: 16px 0 6px; }
+input, select, textarea { font: inherit; width: 100%; padding: 10px 12px; border: 1px solid #aebbd0; border-radius: 6px; }
+input[type=checkbox] { width: auto; }
+.checkbox { display: flex; gap: 8px; align-items: center; font-weight: 400; }
+button { font: inherit; cursor: pointer; border: 0; border-radius: 6px; padding: 10px 16px; background: #2457bd; color: white; margin-top: 16px; }
+button:disabled { cursor: not-allowed; background: #9aa8be; }
+[role=status] { color: #506079; margin: 12px 0 0; }
+#model-details { max-height: 24rem; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; background: #f0f4fa; padding: 12px; border-radius: 6px; }
+#conversation { display: grid; gap: 12px; max-height: 55vh; overflow-y: auto; }
+.message { white-space: pre-wrap; overflow-wrap: anywhere; padding: 12px 15px; border-radius: 9px; background: #f0f4fa; }
+.message.user { background: #e2edff; }
+.message strong { display: block; margin-bottom: 5px; }

@@ -217,7 +217,7 @@ async fn probe(port: u16) {
         let id = sessions::create_copilot_session(
             REPO,
             "synthetic-model",
-            sessions::CopilotBinding::Server(identity),
+            sessions::ProviderBinding::Server(identity),
         )
         .expect("BLOCKED: synthetic session unavailable");
         cleanup.sessions.push(id);
@@ -238,6 +238,7 @@ async fn probe(port: u16) {
             token: None,
             timeout: Duration::from_secs(45),
             grounded_2c8: false,
+            interactive_home: None,
             provider_url: Some(format!("http://127.0.0.1:{port}/v1")),
             verify_runtime: true,
             observer: Some(observer.clone()),
@@ -525,6 +526,7 @@ async fn grounded_probe(port: u16) {
         token: Some("synthetic-copilot-token".into()),
         timeout: Duration::from_secs(45),
         grounded_2c8: true,
+        interactive_home: None,
         provider_url: Some(format!("http://127.0.0.1:{port}/v1")),
         verify_runtime: true,
         observer: Some(observer.clone()),

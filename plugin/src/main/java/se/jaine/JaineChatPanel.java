@@ -3,6 +3,7 @@ package se.jaine;
 import java.awt.BorderLayout;
 import java.awt.FlowLayout;
 import java.awt.Font;
+import java.io.IOException;
 import java.nio.file.Path;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
@@ -15,6 +16,7 @@ import javax.swing.JDialog;
 import javax.swing.JLabel;
 import javax.swing.JOptionPane;
 import javax.swing.JPanel;
+import javax.swing.JPasswordField;
 import javax.swing.JScrollPane;
 import javax.swing.JTextArea;
 import javax.swing.JTextField;
@@ -40,6 +42,8 @@ public final class JaineChatPanel extends JPanel {
   private final JTextField input = new JTextField();
   private final JButton send = new JButton("Skicka");
   private final JButton newSession = new JButton("Ny session");
+  private final JButton newProviderSession = new JButton("Välj provider och modell");
+  private final JButton configureAgent = new JButton("Anslut agent");
   private final JButton chooseModel = new JButton("Välj modell");
   private final JButton chooseProject = new JButton("Välj projekt");
   private final JButton browseArtifacts = new JButton("Artefakter");
@@ -68,6 +72,7 @@ public final class JaineChatPanel extends JPanel {
   private volatile boolean disposed;
   private String sessionRepositoryId;
   private String sessionId;
+  private String sessionProvider;
   private AgentClient.ProjectCreation pendingCreation;
   private boolean pendingUncertain;
   private PendingSourceImport pendingSourceImport;
@@ -164,7 +169,8 @@ public final class JaineChatPanel extends JPanel {
 
   public JaineChatPanel(MTStore store) {
     this(store, (panel, models, initial) -> JOptionPane.showInputDialog(panel,
-        "Välj modell för den aktuella sessionen:", "Ollama-modell",
+        "Välj provider eller modell. Frågor och verktygsresultat skickas till modellen och kan lämna datorn, exempelvis med GitHub Copilot.",
+        "Providerval",
         JOptionPane.PLAIN_MESSAGE, null, models, initial));
   }
 
@@ -493,6 +499,8 @@ public final class JaineChatPanel extends JPanel {
     bottom.add(input, BorderLayout.CENTER);
     JPanel buttons = new JPanel(new FlowLayout(FlowLayout.RIGHT, 4, 0));
     buttons.add(newSession);
+    buttons.add(configureAgent);
+    buttons.add(newProviderSession);
     buttons.add(chooseModel);
     buttons.add(chooseProject);
     buttons.add(browseArtifacts);
@@ -514,6 +522,8 @@ public final class JaineChatPanel extends JPanel {
     send.addActionListener(e -> sendMessage());
     input.addActionListener(e -> sendMessage());
     chooseModel.addActionListener(e -> chooseModel());
+    newProviderSession.addActionListener(e -> startProviderSession());
+    configureAgent.addActionListener(e -> configureAgent());
     chooseProject.addActionListener(e -> chooseProject());
     browseArtifacts.addActionListener(e -> browseArtifacts());
     browseSources.addActionListener(e -> browseSources());
@@ -530,6 +540,7 @@ public final class JaineChatPanel extends JPanel {
         e -> {
           applyPendingContextChange();
           sessionId = null;
+          sessionProvider = null;
           modelGeneration.incrementAndGet();
           projectGeneration.incrementAndGet();
           clearChatSource();
@@ -1535,8 +1546,9 @@ public final class JaineChatPanel extends JPanel {
       }, value -> {
         if (forChat) {
           Object consent = withSourceDialog(context, () -> sourceDialog.choose(this,
-              "Källa " + source.sourceId() + "\nNästa meddelande blir en separat verktygsfri Ollama-tur"
+              "Källa " + source.sourceId() + "\nNästa meddelande blir en separat verktygsfri tur med vald modell"
                   + " även i standardläget; svaret är inte verifierat mot modelM8.\n"
+                  + "Källtexten skickas till den valda providern och kan lämna datorn, exempelvis till GitHub Copilot.\n"
                   + "Lagringen läser hela källan (högst 1 MiB); högst 16 KiB läggs till i modellbegäran."
                   + " Endast tillägget gäller en tur.\n"
                   + "Assistentens svar kan återge källan, sparas i historiken, ingå i senare modellkontext"
@@ -1612,7 +1624,144 @@ public final class JaineChatPanel extends JPanel {
         SwingUtilities.invokeLater(() -> {
           if (!sameSession(generation, sid, repo) || modelGeneration.get() != modelVersion) return;
           showModel(error == null && read != null ? read : new ModelRead(null, false, 0));
+          if (error == null && read != null && read.ok())
+            sessionProvider = read.selection() == null ? null : read.selection().provider();
         }));
+  }
+
+  private boolean providerStartCurrent(long generation, RepositoryContext repo, AgentClient.AgentTarget target) {
+    RepositoryContext current = currentRepository();
+    return !disposed && generation == contextGeneration.get() && generation == displayedContextGeneration
+        && current != null && repo.id().equals(current.id()) && target.isCurrent();
+  }
+
+  private void configureAgent() {
+    JTextField address = new JTextField(JaineConfig.agentBaseUrl());
+    JPasswordField token = new JPasswordField();
+    JPanel fields = new JPanel(new java.awt.GridLayout(0, 1));
+    fields.add(new JLabel("Agentadress"));
+    fields.add(address);
+    fields.add(new JLabel("Agenttoken (sparas bara i minnet)"));
+    fields.add(token);
+    if (JOptionPane.showConfirmDialog(this, fields, "Anslut agent", JOptionPane.OK_CANCEL_OPTION)
+        != JOptionPane.OK_OPTION) return;
+    char[] password = token.getPassword();
+    try {
+      JaineConfig.connect(address.getText(), new String(password));
+    } catch (IllegalArgumentException ex) {
+      appendSystem(ex.getMessage());
+      return;
+    } finally {
+      java.util.Arrays.fill(password, '\0');
+      token.setText("");
+    }
+    contextChanged();
+    refreshContextLabel();
+    status.setText("agent: kontrollerar…");
+    AgentClient.AgentTarget target = AgentClient.AgentTarget.current();
+    CompletableFuture.runAsync(() -> {
+      boolean ok = client.healthOk();
+      SwingUtilities.invokeLater(() -> {
+        if (!disposed && target.isCurrent()) status.setText(ok ? "agent: ansluten" : "agent: ej nåbar");
+      });
+    });
+  }
+
+  private boolean providerStartEpochCurrent(long generation, RepositoryContext repo, AgentClient.AgentTarget target) {
+    if (SwingUtilities.isEventDispatchThread()) return providerStartCurrent(generation, repo, target);
+    boolean[] current = {false};
+    try { SwingUtilities.invokeAndWait(() -> current[0] = providerStartCurrent(generation, repo, target)); }
+    catch (Exception ex) { return false; }
+    return current[0];
+  }
+
+  private void startProviderSession() {
+    applyPendingContextChange();
+    if (!busy.compareAndSet(false, true)) return;
+    RepositoryContext repo = currentRepository();
+    if (repo == null) {
+      appendSystem("Ett aktivt repo krävs för att skapa en session.");
+      busy.set(false);
+      return;
+    }
+    if (sessionId != null && JOptionPane.showConfirmDialog(this,
+        "En ny session startas och den aktuella chatten lämnas. Fortsätta?",
+        "Ny session", JOptionPane.OK_CANCEL_OPTION) != JOptionPane.OK_OPTION) {
+      busy.set(false);
+      return;
+    }
+    long generation = contextGeneration.get();
+    AgentClient.AgentTarget target = AgentClient.AgentTarget.current();
+    setBusyUi(true);
+    CompletableFuture.supplyAsync(() -> {
+      try { return client.providers(target).stream().filter(AgentClient.AvailableProvider::enabled).toList(); }
+      catch (Exception ex) { throw new java.util.concurrent.CompletionException(ex); }
+    }).whenComplete((providers, error) -> SwingUtilities.invokeLater(() -> {
+      if (!providerStartCurrent(generation, repo, target)) { finishOperation(); return; }
+      if (error != null || providers == null || providers.isEmpty()) {
+        appendSystem("Kunde inte hämta aktiva providers från agenten."); finishOperation(); return;
+      }
+      Object choice = modelChooser.choose(this, providers.toArray(), providers.get(0));
+      if (!(choice instanceof AgentClient.AvailableProvider provider) || !providers.contains(provider)
+          || !providerStartCurrent(generation, repo, target)) { finishOperation(); return; }
+      if (provider.requiresLogin()) appendSystem("Slutför inloggningen i sidan som öppnas.");
+      CompletableFuture.supplyAsync(() -> {
+        try {
+          if (provider.requiresLogin()) {
+            String initialStatus = client.providerLoginStatus(target, provider.id());
+            if (!"ready".equals(initialStatus) && !"pending".equals(initialStatus))
+              client.beginProviderLogin(target, provider.id());
+            boolean ready = "ready".equals(initialStatus);
+            for (int i = 0; i < 300; i++) {
+              if (ready) break;
+              Thread.sleep(1000);
+              if (!target.isCurrent() || generation != contextGeneration.get())
+                throw new IOException("Kontexten ändrades");
+              String status = client.providerLoginStatus(target, provider.id());
+              if ("ready".equals(status)) { ready = true; break; }
+              if ("failed".equals(status)) throw new IOException("Inloggningen misslyckades");
+            }
+            if (!ready) throw new IOException("Inloggningen tog för lång tid");
+          }
+          return client.providerModels(target, provider.id());
+        } catch (Exception ex) { throw new java.util.concurrent.CompletionException(ex); }
+      }).whenComplete((models, modelError) -> SwingUtilities.invokeLater(() -> {
+        if (!providerStartCurrent(generation, repo, target)) { finishOperation(); return; }
+        if (modelError != null || models == null || models.isEmpty()) {
+          appendSystem("Inloggningen eller hämtningen av modeller misslyckades."); finishOperation(); return;
+        }
+        Object selected = modelChooser.choose(this, models.toArray(), models.get(0));
+        if (!(selected instanceof AgentClient.AvailableModel model) || !models.contains(model)
+            || !providerStartCurrent(generation, repo, target)) { finishOperation(); return; }
+        String metadata;
+        try { metadata = AgentClient.modelMetadata(model); }
+        catch (IOException ex) {
+          appendSystem("Kunde inte visa modellens metadata."); finishOperation(); return;
+        }
+        CompletableFuture.supplyAsync(() -> {
+          try { return client.createProviderSession(target, repo.id(), provider.id(), model.id(),
+              () -> providerStartEpochCurrent(generation, repo, target)); }
+          catch (Exception ex) { throw new java.util.concurrent.CompletionException(ex); }
+        }).whenComplete((created, createError) -> SwingUtilities.invokeLater(() -> {
+          if (!providerStartCurrent(generation, repo, target)) { finishOperation(); return; }
+          finishOperation();
+          if (createError != null || created == null) {
+            appendSystem("Kunde inte skapa providersessionen."); return;
+          }
+          sessionId = created.sessionId();
+          sessionProvider = created.provider();
+          sessionRepositoryId = repo.id();
+          modelGeneration.incrementAndGet();
+          projectGeneration.incrementAndGet();
+          clearChatSource();
+          modelLabel.setText("Modell: " + created.provider() + " / " + created.model());
+          projectLabel.setText("Projekt: ingen koppling");
+          history.setText("");
+          appendSystem("Ny providersession.");
+          appendSystem("Modelldata:\n" + metadata);
+        }));
+      }));
+    }));
   }
 
   private void chooseModel() {
@@ -1633,7 +1782,8 @@ public final class JaineChatPanel extends JPanel {
       ModelRead read = readModel(sid);
       if (!read.ok()) return new ModelOptions(read, null, read.status());
       try {
-        return new ModelOptions(read, client.ollamaProvider(), 200);
+        return new ModelOptions(read, client.provider(
+            read.selection() == null ? null : read.selection().provider()), 200);
       } catch (AgentClient.ApiException ex) {
         return new ModelOptions(read, null, ex.status());
       } catch (Exception ex) {
@@ -1665,17 +1815,17 @@ public final class JaineChatPanel extends JPanel {
         return;
       }
       if (!provider.enabled()) {
-        appendSystem("Ollama-provider är inte aktiv i agenten; inget modellval ändrades.");
+        appendSystem("Providern är inte aktiv i agenten; inget modellval ändrades.");
         finishOperation();
         return;
       }
       if (!"reachable".equals(provider.status())) {
-        appendSystem("Ollama-provider är inte tillgänglig; inget modellval ändrades.");
+        appendSystem("Providern är inte tillgänglig för modellbyte. Använd Välj provider och modell för en ny session.");
         finishOperation();
         return;
       }
       if (provider.models().isEmpty()) {
-        appendSystem("Ollama-provider har inga tillgängliga modeller.");
+        appendSystem("Providern har inga tillgängliga modeller.");
         finishOperation();
         return;
       }
@@ -1691,8 +1841,8 @@ public final class JaineChatPanel extends JPanel {
         int postStatus = 0;
         boolean postOk = false;
         try {
-          AgentClient.ModelSelection response = client.selectModel(sid, model);
-          postOk = response != null && "ollama".equals(response.provider()) && model.equals(response.model());
+          AgentClient.ModelSelection response = client.selectModel(sid, provider.id(), model);
+          postOk = response != null && provider.id().equals(response.provider()) && model.equals(response.model());
         } catch (AgentClient.ApiException ex) {
           postStatus = ex.status();
         } catch (Exception ignored) {
@@ -1716,7 +1866,7 @@ public final class JaineChatPanel extends JPanel {
         } else if (!update.current().ok()) {
           appendSystem("Valet skickades, men sessionens faktiska modell kunde inte läsas.");
         } else if (update.current().selection() == null
-            || !"ollama".equals(update.current().selection().provider())
+            || !provider.id().equals(update.current().selection().provider())
             || !model.equals(update.current().selection().model())) {
           appendSystem("Sessionens faktiska modell skiljer sig från det begärda valet.");
         } else {
@@ -1776,6 +1926,7 @@ public final class JaineChatPanel extends JPanel {
     closeSourceImportDialog();
     clearChatSource();
     sessionId = null;
+    sessionProvider = null;
     sessionRepositoryId = null;
     modelLabel.setText("Modell: ingen session");
     projectLabel.setText("Projekt: ingen session");
@@ -1839,6 +1990,7 @@ public final class JaineChatPanel extends JPanel {
         return;
       }
       sessionId = null;
+      sessionProvider = null;
       sessionRepositoryId = context.id();
       modelLabel.setText("Modell: ingen session");
       projectGeneration.incrementAndGet();
@@ -1858,15 +2010,16 @@ public final class JaineChatPanel extends JPanel {
     setBusyUi(true);
 
     final String sid = sessionId;
+    final String expectedProvider = sessionProvider;
     final long requestGeneration = generation;
     clearChatSource();
     CompletableFuture.supplyAsync(
             () -> {
               try {
-                if (source == null) return client.chat(message, sid, context.id(), context.name());
+                if (source == null) return client.chat(message, sid, context.id(), context.name(), expectedProvider);
                 return client.chatWithSource(message, sid, context.id(), context.name(),
                     source.context().target(), source.context().projectId(), source.sourceId(),
-                    () -> sourceEpochCurrent(source.context()));
+                    () -> sourceEpochCurrent(source.context()), expectedProvider);
               } catch (AgentClient.PreflightException ex) {
                 return new AgentClient.ChatResult(0, "", "", java.util.List.of(), ex.getMessage());
               } catch (Exception ex) {
@@ -1912,6 +2065,14 @@ public final class JaineChatPanel extends JPanel {
                         status.setText("agent: fel");
                         return;
                       }
+                      if (result.httpStatus() == 409) {
+                        // Keep the current provider choice: never continue silently on another provider.
+                        appendSystem("HTTP 409 error: " + (result.error() == null ? ""
+                            : result.error().replace(JaineConfig.agentToken(), "[token]")));
+                        appendSystem("Sessionen kan inte användas. Välj Ny session eller Välj provider och modell.");
+                        status.setText("agent: HTTP 409");
+                        return;
+                      }
                       if (result.sessionId() != null && !result.sessionId().isBlank()) {
                         sessionId = result.sessionId();
                         refreshSessionModel(requestGeneration, sessionId, context.id());
@@ -1952,6 +2113,8 @@ public final class JaineChatPanel extends JPanel {
     send.setEnabled(!on);
     input.setEnabled(!on);
     newSession.setEnabled(!on);
+    newProviderSession.setEnabled(!on);
+    configureAgent.setEnabled(!on);
     chooseModel.setEnabled(!on);
     chooseProject.setEnabled(!on);
     browseArtifacts.setEnabled(!on);

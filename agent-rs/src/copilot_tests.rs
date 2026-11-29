@@ -9,6 +9,7 @@ mod byok_inherited;
 mod host_loop_probe;
 
 fn fixture() -> Config {
+    // The state directory must not have a world-writable parent such as /tmp.
     let state = std::env::current_dir()
         .unwrap()
         .join(format!("copilot-fixture-{}", uuid::Uuid::new_v4()));
@@ -24,12 +25,28 @@ fn fixture() -> Config {
         state,
         model: "synthetic-model".into(),
         token: Some("synthetic-token".into()),
+        interactive_home: None,
         timeout: Duration::from_secs(30),
         grounded_2c8: false,
         provider_url: None,
         verify_runtime: false,
         observer: None,
     }
+}
+
+fn expected_model() -> serde_json::Value {
+    serde_json::json!({
+        "id": "fixture-model-id",
+        "name": "Fixture Model",
+        "metadata": {
+            "id": "fixture-model-id",
+            "name": "Fixture Model",
+            "capabilities": {"limits":{"max_context_window_tokens":32000},"supports":{"vision":true}},
+            "billing": {"multiplier":1.5,"tokenPrices":{"batchSize":1000,"inputPrice":2.5}},
+            "metadata": {"fixtureDetail":{"value":"synthetic"}},
+            "vendor": "Fixture Vendor"
+        }
+    })
 }
 
 fn api_state(copilot: Config) -> std::sync::Arc<crate::AppState> {
@@ -52,6 +69,342 @@ fn api_state(copilot: Config) -> std::sync::Arc<crate::AppState> {
         },
         project_data: None,
     })
+}
+
+#[tokio::test]
+async fn web_login_uses_isolated_state_and_propagates_failure() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut copilot = fixture();
+    let cli = copilot.state.join("login-fixture");
+    let receipt = copilot.state.join("login-receipt");
+    let home = copilot.state.join("test-home");
+    std::fs::create_dir(&home).unwrap();
+    let runtime = std::env::current_dir()
+        .unwrap()
+        .join("tests/fixtures/copilot-runtime.py");
+    std::fs::write(&cli, format!(
+        "#!/bin/sh\nif [ \"$1\" = login ]; then printf '%s\\n%s\\n%s\\n%s\\n' \"$1\" \"$2\" \"$HOME\" \"$COPILOT_HOME\" > \"$COPILOT_HOME/login-receipt\"; exit 0; fi\nexec /usr/bin/python3 '{}'\n",
+        runtime.display()
+    )).unwrap();
+    std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+    copilot.cli = cli.clone();
+    copilot.interactive_home = Some(home.clone());
+    copilot.token = None;
+    copilot.browser_login().await.unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&receipt).unwrap(),
+        format!(
+            "login\n--web-flow\n{}\n{}\n",
+            home.display(),
+            copilot.state.display()
+        )
+    );
+    let verification: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(copilot.state.join("receipt.json")).unwrap())
+            .unwrap();
+    assert_eq!(verification[0]["fixture_user_home"], true);
+    std::fs::write(&cli, "#!/bin/sh\nexit 1\n").unwrap();
+    assert!(copilot.browser_login().await.is_err());
+    std::fs::remove_dir_all(copilot.state).unwrap();
+}
+
+#[tokio::test]
+async fn web_login_credentials_are_available_to_the_runtime() {
+    let mut copilot = fixture();
+    let home = copilot.state.join("test-home");
+    std::fs::create_dir(&home).unwrap();
+    copilot.interactive_home = Some(home);
+    copilot.token = None;
+    assert_eq!(
+        run(&copilot, "synthetic", vec![]).await.unwrap(),
+        "synthetic answer"
+    );
+    let receipt: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(copilot.state.join("receipt.json")).unwrap())
+            .unwrap();
+    assert_eq!(receipt[0]["fixture_user_home"], true);
+    let args = receipt[0]["arguments"].as_array().unwrap();
+    assert!(!args.iter().any(|arg| arg == "--no-auto-login"));
+    assert!(
+        !receipt[0]["environment_keys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|key| key == "COPILOT_SDK_AUTH_TOKEN")
+    );
+    std::fs::remove_dir_all(copilot.state).unwrap();
+}
+
+#[tokio::test]
+async fn server_token_can_list_models_without_interactive_login() {
+    let mut copilot = fixture();
+    copilot.grounded_2c8 = true;
+    assert!(!copilot.requires_interactive_login());
+    let models = copilot.browser_models().await.unwrap();
+    assert_eq!(
+        serde_json::to_value(models).unwrap(),
+        serde_json::json!([expected_model()])
+    );
+    let receipt: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(copilot.state.join("receipt.json")).unwrap())
+            .unwrap();
+    assert_eq!(receipt[0]["fixture_runtime_home"], true);
+    assert!(
+        receipt[0]["arguments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|arg| arg == "--no-auto-login")
+    );
+    assert!(!receipt.to_string().contains("synthetic-token"));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let config = api_state(copilot.clone()).config.clone();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, crate::router(config)).await.unwrap();
+    });
+    let client = reqwest::Client::new();
+    let catalog: serde_json::Value = client
+        .get(format!("{base}/v1/providers"))
+        .bearer_auth("agent-secret")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let registered = catalog["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["id"] == "copilot-2c8-grounded")
+        .unwrap();
+    assert_eq!(registered["requiresLogin"], false);
+    let response: serde_json::Value = client
+        .get(format!("{base}/v1/providers/copilot-2c8-grounded/models"))
+        .bearer_auth("agent-secret")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(response["models"], serde_json::json!([expected_model()]));
+    let url = format!("{base}/v1/providers/copilot-2c8-grounded/models");
+    let forbidden = client
+        .post(&url)
+        .bearer_auth("agent-secret")
+        .header("Host", "127.0.0.1:18787")
+        .header("Origin", "http://untrusted.invalid")
+        .header("X-JAIne-Copilot-PAT", "fixture-pat-a")
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(forbidden.status(), reqwest::StatusCode::BAD_REQUEST);
+    let response = client
+        .post(&url)
+        .bearer_auth("agent-secret")
+        .header("Host", "127.0.0.1:18787")
+        .header("Origin", "http://127.0.0.1:18787")
+        .header("X-JAIne-Copilot-PAT", "fixture-pat-a")
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let response: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(response["models"], serde_json::json!([expected_model()]));
+    let receipt: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(copilot.state.join("receipt.json")).unwrap())
+            .unwrap();
+    assert_eq!(receipt[0]["fixture_pat_a"], true);
+    assert!(!receipt.to_string().contains("fixture-pat-a"));
+    server.abort();
+    std::fs::remove_dir_all(copilot.state).unwrap();
+}
+
+#[tokio::test]
+async fn provider_model_change_keeps_binding_and_rejects_busy_or_unknown_models() {
+    use axum::{
+        body::Bytes,
+        extract::State,
+        http::{HeaderMap, HeaderValue, StatusCode},
+    };
+    let mut copilot = fixture();
+    copilot.grounded_2c8 = true;
+    let state = api_state(copilot.clone());
+    let repo = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    let id = sessions::create_copilot_session_with_provider(
+        repo,
+        "synthetic-model",
+        sessions::ProviderBinding::Server(copilot.identity()),
+        "copilot-2c8-grounded",
+    )
+    .unwrap();
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        "authorization",
+        HeaderValue::from_static("Bearer agent-secret"),
+    );
+    let body = |model: &str| {
+        Bytes::from(
+            serde_json::json!({
+                "sessionId": id, "provider": "copilot-2c8-grounded", "model": model
+            })
+            .to_string(),
+        )
+    };
+    assert_eq!(
+        crate::select_model(State(state.clone()), headers.clone(), body("agent-secret"))
+            .await
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        crate::select_model(State(state.clone()), headers.clone(), body("unavailable"))
+            .await
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    let lease = sessions::bind_chat(&id, repo).unwrap();
+    assert_eq!(
+        crate::select_model(
+            State(state.clone()),
+            headers.clone(),
+            body("fixture-model-id")
+        )
+        .await
+        .status(),
+        StatusCode::CONFLICT
+    );
+    drop(lease);
+    assert_eq!(
+        crate::select_model(State(state.clone()), headers, body("fixture-model-id"))
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        sessions::read_model_selection(&id)
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .model,
+        "fixture-model-id"
+    );
+    assert!(
+        sessions::provider_binding_matches(
+            &id,
+            &sessions::ProviderBinding::Server(copilot.identity())
+        )
+        .unwrap()
+    );
+    sessions::clear_session(&id).unwrap();
+    std::fs::remove_dir_all(copilot.state).unwrap();
+}
+
+#[tokio::test]
+async fn web_models_use_logged_in_runtime_and_report_catalog_failures() {
+    let mut copilot = fixture();
+    let home = copilot.state.join("test-home");
+    std::fs::create_dir(&home).unwrap();
+    copilot.interactive_home = Some(home);
+    copilot.token = None;
+    let models = copilot.browser_models().await.unwrap();
+    assert_eq!(
+        serde_json::to_value(models).unwrap(),
+        serde_json::json!([expected_model()])
+    );
+    let receipt: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(copilot.state.join("receipt.json")).unwrap())
+            .unwrap();
+    assert_eq!(receipt[0]["fixture_user_home"], true);
+    assert!(
+        receipt
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["method"] == "models.list")
+    );
+    std::fs::write(copilot.state.join("model-list-failure"), "").unwrap();
+    assert!(
+        copilot
+            .browser_models()
+            .await
+            .unwrap_err()
+            .contains("hämta modeller")
+    );
+    std::fs::remove_dir_all(copilot.state).unwrap();
+}
+
+#[tokio::test]
+async fn web_model_endpoint_returns_the_logged_in_account_catalog() {
+    use axum::http::StatusCode;
+
+    let mut copilot = fixture();
+    let home = copilot.state.join("test-home");
+    std::fs::create_dir(&home).unwrap();
+    copilot.interactive_home = Some(home);
+    copilot.token = None;
+    let config = api_state(copilot.clone()).config.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        axum::serve(listener, crate::simple_web::router(config))
+            .await
+            .unwrap();
+    });
+    let client = reqwest::Client::new();
+    let login = client
+        .post(format!("{base}/simple/login"))
+        .bearer_auth("agent-secret")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(login.status(), StatusCode::ACCEPTED);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let status: serde_json::Value = client
+                .get(format!("{base}/simple/login"))
+                .bearer_auth("agent-secret")
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if status["status"] == "ready" {
+                break;
+            }
+            assert_ne!(status["status"], "failed");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let response = client
+        .get(format!("{base}/simple/models"))
+        .bearer_auth("agent-secret")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(body["models"], serde_json::json!([expected_model()]));
+    std::fs::write(copilot.state.join("model-list-failure"), "").unwrap();
+    assert_eq!(
+        client
+            .get(format!("{base}/simple/models"))
+            .bearer_auth("agent-secret")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    server.abort();
+    std::fs::remove_dir_all(copilot.state).unwrap();
 }
 
 #[tokio::test]
@@ -124,7 +477,7 @@ async fn credential_in_message_history_or_reply_is_not_sent_or_persisted() {
     let id = sessions::create_copilot_session(
         repo,
         &config.model,
-        sessions::CopilotBinding::Pat(
+        sessions::ProviderBinding::Credential(
             config.identity(),
             pat_fingerprint(config.identity(), "fixture-pat-a"),
         ),
@@ -151,7 +504,7 @@ async fn credential_in_message_history_or_reply_is_not_sent_or_persisted() {
     let id = sessions::create_copilot_session(
         repo,
         &config.model,
-        sessions::CopilotBinding::Pat(
+        sessions::ProviderBinding::Credential(
             config.identity(),
             pat_fingerprint(config.identity(), "fixture-pat-a"),
         ),
@@ -171,6 +524,38 @@ async fn credential_in_message_history_or_reply_is_not_sent_or_persisted() {
     assert!(sessions::get_session_turns(&id).unwrap().is_empty());
     sessions::clear_session(&id).unwrap();
     std::fs::remove_dir_all(config.state).unwrap();
+}
+
+#[tokio::test]
+async fn provider_session_api_creates_copilot_session() {
+    use axum::{
+        body::{Bytes, to_bytes},
+        extract::State,
+        http::{HeaderMap, HeaderValue, StatusCode},
+    };
+
+    let mut copilot = fixture();
+    copilot.grounded_2c8 = true;
+    let state = api_state(copilot.clone());
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        "authorization",
+        HeaderValue::from_static("Bearer agent-secret"),
+    );
+    let body = serde_json::json!({
+        "repositoryId": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        "provider": "copilot-2c8-grounded",
+        "model": "fixture-model-id"
+    });
+    let response =
+        crate::create_provider_session(State(state), headers, Bytes::from(body.to_string())).await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let result: serde_json::Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
+    assert_eq!(result["provider"], "copilot-2c8-grounded");
+    assert_eq!(result["model"], "fixture-model-id");
+    sessions::clear_session(result["sessionId"].as_str().unwrap()).unwrap();
+    std::fs::remove_dir_all(copilot.state).unwrap();
 }
 
 #[tokio::test]
@@ -263,6 +648,14 @@ async fn browser_pat_is_bound_to_session_and_local_origin() {
         serde_json::from_slice(&std::fs::read(copilot.state.join("receipt.json")).unwrap())
             .unwrap();
     assert_eq!(receipt[0]["fixture_pat_a"], true);
+    assert_eq!(receipt[0]["fixture_runtime_home"], true);
+    assert!(
+        receipt[0]["arguments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|arg| arg == "--no-auto-login")
+    );
     assert!(!receipt.to_string().contains("fixture-pat-a"));
 
     let mut other = headers.clone();
@@ -666,7 +1059,7 @@ async fn cancelled_waiter_keeps_session_locked_until_runtime_is_reaped() {
     let id = sessions::create_copilot_session(
         repo,
         &config.model,
-        sessions::CopilotBinding::Server(config.identity()),
+        sessions::ProviderBinding::Server(config.identity()),
     )
     .unwrap();
     let lease = sessions::bind_chat(&id, repo).unwrap();
@@ -724,13 +1117,13 @@ async fn dedicated_sessions_do_not_share_history() {
     let a = sessions::create_copilot_session(
         repo,
         &config.model,
-        sessions::CopilotBinding::Server(config.identity()),
+        sessions::ProviderBinding::Server(config.identity()),
     )
     .unwrap();
     let b = sessions::create_copilot_session(
         repo,
         &config.model,
-        sessions::CopilotBinding::Server(config.identity()),
+        sessions::ProviderBinding::Server(config.identity()),
     )
     .unwrap();
     let lease = sessions::bind_chat(&a, repo).unwrap();
@@ -1245,6 +1638,7 @@ async fn real_runtime_pat_offline_fails_safely() {
         state: state_dir.clone(),
         model: "synthetic-model".into(),
         token: None,
+        interactive_home: None,
         timeout: Duration::from_secs(45),
         grounded_2c8: false,
         provider_url: None,
@@ -1365,6 +1759,7 @@ async fn real_runtime_uses_local_model_without_tools_or_cross_session_history() 
         state: state.clone(),
         model: "synthetic-model".into(),
         token: Some("synthetic-token".into()),
+        interactive_home: None,
         timeout: Duration::from_secs(60),
         grounded_2c8: false,
         provider_url: Some(format!("http://127.0.0.1:{port}/v1")),
@@ -1433,7 +1828,7 @@ async fn real_runtime_uses_local_model_without_tools_or_cross_session_history() 
     let id = sessions::create_copilot_session(
         repo,
         &config.model,
-        sessions::CopilotBinding::Server(config.identity()),
+        sessions::ProviderBinding::Server(config.identity()),
     )
     .unwrap();
     for prompt in ["synthetic first", "synthetic follow-up"] {

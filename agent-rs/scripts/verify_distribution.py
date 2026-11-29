@@ -8,6 +8,7 @@ import json
 import os
 import platform
 from pathlib import Path
+import re
 import shlex
 import shutil
 import signal
@@ -24,6 +25,16 @@ import fetch_modelm8
 
 
 REPOSITORY = "11111111-1111-4111-8111-111111111111"
+UI_ASSETS = (
+    ("ui/", "index.html", "text/html"),
+    ("ui/app.js", "app.js", "text/javascript"),
+    ("ui/style.css", "style.css", "text/css"),
+)
+SIMPLE_ASSETS = (
+    ("simple/", "simple.html", "text/html"),
+    ("simple/app.js", "simple.js", "text/javascript"),
+    ("simple/style.css", "simple.css", "text/css"),
+)
 
 
 class MockBackend(BaseHTTPRequestHandler):
@@ -127,20 +138,60 @@ def verify_bundled_copilot(distribution):
             raise ValueError("Copilot distribution checksum mismatch")
 
 
-def verify_web(base):
+def verify_web(base, assets=UI_ASSETS):
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     source = Path(__file__).resolve().parent.parent / "web"
-    for route, filename, content_type in (
-        ("ui/", "index.html", "text/html"),
-        ("ui/app.js", "app.js", "text/javascript"),
-        ("ui/style.css", "style.css", "text/css"),
-    ):
+    for route, filename, content_type in assets:
         with opener.open(base + "/" + route, timeout=5) as response:
             if (response.status != 200
                     or response.headers.get_content_type() != content_type
                     or response.headers.get("Cache-Control") != "no-store"
                     or response.read() != (source / filename).read_bytes()):
                 raise RuntimeError("Packaged web asset mismatch: {}".format(route))
+
+
+def verify_simple_web(agent, directory):
+    """Start `jaine-agent web` and check its assets and private Copilot directory."""
+    with tempfile.TemporaryDirectory(prefix=".jaine-web-test-", dir=directory) as temp:
+        home = Path(temp)
+        # The agent opens a browser with `open`; replace it so the test never does.
+        stubs = home / "stubs"
+        stubs.mkdir()
+        browser = stubs / "open"
+        browser.write_text("#!/bin/sh\nexit 0\n")
+        browser.chmod(0o755)
+        log_path = home / "agent.log"
+        with log_path.open("wb") as log:
+            process = subprocess.Popen(
+                [str(agent), "web"], cwd=home, env={"PATH": str(stubs), "HOME": str(home)},
+                stdout=log, stderr=log,
+            )
+        try:
+            deadline = time.monotonic() + 30
+            while True:
+                started = re.search(r"(http://127\.0\.0\.1:\d+)/simple/#",
+                                    log_path.read_text(encoding="utf-8", errors="replace"))
+                if started:
+                    break
+                if process.poll() is not None:
+                    raise RuntimeError("Web mode exited before becoming ready")
+                if time.monotonic() >= deadline:
+                    raise RuntimeError("Web mode did not become ready")
+                time.sleep(0.1)
+            verify_web(started.group(1), SIMPLE_ASSETS + UI_ASSETS)
+            state = home / "Library/Application Support/JAIne/Data/copilot-web"
+            if not state.is_dir() or list(home.glob(".jaine-copilot-*")):
+                raise RuntimeError("Web mode did not use the fixed Copilot directory")
+            process.send_signal(signal.SIGTERM)
+            if process.wait(timeout=10) != 0:
+                raise RuntimeError("Web mode did not shut down cleanly")
+        except Exception:
+            print(log_path.read_text(encoding="utf-8", errors="replace"))
+            raise
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
 
 
 def verify(distribution):
@@ -164,6 +215,9 @@ def verify(distribution):
             raise ValueError("Missing executable: {}".format(executable))
     verify_incompatible_version(agent, distribution / "modelm8" / "manifest.json")
     verify_missing_bundled_launcher(agent)
+    # Web mode requires the bundled Copilot CLI, which only the macOS package has.
+    if target == "macos-arm64":
+        verify_simple_web(agent, distribution.parent)
 
     backend = ThreadingHTTPServer(("127.0.0.1", 0), MockBackend)
     thread = threading.Thread(target=backend.serve_forever)

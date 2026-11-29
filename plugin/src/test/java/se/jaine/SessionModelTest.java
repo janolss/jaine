@@ -82,6 +82,91 @@ public final class SessionModelTest {
   }
 
   @Test
+  void providerSessionUsesTheSameChatApi() throws Exception {
+    String repoId = "11111111-1111-4111-8111-111111111111";
+    MTRepository repo = (MTRepository) Proxy.newProxyInstance(MTRepository.class.getClassLoader(),
+        new Class<?>[]{MTRepository.class}, (p, m, a) -> switch (m.getName()) {
+          case "getUUID" -> repoId;
+          case "getTitle" -> "Synthetic";
+          default -> throw new UnsupportedOperationException(m.getName());
+        });
+    MTStore store = (MTStore) Proxy.newProxyInstance(MTStore.class.getClassLoader(),
+        new Class<?>[]{MTStore.class}, (p, m, a) -> switch (m.getName()) {
+          case "getCurrentRepository" -> repo;
+          case "addRepositoryStateListener", "removeRepositoryStateListener" -> null;
+          default -> throw new UnsupportedOperationException(m.getName());
+        });
+    AtomicReference<String> chatBody = new AtomicReference<>();
+    AtomicInteger loginGets = new AtomicInteger();
+    AtomicBoolean expired = new AtomicBoolean();
+    HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+    server.createContext("/", e -> {
+      try {
+        String path = e.getRequestURI().getPath();
+        if (path.equals("/health")) reply(e, 200, "{\"ok\":true}");
+        else if (path.equals("/v1/providers")) reply(e, 200,
+            "{\"providers\":[{\"id\":\"future\",\"enabled\":true,\"requiresLogin\":true}]}");
+        else if (path.equals("/v1/providers/future/login"))
+          reply(e, 200, e.getRequestMethod().equals("POST") ? "{\"status\":\"pending\"}"
+              : loginGets.getAndIncrement() == 0 ? "{\"status\":\"not_started\"}" : "{\"status\":\"ready\"}");
+        else if (path.equals("/v1/providers/future/models")) reply(e, 200,
+            "{\"models\":[{\"id\":\"test-model\",\"name\":\"Test\",\"metadata\":{\"cost\":1.5}}]}");
+        else if (path.equals("/v1/sessions")) reply(e, 201,
+            "{\"sessionId\":\"provider-session\",\"provider\":\"future\",\"model\":\"test-model\"}");
+        else if (path.equals("/v1/chat")) {
+          chatBody.set(new String(e.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
+          if (expired.get()) reply(e, 409, "{\"sessionId\":\"provider-session\",\"reply\":\"\",\"toolsUsed\":[],"
+              + "\"error\":\"Provider session unavailable\"}");
+          else reply(e, 200, "{\"sessionId\":\"provider-session\",\"reply\":\"Klart\",\"toolsUsed\":[],\"error\":null}");
+        } else if (path.equals("/v1/session/model")) reply(e, 200,
+            "{\"sessionId\":\"provider-session\",\"provider\":\"future\",\"model\":\"test-model\"}");
+        else reply(e, 404, "{}");
+      } catch (Exception ex) { throw new RuntimeException(ex); }
+    });
+    server.start();
+    String previousUrl = System.getProperty("jaine.agent.baseUrl");
+    String previousToken = System.getProperty("jaine.agent.token");
+    System.setProperty("jaine.agent.baseUrl", "http://127.0.0.1:" + server.getAddress().getPort());
+    System.setProperty("jaine.agent.token", TOKEN);
+    AtomicReference<JaineChatPanel> ref = new AtomicReference<>();
+    try {
+      SwingUtilities.invokeAndWait(() -> ref.set(new JaineChatPanel(store, (panel, options, initial) -> options[0])));
+      JaineChatPanel panel = ref.get();
+      click(panel, "newProviderSession");
+      waitFor(panel, "modelLabel", "future / test-model");
+      waitFor(panel, "history", "\"cost\" : 1.5");
+      SwingUtilities.invokeAndWait(() -> {
+        try { ((JTextField) field(panel, "input")).setText("hej"); }
+        catch (Exception ex) { throw new RuntimeException(ex); }
+      });
+      click(panel, "send");
+      waitFor(panel, "history", "Klart");
+      check(chatBody.get().contains("\"expectedProvider\":\"future\""), "Provider saknas i chatten");
+      // A rejected session must never be continued silently on another provider.
+      expired.set(true);
+      for (String message : new String[]{"efter utgång", "igen"}) {
+        waitReady(panel);
+        chatBody.set(null);
+        SwingUtilities.invokeAndWait(() -> {
+          try {
+            ((JTextArea) field(panel, "history")).setText("");
+            ((JTextField) field(panel, "input")).setText(message);
+          } catch (Exception ex) { throw new RuntimeException(ex); }
+        });
+        click(panel, "send");
+        waitFor(panel, "history", "Sessionen kan inte användas");
+        check(chatBody.get().contains("\"expectedProvider\":\"future\""), "Providern tappades efter 409");
+        check(chatBody.get().contains("\"sessionId\":\"provider-session\""), "Sessionen byttes tyst");
+      }
+    } finally {
+      if (ref.get() != null) SwingUtilities.invokeAndWait(ref.get()::dispose);
+      server.stop(0);
+      restoreProperty("jaine.agent.baseUrl", previousUrl);
+      restoreProperty("jaine.agent.token", previousToken);
+    }
+  }
+
+  @Test
   void sessionModelUiAgainstSyntheticAgent() throws Exception {
     AtomicReference<MTRepositoryStateListener> listener = new AtomicReference<>();
     MTRepository repo = (MTRepository) Proxy.newProxyInstance(MTRepository.class.getClassLoader(),
