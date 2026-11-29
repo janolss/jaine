@@ -451,6 +451,10 @@ test("PAT selection rejects wrong credentials without requests", async () => {
     await elements["new-copilot"].emit("click");
     assert.equal(elements["copilot-pat"].value, "");
   }
+  elements["copilot-auth"].value = "pat";
+  elements["copilot-model"].value = "prefix-fixture-pat-a";
+  elements["copilot-pat"].value = "fixture-pat-a";
+  await elements["new-copilot"].emit("click");
   assert.equal(calls.length, 0);
 });
 

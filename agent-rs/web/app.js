@@ -277,7 +277,7 @@
     if (!["server", "pat"].includes(authMode) ||
         (authMode === "server" && copilotPat.value) ||
         (authMode === "pat" && (!pat || pat.length > 4096 || /[^\x21-\x7e]/.test(pat) ||
-          pat === token.value || pat === model))) {
+          pat === token.value || model.includes(pat)))) {
       copilotPat.value = "";
       status.textContent = "Kontrollera autentiseringsvalet och ange en separat giltig PAT.";
       return;

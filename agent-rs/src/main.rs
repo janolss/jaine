@@ -357,7 +357,7 @@ async fn create_copilot_session(
         );
     };
     let model = request.model.as_deref().unwrap_or_else(|| copilot.model());
-    if pat == Some(model)
+    if pat.is_some_and(|pat| model.contains(pat))
         || (sessions::ModelSelection {
             provider: "copilot-chat-only".into(),
             model: model.into(),

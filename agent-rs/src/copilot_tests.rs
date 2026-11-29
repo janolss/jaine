@@ -150,6 +150,15 @@ async fn browser_pat_is_bound_to_session_and_local_origin() {
             .status(),
         StatusCode::BAD_REQUEST
     );
+    let bad_model = Bytes::from(format!(
+        r#"{{"repositoryId":"{repo}","model":"prefix-fixture-pat-a","authMode":"pat"}}"#
+    ));
+    assert_eq!(
+        crate::create_copilot_session(State(state.clone()), headers.clone(), bad_model)
+            .await
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
     let response =
         crate::create_copilot_session(State(state.clone()), headers.clone(), create()).await;
     assert_eq!(response.status(), StatusCode::CREATED);
