@@ -10,6 +10,7 @@ const MAX_FILE_SIZE: u64 = 64 * 1024 * 1024;
 #[cfg(unix)]
 mod platform {
     use super::*;
+    #[cfg(target_os = "macos")]
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 
