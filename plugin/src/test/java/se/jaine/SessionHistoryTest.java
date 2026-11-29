@@ -85,6 +85,9 @@ final class SessionHistoryTest {
         if (e.getRequestURI().getPath().equals("/v1/session/repository-sessions")) {
           e.sendResponseHeaders(404, -1); e.close(); return;
         }
+        if (e.getRequestURI().getPath().equals("/v1/session/repository-history-pages")) {
+          e.sendResponseHeaders(404, -1); e.close(); return;
+        }
         assertEquals("/v1/session/repository-history", e.getRequestURI().getPath());
         assertEquals("Bearer synthetic-token", e.getRequestHeaders().getFirst("Authorization"));
         assertTrue(e.getRequestURI().getRawQuery().contains("sessionId=s+%26+1"));
@@ -214,7 +217,8 @@ final class SessionHistoryTest {
         });
     HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
     server.createContext("/", e -> {
-      if (e.getRequestURI().getPath().equals("/v1/session/repository-sessions")) {
+      if (e.getRequestURI().getPath().equals("/v1/session/repository-sessions")
+          || e.getRequestURI().getPath().equals("/v1/session/repository-history-pages")) {
         e.sendResponseHeaders(404, -1); e.close(); return;
       }
       String body = e.getRequestURI().getPath().equals("/health") ? "{}"

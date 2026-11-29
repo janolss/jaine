@@ -77,6 +77,7 @@ public final class JaineChatPanel extends JPanel {
     default Object choosePage(JPanel panel, String message, Object[] options) { return ManualSession.INSTANCE; }
     String choose(JPanel panel, String current);
     void show(JPanel panel, String text);
+    default boolean showPage(JPanel panel, String text, boolean hasNext) { show(panel, text); return false; }
     void close();
   }
   HistoryDialog historyDialog = new HistoryDialog() {
@@ -119,6 +120,23 @@ public final class JaineChatPanel extends JPanel {
       dialog = pane.createDialog(panel, "Sessionshistorik (endast läsning)");
       try {
         dialog.setVisible(true);
+      } finally {
+        close();
+      }
+    }
+    public boolean showPage(JPanel panel, String text, boolean hasNext) {
+      if (!hasNext) { show(panel, text); return false; }
+      area = new JTextArea(text, 20, 60);
+      area.setEditable(false);
+      area.setCaretPosition(0);
+      Object next = "Nästa historiksida", close = "Stäng";
+      pane = new JOptionPane(new JScrollPane(area), JOptionPane.PLAIN_MESSAGE,
+          JOptionPane.DEFAULT_OPTION, null, new Object[] {next, close}, close);
+      JOptionPane currentPane = pane;
+      dialog = pane.createDialog(panel, "Sessionshistorik (endast läsning)");
+      try {
+        dialog.setVisible(true);
+        return next.equals(currentPane.getValue());
       } finally {
         close();
       }
@@ -862,14 +880,21 @@ public final class JaineChatPanel extends JPanel {
   }
 
   private void readHistory(long generation, RepositoryContext repo, AgentClient.AgentTarget target, String sid) {
+    readHistoryPage(generation, repo, target, sid, null, 0);
+  }
+
+  private void readHistoryPage(long generation, RepositoryContext repo, AgentClient.AgentTarget target,
+      String sid, String after, int count) {
     String repositoryId = UUID.fromString(repo.id()).toString();
     CompletableFuture.supplyAsync(() -> {
       try {
-        return client.repositoryHistory(target, sid, repositoryId);
+        if (disposed || generation != contextGeneration.get() || !target.isCurrent())
+          throw new java.io.IOException("Kontexten har ändrats");
+        return client.repositoryHistoryPage(target, sid, repositoryId, after);
       } catch (Exception ex) {
         throw new java.util.concurrent.CompletionException(ex);
       }
-    }).whenComplete((turns, error) -> SwingUtilities.invokeLater(() -> {
+    }).whenComplete((page, error) -> SwingUtilities.invokeLater(() -> {
       if (disposed) return;
       applyPendingContextChange();
       if (!sameHistoryContext(generation, repo, target)) {
@@ -878,18 +903,63 @@ public final class JaineChatPanel extends JPanel {
       if (error != null) {
         Throwable cause = error.getCause();
         int code = cause instanceof AgentClient.ApiException api ? api.status() : 0;
+        if (after == null && code == 404) {
+          readLegacyHistory(generation, repo, target, sid); return;
+        }
         appendSystem("Kunde inte läsa verifierad sessionshistorik" + apiStatus(code)
-            + ". Sessionen kan saknas, tillhöra ett annat repo eller kräva en nyare agent.");
-      } else {
-        StringBuilder text = new StringBuilder("Senaste sparade turer; text kan vara avkortad.\n\n");
-        for (AgentClient.HistoryTurn turn : turns)
-          text.append(turn.role().equals("user") ? "Du: " : "JAIne:\n")
-              .append(turn.content()).append("\n\n");
-        if (sameHistoryContext(generation, repo, target))
-          showHistory(generation, repo, target, text.toString());
+            + ". Sessionen kan ha förfallit eller markören vara ogiltig. Starta en ny läsning.");
+        finishOperation(); return;
+      }
+      int total = count + page.turns().size();
+      boolean hasNext = page.nextCursor() != null && total < 256;
+      String heading = (total == 0 ? "Historiken är tom." : "Sparade turer " + (count + 1) + "–" + total
+          + "; text kan vara avkortad.") + " Sidorna är inte en gemensam ögonblicksbild.\n"
+          + "Sessionen kan ändras eller förfalla; börja om för en ny genomgång."
+          + (page.nextCursor() != null && !hasNext ? "\nVisningsgränsen 256 turer har nåtts." : "")
+          + "\n\n";
+      Boolean next = withHistoryDialog(generation, repo, target,
+          () -> historyDialog.showPage(this, formatHistory(heading, page.turns()), hasNext));
+      if (!sameHistoryContext(generation, repo, target)) { finishOperation(); return; }
+      if (Boolean.TRUE.equals(next) && hasNext) {
+        readHistoryPage(generation, repo, target, sid, page.nextCursor(), total); return;
       }
       finishOperation();
     }));
+  }
+
+  private void readLegacyHistory(long generation, RepositoryContext repo, AgentClient.AgentTarget target, String sid) {
+    String repositoryId = UUID.fromString(repo.id()).toString();
+    CompletableFuture.supplyAsync(() -> {
+      try {
+        if (disposed || generation != contextGeneration.get() || !target.isCurrent())
+          throw new java.io.IOException("Kontexten har ändrats");
+        return client.repositoryHistory(target, sid, repositoryId);
+      } catch (Exception ex) {
+        throw new java.util.concurrent.CompletionException(ex);
+      }
+    }).whenComplete((turns, error) -> SwingUtilities.invokeLater(() -> {
+      if (disposed) return;
+      applyPendingContextChange();
+      if (!sameHistoryContext(generation, repo, target)) { finishOperation(); return; }
+      if (error != null) {
+        Throwable cause = error.getCause();
+        int code = cause instanceof AgentClient.ApiException api ? api.status() : 0;
+        appendSystem("Kunde inte läsa verifierad sessionshistorik" + apiStatus(code)
+            + ". Sessionen kan saknas, ha förfallit, tillhöra ett annat repo eller kräva en nyare agent.");
+      } else {
+        showHistory(generation, repo, target, formatHistory(
+            "Äldre historik-API: högst de senaste 16 turerna; text kan vara avkortad.\n\n", turns));
+      }
+      finishOperation();
+    }));
+  }
+
+  private static String formatHistory(String heading, java.util.List<AgentClient.HistoryTurn> turns) {
+    StringBuilder text = new StringBuilder(heading);
+    for (AgentClient.HistoryTurn turn : turns)
+      text.append(turn.role().equals("user") ? "Du: " : "JAIne:\n")
+          .append(turn.content()).append("\n\n");
+    return text.toString();
   }
 
   private void showHistory(long generation, RepositoryContext repo, AgentClient.AgentTarget target, String text) {

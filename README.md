@@ -66,16 +66,25 @@ och 5 000 per bläddring. Välj ett ID för separat läsning: ingen session
 äldre sessioner eller icke-kanoniska ID. Det går också att ange ID manuellt;
 aktuell sessions ID föreslås. Om första listan ger 404 meddelas att agenten
 saknar upptäckt och manuell inmatning erbjuds. Andra fel, även senare sidors
-404, visas som fel utan råa servermeddelanden. Historiken hämtas alltid via
-`/v1/session/repository-history`, som kontrollerar repobindningen; äldre
-agenter utan detta API och äldre obundna sessioner avvisas, även med manuellt
-ID. Det oskyddade äldre historik-API:et används inte som fallback.
+404, visas som fel utan råa servermeddelanden. Historik hämtas via
+`/v1/session/repository-history-pages` och visas en sida i taget, äldst först.
+**Nästa historiksida** hämtar uttryckligen nästa sida; inget skickas till modellen.
+Bara om första sidan ger 404 försöker pluginet det äldre repoverifierade
+`/v1/session/repository-history`, som visar högst de senaste 16 turerna.
+Senare 400/404 kräver en ny läsning, aldrig fallback. Agenter utan repoverifierat
+API och obundna sessioner avvisas, även med manuellt ID. Det oskyddade äldre
+historik-API:et används aldrig som fallback.
 
 Listans sidor är inte en gemensam ögonblicksbild; sessioner kan tillkomma,
 förfalla eller ändras mellan anrop och ett val kan därför misslyckas vid
 historikläsning. Starta om bläddringen för en ny genomgång. List- och
 historiksvar begränsas till 128 KiB respektive 1 MiB; historiken innehåller
-högst 16 sparade turer med eventuellt avkortad text. Försenade svar kastas vid
+högst 16 sparade turer per sida och 256 totalt, med eventuellt avkortad text.
+Sidorna är inte en gemensam ögonblicksbild; historiken kan ändras eller förfalla
+mellan anrop. Börja om för en ny genomgång. Normalt bevaras endast de senaste
+16 turerna; mer kräver uttryckligt opt-in för beständig utökad retention på
+agenten, med ytterligare integritets- och nedgraderingskonsekvenser som beskrivs
+i [agentens README](agent-rs/README.md). Försenade svar kastas vid
 repo-/workspacebyte eller ändrad agentkonfiguration. Öppna list-, inmatnings-
 och historikdialoger stängs och rensas vid kontextbyte eller panelens dispose.
 Agentadress, token och tysta repobyten kontrolleras även var 100:e ms på

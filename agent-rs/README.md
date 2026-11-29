@@ -627,7 +627,9 @@ och ogiltigförklaras vid omstart eller om sessionen ersätts. Bindning och
 sidkopiering sker under samma lås. Sidorna är inte en gemensam ögonblicksbild:
 nya turer kan tillkomma, och efter ett `null` måste läsningen startas om för att
 upptäcka senare tillägg. API:et återöppnar inte sessionen och ger inte
-fleranvändarisolering. Befintliga klienter fortsätter visa de senaste 16 turerna.
+fleranvändarisolering. Webbgränssnittet och pluginet kan uttryckligen läsa
+sidorna; äldre klienter som använder de äldre API:erna visar högst de senaste
+16 turerna.
 
 `GET /v1/session/repository-sessions?repositoryId=<uuid>&after=<cursor>` är
 en begränsad upptäcktsgrund, inte återöppning. Med agenttoken returneras
@@ -701,8 +703,8 @@ klartextlagring och säkerhetskopior. Överväg lokal policy innan tillvalet akt
 
 Med tillvalet sparas högst 256 turer per session. Modellkontexten
 och de äldre historik-API:erna är fortfarande begränsade till de senaste 16;
-det nya sid-API:et krävs för äldre turer. Webbgränssnittet stöder det; pluginet
-visar fortfarande bara de senaste 16.
+det nya sid-API:et krävs för äldre turer. Både webbgränssnittet och pluginet
+stöder uttrycklig sidvisning.
 Turer över 6 000 UTF-16-enheter avkortas fortfarande. När det inte finns plats
 för två turer avvisas en ny chatt med fel innan modell eller verktyg anropas;
 för samtidiga chattar reserveras utrymme konservativt. Den globala gränsen på
