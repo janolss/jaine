@@ -305,6 +305,46 @@ pub fn read_repository_turns(
         .filter(|rec| rec.repository_id.as_deref() == Some(repository_id))
         .map(|rec| rec.turns.clone()))
 }
+
+const DISCOVERY_PAGE_SIZE: usize = 100;
+
+pub fn discover_repository_sessions(
+    repository_id: &str,
+    after: Option<&str>,
+) -> Result<(Vec<String>, Option<String>), String> {
+    let guard = sessions();
+    if guard.failed {
+        return Err("session storage unavailable; restart required".into());
+    }
+    Ok(discovery_page(&guard, repository_id, after, Instant::now()))
+}
+
+fn discovery_page(
+    store: &Sessions,
+    repository_id: &str,
+    after: Option<&str>,
+    now: Instant,
+) -> (Vec<String>, Option<String>) {
+    let mut ids = std::collections::BinaryHeap::new();
+    for (id, record) in &store.map {
+        if record.repository_id.as_deref() != Some(repository_id)
+            || expired(record, now)
+            || !uuid::Uuid::parse_str(id).is_ok_and(|parsed| parsed.to_string() == *id)
+            || after.is_some_and(|cursor| id.as_str() <= cursor)
+        {
+            continue;
+        }
+        ids.push(id.as_str());
+        if ids.len() > DISCOVERY_PAGE_SIZE + 1 {
+            ids.pop();
+        }
+    }
+    let mut ids = ids.into_sorted_vec();
+    let more = ids.len() > DISCOVERY_PAGE_SIZE;
+    ids.truncate(DISCOVERY_PAGE_SIZE);
+    let next = more.then(|| ids.last().unwrap().to_string());
+    (ids.into_iter().map(str::to_owned).collect(), next)
+}
 pub fn get_model_selection(id: &str) -> Result<Option<ModelSelection>, String> {
     update(|s| s.map.get(id).and_then(|r| r.model_selection.clone()))
 }
@@ -454,6 +494,34 @@ pub fn clear_session(id: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn discovery_excludes_expired_without_touching_or_pruning() {
+        let repo = uuid::Uuid::new_v4().to_string();
+        let id = uuid::Uuid::new_v4().to_string();
+        let mut record = SessionRecord::new();
+        record.repository_id = Some(repo.clone());
+        record.repository_unbound = false;
+        record.age_at_load = SESSION_TTL + Duration::from_secs(1);
+        let updated_at = record.updated_at;
+        let mut store = Sessions {
+            map: HashMap::from([(id.clone(), record)]),
+            disk: None,
+            failed: false,
+        };
+        assert_eq!(
+            discovery_page(&store, &repo, None, Instant::now()),
+            (vec![], None)
+        );
+        let record = store.map.get_mut(&id).unwrap();
+        assert_eq!(record.updated_at, updated_at);
+        assert!(expired(record, Instant::now()));
+        record.active_chats = 1;
+        assert_eq!(
+            discovery_page(&store, &repo, None, Instant::now()),
+            (vec![id], None)
+        );
+    }
 
     #[test]
     fn repository_history_rejects_legacy_and_expired_without_touching() {
