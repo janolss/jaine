@@ -43,6 +43,23 @@ UUID som ASCII-text; en tom lista är `{"projects":[]}`. Listningen är en kompl
 UUID:er accepteras. Projekt saknas ger `404`, ogiltig inmatning `400`,
 korrupt projekt eller lagringsfel `503`. Projektdata och fel skickas med `no-store`.
 
+För säker återupprepning kan klienten skicka en enda `Idempotency-Key`-header.
+Välj en unik, slumpmässig nyckel per avsiktligt nytt projekt och spara den före
+första anropet. Nyckeln ska innehålla 1–128 ASCII-tecken ur `A–Z`, `a–z`,
+`0–9`, `-._~`; tomma, upprepade eller ogiltiga headers ger `400`. Samma nyckel
+och definition ger samma projekt och `201`, även efter omstart eller okänt
+utfall. Definitionen jämförs efter parsning: utelämnad `description` är samma
+som en tom sträng; texten normaliseras inte. Samma nyckel med annan definition
+ger `409` utan att skapa något. Olika nycklar skapar separata projekt även med
+samma definition. Utan header skapas ett nytt projekt vid varje anrop som tidigare.
+Nycklar är globala för den lokala projektlagringen och lagras i klartext i samma
+privata projektfil som definitionen, men returneras inte i API:t och används inte
+som filnamn. De är inte autentiseringsuppgifter; skydda ändå nycklar och säkerhetskopior.
+Garantin gäller när alla skrivande agentprocesser använder denna version och
+samma intakta datakatalog. Äldre agenter förstår inte nyckeln och ska inte
+användas för skapande efter återställning/nedgradering. Att återställa en äldre
+säkerhetskopia kan också förlora redan publicerade nycklar och projekt.
+
 Lagring skapas först vid ett autentiserat projektanrop, i `Data/projects/` enligt
 OS-datakatalogen ovan. Varje projekt har en egen privat fil; namn och beskrivning
 är endast text och blir aldrig sökvägar. En genererad UUID ger identitet, inte
@@ -61,13 +78,15 @@ Kataloger och filer kräver samma ägarskap, privata behörigheter, skydd mot
 symboliska länkar och macOS-ACL-kontroller som sessionslagringen. Filsystemet
 måste stödja hårda länkar och katalogsynkronisering. En låsfil serialiserar
 lagringsanrop mellan processer; samtidiga anrop väntar på låset. Nya projekt publiceras atomärt utan att skriva
-över befintliga filer och data synkroniseras före lyckat svar. Om ett skapande
-ger `503` eller svaret försvinner kan resultatet vara okänt; upprepa inte blint, eftersom ett nytt id då
+över befintliga filer och data synkroniseras före lyckat svar. Nyckel och definition
+publiceras atomärt i samma fil, utan separat index; nycklade anrop läser alla
+projekt under låset och ger `503` om en post inte säkert kan läsas. Om ett skapande
+ger `503` eller svaret försvinner kan resultatet vara okänt: upprepa med samma
+nyckel och definition. Utan nyckel ska man inte upprepa blint, eftersom ett nytt id då
 kan skapas. Listan kan hjälpa att hitta en möjlig definition, men identiska
 definitioner kan förekomma och bevisar inte vilket anrop som skapade dem. Om
 listningen misslyckas eller utfallet fortfarande är oklart krävs manuell
-avstämning; API:t erbjuder ännu ingen idempotensnyckel eller säker automatisk
-återupprepning. Vid nästa lagringsanrop städas avbrutna, privata `.new`-filer under
+avstämning. Vid nästa lagringsanrop städas avbrutna, privata `.new`-filer under
 lås. Namnformen `.<uuid>.new` är reserverad för projektlagringens tillfälliga
 filer; lägg inte egna filer där. En fil med två länkar städas bara om den andra länken är den giltiga
 projektfil som innehållet anger; katalogen synkroniseras. Osäkra filer, länkar

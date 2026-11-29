@@ -33,6 +33,47 @@ struct Project {
     definition: Definition,
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct StoredProject {
+    version: u8,
+    id: String,
+    definition: Definition,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    idempotency_key: Option<String>,
+}
+
+impl StoredProject {
+    fn valid(&self, id: Uuid) -> bool {
+        self.version == 1
+            && self.id == id.to_string()
+            && self.definition.valid()
+            && self.idempotency_key.as_deref().is_none_or(valid_key)
+    }
+
+    fn project(self) -> Project {
+        Project {
+            version: self.version,
+            id: self.id,
+            definition: self.definition,
+        }
+    }
+}
+
+fn valid_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= 128
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-._~".contains(&b))
+}
+
+#[derive(Debug)]
+enum CreateError {
+    Storage,
+    Conflict,
+}
+
 #[derive(Debug)]
 enum GetError {
     Storage,
@@ -60,6 +101,25 @@ pub async fn create(
     if !authorized(&headers, &state) {
         return response(StatusCode::UNAUTHORIZED, json!({"error": "Unauthorized"}));
     }
+    let mut keys = headers.get_all("idempotency-key").iter();
+    let key = match (keys.next(), keys.next()) {
+        (None, _) => None,
+        (Some(value), None) => match value.to_str() {
+            Ok(value) if valid_key(value) => Some(value.to_owned()),
+            _ => {
+                return response(
+                    StatusCode::BAD_REQUEST,
+                    json!({"error": "Invalid idempotency key"}),
+                );
+            }
+        },
+        _ => {
+            return response(
+                StatusCode::BAD_REQUEST,
+                json!({"error": "Invalid idempotency key"}),
+            );
+        }
+    };
     let definition: Definition = match serde_json::from_slice(&body) {
         Ok(d) if Definition::valid(&d) => d,
         _ => {
@@ -75,8 +135,12 @@ pub async fn create(
             json!({"error": "Project storage unavailable"}),
         );
     };
-    match tokio::task::spawn_blocking(move || disk::create(&data, definition)).await {
+    match tokio::task::spawn_blocking(move || disk::create(&data, definition, key)).await {
         Ok(Ok(project)) => response(StatusCode::CREATED, json!(project)),
+        Ok(Err(CreateError::Conflict)) => response(
+            StatusCode::CONFLICT,
+            json!({"error": "Idempotency key already used for a different project definition"}),
+        ),
         _ => response(
             StatusCode::SERVICE_UNAVAILABLE,
             json!({"error": "Project storage failed; creation outcome may be unknown"}),
@@ -202,12 +266,9 @@ mod disk {
                 if bytes.len() as u64 > MAX_FILE {
                     return Err(());
                 }
-                let project: Project = serde_json::from_slice(&bytes).map_err(|_| ())?;
+                let project: StoredProject = serde_json::from_slice(&bytes).map_err(|_| ())?;
                 let id = Uuid::parse_str(&project.id).map_err(|_| ())?;
-                if id.to_string() != project.id
-                    || project.version != 1
-                    || !project.definition.valid()
-                {
+                if id.to_string() != project.id || !project.valid(id) {
                     return Err(());
                 }
                 let (_, target) = recovery_file(&dir.join(format!("{id}.json")))?;
@@ -247,6 +308,19 @@ mod disk {
                             name: "Synthetic".into(),
                             description: "restart".into(),
                         },
+                        None,
+                    )
+                    .unwrap();
+                    println!("PROJECT_ID={}", project.id);
+                }
+                "write-keyed" => {
+                    let project = disk::create(
+                        &data,
+                        Definition {
+                            name: "Synthetic".into(),
+                            description: "restart".into(),
+                        },
+                        Some("synthetic-key".into()),
                     )
                     .unwrap();
                     println!("PROJECT_ID={}", project.id);
@@ -307,6 +381,7 @@ mod disk {
                     name: "Baseline".into(),
                     description: String::new(),
                 },
+                None,
             )
             .unwrap();
             let child = |stage: &str| {
@@ -377,6 +452,96 @@ mod disk {
         }
 
         #[test]
+        fn keyed_create_recovers_after_each_publication_stage() {
+            for stage in ["before_link", "after_link", "after_unlink", "after_sync"] {
+                let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .join("target")
+                    .join(format!("project-key-crash-{}", Uuid::new_v4()));
+                fs::create_dir_all(&root).unwrap();
+                let data = root.join("Data");
+                let run = |crash: Option<&str>| {
+                    let mut cmd = Command::new(std::env::current_exe().unwrap());
+                    cmd.args(["--exact", "projects::disk::tests::child", "--nocapture"])
+                        .env("JAINE_PROJECT_TEST_DATA", &data)
+                        .env("JAINE_PROJECT_TEST_MODE", "write-keyed");
+                    if let Some(stage) = crash {
+                        cmd.env("JAINE_PROJECT_TEST_CRASH", stage);
+                    }
+                    cmd.output().unwrap()
+                };
+                assert_eq!(run(Some(stage)).status.code(), Some(79));
+                let published = fs::read_dir(data.join("projects"))
+                    .unwrap()
+                    .map(|entry| entry.unwrap().path())
+                    .find(|path| path.extension().is_some_and(|ext| ext == "json"))
+                    .map(|path| path.file_stem().unwrap().to_str().unwrap().to_owned());
+                assert_eq!(published.is_some(), stage != "before_link");
+                let retry = run(None);
+                assert!(retry.status.success(), "{retry:?}");
+                let again = run(None);
+                assert!(again.status.success(), "{again:?}");
+                let id = |out: &[u8]| {
+                    String::from_utf8_lossy(out)
+                        .split("PROJECT_ID=")
+                        .nth(1)
+                        .unwrap()
+                        .split_whitespace()
+                        .next()
+                        .unwrap()
+                        .to_owned()
+                };
+                assert_eq!(id(&retry.stdout), id(&again.stdout));
+                if let Some(published) = published {
+                    assert_eq!(published, id(&retry.stdout));
+                }
+                let projects = disk::list(&data).unwrap();
+                assert_eq!(projects.len(), 1);
+                assert_eq!(projects[0].id, id(&retry.stdout));
+                fs::remove_dir_all(root).unwrap();
+            }
+        }
+
+        #[test]
+        fn keyed_create_serializes_across_processes() {
+            let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("target")
+                .join(format!("project-key-processes-{}", Uuid::new_v4()));
+            fs::create_dir_all(&root).unwrap();
+            let data = root.join("Data");
+            let mut children = Vec::new();
+            for _ in 0..8 {
+                children.push(
+                    Command::new(std::env::current_exe().unwrap())
+                        .args(["--exact", "projects::disk::tests::child", "--nocapture"])
+                        .env("JAINE_PROJECT_TEST_DATA", &data)
+                        .env("JAINE_PROJECT_TEST_MODE", "write-keyed")
+                        .stdout(std::process::Stdio::piped())
+                        .spawn()
+                        .unwrap(),
+                );
+            }
+            let mut ids = Vec::new();
+            for child in children {
+                let result = child.wait_with_output().unwrap();
+                assert!(result.status.success(), "{result:?}");
+                let output = String::from_utf8(result.stdout).unwrap();
+                ids.push(
+                    output
+                        .split("PROJECT_ID=")
+                        .nth(1)
+                        .unwrap()
+                        .split_whitespace()
+                        .next()
+                        .unwrap()
+                        .to_owned(),
+                );
+            }
+            assert!(ids.iter().all(|id| id == &ids[0]));
+            assert_eq!(disk::list(&data).unwrap().len(), 1);
+            fs::remove_dir_all(root).unwrap();
+        }
+
+        #[test]
         fn unsafe_stale_entries_are_never_removed_or_followed() {
             use std::os::unix::fs::{PermissionsExt, symlink};
             let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -390,6 +555,7 @@ mod disk {
                     name: "Existing".into(),
                     description: String::new(),
                 },
+                None,
             )
             .unwrap();
             let id = Uuid::parse_str(&project.id).unwrap();
@@ -469,17 +635,41 @@ mod disk {
         }
     }
 
-    pub(super) fn create(data: &Path, definition: Definition) -> Result<Project, ()> {
-        let store = Store::open(data)?;
+    pub(super) fn create(
+        data: &Path,
+        definition: Definition,
+        key: Option<String>,
+    ) -> Result<Project, CreateError> {
+        let store = Store::open(data).map_err(|_| CreateError::Storage)?;
+        if let Some(key) = &key {
+            // Scan under the same lock as publication: a separate index could be lost in a crash.
+            let mut found = None;
+            for stored in read_all(&store).map_err(|_| CreateError::Storage)? {
+                if stored.idempotency_key.as_ref() == Some(key) {
+                    if found.is_some() {
+                        return Err(CreateError::Storage);
+                    }
+                    found = Some(stored);
+                }
+            }
+            if let Some(stored) = found {
+                return if stored.definition == definition {
+                    Ok(stored.project())
+                } else {
+                    Err(CreateError::Conflict)
+                };
+            }
+        }
         let id = Uuid::new_v4();
-        let project = Project {
+        let project = StoredProject {
             version: 1,
             id: id.to_string(),
             definition,
+            idempotency_key: key,
         };
-        let bytes = serde_json::to_vec(&project).map_err(|_| ())?;
+        let bytes = serde_json::to_vec(&project).map_err(|_| CreateError::Storage)?;
         if bytes.len() as u64 > MAX_FILE {
-            return Err(());
+            return Err(CreateError::Storage);
         }
         let tmp = store.dir.join(format!(".{}.new", Uuid::new_v4()));
         let target = store.dir.join(format!("{id}.json"));
@@ -504,11 +694,16 @@ mod disk {
             #[cfg(test)]
             crash_at("after_link");
             fs::remove_file(&tmp).map_err(|_| ())?;
+            #[cfg(test)]
+            crash_at("after_unlink");
             File::open(&store.dir)
                 .and_then(|dir| dir.sync_all())
                 .map_err(|_| ())?;
-            Ok(project)
+            #[cfg(test)]
+            crash_at("after_sync");
+            Ok(project.project())
         })()
+        .map_err(|_| CreateError::Storage)
     }
 
     #[cfg(test)]
@@ -526,10 +721,10 @@ mod disk {
             Err(_) => return Err(GetError::Storage),
             Ok(_) => {}
         }
-        read_project(&path, id).map(Some)
+        read_project(&path, id).map(|p| Some(p.project()))
     }
 
-    fn read_project(path: &Path, id: Uuid) -> Result<Project, GetError> {
+    fn read_project(path: &Path, id: Uuid) -> Result<StoredProject, GetError> {
         let mut file = open_private(path, false).map_err(|_| GetError::Storage)?;
         if file.metadata().map_err(|_| GetError::Storage)?.len() > MAX_FILE {
             return Err(GetError::Corrupt);
@@ -542,8 +737,9 @@ mod disk {
         if bytes.len() as u64 > MAX_FILE {
             return Err(GetError::Corrupt);
         }
-        let project: Project = serde_json::from_slice(&bytes).map_err(|_| GetError::Corrupt)?;
-        if project.version != 1 || project.id != id.to_string() || !project.definition.valid() {
+        let project: StoredProject =
+            serde_json::from_slice(&bytes).map_err(|_| GetError::Corrupt)?;
+        if !project.valid(id) {
             return Err(GetError::Corrupt);
         }
         Ok(project)
@@ -551,6 +747,15 @@ mod disk {
 
     pub(super) fn list(data: &Path) -> Result<Vec<Project>, GetError> {
         let store = Store::open(data).map_err(|_| GetError::Storage)?;
+        let mut projects = read_all(&store)?
+            .into_iter()
+            .map(StoredProject::project)
+            .collect::<Vec<_>>();
+        projects.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+        Ok(projects)
+    }
+
+    fn read_all(store: &Store) -> Result<Vec<StoredProject>, GetError> {
         let mut projects = Vec::new();
         let mut entries = fs::read_dir(&store.dir)
             .map_err(|_| GetError::Storage)?
@@ -570,7 +775,6 @@ mod disk {
             }
             projects.push(read_project(&entry.path(), id)?);
         }
-        projects.sort_unstable_by(|a, b| a.id.cmp(&b.id));
         Ok(projects)
     }
 }
@@ -579,8 +783,12 @@ mod disk {
 mod disk {
     use super::*;
     use std::path::Path;
-    pub(super) fn create(_: &Path, _: Definition) -> Result<Project, ()> {
-        Err(())
+    pub(super) fn create(
+        _: &Path,
+        _: Definition,
+        _: Option<String>,
+    ) -> Result<Project, CreateError> {
+        Err(CreateError::Storage)
     }
     pub(super) fn get(_: &Path, _: Uuid) -> Result<Option<Project>, GetError> {
         Err(GetError::Storage)
