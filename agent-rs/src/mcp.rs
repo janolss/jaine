@@ -96,6 +96,7 @@ pub(crate) struct StdioProcessSpec {
     // Must authorize tools and return function schemas; called again on every restart.
     pub(crate) select_tools: fn(Vec<rmcp::model::Tool>) -> Result<Value, McpError>,
     web_key: Option<Arc<WebKey>>,
+    web_settings: Option<(String, bool)>,
 }
 
 pub(crate) struct WebKey(String);
@@ -173,6 +174,23 @@ impl StdioConnection {
         let mut process = (spec.prepare)(&spec.command)?;
         if let Some(key) = &spec.web_key {
             process.env("TWO_C8_API_KEY", &key.0);
+        }
+        if let Some((base_url, allow_writes)) = &spec.web_settings {
+            for name in [
+                "TWO_C8_WRITE_REQUIRE_LOCK",
+                "TWO_C8_WRITE_AUTO_LOCK_ON_CREATE",
+                "TWO_C8_WRITE_UNLOCK_MODE",
+                "TWO_C8_WRITE_UNLOCK_PHRASE",
+                "TWO_C8_WRITE_DENY_REPOSITORY_IDS",
+                "TWO_C8_WRITE_DENY_REPOSITORY_NAMES",
+            ] {
+                process.env_remove(name);
+            }
+            process
+                .env("TWO_C8_BASE_URL", base_url)
+                .env("TWO_C8_ALLOW_WRITES", allow_writes.to_string())
+                .env("TWO_C8_ALLOW_DELETES", allow_writes.to_string())
+                .env("TWO_C8_WRITE_MODE", "direct");
         }
         process
             .stdin(Stdio::piped())
@@ -335,6 +353,17 @@ impl StdioManager {
         timeout_ms: u64,
         key: String,
     ) -> Result<(), ()> {
+        self.start_with_web_settings(command, timeout_ms, key, None)
+            .await
+    }
+
+    pub(crate) async fn start_with_web_settings(
+        &self,
+        command: &Path,
+        timeout_ms: u64,
+        key: String,
+        settings: Option<(String, bool)>,
+    ) -> Result<(), ()> {
         let mut supervisor = self.supervisor.lock().await;
         let mut state = self.state.write().expect("MCP process state lock poisoned");
         if state.stop_requested || state.status.state != "awaiting_key" || supervisor.is_some() {
@@ -344,6 +373,7 @@ impl StdioManager {
         let mut receiver = self.shutdown.subscribe();
         let state_ref = self.state.clone();
         let mut spec = modelm8_process_spec(command);
+        spec.web_settings = settings;
         let key = Arc::new(WebKey(key));
         state.web_key = Some(key.clone());
         spec.web_key = Some(key);
@@ -738,6 +768,7 @@ fn modelm8_process_spec(command: &Path) -> StdioProcessSpec {
         redact_errors: true,
         select_tools: select_modelm8_tools,
         web_key: None,
+        web_settings: None,
     }
 }
 
@@ -1224,6 +1255,7 @@ done
                 select_tools: select,
                 redact_errors: false,
                 web_key: None,
+                web_settings: None,
             },
             5000,
         )
@@ -2353,6 +2385,28 @@ done
                         .is_some_and(|v| v.to_string().contains("Test Repo"))
             );
         }
+        let web_manager = Arc::new(StdioManager::pending_web_key());
+        web_manager
+            .start_with_web_settings(
+                config.modelm8_command.as_ref().unwrap(),
+                10_000,
+                "synthetic-web-key".into(),
+                Some((std::env::var("TWO_C8_BASE_URL").unwrap(), true)),
+            )
+            .await
+            .unwrap();
+        wait_for_state(&web_manager, "running", Duration::from_secs(10)).await;
+        let all_tools = web_manager.all_tools().unwrap();
+        for expected in ["create_process_model", "delete_model"] {
+            assert!(
+                all_tools
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|tool| { tool["function"]["name"] == expected })
+            );
+        }
+        web_manager.close().await.unwrap();
         #[cfg(unix)]
         {
             let pid = manager.state.read().unwrap().child_id.unwrap();

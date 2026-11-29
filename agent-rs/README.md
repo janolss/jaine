@@ -2,6 +2,10 @@
 
 Rust-port av JAIne-agenten. Stöder `/health`, `/v1/chat`, rule-based-flöde (`USE_LLM=false`) och Ollama med verktygsanrop till modelM8.
 
+För den paketerade macOS-testversionen startar `bin/jaine-agent web` en
+förenklad vy med GitHub-inloggning, 2c8-inställningar, repoval och chatt.
+Se [distributionens anvisningar](DISTRIBUTION.md#prova-copilot-och-2c8-i-webben).
+
 ## Bygg och start
 
 Rust 1.98.1 eller senare krävs.

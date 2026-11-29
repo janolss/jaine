@@ -13,6 +13,7 @@ mod provider;
 mod session_disk;
 mod sessions;
 mod setup;
+mod simple_web;
 mod tools;
 mod web;
 
@@ -1325,7 +1326,8 @@ fn router_with_project_data(
 #[tokio::main]
 async fn main() {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    if !args.is_empty() {
+    let simple = args.len() == 1 && args[0] == "web";
+    if !args.is_empty() && !simple {
         match args.as_slice() {
             [arg] if arg == "setup" => {
                 if let Err(error) = setup::run() {
@@ -1350,7 +1352,7 @@ async fn main() {
             }
             [arg] if arg == "--help" || arg == "-h" => {
                 println!(
-                    "Usage: jaine-agent [setup|doctor [--ollama|--modelm8]]\n\nWithout arguments, start the agent. Doctor is offline unless a diagnostic option is specified."
+                    "Usage: jaine-agent [web|setup|doctor [--ollama|--modelm8]]\n\nWithout arguments, start the agent. Doctor is offline unless a diagnostic option is specified."
                 );
             }
             _ => {
@@ -1360,12 +1362,23 @@ async fn main() {
         }
         return;
     }
-    let mut config = config::load().unwrap_or_else(|e| {
-        eprintln!("jaine-agent: config error: {}", e);
-        std::process::exit(1);
-    });
+    let mut config = if simple {
+        config::simple_web().unwrap_or_else(|e| {
+            eprintln!("jaine-agent: {e}");
+            std::process::exit(1);
+        })
+    } else {
+        config::load().unwrap_or_else(|e| {
+            eprintln!("jaine-agent: config error: {}", e);
+            std::process::exit(1);
+        })
+    };
 
-    match config::persist_sessions_enabled() {
+    match if simple {
+        Ok(false)
+    } else {
+        config::persist_sessions_enabled()
+    } {
         Ok(false) => {}
         Ok(true) => {
             let data = paths::user_directories().data.unwrap_or_else(|| {
@@ -1410,35 +1423,48 @@ async fn main() {
             eprintln!("jaine-agent: modelM8 compatibility error: {e}");
             std::process::exit(1);
         });
-        let process = if config::web_modelm8_key_enabled().expect("validated web key option") {
-            mcp::StdioManager::pending_web_key()
-        } else {
-            mcp::StdioManager::start(command, config.mcp_timeout_ms)
-                .await
-                .unwrap_or_else(|e| {
-                    eprintln!("jaine-agent: modelM8 startup error: {e}");
-                    std::process::exit(1);
-                })
-        };
+        let process =
+            if simple || config::web_modelm8_key_enabled().expect("validated web key option") {
+                mcp::StdioManager::pending_web_key()
+            } else {
+                mcp::StdioManager::start(command, config.mcp_timeout_ms)
+                    .await
+                    .unwrap_or_else(|e| {
+                        eprintln!("jaine-agent: modelM8 startup error: {e}");
+                        std::process::exit(1);
+                    })
+            };
         config.modelm8_process = Some(Arc::new(process));
     }
-
-    let app = router(config.clone());
 
     let addr = SocketAddr::from(([127, 0, 0, 1], config.port));
     let listener = tokio::net::TcpListener::bind(addr).await.expect("bind");
     let bound_addr = listener.local_addr().expect("listener address");
+    config.port = bound_addr.port();
+    let app = if simple {
+        router(config.clone()).merge(simple_web::router(config.clone()))
+    } else {
+        router(config.clone())
+    };
     tracing::info!("JAIne agent on http://{}", bound_addr);
     if let Some(command) = &config.modelm8_command {
         tracing::info!("modelM8 → stdio: {}", command.display());
     } else {
         tracing::info!("modelM8 → {}", config.modelm8_url);
     }
-    tracing::info!(
-        "ollama → konfigurerad model={} useLlm={}",
-        config.ollama_model,
-        config.use_llm
-    );
+    if simple {
+        let url = format!("http://{bound_addr}/simple/#{}", config.agent_token);
+        println!("Öppna JAIne: {url}");
+        if let Err(error) = std::process::Command::new("open").arg(&url).spawn() {
+            eprintln!("Kunde inte öppna webbläsaren: {error}. Använd länken ovan.");
+        }
+    } else {
+        tracing::info!(
+            "ollama → konfigurerad model={} useLlm={}",
+            config.ollama_model,
+            config.use_llm
+        );
+    }
 
     let result = axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())

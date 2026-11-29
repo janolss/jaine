@@ -24,6 +24,7 @@ fn fixture() -> Config {
         state,
         model: "synthetic-model".into(),
         token: Some("synthetic-token".into()),
+        interactive_login: false,
         timeout: Duration::from_secs(30),
         grounded_2c8: false,
         provider_url: None,
@@ -52,6 +53,58 @@ fn api_state(copilot: Config) -> std::sync::Arc<crate::AppState> {
         },
         project_data: None,
     })
+}
+
+#[tokio::test]
+async fn web_login_uses_isolated_state_and_propagates_failure() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut copilot = fixture();
+    let cli = copilot.state.join("login-fixture");
+    let receipt = copilot.state.join("login-receipt");
+    let runtime = std::env::current_dir()
+        .unwrap()
+        .join("tests/fixtures/copilot-runtime.py");
+    std::fs::write(&cli, format!(
+        "#!/bin/sh\nif [ \"$1\" = login ]; then printf '%s\\n%s\\n%s\\n' \"$1\" \"$2\" \"$COPILOT_HOME\" > \"$HOME/login-receipt\"; exit 0; fi\nexec /usr/bin/python3 '{}'\n",
+        runtime.display()
+    )).unwrap();
+    std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+    copilot.cli = cli.clone();
+    copilot.interactive_login = true;
+    copilot.token = None;
+    copilot.browser_login().await.unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&receipt).unwrap(),
+        format!("login\n--web-flow\n{}\n", copilot.state.display())
+    );
+    std::fs::write(&cli, "#!/bin/sh\nexit 1\n").unwrap();
+    assert!(copilot.browser_login().await.is_err());
+    std::fs::remove_dir_all(copilot.state).unwrap();
+}
+
+#[tokio::test]
+async fn web_login_credentials_are_available_to_the_runtime() {
+    let mut copilot = fixture();
+    copilot.interactive_login = true;
+    copilot.token = None;
+    assert_eq!(
+        run(&copilot, "synthetic", vec![]).await.unwrap(),
+        "synthetic answer"
+    );
+    let receipt: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(copilot.state.join("receipt.json")).unwrap())
+            .unwrap();
+    assert_eq!(receipt[0]["fixture_shared_home"], true);
+    let args = receipt[0]["arguments"].as_array().unwrap();
+    assert!(!args.iter().any(|arg| arg == "--no-auto-login"));
+    assert!(
+        !receipt[0]["environment_keys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|key| key == "COPILOT_SDK_AUTH_TOKEN")
+    );
+    std::fs::remove_dir_all(copilot.state).unwrap();
 }
 
 #[tokio::test]
@@ -1245,6 +1298,7 @@ async fn real_runtime_pat_offline_fails_safely() {
         state: state_dir.clone(),
         model: "synthetic-model".into(),
         token: None,
+        interactive_login: false,
         timeout: Duration::from_secs(45),
         grounded_2c8: false,
         provider_url: None,
@@ -1365,6 +1419,7 @@ async fn real_runtime_uses_local_model_without_tools_or_cross_session_history() 
         state: state.clone(),
         model: "synthetic-model".into(),
         token: Some("synthetic-token".into()),
+        interactive_login: false,
         timeout: Duration::from_secs(60),
         grounded_2c8: false,
         provider_url: Some(format!("http://127.0.0.1:{port}/v1")),

@@ -1,5 +1,20 @@
 # JAIne-agentdistribution
 
+## Prova Copilot och 2c8 i webben
+
+Starta `bin/jaine-agent web`. Webbläsaren öppnas med en enkel testvy;
+om den inte öppnas, använd länken som skrivs i terminalen.
+Logga in med GitHub, ange 2c8-backendens adress och API-nyckel, välj
+ett repo i listan och starta chatten. Ingen repo-UUID eller agenttoken
+behöver matas in. Ändringar och radering kan aktiveras i vyn och utförs
+utan bekräftelse per verktygsanrop; använd en testmiljö.
+
+GitHub-inloggningen hanteras av medföljande Copilot CLI. Den använder
+systemets credential store, eller en klartextfil i JAIne:s privata
+Copilot-katalog om credential store inte är tillgänglig. Den faktiska
+inloggningen och modellåtkomsten beror på kontot och har inte verifierats
+med riktiga användaruppgifter i de syntetiska testerna.
+
 Den här katalogen innehåller Rust-agenten och den låsta modelM8-releasen, inklusive dess
 Node.js-runtime. En lokalt byggd distribution kan valfritt även innehålla JAIne-pluginet
 som `plugin/jaine.jar` och dess SHA-256 i `plugin/jaine.jar.sha256`. Den vanliga

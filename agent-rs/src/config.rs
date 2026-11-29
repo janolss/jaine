@@ -156,7 +156,7 @@ pub fn web_modelm8_key_enabled() -> Result<bool, ConfigError> {
     }
 }
 
-fn safe_web_key_backend(value: &str) -> bool {
+pub(crate) fn safe_web_key_backend(value: &str) -> bool {
     let Ok(url) = reqwest::Url::parse(value) else {
         return false;
     };
@@ -239,6 +239,37 @@ fn bundled_command(executable: &Path) -> Result<PathBuf, ConfigError> {
 pub fn load() -> Result<Config, ConfigError> {
     load_dotenv()?;
     load_from_env()
+}
+
+pub(crate) fn simple_web() -> Result<Config, String> {
+    use std::os::unix::fs::DirBuilderExt;
+
+    let executable = env::current_exe().map_err(|error| error.to_string())?;
+    let root =
+        crate::paths::distribution_root(&executable).ok_or("Kunde inte hitta JAIne-paketet")?;
+    let home = env::var_os("HOME").ok_or("Hemkatalogen saknas")?;
+    let state = PathBuf::from(home).join(format!(".jaine-copilot-{}", uuid::Uuid::new_v4()));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&state)
+        .map_err(|error| format!("Kunde inte skapa Copilot-katalog: {error}"))?;
+    let copilot = crate::copilot::Config::for_web(root.join("copilot/bin/copilot"), state)?;
+    Ok(Config {
+        port: 0,
+        agent_token: format!("{}{}", uuid::Uuid::new_v4(), uuid::Uuid::new_v4()),
+        cors_origin: None,
+        modelm8_url: String::new(),
+        modelm8_command: Some(crate::paths::modelm8_launcher(&root)),
+        modelm8_process: None,
+        mcp_timeout_ms: 60_000,
+        ollama_base_url: "http://127.0.0.1:11434".into(),
+        ollama_model: "gpt-4.1".into(),
+        ollama_timeout_ms: 1000,
+        use_llm: true,
+        max_tool_rounds: 12,
+        source_grounded: true,
+        copilot: Some(copilot),
+    })
 }
 
 fn load_from_env() -> Result<Config, ConfigError> {

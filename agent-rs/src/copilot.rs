@@ -20,6 +20,7 @@ pub struct Config {
     state: PathBuf,
     model: String,
     token: Option<String>,
+    interactive_login: bool,
     timeout: Duration,
     grounded_2c8: bool,
     #[cfg(test)]
@@ -123,6 +124,7 @@ pub fn config_from_env() -> Result<Option<Config>, ConfigError> {
         state,
         model,
         token,
+        interactive_login: false,
         timeout: Duration::from_millis(millis),
         grounded_2c8,
         #[cfg(test)]
@@ -262,6 +264,125 @@ fn private_directory(_: &std::path::Path) -> bool {
 }
 
 impl Config {
+    pub(crate) fn for_web(cli: PathBuf, state: PathBuf) -> Result<Self, String> {
+        if !verified_cli(&cli) || !private_directory(&state) {
+            return Err("Copilot CLI eller dess privata katalog är inte tillgänglig".into());
+        }
+        Ok(Self {
+            identity: uuid::Uuid::new_v4(),
+            cli,
+            state,
+            model: "gpt-4.1".into(),
+            token: None,
+            interactive_login: true,
+            timeout: Duration::from_secs(120),
+            grounded_2c8: true,
+            #[cfg(test)]
+            provider_url: None,
+            #[cfg(test)]
+            verify_runtime: true,
+            #[cfg(test)]
+            observer: None,
+        })
+    }
+
+    pub(crate) async fn browser_login(&self) -> Result<(), String> {
+        #[cfg(test)]
+        let verify_runtime = self.verify_runtime;
+        #[cfg(not(test))]
+        let verify_runtime = true;
+        if !self.interactive_login || (verify_runtime && !verified_cli(&self.cli)) {
+            return Err("Copilot CLI är inte tillgänglig".into());
+        }
+        let status = tokio::time::timeout(
+            Duration::from_secs(300),
+            Command::new(&self.cli)
+                .args(["login", "--web-flow"])
+                .env_clear()
+                .env("HOME", &self.state)
+                .env("COPILOT_HOME", &self.state)
+                .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+                .env("COPILOT_TELEMETRY_DISABLED", "true")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .kill_on_drop(true)
+                .status(),
+        )
+        .await
+        .map_err(|_| "GitHub-inloggningen tog för lång tid".to_string())?
+        .map_err(|error| format!("Kunde inte starta GitHub-inloggningen: {error}"))?;
+        if !status.success() {
+            return Err("GitHub-inloggningen misslyckades eller avbröts".into());
+        }
+        self.verify_browser_login().await
+    }
+
+    async fn verify_browser_login(&self) -> Result<(), String> {
+        let dir = self.state.join(uuid::Uuid::new_v4().to_string());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&dir)
+                .map_err(|error| error.to_string())?;
+        }
+        let mut cleanup = RuntimeDirectory {
+            path: dir.clone(),
+            armed: true,
+        };
+        let mut command = Command::new(&self.cli);
+        command
+            .args(["--server", "--stdio", "--no-auto-update"])
+            .current_dir(&dir)
+            .env_clear()
+            .env("HOME", &self.state)
+            .env("COPILOT_HOME", &self.state)
+            .env("PATH", "/usr/bin:/bin")
+            .env("COPILOT_TELEMETRY_DISABLED", "true")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        #[cfg(unix)]
+        command.process_group(0);
+        let mut child = command.spawn().map_err(|error| error.to_string())?;
+        #[cfg(unix)]
+        let mut group = RuntimeGroup {
+            pid: child.id().and_then(|pid| libc::pid_t::try_from(pid).ok()),
+            #[cfg(test)]
+            observer: None,
+        };
+        let result = if let (Some(stdout), Some(stdin)) = (child.stdout.take(), child.stdin.take())
+        {
+            tokio::time::timeout(Duration::from_secs(30), async {
+                let client =
+                    Client::from_streams(ClientMode::Empty, stdout, stdin, dir).map_err(|_| ())?;
+                client.verify_protocol_version().await.map_err(|_| ())?;
+                let status = client.get_auth_status().await.map_err(|_| ())?;
+                if status.is_authenticated {
+                    Ok(())
+                } else {
+                    Err(())
+                }
+            })
+            .await
+            .unwrap_or(Err(()))
+        } else {
+            Err(())
+        };
+        #[cfg(unix)]
+        let group_result = group.terminate();
+        #[cfg(not(unix))]
+        let group_result: Result<(), ()> = Ok(());
+        if reap_runtime(&mut child).await.is_err() || group_result.is_err() {
+            return Err("Kunde inte avsluta kontrollen av Copilot-inloggningen".into());
+        }
+        cleanup.cleanup()?;
+        result.map_err(|_| "Copilot kunde inte använda GitHub-inloggningen".into())
+    }
+
     pub fn grounded_2c8_enabled(&self) -> bool {
         self.grounded_2c8
     }
@@ -274,7 +395,7 @@ impl Config {
     }
 
     pub fn has_server_token(&self) -> bool {
-        self.token.is_some()
+        self.token.is_some() || self.interactive_login
     }
 
     pub fn with_model_and_pat(&self, model: &str, pat: Option<&str>) -> Self {
@@ -808,7 +929,7 @@ async fn run_in_dir(
 ) -> Result<String, String> {
     let mut command = Command::new(&config.cli);
     command
-        .args(["--server", "--stdio", "--no-auto-update", "--no-auto-login"])
+        .args(["--server", "--stdio", "--no-auto-update"])
         .current_dir(dir)
         .env_clear()
         .env("HOME", dir)
@@ -829,13 +950,18 @@ async fn run_in_dir(
     #[cfg(not(test))]
     let authenticate = true;
     if authenticate {
-        let token = config
-            .token
-            .as_deref()
-            .ok_or("Copilot runtime unavailable")?;
-        command
-            .args(["--auth-token-env", "COPILOT_SDK_AUTH_TOKEN"])
-            .env("COPILOT_SDK_AUTH_TOKEN", token);
+        if let Some(token) = config.token.as_deref() {
+            command
+                .arg("--no-auto-login")
+                .args(["--auth-token-env", "COPILOT_SDK_AUTH_TOKEN"])
+                .env("COPILOT_SDK_AUTH_TOKEN", token);
+        } else if config.interactive_login {
+            command
+                .env("HOME", &config.state)
+                .env("COPILOT_HOME", &config.state);
+        } else {
+            return Err("Copilot runtime unavailable".into());
+        }
     }
     #[cfg(unix)]
     command.process_group(0);

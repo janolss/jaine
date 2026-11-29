@@ -165,7 +165,7 @@ fn bounded_source_content(content: &str) -> String {
     format!("{}[source truncated]", &content[..end])
 }
 
-fn extract_rows(payload: &Value) -> Vec<Value> {
+pub(crate) fn extract_rows(payload: &Value) -> Vec<Value> {
     if payload.is_null() {
         return Vec::new();
     }

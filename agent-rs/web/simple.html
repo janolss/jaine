@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="sv">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>JAIne</title>
+  <link rel="stylesheet" href="/simple/style.css">
+  <script src="/simple/app.js" defer></script>
+</head>
+<body>
+  <main>
+    <header><h1>JAIne</h1><p>Chatta med dina modeller i 2c8</p></header>
+    <section class="setup">
+      <h2>1. Logga in på GitHub Copilot</h2>
+      <button id="login">Logga in med GitHub</button>
+      <p id="login-status" role="status">En GitHub-sida öppnas för inloggning.</p>
+    </section>
+    <section class="setup">
+      <h2>2. Anslut till 2c8</h2>
+      <label for="base-url">Adress till 2c8-backend</label>
+      <input id="base-url" type="url" placeholder="https://.../mt-backend">
+      <label for="api-key">2c8 API-nyckel</label>
+      <input id="api-key" type="password" autocomplete="off">
+      <label class="checkbox"><input id="writes" type="checkbox" checked> Tillåt ändring och radering i testmiljön</label>
+      <button id="connect">Anslut och hämta repon</button>
+      <p id="connect-status" role="status"></p>
+    </section>
+    <section class="setup">
+      <h2>3. Välj repo och börja chatta</h2>
+      <label for="repository">2c8-repo</label>
+      <select id="repository" disabled><option>Hämta repon först</option></select>
+      <label for="model">Copilot-modell</label>
+      <input id="model" value="gpt-4.1">
+      <button id="start" disabled>Starta chatt</button>
+      <p id="session-status" role="status"></p>
+    </section>
+    <section class="chat">
+      <h2>Chatt</h2>
+      <div id="conversation" aria-live="polite"></div>
+      <form id="chat-form">
+        <label for="message">Meddelande</label>
+        <textarea id="message" rows="3" placeholder="Vad vill du göra i repot?" disabled></textarea>
+        <button id="send" disabled>Skicka</button>
+      </form>
+      <p id="chat-status" role="status"></p>
+    </section>
+  </main>
+</body>
+</html>

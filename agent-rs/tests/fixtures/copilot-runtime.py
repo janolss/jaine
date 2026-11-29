@@ -13,6 +13,7 @@ def send(value):
 
 
 receipt = [{"environment_keys": sorted(os.environ), "arguments": sys.argv[1:], "pid": os.getpid(),
+            "fixture_shared_home": os.environ.get("HOME") == os.environ.get("COPILOT_HOME") != os.getcwd(),
             "fixture_pat_a": os.environ.get("COPILOT_SDK_AUTH_TOKEN") == "fixture-pat-a",
             "fixture_pat_b": os.environ.get("COPILOT_SDK_AUTH_TOKEN") == "fixture-pat-b"}]
 while True:
@@ -33,6 +34,8 @@ while True:
         json.dump(receipt, out)
     if method == "connect":
         result = {"ok": True, "protocolVersion": 4, "version": "fixture"}
+    elif method == "auth.getStatus":
+        result = {"isAuthenticated": True}
     elif method == "session.create":
         session = params["sessionId"]
         result = {"sessionId": session, "workspacePath": os.getcwd()}
