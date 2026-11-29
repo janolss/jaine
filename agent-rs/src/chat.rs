@@ -320,36 +320,6 @@ async fn run_tool(
         }).to_string());
     }
 
-    async fn run_experimental_tool(
-        config: &Config,
-        name: &str,
-        mut args: Map<String, Value>,
-        repository: &str,
-        schemas: &Value,
-    ) -> Result<String, String> {
-        let schema = schemas
-            .as_array()
-            .and_then(|tools| tools.iter().find(|tool| tool["function"]["name"] == name))
-            .ok_or("Tool is not in the discovered modelM8 catalog")?;
-        let has_repository = schema["function"]["parameters"]["properties"]
-            .as_object()
-            .is_some_and(|properties| properties.contains_key("repositoryId"));
-        if has_repository || args.contains_key("repositoryId") {
-            if let Some(value) = args.get("repositoryId") {
-                let supplied = value.as_str().ok_or("Invalid tool repository")?;
-                if Uuid::parse_str(supplied).ok() != Uuid::parse_str(repository).ok() {
-                    return Err("Tool repository differs from the session repository".into());
-                }
-            }
-            args.insert("repositoryId".into(), json!(repository));
-        }
-        match call_discovered_modelm8_tool(config, name, Value::Object(args)).await {
-            Ok(result) => tool_text(&result),
-            Err(error) if error.interrupted() => Err(error.to_string()),
-            Err(error) => Ok(json!({"error": error.to_string(), "tool": name}).to_string()),
-        }
-    }
-
     if name != "list_repositories" {
         let mut repo = args
             .get("repositoryId")
@@ -423,6 +393,36 @@ async fn run_tool(
                 Ok(json!({ "error": message, "tool": name }).to_string())
             }
         }
+    }
+}
+
+async fn run_experimental_tool(
+    config: &Config,
+    name: &str,
+    mut args: Map<String, Value>,
+    repository: &str,
+    schemas: &Value,
+) -> Result<String, String> {
+    let schema = schemas
+        .as_array()
+        .and_then(|tools| tools.iter().find(|tool| tool["function"]["name"] == name))
+        .ok_or("Tool is not in the discovered modelM8 catalog")?;
+    let has_repository = schema["function"]["parameters"]["properties"]
+        .as_object()
+        .is_some_and(|properties| properties.contains_key("repositoryId"));
+    if has_repository || args.contains_key("repositoryId") {
+        if let Some(value) = args.get("repositoryId") {
+            let supplied = value.as_str().ok_or("Invalid tool repository")?;
+            if Uuid::parse_str(supplied).ok() != Uuid::parse_str(repository).ok() {
+                return Err("Tool repository differs from the session repository".into());
+            }
+        }
+        args.insert("repositoryId".into(), json!(repository));
+    }
+    match call_discovered_modelm8_tool(config, name, Value::Object(args)).await {
+        Ok(result) => tool_text(&result),
+        Err(error) if error.interrupted() => Err(error.to_string()),
+        Err(error) => Ok(json!({"error": error.to_string(), "tool": name}).to_string()),
     }
 }
 
@@ -542,14 +542,20 @@ async fn handle_chat_with_provider_inner<P: LlmProvider>(
             None => tools::tools_json(),
         }
     };
-    let mut messages = vec![Message::new(
-        "system",
-        if source_context.is_some() {
-            source_context_system_prompt(&req.context)
-        } else {
-            system_prompt(&req.context, &tool_schemas)
-        },
-    )];
+    let mut system = if source_context.is_some() {
+        source_context_system_prompt(&req.context)
+    } else {
+        system_prompt(&req.context, &tool_schemas)
+    };
+    if experimental {
+        system.push_str(
+            "\nTestläge: verktygen kan ändra eller radera. Före ändringar, kontrollera \
+             get_write_scope och använd lock_write_repository för testrepot om lås krävs. \
+             Följ modelM8:s lås- och behörighetspolicy. Vid spärr, stanna och fråga användaren. \
+             Kontrollera verktygsresultatet innan du påstår att något har ändrats.",
+        );
+    }
+    let mut messages = vec![Message::new("system", system)];
     messages.extend(get_session_turns(session_id)?.into_iter().map(|turn| {
         let role = match turn.role {
             TurnRole::User => "user",

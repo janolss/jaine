@@ -1101,6 +1101,8 @@ modellåtkomst; ingen specifik orsak har därmed verifierats. Server- och SDK-fe
 historiken innan ett nytt försök. Befintliga validerings- och sessionsspärrar
 ger fortsatt sina vanliga HTTP-statuskoder.
 
+### Ollamas källstyrda läge
+
 Följdfrågor om ett verifierat objekt hämtar underlaget igen. Frågor om vad en tidigare roll gör i en process besvaras med rollens RACI-ansvar i den valda modellen. En enda matchande delträff kan väljas automatiskt; vid flera möjliga träffar efterfrågas UUID. Vid byte av repo krävs en ny session. För frågor om roller och processer krävs `USE_LLM=true`; med `USE_LLM=false` stöds bara enkla repolistor i källstyrt läge.
 
 En namngiven rolls förekomst i en namngiven processmodell jämförs med exakta rollnamn i modellens returnerade underlag. En utebliven träff bevisar inte att rollen saknas i andra versioner eller i data som inte returnerats.

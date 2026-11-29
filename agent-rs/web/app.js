@@ -1991,9 +1991,10 @@
         };
         const body = await readJson(response, 16 * 1024);
         if (current !== generation) return;
-        status.textContent = Object.hasOwn(messages, body.errorCode)
+        status.textContent = (Object.hasOwn(messages, body.errorCode)
           ? messages[body.errorCode]
-          : "Copilot 2c8 misslyckades. Utfallet kan vara okänt; kontrollera sessionshistoriken.";
+          : "Copilot 2c8 misslyckades. Utfallet kan vara okänt; kontrollera sessionshistoriken.") +
+          " Ändringar kan redan ha utförts; kontrollera 2c8 före ett nytt försök.";
         return;
       }
       if (!response.ok) throw new Error("request failed");
