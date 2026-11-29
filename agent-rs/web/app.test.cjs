@@ -280,7 +280,9 @@ test("session discovery advances only validated cursors", async () => {
   });
   elements.repository.emit("input");
   await elements["load-sessions"].emit("click");
-  assert.equal(new URLSearchParams(paths[0].split("?")[1]).has("limit"), false);
+  const firstQuery = new URLSearchParams(paths[0].split("?")[1]);
+  assert.deepEqual([...firstQuery.keys()], ["repositoryId"]);
+  assert.equal(firstQuery.get("repositoryId"), repo);
   assert.equal(elements["more-sessions"].disabled, false);
   await elements["more-sessions"].emit("click");
   assert.match(paths[1], new RegExp(`after=${ids[99]}`));
@@ -330,5 +332,18 @@ test("invalid cursors and late history responses are rejected", async () => {
   resolveHistory(jsonResponse({ repositoryId: repo, sessionId: "session", turns: [{ role: "user", content: "old" }] }));
   await loading;
   assert.equal(requests, 2);
+  assert.equal(elements.history.children.length, 0);
+});
+
+test("history rejects mismatched identity and oversized turns", async () => {
+  let response = { repositoryId: "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb", sessionId: "session", turns: [] };
+  const { elements } = setup(async () => jsonResponse(response));
+  elements.repository.emit("input");
+  elements["history-id"].value = "session";
+  await elements["view-history"].emit("click");
+  assert.match(elements["history-status"].textContent, /kunde inte hämtas/i);
+  response = { repositoryId: repo, sessionId: "session", turns: [{ role: "user", content: "x".repeat(6001) }] };
+  await elements["view-history"].emit("click");
+  assert.match(elements["history-status"].textContent, /kunde inte hämtas/i);
   assert.equal(elements.history.children.length, 0);
 });
