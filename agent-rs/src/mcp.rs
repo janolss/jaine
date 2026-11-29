@@ -443,6 +443,25 @@ impl StdioManager {
     }
 
     pub fn tools(&self) -> Result<Value, McpError> {
+        let all = self.all_tools()?;
+        if self.name != "modelM8" {
+            return Ok(all);
+        }
+        Ok(Value::Array(
+            all.as_array()
+                .into_iter()
+                .flatten()
+                .filter(|tool| {
+                    tool["function"]["name"]
+                        .as_str()
+                        .is_some_and(crate::tools::is_consume_tool)
+                })
+                .cloned()
+                .collect(),
+        ))
+    }
+
+    pub(crate) fn all_tools(&self) -> Result<Value, McpError> {
         let state = self.state.read().expect("MCP process state lock poisoned");
         if !state.accepting
             || state.status.state != "running"
@@ -504,6 +523,17 @@ impl StdioManager {
     }
 
     pub(crate) async fn call_tool(
+        &self,
+        name: &str,
+        arguments: serde_json::Map<String, Value>,
+    ) -> Result<rmcp::model::CallToolResult, McpError> {
+        if self.name == "modelM8" && !crate::tools::is_consume_tool(name) {
+            return Err(McpError::Rpc("Tool is unavailable or not permitted".into()));
+        }
+        self.call_discovered_tool(name, arguments).await
+    }
+
+    pub(crate) async fn call_discovered_tool(
         &self,
         name: &str,
         arguments: serde_json::Map<String, Value>,
@@ -746,7 +776,6 @@ fn prepare_modelm8_command(command: &Path) -> Result<Command, McpError> {
 fn select_modelm8_tools(discovered: Vec<rmcp::model::Tool>) -> Result<Value, McpError> {
     let tools: Vec<Value> = discovered
         .into_iter()
-        .filter(|tool| crate::tools::is_consume_tool(tool.name.as_ref()))
         .map(|tool| {
             json!({"type": "function", "function": {
                 "name": tool.name, "description": tool.description,
@@ -785,6 +814,23 @@ pub async fn call_modelm8_tool(
     name: &str,
     args: Value,
 ) -> Result<McpTextResult, McpError> {
+    call_modelm8_tool_inner(config, name, args, false).await
+}
+
+pub(crate) async fn call_discovered_modelm8_tool(
+    config: &Config,
+    name: &str,
+    args: Value,
+) -> Result<McpTextResult, McpError> {
+    call_modelm8_tool_inner(config, name, args, true).await
+}
+
+async fn call_modelm8_tool_inner(
+    config: &Config,
+    name: &str,
+    args: Value,
+    discovered: bool,
+) -> Result<McpTextResult, McpError> {
     let safe_name = trusted_tool_name(name);
     let arguments = args
         .as_object()
@@ -793,19 +839,21 @@ pub async fn call_modelm8_tool(
     let timeout = Duration::from_millis(config.mcp_timeout_ms);
     let operation = async {
         if let Some(manager) = &config.modelm8_process {
-            let result = manager
-                .call_tool(name, arguments)
-                .await
-                .map_err(|error| match error {
-                    McpError::Transport { server, .. } => McpError::Transport {
-                        server,
-                        error: format!("tool {safe_name} failed (details omitted)"),
-                    },
-                    McpError::Rpc(_) if safe_name == "unknown tool" => {
-                        McpError::Rpc("Tool is unavailable or not permitted".into())
-                    }
-                    other => other,
-                })?;
+            let result = if discovered {
+                manager.call_discovered_tool(name, arguments).await
+            } else {
+                manager.call_tool(name, arguments).await
+            }
+            .map_err(|error| match error {
+                McpError::Transport { server, .. } => McpError::Transport {
+                    server,
+                    error: format!("tool {safe_name} failed (details omitted)"),
+                },
+                McpError::Rpc(_) if safe_name == "unknown tool" => {
+                    McpError::Rpc("Tool is unavailable or not permitted".into())
+                }
+                other => other,
+            })?;
             return tool_result(name, result);
         }
         if config.modelm8_command.is_some() {
@@ -857,6 +905,49 @@ pub async fn call_modelm8_tool(
     tokio::time::timeout(timeout, operation)
         .await
         .map_err(|_| McpError::Timeout(config.mcp_timeout_ms))?
+}
+
+pub(crate) async fn discover_modelm8_tools(config: &Config) -> Result<Value, McpError> {
+    if let Some(manager) = &config.modelm8_process {
+        return manager.all_tools();
+    }
+    if config.modelm8_command.is_some() {
+        return Err(McpError::Rpc("modelM8 process is not initialized".into()));
+    }
+    let timeout = Duration::from_millis(config.mcp_timeout_ms);
+    tokio::time::timeout(timeout, async {
+        let http_client = reqwest::Client::builder()
+            .timeout(timeout)
+            .build()
+            .map_err(|_| McpError::Rpc("modelM8 HTTP client setup failed".into()))?;
+        let transport = StreamableHttpClientTransport::with_client(
+            http_client,
+            StreamableHttpClientTransportConfig::with_uri(config.modelm8_url.clone()),
+        );
+        let client = client_info()
+            .serve(transport)
+            .await
+            .map_err(|_| McpError::Rpc("modelM8 initialization failed (details omitted)".into()))?;
+        let result = client
+            .list_all_tools()
+            .await
+            .map_err(|_| McpError::Rpc("modelM8 tool discovery failed (details omitted)".into()))
+            .and_then(select_modelm8_tools);
+        let close = client
+            .cancel()
+            .await
+            .map_err(|_| McpError::Rpc("modelM8 client cleanup failed (details omitted)".into()));
+        match (result, close) {
+            (Err(error), _) => Err(error),
+            (_, Err(error)) => Err(error),
+            (Ok(tools), Ok(QuitReason::Cancelled | QuitReason::Closed)) => Ok(tools),
+            _ => Err(McpError::Rpc(
+                "modelM8 client cleanup failed (details omitted)".into(),
+            )),
+        }
+    })
+    .await
+    .map_err(|_| McpError::Timeout(config.mcp_timeout_ms))?
 }
 
 fn tool_result(name: &str, result: rmcp::model::CallToolResult) -> Result<McpTextResult, McpError> {
@@ -1214,6 +1305,50 @@ done
             select_modelm8_tools(tools),
             Err(McpError::MissingRequiredTool)
         ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn experimental_catalog_can_call_discovered_write_without_changing_default_policy() {
+        let command = mock_command();
+        let dir = command.parent().unwrap();
+        let manager = Arc::new(StdioManager::start(&command, 5000).await.unwrap());
+        let config = stdio_config(&command, manager.clone());
+        assert!(
+            manager
+                .all_tools()
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|tool| tool["function"]["name"] == "delete_model")
+        );
+        assert!(
+            !manager
+                .tools()
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|tool| tool["function"]["name"] == "delete_model")
+        );
+        assert!(
+            call_modelm8_tool(&config, "delete_model", json!({}))
+                .await
+                .is_err()
+        );
+        assert!(
+            call_discovered_modelm8_tool(&config, "delete_model", json!({}))
+                .await
+                .is_ok()
+        );
+        assert!(
+            call_discovered_modelm8_tool(&config, "not_discovered", json!({}))
+                .await
+                .is_err()
+        );
+        manager.close().await.unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[cfg(unix)]

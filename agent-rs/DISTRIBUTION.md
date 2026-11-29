@@ -57,12 +57,13 @@ Copilot-modellåtkomst har inte verifierats. Textläget använder inga
 
 För det separata **experimentella 2c8-läget** krävs dessutom
 `JAINE_COPILOT_2C8=true` och uttryckligt val av läget när en ny Copilot-session
-skapas i webben. Modellfrågan skickas till GitHub; Copilot lämnar en validerad
-textplan utan egna verktyg eller MCP-servrar. JAIne styr befintliga källgrundade
-modelM8-läsningar och bygger svaret. Inga skrivverktyg eller lokala projektkällor
-stöds. Webbnyckelstyrd modelM8 kan användas när den har startat; turen spärras
+skapas i webben. JAIne upptäcker hela modelM8-katalogen och styr en
+flerturnsverktygsloop; Copilot föreslår anrop i text utan egna verktyg eller
+MCP-servrar. **Skrivning och radering kan utföras utan bekräftelse per anrop.**
+Frågor, scheman, repo-ID och verktygsresultat skickas till GitHub. Lokala
+projektkällor stöds inte. Webbnyckelstyrd modelM8 kan användas när den har startat; turen spärras
 medan start väntar eller misslyckats. Ogiltiga planer avvisas utan fallback.
-Det är inte Ollamas generella verktygsloop och inte en SDK-styrd loop. Separat
+Det är JAIne:s verktygsloop med ett separat textprotokoll, inte en SDK-styrd loop. Separat
 syntetisk verifiering bevisar inte säker användning av riktiga credentials,
 2c8-data eller produktionsdata. Se README för konfiguration, gränser och verifiering.
 
@@ -78,7 +79,14 @@ sessionen eller modelM8-starten bevisar autentisering. PAT finns i flikens
 minne och skickas till den lokala agenten vid varje tur; skydda datorn och
 agenttoken, undvik lösenordshanterarens lagring och ange aldrig PAT eller
 2c8-nyckel i chatten. Avsluta sessionen när du är klar; vid behov återkalla PAT
-hos GitHub. Börja med en begränsad läsfråga mot ett testrepo.
+hos GitHub. Använd endast ett isolerat testrepo och börja med en begränsad fråga.
+För skrivning och radering i testmiljön måste användaren uttryckligen ställa in
+`TWO_C8_ALLOW_WRITES=true`, `TWO_C8_ALLOW_DELETES=true` och
+`TWO_C8_WRITE_MODE=direct` före modelM8-start. Standardläget är `draft`;
+modelM8:s låskrav gäller normalt, och agenten kan använda
+`lock_write_repository` för testrepot. För extern HTTP-server sätts
+inställningarna där. Agenten avgränsar verktygsargumentet `repositoryId` till
+sessionens repo, men globala verktyg saknar det och styrs av modelM8:s policy.
 
 Kör `bin/jaine-agent setup` i en betrodd terminal för att skapa användarkonfigurationen.
 Välj medföljande modelM8, ange 2c8-backendens URL och API-nyckel (inmatningen döljs),

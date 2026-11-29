@@ -1047,22 +1047,25 @@ vid skapande av en ny Copilot-session i webbgränssnittet; standardvalet är
 fortfarande separat verktygsfri textchatt. Ett avstängt läge eller en felaktig
 sessionsbindning ger fel, aldrig fallback till Ollama eller textchatt.
 
-Läget är alltid källgrundat, även om `SOURCE_GROUNDED=false` valts för
-Ollama. SDK:n får inga inbyggda verktyg eller MCP-servrar. Copilot producerar
-ett strikt validerat JSON-planförslag i en verktygsfri texttur; JAIne väljer
-därefter själv befintliga källgrundade läsoperationer, anropar modelM8 och
-konstruerar svaret. Inga modellstyrda skrivverktyg erbjuds. Detta är inte
-Ollamas generella flerturnsverktygsloop och inte en SDK-styrd verktygsloop.
-Ogiltiga planer stoppas; Copilot kan ändå välja fel eller inte följa formatet.
+Detta är ett **testläge med skrivning och radering**, oberoende av Ollamas
+`SOURCE_GROUNDED`. JAIne upptäcker hela modelM8-katalogen via STDIO eller HTTP
+och kör sin egen flerturnsverktygsloop. SDK:n får inga inbyggda verktyg eller
+MCP-servrar: Copilot får i stället scheman, meddelanden och verktygsresultat
+som JSON-text och föreslår nästa verktyg eller slutsvar. JAIne validerar
+verktygsnamn mot den upptäckta katalogen och kör anropet. Felaktiga svar
+stoppas; modellen kan välja fel och faktisk Copilot-modellföljsamhet är inte
+verifierad. `MAX_TOOL_ROUNDS` begränsar loopen.
 
-Användarens fråga skickas till GitHub/Copilot. ModelM8-resultat, tidigare
-objekttitlar, repo-ID och nycklar läggs inte avsiktligt till i planförfrågan,
-men frågan kan själv innehålla känslig information. Kända agent-, Copilot-
+Frågan, scheman, repo-ID, tidigare sessionstext och modelM8-resultat skickas
+till GitHub/Copilot, även efter skrivning. Kända agent-, Copilot-
 och lokalt konfigurerade 2c8-nycklar spärras vid förekomst i förfrågan.
 Detta är inte generell identifiering av hemligheter eller garantier mot
 läckage. Skicka inte konfidentiell information utan separat godkännande.
-ModelM8:s start-/nyckelspärrar och repoavgränsning gäller fortfarande;
-lokala projektkällor och skrivanrop stöds inte i detta läge.
+ModelM8:s start-/nyckelspärrar gäller fortfarande. För verktyg med
+`repositoryId` binds argumentet till sessionens repo; vissa globala verktyg
+saknar detta argument och omfattas av modelM8:s egen policy. Lokala
+projektkällor stöds inte. Agenten utför föreslagna ändringar utan separat
+bekräftelse för varje anrop; välj endast ett isolerat testrepo.
 Faktisk Copilot-autentisering, modellbehörighet, villkor och skydd för
 produktionsdata är ännu inte verifierade. Detta är inte produktionsklart: börja
 med ett begränsat testrepo och data du har rätt att använda, och gör en egen
@@ -1079,6 +1082,14 @@ process- och nyckelgrinden. Välj repository-UUID, önskad modell,
 Ange PAT endast i PAT-fältet. Sessionsskapande är lokal bindning, inte
 verifierad inloggning; den första chatturen startar CLI:n och kan misslyckas.
 Vyn har ingen device-flow-inloggning. Se PAT-begränsningarna nedan.
+
+För verkliga skriv- och raderingsoperationer i testmiljön måste användaren
+uttryckligen konfigurera `TWO_C8_ALLOW_WRITES=true`,
+`TWO_C8_ALLOW_DELETES=true` och `TWO_C8_WRITE_MODE=direct` före start.
+Standardläget `draft` ger inte direkt ändring. Låskravet är normalt aktivt:
+använd `lock_write_repository` på testrepot enligt modelM8:s write-scope och
+låspolicy. Flaggar och lås kringgår inte serverns behörighetskontroller.
+För extern HTTP-modelM8 måste dessa inställningar göras i den servern.
 
 Vid fel i den experimentella `/v1/chat`-turen ger HTTP 503 en säker, fast
 `error`-text och, för klassificerade fel, `errorCode`: `session_storage`,
@@ -1283,9 +1294,10 @@ isolering och resursgränser utan att nätverksförbudet kringgås.
   visas status men inte serverns svarskropp. Startloggen visar inte
   Ollama-URL:en; andra konfigurationsvärden och loggar kan fortfarande innehålla känslig information.
 - Copilot finns som separat opt-in textchatt och som ett ytterligare explicit
-  experimentellt källgrundat 2c8-läge. I textläget används inga 2c8-verktyg
-  eller projektkällor. I 2c8-läget lämnar Copilot en textplan och JAIne utför
-  skrivskyddad källhämtning. Ingetdera läget skickar Ollama-historik.
+  experimentellt 2c8-testläge. I textläget används inga 2c8-verktyg eller
+  projektkällor. I testläget kan JAIne utföra upptäckta verktyg inklusive
+  skrivning och radering; dialog och verktygsresultat skickas till GitHub.
+  Ingetdera läget skickar Ollama-historik.
   [SDK:ns agentloop](https://github.com/microsoft/copilot-sdk/blob/9f61dd5086c4a5886b29ce71d3bf6c51278bb32d/docs/features/agent-loop.md)
   ersätter inte JAIne:s verktygsloop. Se konfigurationen ovan och det
   [separata offlineexperimentet](experiments/copilot-sdk-offline-probe/README.md).

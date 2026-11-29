@@ -586,6 +586,8 @@
     const model = copilotModel.value;
     const provider = copilotMode.value;
     if (!["copilot-chat-only", "copilot-2c8-grounded"].includes(provider)) return;
+    if (provider === "copilot-2c8-grounded" &&
+        !window.confirm("Experimentellt testläge kan skapa, ändra och radera i 2c8. Frågor, verktygsscheman och verktygsresultat skickas till GitHub. Använd endast ett testrepo du har rätt att ändra. Fortsätta?")) return;
     if (!model || model.trim() !== model || new TextEncoder().encode(model).length > 512 || /[\u0000-\u001f\u007f-\u009f]/.test(model)) {
       status.textContent = "Ange ett giltigt Copilot-modellnamn.";
       return;
@@ -623,11 +625,11 @@
       copilotPatSession = authMode === "pat";
       sessionPat = pat;
       sessionReady = true;
-      currentModel.textContent = `Aktuell modell: Copilot (${result.model}), ${provider === "copilot-chat-only" ? "endast text" : "experimentellt källgrundat 2c8"}`;
+      currentModel.textContent = `Aktuell modell: Copilot (${result.model}), ${provider === "copilot-chat-only" ? "endast text" : "experimentellt 2c8-testläge: ändringar möjliga"}`;
       status.textContent = "Lokal Copilot-session skapad. Autentisering och modellåtkomst är inte kontrollerade. " +
         (provider === "copilot-chat-only"
           ? "Meddelanden skickas till GitHub; inga 2c8-verktyg används."
-          : "Experimentellt 2c8-läge: frågan skickas till GitHub, JAIne styr lokala läsverktyg. Inga skrivverktyg.");
+          : "Experimentellt 2c8-testläge: JAIne kan köra tillgängliga läs-, skriv- och raderingsverktyg; verktygsresultat skickas till GitHub.");
     } catch {
       controller.abort();
       if (current === generation) status.textContent = "Den lokala Copilot-sessionen kunde inte skapas. Kontrollera serverns konfiguration.";

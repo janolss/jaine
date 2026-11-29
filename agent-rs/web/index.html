@@ -35,9 +35,9 @@
       <label for="copilot-mode">Copilot-läge för ny session</label>
       <select id="copilot-mode">
         <option value="copilot-chat-only">Endast text (standard)</option>
-        <option value="copilot-2c8-grounded">Experimentellt 2c8, JAIne-styrt och källgrundat</option>
+        <option value="copilot-2c8-grounded">Experimentellt 2c8-testläge: läs, ändra och radera</option>
       </select>
-      <p>Experimentellt, inte produktionsklart: endast syntetiska credentials och data har verifierats. Verklig Copilot-inloggning och modellåtkomst är inte verifierade. Börja med ett begränsat testrepo och data du får använda. Frågan skickas till GitHub; JAIne hämtar och visar 2c8-underlag lokalt. Skydda PAT och 2c8-nyckel och ange dem aldrig i chatten.</p>
+      <p>Experimentellt, inte produktionsklart: endast syntetiska credentials och data har verifierats. Verklig Copilot-inloggning och modellåtkomst är inte verifierade. Testläget kan skapa, ändra och radera i 2c8. Använd endast ett testrepo du får ändra. Frågor, verktygsscheman och verktygsresultat skickas till GitHub. Skydda PAT och 2c8-nyckel och ange dem aldrig i chatten.</p>
       <label for="copilot-auth">Autentisering för ny session</label>
       <select id="copilot-auth">
         <option value="server">Serverns token</option>
@@ -47,7 +47,7 @@
       <input id="copilot-pat" type="password" maxlength="4096" autocomplete="off" spellcheck="false">
       <button id="new-copilot" type="button">Ny Copilot-chatt (opt-in)</button>
       <button id="clear-copilot" type="button" disabled>Avsluta Copilot-session</button>
-      <p>Copilot skickar dina meddelanden till GitHub. Standardläget är endast text utan 2c8 eller projektkällor; det experimentella 2c8-läget använder JAIne-styrd, skrivskyddad källhämtning men inte projektkällor. Välj uttryckligen serverns token eller en egen PAT; byte kräver en ny session. Sessionsskapande kontrollerar inte autentisering eller modellåtkomst.</p>
+      <p>Standardläget är endast text utan 2c8 eller projektkällor. Det experimentella 2c8-testläget använder JAIne-styrda verktyg inklusive skrivning och radering, men inte projektkällor. Välj uttryckligen serverns token eller en egen PAT; byte kräver en ny session. Sessionsskapande kontrollerar inte autentisering eller modellåtkomst.</p>
     </section>
     <section aria-label="Modellval">
       <p id="current-model">Aktuell modell: okänd</p>

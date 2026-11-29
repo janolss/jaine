@@ -59,6 +59,42 @@ while True:
             send({"jsonrpc": "2.0", "id": request["id"], "error": {"code": -32000, "message": "synthetic-secret-error"}})
             continue
         content = "fixture-pat-a" if params["prompt"] == "fixture-reflect-token" else "synthetic answer"
+        if params["prompt"].startswith("Du är JAIne i experimentellt verktygsläge."):
+            envelope = json.loads(params["prompt"].split("\nJSON-data: ", 1)[1])
+            assert len(envelope["tools"]) >= 100
+            assert len(params["prompt"]) > 64 * 1024
+            messages = envelope["messages"]
+            user_index = max(i for i, message in enumerate(messages) if message["role"] == "user")
+            query = messages[user_index]["content"]
+            results = [message for message in messages[user_index + 1:] if message["role"] == "tool"]
+            if query == "synthetic planner timeout":
+                time.sleep(60)
+            if query == "synthetic planner failure":
+                send({"jsonrpc": "2.0", "id": request["id"], "error": {"code": -32000, "message": "synthetic-private-sdk-error"}})
+                continue
+            if query == "synthetic malformed plan":
+                content = "not json"
+            elif query == "synthetic response secret":
+                content = '{"role":"assistant","content":"synthetic-token","tool_calls":[]}'
+            elif query == "synthetic forbidden plan":
+                content = json.dumps({"role": "assistant", "content": "", "tool_calls": [
+                    {"function": {"name": "unknown_tool", "arguments": {}}}]})
+            elif query == "synthetic write":
+                if not results:
+                    name = "lock_write_repository"
+                elif len(results) == 1:
+                    assert "synthetic locked" in results[0]["content"]
+                    name = "create_process_model"
+                else:
+                    assert "synthetic created" in results[1]["content"]
+                    name = None
+                content = json.dumps({"role": "assistant", "content": "synthetic write complete" if name is None else "",
+                    "tool_calls": [] if name is None else [{"function": {"name": name, "arguments": {}}}]})
+            elif not results:
+                content = json.dumps({"role": "assistant", "content": "", "tool_calls": [
+                    {"function": {"name": "list_repositories", "arguments": {}}}]})
+            else:
+                content = json.dumps({"role": "assistant", "content": results[-1]["content"], "tool_calls": []})
         if params["prompt"].startswith("Välj en plan, kör inga verktyg"):
             query = json.loads(params["prompt"].split("Fråga som JSON-data: ", 1)[1])
             if query == "synthetic planner timeout":

@@ -3,8 +3,8 @@ use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use crate::config::Config;
-use crate::mcp::{McpTextResult, call_modelm8_tool};
-use crate::provider::{self, LlmProvider, Message};
+use crate::mcp::{McpTextResult, call_discovered_modelm8_tool, call_modelm8_tool};
+use crate::provider::{self, LlmProvider, Message, ProviderError, ProviderErrorKind};
 use crate::sessions::{TurnRole, append_session_turn, get_session_turns};
 use crate::tools::{self, CONSUME_TOOL_NAMES};
 
@@ -320,6 +320,36 @@ async fn run_tool(
         }).to_string());
     }
 
+    async fn run_experimental_tool(
+        config: &Config,
+        name: &str,
+        mut args: Map<String, Value>,
+        repository: &str,
+        schemas: &Value,
+    ) -> Result<String, String> {
+        let schema = schemas
+            .as_array()
+            .and_then(|tools| tools.iter().find(|tool| tool["function"]["name"] == name))
+            .ok_or("Tool is not in the discovered modelM8 catalog")?;
+        let has_repository = schema["function"]["parameters"]["properties"]
+            .as_object()
+            .is_some_and(|properties| properties.contains_key("repositoryId"));
+        if has_repository || args.contains_key("repositoryId") {
+            if let Some(value) = args.get("repositoryId") {
+                let supplied = value.as_str().ok_or("Invalid tool repository")?;
+                if Uuid::parse_str(supplied).ok() != Uuid::parse_str(repository).ok() {
+                    return Err("Tool repository differs from the session repository".into());
+                }
+            }
+            args.insert("repositoryId".into(), json!(repository));
+        }
+        match call_discovered_modelm8_tool(config, name, Value::Object(args)).await {
+            Ok(result) => tool_text(&result),
+            Err(error) if error.interrupted() => Err(error.to_string()),
+            Err(error) => Ok(json!({"error": error.to_string(), "tool": name}).to_string()),
+        }
+    }
+
     if name != "list_repositories" {
         let mut repo = args
             .get("repositoryId")
@@ -456,24 +486,59 @@ pub(crate) async fn handle_chat_with_provider<P: LlmProvider>(
     client: &P,
     source_context: Option<(&str, &str)>,
 ) -> Result<ChatResponse, String> {
-    let models = client.list_models().await.map_err(|e| e.to_string())?;
+    handle_chat_with_provider_inner(config, req, session_id, client, source_context, false)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+pub(crate) async fn handle_experimental_copilot<P: LlmProvider>(
+    config: &Config,
+    req: &ChatRequest,
+    session_id: &str,
+    client: &P,
+) -> Result<ChatResponse, crate::grounded::GroundedError> {
+    handle_chat_with_provider_inner(config, req, session_id, client, None, true).await
+}
+
+async fn handle_chat_with_provider_inner<P: LlmProvider>(
+    config: &Config,
+    req: &ChatRequest,
+    session_id: &str,
+    client: &P,
+    source_context: Option<(&str, &str)>,
+    experimental: bool,
+) -> Result<ChatResponse, crate::grounded::GroundedError> {
+    use crate::grounded::GroundedError;
+    let models = client
+        .list_models()
+        .await
+        .map_err(|e| GroundedError::Planner(e.kind(), e.to_string()))?;
     if !models.contains(&config.ollama_model) {
         let available = if models.is_empty() {
             "(inga)".to_string()
         } else {
             models.join(", ")
         };
-        return Err(format!(
-            "Ollama-modell saknas: {}. Tillgängliga: {available}",
-            config.ollama_model
+        return Err(GroundedError::Planner(
+            ProviderErrorKind::Unavailable,
+            format!(
+                "Ollama-modell saknas: {}. Tillgängliga: {available}",
+                config.ollama_model
+            ),
         ));
     }
 
     let tool_schemas = if source_context.is_some() {
         json!([])
+    } else if experimental {
+        crate::mcp::discover_modelm8_tools(config)
+            .await
+            .map_err(|error| GroundedError::Modelm8(error.to_string()))?
     } else {
         match &config.modelm8_process {
-            Some(manager) => manager.tools().map_err(|error| error.to_string())?,
+            Some(manager) => manager
+                .tools()
+                .map_err(|error| GroundedError::Modelm8(error.to_string()))?,
             None => tools::tools_json(),
         }
     };
@@ -504,16 +569,22 @@ pub(crate) async fn handle_chat_with_provider<P: LlmProvider>(
         let assistant = client
             .send(&messages, &tool_schemas)
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| GroundedError::Planner(e.kind(), e.to_string()))?;
         let calls = assistant.tool_calls.clone();
         let reply = assistant.content.trim().to_string();
         messages.push(assistant);
         if source_context.is_some() && !calls.is_empty() {
-            return Err("Ollama requested a tool during a selected-source turn".into());
+            return Err(GroundedError::Planner(
+                ProviderErrorKind::InvalidResponse,
+                "Ollama requested a tool during a selected-source turn".into(),
+            ));
         }
         if calls.is_empty() {
             if reply.is_empty() {
-                return Err("Ollama returnerade tomt svar (inga tool_calls, ingen content)".into());
+                return Err(GroundedError::Planner(
+                    ProviderErrorKind::InvalidResponse,
+                    "Ollama returnerade tomt svar (inga tool_calls, ingen content)".into(),
+                ));
             }
             append_session_turn(session_id, TurnRole::Assistant, &reply)?;
             return Ok(ChatResponse {
@@ -524,18 +595,35 @@ pub(crate) async fn handle_chat_with_provider<P: LlmProvider>(
             });
         }
         for call in calls {
-            let args = call.arguments().map_err(|e| e.to_string())?;
+            let args = call.arguments().map_err(|e| {
+                GroundedError::Planner(ProviderErrorKind::InvalidResponse, e.to_string())
+            })?;
             let name = &call.function.name;
             tools_used.push(name.clone());
-            let result = run_tool(config, name, args, &req.context.repository_id).await?;
+            let result = if experimental {
+                run_experimental_tool(
+                    config,
+                    name,
+                    args,
+                    &req.context.repository_id,
+                    &tool_schemas,
+                )
+                .await
+            } else {
+                run_tool(config, name, args, &req.context.repository_id).await
+            }
+            .map_err(GroundedError::Modelm8)?;
             let mut message = Message::new("tool", result);
             message.tool_name = Some(name.clone());
             messages.push(message);
         }
     }
-    Err(format!(
-        "Max tool-rundor ({}) nåddes utan slutligt svar",
-        config.max_tool_rounds
+    Err(GroundedError::Planner(
+        ProviderErrorKind::Other,
+        format!(
+            "Max tool-rundor ({}) nåddes utan slutligt svar",
+            config.max_tool_rounds
+        ),
     ))
 }
 
@@ -750,16 +838,12 @@ pub async fn handle_chat(
                 request.context.repository_id = repository_id;
                 let result = tokio::spawn(async move {
                     let _lease = _lease;
-                    let planner = crate::copilot::GroundedPlanner::new(copilot, &selected)
+                    let planner = crate::copilot::ToolLoopPlanner::new(copilot, &selected)
                         .map_err(|_| crate::grounded::GroundedError::Modelm8(String::new()))?;
-                    crate::grounded::handle_chat_with_planner(
-                        &selected,
-                        &request,
-                        &id,
-                        Some(&planner),
-                        false,
-                    )
-                    .await
+                    planner.check_message(&request.message).map_err(|error| {
+                        crate::grounded::GroundedError::Planner(error.kind(), error.to_string())
+                    })?;
+                    handle_experimental_copilot(&selected, &request, &id, &planner).await
                 })
                 .await;
                 return match result {

@@ -72,15 +72,51 @@ async fn mcp(State(calls): State<Arc<AtomicUsize>>, Json(body): Json<Value>) -> 
             "capabilities": {"tools": {}},
             "serverInfo": {"name": "synthetic-modelm8", "version": "1"}
         }),
+        "tools/list" => {
+            let mut catalog: Vec<Value> = (0..120)
+                .map(|index| json!({"name": format!("synthetic_tool_{index}"),
+                    "description": "synthetic schema description ".repeat(30),
+                    "inputSchema": {"type": "object", "properties": {"repositoryId": {"type": "string"}}}}))
+                .collect();
+            for name in [
+                "list_repositories",
+                "lock_write_repository",
+                "create_process_model",
+                "delete_model",
+            ] {
+                catalog.push(json!({"name": name, "description": "synthetic",
+                    "inputSchema": {"type": "object", "properties": {"repositoryId": {"type": "string"}}}}));
+            }
+            json!({"tools": catalog})
+        }
         "tools/call" => {
             let count = calls.fetch_add(1, Ordering::SeqCst);
-            assert_eq!(body["params"]["name"], "list_repositories");
             if count >= 100 {
                 return Json(json!({"jsonrpc": "2.0", "id": body["id"],
                     "error": {"code": -32000, "message": "synthetic-private-modelm8-error"}}))
                 .into_response();
             }
-            json!({"content": [{"type": "text", "text": "synthetic repository"}]})
+            let name = body["params"]["name"].as_str().unwrap();
+            let text = match name {
+                "list_repositories" => "synthetic repository",
+                "lock_write_repository" => {
+                    assert_eq!(
+                        body["params"]["arguments"]["repositoryId"],
+                        "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+                    );
+                    "synthetic locked"
+                }
+                "create_process_model" => {
+                    assert_eq!(
+                        body["params"]["arguments"]["repositoryId"],
+                        "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+                    );
+                    calls.fetch_add(10, Ordering::SeqCst);
+                    "synthetic created"
+                }
+                _ => panic!("unexpected synthetic tool"),
+            };
+            json!({"content": [{"type": "text", "text": text}]})
         }
         _ => json!({}),
     };
@@ -177,6 +213,7 @@ async fn experimental_grounded_web_flow_uses_modelm8_and_fails_closed() {
     config.modelm8_url = format!("http://{address}/mcp");
     config.mcp_timeout_ms = 5000;
     config.source_grounded = false;
+    config.max_tool_rounds = 6;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let app = crate::router(config.clone());
@@ -293,6 +330,21 @@ async fn experimental_grounded_web_flow_uses_modelm8_and_fails_closed() {
         .await
         .unwrap();
     assert_eq!(response.status(), reqwest::StatusCode::CONFLICT);
+    let response = client
+        .post(format!("{base}/v1/chat"))
+        .bearer_auth("agent-secret")
+        .json(&send("synthetic write", "copilot-2c8-grounded"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(
+        body["toolsUsed"],
+        json!(["lock_write_repository", "create_process_model"])
+    );
+    assert_eq!(body["reply"], "synthetic write complete");
+    assert_eq!(calls.load(Ordering::SeqCst), 13);
     calls.store(100, Ordering::SeqCst);
     let response = client
         .post(format!("{base}/v1/chat"))
@@ -301,10 +353,10 @@ async fn experimental_grounded_web_flow_uses_modelm8_and_fails_closed() {
         .send()
         .await
         .unwrap();
-    assert_eq!(response.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
     let body: Value = response.json().await.unwrap();
-    assert_eq!(body["errorCode"], "modelm8");
     assert!(!body.to_string().contains("synthetic-private-modelm8-error"));
+    assert!(body["reply"].as_str().unwrap().contains("error"));
     assert_eq!(calls.load(Ordering::SeqCst), 101);
     let mut missing_runtime = config.clone();
     missing_runtime.copilot.as_mut().unwrap().cli = copilot.state.join("missing-cli");
