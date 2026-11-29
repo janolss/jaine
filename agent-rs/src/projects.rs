@@ -100,6 +100,20 @@ pub(crate) fn lookup(data: &std::path::Path, id: Uuid) -> ProjectLookup {
 const MAX_ARTIFACT_TEXT: usize = 4096;
 pub(crate) const MAX_SOURCE_BYTES: usize = 1024 * 1024;
 const MAX_SOURCE_RECORD: usize = MAX_SOURCE_BYTES * 6 + 1024;
+const MAX_SOURCE_PAGE: usize = 100;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SourcePageQuery {
+    after: Option<String>,
+    limit: Option<usize>,
+}
+
+#[derive(Serialize)]
+struct SourcePage {
+    sources: Vec<String>,
+    next_cursor: Option<String>,
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -138,6 +152,66 @@ fn source_result(result: Result<Option<Source>, ArtifactError>) -> Response {
         Err(ArtifactError::Storage) => response(
             StatusCode::SERVICE_UNAVAILABLE,
             json!({"error": "Source storage failed; write outcome may be unknown"}),
+        ),
+    }
+}
+
+pub async fn list_source_page(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    ApiPath(id): ApiPath<String>,
+    query: Result<Query<SourcePageQuery>, QueryRejection>,
+) -> Response {
+    if !authorized(&headers, &state) {
+        return response(StatusCode::UNAUTHORIZED, json!({"error": "Unauthorized"}));
+    }
+    let Some(id) = canonical_uuid(&id) else {
+        return response(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "Invalid project ID"}),
+        );
+    };
+    let Ok(Query(query)) = query else {
+        return response(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "Invalid source page query"}),
+        );
+    };
+    let limit = query.limit.unwrap_or(50);
+    if limit == 0
+        || limit > MAX_SOURCE_PAGE
+        || query
+            .after
+            .as_deref()
+            .is_some_and(|s| canonical_uuid(s).is_none())
+    {
+        return response(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "Invalid source page query"}),
+        );
+    }
+    let Some(data) = state.project_data.clone() else {
+        return response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error": "Project storage unavailable"}),
+        );
+    };
+    match tokio::task::spawn_blocking(move || {
+        disk::source_page(&data, id, query.after.as_deref(), limit)
+    })
+    .await
+    {
+        Ok(Ok(page)) => response(StatusCode::OK, json!(page)),
+        Ok(Err(ArtifactError::ProjectNotFound)) => {
+            response(StatusCode::NOT_FOUND, json!({"error": "Project not found"}))
+        }
+        Ok(Err(ArtifactError::Corrupt)) => response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error": "Source or project data is corrupt"}),
+        ),
+        _ => response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error": "Source storage failed"}),
         ),
     }
 }
@@ -1948,7 +2022,7 @@ mod disk {
         Ok(dir)
     }
 
-    fn source_dir(data: &Path, store: &Store, id: Uuid) -> Result<PathBuf, ArtifactError> {
+    fn check_source_project(store: &Store, id: Uuid) -> Result<(), ArtifactError> {
         let project_path = store.dir.join(format!("{id}.json"));
         match fs::symlink_metadata(&project_path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -1961,6 +2035,11 @@ mod disk {
             GetError::Storage => ArtifactError::Storage,
             GetError::Corrupt => ArtifactError::Corrupt,
         })?;
+        Ok(())
+    }
+
+    fn source_dir(data: &Path, store: &Store, id: Uuid) -> Result<PathBuf, ArtifactError> {
+        check_source_project(store, id)?;
         let root = data.join("workspace-sources");
         private_dir(&root).map_err(|_| ArtifactError::Storage)?;
         let dir = root.join(id.to_string());
@@ -2023,6 +2102,82 @@ mod disk {
             return Err(ArtifactError::Corrupt);
         }
         Ok(Some(source))
+    }
+
+    fn existing_source_dir(path: &Path) -> Result<bool, ArtifactError> {
+        match fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.is_dir() => {}
+            Ok(_) => return Err(ArtifactError::Storage),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(_) => return Err(ArtifactError::Storage),
+        }
+        let file = match OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+            .open(path)
+        {
+            Ok(file) => file,
+            Err(_) => return Err(ArtifactError::Storage),
+        };
+        if !private(&file.metadata().map_err(|_| ArtifactError::Storage)?, true)
+            || !no_extended_acl(&file)
+        {
+            return Err(ArtifactError::Storage);
+        }
+        Ok(true)
+    }
+
+    pub(super) fn source_page(
+        data: &Path,
+        id: Uuid,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<SourcePage, ArtifactError> {
+        let store = Store::open(data).map_err(|_| ArtifactError::Storage)?;
+        check_source_project(&store, id)?;
+        let root = data.join("workspace-sources");
+        let dir = root.join(id.to_string());
+        if !existing_source_dir(&root)? || !existing_source_dir(&dir)? {
+            return Ok(SourcePage {
+                sources: Vec::new(),
+                next_cursor: None,
+            });
+        }
+        let mut ids = std::collections::BTreeSet::new();
+        for entry in fs::read_dir(&dir).map_err(|_| ArtifactError::Storage)? {
+            let entry = entry.map_err(|_| ArtifactError::Storage)?;
+            let filename = entry.file_name();
+            let name = filename.to_str().ok_or(ArtifactError::Corrupt)?;
+            if let Some(raw) = name.strip_prefix('.').and_then(|s| s.strip_suffix(".new")) {
+                if canonical_uuid(raw).is_none() {
+                    return Err(ArtifactError::Corrupt);
+                }
+                open_private(&entry.path(), false).map_err(|_| ArtifactError::Storage)?;
+                continue;
+            }
+            let source_id = name
+                .strip_suffix(".json")
+                .and_then(canonical_uuid)
+                .ok_or(ArtifactError::Corrupt)?;
+            read_source(&dir, id, source_id)?.ok_or(ArtifactError::Storage)?;
+            let value = source_id.to_string();
+            if after.is_none_or(|cursor| value.as_str() > cursor) {
+                ids.insert(value);
+                if ids.len() > limit + 1 {
+                    ids.pop_last();
+                }
+            }
+        }
+        let more = ids.len() > limit;
+        if more {
+            ids.pop_last();
+        }
+        let sources: Vec<_> = ids.into_iter().collect();
+        let next_cursor = if more { sources.last().cloned() } else { None };
+        Ok(SourcePage {
+            sources,
+            next_cursor,
+        })
     }
 
     pub(super) fn source_get(
@@ -2643,6 +2798,14 @@ mod disk {
 mod disk {
     use super::*;
     use std::path::Path;
+    pub(super) fn source_page(
+        _: &Path,
+        _: Uuid,
+        _: Option<&str>,
+        _: usize,
+    ) -> Result<SourcePage, ArtifactError> {
+        Err(ArtifactError::Storage)
+    }
     pub(super) fn source_get(_: &Path, _: Uuid, _: Uuid) -> Result<Option<Source>, ArtifactError> {
         Err(ArtifactError::Storage)
     }
