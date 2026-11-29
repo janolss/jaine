@@ -18,7 +18,7 @@ use crate::provider::LlmProvider;
 use axum::{
     Router,
     extract::{DefaultBodyLimit, State},
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Json, Response},
     routing::{get, post},
 };
@@ -70,6 +70,46 @@ async fn health(State(state): State<Arc<AppState>>) -> Json<Value> {
         "modelm8Process": process,
         "ollama": ollama,
     }))
+}
+
+async fn providers_handler(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let auth = headers.get("authorization").and_then(|v| v.to_str().ok());
+    if !auth_ok(auth, &state.config.agent_token) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(json!({ "error": "Unauthorized" })),
+        )
+            .into_response();
+    }
+
+    let models = if state.config.use_llm {
+        Some(provider::ollama_overview(&state.config).await)
+    } else {
+        None
+    };
+    let (status, models, present) = match models {
+        Some(Ok(models)) => {
+            let present = models.contains(&state.config.ollama_model);
+            ("reachable", Some(models), Some(present))
+        }
+        Some(Err(_)) => ("unavailable", None, None),
+        None => ("not_checked", None, None),
+    };
+    (
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(json!({
+            "providers": [{
+                "id": "ollama",
+                "enabled": state.config.use_llm,
+                "configuredModel": state.config.ollama_model,
+                "status": status,
+                "models": models,
+                "configuredModelPresent": present,
+            }]
+        })),
+    )
+        .into_response()
 }
 
 async fn chat_handler(
@@ -158,6 +198,7 @@ fn router(config: config::Config) -> Router {
     let state = Arc::new(AppState { config });
     Router::new()
         .route("/health", get(health))
+        .route("/v1/providers", get(providers_handler))
         .route("/v1/chat", post(chat_handler))
         .layer(DefaultBodyLimit::max(32 * 1024))
         .layer(CorsLayer::permissive())
