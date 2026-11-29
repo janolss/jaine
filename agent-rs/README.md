@@ -41,12 +41,18 @@ projekt-API:et; äldre agenter ger fel i stället för en obegränsad fallback.
 
 Efter att projektkopplingen lästs kan användaren lista dess artefakter, 50 per
 sida och högst 5 000 per bläddring, och läsa den revision som listades.
+För vald artefakt kan användaren också uttryckligen hämta historik, 50 revisioner
+per sida och högst 5 000 per bläddring, och välja en listad revision att läsa.
+Historiken börjar med den senaste vid hämtningen, som kan skilja sig från
+artefaktlistans revision. Byte av artefakt rensar historiken och innehållet.
+Äldre sidor och revisioner kan ta längre tid att läsa eftersom API:et följer
+revisionskedjan från aktuell revision; en full genomgång kan ta kvadratisk tid.
 Projektkopplingen verifieras på nytt före varje hämtning; den kan ändå ändras
 efter kontrollen och en extern ändring upptäcks först vid nästa hämtning.
 Innehållet visas separat, högst 4 096 UTF-8-byte,
 läggs inte till i chatten och kan inte ändras här. Sidorna är inte
-ögonblicksbilder. Försenade svar kastas vid byte av token eller repo. Delad
-agenttoken ger inte fleranvändarisolering. Att visa andra revisioner återstår.
+ögonblicksbilder. Försenade svar kastas vid byte av token, repo, session eller
+artefakt-/revisionsval. Delad agenttoken ger inte fleranvändarisolering.
 
 Sessionshistorik kan listas för det angivna repot, 100 sessioner per sida och
 högst 5 000 per bläddring, eller hämtas med ett manuellt sessions-ID. Agenten
