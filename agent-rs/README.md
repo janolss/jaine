@@ -404,6 +404,18 @@ Dokumentfrågor och modellgranskningar stöds ännu inte i källstyrt läge. `SO
   Översikten gäller hela agentprocessen, inte en session. Copilot, modell-/providerbyte och
   streaming finns inte genom detta API.
 - `POST /v1/chat` (Bearer `AGENT_TOKEN`) → `{"sessionId","reply","toolsUsed","error"}`; 503 vid fel, 400 vid ogiltig request, 401 utan token
+- `GET /v1/session/model?sessionId=...` (Bearer `AGENT_TOKEN`) läser en befintlig,
+  ännu inte utgången sessions sparade val. HTTP 200 ger exempelvis
+  `{"sessionId":"...","provider":"ollama","model":"modellnamn"}`. För en äldre session
+  utan sparat val är både `provider` och `model` `null`; okänd eller utgången session ger
+  404, inte globalt standardval. Saknat, tomt eller ogiltigt queryfält ger 400, fel token
+  401 och ett tidigare lagringsfel 503. Alla svar har `Cache-Control: no-store`.
+  Läsningen skapar inte en session, förlänger inte TTL, skriver inte till lagring och
+  kontaktar varken Ollama eller modelM8. Ett sparat val kan därför returneras även när
+  modellen inte längre är tillgänglig; svaret garanterar inte att den kan användas.
+  Sessioner finns bara kvar över omstart om sessionsbeständighet är aktiverad. Skicka
+  sessions-ID URL-kodat; querysträngen kan förekomma i HTTP-loggar. API:et returnerar
+  inga provider-URL:er eller autentiseringsuppgifter.
 - `POST /v1/session/model` (samma Bearer-token) med
   `{"sessionId":"...","provider":"ollama","model":"modellnamn"}` väljer en modell
   för sessionen. Svaret innehåller samma tre fält. Namnet måste exakt matcha en modell
