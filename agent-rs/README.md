@@ -595,6 +595,20 @@ avsiktligt sitt kontrakt och gör **inte** denna repokontroll. Ingen av
 ändpunkterna ger användarisolering: en klient med delad token kan själv ange
 ett annat repo eller använda det äldre API:et.
 
+`GET /v1/session/repository-history-pages?sessionId=<id>&repositoryId=<uuid>&after=<cursor>`
+läser i stället upp till 16 sparade turer per sida, från äldst till nyast.
+Utan utökad retention finns endast de senaste 16 turerna tillgängliga.
+Utelämna `after` på första sidan och använd sedan svarets `nextCursor` tills den
+är `null`. Svaret har `sessionId`, normaliserat `repositoryId`, `turns` och
+`nextCursor`; autentisering, repokontroll, `no-store`, TTL och fel för saknad
+session fungerar som för `/v1/session/repository-history`. En ogiltig eller
+föråldrad cursor ger `400`. Cursor gäller bara den aktuella sessionsgenerationen
+och ogiltigförklaras vid omstart eller om sessionen ersätts. Bindning och
+sidkopiering sker under samma lås. Sidorna är inte en gemensam ögonblicksbild:
+nya turer kan tillkomma, och efter ett `null` måste läsningen startas om för att
+upptäcka senare tillägg. API:et återöppnar inte sessionen och ger inte
+fleranvändarisolering. Befintliga klienter fortsätter visa de senaste 16 turerna.
+
 `GET /v1/session/repository-sessions?repositoryId=<uuid>&after=<cursor>` är
 en begränsad upptäcktsgrund, inte återöppning. Med agenttoken returneras
 `{"repositoryId":"...","sessionIds":[...],"nextCursor":...}` med högst 100
@@ -657,8 +671,42 @@ Korrupt, oläsbar, osäker eller alltför stor data (över 64 MiB) stoppar start
 tyst återställning. Åtgärda orsaken eller flytta/radera lagret manuellt när agenten är
 stoppad; exportera inte innehållet till felsökningsloggar.
 
-Samma gränser gäller som tidigare: högst 16 turer och 6 000 UTF-16-enheter per tur,
-och sessioner går ut efter en timmes inaktivitet, dock inte medan en chatt pågår. Utgångna poster rensas vid nästa
+Som standard sparas endast de senaste 16 turerna, även med beständig lagring;
+äldre turer faller bort som tidigare och chatten stoppas inte vid 256 turer.
+För **uttryckligen utökad retention** sätt både `JAINE_PERSIST_SESSIONS=true`
+och `JAINE_EXTENDED_SESSION_HISTORY=true` före start. Båda inställningarna
+accepterar bara `true` eller `false`; utökad retention är avstängd som standard
+och kräver beständig lagring. Den ökar mängden potentiellt känslig text i minne,
+klartextlagring och säkerhetskopior. Överväg lokal policy innan tillvalet aktiveras.
+
+Med tillvalet sparas högst 256 turer per session. Modellkontexten
+och de äldre historik-API:erna är fortfarande begränsade till de senaste 16;
+det nya sid-API:et krävs för äldre turer och klienterna använder det ännu inte.
+Turer över 6 000 UTF-16-enheter avkortas fortfarande. När det inte finns plats
+för två turer avvisas en ny chatt med fel innan modell eller verktyg anropas;
+för samtidiga chattar reserveras utrymme konservativt. Den globala gränsen på
+64 MiB kan nås tidigare och är inte reserverad för pågående svar: lagringsfel
+rapporteras, men ett modell- eller verktygsanrop kan redan ha utförts och en
+användartur kan sakna svar. Skrivning ersätter hela snapshoten, kräver tillfälligt
+utrymme för både gammal och ny fil och kan ge ökad minnes- och diskbelastning.
+Inga äldre turer kastas för att frigöra plats.
+
+Snapshots från tidigare versioner kan läsas; turer som tidigare kastats kan inte
+återskapas. Det utökade lagret markeras även om det ännu har högst 16 turer.
+Om beständig lagring är på men utökad retention stängs av avvisas start **före**
+rensning eller omskrivning av ett markerat lager, även om sessionerna förfallit.
+Återaktivera inställningen för att läsa lagret eller stoppa agenten och flytta
+hela katalogen till en skyddad plats innan ett nytt lager skapas; detta återställer
+inte historiken i det nya lagret. Om beständig lagring stängs av helt läses eller
+ändras inte det äldre lagret, men det kan fortfarande finnas på disk.
+
+En äldre agent kan inte läsa ett markerat lager. Gör inte nedgradering mot det
+lagret: stoppa agenten och använd en separat, verifierad backup- och
+återställningsplan utan att kasta historik. Omärkt experimentdata med arkiverade
+turer avvisas också när tillvalet är avstängt. En tidigare experimentversion som
+ännu inte arkiverat någon tur lämnade däremot ingen markör och kan inte skiljas
+från ett äldre normalt snapshot; det innehåller högst 16 turer.
+Sessioner går ut efter en timmes inaktivitet, dock inte medan en chatt pågår. Utgångna poster rensas vid nästa
 start eller sessionstillgång, inte av en bakgrundsprocess; medan agenten är stoppad
 kan de därför fortfarande finnas på disk. Ett avbrott kan lämna en privat tillfällig
 fil som städas vid nästa start. Tillvalet avstängt läser eller raderar inte äldre data.
