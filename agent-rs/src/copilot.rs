@@ -34,6 +34,23 @@ pub struct Config {
 struct TestObserver {
     pid: std::sync::atomic::AtomicU32,
     session_create_failed: std::sync::atomic::AtomicBool,
+    // An observer belongs to one runtime process group in a test.
+    group_claimed: std::sync::atomic::AtomicBool,
+    group_signals: std::sync::atomic::AtomicUsize,
+}
+
+#[cfg(test)]
+impl TestObserver {
+    fn claim_group_signal(&self) -> bool {
+        !self
+            .group_claimed
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn record_group_signal(&self) {
+        self.group_signals
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 impl std::fmt::Debug for Config {
@@ -301,6 +318,74 @@ pub async fn chat(
     Ok(result)
 }
 
+struct RuntimeDirectory {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl RuntimeDirectory {
+    fn cleanup(&mut self) -> Result<(), String> {
+        self.armed = false;
+        std::fs::remove_dir_all(&self.path).map_err(|_| "Copilot runtime cleanup failed".into())
+    }
+}
+
+impl Drop for RuntimeDirectory {
+    fn drop(&mut self) {
+        if self.armed && std::fs::remove_dir_all(&self.path).is_err() {
+            tracing::warn!("Copilot runtime cleanup failed");
+        }
+    }
+}
+
+#[cfg(unix)]
+struct RuntimeGroup {
+    pid: Option<libc::pid_t>,
+    #[cfg(test)]
+    observer: Option<std::sync::Arc<TestObserver>>,
+}
+
+#[cfg(unix)]
+impl RuntimeGroup {
+    fn terminate(&mut self) -> Result<(), ()> {
+        // Never signal the same numeric process group again after an awaited reap.
+        let Some(pid) = self.pid.take() else {
+            return Ok(());
+        };
+        #[cfg(test)]
+        if let Some(observer) = &self.observer {
+            if !observer.claim_group_signal() {
+                return Ok(());
+            }
+            observer.record_group_signal();
+        }
+        if unsafe { libc::kill(-pid, libc::SIGKILL) } == 0
+            || std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+        {
+            Ok(())
+        } else {
+            Err(())
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for RuntimeGroup {
+    fn drop(&mut self) {
+        if self.terminate().is_err() {
+            tracing::warn!("Copilot runtime cleanup failed");
+        }
+    }
+}
+
+async fn reap_runtime(child: &mut tokio::process::Child) -> Result<(), ()> {
+    let _ = child.start_kill();
+    match tokio::time::timeout(Duration::from_secs(5), child.wait()).await {
+        Ok(Ok(_)) => Ok(()),
+        _ => Err(()),
+    }
+}
+
 async fn run(
     config: &Config,
     message: &str,
@@ -325,16 +410,18 @@ async fn run(
             .create(&dir)
             .map_err(|_| "Copilot runtime unavailable")?;
     }
+    // The nested runtime future is dropped before this directory guard.
+    let mut cleanup = RuntimeDirectory {
+        path: dir.clone(),
+        armed: true,
+    };
     if !private_directory(&dir) {
-        let _ = std::fs::remove_dir_all(&dir);
         return Err("Copilot runtime unavailable".into());
     }
     #[cfg(not(unix))]
     return Err("Copilot runtime unavailable".into());
     let result = run_in_dir(config, message, history, &dir).await;
-    if std::fs::remove_dir_all(&dir).is_err() {
-        return Err("Copilot runtime cleanup failed".into());
-    }
+    cleanup.cleanup()?;
     result
 }
 
@@ -378,6 +465,17 @@ async fn run_in_dir(
     #[cfg(unix)]
     command.process_group(0);
     let mut child = command.spawn().map_err(|_| "Copilot runtime unavailable")?;
+    #[cfg(unix)]
+    let mut group = RuntimeGroup {
+        pid: Some(
+            child
+                .id()
+                .and_then(|pid| libc::pid_t::try_from(pid).ok())
+                .ok_or("Copilot runtime unavailable")?,
+        ),
+        #[cfg(test)]
+        observer: config.observer.clone(),
+    };
     #[cfg(test)]
     if let Some(observer) = &config.observer
         && let Some(pid) = child.id()
@@ -387,8 +485,13 @@ async fn run_in_dir(
     let (stdout, stdin) = match (child.stdout.take(), child.stdin.take()) {
         (Some(stdout), Some(stdin)) => (stdout, stdin),
         _ => {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
+            #[cfg(unix)]
+            let group_result = group.terminate();
+            #[cfg(not(unix))]
+            let group_result: Result<(), ()> = Ok(());
+            if reap_runtime(&mut child).await.is_err() || group_result.is_err() {
+                return Err("Copilot runtime cleanup failed".into());
+            }
             return Err("Copilot runtime unavailable".into());
         }
     };
@@ -480,14 +583,12 @@ async fn run_in_dir(
     };
     let result = tokio::time::timeout(config.timeout, work).await;
     #[cfg(unix)]
-    if let Some(pid) = child.id() {
-        // The isolated runtime may have started helpers; terminate its process group too.
-        unsafe {
-            libc::kill(-(pid as i32), libc::SIGKILL);
-        }
+    let group_result = group.terminate();
+    #[cfg(not(unix))]
+    let group_result: Result<(), ()> = Ok(());
+    if reap_runtime(&mut child).await.is_err() || group_result.is_err() {
+        return Err("Copilot runtime cleanup failed".into());
     }
-    let _ = child.kill().await;
-    let _ = child.wait().await;
     match result {
         Ok(Ok(reply)) => Ok(reply),
         Ok(Err(())) => Err("Copilot chat failed".into()),
