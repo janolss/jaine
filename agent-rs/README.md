@@ -24,8 +24,15 @@ Vyn sparar inte token eller konversation i webbläsarens beständiga lagring.
 Byte av token eller repo och knappen Ny session rensar visad chatt och oskickat
 utkast samt avbryter väntan på svar; en begäran som redan skickats kan ändå
 slutföras och finnas i agentens sessionshistorik. Ett nätverksfel kan innebära
-okänt utfall. Funktionen är en första chattvy, inte full pluginparitet:
-projekt, källor, modellval och konfiguration av Copilot och 2c8-nyckel saknas.
+okänt utfall. Efter ett lyckat chattmeddelande kan användaren hämta tillgängliga
+Ollama-modeller och uttryckligen välja en modell för sessionen. Modellen läses
+om även efter avvisat val eller okänt POST-utfall; misslyckas läsningen visas
+modellen som okänd. Modellistan är begränsad till 1 000 namn och API-svar till
+1 MiB. Byte av repo eller token rensar listan och sessionen. Agentadress och
+token bevisar inte samma agent eller lagring efter omstart.
+
+Funktionen är ännu inte full pluginparitet:
+projekt, källor och konfiguration av Copilot och 2c8-nyckel saknas.
 Inga modelländringar tillåts utöver agentens befintliga verktygspolicy.
 
 Webbläsare kan som standard inte läsa agentsvar från andra origins; begäranden
