@@ -427,18 +427,6 @@ async fn experimental_grounded_storage_failure_is_safe() {
         return;
     }
 
-    #[test]
-    fn experimental_tool_payload_blocks_json_escaped_credentials() {
-        let mut copilot = fixture();
-        copilot.token = Some("synthetic\"secret".into());
-        let config = super::api_state(copilot.clone()).config.clone();
-        let planner = super::GroundedPlanner::new(copilot.clone(), &config).unwrap();
-        assert!(planner.contains_secret_value(&json!({
-            "result": ["synthetic\"secret"]
-        })));
-        std::fs::remove_dir_all(copilot.state).unwrap();
-    }
-
     let copilot = fixture();
     let config = super::api_state(copilot.clone()).config.clone();
     let request: crate::chat::ChatRequest = serde_json::from_value(json!({
@@ -466,5 +454,17 @@ async fn experimental_grounded_storage_failure_is_safe() {
         super::classify_grounded_error(&error).code(),
         "session_storage"
     );
+    std::fs::remove_dir_all(copilot.state).unwrap();
+}
+
+#[test]
+fn experimental_tool_payload_blocks_json_escaped_credentials() {
+    let mut copilot = fixture();
+    copilot.token = Some("synthetic\"secret".into());
+    let config = super::api_state(copilot.clone()).config.clone();
+    let planner = super::GroundedPlanner::new(copilot.clone(), &config).unwrap();
+    assert!(planner.contains_secret_value(&json!({
+        "result": ["synthetic\"secret"]
+    })));
     std::fs::remove_dir_all(copilot.state).unwrap();
 }
