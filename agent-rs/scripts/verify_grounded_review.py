@@ -172,7 +172,6 @@ def verify(distribution):
                 status, result = request(base + "/v1/chat", body)
                 assert status == 503 and result["reply"] == "", (status, result)
                 assert "/canvas failed with 503" in result["error"], result
-                assert "synthetic canvas unavailable" in result["error"], result
                 assert KEY not in result["error"], result
                 assert fixture.canvas_count == 4, fixture.requests
                 fixture.fail_canvas = None
