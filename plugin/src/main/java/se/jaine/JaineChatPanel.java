@@ -40,6 +40,7 @@ public final class JaineChatPanel extends JPanel {
   private final JButton chooseModel = new JButton("Välj modell");
   private final JButton chooseProject = new JButton("Välj projekt");
   private final JButton browseArtifacts = new JButton("Artefakter");
+  private final JButton browseSources = new JButton("Källor");
   private final JButton browseHistory = new JButton("Sessionshistorik");
   private final JButton createProject = new JButton("Skapa projekt");
   private final JButton abandonProject = new JButton("Överge försök");
@@ -49,6 +50,7 @@ public final class JaineChatPanel extends JPanel {
   private final ProjectChooser projectChooser;
   private final ProjectCreationDialog projectCreationDialog;
   private final ArtifactDialog artifactDialog;
+  private final SourceDialog sourceDialog;
   private final java.util.function.Predicate<JPanel> abandonConfirmation;
   private final MTRepositoryStateListener repositoryListener;
   private volatile boolean repositoryClosing;
@@ -236,10 +238,69 @@ public final class JaineChatPanel extends JPanel {
   }
 
   private boolean artifactDialogOpen;
+  private boolean sourceDialogOpen;
 
   JaineChatPanel(MTStore store, ModelChooser modelChooser, ProjectChooser projectChooser,
       ProjectCreationDialog projectCreationDialog, java.util.function.Predicate<JPanel> abandonConfirmation,
       ArtifactDialog artifactDialog) {
+    this(store, modelChooser, projectChooser, projectCreationDialog, abandonConfirmation,
+        artifactDialog, defaultSourceDialog());
+  }
+
+  interface SourceDialog {
+    Object choose(JPanel panel, String message, Object[] options);
+    void show(JPanel panel, AgentClient.Source source);
+    void close();
+  }
+
+  private static SourceDialog defaultSourceDialog() {
+    return new SourceDialog() {
+      private JDialog dialog;
+      private JOptionPane pane;
+      private JTextArea text;
+      public Object choose(JPanel panel, String message, Object[] options) {
+        pane = new JOptionPane(message, JOptionPane.PLAIN_MESSAGE, JOptionPane.OK_CANCEL_OPTION);
+        pane.setWantsInput(true);
+        pane.setSelectionValues(options);
+        pane.setInitialSelectionValue(options[0]);
+        JOptionPane currentPane = pane;
+        dialog = pane.createDialog(panel, "Projektkällor");
+        try {
+          dialog.setVisible(true);
+          Object selected = currentPane.getInputValue();
+          return selected == JOptionPane.UNINITIALIZED_VALUE ? null : selected;
+        } finally {
+          close();
+        }
+      }
+      public void show(JPanel panel, AgentClient.Source source) {
+        text = new JTextArea(source.text(), 20, 60);
+        text.setEditable(false);
+        text.setCaretPosition(0);
+        pane = new JOptionPane(new JScrollPane(text), JOptionPane.PLAIN_MESSAGE);
+        dialog = pane.createDialog(panel, "Projektkälla " + source.sourceId() + " (endast läsning)");
+        try {
+          dialog.setVisible(true);
+        } finally {
+          close();
+        }
+      }
+      public void close() {
+        if (text != null) { text.setText(""); text = null; }
+        if (pane != null) {
+          pane.setInputValue(JOptionPane.UNINITIALIZED_VALUE);
+          pane.setSelectionValues(null);
+          pane.setMessage(null);
+          pane = null;
+        }
+        if (dialog != null) { dialog.dispose(); dialog = null; }
+      }
+    };
+  }
+
+  JaineChatPanel(MTStore store, ModelChooser modelChooser, ProjectChooser projectChooser,
+      ProjectCreationDialog projectCreationDialog, java.util.function.Predicate<JPanel> abandonConfirmation,
+      ArtifactDialog artifactDialog, SourceDialog sourceDialog) {
     super(new BorderLayout(8, 8));
     this.store = java.util.Objects.requireNonNull(store, "MTStore saknas");
     this.modelChooser = java.util.Objects.requireNonNull(modelChooser);
@@ -247,6 +308,7 @@ public final class JaineChatPanel extends JPanel {
     this.projectCreationDialog = java.util.Objects.requireNonNull(projectCreationDialog);
     this.abandonConfirmation = java.util.Objects.requireNonNull(abandonConfirmation);
     this.artifactDialog = java.util.Objects.requireNonNull(artifactDialog);
+    this.sourceDialog = java.util.Objects.requireNonNull(sourceDialog);
     repositoryListener = new MTRepositoryStateListener() {
       @Override
       public void repositoryOpened(MTRepositoryHeader repository, MTWorkspaceHeader workspace) {
@@ -298,6 +360,7 @@ public final class JaineChatPanel extends JPanel {
     buttons.add(chooseModel);
     buttons.add(chooseProject);
     buttons.add(browseArtifacts);
+    buttons.add(browseSources);
     buttons.add(browseHistory);
     buttons.add(createProject);
     buttons.add(abandonProject);
@@ -314,6 +377,7 @@ public final class JaineChatPanel extends JPanel {
     chooseModel.addActionListener(e -> chooseModel());
     chooseProject.addActionListener(e -> chooseProject());
     browseArtifacts.addActionListener(e -> browseArtifacts());
+    browseSources.addActionListener(e -> browseSources());
     browseHistory.addActionListener(e -> browseHistory());
     createProject.addActionListener(e -> createProject());
     abandonProject.addActionListener(e -> abandonProject());
@@ -358,6 +422,10 @@ public final class JaineChatPanel extends JPanel {
   private enum NextArtifactPage {
     INSTANCE;
     @Override public String toString() { return "Visa fler artefakter…"; }
+  }
+  private enum NextSourcePage {
+    INSTANCE;
+    @Override public String toString() { return "Visa fler källor…"; }
   }
   private enum OlderPage {
     INSTANCE;
@@ -497,7 +565,7 @@ public final class JaineChatPanel extends JPanel {
         && projectGeneration.get() == context.projectVersion() && context.target().isCurrent();
   }
 
-  private void verifyArtifactProject(ArtifactContext context) throws Exception {
+  private void verifyProjectBinding(ArtifactContext context) throws Exception {
     if (!context.projectId().equals(client.artifactProject(context.target(), context.sessionId())))
       throw new java.io.IOException("Projektkopplingen har ändrats");
   }
@@ -558,7 +626,7 @@ public final class JaineChatPanel extends JPanel {
 
   private void browseArtifactListPage(ArtifactContext context, String after) {
     artifactOperation(context, () -> {
-      verifyArtifactProject(context);
+      verifyProjectBinding(context);
       return client.artifacts(context.target(), context.projectId(), after);
     }, page -> {
       if (page.legacy())
@@ -737,12 +805,35 @@ public final class JaineChatPanel extends JPanel {
     }
   }
 
+  private <T> T withSourceDialog(ArtifactContext context, java.util.function.Supplier<T> action) {
+    sourceDialogOpen = true;
+    Timer guard = new Timer(100, e -> {
+      if (!sameSourceContext(context)) closeSourceDialog();
+    });
+    guard.start();
+    try {
+      if (!sameSourceContext(context)) return null;
+      T result = action.get();
+      return sourceDialogOpen && sameSourceContext(context) ? result : null;
+    } finally {
+      guard.stop();
+      closeSourceDialog();
+    }
+  }
+
+  private void closeSourceDialog() {
+    if (sourceDialogOpen) {
+      sourceDialogOpen = false;
+      sourceDialog.close();
+    }
+  }
+
   private void browseArtifactPage(ArtifactContext context, String name, String before, java.util.Set<String> seen) {
     if (seen.size() >= 5000) {
       appendSystem("Visningsgränsen på 5 000 revisioner har nåtts."); finishOperation(); return;
     }
     artifactOperation(context, () -> {
-      verifyArtifactProject(context);
+      verifyProjectBinding(context);
       return client.artifactHistory(context.target(), context.projectId(), name, before);
     }, page -> {
       if (page.revisions().stream().anyMatch(seen::contains)) {
@@ -762,7 +853,7 @@ public final class JaineChatPanel extends JPanel {
         finishOperation(); return;
       }
       artifactOperation(context, () -> {
-        verifyArtifactProject(context);
+        verifyProjectBinding(context);
         return client.artifactRevision(context.target(), context.projectId(), name, revision);
       }, artifact -> {
         withArtifactDialog(context, () -> { artifactDialog.show(this, artifact); return null; });
@@ -869,6 +960,106 @@ public final class JaineChatPanel extends JPanel {
         }
       }));
     }));
+  }
+
+  private boolean sameSourceContext(ArtifactContext context) {
+    return sameSession(context.generation(), context.sessionId(), context.repo())
+        && projectGeneration.get() == context.projectVersion() && context.target().isCurrent();
+  }
+
+  private <T> void sourceOperation(ArtifactContext context, java.util.concurrent.Callable<T> operation,
+      java.util.function.Consumer<T> success) {
+    CompletableFuture.supplyAsync(() -> {
+      try { return operation.call(); }
+      catch (Exception ex) { throw new java.util.concurrent.CompletionException(ex); }
+    }).whenComplete((value, error) -> SwingUtilities.invokeLater(() -> {
+      if (disposed) return;
+      if (!sameSourceContext(context)) { finishOperation(); return; }
+      if (error != null) {
+        Throwable cause = error.getCause();
+        if (cause instanceof java.net.http.HttpTimeoutException) {
+          appendSystem("Agenten svarade inte inom tidsgränsen för projektkällor.");
+          finishOperation(); return;
+        }
+        if (cause instanceof AgentClient.ArtifactTransportException) {
+          appendSystem("Anslutningen till agenten misslyckades vid läsning av projektkällor.");
+          finishOperation(); return;
+        }
+        if (cause instanceof AgentClient.SourceResponseTooLargeException) {
+          appendSystem("Källsvaret överskred den tillåtna storleken.");
+          finishOperation(); return;
+        }
+        int status = cause instanceof AgentClient.ApiException api ? api.status() : 0;
+        if (status == 404) {
+          appendSystem("Projektkällan saknas eller agenten saknar käll-API (HTTP 404). Äldre agenter stöder inte källbläddring.");
+        } else {
+          appendSystem("Kunde inte läsa projektkällor" + apiStatus(status)
+              + ". Kontrollera anslutning, koppling, agentversion och lagring.");
+        }
+        finishOperation(); return;
+      }
+      success.accept(value);
+    }));
+  }
+
+  private void browseSources() {
+    applyPendingContextChange();
+    if (!busy.compareAndSet(false, true)) return;
+    RepositoryContext repo = currentRepository();
+    String sid = sessionId;
+    if (sid == null || repo == null || !repo.id().equals(sessionRepositoryId)) {
+      appendSystem("En session med verifierad projektkoppling krävs för att läsa projektkällor.");
+      busy.set(false); return;
+    }
+
+    long version = projectGeneration.incrementAndGet();
+    ArtifactContext context = new ArtifactContext(contextGeneration.get(), sid, repo.id(), version,
+        AgentClient.AgentTarget.current(), null);
+    setBusyUi(true);
+    sourceOperation(context, () -> client.artifactProject(context.target(), sid), project -> {
+      if (project == null) {
+        appendSystem("Sessionen har ingen projektkoppling."); finishOperation(); return;
+      }
+      ArtifactContext selectedContext = new ArtifactContext(context.generation(), sid, repo.id(), version,
+          context.target(), project);
+      browseSourceListPage(selectedContext, null, 0);
+    });
+  }
+
+  private void browseSourceListPage(ArtifactContext context, String after, int count) {
+    sourceOperation(context, () -> {
+      verifyProjectBinding(context);
+      return client.sources(context.target(), context.projectId(), after);
+    }, page -> {
+      int total = count + page.sources().size();
+      if (page.sources().isEmpty()) {
+        appendSystem(after == null ? "Projektet har inga sparade källor." : "Inga fler projektkällor.");
+        finishOperation(); return;
+      }
+      java.util.List<Object> choices = new java.util.ArrayList<>(page.sources());
+      if (page.nextCursor() != null && total < 5000) choices.add(NextSourcePage.INSTANCE);
+      String message = "Projekt " + context.projectId()
+          + "\nVälj en sparad källa (endast läsning; UUID-listan är inte en ögonblicksbild):";
+      if (page.nextCursor() != null && total >= 5000)
+        message += "\nVisningsgränsen 5 000 källor har nåtts.";
+      String dialogMessage = message;
+      Object selected = withSourceDialog(context,
+          () -> sourceDialog.choose(this, dialogMessage, choices.toArray()));
+      if (!sameSourceContext(context)) { finishOperation(); return; }
+      if (selected == NextSourcePage.INSTANCE && page.nextCursor() != null && total < 5000) {
+        browseSourceListPage(context, page.nextCursor(), total); return;
+      }
+      if (!(selected instanceof AgentClient.SourceSummary source) || !page.sources().contains(source)) {
+        finishOperation(); return;
+      }
+      sourceOperation(context, () -> {
+        verifyProjectBinding(context);
+        return client.source(context.target(), context.projectId(), source.sourceId());
+      }, value -> {
+        withSourceDialog(context, () -> { sourceDialog.show(this, value); return null; });
+        finishOperation();
+      });
+    });
   }
 
   private ModelRead readModel(String sid) {
@@ -1069,6 +1260,7 @@ public final class JaineChatPanel extends JPanel {
   private void resetContext() {
     closeHistoryDialog();
     closeArtifactDialog();
+    closeSourceDialog();
     sessionId = null;
     sessionRepositoryId = null;
     modelLabel.setText("Modell: ingen session");
@@ -1081,7 +1273,7 @@ public final class JaineChatPanel extends JPanel {
 
   public void dispose() {
     disposed = true;
-    Runnable closeDialogs = () -> { closeHistoryDialog(); closeArtifactDialog(); };
+    Runnable closeDialogs = () -> { closeHistoryDialog(); closeArtifactDialog(); closeSourceDialog(); };
     if (SwingUtilities.isEventDispatchThread()) closeDialogs.run();
     else SwingUtilities.invokeLater(closeDialogs);
     store.removeRepositoryStateListener(repositoryListener);
@@ -1211,6 +1403,7 @@ public final class JaineChatPanel extends JPanel {
     chooseModel.setEnabled(!on);
     chooseProject.setEnabled(!on);
     browseArtifacts.setEnabled(!on);
+    browseSources.setEnabled(!on);
     browseHistory.setEnabled(!on);
     createProject.setEnabled(!on);
     abandonProject.setEnabled(!on && pendingCreation != null);
