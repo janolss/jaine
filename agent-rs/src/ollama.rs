@@ -4,7 +4,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::config::Config;
-use crate::provider::{LlmProvider, Message};
+use crate::provider::{LlmProvider, Message, ProviderErrorKind};
 
 #[derive(Debug, thiserror::Error)]
 pub enum OllamaError {
@@ -12,6 +12,20 @@ pub enum OllamaError {
     Http(#[from] reqwest::Error),
     #[error("{0}")]
     Response(String),
+    #[error("{0}")]
+    InvalidResponse(String),
+}
+
+impl OllamaError {
+    pub(crate) fn kind(&self) -> ProviderErrorKind {
+        match self {
+            Self::Http(error) if error.is_timeout() => ProviderErrorKind::Timeout,
+            Self::Http(error) if error.is_connect() => ProviderErrorKind::Unavailable,
+            Self::Http(error) if error.is_decode() => ProviderErrorKind::InvalidResponse,
+            Self::InvalidResponse(_) => ProviderErrorKind::InvalidResponse,
+            _ => ProviderErrorKind::Other,
+        }
+    }
 }
 
 pub struct OllamaClient {
@@ -69,7 +83,7 @@ impl OllamaClient {
         }
         let body: Models = self.models_response().await?.json().await?;
         if body.models.iter().any(|model| model.name.is_empty()) {
-            return Err(OllamaError::Response(
+            return Err(OllamaError::InvalidResponse(
                 "Ollama /api/tags returned an empty model name".into(),
             ));
         }
