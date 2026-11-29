@@ -59,6 +59,21 @@ Lokalt fil-repo (`isRemote=false`): jar kan ligga i `ext-local/` och kopieras in
 
 Pluginet hämtar aktivt repos namn och UUID från 2c8, och stoppar förfrågan om inget giltigt repo är öppet. Vid repo- eller workspacebyte startas en ny chattsession och både tidigare chatttext och oskickat utkast rensas ur panelen. Upptäcks ett repobyte mot en tidigare sessions repo först vid sändning avbryts sändningen och utkastet behöver skrivas på nytt. Upptäckt av workspacebyte och repobyte före första sessionen förutsätter motsvarande 2c8-event. Knappen **Ny session** inom samma kontext behåller däremot utkastet. Försenade svar från den gamla kontexten visas inte, men en redan skickad begäran kan slutföras och tidigare historik kan finnas kvar i agentens lagring. `jaine.properties` / system properties `jaine.agent.*` används för agentadress och token, inte för repoval. modelM8 måste vara ansluten till en server där samma repo finns; aktivt workspace innebär inte nödvändigtvis att osparade ändringar syns i modelM8.
 
+Med **Sessionshistorik** kan ett känt sessions-ID läsas separat och endast visas,
+inte återöppnas eller användas för fortsatta meddelanden. Dialogen föreslår
+aktuell sessions ID så att den kan sparas manuellt. Agenten måste stödja
+`/v1/session/repository-history` och verifierar repobindningen före utlämning;
+äldre agenter och äldre sessioner utan verifierad bindning avvisas. Försenade
+svar kastas vid repo-/workspacebyte eller ändrad agentkonfiguration; en redan
+öppen dialog kan behöva stängas manuellt. Historiken är en ögonblicksbild av
+högst 16 sparade turer med eventuellt avkortad text och kan förfalla. Samma
+adress och token bevisar inte samma agent eller lagring. Gemensam token ger
+ingen användarisolering och det äldre historik-API:et saknar repokontroll.
+Endast syntetiska tester är gjorda, inte verklig Modeling Tool-installation.
+Full återöppning, upptäckt av gamla sessioner och säker identifiering av
+agent/lagring behöver separat design; återöppna inte automatiskt utifrån ID.
+Uppföljning: [issue #40](https://github.com/janolss/jaine/issues/40).
+
 Efter första chattmeddelandet visar pluginet agentens faktiska sessionsmodell. Med **Välj modell** kan en tillgänglig Ollama-modell väljas för den aktuella sessionen; listan och valet hämtas via agentens autentiserade API, inte direkt från Ollama. Inget modellval görs automatiskt och ingen session skapas av modellväljaren. Vid inaktiv eller otillgänglig provider kan inget val göras. Vid avvisat val eller osäker utgång läses sessionen på nytt; om läsningen misslyckas visas modellen som okänd. Ny session, repo- eller workspacebyte återställer visningen. Modellvalet kräver en agent med `/v1/providers` och GET/POST `/v1/session/model`.
 
 Med **Välj projekt** listas lokala JAIne-projekt via agentens autentiserade `GET /v1/projects`, och en befintlig chattsession kan kopplas via GET/POST `/v1/session/project`. Väljaren skapar varken session eller projekt. En befintlig koppling kan inte bytas; starta i så fall en ny session. Efter varje försök återläses kopplingen även vid fel eller okänt POST-utfall; misslyckas återläsningen visas den som okänd. Repo- eller workspacebyte återställer sessionsvisningen; en redan skickad begäran kan ändå slutföras för den tidigare sessionen, men dess svar visas inte i den nya kontexten. Kopplingen ändrar inte chatten, projektpolicy, 2c8-repot eller modelM8 och ger ingen ytterligare behörhetsisolering. Projekten delas av klienter med samma agenttoken. Funktionen är testad mot en syntetisk lokal agent, inte i en verklig Modeling Tool-installation.

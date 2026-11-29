@@ -211,6 +211,18 @@ användartur medan chatten pågår eller efter ett fel. Historiken innehåller i
 verktygsmeddelanden. Alla klienter med den delade agenttoken kan läsa den; detta
 ger inte fleranvändarisolering.
 
+`GET /v1/session/repository-history?sessionId=<id>&repositoryId=<uuid>` är ett
+separat autentiserat läs-API för klienter som kräver repokontroll. Agenten
+normaliserar UUID och kontrollerar bindningen och kopierar turerna under samma
+sessionslås; `200` innehåller `sessionId`, kanoniskt `repositoryId` och `turns`.
+Okänt, förfallet, obundet/äldre eller felbundet sessions-ID ger samma `404` utan
+historik; ogiltig fråga ger `400`, lagringsfel `503`. Svaret har `no-store`,
+skapar ingen session och förlänger inte TTL. Gränserna och ögonblicksbildens
+begränsningar ovan gäller även här. Den äldre `/v1/session/history` behåller
+avsiktligt sitt kontrakt och gör **inte** denna repokontroll. Ingen av
+ändpunkterna ger användarisolering: en klient med delad token kan själv ange
+ett annat repo eller använda det äldre API:et.
+
 Varje chattsession binds atomärt till `context.repositoryId` vid första giltiga
 chattförfrågan, även om efterföljande provideranrop misslyckas. Fältet måste nu
 vara ett UUID, inte ett reponamn; olika UUID-format normaliseras. Ett annat repo

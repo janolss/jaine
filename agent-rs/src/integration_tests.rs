@@ -2674,6 +2674,101 @@ async fn read_selection(
 }
 
 #[tokio::test]
+async fn repository_history_requires_proven_binding_and_preserves_old_api() {
+    let state = Arc::new(Mutex::new(MockState::default()));
+    let (_mock, agent) = setup(state.clone(), 6).await;
+    let client = reqwest::Client::new();
+    let id = "verified-history & id";
+    let legacy = "verified-history-legacy";
+    let other = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    let endpoint = format!("{}/v1/session/repository-history", agent.url);
+    let url = |sid: &str, repo: &str| {
+        let mut url = reqwest::Url::parse(&endpoint).unwrap();
+        url.query_pairs_mut()
+            .append_pair("sessionId", sid)
+            .append_pair("repositoryId", repo);
+        url
+    };
+    let response = client.get(url(id, REPO_ID)).send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    for query in [
+        "",
+        "?sessionId=x&repositoryId=bad",
+        "?sessionId=x&repositoryId=bad&extra=x",
+    ] {
+        assert_eq!(
+            client
+                .get(format!("{endpoint}{query}"))
+                .bearer_auth("test-token")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    crate::sessions::append_session_turn(legacy, crate::sessions::TurnRole::User, "legacy private")
+        .unwrap();
+    let lease = crate::sessions::bind_chat(id, REPO_ID).unwrap();
+    for n in 0..18 {
+        let content = if n == 17 {
+            "x".repeat(6001)
+        } else {
+            format!("turn {n}")
+        };
+        crate::sessions::append_session_turn(id, crate::sessions::TurnRole::User, &content)
+            .unwrap();
+    }
+    drop(lease);
+    for (sid, repo) in [(id, other), (legacy, REPO_ID), ("missing-history", REPO_ID)] {
+        let response = client
+            .get(url(sid, repo))
+            .bearer_auth("test-token")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert!(!response.text().await.unwrap().contains("private"));
+    }
+    let response = client
+        .get(url(id, REPO_ID))
+        .bearer_auth("test-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["repositoryId"], REPO_ID);
+    assert_eq!(body["sessionId"], id);
+    assert_eq!(body["turns"].as_array().unwrap().len(), 16);
+    assert_eq!(body["turns"][0]["content"], "turn 2");
+    assert_eq!(
+        body["turns"][15]["content"],
+        format!("{}\n…[truncated]", "x".repeat(6000))
+    );
+    let mut old = reqwest::Url::parse(&format!("{}/v1/session/history", agent.url)).unwrap();
+    old.query_pairs_mut().append_pair("sessionId", legacy);
+    let body: Value = client
+        .get(old)
+        .bearer_auth("test-token")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        body,
+        json!({"sessionId": legacy, "turns": [{"role":"user","content":"legacy private"}]})
+    );
+    assert_eq!(state.lock().unwrap().tag_requests, 0);
+    crate::sessions::clear_session(id).unwrap();
+    crate::sessions::clear_session(legacy).unwrap();
+}
+
+#[tokio::test]
 async fn session_history_requires_auth_and_reads_only_existing_turns() {
     let state = Arc::new(Mutex::new(MockState::default()));
     let (_mock, agent) = setup(state.clone(), 6).await;

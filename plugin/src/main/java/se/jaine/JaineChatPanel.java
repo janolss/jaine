@@ -38,6 +38,7 @@ public final class JaineChatPanel extends JPanel {
   private final JButton chooseModel = new JButton("Välj modell");
   private final JButton chooseProject = new JButton("Välj projekt");
   private final JButton browseArtifacts = new JButton("Artefakter");
+  private final JButton browseHistory = new JButton("Sessionshistorik");
   private final JButton createProject = new JButton("Skapa projekt");
   private final JButton abandonProject = new JButton("Överge försök");
   private final AtomicBoolean busy = new AtomicBoolean(false);
@@ -58,6 +59,25 @@ public final class JaineChatPanel extends JPanel {
   private String sessionId;
   private AgentClient.ProjectCreation pendingCreation;
   private boolean pendingUncertain;
+  interface HistoryDialog {
+    String choose(JPanel panel, String current);
+    void show(JPanel panel, String text);
+  }
+  HistoryDialog historyDialog = new HistoryDialog() {
+    public String choose(JPanel panel, String current) {
+      return (String) JOptionPane.showInputDialog(panel,
+          "Ange sessions-ID. Historiken visas endast för aktuellt repo och återöppnar inte sessionen.\n"
+              + "Spara aktuellt ID om du vill läsa det senare:", "Sessionshistorik",
+          JOptionPane.PLAIN_MESSAGE, null, null, current);
+    }
+    public void show(JPanel panel, String text) {
+      JTextArea area = new JTextArea(text, 20, 60);
+      area.setEditable(false);
+      area.setCaretPosition(0);
+      JOptionPane.showMessageDialog(panel, new JScrollPane(area), "Sessionshistorik (endast läsning)",
+          JOptionPane.PLAIN_MESSAGE);
+    }
+  };
 
   public JaineChatPanel(MTStore store) {
     this(store, (panel, models, initial) -> JOptionPane.showInputDialog(panel,
@@ -193,6 +213,7 @@ public final class JaineChatPanel extends JPanel {
     buttons.add(chooseModel);
     buttons.add(chooseProject);
     buttons.add(browseArtifacts);
+    buttons.add(browseHistory);
     buttons.add(createProject);
     buttons.add(abandonProject);
     abandonProject.setEnabled(false);
@@ -208,6 +229,7 @@ public final class JaineChatPanel extends JPanel {
     chooseModel.addActionListener(e -> chooseModel());
     chooseProject.addActionListener(e -> chooseProject());
     browseArtifacts.addActionListener(e -> browseArtifacts());
+    browseHistory.addActionListener(e -> browseHistory());
     createProject.addActionListener(e -> createProject());
     abandonProject.addActionListener(e -> abandonProject());
     newSession.addActionListener(
@@ -420,6 +442,7 @@ public final class JaineChatPanel extends JPanel {
       appendSystem("En session med projektkoppling krävs för att läsa artefakter.");
       busy.set(false); return;
     }
+
     long version = projectGeneration.incrementAndGet();
     ArtifactContext context = new ArtifactContext(contextGeneration.get(), sid, repo.id(), version,
         AgentClient.AgentTarget.current(), null);
@@ -444,6 +467,57 @@ public final class JaineChatPanel extends JPanel {
           || !options.artifacts().contains(artifact)) { finishOperation(); return; }
       browseArtifactPage(selectedContext, artifact.name(), null, new java.util.HashSet<>());
     });
+  }
+
+  private boolean sameHistoryContext(long generation, RepositoryContext repo, AgentClient.AgentTarget target) {
+    RepositoryContext current = currentRepository();
+    return !disposed && generation == contextGeneration.get()
+        && generation == displayedContextGeneration && current != null
+        && repo.id().equalsIgnoreCase(current.id()) && target.isCurrent();
+  }
+
+  private void browseHistory() {
+    applyPendingContextChange();
+    if (!busy.compareAndSet(false, true)) return;
+    long generation = contextGeneration.get();
+    RepositoryContext repo = currentRepository();
+    AgentClient.AgentTarget target = AgentClient.AgentTarget.current();
+    if (repo == null || !sameHistoryContext(generation, repo, target)) {
+      appendSystem("Ett aktivt repo krävs för att läsa sessionshistorik.");
+      busy.set(false); return;
+    }
+    setBusyUi(true);
+    String sid = historyDialog.choose(this, sessionId);
+    if (!sameHistoryContext(generation, repo, target) || sid == null || sid.isBlank()) {
+      finishOperation(); return;
+    }
+    String repositoryId = UUID.fromString(repo.id()).toString();
+    CompletableFuture.supplyAsync(() -> {
+      try {
+        return client.repositoryHistory(target, sid, repositoryId);
+      } catch (Exception ex) {
+        throw new java.util.concurrent.CompletionException(ex);
+      }
+    }).whenComplete((turns, error) -> SwingUtilities.invokeLater(() -> {
+      if (disposed) return;
+      applyPendingContextChange();
+      if (!sameHistoryContext(generation, repo, target)) {
+        finishOperation(); return;
+      }
+      if (error != null) {
+        Throwable cause = error.getCause();
+        int code = cause instanceof AgentClient.ApiException api ? api.status() : 0;
+        appendSystem("Kunde inte läsa verifierad sessionshistorik" + apiStatus(code)
+            + ". Sessionen kan saknas, tillhöra ett annat repo eller kräva en nyare agent.");
+      } else {
+        StringBuilder text = new StringBuilder("Senaste sparade turer; text kan vara avkortad.\n\n");
+        for (AgentClient.HistoryTurn turn : turns)
+          text.append(turn.role().equals("user") ? "Du: " : "JAIne:\n")
+              .append(turn.content()).append("\n\n");
+        if (sameHistoryContext(generation, repo, target)) historyDialog.show(this, text.toString());
+      }
+      finishOperation();
+    }));
   }
 
   private void browseArtifactPage(ArtifactContext context, String name, String before, java.util.Set<String> seen) {
@@ -914,6 +988,7 @@ public final class JaineChatPanel extends JPanel {
     chooseModel.setEnabled(!on);
     chooseProject.setEnabled(!on);
     browseArtifacts.setEnabled(!on);
+    browseHistory.setEnabled(!on);
     createProject.setEnabled(!on);
     abandonProject.setEnabled(!on && pendingCreation != null);
     status.setText(on ? "agent: väntar…" : status.getText());

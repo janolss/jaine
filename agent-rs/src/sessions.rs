@@ -289,6 +289,22 @@ pub fn read_session_turns(id: &str) -> Result<Option<Vec<ChatTurn>>, String> {
         .filter(|rec| !expired(rec, Instant::now()))
         .map(|rec| rec.turns.clone()))
 }
+
+pub fn read_repository_turns(
+    id: &str,
+    repository_id: &str,
+) -> Result<Option<Vec<ChatTurn>>, String> {
+    let guard = sessions();
+    if guard.failed {
+        return Err("session storage unavailable; restart required".into());
+    }
+    Ok(guard
+        .map
+        .get(id)
+        .filter(|rec| !expired(rec, Instant::now()))
+        .filter(|rec| rec.repository_id.as_deref() == Some(repository_id))
+        .map(|rec| rec.turns.clone()))
+}
 pub fn get_model_selection(id: &str) -> Result<Option<ModelSelection>, String> {
     update(|s| s.map.get(id).and_then(|r| r.model_selection.clone()))
 }
@@ -438,6 +454,50 @@ pub fn clear_session(id: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repository_history_rejects_legacy_and_expired_without_touching() {
+        let repo = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+        let legacy_id = "history-unit-legacy";
+        let bound_id = "history-unit-bound";
+        let mut legacy_json = serde_json::to_value(SessionRecord::new()).unwrap();
+        legacy_json
+            .as_object_mut()
+            .unwrap()
+            .remove("repository_unbound");
+        legacy_json["turns"] = serde_json::json!([{"role":"User","content":"legacy private"}]);
+        let legacy: SessionRecord = serde_json::from_value(legacy_json).unwrap();
+        let mut bound = SessionRecord::new();
+        bound.repository_id = Some(repo.into());
+        bound.repository_unbound = false;
+        bound.turns.push(ChatTurn {
+            role: TurnRole::User,
+            content: "private".into(),
+        });
+        let timestamp = bound.updated_at;
+        {
+            let mut store = sessions();
+            store.map.insert(legacy_id.into(), legacy);
+            store.map.insert(bound_id.into(), bound);
+        }
+        assert_eq!(read_repository_turns(legacy_id, repo).unwrap(), None);
+        assert_eq!(
+            read_repository_turns(bound_id, repo)
+                .unwrap()
+                .unwrap()
+                .len(),
+            1
+        );
+        {
+            let mut store = sessions();
+            let bound = store.map.get_mut(bound_id).unwrap();
+            assert_eq!(bound.updated_at, timestamp);
+            bound.age_at_load = SESSION_TTL + Duration::from_secs(1);
+        }
+        assert_eq!(read_repository_turns(bound_id, repo).unwrap(), None);
+        clear_session(legacy_id).unwrap();
+        clear_session(bound_id).unwrap();
+    }
 
     #[test]
     fn repository_binding_is_atomic_and_pinned_until_all_chats_finish() {
