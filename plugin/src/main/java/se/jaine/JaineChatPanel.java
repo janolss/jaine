@@ -37,6 +37,7 @@ public final class JaineChatPanel extends JPanel {
   private final JButton newSession = new JButton("Ny session");
   private final JButton chooseModel = new JButton("Välj modell");
   private final JButton chooseProject = new JButton("Välj projekt");
+  private final JButton browseArtifacts = new JButton("Artefakter");
   private final JButton createProject = new JButton("Skapa projekt");
   private final JButton abandonProject = new JButton("Överge försök");
   private final AtomicBoolean busy = new AtomicBoolean(false);
@@ -44,6 +45,7 @@ public final class JaineChatPanel extends JPanel {
   private final ModelChooser modelChooser;
   private final ProjectChooser projectChooser;
   private final ProjectCreationDialog projectCreationDialog;
+  private final ArtifactDialog artifactDialog;
   private final java.util.function.Predicate<JPanel> abandonConfirmation;
   private final MTRepositoryStateListener repositoryListener;
   private volatile boolean repositoryClosing;
@@ -109,12 +111,36 @@ public final class JaineChatPanel extends JPanel {
 
   JaineChatPanel(MTStore store, ModelChooser modelChooser, ProjectChooser projectChooser,
       ProjectCreationDialog projectCreationDialog, java.util.function.Predicate<JPanel> abandonConfirmation) {
+    this(store, modelChooser, projectChooser, projectCreationDialog, abandonConfirmation, new ArtifactDialog() {
+      public Object choose(JPanel panel, String message, Object[] options) {
+        return JOptionPane.showInputDialog(panel, message, "Projektartefakter",
+            JOptionPane.PLAIN_MESSAGE, null, options, options[0]);
+      }
+      public void show(JPanel panel, AgentClient.Artifact artifact) {
+        JTextArea text = new JTextArea(artifact.text(), 20, 60);
+        text.setEditable(false);
+        text.setCaretPosition(0);
+        JOptionPane.showMessageDialog(panel, new JScrollPane(text),
+            artifact.name() + " — " + artifact.revision(), JOptionPane.PLAIN_MESSAGE);
+      }
+    });
+  }
+
+  interface ArtifactDialog {
+    Object choose(JPanel panel, String message, Object[] options);
+    void show(JPanel panel, AgentClient.Artifact artifact);
+  }
+
+  JaineChatPanel(MTStore store, ModelChooser modelChooser, ProjectChooser projectChooser,
+      ProjectCreationDialog projectCreationDialog, java.util.function.Predicate<JPanel> abandonConfirmation,
+      ArtifactDialog artifactDialog) {
     super(new BorderLayout(8, 8));
     this.store = java.util.Objects.requireNonNull(store, "MTStore saknas");
     this.modelChooser = java.util.Objects.requireNonNull(modelChooser);
     this.projectChooser = java.util.Objects.requireNonNull(projectChooser);
     this.projectCreationDialog = java.util.Objects.requireNonNull(projectCreationDialog);
     this.abandonConfirmation = java.util.Objects.requireNonNull(abandonConfirmation);
+    this.artifactDialog = java.util.Objects.requireNonNull(artifactDialog);
     repositoryListener = new MTRepositoryStateListener() {
       @Override
       public void repositoryOpened(MTRepositoryHeader repository, MTWorkspaceHeader workspace) {
@@ -165,6 +191,7 @@ public final class JaineChatPanel extends JPanel {
     buttons.add(newSession);
     buttons.add(chooseModel);
     buttons.add(chooseProject);
+    buttons.add(browseArtifacts);
     buttons.add(createProject);
     buttons.add(abandonProject);
     abandonProject.setEnabled(false);
@@ -179,6 +206,7 @@ public final class JaineChatPanel extends JPanel {
     input.addActionListener(e -> sendMessage());
     chooseModel.addActionListener(e -> chooseModel());
     chooseProject.addActionListener(e -> chooseProject());
+    browseArtifacts.addActionListener(e -> browseArtifacts());
     createProject.addActionListener(e -> createProject());
     abandonProject.addActionListener(e -> abandonProject());
     newSession.addActionListener(
@@ -216,6 +244,13 @@ public final class JaineChatPanel extends JPanel {
   private record ProjectRead(String id, boolean ok, int status) {}
   private record ProjectOptions(ProjectRead current, java.util.List<AgentClient.Project> projects, int status) {}
   private record ProjectUpdate(ProjectRead current, int postStatus, boolean postOk) {}
+  private record ArtifactContext(long generation, String sessionId, String repo, long projectVersion,
+      AgentClient.AgentTarget target, String projectId) {}
+  private record ArtifactOptions(String projectId, java.util.List<AgentClient.ArtifactSummary> artifacts) {}
+  private enum OlderPage {
+    INSTANCE;
+    @Override public String toString() { return "Visa äldre revisioner…"; }
+  }
   private enum CreationState { SUCCESS, NO_POST, REJECTED, UNKNOWN }
   private record CreationResult(CreationState state, AgentClient.Project project, String message) {}
 
@@ -341,6 +376,102 @@ public final class JaineChatPanel extends JPanel {
           if (!sameSession(generation, sid, repo) || projectGeneration.get() != version) return;
           showProject(error == null && read != null ? read : new ProjectRead(null, false, 0));
         }));
+  }
+
+  private boolean sameArtifactContext(ArtifactContext context) {
+    return sameSession(context.generation(), context.sessionId(), context.repo())
+        && projectGeneration.get() == context.projectVersion() && context.target().isCurrent();
+  }
+
+  private void verifyArtifactProject(ArtifactContext context) throws Exception {
+    if (!context.projectId().equals(client.artifactProject(context.target(), context.sessionId())))
+      throw new java.io.IOException("Projektkopplingen har ändrats");
+  }
+
+  private <T> void artifactOperation(ArtifactContext context, java.util.concurrent.Callable<T> operation,
+      java.util.function.Consumer<T> success) {
+    CompletableFuture.supplyAsync(() -> {
+      try { return operation.call(); }
+      catch (Exception ex) { throw new java.util.concurrent.CompletionException(ex); }
+    }).whenComplete((value, error) -> SwingUtilities.invokeLater(() -> {
+      if (disposed) return;
+      if (!sameArtifactContext(context)) { finishOperation(); return; }
+      if (error != null) {
+        Throwable cause = error.getCause();
+        int status = cause instanceof AgentClient.ApiException api ? api.status() : 0;
+        appendSystem("Kunde inte läsa projektartefakter" + apiStatus(status)
+            + ". Kontrollera koppling, agentversion och lagring.");
+        finishOperation(); return;
+      }
+      success.accept(value);
+    }));
+  }
+
+  private void browseArtifacts() {
+    if (!busy.compareAndSet(false, true)) return;
+    RepositoryContext repo = currentRepository();
+    String sid = sessionId;
+    if (sid == null || repo == null || !repo.id().equals(sessionRepositoryId)) {
+      appendSystem("En session med projektkoppling krävs för att läsa artefakter.");
+      busy.set(false); return;
+    }
+    long version = projectGeneration.incrementAndGet();
+    ArtifactContext context = new ArtifactContext(contextGeneration.get(), sid, repo.id(), version,
+        AgentClient.AgentTarget.current(), null);
+    setBusyUi(true);
+    artifactOperation(context, () -> {
+      String project = client.artifactProject(context.target(), sid);
+      return new ArtifactOptions(project, project == null ? java.util.List.of()
+          : client.artifacts(context.target(), project));
+    }, options -> {
+      if (options.projectId() == null) {
+        appendSystem("Sessionen har ingen projektkoppling."); finishOperation(); return;
+      }
+      if (options.artifacts().isEmpty()) {
+        appendSystem("Projektet har inga artefakter."); finishOperation(); return;
+      }
+      ArtifactContext selectedContext = new ArtifactContext(context.generation(), sid, repo.id(), version,
+          context.target(), options.projectId());
+      Object selected = artifactDialog.choose(this,
+          "Projekt " + options.projectId() + "\nVälj artefakt (endast läsning):",
+          options.artifacts().toArray());
+      if (!sameArtifactContext(selectedContext) || !(selected instanceof AgentClient.ArtifactSummary artifact)
+          || !options.artifacts().contains(artifact)) { finishOperation(); return; }
+      browseArtifactPage(selectedContext, artifact.name(), null, new java.util.HashSet<>());
+    });
+  }
+
+  private void browseArtifactPage(ArtifactContext context, String name, String before, java.util.Set<String> seen) {
+    if (seen.size() >= 5000) {
+      appendSystem("Visningsgränsen på 5 000 revisioner har nåtts."); finishOperation(); return;
+    }
+    artifactOperation(context, () -> {
+      verifyArtifactProject(context);
+      return client.artifactHistory(context.target(), context.projectId(), name, before);
+    }, page -> {
+      if (page.revisions().stream().anyMatch(seen::contains)) {
+        appendSystem("Agenten returnerade en ogiltig revisionshistorik."); finishOperation(); return;
+      }
+      seen.addAll(page.revisions());
+      java.util.List<Object> choices = new java.util.ArrayList<>(page.revisions());
+      if (page.nextCursor() != null) choices.add(OlderPage.INSTANCE);
+      Object selected = artifactDialog.choose(this, "Projekt " + context.projectId() + " / " + name
+          + "\nVälj revision (nyast först):", choices.toArray());
+      if (!sameArtifactContext(context) || selected == null) { finishOperation(); return; }
+      if (selected == OlderPage.INSTANCE && page.nextCursor() != null) {
+        browseArtifactPage(context, name, page.nextCursor(), seen); return;
+      }
+      if (!(selected instanceof String revision) || !page.revisions().contains(revision)) {
+        finishOperation(); return;
+      }
+      artifactOperation(context, () -> {
+        verifyArtifactProject(context);
+        return client.artifactRevision(context.target(), context.projectId(), name, revision);
+      }, artifact -> {
+        artifactDialog.show(this, artifact);
+        finishOperation();
+      });
+    });
   }
 
   private void chooseProject() {
@@ -744,6 +875,7 @@ public final class JaineChatPanel extends JPanel {
     newSession.setEnabled(!on);
     chooseModel.setEnabled(!on);
     chooseProject.setEnabled(!on);
+    browseArtifacts.setEnabled(!on);
     createProject.setEnabled(!on);
     abandonProject.setEnabled(!on && pendingCreation != null);
     status.setText(on ? "agent: väntar…" : status.getText());

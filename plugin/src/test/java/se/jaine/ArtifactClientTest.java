@@ -1,0 +1,119 @@
+package se.jaine;
+
+import com.sun.net.httpserver.HttpServer;
+import java.io.IOException;
+import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import org.junit.jupiter.api.Test;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+final class ArtifactClientTest {
+  private static final String PROJECT = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  private static final String REV = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+  private static final String TOKEN = "synthetic-secret";
+
+  private static void restore(String key, String old) {
+    if (old == null) System.clearProperty(key); else System.setProperty(key, old);
+  }
+
+  @Test void boundedAuthenticatedReadsValidateIdentityAndPagination() throws Exception {
+    AtomicReference<String> body = new AtomicReference<>("{}");
+    AtomicReference<String> uri = new AtomicReference<>();
+    AtomicInteger status = new AtomicInteger(200), requests = new AtomicInteger();
+    HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+    server.createContext("/", e -> {
+      try {
+        requests.incrementAndGet();
+        assertEquals("GET", e.getRequestMethod());
+        assertEquals("Bearer " + TOKEN, e.getRequestHeaders().getFirst("Authorization"));
+        assertEquals("no-store", e.getRequestHeaders().getFirst("Cache-Control"));
+        uri.set(e.getRequestURI().toString());
+        byte[] bytes = body.get().getBytes(StandardCharsets.UTF_8);
+        e.sendResponseHeaders(status.get(), bytes.length);
+        e.getResponseBody().write(bytes);
+        e.close();
+      } catch (IOException ignored) { e.close(); }
+    });
+    server.start();
+    String url = System.getProperty("jaine.agent.baseUrl"), token = System.getProperty("jaine.agent.token");
+    System.setProperty("jaine.agent.baseUrl", "http://127.0.0.1:" + server.getAddress().getPort());
+    System.setProperty("jaine.agent.token", TOKEN);
+    try {
+      AgentClient client = new AgentClient();
+      AgentClient.AgentTarget target = AgentClient.AgentTarget.current();
+      body.set("{\"sessionId\":\"s +/?\",\"projectId\":\"" + PROJECT + "\"}");
+      assertEquals(PROJECT, client.artifactProject(target, "s +/?"));
+      assertEquals("/v1/session/project?sessionId=s+%2B%2F%3F", uri.get());
+      body.set("{\"artifacts\":[{\"name\":\"STATE.md\",\"revision\":\"" + REV + "\"}]}");
+      assertEquals("STATE.md", client.artifacts(target, PROJECT).get(0).name());
+      assertEquals("/v1/projects/" + PROJECT + "/artifacts", uri.get());
+      body.set("{\"revisions\":[\"" + REV + "\"],\"next_cursor\":null}");
+      assertEquals(List.of(REV), client.artifactHistory(target, PROJECT, "STATE.md", null).revisions());
+      assertEquals("/v1/projects/" + PROJECT + "/artifacts/STATE.md/revisions?limit=50", uri.get());
+      body.set("{\"version\":1,\"project_id\":\"" + PROJECT + "\",\"name\":\"STATE.md\","
+          + "\"revision\":\"" + REV + "\",\"text\":\"Å\\ntext\"}");
+      assertEquals("Å\ntext", client.artifactRevision(target, PROJECT, "STATE.md", REV).text());
+      assertTrue(uri.get().endsWith("/revisions/" + REV));
+      int count = requests.get();
+      assertThrows(IllegalArgumentException.class, () -> client.artifactHistory(target, PROJECT, "../evil", null));
+      assertThrows(IllegalArgumentException.class, () -> client.artifactRevision(target, PROJECT, "ok", "x/y"));
+      assertThrows(IllegalArgumentException.class, () -> client.artifacts(target, PROJECT.toUpperCase()));
+      assertEquals(count, requests.get());
+
+      for (String invalid : List.of(
+          "{\"artifacts\":[{\"name\":\"x/y\",\"revision\":\"" + REV + "\"}]}",
+          "{\"artifacts\":[{\"name\":\"a\",\"revision\":\"" + REV + "\"},{\"name\":\"a\",\"revision\":\"" + REV + "\"}]}",
+          "{\"artifacts\":[]} {\"secret\":\"" + TOKEN + "\"}",
+          "{\"artifacts\":[],\"artifacts\":[]}")) {
+        body.set(invalid);
+        IOException error = assertThrows(IOException.class, () -> client.artifacts(target, PROJECT));
+        assertFalse(error.toString().contains(TOKEN));
+      }
+      for (String invalid : List.of(
+          "{\"revisions\":[\"" + REV + "\",\"" + REV + "\"],\"next_cursor\":null}",
+          "{\"revisions\":[\"" + REV + "\"],\"next_cursor\":\"" + REV + "\"}",
+          "{\"revisions\":[],\"next_cursor\":null}", "{\"revisions\":[\"" + REV + "\"]}")) {
+        body.set(invalid);
+        assertThrows(IOException.class, () -> client.artifactHistory(target, PROJECT, "a", null));
+      }
+      List<String> revisions = new ArrayList<>();
+      for (int i = 0; i < 50; i++) revisions.add(String.format("00000000-0000-4000-8000-%012d", i));
+      body.set("{\"revisions\":[\"" + String.join("\",\"", revisions) + "\"],\"next_cursor\":\""
+          + revisions.get(49) + "\"}");
+      assertEquals(revisions.get(49), client.artifactHistory(target, PROJECT, "a", null).nextCursor());
+      body.set("{\"revisions\":[\"" + REV + "\"],\"next_cursor\":null}");
+      client.artifactHistory(target, PROJECT, "a", revisions.get(49));
+      assertTrue(uri.get().endsWith("&before=" + revisions.get(49)));
+      body.set("{\"version\":1,\"project_id\":\"" + PROJECT + "\",\"name\":\"wrong\","
+          + "\"revision\":\"" + REV + "\",\"text\":\"x\"}");
+      assertThrows(IOException.class, () -> client.artifactRevision(target, PROJECT, "a", REV));
+      body.set("{\"version\":1,\"project_id\":\"" + PROJECT + "\",\"name\":\"a\","
+          + "\"revision\":\"" + REV + "\",\"text\":\"" + "å".repeat(2049) + "\"}");
+      assertThrows(IOException.class, () -> client.artifactRevision(target, PROJECT, "a", REV));
+      body.set("{\"artifacts\":[],\"padding\":\"" + "x".repeat(132000) + "\"}");
+      assertThrows(IOException.class, () -> client.artifacts(target, PROJECT));
+      String entry = "{\"name\":\"a\",\"revision\":\"" + REV + "\"}";
+      body.set("{\"artifacts\":[" + String.join(",", java.util.Collections.nCopies(513, entry)) + "]}");
+      assertThrows(IOException.class, () -> client.artifacts(target, PROJECT));
+      body.set(TOKEN);
+      for (int code : new int[]{302, 401, 404, 503}) {
+        status.set(code);
+        AgentClient.ApiException error = assertThrows(AgentClient.ApiException.class,
+            () -> client.artifacts(target, PROJECT));
+        assertEquals(code, error.status()); assertFalse(error.toString().contains(TOKEN));
+      }
+      System.setProperty("jaine.agent.token", "changed");
+      count = requests.get();
+      assertThrows(IOException.class, () -> client.artifacts(target, PROJECT));
+      assertEquals(count, requests.get());
+    } finally {
+      server.stop(0);
+      restore("jaine.agent.baseUrl", url); restore("jaine.agent.token", token);
+    }
+  }
+}
