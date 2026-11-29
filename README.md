@@ -64,8 +64,11 @@ inte återöppnas eller användas för fortsatta meddelanden. Dialogen föreslå
 aktuell sessions ID så att den kan sparas manuellt. Agenten måste stödja
 `/v1/session/repository-history` och verifierar repobindningen före utlämning;
 äldre agenter och äldre sessioner utan verifierad bindning avvisas. Försenade
-svar kastas vid repo-/workspacebyte eller ändrad agentkonfiguration; en redan
-öppen dialog kan behöva stängas manuellt. Historiken är en ögonblicksbild av
+svar kastas vid repo-/workspacebyte eller ändrad agentkonfiguration. En öppen
+historikdialog stängs och dess innehåll rensas vid kontextbyte eller när panelen
+stängs. Agentadress, token och tysta repobyten kontrolleras även var 100:e ms
+medan dialogen är öppen; ändringar som återställs mellan kontrollerna kan inte
+upptäckas eftersom system properties saknar ändringshändelser. Historiken är en ögonblicksbild av
 högst 16 sparade turer med eventuellt avkortad text och kan förfalla. Samma
 adress och token bevisar inte samma agent eller lagring. Gemensam token ger
 ingen användarisolering och det äldre historik-API:et saknar repokontroll.

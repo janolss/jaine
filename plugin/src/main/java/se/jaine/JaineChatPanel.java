@@ -9,6 +9,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import javax.swing.BorderFactory;
 import javax.swing.JButton;
+import javax.swing.JDialog;
 import javax.swing.JLabel;
 import javax.swing.JOptionPane;
 import javax.swing.JPanel;
@@ -16,6 +17,7 @@ import javax.swing.JScrollPane;
 import javax.swing.JTextArea;
 import javax.swing.JTextField;
 import javax.swing.SwingUtilities;
+import javax.swing.Timer;
 import javax.swing.border.EmptyBorder;
 import se.conciliate.extensions.store.MTRepository;
 import se.conciliate.extensions.store.MTRepositoryHeader;
@@ -54,7 +56,7 @@ public final class JaineChatPanel extends JPanel {
   private final AtomicLong modelGeneration = new AtomicLong();
   private final AtomicLong projectGeneration = new AtomicLong();
   private long displayedContextGeneration;
-  private boolean disposed;
+  private volatile boolean disposed;
   private String sessionRepositoryId;
   private String sessionId;
   private AgentClient.ProjectCreation pendingCreation;
@@ -62,8 +64,11 @@ public final class JaineChatPanel extends JPanel {
   interface HistoryDialog {
     String choose(JPanel panel, String current);
     void show(JPanel panel, String text);
+    void close();
   }
   HistoryDialog historyDialog = new HistoryDialog() {
+    private JDialog dialog;
+    private JTextArea area;
     public String choose(JPanel panel, String current) {
       return (String) JOptionPane.showInputDialog(panel,
           "Ange sessions-ID. Historiken visas endast för aktuellt repo och återöppnar inte sessionen.\n"
@@ -71,13 +76,23 @@ public final class JaineChatPanel extends JPanel {
           JOptionPane.PLAIN_MESSAGE, null, null, current);
     }
     public void show(JPanel panel, String text) {
-      JTextArea area = new JTextArea(text, 20, 60);
+      area = new JTextArea(text, 20, 60);
       area.setEditable(false);
       area.setCaretPosition(0);
-      JOptionPane.showMessageDialog(panel, new JScrollPane(area), "Sessionshistorik (endast läsning)",
-          JOptionPane.PLAIN_MESSAGE);
+      JOptionPane pane = new JOptionPane(new JScrollPane(area), JOptionPane.PLAIN_MESSAGE);
+      dialog = pane.createDialog(panel, "Sessionshistorik (endast läsning)");
+      try {
+        dialog.setVisible(true);
+      } finally {
+        close();
+      }
+    }
+    public void close() {
+      if (area != null) { area.setText(""); area = null; }
+      if (dialog != null) { dialog.dispose(); dialog = null; }
     }
   };
+  private boolean historyDialogOpen;
 
   public JaineChatPanel(MTStore store) {
     this(store, (panel, models, initial) -> JOptionPane.showInputDialog(panel,
@@ -470,8 +485,9 @@ public final class JaineChatPanel extends JPanel {
   }
 
   private boolean sameHistoryContext(long generation, RepositoryContext repo, AgentClient.AgentTarget target) {
+    if (disposed) return false;
     RepositoryContext current = currentRepository();
-    return !disposed && generation == contextGeneration.get()
+    return generation == contextGeneration.get()
         && generation == displayedContextGeneration && current != null
         && repo.id().equalsIgnoreCase(current.id()) && target.isCurrent();
   }
@@ -514,10 +530,32 @@ public final class JaineChatPanel extends JPanel {
         for (AgentClient.HistoryTurn turn : turns)
           text.append(turn.role().equals("user") ? "Du: " : "JAIne:\n")
               .append(turn.content()).append("\n\n");
-        if (sameHistoryContext(generation, repo, target)) historyDialog.show(this, text.toString());
+        if (sameHistoryContext(generation, repo, target))
+          showHistory(generation, repo, target, text.toString());
       }
       finishOperation();
     }));
+  }
+
+  private void showHistory(long generation, RepositoryContext repo, AgentClient.AgentTarget target, String text) {
+    historyDialogOpen = true;
+    Timer guard = new Timer(100, e -> {
+      if (!sameHistoryContext(generation, repo, target)) closeHistoryDialog();
+    });
+    guard.start();
+    try {
+      if (sameHistoryContext(generation, repo, target)) historyDialog.show(this, text);
+    } finally {
+      guard.stop();
+      closeHistoryDialog();
+    }
+  }
+
+  private void closeHistoryDialog() {
+    if (historyDialogOpen) {
+      historyDialogOpen = false;
+      historyDialog.close();
+    }
   }
 
   private void browseArtifactPage(ArtifactContext context, String name, String before, java.util.Set<String> seen) {
@@ -849,6 +887,7 @@ public final class JaineChatPanel extends JPanel {
   }
 
   private void resetContext() {
+    closeHistoryDialog();
     sessionId = null;
     sessionRepositoryId = null;
     modelLabel.setText("Modell: ingen session");
@@ -861,6 +900,8 @@ public final class JaineChatPanel extends JPanel {
 
   public void dispose() {
     disposed = true;
+    if (SwingUtilities.isEventDispatchThread()) closeHistoryDialog();
+    else SwingUtilities.invokeLater(this::closeHistoryDialog);
     store.removeRepositoryStateListener(repositoryListener);
   }
 

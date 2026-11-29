@@ -1,6 +1,8 @@
 package se.jaine;
 
 import com.sun.net.httpserver.HttpServer;
+import java.awt.SecondaryLoop;
+import java.awt.Toolkit;
 import java.lang.reflect.Field;
 import java.lang.reflect.Proxy;
 import java.net.InetSocketAddress;
@@ -123,6 +125,7 @@ final class SessionHistoryTest {
         panel.get().historyDialog = new JaineChatPanel.HistoryDialog() {
           public String choose(JPanel p, String current) { return "s & 1"; }
           public void show(JPanel p, String text) { shown.set(text); displays.incrementAndGet(); }
+          public void close() {}
         };
       });
       click(panel.get()); ready(panel.get());
@@ -155,6 +158,102 @@ final class SessionHistoryTest {
       if (release.get() != null) release.get().countDown();
       if (panel.get() != null) SwingUtilities.invokeAndWait(panel.get()::dispose);
       server.stop(0); executor.shutdownNow();
+      restore("jaine.agent.baseUrl", oldUrl); restore("jaine.agent.token", oldToken);
+    }
+  }
+
+  private static final class OpenHistoryDialog implements JaineChatPanel.HistoryDialog {
+    final CountDownLatch opened = new CountDownLatch(1);
+    final CountDownLatch closed = new CountDownLatch(1);
+    final AtomicReference<String> visible = new AtomicReference<>();
+    private SecondaryLoop loop;
+    public String choose(JPanel panel, String current) { return "session"; }
+    public void show(JPanel panel, String text) {
+      assertTrue(SwingUtilities.isEventDispatchThread());
+      loop = Toolkit.getDefaultToolkit().getSystemEventQueue().createSecondaryLoop();
+      visible.set(text);
+      opened.countDown();
+      assertTrue(loop.enter());
+    }
+    public void close() {
+      assertTrue(SwingUtilities.isEventDispatchThread());
+      visible.set(null);
+      if (loop != null) loop.exit();
+      closed.countDown();
+    }
+  }
+
+  private static OpenHistoryDialog openHistory(JaineChatPanel panel) throws Exception {
+    OpenHistoryDialog dialog = new OpenHistoryDialog();
+    SwingUtilities.invokeAndWait(() -> panel.historyDialog = dialog);
+    click(panel);
+    assertTrue(dialog.opened.await(5, TimeUnit.SECONDS));
+    assertTrue(dialog.visible.get().contains("synthetic private"));
+    return dialog;
+  }
+
+  private static void assertClosed(OpenHistoryDialog dialog) throws Exception {
+    assertTrue(dialog.closed.await(5, TimeUnit.SECONDS));
+    assertNull(dialog.visible.get());
+  }
+
+  @Test void openHistoryClosesWhenContextOrAgentChangesOrPanelIsDisposed() throws Exception {
+    AtomicReference<MTRepository> active = new AtomicReference<>(repo(A));
+    AtomicReference<MTRepositoryStateListener> listener = new AtomicReference<>();
+    MTStore store = (MTStore) Proxy.newProxyInstance(MTStore.class.getClassLoader(),
+        new Class<?>[] {MTStore.class}, (p, m, a) -> switch (m.getName()) {
+          case "getCurrentRepository" -> active.get();
+          case "addRepositoryStateListener" -> { listener.set((MTRepositoryStateListener) a[0]); yield null; }
+          case "removeRepositoryStateListener" -> { listener.set(null); yield null; }
+          default -> throw new UnsupportedOperationException(m.getName());
+        });
+    HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+    server.createContext("/", e -> {
+      String body = e.getRequestURI().getPath().equals("/health") ? "{}"
+          : "{\"sessionId\":\"session\",\"repositoryId\":\"" + A
+              + "\",\"turns\":[{\"role\":\"user\",\"content\":\"synthetic private\"}]}";
+      byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
+      e.sendResponseHeaders(200, bytes.length); e.getResponseBody().write(bytes); e.close();
+    });
+    server.start();
+    String oldUrl = System.getProperty("jaine.agent.baseUrl"), oldToken = System.getProperty("jaine.agent.token");
+    String url = "http://127.0.0.1:" + server.getAddress().getPort();
+    System.setProperty("jaine.agent.baseUrl", url);
+    System.setProperty("jaine.agent.token", "synthetic-token");
+    AtomicReference<JaineChatPanel> panel = new AtomicReference<>();
+    try {
+      SwingUtilities.invokeAndWait(() -> panel.set(new JaineChatPanel(store, (p, m, i) -> null)));
+      OpenHistoryDialog dialog = openHistory(panel.get());
+      active.set(repo(B));
+      listener.get().repositoryOpened(active.get(), null);
+      assertClosed(dialog); ready(panel.get());
+      active.set(repo(A)); listener.get().repositoryOpened(active.get(), null);
+
+      dialog = openHistory(panel.get());
+      listener.get().workspaceOpened(null);
+      assertClosed(dialog); ready(panel.get());
+
+      dialog = openHistory(panel.get());
+      active.set(repo(B)); // A missing event must not leave the old content on screen.
+      assertClosed(dialog); ready(panel.get());
+      active.set(repo(A));
+
+      dialog = openHistory(panel.get());
+      System.setProperty("jaine.agent.token", "other-token");
+      assertClosed(dialog); ready(panel.get());
+      System.setProperty("jaine.agent.token", "synthetic-token");
+
+      dialog = openHistory(panel.get());
+      System.setProperty("jaine.agent.baseUrl", "http://127.0.0.1:1");
+      assertClosed(dialog); ready(panel.get());
+      System.setProperty("jaine.agent.baseUrl", url);
+
+      dialog = openHistory(panel.get());
+      panel.get().dispose();
+      assertClosed(dialog);
+    } finally {
+      if (panel.get() != null) SwingUtilities.invokeAndWait(panel.get()::dispose);
+      server.stop(0);
       restore("jaine.agent.baseUrl", oldUrl); restore("jaine.agent.token", oldToken);
     }
   }
