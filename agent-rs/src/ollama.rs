@@ -4,14 +4,14 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::config::Config;
-use crate::provider::{LlmProvider, Message, ProviderErrorKind};
+use crate::provider::{LlmProvider, Message, ProviderError, ProviderErrorKind};
 
 #[derive(Debug, thiserror::Error)]
 pub enum OllamaError {
     #[error("Ollama HTTP-fel: {}", http_error_description(.0))]
     Http(reqwest::Error),
-    #[error("{0}")]
-    Response(String),
+    #[error("Ollama {endpoint} HTTP {status}")]
+    Response { endpoint: &'static str, status: u16 },
     #[error("{0}")]
     InvalidResponse(String),
 }
@@ -34,13 +34,19 @@ impl From<reqwest::Error> for OllamaError {
     }
 }
 
-impl OllamaError {
-    pub(crate) fn kind(&self) -> ProviderErrorKind {
+impl ProviderError for OllamaError {
+    fn kind(&self) -> ProviderErrorKind {
         match self {
             Self::Http(error) if error.is_timeout() => ProviderErrorKind::Timeout,
             Self::Http(error) if error.is_connect() => ProviderErrorKind::Unavailable,
             Self::Http(error) if error.is_decode() => ProviderErrorKind::InvalidResponse,
             Self::InvalidResponse(_) => ProviderErrorKind::InvalidResponse,
+            Self::Response { status: 401, .. } => ProviderErrorKind::Authentication,
+            Self::Response { status: 403, .. } => ProviderErrorKind::PermissionDenied,
+            Self::Response { status: 429, .. } => ProviderErrorKind::RateLimited,
+            Self::Response {
+                status: 502..=504, ..
+            } => ProviderErrorKind::ServiceUnavailable,
             _ => ProviderErrorKind::Other,
         }
     }
@@ -82,10 +88,10 @@ impl OllamaClient {
             .send()
             .await?;
         if !response.status().is_success() {
-            return Err(OllamaError::Response(format!(
-                "Ollama /api/tags HTTP {}",
-                response.status().as_u16()
-            )));
+            return Err(OllamaError::Response {
+                endpoint: "/api/tags",
+                status: response.status().as_u16(),
+            });
         }
         Ok(response)
     }
@@ -148,10 +154,10 @@ impl LlmProvider for OllamaClient {
             .await?;
         let status = response.status();
         if !status.is_success() {
-            return Err(OllamaError::Response(format!(
-                "Ollama /api/chat HTTP {}",
-                status.as_u16()
-            )));
+            return Err(OllamaError::Response {
+                endpoint: "/api/chat",
+                status: status.as_u16(),
+            });
         }
         Ok(response.json::<ChatResponse>().await?.message)
     }
