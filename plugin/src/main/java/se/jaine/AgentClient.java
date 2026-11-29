@@ -46,6 +46,9 @@ public final class AgentClient {
   public record Artifact(String projectId, String name, String revision, String text) {
     @Override public String toString() { return "Artifact[redacted]"; }
   }
+  public record HistoryTurn(String role, String content) {
+    @Override public String toString() { return "HistoryTurn[redacted]"; }
+  }
   record AgentTarget(String baseUrl, String token) {
     @Override public String toString() { return "AgentTarget[redacted]"; }
     static AgentTarget current() { return new AgentTarget(JaineConfig.agentBaseUrl(), JaineConfig.agentToken()); }
@@ -185,14 +188,17 @@ public final class AgentClient {
   private static final class LimitedBody implements HttpResponse.BodySubscriber<byte[]> {
     private final CompletableFuture<byte[]> result = new CompletableFuture<>();
     private final ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+    private final int limit;
+    private final IOException tooLarge;
     private Flow.Subscription subscription;
+    LimitedBody(int limit, IOException tooLarge) { this.limit = limit; this.tooLarge = tooLarge; }
     public CompletionStage<byte[]> getBody() { return result; }
     public void onSubscribe(Flow.Subscription value) { subscription = value; value.request(1); }
     public void onNext(List<ByteBuffer> buffers) {
       for (ByteBuffer buffer : buffers) {
-        if (buffer.remaining() > MAX_ARTIFACT_RESPONSE - bytes.size()) {
+        if (buffer.remaining() > limit - bytes.size()) {
           subscription.cancel();
-          result.completeExceptionally(new ArtifactResponseTooLargeException());
+          result.completeExceptionally(tooLarge);
           return;
         }
         byte[] chunk = new byte[buffer.remaining()];
@@ -212,7 +218,9 @@ public final class AgentClient {
         .header("Cache-Control", "no-store").GET().build();
     HttpResponse<byte[]> response;
     try {
-      response = http.send(request, info -> info.statusCode() == 200 ? new LimitedBody() : new StatusOnlyBody());
+      response = http.send(request, info -> info.statusCode() == 200
+          ? new LimitedBody(MAX_ARTIFACT_RESPONSE, new ArtifactResponseTooLargeException())
+          : new StatusOnlyBody());
     } catch (IOException ex) {
       for (Throwable cause = ex; cause != null; cause = cause.getCause()) {
         if (cause instanceof ArtifactResponseTooLargeException) throw new ArtifactResponseTooLargeException();
@@ -229,6 +237,43 @@ public final class AgentClient {
       // Do not expose untrusted response bodies.
     }
     throw new InvalidArtifactResponseException();
+  }
+
+  List<HistoryTurn> repositoryHistory(AgentTarget target, String sessionId, String repositoryId)
+      throws IOException, InterruptedException {
+    if (sessionId == null || sessionId.isBlank() || sessionId.length() > 256 || !canonicalUuid(repositoryId))
+      throw new IllegalArgumentException("Ogiltig session eller repo");
+    if (!target.isCurrent()) throw new IOException("Agentens konfiguration har ändrats");
+    HttpRequest request = HttpRequest.newBuilder(URI.create(target.baseUrl()
+        + "/v1/session/repository-history?sessionId=" + URLEncoder.encode(sessionId, StandardCharsets.UTF_8)
+        + "&repositoryId=" + repositoryId))
+        .timeout(Duration.ofSeconds(20)).header("Authorization", "Bearer " + target.token())
+        .header("Cache-Control", "no-store").GET().build();
+    HttpResponse<byte[]> response = http.send(request, info -> new LimitedBody(1024 * 1024,
+        new IOException("Agentsvaret är för stort")));
+    if (response.statusCode() != 200) throw new ApiException(response.statusCode());
+    try {
+      String json = StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(response.body())).toString();
+      Object value = JSON.readValue(json, Object.class);
+      if (!(value instanceof Map<?, ?> map) || !sessionId.equals(map.get("sessionId"))
+          || !repositoryId.equals(map.get("repositoryId"))
+          || !(map.get("turns") instanceof List<?> turns) || turns.size() > 16)
+        throw new IOException("Ogiltig sessionshistorik");
+      List<HistoryTurn> result = new ArrayList<>();
+      for (Object turn : turns) {
+        if (!(turn instanceof Map<?, ?> entry) || !(entry.get("role") instanceof String role)
+            || !(role.equals("user") || role.equals("assistant"))
+            || !(entry.get("content") instanceof String content))
+          throw new IOException("Ogiltig sessionshistorik");
+        String base = content.endsWith("\n…[truncated]")
+            ? content.substring(0, content.length() - "\n…[truncated]".length()) : content;
+        if (base.length() > 6000) throw new IOException("Ogiltig sessionshistorik");
+        result.add(new HistoryTurn(role, content));
+      }
+      return List.copyOf(result);
+    } catch (IOException ignored) {
+      throw new IOException("Ogiltig sessionshistorik");
+    }
   }
 
   String artifactProject(AgentTarget target, String sessionId) throws IOException, InterruptedException {
