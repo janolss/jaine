@@ -92,16 +92,22 @@ fn inspect_config_file(report: &Report, executable: &Path) {
 fn copilot_setting_hint(name: &str) -> Option<&'static str> {
     match name {
         "JAINE_COPILOT_CHAT" => Some("use true or false to enable or disable Copilot chat"),
-        "JAINE_COPILOT_CLI" => Some("use an absolute path to the trusted, verified macOS ARM64 Copilot CLI 1.0.117; check file and directory permissions"),
-        "JAINE_COPILOT_STATE" => Some("use an absolute path to an existing private directory with trusted, non-symlink parents"),
+        "JAINE_COPILOT_CLI" => Some(
+            "use an absolute path to the trusted, verified macOS ARM64 Copilot CLI 1.0.117; check file and directory permissions",
+        ),
+        "JAINE_COPILOT_STATE" => Some(
+            "use an absolute path to an existing private directory with trusted, non-symlink parents",
+        ),
         "JAINE_COPILOT_MODEL" => Some("set a valid non-empty Copilot model name"),
-        "JAINE_COPILOT_TOKEN" => Some("omit the server token for per-session PAT, or set a non-empty server token"),
+        "JAINE_COPILOT_TOKEN" => {
+            Some("omit the server token for per-session PAT, or set a non-empty server token")
+        }
         "JAINE_COPILOT_TIMEOUT_MS" => Some("set a timeout between 1000 and 300000 ms"),
         _ => None,
     }
 }
 
-pub async fn run(check_ollama: bool) -> bool {
+pub async fn run(check_ollama: bool, check_modelm8: bool) -> bool {
     let mut report = Report { ok: true };
     let executable = match std::env::current_exe() {
         Ok(path) => path,
@@ -124,7 +130,9 @@ pub async fn run(check_ollama: bool) -> bool {
                     println!("FAIL invalid or missing agent setting: {name}");
                     if let Some(hint) = copilot_setting_hint(&name) {
                         println!("INFO Copilot: {hint}");
-                        println!("INFO Copilot checks stop at the first configuration error; authentication and model access were not tested");
+                        println!(
+                            "INFO Copilot checks stop at the first configuration error; authentication and model access were not tested"
+                        );
                     }
                 }
                 crate::config::ConfigError::Dotenv { .. } => {
@@ -146,7 +154,9 @@ pub async fn run(check_ollama: bool) -> bool {
     };
 
     if config.copilot.is_some() {
-        println!("OK Copilot local configuration accepted, including CLI trust and state directory checks");
+        println!(
+            "OK Copilot local configuration accepted, including CLI trust and state directory checks"
+        );
         println!("INFO Copilot authentication, model access and CLI execution were not tested");
     } else {
         println!("INFO Copilot chat disabled; Copilot prerequisites not checked");
@@ -244,7 +254,46 @@ pub async fn run(check_ollama: bool) -> bool {
             }
         }
     }
-    if !check_ollama {
+    if check_modelm8 {
+        println!(
+            "INFO modelM8 declarations are not proof of identity, behavior or backend authentication; 2c8 backend check remains unavailable"
+        );
+        if config.modelm8_command.is_some() {
+            println!(
+                "INFO the check uses a separate trusted launcher with placeholder backend settings; it is not the agent's process and may perform its own actions"
+            );
+        } else {
+            println!(
+                "INFO HTTP requests may reach different instances; this result is not bound to later requests"
+            );
+        }
+        if !report.ok {
+            println!("INFO modelM8 check skipped due to local configuration failure");
+        } else {
+            match crate::doctor_modelm8::check(&config).await {
+                Ok(version) => println!(
+                    "OK modelM8 reported version {version} and a valid schema-1 diagnostic declaration"
+                ),
+                Err(error) => {
+                    use crate::doctor_modelm8::Error;
+                    let message = match error {
+                        Error::Timeout => "modelM8 declaration check timed out or has zero timeout",
+                        Error::Start => "modelM8 diagnostic transport or launcher could not start",
+                        Error::Initialize => "modelM8 MCP initialization failed",
+                        Error::Unsupported => {
+                            "modelM8 diagnostic resource is unavailable; older versions may not support it"
+                        }
+                        Error::Read => "modelM8 diagnostic resource request failed",
+                        Error::Invalid => {
+                            "modelM8 diagnostic declaration or server information is invalid or unsupported"
+                        }
+                        Error::Cleanup => "modelM8 diagnostic cleanup failed",
+                    };
+                    report.check(false, "", message);
+                }
+            }
+        }
+    } else if !check_ollama {
         println!("INFO offline checks only; no service, authentication or runtime was tested");
     } else if !config.use_llm {
         println!("INFO USE_LLM=false; Ollama connectivity check skipped");
