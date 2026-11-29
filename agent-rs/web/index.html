@@ -32,6 +32,12 @@
       <p id="copilot-status" role="status">Copilot-konfigurationen har inte kontrollerats.</p>
       <label for="copilot-model">Copilot-modell för ny session</label>
       <input id="copilot-model" type="text" maxlength="512" autocomplete="off" spellcheck="false">
+      <label for="copilot-mode">Copilot-läge för ny session</label>
+      <select id="copilot-mode">
+        <option value="copilot-chat-only">Endast text (standard)</option>
+        <option value="copilot-2c8-grounded">Experimentellt 2c8, JAIne-styrt och källgrundat</option>
+      </select>
+      <p>2c8-läget kräver serverns separata opt-in. Frågan skickas till GitHub; JAIne hämtar och visar 2c8-underlag lokalt. Det är inte verifierad Copilot-autentisering.</p>
       <label for="copilot-auth">Autentisering för ny session</label>
       <select id="copilot-auth">
         <option value="server">Serverns token</option>

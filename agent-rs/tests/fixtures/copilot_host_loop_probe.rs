@@ -94,6 +94,7 @@ async fn synthetic_sdk_text_plan_uses_existing_host_tool_gate() {
     let copilot = fixture();
     let mut config = super::api_state(copilot.clone()).config.clone();
     config.modelm8_url = format!("http://{address}/mcp");
+    config.mcp_timeout_ms = 5000;
     config.modelm8_process = None;
     config.ollama_model = "synthetic-model".into();
     config.max_tool_rounds = 2;
@@ -153,5 +154,95 @@ async fn synthetic_sdk_text_plan_uses_existing_host_tool_gate() {
         sessions::clear_session(&id).unwrap();
     }
     server.abort();
+    std::fs::remove_dir_all(copilot.state).unwrap();
+}
+
+#[tokio::test]
+async fn experimental_grounded_web_flow_uses_modelm8_and_fails_closed() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let app = Router::new()
+        .route("/mcp", post(mcp))
+        .with_state(calls.clone());
+    let mcp_server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let mut copilot = fixture();
+    let mut config = super::api_state(copilot.clone()).config.clone();
+    config.modelm8_url = format!("http://{address}/mcp");
+    config.mcp_timeout_ms = 5000;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let app = crate::router(config.clone());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let repo = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    let create = json!({"repositoryId": repo, "model": "synthetic-model",
+        "authMode": "server", "provider": "copilot-2c8-grounded"});
+    let response = client
+        .post(format!("{base}/v1/copilot/sessions"))
+        .bearer_auth("agent-secret")
+        .json(&create)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+    server.abort();
+
+    copilot.grounded_2c8 = true;
+    config.copilot = Some(copilot.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let app = crate::router(config);
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let response = client
+        .post(format!("{base}/v1/copilot/sessions"))
+        .bearer_auth("agent-secret")
+        .json(&create)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let session: Value = response.json().await.unwrap();
+    assert_eq!(session["provider"], "copilot-2c8-grounded");
+    let id = session["sessionId"].as_str().unwrap();
+    let send = |message: &str, provider: &str| {
+        json!({"sessionId": id, "message": message,
+        "expectedProvider": provider, "context": {"repositoryId": repo}})
+    };
+    for (message, provider, success) in [
+        ("synthetic list", "copilot-2c8-grounded", true),
+        ("synthetic forbidden plan", "copilot-2c8-grounded", false),
+        ("synthetic malformed plan", "copilot-2c8-grounded", false),
+        ("synthetic-token", "copilot-2c8-grounded", false),
+        ("synthetic list", "copilot-chat-only", false),
+    ] {
+        let response = client
+            .post(format!("{base}/v1/chat"))
+            .bearer_auth("agent-secret")
+            .json(&send(message, provider))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status().is_success(), success);
+        if success {
+            let body: Value = response.json().await.unwrap();
+            assert!(
+                body["reply"]
+                    .as_str()
+                    .unwrap()
+                    .contains("synthetic repository")
+            );
+            assert_eq!(body["toolsUsed"], json!(["list_repositories"]));
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+    let receipt: Value =
+        serde_json::from_slice(&std::fs::read(copilot.state.join("receipt.json")).unwrap())
+            .unwrap();
+    assert!(!receipt.to_string().contains("synthetic-token"));
+    sessions::clear_session(id).unwrap();
+    server.abort();
+    mcp_server.abort();
     std::fs::remove_dir_all(copilot.state).unwrap();
 }

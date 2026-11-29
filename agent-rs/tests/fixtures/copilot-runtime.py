@@ -59,6 +59,13 @@ while True:
             send({"jsonrpc": "2.0", "id": request["id"], "error": {"code": -32000, "message": "synthetic-secret-error"}})
             continue
         content = "fixture-pat-a" if params["prompt"] == "fixture-reflect-token" else "synthetic answer"
+        if params["prompt"].startswith("Välj en plan, kör inga verktyg"):
+            query = json.loads(params["prompt"].split("Fråga som JSON-data: ", 1)[1])
+            if query == "synthetic malformed plan":
+                content = "not json"
+            else:
+                tool = "delete_model" if query == "synthetic forbidden plan" else "source_repositories"
+                content = json.dumps({"tool": tool, "query": "", "role_query": ""})
         if params["prompt"].startswith("synthetic-host-loop:"):
             envelope = json.loads(params["prompt"].removeprefix("synthetic-host-loop:"))
             messages = envelope["messages"]

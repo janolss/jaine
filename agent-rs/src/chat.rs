@@ -71,7 +71,7 @@ impl ChatRequest {
         if self
             .expected_provider
             .as_deref()
-            .is_some_and(|p| p != "copilot-chat-only")
+            .is_some_and(|p| !crate::sessions::is_copilot_provider(p))
         {
             return Err(ValidationError::Message("Invalid expectedProvider".into()));
         }
@@ -101,7 +101,10 @@ impl ChatRequest {
                 "context.repositoryId must be a repository UUID".into(),
             ));
         }
-        if self.expected_provider.as_deref() == Some("copilot-chat-only")
+        if self
+            .expected_provider
+            .as_deref()
+            .is_some_and(crate::sessions::is_copilot_provider)
             && self.project_source.is_some()
         {
             return Err(ValidationError::Message(
@@ -599,6 +602,14 @@ pub async fn handle_chat(
         .modelm8_process
         .as_ref()
         .is_some_and(|process| process.web_key_gated());
+    if gated && req.expected_provider.as_deref() == Some("copilot-2c8-grounded") {
+        return ChatResponse {
+            session_id,
+            reply: String::new(),
+            tools_used: vec![],
+            error: Some("modelM8 web key start is not ready".into()),
+        };
+    }
     let copilot_binding = config.copilot.as_ref().and_then(|copilot| match pat {
         Some(pat) => Some(crate::sessions::CopilotBinding::Pat(
             copilot.identity(),
@@ -641,9 +652,9 @@ pub async fn handle_chat(
         }
     };
     let selection = crate::sessions::read_model_selection(&session_id);
-    if req.expected_provider.is_some()
-        && !matches!(&selection, Ok(Some(Some(selected))) if selected.provider == "copilot-chat-only")
-    {
+    if req.expected_provider.as_deref().is_some_and(
+        |expected| !matches!(&selection, Ok(Some(Some(selected))) if selected.provider == expected),
+    ) {
         return ChatResponse {
             session_id,
             reply: String::new(),
@@ -654,7 +665,17 @@ pub async fn handle_chat(
         };
     }
     match selection {
-        Ok(Some(Some(selection))) if selection.provider == "copilot-chat-only" => {
+        Ok(Some(Some(selection))) if crate::sessions::is_copilot_provider(&selection.provider) => {
+            if selection.provider == "copilot-2c8-grounded"
+                && (gated || req.expected_provider.as_deref() != Some("copilot-2c8-grounded"))
+            {
+                return ChatResponse {
+                    session_id,
+                    reply: String::new(),
+                    tools_used: vec![],
+                    error: Some("__SESSION_CONFLICT__:Copilot 2c8 session unavailable".into()),
+                };
+            }
             if req.project_source.is_some() {
                 return ChatResponse {
                     session_id,
@@ -689,6 +710,43 @@ pub async fn handle_chat(
             let id = session_id.clone();
             let message = req.message.clone();
             let copilot = copilot.with_model_and_pat(&selection.model, pat);
+            if selection.provider == "copilot-2c8-grounded" {
+                if !copilot.grounded_2c8_enabled() {
+                    return ChatResponse {
+                        session_id,
+                        reply: String::new(),
+                        tools_used: vec![],
+                        error: Some("Copilot 2c8 is not enabled".into()),
+                    };
+                }
+                let mut selected = config.clone();
+                selected.use_llm = true;
+                selected.ollama_model = selection.model;
+                let mut request = req.clone();
+                request.context.repository_id = repository_id;
+                let result = tokio::spawn(async move {
+                    let _lease = _lease;
+                    let planner = crate::copilot::GroundedPlanner::new(copilot, &selected);
+                    crate::grounded::handle_chat_with_planner(
+                        &selected,
+                        &request,
+                        &id,
+                        Some(&planner),
+                        false,
+                    )
+                    .await
+                })
+                .await;
+                return match result {
+                    Ok(Ok(response)) => response,
+                    _ => ChatResponse {
+                        session_id,
+                        reply: String::new(),
+                        tools_used: vec![],
+                        error: Some("Copilot 2c8 request failed".into()),
+                    },
+                };
+            }
             let result =
                 tokio::spawn(
                     async move { crate::copilot::chat(copilot, id, message, _lease).await },

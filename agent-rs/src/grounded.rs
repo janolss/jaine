@@ -808,6 +808,22 @@ pub async fn handle_chat(
     req: &ChatRequest,
     session_id: &str,
 ) -> Result<ChatResponse, String> {
+    if config.use_llm {
+        let client = provider::ollama(config).map_err(|e| e.to_string())?;
+        handle_chat_with_planner(config, req, session_id, Some(&client), true).await
+    } else {
+        handle_chat_with_planner::<crate::ollama::OllamaClient>(config, req, session_id, None, true)
+            .await
+    }
+}
+
+pub(crate) async fn handle_chat_with_planner<P: LlmProvider>(
+    config: &Config,
+    req: &ChatRequest,
+    session_id: &str,
+    client: Option<&P>,
+    include_previous_info: bool,
+) -> Result<ChatResponse, String> {
     let mut tools_used = Vec::new();
     let mut resolved_request = req.clone();
     if Uuid::parse_str(&req.context.repository_id).is_err() {
@@ -836,15 +852,19 @@ pub async fn handle_chat(
             None
         }
     } else {
-        let client = provider::ollama(config).map_err(|e| e.to_string())?;
+        let client = client.ok_or("Planner unavailable")?;
         let models = client.list_models().await.map_err(|e| e.to_string())?;
         if !models.contains(&config.ollama_model) {
             return Err(format!("Ollama-modell saknas: {}", config.ollama_model));
         }
-        let previous_info = previous
-            .as_ref()
-            .map(|s| format!("Föregående verifierade objekt: {} ({:?}).", s.title, s.kind))
-            .unwrap_or_default();
+        let previous_info = if include_previous_info {
+            previous
+                .as_ref()
+                .map(|s| format!("Föregående verifierade objekt: {} ({:?}).", s.title, s.kind))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
         let messages = vec![
             Message::new(
                 "system",

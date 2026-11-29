@@ -135,6 +135,7 @@ struct ProcessState {
     accepting: bool,
     stop_requested: bool,
     web_key_gated: bool,
+    web_key: Option<Arc<WebKey>>,
     peer: Option<Peer<rmcp::RoleClient>>,
     tools: Value,
     #[cfg(test)]
@@ -286,6 +287,7 @@ impl StdioManager {
                 accepting: false,
                 stop_requested: false,
                 web_key_gated: true,
+                web_key: None,
                 peer: None,
                 tools: Value::Null,
                 #[cfg(test)]
@@ -310,6 +312,14 @@ impl StdioManager {
         state.web_key_gated && !state.stop_requested && state.status.state == "awaiting_key"
     }
 
+    pub(crate) fn contains_web_key(&self, text: &str) -> bool {
+        let state = self.state.read().expect("MCP process state lock poisoned");
+        state
+            .web_key
+            .as_ref()
+            .is_some_and(|key| !key.0.is_empty() && text.contains(&key.0))
+    }
+
     pub async fn start_with_web_key(
         &self,
         command: &Path,
@@ -325,7 +335,9 @@ impl StdioManager {
         let mut receiver = self.shutdown.subscribe();
         let state_ref = self.state.clone();
         let mut spec = modelm8_process_spec(command);
-        spec.web_key = Some(Arc::new(WebKey(key)));
+        let key = Arc::new(WebKey(key));
+        state.web_key = Some(key.clone());
+        spec.web_key = Some(key);
         *supervisor = Some(tokio::spawn(async move {
             let connection = match StdioConnection::start(&spec, timeout_ms, Some(&mut receiver))
                 .await
@@ -378,6 +390,7 @@ impl StdioManager {
             accepting: true,
             stop_requested: false,
             web_key_gated: false,
+            web_key: spec.web_key.clone(),
             peer: Some(connection.peer.clone()),
             tools: connection.tools.clone(),
             #[cfg(test)]

@@ -16,6 +16,7 @@
   const newSession = document.getElementById("new-session");
   const newCopilot = document.getElementById("new-copilot");
   const copilotModel = document.getElementById("copilot-model");
+  const copilotMode = document.getElementById("copilot-mode");
   const loadCopilotStatus = document.getElementById("load-copilot-status");
   const copilotStatus = document.getElementById("copilot-status");
   const copilotAuth = document.getElementById("copilot-auth");
@@ -96,6 +97,7 @@
   let historyController = null;
   let historySelection = 0;
   let copilot = false;
+  let copilotProvider = null;
   let sessionPat = null;
   let copilotPatSession = false;
   let availableProjects = new Set();
@@ -205,6 +207,7 @@
     session = null;
     sessionReady = false;
     copilot = false;
+    copilotProvider = null;
     sessionPat = null;
     copilotPatSession = false;
     copilotPat.value = "";
@@ -581,6 +584,8 @@
       return;
     }
     const model = copilotModel.value;
+    const provider = copilotMode.value;
+    if (!["copilot-chat-only", "copilot-2c8-grounded"].includes(provider)) return;
     if (!model || model.trim() !== model || new TextEncoder().encode(model).length > 512 || /[\u0000-\u001f\u007f-\u009f]/.test(model)) {
       status.textContent = "Ange ett giltigt Copilot-modellnamn.";
       return;
@@ -603,21 +608,25 @@
     status.textContent = "Startar separat Copilot-chatt …";
     try {
       const response = await api("/v1/copilot/sessions", {
-        method: "POST", body: JSON.stringify({ repositoryId: repository.value, model, authMode }),
+        method: "POST", body: JSON.stringify({ repositoryId: repository.value, model, authMode,
+          ...(provider === "copilot-2c8-grounded" ? { provider } : {}) }),
         headers: pat === null ? {} : { "X-JAIne-Copilot-PAT": pat }, signal: controller.signal,
       });
       if (!response.ok) throw new Error("unavailable");
       const result = await readJson(response);
       if (current !== generation) return;
-      if (!uuid.test(result.sessionId) || result.provider !== "copilot-chat-only" ||
+      if (!uuid.test(result.sessionId) || result.provider !== provider ||
           result.model !== model) throw new Error("invalid response");
       session = result.sessionId;
       copilot = true;
+      copilotProvider = provider;
       copilotPatSession = authMode === "pat";
       sessionPat = pat;
       sessionReady = true;
-      currentModel.textContent = `Aktuell modell: Copilot (${result.model}), endast text`;
-      status.textContent = "Copilot är aktivt. Dina meddelanden skickas till GitHub; inga 2c8-verktyg används.";
+      currentModel.textContent = `Aktuell modell: Copilot (${result.model}), ${provider === "copilot-chat-only" ? "endast text" : "experimentellt källgrundat 2c8"}`;
+      status.textContent = provider === "copilot-chat-only"
+        ? "Copilot är aktivt. Dina meddelanden skickas till GitHub; inga 2c8-verktyg används."
+        : "Experimentellt 2c8-läge: frågan skickas till GitHub, JAIne styr lokala läsverktyg. Inga skrivverktyg.";
     } catch {
       controller.abort();
       if (current === generation) status.textContent = "Copilot kunde inte startas. Kontrollera serverns konfiguration.";
@@ -1940,7 +1949,7 @@
         headers: copilotPatSession ? { "X-JAIne-Copilot-PAT": sessionPat } : {},
         body: JSON.stringify({ sessionId: currentSession, message: text, context: { repositoryId: repository.value },
           ...(useSource ? { projectSource: { projectId: sourceProject, sourceId: selectedSource } } : {}),
-          ...(copilot ? { expectedProvider: "copilot-chat-only" } : {}) }),
+          ...(copilot ? { expectedProvider: copilotProvider } : {}) }),
         signal: controller.signal,
       });
       if (current !== generation || (useSource && (sourceSelectionAtStart !== sourceSelection ||

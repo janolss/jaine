@@ -341,7 +341,12 @@ async fn chat_handler(
     };
 
     let pat = match browser_pat(&headers, &state.config) {
-        Ok(Some(pat)) if parsed.expected_provider.as_deref() == Some("copilot-chat-only") => {
+        Ok(Some(pat))
+            if parsed
+                .expected_provider
+                .as_deref()
+                .is_some_and(sessions::is_copilot_provider) =>
+        {
             Some(pat)
         }
         Ok(None) => None,
@@ -427,6 +432,7 @@ struct CreateCopilotRequest {
     repository_id: String,
     model: Option<String>,
     auth_mode: Option<String>,
+    provider: Option<String>,
 }
 
 async fn create_copilot_session(
@@ -455,6 +461,15 @@ async fn create_copilot_session(
             json!({"error": "Invalid request"}),
         );
     };
+    let provider = request.provider.as_deref().unwrap_or("copilot-chat-only");
+    if !sessions::is_copilot_provider(provider)
+        || (provider == "copilot-2c8-grounded" && !copilot.grounded_2c8_enabled())
+    {
+        return model_selection_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error": "Copilot provider unavailable"}),
+        );
+    }
     let pat = match browser_pat(&headers, &state.config) {
         Ok(pat) => pat,
         Err(_) => {
@@ -488,7 +503,7 @@ async fn create_copilot_session(
     let model = request.model.as_deref().unwrap_or_else(|| copilot.model());
     if pat.is_some_and(|pat| model.contains(pat))
         || (sessions::ModelSelection {
-            provider: "copilot-chat-only".into(),
+            provider: provider.into(),
             model: model.into(),
         })
         .validate()
@@ -499,10 +514,15 @@ async fn create_copilot_session(
             json!({"error": "Invalid model"}),
         );
     }
-    match sessions::create_copilot_session(&repo.to_string(), model, binding) {
+    match sessions::create_copilot_session_with_provider(
+        &repo.to_string(),
+        model,
+        binding,
+        provider,
+    ) {
         Ok(id) => model_selection_response(
             StatusCode::CREATED,
-            json!({"sessionId": id, "provider": "copilot-chat-only", "model": model}),
+            json!({"sessionId": id, "provider": provider, "model": model}),
         ),
         Err(_) => model_selection_response(
             StatusCode::SERVICE_UNAVAILABLE,

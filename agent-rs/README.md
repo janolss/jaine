@@ -1039,6 +1039,34 @@ utvecklingsrevisioner fungerar. Externa STDIO-kommandon och HTTP påverkas inte 
 
 `SOURCE_GROUNDED=true` är standard. Ollama väljer fråga och objekt, men faktasvaret byggs av agenten från modelM8-resultat och visar repo och objekt. Första versionen stöder roller, processbeskrivningar, modellistor, roller i en modell och repolistor. Vid saknat eller tvetydigt underlag ber agenten om förtydligande; verktygsfel rapporteras i stället för att ersättas med ett LLM-svar. Rollsökning och genomsökning av modeller kan vara ofullständiga. Om modelM8 inte anger sökningens omfattning visas den som okänd.
 
+### Experimentellt Copilot–2c8-läge
+
+Utöver `JAINE_COPILOT_CHAT=true` kräver detta läge uttryckligen
+`JAINE_COPILOT_2C8=true` vid agentstart. Välj sedan **Experimentellt 2c8**
+vid skapande av en ny Copilot-session i webbgränssnittet; standardvalet är
+fortfarande separat verktygsfri textchatt. Ett avstängt läge eller en felaktig
+sessionsbindning ger fel, aldrig fallback till Ollama eller textchatt.
+
+Läget är alltid källgrundat, även om `SOURCE_GROUNDED=false` valts för
+Ollama. SDK:n får inga inbyggda verktyg eller MCP-servrar. Copilot producerar
+ett strikt validerat JSON-planförslag i en verktygsfri texttur; JAIne väljer
+därefter själv befintliga källgrundade läsoperationer, anropar modelM8 och
+konstruerar svaret. Inga modellstyrda skrivverktyg erbjuds. Detta är inte
+Ollamas generella flerturnsverktygsloop och inte en SDK-styrd verktygsloop.
+Ogiltiga planer stoppas; Copilot kan ändå välja fel eller inte följa formatet.
+
+Användarens fråga skickas till GitHub/Copilot. ModelM8-resultat, tidigare
+objekttitlar, repo-ID och nycklar läggs inte avsiktligt till i planförfrågan,
+men frågan kan själv innehålla känslig information. Kända agent-, Copilot-
+och lokalt konfigurerade 2c8-nycklar spärras vid förekomst i förfrågan.
+Detta är inte generell identifiering av hemligheter eller garantier mot
+läckage. Skicka inte konfidentiell information utan separat godkännande.
+ModelM8:s start-/nyckelspärrar och repoavgränsning gäller fortfarande;
+lokala projektkällor och skrivanrop stöds inte i detta läge.
+Faktisk Copilot-autentisering, modellbehörighet, villkor och skydd för
+produktionsdata är ännu inte verifierade; använd inte riktiga credentials
+eller produktionsdata i detta experiment.
+
 Följdfrågor om ett verifierat objekt hämtar underlaget igen. Frågor om vad en tidigare roll gör i en process besvaras med rollens RACI-ansvar i den valda modellen. En enda matchande delträff kan väljas automatiskt; vid flera möjliga träffar efterfrågas UUID. Vid byte av repo krävs en ny session. För frågor om roller och processer krävs `USE_LLM=true`; med `USE_LLM=false` stöds bara enkla repolistor i källstyrt läge.
 
 En namngiven rolls förekomst i en namngiven processmodell jämförs med exakta rollnamn i modellens returnerade underlag. En utebliven träff bevisar inte att rollen saknas i andra versioner eller i data som inte returnerats.

@@ -26,7 +26,7 @@ class Element {
 function setup(fetch) {
   const elements = Object.fromEntries(
     ["token", "repository", "message", "chat-form", "send", "conversation", "status", "new-session",
-      "read-model", "load-models", "models", "select-model", "current-model", "model-status", "new-copilot", "copilot-model", "copilot-auth", "copilot-pat", "clear-copilot",
+      "read-model", "load-models", "models", "select-model", "current-model", "model-status", "new-copilot", "copilot-model", "copilot-mode", "copilot-auth", "copilot-pat", "clear-copilot",
       "stop-modelm8", "stop-modelm8-status", "modelm8-key", "start-modelm8-key", "start-modelm8-key-status",
       "review-model-id", "review-model", "review-status", "review-result", "load-copilot-status", "copilot-status"]
       .concat(["load-sessions", "sessions", "more-sessions", "view-history", "more-history", "history-status", "history", "history-id"])
@@ -67,6 +67,7 @@ function setup(fetch) {
   elements.token.value = "secret";
   elements.repository.value = repo;
   elements["copilot-model"].value = "synthetic";
+  elements["copilot-mode"].value = "copilot-chat-only";
   elements["copilot-auth"].value = "server";
   return { elements, context };
 }
@@ -227,6 +228,28 @@ test("modelM8 stop stays separate from a PAT session, including after failed ses
   await elements["stop-modelm8"].emit("click");
   assert.equal(calls[4].options.headers["X-JAIne-Copilot-PAT"], undefined);
   assert.equal(elements.send.disabled, true);
+});
+
+test("experimental Copilot 2c8 mode is selected explicitly and never falls back", async () => {
+  const calls = [];
+  const id = randomUUID();
+  const { elements } = setup(async (url, options) => {
+    calls.push({ url, options });
+    if (url === "/v1/copilot/sessions") return jsonResponse({
+      sessionId: id, provider: "copilot-2c8-grounded", model: "synthetic",
+    });
+    if (url === "/v1/chat") return jsonResponse({
+      sessionId: id, reply: "synthetic sourced reply", toolsUsed: ["list_repositories"],
+    });
+    throw new Error("unexpected request");
+  });
+  elements["copilot-mode"].value = "copilot-2c8-grounded";
+  await elements["new-copilot"].emit("click");
+  assert.equal(JSON.parse(calls[0].options.body).provider, "copilot-2c8-grounded");
+  assert.match(elements["current-model"].textContent, /experimentellt/);
+  elements.message.value = "synthetic question";
+  await elements["chat-form"].emit("submit");
+  assert.equal(JSON.parse(calls[1].options.body).expectedProvider, "copilot-2c8-grounded");
 });
 
 test("web key and PAT stay separate across configuration, chat, and pagehide", async () => {

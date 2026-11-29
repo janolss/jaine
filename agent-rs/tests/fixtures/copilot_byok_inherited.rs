@@ -237,6 +237,7 @@ async fn probe(port: u16) {
             model: "synthetic-model".into(),
             token: None,
             timeout: Duration::from_secs(45),
+            grounded_2c8: false,
             provider_url: Some(format!("http://127.0.0.1:{port}/v1")),
             verify_runtime: true,
             observer: Some(observer.clone()),
