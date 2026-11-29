@@ -37,6 +37,12 @@
   const viewRevision = document.getElementById("view-revision");
   const artifactStatus = document.getElementById("artifact-status");
   const artifactContent = document.getElementById("artifact-content");
+  const loadSources = document.getElementById("load-sources");
+  const sources = document.getElementById("sources");
+  const moreSources = document.getElementById("more-sources");
+  const viewSource = document.getElementById("view-source");
+  const sourceStatus = document.getElementById("source-status");
+  const sourceContent = document.getElementById("source-content");
   const loadSessions = document.getElementById("load-sessions");
   const sessions = document.getElementById("sessions");
   const moreSessions = document.getElementById("more-sessions");
@@ -63,6 +69,9 @@
   let revisionCursor = null;
   let historyArtifact = null;
   let artifactSelection = 0;
+  let availableSources = new Set();
+  let sourceCursor = null;
+  let sourceSelection = 0;
 
   function controls() {
     send.disabled = Boolean(pending);
@@ -72,25 +81,29 @@
     models.disabled = Boolean(pending) || availableModels.size === 0;
     selectModel.disabled = Boolean(pending) || availableModels.size === 0;
     loadProjects.disabled = Boolean(pending) || !sessionReady || copilot;
-    projects.disabled = Boolean(pending) || availableProjects.size === 0;
-    moreProjects.disabled = Boolean(pending) || projectCursor === null || availableProjects.size >= 5000;
-    selectProject.disabled = Boolean(pending) || !sessionReady || projectBinding !== null ||
+    projects.disabled = Boolean(pending) || copilot || availableProjects.size === 0;
+    moreProjects.disabled = Boolean(pending) || copilot || projectCursor === null || availableProjects.size >= 5000;
+    selectProject.disabled = Boolean(pending) || copilot || !sessionReady || projectBinding !== null ||
       availableProjects.size === 0;
     createProject.disabled = Boolean(pending) || !token.value || !uuid.test(repository.value) ||
       Boolean(creation && creation.generation !== generation);
     createProject.textContent = creation ? "Återuppta projekt" : "Skapa projekt";
     projectName.disabled = Boolean(pending) || Boolean(creation);
     abandonProject.disabled = Boolean(pending) || !creation;
-    loadArtifacts.disabled = Boolean(pending) || !sessionReady || typeof projectBinding !== "string";
-    artifacts.disabled = Boolean(pending) || availableArtifacts.size === 0;
-    moreArtifacts.disabled = Boolean(pending) || artifactCursor === null || availableArtifacts.size >= 5000;
-    viewArtifact.disabled = Boolean(pending) || availableArtifacts.size === 0;
-    loadRevisions.disabled = Boolean(pending) || !availableArtifacts.has(artifacts.value);
-    revisions.disabled = Boolean(pending) || historyArtifact !== artifacts.value || availableRevisions.size === 0;
-    moreRevisions.disabled = Boolean(pending) || historyArtifact !== artifacts.value ||
+    loadArtifacts.disabled = Boolean(pending) || copilot || !sessionReady || typeof projectBinding !== "string";
+    artifacts.disabled = Boolean(pending) || copilot || availableArtifacts.size === 0;
+    moreArtifacts.disabled = Boolean(pending) || copilot || artifactCursor === null || availableArtifacts.size >= 5000;
+    viewArtifact.disabled = Boolean(pending) || copilot || availableArtifacts.size === 0;
+    loadRevisions.disabled = Boolean(pending) || copilot || !availableArtifacts.has(artifacts.value);
+    revisions.disabled = Boolean(pending) || copilot || historyArtifact !== artifacts.value || availableRevisions.size === 0;
+    moreRevisions.disabled = Boolean(pending) || copilot || historyArtifact !== artifacts.value ||
       revisionCursor === null || availableRevisions.size >= 5000;
-    viewRevision.disabled = Boolean(pending) || historyArtifact !== artifacts.value ||
+    viewRevision.disabled = Boolean(pending) || copilot || historyArtifact !== artifacts.value ||
       !availableRevisions.has(revisions.value);
+    loadSources.disabled = Boolean(pending) || copilot || !sessionReady || typeof projectBinding !== "string";
+    sources.disabled = Boolean(pending) || copilot || availableSources.size === 0;
+    moreSources.disabled = Boolean(pending) || copilot || sourceCursor === null || availableSources.size >= 5000;
+    viewSource.disabled = Boolean(pending) || copilot || !availableSources.has(sources.value);
     loadSessions.disabled = Boolean(pending) || !token.value || !uuid.test(repository.value);
     sessions.disabled = Boolean(pending) || availableSessions.size === 0;
     historyId.disabled = Boolean(pending);
@@ -122,6 +135,7 @@
     currentProject.textContent = "Aktuellt projekt: okänt";
     projectStatus.textContent = "";
     clearArtifacts();
+    clearSources();
     availableSessions = new Set();
     sessionCursor = null;
     sessions.replaceChildren();
@@ -140,7 +154,7 @@
     conversation.appendChild(item);
   }
 
-  async function readJson(response) {
+  async function readJson(response, limit = 1024 * 1024) {
     if (!response.body) throw new Error("empty response");
     const reader = response.body.getReader();
     const decoder = new TextDecoder("utf-8", { fatal: true });
@@ -151,7 +165,7 @@
         const { value, done } = await reader.read();
         if (done) break;
         bytes += value.byteLength;
-        if (bytes > 1024 * 1024) throw new Error("response too large");
+        if (bytes > limit) throw new Error("response too large");
         text += decoder.decode(value, { stream: true });
       }
       text += decoder.decode();
@@ -199,7 +213,10 @@
   }
 
   function showProjectBinding(value) {
-    if (projectBinding !== value) clearArtifacts();
+    if (projectBinding !== value) {
+      clearArtifacts();
+      clearSources();
+    }
     projectBinding = value;
     currentProject.textContent = value === undefined ? "Aktuellt projekt: okänt"
       : value === null ? "Aktuellt projekt: inget" : `Aktuellt projekt: ${value}`;
@@ -212,6 +229,15 @@
     artifacts.replaceChildren();
     artifactContent.textContent = "";
     artifactStatus.textContent = "";
+  }
+
+  function clearSources() {
+    sourceSelection += 1;
+    availableSources = new Set();
+    sourceCursor = null;
+    sources.replaceChildren();
+    sourceContent.textContent = "";
+    sourceStatus.textContent = "";
   }
 
   function clearRevisions() {
@@ -564,7 +590,7 @@
     if (projectCursor !== null && availableProjects.size < 5000) return loadProjectPage(projectCursor);
   });
   selectProject.addEventListener("click", async () => {
-    if (pending || !sessionReady || projectBinding !== null || !availableProjects.has(projects.value)) return;
+    if (pending || copilot || !sessionReady || projectBinding !== null || !availableProjects.has(projects.value)) return;
     const generationAtStart = generation;
     const id = session;
     const projectId = projects.value;
@@ -608,7 +634,7 @@
     }
   });
   async function loadArtifactPage(after) {
-    if (pending || !sessionReady || typeof projectBinding !== "string") return;
+    if (pending || copilot || !sessionReady || typeof projectBinding !== "string") return;
     const generationAtStart = generation;
     const id = session;
     const project = projectBinding;
@@ -682,7 +708,7 @@
   });
 
   async function loadRevisionPage(before) {
-    if (pending || !sessionReady || typeof projectBinding !== "string" ||
+    if (pending || copilot || !sessionReady || typeof projectBinding !== "string" ||
         !availableArtifacts.has(artifacts.value) ||
         (before !== null && (historyArtifact !== artifacts.value || before !== revisionCursor ||
           availableRevisions.size >= 5000))) return;
@@ -753,7 +779,7 @@
   });
 
   async function readArtifactRevision(revision) {
-    if (pending || !sessionReady || typeof projectBinding !== "string" ||
+    if (pending || copilot || !sessionReady || typeof projectBinding !== "string" ||
         !availableArtifacts.has(artifacts.value)) return;
     const generationAtStart = generation;
     const selectionAtStart = artifactSelection;
@@ -797,6 +823,122 @@
   viewRevision.addEventListener("click", () => {
     if (historyArtifact === artifacts.value && availableRevisions.has(revisions.value)) {
       return readArtifactRevision(revisions.value);
+    }
+  });
+  async function loadSourcePage(after) {
+    if (pending || copilot || !sessionReady || typeof projectBinding !== "string" ||
+        (after !== null && (after !== sourceCursor || availableSources.size >= 5000))) return;
+    const generationAtStart = generation;
+    const id = session;
+    const project = projectBinding;
+    if (after === null) clearSources();
+    const selectionAtStart = sourceSelection;
+    const controller = new AbortController();
+    pending = controller;
+    controls();
+    sourceStatus.textContent = "Hämtar källor …";
+    try {
+      const current = await readCurrentProject(id, controller.signal);
+      if (generationAtStart !== generation || selectionAtStart !== sourceSelection) return;
+      if (current !== project) throw new Error("project binding changed");
+      const query = `limit=100${after === null ? "" : `&after=${encodeURIComponent(after)}`}`;
+      const response = await api(`/v1/projects/${project}/sources?${query}`, { signal: controller.signal });
+      if (!response.ok) throw new Error("source discovery failed");
+      const result = await readJson(response, 16 * 1024);
+      if (generationAtStart !== generation || selectionAtStart !== sourceSelection) return;
+      if (!result || Object.keys(result).length !== 2 ||
+          !Array.isArray(result.sources) || result.sources.length > 100 || !("next_cursor" in result)) {
+        throw new Error("invalid source page");
+      }
+      let previous = after;
+      for (const source of result.sources) {
+        if (typeof source !== "string" || !uuid.test(source) || source !== source.toLowerCase() ||
+            (previous !== null && source <= previous)) throw new Error("invalid source");
+        previous = source;
+      }
+      if (result.next_cursor !== null &&
+          (result.sources.length !== 100 || result.next_cursor !== previous)) throw new Error("invalid source cursor");
+      for (const source of result.sources) {
+        const option = document.createElement("option");
+        option.value = source;
+        option.textContent = source;
+        sources.appendChild(option);
+        availableSources.add(source);
+      }
+      sourceCursor = result.next_cursor;
+      sourceStatus.textContent = availableSources.size >= 5000 && sourceCursor
+        ? "Visningen är begränsad till 5 000 källor."
+        : availableSources.size ? "" : "Inga källor hittades.";
+    } catch {
+      controller.abort();
+      if (generationAtStart === generation && selectionAtStart === sourceSelection) {
+        showProjectBinding(undefined);
+        sourceStatus.textContent = "Källorna eller projektkopplingen kunde inte hämtas.";
+      }
+    } finally {
+      if (generationAtStart === generation) {
+        pending = null;
+        controls();
+      }
+    }
+  }
+  loadSources.addEventListener("click", () => loadSourcePage(null));
+  moreSources.addEventListener("click", () => {
+    if (sourceCursor !== null) return loadSourcePage(sourceCursor);
+  });
+  sources.addEventListener("change", () => {
+    sourceSelection += 1;
+    sourceContent.textContent = "";
+    sourceStatus.textContent = "";
+    controls();
+  });
+  viewSource.addEventListener("click", async () => {
+    if (pending || copilot || !sessionReady || typeof projectBinding !== "string" ||
+        !availableSources.has(sources.value)) return;
+    const generationAtStart = generation;
+    const selectionAtStart = sourceSelection;
+    const id = session;
+    const project = projectBinding;
+    const source = sources.value;
+    const controller = new AbortController();
+    pending = controller;
+    sourceContent.textContent = "";
+    controls();
+    sourceStatus.textContent = "Hämtar källa …";
+    try {
+      const current = await readCurrentProject(id, controller.signal);
+      if (generationAtStart !== generation || selectionAtStart !== sourceSelection) return;
+      if (current !== project) throw new Error("project binding changed");
+      const response = await api(`/v1/projects/${project}/sources/${source}`, { signal: controller.signal });
+      if (!response.ok) throw new Error("source read failed");
+      const result = await readJson(response, 6 * 1024 * 1024 + 1024);
+      if (generationAtStart !== generation || selectionAtStart !== sourceSelection) return;
+      if (!result || Object.keys(result).length !== 5 || result.version !== 1 ||
+          result.project_id !== project || result.source_id !== source ||
+          typeof result.sha256 !== "string" || !/^[0-9a-f]{64}$/.test(result.sha256) ||
+          typeof result.text !== "string") throw new Error("invalid source");
+      const bytes = new TextEncoder().encode(result.text);
+      if (bytes.length > 1024 * 1024 || new TextDecoder("utf-8", { fatal: true }).decode(bytes) !== result.text) {
+        throw new Error("invalid source text");
+      }
+      const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+      if (generationAtStart !== generation || selectionAtStart !== sourceSelection) return;
+      if (Array.from(digest, byte => byte.toString(16).padStart(2, "0")).join("") !== result.sha256) {
+        throw new Error("invalid source digest");
+      }
+      sourceContent.textContent = result.text;
+      sourceStatus.textContent = `Visar källa ${source}.`;
+    } catch {
+      controller.abort();
+      if (generationAtStart === generation && selectionAtStart === sourceSelection) {
+        showProjectBinding(undefined);
+        sourceStatus.textContent = "Källan eller projektkopplingen kunde inte läsas.";
+      }
+    } finally {
+      if (generationAtStart === generation) {
+        pending = null;
+        controls();
+      }
     }
   });
   async function loadSessionPage(after) {
