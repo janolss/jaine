@@ -51,6 +51,7 @@
       availableProjects.size === 0;
     loadSessions.disabled = Boolean(pending) || !token.value || !uuid.test(repository.value);
     sessions.disabled = Boolean(pending) || availableSessions.size === 0;
+    historyId.disabled = Boolean(pending);
     moreSessions.disabled = Boolean(pending) || sessionCursor === null || availableSessions.size >= 5000;
     viewHistory.disabled = Boolean(pending) || !token.value || !uuid.test(repository.value) ||
       (availableSessions.size === 0 && !historyId.value.trim());

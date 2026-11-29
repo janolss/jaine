@@ -329,12 +329,14 @@ test("invalid cursors and late history responses are rejected", async () => {
   assert.equal(elements["more-sessions"].disabled, true);
   elements["history-id"].value = "session";
   const loading = elements["view-history"].emit("click");
+  assert.equal(elements["history-id"].disabled, true);
   elements.repository.value = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
   elements.repository.emit("input");
   resolveHistory(jsonResponse({ repositoryId: repo, sessionId: "session", turns: [{ role: "user", content: "old" }] }));
   await loading;
   assert.equal(requests, 2);
   assert.equal(elements.history.children.length, 0);
+  assert.equal(elements["history-id"].disabled, false);
 });
 
 test("history rejects mismatched identity and oversized turns", async () => {
