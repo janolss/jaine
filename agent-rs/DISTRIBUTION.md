@@ -7,8 +7,9 @@ om den inte öppnas, använd länken som skrivs i terminalen.
 Välj provider och logga in om den kräver det. Ange 2c8-backendens adress
 och API-nyckel, välj ett repo och en tillgänglig modell i listorna och
 starta chatten. Ingen repo-UUID eller agenttoken
-behöver matas in. Ändringar och radering kan aktiveras i vyn och utförs
-utan bekräftelse per verktygsanrop; använd en testmiljö.
+behöver matas in. Ändringar och radering är avstängda från start. De kan
+aktiveras i vyn före anslutning till 2c8 och utförs då utan bekräftelse per
+verktygsanrop; använd en testmiljö.
 Den valda modellens tillgängliga metadata från Copilot SDK visas under
 modellvalet, inklusive eventuell faktureringsinformation.
 
@@ -18,6 +19,14 @@ Copilot-katalog, eller en klartextfil i JAIne:s privata
 Copilot-katalog om credential store inte är tillgänglig. Den faktiska
 inloggningen och modellåtkomsten beror på kontot och har inte verifierats
 med riktiga användaruppgifter i de syntetiska testerna.
+
+Copilot-katalogen är
+`~/Library/Application Support/JAIne/Data/copilot-web` och återanvänds mellan
+starter. Den kan innehålla inloggningsuppgifter och loggar. Webbvyn kräver
+fortfarande att du väljer **Logga in** efter varje start. Stoppa agenten och
+radera katalogen för att ta bort innehållet; det tar inte bort uppgifter i
+nyckelringen. Tidigare testbyggen skapade en ny `~/.jaine-copilot-<uuid>` vid
+varje start. De katalogerna används inte längre och raderas inte automatiskt.
 
 Den här katalogen innehåller Rust-agenten och den låsta modelM8-releasen, inklusive dess
 Node.js-runtime. En lokalt byggd distribution kan valfritt även innehålla JAIne-pluginet
@@ -39,6 +48,7 @@ Kontrollera sedan arkivet med
 en separat betrodd katalog. Kontrollsumman upptäcker korruption men är inte en signatur.
 CI testar det uppackade paketets inbyggda webbfiler, lås och manifest, modelM8-handshake
 mot syntetisk lokal backend och Copilot-konfiguration med hashverifierad CLI utan token.
+På macOS startas även `web`-läget för att kontrollera testvyns filer och Copilot-katalog.
 Det verifierar inte Copilot-inloggning, modellåtkomst eller det paketerade
 Copilot-2c8-flödet. Ett separat isolerat CLI-prov använder enbart syntetisk
 modell och syntetisk modelM8; se `tests/copilot-byok-inherited.md` i källträdet.

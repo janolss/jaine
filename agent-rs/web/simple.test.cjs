@@ -57,6 +57,12 @@ function harness(modelReplies, extraReplies = {}) {
   return { elements, calls, context, ready: new Promise(resolve => setImmediate(resolve)) };
 }
 
+test("write and delete access is off until the user selects it", () => {
+  const html = fs.readFileSync(path.join(__dirname, "simple.html"), "utf8");
+  const [writes] = html.match(/<input[^>]*id="writes"[^>]*>/);
+  assert.doesNotMatch(writes, /\schecked\b/);
+});
+
 test("login, select an available model and repo, and chat", async () => {
   const { elements, calls, ready } = harness([{ models: [{
     id: "fixture-model-id", name: "Fixture Model", metadata: { billing: { multiplier: 1.5 } }

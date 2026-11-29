@@ -241,9 +241,25 @@ pub fn load() -> Result<Config, ConfigError> {
     load_from_env()
 }
 
-pub(crate) fn simple_web() -> Result<Config, String> {
-    use std::os::unix::fs::DirBuilderExt;
+/// One private Copilot directory per user, reused between starts so that saved
+/// login data does not accumulate in a new directory for every start.
+fn web_copilot_state(data: &Path) -> Result<PathBuf, String> {
+    let state = data.join("copilot-web");
+    data.parent()
+        .ok_or_else(|| "invalid data directory".to_string())
+        .and_then(crate::session_disk::create_parents)
+        .and_then(|()| crate::session_disk::private_dir(data))
+        .and_then(|()| crate::session_disk::private_dir(&state))
+        .map_err(|error| {
+            format!(
+                "Kunde inte förbereda Copilot-katalogen {}: {error}",
+                state.display()
+            )
+        })?;
+    Ok(state)
+}
 
+pub(crate) fn simple_web() -> Result<Config, String> {
     let executable = env::current_exe().map_err(|error| error.to_string())?;
     let root =
         crate::paths::distribution_root(&executable).ok_or("Kunde inte hitta JAIne-paketet")?;
@@ -251,11 +267,10 @@ pub(crate) fn simple_web() -> Result<Config, String> {
     if !home.is_absolute() {
         return Err("Hemkatalogen måste vara en absolut sökväg".into());
     }
-    let state = home.join(format!(".jaine-copilot-{}", uuid::Uuid::new_v4()));
-    std::fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&state)
-        .map_err(|error| format!("Kunde inte skapa Copilot-katalog: {error}"))?;
+    let data = crate::paths::user_directories()
+        .data
+        .ok_or("OS-datakatalogen saknas")?;
+    let state = web_copilot_state(&data)?;
     let copilot = crate::copilot::Config::for_web(root.join("copilot/bin/copilot"), state, home)?;
     Ok(Config {
         port: 0,
@@ -355,6 +370,32 @@ pub fn get() -> &'static Config {
 mod tests {
     use super::*;
     use std::process::Command;
+
+    #[cfg(unix)]
+    #[test]
+    fn web_copilot_state_is_private_and_reused() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("jaine-web-state-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let data = root.join("JAIne/Data");
+        let state = web_copilot_state(&data).unwrap();
+        assert_eq!(state, data.join("copilot-web"));
+        let mode = std::fs::metadata(&state).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+        std::fs::write(state.join("config.json"), "saved").unwrap();
+        assert_eq!(web_copilot_state(&data).unwrap(), state);
+        assert_eq!(
+            std::fs::read_to_string(state.join("config.json")).unwrap(),
+            "saved"
+        );
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(web_copilot_state(&data).is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn web_key_mode_requires_bundled_private_ephemeral_safe_backend() {
