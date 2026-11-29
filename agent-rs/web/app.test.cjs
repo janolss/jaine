@@ -25,7 +25,7 @@ class Element {
 function setup(fetch) {
   const elements = Object.fromEntries(
     ["token", "repository", "message", "chat-form", "send", "conversation", "status", "new-session",
-      "load-models", "models", "select-model", "current-model", "model-status", "new-copilot", "copilot-model", "copilot-auth", "copilot-pat", "clear-copilot",
+      "read-model", "load-models", "models", "select-model", "current-model", "model-status", "new-copilot", "copilot-model", "copilot-auth", "copilot-pat", "clear-copilot",
       "stop-modelm8", "stop-modelm8-status", "modelm8-key", "start-modelm8-key", "start-modelm8-key-status",
       "review-model-id", "review-model", "review-status", "review-result", "load-copilot-status", "copilot-status"]
       .concat(["load-sessions", "sessions", "more-sessions", "view-history", "history-status", "history", "history-id"])
@@ -1484,6 +1484,119 @@ test("an uncertain response keeps the session identity until explicitly reset", 
   elements.message.value = "Ny";
   await elements["chat-form"].emit("submit");
   assert.notEqual(sessions[1], sessions[2]);
+});
+
+test("session model can be read independently when the provider list is unavailable", async () => {
+  let session;
+  const calls = [];
+  const { elements } = setup(async (url, options) => {
+    calls.push({url, options});
+    if (url === "/v1/chat") {
+      session = JSON.parse(options.body).sessionId;
+      return jsonResponse({sessionId: session, reply: "Svar", error: null});
+    }
+    if (url === "/v1/providers") return {ok: false, status: 503};
+    if (url.startsWith("/v1/session/model?")) {
+      return jsonResponse({sessionId: session, provider: "ollama", model: "<synthetic>"});
+    }
+    throw new Error("unexpected request");
+  });
+  elements.message.value = "Hej";
+  await elements["chat-form"].emit("submit");
+  await elements["load-models"].emit("click");
+  assert.equal(elements["current-model"].textContent, "Aktuell modell: okänd");
+  assert.equal(elements["read-model"].disabled, false);
+  await elements["read-model"].emit("click");
+  assert.equal(elements["current-model"].textContent, "Aktuell modell: <synthetic>");
+  assert.equal(elements["model-status"].textContent, "");
+  assert.deepEqual(calls.map(call => call.url), [
+    "/v1/chat", "/v1/providers", `/v1/session/model?sessionId=${session}`,
+  ]);
+  assert.equal(calls[2].options.headers.Authorization, "Bearer secret");
+  assert.equal(calls[2].options.headers["X-JAIne-Copilot-PAT"], undefined);
+  assert.equal(calls[2].options.method, undefined);
+});
+
+test("session model read handles no selection, invalid responses and timeouts", async () => {
+  let session;
+  let result = () => jsonResponse({sessionId: session, provider: null, model: null});
+  const { elements, context } = setup(async (url, options) => {
+    if (url === "/v1/chat") {
+      session = JSON.parse(options.body).sessionId;
+      return jsonResponse({sessionId: session, reply: "Svar", error: null});
+    }
+    return result();
+  });
+  elements.token.emit("input");
+  assert.equal(elements["read-model"].disabled, true);
+  elements.message.value = "Hej";
+  await elements["chat-form"].emit("submit");
+  await elements["read-model"].emit("click");
+  assert.equal(elements["current-model"].textContent, "Aktuell modell: inget sessionsval");
+  result = () => jsonResponse({sessionId: "wrong", provider: "ollama", model: "synthetic"});
+  await elements["read-model"].emit("click");
+  assert.equal(elements["current-model"].textContent, "Aktuell modell: okänd");
+  assert.match(elements["model-status"].textContent, /kunde inte läsas/);
+  result = () => ({ok: false, status: 401});
+  await elements["read-model"].emit("click");
+  assert.equal(elements["current-model"].textContent, "Aktuell modell: okänd");
+  result = () => jsonResponse({sessionId: session, provider: "ollama", model: "late"});
+  context.setTimeout = callback => { callback(); return 1; };
+  context.clearTimeout = () => {};
+  await elements["read-model"].emit("click");
+  assert.equal(elements["current-model"].textContent, "Aktuell modell: okänd");
+  assert.equal(elements["read-model"].disabled, false);
+});
+
+test("late session model reads cannot cross context changes or unblock newer work", async () => {
+  for (const change of ["token", "repository", "new-session"]) {
+    let resolveModel;
+    let resolveChat;
+    let signal;
+    let chats = 0;
+    const { elements } = setup((url, options) => {
+      if (url === "/v1/chat") {
+        const body = JSON.parse(options.body);
+        if (++chats === 1) return Promise.resolve(jsonResponse({sessionId: body.sessionId, reply: "Svar"}));
+        return new Promise(resolve => { resolveChat = () => resolve(jsonResponse({sessionId: body.sessionId, reply: "Nytt"})); });
+      }
+      signal = options.signal;
+      return new Promise(resolve => { resolveModel = resolve; });
+    });
+    elements.message.value = "Hej";
+    await elements["chat-form"].emit("submit");
+    const read = elements["read-model"].emit("click");
+    if (change === "new-session") elements["new-session"].emit("click");
+    else {
+      elements[change].value = change === "token" ? "other" : "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
+      elements[change].emit("input");
+    }
+    assert.equal(signal.aborted, true);
+    elements.message.value = "Nytt";
+    const chat = elements["chat-form"].emit("submit");
+    resolveModel(jsonResponse({sessionId: "old", provider: "ollama", model: "stale"}));
+    await read;
+    assert.equal(elements["current-model"].textContent, "Aktuell modell: okänd");
+    assert.equal(elements.send.disabled, true);
+    resolveChat();
+    await chat;
+    assert.equal(elements.send.disabled, false);
+  }
+});
+
+test("Copilot sessions cannot request the Ollama session model", async () => {
+  const id = randomUUID();
+  const calls = [];
+  const {elements} = setup(async (url) => {
+    calls.push(url);
+    return jsonResponse({sessionId: id, provider: "copilot-chat-only", model: "synthetic"});
+  });
+  elements["copilot-auth"].value = "pat";
+  elements["copilot-pat"].value = "synthetic-pat";
+  await elements["new-copilot"].emit("click");
+  assert.equal(elements["read-model"].disabled, true);
+  await elements["read-model"].emit("click");
+  assert.deepEqual(calls, ["/v1/copilot/sessions"]);
 });
 
 test("model selection uses the agent and reads back after an uncertain outcome", async () => {
