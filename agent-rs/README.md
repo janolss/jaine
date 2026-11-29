@@ -311,8 +311,8 @@ Vid start visas lyssningsadress, modelM8 och Ollama-konfiguration. Loggnivån ä
 
 ### modelM8-fel och känslig information
 
-Den låsta modelM8 `v2.0.0` kan lägga 2c8:s råa felkropp i ett MCP-verktygsfel.
-JAIne lämnar därför inte vidare innehåll eller strukturerade data från modelM8:s
+Den låsta modelM8 `v2.0.1` utelämnar 2c8:s råa felkropp ur klientfel.
+Som ett extra skydd lämnar JAIne inte vidare innehåll eller strukturerade data från modelM8:s
 `isError` till API, provider eller logg. I stället visas verktygsnamn, en begränsad
 felklass och, när det kända 2c8-felformatet matchar, en **rapporterad** HTTP-status.
 Status och felklass kommer från en opålitlig server och är inte verifierade.
@@ -392,8 +392,8 @@ enligt samma regler som vid agentstart. Version, tagg och plattform jämförs me
 Saknade eller felaktiga uppgifter avbryter bygget. CI kör även
 integrationstestet nedan mot paketet. Checksumman är tillitsankaret; den verifierar inte en
 signatur. Det ursprungliga `macos-arm64`-låset är oförändrat och äldre låsfiler fungerar.
-`platforms.linux-x64` saknar avsiktligt konfiguration: modelM8 `v2.0.0` har inget
-publicerat Linux-paket. Linux-flödet stoppar därför före nätverksanrop och bygge.
+`platforms.linux-x64` saknar avsiktligt konfiguration i denna JAIne-release, även om
+modelM8 `v2.0.1` har ett Linux-paket. Linux-flödet stoppar därför före nätverksanrop och bygge.
 Linux-test använder syntetiska paket; ingen faktisk Linux-distribution eller publicering
 har verifierats. CI:s distributions- och releasejobb är fortfarande endast macOS.
 
@@ -409,7 +409,7 @@ Linux måste ett faktiskt släppt paket för samma låsta version granskas och d
 `asset` och verifierade `sha256` anges i `platforms.linux-x64`. Manifest och kompatibilitet
 måste motsvara agenten; versioner eller taggar ska inte ändras utan samordnad release.
 Vid uppdatering ska version, releasetagg, filnamn och granskad SHA-256 i låsfilen ändras
-tillsammans och integrationstestet köras igen. Den låsta releasen är `v2.0.0`.
+tillsammans och integrationstestet köras igen. Den låsta releasen är `v2.0.1`.
 
 ## Bygg en agentdistribution
 
@@ -424,7 +424,7 @@ Node-runtime. HTTP är fortfarande standard; se katalogens `README.md` för konf
 STDIO. Inga hemligheter eller lokala `.env`-filer kopieras med.
 På Linux x86_64 väljs `x86_64-unknown-linux-gnu` automatiskt, men bygget kräver först
 ett verifierat Linux-lås enligt ovan. Övriga plattformar avvisas; cross-compilation stöds inte.
-Den paketerade modelM8 `v2.0.0` läser inte arbetskatalogens `.env`; konfigurera
+Den paketerade modelM8 `v2.0.1` läser inte arbetskatalogens `.env`; konfigurera
 JAIne enligt nedan så att agenten förmedlar inställningarna till processen.
 
 CI arkiverar katalogen, packar upp den på en annan plats och testar den faktiska agentbinären
@@ -436,8 +436,7 @@ syntetisk Ollama väljer aktuell modell för granskning och en syntetisk 2c8-bac
 modell och canvas. Testet kontrollerar faktiska metodikfynd, en 503 från canvas vid
 granskningen och lyckad återhämtning; bara specificerade läsoperationer tillåts. Det
 prövar varken en riktig modells verktygsval, verkliga 2c8-kontrakt, data eller behörigheter,
-eller skrivningar, plugin och detaljmodellers omfattning. Den låsta modelM8 `v2.0.0`
-inkluderar backendens svarskropp i fel; testet kontrollerar att syntetiska hemligheter,
+eller skrivningar, plugin och detaljmodellers omfattning. Testet kontrollerar att syntetiska hemligheter,
 felkropp och backendens sökväg inte når API-svar, providerförfrågningar eller agentlogg,
 även med spårningsloggning. Det verifierar inte sekretess för verkliga data eller externa loggar.
 Det är ännu inte en komplett JAIne-installation: Ollama och installationsflöde saknas.
@@ -482,7 +481,7 @@ När den medföljande modelM8-launchern används kontrollerar agenten före star
 plattform, STDIO-stöd och exakta JAIne-versionskrav. Saknad eller inkompatibel metadata stoppar
 starten. Utöver den ursprungliga `jaine`/`jaineRevision`-posten kan manifestet ange fler
 exakta, testade versioner i `additionalJaine`, med samma två fält per post. Intervall och
-felaktiga poster avvisas. Den låsta releasen `v2.0.0` anger `=0.3.0` och `=0.3.1`.
+felaktiga poster avvisas. Den låsta releasen `v2.0.1` anger `=0.3.0`, `=0.3.1` och `=0.3.2`.
 Manifestets JAIne-revisioner identifierar källrevisioner som modelM8 testades mot;
 de jämförs inte med agentens aktuella revision. JAIne:s CI testar i stället den aktuella
 agenten tillsammans med det låsta paketet. En matchande version ensam bevisar inte att andra
