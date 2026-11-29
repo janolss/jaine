@@ -990,6 +990,55 @@ mod disk {
         }
 
         #[test]
+        fn source_parent_sync_failures_prevent_publication_even_on_retry() {
+            for stage in ["data-parent", "data", "source-root"] {
+                let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .join("target")
+                    .join(format!("source-parent-sync-{}", Uuid::new_v4()));
+                fs::create_dir_all(&root).unwrap();
+                let data = root.join("Data");
+                let project = disk::create(
+                    &data,
+                    Definition {
+                        name: "Synthetic".into(),
+                        description: String::new(),
+                    },
+                    None,
+                )
+                .unwrap();
+                let id = Uuid::parse_str(&project.id).unwrap();
+                let source_id = Uuid::new_v4();
+                let source_dir = data.join("workspace-sources").join(id.to_string());
+                for _ in 0..2 {
+                    let child = Command::new(std::env::current_exe().unwrap())
+                        .args(["--exact", "projects::disk::tests::child", "--nocapture"])
+                        .env("JAINE_PROJECT_TEST_DATA", &data)
+                        .env("JAINE_PROJECT_TEST_MODE", "write-source-fail")
+                        .env("JAINE_PROJECT_TEST_ID", id.to_string())
+                        .env("JAINE_SOURCE_TEST_ID", source_id.to_string())
+                        .env("JAINE_SOURCE_TEST_FAIL_SYNC", stage)
+                        .output()
+                        .unwrap();
+                    assert!(child.status.success(), "{child:?}");
+                    assert!(source_dir.is_dir());
+                    assert!(!source_dir.join(format!("{source_id}.json")).exists());
+                }
+                assert!(disk::source_get(&data, id, source_id).unwrap().is_none());
+                let saved = disk::source_put(&data, id, source_id, "synthetic source".repeat(500))
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    disk::source_get(&data, id, source_id)
+                        .unwrap()
+                        .unwrap()
+                        .text,
+                    saved.text
+                );
+                fs::remove_dir_all(root).unwrap();
+            }
+        }
+
+        #[test]
         fn source_concurrency_across_processes() {
             let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
                 .join("target")
@@ -1916,6 +1965,19 @@ mod disk {
         private_dir(&root).map_err(|_| ArtifactError::Storage)?;
         let dir = root.join(id.to_string());
         private_dir(&dir).map_err(|_| ArtifactError::Storage)?;
+        for (parent, _stage) in [
+            (data.parent().ok_or(ArtifactError::Storage)?, "data-parent"),
+            (data, "data"),
+            (root.as_path(), "source-root"),
+        ] {
+            #[cfg(test)]
+            if std::env::var("JAINE_SOURCE_TEST_FAIL_SYNC").as_deref() == Ok(_stage) {
+                return Err(ArtifactError::Storage);
+            }
+            File::open(parent)
+                .and_then(|f| f.sync_all())
+                .map_err(|_| ArtifactError::Storage)?;
+        }
         for entry in fs::read_dir(&dir).map_err(|_| ArtifactError::Storage)? {
             let entry = entry.map_err(|_| ArtifactError::Storage)?;
             let filename = entry.file_name();

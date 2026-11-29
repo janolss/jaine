@@ -131,7 +131,9 @@ behålla ID:n och eventuell relation mellan versioner. Projektlåset serialisera
 kontrollen och publiceringen även mellan samverkande agentprocesser. Vid
 timeout eller `503` är utfallet okänt: gör GET eller upprepa samma PUT med
 samma ID och byte, inte ett annat innehåll. En lyckad PUT synkroniserar filen
-och katalogen; vid avbrott kan källan saknas eller vara komplett.
+och katalogen. Föräldrakatalogerna synkroniseras även om de redan finns, så
+ett återförsök efter ett tidigare synkroniseringsfel inte tyst accepterar en
+osäker katalog. Vid avbrott kan källan saknas eller vara komplett.
 
 Ogiltigt UUID eller ogiltig UTF-8 ger `400`, för stor kropp `413`, saknat projekt
 eller källa `404`, konflikt `409`, och osäker, korrupt eller otillgänglig lagring
