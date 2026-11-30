@@ -1175,7 +1175,8 @@ async fn handle_legacy_copilot_turn(turn: ProviderTurn<'_>) -> ChatResponse {
     let message = req.message.clone();
     let copilot = copilot
         .with_model_and_pat(&selection.model, pat)
-        .with_reasoning_effort(req.reasoning_effort.as_deref());
+        .with_reasoning_effort(req.reasoning_effort.as_deref())
+        .for_session(&session_id);
     let result =
         tokio::spawn(async move { crate::copilot::chat(copilot, id, message, lease).await }).await;
     match result {
@@ -1251,9 +1252,11 @@ async fn handle_provider_turn(
     };
     let mut selected = config.clone();
     selected.use_llm = true;
-    selected.copilot = selected
-        .copilot
-        .map(|copilot| copilot.with_reasoning_effort(request.reasoning_effort.as_deref()));
+    selected.copilot = selected.copilot.map(|copilot| {
+        copilot
+            .with_reasoning_effort(request.reasoning_effort.as_deref())
+            .for_session(&session_id)
+    });
     let mut request = request.clone();
     request.context.repository_id = repository_id;
     let credential = credential.map(str::to_owned);

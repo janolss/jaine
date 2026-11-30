@@ -139,7 +139,8 @@ av agentanvändaren, ha högst 0700 och sakna utökad ACL. Överordnade kataloge
 måste ägas av root eller agentanvändaren, sakna grupp-/världsskrivning och
 ACL-bidrag; symlänkar avvisas. Skydda binär och kataloger mot ändring: de
 kontrolleras men används sedan via sökväg, så ett byte mellan kontroll och
-användning kan inte uteslutas. CLI:n är inte OS-sandboxad. Efter krasch kan
+användning kan inte uteslutas. CLI:n är inte OS-sandboxad. En chattsessions
+CLI-process, med dess token, lever i upp till fem minuter efter senaste anropet. Efter krasch kan
 privata runtime-data bli kvar; stoppa alla agent- och CLI-processer innan
 state-katalogens innehåll raderas manuellt. Riktig GitHub-autentisering och
 Copilot-modellåtkomst har inte verifierats. Textläget använder inga

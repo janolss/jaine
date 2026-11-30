@@ -25,6 +25,7 @@ fn fixture() -> Config {
         state,
         model: "synthetic-model".into(),
         reasoning_effort: None,
+        owner: None,
         token: Some("synthetic-token".into()),
         interactive_home: None,
         timeout: Duration::from_secs(30),
@@ -1677,6 +1678,7 @@ async fn real_runtime_pat_offline_fails_safely() {
         state: state_dir.clone(),
         model: "synthetic-model".into(),
         reasoning_effort: None,
+        owner: None,
         token: None,
         interactive_home: None,
         timeout: Duration::from_secs(45),
@@ -1799,6 +1801,7 @@ async fn real_runtime_uses_local_model_without_tools_or_cross_session_history() 
         state: state.clone(),
         model: "synthetic-model".into(),
         reasoning_effort: None,
+        owner: None,
         token: Some("synthetic-token".into()),
         interactive_home: None,
         timeout: Duration::from_secs(60),
@@ -1809,7 +1812,7 @@ async fn real_runtime_uses_local_model_without_tools_or_cross_session_history() 
     };
     let server = tokio::spawn(async move {
         let mut requests = Vec::new();
-        for _ in 0..2 {
+        for _ in 0..4 {
             let (mut socket, _) = listener.accept().await.unwrap();
             let mut bytes = Vec::new();
             let header_end = loop {
@@ -1881,7 +1884,31 @@ async fn real_runtime_uses_local_model_without_tools_or_cross_session_history() 
             "synthetic answer"
         );
     }
+    // One kept process answers two questions without carrying anything between them.
+    let observer = std::sync::Arc::new(TestObserver::default());
+    let mut kept = config.clone().for_session("real-runtime-reuse");
+    kept.observer = Some(observer.clone());
+    let mut processes = Vec::new();
+    for prompt in ["synthetic private question", "synthetic later question"] {
+        assert_eq!(
+            run(&kept, prompt, vec![]).await.unwrap(),
+            "synthetic answer"
+        );
+        processes.push(observer.pid.load(std::sync::atomic::Ordering::SeqCst));
+        observer.pid.store(0, std::sync::atomic::Ordering::SeqCst);
+    }
+    assert!(processes[0] > 0);
+    // No second process was started.
+    assert_eq!(processes[1], 0);
+    end_session("real-runtime-reuse");
     let requests = server.await.unwrap();
+    assert!(requests[3].to_string().contains("synthetic later question"));
+    assert!(
+        !requests[3]
+            .to_string()
+            .contains("synthetic private question")
+    );
+    assert!(!requests[3].to_string().contains("synthetic first"));
     assert!(requests[1].to_string().contains("synthetic first"));
     assert!(!requests[1].to_string().contains(repo));
     sessions::clear_session(&id).unwrap();
@@ -2288,5 +2315,128 @@ async fn a_chosen_reasoning_level_reaches_the_session() {
         create["params"]["inference"]["reasoningEffort"], "low",
         "{create}"
     );
+    std::fs::remove_dir_all(config.state).unwrap();
+}
+
+/// What the synthetic runtime that answered last has received.
+fn last_receipt(config: &Config) -> (libc::pid_t, usize) {
+    let receipt: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(config.state.join("receipt.json")).unwrap()).unwrap();
+    let requests = receipt.as_array().unwrap();
+    let sessions = requests
+        .iter()
+        .filter(|request| request["method"] == "session.create")
+        .count();
+    (
+        libc::pid_t::try_from(receipt[0]["pid"].as_i64().unwrap()).unwrap(),
+        sessions,
+    )
+}
+
+fn runtime_directories(config: &Config) -> usize {
+    std::fs::read_dir(&config.state)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .count()
+}
+
+/// Waits for a stopped process to be gone, including its reaping.
+async fn gone(pid: libc::pid_t) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while unsafe { libc::kill(pid, 0) } == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the runtime did not exit");
+}
+
+#[tokio::test]
+async fn a_chat_session_keeps_one_runtime_until_it_ends() {
+    let config = fixture().for_session(&uuid::Uuid::new_v4().to_string());
+    run(&config, "first", vec![]).await.unwrap();
+    let (pid, sessions) = last_receipt(&config);
+    assert_eq!((sessions, runtime_directories(&config)), (1, 1));
+    // The same process answers the next question, in a session of its own.
+    run(&config, "second", vec![]).await.unwrap();
+    assert_eq!(last_receipt(&config), (pid, 2));
+    assert_eq!(unsafe { libc::kill(pid, 0) }, 0);
+
+    let owner = config.owner.clone().unwrap();
+    end_session(&owner);
+    gone(pid).await;
+    assert_eq!(runtime_directories(&config), 0);
+    run(&config, "third", vec![]).await.unwrap();
+    let (next, sessions) = last_receipt(&config);
+    assert!(next != pid && sessions == 1);
+    end_session(&owner);
+    gone(next).await;
+    std::fs::remove_dir_all(config.state).unwrap();
+}
+
+#[tokio::test]
+async fn a_kept_runtime_is_never_shared_with_another_session_or_credential() {
+    let first = fixture().for_session(&uuid::Uuid::new_v4().to_string());
+    run(&first, "question", vec![]).await.unwrap();
+    let (pid, _) = last_receipt(&first);
+    let other = first.clone().for_session(&uuid::Uuid::new_v4().to_string());
+    run(&other, "question", vec![]).await.unwrap();
+    let (other_pid, sessions) = last_receipt(&first);
+    assert!(other_pid != pid && sessions == 1);
+
+    // A changed credential stops the session's earlier runtime.
+    let changed = first
+        .clone()
+        .with_model_and_pat(&first.model, Some("another-synthetic-pat"));
+    run(&changed, "question", vec![]).await.unwrap();
+    let (changed_pid, sessions) = last_receipt(&first);
+    assert!(changed_pid != pid && sessions == 1);
+    gone(pid).await;
+    for config in [&changed, &other] {
+        end_session(config.owner.as_deref().unwrap());
+    }
+    gone(changed_pid).await;
+    gone(other_pid).await;
+    assert_eq!(runtime_directories(&first), 0);
+    std::fs::remove_dir_all(first.state).unwrap();
+}
+
+#[tokio::test]
+async fn a_failed_or_dead_runtime_is_replaced() {
+    let config = fixture().for_session(&uuid::Uuid::new_v4().to_string());
+    run(&config, "question", vec![]).await.unwrap();
+    let (pid, _) = last_receipt(&config);
+    assert_eq!(
+        run(&config, "failure", vec![]).await.unwrap_err(),
+        "Copilot chat failed"
+    );
+    // The failing runtime is not kept.
+    gone(pid).await;
+    assert_eq!(runtime_directories(&config), 0);
+    run(&config, "question", vec![]).await.unwrap();
+    let (pid, _) = last_receipt(&config);
+    // A runtime that has exited while waiting is not used again.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    run(&config, "question", vec![]).await.unwrap();
+    let (next, sessions) = last_receipt(&config);
+    assert!(next != pid && sessions == 1);
+    end_session(config.owner.as_deref().unwrap());
+    gone(next).await;
+    assert_eq!(runtime_directories(&config), 0);
+    std::fs::remove_dir_all(config.state).unwrap();
+}
+
+#[tokio::test]
+async fn a_runtime_that_cannot_close_its_session_is_not_kept() {
+    let config = fixture().for_session(&uuid::Uuid::new_v4().to_string());
+    std::fs::write(config.state.join("detach-failure"), "").unwrap();
+    assert_eq!(
+        run(&config, "question", vec![]).await.unwrap(),
+        "synthetic answer"
+    );
+    gone(last_receipt(&config).0).await;
+    assert_eq!(runtime_directories(&config), 0);
     std::fs::remove_dir_all(config.state).unwrap();
 }

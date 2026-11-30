@@ -1,4 +1,4 @@
-use std::{path::PathBuf, process::Stdio, time::Duration};
+use std::{path::PathBuf, process::Stdio, sync::Mutex, time::Duration};
 
 use copilot_sdk::rpc::{
     HistoryImportAssistantMessage, HistoryImportConversationEvent,
@@ -22,6 +22,8 @@ pub struct Config {
     model: String,
     /// The level asked for in the current turn, if any.
     reasoning_effort: Option<String>,
+    /// The chat session whose requests may share one runtime process.
+    owner: Option<String>,
     token: Option<String>,
     interactive_home: Option<PathBuf>,
     timeout: Duration,
@@ -134,6 +136,7 @@ pub fn config_from_env() -> Result<Option<Config>, ConfigError> {
         state,
         model,
         reasoning_effort: None,
+        owner: None,
         token,
         interactive_home: None,
         timeout: Duration::from_millis(millis),
@@ -295,6 +298,7 @@ impl Config {
             state,
             model: "gpt-4.1".into(),
             reasoning_effort: None,
+            owner: None,
             token: None,
             interactive_home: Some(home),
             timeout: Duration::from_secs(120),
@@ -497,6 +501,12 @@ impl Config {
 
     pub fn with_reasoning_effort(mut self, effort: Option<&str>) -> Self {
         self.reasoning_effort = effort.map(str::to_owned);
+        self
+    }
+
+    /// Lets the requests of one chat session share a runtime process.
+    pub fn for_session(mut self, session_id: &str) -> Self {
+        self.owner = Some(session_id.to_owned());
         self
     }
 
@@ -1248,49 +1258,185 @@ async fn reap_runtime(child: &mut tokio::process::Child) -> Result<(), ()> {
     }
 }
 
+/// A started runtime. Its fields drop in this order: the client, the process
+/// group, the child and last the directory they used.
+struct Runtime {
+    client: Client,
+    #[cfg(unix)]
+    group: RuntimeGroup,
+    child: tokio::process::Child,
+    directory: RuntimeDirectory,
+}
+
+impl Runtime {
+    fn is_running(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
+    async fn close(mut self) -> Result<(), String> {
+        #[cfg(unix)]
+        let group_result = self.group.terminate();
+        #[cfg(not(unix))]
+        let group_result: Result<(), ()> = Ok(());
+        if reap_runtime(&mut self.child).await.is_err() || group_result.is_err() {
+            return Err("Copilot runtime cleanup failed".into());
+        }
+        self.directory.cleanup()
+    }
+}
+
+/// How long an unused runtime, and the credential it holds, is kept.
+const IDLE_LIMIT: Duration = Duration::from_secs(5 * 60);
+/// The most unused runtimes kept at once.
+const MAX_IDLE: usize = 4;
+
+/// What a runtime was started with. Only an exact match may use it again.
+#[derive(Clone, PartialEq, Eq)]
+struct RuntimeKey {
+    owner: String,
+    identity: uuid::Uuid,
+    cli: PathBuf,
+    state: PathBuf,
+    interactive_home: Option<PathBuf>,
+    credential: Option<[u8; 32]>,
+}
+
+impl RuntimeKey {
+    fn of(config: &Config) -> Option<Self> {
+        Some(Self {
+            owner: config.owner.clone()?,
+            identity: config.identity,
+            cli: config.cli.clone(),
+            state: config.state.clone(),
+            interactive_home: config.interactive_home.clone(),
+            credential: config
+                .token
+                .as_deref()
+                .map(|token| pat_fingerprint(config.identity, token)),
+        })
+    }
+}
+
+struct Idle {
+    id: uuid::Uuid,
+    key: RuntimeKey,
+    runtime: Runtime,
+}
+
+/// Runtimes waiting for their session's next request, oldest first. A runtime in
+/// use is not here, so a failed or cancelled request drops it.
+static IDLE: Mutex<Vec<Idle>> = Mutex::new(Vec::new());
+
+fn idle_runtimes() -> std::sync::MutexGuard<'static, Vec<Idle>> {
+    IDLE.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Removes the matching idle runtimes. The caller drops them outside the lock.
+fn remove_idle(matches: impl Fn(&Idle) -> bool) -> Vec<Idle> {
+    let mut idle = idle_runtimes();
+    let (removed, kept) = std::mem::take(&mut *idle)
+        .into_iter()
+        .partition(|entry| matches(entry));
+    *idle = kept;
+    removed
+}
+
+/// Takes the session's runtime. One started for another credential is stopped.
+fn take_idle(key: &RuntimeKey) -> Option<Runtime> {
+    let mut found = None;
+    for entry in remove_idle(|entry| entry.key.owner == key.owner) {
+        if entry.key == *key {
+            found = Some(entry.runtime);
+        }
+    }
+    found.and_then(|mut runtime| runtime.is_running().then_some(runtime))
+}
+
+fn keep_idle(key: RuntimeKey, runtime: Runtime) {
+    let id = uuid::Uuid::new_v4();
+    let dropped = {
+        let mut idle = idle_runtimes();
+        idle.push(Idle { id, key, runtime });
+        let surplus = idle.len().saturating_sub(MAX_IDLE);
+        idle.drain(..surplus).collect::<Vec<_>>()
+    };
+    drop(dropped);
+    tokio::spawn(async move {
+        tokio::time::sleep(IDLE_LIMIT).await;
+        drop(remove_idle(|entry| entry.id == id));
+    });
+}
+
+/// Stops the runtime kept for a session that has ended.
+pub(crate) fn end_session(session_id: &str) {
+    drop(remove_idle(|entry| entry.key.owner == session_id));
+}
+
+/// Stops every kept runtime, as the agent shuts down.
+pub(crate) fn stop_idle_runtimes() {
+    drop(remove_idle(|_| true));
+}
+
 async fn run(
     config: &Config,
     message: &str,
     history: Vec<sessions::ChatTurn>,
 ) -> Result<String, String> {
     let mut timing = crate::timing::Timing::start();
-    #[cfg(test)]
-    let verify_runtime = config.verify_runtime;
-    #[cfg(not(test))]
-    let verify_runtime = true;
-    if verify_runtime && !verified_cli(&config.cli) {
-        return Err("Copilot runtime unavailable".into());
-    }
-    if !private_directory(&config.state) {
-        return Err("Copilot runtime unavailable".into());
-    }
-    let dir = config.state.join(uuid::Uuid::new_v4().to_string());
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        std::fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&dir)
-            .map_err(|_| "Copilot runtime unavailable")?;
-    }
-    // The nested runtime future is dropped before this directory guard.
-    let mut cleanup = RuntimeDirectory {
-        path: dir.clone(),
-        armed: true,
+    let key = RuntimeKey::of(config);
+    let mut kept = key.as_ref().and_then(take_idle);
+    let reused = kept.is_some();
+    let deadline = tokio::time::Instant::now() + config.timeout;
+    let result = loop {
+        let was_kept = kept.is_some();
+        let runtime = match kept.take() {
+            Some(runtime) => runtime,
+            None => start_runtime(config, deadline, &mut timing).await?,
+        };
+        let asked = tokio::time::timeout_at(
+            deadline,
+            ask(
+                &runtime.client,
+                config,
+                message,
+                &history,
+                &runtime.directory.path,
+                &mut timing,
+            ),
+        )
+        .await;
+        match asked {
+            Ok(Ok((reply, reusable))) => {
+                match key {
+                    Some(key) if reusable => keep_idle(key, runtime),
+                    _ => runtime.close().await?,
+                }
+                break if reply.trim().is_empty() {
+                    Err(EMPTY_REPLY.into())
+                } else {
+                    Ok(reply)
+                };
+            }
+            Ok(Err(failure)) => {
+                runtime.close().await?;
+                // A kept runtime may have gone stale; nothing was asked yet.
+                if was_kept && failure == AskFailure::BeforeSending {
+                    continue;
+                }
+                break Err("Copilot chat failed".into());
+            }
+            Err(_) => {
+                runtime.close().await?;
+                break Err("Copilot chat timed out".into());
+            }
+        }
     };
-    if !private_directory(&dir) {
-        return Err("Copilot runtime unavailable".into());
-    }
-    #[cfg(not(unix))]
-    return Err("Copilot runtime unavailable".into());
-    timing.mark("verified");
-    let result = run_in_dir(config, message, history, &dir, &mut timing).await;
-    cleanup.cleanup()?;
     timing.mark("closed");
     tracing::debug!(
         target: crate::timing::TARGET,
         prompt_bytes = message.len(),
         effort = config.reasoning_effort.as_deref().unwrap_or("default"),
+        reused,
         ok = result.is_ok(),
         ms = %timing.summary(),
         "Copilot call"
@@ -1320,13 +1466,44 @@ fn event_mark(event_type: &str, data: &serde_json::Value) -> String {
     }
 }
 
-async fn run_in_dir(
+/// Verifies and starts a runtime in a private directory and connects to it.
+async fn start_runtime(
     config: &Config,
-    message: &str,
-    history: Vec<sessions::ChatTurn>,
-    dir: &std::path::Path,
+    deadline: tokio::time::Instant,
     timing: &mut crate::timing::Timing,
-) -> Result<String, String> {
+) -> Result<Runtime, String> {
+    #[cfg(test)]
+    let verify_runtime = config.verify_runtime;
+    #[cfg(not(test))]
+    let verify_runtime = true;
+    if verify_runtime && !verified_cli(&config.cli) {
+        return Err("Copilot runtime unavailable".into());
+    }
+    if !private_directory(&config.state) {
+        return Err("Copilot runtime unavailable".into());
+    }
+    let dir = config.state.join(uuid::Uuid::new_v4().to_string());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&dir)
+            .map_err(|_| "Copilot runtime unavailable")?;
+    }
+    // Declared before the process, so it is removed after the process is gone.
+    let directory = RuntimeDirectory {
+        path: dir.clone(),
+        armed: true,
+    };
+    if !private_directory(&dir) {
+        return Err("Copilot runtime unavailable".into());
+    }
+    #[cfg(not(unix))]
+    return Err("Copilot runtime unavailable".into());
+    timing.mark("verified");
+    let dir = directory.path.clone();
+    let dir = dir.as_path();
     let mut command = Command::new(&config.cli);
     command
         .args(RUNTIME_ARGS)
@@ -1381,146 +1558,184 @@ async fn run_in_dir(
     {
         observer.pid.store(pid, std::sync::atomic::Ordering::SeqCst);
     }
-    let (stdout, stdin) = match (child.stdout.take(), child.stdin.take()) {
-        (Some(stdout), Some(stdin)) => (stdout, stdin),
-        _ => {
-            #[cfg(unix)]
-            let group_result = group.terminate();
-            #[cfg(not(unix))]
-            let group_result: Result<(), ()> = Ok(());
-            if reap_runtime(&mut child).await.is_err() || group_result.is_err() {
-                return Err("Copilot runtime cleanup failed".into());
-            }
-            return Err("Copilot runtime unavailable".into());
+    let (Some(stdout), Some(stdin)) = (child.stdout.take(), child.stdin.take()) else {
+        #[cfg(unix)]
+        let group_result = group.terminate();
+        #[cfg(not(unix))]
+        let group_result: Result<(), ()> = Ok(());
+        if reap_runtime(&mut child).await.is_err() || group_result.is_err() {
+            return Err("Copilot runtime cleanup failed".into());
         }
+        return Err("Copilot runtime unavailable".into());
     };
-    let work = async {
+    let connected = tokio::time::timeout_at(deadline, async {
         let client = Client::from_streams(ClientMode::Empty, stdout, stdin, dir.to_path_buf())
             .map_err(|_| ())?;
         client.verify_protocol_version().await.map_err(|_| ())?;
-        timing.mark("connected");
-        let options = CreateSessionOptions::default()
-            .with_model(&config.model)
-            .with_working_directory(dir)
-            .with_config_directory(dir)
-            .with_enable_config_discovery(false)
-            .with_tools(|t| t.with_available_tools(Vec::<String>::new()))
-            .with_permissions(|p| p.deny_all_permissions())
-            .with_execution(|e| e.with_max_tool_turns(1))
-            .with_mcp(|mut mcp| {
-                // The command line flag alone does not stop a session loading them.
-                mcp.disabled_servers = Some(BUILTIN_MCP_SERVERS.map(String::from).to_vec());
-                mcp
-            })
-            .with_github(|g| g.with_telemetry_enabled(false));
-        let options = match config.reasoning_effort.clone() {
-            Some(effort) => options.with_inference(|i| i.with_reasoning_effort(effort)),
-            None => options,
-        };
-        #[cfg(test)]
-        let options = if let Some(url) = &config.provider_url {
-            let provider = copilot_sdk::NamedProviderConfig::new("fixture", url)
-                .with_provider_type("openai")
-                .with_wire_api("completions");
-            let model = copilot_sdk::ProviderModelConfig::new(&config.model, "fixture")
-                .with_model_id(&config.model)
-                .with_wire_model(&config.model);
-            options
-                .with_inference(|i| {
-                    i.with_providers(vec![provider])
-                        .with_models(vec![model])
-                        .with_default_provider("fixture")
-                })
-                .with_github(|g| {
-                    g.with_capi(copilot_sdk::CapiSessionOptions::new().with_enabled(false))
-                })
-        } else {
-            options
-        };
-        let session = client.create_session(options).await.map_err(|_| {
-            #[cfg(test)]
-            if let Some(observer) = &config.observer {
-                observer
-                    .session_create_failed
-                    .store(true, std::sync::atomic::Ordering::SeqCst);
-            }
-        })?;
-        timing.mark("session");
-        if !history.is_empty() {
-            let events = history
-                .into_iter()
-                .map(|turn| match turn.role {
-                    TurnRole::User => HistoryImportConversationEvent::UserMessage(
-                        HistoryImportConversationEventUserMessage {
-                            data: HistoryImportUserMessage {
-                                content: turn.content,
-                                ..Default::default()
-                            },
-                            ..Default::default()
-                        },
-                    ),
-                    TurnRole::Assistant => HistoryImportConversationEvent::AssistantMessage(
-                        HistoryImportConversationEventAssistantMessage {
-                            data: HistoryImportAssistantMessage {
-                                content: turn.content,
-                                message_id: uuid::Uuid::new_v4().to_string(),
-                                ..Default::default()
-                            },
-                            ..Default::default()
-                        },
-                    ),
-                })
-                .collect();
-            session
-                .rpc()
-                .history()
-                .import_conversation(SessionHistoryImportConversationParams { events })
-                .await
-                .map_err(|_| ())?;
+        Ok::<_, ()>(client)
+    })
+    .await;
+    let failure = match connected {
+        Ok(Ok(client)) => {
+            timing.mark("connected");
+            return Ok(Runtime {
+                client,
+                #[cfg(unix)]
+                group,
+                child,
+                directory,
+            });
         }
-
-        timing.mark("sending");
-        // Notes when the runtime reports each kind of event while it works.
-        let mut events = session.subscribe();
-        let answer = {
-            // The SDK otherwise gives up after 60 seconds, within our own timeout.
-            let options = MessageOptions::new(message).with_wait_timeout(config.timeout);
-            let reply = session.send_and_wait(options);
-            tokio::pin!(reply);
-            let mut listening = true;
-            loop {
-                tokio::select! {
-                    biased;
-                    event = events.recv(), if listening => match event {
-                        Ok(event) => timing.event(&event_mark(&event.event_type, &event.data)),
-                        // After falling behind, later events still arrive.
-                        Err(error) => {
-                            listening = !matches!(error.kind(), RecvErrorKind::Closed);
-                        }
-                    },
-                    answer = &mut reply => break answer,
-                }
-            }
-        };
-        timing.mark("completed");
-        let answer = answer.map_err(|_| ())?.ok_or(())?;
-        let reply = answer.data["content"].as_str().ok_or(())?.to_owned();
-        Ok::<_, ()>(reply)
+        Ok(Err(())) => "Copilot chat failed",
+        Err(_) => "Copilot chat timed out",
     };
-    let result = tokio::time::timeout(config.timeout, work).await;
     #[cfg(unix)]
     let group_result = group.terminate();
     #[cfg(not(unix))]
     let group_result: Result<(), ()> = Ok(());
+    let mut directory = directory;
     if reap_runtime(&mut child).await.is_err() || group_result.is_err() {
         return Err("Copilot runtime cleanup failed".into());
     }
-    match result {
-        Ok(Ok(reply)) if reply.trim().is_empty() => Err(EMPTY_REPLY.into()),
-        Ok(Ok(reply)) => Ok(reply),
-        Ok(Err(())) => Err("Copilot chat failed".into()),
-        Err(_) => Err("Copilot chat timed out".into()),
+    directory.cleanup()?;
+    Err(failure.into())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AskFailure {
+    BeforeSending,
+    AfterSending,
+}
+
+/// Asks one question in a new runtime session, which is removed afterwards.
+/// Returns the reply, and whether the session could be closed so that the runtime
+/// may be used again.
+async fn ask(
+    client: &Client,
+    config: &Config,
+    message: &str,
+    history: &[sessions::ChatTurn],
+    dir: &std::path::Path,
+    timing: &mut crate::timing::Timing,
+) -> Result<(String, bool), AskFailure> {
+    let options = CreateSessionOptions::default()
+        .with_model(&config.model)
+        .with_working_directory(dir)
+        .with_config_directory(dir)
+        .with_enable_config_discovery(false)
+        .with_tools(|t| t.with_available_tools(Vec::<String>::new()))
+        .with_permissions(|p| p.deny_all_permissions())
+        .with_execution(|e| e.with_max_tool_turns(1))
+        .with_mcp(|mut mcp| {
+            // The command line flag alone does not stop a session loading them.
+            mcp.disabled_servers = Some(BUILTIN_MCP_SERVERS.map(String::from).to_vec());
+            mcp
+        })
+        .with_github(|g| g.with_telemetry_enabled(false));
+    let options = match config.reasoning_effort.clone() {
+        Some(effort) => options.with_inference(|i| i.with_reasoning_effort(effort)),
+        None => options,
+    };
+    #[cfg(test)]
+    let options = if let Some(url) = &config.provider_url {
+        let provider = copilot_sdk::NamedProviderConfig::new("fixture", url)
+            .with_provider_type("openai")
+            .with_wire_api("completions");
+        let model = copilot_sdk::ProviderModelConfig::new(&config.model, "fixture")
+            .with_model_id(&config.model)
+            .with_wire_model(&config.model);
+        options
+            .with_inference(|i| {
+                i.with_providers(vec![provider])
+                    .with_models(vec![model])
+                    .with_default_provider("fixture")
+            })
+            .with_github(|g| {
+                g.with_capi(copilot_sdk::CapiSessionOptions::new().with_enabled(false))
+            })
+    } else {
+        options
+    };
+    let session = client.create_session(options).await.map_err(|_| {
+        #[cfg(test)]
+        if let Some(observer) = &config.observer {
+            observer
+                .session_create_failed
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        AskFailure::BeforeSending
+    })?;
+    timing.mark("session");
+    if !history.is_empty() {
+        let events = history
+            .iter()
+            .cloned()
+            .map(|turn| match turn.role {
+                TurnRole::User => HistoryImportConversationEvent::UserMessage(
+                    HistoryImportConversationEventUserMessage {
+                        data: HistoryImportUserMessage {
+                            content: turn.content,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                ),
+                TurnRole::Assistant => HistoryImportConversationEvent::AssistantMessage(
+                    HistoryImportConversationEventAssistantMessage {
+                        data: HistoryImportAssistantMessage {
+                            content: turn.content,
+                            message_id: uuid::Uuid::new_v4().to_string(),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                ),
+            })
+            .collect();
+        session
+            .rpc()
+            .history()
+            .import_conversation(SessionHistoryImportConversationParams { events })
+            .await
+            .map_err(|_| AskFailure::BeforeSending)?;
     }
+
+    timing.mark("sending");
+    // Notes when the runtime reports each kind of event while it works.
+    let mut events = session.subscribe();
+    let answer = {
+        // The SDK otherwise gives up after 60 seconds, within our own timeout.
+        let options = MessageOptions::new(message).with_wait_timeout(config.timeout);
+        let reply = session.send_and_wait(options);
+        tokio::pin!(reply);
+        let mut listening = true;
+        loop {
+            tokio::select! {
+                biased;
+                event = events.recv(), if listening => match event {
+                    Ok(event) => timing.event(&event_mark(&event.event_type, &event.data)),
+                    // After falling behind, later events still arrive.
+                    Err(error) => {
+                        listening = !matches!(error.kind(), RecvErrorKind::Closed);
+                    }
+                },
+                answer = &mut reply => break answer,
+            }
+        }
+    };
+    timing.mark("completed");
+    let reply = answer
+        .ok()
+        .flatten()
+        .and_then(|answer| answer.data["content"].as_str().map(str::to_owned));
+    let reply = reply.ok_or(AskFailure::AfterSending)?;
+    // The next question must not see this one. A runtime that cannot close its
+    // session is not used again.
+    let id = session.id().clone();
+    let closed = session.disconnect().await.is_ok();
+    // Nothing is stored for a session in this mode, so there may be nothing to delete.
+    let _ = client.delete_session(&id).await;
+    Ok((reply, closed))
 }
 
 #[cfg(all(test, unix))]
