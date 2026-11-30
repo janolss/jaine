@@ -127,6 +127,8 @@
   let activeChat = null;
   // Set while changes are approved in advance: the chat's session and token.
   let approvalGrant = null;
+  // A handed over session whose approval has not been read yet.
+  let handedOver = null;
 
   function legacyTextOnly() {
     return copilot && copilotProvider === "copilot-chat-only";
@@ -212,6 +214,8 @@
     // A session that is left asks again.
     if (approvalGrant) endApproval(approvalGrant).catch(() => {});
     showSessionApproval(null);
+    if (handedOver) endApproval(handedOver).catch(() => {});
+    handedOver = null;
     if (pending) pending.abort();
     pending = null;
     reviewController = null;
@@ -305,6 +309,15 @@
       Number.isFinite(approval.expiresInSeconds);
   }
 
+  // Asks the agent, so a banner never claims an approval the agent does not hold.
+  async function refreshApproval(grant, current) {
+    const response = await api(`/v1/session/approval?sessionId=${encodeURIComponent(grant.session)}`,
+      { headers: grant.authorization });
+    if (!response.ok) return;
+    const state = await readJson(response, 16 * 1024);
+    if (current === generation) showSessionApproval(state.active === true ? grant : null);
+  }
+
   // Resolves with false, true or "session".
   function askApproval(approval) {
     return new Promise(resolve => {
@@ -316,7 +329,8 @@
         ` Utan svar inom ${Math.round(approval.expiresInSeconds / 60)} minuter nekas det.` +
         (approval.sessionApprovable === true
           ? " Godkänner du alla i sessionen frågar JAIne inte om fler vanliga ändringar här. " +
-            "Borttagningar, upplåsningar, relationsskript och nya repon frågar JAIne alltid om."
+            "Anrop som kan ta bort något, låsa upp, köra relationsskript eller nå andra repon " +
+            "frågar JAIne alltid om."
           : "");
       const details = document.createElement("pre");
       details.textContent = JSON.stringify(approval.arguments, null, 2);
@@ -2059,6 +2073,8 @@
     const approved = [];
     let completed = false;
     let automatic = Boolean(approvalGrant);
+    // A rejected request never started.
+    let rejected = false;
     const grant = { session: currentSession, authorization };
     // Follows what the agent reports, as long as the session is still shown.
     const follow = body => {
@@ -2118,6 +2134,7 @@
           return;
         }
       }
+      rejected = [400, 401, 409].includes(response.status);
       if (current !== generation || (useSource && (sourceSelectionAtStart !== sourceSelection ||
           sourceProject !== projectBinding || selectedSource !== sources.value))) return;
       if (response.status === 401) {
@@ -2190,11 +2207,16 @@
     } finally {
       // The session was left while an approval for it was still being delivered.
       if (current !== generation && automatic) endApproval(grant).catch(() => {});
-      if (current === generation && !completed && (approved.length || automatic)) {
+      // A turn with a selected source runs no tools.
+      const unseen = automatic && !rejected && !useSource;
+      if (current === generation && !completed && (approved.length || unseen)) {
         addTurn("Kontrollera i 2c8", [
           approved.length ? `Svaret misslyckades, men godkända anrop kan redan ha utförts: ${approved.join(", ")}.` : "",
-          automatic ? "Ändringar som godkänts för sessionen kan också ha utförts." : "",
+          unseen ? "Ändringar som godkänts för sessionen kan också ha utförts." : "",
         ].filter(Boolean).join(" "));
+      }
+      if (current === generation && !completed && automatic) {
+        refreshApproval(grant, current).catch(() => {});
       }
       if (current === generation) {
         pending = null;
@@ -2211,7 +2233,7 @@
     try {
       revoked = (await endApproval(grant)).ok;
     } catch {}
-    if (approvalGrant !== grant) return;
+    if (approvalGrant?.session !== grant.session) return;
     if (revoked) {
       showSessionApproval(null);
     } else {
@@ -2255,6 +2277,9 @@
     }
     token.value = handoff.token;
     repository.value = handoff.repositoryId;
+    const grant = { session: handoff.sessionId,
+      authorization: { "Authorization": `Bearer ${handoff.token}` } };
+    handedOver = grant;
     const current = generation;
     const controller = new AbortController();
     pending = controller;
@@ -2283,21 +2308,26 @@
         currentModel.textContent = `Aktuell modell: ${modelResult.model}`;
         status.textContent = "Sessionen är öppen. Tidigare meddelanden kan visas under sessionshistorik.";
         // The session may already approve changes in advance; say so if it does.
-        const grant = { session, authorization: { "Authorization": `Bearer ${token.value}` } };
         try {
           const approvalResponse = await api(
             `/v1/session/approval?sessionId=${encodeURIComponent(grant.session)}`,
             { signal: controller.signal });
           if (!approvalResponse.ok) throw new Error("unavailable");
           const approval = await readJson(approvalResponse, 16 * 1024);
-          if (current === generation && approval.active === true) showSessionApproval(grant);
+          if (current === generation) {
+            handedOver = null;
+            if (approval.active === true) showSessionApproval(grant);
+          }
         } catch {
           // Unknown state: make the session ask again.
           endApproval(grant).catch(() => {});
+          if (current === generation) handedOver = null;
         }
       } catch {
         controller.abort();
         if (current === generation) {
+          endApproval(grant).catch(() => {});
+          handedOver = null;
           token.value = "";
           repository.value = "";
           status.textContent = "Sessionen kunde inte verifieras. Starta en ny session.";

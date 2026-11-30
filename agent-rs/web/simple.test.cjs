@@ -65,7 +65,7 @@ function harness(modelReplies, extraReplies = {}) {
     fetch: async (url, options) => {
       calls.push({ url, options });
       const reply = await replies[url].shift();
-      return { ok: !reply.error, json: async () => reply };
+      return { ok: !reply.error, status: reply.status, json: async () => reply };
     },
   };
   vm.runInNewContext(fs.readFileSync(path.join(__dirname, "simple.js"), "utf8"), context);
@@ -522,7 +522,7 @@ test("a change can be approved for the whole session and revoked again", async (
   const [, summary, , approve, all, deny] = cards(elements)[0].children;
   assert.deepEqual([approve.textContent, all.textContent, deny.textContent],
     ["Godkänn", "Godkänn alla ändringar i sessionen", "Neka"]);
-  assert.match(summary.textContent, /Borttagningar.*alltid/);
+  assert.match(summary.textContent, /ta bort något.*\n?.*alltid/);
   all.emit("click");
   await pending;
   const answer = calls.find(call => call.url === `/v1/approvals/${id}`);
@@ -588,4 +588,47 @@ test("a failed turn warns that automatically approved changes may have run", asy
     await pending;
     assert.match(elements.conversation.children.at(-1).children[1].textContent, expected);
   }
+});
+
+async function sessionApprovedChat(extraReplies = {}) {
+  const id = "cccccccc-cccc-4ccc-8ccc-cccccccccc24";
+  const run = await localChat({
+    "/v1/chat": [approvable(id), { error: "Unauthorized", status: 401 }],
+    [`/v1/approvals/${id}`]: [{ reply: "Klart", error: null, sessionApproval: true }],
+    "/v1/session/approval/revoke": [{ revoked: true }],
+    ...extraReplies,
+  });
+  const pending = run.elements["chat-form"].emit("submit");
+  await settled();
+  cards(run.elements)[0].children[4].emit("click");
+  await pending;
+  const revocations = () =>
+    run.calls.filter(call => call.url === "/v1/session/approval/revoke");
+  return { ...run, revocations };
+}
+
+test("closing the page ends the approval, moving to the project view keeps it", async () => {
+  const closed = await sessionApprovedChat();
+  closed.windowHandlers.pagehide();
+  assert.equal(closed.revocations().length, 1);
+  assert.equal(closed.revocations()[0].options.keepalive, true);
+  assert.equal(closed.elements["session-approval"].hidden, true);
+
+  const moved = await sessionApprovedChat();
+  moved.elements["open-workspace"].emit("click");
+  moved.windowHandlers.pagehide();
+  assert.equal(moved.revocations().length, 0);
+});
+
+test("a rejected request warns about nothing and the banner follows the agent", async () => {
+  const run = await sessionApprovedChat({
+    "/v1/session/approval?sessionId=session": [{ sessionId: "session", active: false }],
+  });
+  const shown = run.elements.conversation.children.length;
+  run.elements.message.value = "Igen";
+  await run.elements["chat-form"].emit("submit");
+  await settled();
+  // Only the user's own message is added.
+  assert.equal(run.elements.conversation.children.length, shown + 1);
+  assert.equal(run.elements["session-approval"].hidden, true);
 });

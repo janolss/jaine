@@ -38,6 +38,10 @@ pub trait LlmProvider {
         messages: &[Message],
         tools: &Value,
     ) -> impl Future<Output = Result<Message, Self::Error>> + Send;
+    /// The tool rounds this provider needs for a configured limit.
+    fn tool_rounds(&self, configured: usize) -> usize {
+        configured
+    }
 }
 
 pub fn ollama(config: &Config) -> Result<impl LlmProvider<Error = OllamaError>, OllamaError> {
@@ -98,6 +102,14 @@ impl LlmProvider for ModelClient {
             Self::Ollama(client) => client.list_models().await.map_err(Into::into),
             Self::CopilotGrounded(client) => client.list_models().await.map_err(Into::into),
             Self::CopilotTools(client) => client.list_models().await.map_err(Into::into),
+        }
+    }
+
+    fn tool_rounds(&self, configured: usize) -> usize {
+        match self {
+            Self::Ollama(client) => client.tool_rounds(configured),
+            Self::CopilotGrounded(client) => client.tool_rounds(configured),
+            Self::CopilotTools(client) => client.tool_rounds(configured),
         }
     }
 

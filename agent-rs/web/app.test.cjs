@@ -3455,7 +3455,7 @@ test("the advanced view can approve the changes of a whole session", async () =>
   const [summary, , approve, all, deny] = chat.card.children;
   assert.deepEqual([approve.textContent, all.textContent, deny.textContent],
     ["Godkänn", "Godkänn alla ändringar i sessionen", "Neka"]);
-  assert.match(summary.textContent, /Borttagningar.*alltid/);
+  assert.match(summary.textContent, /ta bort något.*\n?.*alltid/);
   all.emit("click");
   await chat.pending;
   assert.deepEqual(JSON.parse(chat.calls[1].options.body),
@@ -3476,4 +3476,23 @@ test("the advanced view warns about automatic changes when a turn fails", async 
   await chat.pending;
   assert.match(chat.elements.conversation.children.at(-1).textContent,
     /update_titles.*godkänts för sessionen/);
+});
+
+test("leaving before a handed over session is verified ends its approval", async () => {
+  const id = randomUUID();
+  const calls = [];
+  const fragment = "#" + encodeURIComponent(JSON.stringify({
+    token: "secret", sessionId: id, repositoryId: repo, provider: "ollama",
+  }));
+  const {elements} = setup((url, options) => {
+    calls.push({url, options});
+    if (url === "/v1/session/approval/revoke") return Promise.resolve(jsonResponse({revoked: true}));
+    return new Promise((resolve, reject) => {
+      options.signal.addEventListener("abort", () => reject(new Error("aborted")));
+    });
+  }, fragment);
+  elements["new-session"].emit("click");
+  const revoked = calls.filter(call => call.url === "/v1/session/approval/revoke");
+  assert.deepEqual(revoked.map(call => JSON.parse(call.options.body)), [{sessionId: id}]);
+  assert.equal(revoked[0].options.headers.Authorization, "Bearer secret");
 });

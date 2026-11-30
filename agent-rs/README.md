@@ -1123,8 +1123,8 @@ räkna direkt kan inte garanteras.
 #### Bekräftelse av ändringar
 
 Agenten har en egen lista över modelM8-verktyg som endast läser. Alla andra anrop,
-även okända verktyg, `execute_relation` och ändring av skrivlåset, väntar på att
-användaren godkänner dem. Webbvyerna visar verktygsnamn och de argument som kommer
+även okända verktyg, `execute_relation` och ändring av skrivlåset, kräver att
+användaren godkänner dem, var för sig eller för sessionen enligt nedan. Webbvyerna visar verktygsnamn och de argument som kommer
 att användas. Ett nekat anrop utförs inte och frågas inte om på nytt med samma
 argument i samma tur. Utan svar inom tio minuter nekas anropet och turens följande
 ändringar. Att lämna chatten eller stänga sidan avbryter svaret och nekar den öppna
@@ -1132,8 +1132,8 @@ frågan; når begäran inte fram gäller tidsgränsen. Varje godkännande ger tu
 utöver `MAX_TOOL_ROUNDS`, högst 32. Misslyckas turen efter ett godkännande varnar
 webbvyerna för att 2c8 redan kan vara ändrad. En klient som bryter anropet innan
 något godkänts avbryter turen; efter ett godkännande slutförs den, om klienten
-inte begär avbrott. Webbvyerna begär avbrott när chatten lämnas, även efter ett
-godkännande: fler ändringar kunde ändå inte ha godkänts.
+inte begär avbrott, men inga fler ändringar startar. Webbvyerna begär avbrott när
+chatten lämnas, även efter ett godkännande.
 
 För API-klienter gäller:
 
@@ -1176,8 +1176,11 @@ Godkännandet kan också gälla **resten av sessionen**: valet *Godkänn alla
 ändringar i sessionen* i webben, eller `forSession: true` tillsammans med
 `approve: true` i svaret på en fråga med `sessionApprovable: true`. Därefter
 körs sessionens vanliga ändringar i samma repository utan fråga, även i senare
-turer. Borttagningar, upplåsningar, `execute_relation`, `create_repository` och
-verktyg som JAIne inte känner till frågas alltid var för sig. Ett anrop som
+turer; även `lock_write_repository` hör dit. Alltid var för sig frågas
+borttagningar och upplåsningar, `retarget_vertex_symbol` och
+`move_canvas_vertices` (de kan ta bort och återskapa objekt på ritytan),
+`accept_draft_model` (arkiverar utkastet och skriver till ett annat repository),
+`execute_relation`, `create_repository` och verktyg som JAIne inte känner till. Ett anrop som
 nekats tidigare i turen förblir nekat. Webben visar när detta är påslaget och
 har knappen *Fråga om varje ändring igen*
 (`POST /v1/session/approval/revoke` med `sessionId`; läget läses med
@@ -1202,7 +1205,8 @@ spärrlistor eller 2c8:s behörigheter. Ett sammansatt verktyg, till exempel
 `apply_model_proposal`, kan göra flera ändringar efter en bekräftelse.
 
 Copilot ombeds göra högst ett verktygsanrop per svar, eftersom flera anrop i
-samma svar har gett ogiltig JSON. Webbläget tillåter därför 24 verktygsrundor.
+samma svar har gett ogiltig JSON. Verktygsläget för Copilot får därför dubbelt så
+många rundor som `MAX_TOOL_ROUNDS` anger; webbläget tillåter 24.
 
 I testläget kan ett Copilot-svar som inte följer verktygsformatet rättas en
 gång: agenten ber om ett nytt svar innan något verktyg i det svaret har körts.

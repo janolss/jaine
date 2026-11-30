@@ -16,6 +16,7 @@ let openDecision = null;
 let activeTurn = null;
 // Whether changes in this chat are approved in advance.
 let sessionApproval = false;
+let handingOver = false;
 
 async function request(path, options = {}) {
   const headers = { Authorization: `Bearer ${token}`, ...options.headers };
@@ -24,7 +25,8 @@ async function request(path, options = {}) {
   const data = await response.json();
   if (!response.ok) {
     // A failed chat turn still reports what was approved during it.
-    throw Object.assign(new Error(data.error || data.status || `HTTP ${response.status}`), { data });
+    throw Object.assign(new Error(data.error || data.status || `HTTP ${response.status}`),
+      { data, status: response.status });
   }
   return data;
 }
@@ -51,6 +53,12 @@ function revokeApproval(sessionId) {
   return request("/v1/session/approval/revoke", {
     method: "POST", body: JSON.stringify({ sessionId }), keepalive: true
   });
+}
+
+// Asks the agent, so a banner never claims an approval the agent does not hold.
+async function refreshSessionApproval(sessionId, generation) {
+  const state = await request(`/v1/session/approval?sessionId=${encodeURIComponent(sessionId)}`);
+  if (generation === sessionGeneration) showSessionApproval(state.active === true);
 }
 
 function resetSession() {
@@ -216,7 +224,8 @@ function askApproval(approval) {
       ` Utan svar inom ${Math.round(approval.expiresInSeconds / 60)} minuter nekas det.` +
       (approval.sessionApprovable === true
         ? " Godkänner du alla i sessionen frågar JAIne inte om fler vanliga ändringar här. " +
-          "Borttagningar, upplåsningar, relationsskript och nya repon frågar JAIne alltid om."
+          "Anrop som kan ta bort något, låsa upp, köra relationsskript eller nå andra repon " +
+          "frågar JAIne alltid om."
         : "");
     const details = document.createElement("pre");
     details.textContent = JSON.stringify(approval.arguments, null, 2);
@@ -397,6 +406,8 @@ $("start").addEventListener("click", async () => {
 $("open-workspace").addEventListener("click", () => {
   if (!session || !repository || !sessionProvider || chatPending) return;
   const handoff = { token, sessionId: session, repositoryId: repository, provider: sessionProvider };
+  // The session moves on with its approval.
+  handingOver = true;
   location.href = `/ui/#${encodeURIComponent(JSON.stringify(handoff))}`;
 });
 
@@ -467,12 +478,16 @@ $("chat-form").addEventListener("submit", async event => {
       .map(item => item.tool) || [];
     const ran = [...new Set([...approved, ...reported])];
     // Without a report from the agent, automatic approvals may have run unseen.
-    const unseen = turn.automatic && !error.data
+    // A rejected request never started.
+    const unseen = turn.automatic && error.data?.sessionApproval === undefined &&
+      ![400, 401, 409].includes(error.status)
       ? "Ändringar som godkänts för sessionen kan också ha utförts. Kontrollera i 2c8." : "";
     const warning = [ran.length ? changeWarning(ran) : "", unseen].filter(Boolean).join(" ");
     if (warning) showMessage("Kontrollera i 2c8", warning);
     if (error.data?.sessionApproval !== undefined) {
       showSessionApproval(error.data.sessionApproval === true);
+    } else if (turn.automatic) {
+      refreshSessionApproval(activeSession, generation).catch(() => {});
     }
     $("chat-status").textContent = error.message;
   } finally {
@@ -524,6 +539,11 @@ $("stop").addEventListener("click", async () => {
 globalThis.window?.addEventListener("pagehide", () => {
   if (chatPending && session) stopTurn(session).catch(() => {});
   openDecision?.(false);
+  if (sessionApproval && session && !handingOver) {
+    revokeApproval(session).catch(() => {});
+    showSessionApproval(false);
+  }
+  handingOver = false;
 });
 
 if (!token) {

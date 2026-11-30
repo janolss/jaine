@@ -1001,6 +1001,11 @@ impl crate::provider::LlmProvider for ToolLoopPlanner {
         Ok(vec![self.0.copilot.model.clone()])
     }
 
+    /// The model is asked for one tool call per reply, so it needs more rounds.
+    fn tool_rounds(&self, configured: usize) -> usize {
+        configured.saturating_mul(2)
+    }
+
     async fn send(
         &self,
         messages: &[crate::provider::Message],

@@ -94,11 +94,13 @@ pub fn is_read_only_tool(name: &str) -> bool {
 }
 
 /// Changes the user may approve for the rest of a chat. Like the read-only list,
-/// this names every tool: removals, unlocking, `execute_relation` (which runs any
-/// script), `create_repository` (outside the chat's repository) and tools JAIne
-/// does not know are asked about one at a time.
+/// this names every tool, judged by what modelM8 does rather than by the name.
+/// Asked about one at a time are removals and unlocking, `retarget_vertex_symbol`
+/// and `move_canvas_vertices` (which delete and recreate canvas objects),
+/// `accept_draft_model` (which archives the draft and writes to another
+/// repository), `execute_relation` (which runs any script), `create_repository`
+/// and tools JAIne does not know.
 const SESSION_APPROVABLE_TOOL_NAMES: &[&str] = &[
-    "accept_draft_model",
     "add_process_step",
     "apply_model_proposal",
     "confirm_translations",
@@ -114,9 +116,7 @@ const SESSION_APPROVABLE_TOOL_NAMES: &[&str] = &[
     "link_breakdown",
     "link_document",
     "lock_write_repository",
-    "move_canvas_vertices",
     "place_in_swimlane",
-    "retarget_vertex_symbol",
     "reuse_symbol",
     "set_activity_controls",
     "set_activity_performer",
@@ -367,7 +367,14 @@ mod tests {
                 "{name}"
             );
         }
-        for name in ["execute_relation", "create_repository", "a_new_tool"] {
+        for name in [
+            "accept_draft_model",
+            "create_repository",
+            "execute_relation",
+            "move_canvas_vertices",
+            "retarget_vertex_symbol",
+            "a_new_tool",
+        ] {
             assert!(!is_session_approvable_tool(name), "{name}");
         }
     }
