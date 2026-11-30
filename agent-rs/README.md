@@ -1180,6 +1180,9 @@ Bekräftelsen gäller agentens verktygsanrop och ersätter inte modelM8:s lås,
 spärrlistor eller 2c8:s behörigheter. Ett sammansatt verktyg, till exempel
 `apply_model_proposal`, kan göra flera ändringar efter en bekräftelse.
 
+Copilot ombeds göra högst ett verktygsanrop per svar, eftersom flera anrop i
+samma svar har gett ogiltig JSON. Webbläget tillåter därför 24 verktygsrundor.
+
 I testläget kan ett Copilot-svar som inte följer verktygsformatet rättas en
 gång: agenten ber om ett nytt svar innan något verktyg i det svaret har körts.
 Ett kodblock runt hela JSON-objektet samt utelämnad eller `null` i `content` och

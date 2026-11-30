@@ -1916,6 +1916,8 @@ async fn tool_loop_accepts_or_corrects_a_reply_before_failing() {
         assert_eq!(reply.tool_calls.len(), 1);
         assert_eq!(reply.tool_calls[0].function.name, "list_repositories");
         let prompt = last_prompt();
+        // Several calls in one reply have come back as broken JSON.
+        assert!(prompt.contains("Gör högst ett verktygsanrop per svar"));
         match correction {
             Some(reason) => assert!(prompt.contains(reason)),
             None => assert!(!prompt.contains("Ditt förra svar")),
