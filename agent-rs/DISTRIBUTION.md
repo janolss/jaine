@@ -13,6 +13,11 @@ verktygsanrop; använd en testmiljö.
 Den valda modellens tillgängliga metadata från Copilot SDK visas under
 modellvalet, inklusive eventuell faktureringsinformation.
 
+För Ollama används `http://127.0.0.1:11434`. `web`-läget läser ingen `.env`, men
+miljövariablerna `OLLAMA_BASE_URL`, `OLLAMA_MODEL` och operatörens
+`TWO_C8_WRITE_*`-inställningar gäller om de är satta vid start. En ändrad
+Ollama-adress tar emot frågor och verktygsresultat.
+
 GitHub-inloggningen hanteras av medföljande Copilot CLI. Den använder
 den inloggade macOS-användarens nyckelring och en separat privat
 Copilot-katalog, eller en klartextfil i JAIne:s privata
@@ -49,6 +54,8 @@ en separat betrodd katalog. Kontrollsumman upptäcker korruption men är inte en
 CI testar det uppackade paketets inbyggda webbfiler, lås och manifest, modelM8-handshake
 mot syntetisk lokal backend och Copilot-konfiguration med hashverifierad CLI utan token.
 På macOS startas även `web`-läget för att kontrollera testvyns filer och Copilot-katalog.
+Ett separat prov skriver genom den medföljande modelM8 mot en syntetisk backend:
+skrivning kräver ikryssad ruta och stoppas av operatörens spärrlista.
 Det verifierar inte Copilot-inloggning, modellåtkomst eller det paketerade
 Copilot-2c8-flödet. Ett separat isolerat CLI-prov använder enbart syntetisk
 modell och syntetisk modelM8; se `tests/copilot-byok-inherited.md` i källträdet.
