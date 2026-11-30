@@ -8164,9 +8164,40 @@ async fn ollama_timeout_error_does_not_expose_url() {
 }
 
 #[tokio::test]
-async fn empty_assistant_reply_returns_503() {
+async fn an_empty_reply_is_asked_again_once_in_each_round() {
+    let empty = json!({"role": "assistant", "content": "", "thinking": "Jag söker."});
     let state = Arc::new(Mutex::new(MockState {
-        replies: VecDeque::from([json!({"role": "assistant", "content": " "})]),
+        replies: VecDeque::from([
+            empty.clone(),
+            call("search_documents", json!({})),
+            empty,
+            json!({"role": "assistant", "content": "Klart"}),
+        ]),
+        ..Default::default()
+    }));
+    // Asking again takes none of the tool rounds.
+    let (_mock, agent) = setup(state.clone(), 2).await;
+    let mut body = request("Test");
+    body["sessionId"] = json!("empty-reply-retry");
+    let (status, result) = send(&reqwest::Client::new(), &agent, body).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(result["reply"], "Klart");
+    assert_eq!(result["toolsUsed"], json!(["search_documents"]));
+    let state = state.lock().unwrap();
+    assert_eq!(state.chats.len(), 4);
+    // The empty reply is left out of the repeated request.
+    assert_eq!(state.chats[0]["messages"], state.chats[1]["messages"]);
+    assert_eq!(state.chats[2]["messages"], state.chats[3]["messages"]);
+    assert_eq!(state.tools.len(), 1);
+    drop(state);
+    crate::sessions::clear_session("empty-reply-retry").unwrap();
+}
+
+#[tokio::test]
+async fn empty_assistant_reply_returns_503() {
+    let empty = json!({"role": "assistant", "content": " "});
+    let state = Arc::new(Mutex::new(MockState {
+        replies: VecDeque::from([empty.clone(), empty]),
         ..Default::default()
     }));
     let (_mock, agent) = setup(state, 6).await;
