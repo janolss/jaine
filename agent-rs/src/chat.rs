@@ -340,18 +340,20 @@ fn normalize_document_query(args: &mut Map<String, Value>) {
     }
 }
 
+/// Runs a call and returns the result for the model, and whether it succeeded.
 async fn run_tool(
     config: &Config,
     name: &str,
     mut args: Map<String, Value>,
     default_repo: &str,
-) -> Result<String, String> {
+) -> Result<(String, bool), String> {
     if !tools::is_consume_tool(name) {
-        return Ok(json!({
+        let refusal = json!({
             "error": format!("Unknown tool: {name}"),
             "availableTools": CONSUME_TOOL_NAMES,
             "hint": "Call one of the available tools. For documents use search_documents (not list_documents).",
-        }).to_string());
+        });
+        return Ok((refusal.to_string(), false));
     }
 
     if name != "list_repositories" {
@@ -403,29 +405,27 @@ async fn run_tool(
         )
         .await
         .map_err(|e| e.to_string())?;
-        return Ok(format_repo_list(
-            result.structured.as_ref(),
-            &result.text,
-            default_repo,
-        ));
+        let list = format_repo_list(result.structured.as_ref(), &result.text, default_repo);
+        return Ok((list, true));
     }
 
     match call_modelm8_tool(config, name, Value::Object(args.clone())).await {
-        Ok(result) => tool_text(&result),
+        Ok(result) => tool_text(&result).map(|text| (text, true)),
         Err(err) => {
             if config.modelm8_process.is_some() && err.interrupted() {
                 return Err(err.to_string());
             }
             let message = err.to_string();
-            if message.to_lowercase().contains("write blocked") {
-                Ok(json!({
+            let failure = if message.to_lowercase().contains("write blocked") {
+                json!({
                     "error": message,
                     "hint": "Kontrollera repository och write-scope med get_write_scope; fråga operatören innan scope ändras.",
                     "repositoryIdUsed": args.get("repositoryId"),
-                }).to_string())
+                })
             } else {
-                Ok(json!({ "error": message, "tool": name }).to_string())
-            }
+                json!({ "error": message, "tool": name })
+            };
+            Ok((failure.to_string(), false))
         }
     }
 }
@@ -1139,9 +1139,9 @@ pub(crate) async fn handle_agent_tool_loop<P: LlmProvider>(
                 let result = run_tool(config, name, args, &req.context.repository_id).await;
                 log_tool_time(if listed { name } else { "unknown" }, &called);
                 if listed && let Some(approver) = &req.approver {
-                    approver.tool_done(name, result.is_ok());
+                    approver.tool_done(name, matches!(result, Ok((_, true))));
                 }
-                result
+                result.map(|(text, _)| text)
             }
             .map_err(GroundedError::Modelm8)?;
             let mut message = Message::new("tool", result);

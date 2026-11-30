@@ -729,6 +729,7 @@ test("progress is shown while the answer runs and cleared when it ends", async (
   const { elements, calls, intervals } = await localChat({
     "/v1/chat": [new Promise(resolve => { answer = resolve; })],
     [progress]: [
+      { running: true, phase: null, tool: null, seconds: 0, count: 0, steps: [] },
       { running: true, phase: "model", tool: null, seconds: 8, count: 1,
         steps: [{ tool: "search_symbols" }] },
       { running: true, phase: "tool", tool: "update_titles", seconds: 1, count: 22,
@@ -739,6 +740,8 @@ test("progress is shown while the answer runs and cleared when it ends", async (
   const pending = elements["chat-form"].emit("submit");
   await settled();
   const [poll] = intervals.values();
+  await poll();
+  assert.equal(elements["chat-progress"].textContent, "Förbereder svaret …");
   await poll();
   assert.equal(elements["chat-progress"].textContent,
     "Steg 2: väntar på modellen (8 s). Anrop: search_symbols.");
@@ -753,7 +756,7 @@ test("progress is shown while the answer runs and cleared when it ends", async (
   await pending;
   assert.equal(elements["chat-progress"].textContent, "");
   assert.equal(intervals.size, 0);
-  assert.equal(calls.filter(call => call.url === progress).length, 3);
+  assert.equal(calls.filter(call => call.url === progress).length, 4);
 });
 
 test("a chat that has been left is not asked about its progress", async () => {

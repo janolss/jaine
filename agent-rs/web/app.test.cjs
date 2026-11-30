@@ -3532,6 +3532,9 @@ test("the advanced view shows progress and ignores unexpected progress data", as
     steps: [{ tool: "<script>" }] };
   await poll();
   assert.equal(elements["chat-progress"].textContent, "");
+  report = { running: true, phase: null, tool: null, seconds: 0, count: 0, steps: [] };
+  await poll();
+  assert.equal(elements["chat-progress"].textContent, "Förbereder svaret …");
   report = { running: true, phase: null, tool: null, seconds: 0, count: 22,
     steps: [{ tool: "find_models" }, { tool: "update_titles", failed: true }] };
   await poll();

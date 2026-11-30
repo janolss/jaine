@@ -332,6 +332,8 @@
       ? `${step.tool} (misslyckades)` : step.tool);
     // Only the latest calls are listed.
     if (count > calls.length) calls.unshift("…");
+    // Before the first request the agent checks the model and the write lock.
+    if (!progress.phase && !count) return "Förbereder svaret …";
     return [
       doing ? `Steg ${count + 1}: ${doing} (${seconds} s).` : "",
       calls.length ? `Anrop: ${calls.join(", ")}.` : "",

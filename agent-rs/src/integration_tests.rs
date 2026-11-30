@@ -1140,9 +1140,7 @@ async fn stop_a_waiting_chat(source_grounded: bool) {
         .unwrap();
     assert_eq!(progress["running"], true, "{progress}");
     assert_eq!(progress["steps"], json!([]), "{progress}");
-    if !source_grounded {
-        assert_eq!(progress["phase"], "model", "{progress}");
-    }
+    assert_eq!(progress["phase"], "model", "{progress}");
     let stopping = client
         .post(format!("{}/v1/chat/stop", agent.url))
         .bearer_auth("test-token")
@@ -7733,6 +7731,64 @@ async fn chat_runs_tools_and_preserves_session_history() {
     assert_eq!(state.chats[0]["tools"], state.chats[2]["tools"]);
     drop(state);
     crate::sessions::clear_session("integration-test").unwrap();
+}
+
+#[tokio::test]
+async fn progress_marks_a_failed_call_in_the_ordinary_loop() {
+    let state = Arc::new(Mutex::new(MockState {
+        replies: VecDeque::from([
+            call("search_documents", json!({})),
+            call("search_documents", json!({})),
+            json!({"role": "assistant", "content": "Byt inte repository."}),
+        ]),
+        write_blocked: true,
+        // Long enough to read the progress while the second call runs.
+        tool_delay_ms: 500,
+        ..Default::default()
+    }));
+    let (_mock, agent) = setup(state, 6).await;
+    let client = reqwest::Client::new();
+    let session = "progress-failed-call";
+    let mut question = request("Visa dokument");
+    question["sessionId"] = json!(session);
+    question["interactiveApproval"] = json!(true);
+    let (asking, url) = (client.clone(), agent.url.clone());
+    let answer = tokio::spawn(async move {
+        asking
+            .post(format!("{url}/v1/chat"))
+            .bearer_auth("test-token")
+            .json(&question)
+            .send()
+            .await
+            .unwrap()
+            .status()
+    });
+    let url = format!("{}/v1/chat/progress?sessionId={session}", agent.url);
+    let steps = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let progress: Value = client
+                .get(&url)
+                .bearer_auth("test-token")
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if progress["count"].as_u64() >= Some(1) {
+                return progress["steps"].clone();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        steps[0],
+        json!({"tool": "search_documents", "failed": true})
+    );
+    assert_eq!(answer.await.unwrap(), StatusCode::OK);
+    crate::sessions::clear_session(session).unwrap();
 }
 
 #[tokio::test]
