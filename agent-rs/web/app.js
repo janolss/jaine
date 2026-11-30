@@ -2047,7 +2047,7 @@
         const { approval } = answered;
         if (answered.sessionId !== currentSession || !validApproval(approval)) throw new Error("invalid approval");
         let approve = false;
-        if (current === generation) {
+        if (current === generation && !chat?.stopRequested) {
           status.textContent = "Väntar på din bekräftelse.";
           approve = await askApproval(approval);
         }
@@ -2151,6 +2151,7 @@
   stopChat.addEventListener("click", async () => {
     const chat = activeChat;
     if (!chat) return;
+    chat.stopRequested = true;
     stopChat.disabled = true;
     status.textContent = "Avbryter …";
     let stopped = false;
@@ -2159,6 +2160,7 @@
     } catch {}
     if (activeChat !== chat) return;
     if (!stopped) {
+      chat.stopRequested = false;
       status.textContent = "Svaret kunde inte avbrytas.";
       stopChat.disabled = false;
       return;

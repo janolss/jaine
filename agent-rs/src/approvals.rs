@@ -43,6 +43,8 @@ pub(crate) enum Outcome {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct Record {
+    #[serde(skip)]
+    id: Uuid,
     pub tool: String,
     pub decision: Decision,
 }
@@ -74,6 +76,10 @@ struct History {
     denied: Vec<(String, Value)>,
     timed_out: bool,
     journal_failed: bool,
+    /// Approved calls known to have changed nothing.
+    not_executed: Vec<Uuid>,
+    /// Set once the turn runs code that acts on a stop request.
+    stoppable: bool,
 }
 
 /// The decisions made during one turn.
@@ -109,6 +115,12 @@ pub struct Approver {
 }
 
 impl Approver {
+    /// Declares that the turn will act on a stop request from now on. Until
+    /// then, [`Suspended::stop`] does not report it as stopping.
+    pub(crate) fn accept_stop(&self) {
+        self.log.0.lock().expect("approval log poisoned").stoppable = true;
+    }
+
     /// Whether the user has asked the turn to stop.
     pub(crate) fn is_stopped(&self) -> bool {
         *self.stop.borrow()
@@ -123,13 +135,16 @@ impl Approver {
         }
     }
 
-    /// The tools of the calls the user has approved during this turn.
-    pub(crate) fn approved_tools(&self) -> Vec<String> {
-        self.log
-            .records()
-            .into_iter()
-            .filter(|record| record.decision == Decision::Approved)
-            .map(|record| record.tool)
+    /// The tools of approved calls that may have changed something.
+    pub(crate) fn possibly_executed_tools(&self) -> Vec<String> {
+        let history = self.log.0.lock().expect("approval log poisoned");
+        history
+            .records
+            .iter()
+            .filter(|record| {
+                record.decision == Decision::Approved && !history.not_executed.contains(&record.id)
+            })
+            .map(|record| record.tool.clone())
             .collect()
     }
 
@@ -141,6 +156,10 @@ impl Approver {
     /// Writes down what happened to an approved call. The call has already run,
     /// so a failure here can only be reported.
     pub(crate) async fn record_outcome(&self, id: Uuid, outcome: Outcome) {
+        if outcome == Outcome::NotExecuted {
+            let mut history = self.log.0.lock().expect("approval log poisoned");
+            history.not_executed.push(id);
+        }
         let entry = Map::from_iter([
             ("event".to_string(), json!("result")),
             ("approvalId".to_string(), json!(id.to_string())),
@@ -223,6 +242,7 @@ impl Approver {
             Decision::Approved | Decision::Unavailable | Decision::NotRecorded => {}
         }
         history.records.push(Record {
+            id,
             tool: tool.to_string(),
             decision,
         });
@@ -341,7 +361,7 @@ pub(crate) struct Suspended<T> {
     running: Running,
 }
 
-type Running = Arc<Mutex<HashMap<String, Vec<watch::Sender<bool>>>>>;
+type Running = Arc<Mutex<HashMap<String, Vec<(watch::Sender<bool>, DecisionLog)>>>>;
 
 impl<T> Clone for Suspended<T> {
     fn clone(&self) -> Self {
@@ -367,13 +387,13 @@ impl<T: Send + 'static> Suspended<T> {
         let mut running = self.running.lock().expect("turn registry poisoned");
         // A sender is closed once its turn has dropped every approver.
         running.retain(|_, turns| {
-            turns.retain(|turn| !turn.is_closed());
+            turns.retain(|(stop, _)| !stop.is_closed());
             !turns.is_empty()
         });
         running
             .entry(turn.session_id.clone())
             .or_default()
-            .push(turn.stop.clone());
+            .push((turn.stop.clone(), turn.log.clone()));
     }
 
     /// Asks the session's running turns to stop. Returns whether there was one.
@@ -381,8 +401,10 @@ impl<T: Send + 'static> Suspended<T> {
         let running = self.running.lock().expect("turn registry poisoned");
         let mut found = false;
         // Every turn of the session is told, not only the first one reached.
-        for turn in running.get(session_id).into_iter().flatten() {
-            found |= turn.send(true).is_ok();
+        for (stop, log) in running.get(session_id).into_iter().flatten() {
+            if log.0.lock().expect("approval log poisoned").stoppable {
+                found |= stop.send(true).is_ok();
+            }
         }
         found
     }
@@ -696,6 +718,7 @@ mod tests {
             LONG,
             Journal::discard(),
             move |approver| async move {
+                approver.accept_stop();
                 let decision = approver
                     .ask("repository", "delete_model", json!({}))
                     .await
@@ -715,6 +738,44 @@ mod tests {
             (Decision::Denied, true)
         );
         assert!(!suspended.stop("session"));
+    }
+
+    #[tokio::test]
+    async fn a_turn_that_cannot_act_on_a_stop_is_not_reported_as_stopping() {
+        let suspended = Suspended::default();
+        let calls = vec![("update_titles", json!({}))];
+        let turn = turn(LONG, calls);
+        suspended.register(&turn);
+        let call = asked(suspended.advance(turn).await);
+        assert!(!suspended.stop("session"));
+        let resumed = suspended.answer(call.id, "session", true).unwrap();
+        assert_eq!(done(suspended.advance(resumed).await), [Decision::Approved]);
+    }
+
+    #[tokio::test]
+    async fn calls_that_never_ran_are_left_out_of_the_change_warning() {
+        let suspended = Suspended::default();
+        let turn = Turn::start(
+            "session".into(),
+            LONG,
+            Journal::discard(),
+            move |approver| async move {
+                for (tool, outcome) in [
+                    ("delete_model", Outcome::NotExecuted),
+                    ("update_titles", Outcome::Unknown),
+                ] {
+                    let (id, _) = approver.ask("repository", tool, json!({})).await;
+                    approver.record_outcome(id, outcome).await;
+                }
+                approver.possibly_executed_tools()
+            },
+        );
+        let mut step = suspended.advance(turn).await;
+        while let Step::Ask { call, .. } = step {
+            let resumed = suspended.answer(call.id, "session", true).unwrap();
+            step = suspended.advance(resumed).await;
+        }
+        assert_eq!(done(step), ["update_titles"]);
     }
 
     #[tokio::test]

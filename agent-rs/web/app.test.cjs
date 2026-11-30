@@ -3361,3 +3361,25 @@ test("the advanced view stop button ends the answer and denies the open question
   assert.match(chat.elements.conversation.children.at(-1).textContent, /Svaret avbröts/);
   assert.equal(chat.elements["stop-chat"].disabled, true);
 });
+
+test("the advanced view does not show a question that arrives after stop", async () => {
+  const calls = [];
+  const id = "dddddddd-dddd-4ddd-8ddd-dddddddddd02";
+  let release;
+  const { elements } = setup((url, options) => {
+    calls.push({ url, options });
+    if (url === "/v1/chat") return new Promise(resolve => { release = resolve; });
+    if (url === "/v1/chat/stop") return Promise.resolve({ ok: true, status: 202 });
+    const session = JSON.parse(options.body).sessionId;
+    return Promise.resolve(jsonResponse({ sessionId: session, reply: "Svaret avbröts." }));
+  });
+  elements.message.value = "ändra";
+  const pending = elements["chat-form"].emit("submit");
+  await elements["stop-chat"].emit("click");
+  release(jsonResponse({ sessionId: JSON.parse(calls[0].options.body).sessionId, reply: "",
+    error: null, approval: { id, tool: "update_titles", arguments: {}, destructive: false,
+      expiresInSeconds: 600 } }));
+  await pending;
+  assert.equal(elements.conversation.children.some(item => item.className === "approval"), false);
+  assert.equal(JSON.parse(calls.at(-1).options.body).approve, false);
+});

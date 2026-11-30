@@ -6,7 +6,9 @@ use crate::approvals::{Approver, Decision, Outcome};
 use crate::config::Config;
 use crate::mcp::{McpTextResult, call_discovered_modelm8_tool, call_modelm8_tool};
 use crate::provider::{self, LlmProvider, Message, ProviderError, ProviderErrorKind};
-use crate::sessions::{TurnRole, append_session_turn, get_session_turns};
+use crate::sessions::{
+    TurnRole, append_session_turn, get_session_source, get_session_turns, set_session_source,
+};
 use crate::tools::{self, CONSUME_TOOL_NAMES};
 
 const MAX_MESSAGE: usize = 8_000;
@@ -422,36 +424,54 @@ fn is_stopped(request: &ChatRequest) -> bool {
 
 /// Ends a stopped turn with a reply that also goes into the history, so a later
 /// turn knows that the answer is missing and which changes may have been made.
+/// The question must already be stored.
 fn stopped_reply(
     request: &ChatRequest,
     session_id: &str,
     tools_used: Vec<String>,
 ) -> Result<ChatResponse, String> {
     let mut reply = "Svaret avbröts.".to_string();
-    let approved = request
+    let changed = request
         .approver
         .as_ref()
-        .map(Approver::approved_tools)
+        .map(Approver::possibly_executed_tools)
         .unwrap_or_default();
-    if !approved.is_empty() {
+    if !changed.is_empty() {
         reply.push_str(&format!(
             " Godkända anrop kan ha utförts: {}. Kontrollera i 2c8.",
-            approved.join(", ")
+            changed.join(", ")
         ));
     }
-    // A turn stopped before it stored the question leaves the history alone.
-    if get_session_turns(session_id)?
-        .last()
-        .is_some_and(|turn| matches!(turn.role, TurnRole::User))
-    {
-        append_session_turn(session_id, TurnRole::Assistant, &reply)?;
-    }
+    append_session_turn(session_id, TurnRole::Assistant, &reply)?;
     Ok(ChatResponse {
         session_id: session_id.to_string(),
         reply,
         tools_used,
         error: None,
     })
+}
+
+/// Runs a source-grounded turn until it finishes or the user stops it. Such a
+/// turn stores its question only at the end and may be changing the selected
+/// source, so stopping stores the question and restores the source.
+async fn grounded_until_stopped<E: From<String>>(
+    request: &ChatRequest,
+    session_id: &str,
+    turn: impl Future<Output = Result<ChatResponse, E>>,
+) -> Result<ChatResponse, E> {
+    let Some(approver) = &request.approver else {
+        return turn.await;
+    };
+    approver.accept_stop();
+    let source = get_session_source(session_id, &request.context.repository_id)?;
+    tokio::select! {
+        biased;
+        () = approver.stopped() => {}
+        response = turn => return response,
+    }
+    set_session_source(session_id, source)?;
+    append_session_turn(session_id, TurnRole::User, &request.message)?;
+    Ok(stopped_reply(request, session_id, vec![])?)
 }
 
 /// A task with several changes needs a round per step. Each approval adds one,
@@ -721,6 +741,9 @@ pub(crate) async fn handle_agent_tool_loop<P: LlmProvider>(
     experimental: bool,
 ) -> Result<ChatResponse, crate::grounded::GroundedError> {
     use crate::grounded::GroundedError;
+    if let Some(approver) = &req.approver {
+        approver.accept_stop();
+    }
     let web_key = config
         .modelm8_process
         .as_ref()
@@ -871,6 +894,10 @@ pub(crate) async fn handle_agent_tool_loop<P: LlmProvider>(
             message.tool_name = Some(name.clone());
             messages.push(message);
         }
+    }
+    // Stopped during the last round: say so instead of reporting the round limit.
+    if is_stopped(req) {
+        return Ok(stopped_reply(req, session_id, tools_used)?);
     }
     Err(GroundedError::Planner(
         ProviderErrorKind::Other,
@@ -1114,18 +1141,19 @@ async fn handle_provider_turn(
             crate::grounded::GroundedError::Planner(error.kind(), error.to_string())
         })?;
         if grounded {
-            tokio::select! {
-                biased;
-                () = stop_requested(&request) => Ok(stopped_reply(&request, &id, vec![])?),
-                response = crate::grounded::handle_chat_with_planner(
+            grounded_until_stopped(
+                &request,
+                &id,
+                crate::grounded::handle_chat_with_planner(
                     &selected,
                     &request,
                     &id,
                     &selection.model,
                     Some(&client),
                     true,
-                ) => response,
-            }
+                ),
+            )
+            .await
         } else {
             let source = source_context
                 .as_ref()
@@ -1366,11 +1394,8 @@ pub async fn handle_chat(
         };
     }
     if config.source_grounded && source_context.is_none() && !web_test_tools(config) {
-        let answered = tokio::select! {
-            biased;
-            () = stop_requested(req) => stopped_reply(req, &session_id, vec![]),
-            response = crate::grounded::handle_chat(config, req, &session_id) => response,
-        };
+        let turn = crate::grounded::handle_chat(config, req, &session_id);
+        let answered = grounded_until_stopped(req, &session_id, turn).await;
         return match answered {
             Ok(response) => response,
             Err(error) => ChatResponse {

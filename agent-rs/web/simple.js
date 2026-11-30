@@ -13,6 +13,7 @@ let sessionProvider = null;
 let sessionGeneration = 0;
 let chatPending = false;
 let openDecision = null;
+let activeTurn = null;
 
 async function request(path, options = {}) {
   const headers = { Authorization: `Bearer ${token}`, ...options.headers };
@@ -384,6 +385,9 @@ $("chat-form").addEventListener("submit", async event => {
   $("stop").disabled = false;
   $("chat-status").textContent = "JAIne arbetar …";
   const approved = [];
+  // Identifies this turn to the stop button.
+  const turn = { stopRequested: false };
+  activeTurn = turn;
   try {
     let result = await request("/v1/chat", { method: "POST", body: JSON.stringify({
       sessionId: activeSession, message, context: { repositoryId: activeRepository },
@@ -392,7 +396,7 @@ $("chat-form").addEventListener("submit", async event => {
     while (result.approval) {
       const { approval } = result;
       let approve = false;
-      if (generation === sessionGeneration) {
+      if (generation === sessionGeneration && !turn.stopRequested) {
         $("chat-status").textContent = "Väntar på din bekräftelse.";
         approve = await askApproval(approval);
       }
@@ -426,18 +430,22 @@ $("chat-form").addEventListener("submit", async event => {
 $("stop").addEventListener("click", async () => {
   if (!session || !chatPending) return;
   const generation = sessionGeneration;
+  const turn = activeTurn;
+  const isCurrent = () => generation === sessionGeneration && chatPending && activeTurn === turn;
+  turn.stopRequested = true;
   $("stop").disabled = true;
   $("chat-status").textContent = "Avbryter …";
   try {
     await stopTurn(session);
   } catch (error) {
-    if (generation !== sessionGeneration || !chatPending) return;
+    if (!isCurrent()) return;
+    turn.stopRequested = false;
     $("chat-status").textContent = error.message;
     $("stop").disabled = false;
     return;
   }
   // The stopped turn no longer waits for the question shown.
-  if (generation === sessionGeneration) openDecision?.(false);
+  if (isCurrent()) openDecision?.(false);
 });
 
 globalThis.window?.addEventListener("pagehide", () => {

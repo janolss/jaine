@@ -1038,6 +1038,15 @@ async fn approval_requests_require_a_token_an_open_question_and_a_session() {
 
 #[tokio::test]
 async fn a_running_chat_can_be_stopped_while_the_model_works() {
+    stop_a_waiting_chat(false).await;
+}
+
+#[tokio::test]
+async fn a_stopped_source_grounded_chat_keeps_the_question_in_history() {
+    stop_a_waiting_chat(true).await;
+}
+
+async fn stop_a_waiting_chat(source_grounded: bool) {
     let asked = Arc::new(tokio::sync::Notify::new());
     let slow = asked.clone();
     let mock = serve(
@@ -1062,6 +1071,7 @@ async fn a_running_chat_can_be_stopped_while_the_model_works() {
     .await;
     let mut config = test_config(&mock.url, 5000, true, 3);
     config.ollama_timeout_ms = 60_000;
+    config.source_grounded = source_grounded;
     let agent = serve(crate::router(config)).await;
     let client = reqwest::Client::new();
     let session = uuid::Uuid::new_v4().to_string();
@@ -1095,6 +1105,7 @@ async fn a_running_chat_can_be_stopped_while_the_model_works() {
     assert_eq!(reply["reply"], "Svaret avbröts.", "{reply}");
     let history = crate::sessions::get_session_turns(&session).unwrap();
     assert_eq!(history.len(), 2);
+    assert_eq!(history[0].content, "Hej");
     assert_eq!(history[1].content, "Svaret avbröts.");
 }
 

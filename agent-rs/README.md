@@ -1101,7 +1101,9 @@ ger inte agenten tillgång till den fullständiga katalogen.
 
 Båda webbvyerna har **Avbryt svaret**. `POST /v1/chat/stop` (Bearer `AGENT_TOKEN`)
 med `{"sessionId":"..."}` avbryter sessionens pågående turer som startats med
-`interactiveApproval`; svaret är `202`, eller `404` om inget pågår. Det väntande
+`interactiveApproval`; svaret är `202`, eller `404` om inget pågår som kan
+avbrytas. Den äldre `copilot-chat-only` och det regelstyrda läget utan modell kan
+inte avbrytas. Det väntande
 modellanropet överges, en öppen bekräftelse nekas och inga fler verktyg startas.
 Ett anrop som redan skickats till 2c8 får slutföras, så att journalen får utfallet.
 Den avbrutna turen svarar `Svaret avbröts.`, med en uppmaning att kontrollera 2c8
@@ -1120,7 +1122,9 @@ argument i samma tur. Utan svar inom tio minuter nekas anropet och turens följa
 frågan; når begäran inte fram gäller tidsgränsen. Varje godkännande ger turen en extra verktygsrunda
 utöver `MAX_TOOL_ROUNDS`, högst 32. Misslyckas turen efter ett godkännande varnar
 webbvyerna för att 2c8 redan kan vara ändrad. En klient som bryter anropet innan
-något godkänts avbryter turen; efter ett godkännande slutförs den.
+något godkänts avbryter turen; efter ett godkännande slutförs den, om klienten
+inte begär avbrott. Webbvyerna begär avbrott när chatten lämnas, även efter ett
+godkännande: fler ändringar kunde ändå inte ha godkänts.
 
 För API-klienter gäller:
 

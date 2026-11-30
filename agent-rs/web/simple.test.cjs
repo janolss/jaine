@@ -463,3 +463,43 @@ test("a failed stop leaves the open question and the button usable", async () =>
   cards(elements)[0].children[4].emit("click");
   await pending;
 });
+
+test("a question that arrives after stop was pressed is denied without being shown", async () => {
+  const id = "cccccccc-cccc-4ccc-8ccc-cccccccccc10";
+  let release;
+  const delayed = new Promise(resolve => { release = resolve; });
+  const { elements, calls } = await localChat({
+    "/v1/chat/stop": [{ stopping: true }],
+    "/v1/chat": [delayed],
+    [`/v1/approvals/${id}`]: [{ reply: "Svaret avbröts.", error: null }],
+  });
+  const pending = elements["chat-form"].emit("submit");
+  await settled();
+  await elements.stop.emit("click");
+  release(question(id, "update_titles"));
+  await pending;
+  assert.equal(cards(elements).length, 0);
+  assert.equal(JSON.parse(calls.at(-1).options.body).approve, false);
+});
+
+test("a late stop reply does not answer the next question", async () => {
+  const id = "cccccccc-cccc-4ccc-8ccc-cccccccccc11";
+  let release;
+  const lateStop = new Promise(resolve => { release = resolve; });
+  const { elements, calls } = await localChat({
+    "/v1/chat/stop": [lateStop],
+    "/v1/chat": [{ reply: "Först", error: null }, question(id, "update_titles")],
+    [`/v1/approvals/${id}`]: [{ reply: "Klart", error: null }],
+  });
+  const first = elements["chat-form"].emit("submit");
+  const stopping = elements.stop.emit("click");
+  await first;
+  elements.message.value = "Nästa";
+  const second = elements["chat-form"].emit("submit");
+  await settled();
+  release({ stopping: true });
+  await stopping;
+  assert.equal(calls.filter(call => call.url === `/v1/approvals/${id}`).length, 0);
+  cards(elements)[0].children[3].emit("click");
+  await second;
+});
