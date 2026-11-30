@@ -834,6 +834,12 @@ async fn synthetic_runtime_receives_only_chat_and_cleans_up() {
         serde_json::json!([])
     );
     assert!(create["params"]["tools"]["definitions"].is_null());
+    assert!(
+        create
+            .to_string()
+            .contains(r#"["github-mcp-server","githubiq"]"#),
+        "{create}"
+    );
     let import = requests
         .iter()
         .find(|v| v["method"] == "session.history.importConversation")
@@ -2213,4 +2219,18 @@ fn flat_and_nested_tool_calls_are_both_read() {
             ReplyDefect::WrongShape
         );
     }
+}
+
+#[test]
+fn mcp_status_events_name_their_server() {
+    let data = serde_json::json!({"serverName": "synthetic", "status": "connected"});
+    assert_eq!(
+        event_mark("session.mcp_server_status_changed", &data),
+        "mcp.synthetic.connected"
+    );
+    assert_eq!(event_mark("session.idle", &data), "session.idle");
+    assert_eq!(
+        event_mark("session.mcp_server_status_changed", &serde_json::json!({})),
+        "session.mcp_server_status_changed"
+    );
 }

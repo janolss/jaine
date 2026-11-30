@@ -1265,6 +1265,9 @@ async fn run(
     result
 }
 
+/// The servers the runtime's own help lists as built in.
+const BUILTIN_MCP_SERVERS: [&str; 2] = ["github-mcp-server", "githubiq"];
+
 /// JAIne gives the runtime no tools, so its built-in MCP servers are never
 /// used. Loading them took about 1.5 seconds of every call.
 const RUNTIME_ARGS: [&str; 4] = [
@@ -1273,6 +1276,16 @@ const RUNTIME_ARGS: [&str; 4] = [
     "--no-auto-update",
     "--disable-builtin-mcps",
 ];
+
+/// Names the server in an MCP status event, so the log shows what is loading.
+fn event_mark(event_type: &str, data: &serde_json::Value) -> String {
+    match (data["serverName"].as_str(), data["status"].as_str()) {
+        (Some(server), Some(status)) if event_type.starts_with("session.mcp_server") => {
+            format!("mcp.{server}.{status}")
+        }
+        _ => event_type.to_owned(),
+    }
+}
 
 async fn run_in_dir(
     config: &Config,
@@ -1361,6 +1374,11 @@ async fn run_in_dir(
             .with_tools(|t| t.with_available_tools(Vec::<String>::new()))
             .with_permissions(|p| p.deny_all_permissions())
             .with_execution(|e| e.with_max_tool_turns(1))
+            .with_mcp(|mut mcp| {
+                // The command line flag alone does not stop a session loading them.
+                mcp.disabled_servers = Some(BUILTIN_MCP_SERVERS.map(String::from).to_vec());
+                mcp
+            })
             .with_github(|g| g.with_telemetry_enabled(false));
         #[cfg(test)]
         let options = if let Some(url) = &config.provider_url {
@@ -1437,7 +1455,7 @@ async fn run_in_dir(
                 tokio::select! {
                     biased;
                     event = events.recv(), if listening => match event {
-                        Ok(event) => timing.event(&event.event_type),
+                        Ok(event) => timing.event(&event_mark(&event.event_type, &event.data)),
                         // After falling behind, later events still arrive.
                         Err(error) => {
                             listening = !matches!(error.kind(), RecvErrorKind::Closed);
