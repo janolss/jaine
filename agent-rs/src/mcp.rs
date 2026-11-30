@@ -1563,6 +1563,7 @@ done
             config: config.clone(),
             project_data: None,
             approvals: Default::default(),
+            warmups: Default::default(),
         })))
         .await
         .0;

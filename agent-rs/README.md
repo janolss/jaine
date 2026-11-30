@@ -869,13 +869,27 @@ För att se var tiden går i en chattur loggar
 `RUST_LOG=info,jaine_agent::timing=debug` tiden för varje modellsvar och
 modelM8-anrop och verktygskatalogens storlek. För varje Ollama-anrop loggas
 modellen, om svaret innehöll thinking samt de tider och tokenantal Ollama
-rapporterar; JAIne skickar ingen thinking-inställning, så modellens
-standardvärde gäller. För varje Copilot-anrop loggas modellen, vald
+rapporterar, och vald thinking-inställning (`model default` när ingen valts). För varje Copilot-anrop loggas modellen, vald
 reasoning-nivå och när runtime kontrollerats, anslutits, fått frågan, svarat och
 stängts (millisekunder efter anropets start, samt vilka slags händelser runtime
 rapporterat), liksom providerns siffror för anropet (`Copilot usage`: token in,
 ur cache och ut, tid till första token och kostnad, när de rapporteras). Loggen
 innehåller bara namn och tal.
+
+När en Ollama-chatt startas i `/simple/`, och när resonemangsnivån ändras,
+förvärms modellen i bakgrunden (`POST /v1/chat/warmup`): två anrop med
+instruktionerna och verktygskatalogen som bara genererar en token. Det andra får
+Ollama att spara sitt arbete just där frågorna börjar. Med `gemma4:12b-mlx` tog
+det cirka 40 sekunder, varefter prompten för en fråga lästes in på under en
+sekund. En fråga med samma modell och nivå som ställs under tiden väntar ut det
+pågående anropet, och det andra hoppas då över. Ställs den strax efter
+förvärmningens start kan svaret dröja några sekunder längre än utan den, medan
+nästa fråga går fortare. En fråga till en annan lokal
+modell, med annan nivå eller med en vald projektkälla avbryter förvärmningen.
+En förvärmning som begärs medan en lokal modell svarar startar när svaret är
+klart. Copilot och det källgrundade läget förvärms inte. Efter att Ollama laddat
+ur modellen får nästa fråga vänta som förut.
+Webbvyn kommer ihåg vald nivå per modell tills sidan laddas om.
 
 I verktygsloopen hålls instruktionerna och verktygskatalogen oförändrade mellan
 frågorna så länge katalogen är densamma, så att Ollama kan återanvända sitt
@@ -1241,9 +1255,14 @@ många rundor som `MAX_TOOL_ROUNDS` anger; i webbläget 24, mot 12 för Ollama.
 
 I webbvyn `/simple/` kan resonemangsnivån väljas per meddelande när modellens
 metadata anger `supportedReasoningEfforts`; utan val gäller modellens standard.
-API-klienter skickar `reasoningEffort` (högst 16 gemener) i `/v1/chat`; det
-används bara av Copilot, och runtime avgör om nivån stöds. Projektvyn `/ui/`
-använder modellens standard. En lägre nivå kan ge snabbare men sämre svar.
+För Ollama hämtas valen från modellens `thinking`-värden (`/api/show`, kräver en
+Ollama-version som anger dem), för till exempel `gemma4` av eller på.
+API-klienter skickar `reasoningEffort` (högst 16 gemener) i `/v1/chat`; för
+Ollama skickas `off` och `on` som `think: false` och `true`, andra värden som de
+är. Copilot-runtime respektive Ollama avgör om värdet stöds. Projektvyn `/ui/`
+använder modellens standard. En lägre nivå kan ge snabbare men sämre svar. Ett
+byte mellan av och på ändrar början av Ollamas prompt, så första svaret efter
+bytet kan ta lika lång tid som efter att modellen laddats.
 
 Runtime ombeds att inte ladda sina inbyggda MCP-servrar, både med
 `--disable-builtin-mcps` och per session: JAIne ger den inga verktyg, och att

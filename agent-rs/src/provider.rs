@@ -43,6 +43,11 @@ pub trait LlmProvider {
     fn needs_tool_names(&self) -> bool {
         true
     }
+    /// What a warm-up has to match to prepare this provider's prompt, if it runs
+    /// a local model that can be warmed up.
+    fn warm_up_key(&self) -> Option<crate::warmup::Key> {
+        None
+    }
     /// The tool rounds this provider needs for a configured limit.
     fn tool_rounds(&self, configured: usize) -> usize {
         configured
@@ -118,6 +123,14 @@ impl LlmProvider for ModelClient {
         }
     }
 
+    fn warm_up_key(&self) -> Option<crate::warmup::Key> {
+        match self {
+            Self::Ollama(client) => client.warm_up_key(),
+            Self::CopilotGrounded(client) => client.warm_up_key(),
+            Self::CopilotTools(client) => client.warm_up_key(),
+        }
+    }
+
     fn tool_rounds(&self, configured: usize) -> usize {
         match self {
             Self::Ollama(client) => client.tool_rounds(configured),
@@ -131,6 +144,17 @@ impl LlmProvider for ModelClient {
             Self::Ollama(client) => client.send(messages, tools).await.map_err(Into::into),
             Self::CopilotGrounded(client) => client.send(messages, tools).await.map_err(Into::into),
             Self::CopilotTools(client) => client.send(messages, tools).await.map_err(Into::into),
+        }
+    }
+}
+
+impl ModelClient {
+    /// Applies a turn's thinking setting to Ollama. Copilot takes its reasoning
+    /// level from its configuration.
+    pub fn with_thinking(self, thinking: Option<&str>) -> Self {
+        match self {
+            Self::Ollama(client) => Self::Ollama(client.with_thinking(thinking)),
+            other => other,
         }
     }
 }
@@ -258,12 +282,9 @@ impl RegisteredProvider for OllamaProvider {
             if !self.enabled(config) {
                 return Err(AccessError::Unavailable);
             }
-            Ok(ollama_overview(config)
+            ollama_models_with_metadata(config)
                 .await
-                .map_err(|_| AccessError::Unavailable)?
-                .into_iter()
-                .map(|name| serde_json::json!({"id": name, "name": name, "metadata": {}}))
-                .collect())
+                .map_err(|_| AccessError::Unavailable)
         })
     }
 
@@ -523,6 +544,31 @@ impl RegisteredProvider for CopilotProvider {
 
 pub async fn ollama_overview(config: &Config) -> Result<Vec<String>, OllamaError> {
     OllamaClient::new(config)?.list_models_strict().await
+}
+
+/// The models in Ollama's order, each with the settings it offers.
+async fn ollama_models_with_metadata(config: &Config) -> Result<Vec<Value>, OllamaError> {
+    let names = ollama_overview(config).await?;
+    let client = std::sync::Arc::new(OllamaClient::new(config)?);
+    let lookups: Vec<_> = names
+        .into_iter()
+        .map(|name| {
+            let client = client.clone();
+            tokio::spawn(async move {
+                let metadata = client.model_metadata(&name).await;
+                serde_json::json!({"id": name, "name": name, "metadata": metadata})
+            })
+        })
+        .collect();
+    let mut models = Vec::with_capacity(lookups.len());
+    for lookup in lookups {
+        models.push(
+            lookup
+                .await
+                .map_err(|_| OllamaError::InvalidResponse("Ollama model lookup failed".into()))?,
+        );
+    }
+    Ok(models)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

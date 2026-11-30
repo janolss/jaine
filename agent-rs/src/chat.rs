@@ -56,12 +56,16 @@ pub struct ChatRequest {
     #[serde(default)]
     pub interactive_approval: bool,
     /// How hard a reasoning model should think; one of the levels its metadata
-    /// lists. Used by Copilot only.
+    /// lists. For Ollama it is the thinking setting: `off`, `on` or a level.
     #[serde(default)]
     pub reasoning_effort: Option<String>,
     /// Set by the HTTP layer for such a client; never part of the request body.
     #[serde(skip)]
     pub approver: Option<Approver>,
+    /// Set by the HTTP layer, so a local model's answer and its warm-ups can be
+    /// kept apart.
+    #[serde(skip)]
+    pub warmups: Option<crate::warmup::Warmups>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -77,6 +81,11 @@ pub struct ChatResponse {
 pub enum ValidationError {
     #[error("{0}")]
     Message(String),
+}
+
+/// A level is a plain short word; the provider judges whether it supports it.
+pub(crate) fn valid_reasoning_effort(effort: &str) -> bool {
+    (1..=16).contains(&effort.len()) && effort.bytes().all(|b| b.is_ascii_lowercase())
 }
 
 impl ChatRequest {
@@ -101,10 +110,11 @@ impl ChatRequest {
                 "interactiveApproval requires sessionId".into(),
             ));
         }
-        // The runtime judges the level; this only keeps it a plain short word.
-        if self.reasoning_effort.as_ref().is_some_and(|effort| {
-            !(1..=16).contains(&effort.len()) || !effort.bytes().all(|b| b.is_ascii_lowercase())
-        }) {
+        if self
+            .reasoning_effort
+            .as_deref()
+            .is_some_and(|effort| !valid_reasoning_effort(effort))
+        {
             return Err(ValidationError::Message("Invalid reasoningEffort".into()));
         }
         if self.message.is_empty() {
@@ -766,7 +776,9 @@ async fn handle_chat_with_llm(
     session_id: &str,
     source_context: Option<(String, String)>,
 ) -> Result<ChatResponse, String> {
-    let client = provider::ollama(config).map_err(|e| e.to_string())?;
+    let client = crate::ollama::OllamaClient::new(config)
+        .map_err(|e| e.to_string())?
+        .with_thinking(req.reasoning_effort.as_deref());
     let experimental = web_test_tools(config);
     let source_context = source_context
         .as_ref()
@@ -863,6 +875,93 @@ pub(crate) async fn handle_chat_with_provider<P: LlmProvider>(
     .map_err(|error| error.to_string())
 }
 
+const TEST_MODE_INSTRUCTIONS: &str = "\nTestläge: verktygen kan ändra eller radera. Före ändringar ska skrivlåset \
+     gälla testrepot om lås krävs; sätt det då med lock_write_repository. Anropa \
+     get_write_scope bara om turens uppgifter saknar skrivläget eller ett anrop spärras. \
+     Följ modelM8:s lås- och behörighetspolicy. Vid spärr, stanna och fråga användaren. \
+     Kontrollera verktygsresultatet innan du påstår att något har ändrats. \
+     Anrop som kan ändra något kräver användarens godkännande, men kan köras utan \
+     ny fråga om användaren godkänt ändringar för sessionen. Gör bara ändringar \
+     som användaren har bett om, och gör inte om ett nekat anrop utan att \
+     användaren ber om det.";
+
+/// The instructions and tool catalogue that every tool-loop turn starts with. A
+/// warm-up helps only while it sends exactly what a turn sends.
+async fn prompt_start(
+    config: &Config,
+    experimental: bool,
+    named_tools: bool,
+) -> Result<(String, Value), crate::grounded::GroundedError> {
+    use crate::grounded::GroundedError;
+    let mut tool_schemas = if experimental {
+        crate::mcp::discover_modelm8_tools(config)
+            .await
+            .map_err(|error| GroundedError::Modelm8(error.to_string()))?
+    } else {
+        match &config.modelm8_process {
+            Some(manager) => manager
+                .tools()
+                .map_err(|error| GroundedError::Modelm8(error.to_string()))?,
+            None => tools::tools_json(),
+        }
+    };
+    let mut system = system_prompt(named_tools.then_some(&tool_schemas));
+    if experimental {
+        system.push_str(TEST_MODE_INSTRUCTIONS);
+    }
+    tools::compact_schemas(&mut tool_schemas);
+    Ok((system, tool_schemas))
+}
+
+/// Whether a chat's ordinary questions go through the tool loop, whose prompt
+/// starts the same way each time.
+pub(crate) fn uses_tool_loop(config: &Config) -> bool {
+    web_test_tools(config) || !config.source_grounded
+}
+
+/// Has Ollama read the start of the prompt. Two requests that differ right after
+/// it are needed: the second makes the server keep its work at that point, which
+/// every later question then reuses. A failure only means the first questions
+/// wait, as they would without this.
+pub(crate) async fn warm_up(
+    config: &Config,
+    model: &str,
+    thinking: Option<&str>,
+    wanted: &crate::warmup::Wanted,
+) {
+    let mut selected = config.clone();
+    selected.ollama_model = model.to_owned();
+    let Ok(client) = crate::ollama::OllamaClient::new(&selected) else {
+        return;
+    };
+    let client = client.with_thinking(thinking);
+    let experimental = web_test_tools(config);
+    let named_tools = client.needs_tool_names();
+    let Ok((system, tool_schemas)) = prompt_start(config, experimental, named_tools).await else {
+        tracing::debug!(target: crate::timing::TARGET, "no tool catalogue to warm up with");
+        return;
+    };
+    let system = Message::new("system", system);
+    if experimental {
+        let web_key = config
+            .modelm8_process
+            .as_ref()
+            .and_then(|manager| manager.web_key());
+        let Ok(input) = serde_json::to_value((&system, &tool_schemas)) else {
+            return;
+        };
+        if contains_sensitive_value(&input, config, web_key.as_deref()) {
+            return;
+        }
+    }
+    for word in ["ett", "två"] {
+        let messages = [system.clone(), Message::new("user", word)];
+        if !wanted.still() || client.warm_up(&messages, &tool_schemas).await.is_err() {
+            return;
+        }
+    }
+}
+
 pub(crate) async fn handle_agent_tool_loop<P: LlmProvider>(
     config: &Config,
     req: &ChatRequest,
@@ -876,6 +975,12 @@ pub(crate) async fn handle_agent_tool_loop<P: LlmProvider>(
     if let Some(approver) = &req.approver {
         approver.accept_stop();
     }
+    // Held until the turn ends, also while it waits for the user.
+    let _local_turn = match (&req.warmups, client.warm_up_key()) {
+        // A selected source starts the prompt differently.
+        (Some(warmups), Some(key)) => Some(warmups.turn(source_context.is_none().then_some(&key))),
+        _ => None,
+    };
     let web_key = config
         .modelm8_process
         .as_ref()
@@ -897,54 +1002,30 @@ pub(crate) async fn handle_agent_tool_loop<P: LlmProvider>(
     }
 
     let preparing = crate::timing::Timing::start();
-    let mut tool_schemas = if source_context.is_some() {
-        json!([])
-    } else if experimental {
-        crate::mcp::discover_modelm8_tools(config)
-            .await
-            .map_err(|error| GroundedError::Modelm8(error.to_string()))?
-    } else {
-        match &config.modelm8_process {
-            Some(manager) => manager
-                .tools()
-                .map_err(|error| GroundedError::Modelm8(error.to_string()))?,
-            None => tools::tools_json(),
+    let (system, tool_schemas) = if source_context.is_some() {
+        let mut system = source_context_system_prompt(&req.context);
+        if experimental {
+            system.push_str(TEST_MODE_INSTRUCTIONS);
         }
-    };
-    let mut system = if source_context.is_some() {
-        source_context_system_prompt(&req.context)
+        (system, json!([]))
     } else {
-        let named = client.needs_tool_names().then_some(&tool_schemas);
-        system_prompt(named)
+        prompt_start(config, experimental, client.needs_tool_names()).await?
     };
+    // A selected-source turn has no tools, so it needs no write scope.
     let mut write_scope = None;
-    if experimental {
-        system.push_str(
-            "\nTestläge: verktygen kan ändra eller radera. Före ändringar ska skrivlåset \
-             gälla testrepot om lås krävs; sätt det då med lock_write_repository. Anropa \
-             get_write_scope bara om turens uppgifter saknar skrivläget eller ett anrop spärras. \
-             Följ modelM8:s lås- och behörighetspolicy. Vid spärr, stanna och fråga användaren. \
-             Kontrollera verktygsresultatet innan du påstår att något har ändrats. \
-             Anrop som kan ändra något kräver användarens godkännande, men kan köras utan \
-             ny fråga om användaren godkänt ändringar för sessionen. Gör bara ändringar \
-             som användaren har bett om, och gör inte om ett nekat anrop utan att \
-             användaren ber om det.",
-        );
-        let knows_scope = tool_schemas.as_array().is_some_and(|tools| {
-            tools
-                .iter()
-                .any(|tool| tool["function"]["name"] == "get_write_scope")
-        });
-        if knows_scope {
-            write_scope = tokio::select! {
-                biased;
-                // The loop below ends a stopped turn.
-                () = stop_requested(req) => None,
-                note = write_scope_note(config, &req.context.repository_id) => note,
-            };
-        }
+    let knows_scope = tool_schemas.as_array().is_some_and(|tools| {
+        tools
+            .iter()
+            .any(|tool| tool["function"]["name"] == "get_write_scope")
+    });
+    if experimental && knows_scope {
+        write_scope = tokio::select! {
+            biased;
+            // The loop below ends a stopped turn.
+            () = stop_requested(req) => None,
+            note = write_scope_note(config, &req.context.repository_id) => note,
+        };
     }
-    tools::compact_schemas(&mut tool_schemas);
     tracing::debug!(
         target: crate::timing::TARGET,
         ms = preparing.elapsed_ms(),
@@ -1319,7 +1400,8 @@ async fn handle_provider_turn(
             .model_client(&selected, &selection.model, credential.as_deref(), grounded)
             .map_err(|error| {
                 crate::grounded::GroundedError::Planner(error.kind(), error.to_string())
-            })?;
+            })?
+            .with_thinking(request.reasoning_effort.as_deref());
         client.check_message(&request.message).map_err(|error| {
             crate::grounded::GroundedError::Planner(error.kind(), error.to_string())
         })?;
@@ -1799,6 +1881,7 @@ mod tests {
             },
             interactive_approval: false,
             reasoning_effort: None,
+            warmups: None,
             approver: None,
         };
         assert!(req.validate().is_err());
@@ -1820,6 +1903,7 @@ mod tests {
             },
             interactive_approval: false,
             reasoning_effort: None,
+            warmups: None,
             approver: None,
         };
         assert!(req.validate().is_err());
@@ -1841,6 +1925,7 @@ mod tests {
             },
             interactive_approval: false,
             reasoning_effort: None,
+            warmups: None,
             approver: None,
         };
         assert!(req.validate().is_err());
@@ -1912,6 +1997,7 @@ mod tests {
             },
             interactive_approval: false,
             reasoning_effort: None,
+            warmups: None,
             approver: None,
         };
         assert!(req.validate().is_ok());

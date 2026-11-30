@@ -805,6 +805,14 @@ struct MockState {
     mcp_methods: Vec<String>,
     source_results: HashMap<String, Value>,
     rpc_error: Option<String>,
+    show_response: Option<Value>,
+}
+
+async fn show(State(state): State<Shared>) -> (StatusCode, Json<Value>) {
+    match &state.lock().unwrap().show_response {
+        Some(body) => (StatusCode::OK, Json(body.clone())),
+        None => (StatusCode::NOT_FOUND, Json(json!({"error": "no details"}))),
+    }
 }
 
 type Shared = Arc<Mutex<MockState>>;
@@ -935,6 +943,7 @@ async fn setup_with_llm(
     let mock = Router::new()
         .route("/api/tags", get(tags))
         .route("/api/chat", post(chat))
+        .route("/api/show", post(show))
         .route("/mcp", post(mcp))
         .with_state(state);
     let mock = serve(mock).await;
@@ -3920,6 +3929,265 @@ async fn provider_model_catalog_is_authenticated_and_provider_neutral() {
 }
 
 #[tokio::test]
+async fn ollama_models_offer_the_thinking_settings_they_declare() {
+    let state = Arc::new(Mutex::new(MockState::default()));
+    let (_mock, agent) = setup(state.clone(), 6).await;
+    let client = reqwest::Client::new();
+    let url = format!("{}/v1/providers/ollama/models", agent.url);
+    for (details, metadata) in [
+        (
+            json!({"thinking": {"values": [false, true], "default": true}}),
+            json!({"supportedReasoningEfforts": ["off", "on"], "defaultReasoningEffort": "on"}),
+        ),
+        (
+            json!({"thinking": {"values": ["low", "high", "<b>", 3], "default": "<b>"}}),
+            json!({"supportedReasoningEfforts": ["low", "high"]}),
+        ),
+        // Nothing to choose between.
+        (
+            json!({"thinking": {"values": [true], "default": true}}),
+            json!({}),
+        ),
+        (json!({"capabilities": ["thinking"]}), json!({})),
+    ] {
+        state.lock().unwrap().show_response = Some(details);
+        let response = client
+            .get(&url)
+            .bearer_auth("test-token")
+            .send()
+            .await
+            .unwrap();
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(body["models"][0]["metadata"], metadata);
+    }
+}
+
+#[tokio::test]
+async fn the_chosen_thinking_setting_reaches_ollama() {
+    let state = Arc::new(Mutex::new(MockState::default()));
+    let (_mock, agent) = setup(state.clone(), 6).await;
+    let client = reqwest::Client::new();
+    let session = "thinking-setting";
+    let choices = [
+        (None, None),
+        (Some("off"), Some(json!(false))),
+        (Some("on"), Some(json!(true))),
+        (Some("low"), Some(json!("low"))),
+    ];
+    for (index, (chosen, sent)) in choices.into_iter().enumerate() {
+        state
+            .lock()
+            .unwrap()
+            .replies
+            .push_back(json!({"role": "assistant", "content": "Klart"}));
+        let mut body = request("Hej");
+        body["sessionId"] = json!(session);
+        if let Some(chosen) = chosen {
+            body["reasoningEffort"] = json!(chosen);
+        }
+        let (status, result) = send(&client, &agent, body).await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        assert_eq!(
+            state.lock().unwrap().chats[index].get("think"),
+            sent.as_ref()
+        );
+    }
+    crate::sessions::clear_session(session).unwrap();
+
+    // The web view's chats name their provider and model when they are created.
+    state
+        .lock()
+        .unwrap()
+        .replies
+        .push_back(json!({"role": "assistant", "content": "Klart"}));
+    let created: Value = client
+        .post(format!("{}/v1/sessions", agent.url))
+        .bearer_auth("test-token")
+        .json(&json!({"repositoryId": REPO_ID, "provider": "ollama", "model": "test-model"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let session = created["sessionId"].as_str().unwrap();
+    let mut body = request("Hej");
+    body["sessionId"] = json!(session);
+    body["expectedProvider"] = json!("ollama");
+    body["reasoningEffort"] = json!("off");
+    let (status, result) = send(&client, &agent, body).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(
+        state.lock().unwrap().chats.last().unwrap()["think"],
+        json!(false)
+    );
+    crate::sessions::clear_session(session).unwrap();
+}
+
+#[tokio::test]
+async fn a_warm_up_sends_the_prompt_start_of_the_chat_s_questions() {
+    let state = Arc::new(Mutex::new(MockState::default()));
+    let (_mock, agent) = setup(state.clone(), 6).await;
+    let client = reqwest::Client::new();
+    for _ in 0..3 {
+        state
+            .lock()
+            .unwrap()
+            .replies
+            .push_back(json!({"role": "assistant", "content": "Klart"}));
+    }
+    let created: Value = client
+        .post(format!("{}/v1/sessions", agent.url))
+        .bearer_auth("test-token")
+        .json(&json!({"repositoryId": REPO_ID, "provider": "ollama", "model": "test-model"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let session = created["sessionId"].as_str().unwrap();
+    let url = format!("{}/v1/chat/warmup", agent.url);
+    let body = json!({"sessionId": session, "reasoningEffort": "off"});
+    for (token, body, expected) in [
+        (None, body.clone(), StatusCode::UNAUTHORIZED),
+        (
+            Some("test-token"),
+            json!({"sessionId": session, "reasoningEffort": "Av!"}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            Some("test-token"),
+            json!({"sessionId": session, "message": "Hej"}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            Some("test-token"),
+            json!({"sessionId": "unknown-chat"}),
+            StatusCode::NOT_FOUND,
+        ),
+    ] {
+        let mut request = client.post(&url).json(&body);
+        if let Some(token) = token {
+            request = request.bearer_auth(token);
+        }
+        assert_eq!(request.send().await.unwrap().status(), expected, "{body}");
+    }
+    assert!(state.lock().unwrap().chats.is_empty());
+
+    let response = client
+        .post(&url)
+        .bearer_auth("test-token")
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    assert_eq!(response.json::<Value>().await.unwrap()["warming"], true);
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while state.lock().unwrap().chats.len() < 2 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let mut question = request("Hej");
+    question["sessionId"] = json!(session);
+    question["expectedProvider"] = json!("ollama");
+    question["reasoningEffort"] = json!("off");
+    let (status, result) = send(&client, &agent, question).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    let state = state.lock().unwrap();
+    assert_eq!(state.chats.len(), 3);
+    let (first, second, real) = (&state.chats[0], &state.chats[1], &state.chats[2]);
+    for warm in [first, second] {
+        // Anything that differs before the question would make the server read it again.
+        assert_eq!(warm["messages"][0], real["messages"][0]);
+        assert_eq!(warm["tools"], real["tools"]);
+        assert_eq!(warm["model"], real["model"]);
+        assert_eq!(warm["think"], real["think"]);
+        assert_eq!(warm["options"], json!({"num_predict": 1}));
+        assert_eq!(warm["messages"].as_array().unwrap().len(), 2);
+    }
+    assert_ne!(first["messages"][1], second["messages"][1]);
+    assert!(real.get("options").is_none());
+    drop(state);
+    crate::sessions::clear_session(session).unwrap();
+}
+
+#[tokio::test]
+async fn a_warm_up_asked_for_during_an_answer_follows_it() {
+    let state = Arc::new(Mutex::new(MockState {
+        replies: VecDeque::from([
+            call("search_documents", json!({})),
+            json!({"role": "assistant", "content": "Klart"}),
+            json!({"role": "assistant", "content": ""}),
+            json!({"role": "assistant", "content": ""}),
+        ]),
+        tool_delay_ms: 300,
+        ..Default::default()
+    }));
+    let (_mock, agent) = setup(state.clone(), 6).await;
+    let client = reqwest::Client::new();
+    let created: Value = client
+        .post(format!("{}/v1/sessions", agent.url))
+        .bearer_auth("test-token")
+        .json(&json!({"repositoryId": REPO_ID, "provider": "ollama", "model": "test-model"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let session = created["sessionId"].as_str().unwrap().to_owned();
+    let mut question = request("Visa dokument");
+    question["sessionId"] = json!(session);
+    question["expectedProvider"] = json!("ollama");
+    let (answering, other) = (client.clone(), agent.url.clone());
+    let answer = tokio::spawn(async move {
+        answering
+            .post(format!("{other}/v1/chat"))
+            .bearer_auth("test-token")
+            .json(&question)
+            .send()
+            .await
+            .unwrap()
+            .status()
+    });
+    let chats = || state.lock().unwrap().chats.len();
+    let reaches = |count: usize| async move {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while chats() < count {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+    };
+    reaches(1).await;
+    let response = client
+        .post(format!("{}/v1/chat/warmup", agent.url))
+        .bearer_auth("test-token")
+        .json(&json!({"sessionId": session}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    assert_eq!(answer.await.unwrap(), StatusCode::OK);
+    reaches(4).await;
+    let state = state.lock().unwrap();
+    // The answer's two requests come first, then the warm-up's two.
+    let warmed: Vec<_> = state
+        .chats
+        .iter()
+        .map(|chat| chat.get("options").is_some())
+        .collect();
+    assert_eq!(warmed, [false, false, true, true]);
+    drop(state);
+    crate::sessions::clear_session(&session).unwrap();
+}
+
+#[tokio::test]
 async fn provider_overview_requires_auth_and_reports_model_presence() {
     let state = Arc::new(Mutex::new(MockState::default()));
     let (_mock, agent) = setup(state.clone(), 6).await;
@@ -5350,6 +5618,7 @@ async fn cancelled_explicit_process_review_releases_session_lease() {
         config,
         project_data: None,
         approvals: Default::default(),
+        warmups: Default::default(),
     });
     let session = uuid::Uuid::new_v4().to_string();
     drop(crate::sessions::bind_chat(&session, REPO_ID).unwrap());
