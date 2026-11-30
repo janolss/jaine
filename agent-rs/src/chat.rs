@@ -617,6 +617,27 @@ async fn run_experimental_tool(
     }
 }
 
+/// Characters of the model's thinking kept for debugging a reply without an answer.
+const LOGGED_THINKING: usize = 4000;
+
+/// Notes a reply that held neither an answer nor a tool call. The end of the
+/// thinking shows what the model meant to do; it can hold model content, so it
+/// needs debug logging and is withheld if it holds a known key.
+fn log_unanswered(config: &Config, key: Option<&crate::mcp::WebKey>, thinking: &str) {
+    let characters = thinking.chars().count();
+    tracing::warn!(
+        thinking_chars = characters,
+        "the model returned neither an answer nor a tool call"
+    );
+    if !contains_sensitive_value(&json!(thinking), config, key) {
+        let end: String = thinking
+            .chars()
+            .skip(characters.saturating_sub(LOGGED_THINKING))
+            .collect();
+        tracing::debug!(target: "jaine_agent::ollama", thinking = ?end, "reply without an answer");
+    }
+}
+
 fn log_model_time(round: usize, asked: &crate::timing::Timing, outcome: &str) {
     tracing::debug!(
         target: crate::timing::TARGET,
@@ -1042,6 +1063,8 @@ pub(crate) async fn handle_agent_tool_loop<P: LlmProvider>(
     let mut tools_used = Vec::new();
 
     let mut round = 0;
+    // Whether the current round has already been asked a second time.
+    let mut asked_again = false;
     let max_rounds = client.tool_rounds(config.max_tool_rounds);
     while round < max_rounds + extra_rounds(req) {
         round += 1;
@@ -1100,6 +1123,19 @@ pub(crate) async fn handle_agent_tool_loop<P: LlmProvider>(
         }
         if calls.is_empty() {
             if reply.is_empty() {
+                let unanswered = messages.pop().and_then(|message| message.thinking);
+                log_unanswered(
+                    config,
+                    web_key.as_deref(),
+                    unanswered.as_deref().unwrap_or_default(),
+                );
+                // A local model sometimes returns only its thinking. The same
+                // request usually succeeds, and nothing has run for it.
+                if !asked_again {
+                    asked_again = true;
+                    round -= 1;
+                    continue;
+                }
                 return Err(GroundedError::Planner(
                     ProviderErrorKind::InvalidResponse,
                     "Modellen returnerade tomt svar (inga tool_calls, ingen content)".into(),
@@ -1113,6 +1149,7 @@ pub(crate) async fn handle_agent_tool_loop<P: LlmProvider>(
                 error: None,
             });
         }
+        asked_again = false;
         for call in calls {
             // A call already sent to 2c8 is awaited; no further call starts.
             if is_stopped(req) {
