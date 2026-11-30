@@ -1198,11 +1198,18 @@ async fn handle_legacy_copilot_turn(turn: ProviderTurn<'_>) -> ChatResponse {
             tools_used: vec![],
             error: None,
         },
-        _ => ChatResponse {
+        failure => ChatResponse {
             session_id,
             reply: String::new(),
             tools_used: vec![],
-            error: Some("Copilot chat failed or timed out".into()),
+            error: Some(match failure {
+                Ok(Err(error)) if error == crate::copilot::QUOTA_EXCEEDED => {
+                    crate::copilot::GroundedFailure::PlannerQuota
+                        .message()
+                        .into()
+                }
+                _ => "Copilot chat failed or timed out".into(),
+            }),
         },
     }
 }

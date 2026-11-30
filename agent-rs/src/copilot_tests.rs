@@ -2539,3 +2539,13 @@ fn usage_is_logged_as_numbers_only() {
     );
     assert_eq!(usage_summary(&serde_json::json!({})), "");
 }
+
+#[tokio::test]
+async fn the_text_chat_names_a_used_up_quota() {
+    let copilot = fixture();
+    let error = run(&copilot, "synthetic exhausted account", vec![])
+        .await
+        .unwrap_err();
+    assert_eq!(error, QUOTA_EXCEEDED);
+    std::fs::remove_dir_all(copilot.state).unwrap();
+}

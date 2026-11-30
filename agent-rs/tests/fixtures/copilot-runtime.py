@@ -82,6 +82,10 @@ while True:
             time.sleep(1)
         if params["prompt"] == "timeout":
             time.sleep(60)
+        if params["prompt"] == "synthetic exhausted account":
+            send({"jsonrpc": "2.0", "id": request["id"], "error": {"code": -32603,
+                "message": "You have exceeded your monthly quota (Request ID: synthetic-request)"}})
+            continue
         if params["prompt"] == "failure":
             send({"jsonrpc": "2.0", "id": request["id"], "error": {"code": -32000, "message": "synthetic-secret-error"}})
             continue

@@ -1248,7 +1248,8 @@ I Copilots verktygsläge skrivs varje verktyg dessutom som en signatur,
 `namn(argument: typ «beskrivning», valfritt?: typ) — beskrivning`, i stället för
 JSON-schema. Namn, typer, obligatoriska argument, val, standardvärden och
 beskrivningar behålls; gränser som `minLength` och `maximum` utelämnas, och
-modelM8 kontrollerar dem. Protokollet och katalogen skickas som sessionens
+modelM8 kontrollerar dem. Ett verktyg vars schema inte kan skrivas så visar
+JSON-schemat. Protokollet och katalogen skickas som sessionens
 systemmeddelande (`mode: replace`), som ersätter runtimens eget. Delen är lika
 mellan anropen så att providern kan cacha den; om det sker syns i `Copilot usage`.
 Dialogen skickas i användarmeddelandet. I testläget läser agenten dessutom skrivlåset när turen

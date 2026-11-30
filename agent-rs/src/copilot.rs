@@ -1000,7 +1000,7 @@ fn flattened(
 }
 
 /// The account has used up its requests.
-const QUOTA_EXCEEDED: &str = "Copilot quota exceeded";
+pub(crate) const QUOTA_EXCEEDED: &str = "Copilot quota exceeded";
 
 /// The runtime answered, but with blank content.
 const EMPTY_REPLY: &str = "Copilot reply was empty";
@@ -1954,6 +1954,7 @@ async fn ask(
     timing.mark("sending");
     // Notes when the runtime reports each kind of event while it works.
     let mut events = session.subscribe();
+    let mut out_of_quota = false;
     let answer = {
         // The SDK otherwise gives up after 60 seconds, within our own timeout.
         let options = MessageOptions::new(message).with_wait_timeout(config.timeout);
@@ -1969,6 +1970,8 @@ async fn ask(
                         if event.event_type == "assistant.usage" {
                             log_usage(&event.data);
                         }
+                        out_of_quota |= event.event_type == "session.error"
+                            && event.data["errorType"] == "quota";
                     }
                     // After falling behind, later events still arrive.
                     Err(error) => {
@@ -1982,7 +1985,7 @@ async fn ask(
     timing.mark("completed");
     let answer = answer.map_err(|error| {
         // Only recognised, never repeated: SDK errors are not shown or logged.
-        if error.to_string().contains("exceeded your monthly quota") {
+        if out_of_quota || error.to_string().contains("exceeded your monthly quota") {
             AskFailure::Quota
         } else {
             AskFailure::AfterSending
