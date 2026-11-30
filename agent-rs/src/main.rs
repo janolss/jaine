@@ -908,6 +908,9 @@ async fn clear_copilot_session(
     match sessions::clear_copilot_config(&id.to_string(), &repo.to_string()) {
         Ok(true) => {
             end_session_approval(&state, &request.session_id).await;
+            if let Some(copilot) = &state.config.copilot {
+                copilot.end_session(&id.to_string()).await;
+            }
             model_selection_response(StatusCode::OK, json!({"cleared": true}))
         }
         Ok(false) => model_selection_response(
@@ -1864,9 +1867,19 @@ async fn main() {
         );
     }
 
+    let copilot = config.copilot.clone();
     let result = axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal(simple))
+        .with_graceful_shutdown(async move {
+            shutdown_signal(simple).await;
+            // Idle runtimes stop at once, not after the running requests.
+            if let Some(copilot) = copilot {
+                copilot.shut_down().await;
+            }
+        })
         .await;
+    if let Some(copilot) = &config.copilot {
+        copilot.shut_down().await;
+    }
     if let Some(process) = &config.modelm8_process
         && let Err(error) = process.close().await
     {

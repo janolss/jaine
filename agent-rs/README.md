@@ -1226,9 +1226,20 @@ formen godtas fortfarande. Extra fält bredvid ett komplett anrop ignoreras och
 i `tool_calls` avvisas. Verktygsläget för Copilot får därför dubbelt så
 många rundor som `MAX_TOOL_ROUNDS` anger; i webbläget 24, mot 12 för Ollama.
 
-Varje Copilot-anrop startar en egen runtime och skickar hela dialogen och
-verktygskatalogen på nytt, så en tur med flera verktygsanrop tar tid i varje
-runda. Katalogen skickas utan `$schema` och utan det långa mönster som
+I webbvyn `/simple/` kan resonemangsnivån väljas per meddelande när modellens
+metadata anger `supportedReasoningEfforts`; utan val gäller modellens standard.
+API-klienter skickar `reasoningEffort` (högst 16 gemener) i `/v1/chat`; det
+används bara av Copilot, och runtime avgör om nivån stöds. Projektvyn `/ui/`
+använder modellens standard. En lägre nivå kan ge snabbare men sämre svar.
+
+Runtime ombeds att inte ladda sina inbyggda MCP-servrar, både med
+`--disable-builtin-mcps` och per session: JAIne ger den inga verktyg, och att
+ladda dem tog omkring 1,5 sekunder per anrop. Tidloggen anger vilka MCP-servrar
+som ändå rapporterar status efter att frågan skickats.
+En chattsession behåller sin Copilot-runtime mellan modellanropen, se
+[runtimens livslängd](#runtimens-livslängd). Varje anrop får ändå en ny
+runtime-session och skickar hela dialogen och verktygskatalogen på nytt, så en tur
+med flera verktygsanrop tar tid i varje runda. Katalogen skickas utan `$schema` och utan det långa mönster som
 upprepar `format: uuid`. I testläget läser agenten dessutom skrivlåset när turen
 börjar och anger det för modellen med en fast mening, så att den inte behöver en
 egen runda för att fråga.
@@ -1361,11 +1372,30 @@ inte använda en ny eller ändrad serverkonfiguration; starta en ny session. Fö
 serverns token måste operatören stoppa agenten, rensa den säkra miljökonfigurationen och vid
 behov återkalla token hos GitHub. Befintlig chatt kan finnas kvar i sessionshistoriken.
 
-Varje tur startar en separat CLI-process med tom ärvd miljö, isolerad hem-, cache- och
-tempkatalog, explicit token, ingen autoinloggning eller automatisk uppdatering.
+##### Runtimens livslängd
+
+En CLI-process startas med tom ärvd miljö, isolerad hem-, cache- och
+tempkatalog, explicit token, ingen autoinloggning eller automatisk uppdatering. I
+webbläget behålls den för **samma chattsession, inloggning och runtime** tills nästa
+modellanrop: varje anrop får en ny runtime-session, som kopplas från och raderas
+efter svaret. Processen delas aldrig mellan chattsessioner eller inloggningar; en
+bytt token stoppar sessionens tidigare process. Den stoppas efter fem minuters
+inaktivitet, när sessionens Copilot-konfiguration rensas, vid en ny inloggning i
+webben, när agenten avslutas och
+efter fel, timeout, avbrott eller en runtime-session som inte kunde stängas. De
+fem minuterna räknas i klocktid, så en process som legat kvar medan datorn sov
+används inte. En återanvänd process som inte tagit emot frågan inom tio sekunder
+ersätts. Högst
+fyra vilande processer behålls. En process som avslutats under tiden ersätts, och
+misslyckas ett anrop mot en återanvänd process innan frågan skickats görs ett nytt
+försök med en ny process. **Så länge processen lever finns token kvar i dess miljö
+och minne**, även mellan turerna. Modellistan och inloggningskontrollen använder
+alltid en egen engångsprocess. En inloggning som görs utanför JAIne slår igenom
+först när den vilande processen har stoppats. Med miljökonfigurationen (utanför
+webbläget) får varje anrop en egen process, som tidigare.
 SDK:n 2.0.4 används med `ClientMode::Empty`, tom verktygslista, nekade behörigheter,
 avstängd konfigurationsupptäckt och telemetri. Endast sessionens egna tidigare turer
-importeras. Efter svar, fel eller timeout skickas en stoppsignal till processgruppen,
+importeras. När processen stoppas skickas en stoppsignal till processgruppen,
 direktprocessen inväntas i högst fem sekunder och katalogen tas bort. Signal- eller städfel ger ett
 generiskt fel. Om själva chattuppgiften avbryts försöker drop-skydd stoppa samma
 processgrupp och radera katalogen; misslyckanden ger en generell varning. Det är
@@ -1375,8 +1405,8 @@ behörighetsfel. Om serverprocessen tvångsavslutas eller datorn kraschar körs 
 skyddet alls. Stoppa då alla agent- och CLI-processer och radera innehållet i den
 privata state-katalogen; kontrollera även detta efter en städvarning.
 Isoleringen är **inte en OS-sandbox**: CLI-binären körs med agentanvändarens rättigheter.
-Sökvägar kontrolleras via katalogdeskriptorer och CLI-filen hashas före varje tur, men
-används sedan via sökväg. Ett samtidigt byte av fil/katalog mellan kontroll och användning
+Sökvägar kontrolleras via katalogdeskriptorer och CLI-filen hashas före varje
+processtart, men används sedan via sökväg. Ett samtidigt byte av fil/katalog mellan kontroll och användning
 är därför fortfarande möjligt för samma användare eller en privilegierad angripare.
 Skydda binär, state-katalog och överordnade kataloger medan agenten körs.
 Vanlig sessionshistorik kan dessutom sparas enligt `JAINE_PERSIST_SESSIONS`.

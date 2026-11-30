@@ -28,7 +28,7 @@ function harness(modelReplies, extraReplies = {}) {
     "connect-status", "repository", "model", "start", "session-status", "message",
     "send", "chat-form", "chat-status", "conversation", "models-status", "retry-models",
     "model-details", "model-details-container", "open-workspace", "stop",
-    "session-approval", "revoke-approval"];
+    "session-approval", "revoke-approval", "reasoning", "reasoning-container"];
   const elements = Object.fromEntries(ids.map(id => [id, new Element()]));
   const calls = [];
   const timers = new Map();
@@ -650,4 +650,35 @@ test("a chat left while its approval fails to arrive still revokes it", async ()
   fail({ error: "Modellen svarade inte", status: 503 });
   await pending;
   assert.equal(calls.filter(call => call.url === "/v1/session/approval/revoke").length, 2);
+});
+
+test("a reasoning level is offered only for a model that lists levels", async () => {
+  for (const [metadata, offered] of [
+    [{ supportedReasoningEfforts: ["low", "medium", "<b>"], defaultReasoningEffort: "medium" },
+      ["Modellens standard (medium)", "low", "medium"]],
+    [{}, null],
+  ]) {
+    const { elements, calls, ready } = harness([], {
+      "/v1/providers": [{ providers: [{id: "local", enabled: true, requiresLogin: false}] }],
+      "/v1/providers/local/models": [{ models: [{ id: "m", name: "M", metadata }] }],
+      "/v1/sessions": [{ sessionId: "session", provider: "local", model: "m" }],
+      "/v1/chat": [{ reply: "Ett", error: null }, { reply: "Två", error: null }],
+    });
+    await ready;
+    elements.repository.value = "repo";
+    elements.repository.emit("change");
+    await elements.start.emit("click");
+    assert.equal(elements["reasoning-container"].hidden, !offered);
+    if (offered) {
+      assert.deepEqual(elements.reasoning.children.map(item => item.textContent), offered);
+    }
+    const sent = () => JSON.parse(calls.filter(call => call.url === "/v1/chat").at(-1).options.body);
+    elements.message.value = "Ett";
+    await elements["chat-form"].emit("submit");
+    assert.equal("reasoningEffort" in sent(), false);
+    elements.reasoning.value = "low";
+    elements.message.value = "Två";
+    await elements["chat-form"].emit("submit");
+    assert.equal(sent().reasoningEffort, offered ? "low" : undefined);
+  }
 });

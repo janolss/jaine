@@ -60,6 +60,10 @@ while True:
         result = {"success": True}
     elif method == "session.history.importConversation":
         result = {}
+    elif method == "session.detach":
+        result = {"success": not os.path.exists(os.path.join(os.getcwd(), "..", "detach-failure"))}
+    elif method == "session.delete":
+        result = {"success": True}
     elif method == "session.sendAndWait":
         if params["prompt"] in ("cleanup-abort", "cleanup-normal"):
             with open("synthetic-pat-marker", "w") as out:
@@ -73,6 +77,8 @@ while True:
                 json.dump(receipt, out)
             if params["prompt"] == "cleanup-abort":
                 time.sleep(60)
+        if params["prompt"] == "slow":
+            time.sleep(1)
         if params["prompt"] == "timeout":
             time.sleep(60)
         if params["prompt"] == "failure":

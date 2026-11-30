@@ -60,6 +60,8 @@ minuter nekas ett anrop. Använd ändå en testmiljö: ett godkänt anrop kan
 inte ångras i JAIne, och vissa verktyg gör flera ändringar i ett anrop. Besluten
 sparas i `~/Library/Application Support/JAIne/Data/approvals.jsonl`, se
 agentens README för innehållet.
+För modeller som anger resonemangsnivåer visas **Resonemangsnivå** vid
+meddelanderutan; en lägre nivå svarar oftast snabbare men tänker mindre.
 Den valda modellens tillgängliga metadata från Copilot SDK visas under
 modellvalet, inklusive eventuell faktureringsinformation.
 
@@ -137,7 +139,8 @@ av agentanvändaren, ha högst 0700 och sakna utökad ACL. Överordnade kataloge
 måste ägas av root eller agentanvändaren, sakna grupp-/världsskrivning och
 ACL-bidrag; symlänkar avvisas. Skydda binär och kataloger mot ändring: de
 kontrolleras men används sedan via sökväg, så ett byte mellan kontroll och
-användning kan inte uteslutas. CLI:n är inte OS-sandboxad. Efter krasch kan
+användning kan inte uteslutas. CLI:n är inte OS-sandboxad. I webbläget kan en chattsessions
+CLI-process, med dess token, leva i upp till fem minuter efter senaste anropet. Efter krasch kan
 privata runtime-data bli kvar; stoppa alla agent- och CLI-processer innan
 state-katalogens innehåll raderas manuellt. Riktig GitHub-autentisering och
 Copilot-modellåtkomst har inte verifierats. Textläget använder inga

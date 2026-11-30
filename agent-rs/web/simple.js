@@ -14,6 +14,8 @@ let sessionGeneration = 0;
 let chatPending = false;
 let openDecision = null;
 let activeTurn = null;
+// The reasoning levels the chat's model lists. No other level is sent.
+let reasoningLevels = [];
 // Whether changes in this chat are approved in advance.
 let sessionApproval = false;
 let handingOver = false;
@@ -69,6 +71,7 @@ function resetSession() {
   // A chat that is left asks again.
   if (sessionApproval && session) revokeApproval(session).catch(() => {});
   showSessionApproval(false);
+  showReasoning(undefined);
   $("stop").hidden = true;
   chatPending = false;
   session = null;
@@ -86,6 +89,20 @@ function showModelDetails() {
   const model = models.find(item => item.id === $("model").value);
   $("model-details-container").hidden = !model;
   $("model-details").textContent = model ? JSON.stringify(model.metadata, null, 2) : "";
+}
+
+function showReasoning(model) {
+  const metadata = model?.metadata;
+  const listed = metadata?.supportedReasoningEfforts;
+  reasoningLevels = (Array.isArray(listed) ? listed : [])
+    .filter(level => typeof level === "string" && /^[a-z]{1,16}$/.test(level));
+  const standard = metadata?.defaultReasoningEffort;
+  const select = $("reasoning");
+  select.replaceChildren(
+    new Option(typeof standard === "string" ? `Modellens standard (${standard})` : "Modellens standard", ""),
+    ...reasoningLevels.map(level => new Option(level, level)));
+  select.value = "";
+  $("reasoning-container").hidden = !reasoningLevels.length;
 }
 
 async function loadModels() {
@@ -394,6 +411,7 @@ $("start").addEventListener("click", async () => {
     repository = selectedRepository;
     session = result.sessionId;
     sessionProvider = result.provider;
+    showReasoning(models.find(item => item.id === selectedModel));
     $("session-status").textContent = `Chatt för ${$("repository").selectedOptions[0].textContent} är klar.`;
     $("message").disabled = false;
     $("send").disabled = false;
@@ -435,7 +453,9 @@ $("chat-form").addEventListener("submit", async event => {
   try {
     let result = await request("/v1/chat", { method: "POST", body: JSON.stringify({
       sessionId: activeSession, message, context: { repositoryId: activeRepository },
-      expectedProvider: activeProvider, interactiveApproval: true
+      expectedProvider: activeProvider, interactiveApproval: true,
+      ...(reasoningLevels.includes($("reasoning").value)
+        ? { reasoningEffort: $("reasoning").value } : {})
     }) });
     while (result.approval) {
       const { approval } = result;

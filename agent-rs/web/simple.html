@@ -56,6 +56,10 @@
       <form id="chat-form">
         <label for="message">Meddelande</label>
         <textarea id="message" rows="3" placeholder="Vad vill du göra i repot?" disabled></textarea>
+        <div id="reasoning-container" hidden>
+          <label for="reasoning">Resonemangsnivå (lägre svarar snabbare men tänker mindre)</label>
+          <select id="reasoning"></select>
+        </div>
         <button id="send" disabled>Skicka</button>
         <button id="stop" type="button" class="deny" hidden>Avbryt svaret</button>
       </form>
