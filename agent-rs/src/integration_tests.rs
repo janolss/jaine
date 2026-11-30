@@ -7425,7 +7425,15 @@ async fn chat_runs_tools_and_preserves_session_history() {
     );
     assert_eq!(state.chats[2]["messages"][1]["content"], "Visa dokument");
     assert_eq!(state.chats[2]["messages"][2]["content"], "Dokument A");
-    assert_eq!(state.chats[2]["messages"][3]["content"], "Berätta mer");
+    let follow_up = state.chats[2]["messages"][3]["content"].as_str().unwrap();
+    assert!(follow_up.starts_with("[JAIne] "), "{follow_up}");
+    assert!(
+        follow_up.ends_with("[/JAIne]\n\nBerätta mer"),
+        "{follow_up}"
+    );
+    // A model server can reuse its work only on an unchanged start of the prompt.
+    assert_eq!(state.chats[0]["messages"][0], state.chats[2]["messages"][0]);
+    assert_eq!(state.chats[0]["tools"], state.chats[2]["tools"]);
     drop(state);
     crate::sessions::clear_session("integration-test").unwrap();
 }
@@ -7514,9 +7522,13 @@ async fn interactive_review_forwards_concrete_findings_through_agent_api() {
         json!({"repositoryId": REPO_ID, "modelId": model_id})
     );
     assert_eq!(state.chats.len(), 2);
-    let prompt = state.chats[0]["messages"][0]["content"].as_str().unwrap();
-    assert!(prompt.contains(model_id));
-    assert!(prompt.contains("Hantera ansökan"));
+    let instructions = state.chats[0]["messages"][0]["content"].as_str().unwrap();
+    assert!(!instructions.contains(model_id));
+    assert!(!instructions.contains(REPO_ID));
+    let question = state.chats[0]["messages"][1]["content"].as_str().unwrap();
+    assert!(question.contains(REPO_ID));
+    assert!(question.contains(model_id));
+    assert!(question.contains("modelTitle: Hantera ansökan"));
     let tool_message = &state.chats[1]["messages"][3];
     assert_eq!(tool_message["role"], "tool");
     assert_eq!(tool_message["tool_name"], "review_process_model");
