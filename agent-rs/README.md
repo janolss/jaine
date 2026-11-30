@@ -865,6 +865,13 @@ Manuell konfiguration från `.env.example` är fortfarande möjlig.
 
 Vid start visas lyssningsadress, modelM8 och Ollama-konfiguration. Loggnivån är `info` som standard och kan ändras med `RUST_LOG`, till exempel `RUST_LOG=warn`.
 
+För att se var tiden går i en chattur loggar
+`RUST_LOG=info,jaine_agent::timing=debug` tiden för varje modellsvar och
+modelM8-anrop, verktygskatalogens storlek och för varje Copilot-anrop när
+runtime kontrollerats, anslutits, fått frågan, svarat och stängts (millisekunder
+efter anropets start, samt vilka slags händelser runtime rapporterat). Loggen
+innehåller bara namn och tal.
+
 För att felsöka Copilot, till exempel `planner_invalid`, loggar
 `RUST_LOG=info,jaine_agent::copilot=debug` varje svar från Copilot i de
 experimentella 2c8-lägena. Svaret skrivs på en rad med styrtecken kodade och
@@ -1216,6 +1223,13 @@ samma svar har gett ogiltig JSON. Anropen begärs som
 och dialog och verktygskatalog visas för Copilot på samma sätt; den nästlade
 formen godtas fortfarande. Verktygsläget för Copilot får därför dubbelt så
 många rundor som `MAX_TOOL_ROUNDS` anger; i webbläget 24, mot 12 för Ollama.
+
+Varje Copilot-anrop startar en egen runtime och skickar hela dialogen och
+verktygskatalogen på nytt, så en tur med flera verktygsanrop tar tid i varje
+runda. Katalogen skickas utan `$schema` och utan det långa mönster som
+upprepar `format: uuid`. I testläget läser agenten dessutom skrivlåset när turen
+börjar och anger det för modellen med en fast mening, så att den inte behöver en
+egen runda för att fråga.
 
 I testläget kan ett Copilot-svar som inte följer verktygsformatet rättas en
 gång: agenten ber om ett nytt svar innan något verktyg i det svaret har körts.

@@ -52,6 +52,8 @@ class Services(ThreadingHTTPServer):
         super().__init__(("127.0.0.1", 0), Handler)
         self.writes = []
         self.offered_tools = set()
+        self.instructions = ""
+        self.catalogue = ""
         self.tool_results = []
 
 
@@ -91,6 +93,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         request = self.body()
         self.server.offered_tools = {tool["function"]["name"] for tool in request["tools"]}
+        self.server.instructions = request["messages"][0]["content"]
+        self.server.catalogue = json.dumps(request["tools"])
         results = [m["content"] for m in request["messages"] if m["role"] == "tool"]
         self.server.tool_results = results
         calls = [
@@ -265,6 +269,11 @@ def verify(distribution):
         raise RuntimeError("A client without confirmations must not write: {} {}".format(
             reply, services.writes))
     verify_tool_policy(services.offered_tools)
+    # The real modelM8 write scope reaches the model, and schema boilerplate does not.
+    if "skrivlåset är inte satt" not in services.instructions:
+        raise RuntimeError("The write scope must be stated: {}".format(services.instructions))
+    if '"$schema"' in services.catalogue or "[0-9a-fA-F]{8}" in services.catalogue:
+        raise RuntimeError("The tool catalogue was not compacted")
 
     services, status, reply = run_scenario(
         agent, distribution.parent, allow_writes=True, answers=approve_all)
