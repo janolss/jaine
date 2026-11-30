@@ -9,10 +9,12 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{Map, Value, json};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::{JoinError, JoinHandle};
 use uuid::Uuid;
+
+use crate::journal::{self, Journal};
 
 pub(crate) const APPROVAL_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
@@ -24,6 +26,18 @@ pub(crate) enum Decision {
     TimedOut,
     /// Nobody is able to answer, for example because the client disconnected.
     Unavailable,
+    /// Approved, but the approval could not be written down, so nothing ran.
+    NotRecorded,
+}
+
+/// What happened to an approved call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum Outcome {
+    Ok,
+    Error,
+    /// The connection broke, so the change may or may not have been made.
+    Unknown,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -87,6 +101,8 @@ pub struct Approver {
     questions: mpsc::Sender<Question>,
     timeout: Duration,
     log: DecisionLog,
+    session_id: String,
+    journal: Journal,
 }
 
 impl Approver {
@@ -95,9 +111,28 @@ impl Approver {
         self.log.approved()
     }
 
+    /// Writes down what happened to an approved call. The call has already run,
+    /// so a failure here can only be reported.
+    pub(crate) fn record_outcome(&self, id: Uuid, outcome: Outcome) {
+        let entry = Map::from_iter([
+            ("event".to_string(), json!("result")),
+            ("approvalId".to_string(), json!(id.to_string())),
+            ("outcome".to_string(), json!(outcome)),
+        ]);
+        if let Err(error) = self.journal.append(entry) {
+            tracing::warn!(approval = %id, error, "could not record the outcome of a change");
+        }
+    }
+
     /// Asks about one call and waits for the answer. A call the user has already
     /// denied, or any call after an unanswered one, is not asked about again.
-    pub(crate) async fn ask(&self, tool: &str, arguments: Value) -> (Uuid, Decision) {
+    /// An approval only counts once it has been written down.
+    pub(crate) async fn ask(
+        &self,
+        repository_id: &str,
+        tool: &str,
+        arguments: Value,
+    ) -> (Uuid, Decision) {
         let id = Uuid::new_v4();
         let settled = {
             let history = self.log.0.lock().expect("approval log poisoned");
@@ -117,11 +152,38 @@ impl Approver {
             Some(decision) => decision,
             None => self.wait_for_answer(id, tool, arguments.clone()).await,
         };
+        let entry = Map::from_iter([
+            ("event".to_string(), json!("decision")),
+            ("approvalId".to_string(), json!(id.to_string())),
+            ("sessionId".to_string(), json!(self.session_id)),
+            ("repositoryId".to_string(), json!(repository_id)),
+            ("tool".to_string(), json!(tool)),
+            (
+                "targets".to_string(),
+                Value::Object(journal::targets(&arguments)),
+            ),
+            (
+                "argumentsSha256".to_string(),
+                json!(journal::digest(&arguments)),
+            ),
+            ("decision".to_string(), json!(decision)),
+        ]);
+        let decision = match self.journal.append(entry) {
+            Ok(()) => decision,
+            Err(error) => {
+                tracing::warn!(approval = %id, error, "could not record a decision");
+                if decision == Decision::Approved {
+                    Decision::NotRecorded
+                } else {
+                    decision
+                }
+            }
+        };
         let mut history = self.log.0.lock().expect("approval log poisoned");
         match decision {
             Decision::Denied => history.denied.push((tool.to_string(), arguments)),
             Decision::TimedOut => history.timed_out = true,
-            Decision::Approved | Decision::Unavailable => {}
+            Decision::Approved | Decision::Unavailable | Decision::NotRecorded => {}
         }
         history.records.push(Record {
             tool: tool.to_string(),
@@ -174,7 +236,7 @@ pub(crate) struct Turn<T> {
 
 impl<T: Send + 'static> Turn<T> {
     /// Starts `work` with an approver for its tool calls.
-    pub fn start<F, Fut>(session_id: String, timeout: Duration, work: F) -> Self
+    pub fn start<F, Fut>(session_id: String, timeout: Duration, journal: Journal, work: F) -> Self
     where
         F: FnOnce(Approver) -> Fut,
         Fut: Future<Output = T> + Send + 'static,
@@ -185,6 +247,8 @@ impl<T: Send + 'static> Turn<T> {
             questions: sender,
             timeout,
             log: log.clone(),
+            session_id: session_id.clone(),
+            journal,
         };
         Self {
             session_id,
@@ -301,13 +365,18 @@ mod tests {
 
     /// A turn that asks about each call in order and returns the decisions.
     fn turn(timeout: Duration, calls: Vec<(&'static str, Value)>) -> Turn<Vec<Decision>> {
-        Turn::start("session".into(), timeout, move |approver| async move {
-            let mut decisions = Vec::new();
-            for (tool, arguments) in calls {
-                decisions.push(approver.ask(tool, arguments).await.1);
-            }
-            decisions
-        })
+        Turn::start(
+            "session".into(),
+            timeout,
+            Journal::discard(),
+            move |approver| async move {
+                let mut decisions = Vec::new();
+                for (tool, arguments) in calls {
+                    decisions.push(approver.ask("repository", tool, arguments).await.1);
+                }
+                decisions
+            },
+        )
     }
 
     fn asked<T>(step: Step<T>) -> PendingCall {
@@ -424,10 +493,15 @@ mod tests {
     #[tokio::test]
     async fn giving_up_before_any_approval_cancels_the_turn() {
         let (report, reported) = oneshot::channel::<()>();
-        let turn = Turn::start("session".into(), LONG, move |_approver| async move {
-            std::future::pending::<()>().await;
-            report.send(()).unwrap();
-        });
+        let turn = Turn::start(
+            "session".into(),
+            LONG,
+            Journal::discard(),
+            move |_approver| async move {
+                std::future::pending::<()>().await;
+                report.send(()).unwrap();
+            },
+        );
         drop(turn);
         assert!(reported.await.is_err());
     }
@@ -437,18 +511,92 @@ mod tests {
         let suspended = Suspended::default();
         let (report, reported) = oneshot::channel();
         let (release, released) = oneshot::channel::<()>();
-        let turn = Turn::start("session".into(), LONG, move |approver| async move {
-            approver.ask("update_titles", json!({})).await;
-            released.await.unwrap();
-            let decision = approver.ask("delete_model", json!({})).await.1;
-            report.send(decision).unwrap();
-        });
+        let turn = Turn::start(
+            "session".into(),
+            LONG,
+            Journal::discard(),
+            move |approver| async move {
+                approver.ask("repository", "update_titles", json!({})).await;
+                released.await.unwrap();
+                let decision = approver
+                    .ask("repository", "delete_model", json!({}))
+                    .await
+                    .1;
+                report.send(decision).unwrap();
+            },
+        );
         let call = asked(suspended.advance(turn).await);
         let resumed = suspended.answer(call.id, "session", true).unwrap();
         // The client goes away while the turn continues.
         drop(resumed);
         release.send(()).unwrap();
         assert_eq!(reported.await.unwrap(), Decision::Unavailable);
+    }
+
+    #[tokio::test]
+    async fn an_approval_that_cannot_be_recorded_does_not_count() {
+        let suspended = Suspended::default();
+        let turn = Turn::start(
+            "session".into(),
+            LONG,
+            Journal::in_directory(None),
+            move |approver| async move {
+                let decision = approver
+                    .ask("repository", "delete_model", json!({}))
+                    .await
+                    .1;
+                (decision, approver.approved())
+            },
+        );
+        let call = asked(suspended.advance(turn).await);
+        let resumed = suspended.answer(call.id, "session", true).unwrap();
+        assert_eq!(
+            done(suspended.advance(resumed).await),
+            (Decision::NotRecorded, 0)
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn decisions_and_outcomes_are_written_down() {
+        let root = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("jaine-approvals-{}", Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let data = root.join("Data");
+        let suspended = Suspended::default();
+        let model = "11111111-1111-4111-8111-111111111111";
+        let turn = Turn::start(
+            "session".into(),
+            LONG,
+            Journal::in_directory(Some(data.clone())),
+            move |approver| async move {
+                let arguments = json!({"modelId": model, "body": "private text"});
+                let (id, _) = approver.ask("repository", "delete_model", arguments).await;
+                approver.record_outcome(id, Outcome::Ok);
+            },
+        );
+        let call = asked(suspended.advance(turn).await);
+        let resumed = suspended.answer(call.id, "session", true).unwrap();
+        done(suspended.advance(resumed).await);
+        let text = std::fs::read_to_string(data.join(journal::FILE_NAME)).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+        assert!(!text.contains("private text"));
+        let entries: Vec<Value> = text
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0]["event"], "decision");
+        assert_eq!(entries[0]["decision"], "approved");
+        assert_eq!(entries[0]["sessionId"], "session");
+        assert_eq!(entries[0]["repositoryId"], "repository");
+        assert_eq!(entries[0]["tool"], "delete_model");
+        assert_eq!(entries[0]["targets"], json!({"modelId": model}));
+        assert_eq!(entries[1]["event"], "result");
+        assert_eq!(entries[1]["outcome"], "ok");
+        assert_eq!(entries[1]["approvalId"], entries[0]["approvalId"]);
     }
 
     #[tokio::test]

@@ -51,7 +51,9 @@ behöver matas in. Ändringar och radering är avstängda från start. De kan
 aktiveras i vyn före anslutning till 2c8. Varje anrop som kan ändra något visas
 då i chatten med sina argument och utförs först när du väljer **Godkänn**. Utan
 svar inom tio minuter nekas det. Använd ändå en testmiljö: ett godkänt anrop kan
-inte ångras i JAIne, och vissa verktyg gör flera ändringar i ett anrop.
+inte ångras i JAIne, och vissa verktyg gör flera ändringar i ett anrop. Besluten
+sparas i `~/Library/Application Support/JAIne/Data/approvals.jsonl`, se
+agentens README för innehållet.
 Den valda modellens tillgängliga metadata från Copilot SDK visas under
 modellvalet, inklusive eventuell faktureringsinformation.
 

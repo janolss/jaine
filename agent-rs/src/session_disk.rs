@@ -150,10 +150,19 @@ mod platform {
     }
 
     pub(crate) fn open_private(path: &Path, create: bool) -> Result<File, String> {
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(create)
+        open_checked(
+            OpenOptions::new().read(true).write(true).create(create),
+            path,
+        )
+    }
+
+    /// Opens, creating if needed, a private file that is only appended to.
+    pub(crate) fn open_private_append(path: &Path) -> Result<File, String> {
+        open_checked(OpenOptions::new().append(true).create(true), path)
+    }
+
+    fn open_checked(options: &mut OpenOptions, path: &Path) -> Result<File, String> {
+        let file = options
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(path)
@@ -455,7 +464,8 @@ struct SnapshotRef<'a> {
 pub use platform::Disk;
 #[cfg(unix)]
 pub(crate) use platform::{
-    create_parents, no_acl_grants, no_extended_acl, open_private, private, private_dir,
+    create_parents, no_acl_grants, no_extended_acl, open_private, open_private_append, private,
+    private_dir,
 };
 
 #[cfg(not(unix))]

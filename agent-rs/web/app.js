@@ -262,7 +262,8 @@
 
   function decisionSummary(approvals) {
     const outcomes = { approved: "godkänt", denied: "nekat", timedOut: "inget svar i tid",
-      unavailable: "kunde inte visas" };
+      unavailable: "kunde inte visas",
+      notRecorded: "godkänt men inte sparat, utfördes inte" };
     if (!Array.isArray(approvals) || approvals.length > 200 || approvals.some(item =>
       !item || typeof item.tool !== "string" || !/^[a-zA-Z0-9_.-]{1,128}$/.test(item.tool) ||
       !Object.hasOwn(outcomes, item.decision))) return "Bekräftelserna kunde inte visas.";
