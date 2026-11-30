@@ -3,7 +3,7 @@ use uuid::Uuid;
 
 use crate::chat::{ChatRequest, ChatResponse, format_repo_list, resolve_repository_id};
 use crate::config::Config;
-use crate::mcp::{McpTextResult, call_modelm8_tool};
+use crate::mcp::{McpError, McpTextResult, call_modelm8_tool};
 use crate::provider::{LlmProvider, Message, ProviderError, ProviderErrorKind};
 use crate::sessions::{
     Source, SourceKind, TurnRole, append_session_turn, get_session_source, pending_role_process,
@@ -286,6 +286,11 @@ fn contains_role_name(message: &str, role: &str) -> bool {
     })
 }
 
+/// Calls a reading tool and reports it as progress of the turn.
+async fn read_modelm8(config: &Config, tool: &str, args: Value) -> Result<McpTextResult, McpError> {
+    crate::approvals::running(tool, call_modelm8_tool(config, tool, args)).await
+}
+
 async fn search_sources(
     config: &Config,
     repository_id: &str,
@@ -311,7 +316,7 @@ async fn search_sources(
     };
     tools_used.push(tool.into());
     let result = payload(
-        call_modelm8_tool(config, tool, args)
+        read_modelm8(config, tool, args)
             .await
             .map_err(|e| e.to_string())?,
     )?;
@@ -413,7 +418,7 @@ async fn render_model_roles(
     let (_, source) = load_process(config, source, tools_used).await?;
     tools_used.push("get_roles_and_responsibilities".into());
     let result = payload(
-        call_modelm8_tool(
+        read_modelm8(
             config,
             "get_roles_and_responsibilities",
             json!({
@@ -465,7 +470,7 @@ async fn render_role_presence(
     let (_, source) = load_process(config, source, tools_used).await?;
     tools_used.push("get_roles_and_responsibilities".into());
     let result = payload(
-        call_modelm8_tool(
+        read_modelm8(
             config,
             "get_roles_and_responsibilities",
             json!({
@@ -524,7 +529,7 @@ async fn load_process(
 ) -> Result<(Value, Source), String> {
     tools_used.push("describe_process".into());
     let result = payload(
-        call_modelm8_tool(
+        read_modelm8(
             config,
             "describe_process",
             json!({
@@ -557,7 +562,7 @@ pub(crate) async fn render_review(
     let (description, source) = load_process(config, source, tools_used).await?;
     tools_used.push("review_process_model".into());
     let result = payload(
-        call_modelm8_tool(
+        read_modelm8(
             config,
             "review_process_model",
             json!({"repositoryId": source.repository_id, "modelId": source.id}),
@@ -667,7 +672,7 @@ async fn render_role_in_process(
     let (_, process) = load_process(config, process, tools_used).await?;
     tools_used.push("get_roles_and_responsibilities".into());
     let result = payload(
-        call_modelm8_tool(
+        read_modelm8(
             config,
             "get_roles_and_responsibilities",
             json!({
@@ -734,7 +739,7 @@ async fn render_source(
         SourceKind::Role => {
             tools_used.push("find_symbol_usage".into());
             let result = payload(
-                call_modelm8_tool(
+                read_modelm8(
                     config,
                     "find_symbol_usage",
                     json!({
@@ -931,10 +936,10 @@ pub(crate) async fn handle_chat_with_planner<P: LlmProvider>(
             ),
             Message::new("user", req.message.clone()),
         ];
-        let response = client
-            .send(&messages, &planner_tools())
-            .await
-            .map_err(|e| GroundedError::Planner(e.kind(), e.to_string()))?;
+        let response =
+            crate::approvals::waiting_for_model(client.send(&messages, &planner_tools()))
+                .await
+                .map_err(|e| GroundedError::Planner(e.kind(), e.to_string()))?;
         if response.tool_calls.len() == 1 {
             let call = &response.tool_calls[0];
             let args = call.arguments().map_err(|e| {
@@ -1029,7 +1034,7 @@ pub(crate) async fn handle_chat_with_planner<P: LlmProvider>(
         Some((name, _, _)) if name == "source_repositories" => {
             set_session_source(session_id, None)?;
             tools_used.push("list_repositories".into());
-            let result = call_modelm8_tool(
+            let result = read_modelm8(
                 config,
                 "list_repositories",
                 json!({

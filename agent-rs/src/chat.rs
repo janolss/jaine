@@ -266,12 +266,38 @@ pub(crate) fn format_repo_list(
 
 fn tool_text(result: &McpTextResult) -> Result<String, String> {
     if !result.text.trim().is_empty() {
-        return Ok(result.text.clone());
+        return Ok(compact_json(&result.text).unwrap_or_else(|| result.text.clone()));
     }
     if let Some(structured) = result.structured.as_ref().filter(|v| !v.is_null()) {
-        return serde_json::to_string_pretty(structured).map_err(|e| e.to_string());
+        return serde_json::to_string(structured).map_err(|e| e.to_string());
     }
     Ok("(tomt tool-svar)".to_string())
+}
+
+/// modelM8 indents its JSON, which costs a model time to read and tells it
+/// nothing. Only the whitespace between JSON's tokens is removed, so nothing else
+/// can change. `None` for text that is not JSON.
+fn compact_json(text: &str) -> Option<String> {
+    serde_json::from_str::<serde::de::IgnoredAny>(text).ok()?;
+    let mut compact = String::with_capacity(text.len());
+    let (mut quoted, mut escaped) = (false, false);
+    for character in text.chars() {
+        if quoted {
+            if escaped {
+                escaped = false;
+            } else if character == '\\' {
+                escaped = true;
+            } else if character == '"' {
+                quoted = false;
+            }
+        } else if matches!(character, ' ' | '\t' | '\n' | '\r') {
+            continue;
+        } else if character == '"' {
+            quoted = true;
+        }
+        compact.push(character);
+    }
+    Some(compact)
 }
 
 fn is_repo_id(value: &str) -> bool {
@@ -340,18 +366,20 @@ fn normalize_document_query(args: &mut Map<String, Value>) {
     }
 }
 
+/// Runs a call and returns the result for the model, and whether it succeeded.
 async fn run_tool(
     config: &Config,
     name: &str,
     mut args: Map<String, Value>,
     default_repo: &str,
-) -> Result<String, String> {
+) -> Result<(String, bool), String> {
     if !tools::is_consume_tool(name) {
-        return Ok(json!({
+        let refusal = json!({
             "error": format!("Unknown tool: {name}"),
             "availableTools": CONSUME_TOOL_NAMES,
             "hint": "Call one of the available tools. For documents use search_documents (not list_documents).",
-        }).to_string());
+        });
+        return Ok((refusal.to_string(), false));
     }
 
     if name != "list_repositories" {
@@ -403,29 +431,28 @@ async fn run_tool(
         )
         .await
         .map_err(|e| e.to_string())?;
-        return Ok(format_repo_list(
-            result.structured.as_ref(),
-            &result.text,
-            default_repo,
-        ));
+        let list = format_repo_list(result.structured.as_ref(), &result.text, default_repo);
+        // An unrecognised list is passed on as modelM8 wrote it.
+        return Ok((compact_json(&list).unwrap_or(list), true));
     }
 
     match call_modelm8_tool(config, name, Value::Object(args.clone())).await {
-        Ok(result) => tool_text(&result),
+        Ok(result) => tool_text(&result).map(|text| (text, true)),
         Err(err) => {
             if config.modelm8_process.is_some() && err.interrupted() {
                 return Err(err.to_string());
             }
             let message = err.to_string();
-            if message.to_lowercase().contains("write blocked") {
-                Ok(json!({
+            let failure = if message.to_lowercase().contains("write blocked") {
+                json!({
                     "error": message,
                     "hint": "Kontrollera repository och write-scope med get_write_scope; fråga operatören innan scope ändras.",
                     "repositoryIdUsed": args.get("repositoryId"),
-                }).to_string())
+                })
             } else {
-                Ok(json!({ "error": message, "tool": name }).to_string())
-            }
+                json!({ "error": message, "tool": name })
+            };
+            Ok((failure.to_string(), false))
         }
     }
 }
@@ -487,7 +514,7 @@ async fn grounded_until_stopped<E: From<String>>(
     tokio::select! {
         biased;
         () = approver.stopped() => {}
-        response = turn => return response,
+        response = approver.reporting(turn) => return response,
     }
     set_session_source(session_id, source)?;
     append_session_turn(session_id, TurnRole::User, &request.message)?;
@@ -592,10 +619,16 @@ async fn run_experimental_tool(
             .await;
         return Ok(json!({"error": "Svaret avbröts före anropet.", "tool": name}).to_string());
     }
+    if let Some(approver) = &request.approver {
+        approver.running_tool(name);
+    }
     let called = crate::timing::Timing::start();
     let result = call_discovered_modelm8_tool(config, name, Value::Object(args)).await;
     // The name is in the discovered catalogue, checked above.
     log_tool_time(name, &called);
+    if let Some(approver) = &request.approver {
+        approver.tool_done(name, result.is_ok());
+    }
     if let (Some(approval), Some(approver)) = (approval, &request.approver) {
         let outcome = match &result {
             Ok(_) => Outcome::Ok,
@@ -609,6 +642,28 @@ async fn run_experimental_tool(
         Err(error) if error.interrupted() => Err(error.to_string()),
         Err(error) => Ok(json!({"error": error.to_string(), "tool": name}).to_string()),
     }
+}
+
+/// Characters of the model's thinking kept for debugging a reply without an answer.
+const LOGGED_THINKING: usize = 4000;
+
+/// A reply without an answer is asked again only if it came this quickly, so a
+/// slow model does not keep a client waiting twice as long.
+const RETRY_WITHIN: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The end of the thinking, which shows what the model meant to do, unless it may
+/// hold a known key, also one written with JSON escapes.
+fn loggable_thinking(
+    config: &Config,
+    key: Option<&crate::mcp::WebKey>,
+    thinking: &str,
+) -> Option<String> {
+    let secret = |text: &str| contains_sensitive_value(&json!(text), config, key);
+    if secret(thinking) || crate::copilot::unescaped(thinking).is_none_or(|text| secret(&text)) {
+        return None;
+    }
+    let skipped = thinking.chars().count().saturating_sub(LOGGED_THINKING);
+    Some(thinking.chars().skip(skipped).collect())
 }
 
 fn log_model_time(round: usize, asked: &crate::timing::Timing, outcome: &str) {
@@ -1049,6 +1104,8 @@ pub(crate) async fn handle_agent_tool_loop<P: LlmProvider>(
     let mut tools_used = Vec::new();
 
     let mut round = 0;
+    // Whether the current round has already been asked a second time.
+    let mut asked_again = false;
     let max_rounds = client.tool_rounds(config.max_tool_rounds);
     while round < max_rounds + extra_rounds(req) {
         round += 1;
@@ -1065,6 +1122,9 @@ pub(crate) async fn handle_agent_tool_loop<P: LlmProvider>(
                     "Modellbegäran innehåller skyddade uppgifter".into(),
                 ));
             }
+        }
+        if let Some(approver) = &req.approver {
+            approver.asking_model();
         }
         let asked = crate::timing::Timing::start();
         let assistant = tokio::select! {
@@ -1104,6 +1164,32 @@ pub(crate) async fn handle_agent_tool_loop<P: LlmProvider>(
         }
         if calls.is_empty() {
             if reply.is_empty() {
+                let unanswered = messages.pop().and_then(|message| message.thinking);
+                let thinking = unanswered.as_deref().unwrap_or_default();
+                // A local model sometimes returns only its thinking. The same
+                // request usually succeeds, and nothing has run for it.
+                let retrying = !asked_again && asked.elapsed_ms() < RETRY_WITHIN.as_millis();
+                tracing::warn!(
+                    round,
+                    retrying,
+                    session = session_id,
+                    model,
+                    thinking_chars = thinking.chars().count(),
+                    "the model returned neither an answer nor a tool call"
+                );
+                // It can hold model content, so it needs debug logging.
+                if let Some(thinking) = loggable_thinking(config, web_key.as_deref(), thinking) {
+                    tracing::debug!(
+                        target: "jaine_agent::ollama",
+                        thinking = ?thinking,
+                        "reply without an answer"
+                    );
+                }
+                if retrying {
+                    asked_again = true;
+                    round -= 1;
+                    continue;
+                }
                 return Err(GroundedError::Planner(
                     ProviderErrorKind::InvalidResponse,
                     "Modellen returnerade tomt svar (inga tool_calls, ingen content)".into(),
@@ -1117,6 +1203,7 @@ pub(crate) async fn handle_agent_tool_loop<P: LlmProvider>(
                 error: None,
             });
         }
+        asked_again = false;
         for call in calls {
             // A call already sent to 2c8 is awaited; no further call starts.
             if is_stopped(req) {
@@ -1130,16 +1217,22 @@ pub(crate) async fn handle_agent_tool_loop<P: LlmProvider>(
             let result = if experimental {
                 run_experimental_tool(config, name, args, &tool_schemas, req, session_id).await
             } else {
-                let called = crate::timing::Timing::start();
-                let result = run_tool(config, name, args, &req.context.repository_id).await;
-                // A model can invent a name, so only a listed one is logged.
+                // A model can invent a name, so only a listed one is shown or logged.
                 let listed = tool_schemas.as_array().is_some_and(|tools| {
                     tools
                         .iter()
                         .any(|tool| tool["function"]["name"] == name.as_str())
                 });
+                if listed && let Some(approver) = &req.approver {
+                    approver.running_tool(name);
+                }
+                let called = crate::timing::Timing::start();
+                let result = run_tool(config, name, args, &req.context.repository_id).await;
                 log_tool_time(if listed { name } else { "unknown" }, &called);
-                result
+                if listed && let Some(approver) = &req.approver {
+                    approver.tool_done(name, matches!(result, Ok((_, true))));
+                }
+                result.map(|(text, _)| text)
             }
             .map_err(GroundedError::Modelm8)?;
             let mut message = Message::new("tool", result);
@@ -1715,6 +1808,34 @@ mod write_scope_tests {
     use super::*;
 
     #[test]
+    fn only_the_whitespace_between_json_tokens_is_removed() {
+        let indented = "{\n  \"b\": \"två  ord\\n \\\" kvar \\\\\",\r\n\t\"a\": [ 1.50, 123456789012345678901, null ]\n}\n";
+        assert_eq!(
+            compact_json(indented).as_deref(),
+            Some("{\"b\":\"två  ord\\n \\\" kvar \\\\\",\"a\":[1.50,123456789012345678901,null]}")
+        );
+        for other in ["Inte JSON {\n  }", "{\"a\": 1} efter", ""] {
+            assert_eq!(compact_json(other), None, "{other}");
+        }
+        let result = McpTextResult {
+            text: "Rad ett\n  rad två".into(),
+            structured: None,
+        };
+        assert_eq!(tool_text(&result).as_deref(), Ok("Rad ett\n  rad två"));
+        let indented = McpTextResult {
+            text: "{\n  \"a\": 1\n}".into(),
+            structured: None,
+        };
+        let structured = McpTextResult {
+            text: String::new(),
+            structured: Some(json!({"a": 1})),
+        };
+        for result in [indented, structured] {
+            assert_eq!(tool_text(&result).as_deref(), Ok("{\"a\":1}"));
+        }
+    }
+
+    #[test]
     fn a_context_value_cannot_leave_the_turn_details() {
         let context: ChatContext = serde_json::from_value(json!({
             "repositoryId": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
@@ -1795,9 +1916,8 @@ mod tests {
         assert!(request.approver.is_none() && !request.interactive_approval);
     }
 
-    #[test]
-    fn test_tool_flow_rejects_sensitive_values_even_when_nested_or_escaped() {
-        let config = Config {
+    fn secret_config() -> Config {
+        Config {
             port: 0,
             agent_token: "agent-secret".into(),
             cors_origin: None,
@@ -1812,7 +1932,28 @@ mod tests {
             max_tool_rounds: 1,
             source_grounded: false,
             copilot: None,
-        };
+        }
+    }
+
+    #[test]
+    fn thinking_that_may_hold_a_key_is_not_logged() {
+        let config = secret_config();
+        for thinking in ["Nyckeln agent-secret", "agent-\\u0073ecret"] {
+            assert_eq!(
+                loggable_thinking(&config, None, thinking),
+                None,
+                "{thinking}"
+            );
+        }
+        let long = format!("början{}slut", "x".repeat(LOGGED_THINKING));
+        let shown = loggable_thinking(&config, None, &long).unwrap();
+        assert_eq!(shown.chars().count(), LOGGED_THINKING);
+        assert!(shown.ends_with("slut"), "{shown}");
+    }
+
+    #[test]
+    fn test_tool_flow_rejects_sensitive_values_even_when_nested_or_escaped() {
+        let config = secret_config();
         let key = crate::mcp::WebKey::for_test("quoted\"secret");
         assert!(contains_sensitive_value(
             &json!({"nested": [{"key":"quoted\"secret"}]}),

@@ -891,6 +891,9 @@ klart. Copilot och det källgrundade läget förvärms inte. Efter att Ollama la
 ur modellen får nästa fråga vänta som förut.
 Webbvyn kommer ihåg vald nivå per modell tills sidan laddas om.
 
+modelM8:s indragna JSON skickas till modellen utan blanksteg mellan JSON-tecknen.
+Innehållet är oförändrat. I ett exempel tog verktygssvaret 26 procent färre tokens.
+
 I verktygsloopen hålls instruktionerna och verktygskatalogen oförändrade mellan
 frågorna så länge katalogen är densamma, så att Ollama kan återanvända sitt
 arbete med dem. Det som gäller en viss tur (repository, vald modell och
@@ -907,6 +910,13 @@ skriven med JSON-escapes, loggas inte. Svaret kan i övrigt innehålla modellinn
 känslig text: slå på loggningen bara vid felsökning och granska utdraget innan du
 delar det. Håll nivån riktad mot `jaine_agent::copilot`; ett generellt
 `RUST_LOG=debug` tar även med andra biblioteks loggar.
+
+Får verktygsloopen ett svar utan vare sig text eller verktygsanrop, vilket har
+setts med en lokal modell som bara returnerat sitt resonemang, ställs samma
+fråga till modellen en gång till innan turen avbryts, om det tomma svaret kom
+inom 60 sekunder. Händelsen loggas som varning. `RUST_LOG=info,jaine_agent::ollama=debug` tar även med slutet av
+resonemanget (högst 4000 tecken, inte om någon av agentens kända nycklar finns i
+det); det kan innehålla modellinnehåll och annan känslig text.
 
 ### modelM8-fel och känslig information
 
@@ -1153,6 +1163,15 @@ Den avbrutna turen svarar `Svaret avbröts.`, med en uppmaning att kontrollera 2
 om något godkänts. Samma text sparas i sessionens historik. Pluginet och klienter
 utan `interactiveApproval` kan inte avbryta. Att en provider slutar debitera eller
 räkna direkt kan inte garanteras.
+
+Medan en tur körs visar webbvyerna förloppet: om agenten väntar på modellen eller
+kör ett verktyg, hur länge, och vilka verktyg som körts. API-klienter läser det
+med `GET /v1/chat/progress?sessionId=…` (agenttoken). Svaret har `running` och,
+för en pågående tur med `interactiveApproval`, `phase` (`model`, `tool`,
+`approval` eller `null`), `tool`, `seconds` i fasen, `count` (antal anrop som har
+returnerat) och `steps` (högst de 20 senaste, som `{"tool":…}` med
+`"failed":true` för ett misslyckat anrop). Bara verktygsnamn lämnas ut, aldrig
+argument eller resultat.
 
 #### Bekräftelse av ändringar
 
