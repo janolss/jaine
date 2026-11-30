@@ -272,8 +272,18 @@ fn private_directory(_: &std::path::Path) -> bool {
 
 impl Config {
     pub(crate) fn for_web(cli: PathBuf, state: PathBuf, home: PathBuf) -> Result<Self, String> {
-        if !verified_cli(&cli) || !private_directory(&state) || !home.is_absolute() {
-            return Err("Copilot CLI eller dess privata katalog är inte tillgänglig".into());
+        if !verified_cli(&cli) {
+            return Err(format!(
+                "Medföljande Copilot CLI kunde inte verifieras: {}. Lägg JAIne-mappen där \
+                 bara du kan skriva, till exempel i ~/Applications (inte /Applications eller /tmp).",
+                cli.display()
+            ));
+        }
+        if !private_directory(&state) || !home.is_absolute() {
+            return Err(format!(
+                "Copilot-katalogen är inte privat: {}",
+                state.display()
+            ));
         }
         Ok(Self {
             identity: uuid::Uuid::new_v4(),

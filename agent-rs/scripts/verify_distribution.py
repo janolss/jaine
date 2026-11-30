@@ -21,6 +21,7 @@ import time
 import urllib.error
 import urllib.request
 
+from build_distribution import START_FILE
 import fetch_copilot
 import fetch_modelm8
 
@@ -151,36 +152,45 @@ def verify_web(base, assets=UI_ASSETS):
                 raise RuntimeError("Packaged web asset mismatch: {}".format(route))
 
 
+def web_environment(home, extra_env=None):
+    """An environment whose `open` is a stub, so a test never opens a browser."""
+    stubs = home / "stubs"
+    stubs.mkdir()
+    browser = stubs / "open"
+    browser.write_text("#!/bin/sh\nexit 0\n")
+    browser.chmod(0o755)
+    return dict(extra_env or {}, PATH=str(stubs), HOME=str(home))
+
+
+def wait_for_web(process, log_path):
+    """Return the printed web address and token once web mode is listening."""
+    deadline = time.monotonic() + 30
+    while True:
+        started = re.search(r"(http://127\.0\.0\.1:\d+)/simple/#(\S+)",
+                            log_path.read_text(encoding="utf-8", errors="replace"))
+        if started:
+            return started.group(1), started.group(2)
+        if process.poll() is not None:
+            raise RuntimeError("Web mode exited before becoming ready")
+        if time.monotonic() >= deadline:
+            raise RuntimeError("Web mode did not become ready")
+        time.sleep(0.1)
+
+
 @contextlib.contextmanager
 def web_agent(agent, directory, extra_env=None):
     """Run `jaine-agent web` in an empty home; yield its address, token and home."""
     with tempfile.TemporaryDirectory(prefix=".jaine-web-test-", dir=directory) as temp:
         home = Path(temp)
-        # The agent opens a browser with `open`; replace it so the test never does.
-        stubs = home / "stubs"
-        stubs.mkdir()
-        browser = stubs / "open"
-        browser.write_text("#!/bin/sh\nexit 0\n")
-        browser.chmod(0o755)
+        env = web_environment(home, extra_env)
         log_path = home / "agent.log"
-        env = dict(extra_env or {}, PATH=str(stubs), HOME=str(home))
         with log_path.open("wb") as log:
             process = subprocess.Popen(
                 [str(agent), "web"], cwd=home, env=env, stdout=log, stderr=log,
             )
         try:
-            deadline = time.monotonic() + 30
-            while True:
-                started = re.search(r"(http://127\.0\.0\.1:\d+)/simple/#(\S+)",
-                                    log_path.read_text(encoding="utf-8", errors="replace"))
-                if started:
-                    break
-                if process.poll() is not None:
-                    raise RuntimeError("Web mode exited before becoming ready")
-                if time.monotonic() >= deadline:
-                    raise RuntimeError("Web mode did not become ready")
-                time.sleep(0.1)
-            yield started.group(1), started.group(2), home
+            base, token = wait_for_web(process, log_path)
+            yield base, token, home
             process.send_signal(signal.SIGTERM)
             if process.wait(timeout=10) != 0:
                 raise RuntimeError("Web mode did not shut down cleanly")
@@ -191,6 +201,46 @@ def web_agent(agent, directory, extra_env=None):
             if process.poll() is None:
                 process.kill()
                 process.wait()
+
+
+def process_group_alive(group):
+    try:
+        os.killpg(group, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def verify_start_file(distribution):
+    """The double-click file starts web mode, and closing its terminal stops it."""
+    with tempfile.TemporaryDirectory(prefix=".jaine-start-test-", dir=distribution.parent) as temp:
+        home = Path(temp)
+        env = web_environment(home)
+        # The start file uses ordinary tools; the `open` stub still comes first.
+        env["PATH"] += ":/usr/bin:/bin"
+        log_path = home / "agent.log"
+        with log_path.open("wb") as log:
+            process = subprocess.Popen(
+                [str(distribution / START_FILE)], cwd=home, env=env, stdin=subprocess.DEVNULL,
+                stdout=log, stderr=log, start_new_session=True,
+            )
+        try:
+            wait_for_web(process, log_path)
+            # Closing a terminal window hangs up its whole process group.
+            os.killpg(process.pid, signal.SIGHUP)
+            process.wait(timeout=10)
+            deadline = time.monotonic() + 10
+            while process_group_alive(process.pid):
+                if time.monotonic() >= deadline:
+                    raise RuntimeError("Web mode survived its closed terminal")
+                time.sleep(0.1)
+        except Exception:
+            print(log_path.read_text(encoding="utf-8", errors="replace"))
+            raise
+        finally:
+            if process_group_alive(process.pid):
+                os.killpg(process.pid, signal.SIGKILL)
+            process.wait()
 
 
 def verify_simple_web(agent, directory):
@@ -226,6 +276,7 @@ def verify(distribution):
     # Web mode requires the bundled Copilot CLI, which only the macOS package has.
     if target == "macos-arm64":
         verify_simple_web(agent, distribution.parent)
+        verify_start_file(distribution)
 
     backend = ThreadingHTTPServer(("127.0.0.1", 0), MockBackend)
     thread = threading.Thread(target=backend.serve_forever)

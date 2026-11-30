@@ -9,6 +9,7 @@ import argparse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
+import shutil
 import threading
 import time
 import urllib.error
@@ -144,6 +145,9 @@ def run_scenario(agent, directory, allow_writes, deny_repository=False):
 
 
 def verify(distribution):
+    # modelM8 gets only this path, so its start proves the bundled runtime is used.
+    if shutil.which("node", path="/usr/bin:/bin"):
+        raise RuntimeError("Node.js on the system path hides a missing bundled runtime")
     distribution = Path(distribution).resolve(strict=True)
     agent = distribution / "bin" / "jaine-agent"
 

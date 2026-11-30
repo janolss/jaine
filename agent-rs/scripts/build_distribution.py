@@ -22,6 +22,7 @@ HOSTS = {
     ("Linux", "x86_64"): ("linux-x64", "x86_64-unknown-linux-gnu"),
 }
 PLUGIN_DIR = AGENT_DIR.parent / "plugin"
+START_FILE = "Starta JAIne.command"
 PLUGIN_CLASSES = ("AgentClient", "JaineChatPanel", "JaineConfig", "JaineSidebar")
 STOCK_CONFIG = b"jaine.agent.baseUrl=http://127.0.0.1:8787\njaine.agent.token=dev-change-me\n"
 MAX_JAR_SIZE = 16 * 1024 * 1024
@@ -160,6 +161,11 @@ def build(destination, plugin_jar=None):
         shutil.copy2(AGENT_DIR / ".env.example", bin_dir / ".env.example")
         shutil.copy2(fetch_modelm8.LOCK_PATH, distribution / "modelm8.lock.json")
         shutil.copy2(AGENT_DIR / "DISTRIBUTION.md", distribution / "README.md")
+        # Web mode needs the bundled Copilot CLI, so only macOS gets a start file.
+        if model_target == "macos-arm64":
+            start_file = distribution / START_FILE
+            shutil.copy2(AGENT_DIR / "packaging" / "macos" / START_FILE, start_file)
+            start_file.chmod(0o755)
         if plugin_data is not None:
             plugin_dir = distribution / "plugin"
             plugin_dir.mkdir()

@@ -1,6 +1,7 @@
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import tarfile
 import tempfile
@@ -40,6 +41,9 @@ class BuildDistributionTests(unittest.TestCase):
             binary.write_bytes(b"synthetic agent")
             (agent / ".env.example").write_text("EXAMPLE=1\n")
             (agent / "DISTRIBUTION.md").write_text("test\n")
+            start_source = agent / "packaging/macos" / build_distribution.START_FILE
+            start_source.parent.mkdir(parents=True)
+            start_source.write_text("#!/bin/sh\n")
             lock = root / "lock.json"
             lock.write_text("{}")
             destination = root / "distribution"
@@ -64,6 +68,7 @@ class BuildDistributionTests(unittest.TestCase):
                 build_distribution.build(root / "agent-only")
 
             self.assertFalse((root / "agent-only" / "plugin").exists())
+            self.assertTrue(os.access(destination / build_distribution.START_FILE, os.X_OK))
             self.assertEqual((destination / "copilot/bin/copilot").read_bytes(), b"synthetic cli")
             self.assertEqual((destination / "copilot/LICENSE.md").read_bytes(), b"synthetic license")
             archive = root / "distribution.tar.gz"

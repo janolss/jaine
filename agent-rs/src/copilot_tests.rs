@@ -71,6 +71,18 @@ fn api_state(copilot: Config) -> std::sync::Arc<crate::AppState> {
     })
 }
 
+#[test]
+fn web_mode_explains_where_to_install_when_the_cli_is_untrusted() {
+    let copilot = fixture();
+    let cli = copilot.state.join("missing-cli");
+    let error = Config::for_web(cli.clone(), copilot.state.clone(), copilot.state.clone())
+        .err()
+        .unwrap();
+    assert!(error.contains(&cli.display().to_string()));
+    assert!(error.contains("~/Applications"));
+    std::fs::remove_dir_all(copilot.state).unwrap();
+}
+
 #[tokio::test]
 async fn web_login_uses_isolated_state_and_propagates_failure() {
     use std::os::unix::fs::PermissionsExt;
