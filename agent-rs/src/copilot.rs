@@ -530,10 +530,38 @@ impl Config {
         self.token.is_none() && self.interactive_home.is_some()
     }
 
+    /// A configuration holding only a token, for tests of what it protects.
+    #[cfg(test)]
+    pub(crate) fn with_token(token: &str) -> Self {
+        Self {
+            identity: uuid::Uuid::new_v4(),
+            cli: PathBuf::new(),
+            state: PathBuf::new(),
+            model: String::new(),
+            reasoning_effort: None,
+            owner: None,
+            pool: None,
+            token: Some(token.into()),
+            interactive_home: None,
+            timeout: Duration::ZERO,
+            grounded_2c8: false,
+            provider_url: None,
+            verify_runtime: true,
+            observer: None,
+        }
+    }
+
     pub(crate) fn contains_token(&self, text: &str) -> bool {
         self.token
             .as_ref()
             .is_some_and(|token| !token.is_empty() && text.contains(token))
+    }
+
+    /// How many bytes at the end of the text could be the beginning of the token.
+    pub(crate) fn token_begun_at_end_of(&self, text: &str) -> usize {
+        self.token
+            .as_ref()
+            .map_or(0, |token| crate::chat::begun_at_end(text, token))
     }
 
     pub fn with_reasoning_effort(mut self, effort: Option<&str>) -> Self {

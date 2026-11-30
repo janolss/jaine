@@ -5,7 +5,7 @@ use uuid::Uuid;
 use crate::approvals::{Approver, Decision, Outcome};
 use crate::config::Config;
 use crate::mcp::{McpTextResult, call_discovered_modelm8_tool, call_modelm8_tool};
-use crate::provider::{self, LlmProvider, Message, ProviderError, ProviderErrorKind};
+use crate::provider::{self, LlmProvider, Message, ProviderError, ProviderErrorKind, Written};
 use crate::sessions::{
     TurnRole, append_session_turn, get_session_source, get_session_turns, set_session_source,
 };
@@ -644,6 +644,46 @@ async fn run_experimental_tool(
     }
 }
 
+/// The number of bytes at the end of `text` that could be the beginning of
+/// `secret`.
+pub(crate) fn begun_at_end(text: &str, secret: &str) -> usize {
+    let (text, secret) = (text.as_bytes(), secret.as_bytes());
+    (1..secret.len().min(text.len() + 1))
+        .rev()
+        .find(|&length| text.ends_with(&secret[..length]))
+        .unwrap_or(0)
+}
+
+/// The part of an unfinished answer that can be shown: nothing once it holds a
+/// known key, and never an ending that could be the start of one.
+fn visible_draft<'a>(
+    config: &Config,
+    key: Option<&crate::mcp::WebKey>,
+    answer: &'a str,
+) -> &'a str {
+    if contains_secret(answer, config, key) {
+        return "";
+    }
+    let environment = std::env::var("TWO_C8_API_KEY").unwrap_or_default();
+    let hidden = [config.agent_token.as_str(), environment.as_str()]
+        .iter()
+        .map(|secret| begun_at_end(answer, secret))
+        .chain(key.map(|key| key.begun_at_end_of(answer)))
+        .chain(
+            config
+                .copilot
+                .as_ref()
+                .map(|copilot| copilot.token_begun_at_end_of(answer)),
+        )
+        .max()
+        .unwrap_or(0);
+    let mut end = answer.len() - hidden;
+    while !answer.is_char_boundary(end) {
+        end -= 1;
+    }
+    &answer[..end]
+}
+
 /// Characters of the model's thinking kept for debugging a reply without an answer.
 const LOGGED_THINKING: usize = 4000;
 
@@ -874,27 +914,29 @@ fn contains_sensitive_value(
     key: Option<&crate::mcp::WebKey>,
 ) -> bool {
     match value {
-        Value::String(text) => {
-            (!config.agent_token.is_empty() && text.contains(&config.agent_token))
-                || config
-                    .copilot
-                    .as_ref()
-                    .is_some_and(|copilot| copilot.contains_token(text))
-                || std::env::var("TWO_C8_API_KEY")
-                    .ok()
-                    .filter(|secret| !secret.is_empty())
-                    .is_some_and(|secret| text.contains(&secret))
-                || key.is_some_and(|key| key.contains_in(text))
-        }
+        Value::String(text) => contains_secret(text, config, key),
         Value::Array(values) => values
             .iter()
             .any(|value| contains_sensitive_value(value, config, key)),
         Value::Object(values) => values.iter().any(|(name, value)| {
-            contains_sensitive_value(&Value::String(name.clone()), config, key)
-                || contains_sensitive_value(value, config, key)
+            contains_secret(name, config, key) || contains_sensitive_value(value, config, key)
         }),
         _ => false,
     }
+}
+
+/// Whether the text holds one of the keys the agent knows.
+fn contains_secret(text: &str, config: &Config, key: Option<&crate::mcp::WebKey>) -> bool {
+    (!config.agent_token.is_empty() && text.contains(&config.agent_token))
+        || config
+            .copilot
+            .as_ref()
+            .is_some_and(|copilot| copilot.contains_token(text))
+        || std::env::var("TWO_C8_API_KEY")
+            .ok()
+            .filter(|secret| !secret.is_empty())
+            .is_some_and(|secret| text.contains(&secret))
+        || key.is_some_and(|key| key.contains_in(text))
 }
 
 #[cfg(test)]
@@ -1113,6 +1155,26 @@ pub(crate) async fn handle_agent_tool_loop<P: LlmProvider>(
         if let Some(approver) = &req.approver {
             approver.asking_model();
         }
+        // Only a client that follows the progress gets the answer as it is written.
+        let watch = |written: Written<'_>| {
+            if let Some(approver) = &req.approver {
+                match written {
+                    Written::Thinking => approver.model_thinking(),
+                    Written::Answer(answer) => approver.drafting(visible_draft(
+                        config,
+                        web_key.as_deref(),
+                        answer.trim_start(),
+                    )),
+                }
+            }
+        };
+        let ask = async {
+            if req.approver.is_some() {
+                client.send_watched(&messages, &tool_schemas, &watch).await
+            } else {
+                client.send(&messages, &tool_schemas).await
+            }
+        };
         let asked = crate::timing::Timing::start();
         let assistant = tokio::select! {
             biased;
@@ -1121,7 +1183,7 @@ pub(crate) async fn handle_agent_tool_loop<P: LlmProvider>(
                 log_model_time(round, &asked, "stopped");
                 return Ok(stopped_reply(req, session_id, tools_used)?);
             }
-            reply = client.send(&messages, &tool_schemas) => {
+            reply = ask => {
                 log_model_time(round, &asked, if reply.is_ok() { "reply" } else { "failed" });
                 reply.map_err(|e| GroundedError::Planner(e.kind(), e.to_string()))?
             }
@@ -1913,6 +1975,30 @@ mod tests {
             source_grounded: false,
             copilot: None,
         }
+    }
+
+    #[test]
+    fn an_unfinished_answer_never_shows_a_key_or_the_start_of_one() {
+        let config = secret_config();
+        let key = crate::mcp::WebKey::for_test("webbnyckel");
+        let shown = |answer| visible_draft(&config, Some(&key), answer);
+        assert_eq!(shown("Rollen är VD."), "Rollen är VD.");
+        assert_eq!(shown("Token: agent-sec"), "Token: ");
+        assert_eq!(shown("Nyckel: webbny"), "Nyckel: ");
+        // Shown again once it turns out to be something else.
+        assert_eq!(shown("En agent-roll"), "En agent-roll");
+        assert_eq!(shown("Token: agent-secret och mer"), "");
+        assert_eq!(shown("Nyckel: webbnyckel"), "");
+        assert_eq!(begun_at_end("åäö", "ö-nyckel"), 'ö'.len_utf8());
+        let mut config = secret_config();
+        config.copilot = Some(crate::copilot::Config::with_token("copilot-token"));
+        assert_eq!(
+            visible_draft(&config, None, "Token: copilot-tok"),
+            "Token: "
+        );
+        assert_eq!(visible_draft(&config, None, "copilot-token"), "");
+        assert_eq!(begun_at_end("", "nyckel"), 0);
+        assert_eq!(begun_at_end("nyckel", ""), 0);
     }
 
     #[test]
