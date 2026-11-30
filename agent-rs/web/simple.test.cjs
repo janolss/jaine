@@ -632,3 +632,22 @@ test("a rejected request warns about nothing and the banner follows the agent", 
   assert.equal(run.elements.conversation.children.length, shown + 1);
   assert.equal(run.elements["session-approval"].hidden, true);
 });
+
+test("a chat left while its approval fails to arrive still revokes it", async () => {
+  const id = "cccccccc-cccc-4ccc-8ccc-cccccccccc25";
+  let fail;
+  const { elements, calls } = await localChat({
+    "/v1/chat": [approvable(id)],
+    [`/v1/approvals/${id}`]: [new Promise(resolve => { fail = resolve; })],
+    "/v1/chat/stop": [{ stopping: true }],
+    "/v1/session/approval/revoke": [{ revoked: false }, { revoked: true }],
+  });
+  const pending = elements["chat-form"].emit("submit");
+  await settled();
+  cards(elements)[0].children[4].emit("click");
+  await settled();
+  await elements.start.emit("click");
+  fail({ error: "Modellen svarade inte", status: 503 });
+  await pending;
+  assert.equal(calls.filter(call => call.url === "/v1/session/approval/revoke").length, 2);
+});

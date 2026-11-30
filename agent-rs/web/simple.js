@@ -474,7 +474,11 @@ $("chat-form").addEventListener("submit", async event => {
     if (result.approvals?.length) showMessage("Bekräftelser", decisionSummary(result.approvals));
     $("chat-status").textContent = "";
   } catch (error) {
-    if (generation !== sessionGeneration) return;
+    if (generation !== sessionGeneration) {
+      // The chat was left; whatever it may have approved ends with it.
+      if (turn.automatic) revokeApproval(activeSession).catch(() => {});
+      return;
+    }
     const reported = error.data?.approvals?.filter(item => item.decision === "approved")
       .map(item => item.tool) || [];
     const ran = [...new Set([...approved, ...reported])];
