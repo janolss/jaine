@@ -95,7 +95,7 @@ while True:
             envelope["tools"] = [] if "Inga verktyg finns" in system else ["listed"]
             messages = envelope["messages"]
             user_index = max(i for i, message in enumerate(messages) if message["role"] == "user")
-            query = messages[user_index]["content"]
+            query = messages[user_index]["content"].split("[/JAIne]\n\n", 1)[-1]
             results = [message for message in messages[user_index + 1:] if message["role"] == "tool"]
             if query == "synthetic planner timeout":
                 time.sleep(60)
@@ -169,7 +169,7 @@ while True:
         if params["prompt"].startswith("synthetic-host-loop:"):
             envelope = json.loads(params["prompt"].removeprefix("synthetic-host-loop:"))
             messages = envelope["messages"]
-            user = next(m["content"] for m in messages if m["role"] == "user")
+            user = next(m["content"] for m in messages if m["role"] == "user").split("[/JAIne]\n\n", 1)[-1]
             if any(m["role"] == "tool" for m in messages):
                 content = json.dumps({"role": "assistant", "content": "synthetic final answer"})
             elif user == "synthetic malformed":

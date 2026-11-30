@@ -1569,6 +1569,7 @@ async fn run(
     timing.mark("closed");
     tracing::debug!(
         target: crate::timing::TARGET,
+        model = ?config.model,
         prompt_bytes = message.len(),
         system_bytes = config.system_bytes(),
         effort = config.reasoning_effort.as_deref().unwrap_or("default"),

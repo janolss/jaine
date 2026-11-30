@@ -137,10 +137,46 @@ impl LlmProvider for OllamaClient {
     }
 
     async fn send(&self, messages: &[Message], tools: &Value) -> Result<Message, OllamaError> {
-        #[derive(Deserialize)]
-        struct ChatResponse {
-            message: Message,
-        }
+        let result = self.chat(messages, tools).await;
+        let reply = result.as_ref().ok();
+        // Ollama reports its durations in nanoseconds.
+        let ms = |nanos: &Value| nanos.as_u64().map(|nanos| nanos / 1_000_000);
+        tracing::debug!(
+            target: crate::timing::TARGET,
+            model = ?self.model,
+            // JAIne sends no `think` setting, so the model's own default applies.
+            thinking = "model default",
+            thought = reply.map(|r| r.message.thinking.as_ref().is_some_and(|t| !t.is_empty())),
+            load_ms = reply.and_then(|r| ms(&r.load_duration)),
+            prompt_tokens = reply.and_then(|r| r.prompt_eval_count.as_u64()),
+            prompt_ms = reply.and_then(|r| ms(&r.prompt_eval_duration)),
+            output_tokens = reply.and_then(|r| r.eval_count.as_u64()),
+            output_ms = reply.and_then(|r| ms(&r.eval_duration)),
+            ok = result.is_ok(),
+            "Ollama call"
+        );
+        result.map(|reply| reply.message)
+    }
+}
+
+#[derive(Deserialize)]
+struct ChatResponse {
+    message: Message,
+    // Only logged, so an unexpected value must not reject the reply.
+    #[serde(default)]
+    load_duration: Value,
+    #[serde(default)]
+    prompt_eval_count: Value,
+    #[serde(default)]
+    prompt_eval_duration: Value,
+    #[serde(default)]
+    eval_count: Value,
+    #[serde(default)]
+    eval_duration: Value,
+}
+
+impl OllamaClient {
+    async fn chat(&self, messages: &[Message], tools: &Value) -> Result<ChatResponse, OllamaError> {
         let response = self
             .client
             .post(format!("{}/api/chat", self.base_url))
@@ -159,6 +195,6 @@ impl LlmProvider for OllamaClient {
                 status: status.as_u16(),
             });
         }
-        Ok(response.json::<ChatResponse>().await?.message)
+        Ok(response.json().await?)
     }
 }
