@@ -4025,6 +4025,97 @@ async fn the_chosen_thinking_setting_reaches_ollama() {
 }
 
 #[tokio::test]
+async fn a_warm_up_sends_the_prompt_start_of_the_chat_s_questions() {
+    let state = Arc::new(Mutex::new(MockState::default()));
+    let (_mock, agent) = setup(state.clone(), 6).await;
+    let client = reqwest::Client::new();
+    for _ in 0..3 {
+        state
+            .lock()
+            .unwrap()
+            .replies
+            .push_back(json!({"role": "assistant", "content": "Klart"}));
+    }
+    let created: Value = client
+        .post(format!("{}/v1/sessions", agent.url))
+        .bearer_auth("test-token")
+        .json(&json!({"repositoryId": REPO_ID, "provider": "ollama", "model": "test-model"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let session = created["sessionId"].as_str().unwrap();
+    let url = format!("{}/v1/chat/warmup", agent.url);
+    let body = json!({"sessionId": session, "reasoningEffort": "off"});
+    for (token, body, expected) in [
+        (None, body.clone(), StatusCode::UNAUTHORIZED),
+        (
+            Some("test-token"),
+            json!({"sessionId": session, "reasoningEffort": "Av!"}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            Some("test-token"),
+            json!({"sessionId": session, "message": "Hej"}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            Some("test-token"),
+            json!({"sessionId": "unknown-chat"}),
+            StatusCode::NOT_FOUND,
+        ),
+    ] {
+        let mut request = client.post(&url).json(&body);
+        if let Some(token) = token {
+            request = request.bearer_auth(token);
+        }
+        assert_eq!(request.send().await.unwrap().status(), expected, "{body}");
+    }
+    assert!(state.lock().unwrap().chats.is_empty());
+
+    let response = client
+        .post(&url)
+        .bearer_auth("test-token")
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    assert_eq!(response.json::<Value>().await.unwrap()["warming"], true);
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while state.lock().unwrap().chats.len() < 2 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let mut question = request("Hej");
+    question["sessionId"] = json!(session);
+    question["expectedProvider"] = json!("ollama");
+    question["reasoningEffort"] = json!("off");
+    let (status, result) = send(&client, &agent, question).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    let state = state.lock().unwrap();
+    assert_eq!(state.chats.len(), 3);
+    let (first, second, real) = (&state.chats[0], &state.chats[1], &state.chats[2]);
+    for warm in [first, second] {
+        // Anything that differs before the question would make the server read it again.
+        assert_eq!(warm["messages"][0], real["messages"][0]);
+        assert_eq!(warm["tools"], real["tools"]);
+        assert_eq!(warm["model"], real["model"]);
+        assert_eq!(warm["think"], real["think"]);
+        assert_eq!(warm["options"], json!({"num_predict": 1}));
+        assert_eq!(warm["messages"].as_array().unwrap().len(), 2);
+    }
+    assert_ne!(first["messages"][1], second["messages"][1]);
+    assert!(real.get("options").is_none());
+    drop(state);
+    crate::sessions::clear_session(session).unwrap();
+}
+
+#[tokio::test]
 async fn provider_overview_requires_auth_and_reports_model_presence() {
     let state = Arc::new(Mutex::new(MockState::default()));
     let (_mock, agent) = setup(state.clone(), 6).await;
@@ -5455,6 +5546,7 @@ async fn cancelled_explicit_process_review_releases_session_lease() {
         config,
         project_data: None,
         approvals: Default::default(),
+        warmups: Default::default(),
     });
     let session = uuid::Uuid::new_v4().to_string();
     drop(crate::sessions::bind_chat(&session, REPO_ID).unwrap());

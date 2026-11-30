@@ -652,6 +652,30 @@ test("a chat left while its approval fails to arrive still revokes it", async ()
   assert.equal(calls.filter(call => call.url === "/v1/session/approval/revoke").length, 2);
 });
 
+test("a local model is warmed up with the chosen level, which a new chat keeps", async () => {
+  const metadata = { supportedReasoningEfforts: ["off", "on"], defaultReasoningEffort: "on" };
+  const { elements, calls, ready } = harness([], {
+    "/v1/providers": [{ providers: [{id: "ollama", enabled: true, requiresLogin: false}] }],
+    "/v1/providers/ollama/models": [{ models: [{ id: "m", name: "M", metadata }] }],
+    "/v1/sessions": [{ sessionId: "first", provider: "ollama", model: "m" },
+      { sessionId: "second", provider: "ollama", model: "m" }],
+    "/v1/chat/warmup": [{ warming: true }, { warming: true }, { warming: true }],
+  });
+  await ready;
+  const warmed = () => calls.filter(call => call.url === "/v1/chat/warmup")
+    .map(call => JSON.parse(call.options.body));
+  elements.repository.value = "repo";
+  elements.repository.emit("change");
+  await elements.start.emit("click");
+  assert.deepEqual(warmed(), [{ sessionId: "first" }]);
+  elements.reasoning.value = "off";
+  await elements.reasoning.emit("change");
+  assert.deepEqual(warmed().at(-1), { sessionId: "first", reasoningEffort: "off" });
+  await elements.start.emit("click");
+  assert.equal(elements.reasoning.value, "off");
+  assert.deepEqual(warmed().at(-1), { sessionId: "second", reasoningEffort: "off" });
+});
+
 test("a reasoning level is offered only for a model that lists levels", async () => {
   for (const [metadata, offered] of [
     [{ supportedReasoningEfforts: ["low", "medium", "<b>"], defaultReasoningEffort: "medium" },
@@ -678,6 +702,7 @@ test("a reasoning level is offered only for a model that lists levels", async ()
     elements.message.value = "Ett";
     await elements["chat-form"].emit("submit");
     assert.equal("reasoningEffort" in sent(), false);
+    assert.equal(calls.some(call => call.url === "/v1/chat/warmup"), false);
     elements.reasoning.value = "low";
     elements.message.value = "Två";
     await elements["chat-form"].emit("submit");
