@@ -1041,6 +1041,17 @@ async fn approval_requests_require_a_token_an_open_question_and_a_session() {
     assert_eq!(revoked.status(), StatusCode::OK);
     let revoked: serde_json::Value = revoked.json().await.unwrap();
     assert_eq!(revoked, json!({"revoked": false}));
+    let progress = format!("{}/v1/chat/progress", agent.url);
+    let query = format!("{progress}?sessionId=session");
+    let unauthorized = client.get(&query).send().await.unwrap();
+    assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+    for invalid in [progress.clone(), format!("{query}&other=1")] {
+        let invalid = client.get(invalid).bearer_auth("test-token").send().await;
+        assert_eq!(invalid.unwrap().status(), StatusCode::BAD_REQUEST);
+    }
+    let idle = client.get(&query).bearer_auth("test-token").send().await;
+    let idle: serde_json::Value = idle.unwrap().json().await.unwrap();
+    assert_eq!(idle, json!({"sessionId": "session", "running": false}));
     let stop = format!("{}/v1/chat/stop", agent.url);
     let unauthorized = client.post(&stop).json(&body).send().await.unwrap();
     assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
@@ -1115,6 +1126,23 @@ async fn stop_a_waiting_chat(source_grounded: bool) {
             .send(),
     );
     asked.notified().await;
+    let progress: serde_json::Value = client
+        .get(format!(
+            "{}/v1/chat/progress?sessionId={session}",
+            agent.url
+        ))
+        .bearer_auth("test-token")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(progress["running"], true, "{progress}");
+    assert_eq!(progress["steps"], json!([]), "{progress}");
+    if !source_grounded {
+        assert_eq!(progress["phase"], "model", "{progress}");
+    }
     let stopping = client
         .post(format!("{}/v1/chat/stop", agent.url))
         .bearer_auth("test-token")

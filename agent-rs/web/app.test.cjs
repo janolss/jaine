@@ -26,7 +26,7 @@ class Element {
 function setup(fetch, fragment = "") {
   const elements = Object.fromEntries(
     ["token", "repository", "message", "chat-form", "send", "stop-chat", "conversation", "status", "new-session",
-      "session-approval", "revoke-approval",
+      "session-approval", "revoke-approval", "chat-progress",
       "read-model", "load-models", "models", "select-model", "current-model", "model-status", "new-copilot", "copilot-model", "copilot-mode", "copilot-auth", "copilot-pat", "clear-copilot",
       "stop-modelm8", "stop-modelm8-status", "modelm8-key", "start-modelm8-key", "start-modelm8-key-status",
       "review-model-id", "review-model", "review-status", "review-result", "load-copilot-status", "copilot-status"]
@@ -42,6 +42,8 @@ function setup(fetch, fragment = "") {
       .concat(["source-file", "import-source", "abandon-source-import", "import-status"])
       .map(id => [id, new Element()])
   );
+  const intervals = new Map();
+  let intervalIds = 0;
   const window = new Element();
   window.history = { replaceState() { window.fragmentCleared = true; } };
   elements["source-file"].files = [];
@@ -63,6 +65,9 @@ function setup(fetch, fragment = "") {
     AbortController,
     setTimeout,
     clearTimeout,
+    // Progress polls that a test can run by hand.
+    setInterval: callback => { intervals.set(++intervalIds, callback); return intervalIds; },
+    clearInterval: id => intervals.delete(id),
     fetch,
   };
   vm.runInNewContext(source, context);
@@ -73,7 +78,7 @@ function setup(fetch, fragment = "") {
   elements["copilot-model"].value = "synthetic";
   elements["copilot-mode"].value = "copilot-chat-only";
   elements["copilot-auth"].value = "server";
-  return { elements, context };
+  return { elements, context, intervals };
 }
 
 test("workspace handoff verifies session and repository before continuing", async () => {
@@ -3506,4 +3511,35 @@ test("the advanced view names automatic changes reported by a failed turn", asyn
   const warning = chat.elements.conversation.children.at(-1).textContent;
   assert.match(warning, /update_titles, reuse_symbol/);
   assert.doesNotMatch(warning, /kan också ha utförts/);
+});
+
+test("the advanced view shows progress and ignores unexpected progress data", async () => {
+  let answer;
+  let report = { running: true, phase: "model", tool: null, seconds: 3, count: 0, steps: [] };
+  const calls = [];
+  const { elements, intervals } = setup((url, options) => {
+    calls.push({ url, options });
+    if (url.startsWith("/v1/chat/progress?")) return Promise.resolve(jsonResponse(report));
+    return new Promise(resolve => { answer = resolve; });
+  });
+  elements.message.value = "visa";
+  const pending = elements["chat-form"].emit("submit");
+  const [poll] = intervals.values();
+  await poll();
+  assert.equal(elements["chat-progress"].textContent, "Steg 1: väntar på modellen (3 s).");
+  assert.equal(calls.at(-1).options.headers.Authorization, "Bearer secret");
+  report = { running: true, phase: "tool", tool: "<img>", seconds: 3, count: 1,
+    steps: [{ tool: "<script>" }] };
+  await poll();
+  assert.equal(elements["chat-progress"].textContent, "");
+  report = { running: true, phase: null, tool: null, seconds: 0, count: 22,
+    steps: [{ tool: "find_models" }, { tool: "update_titles", failed: true }] };
+  await poll();
+  assert.equal(elements["chat-progress"].textContent,
+    "Anrop: …, find_models, update_titles (misslyckades).");
+  const session = JSON.parse(calls[0].options.body).sessionId;
+  answer(jsonResponse({ sessionId: session, reply: "Klart" }));
+  await pending;
+  assert.equal(elements["chat-progress"].textContent, "");
+  assert.equal(intervals.size, 0);
 });

@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use serde_json::{Map, Value, json};
@@ -197,8 +197,44 @@ pub(crate) struct Question {
     answer: oneshot::Sender<Delivered>,
 }
 
+/// What a turn is busy with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum Phase {
+    Model,
+    Tool,
+    Approval,
+}
+
+/// One call that has returned.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct CallStep {
+    pub tool: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub failed: bool,
+}
+
+/// The most recent calls a progress report lists.
+const REPORTED_STEPS: usize = 20;
+
+/// How far a running turn has come. Tool names only: arguments and results can
+/// hold model content.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct Progress {
+    pub phase: Option<Phase>,
+    pub tool: Option<String>,
+    /// Time spent in the current phase.
+    pub seconds: u64,
+    /// The number of calls that have returned.
+    pub count: usize,
+    /// The latest of them, oldest first.
+    pub steps: Vec<CallStep>,
+}
+
 #[derive(Debug, Default)]
 struct History {
+    activity: Option<(Phase, Option<String>, Instant)>,
+    steps: Vec<CallStep>,
     records: Vec<Record>,
     denied: Vec<(String, Value)>,
     timed_out: bool,
@@ -209,7 +245,7 @@ struct History {
     stoppable: bool,
 }
 
-/// The decisions made during one turn.
+/// The decisions made during one turn, and what it is doing.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct DecisionLog(Arc<Mutex<History>>);
 
@@ -221,6 +257,15 @@ impl DecisionLog {
             .count()
     }
 
+    fn begin(&self, phase: Phase, tool: Option<&str>) {
+        let mut history = self.0.lock().expect("approval log poisoned");
+        history.activity = Some((phase, tool.map(str::to_owned), Instant::now()));
+    }
+
+    fn idle(&self) {
+        self.0.lock().expect("approval log poisoned").activity = None;
+    }
+
     pub fn records(&self) -> Vec<Record> {
         self.0
             .lock()
@@ -228,6 +273,29 @@ impl DecisionLog {
             .records
             .clone()
     }
+}
+
+tokio::task_local! {
+    static REPORTER: Approver;
+}
+
+/// Reports a model request, if the turn is one whose progress is shown.
+pub(crate) async fn waiting_for_model<F: Future>(request: F) -> F::Output {
+    let _ = REPORTER.try_with(Approver::asking_model);
+    let reply = request.await;
+    let _ = REPORTER.try_with(|approver| approver.log.idle());
+    reply
+}
+
+/// Reports a tool call, if the turn is one whose progress is shown.
+pub(crate) async fn running<T, E>(
+    tool: &str,
+    call: impl Future<Output = Result<T, E>>,
+) -> Result<T, E> {
+    let _ = REPORTER.try_with(|approver| approver.running_tool(tool));
+    let result = call.await;
+    let _ = REPORTER.try_with(|approver| approver.tool_done(tool, result.is_ok()));
+    result
 }
 
 /// Held by a running turn to ask the user about its tool calls.
@@ -248,6 +316,33 @@ impl Approver {
     /// then, [`Suspended::stop`] does not report it as stopping.
     pub(crate) fn accept_stop(&self) {
         self.log.0.lock().expect("approval log poisoned").stoppable = true;
+    }
+
+    /// Reports that the turn waits for the model.
+    pub(crate) fn asking_model(&self) {
+        self.log.begin(Phase::Model, None);
+    }
+
+    /// Reports that a tool call is on its way.
+    pub(crate) fn running_tool(&self, tool: &str) {
+        self.log.begin(Phase::Tool, Some(tool));
+    }
+
+    /// Reports that the call has returned, and whether it succeeded.
+    pub(crate) fn tool_done(&self, tool: &str, succeeded: bool) {
+        let mut history = self.log.0.lock().expect("approval log poisoned");
+        history.steps.push(CallStep {
+            tool: tool.to_owned(),
+            failed: !succeeded,
+        });
+        history.activity = None;
+    }
+
+    /// Runs a turn whose code reports through [`waiting_for_model`] and
+    /// [`running`] without holding the approver.
+    pub(crate) fn reporting<F: Future>(&self, turn: F) -> impl Future<Output = F::Output> {
+        // A turn's future is large; unboxed, these layers overflow the stack.
+        REPORTER.scope(self.clone(), Box::pin(turn))
     }
 
     /// Whether the user has asked the turn to stop.
@@ -467,7 +562,8 @@ impl Approver {
         if self.questions.send(question).await.is_err() {
             return (Decision::Unavailable, None);
         }
-        tokio::select! {
+        self.log.begin(Phase::Approval, Some(tool));
+        let answer = tokio::select! {
             biased;
             // Stopping the turn denies the open question.
             () = self.stopped() => (Decision::Denied, None),
@@ -478,7 +574,9 @@ impl Approver {
                 Ok(Err(_)) => (Decision::Unavailable, None),
                 Err(_) => (Decision::TimedOut, None),
             },
-        }
+        };
+        self.log.idle();
+        answer
     }
 }
 
@@ -659,6 +757,25 @@ impl<T: Send + 'static> Suspended<T> {
         found
     }
 
+    /// How far the session's latest running turn has come.
+    pub fn progress(&self, session_id: &str) -> Option<Progress> {
+        let running = self.running.lock().expect("turn registry poisoned");
+        let (_, log) = running
+            .get(session_id)?
+            .iter()
+            .rev()
+            .find(|(stop, _)| !stop.is_closed())?;
+        let history = log.0.lock().expect("approval log poisoned");
+        let activity = history.activity.as_ref();
+        Some(Progress {
+            phase: activity.map(|(phase, _, _)| *phase),
+            tool: activity.and_then(|(_, tool, _)| tool.clone()),
+            seconds: activity.map_or(0, |(_, _, since)| since.elapsed().as_secs()),
+            count: history.steps.len(),
+            steps: history.steps[history.steps.len().saturating_sub(REPORTED_STEPS)..].to_vec(),
+        })
+    }
+
     /// Waits until the turn either needs an answer or has finished.
     pub async fn advance(&self, mut turn: Turn<T>) -> Step<T> {
         let question = tokio::select! {
@@ -810,6 +927,89 @@ mod tests {
             }
             Step::Ask { .. } => panic!("the turn should have finished"),
         }
+    }
+
+    #[tokio::test]
+    async fn a_running_turn_reports_what_it_is_doing() {
+        let suspended = Suspended::default();
+        assert_eq!(suspended.progress("session"), None);
+        let (release, mut released) = mpsc::channel::<()>(1);
+        let (report, mut reached) = mpsc::channel::<()>(1);
+        let turn = suspended.start(
+            "session".into(),
+            LONG,
+            Journal::discard(),
+            move |approver| async move {
+                approver.asking_model();
+                report.send(()).await.unwrap();
+                released.recv().await.unwrap();
+                approver.ask("repository", "update_titles", json!({})).await;
+                approver.running_tool("update_titles");
+                report.send(()).await.unwrap();
+                released.recv().await.unwrap();
+                approver.tool_done("update_titles", true);
+                report.send(()).await.unwrap();
+                released.recv().await.unwrap();
+            },
+        );
+        let now = || {
+            let progress = suspended.progress("session").unwrap();
+            let steps: Vec<_> = progress.steps.into_iter().map(|step| step.tool).collect();
+            (progress.phase, progress.tool, steps)
+        };
+        reached.recv().await.unwrap();
+        assert_eq!(now(), (Some(Phase::Model), None, vec![]));
+        release.send(()).await.unwrap();
+        let question = asked(suspended.advance(turn).await);
+        let tool = Some("update_titles".to_string());
+        assert_eq!(now(), (Some(Phase::Approval), tool.clone(), vec![]));
+        let resumed = suspended.answer(question.id, "session", true).unwrap();
+        reached.recv().await.unwrap();
+        assert_eq!(now(), (Some(Phase::Tool), tool, vec![]));
+        release.send(()).await.unwrap();
+        reached.recv().await.unwrap();
+        assert_eq!(now(), (None, None, vec!["update_titles".to_string()]));
+        assert_eq!(suspended.progress("other"), None);
+        release.send(()).await.unwrap();
+        done(suspended.advance(resumed).await);
+        assert_eq!(suspended.progress("session"), None);
+    }
+
+    #[tokio::test]
+    async fn progress_lists_the_latest_calls_and_marks_failed_ones() {
+        let suspended = Suspended::<()>::default();
+        let (release, released) = oneshot::channel::<()>();
+        let (report, reported) = oneshot::channel::<()>();
+        let _turn = suspended.start(
+            "session".into(),
+            LONG,
+            Journal::discard(),
+            move |approver| async move {
+                approver
+                    .reporting(async {
+                        for index in 0..25 {
+                            let result = if index == 24 { Err(()) } else { Ok(()) };
+                            let _ = running(&format!("tool_{index}"), async { result }).await;
+                        }
+                        waiting_for_model(async {
+                            report.send(()).unwrap();
+                            released.await.unwrap();
+                        })
+                        .await;
+                    })
+                    .await;
+            },
+        );
+        reported.await.unwrap();
+        let progress = suspended.progress("session").unwrap();
+        assert_eq!(progress.phase, Some(Phase::Model));
+        assert_eq!((progress.count, progress.steps.len()), (25, REPORTED_STEPS));
+        assert_eq!(progress.steps[0].tool, "tool_5");
+        assert_eq!(progress.steps.iter().filter(|step| step.failed).count(), 1);
+        assert!(progress.steps.last().unwrap().failed);
+        // Outside a reporting turn the calls just run.
+        assert_eq!(running("tool", async { Ok::<_, ()>(1) }).await, Ok(1));
+        release.send(()).unwrap();
     }
 
     #[tokio::test]

@@ -7,6 +7,7 @@
   const form = document.getElementById("chat-form");
   const send = document.getElementById("send");
   const stopChat = document.getElementById("stop-chat");
+  const chatProgress = document.getElementById("chat-progress");
   const sessionApproval = document.getElementById("session-approval");
   const revokeApproval = document.getElementById("revoke-approval");
   const conversation = document.getElementById("conversation");
@@ -223,6 +224,7 @@
     reviewModelId.value = "";
     reviewStatus.textContent = "";
     reviewResult.textContent = "";
+    chatProgress.textContent = "";
     if (creation && !creation.uncertain) creation = null;
     projectName.value = "";
     creationStatus.textContent = creation
@@ -316,6 +318,48 @@
     if (!response.ok) return;
     const state = await readJson(response, 16 * 1024);
     if (current === generation) showSessionApproval(state.active === true ? grant : null);
+  }
+
+  function progressText(progress) {
+    const name = value => typeof value === "string" && /^[a-zA-Z0-9_.-]{1,128}$/.test(value);
+    const { steps, count, seconds } = progress;
+    if (progress.running !== true || !Array.isArray(steps) || steps.length > 200 ||
+        !steps.every(step => step && name(step.tool)) || !Number.isSafeInteger(count) ||
+        count < steps.length || !Number.isSafeInteger(seconds)) return "";
+    const doing = progress.phase === "model" ? "väntar på modellen"
+      : progress.phase === "tool" && name(progress.tool) ? `kör ${progress.tool}` : "";
+    const calls = steps.map(step => step.failed === true
+      ? `${step.tool} (misslyckades)` : step.tool);
+    // Only the latest calls are listed.
+    if (count > calls.length) calls.unshift("…");
+    return [
+      doing ? `Steg ${count + 1}: ${doing} (${seconds} s).` : "",
+      calls.length ? `Anrop: ${calls.join(", ")}.` : "",
+    ].filter(Boolean).join(" ");
+  }
+
+  // Shows how far the running answer has come. Returns a function that ends it.
+  function watchProgress(chat, current) {
+    let busy = false;
+    let ended = false;
+    const timer = setInterval(async () => {
+      if (busy || current !== generation) return;
+      busy = true;
+      try {
+        const response = await api(`/v1/chat/progress?sessionId=${encodeURIComponent(chat.session)}`,
+          { headers: chat.authorization });
+        if (!response.ok) return;
+        const progress = await readJson(response, 16 * 1024);
+        if (!ended && current === generation) chatProgress.textContent = progressText(progress);
+      } catch {
+        // The answer itself reports failures.
+      } finally { busy = false; }
+    }, 1000);
+    return () => {
+      ended = true;
+      clearInterval(timer);
+      if (current === generation) chatProgress.textContent = "";
+    };
   }
 
   // Resolves with false, true or "session".
@@ -2088,6 +2132,7 @@
     const chat = legacyTextOnly() ? null : { session: currentSession, authorization };
     activeChat = chat;
     controls();
+    const endProgress = chat ? watchProgress(chat, current) : () => {};
     try {
       let response = await api("/v1/chat", {
         method: "POST",
@@ -2214,6 +2259,7 @@
         status.textContent = "Svar kunde inte läsas. Utfallet kan vara okänt; en redan skickad begäran kan ha slutförts.";
       }
     } finally {
+      endProgress();
       // The session was left while an approval for it was still being delivered.
       if (current !== generation && automatic) endApproval(grant).catch(() => {});
       const reported = Array.isArray(failure?.approvals) ? failure.approvals

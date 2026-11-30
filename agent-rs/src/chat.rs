@@ -487,7 +487,7 @@ async fn grounded_until_stopped<E: From<String>>(
     tokio::select! {
         biased;
         () = approver.stopped() => {}
-        response = turn => return response,
+        response = approver.reporting(turn) => return response,
     }
     set_session_source(session_id, source)?;
     append_session_turn(session_id, TurnRole::User, &request.message)?;
@@ -592,10 +592,16 @@ async fn run_experimental_tool(
             .await;
         return Ok(json!({"error": "Svaret avbröts före anropet.", "tool": name}).to_string());
     }
+    if let Some(approver) = &request.approver {
+        approver.running_tool(name);
+    }
     let called = crate::timing::Timing::start();
     let result = call_discovered_modelm8_tool(config, name, Value::Object(args)).await;
     // The name is in the discovered catalogue, checked above.
     log_tool_time(name, &called);
+    if let Some(approver) = &request.approver {
+        approver.tool_done(name, result.is_ok());
+    }
     if let (Some(approval), Some(approver)) = (approval, &request.approver) {
         let outcome = match &result {
             Ok(_) => Outcome::Ok,
@@ -1053,6 +1059,9 @@ pub(crate) async fn handle_agent_tool_loop<P: LlmProvider>(
                 ));
             }
         }
+        if let Some(approver) = &req.approver {
+            approver.asking_model();
+        }
         let asked = crate::timing::Timing::start();
         let assistant = tokio::select! {
             biased;
@@ -1117,15 +1126,21 @@ pub(crate) async fn handle_agent_tool_loop<P: LlmProvider>(
             let result = if experimental {
                 run_experimental_tool(config, name, args, &tool_schemas, req, session_id).await
             } else {
-                let called = crate::timing::Timing::start();
-                let result = run_tool(config, name, args, &req.context.repository_id).await;
-                // A model can invent a name, so only a listed one is logged.
+                // A model can invent a name, so only a listed one is shown or logged.
                 let listed = tool_schemas.as_array().is_some_and(|tools| {
                     tools
                         .iter()
                         .any(|tool| tool["function"]["name"] == name.as_str())
                 });
+                if listed && let Some(approver) = &req.approver {
+                    approver.running_tool(name);
+                }
+                let called = crate::timing::Timing::start();
+                let result = run_tool(config, name, args, &req.context.repository_id).await;
                 log_tool_time(if listed { name } else { "unknown" }, &called);
+                if listed && let Some(approver) = &req.approver {
+                    approver.tool_done(name, result.is_ok());
+                }
                 result
             }
             .map_err(GroundedError::Modelm8)?;

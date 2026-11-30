@@ -87,6 +87,7 @@ function resetSession() {
   $("conversation").replaceChildren();
   $("session-status").textContent = "";
   $("chat-status").textContent = "";
+  $("chat-progress").textContent = "";
 }
 
 function showModelDetails() {
@@ -259,6 +260,44 @@ function decisionSummary(approvals) {
 function changeWarning(approved) {
   return `Svaret misslyckades, men godkända anrop kan redan ha utförts: ${approved.join(", ")}. ` +
     "Kontrollera i 2c8 innan du försöker igen.";
+}
+
+function progressText(progress) {
+  if (!progress.running) return "";
+  const steps = progress.steps || [];
+  const count = progress.count || 0;
+  const doing = { model: "väntar på modellen", tool: `kör ${progress.tool}` }[progress.phase];
+  const calls = steps.map(step => step.failed ? `${step.tool} (misslyckades)` : step.tool);
+  // Only the latest calls are listed.
+  if (count > calls.length) calls.unshift("…");
+  return [
+    doing ? `Steg ${count + 1}: ${doing} (${progress.seconds} s).` : "",
+    calls.length ? `Anrop: ${calls.join(", ")}.` : ""
+  ].filter(Boolean).join(" ");
+}
+
+// Shows how far the running answer has come. Returns a function that ends it.
+function watchProgress(sessionId, generation) {
+  let busy = false;
+  let ended = false;
+  const timer = setInterval(async () => {
+    // A chat that has been left is not asked about.
+    if (busy || generation !== sessionGeneration) return;
+    busy = true;
+    try {
+      const progress = await request(`/v1/chat/progress?sessionId=${encodeURIComponent(sessionId)}`);
+      if (!ended && generation === sessionGeneration) {
+        $("chat-progress").textContent = progressText(progress);
+      }
+    } catch {
+      // The answer itself reports failures.
+    } finally { busy = false; }
+  }, 1000);
+  return () => {
+    ended = true;
+    clearInterval(timer);
+    if (generation === sessionGeneration) $("chat-progress").textContent = "";
+  };
 }
 
 // Resolves with false, true or "session".
@@ -484,6 +523,7 @@ $("chat-form").addEventListener("submit", async event => {
   // Identifies this turn to the stop button.
   const turn = { stopRequested: false, automatic: sessionApproval };
   activeTurn = turn;
+  const endProgress = watchProgress(activeSession, generation);
   try {
     let result = await request("/v1/chat", { method: "POST", body: JSON.stringify({
       sessionId: activeSession, message, context: { repositoryId: activeRepository },
@@ -549,6 +589,7 @@ $("chat-form").addEventListener("submit", async event => {
     }
     $("chat-status").textContent = error.message;
   } finally {
+    endProgress();
     if (generation === sessionGeneration) {
       chatPending = false;
       $("stop").hidden = true;
