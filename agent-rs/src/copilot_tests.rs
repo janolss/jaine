@@ -1984,10 +1984,18 @@ fn tool_loop_replies_are_read_strictly_apart_from_harmless_variations() {
         assert!(read(value).is_ok());
     }
     for (value, defect) in [
-        (serde_json::json!([]), ReplyDefect::WrongShape),
+        (serde_json::json!([]), ReplyDefect::NotObject),
         (
             serde_json::json!({"role": "assistant", "content": "x", "tool_call": call}),
-            ReplyDefect::WrongShape,
+            ReplyDefect::UnknownField,
+        ),
+        (
+            serde_json::json!({"role": "assistant", "content": 1}),
+            ReplyDefect::BadField,
+        ),
+        (
+            serde_json::json!({"role": "assistant", "tool_calls": [{"function": {}}]}),
+            ReplyDefect::BadCall,
         ),
         (
             serde_json::json!({"role": "user", "content": "x"}),
@@ -2186,23 +2194,38 @@ async fn the_tool_loop_prompt_shows_calls_and_tools_in_the_reply_format() {
 #[test]
 fn flat_and_nested_tool_calls_are_both_read() {
     let flat = serde_json::json!({"name": "list_repositories", "arguments": {}});
-    for call in [
-        flat.clone(),
-        serde_json::json!({"type": "function", "function": flat}),
+    for reply in [
+        serde_json::json!({"role": "assistant", "tool_calls": [flat]}),
+        serde_json::json!({"role": "assistant",
+            "tool_calls": [{"type": "function", "function": flat}]}),
+        // Extra fields next to a complete call change nothing about it.
+        serde_json::json!({"role": "assistant", "tool_name": null, "tool_calls": [
+            {"id": "1", "type": "function", "name": "list_repositories", "arguments": {}}]}),
+        serde_json::json!({"role": "assistant", "tool_calls": [
+            {"name": "list_repositories", "parameters": {}}]}),
     ] {
-        let reply = serde_json::json!({"role": "assistant", "tool_calls": [call]});
-        let message = tool_loop_message(reply, &tool_catalog()).unwrap();
-        assert_eq!(message.tool_calls[0].function.name, "list_repositories");
+        let message = tool_loop_message(reply.clone(), &tool_catalog()).unwrap();
+        assert_eq!(
+            message.tool_calls[0].function.name, "list_repositories",
+            "{reply}"
+        );
     }
     for call in [
         serde_json::json!({"name": "list_repositories"}),
-        serde_json::json!({"name": "list_repositories", "arguments": {}, "recipient": "x"}),
+        serde_json::json!({"name": "list_repositories", "arguments": {}, "parameters": {}}),
         serde_json::json!({"recipient": flat}),
     ] {
         let reply = serde_json::json!({"role": "assistant", "tool_calls": [call]});
         assert_eq!(
             tool_loop_message(reply, &tool_catalog()).unwrap_err(),
-            ReplyDefect::WrongShape
+            ReplyDefect::BadCall,
+            "{call}"
         );
     }
+    let unknown = serde_json::json!({"role": "assistant", "tool_calls": [
+        {"name": "unknown", "arguments": {}, "id": "1"}]});
+    assert_eq!(
+        tool_loop_message(unknown, &tool_catalog()).unwrap_err(),
+        ReplyDefect::UnknownTool
+    );
 }

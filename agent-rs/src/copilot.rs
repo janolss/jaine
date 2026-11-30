@@ -854,14 +854,13 @@ impl ToolLoopPlanner {
 }
 
 #[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
 struct ToolLoopReply {
     role: String,
     /// Absent or null in many models' tool calls.
     #[serde(default)]
     content: Option<String>,
     #[serde(default)]
-    tool_calls: Option<Vec<ReplyCall>>,
+    tool_calls: Option<Vec<serde_json::Value>>,
 }
 
 /// A call as asked for, or nested like the provider-independent [`ToolCall`].
@@ -875,11 +874,12 @@ enum ReplyCall {
 }
 
 /// One level less to close than the nested form, which has come back with a
-/// missing brace.
+/// missing brace. Extra fields such as an id say nothing about what to run.
 #[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
 struct FlatCall {
     name: String,
+    /// The catalogue calls the argument schema `parameters`, so replies may too.
+    #[serde(alias = "parameters")]
     arguments: serde_json::Value,
 }
 
@@ -929,7 +929,10 @@ const TOOL_LOOP_ATTEMPTS: usize = 2;
 enum ReplyDefect {
     TooLarge,
     NotJson,
-    WrongShape,
+    NotObject,
+    UnknownField,
+    BadField,
+    BadCall,
     WrongRole,
     TooManyCalls,
     UnknownTool,
@@ -942,7 +945,10 @@ impl ReplyDefect {
         match self {
             Self::TooLarge => "svaret var för stort",
             Self::NotJson => "svaret var inte ett enda JSON-objekt",
-            Self::WrongShape => "JSON-objektet hade fel fält eller fel typer",
+            Self::NotObject => "svaret var inte ett JSON-objekt",
+            Self::UnknownField => "svaret hade ett okänt fält men inget tool_calls",
+            Self::BadField => "role, content eller tool_calls saknades eller hade fel typ",
+            Self::BadCall => "ett anrop i tool_calls saknade name eller arguments",
             Self::WrongRole => "role var inte \"assistant\"",
             Self::TooManyCalls => "fler än 16 verktygsanrop",
             Self::UnknownTool => "ett verktygsnamn fanns inte i katalogen",
@@ -1018,18 +1024,30 @@ fn tool_loop_message(
     value: serde_json::Value,
     tools: &serde_json::Value,
 ) -> Result<crate::provider::Message, ReplyDefect> {
-    let reply: ToolLoopReply =
-        serde_json::from_value(value).map_err(|_| ReplyDefect::WrongShape)?;
+    let fields = value.as_object().ok_or(ReplyDefect::NotObject)?;
+    // A misspelled tool_calls must not turn into a final answer claiming a change.
+    if !fields.contains_key("tool_calls")
+        && fields
+            .keys()
+            .any(|name| name != "role" && name != "content")
+    {
+        return Err(ReplyDefect::UnknownField);
+    }
+    let reply: ToolLoopReply = serde_json::from_value(value).map_err(|_| ReplyDefect::BadField)?;
     if reply.role != "assistant" {
         return Err(ReplyDefect::WrongRole);
     }
     let content = reply.content.unwrap_or_default();
-    let calls: Vec<crate::provider::ToolCall> = reply
+    let calls = reply
         .tool_calls
         .unwrap_or_default()
         .into_iter()
-        .map(Into::into)
-        .collect();
+        .map(|call| {
+            serde_json::from_value::<ReplyCall>(call)
+                .map(crate::provider::ToolCall::from)
+                .map_err(|_| ReplyDefect::BadCall)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     if calls.len() > 16 {
         return Err(ReplyDefect::TooManyCalls);
     }
