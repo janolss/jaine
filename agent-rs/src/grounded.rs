@@ -4,7 +4,7 @@ use uuid::Uuid;
 use crate::chat::{ChatRequest, ChatResponse, format_repo_list, resolve_repository_id};
 use crate::config::Config;
 use crate::mcp::{McpTextResult, call_modelm8_tool};
-use crate::provider::{self, LlmProvider, Message, ProviderError, ProviderErrorKind};
+use crate::provider::{LlmProvider, Message, ProviderError, ProviderErrorKind};
 use crate::sessions::{
     Source, SourceKind, TurnRole, append_session_turn, get_session_source, pending_role_process,
     set_pending_role_process, set_session_source,
@@ -834,7 +834,9 @@ pub async fn handle_chat(
     session_id: &str,
 ) -> Result<ChatResponse, String> {
     if config.use_llm {
-        let client = provider::ollama(config).map_err(|e| e.to_string())?;
+        let client = crate::ollama::OllamaClient::new(config)
+            .map_err(|e| e.to_string())?
+            .with_thinking(req.reasoning_effort.as_deref());
         handle_chat_with_planner(
             config,
             req,

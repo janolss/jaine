@@ -657,6 +657,8 @@ test("a reasoning level is offered only for a model that lists levels", async ()
     [{ supportedReasoningEfforts: ["low", "medium", "<b>"], defaultReasoningEffort: "medium" },
       ["Modellens standard (medium)", "low", "medium"]],
     [{}, null],
+    [{ supportedReasoningEfforts: ["off", "on", "low"], defaultReasoningEffort: "on" },
+      ["Modellens standard (på)", "av", "på", "low"]],
   ]) {
     const { elements, calls, ready } = harness([], {
       "/v1/providers": [{ providers: [{id: "local", enabled: true, requiresLogin: false}] }],
