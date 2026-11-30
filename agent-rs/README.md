@@ -875,11 +875,13 @@ reasoning-nivå och när runtime kontrollerats, anslutits, fått frågan, svarat
 stängts (millisekunder efter anropets start, samt vilka slags händelser runtime
 rapporterat). Loggen innehåller bara namn och tal.
 
-Instruktionerna och verktygskatalogen hålls oförändrade mellan frågorna, så att
-modellservern kan återanvända sitt arbete med dem. Det som gäller en viss tur
-(repository, vald modell och skrivläge) skickas tillsammans med frågan. En lång
-`prompt_ms` efter den första frågan tyder på att återanvändningen inte fungerat,
-till exempel för att Ollama laddat ur modellen.
+I verktygsloopen hålls instruktionerna och verktygskatalogen oförändrade mellan
+frågorna så länge katalogen är densamma, så att Ollama kan återanvända sitt
+arbete med dem. Det som gäller en viss tur (repository, vald modell och
+skrivläge) skickas tillsammans med frågan. En lång `prompt_ms` i verktygsloopen
+efter de första frågorna tyder på att återanvändningen inte fungerat, till
+exempel för att Ollama laddat ur modellen. Det källgrundade läget och frågor med
+en vald projektkälla har annat upplägg.
 
 För att felsöka Copilot, till exempel `planner_invalid`, loggar
 `RUST_LOG=info,jaine_agent::copilot=debug` varje svar från Copilot i de
