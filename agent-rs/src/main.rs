@@ -509,15 +509,44 @@ async fn answer_approval(
 
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct SessionApproval {
+struct SessionQuery {
     session_id: String,
+}
+
+/// How far the session's running answer has come, for clients to show.
+async fn read_chat_progress(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    query: Result<axum::extract::Query<SessionQuery>, axum::extract::rejection::QueryRejection>,
+) -> Response {
+    let auth = headers.get("authorization").and_then(|v| v.to_str().ok());
+    if !auth_ok(auth, &state.config.agent_token) {
+        return model_selection_response(
+            StatusCode::UNAUTHORIZED,
+            json!({"error": "Unauthorized"}),
+        );
+    }
+    let Ok(axum::extract::Query(request)) = query else {
+        return model_selection_response(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "Invalid request"}),
+        );
+    };
+    let progress = state.approvals.progress(&request.session_id);
+    let mut body = json!(progress);
+    if progress.is_none() {
+        body = json!({});
+    }
+    body["sessionId"] = json!(request.session_id);
+    body["running"] = json!(progress.is_some());
+    model_selection_response(StatusCode::OK, body)
 }
 
 /// Whether the chat's changes are approved in advance.
 async fn read_session_approval(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    query: Result<axum::extract::Query<SessionApproval>, axum::extract::rejection::QueryRejection>,
+    query: Result<axum::extract::Query<SessionQuery>, axum::extract::rejection::QueryRejection>,
 ) -> Response {
     let auth = headers.get("authorization").and_then(|v| v.to_str().ok());
     if !auth_ok(auth, &state.config.agent_token) {
@@ -552,7 +581,7 @@ async fn revoke_session_approval(
             json!({"error": "Unauthorized"}),
         );
     }
-    let Ok(request) = serde_json::from_slice::<SessionApproval>(&body) else {
+    let Ok(request) = serde_json::from_slice::<SessionQuery>(&body) else {
         return model_selection_response(
             StatusCode::BAD_REQUEST,
             json!({"error": "Invalid request"}),
@@ -1742,6 +1771,7 @@ fn router_with_project_data(
         .route("/v1/session/approval/revoke", post(revoke_session_approval))
         .route("/v1/chat/stop", post(stop_chat))
         .route("/v1/chat/warmup", post(warm_up_chat))
+        .route("/v1/chat/progress", get(read_chat_progress))
         .route("/v1/sessions", post(create_provider_session))
         .route("/v1/process-model/review", post(review_process))
         .route("/v1/copilot/sessions", post(create_copilot_session))

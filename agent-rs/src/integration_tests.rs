@@ -1041,6 +1041,17 @@ async fn approval_requests_require_a_token_an_open_question_and_a_session() {
     assert_eq!(revoked.status(), StatusCode::OK);
     let revoked: serde_json::Value = revoked.json().await.unwrap();
     assert_eq!(revoked, json!({"revoked": false}));
+    let progress = format!("{}/v1/chat/progress", agent.url);
+    let query = format!("{progress}?sessionId=session");
+    let unauthorized = client.get(&query).send().await.unwrap();
+    assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+    for invalid in [progress.clone(), format!("{query}&other=1")] {
+        let invalid = client.get(invalid).bearer_auth("test-token").send().await;
+        assert_eq!(invalid.unwrap().status(), StatusCode::BAD_REQUEST);
+    }
+    let idle = client.get(&query).bearer_auth("test-token").send().await;
+    let idle: serde_json::Value = idle.unwrap().json().await.unwrap();
+    assert_eq!(idle, json!({"sessionId": "session", "running": false}));
     let stop = format!("{}/v1/chat/stop", agent.url);
     let unauthorized = client.post(&stop).json(&body).send().await.unwrap();
     assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
@@ -1115,6 +1126,21 @@ async fn stop_a_waiting_chat(source_grounded: bool) {
             .send(),
     );
     asked.notified().await;
+    let progress: serde_json::Value = client
+        .get(format!(
+            "{}/v1/chat/progress?sessionId={session}",
+            agent.url
+        ))
+        .bearer_auth("test-token")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(progress["running"], true, "{progress}");
+    assert_eq!(progress["steps"], json!([]), "{progress}");
+    assert_eq!(progress["phase"], "model", "{progress}");
     let stopping = client
         .post(format!("{}/v1/chat/stop", agent.url))
         .bearer_auth("test-token")
@@ -7705,6 +7731,64 @@ async fn chat_runs_tools_and_preserves_session_history() {
     assert_eq!(state.chats[0]["tools"], state.chats[2]["tools"]);
     drop(state);
     crate::sessions::clear_session("integration-test").unwrap();
+}
+
+#[tokio::test]
+async fn progress_marks_a_failed_call_in_the_ordinary_loop() {
+    let state = Arc::new(Mutex::new(MockState {
+        replies: VecDeque::from([
+            call("search_documents", json!({})),
+            call("search_documents", json!({})),
+            json!({"role": "assistant", "content": "Byt inte repository."}),
+        ]),
+        write_blocked: true,
+        // Long enough to read the progress while the second call runs.
+        tool_delay_ms: 500,
+        ..Default::default()
+    }));
+    let (_mock, agent) = setup(state, 6).await;
+    let client = reqwest::Client::new();
+    let session = "progress-failed-call";
+    let mut question = request("Visa dokument");
+    question["sessionId"] = json!(session);
+    question["interactiveApproval"] = json!(true);
+    let (asking, url) = (client.clone(), agent.url.clone());
+    let answer = tokio::spawn(async move {
+        asking
+            .post(format!("{url}/v1/chat"))
+            .bearer_auth("test-token")
+            .json(&question)
+            .send()
+            .await
+            .unwrap()
+            .status()
+    });
+    let url = format!("{}/v1/chat/progress?sessionId={session}", agent.url);
+    let steps = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let progress: Value = client
+                .get(&url)
+                .bearer_auth("test-token")
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if progress["count"].as_u64() >= Some(1) {
+                return progress["steps"].clone();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        steps[0],
+        json!({"tool": "search_documents", "failed": true})
+    );
+    assert_eq!(answer.await.unwrap(), StatusCode::OK);
+    crate::sessions::clear_session(session).unwrap();
 }
 
 #[tokio::test]

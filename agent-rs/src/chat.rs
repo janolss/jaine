@@ -366,18 +366,20 @@ fn normalize_document_query(args: &mut Map<String, Value>) {
     }
 }
 
+/// Runs a call and returns the result for the model, and whether it succeeded.
 async fn run_tool(
     config: &Config,
     name: &str,
     mut args: Map<String, Value>,
     default_repo: &str,
-) -> Result<String, String> {
+) -> Result<(String, bool), String> {
     if !tools::is_consume_tool(name) {
-        return Ok(json!({
+        let refusal = json!({
             "error": format!("Unknown tool: {name}"),
             "availableTools": CONSUME_TOOL_NAMES,
             "hint": "Call one of the available tools. For documents use search_documents (not list_documents).",
-        }).to_string());
+        });
+        return Ok((refusal.to_string(), false));
     }
 
     if name != "list_repositories" {
@@ -431,25 +433,26 @@ async fn run_tool(
         .map_err(|e| e.to_string())?;
         let list = format_repo_list(result.structured.as_ref(), &result.text, default_repo);
         // An unrecognised list is passed on as modelM8 wrote it.
-        return Ok(compact_json(&list).unwrap_or(list));
+        return Ok((compact_json(&list).unwrap_or(list), true));
     }
 
     match call_modelm8_tool(config, name, Value::Object(args.clone())).await {
-        Ok(result) => tool_text(&result),
+        Ok(result) => tool_text(&result).map(|text| (text, true)),
         Err(err) => {
             if config.modelm8_process.is_some() && err.interrupted() {
                 return Err(err.to_string());
             }
             let message = err.to_string();
-            if message.to_lowercase().contains("write blocked") {
-                Ok(json!({
+            let failure = if message.to_lowercase().contains("write blocked") {
+                json!({
                     "error": message,
                     "hint": "Kontrollera repository och write-scope med get_write_scope; fråga operatören innan scope ändras.",
                     "repositoryIdUsed": args.get("repositoryId"),
-                }).to_string())
+                })
             } else {
-                Ok(json!({ "error": message, "tool": name }).to_string())
-            }
+                json!({ "error": message, "tool": name })
+            };
+            Ok((failure.to_string(), false))
         }
     }
 }
@@ -511,7 +514,7 @@ async fn grounded_until_stopped<E: From<String>>(
     tokio::select! {
         biased;
         () = approver.stopped() => {}
-        response = turn => return response,
+        response = approver.reporting(turn) => return response,
     }
     set_session_source(session_id, source)?;
     append_session_turn(session_id, TurnRole::User, &request.message)?;
@@ -616,10 +619,16 @@ async fn run_experimental_tool(
             .await;
         return Ok(json!({"error": "Svaret avbröts före anropet.", "tool": name}).to_string());
     }
+    if let Some(approver) = &request.approver {
+        approver.running_tool(name);
+    }
     let called = crate::timing::Timing::start();
     let result = call_discovered_modelm8_tool(config, name, Value::Object(args)).await;
     // The name is in the discovered catalogue, checked above.
     log_tool_time(name, &called);
+    if let Some(approver) = &request.approver {
+        approver.tool_done(name, result.is_ok());
+    }
     if let (Some(approval), Some(approver)) = (approval, &request.approver) {
         let outcome = match &result {
             Ok(_) => Outcome::Ok,
@@ -1077,6 +1086,9 @@ pub(crate) async fn handle_agent_tool_loop<P: LlmProvider>(
                 ));
             }
         }
+        if let Some(approver) = &req.approver {
+            approver.asking_model();
+        }
         let asked = crate::timing::Timing::start();
         let assistant = tokio::select! {
             biased;
@@ -1141,16 +1153,22 @@ pub(crate) async fn handle_agent_tool_loop<P: LlmProvider>(
             let result = if experimental {
                 run_experimental_tool(config, name, args, &tool_schemas, req, session_id).await
             } else {
-                let called = crate::timing::Timing::start();
-                let result = run_tool(config, name, args, &req.context.repository_id).await;
-                // A model can invent a name, so only a listed one is logged.
+                // A model can invent a name, so only a listed one is shown or logged.
                 let listed = tool_schemas.as_array().is_some_and(|tools| {
                     tools
                         .iter()
                         .any(|tool| tool["function"]["name"] == name.as_str())
                 });
+                if listed && let Some(approver) = &req.approver {
+                    approver.running_tool(name);
+                }
+                let called = crate::timing::Timing::start();
+                let result = run_tool(config, name, args, &req.context.repository_id).await;
                 log_tool_time(if listed { name } else { "unknown" }, &called);
-                result
+                if listed && let Some(approver) = &req.approver {
+                    approver.tool_done(name, matches!(result, Ok((_, true))));
+                }
+                result.map(|(text, _)| text)
             }
             .map_err(GroundedError::Modelm8)?;
             let mut message = Message::new("tool", result);

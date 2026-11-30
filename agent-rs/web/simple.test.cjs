@@ -28,12 +28,14 @@ function harness(modelReplies, extraReplies = {}) {
     "connect-status", "repository", "model", "start", "session-status", "message",
     "send", "chat-form", "chat-status", "conversation", "models-status", "retry-models",
     "model-details", "model-details-container", "open-workspace", "stop",
-    "session-approval", "revoke-approval", "reasoning", "reasoning-container"];
+    "session-approval", "revoke-approval", "reasoning", "reasoning-container", "chat-progress"];
   const elements = Object.fromEntries(ids.map(id => [id, new Element()]));
   const calls = [];
   const timers = new Map();
   let timerIds = 0;
   const windowHandlers = {};
+  // Progress polls that a test can run by hand.
+  const intervals = new Map();
   const replies = {
     "/v1/providers": [{ providers: [{id: "copilot-2c8-grounded", enabled: true, requiresLogin: true}] }],
     "/v1/providers/copilot-2c8-grounded/login": [{ status: "not_started" }, { status: "pending" }, { status: "ready" }],
@@ -61,6 +63,8 @@ function harness(modelReplies, extraReplies = {}) {
       return callback();
     },
     clearTimeout: id => timers.delete(id),
+    setInterval: callback => { intervals.set(++timerIds, callback); return timerIds; },
+    clearInterval: id => intervals.delete(id),
     window: { addEventListener: (event, handler) => { windowHandlers[event] = handler; } },
     fetch: async (url, options) => {
       calls.push({ url, options });
@@ -69,7 +73,7 @@ function harness(modelReplies, extraReplies = {}) {
     },
   };
   vm.runInNewContext(fs.readFileSync(path.join(__dirname, "simple.js"), "utf8"), context);
-  return { elements, calls, context, timers, windowHandlers,
+  return { elements, calls, context, timers, windowHandlers, intervals,
     ready: new Promise(resolve => setImmediate(resolve)) };
 }
 
@@ -717,4 +721,57 @@ test("a reasoning level is offered only for a model that lists levels", async ()
     await elements["chat-form"].emit("submit");
     assert.equal(sent().reasoningEffort, offered ? "low" : undefined);
   }
+});
+
+test("progress is shown while the answer runs and cleared when it ends", async () => {
+  let answer;
+  const progress = "/v1/chat/progress?sessionId=session";
+  const { elements, calls, intervals } = await localChat({
+    "/v1/chat": [new Promise(resolve => { answer = resolve; })],
+    [progress]: [
+      { running: true, phase: null, tool: null, seconds: 0, count: 0, steps: [] },
+      { running: true, phase: "model", tool: null, seconds: 8, count: 1,
+        steps: [{ tool: "search_symbols" }] },
+      { running: true, phase: "tool", tool: "update_titles", seconds: 1, count: 22,
+        steps: [{ tool: "search_symbols", failed: true }] },
+      { error: "offline" },
+    ],
+  });
+  const pending = elements["chat-form"].emit("submit");
+  await settled();
+  const [poll] = intervals.values();
+  await poll();
+  assert.equal(elements["chat-progress"].textContent, "Förbereder svaret …");
+  await poll();
+  assert.equal(elements["chat-progress"].textContent,
+    "Steg 2: väntar på modellen (8 s). Anrop: search_symbols.");
+  await poll();
+  assert.equal(elements["chat-progress"].textContent,
+    "Steg 23: kör update_titles (1 s). Anrop: …, search_symbols (misslyckades).");
+  // A failed poll changes nothing.
+  await poll();
+  assert.match(elements["chat-progress"].textContent, /kör update_titles/);
+  assert.equal(elements["chat-status"].textContent, "JAIne arbetar …");
+  answer({ reply: "Klart", error: null });
+  await pending;
+  assert.equal(elements["chat-progress"].textContent, "");
+  assert.equal(intervals.size, 0);
+  assert.equal(calls.filter(call => call.url === progress).length, 4);
+});
+
+test("a chat that has been left is not asked about its progress", async () => {
+  let answer;
+  const { elements, calls, intervals } = await localChat({
+    "/v1/chat": [new Promise(resolve => { answer = resolve; })],
+    "/v1/chat/stop": [{ stopping: true }],
+  });
+  const pending = elements["chat-form"].emit("submit");
+  await settled();
+  const [poll] = intervals.values();
+  elements.repository.emit("change");
+  await poll();
+  assert.equal(calls.some(call => call.url.startsWith("/v1/chat/progress")), false);
+  answer({ reply: "Klart", error: null });
+  await pending;
+  assert.equal(intervals.size, 0);
 });
