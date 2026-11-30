@@ -24,6 +24,7 @@ fn fixture() -> Config {
             .join("tests/fixtures/copilot-runtime.py"),
         state,
         model: "synthetic-model".into(),
+        reasoning_effort: None,
         token: Some("synthetic-token".into()),
         interactive_home: None,
         timeout: Duration::from_secs(30),
@@ -834,6 +835,7 @@ async fn synthetic_runtime_receives_only_chat_and_cleans_up() {
         serde_json::json!([])
     );
     assert!(create["params"]["tools"]["definitions"].is_null());
+    assert!(!create.to_string().contains("reasoningEffort"), "{create}");
     assert!(
         create
             .to_string()
@@ -1674,6 +1676,7 @@ async fn real_runtime_pat_offline_fails_safely() {
         cli,
         state: state_dir.clone(),
         model: "synthetic-model".into(),
+        reasoning_effort: None,
         token: None,
         interactive_home: None,
         timeout: Duration::from_secs(45),
@@ -1795,6 +1798,7 @@ async fn real_runtime_uses_local_model_without_tools_or_cross_session_history() 
         cli: wrapper,
         state: state.clone(),
         model: "synthetic-model".into(),
+        reasoning_effort: None,
         token: Some("synthetic-token".into()),
         interactive_home: None,
         timeout: Duration::from_secs(60),
@@ -2266,4 +2270,23 @@ fn mcp_status_events_name_their_server() {
         event_mark("session.mcp_server_status_changed", &serde_json::json!({})),
         "session.mcp_server_status_changed"
     );
+}
+
+#[tokio::test]
+async fn a_chosen_reasoning_level_reaches_the_session() {
+    let config = fixture().with_reasoning_effort(Some("low"));
+    run(&config, "synthetic prompt", vec![]).await.unwrap();
+    let receipt: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(config.state.join("receipt.json")).unwrap()).unwrap();
+    let create = receipt
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|request| request["method"] == "session.create")
+        .unwrap();
+    assert_eq!(
+        create["params"]["inference"]["reasoningEffort"], "low",
+        "{create}"
+    );
+    std::fs::remove_dir_all(config.state).unwrap();
 }

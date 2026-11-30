@@ -1226,6 +1226,12 @@ formen godtas fortfarande. Extra fält bredvid ett komplett anrop ignoreras och
 i `tool_calls` avvisas. Verktygsläget för Copilot får därför dubbelt så
 många rundor som `MAX_TOOL_ROUNDS` anger; i webbläget 24, mot 12 för Ollama.
 
+I webbvyn `/simple/` kan resonemangsnivån väljas per meddelande när modellens
+metadata anger `supportedReasoningEfforts`; utan val gäller modellens standard.
+API-klienter skickar `reasoningEffort` (högst 16 gemener) i `/v1/chat`; det
+används bara av Copilot, och runtime avgör om nivån stöds. Projektvyn `/ui/`
+använder modellens standard. En lägre nivå kan ge snabbare men sämre svar.
+
 Runtime ombeds att inte ladda sina inbyggda MCP-servrar, både med
 `--disable-builtin-mcps` och per session: JAIne ger den inga verktyg, och att
 ladda dem tog omkring 1,5 sekunder per anrop. Tidloggen anger vilka MCP-servrar

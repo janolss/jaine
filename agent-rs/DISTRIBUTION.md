@@ -60,6 +60,8 @@ minuter nekas ett anrop. Använd ändå en testmiljö: ett godkänt anrop kan
 inte ångras i JAIne, och vissa verktyg gör flera ändringar i ett anrop. Besluten
 sparas i `~/Library/Application Support/JAIne/Data/approvals.jsonl`, se
 agentens README för innehållet.
+För modeller som anger resonemangsnivåer visas **Resonemangsnivå** vid
+meddelanderutan; en lägre nivå svarar oftast snabbare men tänker mindre.
 Den valda modellens tillgängliga metadata från Copilot SDK visas under
 modellvalet, inklusive eventuell faktureringsinformation.
 

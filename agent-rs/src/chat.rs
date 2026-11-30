@@ -55,6 +55,10 @@ pub struct ChatRequest {
     /// The client can show a confirmation and answer it.
     #[serde(default)]
     pub interactive_approval: bool,
+    /// How hard a reasoning model should think; one of the levels its metadata
+    /// lists. Used by Copilot only.
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
     /// Set by the HTTP layer for such a client; never part of the request body.
     #[serde(skip)]
     pub approver: Option<Approver>,
@@ -96,6 +100,12 @@ impl ChatRequest {
             return Err(ValidationError::Message(
                 "interactiveApproval requires sessionId".into(),
             ));
+        }
+        // The runtime judges the level; this only keeps it a plain short word.
+        if self.reasoning_effort.as_ref().is_some_and(|effort| {
+            !(1..=16).contains(&effort.len()) || !effort.bytes().all(|b| b.is_ascii_lowercase())
+        }) {
+            return Err(ValidationError::Message("Invalid reasoningEffort".into()));
         }
         if self.message.is_empty() {
             return Err(ValidationError::Message(
@@ -1163,7 +1173,9 @@ async fn handle_legacy_copilot_turn(turn: ProviderTurn<'_>) -> ChatResponse {
     }
     let id = session_id.clone();
     let message = req.message.clone();
-    let copilot = copilot.with_model_and_pat(&selection.model, pat);
+    let copilot = copilot
+        .with_model_and_pat(&selection.model, pat)
+        .with_reasoning_effort(req.reasoning_effort.as_deref());
     let result =
         tokio::spawn(async move { crate::copilot::chat(copilot, id, message, lease).await }).await;
     match result {
@@ -1239,6 +1251,9 @@ async fn handle_provider_turn(
     };
     let mut selected = config.clone();
     selected.use_llm = true;
+    selected.copilot = selected
+        .copilot
+        .map(|copilot| copilot.with_reasoning_effort(request.reasoning_effort.as_deref()));
     let mut request = request.clone();
     request.context.repository_id = repository_id;
     let credential = credential.map(str::to_owned);
@@ -1536,6 +1551,31 @@ pub async fn handle_chat(
 }
 
 #[cfg(test)]
+mod reasoning_tests {
+    use super::*;
+
+    #[test]
+    fn a_reasoning_level_is_a_short_plain_word() {
+        let request = |effort: Value| -> ChatRequest {
+            serde_json::from_value(json!({"message": "Hej", "reasoningEffort": effort,
+                "context": {"repositoryId": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"}}))
+            .unwrap()
+        };
+        for effort in [json!(null), json!("low"), json!("xhigh")] {
+            assert!(request(effort).validate().is_ok());
+        }
+        for effort in [
+            json!(""),
+            json!("Low"),
+            json!("low "),
+            json!("a".repeat(17)),
+        ] {
+            assert!(request(effort.clone()).validate().is_err(), "{effort}");
+        }
+    }
+}
+
+#[cfg(test)]
 mod write_scope_tests {
     use super::*;
 
@@ -1690,6 +1730,7 @@ mod tests {
                 language_id: None,
             },
             interactive_approval: false,
+            reasoning_effort: None,
             approver: None,
         };
         assert!(req.validate().is_err());
@@ -1710,6 +1751,7 @@ mod tests {
                 language_id: None,
             },
             interactive_approval: false,
+            reasoning_effort: None,
             approver: None,
         };
         assert!(req.validate().is_err());
@@ -1730,6 +1772,7 @@ mod tests {
                 language_id: None,
             },
             interactive_approval: false,
+            reasoning_effort: None,
             approver: None,
         };
         assert!(req.validate().is_err());
@@ -1800,6 +1843,7 @@ mod tests {
                 language_id: None,
             },
             interactive_approval: false,
+            reasoning_effort: None,
             approver: None,
         };
         assert!(req.validate().is_ok());

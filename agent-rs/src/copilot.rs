@@ -20,6 +20,8 @@ pub struct Config {
     cli: PathBuf,
     state: PathBuf,
     model: String,
+    /// The level asked for in the current turn, if any.
+    reasoning_effort: Option<String>,
     token: Option<String>,
     interactive_home: Option<PathBuf>,
     timeout: Duration,
@@ -131,6 +133,7 @@ pub fn config_from_env() -> Result<Option<Config>, ConfigError> {
         cli,
         state,
         model,
+        reasoning_effort: None,
         token,
         interactive_home: None,
         timeout: Duration::from_millis(millis),
@@ -291,6 +294,7 @@ impl Config {
             cli,
             state,
             model: "gpt-4.1".into(),
+            reasoning_effort: None,
             token: None,
             interactive_home: Some(home),
             timeout: Duration::from_secs(120),
@@ -489,6 +493,11 @@ impl Config {
         self.token
             .as_ref()
             .is_some_and(|token| !token.is_empty() && text.contains(token))
+    }
+
+    pub fn with_reasoning_effort(mut self, effort: Option<&str>) -> Self {
+        self.reasoning_effort = effort.map(str::to_owned);
+        self
     }
 
     pub fn with_model_and_pat(&self, model: &str, pat: Option<&str>) -> Self {
@@ -1281,6 +1290,7 @@ async fn run(
     tracing::debug!(
         target: crate::timing::TARGET,
         prompt_bytes = message.len(),
+        effort = config.reasoning_effort.as_deref().unwrap_or("default"),
         ok = result.is_ok(),
         ms = %timing.summary(),
         "Copilot call"
@@ -1403,6 +1413,10 @@ async fn run_in_dir(
                 mcp
             })
             .with_github(|g| g.with_telemetry_enabled(false));
+        let options = match config.reasoning_effort.clone() {
+            Some(effort) => options.with_inference(|i| i.with_reasoning_effort(effort)),
+            None => options,
+        };
         #[cfg(test)]
         let options = if let Some(url) = &config.provider_url {
             let provider = copilot_sdk::NamedProviderConfig::new("fixture", url)
