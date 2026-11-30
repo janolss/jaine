@@ -608,6 +608,8 @@ pub(crate) enum PlannerError {
     Timeout,
     #[error("Copilot 2c8 runtime cleanup failed")]
     Cleanup,
+    #[error("Copilot quota exceeded")]
+    Quota,
     #[error("Copilot 2c8 planner returned an invalid plan")]
     InvalidPlan,
     #[error("Copilot 2c8 safety check blocked the request")]
@@ -621,6 +623,7 @@ pub(crate) enum GroundedFailure {
     PlannerUnavailable,
     PlannerFailed,
     PlannerTimeout,
+    PlannerQuota,
     PlannerInvalid,
     Safety,
     Cleanup,
@@ -635,6 +638,7 @@ impl GroundedFailure {
             Self::PlannerUnavailable => "planner_unavailable",
             Self::PlannerFailed => "planner_failed",
             Self::PlannerTimeout => "planner_timeout",
+            Self::PlannerQuota => "planner_quota",
             Self::PlannerInvalid => "planner_invalid",
             Self::Safety => "safety_blocked",
             Self::Cleanup => "runtime_cleanup",
@@ -659,6 +663,9 @@ impl GroundedFailure {
             Self::PlannerTimeout => {
                 "Copilot-planeringen tog för lång tid. Kontrollera runtime och modellåtkomst."
             }
+            Self::PlannerQuota => {
+                "Copilot-kontots månadskvot är slut. Vänta på ny kvot, eller byt konto eller provider."
+            }
             Self::PlannerInvalid => {
                 "Copilot returnerade ingen giltig plan. Formulera om frågan och försök igen."
             }
@@ -682,6 +689,7 @@ pub(crate) fn grounded_failure_code(message: &str) -> Option<&'static str> {
         GroundedFailure::PlannerUnavailable,
         GroundedFailure::PlannerFailed,
         GroundedFailure::PlannerTimeout,
+        GroundedFailure::PlannerQuota,
         GroundedFailure::PlannerInvalid,
         GroundedFailure::Safety,
         GroundedFailure::Cleanup,
@@ -701,6 +709,7 @@ pub(crate) fn classify_grounded_error(error: &crate::grounded::GroundedError) ->
         GroundedError::Planner(kind, _) => match kind {
             ProviderErrorKind::Unavailable => GroundedFailure::PlannerUnavailable,
             ProviderErrorKind::Timeout => GroundedFailure::PlannerTimeout,
+            ProviderErrorKind::RateLimited => GroundedFailure::PlannerQuota,
             ProviderErrorKind::InvalidResponse => GroundedFailure::PlannerInvalid,
             ProviderErrorKind::SafetyBlocked => GroundedFailure::Safety,
             ProviderErrorKind::CleanupFailed => GroundedFailure::Cleanup,
@@ -716,6 +725,7 @@ impl crate::provider::ProviderError for PlannerError {
             Self::Unavailable => ProviderErrorKind::Unavailable,
             Self::RuntimeFailed => ProviderErrorKind::Other,
             Self::Timeout => ProviderErrorKind::Timeout,
+            Self::Quota => ProviderErrorKind::RateLimited,
             Self::Cleanup => ProviderErrorKind::CleanupFailed,
             Self::InvalidPlan => ProviderErrorKind::InvalidResponse,
             Self::Safety => ProviderErrorKind::SafetyBlocked,
@@ -853,6 +863,7 @@ impl crate::provider::LlmProvider for GroundedPlanner {
                     "Copilot runtime unavailable" => PlannerError::Unavailable,
                     "Copilot runtime cleanup failed" => PlannerError::Cleanup,
                     "Copilot chat timed out" => PlannerError::Timeout,
+                    QUOTA_EXCEEDED => PlannerError::Quota,
                     _ => PlannerError::RuntimeFailed,
                 })?;
         if self.contains_secret(&reply) {
@@ -972,6 +983,9 @@ fn flattened(
     tools.as_array_mut().into_iter().flatten().for_each(unnest);
     Ok(serde_json::json!({"messages": messages, "tools": tools}))
 }
+
+/// The account has used up its requests.
+const QUOTA_EXCEEDED: &str = "Copilot quota exceeded";
 
 /// The runtime answered, but with blank content.
 const EMPTY_REPLY: &str = "Copilot reply was empty";
@@ -1188,6 +1202,7 @@ impl crate::provider::LlmProvider for ToolLoopPlanner {
                         "Copilot runtime unavailable" => PlannerError::Unavailable,
                         "Copilot runtime cleanup failed" => PlannerError::Cleanup,
                         "Copilot chat timed out" => PlannerError::Timeout,
+                        QUOTA_EXCEEDED => PlannerError::Quota,
                         _ => PlannerError::RuntimeFailed,
                     });
                 }
@@ -1542,7 +1557,7 @@ async fn exchange(
                 match keeper {
                     // The reply is in hand, so closing has its own time limit.
                     Some((pool, key)) => {
-                        let closed = close_session(&runtime.client, session).await;
+                        let closed = close_session(session).await;
                         let unused = if closed {
                             pool.keep(key, runtime, generation)
                         } else {
@@ -1574,23 +1589,21 @@ async fn exchange(
         }
         runtime.close().await?;
         return Err(match failure {
+            Some(AskFailure::Quota) => QUOTA_EXCEEDED.into(),
             Some(_) => "Copilot chat failed".into(),
             None => "Copilot chat timed out".into(),
         });
     }
 }
 
-/// Detaches and deletes the answered session, so the next question cannot see it.
-/// Returns whether the runtime may be used again.
-async fn close_session(client: &Client, session: Session) -> bool {
-    let id = session.id().clone();
-    let closing = async {
-        let detached = session.disconnect().await.is_ok();
-        // Nothing is stored for a session in this mode, so deleting may fail.
-        let _ = client.delete_session(&id).await;
-        detached
-    };
-    tokio::time::timeout(CLOSE_LIMIT, closing).await == Ok(true)
+/// Detaches the answered session; each question gets a session of its own, and
+/// nothing is stored for one in this mode. Returns whether the runtime may be
+/// used again.
+async fn close_session(session: Session) -> bool {
+    matches!(
+        tokio::time::timeout(CLOSE_LIMIT, session.disconnect()).await,
+        Ok(Ok(()))
+    )
 }
 
 /// The servers the runtime's own help lists as built in.
@@ -1766,6 +1779,8 @@ async fn start_runtime(
 enum AskFailure {
     BeforeSending,
     AfterSending,
+    /// The account has no requests left.
+    Quota,
 }
 
 /// Asks one question in a new runtime session and returns the reply with that
@@ -1886,10 +1901,15 @@ async fn ask(
         }
     };
     timing.mark("completed");
-    let reply = answer
-        .ok()
-        .flatten()
-        .and_then(|answer| answer.data["content"].as_str().map(str::to_owned));
+    let answer = answer.map_err(|error| {
+        // Only recognised, never repeated: SDK errors are not shown or logged.
+        if error.to_string().contains("exceeded your monthly quota") {
+            AskFailure::Quota
+        } else {
+            AskFailure::AfterSending
+        }
+    })?;
+    let reply = answer.and_then(|answer| answer.data["content"].as_str().map(str::to_owned));
     let reply = reply.ok_or(AskFailure::AfterSending)?;
     Ok((reply, session))
 }

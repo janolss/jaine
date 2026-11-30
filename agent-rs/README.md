@@ -1255,7 +1255,8 @@ utförda.
 Vid fel i den experimentella `/v1/chat`-turen ger HTTP 503 en säker, fast
 `error`-text och, för klassificerade fel, `errorCode`: `session_storage`,
 `modelm8`, `planner_unavailable`, `planner_failed`, `planner_timeout`,
-`planner_invalid`, `safety_blocked`, `runtime_cleanup` eller `internal`.
+`planner_quota` (kontots månadskvot är slut), `planner_invalid`,
+`safety_blocked`, `runtime_cleanup` eller `internal`.
 `planner_failed` kan bero på exempelvis runtime, autentisering eller
 modellåtkomst; ingen specifik orsak har därmed verifierats. Server- och SDK-fel
 återges inte. Lagrings- och interna fel kan ha okänt utfall: kontrollera
@@ -1377,8 +1378,8 @@ behov återkalla token hos GitHub. Befintlig chatt kan finnas kvar i sessionshis
 En CLI-process startas med tom ärvd miljö, isolerad hem-, cache- och
 tempkatalog, explicit token, ingen autoinloggning eller automatisk uppdatering. I
 webbläget behålls den för **samma chattsession, inloggning och runtime** tills nästa
-modellanrop: varje anrop får en ny runtime-session, som kopplas från och raderas
-efter svaret. Processen delas aldrig mellan chattsessioner eller inloggningar; en
+modellanrop: varje anrop får en ny runtime-session, som kopplas från efter
+svaret. Processen delas aldrig mellan chattsessioner eller inloggningar; en
 bytt token stoppar sessionens tidigare process. Den stoppas efter fem minuters
 inaktivitet, när sessionens Copilot-konfiguration rensas, vid en ny inloggning i
 webben, när agenten avslutas och
