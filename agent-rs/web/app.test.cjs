@@ -26,7 +26,7 @@ class Element {
 function setup(fetch, fragment = "") {
   const elements = Object.fromEntries(
     ["token", "repository", "message", "chat-form", "send", "stop-chat", "conversation", "status", "new-session",
-      "session-approval", "revoke-approval", "chat-progress",
+      "session-approval", "revoke-approval", "chat-progress", "chat-draft",
       "read-model", "load-models", "models", "select-model", "current-model", "model-status", "new-copilot", "copilot-model", "copilot-mode", "copilot-auth", "copilot-pat", "clear-copilot",
       "stop-modelm8", "stop-modelm8-status", "modelm8-key", "start-modelm8-key", "start-modelm8-key-status",
       "review-model-id", "review-model", "review-status", "review-result", "load-copilot-status", "copilot-status"]
@@ -3540,9 +3540,28 @@ test("the advanced view shows progress and ignores unexpected progress data", as
   await poll();
   assert.equal(elements["chat-progress"].textContent,
     "Anrop: …, find_models, update_titles (misslyckades).");
+  const draft = elements["chat-draft"];
+  report = { running: true, phase: "model", tool: null, seconds: 2, count: 0, steps: [],
+    thinking: true };
+  await poll();
+  assert.equal(elements["chat-progress"].textContent, "Steg 1: modellen tänker (2 s).");
+  assert.equal(draft.hidden, true);
+  report = { running: true, phase: "model", tool: null, seconds: 3, count: 0, steps: [],
+    draft: "<b>Det finns" };
+  await poll();
+  assert.equal(elements["chat-progress"].textContent, "Steg 1: skriver svaret (3 s).");
+  assert.deepEqual([draft.hidden, draft.textContent], [false, "<b>Det finns"]);
+  for (const unusable of [7, "x".repeat(40001)]) {
+    report = { ...report, draft: unusable };
+    await poll();
+    assert.deepEqual([draft.hidden, draft.textContent], [true, ""]);
+  }
+  report = { ...report, draft: "Det finns två" };
+  await poll();
   const session = JSON.parse(calls[0].options.body).sessionId;
   answer(jsonResponse({ sessionId: session, reply: "Klart" }));
   await pending;
   assert.equal(elements["chat-progress"].textContent, "");
+  assert.deepEqual([draft.hidden, draft.textContent], [true, ""]);
   assert.equal(intervals.size, 0);
 });

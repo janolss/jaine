@@ -88,6 +88,7 @@ function resetSession() {
   $("session-status").textContent = "";
   $("chat-status").textContent = "";
   $("chat-progress").textContent = "";
+  showDraft("");
 }
 
 function showModelDetails() {
@@ -266,7 +267,9 @@ function progressText(progress) {
   if (!progress.running) return "";
   const steps = progress.steps || [];
   const count = progress.count || 0;
-  const doing = { model: "väntar på modellen", tool: `kör ${progress.tool}` }[progress.phase];
+  const model = progress.draft ? "skriver svaret"
+    : progress.thinking ? "modellen tänker" : "väntar på modellen";
+  const doing = { model, tool: `kör ${progress.tool}` }[progress.phase];
   const calls = steps.map(step => step.failed ? `${step.tool} (misslyckades)` : step.tool);
   // Only the latest calls are listed.
   if (count > calls.length) calls.unshift("…");
@@ -276,6 +279,19 @@ function progressText(progress) {
     doing ? `Steg ${count + 1}: ${doing} (${progress.seconds} s).` : "",
     calls.length ? `Anrop: ${calls.join(", ")}.` : ""
   ].filter(Boolean).join(" ");
+}
+
+// The answer being written. It is replaced by the finished one.
+function showDraft(text) {
+  const draft = $("chat-draft");
+  if (draft.textContent === text && draft.hidden === (text === "")) return;
+  const appears = draft.hidden && text !== "";
+  // Follows the newest words of a long answer, unless the reader has scrolled up.
+  const following = !(draft.scrollHeight - draft.clientHeight - draft.scrollTop > 24);
+  draft.textContent = text;
+  draft.hidden = text === "";
+  if (appears) draft.scrollIntoView({ block: "nearest" });
+  if (following) draft.scrollTop = draft.scrollHeight;
 }
 
 // Shows how far the running answer has come. Returns a function that ends it.
@@ -290,15 +306,19 @@ function watchProgress(sessionId, generation) {
       const progress = await request(`/v1/chat/progress?sessionId=${encodeURIComponent(sessionId)}`);
       if (!ended && generation === sessionGeneration) {
         $("chat-progress").textContent = progressText(progress);
+        showDraft(progress.running && typeof progress.draft === "string" ? progress.draft : "");
       }
     } catch {
       // The answer itself reports failures.
     } finally { busy = false; }
-  }, 1000);
+    // Often enough for the answer to appear as it is written.
+  }, 400);
   return () => {
     ended = true;
     clearInterval(timer);
-    if (generation === sessionGeneration) $("chat-progress").textContent = "";
+    if (generation !== sessionGeneration) return;
+    $("chat-progress").textContent = "";
+    showDraft("");
   };
 }
 
@@ -534,6 +554,8 @@ $("chat-form").addEventListener("submit", async event => {
     }) });
     while (result.approval) {
       const { approval } = result;
+      // The question replaces whatever the model wrote before asking.
+      if (generation === sessionGeneration) showDraft("");
       let answer = false;
       if (generation === sessionGeneration && !turn.stopRequested) {
         showSessionApproval(result.sessionApproval === true);

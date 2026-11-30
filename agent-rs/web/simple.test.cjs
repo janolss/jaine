@@ -28,7 +28,8 @@ function harness(modelReplies, extraReplies = {}) {
     "connect-status", "repository", "model", "start", "session-status", "message",
     "send", "chat-form", "chat-status", "conversation", "models-status", "retry-models",
     "model-details", "model-details-container", "open-workspace", "stop",
-    "session-approval", "revoke-approval", "reasoning", "reasoning-container", "chat-progress"];
+    "session-approval", "revoke-approval", "reasoning", "reasoning-container",
+    "chat-progress", "chat-draft"];
   const elements = Object.fromEntries(ids.map(id => [id, new Element()]));
   const calls = [];
   const timers = new Map();
@@ -757,6 +758,42 @@ test("progress is shown while the answer runs and cleared when it ends", async (
   assert.equal(elements["chat-progress"].textContent, "");
   assert.equal(intervals.size, 0);
   assert.equal(calls.filter(call => call.url === progress).length, 4);
+});
+
+test("the answer appears while it is written and gives way to the finished one", async () => {
+  let answer;
+  const progress = "/v1/chat/progress?sessionId=session";
+  const writing = { running: true, phase: "model", tool: null, seconds: 4, count: 0, steps: [] };
+  const { elements, intervals } = await localChat({
+    "/v1/chat": [new Promise(resolve => { answer = resolve; })],
+    [progress]: [
+      { ...writing, thinking: true },
+      { ...writing, draft: "<b>Det finns" },
+      { ...writing, draft: "<b>Det finns två" },
+      { ...writing, draft: "<b>Det finns två roller" },
+    ],
+  });
+  const draft = elements["chat-draft"];
+  const pending = elements["chat-form"].emit("submit");
+  await settled();
+  const [poll] = intervals.values();
+  await poll();
+  assert.equal(elements["chat-progress"].textContent, "Steg 1: modellen tänker (4 s).");
+  assert.equal(draft.hidden, true);
+  await poll();
+  assert.equal(elements["chat-progress"].textContent, "Steg 1: skriver svaret (4 s).");
+  assert.deepEqual([draft.hidden, draft.textContent], [false, "<b>Det finns"]);
+  // A reader who has scrolled up stays there; at the end the draft is followed.
+  Object.assign(draft, { scrollHeight: 500, clientHeight: 100, scrollTop: 40 });
+  await poll();
+  assert.equal(draft.textContent, "<b>Det finns två");
+  assert.equal(draft.scrollTop, 40);
+  Object.assign(draft, { scrollTop: 400 });
+  await poll();
+  assert.equal(draft.scrollTop, 500);
+  answer({ reply: "Det finns två roller.", error: null });
+  await pending;
+  assert.deepEqual([draft.hidden, draft.textContent], [true, ""]);
 });
 
 test("a chat that has been left is not asked about its progress", async () => {

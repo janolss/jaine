@@ -4,7 +4,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::config::Config;
-use crate::provider::{LlmProvider, Message, ProviderError, ProviderErrorKind};
+use crate::provider::{LlmProvider, Message, ProviderError, ProviderErrorKind, Written};
 
 #[derive(Debug, thiserror::Error)]
 pub enum OllamaError {
@@ -204,22 +204,29 @@ impl LlmProvider for OllamaClient {
 
     async fn send(&self, messages: &[Message], tools: &Value) -> Result<Message, OllamaError> {
         let result = self.post_chat(&self.request(messages, tools)).await;
-        let reply = result.as_ref().ok();
-        // Ollama reports its durations in nanoseconds.
-        let ms = |nanos: &Value| nanos.as_u64().map(|nanos| nanos / 1_000_000);
-        tracing::debug!(
-            target: crate::timing::TARGET,
-            model = ?self.model,
-            thinking = ?self.thinking.as_deref().unwrap_or("model default"),
-            thought = reply.map(|r| r.message.thinking.as_ref().is_some_and(|t| !t.is_empty())),
-            load_ms = reply.and_then(|r| ms(&r.load_duration)),
-            prompt_tokens = reply.and_then(|r| r.prompt_eval_count.as_u64()),
-            prompt_ms = reply.and_then(|r| ms(&r.prompt_eval_duration)),
-            output_tokens = reply.and_then(|r| r.eval_count.as_u64()),
-            output_ms = reply.and_then(|r| ms(&r.eval_duration)),
-            ok = result.is_ok(),
-            "Ollama call"
-        );
+        self.log_call(&result, None);
+        result.map(|reply| reply.message)
+    }
+
+    async fn send_watched(
+        &self,
+        messages: &[Message],
+        tools: &Value,
+        watch: &(dyn Fn(Written<'_>) + Send + Sync),
+    ) -> Result<Message, OllamaError> {
+        let mut request = self.request(messages, tools);
+        request["stream"] = true.into();
+        let started = crate::timing::Timing::start();
+        let mut first_answer = None;
+        let result = self
+            .stream_chat(&request, |written| {
+                if matches!(written, Written::Answer(_)) {
+                    first_answer.get_or_insert_with(|| started.elapsed_ms());
+                }
+                watch(written);
+            })
+            .await;
+        self.log_call(&result, first_answer);
         result.map(|reply| reply.message)
     }
 }
@@ -227,7 +234,13 @@ impl LlmProvider for OllamaClient {
 #[derive(Deserialize)]
 struct ChatResponse {
     message: Message,
-    // Only logged, so an unexpected value must not reject the reply.
+    #[serde(flatten)]
+    usage: Usage,
+}
+
+/// Only logged, so an unexpected value must not reject the reply.
+#[derive(Default, Deserialize)]
+struct Usage {
     #[serde(default)]
     load_duration: Value,
     #[serde(default)]
@@ -238,6 +251,65 @@ struct ChatResponse {
     eval_count: Value,
     #[serde(default)]
     eval_duration: Value,
+}
+
+/// One line of a streamed reply.
+#[derive(Deserialize)]
+struct StreamPart {
+    message: Option<Message>,
+    #[serde(default)]
+    done: bool,
+    error: Option<Value>,
+    #[serde(flatten)]
+    usage: Usage,
+}
+
+/// The reply that the lines of a stream add up to.
+struct Streamed {
+    message: Message,
+}
+
+impl Streamed {
+    /// Adds one line, and returns the finished reply after the last one.
+    fn add(
+        &mut self,
+        line: &[u8],
+        watch: &mut impl FnMut(Written<'_>),
+    ) -> Result<Option<ChatResponse>, OllamaError> {
+        if line.iter().all(u8::is_ascii_whitespace) {
+            return Ok(None);
+        }
+        let invalid = |reason: &str| OllamaError::InvalidResponse(reason.into());
+        let part: StreamPart = serde_json::from_slice(line)
+            .map_err(|_| invalid("Ollama /api/chat returnerade en ogiltig rad"))?;
+        // The provider's text is not passed on.
+        if part.error.is_some() {
+            return Err(invalid("Ollama /api/chat avbröt svaret med ett fel"));
+        }
+        if let Some(message) = part.message {
+            self.message.tool_calls.extend(message.tool_calls);
+            if let Some(thinking) = message.thinking.filter(|t| !t.is_empty()) {
+                self.message
+                    .thinking
+                    .get_or_insert_default()
+                    .push_str(&thinking);
+                if self.message.content.trim().is_empty() {
+                    watch(Written::Thinking);
+                }
+            }
+            if !message.content.is_empty() {
+                self.message.content.push_str(&message.content);
+                // Blank lines alone do not begin an answer.
+                if !self.message.content.trim().is_empty() {
+                    watch(Written::Answer(&self.message.content));
+                }
+            }
+        }
+        Ok(part.done.then(|| ChatResponse {
+            message: std::mem::replace(&mut self.message, Message::new("assistant", "")),
+            usage: part.usage,
+        }))
+    }
 }
 
 impl OllamaClient {
@@ -251,7 +323,7 @@ impl OllamaClient {
             model = ?self.model,
             thinking = ?self.thinking.as_deref().unwrap_or("model default"),
             prompt_ms = result.as_ref().ok()
-                .and_then(|reply| reply.prompt_eval_duration.as_u64())
+                .and_then(|reply| reply.usage.prompt_eval_duration.as_u64())
                 .map(|nanos| nanos / 1_000_000),
             ok = result.is_ok(),
             "Ollama warm-up"
@@ -276,7 +348,63 @@ impl OllamaClient {
         request
     }
 
+    fn log_call(&self, result: &Result<ChatResponse, OllamaError>, first_answer_ms: Option<u128>) {
+        let reply = result.as_ref().ok();
+        let usage = reply.map(|reply| &reply.usage);
+        // Ollama reports its durations in nanoseconds.
+        let ms = |nanos: &Value| nanos.as_u64().map(|nanos| nanos / 1_000_000);
+        tracing::debug!(
+            target: crate::timing::TARGET,
+            model = ?self.model,
+            thinking = ?self.thinking.as_deref().unwrap_or("model default"),
+            thought = reply.map(|r| r.message.thinking.as_ref().is_some_and(|t| !t.is_empty())),
+            load_ms = usage.and_then(|u| ms(&u.load_duration)),
+            prompt_tokens = usage.and_then(|u| u.prompt_eval_count.as_u64()),
+            prompt_ms = usage.and_then(|u| ms(&u.prompt_eval_duration)),
+            output_tokens = usage.and_then(|u| u.eval_count.as_u64()),
+            output_ms = usage.and_then(|u| ms(&u.eval_duration)),
+            first_answer_ms = first_answer_ms.map(|ms| ms as u64),
+            ok = result.is_ok(),
+            "Ollama call"
+        );
+    }
+
+    /// Reads a streamed reply line by line, reporting it as it grows.
+    async fn stream_chat(
+        &self,
+        request: &Value,
+        mut watch: impl FnMut(Written<'_>),
+    ) -> Result<ChatResponse, OllamaError> {
+        let mut response = self.open_chat(request).await?;
+        let mut reply = Streamed {
+            message: Message::new("assistant", ""),
+        };
+        let mut pending = Vec::new();
+        while let Some(chunk) = response.chunk().await? {
+            // Only the new bytes can hold a line's end.
+            let mut searched = pending.len();
+            pending.extend_from_slice(&chunk);
+            while let Some(end) = pending[searched..].iter().position(|&b| b == b'\n') {
+                let line: Vec<u8> = pending.drain(..=searched + end).collect();
+                searched = 0;
+                if let Some(finished) = reply.add(&line, &mut watch)? {
+                    return Ok(finished);
+                }
+            }
+        }
+        match reply.add(&pending, &mut watch)? {
+            Some(finished) => Ok(finished),
+            None => Err(OllamaError::InvalidResponse(
+                "Ollama /api/chat avslutade svaret i förtid".into(),
+            )),
+        }
+    }
+
     async fn post_chat(&self, request: &Value) -> Result<ChatResponse, OllamaError> {
+        Ok(self.open_chat(request).await?.json().await?)
+    }
+
+    async fn open_chat(&self, request: &Value) -> Result<reqwest::Response, OllamaError> {
         let response = self
             .client
             .post(format!("{}/api/chat", self.base_url))
@@ -290,6 +418,6 @@ impl OllamaClient {
                 status: status.as_u16(),
             });
         }
-        Ok(response.json().await?)
+        Ok(response)
     }
 }

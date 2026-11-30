@@ -12,6 +12,15 @@ import verify_distribution
 
 
 class VerifyDistributionTests(unittest.TestCase):
+    def test_a_process_group_is_gone_only_when_it_is_not_found(self):
+        for answer, alive in (
+            (None, True),
+            (PermissionError(1, "Operation not permitted"), True),
+            (ProcessLookupError(3, "No such process"), False),
+        ):
+            with mock.patch.object(verify_distribution.os, "killpg", side_effect=answer):
+                self.assertIs(verify_distribution.process_group_alive(1), alive)
+
     def test_web_requires_exact_packaged_assets(self):
         source = Path(verify_distribution.__file__).resolve().parent.parent / "web"
 

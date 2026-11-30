@@ -217,8 +217,9 @@ pub(crate) struct CallStep {
 /// The most recent calls a progress report lists.
 const REPORTED_STEPS: usize = 20;
 
-/// How far a running turn has come. Tool names only: arguments and results can
-/// hold model content.
+/// How far a running turn has come. Of the calls only the names are given, since
+/// arguments and results can hold model content. `draft` is model content, already
+/// checked for known keys: it is for the user and must not be logged.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct Progress {
     pub phase: Option<Phase>,
@@ -229,11 +230,23 @@ pub(crate) struct Progress {
     pub count: usize,
     /// The latest of them, oldest first.
     pub steps: Vec<CallStep>,
+    /// Whether the model is reasoning and has not begun an answer.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub thinking: bool,
+    /// The answer the model is writing, as far as it has come.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub draft: String,
 }
+
+/// The most of an unfinished answer's end that a progress report carries, in bytes.
+const REPORTED_DRAFT: usize = 20_000;
 
 #[derive(Debug, Default)]
 struct History {
     activity: Option<(Phase, Option<String>, Instant)>,
+    /// Both belong to the model request in progress.
+    thinking: bool,
+    draft: String,
     steps: Vec<CallStep>,
     records: Vec<Record>,
     denied: Vec<(String, Value)>,
@@ -243,6 +256,13 @@ struct History {
     not_executed: Vec<Uuid>,
     /// Set once the turn runs code that acts on a stop request.
     stoppable: bool,
+}
+
+impl History {
+    fn forget_draft(&mut self) {
+        self.thinking = false;
+        self.draft.clear();
+    }
 }
 
 /// The decisions made during one turn, and what it is doing.
@@ -260,10 +280,13 @@ impl DecisionLog {
     fn begin(&self, phase: Phase, tool: Option<&str>) {
         let mut history = self.0.lock().expect("approval log poisoned");
         history.activity = Some((phase, tool.map(str::to_owned), Instant::now()));
+        history.forget_draft();
     }
 
     fn idle(&self) {
-        self.0.lock().expect("approval log poisoned").activity = None;
+        let mut history = self.0.lock().expect("approval log poisoned");
+        history.activity = None;
+        history.forget_draft();
     }
 
     pub fn records(&self) -> Vec<Record> {
@@ -323,6 +346,28 @@ impl Approver {
         self.log.begin(Phase::Model, None);
     }
 
+    /// Reports that the model is reasoning before it answers.
+    pub(crate) fn model_thinking(&self) {
+        self.log.0.lock().expect("approval log poisoned").thinking = true;
+    }
+
+    /// Reports the answer the model has written so far. The caller leaves out
+    /// whatever must not be shown.
+    pub(crate) fn drafting(&self, answer: &str) {
+        let mut start = answer.len().saturating_sub(REPORTED_DRAFT);
+        while !answer.is_char_boundary(start) {
+            start += 1;
+        }
+        let mut history = self.log.0.lock().expect("approval log poisoned");
+        history.thinking = false;
+        history.draft.clear();
+        // A long answer is followed at its newest words.
+        if start > 0 {
+            history.draft.push('…');
+        }
+        history.draft.push_str(&answer[start..]);
+    }
+
     /// Reports that a tool call is on its way.
     pub(crate) fn running_tool(&self, tool: &str) {
         self.log.begin(Phase::Tool, Some(tool));
@@ -336,6 +381,7 @@ impl Approver {
             failed: !succeeded,
         });
         history.activity = None;
+        history.forget_draft();
     }
 
     /// Runs a turn whose code reports through [`waiting_for_model`] and
@@ -773,6 +819,8 @@ impl<T: Send + 'static> Suspended<T> {
             seconds: activity.map_or(0, |(_, _, since)| since.elapsed().as_secs()),
             count: history.steps.len(),
             steps: history.steps[history.steps.len().saturating_sub(REPORTED_STEPS)..].to_vec(),
+            thinking: history.thinking,
+            draft: history.draft.clone(),
         })
     }
 
@@ -973,6 +1021,45 @@ mod tests {
         release.send(()).await.unwrap();
         done(suspended.advance(resumed).await);
         assert_eq!(suspended.progress("session"), None);
+    }
+
+    #[tokio::test]
+    async fn an_unfinished_answer_belongs_to_its_model_request() {
+        let suspended = Suspended::<()>::default();
+        let (release, released) = oneshot::channel::<()>();
+        let (report, reported) = oneshot::channel::<Approver>();
+        let _turn = suspended.start(
+            "session".into(),
+            LONG,
+            Journal::discard(),
+            move |approver| async move {
+                report.send(approver).unwrap();
+                released.await.unwrap();
+            },
+        );
+        let approver = reported.await.unwrap();
+        let now = || {
+            let progress = suspended.progress("session").unwrap();
+            (progress.thinking, progress.draft)
+        };
+        approver.asking_model();
+        approver.model_thinking();
+        assert_eq!(now(), (true, String::new()));
+        approver.drafting("Ett svar");
+        assert_eq!(now(), (false, "Ett svar".to_string()));
+        // A call or a new request leaves it behind.
+        approver.running_tool("find_models");
+        assert_eq!(now(), (false, String::new()));
+        approver.drafting("Mer");
+        approver.tool_done("find_models", true);
+        assert_eq!(now(), (false, String::new()));
+        approver.model_thinking();
+        approver.asking_model();
+        assert_eq!(now(), (false, String::new()));
+        // Of a very long answer the end is reported, cut between characters.
+        approver.drafting(&format!("{}x", "å".repeat(REPORTED_DRAFT)));
+        assert_eq!(now().1, format!("…{}x", "å".repeat(REPORTED_DRAFT / 2 - 1)));
+        release.send(()).unwrap();
     }
 
     #[tokio::test]

@@ -8,6 +8,7 @@
   const send = document.getElementById("send");
   const stopChat = document.getElementById("stop-chat");
   const chatProgress = document.getElementById("chat-progress");
+  const chatDraft = document.getElementById("chat-draft");
   const sessionApproval = document.getElementById("session-approval");
   const revokeApproval = document.getElementById("revoke-approval");
   const conversation = document.getElementById("conversation");
@@ -225,6 +226,7 @@
     reviewStatus.textContent = "";
     reviewResult.textContent = "";
     chatProgress.textContent = "";
+    showDraft("");
     if (creation && !creation.uncertain) creation = null;
     projectName.value = "";
     creationStatus.textContent = creation
@@ -326,7 +328,9 @@
     if (progress.running !== true || !Array.isArray(steps) || steps.length > 200 ||
         !steps.every(step => step && name(step.tool)) || !Number.isSafeInteger(count) ||
         count < steps.length || !Number.isSafeInteger(seconds)) return "";
-    const doing = progress.phase === "model" ? "väntar på modellen"
+    const model = draftOf(progress) ? "skriver svaret"
+      : progress.thinking === true ? "modellen tänker" : "väntar på modellen";
+    const doing = progress.phase === "model" ? model
       : progress.phase === "tool" && name(progress.tool) ? `kör ${progress.tool}` : "";
     const calls = steps.map(step => step.failed === true
       ? `${step.tool} (misslyckades)` : step.tool);
@@ -340,6 +344,23 @@
     ].filter(Boolean).join(" ");
   }
 
+  // The answer the model is writing, if the report holds a usable one.
+  function draftOf(progress) {
+    return progress.running === true && progress.phase === "model" &&
+      typeof progress.draft === "string" && progress.draft.length <= 40000 ? progress.draft : "";
+  }
+
+  // It is replaced by the finished answer.
+  function showDraft(text) {
+    if (chatDraft.textContent === text && chatDraft.hidden === (text === "")) return;
+    // Follows the newest words of a long answer, unless the reader has scrolled up.
+    const following =
+      !(chatDraft.scrollHeight - chatDraft.clientHeight - chatDraft.scrollTop > 24);
+    chatDraft.textContent = text;
+    chatDraft.hidden = text === "";
+    if (following) chatDraft.scrollTop = chatDraft.scrollHeight;
+  }
+
   // Shows how far the running answer has come. Returns a function that ends it.
   function watchProgress(chat, current) {
     let busy = false;
@@ -351,16 +372,23 @@
         const response = await api(`/v1/chat/progress?sessionId=${encodeURIComponent(chat.session)}`,
           { headers: chat.authorization });
         if (!response.ok) return;
-        const progress = await readJson(response, 16 * 1024);
-        if (!ended && current === generation) chatProgress.textContent = progressText(progress);
+        // Room for the draft, with its characters escaped.
+        const progress = await readJson(response, 256 * 1024);
+        if (!ended && current === generation) {
+          chatProgress.textContent = progressText(progress);
+          showDraft(draftOf(progress));
+        }
       } catch {
         // The answer itself reports failures.
       } finally { busy = false; }
-    }, 1000);
+      // Often enough for the answer to appear as it is written.
+    }, 400);
     return () => {
       ended = true;
       clearInterval(timer);
-      if (current === generation) chatProgress.textContent = "";
+      if (current !== generation) return;
+      chatProgress.textContent = "";
+      showDraft("");
     };
   }
 

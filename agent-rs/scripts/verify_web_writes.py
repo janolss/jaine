@@ -110,7 +110,7 @@ class Handler(BaseHTTPRequestHandler):
                 {"function": {"name": name, "arguments": arguments}}]}
         else:
             message = {"role": "assistant", "content": "Klart"}
-        self.reply({"message": message})
+        self.reply({"message": message, "done": True})
 
     def log_message(self, format, *args):
         pass
