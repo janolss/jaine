@@ -1211,7 +1211,10 @@ spärrlistor eller 2c8:s behörigheter. Ett sammansatt verktyg, till exempel
 `apply_model_proposal`, kan göra flera ändringar efter en bekräftelse.
 
 Copilot ombeds göra högst ett verktygsanrop per svar, eftersom flera anrop i
-samma svar har gett ogiltig JSON. Verktygsläget för Copilot får därför dubbelt så
+samma svar har gett ogiltig JSON. Anropen begärs som
+`{"name":…,"arguments":{…}}`, ett nästlingsled mindre än JAIne:s interna form,
+och dialog och verktygskatalog visas för Copilot på samma sätt; den nästlade
+formen godtas fortfarande. Verktygsläget för Copilot får därför dubbelt så
 många rundor som `MAX_TOOL_ROUNDS` anger; i webbläget 24, mot 12 för Ollama.
 
 I testläget kan ett Copilot-svar som inte följer verktygsformatet rättas en

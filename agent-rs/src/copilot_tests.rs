@@ -1899,6 +1899,7 @@ async fn tool_loop_accepts_or_corrects_a_reply_before_failing() {
     // A code fence and a null content are accepted at once; prose and a blank
     // reply are corrected once.
     for (query, correction) in [
+        ("synthetic flat plan", None),
         ("synthetic fenced plan", None),
         (
             "synthetic repaired plan",
@@ -2133,5 +2134,75 @@ fn escapes_are_decoded_wherever_they_could_spell_a_protected_value() {
         (r"\u00ö \ud800", r"\u00ö \ud800"),
     ] {
         assert_eq!(unescaped(text).as_deref(), Some(decoded));
+    }
+}
+
+#[tokio::test]
+async fn the_tool_loop_prompt_shows_calls_and_tools_in_the_reply_format() {
+    use crate::provider::{LlmProvider, Message, ToolCall, ToolFunction};
+    let copilot = fixture();
+    let config = api_state(copilot.clone()).config.clone();
+    let planner = ToolLoopPlanner::new(copilot.clone(), &config).unwrap();
+    let mut earlier = Message::new("assistant", "");
+    earlier.tool_calls.push(ToolCall {
+        kind: Some("function".into()),
+        function: ToolFunction {
+            name: "list_repositories".into(),
+            arguments: serde_json::json!({"maxResults": "5"}),
+        },
+    });
+    planner
+        .send(
+            &[Message::new("user", "synthetic flat plan"), earlier],
+            &tool_catalog(),
+        )
+        .await
+        .unwrap();
+    let receipt: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(copilot.state.join("receipt.json")).unwrap())
+            .unwrap();
+    let prompt = receipt
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|request| request["method"] == "session.sendAndWait")
+        .unwrap()["params"]["prompt"]
+        .as_str()
+        .unwrap();
+    let (instructions, data) = prompt.split_once("\nJSON-data: ").unwrap();
+    assert!(instructions.contains(r#""tool_calls":[{"name":"verktygsnamn","arguments":{}}]"#));
+    let data: serde_json::Value = serde_json::from_str(data).unwrap();
+    assert_eq!(
+        data["messages"][1]["tool_calls"],
+        serde_json::json!([{"name": "list_repositories", "arguments": {"maxResults": "5"}}])
+    );
+    assert_eq!(
+        data["tools"],
+        serde_json::json!([{"name": "list_repositories"}])
+    );
+    std::fs::remove_dir_all(copilot.state).unwrap();
+}
+
+#[test]
+fn flat_and_nested_tool_calls_are_both_read() {
+    let flat = serde_json::json!({"name": "list_repositories", "arguments": {}});
+    for call in [
+        flat.clone(),
+        serde_json::json!({"type": "function", "function": flat}),
+    ] {
+        let reply = serde_json::json!({"role": "assistant", "tool_calls": [call]});
+        let message = tool_loop_message(reply, &tool_catalog()).unwrap();
+        assert_eq!(message.tool_calls[0].function.name, "list_repositories");
+    }
+    for call in [
+        serde_json::json!({"name": "list_repositories"}),
+        serde_json::json!({"name": "list_repositories", "arguments": {}, "recipient": "x"}),
+        serde_json::json!({"recipient": flat}),
+    ] {
+        let reply = serde_json::json!({"role": "assistant", "tool_calls": [call]});
+        assert_eq!(
+            tool_loop_message(reply, &tool_catalog()).unwrap_err(),
+            ReplyDefect::WrongShape
+        );
     }
 }

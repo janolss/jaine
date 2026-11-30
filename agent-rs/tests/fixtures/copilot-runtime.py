@@ -113,6 +113,9 @@ while True:
                 content = 'Here: {"content":"synthetic-\\u0074oken"}'
             elif query == "synthetic duplicate secret":
                 content = '{"role":"assistant","content":"synthetic-\\u0074oken","content":"ok","tool_calls":[]}'
+            elif query == "synthetic flat plan":
+                content = json.dumps({"role": "assistant", "content": "",
+                    "tool_calls": [{"name": "list_repositories", "arguments": {}}]})
             elif query == "synthetic blank plan" and "Ditt förra svar kunde inte användas" not in params["prompt"]:
                 content = " "
             elif query == "synthetic write":
