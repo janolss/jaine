@@ -880,7 +880,9 @@ instruktionerna och verktygskatalogen som bara genererar en token. Det andra få
 Ollama att spara sitt arbete just där frågorna börjar. Med `gemma4:12b-mlx` tog
 det cirka 40 sekunder, varefter prompten för en fråga lästes in på under en
 sekund. En fråga med samma modell och nivå som ställs under tiden väntar ut det
-pågående anropet, och det andra hoppas då över. En fråga till en annan lokal
+pågående anropet, och det andra hoppas då över. Ställs den strax efter
+förvärmningens start kan svaret dröja några sekunder längre än utan den, medan
+nästa fråga går fortare. En fråga till en annan lokal
 modell, med annan nivå eller med en vald projektkälla avbryter förvärmningen.
 En förvärmning som begärs medan en lokal modell svarar startar när svaret är
 klart. Copilot och det källgrundade läget förvärms inte. Efter att Ollama laddat
