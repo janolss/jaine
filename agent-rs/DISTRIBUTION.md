@@ -53,8 +53,9 @@ då i chatten med sina argument och utförs först när du godkänner det. **God
 gäller det visade anropet. **Godkänn alla ändringar i sessionen** gör att vanliga
 ändringar därefter körs utan fråga, tills du väljer **Fråga om varje ändring
 igen**, lämnar sessionen eller startar om JAIne. Borttagningar, upplåsningar,
-byte av symbol eller flytt av objekt på ritytan, godkännande av utkast, egna
-relationsskript och nya repon frågar JAIne alltid om. Utan svar inom tio
+byte av symbol eller flytt av objekt på ritytan, simbaneinställningar,
+modellversioner, godkännande av utkast, egna relationsskript och nya repon frågar
+JAIne alltid om. Utan svar inom tio
 minuter nekas ett anrop. Använd ändå en testmiljö: ett godkänt anrop kan
 inte ångras i JAIne, och vissa verktyg gör flera ändringar i ett anrop. Besluten
 sparas i `~/Library/Application Support/JAIne/Data/approvals.jsonl`, se

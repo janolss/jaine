@@ -224,7 +224,8 @@ function askApproval(approval) {
       ` Utan svar inom ${Math.round(approval.expiresInSeconds / 60)} minuter nekas det.` +
       (approval.sessionApprovable === true
         ? " Godkänner du alla i sessionen frågar JAIne inte om fler vanliga ändringar här. " +
-          "Anrop som kan ta bort något, låsa upp, köra relationsskript eller nå andra repon " +
+          "Anrop som kan ta bort eller ersätta något, låsa upp, ändra modellversioner, " +
+          "köra relationsskript eller nå andra repon " +
           "frågar JAIne alltid om."
         : "");
     const details = document.createElement("pre");

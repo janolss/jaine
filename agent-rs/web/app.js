@@ -329,7 +329,8 @@
         ` Utan svar inom ${Math.round(approval.expiresInSeconds / 60)} minuter nekas det.` +
         (approval.sessionApprovable === true
           ? " Godkänner du alla i sessionen frågar JAIne inte om fler vanliga ändringar här. " +
-            "Anrop som kan ta bort något, låsa upp, köra relationsskript eller nå andra repon " +
+            "Anrop som kan ta bort eller ersätta något, låsa upp, ändra modellversioner, " +
+            "köra relationsskript eller nå andra repon " +
             "frågar JAIne alltid om."
           : "");
       const details = document.createElement("pre");
@@ -2075,6 +2076,7 @@
     let automatic = Boolean(approvalGrant);
     // A rejected request never started.
     let rejected = false;
+    let failure = null;
     const grant = { session: currentSession, authorization };
     // Follows what the agent reports, as long as the session is still shown.
     const follow = body => {
@@ -2135,6 +2137,11 @@
         }
       }
       rejected = [400, 401, 409].includes(response.status);
+      // A failed turn still reports what was approved during it.
+      if (response.status === 503) {
+        failure = await readJson(response, 16 * 1024).catch(() => null);
+        follow(failure);
+      }
       if (current !== generation || (useSource && (sourceSelectionAtStart !== sourceSelection ||
           sourceProject !== projectBinding || selectedSource !== sources.value))) return;
       if (response.status === 401) {
@@ -2169,7 +2176,8 @@
           runtime_cleanup: "Copilot-runtime kunde inte städas säkert. Avbryt användningen och kontrollera runtime-miljön.",
           internal: "Copilot 2c8 avbröts oväntat. Utfallet är okänt; kontrollera sessionshistoriken.",
         };
-        const body = await readJson(response, 16 * 1024);
+        const body = failure;
+        if (!body) throw new Error("unreadable failure");
         if (current !== generation) return;
         status.textContent = (Object.hasOwn(messages, body.errorCode)
           ? messages[body.errorCode]
@@ -2207,11 +2215,17 @@
     } finally {
       // The session was left while an approval for it was still being delivered.
       if (current !== generation && automatic) endApproval(grant).catch(() => {});
+      const reported = Array.isArray(failure?.approvals) ? failure.approvals
+        .filter(item => item?.decision === "approved" && /^[a-zA-Z0-9_.-]{1,128}$/.test(item.tool))
+        .map(item => item.tool) : [];
+      const ran = [...new Set([...approved, ...reported])];
+      // Without a report from the agent, automatic approvals may have run unseen.
       // A turn with a selected source runs no tools.
-      const unseen = automatic && !rejected && !useSource;
-      if (current === generation && !completed && (approved.length || unseen)) {
+      const unseen = automatic && !rejected && !useSource &&
+        typeof failure?.sessionApproval !== "boolean";
+      if (current === generation && !completed && (ran.length || unseen)) {
         addTurn("Kontrollera i 2c8", [
-          approved.length ? `Svaret misslyckades, men godkända anrop kan redan ha utförts: ${approved.join(", ")}.` : "",
+          ran.length ? `Svaret misslyckades, men godkända anrop kan redan ha utförts: ${ran.join(", ")}.` : "",
           unseen ? "Ändringar som godkänts för sessionen kan också ha utförts." : "",
         ].filter(Boolean).join(" "));
       }

@@ -522,7 +522,7 @@ test("a change can be approved for the whole session and revoked again", async (
   const [, summary, , approve, all, deny] = cards(elements)[0].children;
   assert.deepEqual([approve.textContent, all.textContent, deny.textContent],
     ["Godkänn", "Godkänn alla ändringar i sessionen", "Neka"]);
-  assert.match(summary.textContent, /ta bort något.*\n?.*alltid/);
+  assert.match(summary.textContent, /ta bort eller ersätta något.*alltid/);
   all.emit("click");
   await pending;
   const answer = calls.find(call => call.url === `/v1/approvals/${id}`);

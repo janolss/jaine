@@ -114,21 +114,32 @@ impl Grants {
         })
     }
 
-    fn allow(&self, session_id: &str, repository_id: &str, offered_at: u64) {
+    /// Installs an offered grant and says whether it did.
+    fn allow(&self, session_id: &str, repository_id: &str, offered_at: u64) -> bool {
         self.with(session_id, |grant| {
-            if grant.revocations == offered_at {
+            grant.offered = false;
+            let kept = grant.revocations == offered_at;
+            if kept {
                 grant.repository = Some(repository_id.to_string());
             }
-            grant.offered = false;
-        });
+            kept
+        })
     }
 
-    fn covers(&self, session_id: &str, repository_id: &str) -> bool {
+    /// Drops an offer that will not be installed.
+    fn withdraw(&self, session_id: &str) {
+        self.with(session_id, |grant| grant.offered = false);
+    }
+
+    /// The grant covering the repository, as the number of revocations before it.
+    /// A later call with another number means it has been revoked in between.
+    fn covers(&self, session_id: &str, repository_id: &str) -> Option<u64> {
         self.0
             .lock()
             .expect("approval grants poisoned")
             .get(session_id)
-            .is_some_and(|grant| grant.repository.as_deref() == Some(repository_id))
+            .filter(|grant| grant.repository.as_deref() == Some(repository_id))
+            .map(|grant| grant.revocations)
     }
 
     pub fn is_active(&self, session_id: &str) -> bool {
@@ -324,16 +335,15 @@ impl Approver {
                 None
             }
         };
-        let in_advance = settled.is_none()
-            && tools::is_session_approvable_tool(tool)
-            && self.grants.covers(&self.session_id, repository_id)
-            && !self.is_stopped()
-            && self.commit_without_asking();
+        let covered = (settled.is_none() && tools::is_session_approvable_tool(tool))
+            .then(|| self.grants.covers(&self.session_id, repository_id))
+            .flatten()
+            .filter(|_| !self.is_stopped() && self.commit_without_asking());
         let mut offered_at = None;
         // `session` tells how the approval relates to the rest of the chat.
         let (decision, asked, session) = match settled {
             Some(decision) => (decision, false, None),
-            None if in_advance => (Decision::Approved, false, Some("used")),
+            None if covered.is_some() => (Decision::Approved, false, Some("used")),
             None => {
                 let (decision, grant) = self.wait_for_answer(id, tool, arguments.clone()).await;
                 offered_at = grant;
@@ -374,19 +384,51 @@ impl Approver {
                 }
             }
         };
+        let client_gone = self.presence.lock().expect("turn presence poisoned").gone;
         // Only a recorded approval covers later calls, and only if the turn was
         // neither stopped nor left, nor the grant revoked, while it was written.
-        if let Some(offered_at) = offered_at
-            && decision == Decision::Approved
-            && !self.is_stopped()
-            && !self.presence.lock().expect("turn presence poisoned").gone
-        {
-            self.grants
-                .allow(&self.session_id, repository_id, offered_at);
+        if let Some(offered_at) = offered_at {
+            let installed = decision == Decision::Approved
+                && !self.is_stopped()
+                && !client_gone
+                && self
+                    .grants
+                    .allow(&self.session_id, repository_id, offered_at);
+            if !installed {
+                self.grants.withdraw(&self.session_id);
+                // The decision says "granted", so say that nothing came of it.
+                let entry = Map::from_iter([
+                    ("event".to_string(), json!("sessionApprovalCancelled")),
+                    ("approvalId".to_string(), json!(id.to_string())),
+                    ("sessionId".to_string(), json!(self.session_id)),
+                ]);
+                if let Err(error) = self.journal.append(entry).await {
+                    tracing::warn!(approval = %id, error, "could not record a cancelled approval");
+                }
+            }
+        } else if asked {
+            // A stop can end the wait after an answer has already offered a grant.
+            self.grants.withdraw(&self.session_id);
         }
+        // An approval used without asking must still hold once it is written down.
+        let revoked = covered.is_some()
+            && decision == Decision::Approved
+            && (client_gone || self.grants.covers(&self.session_id, repository_id) != covered);
+        let decision = if revoked {
+            self.record_outcome(id, Outcome::NotExecuted).await;
+            if client_gone {
+                Decision::Unavailable
+            } else {
+                Decision::Denied
+            }
+        } else {
+            decision
+        };
         let mut history = self.log.0.lock().expect("approval log poisoned");
         history.journal_failed |= written.is_err();
         match decision {
+            // After a revocation the user may be asked about the same call.
+            Decision::Denied if revoked => {}
             Decision::Denied => history.denied.push((tool.to_string(), arguments)),
             Decision::TimedOut => history.timed_out = true,
             Decision::Approved | Decision::Unavailable | Decision::NotRecorded => {}
@@ -685,7 +727,9 @@ impl<T: Send + 'static> Suspended<T> {
             Answer::Session => Delivered::Session(self.grants.offer(session_id)),
         };
         // Fails only when the turn has stopped waiting.
-        if answer.send(delivered).is_ok() && reply != Answer::Deny {
+        if answer.send(delivered).is_err() {
+            self.grants.withdraw(session_id);
+        } else if reply != Answer::Deny {
             turn.presence
                 .lock()
                 .expect("turn presence poisoned")
@@ -1082,7 +1126,44 @@ mod tests {
             }
             done(suspended.advance(resumed).await);
             assert!(!suspended.grants().is_active("session"), "stop: {stop}");
+            // Nothing is left to revoke.
+            assert!(!suspended.grants().revoke("session"), "stop: {stop}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_change_is_not_made_when_revoked_while_its_approval_is_recorded() {
+        let directory = std::env::current_dir()
+            .unwrap()
+            .join(format!("grant-fixture-{}", Uuid::new_v4()));
+        let data = directory.join("Data");
+        std::fs::create_dir(&directory).unwrap();
+        let journal = Journal::in_directory(Some(data.clone()));
+        // Creates the file, which is then locked to hold the next write back.
+        journal.append(Map::new()).await.unwrap();
+        let file = std::fs::File::open(data.join("approvals.jsonl")).unwrap();
+        file.lock().unwrap();
+        let suspended = Suspended::default();
+        grant(suspended.grants());
+        let call = ("repository", "update_titles", json!({}));
+        let turn = chat_turn(&suspended, journal, vec![call.clone(), call]);
+        let advancing = {
+            let suspended = suspended.clone();
+            tokio::spawn(async move { suspended.advance(turn).await })
+        };
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(suspended.grants().revoke("session"));
+        file.unlock().unwrap();
+        // The same call is asked about instead of being refused for good.
+        let question = asked(advancing.await.unwrap());
+        let resumed = suspended.answer(question.id, "session", true).unwrap();
+        assert_eq!(
+            done(suspended.advance(resumed).await),
+            [Decision::Denied, Decision::Approved]
+        );
+        let written = std::fs::read_to_string(data.join("approvals.jsonl")).unwrap();
+        assert!(written.contains(r#""outcome":"notExecuted""#));
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[tokio::test]

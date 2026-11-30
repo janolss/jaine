@@ -1180,6 +1180,8 @@ turer; även `lock_write_repository` hör dit. Alltid var för sig frågas
 borttagningar och upplåsningar, `retarget_vertex_symbol` och
 `move_canvas_vertices` (de kan ta bort och återskapa objekt på ritytan),
 `accept_draft_model` (arkiverar utkastet och skriver till ett annat repository),
+`update_swimlane_settings` (ersätter inställningarna), `create_model_version` och
+`update_model_version` (kan sätta valfri arbetsflödesstatus),
 `execute_relation`, `create_repository` och verktyg som JAIne inte känner till. Ett anrop som
 nekats tidigare i turen förblir nekat. Webben visar när detta är påslaget och
 har knappen *Fråga om varje ändring igen*
@@ -1190,7 +1192,11 @@ agentens minne och upphör vid omstart, när sessionen lämnas i webben eller n�
 det återkallas. Går klienten ifrån en pågående tur startar inga fler ändringar.
 Journalen anger `sessionApproval: "granted"` för beslutet som slog på läget och
 `"used"` för varje anrop som sedan körs utan fråga (`asked: false`), och
-återkallelsen sparas som händelsen `sessionApprovalRevoked`.
+återkallelsen sparas som händelsen `sessionApprovalRevoked`. Stoppas eller
+lämnas turen, eller återkallas läget, innan det hunnit slås på sparas
+`sessionApprovalCancelled`. Återkallas det medan ett anrop utan fråga skrivs till
+journalen utförs anropet inte (`outcome: notExecuted`), och det kan frågas om på
+nytt.
 
 Godkännandet skrivs till disk **före** anropet. Kan det inte sparas blir beslutet
 `notRecorded`, anropet utförs inte och turens följande ändringar nekas utan ny
@@ -1206,7 +1212,7 @@ spärrlistor eller 2c8:s behörigheter. Ett sammansatt verktyg, till exempel
 
 Copilot ombeds göra högst ett verktygsanrop per svar, eftersom flera anrop i
 samma svar har gett ogiltig JSON. Verktygsläget för Copilot får därför dubbelt så
-många rundor som `MAX_TOOL_ROUNDS` anger; webbläget tillåter 24.
+många rundor som `MAX_TOOL_ROUNDS` anger; i webbläget 24, mot 12 för Ollama.
 
 I testläget kan ett Copilot-svar som inte följer verktygsformatet rättas en
 gång: agenten ber om ett nytt svar innan något verktyg i det svaret har körts.
