@@ -946,7 +946,7 @@ impl ReplyDefect {
             Self::TooLarge => "svaret var för stort",
             Self::NotJson => "svaret var inte ett enda JSON-objekt",
             Self::NotObject => "svaret var inte ett JSON-objekt",
-            Self::UnknownField => "svaret hade ett okänt fält men inget tool_calls",
+            Self::UnknownField => "svaret hade ett okänt fält men inga anrop i tool_calls",
             Self::BadField => "role, content eller tool_calls saknades eller hade fel typ",
             Self::BadCall => "ett anrop i tool_calls saknade name eller arguments",
             Self::WrongRole => "role var inte \"assistant\"",
@@ -1025,11 +1025,16 @@ fn tool_loop_message(
     tools: &serde_json::Value,
 ) -> Result<crate::provider::Message, ReplyDefect> {
     let fields = value.as_object().ok_or(ReplyDefect::NotObject)?;
-    // A misspelled tool_calls must not turn into a final answer claiming a change.
-    if !fields.contains_key("tool_calls")
+    // A misspelled tool_calls must not turn into a final answer claiming a change,
+    // so unknown fields are only ignored next to actual calls.
+    let calls_something = fields
+        .get("tool_calls")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|calls| !calls.is_empty());
+    if !calls_something
         && fields
             .keys()
-            .any(|name| name != "role" && name != "content")
+            .any(|name| !["role", "content", "tool_calls"].contains(&name.as_str()))
     {
         return Err(ReplyDefect::UnknownField);
     }

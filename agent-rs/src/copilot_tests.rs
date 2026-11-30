@@ -2004,6 +2004,16 @@ fn tool_loop_replies_are_read_strictly_apart_from_harmless_variations() {
             ReplyDefect::UnknownField,
         ),
         (
+            serde_json::json!({"role": "assistant", "content": "x", "tool_calls": null,
+                "tool_call": call}),
+            ReplyDefect::UnknownField,
+        ),
+        (
+            serde_json::json!({"role": "assistant", "content": "x", "tool_calls": [],
+                "tool_call": call}),
+            ReplyDefect::UnknownField,
+        ),
+        (
             serde_json::json!({"role": "assistant", "content": 1}),
             ReplyDefect::BadField,
         ),
