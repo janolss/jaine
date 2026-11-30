@@ -6,6 +6,7 @@
   const message = document.getElementById("message");
   const form = document.getElementById("chat-form");
   const send = document.getElementById("send");
+  const stopChat = document.getElementById("stop-chat");
   const conversation = document.getElementById("conversation");
   const status = document.getElementById("status");
   const stopModelm8 = document.getElementById("stop-modelm8");
@@ -121,6 +122,7 @@
   let reviewController = null;
   let reviewSelection = 0;
   let openDecision = null;
+  let activeChat = null;
 
   function legacyTextOnly() {
     return copilot && copilotProvider === "copilot-chat-only";
@@ -131,6 +133,7 @@
     startModelm8Key.disabled = Boolean(pending) || !token.value;
     modelm8Key.disabled = Boolean(pending);
     send.disabled = Boolean(pending) || (copilotPatSession && sessionPat === null);
+    stopChat.disabled = !activeChat;
     loadCopilotStatus.disabled = Boolean(pending) || !token.value;
     newCopilot.disabled = Boolean(pending);
     clearCopilot.disabled = Boolean(pending) || !copilot || !sessionReady;
@@ -198,7 +201,9 @@
   function reset() {
     suspendArtifactDraft();
     generation += 1;
-    // Leaving a session denies the change it was asking about.
+    // Leaving a session stops its answer and denies the change it was asking about.
+    if (activeChat) stopTurn(activeChat).catch(() => {});
+    activeChat = null;
     if (openDecision) openDecision(false);
     if (pending) pending.abort();
     pending = null;
@@ -348,6 +353,15 @@
       mode: "same-origin",
       redirect: "error",
       referrerPolicy: "no-referrer",
+    });
+  }
+
+  // Asks the agent to end a running answer. A call already sent to 2c8 is not
+  // interrupted. The chat's own token is used, since leaving clears the field.
+  function stopTurn(chat) {
+    return api("/v1/chat/stop", {
+      method: "POST", headers: chat.authorization,
+      body: JSON.stringify({ sessionId: chat.session }), keepalive: true,
     });
   }
 
@@ -2011,6 +2025,10 @@
     const authorization = { "Authorization": `Bearer ${token.value}` };
     const approved = [];
     let completed = false;
+    // The legacy text chat cannot be stopped.
+    const chat = legacyTextOnly() ? null : { session: currentSession, authorization };
+    activeChat = chat;
+    controls();
     try {
       let response = await api("/v1/chat", {
         method: "POST",
@@ -2029,7 +2047,7 @@
         const { approval } = answered;
         if (answered.sessionId !== currentSession || !validApproval(approval)) throw new Error("invalid approval");
         let approve = false;
-        if (current === generation) {
+        if (current === generation && !chat?.stopRequested) {
           status.textContent = "Väntar på din bekräftelse.";
           approve = await askApproval(approval);
         }
@@ -2125,9 +2143,30 @@
       }
       if (current === generation) {
         pending = null;
+        activeChat = null;
         controls();
       }
     }
+  });
+  stopChat.addEventListener("click", async () => {
+    const chat = activeChat;
+    if (!chat) return;
+    chat.stopRequested = true;
+    stopChat.disabled = true;
+    status.textContent = "Avbryter …";
+    let stopped = false;
+    try {
+      stopped = (await stopTurn(chat)).ok;
+    } catch {}
+    if (activeChat !== chat) return;
+    if (!stopped) {
+      chat.stopRequested = false;
+      status.textContent = "Svaret kunde inte avbrytas.";
+      stopChat.disabled = false;
+      return;
+    }
+    // The stopped turn no longer waits for the question shown.
+    if (openDecision) openDecision(false);
   });
   if (location.hash) {
     const fragment = location.hash.slice(1);

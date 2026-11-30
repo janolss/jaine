@@ -13,6 +13,7 @@ let sessionProvider = null;
 let sessionGeneration = 0;
 let chatPending = false;
 let openDecision = null;
+let activeTurn = null;
 
 async function request(path, options = {}) {
   const headers = { Authorization: `Bearer ${token}`, ...options.headers };
@@ -27,10 +28,20 @@ function updateStart() {
   $("start").disabled = !loggedIn || !$("repository").value || !$("model").value;
 }
 
+// Asks the agent to end the session's running answer. A call already sent to 2c8
+// is not interrupted.
+function stopTurn(sessionId) {
+  return request("/v1/chat/stop", {
+    method: "POST", body: JSON.stringify({ sessionId }), keepalive: true
+  });
+}
+
 function resetSession() {
   sessionGeneration++;
-  // Leaving a chat denies the change it was asking about.
+  // Leaving a chat stops its answer and denies the change it was asking about.
+  if (chatPending && session) stopTurn(session).catch(() => {});
   openDecision?.(false);
+  $("stop").hidden = true;
   chatPending = false;
   session = null;
   sessionProvider = null;
@@ -370,8 +381,13 @@ $("chat-form").addEventListener("submit", async event => {
   $("send").disabled = true;
   $("open-workspace").disabled = true;
   chatPending = true;
+  $("stop").hidden = false;
+  $("stop").disabled = false;
   $("chat-status").textContent = "JAIne arbetar …";
   const approved = [];
+  // Identifies this turn to the stop button.
+  const turn = { stopRequested: false };
+  activeTurn = turn;
   try {
     let result = await request("/v1/chat", { method: "POST", body: JSON.stringify({
       sessionId: activeSession, message, context: { repositoryId: activeRepository },
@@ -380,7 +396,7 @@ $("chat-form").addEventListener("submit", async event => {
     while (result.approval) {
       const { approval } = result;
       let approve = false;
-      if (generation === sessionGeneration) {
+      if (generation === sessionGeneration && !turn.stopRequested) {
         $("chat-status").textContent = "Väntar på din bekräftelse.";
         approve = await askApproval(approval);
       }
@@ -404,13 +420,38 @@ $("chat-form").addEventListener("submit", async event => {
   } finally {
     if (generation === sessionGeneration) {
       chatPending = false;
+      $("stop").hidden = true;
       $("send").disabled = false;
       $("open-workspace").disabled = false;
     }
   }
 });
 
-globalThis.window?.addEventListener("pagehide", () => openDecision?.(false));
+$("stop").addEventListener("click", async () => {
+  if (!session || !chatPending) return;
+  const generation = sessionGeneration;
+  const turn = activeTurn;
+  const isCurrent = () => generation === sessionGeneration && chatPending && activeTurn === turn;
+  turn.stopRequested = true;
+  $("stop").disabled = true;
+  $("chat-status").textContent = "Avbryter …";
+  try {
+    await stopTurn(session);
+  } catch (error) {
+    if (!isCurrent()) return;
+    turn.stopRequested = false;
+    $("chat-status").textContent = error.message;
+    $("stop").disabled = false;
+    return;
+  }
+  // The stopped turn no longer waits for the question shown.
+  if (isCurrent()) openDecision?.(false);
+});
+
+globalThis.window?.addEventListener("pagehide", () => {
+  if (chatPending && session) stopTurn(session).catch(() => {});
+  openDecision?.(false);
+});
 
 if (!token) {
   $("login").disabled = true;

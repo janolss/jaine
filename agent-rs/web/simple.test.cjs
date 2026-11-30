@@ -27,7 +27,7 @@ function harness(modelReplies, extraReplies = {}) {
   const ids = ["provider", "login", "login-status", "base-url", "api-key", "writes", "connect",
     "connect-status", "repository", "model", "start", "session-status", "message",
     "send", "chat-form", "chat-status", "conversation", "models-status", "retry-models",
-    "model-details", "model-details-container", "open-workspace"];
+    "model-details", "model-details-container", "open-workspace", "stop"];
   const elements = Object.fromEntries(ids.map(id => [id, new Element()]));
   const calls = [];
   const timers = new Map();
@@ -194,6 +194,7 @@ test("a new chat started during a pending reply can send", async () => {
     "/v1/providers": [{ providers: [{id: "local", enabled: true, requiresLogin: false}] }],
     "/v1/providers/local/models": [{ models: [{ id: "m", name: "M", metadata: {} }] }],
     "/v1/sessions": [session, session],
+    "/v1/chat/stop": [{ stopping: true }],
     "/v1/chat": [delayed, { reply: "Nytt svar", error: null }],
   });
   await ready;
@@ -344,9 +345,10 @@ test("each change waits for the user's approval or denial", async () => {
   assert.equal(elements.send.disabled, false);
 });
 
-test("starting a new chat denies the open question", async () => {
+test("starting a new chat stops the answer and denies the open question", async () => {
   const id = "cccccccc-cccc-4ccc-8ccc-cccccccccc03";
   const { elements, calls } = await localChat({
+    "/v1/chat/stop": [{ stopping: true }],
     "/v1/chat": [question(id, "update_titles")],
     [`/v1/approvals/${id}`]: [{ reply: "Gammalt svar", error: null }],
   });
@@ -356,6 +358,9 @@ test("starting a new chat denies the open question", async () => {
   await pending;
   const answer = calls.find(call => call.url === `/v1/approvals/${id}`);
   assert.equal(JSON.parse(answer.options.body).approve, false);
+  const stop = calls.findIndex(call => call.url === "/v1/chat/stop");
+  assert.deepEqual(JSON.parse(calls[stop].options.body), { sessionId: "session" });
+  assert.ok(stop < calls.indexOf(answer));
   assert.equal(elements.conversation.children.length, 0);
   assert.equal(elements.send.disabled, false);
 });
@@ -395,6 +400,7 @@ test("an unanswered question is denied at expiry and the final reply is shown", 
 test("closing the page denies the open question with a request that outlives it", async () => {
   const id = "cccccccc-cccc-4ccc-8ccc-cccccccccc06";
   const { elements, calls, windowHandlers } = await localChat({
+    "/v1/chat/stop": [{ stopping: true }],
     "/v1/chat": [question(id, "update_titles")],
     [`/v1/approvals/${id}`]: [{ reply: "Nekat", error: null }],
   });
@@ -419,4 +425,81 @@ test("a failure after an approval warns that 2c8 may have changed", async () => 
   assert.match(elements.conversation.children.at(-1).children[1].textContent,
     /delete_model.*Kontrollera i 2c8/);
   assert.equal(elements["chat-status"].textContent, "Modellen svarade inte");
+});
+
+test("the stop button ends the answer and shows what the agent reports", async () => {
+  const id = "cccccccc-cccc-4ccc-8ccc-cccccccccc08";
+  const { elements, calls } = await localChat({
+    "/v1/chat/stop": [{ stopping: true }],
+    "/v1/chat": [question(id, "update_titles")],
+    [`/v1/approvals/${id}`]: [{ reply: "Svaret avbröts.", error: null }],
+  });
+  const pending = elements["chat-form"].emit("submit");
+  await settled();
+  assert.equal(elements.stop.hidden, false);
+  await elements.stop.emit("click");
+  await pending;
+  const urls = calls.map(call => call.url);
+  assert.ok(urls.indexOf("/v1/chat/stop") < urls.indexOf(`/v1/approvals/${id}`));
+  assert.equal(JSON.parse(calls.at(-1).options.body).approve, false);
+  assert.equal(elements.conversation.children.at(-1).children[1].textContent, "Svaret avbröts.");
+  assert.equal(elements.stop.hidden, true);
+  assert.equal(elements.send.disabled, false);
+});
+
+test("a failed stop leaves the open question and the button usable", async () => {
+  const id = "cccccccc-cccc-4ccc-8ccc-cccccccccc09";
+  const { elements, calls } = await localChat({
+    "/v1/chat/stop": [{ error: "Det finns inget pågående svar att avbryta." }],
+    "/v1/chat": [question(id, "update_titles")],
+    [`/v1/approvals/${id}`]: [{ reply: "Klart", error: null }],
+  });
+  const pending = elements["chat-form"].emit("submit");
+  await settled();
+  await elements.stop.emit("click");
+  assert.equal(elements.stop.disabled, false);
+  assert.match(elements["chat-status"].textContent, /inget pågående/);
+  assert.equal(calls.filter(call => call.url === `/v1/approvals/${id}`).length, 0);
+  cards(elements)[0].children[4].emit("click");
+  await pending;
+});
+
+test("a question that arrives after stop was pressed is denied without being shown", async () => {
+  const id = "cccccccc-cccc-4ccc-8ccc-cccccccccc10";
+  let release;
+  const delayed = new Promise(resolve => { release = resolve; });
+  const { elements, calls } = await localChat({
+    "/v1/chat/stop": [{ stopping: true }],
+    "/v1/chat": [delayed],
+    [`/v1/approvals/${id}`]: [{ reply: "Svaret avbröts.", error: null }],
+  });
+  const pending = elements["chat-form"].emit("submit");
+  await settled();
+  await elements.stop.emit("click");
+  release(question(id, "update_titles"));
+  await pending;
+  assert.equal(cards(elements).length, 0);
+  assert.equal(JSON.parse(calls.at(-1).options.body).approve, false);
+});
+
+test("a late stop reply does not answer the next question", async () => {
+  const id = "cccccccc-cccc-4ccc-8ccc-cccccccccc11";
+  let release;
+  const lateStop = new Promise(resolve => { release = resolve; });
+  const { elements, calls } = await localChat({
+    "/v1/chat/stop": [lateStop],
+    "/v1/chat": [{ reply: "Först", error: null }, question(id, "update_titles")],
+    [`/v1/approvals/${id}`]: [{ reply: "Klart", error: null }],
+  });
+  const first = elements["chat-form"].emit("submit");
+  const stopping = elements.stop.emit("click");
+  await first;
+  elements.message.value = "Nästa";
+  const second = elements["chat-form"].emit("submit");
+  await settled();
+  release({ stopping: true });
+  await stopping;
+  assert.equal(calls.filter(call => call.url === `/v1/approvals/${id}`).length, 0);
+  cards(elements)[0].children[3].emit("click");
+  await second;
 });

@@ -1011,6 +1011,18 @@ async fn approval_requests_require_a_token_an_open_question_and_a_session() {
             .unwrap();
         assert_eq!(invalid.status(), StatusCode::BAD_REQUEST, "{body}");
     }
+    let stop = format!("{}/v1/chat/stop", agent.url);
+    let body = json!({"sessionId": "session"});
+    let unauthorized = client.post(&stop).json(&body).send().await.unwrap();
+    assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+    let idle = client
+        .post(&stop)
+        .bearer_auth("test-token")
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(idle.status(), StatusCode::NOT_FOUND);
     let without_session = client
         .post(format!("{}/v1/chat", agent.url))
         .bearer_auth("test-token")
@@ -1022,6 +1034,79 @@ async fn approval_requests_require_a_token_an_open_question_and_a_session() {
         .await
         .unwrap();
     assert_eq!(without_session.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn a_running_chat_can_be_stopped_while_the_model_works() {
+    stop_a_waiting_chat(false).await;
+}
+
+#[tokio::test]
+async fn a_stopped_source_grounded_chat_keeps_the_question_in_history() {
+    stop_a_waiting_chat(true).await;
+}
+
+async fn stop_a_waiting_chat(source_grounded: bool) {
+    let asked = Arc::new(tokio::sync::Notify::new());
+    let slow = asked.clone();
+    let mock = serve(
+        axum::Router::new()
+            .route(
+                "/api/tags",
+                axum::routing::get(|| async {
+                    axum::Json(json!({"models": [{"name": "test-model"}]}))
+                }),
+            )
+            .route(
+                "/api/chat",
+                axum::routing::post(move || {
+                    let slow = slow.clone();
+                    async move {
+                        slow.notify_one();
+                        std::future::pending::<axum::Json<serde_json::Value>>().await
+                    }
+                }),
+            ),
+    )
+    .await;
+    let mut config = test_config(&mock.url, 5000, true, 3);
+    config.ollama_timeout_ms = 60_000;
+    config.source_grounded = source_grounded;
+    let agent = serve(crate::router(config)).await;
+    let client = reqwest::Client::new();
+    let session = uuid::Uuid::new_v4().to_string();
+    let chat = tokio::spawn(
+        client
+            .post(format!("{}/v1/chat", agent.url))
+            .bearer_auth("test-token")
+            .json(&json!({
+                "sessionId": session, "message": "Hej", "interactiveApproval": true,
+                "context": {"repositoryId": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"}
+            }))
+            .send(),
+    );
+    asked.notified().await;
+    let stopping = client
+        .post(format!("{}/v1/chat/stop", agent.url))
+        .bearer_auth("test-token")
+        .json(&json!({"sessionId": session}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stopping.status(), StatusCode::ACCEPTED);
+    let reply: serde_json::Value = tokio::time::timeout(std::time::Duration::from_secs(10), chat)
+        .await
+        .expect("the stopped chat must answer at once")
+        .unwrap()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(reply["reply"], "Svaret avbröts.", "{reply}");
+    let history = crate::sessions::get_session_turns(&session).unwrap();
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[0].content, "Hej");
+    assert_eq!(history[1].content, "Svaret avbröts.");
 }
 
 #[tokio::test]

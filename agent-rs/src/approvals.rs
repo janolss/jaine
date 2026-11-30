@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use serde::Serialize;
 use serde_json::{Map, Value, json};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::{JoinError, JoinHandle};
 use uuid::Uuid;
 
@@ -43,6 +43,8 @@ pub(crate) enum Outcome {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct Record {
+    #[serde(skip)]
+    id: Uuid,
     pub tool: String,
     pub decision: Decision,
 }
@@ -74,6 +76,10 @@ struct History {
     denied: Vec<(String, Value)>,
     timed_out: bool,
     journal_failed: bool,
+    /// Approved calls known to have changed nothing.
+    not_executed: Vec<Uuid>,
+    /// Set once the turn runs code that acts on a stop request.
+    stoppable: bool,
 }
 
 /// The decisions made during one turn.
@@ -105,9 +111,43 @@ pub struct Approver {
     log: DecisionLog,
     session_id: String,
     journal: Journal,
+    stop: watch::Receiver<bool>,
 }
 
 impl Approver {
+    /// Declares that the turn will act on a stop request from now on. Until
+    /// then, [`Suspended::stop`] does not report it as stopping.
+    pub(crate) fn accept_stop(&self) {
+        self.log.0.lock().expect("approval log poisoned").stoppable = true;
+    }
+
+    /// Whether the user has asked the turn to stop.
+    pub(crate) fn is_stopped(&self) -> bool {
+        *self.stop.borrow()
+    }
+
+    /// Resolves when the user asks the turn to stop, and otherwise never.
+    pub(crate) async fn stopped(&self) {
+        let mut stop = self.stop.clone();
+        if stop.wait_for(|stop| *stop).await.is_err() {
+            // The turn handle is gone without asking for a stop.
+            std::future::pending::<()>().await;
+        }
+    }
+
+    /// The tools of approved calls that may have changed something.
+    pub(crate) fn possibly_executed_tools(&self) -> Vec<String> {
+        let history = self.log.0.lock().expect("approval log poisoned");
+        history
+            .records
+            .iter()
+            .filter(|record| {
+                record.decision == Decision::Approved && !history.not_executed.contains(&record.id)
+            })
+            .map(|record| record.tool.clone())
+            .collect()
+    }
+
     /// The number of calls the user has approved during this turn.
     pub(crate) fn approved(&self) -> usize {
         self.log.approved()
@@ -116,6 +156,10 @@ impl Approver {
     /// Writes down what happened to an approved call. The call has already run,
     /// so a failure here can only be reported.
     pub(crate) async fn record_outcome(&self, id: Uuid, outcome: Outcome) {
+        if outcome == Outcome::NotExecuted {
+            let mut history = self.log.0.lock().expect("approval log poisoned");
+            history.not_executed.push(id);
+        }
         let entry = Map::from_iter([
             ("event".to_string(), json!("result")),
             ("approvalId".to_string(), json!(id.to_string())),
@@ -198,6 +242,7 @@ impl Approver {
             Decision::Approved | Decision::Unavailable | Decision::NotRecorded => {}
         }
         history.records.push(Record {
+            id,
             tool: tool.to_string(),
             decision,
         });
@@ -219,11 +264,16 @@ impl Approver {
         if self.questions.send(question).await.is_err() {
             return Decision::Unavailable;
         }
-        match tokio::time::timeout(self.timeout, answered).await {
-            Ok(Ok(true)) => Decision::Approved,
-            Ok(Ok(false)) => Decision::Denied,
-            Ok(Err(_)) => Decision::Unavailable,
-            Err(_) => Decision::TimedOut,
+        tokio::select! {
+            biased;
+            // Stopping the turn denies the open question.
+            () = self.stopped() => Decision::Denied,
+            answer = tokio::time::timeout(self.timeout, answered) => match answer {
+                Ok(Ok(true)) => Decision::Approved,
+                Ok(Ok(false)) => Decision::Denied,
+                Ok(Err(_)) => Decision::Unavailable,
+                Err(_) => Decision::TimedOut,
+            },
         }
     }
 }
@@ -244,6 +294,7 @@ pub(crate) struct Turn<T> {
     task: JoinHandle<T>,
     /// Set once an approval has been delivered, before the turn acts on it.
     committed: bool,
+    stop: watch::Sender<bool>,
 }
 
 impl<T: Send + 'static> Turn<T> {
@@ -255,7 +306,9 @@ impl<T: Send + 'static> Turn<T> {
     {
         let (sender, questions) = mpsc::channel(1);
         let log = DecisionLog::default();
+        let (stop, stopped) = watch::channel(false);
         let approver = Approver {
+            stop: stopped,
             questions: sender,
             timeout,
             log: log.clone(),
@@ -269,6 +322,7 @@ impl<T: Send + 'static> Turn<T> {
             log,
             task: tokio::spawn(work(approver)),
             committed: false,
+            stop,
         }
     }
 }
@@ -278,6 +332,8 @@ impl<T: Send + 'static> Turn<T> {
 impl<T> Drop for Turn<T> {
     fn drop(&mut self) {
         if !self.committed {
+            // Also reaches work the task has handed to another task.
+            let _ = self.stop.send(true);
             self.task.abort();
         }
     }
@@ -299,22 +355,60 @@ struct Waiting<T> {
     answer: oneshot::Sender<bool>,
 }
 
-/// Turns that wait for the user.
-pub(crate) struct Suspended<T>(Arc<Mutex<HashMap<Uuid, Waiting<T>>>>);
+/// Turns that wait for the user, and the means to stop running ones.
+pub(crate) struct Suspended<T> {
+    waiting: Arc<Mutex<HashMap<Uuid, Waiting<T>>>>,
+    running: Running,
+}
+
+type Running = Arc<Mutex<HashMap<String, Vec<(watch::Sender<bool>, DecisionLog)>>>>;
 
 impl<T> Clone for Suspended<T> {
     fn clone(&self) -> Self {
-        Self(self.0.clone())
+        Self {
+            waiting: self.waiting.clone(),
+            running: self.running.clone(),
+        }
     }
 }
 
 impl<T> Default for Suspended<T> {
     fn default() -> Self {
-        Self(Arc::default())
+        Self {
+            waiting: Arc::default(),
+            running: Arc::default(),
+        }
     }
 }
 
 impl<T: Send + 'static> Suspended<T> {
+    /// Makes a turn reachable by [`Self::stop`] for as long as it runs.
+    pub fn register(&self, turn: &Turn<T>) {
+        let mut running = self.running.lock().expect("turn registry poisoned");
+        // A sender is closed once its turn has dropped every approver.
+        running.retain(|_, turns| {
+            turns.retain(|(stop, _)| !stop.is_closed());
+            !turns.is_empty()
+        });
+        running
+            .entry(turn.session_id.clone())
+            .or_default()
+            .push((turn.stop.clone(), turn.log.clone()));
+    }
+
+    /// Asks the session's running turns to stop. Returns whether there was one.
+    pub fn stop(&self, session_id: &str) -> bool {
+        let running = self.running.lock().expect("turn registry poisoned");
+        let mut found = false;
+        // Every turn of the session is told, not only the first one reached.
+        for (stop, log) in running.get(session_id).into_iter().flatten() {
+            if log.0.lock().expect("approval log poisoned").stoppable {
+                found |= stop.send(true).is_ok();
+            }
+        }
+        found
+    }
+
     /// Waits until the turn either needs an answer or has finished.
     pub async fn advance(&self, mut turn: Turn<T>) -> Step<T> {
         let question = tokio::select! {
@@ -336,11 +430,11 @@ impl<T: Send + 'static> Suspended<T> {
         let session_id = turn.session_id.clone();
         // Kept past the turn's own timeout, so a late answer still gets the outcome.
         let expiry = turn.timeout * 2 + Duration::from_secs(1);
-        self.0
+        self.waiting
             .lock()
             .expect("approval registry poisoned")
             .insert(id, Waiting { turn, answer });
-        let waiting = self.0.clone();
+        let waiting = self.waiting.clone();
         tokio::spawn(async move {
             tokio::time::sleep(expiry).await;
             waiting
@@ -355,7 +449,7 @@ impl<T: Send + 'static> Suspended<T> {
     /// or `None` when no such question is open for the session. An answer that
     /// arrives after the timeout changes nothing: the call is already denied.
     pub fn answer(&self, id: Uuid, session_id: &str, approve: bool) -> Option<Turn<T>> {
-        let mut waiting = self.0.lock().expect("approval registry poisoned");
+        let mut waiting = self.waiting.lock().expect("approval registry poisoned");
         if waiting.get(&id)?.turn.session_id != session_id {
             return None;
         }
@@ -614,6 +708,94 @@ mod tests {
         assert_eq!(entries[1]["event"], "result");
         assert_eq!(entries[1]["outcome"], "ok");
         assert_eq!(entries[1]["approvalId"], entries[0]["approvalId"]);
+    }
+
+    #[tokio::test]
+    async fn stopping_denies_the_open_question_and_signals_the_turn() {
+        let suspended = Suspended::default();
+        let turn = Turn::start(
+            "session".into(),
+            LONG,
+            Journal::discard(),
+            move |approver| async move {
+                approver.accept_stop();
+                let decision = approver
+                    .ask("repository", "delete_model", json!({}))
+                    .await
+                    .1;
+                approver.stopped().await;
+                (decision, approver.is_stopped())
+            },
+        );
+        suspended.register(&turn);
+        let call = asked(suspended.advance(turn).await);
+        assert!(!suspended.stop("another"));
+        assert!(suspended.stop("session"));
+        // The answer that follows cannot revive the call.
+        let resumed = suspended.answer(call.id, "session", true).unwrap();
+        assert_eq!(
+            done(suspended.advance(resumed).await),
+            (Decision::Denied, true)
+        );
+        assert!(!suspended.stop("session"));
+    }
+
+    #[tokio::test]
+    async fn a_turn_that_cannot_act_on_a_stop_is_not_reported_as_stopping() {
+        let suspended = Suspended::default();
+        let calls = vec![("update_titles", json!({}))];
+        let turn = turn(LONG, calls);
+        suspended.register(&turn);
+        let call = asked(suspended.advance(turn).await);
+        assert!(!suspended.stop("session"));
+        let resumed = suspended.answer(call.id, "session", true).unwrap();
+        assert_eq!(done(suspended.advance(resumed).await), [Decision::Approved]);
+    }
+
+    #[tokio::test]
+    async fn calls_that_never_ran_are_left_out_of_the_change_warning() {
+        let suspended = Suspended::default();
+        let turn = Turn::start(
+            "session".into(),
+            LONG,
+            Journal::discard(),
+            move |approver| async move {
+                for (tool, outcome) in [
+                    ("delete_model", Outcome::NotExecuted),
+                    ("update_titles", Outcome::Unknown),
+                ] {
+                    let (id, _) = approver.ask("repository", tool, json!({})).await;
+                    approver.record_outcome(id, outcome).await;
+                }
+                approver.possibly_executed_tools()
+            },
+        );
+        let mut step = suspended.advance(turn).await;
+        while let Step::Ask { call, .. } = step {
+            let resumed = suspended.answer(call.id, "session", true).unwrap();
+            step = suspended.advance(resumed).await;
+        }
+        assert_eq!(done(step), ["update_titles"]);
+    }
+
+    #[tokio::test]
+    async fn giving_up_also_stops_work_handed_to_another_task() {
+        let (report, reported) = oneshot::channel();
+        let turn = Turn::start(
+            "session".into(),
+            LONG,
+            Journal::discard(),
+            move |approver| async move {
+                let _detached = tokio::spawn(async move {
+                    approver.stopped().await;
+                    report.send(()).unwrap();
+                });
+                std::future::pending::<()>().await;
+            },
+        );
+        tokio::task::yield_now().await;
+        drop(turn);
+        reported.await.unwrap();
     }
 
     #[tokio::test]
