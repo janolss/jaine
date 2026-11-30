@@ -890,7 +890,7 @@ ur modellen får nästa fråga vänta som förut.
 Webbvyn kommer ihåg vald nivå per modell tills sidan laddas om.
 
 modelM8:s indragna JSON skickas till modellen utan blanksteg mellan JSON-tecknen.
-Innehållet är oförändrat, och i ett exempel blev svaret 26 procent färre tokens.
+Innehållet är oförändrat. I ett exempel tog verktygssvaret 26 procent färre tokens.
 
 I verktygsloopen hålls instruktionerna och verktygskatalogen oförändrade mellan
 frågorna så länge katalogen är densamma, så att Ollama kan återanvända sitt
