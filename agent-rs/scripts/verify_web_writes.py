@@ -137,7 +137,10 @@ def stop_at_question(base, token, services, session_id, reply):
 
 
 def answer_questions(base, token, services, session_id, reply, answers):
-    """Answer each confirmation; nothing may be written before its approval."""
+    """Answer each confirmation; nothing may be written before its approval.
+
+    An answer is True, False or "session" for the rest of the chat.
+    """
     asked = []
     while reply.get("approval"):
         approval = reply["approval"]
@@ -152,13 +155,26 @@ def answer_questions(base, token, services, session_id, reply, answers):
             "sessionId": "another-session", "approve": True})
         if status != 404 or services.writes:
             raise RuntimeError("Another session answered: {} {}".format(status, rejected))
-        status, reply = request_json(base, token, path, {
-            "sessionId": session_id, "approve": answers[tool]})
+        answer = {"sessionId": session_id, "approve": bool(answers[tool])}
+        if answers[tool] == "session":
+            if approval.get("sessionApprovable") is not True:
+                raise RuntimeError("The call cannot be approved for the session: {}".format(approval))
+            answer["forSession"] = True
+        status, reply = request_json(base, token, path, answer)
         if status != 200:
             raise RuntimeError("Answer failed: {} {}".format(status, reply))
         if request_json(base, token, path, {"sessionId": session_id, "approve": True})[0] != 404:
             raise RuntimeError("A question was answered twice")
     return asked, reply
+
+
+def revoke_session_approval(base, token, session_id):
+    state = "/v1/session/approval?sessionId=" + session_id
+    before = request_json(base, token, state)[1]
+    revoked = request_json(base, token, "/v1/session/approval/revoke", {"sessionId": session_id})[1]
+    after = request_json(base, token, state)[1]
+    if (before.get("active"), revoked.get("revoked"), after.get("active")) != (True, True, False):
+        raise RuntimeError("The approval must be revocable: {} {} {}".format(before, revoked, after))
 
 
 def read_journal(path):
@@ -221,6 +237,8 @@ def run_scenario(agent, directory, allow_writes, deny_repository=False, answers=
             elif answers is not None and status == 200:
                 asked, reply = answer_questions(
                     base, token, services, session["sessionId"], reply, answers)
+            if answers is not None and "session" in answers.values():
+                revoke_session_approval(base, token, session["sessionId"])
             services.asked = asked
             services.journal = read_journal(journal)
         return services, status, reply
@@ -262,6 +280,17 @@ def verify(distribution):
     written = services.journal[2] if len(services.journal) == 4 else {}
     if recorded != expected or written.get("targets", {}).get("modelId") != [MODEL]:
         raise RuntimeError("Decisions must be recorded: {}".format(services.journal))
+
+    services, status, reply = run_scenario(
+        agent, distribution.parent, allow_writes=True,
+        answers={"lock_write_repository": "session"})
+    silent = [item.get("bySession", False) for item in reply.get("approvals", [])]
+    recorded = [item.get("sessionApproval", item["event"]) for item in services.journal]
+    if (reply.get("reply") != "Klart" or services.asked != CALLS[:1]
+            or services.writes != [(WRITE_PATH, PAYLOAD)] or silent != [False, True]
+            or recorded != ["granted", "result", "used", "result", "sessionApprovalRevoked"]):
+        raise RuntimeError("Approval for the session failed: {} {} {}".format(
+            reply, services.writes, services.journal))
 
     services, status, reply = run_scenario(
         agent, distribution.parent, allow_writes=True, answers=approve_all, block_journal=True)

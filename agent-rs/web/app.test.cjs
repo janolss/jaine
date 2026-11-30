@@ -26,6 +26,7 @@ class Element {
 function setup(fetch, fragment = "") {
   const elements = Object.fromEntries(
     ["token", "repository", "message", "chat-form", "send", "stop-chat", "conversation", "status", "new-session",
+      "session-approval", "revoke-approval",
       "read-model", "load-models", "models", "select-model", "current-model", "model-status", "new-copilot", "copilot-model", "copilot-mode", "copilot-auth", "copilot-pat", "clear-copilot",
       "stop-modelm8", "stop-modelm8-status", "modelm8-key", "start-modelm8-key", "start-modelm8-key-status",
       "review-model-id", "review-model", "review-status", "review-result", "load-copilot-status", "copilot-status"]
@@ -86,6 +87,7 @@ test("workspace handoff verifies session and repository before continuing", asyn
       calls.push({url, options});
       if (url.startsWith("/v1/session/repository-history?")) return jsonResponse({sessionId: id, repositoryId: repo, turns: []});
       if (url.startsWith("/v1/session/model?")) return jsonResponse({sessionId: id, provider, model: "test-model"});
+      if (url.startsWith("/v1/session/approval?")) return jsonResponse({sessionId: id, active: false});
       if (url === "/v1/chat") return jsonResponse({sessionId: id, reply: "Svar"});
       throw new Error("unexpected request");
     }, fragment);
@@ -93,6 +95,8 @@ test("workspace handoff verifies session and repository before continuing", asyn
     assert.equal(context.window.fragmentCleared, true);
     assert.equal(elements["load-projects"].disabled, false);
     assert.equal(elements["history-id"].value, id);
+    assert.notEqual(elements["session-approval"].hidden, false);
+    assert.equal(calls.some(call => call.url === "/v1/session/approval/revoke"), false);
     elements.message.value = "Hej";
     await elements["chat-form"].emit("submit");
     const chat = JSON.parse(calls.find(call => call.url === "/v1/chat").options.body);
@@ -3382,4 +3386,94 @@ test("the advanced view does not show a question that arrives after stop", async
   await pending;
   assert.equal(elements.conversation.children.some(item => item.className === "approval"), false);
   assert.equal(JSON.parse(calls.at(-1).options.body).approve, false);
+});
+
+async function handoffWithApproval(approvalResponse) {
+  const id = randomUUID();
+  const calls = [];
+  const fragment = "#" + encodeURIComponent(JSON.stringify({
+    token: "secret", sessionId: id, repositoryId: repo, provider: "ollama",
+  }));
+  const {elements} = setup(async (url, options) => {
+    calls.push({url, options});
+    if (url.startsWith("/v1/session/repository-history?")) return jsonResponse({sessionId: id, repositoryId: repo, turns: []});
+    if (url.startsWith("/v1/session/model?")) return jsonResponse({sessionId: id, provider: "ollama", model: "m"});
+    if (url.startsWith("/v1/session/approval?")) return approvalResponse(id);
+    if (url === "/v1/session/approval/revoke") return jsonResponse({revoked: true});
+    throw new Error("unexpected request");
+  }, fragment);
+  for (let turn = 0; turn < 5; turn++) await new Promise(resolve => setImmediate(resolve));
+  const revocations = () => calls.filter(call => call.url === "/v1/session/approval/revoke");
+  return {elements, id, revocations};
+}
+
+test("a handed over session shows its approval and can ask again", async () => {
+  const {elements, id, revocations} = await handoffWithApproval(
+    session => jsonResponse({sessionId: session, active: true}));
+  assert.equal(elements["session-approval"].hidden, false);
+  await elements["revoke-approval"].emit("click");
+  assert.equal(elements["session-approval"].hidden, true);
+  assert.deepEqual(JSON.parse(revocations()[0].options.body), {sessionId: id});
+  assert.equal(revocations()[0].options.headers.Authorization, "Bearer secret");
+});
+
+test("an unreadable approval state makes the handed over session ask again", async () => {
+  const {elements, revocations} = await handoffWithApproval(() => ({ok: false, status: 500}));
+  assert.notEqual(elements["session-approval"].hidden, false);
+  assert.equal(revocations().length, 1);
+  assert.match(elements.status.textContent, /Sessionen är öppen/);
+});
+
+async function approvableChat(approvalResponses) {
+  const calls = [];
+  const id = "dddddddd-dddd-4ddd-8ddd-dddddddddd03";
+  let session = null;
+  const { elements } = setup(async (url, options) => {
+    calls.push({ url, options });
+    if (url === "/v1/chat") {
+      session = JSON.parse(options.body).sessionId;
+      return jsonResponse({ sessionId: session, reply: "", error: null, sessionApproval: false,
+        approval: { id, tool: "update_titles", arguments: {}, destructive: false,
+          sessionApprovable: true, expiresInSeconds: 600 } });
+    }
+    if (url === `/v1/approvals/${id}`) return approvalResponses(session);
+    if (url === "/v1/session/approval/revoke") return jsonResponse({ revoked: true });
+    throw new Error("unexpected request");
+  });
+  elements.message.value = "byt titel";
+  const pending = elements["chat-form"].emit("submit");
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+  const card = elements.conversation.children.find(item => item.className === "approval");
+  return { elements, calls, card, pending, id, session: () => session };
+}
+
+test("the advanced view can approve the changes of a whole session", async () => {
+  const chat = await approvableChat(session => jsonResponse({ sessionId: session, reply: "Färdigt",
+    sessionApproval: true, approvals: [{ tool: "update_titles", decision: "approved" },
+      { tool: "update_titles", decision: "approved", bySession: true }] }));
+  const [summary, , approve, all, deny] = chat.card.children;
+  assert.deepEqual([approve.textContent, all.textContent, deny.textContent],
+    ["Godkänn", "Godkänn alla ändringar i sessionen", "Neka"]);
+  assert.match(summary.textContent, /Borttagningar.*alltid/);
+  all.emit("click");
+  await chat.pending;
+  assert.deepEqual(JSON.parse(chat.calls[1].options.body),
+    { sessionId: chat.session(), approve: true, forSession: true });
+  assert.equal(chat.elements["session-approval"].hidden, false);
+  assert.match(chat.elements.conversation.children.at(-1).textContent,
+    /update_titles: godkänt, update_titles: godkänt automatiskt för sessionen/);
+  // A new session starts by asking again, and ends the old approval.
+  chat.elements["new-session"].emit("click");
+  assert.equal(chat.elements["session-approval"].hidden, true);
+  assert.deepEqual(JSON.parse(chat.calls.at(-1).options.body), { sessionId: chat.session() });
+  assert.equal(chat.calls.at(-1).url, "/v1/session/approval/revoke");
+});
+
+test("the advanced view warns about automatic changes when a turn fails", async () => {
+  const chat = await approvableChat(() => ({ ok: false, status: 503 }));
+  chat.card.children[3].emit("click");
+  await chat.pending;
+  assert.match(chat.elements.conversation.children.at(-1).textContent,
+    /update_titles.*godkänts för sessionen/);
 });

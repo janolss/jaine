@@ -14,13 +14,18 @@ let sessionGeneration = 0;
 let chatPending = false;
 let openDecision = null;
 let activeTurn = null;
+// Whether changes in this chat are approved in advance.
+let sessionApproval = false;
 
 async function request(path, options = {}) {
   const headers = { Authorization: `Bearer ${token}`, ...options.headers };
   if (options.body) headers["Content-Type"] = "application/json";
   const response = await fetch(path, { ...options, headers, cache: "no-store" });
   const data = await response.json();
-  if (!response.ok) throw new Error(data.error || data.status || `HTTP ${response.status}`);
+  if (!response.ok) {
+    // A failed chat turn still reports what was approved during it.
+    throw Object.assign(new Error(data.error || data.status || `HTTP ${response.status}`), { data });
+  }
   return data;
 }
 
@@ -36,11 +41,26 @@ function stopTurn(sessionId) {
   });
 }
 
+function showSessionApproval(active) {
+  sessionApproval = active;
+  $("session-approval").hidden = !active;
+  $("revoke-approval").disabled = false;
+}
+
+function revokeApproval(sessionId) {
+  return request("/v1/session/approval/revoke", {
+    method: "POST", body: JSON.stringify({ sessionId }), keepalive: true
+  });
+}
+
 function resetSession() {
   sessionGeneration++;
   // Leaving a chat stops its answer and denies the change it was asking about.
   if (chatPending && session) stopTurn(session).catch(() => {});
   openDecision?.(false);
+  // A chat that is left asks again.
+  if (sessionApproval && session) revokeApproval(session).catch(() => {});
+  showSessionApproval(false);
   $("stop").hidden = true;
   chatPending = false;
   session = null;
@@ -173,7 +193,9 @@ function decisionSummary(approvals) {
   const outcomes = { approved: "godkänt", denied: "nekat", timedOut: "inget svar i tid",
     unavailable: "kunde inte visas",
     notRecorded: "godkänt men inte sparat, utfördes inte" };
-  return approvals.map(item => `${item.tool}: ${outcomes[item.decision] || "okänt"}`).join("\n");
+  return approvals.map(item => `${item.tool}: ${
+    item.bySession === true && item.decision === "approved"
+      ? "godkänt automatiskt för sessionen" : outcomes[item.decision] || "okänt"}`).join("\n");
 }
 
 function changeWarning(approved) {
@@ -181,6 +203,7 @@ function changeWarning(approved) {
     "Kontrollera i 2c8 innan du försöker igen.";
 }
 
+// Resolves with false, true or "session".
 function askApproval(approval) {
   return new Promise(resolve => {
     const card = document.createElement("div");
@@ -190,12 +213,18 @@ function askApproval(approval) {
     const summary = document.createElement("div");
     summary.textContent = `JAIne vill köra ${approval.tool}.` +
       (approval.destructive ? " Anropet tar bort eller låser upp något och kan inte ångras här." : "") +
-      ` Utan svar inom ${Math.round(approval.expiresInSeconds / 60)} minuter nekas det.`;
+      ` Utan svar inom ${Math.round(approval.expiresInSeconds / 60)} minuter nekas det.` +
+      (approval.sessionApprovable === true
+        ? " Godkänner du alla i sessionen frågar JAIne inte om fler vanliga ändringar här. " +
+          "Borttagningar, upplåsningar, relationsskript och nya repon frågar JAIne alltid om."
+        : "");
     const details = document.createElement("pre");
     details.textContent = JSON.stringify(approval.arguments, null, 2);
     const approve = document.createElement("button");
     const deny = document.createElement("button");
-    approve.type = deny.type = "button";
+    const approveAll = document.createElement("button");
+    approve.type = deny.type = approveAll.type = "button";
+    approveAll.textContent = "Godkänn alla ändringar i sessionen";
     approve.textContent = "Godkänn";
     deny.textContent = "Neka";
     deny.className = "deny";
@@ -204,8 +233,9 @@ function askApproval(approval) {
       if (openDecision !== decide) return;
       openDecision = null;
       clearTimeout(expiry);
-      approve.disabled = deny.disabled = true;
-      outcome.textContent = approved ? "Godkänt." : "Nekat.";
+      approve.disabled = deny.disabled = approveAll.disabled = true;
+      outcome.textContent = approved === "session" ? "Godkänt för sessionen."
+        : approved ? "Godkänt." : "Nekat.";
       resolve(approved);
     };
     openDecision = decide;
@@ -216,7 +246,9 @@ function askApproval(approval) {
     }, approval.expiresInSeconds * 1000);
     approve.addEventListener("click", () => decide(true));
     deny.addEventListener("click", () => decide(false));
-    card.append(title, summary, details, approve, deny, outcome);
+    approveAll.addEventListener("click", () => decide("session"));
+    const choices = approval.sessionApprovable === true ? [approve, approveAll, deny] : [approve, deny];
+    card.append(title, summary, details, ...choices, outcome);
     $("conversation").append(card);
     card.scrollIntoView({ block: "nearest" });
   });
@@ -386,7 +418,7 @@ $("chat-form").addEventListener("submit", async event => {
   $("chat-status").textContent = "JAIne arbetar …";
   const approved = [];
   // Identifies this turn to the stop button.
-  const turn = { stopRequested: false };
+  const turn = { stopRequested: false, automatic: sessionApproval };
   activeTurn = turn;
   try {
     let result = await request("/v1/chat", { method: "POST", body: JSON.stringify({
@@ -395,27 +427,53 @@ $("chat-form").addEventListener("submit", async event => {
     }) });
     while (result.approval) {
       const { approval } = result;
-      let approve = false;
+      let answer = false;
       if (generation === sessionGeneration && !turn.stopRequested) {
+        showSessionApproval(result.sessionApproval === true);
         $("chat-status").textContent = "Väntar på din bekräftelse.";
-        approve = await askApproval(approval);
+        answer = await askApproval(approval);
       }
-      if (generation === sessionGeneration) $("chat-status").textContent = "JAIne arbetar …";
+      if (generation !== sessionGeneration) answer = false;
+      else $("chat-status").textContent = "JAIne arbetar …";
+      const approve = answer !== false;
+      const forSession = answer === "session";
       if (approve) approved.push(approval.tool);
+      if (forSession) {
+        // Shown at once, so it can be revoked while the turn runs.
+        turn.automatic = true;
+        showSessionApproval(true);
+      }
       result = await request(`/v1/approvals/${encodeURIComponent(approval.id)}`, {
-        method: "POST", body: JSON.stringify({ sessionId: activeSession, approve }),
+        method: "POST",
+        body: JSON.stringify({ sessionId: activeSession, approve,
+          ...(forSession ? { forSession: true } : {}) }),
         // A denial must still arrive when the page is closing.
         keepalive: !approve
       });
     }
-    if (generation !== sessionGeneration) return;
+    if (generation !== sessionGeneration) {
+      // The chat was left while its approval was still being delivered.
+      if (result.sessionApproval === true) revokeApproval(activeSession).catch(() => {});
+      return;
+    }
+    showSessionApproval(result.sessionApproval === true);
     if (result.error) throw new Error(result.error);
     showMessage("JAIne", result.reply);
     if (result.approvals?.length) showMessage("Bekräftelser", decisionSummary(result.approvals));
     $("chat-status").textContent = "";
   } catch (error) {
     if (generation !== sessionGeneration) return;
-    if (approved.length) showMessage("Kontrollera i 2c8", changeWarning(approved));
+    const reported = error.data?.approvals?.filter(item => item.decision === "approved")
+      .map(item => item.tool) || [];
+    const ran = [...new Set([...approved, ...reported])];
+    // Without a report from the agent, automatic approvals may have run unseen.
+    const unseen = turn.automatic && !error.data
+      ? "Ändringar som godkänts för sessionen kan också ha utförts. Kontrollera i 2c8." : "";
+    const warning = [ran.length ? changeWarning(ran) : "", unseen].filter(Boolean).join(" ");
+    if (warning) showMessage("Kontrollera i 2c8", warning);
+    if (error.data?.sessionApproval !== undefined) {
+      showSessionApproval(error.data.sessionApproval === true);
+    }
     $("chat-status").textContent = error.message;
   } finally {
     if (generation === sessionGeneration) {
@@ -424,6 +482,21 @@ $("chat-form").addEventListener("submit", async event => {
       $("send").disabled = false;
       $("open-workspace").disabled = false;
     }
+  }
+});
+
+$("revoke-approval").addEventListener("click", async () => {
+  if (!session) return;
+  const generation = sessionGeneration;
+  $("revoke-approval").disabled = true;
+  try {
+    await revokeApproval(session);
+    if (generation !== sessionGeneration) return;
+    showSessionApproval(false);
+  } catch (error) {
+    if (generation !== sessionGeneration) return;
+    $("chat-status").textContent = error.message;
+    $("revoke-approval").disabled = false;
   }
 });
 

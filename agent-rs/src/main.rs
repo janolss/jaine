@@ -349,7 +349,7 @@ async fn chat_handler(
         // The turn runs on its own task so it can wait for the user between requests.
         let owned = state.clone();
         let pat = pat.map(str::to_owned);
-        let turn = approvals::Turn::start(
+        let turn = state.approvals.start(
             session_id,
             approvals::APPROVAL_TIMEOUT,
             journal::Journal::in_directory(state.project_data.clone()),
@@ -365,12 +365,11 @@ async fn chat_handler(
                 .await
             },
         );
-        state.approvals.register(&turn);
-        return chat_step_response(state.approvals.advance(turn).await);
+        return follow_turn(&state, turn).await;
     }
 
     let result = chat::handle_chat(&state.config, &parsed, pat, state.project_data.clone()).await;
-    chat_response(result, Vec::new())
+    chat_response(result, Vec::new(), None)
 }
 
 #[derive(serde::Deserialize)]
@@ -378,6 +377,9 @@ async fn chat_handler(
 struct ApprovalAnswer {
     session_id: String,
     approve: bool,
+    /// Also approves the chat's later changes that allow it.
+    #[serde(default)]
+    for_session: bool,
 }
 
 async fn answer_approval(
@@ -404,19 +406,103 @@ async fn answer_approval(
         )
             .into_response();
     };
-    match state
-        .approvals
-        .answer(id, &answer.session_id, answer.approve)
-    {
-        Some(turn) => chat_step_response(state.approvals.advance(turn).await),
-        None => (
+    let reply = match (answer.approve, answer.for_session) {
+        (true, true) => approvals::Answer::Session,
+        (approve, false) => approve.into(),
+        (false, true) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "Invalid request" })),
+            )
+                .into_response();
+        }
+    };
+    match state.approvals.answer(id, &answer.session_id, reply) {
+        Ok(turn) => follow_turn(&state, turn).await,
+        Err(approvals::Rejected::Unknown) => (
             StatusCode::NOT_FOUND,
             Json(json!({
                 "error": "Bekräftelsen har gått ut eller är redan besvarad. Kontrollera i 2c8 vad som har ändrats.",
             })),
         )
             .into_response(),
+        Err(approvals::Rejected::OnlyOnce) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Det här anropet kan bara godkännas ett i taget." })),
+        )
+            .into_response(),
     }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SessionApproval {
+    session_id: String,
+}
+
+/// Whether the chat's changes are approved in advance.
+async fn read_session_approval(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    query: Result<axum::extract::Query<SessionApproval>, axum::extract::rejection::QueryRejection>,
+) -> Response {
+    let auth = headers.get("authorization").and_then(|v| v.to_str().ok());
+    if !auth_ok(auth, &state.config.agent_token) {
+        return model_selection_response(
+            StatusCode::UNAUTHORIZED,
+            json!({"error": "Unauthorized"}),
+        );
+    }
+    let Ok(axum::extract::Query(request)) = query else {
+        return model_selection_response(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "Invalid request"}),
+        );
+    };
+    let active = state.approvals.grants().is_active(&request.session_id);
+    model_selection_response(
+        StatusCode::OK,
+        json!({"sessionId": request.session_id, "active": active}),
+    )
+}
+
+/// Makes the chat ask about every change again.
+async fn revoke_session_approval(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let auth = headers.get("authorization").and_then(|v| v.to_str().ok());
+    if !auth_ok(auth, &state.config.agent_token) {
+        return model_selection_response(
+            StatusCode::UNAUTHORIZED,
+            json!({"error": "Unauthorized"}),
+        );
+    }
+    let Ok(request) = serde_json::from_slice::<SessionApproval>(&body) else {
+        return model_selection_response(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "Invalid request"}),
+        );
+    };
+    let revoked = end_session_approval(&state, &request.session_id).await;
+    model_selection_response(StatusCode::OK, json!({"revoked": revoked}))
+}
+
+async fn end_session_approval(state: &AppState, session_id: &str) -> bool {
+    // Revoking never depends on the journal: asking again is the safe direction.
+    let revoked = state.approvals.grants().revoke(session_id);
+    if revoked {
+        let entry = serde_json::Map::from_iter([
+            ("event".to_string(), json!("sessionApprovalRevoked")),
+            ("sessionId".to_string(), json!(session_id)),
+        ]);
+        let journal = journal::Journal::in_directory(state.project_data.clone());
+        if let Err(error) = journal.append(entry).await {
+            tracing::warn!(error, "could not record a revoked session approval");
+        }
+    }
+    revoked
 }
 
 #[derive(serde::Deserialize)]
@@ -456,7 +542,10 @@ async fn stop_chat(
     }
 }
 
-fn chat_step_response(step: approvals::Step<chat::ChatResponse>) -> Response {
+/// Follows a turn until it asks something or finishes, and reports which.
+async fn follow_turn(state: &AppState, turn: approvals::Turn<chat::ChatResponse>) -> Response {
+    let step = state.approvals.advance(turn).await;
+    let grants = state.approvals.grants();
     match step {
         approvals::Step::Ask { session_id, call } => Json(json!({
             "sessionId": session_id,
@@ -464,12 +553,16 @@ fn chat_step_response(step: approvals::Step<chat::ChatResponse>) -> Response {
             "toolsUsed": [],
             "error": null,
             "approval": call,
+            "sessionApproval": grants.is_active(&session_id),
         }))
         .into_response(),
         approvals::Step::Done {
             result: Ok(result),
             decisions,
-        } => chat_response(result, decisions),
+        } => {
+            let active = grants.is_active(&result.session_id);
+            chat_response(result, decisions, Some(active))
+        }
         approvals::Step::Done { result: Err(_), .. } => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": "Chat execution failed" })),
@@ -478,7 +571,11 @@ fn chat_step_response(step: approvals::Step<chat::ChatResponse>) -> Response {
     }
 }
 
-fn chat_response(result: chat::ChatResponse, decisions: Vec<approvals::Record>) -> Response {
+fn chat_response(
+    result: chat::ChatResponse,
+    decisions: Vec<approvals::Record>,
+    session_approval: Option<bool>,
+) -> Response {
     if let Some(err) = &result.error
         && let Some(msg) = err.strip_prefix("__VALIDATION__:")
     {
@@ -540,6 +637,9 @@ fn chat_response(result: chat::ChatResponse, decisions: Vec<approvals::Record>) 
     // Also reported with errors: an approved call may already have changed 2c8.
     if !decisions.is_empty() {
         body["approvals"] = json!(decisions);
+    }
+    if let Some(active) = session_approval {
+        body["sessionApproval"] = json!(active);
     }
 
     if result.error.is_some() {
@@ -805,7 +905,10 @@ async fn clear_copilot_session(
         );
     };
     match sessions::clear_copilot_config(&id.to_string(), &repo.to_string()) {
-        Ok(true) => model_selection_response(StatusCode::OK, json!({"cleared": true})),
+        Ok(true) => {
+            end_session_approval(&state, &request.session_id).await;
+            model_selection_response(StatusCode::OK, json!({"cleared": true}))
+        }
         Ok(false) => model_selection_response(
             StatusCode::NOT_FOUND,
             json!({"error": "Session unavailable"}),
@@ -1558,6 +1661,8 @@ fn router_with_project_data(
         .route("/v1/providers", get(providers_handler))
         .route("/v1/chat", post(chat_handler))
         .route("/v1/approvals/{id}", post(answer_approval))
+        .route("/v1/session/approval", get(read_session_approval))
+        .route("/v1/session/approval/revoke", post(revoke_session_approval))
         .route("/v1/chat/stop", post(stop_chat))
         .route("/v1/sessions", post(create_provider_session))
         .route("/v1/process-model/review", post(review_process))

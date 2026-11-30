@@ -1001,6 +1001,7 @@ async fn approval_requests_require_a_token_an_open_question_and_a_session() {
         json!({"sessionId": "session"}),
         json!({"sessionId": "session", "approve": "yes"}),
         json!({"sessionId": "session", "approve": true, "arguments": {}}),
+        json!({"sessionId": "session", "approve": false, "forSession": true}),
     ] {
         let invalid = client
             .post(&approval)
@@ -1011,8 +1012,27 @@ async fn approval_requests_require_a_token_an_open_question_and_a_session() {
             .unwrap();
         assert_eq!(invalid.status(), StatusCode::BAD_REQUEST, "{body}");
     }
-    let stop = format!("{}/v1/chat/stop", agent.url);
+    let state = format!("{}/v1/session/approval?sessionId=session", agent.url);
+    let revoke = format!("{}/v1/session/approval/revoke", agent.url);
     let body = json!({"sessionId": "session"});
+    let unauthorized = client.get(&state).send().await.unwrap();
+    assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+    let unauthorized = client.post(&revoke).json(&body).send().await.unwrap();
+    assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+    let read = client.get(&state).bearer_auth("test-token").send().await;
+    let read: serde_json::Value = read.unwrap().json().await.unwrap();
+    assert_eq!(read, json!({"sessionId": "session", "active": false}));
+    let revoked = client
+        .post(&revoke)
+        .bearer_auth("test-token")
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(revoked.status(), StatusCode::OK);
+    let revoked: serde_json::Value = revoked.json().await.unwrap();
+    assert_eq!(revoked, json!({"revoked": false}));
+    let stop = format!("{}/v1/chat/stop", agent.url);
     let unauthorized = client.post(&stop).json(&body).send().await.unwrap();
     assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
     let idle = client

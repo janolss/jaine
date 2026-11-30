@@ -27,7 +27,8 @@ function harness(modelReplies, extraReplies = {}) {
   const ids = ["provider", "login", "login-status", "base-url", "api-key", "writes", "connect",
     "connect-status", "repository", "model", "start", "session-status", "message",
     "send", "chat-form", "chat-status", "conversation", "models-status", "retry-models",
-    "model-details", "model-details-container", "open-workspace", "stop"];
+    "model-details", "model-details-container", "open-workspace", "stop",
+    "session-approval", "revoke-approval"];
   const elements = Object.fromEntries(ids.map(id => [id, new Element()]));
   const calls = [];
   const timers = new Map();
@@ -502,4 +503,89 @@ test("a late stop reply does not answer the next question", async () => {
   assert.equal(calls.filter(call => call.url === `/v1/approvals/${id}`).length, 0);
   cards(elements)[0].children[3].emit("click");
   await second;
+});
+
+const approvable = (id, sessionApproval = false) => ({ sessionId: "session", reply: "", error: null,
+  sessionApproval, approval: { id, tool: "update_titles", arguments: {}, destructive: false,
+    sessionApprovable: true, expiresInSeconds: 600 } });
+
+test("a change can be approved for the whole session and revoked again", async () => {
+  const id = "cccccccc-cccc-4ccc-8ccc-cccccccccc20";
+  const { elements, calls } = await localChat({
+    "/v1/chat": [approvable(id)],
+    [`/v1/approvals/${id}`]: [{ reply: "Klart", error: null, sessionApproval: true,
+      approvals: [{ tool: "update_titles", decision: "approved", bySession: true }] }],
+    "/v1/session/approval/revoke": [{ revoked: true }],
+  });
+  const pending = elements["chat-form"].emit("submit");
+  await settled();
+  const [, summary, , approve, all, deny] = cards(elements)[0].children;
+  assert.deepEqual([approve.textContent, all.textContent, deny.textContent],
+    ["Godkänn", "Godkänn alla ändringar i sessionen", "Neka"]);
+  assert.match(summary.textContent, /Borttagningar.*alltid/);
+  all.emit("click");
+  await pending;
+  const answer = calls.find(call => call.url === `/v1/approvals/${id}`);
+  assert.deepEqual(JSON.parse(answer.options.body),
+    { sessionId: "session", approve: true, forSession: true });
+  assert.equal(elements["session-approval"].hidden, false);
+  assert.match(elements.conversation.children.at(-1).children[1].textContent,
+    /godkänt automatiskt för sessionen/);
+  await elements["revoke-approval"].emit("click");
+  assert.equal(elements["session-approval"].hidden, true);
+  assert.deepEqual(JSON.parse(calls.at(-1).options.body), { sessionId: "session" });
+});
+
+test("a call that must be approved alone offers no approval for the session", async () => {
+  const id = "cccccccc-cccc-4ccc-8ccc-cccccccccc21";
+  const { elements, calls } = await localChat({
+    "/v1/chat": [question(id, "delete_model", true)],
+    [`/v1/approvals/${id}`]: [{ reply: "Klart", error: null }],
+  });
+  const pending = elements["chat-form"].emit("submit");
+  await settled();
+  const buttons = cards(elements)[0].children.map(item => item.textContent);
+  assert.equal(buttons.includes("Godkänn alla ändringar i sessionen"), false);
+  cards(elements)[0].children[3].emit("click");
+  await pending;
+  assert.equal("forSession" in JSON.parse(calls.at(-1).options.body), false);
+});
+
+test("leaving a chat ends its approval for the session", async () => {
+  const id = "cccccccc-cccc-4ccc-8ccc-cccccccccc22";
+  const { elements, calls } = await localChat({
+    "/v1/chat": [approvable(id)],
+    [`/v1/approvals/${id}`]: [{ reply: "Klart", error: null, sessionApproval: true }],
+    "/v1/session/approval/revoke": [{ revoked: true }],
+  });
+  const pending = elements["chat-form"].emit("submit");
+  await settled();
+  cards(elements)[0].children[4].emit("click");
+  await pending;
+  await elements.start.emit("click");
+  assert.equal(elements["session-approval"].hidden, true);
+  assert.equal(calls.filter(call => call.url === "/v1/session/approval/revoke").length, 1);
+});
+
+test("a failed turn warns that automatically approved changes may have run", async () => {
+  for (const [reply, expected] of [
+    // The agent's report names what ran.
+    [{ error: "Modellen svarade inte", sessionApproval: true,
+      approvals: [{ tool: "reuse_symbol", decision: "approved", bySession: true }] },
+      /update_titles, reuse_symbol/],
+    // Without a report, say that more may have run.
+    [null, /update_titles.*godkänts för sessionen kan också/],
+  ]) {
+    const id = "cccccccc-cccc-4ccc-8ccc-cccccccccc23";
+    const { elements } = await localChat({
+      "/v1/chat": [approvable(id)],
+      // A missing reply stands for a lost connection.
+      [`/v1/approvals/${id}`]: reply ? [reply] : [],
+    });
+    const pending = elements["chat-form"].emit("submit");
+    await settled();
+    cards(elements)[0].children[4].emit("click");
+    await pending;
+    assert.match(elements.conversation.children.at(-1).children[1].textContent, expected);
+  }
 });

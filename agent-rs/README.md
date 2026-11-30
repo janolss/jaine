@@ -1139,14 +1139,18 @@ För API-klienter gäller:
 
 - `POST /v1/chat` med `"interactiveApproval":true` kräver `sessionId`. När en
   bekräftelse behövs svarar agenten `200` med `approval`: `id`, `tool`,
-  `arguments`, `destructive` och `expiresInSeconds`. `reply` är då tom.
+  `arguments`, `destructive`, `sessionApprovable` och `expiresInSeconds`. `reply`
+  är då tom.
 - Svara med `POST /v1/approvals/{id}` och `{"sessionId":"...","approve":true}`
   (eller `false`). Svaret är nästa `approval` eller turens vanliga chattsvar.
   Ett svar efter tidsgränsen godkänner inget men ger turens slutsvar i ytterligare
   tio minuter. `404` betyder att frågan redan besvarats, tillhör en annan session
   eller inte längre finns kvar.
 - Slutsvaret anger besluten i `approvals`: `tool` och `decision` (`approved`,
-  `denied`, `timedOut`, `unavailable` eller `notRecorded`).
+  `denied`, `timedOut`, `unavailable` eller `notRecorded`), samt
+  `bySession: true` för anrop som godkändes för sessionen utan fråga.
+  `forSession` för ett anrop utan `sessionApprovable` ger `400` och frågan står
+  kvar.
 - Utan `interactiveApproval` nekas alla sådana anrop. Det gäller i dag även
   Modeling Tool-pluginet, som inte visar bekräftelser.
 
@@ -1167,6 +1171,23 @@ nycklar. Efter ett godkänt anrop följer en resultatpost (`event: result`) med
   skrivlåset eller för att modelM8 inte var igång.
 - `unknown`: anropet misslyckades på annat sätt och kan ha ändrat något, helt
   eller delvis. Kontrollera 2c8.
+
+Godkännandet kan också gälla **resten av sessionen**: valet *Godkänn alla
+ändringar i sessionen* i webben, eller `forSession: true` tillsammans med
+`approve: true` i svaret på en fråga med `sessionApprovable: true`. Därefter
+körs sessionens vanliga ändringar i samma repository utan fråga, även i senare
+turer. Borttagningar, upplåsningar, `execute_relation`, `create_repository` och
+verktyg som JAIne inte känner till frågas alltid var för sig. Ett anrop som
+nekats tidigare i turen förblir nekat. Webben visar när detta är påslaget och
+har knappen *Fråga om varje ändring igen*
+(`POST /v1/session/approval/revoke` med `sessionId`; läget läses med
+`GET /v1/session/approval?sessionId=…`, och chattsvar med
+`interactiveApproval` anger `sessionApproval`). Godkännandet finns bara i
+agentens minne och upphör vid omstart, när sessionen lämnas i webben eller när
+det återkallas. Går klienten ifrån en pågående tur startar inga fler ändringar.
+Journalen anger `sessionApproval: "granted"` för beslutet som slog på läget och
+`"used"` för varje anrop som sedan körs utan fråga (`asked: false`), och
+återkallelsen sparas som händelsen `sessionApprovalRevoked`.
 
 Godkännandet skrivs till disk **före** anropet. Kan det inte sparas blir beslutet
 `notRecorded`, anropet utförs inte och turens följande ändringar nekas utan ny

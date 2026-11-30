@@ -93,6 +93,47 @@ pub fn is_read_only_tool(name: &str) -> bool {
     READ_ONLY_TOOL_NAMES.contains(&name)
 }
 
+/// Changes the user may approve for the rest of a chat. Like the read-only list,
+/// this names every tool: removals, unlocking, `execute_relation` (which runs any
+/// script), `create_repository` (outside the chat's repository) and tools JAIne
+/// does not know are asked about one at a time.
+const SESSION_APPROVABLE_TOOL_NAMES: &[&str] = &[
+    "accept_draft_model",
+    "add_process_step",
+    "apply_model_proposal",
+    "confirm_translations",
+    "create_breakdown",
+    "create_canvas_edge",
+    "create_description_type",
+    "create_document_root",
+    "create_document_type",
+    "create_layer",
+    "create_model_version",
+    "create_process_map",
+    "create_process_model",
+    "link_breakdown",
+    "link_document",
+    "lock_write_repository",
+    "move_canvas_vertices",
+    "place_in_swimlane",
+    "retarget_vertex_symbol",
+    "reuse_symbol",
+    "set_activity_controls",
+    "set_activity_performer",
+    "set_activity_used_by",
+    "set_step_io",
+    "update_canvas_edges",
+    "update_model_description",
+    "update_model_version",
+    "update_swimlane_settings",
+    "update_symbol_description",
+    "update_titles",
+];
+
+pub fn is_session_approvable_tool(name: &str) -> bool {
+    SESSION_APPROVABLE_TOOL_NAMES.contains(&name)
+}
+
 pub fn tools_json() -> serde_json::Value {
     serde_json::json!([
         {
@@ -312,6 +353,22 @@ mod tests {
     fn all_tool_names_are_consume() {
         for name in CONSUME_TOOL_NAMES {
             assert!(is_consume_tool(name));
+        }
+    }
+
+    #[test]
+    fn approval_for_a_session_never_covers_removals_or_arbitrary_scripts() {
+        for name in SESSION_APPROVABLE_TOOL_NAMES {
+            assert!(!is_read_only_tool(name), "{name}");
+            assert!(
+                !["delete_", "unlink_", "unlock_"]
+                    .iter()
+                    .any(|prefix| name.starts_with(prefix)),
+                "{name}"
+            );
+        }
+        for name in ["execute_relation", "create_repository", "a_new_tool"] {
+            assert!(!is_session_approvable_tool(name), "{name}");
         }
     }
 

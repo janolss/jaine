@@ -155,6 +155,11 @@
       <button id="send" type="submit">Skicka</button>
       <button id="stop-chat" type="button" disabled>Avbryt svaret</button>
     </form>
+    <div id="session-approval" class="approval" role="status" hidden>
+      <span>Vanliga ändringar godkänns automatiskt i den här sessionen. Borttagningar, upplåsningar,
+        relationsskript och nya repon frågar JAIne fortfarande om.</span>
+      <button id="revoke-approval" type="button">Fråga om varje ändring igen</button>
+    </div>
     <p id="status" role="status"></p>
     <p>Interaktiv Copilot-inloggning är ännu inte tillgänglig här.</p>
   </main>

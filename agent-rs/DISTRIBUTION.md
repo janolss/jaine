@@ -49,8 +49,12 @@ och API-nyckel, välj ett repo och en tillgänglig modell i listorna och
 starta chatten. Ingen repo-UUID eller agenttoken
 behöver matas in. Ändringar och radering är avstängda från start. De kan
 aktiveras i vyn före anslutning till 2c8. Varje anrop som kan ändra något visas
-då i chatten med sina argument och utförs först när du väljer **Godkänn**. Utan
-svar inom tio minuter nekas det. Använd ändå en testmiljö: ett godkänt anrop kan
+då i chatten med sina argument och utförs först när du godkänner det. **Godkänn**
+gäller det visade anropet. **Godkänn alla ändringar i sessionen** gör att vanliga
+ändringar därefter körs utan fråga, tills du väljer **Fråga om varje ändring
+igen**, lämnar sessionen eller startar om JAIne. Borttagningar, upplåsningar,
+egna relationsskript och nya repon frågar JAIne alltid om. Utan svar inom tio
+minuter nekas ett anrop. Använd ändå en testmiljö: ett godkänt anrop kan
 inte ångras i JAIne, och vissa verktyg gör flera ändringar i ett anrop. Besluten
 sparas i `~/Library/Application Support/JAIne/Data/approvals.jsonl`, se
 agentens README för innehållet.

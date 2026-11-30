@@ -15,6 +15,7 @@ use tokio::task::{JoinError, JoinHandle};
 use uuid::Uuid;
 
 use crate::journal::{self, Journal};
+use crate::tools;
 
 pub(crate) const APPROVAL_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
@@ -47,6 +48,80 @@ pub(crate) struct Record {
     id: Uuid,
     pub tool: String,
     pub decision: Decision,
+    /// Approved in advance for the chat, so no question was shown.
+    #[serde(rename = "bySession", skip_serializing_if = "std::ops::Not::not")]
+    pub by_session: bool,
+}
+
+/// The user's answer to one question.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Answer {
+    Deny,
+    Once,
+    /// Approves this call and the later changes of the chat that allow it.
+    Session,
+}
+
+impl From<bool> for Answer {
+    fn from(approve: bool) -> Self {
+        if approve { Self::Once } else { Self::Deny }
+    }
+}
+
+/// Why an answer was not delivered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Rejected {
+    /// No such question is open for the session.
+    Unknown,
+    /// The call can only be approved on its own.
+    OnlyOnce,
+}
+
+/// Chats whose user has approved further changes in advance, each for the
+/// repository it was approved in. Kept in memory only.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Grants(Arc<Mutex<HashMap<String, String>>>);
+
+impl Grants {
+    fn allow(&self, session_id: &str, repository_id: &str) {
+        self.0
+            .lock()
+            .expect("approval grants poisoned")
+            .insert(session_id.to_string(), repository_id.to_string());
+    }
+
+    fn covers(&self, session_id: &str, repository_id: &str) -> bool {
+        self.0
+            .lock()
+            .expect("approval grants poisoned")
+            .get(session_id)
+            .is_some_and(|repository| repository == repository_id)
+    }
+
+    pub fn is_active(&self, session_id: &str) -> bool {
+        self.0
+            .lock()
+            .expect("approval grants poisoned")
+            .contains_key(session_id)
+    }
+
+    /// Makes the chat ask again. Returns whether it had stopped asking.
+    pub fn revoke(&self, session_id: &str) -> bool {
+        self.0
+            .lock()
+            .expect("approval grants poisoned")
+            .remove(session_id)
+            .is_some()
+    }
+}
+
+/// What the turn and its client know about each other.
+#[derive(Debug, Default)]
+struct Presence {
+    /// Set once something has been approved, before the turn acts on it.
+    committed: bool,
+    /// The client has given up on the turn.
+    gone: bool,
 }
 
 /// The call the user is asked about, exactly as it will be executed.
@@ -58,6 +133,8 @@ pub(crate) struct PendingCall {
     pub tool: String,
     pub arguments: Value,
     pub destructive: bool,
+    /// Whether the answer may cover later changes in the chat.
+    pub session_approvable: bool,
     pub expires_in_seconds: u64,
 }
 
@@ -67,7 +144,7 @@ fn hyphenated<S: serde::Serializer>(id: &Uuid, serializer: S) -> Result<S::Ok, S
 
 pub(crate) struct Question {
     pub call: PendingCall,
-    answer: oneshot::Sender<bool>,
+    answer: oneshot::Sender<Answer>,
 }
 
 #[derive(Debug, Default)]
@@ -112,6 +189,8 @@ pub struct Approver {
     session_id: String,
     journal: Journal,
     stop: watch::Receiver<bool>,
+    grants: Grants,
+    presence: Arc<Mutex<Presence>>,
 }
 
 impl Approver {
@@ -170,9 +249,20 @@ impl Approver {
         }
     }
 
+    /// Marks the turn as acting on an approval nobody was asked for, unless its
+    /// client has gone: then no further change may start.
+    fn commit_without_asking(&self) -> bool {
+        let mut presence = self.presence.lock().expect("turn presence poisoned");
+        if presence.gone {
+            return false;
+        }
+        presence.committed = true;
+        true
+    }
+
     /// Asks about one call and waits for the answer. A call the user has already
     /// denied, or any call after an unanswered one or a journal failure, is not
-    /// asked about again.
+    /// asked about again. Nor is a change the user has approved for the chat.
     /// An approval only counts once it has been written down.
     pub(crate) async fn ask(
         &self,
@@ -197,14 +287,23 @@ impl Approver {
                 None
             }
         };
-        let (decision, asked) = match settled {
-            Some(decision) => (decision, false),
+        let in_advance = settled.is_none()
+            && tools::is_session_approvable_tool(tool)
+            && self.grants.covers(&self.session_id, repository_id)
+            && !self.is_stopped()
+            && self.commit_without_asking();
+        // `session` tells how the approval relates to the rest of the chat.
+        let (decision, asked, session) = match settled {
+            Some(decision) => (decision, false, None),
+            None if in_advance => (Decision::Approved, false, Some("used")),
             None => {
-                let decision = self.wait_for_answer(id, tool, arguments.clone()).await;
-                (decision, decision != Decision::Unavailable)
+                let (decision, for_session) =
+                    self.wait_for_answer(id, tool, arguments.clone()).await;
+                let session = for_session.then_some("granted");
+                (decision, decision != Decision::Unavailable, session)
             }
         };
-        let entry = Map::from_iter([
+        let mut entry = Map::from_iter([
             ("event".to_string(), json!("decision")),
             ("approvalId".to_string(), json!(id.to_string())),
             ("sessionId".to_string(), json!(self.session_id)),
@@ -222,6 +321,9 @@ impl Approver {
             // False when the turn settled the call without showing a question.
             ("asked".to_string(), json!(asked)),
         ]);
+        if let Some(session) = session {
+            entry.insert("sessionApproval".to_string(), json!(session));
+        }
         let written = self.journal.append(entry).await;
         let decision = match &written {
             Ok(()) => decision,
@@ -234,6 +336,10 @@ impl Approver {
                 }
             }
         };
+        // Only a recorded approval covers later calls.
+        if decision == Decision::Approved && session == Some("granted") {
+            self.grants.allow(&self.session_id, repository_id);
+        }
         let mut history = self.log.0.lock().expect("approval log poisoned");
         history.journal_failed |= written.is_err();
         match decision {
@@ -245,11 +351,13 @@ impl Approver {
             id,
             tool: tool.to_string(),
             decision,
+            by_session: decision == Decision::Approved && session == Some("used"),
         });
         (id, decision)
     }
 
-    async fn wait_for_answer(&self, id: Uuid, tool: &str, arguments: Value) -> Decision {
+    /// The decision, and whether the user extended it to the rest of the chat.
+    async fn wait_for_answer(&self, id: Uuid, tool: &str, arguments: Value) -> (Decision, bool) {
         let (answer, answered) = oneshot::channel();
         let question = Question {
             call: PendingCall {
@@ -257,22 +365,24 @@ impl Approver {
                 tool: tool.to_string(),
                 arguments,
                 destructive: is_destructive(tool),
+                session_approvable: tools::is_session_approvable_tool(tool),
                 expires_in_seconds: self.timeout.as_secs(),
             },
             answer,
         };
         if self.questions.send(question).await.is_err() {
-            return Decision::Unavailable;
+            return (Decision::Unavailable, false);
         }
         tokio::select! {
             biased;
             // Stopping the turn denies the open question.
-            () = self.stopped() => Decision::Denied,
+            () = self.stopped() => (Decision::Denied, false),
             answer = tokio::time::timeout(self.timeout, answered) => match answer {
-                Ok(Ok(true)) => Decision::Approved,
-                Ok(Ok(false)) => Decision::Denied,
-                Ok(Err(_)) => Decision::Unavailable,
-                Err(_) => Decision::TimedOut,
+                Ok(Ok(Answer::Once)) => (Decision::Approved, false),
+                Ok(Ok(Answer::Session)) => (Decision::Approved, true),
+                Ok(Ok(Answer::Deny)) => (Decision::Denied, false),
+                Ok(Err(_)) => (Decision::Unavailable, false),
+                Err(_) => (Decision::TimedOut, false),
             },
         }
     }
@@ -292,14 +402,29 @@ pub(crate) struct Turn<T> {
     timeout: Duration,
     log: DecisionLog,
     task: JoinHandle<T>,
-    /// Set once an approval has been delivered, before the turn acts on it.
-    committed: bool,
+    presence: Arc<Mutex<Presence>>,
     stop: watch::Sender<bool>,
 }
 
 impl<T: Send + 'static> Turn<T> {
-    /// Starts `work` with an approver for its tool calls.
+    /// Starts a turn of a chat in which nothing is approved in advance.
+    #[cfg(test)]
     pub fn start<F, Fut>(session_id: String, timeout: Duration, journal: Journal, work: F) -> Self
+    where
+        F: FnOnce(Approver) -> Fut,
+        Fut: Future<Output = T> + Send + 'static,
+    {
+        Self::with_grants(session_id, timeout, journal, Grants::default(), work)
+    }
+
+    /// Starts `work` with an approver for its tool calls.
+    fn with_grants<F, Fut>(
+        session_id: String,
+        timeout: Duration,
+        journal: Journal,
+        grants: Grants,
+        work: F,
+    ) -> Self
     where
         F: FnOnce(Approver) -> Fut,
         Fut: Future<Output = T> + Send + 'static,
@@ -307,7 +432,10 @@ impl<T: Send + 'static> Turn<T> {
         let (sender, questions) = mpsc::channel(1);
         let log = DecisionLog::default();
         let (stop, stopped) = watch::channel(false);
+        let presence = Arc::<Mutex<Presence>>::default();
         let approver = Approver {
+            grants,
+            presence: presence.clone(),
             stop: stopped,
             questions: sender,
             timeout,
@@ -321,17 +449,20 @@ impl<T: Send + 'static> Turn<T> {
             timeout,
             log,
             task: tokio::spawn(work(approver)),
-            committed: false,
+            presence,
             stop,
         }
     }
 }
 
 /// A client that gives up cancels its turn, as long as nothing was approved.
-/// After an approval the turn runs on, so its outcome reaches the session history.
+/// After an approval the turn runs on, so its outcome reaches the session history,
+/// but no further change starts, not even one approved for the chat.
 impl<T> Drop for Turn<T> {
     fn drop(&mut self) {
-        if !self.committed {
+        let mut presence = self.presence.lock().expect("turn presence poisoned");
+        presence.gone = true;
+        if !presence.committed {
             // Also reaches work the task has handed to another task.
             let _ = self.stop.send(true);
             self.task.abort();
@@ -352,13 +483,15 @@ pub(crate) enum Step<T> {
 
 struct Waiting<T> {
     turn: Turn<T>,
-    answer: oneshot::Sender<bool>,
+    answer: oneshot::Sender<Answer>,
+    session_approvable: bool,
 }
 
 /// Turns that wait for the user, and the means to stop running ones.
 pub(crate) struct Suspended<T> {
     waiting: Arc<Mutex<HashMap<Uuid, Waiting<T>>>>,
     running: Running,
+    grants: Grants,
 }
 
 type Running = Arc<Mutex<HashMap<String, Vec<(watch::Sender<bool>, DecisionLog)>>>>;
@@ -368,6 +501,7 @@ impl<T> Clone for Suspended<T> {
         Self {
             waiting: self.waiting.clone(),
             running: self.running.clone(),
+            grants: self.grants.clone(),
         }
     }
 }
@@ -377,13 +511,35 @@ impl<T> Default for Suspended<T> {
         Self {
             waiting: Arc::default(),
             running: Arc::default(),
+            grants: Grants::default(),
         }
     }
 }
 
 impl<T: Send + 'static> Suspended<T> {
+    pub fn grants(&self) -> &Grants {
+        &self.grants
+    }
+
+    /// Starts a turn that knows what its chat has approved, and can be stopped.
+    pub fn start<F, Fut>(
+        &self,
+        session_id: String,
+        timeout: Duration,
+        journal: Journal,
+        work: F,
+    ) -> Turn<T>
+    where
+        F: FnOnce(Approver) -> Fut,
+        Fut: Future<Output = T> + Send + 'static,
+    {
+        let turn = Turn::with_grants(session_id, timeout, journal, self.grants.clone(), work);
+        self.register(&turn);
+        turn
+    }
+
     /// Makes a turn reachable by [`Self::stop`] for as long as it runs.
-    pub fn register(&self, turn: &Turn<T>) {
+    fn register(&self, turn: &Turn<T>) {
         let mut running = self.running.lock().expect("turn registry poisoned");
         // A sender is closed once its turn has dropped every approver.
         running.retain(|_, turns| {
@@ -433,7 +589,14 @@ impl<T: Send + 'static> Suspended<T> {
         self.waiting
             .lock()
             .expect("approval registry poisoned")
-            .insert(id, Waiting { turn, answer });
+            .insert(
+                id,
+                Waiting {
+                    turn,
+                    answer,
+                    session_approvable: call.session_approvable,
+                },
+            );
         let waiting = self.waiting.clone();
         tokio::spawn(async move {
             tokio::time::sleep(expiry).await;
@@ -445,20 +608,33 @@ impl<T: Send + 'static> Suspended<T> {
         Step::Ask { session_id, call }
     }
 
-    /// Delivers the user's answer. Returns the turn so the caller can follow it,
-    /// or `None` when no such question is open for the session. An answer that
-    /// arrives after the timeout changes nothing: the call is already denied.
-    pub fn answer(&self, id: Uuid, session_id: &str, approve: bool) -> Option<Turn<T>> {
+    /// Delivers the user's answer and returns the turn so the caller can follow
+    /// it. A rejected answer leaves the question open. An answer that arrives
+    /// after the timeout changes nothing: the call is already denied.
+    pub fn answer(
+        &self,
+        id: Uuid,
+        session_id: &str,
+        reply: impl Into<Answer>,
+    ) -> Result<Turn<T>, Rejected> {
+        let reply = reply.into();
         let mut waiting = self.waiting.lock().expect("approval registry poisoned");
-        if waiting.get(&id)?.turn.session_id != session_id {
-            return None;
+        let open = waiting
+            .get(&id)
+            .filter(|open| open.turn.session_id == session_id)
+            .ok_or(Rejected::Unknown)?;
+        if reply == Answer::Session && !open.session_approvable {
+            return Err(Rejected::OnlyOnce);
         }
-        let Waiting { mut turn, answer } = waiting.remove(&id)?;
+        let Waiting { turn, answer, .. } = waiting.remove(&id).ok_or(Rejected::Unknown)?;
         // Fails only when the turn has stopped waiting.
-        if answer.send(approve).is_ok() && approve {
-            turn.committed = true;
+        if answer.send(reply).is_ok() && reply != Answer::Deny {
+            turn.presence
+                .lock()
+                .expect("turn presence poisoned")
+                .committed = true;
         }
-        Some(turn)
+        Ok(turn)
     }
 }
 
@@ -514,7 +690,7 @@ mod tests {
         let resumed = suspended.answer(first.id, "session", true).unwrap();
         let second = asked(suspended.advance(resumed).await);
         assert!(second.destructive);
-        assert!(suspended.answer(first.id, "session", true).is_none());
+        assert!(suspended.answer(first.id, "session", true).is_err());
 
         let resumed = suspended.answer(second.id, "session", false).unwrap();
         match suspended.advance(resumed).await {
@@ -540,8 +716,8 @@ mod tests {
                 .advance(turn(LONG, vec![("update_titles", json!({}))]))
                 .await,
         );
-        assert!(suspended.answer(call.id, "other", true).is_none());
-        assert!(suspended.answer(Uuid::new_v4(), "session", true).is_none());
+        assert!(suspended.answer(call.id, "other", true).is_err());
+        assert!(suspended.answer(Uuid::new_v4(), "session", true).is_err());
         let resumed = suspended.answer(call.id, "session", false).unwrap();
         assert_eq!(done(suspended.advance(resumed).await), [Decision::Denied]);
     }
@@ -580,7 +756,7 @@ mod tests {
             done(suspended.advance(resumed).await),
             [Decision::TimedOut, Decision::TimedOut]
         );
-        assert!(suspended.answer(call.id, "session", true).is_none());
+        assert!(suspended.answer(call.id, "session", true).is_err());
     }
 
     #[tokio::test]
@@ -593,7 +769,7 @@ mod tests {
                 .await,
         );
         tokio::time::sleep(Duration::from_millis(1300)).await;
-        assert!(suspended.answer(call.id, "session", true).is_none());
+        assert!(suspended.answer(call.id, "session", true).is_err());
     }
 
     #[tokio::test]
@@ -637,6 +813,208 @@ mod tests {
         drop(resumed);
         release.send(()).unwrap();
         assert_eq!(reported.await.unwrap(), Decision::Unavailable);
+    }
+
+    /// A turn of the shared registry, asking in `repository` about each call.
+    fn chat_turn(
+        suspended: &Suspended<Vec<Decision>>,
+        journal: Journal,
+        calls: Vec<(&'static str, &'static str, Value)>,
+    ) -> Turn<Vec<Decision>> {
+        suspended.start(
+            "session".into(),
+            LONG,
+            journal,
+            move |approver| async move {
+                let mut decisions = Vec::new();
+                for (repository, tool, arguments) in calls {
+                    decisions.push(approver.ask(repository, tool, arguments).await.1);
+                }
+                decisions
+            },
+        )
+    }
+
+    #[tokio::test]
+    async fn an_approval_for_the_session_covers_only_ordinary_changes_in_its_repository() {
+        let suspended = Suspended::default();
+        let calls = vec![
+            ("repository", "update_titles", json!({"title": "refused"})),
+            ("repository", "update_titles", json!({"title": "a"})),
+            ("repository", "reuse_symbol", json!({})),
+            ("repository", "update_titles", json!({"title": "refused"})),
+            ("repository", "delete_model", json!({})),
+            ("repository", "execute_relation", json!({})),
+            ("repository", "create_repository", json!({})),
+            ("repository", "a_tool_added_later", json!({})),
+            ("other", "update_titles", json!({})),
+        ];
+        let turn = chat_turn(&suspended, Journal::discard(), calls);
+        let refused = asked(suspended.advance(turn).await);
+        let resumed = suspended.answer(refused.id, "session", false).unwrap();
+        let first = asked(suspended.advance(resumed).await);
+        assert!(first.session_approvable);
+        assert!(!suspended.grants().is_active("session"));
+        let mut step = {
+            let resumed = suspended
+                .answer(first.id, "session", Answer::Session)
+                .unwrap();
+            suspended.advance(resumed).await
+        };
+        assert!(suspended.grants().is_active("session"));
+        let mut questions = Vec::new();
+        let decisions = loop {
+            match step {
+                Step::Ask { call, .. } => {
+                    // A call that must be approved alone stays open when refused.
+                    if !call.session_approvable {
+                        assert_eq!(
+                            suspended.answer(call.id, "session", Answer::Session).err(),
+                            Some(Rejected::OnlyOnce)
+                        );
+                    }
+                    questions.push(call.tool.clone());
+                    let resumed = suspended.answer(call.id, "session", true).unwrap();
+                    step = suspended.advance(resumed).await;
+                }
+                Step::Done { result, decisions } => {
+                    let silent: Vec<_> = decisions
+                        .iter()
+                        .filter(|record| record.by_session)
+                        .map(|record| record.tool.as_str())
+                        .collect();
+                    assert_eq!(silent, ["reuse_symbol"]);
+                    break result.unwrap();
+                }
+            }
+        };
+        assert_eq!(
+            questions,
+            [
+                "delete_model",
+                "execute_relation",
+                "create_repository",
+                "a_tool_added_later",
+                "update_titles"
+            ]
+        );
+        // The call refused earlier stays refused.
+        assert_eq!(decisions[3], Decision::Denied);
+        assert_eq!(decisions[2], Decision::Approved);
+    }
+
+    #[tokio::test]
+    async fn a_later_turn_follows_the_approval_until_it_is_revoked() {
+        let directory = std::env::current_dir()
+            .unwrap()
+            .join(format!("grant-fixture-{}", Uuid::new_v4()));
+        let journal = Journal::in_directory(Some(directory.join("Data")));
+        std::fs::create_dir(&directory).unwrap();
+        let suspended = Suspended::default();
+        let call = ("repository", "update_titles", json!({}));
+        let turn = chat_turn(&suspended, journal.clone(), vec![call.clone()]);
+        let question = asked(suspended.advance(turn).await);
+        let resumed = suspended
+            .answer(question.id, "session", Answer::Session)
+            .unwrap();
+        done(suspended.advance(resumed).await);
+
+        let turn = chat_turn(&suspended, journal.clone(), vec![call.clone()]);
+        assert_eq!(done(suspended.advance(turn).await), [Decision::Approved]);
+
+        assert!(suspended.grants().revoke("session"));
+        assert!(!suspended.grants().revoke("session"));
+        let turn = chat_turn(&suspended, journal, vec![call]);
+        asked(suspended.advance(turn).await);
+
+        let written = std::fs::read_to_string(directory.join("Data/approvals.jsonl")).unwrap();
+        let entries: Vec<Value> = written
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(entries[0]["sessionApproval"], "granted");
+        assert_eq!(entries[0]["asked"], true);
+        assert_eq!(entries[1]["sessionApproval"], "used");
+        assert_eq!(entries[1]["asked"], false);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_abandoned_turn_starts_no_change_approved_for_the_session() {
+        let suspended = Suspended::default();
+        suspended.grants().allow("session", "repository");
+        let (report, reported) = oneshot::channel();
+        let (release, released) = oneshot::channel::<()>();
+        let (started, running) = oneshot::channel();
+        let turn = suspended.start(
+            "session".into(),
+            LONG,
+            Journal::discard(),
+            move |approver| async move {
+                approver.ask("repository", "update_titles", json!({})).await;
+                started.send(()).unwrap();
+                released.await.unwrap();
+                let decision = approver
+                    .ask("repository", "reuse_symbol", json!({}))
+                    .await
+                    .1;
+                report.send(decision).unwrap();
+            },
+        );
+        running.await.unwrap();
+        // The client goes away after a change has run without a question.
+        drop(turn);
+        release.send(()).unwrap();
+        assert_eq!(reported.await.unwrap(), Decision::Unavailable);
+    }
+
+    #[tokio::test]
+    async fn a_stopped_turn_uses_no_approval_for_the_session() {
+        let suspended = Suspended::<Decision>::default();
+        suspended.grants().allow("session", "repository");
+        let (release, released) = oneshot::channel::<()>();
+        let turn = suspended.start(
+            "session".into(),
+            LONG,
+            Journal::discard(),
+            move |approver| async move {
+                approver.accept_stop();
+                released.await.unwrap();
+                approver
+                    .ask("repository", "update_titles", json!({}))
+                    .await
+                    .1
+            },
+        );
+        // Lets the turn declare that it can be stopped.
+        tokio::task::yield_now().await;
+        assert!(suspended.stop("session"));
+        release.send(()).unwrap();
+        let call = suspended.advance(turn).await;
+        let decision = match call {
+            Step::Ask { call, .. } => {
+                let resumed = suspended.answer(call.id, "session", false).unwrap();
+                done(suspended.advance(resumed).await)
+            }
+            Step::Done { result, .. } => result.unwrap(),
+        };
+        assert_eq!(decision, Decision::Denied);
+    }
+
+    #[tokio::test]
+    async fn an_unrecorded_approval_grants_nothing() {
+        let suspended = Suspended::default();
+        let call = ("repository", "update_titles", json!({}));
+        let turn = chat_turn(&suspended, Journal::in_directory(None), vec![call]);
+        let question = asked(suspended.advance(turn).await);
+        let resumed = suspended
+            .answer(question.id, "session", Answer::Session)
+            .unwrap();
+        assert_eq!(
+            done(suspended.advance(resumed).await),
+            [Decision::NotRecorded]
+        );
+        assert!(!suspended.grants().is_active("session"));
     }
 
     #[tokio::test]

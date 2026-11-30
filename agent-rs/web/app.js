@@ -7,6 +7,8 @@
   const form = document.getElementById("chat-form");
   const send = document.getElementById("send");
   const stopChat = document.getElementById("stop-chat");
+  const sessionApproval = document.getElementById("session-approval");
+  const revokeApproval = document.getElementById("revoke-approval");
   const conversation = document.getElementById("conversation");
   const status = document.getElementById("status");
   const stopModelm8 = document.getElementById("stop-modelm8");
@@ -123,6 +125,8 @@
   let reviewSelection = 0;
   let openDecision = null;
   let activeChat = null;
+  // Set while changes are approved in advance: the chat's session and token.
+  let approvalGrant = null;
 
   function legacyTextOnly() {
     return copilot && copilotProvider === "copilot-chat-only";
@@ -205,6 +209,9 @@
     if (activeChat) stopTurn(activeChat).catch(() => {});
     activeChat = null;
     if (openDecision) openDecision(false);
+    // A session that is left asks again.
+    if (approvalGrant) endApproval(approvalGrant).catch(() => {});
+    showSessionApproval(null);
     if (pending) pending.abort();
     pending = null;
     reviewController = null;
@@ -272,7 +279,23 @@
     if (!Array.isArray(approvals) || approvals.length > 200 || approvals.some(item =>
       !item || typeof item.tool !== "string" || !/^[a-zA-Z0-9_.-]{1,128}$/.test(item.tool) ||
       !Object.hasOwn(outcomes, item.decision))) return "Bekräftelserna kunde inte visas.";
-    return approvals.map(item => `${item.tool}: ${outcomes[item.decision]}`).join(", ");
+    return approvals.map(item => `${item.tool}: ${
+      item.bySession === true && item.decision === "approved"
+        ? "godkänt automatiskt för sessionen" : outcomes[item.decision]}`).join(", ");
+  }
+
+  function showSessionApproval(grant) {
+    approvalGrant = grant;
+    sessionApproval.hidden = !grant;
+    revokeApproval.disabled = false;
+  }
+
+  // The chat's own token is used, since leaving clears the field.
+  function endApproval(grant) {
+    return api("/v1/session/approval/revoke", {
+      method: "POST", headers: grant.authorization,
+      body: JSON.stringify({ sessionId: grant.session }), keepalive: true,
+    });
   }
 
   function validApproval(approval) {
@@ -282,6 +305,7 @@
       Number.isFinite(approval.expiresInSeconds);
   }
 
+  // Resolves with false, true or "session".
   function askApproval(approval) {
     return new Promise(resolve => {
       const card = document.createElement("div");
@@ -289,20 +313,27 @@
       const summary = document.createElement("p");
       summary.textContent = `Bekräfta ändring i 2c8: JAIne vill köra ${approval.tool}.` +
         (approval.destructive ? " Anropet tar bort eller låser upp något och kan inte ångras här." : "") +
-        ` Utan svar inom ${Math.round(approval.expiresInSeconds / 60)} minuter nekas det.`;
+        ` Utan svar inom ${Math.round(approval.expiresInSeconds / 60)} minuter nekas det.` +
+        (approval.sessionApprovable === true
+          ? " Godkänner du alla i sessionen frågar JAIne inte om fler vanliga ändringar här. " +
+            "Borttagningar, upplåsningar, relationsskript och nya repon frågar JAIne alltid om."
+          : "");
       const details = document.createElement("pre");
       details.textContent = JSON.stringify(approval.arguments, null, 2);
       const approve = document.createElement("button");
       const deny = document.createElement("button");
-      approve.type = deny.type = "button";
+      const approveAll = document.createElement("button");
+      approve.type = deny.type = approveAll.type = "button";
+      approveAll.textContent = "Godkänn alla ändringar i sessionen";
       approve.textContent = "Godkänn";
       deny.textContent = "Neka";
       const decide = approved => {
         if (openDecision !== decide) return;
         openDecision = null;
         clearTimeout(expiry);
-        approve.disabled = deny.disabled = true;
-        summary.textContent += approved ? " Godkänt." : " Nekat.";
+        approve.disabled = deny.disabled = approveAll.disabled = true;
+        summary.textContent += approved === "session" ? " Godkänt för sessionen."
+          : approved ? " Godkänt." : " Nekat.";
         resolve(approved);
       };
       openDecision = decide;
@@ -310,7 +341,9 @@
       const expiry = setTimeout(() => decide(false), approval.expiresInSeconds * 1000);
       approve.addEventListener("click", () => decide(true));
       deny.addEventListener("click", () => decide(false));
-      for (const element of [summary, details, approve, deny]) card.appendChild(element);
+      approveAll.addEventListener("click", () => decide("session"));
+      const choices = approval.sessionApprovable === true ? [approve, approveAll, deny] : [approve, deny];
+      for (const element of [summary, details, ...choices]) card.appendChild(element);
       conversation.appendChild(card);
     });
   }
@@ -2025,6 +2058,14 @@
     const authorization = { "Authorization": `Bearer ${token.value}` };
     const approved = [];
     let completed = false;
+    let automatic = Boolean(approvalGrant);
+    const grant = { session: currentSession, authorization };
+    // Follows what the agent reports, as long as the session is still shown.
+    const follow = body => {
+      if (current === generation && typeof body?.sessionApproval === "boolean") {
+        showSessionApproval(body.sessionApproval ? grant : null);
+      }
+    };
     // The legacy text chat cannot be stopped.
     const chat = legacyTextOnly() ? null : { session: currentSession, authorization };
     activeChat = chat;
@@ -2043,24 +2084,33 @@
       // A change to 2c8 pauses the turn until the user has answered.
       while (response.ok) {
         answered = await readJson(response);
+        follow(answered);
         if (answered.approval === undefined) break;
         const { approval } = answered;
         if (answered.sessionId !== currentSession || !validApproval(approval)) throw new Error("invalid approval");
-        let approve = false;
+        let answer = false;
         if (current === generation && !chat?.stopRequested) {
           status.textContent = "Väntar på din bekräftelse.";
-          approve = await askApproval(approval);
+          answer = await askApproval(approval);
         }
         const stale = current !== generation;
         if (!stale) status.textContent = "Väntar på agenten …";
-        if (approve && !stale) approved.push(approval.tool);
+        const approve = answer !== false && !stale;
+        const forSession = answer === "session" && !stale;
+        if (approve) approved.push(approval.tool);
+        if (forSession) {
+          // Shown at once, so it can be revoked while the turn runs.
+          automatic = true;
+          showSessionApproval(grant);
+        }
         // A denial is delivered even after leaving the session, so the turn can finish.
         response = await api(`/v1/approvals/${encodeURIComponent(approval.id)}`, {
           method: "POST",
           headers: authorization,
-          body: JSON.stringify({ sessionId: currentSession, approve: approve && !stale }),
+          body: JSON.stringify({ sessionId: currentSession, approve,
+            ...(forSession ? { forSession: true } : {}) }),
           // A denial must still arrive when the page is closing.
-          keepalive: !approve || stale,
+          keepalive: !approve,
           ...(stale ? {} : { signal: controller.signal }),
         });
         if (response.status === 404 && current === generation) {
@@ -2138,14 +2188,35 @@
         status.textContent = "Svar kunde inte läsas. Utfallet kan vara okänt; en redan skickad begäran kan ha slutförts.";
       }
     } finally {
-      if (current === generation && !completed && approved.length) {
-        addTurn("Kontrollera i 2c8", `Svaret misslyckades, men godkända anrop kan redan ha utförts: ${approved.join(", ")}.`);
+      // The session was left while an approval for it was still being delivered.
+      if (current !== generation && automatic) endApproval(grant).catch(() => {});
+      if (current === generation && !completed && (approved.length || automatic)) {
+        addTurn("Kontrollera i 2c8", [
+          approved.length ? `Svaret misslyckades, men godkända anrop kan redan ha utförts: ${approved.join(", ")}.` : "",
+          automatic ? "Ändringar som godkänts för sessionen kan också ha utförts." : "",
+        ].filter(Boolean).join(" "));
       }
       if (current === generation) {
         pending = null;
         activeChat = null;
         controls();
       }
+    }
+  });
+  revokeApproval.addEventListener("click", async () => {
+    const grant = approvalGrant;
+    if (!grant) return;
+    revokeApproval.disabled = true;
+    let revoked = false;
+    try {
+      revoked = (await endApproval(grant)).ok;
+    } catch {}
+    if (approvalGrant !== grant) return;
+    if (revoked) {
+      showSessionApproval(null);
+    } else {
+      status.textContent = "Godkännandet för sessionen kunde inte stängas av.";
+      revokeApproval.disabled = false;
     }
   });
   stopChat.addEventListener("click", async () => {
@@ -2211,6 +2282,19 @@
         copilot = ["copilot-chat-only", "copilot-2c8-grounded"].includes(handoff.provider);
         currentModel.textContent = `Aktuell modell: ${modelResult.model}`;
         status.textContent = "Sessionen är öppen. Tidigare meddelanden kan visas under sessionshistorik.";
+        // The session may already approve changes in advance; say so if it does.
+        const grant = { session, authorization: { "Authorization": `Bearer ${token.value}` } };
+        try {
+          const approvalResponse = await api(
+            `/v1/session/approval?sessionId=${encodeURIComponent(grant.session)}`,
+            { signal: controller.signal });
+          if (!approvalResponse.ok) throw new Error("unavailable");
+          const approval = await readJson(approvalResponse, 16 * 1024);
+          if (current === generation && approval.active === true) showSessionApproval(grant);
+        } catch {
+          // Unknown state: make the session ask again.
+          endApproval(grant).catch(() => {});
+        }
       } catch {
         controller.abort();
         if (current === generation) {
