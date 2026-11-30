@@ -1896,10 +1896,18 @@ async fn tool_loop_accepts_or_corrects_a_reply_before_failing() {
             .unwrap()
             .to_owned()
     };
-    // A code fence and a null content are accepted at once; prose is corrected once.
-    for (query, corrected) in [
-        ("synthetic fenced plan", false),
-        ("synthetic repaired plan", true),
+    // A code fence and a null content are accepted at once; prose and a blank
+    // reply are corrected once.
+    for (query, correction) in [
+        ("synthetic fenced plan", None),
+        (
+            "synthetic repaired plan",
+            Some("svaret var inte ett enda JSON-objekt"),
+        ),
+        (
+            "synthetic blank plan",
+            Some("svaret hade varken content eller tool_calls"),
+        ),
     ] {
         let reply = planner
             .send(&[Message::new("user", query)], &tool_catalog())
@@ -1907,10 +1915,11 @@ async fn tool_loop_accepts_or_corrects_a_reply_before_failing() {
             .unwrap();
         assert_eq!(reply.tool_calls.len(), 1);
         assert_eq!(reply.tool_calls[0].function.name, "list_repositories");
-        assert_eq!(
-            last_prompt().contains("svaret var inte ett enda JSON-objekt"),
-            corrected
-        );
+        let prompt = last_prompt();
+        match correction {
+            Some(reason) => assert!(prompt.contains(reason)),
+            None => assert!(!prompt.contains("Ditt förra svar")),
+        }
     }
     for (query, reason) in [
         (

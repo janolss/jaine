@@ -105,6 +105,8 @@ while True:
                     "tool_calls": [] if results else [{"function": {"name": "list_repositories", "arguments": {}}}]}) + "\n```"
             elif query == "synthetic repaired plan" and "Ditt förra svar kunde inte användas" not in params["prompt"]:
                 content = "Jag gör det nu."
+            elif query == "synthetic blank plan" and "Ditt förra svar kunde inte användas" not in params["prompt"]:
+                content = " "
             elif query == "synthetic write":
                 if not results:
                     name = "lock_write_repository"

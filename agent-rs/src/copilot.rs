@@ -839,6 +839,9 @@ struct ToolLoopReply {
     tool_calls: Option<Vec<crate::provider::ToolCall>>,
 }
 
+/// The runtime answered, but with blank content.
+const EMPTY_REPLY: &str = "Copilot reply was empty";
+
 /// One correction: the model gets to repeat an unusable reply before the turn fails.
 const TOOL_LOOP_ATTEMPTS: usize = 2;
 
@@ -951,21 +954,33 @@ impl crate::provider::LlmProvider for ToolLoopPlanner {
                  JSON-data: {data}"
             );
             if prompt.len() > 16 * 1024 * 1024 {
-                return Err(PlannerError::Safety);
+                // Only the correction can push a retry over a limit the data passed.
+                return Err(if attempt == 1 {
+                    PlannerError::Safety
+                } else {
+                    PlannerError::InvalidPlan
+                });
             }
-            let reply = run(&self.0.copilot, &prompt, vec![])
-                .await
-                .map_err(|error| match error.as_str() {
-                    "Copilot runtime unavailable" => PlannerError::Unavailable,
-                    "Copilot runtime cleanup failed" => PlannerError::Cleanup,
-                    "Copilot chat timed out" => PlannerError::Timeout,
-                    _ => PlannerError::RuntimeFailed,
-                })?;
+            let reply = match run(&self.0.copilot, &prompt, vec![]).await {
+                Ok(reply) => reply,
+                // An empty reply is corrected like any other unusable one.
+                Err(error) if error == EMPTY_REPLY => String::new(),
+                Err(error) => {
+                    return Err(match error.as_str() {
+                        "Copilot runtime unavailable" => PlannerError::Unavailable,
+                        "Copilot runtime cleanup failed" => PlannerError::Cleanup,
+                        "Copilot chat timed out" => PlannerError::Timeout,
+                        _ => PlannerError::RuntimeFailed,
+                    });
+                }
+            };
             if self.0.contains_secret(&reply) {
                 return Err(PlannerError::Safety);
             }
             let parsed = if reply.len() > 1024 * 1024 {
                 Err(ReplyDefect::TooLarge)
+            } else if reply.trim().is_empty() {
+                Err(ReplyDefect::Empty)
             } else {
                 serde_json::from_str::<serde_json::Value>(unfenced(&reply))
                     .map_err(|_| ReplyDefect::NotJson)
@@ -982,8 +997,9 @@ impl crate::provider::LlmProvider for ToolLoopPlanner {
                     let reason = defect.describe();
                     tracing::warn!(attempt, reason, "Copilot reply could not be used");
                     correction = format!(
-                        " Ditt förra svar kunde inte användas: {reason}. Inget verktyg \
-                         kördes. Svara igen enligt formatet."
+                        " Ditt förra svar kunde inte användas: {reason}. Inga anrop i det \
+                         svaret kördes; tidigare verktygsresultat i JSON-data gäller. \
+                         Svara igen enligt formatet."
                     );
                 }
             }
@@ -1251,11 +1267,7 @@ async fn run_in_dir(
             .await
             .map_err(|_| ())?
             .ok_or(())?;
-        let reply = answer.data["content"]
-            .as_str()
-            .filter(|v| !v.trim().is_empty())
-            .ok_or(())?
-            .to_owned();
+        let reply = answer.data["content"].as_str().ok_or(())?.to_owned();
         Ok::<_, ()>(reply)
     };
     let result = tokio::time::timeout(config.timeout, work).await;
@@ -1267,6 +1279,7 @@ async fn run_in_dir(
         return Err("Copilot runtime cleanup failed".into());
     }
     match result {
+        Ok(Ok(reply)) if reply.trim().is_empty() => Err(EMPTY_REPLY.into()),
         Ok(Ok(reply)) => Ok(reply),
         Ok(Err(())) => Err("Copilot chat failed".into()),
         Err(_) => Err("Copilot chat timed out".into()),
