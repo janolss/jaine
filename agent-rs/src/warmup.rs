@@ -84,6 +84,10 @@ impl Warmups {
     pub fn turn(&self, reads: Option<&Key>) -> Turn {
         let mut state = self.state();
         state.active_turns += 1;
+        // This answer prepares what a waiting warm-up for it would have.
+        if state.waiting.as_ref().map(|(key, _)| key) == reads {
+            state.waiting = None;
+        }
         match &mut state.running {
             Some(running) if Some(&running.key) == reads => running.wanted = false,
             Some(running) => {
@@ -206,6 +210,16 @@ mod tests {
         );
         drop(second);
         assert_eq!(reported.await, Ok(true));
+    }
+
+    #[tokio::test]
+    async fn a_turn_makes_a_waiting_warm_up_for_the_same_prompt_pointless() {
+        let warmups = Warmups::default();
+        let first = warmups.turn(Some(&key("a")));
+        let (_unused, waiting) = start(&warmups, "b");
+        let second = warmups.turn(Some(&key("b")));
+        assert!(waiting.await.is_err());
+        drop((first, second));
     }
 
     #[tokio::test]
