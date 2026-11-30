@@ -2293,7 +2293,14 @@ fn mcp_status_events_name_their_server() {
     let data = serde_json::json!({"serverName": "synthetic", "status": "connected"});
     assert_eq!(
         event_mark("session.mcp_server_status_changed", &data),
-        "mcp.synthetic.connected"
+        "mcp.connected.synthetic"
+    );
+    let odd = serde_json::json!({"serverName": format!("plugin:a/{}", "b".repeat(80)),
+        "status": "failed"});
+    let mark = event_mark("session.mcp_server_status_changed", &odd);
+    assert!(
+        mark.starts_with("mcp.failed.plugin-a-bbb") && mark.len() == 64,
+        "{mark}"
     );
     assert_eq!(event_mark("session.idle", &data), "session.idle");
     assert_eq!(
@@ -2473,4 +2480,13 @@ async fn a_runtime_in_use_during_a_new_login_is_not_kept() {
     assert_eq!(asking.await.unwrap().unwrap(), "synthetic answer");
     assert_eq!(runtime_directories(&config), 0);
     std::fs::remove_dir_all(config.state).unwrap();
+}
+
+#[test]
+fn a_kept_runtime_expires_by_wall_clock_time() {
+    let now = std::time::SystemTime::now();
+    assert!(!expired(now));
+    assert!(expired(now - IDLE_LIMIT));
+    // A clock set back must not keep a runtime alive.
+    assert!(expired(now + Duration::from_secs(60)));
 }

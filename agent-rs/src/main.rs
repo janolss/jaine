@@ -1867,8 +1867,15 @@ async fn main() {
         );
     }
 
+    let copilot = config.copilot.clone();
     let result = axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal(simple))
+        .with_graceful_shutdown(async move {
+            shutdown_signal(simple).await;
+            // Idle runtimes stop at once, not after the running requests.
+            if let Some(copilot) = copilot {
+                copilot.shut_down().await;
+            }
+        })
         .await;
     if let Some(copilot) = &config.copilot {
         copilot.shut_down().await;

@@ -1235,7 +1235,7 @@ använder modellens standard. En lägre nivå kan ge snabbare men sämre svar.
 Runtime ombeds att inte ladda sina inbyggda MCP-servrar, både med
 `--disable-builtin-mcps` och per session: JAIne ger den inga verktyg, och att
 ladda dem tog omkring 1,5 sekunder per anrop. Tidloggen anger vilka MCP-servrar
-som ändå rapporterar status.
+som ändå rapporterar status efter att frågan skickats.
 En chattsession behåller sin Copilot-runtime mellan modellanropen, se
 [runtimens livslängd](#runtimens-livslängd). Varje anrop får ändå en ny
 runtime-session och skickar hela dialogen och verktygskatalogen på nytt, så en tur
@@ -1382,7 +1382,10 @@ efter svaret. Processen delas aldrig mellan chattsessioner eller inloggningar; e
 bytt token stoppar sessionens tidigare process. Den stoppas efter fem minuters
 inaktivitet, när sessionens Copilot-konfiguration rensas, vid en ny inloggning i
 webben, när agenten avslutas och
-efter fel, timeout, avbrott eller en runtime-session som inte kunde stängas. Högst
+efter fel, timeout, avbrott eller en runtime-session som inte kunde stängas. De
+fem minuterna räknas i klocktid, så en process som legat kvar medan datorn sov
+används inte. En återanvänd process som inte tagit emot frågan inom tio sekunder
+ersätts. Högst
 fyra vilande processer behålls. En process som avslutats under tiden ersätts, och
 misslyckas ett anrop mot en återanvänd process innan frågan skickats görs ett nytt
 försök med en ny process. **Så länge processen lever finns token kvar i dess miljö

@@ -2,7 +2,7 @@ use std::{
     path::PathBuf,
     process::Stdio,
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 use copilot_sdk::rpc::{
@@ -350,13 +350,15 @@ impl Config {
                 .kill_on_drop(true)
                 .status(),
         )
-        .await
-        .map_err(|_| "GitHub-inloggningen tog för lång tid".to_string())?
-        .map_err(|error| format!("Kunde inte starta GitHub-inloggningen: {error}"))?;
+        .await;
+        // Whatever the outcome, the login may have changed the stored credential.
+        self.stop_runtimes().await;
+        let status = status
+            .map_err(|_| "GitHub-inloggningen tog för lång tid".to_string())?
+            .map_err(|error| format!("Kunde inte starta GitHub-inloggningen: {error}"))?;
         if !status.success() {
             return Err("GitHub-inloggningen misslyckades eller avbröts".into());
         }
-        self.stop_runtimes().await;
         self.browser_info(false).await.map(|_| ())
     }
 
@@ -1327,6 +1329,8 @@ impl Runtime {
 const IDLE_LIMIT: Duration = Duration::from_secs(5 * 60);
 /// The most unused runtimes kept at once.
 const MAX_IDLE: usize = 4;
+/// How long a kept runtime may take to accept a question before it is replaced.
+const KEPT_PREPARE_LIMIT: Duration = Duration::from_secs(10);
 /// How long closing a runtime session may take before the runtime is given up.
 const CLOSE_LIMIT: Duration = Duration::from_secs(5);
 
@@ -1361,6 +1365,8 @@ struct Idle {
     id: uuid::Uuid,
     key: RuntimeKey,
     runtime: Runtime,
+    /// Wall-clock time, since timers stand still while the computer sleeps.
+    kept_at: SystemTime,
 }
 
 /// Runtimes waiting for their session's next request. A runtime in use is not
@@ -1409,7 +1415,7 @@ impl Pool {
             state.idle = others;
             let found = mine
                 .iter()
-                .position(|entry| entry.key == *key)
+                .position(|entry| entry.key == *key && !expired(entry.kept_at))
                 .map(|index| mine.swap_remove(index).runtime);
             (found, mine, state.generation)
         };
@@ -1433,7 +1439,12 @@ impl Pool {
             if state.shut_down || state.generation != generation {
                 return Some(runtime);
             }
-            state.idle.push(Idle { id, key, runtime });
+            state.idle.push(Idle {
+                id,
+                key,
+                runtime,
+                kept_at: SystemTime::now(),
+            });
             let surplus = state.idle.len().saturating_sub(MAX_IDLE);
             state.idle.drain(..surplus).collect()
         };
@@ -1449,6 +1460,11 @@ impl Pool {
         });
         None
     }
+}
+
+/// Also true when the clock has been set back, so that nothing lingers.
+fn expired(kept_at: SystemTime) -> bool {
+    kept_at.elapsed().map_or(true, |age| age >= IDLE_LIMIT)
 }
 
 async fn close_all(runtimes: Vec<Runtime>) {
@@ -1503,6 +1519,11 @@ async fn exchange(
             Some(runtime) => runtime,
             None => start_runtime(config, deadline, timing).await?,
         };
+        let prepare_by = if *reused {
+            deadline.min(tokio::time::Instant::now() + KEPT_PREPARE_LIMIT)
+        } else {
+            deadline
+        };
         let asked = tokio::time::timeout_at(
             deadline,
             ask(
@@ -1511,6 +1532,7 @@ async fn exchange(
                 message,
                 history,
                 &runtime.directory.path,
+                prepare_by,
                 timing,
             ),
         )
@@ -1587,7 +1609,19 @@ const RUNTIME_ARGS: [&str; 4] = [
 fn event_mark(event_type: &str, data: &serde_json::Value) -> String {
     match (data["serverName"].as_str(), data["status"].as_str()) {
         (Some(server), Some(status)) if event_type.starts_with("session.mcp_server") => {
-            format!("mcp.{server}.{status}")
+            // The timing log keeps short plain names only.
+            let plain: String = format!("mcp.{status}.{server}")
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || "._-".contains(c) {
+                        c
+                    } else {
+                        '-'
+                    }
+                })
+                .take(64)
+                .collect();
+            plain
         }
         _ => event_type.to_owned(),
     }
@@ -1742,6 +1776,7 @@ async fn ask(
     message: &str,
     history: &[sessions::ChatTurn],
     dir: &std::path::Path,
+    prepare_by: tokio::time::Instant,
     timing: &mut crate::timing::Timing,
 ) -> Result<(String, Session), AskFailure> {
     let options = CreateSessionOptions::default()
@@ -1782,15 +1817,16 @@ async fn ask(
     } else {
         options
     };
-    let session = client.create_session(options).await.map_err(|_| {
+    let created = tokio::time::timeout_at(prepare_by, client.create_session(options)).await;
+    let Ok(Ok(session)) = created else {
         #[cfg(test)]
         if let Some(observer) = &config.observer {
             observer
                 .session_create_failed
                 .store(true, std::sync::atomic::Ordering::SeqCst);
         }
-        AskFailure::BeforeSending
-    })?;
+        return Err(AskFailure::BeforeSending);
+    };
     timing.mark("session");
     if !history.is_empty() {
         let events = history
@@ -1818,12 +1854,12 @@ async fn ask(
                 ),
             })
             .collect();
-        session
-            .rpc()
-            .history()
-            .import_conversation(SessionHistoryImportConversationParams { events })
-            .await
-            .map_err(|_| AskFailure::BeforeSending)?;
+        let history = session.rpc().history();
+        let importing =
+            history.import_conversation(SessionHistoryImportConversationParams { events });
+        let Ok(Ok(_)) = tokio::time::timeout_at(prepare_by, importing).await else {
+            return Err(AskFailure::BeforeSending);
+        };
     }
 
     timing.mark("sending");
