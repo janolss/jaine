@@ -133,6 +133,27 @@ pub fn is_session_approvable_tool(name: &str) -> bool {
     SESSION_APPROVABLE_TOOL_NAMES.contains(&name)
 }
 
+/// Drops schema boilerplate that tells a model nothing but is sent with every
+/// request: draft declarations, and the long pattern that spells out what
+/// `format: uuid` already says. modelM8 still validates the arguments.
+pub fn compact_schemas(schemas: &mut serde_json::Value) {
+    match schemas {
+        serde_json::Value::Object(map) => {
+            if map.get("$schema").is_some_and(serde_json::Value::is_string) {
+                map.remove("$schema");
+            }
+            if map.get("format").and_then(serde_json::Value::as_str) == Some("uuid")
+                && map.get("pattern").is_some_and(serde_json::Value::is_string)
+            {
+                map.remove("pattern");
+            }
+            map.values_mut().for_each(compact_schemas);
+        }
+        serde_json::Value::Array(items) => items.iter_mut().for_each(compact_schemas),
+        _ => {}
+    }
+}
+
 pub fn tools_json() -> serde_json::Value {
     serde_json::json!([
         {
@@ -379,6 +400,39 @@ mod tests {
         ] {
             assert!(!is_session_approvable_tool(name), "{name}");
         }
+    }
+
+    #[test]
+    fn compacting_schemas_keeps_everything_a_model_can_use() {
+        let uuid = serde_json::json!({"type": "string", "format": "uuid",
+            "pattern": "^uuid$", "description": "UUID"});
+        // Properties may be called like the keywords that are dropped.
+        let mut schemas = serde_json::json!([{"function": {"name": "t", "parameters": {
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "type": "object",
+            "required": ["pattern"],
+            "properties": {
+                "pattern": {"type": "string", "pattern": "^a+$"},
+                "format": {"type": "string"},
+                "$schema": {"type": "string"},
+                "ids": {"type": "array", "items": uuid},
+            },
+        }}}]);
+        compact_schemas(&mut schemas);
+        assert_eq!(
+            schemas,
+            serde_json::json!([{"function": {"name": "t", "parameters": {
+                "type": "object",
+                "required": ["pattern"],
+                "properties": {
+                    "pattern": {"type": "string", "pattern": "^a+$"},
+                    "format": {"type": "string"},
+                    "$schema": {"type": "string"},
+                    "ids": {"type": "array", "items": {
+                        "type": "string", "format": "uuid", "description": "UUID"}},
+                },
+            }}}])
+        );
     }
 
     #[test]

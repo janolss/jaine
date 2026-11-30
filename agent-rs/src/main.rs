@@ -21,6 +21,7 @@ mod web;
 
 #[cfg(test)]
 mod integration_tests;
+mod timing;
 
 use crate::provider::LlmProvider;
 use axum::{

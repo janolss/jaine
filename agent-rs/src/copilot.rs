@@ -5,7 +5,8 @@ use copilot_sdk::rpc::{
     HistoryImportConversationEventAssistantMessage, HistoryImportConversationEventUserMessage,
     HistoryImportUserMessage, Model, ModelPolicyState, SessionHistoryImportConversationParams,
 };
-use copilot_sdk::{Client, ClientMode, CreateSessionOptions};
+use copilot_sdk::subscription::RecvErrorKind;
+use copilot_sdk::{Client, ClientMode, CreateSessionOptions, MessageOptions};
 use tokio::process::Command;
 
 use crate::{
@@ -1220,6 +1221,7 @@ async fn run(
     message: &str,
     history: Vec<sessions::ChatTurn>,
 ) -> Result<String, String> {
+    let mut timing = crate::timing::Timing::start();
     #[cfg(test)]
     let verify_runtime = config.verify_runtime;
     #[cfg(not(test))]
@@ -1249,8 +1251,17 @@ async fn run(
     }
     #[cfg(not(unix))]
     return Err("Copilot runtime unavailable".into());
-    let result = run_in_dir(config, message, history, &dir).await;
+    timing.mark("verified");
+    let result = run_in_dir(config, message, history, &dir, &mut timing).await;
     cleanup.cleanup()?;
+    timing.mark("closed");
+    tracing::debug!(
+        target: crate::timing::TARGET,
+        prompt_bytes = message.len(),
+        ok = result.is_ok(),
+        ms = %timing.summary(),
+        "Copilot call"
+    );
     result
 }
 
@@ -1259,6 +1270,7 @@ async fn run_in_dir(
     message: &str,
     history: Vec<sessions::ChatTurn>,
     dir: &std::path::Path,
+    timing: &mut crate::timing::Timing,
 ) -> Result<String, String> {
     let mut command = Command::new(&config.cli);
     command
@@ -1331,6 +1343,7 @@ async fn run_in_dir(
         let client = Client::from_streams(ClientMode::Empty, stdout, stdin, dir.to_path_buf())
             .map_err(|_| ())?;
         client.verify_protocol_version().await.map_err(|_| ())?;
+        timing.mark("connected");
         let options = CreateSessionOptions::default()
             .with_model(&config.model)
             .with_working_directory(dir)
@@ -1368,6 +1381,7 @@ async fn run_in_dir(
                     .store(true, std::sync::atomic::Ordering::SeqCst);
             }
         })?;
+        timing.mark("session");
         if !history.is_empty() {
             let events = history
                 .into_iter()
@@ -1401,11 +1415,31 @@ async fn run_in_dir(
                 .map_err(|_| ())?;
         }
 
-        let answer = session
-            .send_and_wait(message)
-            .await
-            .map_err(|_| ())?
-            .ok_or(())?;
+        timing.mark("sending");
+        // Notes when the runtime reports each kind of event while it works.
+        let mut events = session.subscribe();
+        let answer = {
+            // The SDK otherwise gives up after 60 seconds, within our own timeout.
+            let options = MessageOptions::new(message).with_wait_timeout(config.timeout);
+            let reply = session.send_and_wait(options);
+            tokio::pin!(reply);
+            let mut listening = true;
+            loop {
+                tokio::select! {
+                    biased;
+                    event = events.recv(), if listening => match event {
+                        Ok(event) => timing.event(&event.event_type),
+                        // After falling behind, later events still arrive.
+                        Err(error) => {
+                            listening = !matches!(error.kind(), RecvErrorKind::Closed);
+                        }
+                    },
+                    answer = &mut reply => break answer,
+                }
+            }
+        };
+        timing.mark("completed");
+        let answer = answer.map_err(|_| ())?.ok_or(())?;
         let reply = answer.data["content"].as_str().ok_or(())?.to_owned();
         Ok::<_, ()>(reply)
     };
