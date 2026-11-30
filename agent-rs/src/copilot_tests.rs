@@ -68,6 +68,7 @@ fn api_state(copilot: Config) -> std::sync::Arc<crate::AppState> {
             copilot: Some(copilot),
         },
         project_data: None,
+        approvals: Default::default(),
     })
 }
 
@@ -452,6 +453,7 @@ async fn copilot_capability_is_authenticated_local_and_redacted() {
             State(Arc::new(crate::AppState {
                 config,
                 project_data: None,
+                approvals: Default::default(),
             })),
             headers.clone(),
         )
@@ -1194,6 +1196,7 @@ async fn authenticated_api_routes_chat_without_repository_context_or_tools() {
     let state = Arc::new(crate::AppState {
         config,
         project_data: None,
+        approvals: Default::default(),
     });
     let repo = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
     let create = || {
@@ -1215,6 +1218,7 @@ async fn authenticated_api_routes_chat_without_repository_context_or_tools() {
         State(Arc::new(crate::AppState {
             config: disabled,
             project_data: None,
+            approvals: Default::default(),
         })),
         headers.clone(),
         create(),
@@ -1245,6 +1249,7 @@ async fn authenticated_api_routes_chat_without_repository_context_or_tools() {
     let changed = Arc::new(crate::AppState {
         config: changed_config,
         project_data: None,
+        approvals: Default::default(),
     });
     let response = crate::chat_handler(
         State(changed),
@@ -1327,6 +1332,7 @@ async fn web_key_gate_allows_only_verified_dedicated_copilot_sessions() {
     let state = Arc::new(crate::AppState {
         config,
         project_data: None,
+        approvals: Default::default(),
     });
     let repo = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
     let mut headers = HeaderMap::new();
@@ -1414,6 +1420,7 @@ async fn web_key_gate_allows_only_verified_dedicated_copilot_sessions() {
     let no_server_token = Arc::new(crate::AppState {
         config: no_server_token,
         project_data: None,
+        approvals: Default::default(),
     });
     let response = crate::chat_handler(
         State(no_server_token),
@@ -1428,6 +1435,7 @@ async fn web_key_gate_allows_only_verified_dedicated_copilot_sessions() {
     let wrong_pat_state = Arc::new(crate::AppState {
         config: wrong_pat_config,
         project_data: None,
+        approvals: Default::default(),
     });
     let response = crate::chat_handler(
         State(wrong_pat_state),
@@ -1476,6 +1484,7 @@ async fn web_key_gate_allows_only_verified_dedicated_copilot_sessions() {
     let wrong = Arc::new(crate::AppState {
         config: wrong_config,
         project_data: None,
+        approvals: Default::default(),
     });
     let response =
         crate::chat_handler(State(wrong), headers.clone(), body(Some(id), repo, true)).await;
@@ -1485,6 +1494,7 @@ async fn web_key_gate_allows_only_verified_dedicated_copilot_sessions() {
     let disabled = Arc::new(crate::AppState {
         config: disabled_config,
         project_data: None,
+        approvals: Default::default(),
     });
     let response =
         crate::chat_handler(State(disabled), headers.clone(), body(Some(id), repo, true)).await;
@@ -1543,6 +1553,7 @@ async fn web_key_gate_allows_only_verified_dedicated_copilot_sessions() {
     let failed_state = Arc::new(crate::AppState {
         config: failed_config,
         project_data: None,
+        approvals: Default::default(),
     });
     let response = crate::chat_handler(
         State(failed_state),

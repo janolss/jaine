@@ -559,7 +559,8 @@ async fn experimental_tool_policy_retains_discovered_write_tools() {
     let mut config = super::api_state(copilot.clone()).config.clone();
     config.modelm8_url = format!("http://{address}/mcp");
     config.mcp_timeout_ms = 5000;
-    config.max_tool_rounds = 3;
+    // Too few for two changes and a reply; each approval adds a round.
+    config.max_tool_rounds = 1;
     let repo = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
     let id = uuid::Uuid::new_v4().to_string();
     let lease = sessions::bind_chat(&id, repo).unwrap();
@@ -568,21 +569,40 @@ async fn experimental_tool_policy_retains_discovered_write_tools() {
     }))
     .unwrap();
     let planner = crate::copilot::ToolLoopPlanner::new(copilot.clone(), &config).unwrap();
-    let result = crate::chat::handle_agent_tool_loop(
-        &config,
-        &request,
-        &id,
-        "synthetic-model",
-        &planner,
-        None,
-        true,
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        result.tools_used,
-        ["lock_write_repository", "create_process_model"]
-    );
+    let turn = crate::approvals::Turn::start(id.clone(), std::time::Duration::from_secs(30), {
+        let (config, id) = (config.clone(), id.clone());
+        move |approver| async move {
+            let mut request = request;
+            request.approver = Some(approver);
+            crate::chat::handle_agent_tool_loop(
+                &config,
+                &request,
+                &id,
+                "synthetic-model",
+                &planner,
+                None,
+                true,
+            )
+            .await
+            .map_err(|error| error.to_string())
+        }
+    });
+    let suspended = crate::approvals::Suspended::default();
+    let mut step = suspended.advance(turn).await;
+    let mut asked = Vec::new();
+    let result = loop {
+        match step {
+            crate::approvals::Step::Ask { call, .. } => {
+                // Both calls change 2c8, so each waits for its own approval.
+                asked.push(call.tool.clone());
+                let resumed = suspended.answer(call.id, &id, true).unwrap();
+                step = suspended.advance(resumed).await;
+            }
+            crate::approvals::Step::Done { result, .. } => break result.unwrap().unwrap(),
+        }
+    };
+    assert_eq!(asked, ["lock_write_repository", "create_process_model"]);
+    assert_eq!(result.tools_used, asked);
     assert_eq!(result.reply, "synthetic write complete");
     assert_eq!(calls.load(Ordering::SeqCst), 12);
     drop(lease);

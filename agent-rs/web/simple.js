@@ -12,6 +12,7 @@ let providerGeneration = 0;
 let sessionProvider = null;
 let sessionGeneration = 0;
 let chatPending = false;
+let openDecision = null;
 
 async function request(path, options = {}) {
   const headers = { Authorization: `Bearer ${token}`, ...options.headers };
@@ -28,6 +29,8 @@ function updateStart() {
 
 function resetSession() {
   sessionGeneration++;
+  // Leaving a chat denies the change it was asking about.
+  openDecision?.(false);
   chatPending = false;
   session = null;
   sessionProvider = null;
@@ -153,6 +156,58 @@ function showMessage(role, text) {
   element.append(title, body);
   $("conversation").append(element);
   element.scrollIntoView({ block: "nearest" });
+}
+
+function decisionSummary(approvals) {
+  const outcomes = { approved: "godkänt", denied: "nekat", timedOut: "inget svar i tid",
+    unavailable: "kunde inte visas" };
+  return approvals.map(item => `${item.tool}: ${outcomes[item.decision] || "okänt"}`).join("\n");
+}
+
+function changeWarning(approved) {
+  return `Svaret misslyckades, men godkända anrop kan redan ha utförts: ${approved.join(", ")}. ` +
+    "Kontrollera i 2c8 innan du försöker igen.";
+}
+
+function askApproval(approval) {
+  return new Promise(resolve => {
+    const card = document.createElement("div");
+    card.className = "message approval";
+    const title = document.createElement("strong");
+    title.textContent = "Bekräfta ändring i 2c8";
+    const summary = document.createElement("div");
+    summary.textContent = `JAIne vill köra ${approval.tool}.` +
+      (approval.destructive ? " Anropet tar bort eller låser upp något och kan inte ångras här." : "") +
+      ` Utan svar inom ${Math.round(approval.expiresInSeconds / 60)} minuter nekas det.`;
+    const details = document.createElement("pre");
+    details.textContent = JSON.stringify(approval.arguments, null, 2);
+    const approve = document.createElement("button");
+    const deny = document.createElement("button");
+    approve.type = deny.type = "button";
+    approve.textContent = "Godkänn";
+    deny.textContent = "Neka";
+    deny.className = "deny";
+    const outcome = document.createElement("div");
+    const decide = approved => {
+      if (openDecision !== decide) return;
+      openDecision = null;
+      clearTimeout(expiry);
+      approve.disabled = deny.disabled = true;
+      outcome.textContent = approved ? "Godkänt." : "Nekat.";
+      resolve(approved);
+    };
+    openDecision = decide;
+    // An unanswered question is denied here too, which also fetches the final reply.
+    const expiry = setTimeout(() => {
+      decide(false);
+      outcome.textContent = "Tiden gick ut. Nekat.";
+    }, approval.expiresInSeconds * 1000);
+    approve.addEventListener("click", () => decide(true));
+    deny.addEventListener("click", () => decide(false));
+    card.append(title, summary, details, approve, deny, outcome);
+    $("conversation").append(card);
+    card.scrollIntoView({ block: "nearest" });
+  });
 }
 
 async function waitForLogin(provider, generation) {
@@ -315,17 +370,35 @@ $("chat-form").addEventListener("submit", async event => {
   $("open-workspace").disabled = true;
   chatPending = true;
   $("chat-status").textContent = "JAIne arbetar …";
+  const approved = [];
   try {
-    const result = await request("/v1/chat", { method: "POST", body: JSON.stringify({
+    let result = await request("/v1/chat", { method: "POST", body: JSON.stringify({
       sessionId: activeSession, message, context: { repositoryId: activeRepository },
-      expectedProvider: activeProvider
+      expectedProvider: activeProvider, interactiveApproval: true
     }) });
+    while (result.approval) {
+      const { approval } = result;
+      let approve = false;
+      if (generation === sessionGeneration) {
+        $("chat-status").textContent = "Väntar på din bekräftelse.";
+        approve = await askApproval(approval);
+      }
+      if (generation === sessionGeneration) $("chat-status").textContent = "JAIne arbetar …";
+      if (approve) approved.push(approval.tool);
+      result = await request(`/v1/approvals/${encodeURIComponent(approval.id)}`, {
+        method: "POST", body: JSON.stringify({ sessionId: activeSession, approve }),
+        // A denial must still arrive when the page is closing.
+        keepalive: !approve
+      });
+    }
     if (generation !== sessionGeneration) return;
     if (result.error) throw new Error(result.error);
     showMessage("JAIne", result.reply);
+    if (result.approvals?.length) showMessage("Bekräftelser", decisionSummary(result.approvals));
     $("chat-status").textContent = "";
   } catch (error) {
     if (generation !== sessionGeneration) return;
+    if (approved.length) showMessage("Kontrollera i 2c8", changeWarning(approved));
     $("chat-status").textContent = error.message;
   } finally {
     if (generation === sessionGeneration) {
@@ -335,6 +408,8 @@ $("chat-form").addEventListener("submit", async event => {
     }
   }
 });
+
+globalThis.window?.addEventListener("pagehide", () => openDecision?.(false));
 
 if (!token) {
   $("login").disabled = true;

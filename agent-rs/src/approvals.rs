@@ -1,0 +1,459 @@
+//! User confirmation of tool calls that may change 2c8.
+//!
+//! A chat turn that reaches such a call is suspended: the chat request returns the
+//! question, and a later request delivers the answer. No request stays open while
+//! the user decides, and every path without an explicit approval denies the call.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde::Serialize;
+use serde_json::Value;
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::{JoinError, JoinHandle};
+use uuid::Uuid;
+
+pub(crate) const APPROVAL_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum Decision {
+    Approved,
+    Denied,
+    TimedOut,
+    /// Nobody is able to answer, for example because the client disconnected.
+    Unavailable,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct Record {
+    pub tool: String,
+    pub decision: Decision,
+}
+
+/// The call the user is asked about, exactly as it will be executed.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PendingCall {
+    #[serde(serialize_with = "hyphenated")]
+    pub id: Uuid,
+    pub tool: String,
+    pub arguments: Value,
+    pub destructive: bool,
+    pub expires_in_seconds: u64,
+}
+
+fn hyphenated<S: serde::Serializer>(id: &Uuid, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.collect_str(id)
+}
+
+pub(crate) struct Question {
+    pub call: PendingCall,
+    answer: oneshot::Sender<bool>,
+}
+
+#[derive(Debug, Default)]
+struct History {
+    records: Vec<Record>,
+    denied: Vec<(String, Value)>,
+    timed_out: bool,
+}
+
+/// The decisions made during one turn.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct DecisionLog(Arc<Mutex<History>>);
+
+impl DecisionLog {
+    fn approved(&self) -> usize {
+        self.records()
+            .iter()
+            .filter(|record| record.decision == Decision::Approved)
+            .count()
+    }
+
+    pub fn records(&self) -> Vec<Record> {
+        self.0
+            .lock()
+            .expect("approval log poisoned")
+            .records
+            .clone()
+    }
+}
+
+/// Held by a running turn to ask the user about its tool calls.
+#[derive(Debug, Clone)]
+pub struct Approver {
+    questions: mpsc::Sender<Question>,
+    timeout: Duration,
+    log: DecisionLog,
+}
+
+impl Approver {
+    /// The number of calls the user has approved during this turn.
+    pub(crate) fn approved(&self) -> usize {
+        self.log.approved()
+    }
+
+    /// Asks about one call and waits for the answer. A call the user has already
+    /// denied, or any call after an unanswered one, is not asked about again.
+    pub(crate) async fn ask(&self, tool: &str, arguments: Value) -> (Uuid, Decision) {
+        let id = Uuid::new_v4();
+        let settled = {
+            let history = self.log.0.lock().expect("approval log poisoned");
+            if history.timed_out {
+                Some(Decision::TimedOut)
+            } else if history
+                .denied
+                .iter()
+                .any(|(name, denied)| name == tool && *denied == arguments)
+            {
+                Some(Decision::Denied)
+            } else {
+                None
+            }
+        };
+        let decision = match settled {
+            Some(decision) => decision,
+            None => self.wait_for_answer(id, tool, arguments.clone()).await,
+        };
+        let mut history = self.log.0.lock().expect("approval log poisoned");
+        match decision {
+            Decision::Denied => history.denied.push((tool.to_string(), arguments)),
+            Decision::TimedOut => history.timed_out = true,
+            Decision::Approved | Decision::Unavailable => {}
+        }
+        history.records.push(Record {
+            tool: tool.to_string(),
+            decision,
+        });
+        (id, decision)
+    }
+
+    async fn wait_for_answer(&self, id: Uuid, tool: &str, arguments: Value) -> Decision {
+        let (answer, answered) = oneshot::channel();
+        let question = Question {
+            call: PendingCall {
+                id,
+                tool: tool.to_string(),
+                arguments,
+                destructive: is_destructive(tool),
+                expires_in_seconds: self.timeout.as_secs(),
+            },
+            answer,
+        };
+        if self.questions.send(question).await.is_err() {
+            return Decision::Unavailable;
+        }
+        match tokio::time::timeout(self.timeout, answered).await {
+            Ok(Ok(true)) => Decision::Approved,
+            Ok(Ok(false)) => Decision::Denied,
+            Ok(Err(_)) => Decision::Unavailable,
+            Err(_) => Decision::TimedOut,
+        }
+    }
+}
+
+/// Calls that remove something or release a protection get a stronger warning.
+fn is_destructive(tool: &str) -> bool {
+    ["delete_", "unlink_", "unlock_"]
+        .iter()
+        .any(|prefix| tool.starts_with(prefix))
+}
+
+/// A running turn that may stop to ask the user.
+pub(crate) struct Turn<T> {
+    session_id: String,
+    questions: mpsc::Receiver<Question>,
+    timeout: Duration,
+    log: DecisionLog,
+    task: JoinHandle<T>,
+    /// Set once an approval has been delivered, before the turn acts on it.
+    committed: bool,
+}
+
+impl<T: Send + 'static> Turn<T> {
+    /// Starts `work` with an approver for its tool calls.
+    pub fn start<F, Fut>(session_id: String, timeout: Duration, work: F) -> Self
+    where
+        F: FnOnce(Approver) -> Fut,
+        Fut: Future<Output = T> + Send + 'static,
+    {
+        let (sender, questions) = mpsc::channel(1);
+        let log = DecisionLog::default();
+        let approver = Approver {
+            questions: sender,
+            timeout,
+            log: log.clone(),
+        };
+        Self {
+            session_id,
+            questions,
+            timeout,
+            log,
+            task: tokio::spawn(work(approver)),
+            committed: false,
+        }
+    }
+}
+
+/// A client that gives up cancels its turn, as long as nothing was approved.
+/// After an approval the turn runs on, so its outcome reaches the session history.
+impl<T> Drop for Turn<T> {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.task.abort();
+        }
+    }
+}
+
+pub(crate) enum Step<T> {
+    Ask {
+        session_id: String,
+        call: PendingCall,
+    },
+    Done {
+        result: Result<T, JoinError>,
+        decisions: Vec<Record>,
+    },
+}
+
+struct Waiting<T> {
+    turn: Turn<T>,
+    answer: oneshot::Sender<bool>,
+}
+
+/// Turns that wait for the user.
+pub(crate) struct Suspended<T>(Arc<Mutex<HashMap<Uuid, Waiting<T>>>>);
+
+impl<T> Clone for Suspended<T> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl<T> Default for Suspended<T> {
+    fn default() -> Self {
+        Self(Arc::default())
+    }
+}
+
+impl<T: Send + 'static> Suspended<T> {
+    /// Waits until the turn either needs an answer or has finished.
+    pub async fn advance(&self, mut turn: Turn<T>) -> Step<T> {
+        let question = tokio::select! {
+            biased;
+            question = turn.questions.recv() => question,
+            result = &mut turn.task => {
+                return Step::Done { result, decisions: turn.log.records() };
+            }
+        };
+        let Some(Question { call, answer }) = question else {
+            // The turn has dropped its approver and is about to finish.
+            let result = (&mut turn.task).await;
+            return Step::Done {
+                result,
+                decisions: turn.log.records(),
+            };
+        };
+        let id = call.id;
+        let session_id = turn.session_id.clone();
+        // Kept past the turn's own timeout, so a late answer still gets the outcome.
+        let expiry = turn.timeout * 2 + Duration::from_secs(1);
+        self.0
+            .lock()
+            .expect("approval registry poisoned")
+            .insert(id, Waiting { turn, answer });
+        let waiting = self.0.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(expiry).await;
+            waiting
+                .lock()
+                .expect("approval registry poisoned")
+                .remove(&id);
+        });
+        Step::Ask { session_id, call }
+    }
+
+    /// Delivers the user's answer. Returns the turn so the caller can follow it,
+    /// or `None` when no such question is open for the session. An answer that
+    /// arrives after the timeout changes nothing: the call is already denied.
+    pub fn answer(&self, id: Uuid, session_id: &str, approve: bool) -> Option<Turn<T>> {
+        let mut waiting = self.0.lock().expect("approval registry poisoned");
+        if waiting.get(&id)?.turn.session_id != session_id {
+            return None;
+        }
+        let Waiting { mut turn, answer } = waiting.remove(&id)?;
+        // Fails only when the turn has stopped waiting.
+        if answer.send(approve).is_ok() && approve {
+            turn.committed = true;
+        }
+        Some(turn)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    const LONG: Duration = Duration::from_secs(30);
+
+    /// A turn that asks about each call in order and returns the decisions.
+    fn turn(timeout: Duration, calls: Vec<(&'static str, Value)>) -> Turn<Vec<Decision>> {
+        Turn::start("session".into(), timeout, move |approver| async move {
+            let mut decisions = Vec::new();
+            for (tool, arguments) in calls {
+                decisions.push(approver.ask(tool, arguments).await.1);
+            }
+            decisions
+        })
+    }
+
+    fn asked<T>(step: Step<T>) -> PendingCall {
+        match step {
+            Step::Ask { call, .. } => call,
+            Step::Done { .. } => panic!("expected a question"),
+        }
+    }
+
+    fn done<T>(step: Step<T>) -> T {
+        match step {
+            Step::Done { result, .. } => result.expect("turn failed"),
+            Step::Ask { call, .. } => panic!("unexpected question about {}", call.tool),
+        }
+    }
+
+    #[tokio::test]
+    async fn each_call_waits_for_its_own_answer() {
+        let suspended = Suspended::default();
+        let calls = vec![
+            ("update_titles", json!({"title": "a"})),
+            ("delete_model", json!({"modelId": "m"})),
+        ];
+        let first = asked(suspended.advance(turn(LONG, calls)).await);
+        assert_eq!(first.tool, "update_titles");
+        assert_eq!(first.arguments, json!({"title": "a"}));
+        assert!(!first.destructive);
+
+        let resumed = suspended.answer(first.id, "session", true).unwrap();
+        let second = asked(suspended.advance(resumed).await);
+        assert!(second.destructive);
+        assert!(suspended.answer(first.id, "session", true).is_none());
+
+        let resumed = suspended.answer(second.id, "session", false).unwrap();
+        match suspended.advance(resumed).await {
+            Step::Done { result, decisions } => {
+                assert_eq!(result.unwrap(), [Decision::Approved, Decision::Denied]);
+                assert_eq!(
+                    decisions
+                        .iter()
+                        .map(|record| record.decision)
+                        .collect::<Vec<_>>(),
+                    [Decision::Approved, Decision::Denied]
+                );
+            }
+            Step::Ask { .. } => panic!("the turn should have finished"),
+        }
+    }
+
+    #[tokio::test]
+    async fn another_session_cannot_answer() {
+        let suspended = Suspended::default();
+        let call = asked(
+            suspended
+                .advance(turn(LONG, vec![("update_titles", json!({}))]))
+                .await,
+        );
+        assert!(suspended.answer(call.id, "other", true).is_none());
+        assert!(suspended.answer(Uuid::new_v4(), "session", true).is_none());
+        let resumed = suspended.answer(call.id, "session", false).unwrap();
+        assert_eq!(done(suspended.advance(resumed).await), [Decision::Denied]);
+    }
+
+    #[tokio::test]
+    async fn a_denied_call_is_not_asked_again_but_a_changed_one_is() {
+        let suspended = Suspended::default();
+        let calls = vec![
+            ("update_titles", json!({"title": "a"})),
+            ("update_titles", json!({"title": "a"})),
+            ("update_titles", json!({"title": "b"})),
+        ];
+        let first = asked(suspended.advance(turn(LONG, calls)).await);
+        let resumed = suspended.answer(first.id, "session", false).unwrap();
+        let next = asked(suspended.advance(resumed).await);
+        assert_eq!(next.arguments, json!({"title": "b"}));
+        let resumed = suspended.answer(next.id, "session", true).unwrap();
+        assert_eq!(
+            done(suspended.advance(resumed).await),
+            [Decision::Denied, Decision::Denied, Decision::Approved]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unanswered_call_is_denied_and_a_late_answer_gets_the_outcome() {
+        let suspended = Suspended::default();
+        let calls = vec![("update_titles", json!({})), ("delete_model", json!({}))];
+        let call = asked(
+            suspended
+                .advance(turn(Duration::from_millis(500), calls))
+                .await,
+        );
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        let resumed = suspended.answer(call.id, "session", true).unwrap();
+        assert_eq!(
+            done(suspended.advance(resumed).await),
+            [Decision::TimedOut, Decision::TimedOut]
+        );
+        assert!(suspended.answer(call.id, "session", true).is_none());
+    }
+
+    #[tokio::test]
+    async fn an_abandoned_question_is_eventually_forgotten() {
+        let suspended = Suspended::default();
+        let calls = vec![("update_titles", json!({}))];
+        let call = asked(
+            suspended
+                .advance(turn(Duration::from_millis(10), calls))
+                .await,
+        );
+        tokio::time::sleep(Duration::from_millis(1300)).await;
+        assert!(suspended.answer(call.id, "session", true).is_none());
+    }
+
+    #[tokio::test]
+    async fn giving_up_before_any_approval_cancels_the_turn() {
+        let (report, reported) = oneshot::channel::<()>();
+        let turn = Turn::start("session".into(), LONG, move |_approver| async move {
+            std::future::pending::<()>().await;
+            report.send(()).unwrap();
+        });
+        drop(turn);
+        assert!(reported.await.is_err());
+    }
+
+    #[tokio::test]
+    async fn after_an_approval_the_turn_finishes_and_nothing_more_can_be_approved() {
+        let suspended = Suspended::default();
+        let (report, reported) = oneshot::channel();
+        let (release, released) = oneshot::channel::<()>();
+        let turn = Turn::start("session".into(), LONG, move |approver| async move {
+            approver.ask("update_titles", json!({})).await;
+            released.await.unwrap();
+            let decision = approver.ask("delete_model", json!({})).await.1;
+            report.send(decision).unwrap();
+        });
+        let call = asked(suspended.advance(turn).await);
+        let resumed = suspended.answer(call.id, "session", true).unwrap();
+        // The client goes away while the turn continues.
+        drop(resumed);
+        release.send(()).unwrap();
+        assert_eq!(reported.await.unwrap(), Decision::Unavailable);
+    }
+
+    #[tokio::test]
+    async fn a_turn_without_questions_finishes_directly() {
+        let suspended = Suspended::default();
+        assert!(done(suspended.advance(turn(LONG, vec![])).await).is_empty());
+    }
+}

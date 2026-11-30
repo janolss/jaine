@@ -9,6 +9,7 @@ import argparse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
+import re
 import shutil
 import threading
 import time
@@ -26,6 +27,22 @@ REPOSITORY_PATH = "/mt-backend/api/v1/repositories/" + REPOSITORY
 WRITE_PATH = "{}/models/{}/descriptions/{}".format(REPOSITORY_PATH, MODEL, DESCRIPTION_TYPE)
 WRITE_TOOL = "update_model_description"
 PAYLOAD = {"text": "synthetic authorised description"}
+CALLS = ["lock_write_repository", WRITE_TOOL]
+# The packaged catalog tools that must ask the user. A new modelM8 tool has to be
+# added here or to READ_ONLY_TOOL_NAMES, so a lock update cannot skip the review.
+CONFIRMED_TOOLS = {
+    "accept_draft_model", "add_process_step", "apply_model_proposal", "confirm_translations",
+    "create_breakdown", "create_canvas_edge", "create_description_type", "create_document_root",
+    "create_document_type", "create_layer", "create_model_version", "create_process_map",
+    "create_process_model", "create_repository", "delete_breakdown", "delete_canvas_edge",
+    "delete_canvas_vertex", "delete_layer", "delete_model", "delete_mt_document", "delete_symbol",
+    "execute_relation", "link_breakdown", "link_document", "lock_write_repository",
+    "move_canvas_vertices", "place_in_swimlane", "retarget_vertex_symbol", "reuse_symbol",
+    "set_activity_controls", "set_activity_performer", "set_activity_used_by", "set_step_io",
+    "unlink_document", "unlock_write_repository", "update_canvas_edges",
+    "update_model_description", "update_model_version", "update_swimlane_settings",
+    "update_symbol_description", "update_titles",
+}
 
 
 class Services(ThreadingHTTPServer):
@@ -106,8 +123,37 @@ def request_json(base, token, path, body=None):
         return error.code, json.load(error)
 
 
-def run_scenario(agent, directory, allow_writes, deny_repository=False):
-    """Run one chat that tries to lock the repository and write to it."""
+def answer_questions(base, token, services, session_id, reply, answers):
+    """Answer each confirmation; nothing may be written before its approval."""
+    asked = []
+    while reply.get("approval"):
+        approval = reply["approval"]
+        tool = approval["tool"]
+        asked.append(tool)
+        if services.writes:
+            raise RuntimeError("A write happened before approval: {}".format(services.writes))
+        if tool == WRITE_TOOL and approval["arguments"].get("body") != PAYLOAD:
+            raise RuntimeError("The question must show the arguments: {}".format(approval))
+        path = "/v1/approvals/" + approval["id"]
+        status, rejected = request_json(base, token, path, {
+            "sessionId": "another-session", "approve": True})
+        if status != 404 or services.writes:
+            raise RuntimeError("Another session answered: {} {}".format(status, rejected))
+        status, reply = request_json(base, token, path, {
+            "sessionId": session_id, "approve": answers[tool]})
+        if status != 200:
+            raise RuntimeError("Answer failed: {} {}".format(status, reply))
+        if request_json(base, token, path, {"sessionId": session_id, "approve": True})[0] != 404:
+            raise RuntimeError("A question was answered twice")
+    return asked, reply
+
+
+def run_scenario(agent, directory, allow_writes, deny_repository=False, answers=None):
+    """Run one chat that tries to lock the repository and write to it.
+
+    `answers` maps tool names to the user's decision. Without it the client does
+    not support confirmations.
+    """
     services = Services()
     thread = threading.Thread(target=services.serve_forever)
     thread.start()
@@ -134,9 +180,17 @@ def run_scenario(agent, directory, allow_writes, deny_repository=False):
                 "authMode": "server", "provider": "ollama"})
             if status != 201:
                 raise RuntimeError("Session failed: {} {}".format(status, session))
-            status, reply = request_json(base, token, "/v1/chat", {
+            message = {
                 "sessionId": session["sessionId"], "message": "Uppdatera beskrivningen",
-                "context": {"repositoryId": REPOSITORY}, "expectedProvider": "ollama"})
+                "context": {"repositoryId": REPOSITORY}, "expectedProvider": "ollama"}
+            if answers is not None:
+                message["interactiveApproval"] = True
+            status, reply = request_json(base, token, "/v1/chat", message)
+            asked = []
+            if answers is not None and status == 200:
+                asked, reply = answer_questions(
+                    base, token, services, session["sessionId"], reply, answers)
+            services.asked = asked
         return services, status, reply
     finally:
         services.shutdown()
@@ -155,17 +209,47 @@ def verify(distribution):
     if WRITE_TOOL in services.offered_tools or services.writes or not reply.get("error"):
         raise RuntimeError("Writes must be unavailable when unchecked: {} {}".format(status, reply))
 
+    approve_all = {tool: True for tool in CALLS}
     services, status, reply = run_scenario(agent, distribution.parent, allow_writes=True)
-    if status != 200 or reply.get("reply") != "Klart" or services.writes != [(WRITE_PATH, PAYLOAD)]:
-        raise RuntimeError("Controlled write failed: {} {} {}".format(
+    if status != 200 or reply.get("reply") != "Klart" or services.writes:
+        raise RuntimeError("A client without confirmations must not write: {} {}".format(
+            reply, services.writes))
+    verify_tool_policy(services.offered_tools)
+
+    services, status, reply = run_scenario(
+        agent, distribution.parent, allow_writes=True, answers=approve_all)
+    if (status != 200 or reply.get("reply") != "Klart" or services.asked != CALLS
+            or services.writes != [(WRITE_PATH, PAYLOAD)]
+            or [item["decision"] for item in reply.get("approvals", [])] != ["approved"] * 2):
+        raise RuntimeError("Approved write failed: {} {} {}".format(
             reply, services.writes, services.tool_results))
 
     services, status, reply = run_scenario(
-        agent, distribution.parent, allow_writes=True, deny_repository=True)
+        agent, distribution.parent, allow_writes=True,
+        answers={"lock_write_repository": True, WRITE_TOOL: False})
+    if (reply.get("reply") != "Klart" or services.asked != CALLS or services.writes
+            or [item["decision"] for item in reply.get("approvals", [])]
+            != ["approved", "denied"]):
+        raise RuntimeError("A denied write must not happen: {} {}".format(reply, services.writes))
+
+    services, status, reply = run_scenario(
+        agent, distribution.parent, allow_writes=True, deny_repository=True, answers=approve_all)
     # JAIne removes modelM8's error details; the otherwise identical run above succeeds.
     if services.writes or "write blocked" not in services.tool_results[-1]:
         raise RuntimeError("The operator deny list must block writes: {} {} {}".format(
             reply, services.writes, services.tool_results))
+
+
+def verify_tool_policy(offered):
+    source = (Path(__file__).resolve().parent.parent / "src" / "tools.rs").read_text("utf-8")
+    listed = re.search(r"READ_ONLY_TOOL_NAMES: &\[&str\] = &\[(.*?)\];", source, re.DOTALL)
+    reading = set(re.findall(r'"([a-z0-9_]+)"', listed.group(1)))
+    if reading & CONFIRMED_TOOLS or offered != reading | CONFIRMED_TOOLS:
+        raise RuntimeError(
+            "Classify the packaged modelM8 tools. Unclassified: {}. Missing: {}. Both: {}".format(
+                sorted(offered - reading - CONFIRMED_TOOLS),
+                sorted((reading | CONFIRMED_TOOLS) - offered),
+                sorted(reading & CONFIRMED_TOOLS)))
 
 
 def main():

@@ -1078,8 +1078,9 @@ läckage. Skicka inte konfidentiell information utan separat godkännande.
 ModelM8:s start-/nyckelspärrar gäller fortfarande. För verktyg med
 `repositoryId` binds argumentet till sessionens repo; vissa globala verktyg
 saknar detta argument och omfattas av modelM8:s egen policy. Lokala
-projektkällor kan uttryckligen skickas i en verktygsfri tur. I testläge kan agenten utföra föreslagna ändringar utan separat
-bekräftelse för varje anrop; välj endast ett isolerat testrepo.
+projektkällor kan uttryckligen skickas i en verktygsfri tur. I testläge kräver
+varje anrop som kan ändra något användarens bekräftelse, se
+[bekräftelse av ändringar](#bekräftelse-av-ändringar); välj ändå ett isolerat testrepo.
 Faktisk Copilot-autentisering, modellbehörighet, villkor och skydd för
 produktionsdata är ännu inte verifierade. Detta är inte produktionsklart: börja
 med ett begränsat testrepo och data du har rätt att använda, och gör en egen
@@ -1095,6 +1096,40 @@ i agentens miljö gäller fortfarande; använd `lock_write_repository` på testr
 enligt modelM8:s write-scope och låspolicy. Flaggor och lås kringgår inte serverns
 behörighetskontroller. Nyckelinmatning i den avancerade vyn och en extern HTTP-server
 ger inte agenten tillgång till den fullständiga katalogen.
+
+#### Bekräftelse av ändringar
+
+Agenten har en egen lista över modelM8-verktyg som endast läser. Alla andra anrop,
+även okända verktyg, `execute_relation` och ändring av skrivlåset, väntar på att
+användaren godkänner dem. Webbvyerna visar verktygsnamn och de argument som kommer
+att användas. Ett nekat anrop utförs inte och frågas inte om på nytt med samma
+argument i samma tur. Utan svar inom tio minuter nekas anropet och turens följande
+ändringar. Att lämna chatten eller stänga sidan nekar den öppna frågan; når nekandet
+inte fram gäller tidsgränsen. Varje godkännande ger turen en extra verktygsrunda
+utöver `MAX_TOOL_ROUNDS`, högst 32. Misslyckas turen efter ett godkännande varnar
+webbvyerna för att 2c8 redan kan vara ändrad. En klient som bryter anropet innan
+något godkänts avbryter turen; efter ett godkännande slutförs den.
+
+För API-klienter gäller:
+
+- `POST /v1/chat` med `"interactiveApproval":true` kräver `sessionId`. När en
+  bekräftelse behövs svarar agenten `200` med `approval`: `id`, `tool`,
+  `arguments`, `destructive` och `expiresInSeconds`. `reply` är då tom.
+- Svara med `POST /v1/approvals/{id}` och `{"sessionId":"...","approve":true}`
+  (eller `false`). Svaret är nästa `approval` eller turens vanliga chattsvar.
+  Ett svar efter tidsgränsen godkänner inget men ger turens slutsvar i ytterligare
+  tio minuter. `404` betyder att frågan redan besvarats, tillhör en annan session
+  eller inte längre finns kvar.
+- Slutsvaret anger besluten i `approvals`: `tool` och `decision` (`approved`,
+  `denied`, `timedOut` eller `unavailable`).
+- Utan `interactiveApproval` nekas alla sådana anrop. Det gäller i dag även
+  Modeling Tool-pluginet, som inte visar bekräftelser.
+
+Varje beslut loggas med bekräftelse-ID, session, repo, verktyg och utfall, utan
+argument. Beslutsloggen sparas inte separat. Frågor som väntar finns bara i minnet.
+Bekräftelsen gäller agentens verktygsanrop och ersätter inte modelM8:s lås,
+spärrlistor eller 2c8:s behörigheter. Ett sammansatt verktyg, till exempel
+`apply_model_proposal`, kan göra flera ändringar efter en bekräftelse.
 
 Vid fel i den experimentella `/v1/chat`-turen ger HTTP 503 en säker, fast
 `error`-text och, för klassificerade fel, `errorCode`: `session_storage`,
@@ -1358,6 +1393,8 @@ isolering och resursgränser utan att nätverksförbudet kringgås.
   inte ersättas med serverns token. Sänd aldrig headern via en proxy som loggar headers.
   Funktionen är avstängd utan explicit serverkonfiguration; fel ger 503.
 - `POST /v1/chat` (Bearer `AGENT_TOKEN`) → `{"sessionId","reply","toolsUsed","error"}`; 409 vid repokonflikt eller äldre session med okänt repo, 503 vid fel, 400 vid ogiltig request, 401 utan token
+- `POST /v1/approvals/{id}` (Bearer `AGENT_TOKEN`) besvarar en väntande bekräftelse, se
+  [bekräftelse av ändringar](#bekräftelse-av-ändringar)
 - `GET /v1/session/model?sessionId=...` (Bearer `AGENT_TOKEN`) läser en befintlig,
   ännu inte utgången sessions sparade val. HTTP 200 ger exempelvis
   `{"sessionId":"...","provider":"ollama","model":"modellnamn"}`. För en äldre session

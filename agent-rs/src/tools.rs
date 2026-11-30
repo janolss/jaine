@@ -20,6 +20,79 @@ pub fn is_consume_tool(name: &str) -> bool {
     CONSUME_TOOL_NAMES.contains(&name)
 }
 
+/// Tools in the full modelM8 catalog that only read. Every other tool needs the
+/// user's confirmation, including tools this list does not know about yet.
+/// `execute_relation` is deliberately absent: it runs a script supplied by the model.
+pub const READ_ONLY_TOOL_NAMES: &[&str] = &[
+    "describe_process",
+    "describe_process_map",
+    "describe_role",
+    "describe_role_introduction",
+    "execute_list",
+    "execute_matrix",
+    "execute_query",
+    "find_models",
+    "find_symbol_usage",
+    "get_api_versions",
+    "get_breakdowns",
+    "get_controlling_documents",
+    "get_detail_process_scope",
+    "get_directory",
+    "get_document_content",
+    "get_list",
+    "get_lists",
+    "get_matrices",
+    "get_matrix",
+    "get_methodology",
+    "get_model_descriptions",
+    "get_model_properties",
+    "get_model_version",
+    "get_navigation_tree",
+    "get_object_documents",
+    "get_process_flow",
+    "get_process_overview",
+    "get_relation",
+    "get_relation_script",
+    "get_repository",
+    "get_roles_and_responsibilities",
+    "get_symbol_descriptions",
+    "get_symbol_properties",
+    "get_vertex_properties",
+    "get_write_scope",
+    "list_allowed_types",
+    "list_description_types",
+    "list_directories",
+    "list_document_roots",
+    "list_document_sources",
+    "list_document_types",
+    "list_languages",
+    "list_layers",
+    "list_model_versions",
+    "list_orphan_symbols",
+    "list_relations",
+    "list_repositories",
+    "list_symbol_versions",
+    "list_untranslated_symbols",
+    "propose_model_from_document",
+    "propose_model_from_text",
+    "propose_process_map_from_models",
+    "resolve_branching_object_type",
+    "resolve_documents",
+    "resolve_symbols",
+    "review_process_model",
+    "search_documents",
+    "search_symbols",
+    "validate_against_methodology",
+    "validate_process_map_bridges",
+    "verify_document_links",
+    "verify_handoffs",
+    "verify_process_coverage",
+];
+
+pub fn is_read_only_tool(name: &str) -> bool {
+    READ_ONLY_TOOL_NAMES.contains(&name)
+}
+
 pub fn tools_json() -> serde_json::Value {
     serde_json::json!([
         {
@@ -239,6 +312,26 @@ mod tests {
     fn all_tool_names_are_consume() {
         for name in CONSUME_TOOL_NAMES {
             assert!(is_consume_tool(name));
+        }
+    }
+
+    #[test]
+    fn only_known_reading_tools_skip_confirmation() {
+        for name in CONSUME_TOOL_NAMES {
+            assert!(is_read_only_tool(name), "{name}");
+        }
+        for name in [
+            "apply_model_proposal",
+            "create_repository",
+            "delete_model",
+            "execute_relation",
+            "link_document",
+            "lock_write_repository",
+            "unlock_write_repository",
+            "update_titles",
+            "a_tool_added_later",
+        ] {
+            assert!(!is_read_only_tool(name), "{name}");
         }
     }
 
