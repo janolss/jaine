@@ -1128,14 +1128,26 @@ För API-klienter gäller:
 Varje beslut sparas i `approvals.jsonl` i användarens datakatalog (på macOS
 `~/Library/Application Support/JAIne/Data/`), en JSON-post per rad i en fil med
 rättigheten `0600`. En beslutspost (`event: decision`) har `time` (Unix-sekunder),
-`approvalId`, `sessionId`, `repositoryId`, `tool`, `decision`, `argumentsSha256`
-och `targets`: de argument som heter `...Id` eller `...Ids` och är UUID:n. Övrigt
-argumentinnehåll sparas inte. Efter ett godkänt anrop följer en resultatpost
-(`event: result`) med `outcome` `ok`, `error` eller `unknown`.
+`approvalId`, `sessionId`, `repositoryId`, `tool`, `decision`, `asked`,
+`argumentsSha256` och `targets`. `asked: false` betyder att ingen fråga visades,
+till exempel för ett redan nekat anrop eller efter en utgången fråga. `targets`
+listar per argumentnamn de UUID:n som finns under `...Id`, `...Ids` och
+`reuseHints`, även nästlat men inte inuti `body`. Övrigt argumentinnehåll sparas
+inte. `argumentsSha256` beräknas på argumenten som kompakt JSON med sorterade
+nycklar. Efter ett godkänt anrop följer en resultatpost (`event: result`) med
+`outcome`:
+
+- `ok`: modelM8 rapporterade att anropet lyckades.
+- `notExecuted`: anropet stoppades innan något kunde ändras, till exempel av
+  skrivlåset eller för att modelM8 inte var igång.
+- `unknown`: anropet misslyckades på annat sätt och kan ha ändrat något, helt
+  eller delvis. Kontrollera 2c8.
 
 Godkännandet skrivs till disk **före** anropet. Kan det inte sparas blir beslutet
-`notRecorded` och anropet utförs inte. Saknas en resultatpost efter ett godkännande
-är utfallet okänt: kontrollera 2c8. Filen roteras eller raderas inte automatiskt,
+`notRecorded`, anropet utförs inte och turens följande ändringar nekas utan ny
+fråga. En rad som inte kunde säkras på disk tas bort igen om filsystemet tillåter
+det. Saknas en resultatpost efter ett godkännande är utfallet okänt: kontrollera
+2c8. Filen roteras eller raderas inte automatiskt,
 är inte signerad och kan ändras av den som kan skriva som samma användare. Anrop
 som nekas för att klienten saknar bekräftelsestöd sparas inte. Frågor som väntar
 finns bara i minnet.

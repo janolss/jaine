@@ -502,10 +502,10 @@ async fn run_experimental_tool(
     if let (Some(approval), Some(approver)) = (approval, &request.approver) {
         let outcome = match &result {
             Ok(_) => Outcome::Ok,
-            Err(error) if error.interrupted() => Outcome::Unknown,
-            Err(_) => Outcome::Error,
+            Err(error) if error.stopped_before_execution() => Outcome::NotExecuted,
+            Err(_) => Outcome::Unknown,
         };
-        approver.record_outcome(approval, outcome);
+        approver.record_outcome(approval, outcome).await;
     }
     match result {
         Ok(result) => tool_text(&result),

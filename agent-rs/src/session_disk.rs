@@ -156,9 +156,12 @@ mod platform {
         )
     }
 
-    /// Opens, creating if needed, a private file that is only appended to.
+    /// Opens, creating if needed, a private file whose writes always go to its end.
     pub(crate) fn open_private_append(path: &Path) -> Result<File, String> {
-        open_checked(OpenOptions::new().append(true).create(true), path)
+        open_checked(
+            OpenOptions::new().read(true).append(true).create(true),
+            path,
+        )
     }
 
     fn open_checked(options: &mut OpenOptions, path: &Path) -> Result<File, String> {

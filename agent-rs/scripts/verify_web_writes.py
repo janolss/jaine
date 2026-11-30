@@ -244,7 +244,7 @@ def verify(distribution):
     expected = [entry for tool in CALLS
                 for entry in (("decision", tool, "approved"), ("result", None, "ok"))]
     written = services.journal[2] if len(services.journal) == 4 else {}
-    if recorded != expected or written.get("targets", {}).get("modelId") != MODEL:
+    if recorded != expected or written.get("targets", {}).get("modelId") != [MODEL]:
         raise RuntimeError("Decisions must be recorded: {}".format(services.journal))
 
     services, status, reply = run_scenario(
@@ -264,6 +264,10 @@ def verify(distribution):
 
     services, status, reply = run_scenario(
         agent, distribution.parent, allow_writes=True, deny_repository=True, answers=approve_all)
+    outcomes = [item["outcome"] for item in services.journal if item["event"] == "result"]
+    if outcomes[-1:] != ["notExecuted"]:
+        raise RuntimeError("A blocked write must be recorded as not executed: {}".format(
+            services.journal))
     # JAIne removes modelM8's error details; the otherwise identical run above succeeds.
     if services.writes or "write blocked" not in services.tool_results[-1]:
         raise RuntimeError("The operator deny list must block writes: {} {} {}".format(

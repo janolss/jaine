@@ -35,8 +35,9 @@ pub(crate) enum Decision {
 #[serde(rename_all = "camelCase")]
 pub(crate) enum Outcome {
     Ok,
-    Error,
-    /// The connection broke, so the change may or may not have been made.
+    /// Stopped before anything could change, for example by the write lock.
+    NotExecuted,
+    /// The call failed in a way that may have left changes behind.
     Unknown,
 }
 
@@ -72,6 +73,7 @@ struct History {
     records: Vec<Record>,
     denied: Vec<(String, Value)>,
     timed_out: bool,
+    journal_failed: bool,
 }
 
 /// The decisions made during one turn.
@@ -113,19 +115,20 @@ impl Approver {
 
     /// Writes down what happened to an approved call. The call has already run,
     /// so a failure here can only be reported.
-    pub(crate) fn record_outcome(&self, id: Uuid, outcome: Outcome) {
+    pub(crate) async fn record_outcome(&self, id: Uuid, outcome: Outcome) {
         let entry = Map::from_iter([
             ("event".to_string(), json!("result")),
             ("approvalId".to_string(), json!(id.to_string())),
             ("outcome".to_string(), json!(outcome)),
         ]);
-        if let Err(error) = self.journal.append(entry) {
+        if let Err(error) = self.journal.append(entry).await {
             tracing::warn!(approval = %id, error, "could not record the outcome of a change");
         }
     }
 
     /// Asks about one call and waits for the answer. A call the user has already
-    /// denied, or any call after an unanswered one, is not asked about again.
+    /// denied, or any call after an unanswered one or a journal failure, is not
+    /// asked about again.
     /// An approval only counts once it has been written down.
     pub(crate) async fn ask(
         &self,
@@ -136,7 +139,9 @@ impl Approver {
         let id = Uuid::new_v4();
         let settled = {
             let history = self.log.0.lock().expect("approval log poisoned");
-            if history.timed_out {
+            if history.journal_failed {
+                Some(Decision::NotRecorded)
+            } else if history.timed_out {
                 Some(Decision::TimedOut)
             } else if history
                 .denied
@@ -148,9 +153,12 @@ impl Approver {
                 None
             }
         };
-        let decision = match settled {
-            Some(decision) => decision,
-            None => self.wait_for_answer(id, tool, arguments.clone()).await,
+        let (decision, asked) = match settled {
+            Some(decision) => (decision, false),
+            None => {
+                let decision = self.wait_for_answer(id, tool, arguments.clone()).await;
+                (decision, decision != Decision::Unavailable)
+            }
         };
         let entry = Map::from_iter([
             ("event".to_string(), json!("decision")),
@@ -167,8 +175,11 @@ impl Approver {
                 json!(journal::digest(&arguments)),
             ),
             ("decision".to_string(), json!(decision)),
+            // False when the turn settled the call without showing a question.
+            ("asked".to_string(), json!(asked)),
         ]);
-        let decision = match self.journal.append(entry) {
+        let written = self.journal.append(entry).await;
+        let decision = match &written {
             Ok(()) => decision,
             Err(error) => {
                 tracing::warn!(approval = %id, error, "could not record a decision");
@@ -180,6 +191,7 @@ impl Approver {
             }
         };
         let mut history = self.log.0.lock().expect("approval log poisoned");
+        history.journal_failed |= written.is_err();
         match decision {
             Decision::Denied => history.denied.push((tool.to_string(), arguments)),
             Decision::TimedOut => history.timed_out = true,
@@ -541,18 +553,22 @@ mod tests {
             LONG,
             Journal::in_directory(None),
             move |approver| async move {
-                let decision = approver
-                    .ask("repository", "delete_model", json!({}))
-                    .await
-                    .1;
-                (decision, approver.approved())
+                let mut decisions = [Decision::Approved; 2];
+                for decision in &mut decisions {
+                    *decision = approver
+                        .ask("repository", "delete_model", json!({}))
+                        .await
+                        .1;
+                }
+                (decisions, approver.approved())
             },
         );
         let call = asked(suspended.advance(turn).await);
         let resumed = suspended.answer(call.id, "session", true).unwrap();
+        // The next change is refused without bothering the user again.
         assert_eq!(
             done(suspended.advance(resumed).await),
-            (Decision::NotRecorded, 0)
+            ([Decision::NotRecorded; 2], 0)
         );
     }
 
@@ -574,7 +590,7 @@ mod tests {
             move |approver| async move {
                 let arguments = json!({"modelId": model, "body": "private text"});
                 let (id, _) = approver.ask("repository", "delete_model", arguments).await;
-                approver.record_outcome(id, Outcome::Ok);
+                approver.record_outcome(id, Outcome::Ok).await;
             },
         );
         let call = asked(suspended.advance(turn).await);
@@ -593,7 +609,8 @@ mod tests {
         assert_eq!(entries[0]["sessionId"], "session");
         assert_eq!(entries[0]["repositoryId"], "repository");
         assert_eq!(entries[0]["tool"], "delete_model");
-        assert_eq!(entries[0]["targets"], json!({"modelId": model}));
+        assert_eq!(entries[0]["targets"], json!({"modelId": [model]}));
+        assert_eq!(entries[0]["asked"], true);
         assert_eq!(entries[1]["event"], "result");
         assert_eq!(entries[1]["outcome"], "ok");
         assert_eq!(entries[1]["approvalId"], entries[0]["approvalId"]);
