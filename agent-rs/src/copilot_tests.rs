@@ -1871,3 +1871,139 @@ async fn real_runtime_uses_local_model_without_tools_or_cross_session_history() 
     std::fs::remove_dir(&state).unwrap();
     std::fs::remove_file(scratch.join("wrapper.sh")).unwrap();
 }
+
+fn tool_catalog() -> serde_json::Value {
+    serde_json::json!([{"type": "function", "function": {"name": "list_repositories"}}])
+}
+
+#[tokio::test]
+async fn tool_loop_accepts_or_corrects_a_reply_before_failing() {
+    use crate::provider::{LlmProvider, Message};
+    let copilot = fixture();
+    let config = api_state(copilot.clone()).config.clone();
+    let planner = ToolLoopPlanner::new(copilot.clone(), &config).unwrap();
+    let last_prompt = || {
+        let receipt: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(copilot.state.join("receipt.json")).unwrap())
+                .unwrap();
+        receipt
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|request| request["method"] == "session.sendAndWait")
+            .unwrap()["params"]["prompt"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    // A code fence and a null content are accepted at once; prose and a blank
+    // reply are corrected once.
+    for (query, correction) in [
+        ("synthetic fenced plan", None),
+        (
+            "synthetic repaired plan",
+            Some("svaret var inte ett enda JSON-objekt"),
+        ),
+        (
+            "synthetic blank plan",
+            Some("svaret hade varken content eller tool_calls"),
+        ),
+    ] {
+        let reply = planner
+            .send(&[Message::new("user", query)], &tool_catalog())
+            .await
+            .unwrap();
+        assert_eq!(reply.tool_calls.len(), 1);
+        assert_eq!(reply.tool_calls[0].function.name, "list_repositories");
+        let prompt = last_prompt();
+        match correction {
+            Some(reason) => assert!(prompt.contains(reason)),
+            None => assert!(!prompt.contains("Ditt förra svar")),
+        }
+    }
+    for (query, reason) in [
+        (
+            "synthetic malformed plan",
+            "svaret var inte ett enda JSON-objekt",
+        ),
+        (
+            "synthetic forbidden plan",
+            "ett verktygsnamn fanns inte i katalogen",
+        ),
+    ] {
+        let error = planner
+            .send(&[Message::new("user", query)], &tool_catalog())
+            .await
+            .unwrap_err();
+        assert!(matches!(error, PlannerError::InvalidPlan));
+        assert!(last_prompt().contains(reason));
+    }
+    // A reply holding a protected value is never corrected or repeated.
+    let error = planner
+        .send(
+            &[Message::new("user", "synthetic response secret")],
+            &tool_catalog(),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(error, PlannerError::Safety));
+    assert!(!last_prompt().contains("Ditt förra svar"));
+    std::fs::remove_dir_all(copilot.state).unwrap();
+}
+
+#[test]
+fn tool_loop_replies_are_read_strictly_apart_from_harmless_variations() {
+    let object = r#"{"role":"assistant","content":"hej","tool_calls":[]}"#;
+    for reply in [
+        object.to_string(),
+        format!("```json\n{object}\n```"),
+        format!("```\n{object}\n```\n"),
+    ] {
+        assert_eq!(unfenced(&reply), object);
+    }
+    // JSON quoted in running text must not become a tool call.
+    for reply in [
+        format!("Exempel:\n```json\n{object}\n```"),
+        format!("```json\n{object}\n```\nKlart."),
+        format!("```python\n{object}\n```"),
+        format!("{object}\n{object}"),
+    ] {
+        assert!(serde_json::from_str::<serde_json::Value>(unfenced(&reply)).is_err());
+    }
+    let read = |value| tool_loop_message(value, &tool_catalog()).map_err(ReplyDefect::describe);
+    let call = serde_json::json!({"function": {"name": "list_repositories", "arguments": {}}});
+    for value in [
+        serde_json::json!({"role": "assistant", "tool_calls": [call]}),
+        serde_json::json!({"role": "assistant", "content": null, "tool_calls": [call]}),
+        serde_json::json!({"role": "assistant", "content": "hej", "tool_calls": null}),
+        serde_json::json!({"role": "assistant", "content": "hej"}),
+    ] {
+        assert!(read(value).is_ok());
+    }
+    for (value, defect) in [
+        (serde_json::json!([]), ReplyDefect::WrongShape),
+        (
+            serde_json::json!({"role": "assistant", "content": "x", "tool_call": call}),
+            ReplyDefect::WrongShape,
+        ),
+        (
+            serde_json::json!({"role": "user", "content": "x"}),
+            ReplyDefect::WrongRole,
+        ),
+        (
+            serde_json::json!({"role": "assistant", "tool_calls": vec![call.clone(); 17]}),
+            ReplyDefect::TooManyCalls,
+        ),
+        (
+            serde_json::json!({"role": "assistant", "tool_calls": [
+                {"function": {"name": "list_repositories", "arguments": 1}}]}),
+            ReplyDefect::BadArguments,
+        ),
+        (
+            serde_json::json!({"role": "assistant", "content": " ", "tool_calls": []}),
+            ReplyDefect::Empty,
+        ),
+    ] {
+        assert_eq!(read(value).unwrap_err(), defect.describe());
+    }
+}

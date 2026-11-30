@@ -100,6 +100,13 @@ while True:
             elif query == "synthetic forbidden plan":
                 content = json.dumps({"role": "assistant", "content": "", "tool_calls": [
                     {"function": {"name": "unknown_tool", "arguments": {}}}]})
+            elif query == "synthetic fenced plan":
+                content = "```json\n" + json.dumps({"role": "assistant", "content": None if not results else results[-1]["content"],
+                    "tool_calls": [] if results else [{"function": {"name": "list_repositories", "arguments": {}}}]}) + "\n```"
+            elif query == "synthetic repaired plan" and "Ditt förra svar kunde inte användas" not in params["prompt"]:
+                content = "Jag gör det nu."
+            elif query == "synthetic blank plan" and "Ditt förra svar kunde inte användas" not in params["prompt"]:
+                content = " "
             elif query == "synthetic write":
                 if not results:
                     name = "lock_write_repository"
