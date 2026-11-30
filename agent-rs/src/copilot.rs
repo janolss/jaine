@@ -369,7 +369,7 @@ impl Config {
         };
         let mut command = Command::new(&self.cli);
         command
-            .args(["--server", "--stdio", "--no-auto-update"])
+            .args(RUNTIME_ARGS)
             .current_dir(&dir)
             .env_clear()
             .env("HOME", &dir)
@@ -1265,6 +1265,15 @@ async fn run(
     result
 }
 
+/// JAIne gives the runtime no tools, so its built-in MCP servers are never
+/// used. Loading them took about 1.5 seconds of every call.
+const RUNTIME_ARGS: [&str; 4] = [
+    "--server",
+    "--stdio",
+    "--no-auto-update",
+    "--disable-builtin-mcps",
+];
+
 async fn run_in_dir(
     config: &Config,
     message: &str,
@@ -1274,7 +1283,7 @@ async fn run_in_dir(
 ) -> Result<String, String> {
     let mut command = Command::new(&config.cli);
     command
-        .args(["--server", "--stdio", "--no-auto-update"])
+        .args(RUNTIME_ARGS)
         .current_dir(dir)
         .env_clear()
         .env("HOME", dir)

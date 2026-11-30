@@ -1224,6 +1224,8 @@ och dialog och verktygskatalog visas för Copilot på samma sätt; den nästlade
 formen godtas fortfarande. Verktygsläget för Copilot får därför dubbelt så
 många rundor som `MAX_TOOL_ROUNDS` anger; i webbläget 24, mot 12 för Ollama.
 
+Runtime startas utan sina inbyggda MCP-servrar (`--disable-builtin-mcps`): JAIne
+ger den inga verktyg, och att ladda dem tog omkring 1,5 sekunder per anrop.
 Varje Copilot-anrop startar en egen runtime och skickar hela dialogen och
 verktygskatalogen på nytt, så en tur med flera verktygsanrop tar tid i varje
 runda. Katalogen skickas utan `$schema` och utan det långa mönster som

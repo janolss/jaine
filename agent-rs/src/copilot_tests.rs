@@ -817,6 +817,14 @@ async fn synthetic_runtime_receives_only_chat_and_cleans_up() {
     let receipt: serde_json::Value =
         serde_json::from_slice(&std::fs::read(config.state.join("receipt.json")).unwrap()).unwrap();
     let requests = receipt.as_array().unwrap();
+    // No built-in MCP server is loaded; none of its tools could be used.
+    assert!(
+        requests[0]["arguments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|argument| argument == "--disable-builtin-mcps")
+    );
     let create = requests
         .iter()
         .find(|v| v["method"] == "session.create")
