@@ -1222,8 +1222,8 @@ samma svar har gett ogiltig JSON. Anropen begärs som
 `{"name":…,"arguments":{…}}`, ett nästlingsled mindre än JAIne:s interna form,
 och dialog och verktygskatalog visas för Copilot på samma sätt; den nästlade
 formen godtas fortfarande. Extra fält bredvid ett komplett anrop ignoreras och
-`parameters` godtas i stället för `arguments`; okända fält i ett svar utan
-`tool_calls` avvisas. Verktygsläget för Copilot får därför dubbelt så
+`parameters` godtas i stället för `arguments`; okända fält i ett svar utan anrop
+i `tool_calls` avvisas. Verktygsläget för Copilot får därför dubbelt så
 många rundor som `MAX_TOOL_ROUNDS` anger; i webbläget 24, mot 12 för Ollama.
 
 Varje Copilot-anrop startar en egen runtime och skickar hela dialogen och
