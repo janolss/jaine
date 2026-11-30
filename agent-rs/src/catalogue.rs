@@ -20,7 +20,7 @@ pub(crate) fn signatures(tools: &Value) -> String {
         .flatten()
         .map(|tool| {
             let parameters = &tool["parameters"];
-            let arguments = if needs_json(parameters) {
+            let arguments = if needs_json(parameters) || shapeless(parameters) {
                 format!("JSON-schema {parameters}")
             } else {
                 fields(parameters)
@@ -69,6 +69,16 @@ fn needs_json(schema: &Value) -> bool {
         Value::Array(items) => items.iter().any(needs_json),
         _ => false,
     }
+}
+
+/// Arguments described without naming them, which would otherwise read as none.
+fn shapeless(parameters: &Value) -> bool {
+    !parameters["properties"].is_object()
+        && (parameters.get("anyOf").is_some()
+            || parameters.get("oneOf").is_some()
+            || parameters["additionalProperties"]
+                .as_object()
+                .is_some_and(|values| !values.is_empty()))
 }
 
 /// Descriptions that say nothing the legend and the type do not.
@@ -233,6 +243,8 @@ mod tests {
                 "type": "object"}),
             json!({"type": "object", "properties": {"deep": {"type": "array",
                 "items": {"allOf": [{"type": "string"}]}}}}),
+            json!({"oneOf": [{"required": ["a"]}, {"required": ["b"]}]}),
+            json!({"type": "object", "additionalProperties": {"type": "string"}}),
         ] {
             let tools = json!([{"name": "tool", "description": "Does it.",
                 "parameters": parameters}]);
