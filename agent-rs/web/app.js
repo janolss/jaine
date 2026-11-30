@@ -2171,6 +2171,7 @@
           planner_unavailable: "Copilot-runtime är inte tillgänglig. Kontrollera CLI-installationen och konfigurationen.",
           planner_failed: "Copilot-planeringen misslyckades. Kontrollera runtime, autentisering och modellåtkomst; orsaken är inte verifierad.",
           planner_timeout: "Copilot-planeringen tog för lång tid. Kontrollera runtime och modellåtkomst.",
+          planner_quota: "Copilot-kontots månadskvot är slut. Vänta på ny kvot, eller byt konto eller provider.",
           planner_invalid: "Copilot returnerade ingen giltig plan. Formulera om frågan och försök igen.",
           safety_blocked: "En säkerhetskontroll stoppade begäran. Ta bort eventuella nycklar och förkorta frågan.",
           runtime_cleanup: "Copilot-runtime kunde inte städas säkert. Avbryt användningen och kontrollera runtime-miljön.",

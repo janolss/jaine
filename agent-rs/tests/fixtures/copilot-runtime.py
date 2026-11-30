@@ -96,6 +96,10 @@ while True:
             if query == "synthetic planner failure":
                 send({"jsonrpc": "2.0", "id": request["id"], "error": {"code": -32000, "message": "synthetic-private-sdk-error"}})
                 continue
+            if query == "synthetic quota":
+                send({"jsonrpc": "2.0", "id": request["id"], "error": {"code": -32603,
+                    "message": "You have exceeded your monthly quota (Request ID: synthetic-request)"}})
+                continue
             if not envelope["tools"]:
                 assert "<selected_local_project_source>" in query
                 content = json.dumps({"role": "assistant", "content": "synthetic source answer", "tool_calls": []})

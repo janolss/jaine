@@ -2490,3 +2490,30 @@ fn a_kept_runtime_expires_by_wall_clock_time() {
     // A clock set back must not keep a runtime alive.
     assert!(expired(now + Duration::from_secs(60)));
 }
+
+#[tokio::test]
+async fn a_used_up_quota_is_named_without_repeating_the_sdk_error() {
+    use crate::provider::{LlmProvider, Message, ProviderError};
+    let copilot = reusing(fixture());
+    let config = api_state(copilot.clone()).config.clone();
+    let planner = ToolLoopPlanner::new(copilot.clone(), &config).unwrap();
+    let error = planner
+        .send(&[Message::new("user", "synthetic quota")], &tool_catalog())
+        .await
+        .unwrap_err();
+    let failure = classify_grounded_error(&crate::grounded::GroundedError::Planner(
+        error.kind(),
+        error.to_string(),
+    ));
+    assert_eq!(failure.code(), "planner_quota");
+    assert_eq!(
+        grounded_failure_code(failure.message()),
+        Some("planner_quota")
+    );
+    assert!(!failure.message().contains("synthetic-request"));
+    // Asked once: a new attempt would meet the same quota.
+    let receipt = std::fs::read_to_string(copilot.state.join("receipt.json")).unwrap();
+    assert_eq!(receipt.matches("session.sendAndWait").count(), 1);
+    assert_eq!(runtime_directories(&copilot), 0);
+    std::fs::remove_dir_all(copilot.state).unwrap();
+}
