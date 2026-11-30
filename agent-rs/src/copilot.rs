@@ -5,7 +5,8 @@ use copilot_sdk::rpc::{
     HistoryImportConversationEventAssistantMessage, HistoryImportConversationEventUserMessage,
     HistoryImportUserMessage, Model, ModelPolicyState, SessionHistoryImportConversationParams,
 };
-use copilot_sdk::{Client, ClientMode, CreateSessionOptions};
+use copilot_sdk::subscription::RecvErrorKind;
+use copilot_sdk::{Client, ClientMode, CreateSessionOptions, MessageOptions};
 use tokio::process::Command;
 
 use crate::{
@@ -1418,12 +1419,21 @@ async fn run_in_dir(
         // Notes when the runtime reports each kind of event while it works.
         let mut events = session.subscribe();
         let answer = {
-            let reply = session.send_and_wait(message);
+            // The SDK otherwise gives up after 60 seconds, within our own timeout.
+            let options = MessageOptions::new(message).with_wait_timeout(config.timeout);
+            let reply = session.send_and_wait(options);
             tokio::pin!(reply);
+            let mut listening = true;
             loop {
                 tokio::select! {
                     biased;
-                    Ok(event) = events.recv() => timing.mark(&event.event_type),
+                    event = events.recv(), if listening => match event {
+                        Ok(event) => timing.event(&event.event_type),
+                        // After falling behind, later events still arrive.
+                        Err(error) => {
+                            listening = !matches!(error.kind(), RecvErrorKind::Closed);
+                        }
+                    },
                     answer = &mut reply => break answer,
                 }
             }

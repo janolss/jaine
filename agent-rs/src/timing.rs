@@ -9,26 +9,39 @@ pub(crate) const TARGET: &str = "jaine_agent::timing";
 pub(crate) struct Timing {
     started: Instant,
     marks: Vec<(String, u128)>,
+    events: usize,
 }
+
+const MAX_EVENTS: usize = 40;
 
 impl Timing {
     pub fn start() -> Self {
         Self {
             started: Instant::now(),
             marks: Vec::new(),
+            events: 0,
         }
     }
 
-    /// Notes the first time something happens. Names can come from another
-    /// process, so only short plain ones are kept.
+    /// Notes a phase the first time it is reached.
     pub fn mark(&mut self, name: &str) {
+        if !self.marks.iter().any(|(seen, _)| seen == name) {
+            self.marks
+                .push((name.to_owned(), self.started.elapsed().as_millis()));
+        }
+    }
+
+    /// Notes the first of each kind of event. The names come from another
+    /// process, so only a limited number of short plain ones are kept.
+    pub fn event(&mut self, name: &str) {
         let plain = name.len() <= 64
             && name
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte));
-        if plain && self.marks.len() < 40 && !self.marks.iter().any(|(seen, _)| seen == name) {
-            self.marks
-                .push((name.to_owned(), self.started.elapsed().as_millis()));
+        if plain && self.events < MAX_EVENTS {
+            let before = self.marks.len();
+            self.mark(name);
+            self.events += self.marks.len() - before;
         }
     }
 
@@ -51,7 +64,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn marks_keep_first_plain_names_only() {
+    fn events_are_limited_plain_names_and_never_crowd_out_phases() {
         let mut timing = Timing::start();
         for name in [
             "session.idle",
@@ -59,14 +72,17 @@ mod tests {
             "bad name\n",
             &"x".repeat(65),
         ] {
-            timing.mark(name);
+            timing.event(name);
         }
         let summary = timing.summary();
         assert!(summary.starts_with("session.idle="), "{summary}");
         assert!(!summary.contains(' '), "{summary}");
         for index in 0..100 {
-            timing.mark(&format!("mark-{index}"));
+            timing.event(&format!("event-{index}"));
         }
-        assert_eq!(timing.summary().split(' ').count(), 40);
+        timing.mark("closed");
+        let summary = timing.summary();
+        assert_eq!(summary.split(' ').count(), MAX_EVENTS + 1);
+        assert!(summary.contains(" closed="), "{summary}");
     }
 }
