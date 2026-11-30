@@ -122,6 +122,17 @@ impl LlmProvider for ModelClient {
     }
 }
 
+impl ModelClient {
+    /// Applies a turn's thinking setting to Ollama. Copilot takes its reasoning
+    /// level from its configuration.
+    pub fn with_thinking(self, thinking: Option<&str>) -> Self {
+        match self {
+            Self::Ollama(client) => Self::Ollama(client.with_thinking(thinking)),
+            other => other,
+        }
+    }
+}
+
 pub trait RegisteredProvider: Sync {
     fn id(&self) -> &'static str;
     fn requires_binding(&self) -> bool;
@@ -245,12 +256,9 @@ impl RegisteredProvider for OllamaProvider {
             if !self.enabled(config) {
                 return Err(AccessError::Unavailable);
             }
-            Ok(ollama_overview(config)
+            ollama_models_with_metadata(config)
                 .await
-                .map_err(|_| AccessError::Unavailable)?
-                .into_iter()
-                .map(|name| serde_json::json!({"id": name, "name": name, "metadata": {}}))
-                .collect())
+                .map_err(|_| AccessError::Unavailable)
         })
     }
 
@@ -510,6 +518,31 @@ impl RegisteredProvider for CopilotProvider {
 
 pub async fn ollama_overview(config: &Config) -> Result<Vec<String>, OllamaError> {
     OllamaClient::new(config)?.list_models_strict().await
+}
+
+/// The models in Ollama's order, each with the settings it offers.
+async fn ollama_models_with_metadata(config: &Config) -> Result<Vec<Value>, OllamaError> {
+    let names = ollama_overview(config).await?;
+    let client = std::sync::Arc::new(OllamaClient::new(config)?);
+    let lookups: Vec<_> = names
+        .into_iter()
+        .map(|name| {
+            let client = client.clone();
+            tokio::spawn(async move {
+                let metadata = client.model_metadata(&name).await;
+                serde_json::json!({"id": name, "name": name, "metadata": metadata})
+            })
+        })
+        .collect();
+    let mut models = Vec::with_capacity(lookups.len());
+    for lookup in lookups {
+        models.push(
+            lookup
+                .await
+                .map_err(|_| OllamaError::InvalidResponse("Ollama model lookup failed".into()))?,
+        );
+    }
+    Ok(models)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

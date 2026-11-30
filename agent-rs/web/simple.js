@@ -91,6 +91,12 @@ function showModelDetails() {
   $("model-details").textContent = model ? JSON.stringify(model.metadata, null, 2) : "";
 }
 
+// A model that can only switch thinking lists off and on.
+function reasoningLabel(level) {
+  if (level === "off") return "av";
+  return level === "on" ? "på" : level;
+}
+
 function showReasoning(model) {
   const metadata = model?.metadata;
   const listed = metadata?.supportedReasoningEfforts;
@@ -99,8 +105,9 @@ function showReasoning(model) {
   const standard = metadata?.defaultReasoningEffort;
   const select = $("reasoning");
   select.replaceChildren(
-    new Option(typeof standard === "string" ? `Modellens standard (${standard})` : "Modellens standard", ""),
-    ...reasoningLevels.map(level => new Option(level, level)));
+    new Option(typeof standard === "string"
+      ? `Modellens standard (${reasoningLabel(standard)})` : "Modellens standard", ""),
+    ...reasoningLevels.map(level => new Option(reasoningLabel(level), level)));
   select.value = "";
   $("reasoning-container").hidden = !reasoningLevels.length;
 }

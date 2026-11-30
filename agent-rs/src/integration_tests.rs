@@ -805,6 +805,14 @@ struct MockState {
     mcp_methods: Vec<String>,
     source_results: HashMap<String, Value>,
     rpc_error: Option<String>,
+    show_response: Option<Value>,
+}
+
+async fn show(State(state): State<Shared>) -> (StatusCode, Json<Value>) {
+    match &state.lock().unwrap().show_response {
+        Some(body) => (StatusCode::OK, Json(body.clone())),
+        None => (StatusCode::NOT_FOUND, Json(json!({"error": "no details"}))),
+    }
 }
 
 type Shared = Arc<Mutex<MockState>>;
@@ -935,6 +943,7 @@ async fn setup_with_llm(
     let mock = Router::new()
         .route("/api/tags", get(tags))
         .route("/api/chat", post(chat))
+        .route("/api/show", post(show))
         .route("/mcp", post(mcp))
         .with_state(state);
     let mock = serve(mock).await;
@@ -3917,6 +3926,73 @@ async fn provider_model_catalog_is_authenticated_and_provider_neutral() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn ollama_models_offer_the_thinking_settings_they_declare() {
+    let state = Arc::new(Mutex::new(MockState::default()));
+    let (_mock, agent) = setup(state.clone(), 6).await;
+    let client = reqwest::Client::new();
+    let url = format!("{}/v1/providers/ollama/models", agent.url);
+    for (details, metadata) in [
+        (
+            json!({"thinking": {"values": [false, true], "default": true}}),
+            json!({"supportedReasoningEfforts": ["off", "on"], "defaultReasoningEffort": "on"}),
+        ),
+        (
+            json!({"thinking": {"values": ["low", "high", "<b>", 3], "default": "<b>"}}),
+            json!({"supportedReasoningEfforts": ["low", "high"]}),
+        ),
+        // Nothing to choose between.
+        (
+            json!({"thinking": {"values": [true], "default": true}}),
+            json!({}),
+        ),
+        (json!({"capabilities": ["thinking"]}), json!({})),
+    ] {
+        state.lock().unwrap().show_response = Some(details);
+        let response = client
+            .get(&url)
+            .bearer_auth("test-token")
+            .send()
+            .await
+            .unwrap();
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(body["models"][0]["metadata"], metadata);
+    }
+}
+
+#[tokio::test]
+async fn the_chosen_thinking_setting_reaches_ollama() {
+    let state = Arc::new(Mutex::new(MockState::default()));
+    let (_mock, agent) = setup(state.clone(), 6).await;
+    let client = reqwest::Client::new();
+    let session = "thinking-setting";
+    let choices = [
+        (None, None),
+        (Some("off"), Some(json!(false))),
+        (Some("on"), Some(json!(true))),
+        (Some("low"), Some(json!("low"))),
+    ];
+    for (index, (chosen, sent)) in choices.into_iter().enumerate() {
+        state
+            .lock()
+            .unwrap()
+            .replies
+            .push_back(json!({"role": "assistant", "content": "Klart"}));
+        let mut body = request("Hej");
+        body["sessionId"] = json!(session);
+        if let Some(chosen) = chosen {
+            body["reasoningEffort"] = json!(chosen);
+        }
+        let (status, result) = send(&client, &agent, body).await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        assert_eq!(
+            state.lock().unwrap().chats[index].get("think"),
+            sent.as_ref()
+        );
+    }
+    crate::sessions::clear_session(session).unwrap();
 }
 
 #[tokio::test]

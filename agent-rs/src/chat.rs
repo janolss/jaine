@@ -755,7 +755,9 @@ async fn handle_chat_with_llm(
     session_id: &str,
     source_context: Option<(String, String)>,
 ) -> Result<ChatResponse, String> {
-    let client = provider::ollama(config).map_err(|e| e.to_string())?;
+    let client = crate::ollama::OllamaClient::new(config)
+        .map_err(|e| e.to_string())?
+        .with_thinking(req.reasoning_effort.as_deref());
     let experimental = web_test_tools(config);
     let source_context = source_context
         .as_ref()
@@ -1300,7 +1302,8 @@ async fn handle_provider_turn(
             .model_client(&selected, &selection.model, credential.as_deref(), grounded)
             .map_err(|error| {
                 crate::grounded::GroundedError::Planner(error.kind(), error.to_string())
-            })?;
+            })?
+            .with_thinking(request.reasoning_effort.as_deref());
         client.check_message(&request.message).map_err(|error| {
             crate::grounded::GroundedError::Planner(error.kind(), error.to_string())
         })?;
