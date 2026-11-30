@@ -778,6 +778,7 @@ impl crate::provider::LlmProvider for GroundedPlanner {
         if self.contains_secret(&reply) {
             return Err(PlannerError::Safety);
         }
+        log_reply(1, &reply);
         if reply.len() > 16 * 1024 {
             return Err(PlannerError::InvalidPlan);
         }
@@ -872,6 +873,25 @@ impl ReplyDefect {
             Self::Empty => "svaret hade varken content eller tool_calls",
         }
     }
+}
+
+/// Most of an unusable reply that is worth reading in a terminal.
+const LOGGED_REPLY_BYTES: usize = 64 * 1024;
+
+/// Shows what the model answered when debug logging is on. The text is untrusted,
+/// so it is logged escaped on one line. Callers check it for protected values first.
+fn log_reply(attempt: usize, reply: &str) {
+    let mut end = reply.len().min(LOGGED_REPLY_BYTES);
+    while !reply.is_char_boundary(end) {
+        end -= 1;
+    }
+    tracing::debug!(
+        attempt,
+        bytes = reply.len(),
+        truncated = end < reply.len(),
+        reply = ?&reply[..end],
+        "Copilot planner reply"
+    );
 }
 
 /// Removes a Markdown code fence around the whole reply. Text outside the fence is
@@ -991,6 +1011,8 @@ impl crate::provider::LlmProvider for ToolLoopPlanner {
             {
                 return Err(PlannerError::Safety);
             }
+            // Only after both secret checks.
+            log_reply(attempt, &reply);
             match parsed.and_then(|value| tool_loop_message(value, tools)) {
                 Ok(message) => return Ok(message),
                 Err(defect) => {

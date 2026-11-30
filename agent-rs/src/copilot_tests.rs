@@ -2007,3 +2007,78 @@ fn tool_loop_replies_are_read_strictly_apart_from_harmless_variations() {
         assert_eq!(read(value).unwrap_err(), defect.describe());
     }
 }
+
+#[derive(Clone, Default)]
+struct CapturedLog(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for CapturedLog {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn copilot_replies_are_logged_only_at_debug_level_and_never_with_secrets() {
+    use crate::provider::{LlmProvider, Message};
+    // The log subscriber is process-wide, so each level runs in its own process.
+    let Ok(level) = std::env::var("JAINE_TEST_REPLY_LOG") else {
+        for level in ["debug", "info"] {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "copilot::tests::copilot_replies_are_logged_only_at_debug_level_and_never_with_secrets",
+                ])
+                .env("JAINE_TEST_REPLY_LOG", level)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{level}: {output:?}");
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        }
+        return;
+    };
+    let log = CapturedLog::default();
+    let writer = log.clone();
+    tracing_subscriber::fmt()
+        .with_env_filter(format!("info,jaine_agent::copilot={level}"))
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .init();
+    let copilot = fixture();
+    let config = api_state(copilot.clone()).config.clone();
+    let planner = ToolLoopPlanner::new(copilot.clone(), &config).unwrap();
+    for query in [
+        "synthetic control characters",
+        "synthetic response secret",
+        "synthetic escaped secret",
+    ] {
+        planner
+            .send(&[Message::new("user", query)], &tool_catalog())
+            .await
+            .unwrap_err();
+    }
+    let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+    assert!(log.contains("Copilot reply could not be used"));
+    assert!(!log.contains("synthetic-token") && !log.contains("u0074"));
+    assert!(!log.contains('\x1b'));
+    let replies = log.matches("Copilot planner reply").count();
+    if level == "debug" {
+        // Both attempts at the unusable reply, and neither reply holding a secret.
+        assert_eq!(replies, 2);
+        assert!(log.contains(r#"reply="synthetic\u{1b}[31m\nprose""#));
+    } else {
+        assert_eq!(replies, 0);
+        assert!(!log.contains("prose"));
+    }
+    std::fs::remove_dir_all(copilot.state).unwrap();
+}
+
+#[test]
+fn long_logged_replies_are_cut_between_characters() {
+    // Must not panic when the limit falls inside a character.
+    log_reply(1, &format!("a{}", "ö".repeat(LOGGED_REPLY_BYTES)));
+}
