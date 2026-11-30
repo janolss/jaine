@@ -869,8 +869,10 @@ För att se var tiden går i en chattur loggar
 `RUST_LOG=info,jaine_agent::timing=debug` tiden för varje modellsvar och
 modelM8-anrop, verktygskatalogens storlek och för varje Copilot-anrop när
 runtime kontrollerats, anslutits, fått frågan, svarat och stängts (millisekunder
-efter anropets start, samt vilka slags händelser runtime rapporterat). Loggen
-innehåller bara namn och tal.
+efter anropets start, samt vilka slags händelser runtime rapporterat), liksom
+providerns siffror för anropet (`Copilot usage`: token in, ur cache och ut, tid
+till första token och kostnad, när de rapporteras). Loggen innehåller bara namn
+och tal.
 
 För att felsöka Copilot, till exempel `planner_invalid`, loggar
 `RUST_LOG=info,jaine_agent::copilot=debug` varje svar från Copilot i de
@@ -1240,7 +1242,16 @@ En chattsession behåller sin Copilot-runtime mellan modellanropen, se
 [runtimens livslängd](#runtimens-livslängd). Varje anrop får ändå en ny
 runtime-session och skickar hela dialogen och verktygskatalogen på nytt, så en tur
 med flera verktygsanrop tar tid i varje runda. Katalogen skickas utan `$schema` och utan det långa mönster som
-upprepar `format: uuid`. I testläget läser agenten dessutom skrivlåset när turen
+upprepar `format: uuid`.
+
+I Copilots verktygsläge skrivs varje verktyg dessutom som en signatur,
+`namn(argument: typ «beskrivning», valfritt?: typ) — beskrivning`, i stället för
+JSON-schema. Namn, typer, obligatoriska argument, val, standardvärden och
+beskrivningar behålls; gränser som `minLength` och `maximum` utelämnas, och
+modelM8 kontrollerar dem. Protokollet och katalogen skickas som sessionens
+systemmeddelande (`mode: replace`), som ersätter runtimens eget. Delen är lika
+mellan anropen så att providern kan cacha den; om det sker syns i `Copilot usage`.
+Dialogen skickas i användarmeddelandet. I testläget läser agenten dessutom skrivlåset när turen
 börjar och anger det för modellen med en fast mening, så att den inte behöver en
 egen runda för att fråga.
 

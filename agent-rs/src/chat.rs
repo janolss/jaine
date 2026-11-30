@@ -678,13 +678,24 @@ fn describe_write_scope(result: &Value, repository: &str) -> Option<&'static str
     })
 }
 
-fn system_prompt(context: &ChatContext, tool_schemas: &Value) -> String {
+fn system_prompt(context: &ChatContext, named_tools: Option<&Value>) -> String {
+    let tools = match named_tools {
+        Some(schemas) => {
+            let names = schemas
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|tool| tool["function"]["name"].as_str())
+                .map(|name| format!("- {name}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            format!("Använd ENDAST dessa tools (hitta inte på namn):\n{names}")
+        }
+        None => "Använd ENDAST verktyg ur katalogen (hitta inte på namn).".to_string(),
+    };
     let mut lines = vec![
         "Du är JAIne, en assistent i 2c8 Modeling Tool.".to_string(),
-        "Använd ENDAST dessa tools (hitta inte på namn):".to_string(),
-        tool_schemas.as_array().into_iter().flatten()
-            .filter_map(|tool| tool["function"]["name"].as_str())
-            .map(|name| format!("- {name}")).collect::<Vec<_>>().join("\n"),
+        tools,
         "Routing:".to_string(),
         "- Lista repon → list_repositories".to_string(),
         "- Lista processer/modeller → find_models".to_string(),
@@ -872,7 +883,8 @@ pub(crate) async fn handle_agent_tool_loop<P: LlmProvider>(
     let mut system = if source_context.is_some() {
         source_context_system_prompt(&req.context)
     } else {
-        system_prompt(&req.context, &tool_schemas)
+        let named = client.needs_tool_names().then_some(&tool_schemas);
+        system_prompt(&req.context, named)
     };
     if experimental {
         system.push_str(

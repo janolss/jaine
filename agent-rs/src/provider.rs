@@ -38,6 +38,11 @@ pub trait LlmProvider {
         messages: &[Message],
         tools: &Value,
     ) -> impl Future<Output = Result<Message, Self::Error>> + Send;
+    /// Whether the instructions should name the tools, which is redundant for a
+    /// provider that writes the catalogue into its own instructions.
+    fn needs_tool_names(&self) -> bool {
+        true
+    }
     /// The tool rounds this provider needs for a configured limit.
     fn tool_rounds(&self, configured: usize) -> usize {
         configured
@@ -102,6 +107,14 @@ impl LlmProvider for ModelClient {
             Self::Ollama(client) => client.list_models().await.map_err(Into::into),
             Self::CopilotGrounded(client) => client.list_models().await.map_err(Into::into),
             Self::CopilotTools(client) => client.list_models().await.map_err(Into::into),
+        }
+    }
+
+    fn needs_tool_names(&self) -> bool {
+        match self {
+            Self::Ollama(client) => client.needs_tool_names(),
+            Self::CopilotGrounded(client) => client.needs_tool_names(),
+            Self::CopilotTools(client) => client.needs_tool_names(),
         }
     }
 

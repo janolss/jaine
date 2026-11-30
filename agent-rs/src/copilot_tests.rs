@@ -24,6 +24,7 @@ fn fixture() -> Config {
             .join("tests/fixtures/copilot-runtime.py"),
         state,
         model: "synthetic-model".into(),
+        system: None,
         reasoning_effort: None,
         owner: None,
         pool: None,
@@ -1678,6 +1679,7 @@ async fn real_runtime_pat_offline_fails_safely() {
         cli,
         state: state_dir.clone(),
         model: "synthetic-model".into(),
+        system: None,
         reasoning_effort: None,
         owner: None,
         pool: None,
@@ -1802,6 +1804,7 @@ async fn real_runtime_uses_local_model_without_tools_or_cross_session_history() 
         cli: wrapper,
         state: state.clone(),
         model: "synthetic-model".into(),
+        system: None,
         reasoning_effort: None,
         owner: None,
         pool: None,
@@ -1965,8 +1968,6 @@ async fn tool_loop_accepts_or_corrects_a_reply_before_failing() {
         assert_eq!(reply.tool_calls.len(), 1);
         assert_eq!(reply.tool_calls[0].function.name, "list_repositories");
         let prompt = last_prompt();
-        // Several calls in one reply have come back as broken JSON.
-        assert!(prompt.contains("Gör högst ett verktygsanrop per svar"));
         match correction {
             Some(reason) => assert!(prompt.contains(reason)),
             None => assert!(!prompt.contains("Ditt förra svar")),
@@ -2227,25 +2228,35 @@ async fn the_tool_loop_prompt_shows_calls_and_tools_in_the_reply_format() {
     let receipt: serde_json::Value =
         serde_json::from_slice(&std::fs::read(copilot.state.join("receipt.json")).unwrap())
             .unwrap();
-    let prompt = receipt
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|request| request["method"] == "session.sendAndWait")
-        .unwrap()["params"]["prompt"]
+    let params = |method: &str| {
+        receipt
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|request| request["method"] == method)
+            .unwrap()["params"]
+            .clone()
+    };
+    // The protocol and the catalogue replace the runtime's own system message.
+    let created = params("session.create");
+    assert_eq!(created["systemMessage"]["mode"], "replace");
+    let system = created["systemMessage"]["content"].as_str().unwrap();
+    assert!(system.contains(r#""tool_calls":[{"name":"verktygsnamn","arguments":{}}]"#));
+    // Several calls in one reply have come back as broken JSON.
+    assert!(system.contains("Gör högst ett verktygsanrop per svar"));
+    assert!(system.ends_with("\nlist_repositories()"), "{system}");
+    let prompt = params("session.sendAndWait")["prompt"].clone();
+    let (_, data) = prompt
         .as_str()
+        .unwrap()
+        .split_once("\nJSON-data: ")
         .unwrap();
-    let (instructions, data) = prompt.split_once("\nJSON-data: ").unwrap();
-    assert!(instructions.contains(r#""tool_calls":[{"name":"verktygsnamn","arguments":{}}]"#));
     let data: serde_json::Value = serde_json::from_str(data).unwrap();
     assert_eq!(
         data["messages"][1]["tool_calls"],
         serde_json::json!([{"name": "list_repositories", "arguments": {"maxResults": "5"}}])
     );
-    assert_eq!(
-        data["tools"],
-        serde_json::json!([{"name": "list_repositories"}])
-    );
+    assert_eq!(data.as_object().unwrap().len(), 1);
     std::fs::remove_dir_all(copilot.state).unwrap();
 }
 
@@ -2516,4 +2527,15 @@ async fn a_used_up_quota_is_named_without_repeating_the_sdk_error() {
     assert_eq!(receipt.matches("session.sendAndWait").count(), 1);
     assert_eq!(runtime_directories(&copilot), 0);
     std::fs::remove_dir_all(copilot.state).unwrap();
+}
+
+#[test]
+fn usage_is_logged_as_numbers_only() {
+    let data = serde_json::json!({"inputTokens": 100, "cacheReadTokens": 40,
+        "timeToFirstTokenMs": 12.5, "model": "synthetic", "outputTokens": "secret"});
+    assert_eq!(
+        usage_summary(&data),
+        "input=100 cached=40 first_token_ms=12.5"
+    );
+    assert_eq!(usage_summary(&serde_json::json!({})), "");
 }
