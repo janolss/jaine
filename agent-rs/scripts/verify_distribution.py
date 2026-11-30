@@ -233,6 +233,9 @@ def process_group_alive(group):
         os.killpg(group, 0)
     except ProcessLookupError:
         return False
+    except PermissionError:
+        # macOS answers so while the group's last processes are exiting.
+        return True
     return True
 
 
@@ -264,7 +267,8 @@ def verify_start_file(distribution):
             raise
         finally:
             if process_group_alive(process.pid):
-                os.killpg(process.pid, signal.SIGKILL)
+                with contextlib.suppress(ProcessLookupError, PermissionError):
+                    os.killpg(process.pid, signal.SIGKILL)
             process.wait()
 
 
