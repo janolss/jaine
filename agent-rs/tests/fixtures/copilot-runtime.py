@@ -105,6 +105,14 @@ while True:
                     "tool_calls": [] if results else [{"function": {"name": "list_repositories", "arguments": {}}}]}) + "\n```"
             elif query == "synthetic repaired plan" and "Ditt förra svar kunde inte användas" not in params["prompt"]:
                 content = "Jag gör det nu."
+            elif query == "synthetic control characters":
+                content = "synthetic\x1b[31m\nprose"
+            elif query == "synthetic escaped secret":
+                content = '{"role":"assistant","content":"synthetic-\\u0074oken","tool_calls":[]}'
+            elif query == "synthetic escaped prose":
+                content = 'Here: {"content":"synthetic-\\u0074oken"}'
+            elif query == "synthetic duplicate secret":
+                content = '{"role":"assistant","content":"synthetic-\\u0074oken","content":"ok","tool_calls":[]}'
             elif query == "synthetic blank plan" and "Ditt förra svar kunde inte användas" not in params["prompt"]:
                 content = " "
             elif query == "synthetic write":
@@ -132,6 +140,8 @@ while True:
                 continue
             if query == "synthetic response secret":
                 content = '{"tool":"source_repositories","query":"synthetic-token","role_query":""}'
+            elif query == "synthetic escaped secret":
+                content = '{"tool":"source_repositories","query":"synthetic-\\u0074oken","role_query":""}'
             elif query == "synthetic malformed plan":
                 content = "not json"
             else:
