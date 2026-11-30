@@ -20,3 +20,7 @@ button:disabled { cursor: not-allowed; background: #9aa8be; }
 .message { white-space: pre-wrap; overflow-wrap: anywhere; padding: 12px 15px; border-radius: 9px; background: #f0f4fa; }
 .message.user { background: #e2edff; }
 .message strong { display: block; margin-bottom: 5px; }
+.message.approval { background: #fff6e0; border: 1px solid #e0b95b; }
+.message.approval pre { max-height: 16rem; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; background: white; padding: 10px; border-radius: 6px; }
+.message.approval button { margin-right: 10px; }
+button.deny:not(:disabled) { background: #5a6a85; }

@@ -30,6 +30,9 @@ function harness(modelReplies, extraReplies = {}) {
     "model-details", "model-details-container", "open-workspace"];
   const elements = Object.fromEntries(ids.map(id => [id, new Element()]));
   const calls = [];
+  const timers = new Map();
+  let timerIds = 0;
+  const windowHandlers = {};
   const replies = {
     "/v1/providers": [{ providers: [{id: "copilot-2c8-grounded", enabled: true, requiresLogin: true}] }],
     "/v1/providers/copilot-2c8-grounded/login": [{ status: "not_started" }, { status: "pending" }, { status: "ready" }],
@@ -51,7 +54,13 @@ function harness(modelReplies, extraReplies = {}) {
     location: { hash: "#agent-token", pathname: "/simple/" },
     history: { replaceState() {} },
     Option: class { constructor(text, value) { this.textContent = text; this.value = value; } },
-    setTimeout: resolve => resolve(),
+    // Waits resolve at once; the confirmation expiry only fires when a test calls it.
+    setTimeout: (callback, delay) => {
+      if (delay >= 60000) { timers.set(++timerIds, callback); return timerIds; }
+      return callback();
+    },
+    clearTimeout: id => timers.delete(id),
+    window: { addEventListener: (event, handler) => { windowHandlers[event] = handler; } },
     fetch: async (url, options) => {
       calls.push({ url, options });
       const reply = await replies[url].shift();
@@ -59,7 +68,8 @@ function harness(modelReplies, extraReplies = {}) {
     },
   };
   vm.runInNewContext(fs.readFileSync(path.join(__dirname, "simple.js"), "utf8"), context);
-  return { elements, calls, context, ready: new Promise(resolve => setImmediate(resolve)) };
+  return { elements, calls, context, timers, windowHandlers,
+    ready: new Promise(resolve => setImmediate(resolve)) };
 }
 
 test("write and delete access is off until the user selects it", () => {
@@ -276,4 +286,137 @@ test("show all received metadata for the selected model", async () => {
   elements.model.emit("change");
   assert.equal(elements["model-details-container"].hidden, true);
   assert.equal(elements["model-details"].textContent, "");
+});
+
+const question = (id, tool, destructive = false) => ({ sessionId: "session", reply: "", error: null,
+  approval: { id, tool, arguments: { title: "<ny>" }, destructive, expiresInSeconds: 600 } });
+const settled = () => new Promise(resolve => setImmediate(resolve));
+const cards = elements => elements.conversation.children
+  .filter(item => item.className === "message approval");
+
+async function localChat(extraReplies) {
+  const session = { sessionId: "session", provider: "local", model: "m" };
+  const run = harness([], {
+    "/v1/providers": [{ providers: [{id: "local", enabled: true, requiresLogin: false}] }],
+    "/v1/providers/local/models": [{ models: [{ id: "m", name: "M", metadata: {} }] }],
+    "/v1/sessions": [session, session],
+    ...extraReplies,
+  });
+  await run.ready;
+  run.elements.repository.value = "repo";
+  run.elements.repository.emit("change");
+  await run.elements.start.emit("click");
+  run.elements.message.value = "Ändra";
+  return run;
+}
+
+test("each change waits for the user's approval or denial", async () => {
+  const [first, second] = ["cccccccc-cccc-4ccc-8ccc-cccccccccc01", "cccccccc-cccc-4ccc-8ccc-cccccccccc02"];
+  const { elements, calls } = await localChat({
+    "/v1/chat": [question(first, "update_titles")],
+    [`/v1/approvals/${first}`]: [question(second, "delete_model", true)],
+    [`/v1/approvals/${second}`]: [{ reply: "Klart", error: null }],
+  });
+  const pending = elements["chat-form"].emit("submit");
+  await settled();
+  assert.equal(JSON.parse(calls.find(call => call.url === "/v1/chat").options.body).interactiveApproval, true);
+  assert.equal(elements["chat-status"].textContent, "Väntar på din bekräftelse.");
+  assert.equal(calls.filter(call => call.url.startsWith("/v1/approvals/")).length, 0);
+  const [card] = cards(elements);
+  const [, summary, details, approve] = card.children;
+  assert.match(summary.textContent, /update_titles/);
+  assert.doesNotMatch(summary.textContent, /kan inte ångras/);
+  assert.equal(details.textContent, JSON.stringify({ title: "<ny>" }, null, 2));
+  approve.emit("click");
+  await settled();
+  const [, warning, , , deny] = cards(elements)[1].children;
+  assert.match(warning.textContent, /delete_model.*kan inte ångras/);
+  // A second click on an answered card does not answer the next question.
+  approve.emit("click");
+  await settled();
+  assert.equal(calls.filter(call => call.url.startsWith("/v1/approvals/")).length, 1);
+  deny.emit("click");
+  await pending;
+  assert.deepEqual(calls.filter(call => call.url.startsWith("/v1/approvals/"))
+    .map(call => JSON.parse(call.options.body)),
+  [{ sessionId: "session", approve: true }, { sessionId: "session", approve: false }]);
+  assert.equal(elements.conversation.children.at(-1).children[1].textContent, "Klart");
+  assert.equal(elements.send.disabled, false);
+});
+
+test("starting a new chat denies the open question", async () => {
+  const id = "cccccccc-cccc-4ccc-8ccc-cccccccccc03";
+  const { elements, calls } = await localChat({
+    "/v1/chat": [question(id, "update_titles")],
+    [`/v1/approvals/${id}`]: [{ reply: "Gammalt svar", error: null }],
+  });
+  const pending = elements["chat-form"].emit("submit");
+  await settled();
+  await elements.start.emit("click");
+  await pending;
+  const answer = calls.find(call => call.url === `/v1/approvals/${id}`);
+  assert.equal(JSON.parse(answer.options.body).approve, false);
+  assert.equal(elements.conversation.children.length, 0);
+  assert.equal(elements.send.disabled, false);
+});
+
+test("an expired confirmation is reported and the chat stays usable", async () => {
+  const id = "cccccccc-cccc-4ccc-8ccc-cccccccccc04";
+  const { elements } = await localChat({
+    "/v1/chat": [question(id, "update_titles")],
+    [`/v1/approvals/${id}`]: [{ error: "Bekräftelsen har gått ut." }],
+  });
+  const pending = elements["chat-form"].emit("submit");
+  await settled();
+  cards(elements)[0].children[3].emit("click");
+  await pending;
+  assert.equal(elements["chat-status"].textContent, "Bekräftelsen har gått ut.");
+  assert.equal(elements.send.disabled, false);
+});
+
+test("an unanswered question is denied at expiry and the final reply is shown", async () => {
+  const id = "cccccccc-cccc-4ccc-8ccc-cccccccccc05";
+  const { elements, calls, timers } = await localChat({
+    "/v1/chat": [question(id, "update_titles")],
+    [`/v1/approvals/${id}`]: [{ reply: "Inget ändrades", error: null,
+      approvals: [{ tool: "update_titles", decision: "timedOut" }] }],
+  });
+  const pending = elements["chat-form"].emit("submit");
+  await settled();
+  assert.equal(timers.size, 1);
+  [...timers.values()][0]();
+  await pending;
+  assert.equal(timers.size, 0);
+  assert.equal(JSON.parse(calls.at(-1).options.body).approve, false);
+  assert.equal(elements.conversation.children.at(-1).children[1].textContent,
+    "update_titles: inget svar i tid");
+});
+
+test("closing the page denies the open question with a request that outlives it", async () => {
+  const id = "cccccccc-cccc-4ccc-8ccc-cccccccccc06";
+  const { elements, calls, windowHandlers } = await localChat({
+    "/v1/chat": [question(id, "update_titles")],
+    [`/v1/approvals/${id}`]: [{ reply: "Nekat", error: null }],
+  });
+  const pending = elements["chat-form"].emit("submit");
+  await settled();
+  windowHandlers.pagehide();
+  await pending;
+  assert.equal(JSON.parse(calls.at(-1).options.body).approve, false);
+  assert.equal(calls.at(-1).options.keepalive, true);
+});
+
+test("a failure after an approval warns that 2c8 may have changed", async () => {
+  const id = "cccccccc-cccc-4ccc-8ccc-cccccccccc07";
+  const { elements } = await localChat({
+    "/v1/chat": [question(id, "delete_model", true)],
+    [`/v1/approvals/${id}`]: [{ error: "Modellen svarade inte" }],
+  });
+  const pending = elements["chat-form"].emit("submit");
+  await settled();
+  cards(elements)[0].children[3].emit("click");
+  await pending;
+  assert.match(elements.conversation.children.at(-1).children[1].textContent,
+    /delete_model.*Kontrollera i 2c8/);
+  assert.equal(elements["chat-status"].textContent, "Modellen svarade inte");
 });

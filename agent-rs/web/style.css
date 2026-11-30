@@ -8,3 +8,6 @@ button { margin-top: .75rem; padding: .6rem 1rem; font: inherit; cursor: pointer
 #conversation p, #history p { white-space: pre-wrap; overflow-wrap: anywhere; padding: .75rem; background: white; border-radius: .4rem; }
 #artifact-content, #artifact-comparison, #source-content { white-space: pre-wrap; overflow-wrap: anywhere; }
 #status { min-height: 1.5rem; }
+.approval { padding: .75rem; background: #fff6e0; border: 1px solid #e0b95b; border-radius: .4rem; }
+.approval pre { max-height: 16rem; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; background: white; padding: .5rem; }
+.approval button { margin-right: .6rem; }

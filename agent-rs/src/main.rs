@@ -1,3 +1,4 @@
+mod approvals;
 mod chat;
 mod compatibility;
 mod config;
@@ -37,6 +38,7 @@ use tower_http::cors::CorsLayer;
 struct AppState {
     config: config::Config,
     project_data: Option<std::path::PathBuf>,
+    approvals: approvals::Suspended<chat::ChatResponse>,
 }
 
 fn auth_ok(header: Option<&str>, token: &str) -> bool {
@@ -342,8 +344,101 @@ async fn chat_handler(
             );
         }
     };
-    let result = chat::handle_chat(&state.config, &parsed, pat, state.project_data.clone()).await;
+    if let (true, Some(session_id)) = (parsed.interactive_approval, parsed.session_id.clone()) {
+        // The turn runs on its own task so it can wait for the user between requests.
+        let owned = state.clone();
+        let pat = pat.map(str::to_owned);
+        let turn = approvals::Turn::start(
+            session_id,
+            approvals::APPROVAL_TIMEOUT,
+            move |approver| async move {
+                let mut parsed = parsed;
+                parsed.approver = Some(approver);
+                chat::handle_chat(
+                    &owned.config,
+                    &parsed,
+                    pat.as_deref(),
+                    owned.project_data.clone(),
+                )
+                .await
+            },
+        );
+        return chat_step_response(state.approvals.advance(turn).await);
+    }
 
+    let result = chat::handle_chat(&state.config, &parsed, pat, state.project_data.clone()).await;
+    chat_response(result, Vec::new())
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ApprovalAnswer {
+    session_id: String,
+    approve: bool,
+}
+
+async fn answer_approval(
+    State(state): State<Arc<AppState>>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let auth = headers.get("authorization").and_then(|v| v.to_str().ok());
+    if !auth_ok(auth, &state.config.agent_token) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "Unauthorized" })),
+        )
+            .into_response();
+    }
+    let (Ok(id), Ok(answer)) = (
+        uuid::Uuid::parse_str(&id),
+        serde_json::from_slice::<ApprovalAnswer>(&body),
+    ) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Invalid request" })),
+        )
+            .into_response();
+    };
+    match state
+        .approvals
+        .answer(id, &answer.session_id, answer.approve)
+    {
+        Some(turn) => chat_step_response(state.approvals.advance(turn).await),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(json!({
+                "error": "Bekräftelsen har gått ut eller är redan besvarad. Kontrollera i 2c8 vad som har ändrats.",
+            })),
+        )
+            .into_response(),
+    }
+}
+
+fn chat_step_response(step: approvals::Step<chat::ChatResponse>) -> Response {
+    match step {
+        approvals::Step::Ask { session_id, call } => Json(json!({
+            "sessionId": session_id,
+            "reply": "",
+            "toolsUsed": [],
+            "error": null,
+            "approval": call,
+        }))
+        .into_response(),
+        approvals::Step::Done {
+            result: Ok(result),
+            decisions,
+        } => chat_response(result, decisions),
+        approvals::Step::Done { result: Err(_), .. } => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": "Chat execution failed" })),
+        )
+            .into_response(),
+    }
+}
+
+fn chat_response(result: chat::ChatResponse, decisions: Vec<approvals::Record>) -> Response {
     if let Some(err) = &result.error
         && let Some(msg) = err.strip_prefix("__VALIDATION__:")
     {
@@ -401,6 +496,10 @@ async fn chat_handler(
         .and_then(copilot::grounded_failure_code)
     {
         body["errorCode"] = json!(code);
+    }
+    // Also reported with errors: an approved call may already have changed 2c8.
+    if !decisions.is_empty() {
+        body["approvals"] = json!(decisions);
     }
 
     if result.error.is_some() {
@@ -1406,6 +1505,7 @@ fn router_with_project_data(
     let state = Arc::new(AppState {
         config,
         project_data,
+        approvals: Default::default(),
     });
     Router::new()
         .route("/ui/", get(web::index))
@@ -1417,6 +1517,7 @@ fn router_with_project_data(
         .route("/v1/modelm8/api-key", post(start_modelm8_with_key))
         .route("/v1/providers", get(providers_handler))
         .route("/v1/chat", post(chat_handler))
+        .route("/v1/approvals/{id}", post(answer_approval))
         .route("/v1/sessions", post(create_provider_session))
         .route("/v1/process-model/review", post(review_process))
         .route("/v1/copilot/sessions", post(create_copilot_session))

@@ -3264,3 +3264,76 @@ test("late project verification never sends history or revision requests in a ch
     assert.equal(elements["artifact-content"].textContent, "");
   }
 });
+
+async function approvalChat(approvalResponses) {
+  const calls = [];
+  const id = "dddddddd-dddd-4ddd-8ddd-dddddddddd01";
+  let session = null;
+  const { elements } = setup(async (url, options) => {
+    calls.push({ url, options });
+    if (url === "/v1/chat") {
+      session = JSON.parse(options.body).sessionId;
+      return jsonResponse({ sessionId: session, reply: "", error: null,
+        approval: { id, tool: "delete_model", arguments: { modelId: "<m>" }, destructive: true, expiresInSeconds: 600 } });
+    }
+    if (url === `/v1/approvals/${id}`) return approvalResponses(session);
+    throw new Error("unexpected request");
+  });
+  elements.message.value = "ta bort";
+  const pending = elements["chat-form"].emit("submit");
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+  const card = elements.conversation.children.find(item => item.className === "approval");
+  return { elements, calls, card, pending, id, session: () => session };
+}
+
+test("the advanced view asks before a change and sends the answer", async () => {
+  for (const [button, approve] of [[2, true], [3, false]]) {
+    const chat = await approvalChat(session => jsonResponse({ sessionId: session, reply: "Färdigt" }));
+    const [summary, details] = chat.card.children;
+    assert.match(summary.textContent, /delete_model.*kan inte ångras/);
+    assert.equal(details.textContent, JSON.stringify({ modelId: "<m>" }, null, 2));
+    assert.equal(chat.calls.length, 1);
+    assert.equal(JSON.parse(chat.calls[0].options.body).interactiveApproval, true);
+    assert.equal(chat.elements.status.textContent, "Väntar på din bekräftelse.");
+    chat.card.children[button].emit("click");
+    await chat.pending;
+    assert.deepEqual(JSON.parse(chat.calls[1].options.body), { sessionId: chat.session(), approve });
+    assert.match(chat.elements.conversation.children.at(-1).textContent, /Färdigt/);
+    assert.equal(chat.elements.send.disabled, false);
+  }
+});
+
+test("the advanced view denies the open question when the session is left", async () => {
+  const chat = await approvalChat(session => jsonResponse({ sessionId: session, reply: "Gammalt" }));
+  // Leaving the page clears the token before the denial is sent.
+  chat.elements.token.value = "";
+  chat.elements["new-session"].emit("click");
+  await chat.pending;
+  assert.equal(JSON.parse(chat.calls[1].options.body).approve, false);
+  assert.equal(chat.calls[1].options.signal, undefined);
+  assert.equal(chat.calls[1].options.keepalive, true);
+  assert.equal(chat.calls[1].options.headers.Authorization, "Bearer secret");
+  assert.equal(chat.elements.conversation.children.some(item => /Gammalt/.test(item.textContent)), false);
+});
+
+test("the advanced view reports an expired confirmation", async () => {
+  const chat = await approvalChat(() => ({ ok: false, status: 404 }));
+  chat.card.children[2].emit("click");
+  await chat.pending;
+  assert.match(chat.elements.status.textContent, /gått ut/);
+  assert.equal(chat.elements.send.disabled, false);
+});
+
+test("the advanced view lists decisions and warns when a turn fails after approval", async () => {
+  const done = await approvalChat(session => jsonResponse({ sessionId: session, reply: "Färdigt",
+    approvals: [{ tool: "delete_model", decision: "approved" }] }));
+  done.card.children[2].emit("click");
+  await done.pending;
+  assert.match(done.elements.conversation.children.at(-1).textContent, /delete_model: godkänt/);
+  const failed = await approvalChat(() => ({ ok: false, status: 503 }));
+  failed.card.children[2].emit("click");
+  await failed.pending;
+  assert.match(failed.elements.conversation.children.at(-1).textContent,
+    /Kontrollera i 2c8.*delete_model/);
+});

@@ -2,6 +2,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
+use crate::approvals::{Approver, Decision};
 use crate::config::Config;
 use crate::mcp::{McpTextResult, call_discovered_modelm8_tool, call_modelm8_tool};
 use crate::provider::{self, LlmProvider, Message, ProviderError, ProviderErrorKind};
@@ -49,6 +50,12 @@ pub struct ChatRequest {
     pub context: ChatContext,
     #[serde(default)]
     pub project_source: Option<ProjectSourceSelection>,
+    /// The client can show a confirmation and answer it.
+    #[serde(default)]
+    pub interactive_approval: bool,
+    /// Set by the HTTP layer for such a client; never part of the request body.
+    #[serde(skip)]
+    pub approver: Option<Approver>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -81,6 +88,11 @@ impl ChatRequest {
         if self.session_id.as_ref().is_some_and(String::is_empty) {
             return Err(ValidationError::Message(
                 "sessionId: String must contain at least 1 character(s)".into(),
+            ));
+        }
+        if self.interactive_approval && self.session_id.is_none() {
+            return Err(ValidationError::Message(
+                "interactiveApproval requires sessionId".into(),
             ));
         }
         if self.message.is_empty() {
@@ -396,13 +408,68 @@ async fn run_tool(
     }
 }
 
+/// A task with several changes needs a round per step. Each approval adds one,
+/// so the limit does not cut a turn off after it has changed 2c8.
+fn extra_rounds(request: &ChatRequest) -> usize {
+    const MAX_EXTRA_ROUNDS: usize = 32;
+    request
+        .approver
+        .as_ref()
+        .map_or(0, |approver| approver.approved().min(MAX_EXTRA_ROUNDS))
+}
+
+/// Returns `None` when the call may run, otherwise the result to give the model.
+async fn confirm_tool_call(
+    name: &str,
+    args: &Map<String, Value>,
+    request: &ChatRequest,
+    session_id: &str,
+) -> Option<String> {
+    if tools::is_read_only_tool(name) {
+        return None;
+    }
+    let refusal = match &request.approver {
+        None => {
+            "Anropet kräver användarens bekräftelse, vilket den här klienten inte stöder. \
+             Hänvisa användaren till JAIne:s webbvy."
+        }
+        Some(approver) => {
+            let (approval, decision) = approver.ask(name, Value::Object(args.clone())).await;
+            // Arguments are left out: they can hold model content.
+            tracing::info!(
+                %approval,
+                session = session_id,
+                repository = %request.context.repository_id,
+                tool = name,
+                ?decision,
+                "tool call confirmation"
+            );
+            match decision {
+                Decision::Approved => return None,
+                Decision::Denied => "Användaren nekade anropet.",
+                Decision::TimedOut => "Användaren svarade inte på bekräftelsen i tid.",
+                Decision::Unavailable => "Bekräftelsen kunde inte visas för användaren.",
+            }
+        }
+    };
+    Some(
+        json!({
+            "error": format!("{refusal} Inget har ändrats. Försök inte igen utan att användaren ber om det."),
+            "tool": name,
+        })
+        .to_string(),
+    )
+}
+
 async fn run_experimental_tool(
     config: &Config,
     name: &str,
     mut args: Map<String, Value>,
-    repository: &str,
     schemas: &Value,
+    request: &ChatRequest,
+    session_id: &str,
 ) -> Result<String, String> {
+    let repository = request.context.repository_id.as_str();
     let schema = schemas
         .as_array()
         .and_then(|tools| tools.iter().find(|tool| tool["function"]["name"] == name))
@@ -418,6 +485,9 @@ async fn run_experimental_tool(
             }
         }
         args.insert("repositoryId".into(), json!(repository));
+    }
+    if let Some(refused) = confirm_tool_call(name, &args, request, session_id).await {
+        return Ok(refused);
     }
     match call_discovered_modelm8_tool(config, name, Value::Object(args)).await {
         Ok(result) => tool_text(&result),
@@ -623,7 +693,9 @@ pub(crate) async fn handle_agent_tool_loop<P: LlmProvider>(
             "\nTestläge: verktygen kan ändra eller radera. Före ändringar, kontrollera \
              get_write_scope och använd lock_write_repository för testrepot om lås krävs. \
              Följ modelM8:s lås- och behörighetspolicy. Vid spärr, stanna och fråga användaren. \
-             Kontrollera verktygsresultatet innan du påstår att något har ändrats.",
+             Kontrollera verktygsresultatet innan du påstår att något har ändrats. \
+             Användaren bekräftar varje anrop som kan ändra något. Gör inte om ett nekat \
+             anrop utan att användaren ber om det.",
         );
     }
     let mut messages = vec![Message::new("system", system)];
@@ -642,7 +714,9 @@ pub(crate) async fn handle_agent_tool_loop<P: LlmProvider>(
     messages.push(Message::new("user", current_message));
     let mut tools_used = Vec::new();
 
-    for _ in 0..config.max_tool_rounds {
+    let mut round = 0;
+    while round < config.max_tool_rounds + extra_rounds(req) {
+        round += 1;
         if experimental {
             let input = serde_json::to_value((&messages, &tool_schemas)).map_err(|_| {
                 GroundedError::Planner(
@@ -706,14 +780,7 @@ pub(crate) async fn handle_agent_tool_loop<P: LlmProvider>(
             let name = &call.function.name;
             tools_used.push(name.clone());
             let result = if experimental {
-                run_experimental_tool(
-                    config,
-                    name,
-                    args,
-                    &req.context.repository_id,
-                    &tool_schemas,
-                )
-                .await
+                run_experimental_tool(config, name, args, &tool_schemas, req, session_id).await
             } else {
                 run_tool(config, name, args, &req.context.repository_id).await
             }
@@ -1242,6 +1309,33 @@ pub async fn handle_chat(
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn a_client_without_confirmation_support_cannot_change_anything() {
+        let request: ChatRequest = serde_json::from_value(json!({
+            "message": "Ta bort modellen",
+            "context": {"repositoryId": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"}
+        }))
+        .unwrap();
+        let reading = confirm_tool_call("find_models", &Map::new(), &request, "session").await;
+        assert_eq!(reading, None);
+        for name in ["delete_model", "lock_write_repository", "execute_relation"] {
+            let refused = confirm_tool_call(name, &Map::new(), &request, "session")
+                .await
+                .expect("the call must be refused");
+            assert!(refused.contains("Inget har ändrats"), "{refused}");
+        }
+    }
+
+    #[test]
+    fn the_request_body_cannot_supply_an_approver() {
+        let request: ChatRequest = serde_json::from_value(json!({
+            "message": "Hej", "approver": {},
+            "context": {"repositoryId": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"}
+        }))
+        .unwrap();
+        assert!(request.approver.is_none() && !request.interactive_approval);
+    }
+
     #[test]
     fn test_tool_flow_rejects_sensitive_values_even_when_nested_or_escaped() {
         let config = Config {
@@ -1326,6 +1420,8 @@ mod tests {
                 model_title: None,
                 language_id: None,
             },
+            interactive_approval: false,
+            approver: None,
         };
         assert!(req.validate().is_err());
     }
@@ -1344,6 +1440,8 @@ mod tests {
                 model_title: None,
                 language_id: None,
             },
+            interactive_approval: false,
+            approver: None,
         };
         assert!(req.validate().is_err());
     }
@@ -1362,6 +1460,8 @@ mod tests {
                 model_title: None,
                 language_id: None,
             },
+            interactive_approval: false,
+            approver: None,
         };
         assert!(req.validate().is_err());
         req.session_id = None;
@@ -1430,6 +1530,8 @@ mod tests {
                 model_title: None,
                 language_id: None,
             },
+            interactive_approval: false,
+            approver: None,
         };
         assert!(req.validate().is_ok());
         req.project_source.as_mut().unwrap().source_id =

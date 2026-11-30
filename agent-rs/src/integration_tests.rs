@@ -976,6 +976,55 @@ fn test_config(url: &str, mcp_timeout_ms: u64, use_llm: bool, max_tool_rounds: u
 }
 
 #[tokio::test]
+async fn approval_requests_require_a_token_an_open_question_and_a_session() {
+    let agent = serve(crate::router(test_config(
+        "http://127.0.0.1:1",
+        100,
+        false,
+        1,
+    )))
+    .await;
+    let client = reqwest::Client::new();
+    let approval = format!("{}/v1/approvals/{}", agent.url, uuid::Uuid::new_v4());
+    let answer = json!({"sessionId": "session", "approve": true});
+    let unauthorized = client.post(&approval).json(&answer).send().await.unwrap();
+    assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+    let unknown = client
+        .post(&approval)
+        .bearer_auth("test-token")
+        .json(&answer)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
+    for body in [
+        json!({"sessionId": "session"}),
+        json!({"sessionId": "session", "approve": "yes"}),
+        json!({"sessionId": "session", "approve": true, "arguments": {}}),
+    ] {
+        let invalid = client
+            .post(&approval)
+            .bearer_auth("test-token")
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(invalid.status(), StatusCode::BAD_REQUEST, "{body}");
+    }
+    let without_session = client
+        .post(format!("{}/v1/chat", agent.url))
+        .bearer_auth("test-token")
+        .json(&json!({
+            "message": "Hej", "interactiveApproval": true,
+            "context": {"repositoryId": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"}
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(without_session.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
 async fn rejected_provider_chat_creates_no_session_record() {
     let config = test_config("http://127.0.0.1:1", 100, true, 1);
     let session = uuid::Uuid::new_v4().to_string();
@@ -5195,6 +5244,7 @@ async fn cancelled_explicit_process_review_releases_session_lease() {
     let agent_state = Arc::new(crate::AppState {
         config,
         project_data: None,
+        approvals: Default::default(),
     });
     let session = uuid::Uuid::new_v4().to_string();
     drop(crate::sessions::bind_chat(&session, REPO_ID).unwrap());

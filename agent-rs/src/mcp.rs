@@ -1551,6 +1551,7 @@ done
         let health = crate::health(axum::extract::State(Arc::new(crate::AppState {
             config: config.clone(),
             project_data: None,
+            approvals: Default::default(),
         })))
         .await
         .0;

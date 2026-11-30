@@ -48,8 +48,10 @@ Välj provider och logga in om den kräver det. Ange 2c8-backendens adress
 och API-nyckel, välj ett repo och en tillgänglig modell i listorna och
 starta chatten. Ingen repo-UUID eller agenttoken
 behöver matas in. Ändringar och radering är avstängda från start. De kan
-aktiveras i vyn före anslutning till 2c8 och utförs då utan bekräftelse per
-verktygsanrop; använd en testmiljö.
+aktiveras i vyn före anslutning till 2c8. Varje anrop som kan ändra något visas
+då i chatten med sina argument och utförs först när du väljer **Godkänn**. Utan
+svar inom tio minuter nekas det. Använd ändå en testmiljö: ett godkänt anrop kan
+inte ångras i JAIne, och vissa verktyg gör flera ändringar i ett anrop.
 Den valda modellens tillgängliga metadata från Copilot SDK visas under
 modellvalet, inklusive eventuell faktureringsinformation.
 
@@ -95,7 +97,8 @@ CI testar det uppackade paketets inbyggda webbfiler, lås och manifest, modelM8-
 mot syntetisk lokal backend och Copilot-konfiguration med hashverifierad CLI utan token.
 På macOS startas även `web`-läget för att kontrollera testvyns filer och Copilot-katalog.
 Ett separat prov skriver genom den medföljande modelM8 mot en syntetisk backend:
-skrivning kräver ikryssad ruta och stoppas av operatörens spärrlista.
+skrivning kräver ikryssad ruta och användarens bekräftelse, och stoppas av
+operatörens spärrlista.
 Det verifierar inte Copilot-inloggning, modellåtkomst eller det paketerade
 Copilot-2c8-flödet. Ett separat isolerat CLI-prov använder enbart syntetisk
 modell och syntetisk modelM8; se `tests/copilot-byok-inherited.md` i källträdet.
@@ -142,7 +145,8 @@ i den avancerade vyn ger inte tillgång till skrivande verktyg.
 
 **Skrivning och radering finns bara i `jaine-agent web`.** Där upptäcker JAIne hela
 modelM8-katalogen. Skrivrutan är avstängd från start; när den är ikryssad vid
-anslutningen utförs ändringar och radering direkt, utan bekräftelse per anrop.
+anslutningen kan ändringar och radering utföras, men först när du godkänt det
+enskilda anropet.
 Operatörens `TWO_C8_WRITE_REQUIRE_LOCK`, upplåsningsinställningar och spärrlistor
 (`TWO_C8_WRITE_DENY_REPOSITORY_IDS` och `_NAMES`) gäller även där. Använd endast ett
 isolerat testrepo. Syntetisk verifiering bevisar inte säker användning av riktiga

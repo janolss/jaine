@@ -120,6 +120,7 @@
   let importController = null;
   let reviewController = null;
   let reviewSelection = 0;
+  let openDecision = null;
 
   function legacyTextOnly() {
     return copilot && copilotProvider === "copilot-chat-only";
@@ -197,6 +198,8 @@
   function reset() {
     suspendArtifactDraft();
     generation += 1;
+    // Leaving a session denies the change it was asking about.
+    if (openDecision) openDecision(false);
     if (pending) pending.abort();
     pending = null;
     reviewController = null;
@@ -255,6 +258,55 @@
     const item = document.createElement("p");
     item.textContent = `${label}: ${content}`;
     conversation.appendChild(item);
+  }
+
+  function decisionSummary(approvals) {
+    const outcomes = { approved: "godkänt", denied: "nekat", timedOut: "inget svar i tid",
+      unavailable: "kunde inte visas" };
+    if (!Array.isArray(approvals) || approvals.length > 200 || approvals.some(item =>
+      !item || typeof item.tool !== "string" || !/^[a-zA-Z0-9_.-]{1,128}$/.test(item.tool) ||
+      !Object.hasOwn(outcomes, item.decision))) return "Bekräftelserna kunde inte visas.";
+    return approvals.map(item => `${item.tool}: ${outcomes[item.decision]}`).join(", ");
+  }
+
+  function validApproval(approval) {
+    return Boolean(approval) && typeof approval.id === "string" && uuid.test(approval.id) &&
+      typeof approval.tool === "string" && /^[a-zA-Z0-9_.-]{1,128}$/.test(approval.tool) &&
+      typeof approval.arguments === "object" && typeof approval.destructive === "boolean" &&
+      Number.isFinite(approval.expiresInSeconds);
+  }
+
+  function askApproval(approval) {
+    return new Promise(resolve => {
+      const card = document.createElement("div");
+      card.className = "approval";
+      const summary = document.createElement("p");
+      summary.textContent = `Bekräfta ändring i 2c8: JAIne vill köra ${approval.tool}.` +
+        (approval.destructive ? " Anropet tar bort eller låser upp något och kan inte ångras här." : "") +
+        ` Utan svar inom ${Math.round(approval.expiresInSeconds / 60)} minuter nekas det.`;
+      const details = document.createElement("pre");
+      details.textContent = JSON.stringify(approval.arguments, null, 2);
+      const approve = document.createElement("button");
+      const deny = document.createElement("button");
+      approve.type = deny.type = "button";
+      approve.textContent = "Godkänn";
+      deny.textContent = "Neka";
+      const decide = approved => {
+        if (openDecision !== decide) return;
+        openDecision = null;
+        clearTimeout(expiry);
+        approve.disabled = deny.disabled = true;
+        summary.textContent += approved ? " Godkänt." : " Nekat.";
+        resolve(approved);
+      };
+      openDecision = decide;
+      // An unanswered question is denied here too, which also fetches the final reply.
+      const expiry = setTimeout(() => decide(false), approval.expiresInSeconds * 1000);
+      approve.addEventListener("click", () => decide(true));
+      deny.addEventListener("click", () => decide(false));
+      for (const element of [summary, details, approve, deny]) card.appendChild(element);
+      conversation.appendChild(card);
+    });
   }
 
   function clearHistory() {
@@ -1954,15 +2006,49 @@
     message.value = "";
     addTurn("Du", text);
     status.textContent = "Väntar på agenten …";
+    // Kept for the whole turn: leaving the page clears the field before the denial is sent.
+    const authorization = { "Authorization": `Bearer ${token.value}` };
+    const approved = [];
+    let completed = false;
     try {
-      const response = await api("/v1/chat", {
+      let response = await api("/v1/chat", {
         method: "POST",
         headers: copilotPatSession ? { "X-JAIne-Copilot-PAT": sessionPat } : {},
         body: JSON.stringify({ sessionId: currentSession, message: text, context: { repositoryId: repository.value },
           ...(useSource ? { projectSource: { projectId: sourceProject, sourceId: selectedSource } } : {}),
-          ...(copilotProvider ? { expectedProvider: copilotProvider } : {}) }),
+          ...(copilotProvider ? { expectedProvider: copilotProvider } : {}),
+          ...(legacyTextOnly() ? {} : { interactiveApproval: true }) }),
         signal: controller.signal,
       });
+      let answered = null;
+      // A change to 2c8 pauses the turn until the user has answered.
+      while (response.ok) {
+        answered = await readJson(response);
+        if (answered.approval === undefined) break;
+        const { approval } = answered;
+        if (answered.sessionId !== currentSession || !validApproval(approval)) throw new Error("invalid approval");
+        let approve = false;
+        if (current === generation) {
+          status.textContent = "Väntar på din bekräftelse.";
+          approve = await askApproval(approval);
+        }
+        const stale = current !== generation;
+        if (!stale) status.textContent = "Väntar på agenten …";
+        if (approve && !stale) approved.push(approval.tool);
+        // A denial is delivered even after leaving the session, so the turn can finish.
+        response = await api(`/v1/approvals/${encodeURIComponent(approval.id)}`, {
+          method: "POST",
+          headers: authorization,
+          body: JSON.stringify({ sessionId: currentSession, approve: approve && !stale }),
+          // A denial must still arrive when the page is closing.
+          keepalive: !approve || stale,
+          ...(stale ? {} : { signal: controller.signal }),
+        });
+        if (response.status === 404 && current === generation) {
+          status.textContent = "Bekräftelsen har gått ut eller är redan besvarad. Kontrollera i 2c8 vad som har ändrats.";
+          return;
+        }
+      }
       if (current !== generation || (useSource && (sourceSelectionAtStart !== sourceSelection ||
           sourceProject !== projectBinding || selectedSource !== sources.value))) return;
       if (response.status === 401) {
@@ -2006,7 +2092,7 @@
         return;
       }
       if (!response.ok) throw new Error("request failed");
-      const result = await readJson(response);
+      const result = answered;
       if (result.sessionId !== currentSession || typeof result.reply !== "string" || result.error) {
         throw new Error("invalid response");
       }
@@ -2023,6 +2109,8 @@
           addTurn("Agenten rapporterar verktyg", names.join(", "));
         }
       }
+      if (result.approvals !== undefined) addTurn("Bekräftelser", decisionSummary(result.approvals));
+      completed = true;
       sessionReady = true;
       status.textContent = "";
     } catch {
@@ -2031,6 +2119,9 @@
         status.textContent = "Svar kunde inte läsas. Utfallet kan vara okänt; en redan skickad begäran kan ha slutförts.";
       }
     } finally {
+      if (current === generation && !completed && approved.length) {
+        addTurn("Kontrollera i 2c8", `Svaret misslyckades, men godkända anrop kan redan ha utförts: ${approved.join(", ")}.`);
+      }
       if (current === generation) {
         pending = null;
         controls();
