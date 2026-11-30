@@ -708,6 +708,29 @@ impl GroundedPlanner {
                 .is_some_and(|key| key.contains_in(text))
     }
 
+    /// Shows what the model answered when debug logging is on, unless a protected
+    /// value is in it. The text is untrusted, so it is logged escaped on one line.
+    fn log_reply(&self, attempt: usize, reply: &str) {
+        // The raw text is checked too, in case decoding takes a value apart.
+        if self.contains_secret(reply)
+            || unescaped(reply).is_none_or(|decoded| self.contains_secret(&decoded))
+        {
+            tracing::debug!(
+                attempt,
+                "Withheld a Copilot reply that may hold a protected value"
+            );
+            return;
+        }
+        let shown = logged_part(reply);
+        tracing::debug!(
+            attempt,
+            bytes = reply.len(),
+            truncated = shown.len() < reply.len(),
+            reply = ?shown,
+            "Copilot planner reply"
+        );
+    }
+
     fn contains_secret_value(&self, value: &serde_json::Value) -> bool {
         match value {
             serde_json::Value::String(text) => self.contains_secret(text),
@@ -778,7 +801,7 @@ impl crate::provider::LlmProvider for GroundedPlanner {
         if self.contains_secret(&reply) {
             return Err(PlannerError::Safety);
         }
-        log_reply(1, &reply);
+        self.log_reply(1, &reply);
         if reply.len() > 16 * 1024 {
             return Err(PlannerError::InvalidPlan);
         }
@@ -878,20 +901,51 @@ impl ReplyDefect {
 /// Most of an unusable reply that is worth reading in a terminal.
 const LOGGED_REPLY_BYTES: usize = 64 * 1024;
 
-/// Shows what the model answered when debug logging is on. The text is untrusted,
-/// so it is logged escaped on one line. Callers check it for protected values first.
-fn log_reply(attempt: usize, reply: &str) {
+/// The part of a reply that goes into the log.
+fn logged_part(reply: &str) -> &str {
     let mut end = reply.len().min(LOGGED_REPLY_BYTES);
     while !reply.is_char_boundary(end) {
         end -= 1;
     }
-    tracing::debug!(
-        attempt,
-        bytes = reply.len(),
-        truncated = end < reply.len(),
-        reply = ?&reply[..end],
-        "Copilot planner reply"
-    );
+    &reply[..end]
+}
+
+/// Decodes the JSON escapes that can spell out a protected value, anywhere in the
+/// text, also when it is quoted several times. Other escapes are left as written.
+/// `None` means that the text is quoted too deeply to check.
+fn unescaped(text: &str) -> Option<String> {
+    let mut text = text.to_owned();
+    // Bounded: crafted text can need a pass for every few characters.
+    for _ in 0..8 {
+        let mut decoded = String::with_capacity(text.len());
+        let mut rest = text.as_str();
+        while let Some(at) = rest.find('\\') {
+            decoded.push_str(&rest[..at]);
+            rest = &rest[at + 1..];
+            let code = rest
+                .strip_prefix('u')
+                .and_then(|hex| hex.get(..4))
+                .filter(|hex| hex.bytes().all(|byte| byte.is_ascii_hexdigit()))
+                .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+                .and_then(char::from_u32);
+            if let Some(code) = code {
+                decoded.push(code);
+                rest = &rest[5..];
+            } else if let Some(next @ ('\\' | '"' | '/')) = rest.chars().next() {
+                decoded.push(next);
+                rest = &rest[1..];
+            } else {
+                decoded.push('\\');
+            }
+        }
+        decoded.push_str(rest);
+        // Every decoded escape shortens the text.
+        if decoded.len() == text.len() {
+            return Some(decoded);
+        }
+        text = decoded;
+    }
+    None
 }
 
 /// Removes a Markdown code fence around the whole reply. Text outside the fence is
@@ -1011,8 +1065,7 @@ impl crate::provider::LlmProvider for ToolLoopPlanner {
             {
                 return Err(PlannerError::Safety);
             }
-            // Only after both secret checks.
-            log_reply(attempt, &reply);
+            self.0.log_reply(attempt, &reply);
             match parsed.and_then(|value| tool_loop_message(value, tools)) {
                 Ok(message) => return Ok(message),
                 Err(defect) => {

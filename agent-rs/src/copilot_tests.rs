@@ -2061,17 +2061,45 @@ async fn copilot_replies_are_logged_only_at_debug_level_and_never_with_secrets()
             .await
             .unwrap_err();
     }
+    // Escapes that the checks of the decoded reply never see must not reach the log.
+    planner
+        .send(
+            &[Message::new("user", "synthetic duplicate secret")],
+            &tool_catalog(),
+        )
+        .await
+        .unwrap();
+    planner
+        .send(
+            &[Message::new("user", "synthetic escaped prose")],
+            &tool_catalog(),
+        )
+        .await
+        .unwrap_err();
+    GroundedPlanner::new(copilot.clone(), &config)
+        .unwrap()
+        .send(
+            &[
+                Message::new("system", "synthetic"),
+                Message::new("user", "synthetic escaped secret"),
+            ],
+            &serde_json::json!([]),
+        )
+        .await
+        .unwrap_err();
     let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
     assert!(log.contains("Copilot reply could not be used"));
     assert!(!log.contains("synthetic-token") && !log.contains("u0074"));
     assert!(!log.contains('\x1b'));
     let replies = log.matches("Copilot planner reply").count();
+    let withheld = log.matches("Withheld a Copilot reply").count();
     if level == "debug" {
-        // Both attempts at the unusable reply, and neither reply holding a secret.
-        assert_eq!(replies, 2);
+        // Both attempts at the unusable reply are shown. The duplicate key, both
+        // attempts at the escaped prose and the grounded plan are withheld.
+        assert_eq!((replies, withheld), (2, 4));
         assert!(log.contains(r#"reply="synthetic\u{1b}[31m\nprose""#));
     } else {
-        assert_eq!(replies, 0);
+        assert_eq!((replies, withheld), (0, 0));
         assert!(!log.contains("prose"));
     }
     std::fs::remove_dir_all(copilot.state).unwrap();
@@ -2079,6 +2107,29 @@ async fn copilot_replies_are_logged_only_at_debug_level_and_never_with_secrets()
 
 #[test]
 fn long_logged_replies_are_cut_between_characters() {
-    // Must not panic when the limit falls inside a character.
-    log_reply(1, &format!("a{}", "ö".repeat(LOGGED_REPLY_BYTES)));
+    // The limit falls inside a two-byte character.
+    let reply = format!("a{}", "ö".repeat(LOGGED_REPLY_BYTES));
+    assert_eq!(logged_part(&reply).len(), LOGGED_REPLY_BYTES - 1);
+    assert_eq!(logged_part("kort"), "kort");
+}
+
+#[test]
+fn escapes_are_decoded_wherever_they_could_spell_a_protected_value() {
+    for text in [
+        r"synthetic-\u0074oken",
+        r#"prose {"a":"{\"b\":\"synthetic-\\u0074oken\"}"}"#,
+    ] {
+        assert!(
+            unescaped(text).unwrap().contains("synthetic-token"),
+            "{text}"
+        );
+    }
+    // Too deeply quoted to check, so such a reply is withheld.
+    assert_eq!(unescaped(&format!(r"\u005c{}", "u005c".repeat(1000))), None);
+    for (text, decoded) in [
+        (r"a\/b \n \u00 \u+061 \", r"a/b \n \u00 \u+061 \"),
+        (r"\u00ö \ud800", r"\u00ö \ud800"),
+    ] {
+        assert_eq!(unescaped(text).as_deref(), Some(decoded));
+    }
 }

@@ -868,8 +868,8 @@ Vid start visas lyssningsadress, modelM8 och Ollama-konfiguration. Loggnivån ä
 För att felsöka Copilot, till exempel `planner_invalid`, loggar
 `RUST_LOG=info,jaine_agent::copilot=debug` varje svar från Copilot i de
 experimentella 2c8-lägena. Svaret skrivs på en rad med styrtecken kodade och
-kortas efter 64 KiB. Ett svar där någon av agentens kända nycklar hittas loggas
-inte. Svaret kan i övrigt innehålla modellinnehåll, projektkällor och annan
+kortas efter 64 KiB. Ett svar där någon av agentens kända nycklar hittas, även
+skriven med JSON-escapes, loggas inte. Svaret kan i övrigt innehålla modellinnehåll, projektkällor och annan
 känslig text: slå på loggningen bara vid felsökning och granska utdraget innan du
 delar det. Håll nivån riktad mot `jaine_agent::copilot`; ett generellt
 `RUST_LOG=debug` tar även med andra biblioteks loggar.
