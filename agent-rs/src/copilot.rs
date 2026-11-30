@@ -1,10 +1,16 @@
-use std::{path::PathBuf, process::Stdio, sync::Mutex, time::Duration};
+use std::{
+    path::PathBuf,
+    process::Stdio,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use copilot_sdk::rpc::{
     HistoryImportAssistantMessage, HistoryImportConversationEvent,
     HistoryImportConversationEventAssistantMessage, HistoryImportConversationEventUserMessage,
     HistoryImportUserMessage, Model, ModelPolicyState, SessionHistoryImportConversationParams,
 };
+use copilot_sdk::session::Session;
 use copilot_sdk::subscription::RecvErrorKind;
 use copilot_sdk::{Client, ClientMode, CreateSessionOptions, MessageOptions};
 use tokio::process::Command;
@@ -24,6 +30,8 @@ pub struct Config {
     reasoning_effort: Option<String>,
     /// The chat session whose requests may share one runtime process.
     owner: Option<String>,
+    /// Where runtimes wait between requests; without it each request gets its own.
+    pool: Option<Arc<Pool>>,
     token: Option<String>,
     interactive_home: Option<PathBuf>,
     timeout: Duration,
@@ -137,6 +145,7 @@ pub fn config_from_env() -> Result<Option<Config>, ConfigError> {
         model,
         reasoning_effort: None,
         owner: None,
+        pool: None,
         token,
         interactive_home: None,
         timeout: Duration::from_millis(millis),
@@ -299,6 +308,7 @@ impl Config {
             model: "gpt-4.1".into(),
             reasoning_effort: None,
             owner: None,
+            pool: Some(Arc::default()),
             token: None,
             interactive_home: Some(home),
             timeout: Duration::from_secs(120),
@@ -323,6 +333,8 @@ impl Config {
         if verify_runtime && !verified_cli(&self.cli) {
             return Err("Copilot CLI är inte tillgänglig".into());
         }
+        // No runtime started before or during a login may serve a later request.
+        self.stop_runtimes().await;
         let status = tokio::time::timeout(
             Duration::from_secs(300),
             Command::new(&self.cli)
@@ -344,7 +356,30 @@ impl Config {
         if !status.success() {
             return Err("GitHub-inloggningen misslyckades eller avbröts".into());
         }
+        self.stop_runtimes().await;
         self.browser_info(false).await.map(|_| ())
+    }
+
+    /// Stops the runtime kept for a chat session that has ended.
+    pub(crate) async fn end_session(&self, session_id: &str) {
+        if let Some(pool) = &self.pool {
+            close_all(pool.remove(|entry| entry.key.owner == session_id)).await;
+        }
+    }
+
+    /// Stops every kept runtime. Runtimes in use now are not kept afterwards.
+    pub(crate) async fn stop_runtimes(&self) {
+        if let Some(pool) = &self.pool {
+            close_all(pool.invalidate()).await;
+        }
+    }
+
+    /// Stops every kept runtime for good, as the agent shuts down.
+    pub(crate) async fn shut_down(&self) {
+        if let Some(pool) = &self.pool {
+            pool.state().shut_down = true;
+        }
+        self.stop_runtimes().await;
     }
 
     pub(crate) async fn browser_models(&self) -> Result<Vec<AvailableModel>, String> {
@@ -1231,8 +1266,13 @@ impl RuntimeGroup {
             }
             observer.record_group_signal();
         }
+        // macOS answers EPERM when only exited, unreaped processes remain.
         if unsafe { libc::kill(-pid, libc::SIGKILL) } == 0
-            || std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+            || matches!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(code) if code == libc::ESRCH
+                    || (cfg!(target_os = "macos") && code == libc::EPERM)
+            )
         {
             Ok(())
         } else {
@@ -1269,10 +1309,8 @@ struct Runtime {
 }
 
 impl Runtime {
-    fn is_running(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(None))
-    }
-
+    /// Stops the process group, waits for the process and removes its directory.
+    /// The group is signalled before the process is reaped, never after.
     async fn close(mut self) -> Result<(), String> {
         #[cfg(unix)]
         let group_result = self.group.terminate();
@@ -1289,6 +1327,8 @@ impl Runtime {
 const IDLE_LIMIT: Duration = Duration::from_secs(5 * 60);
 /// The most unused runtimes kept at once.
 const MAX_IDLE: usize = 4;
+/// How long closing a runtime session may take before the runtime is given up.
+const CLOSE_LIMIT: Duration = Duration::from_secs(5);
 
 /// What a runtime was started with. Only an exact match may use it again.
 #[derive(Clone, PartialEq, Eq)]
@@ -1323,58 +1363,104 @@ struct Idle {
     runtime: Runtime,
 }
 
-/// Runtimes waiting for their session's next request, oldest first. A runtime in
-/// use is not here, so a failed or cancelled request drops it.
-static IDLE: Mutex<Vec<Idle>> = Mutex::new(Vec::new());
+/// Runtimes waiting for their session's next request. A runtime in use is not
+/// here, so a failed or cancelled request drops it.
+#[derive(Default)]
+struct Pool(Mutex<PoolState>);
 
-fn idle_runtimes() -> std::sync::MutexGuard<'static, Vec<Idle>> {
-    IDLE.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+#[derive(Default)]
+struct PoolState {
+    /// Oldest first.
+    idle: Vec<Idle>,
+    /// Raised when kept runtimes become unusable, such as at a new login.
+    generation: u64,
+    shut_down: bool,
 }
 
-/// Removes the matching idle runtimes. The caller drops them outside the lock.
-fn remove_idle(matches: impl Fn(&Idle) -> bool) -> Vec<Idle> {
-    let mut idle = idle_runtimes();
-    let (removed, kept) = std::mem::take(&mut *idle)
-        .into_iter()
-        .partition(|entry| matches(entry));
-    *idle = kept;
-    removed
+impl Pool {
+    fn state(&self) -> std::sync::MutexGuard<'_, PoolState> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn remove(&self, matches: impl Fn(&Idle) -> bool) -> Vec<Runtime> {
+        let mut state = self.state();
+        let (removed, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut state.idle)
+            .into_iter()
+            .partition(|entry| matches(entry));
+        state.idle = kept;
+        removed.into_iter().map(|entry| entry.runtime).collect()
+    }
+
+    fn invalidate(&self) -> Vec<Runtime> {
+        self.state().generation += 1;
+        self.remove(|_| true)
+    }
+
+    /// Takes the session's runtime, and the generation to keep it under. One
+    /// started for another credential is stopped.
+    fn take(&self, key: &RuntimeKey) -> (Option<Runtime>, u64) {
+        let (found, stale, generation) = {
+            let mut state = self.state();
+            let (mut mine, others): (Vec<_>, Vec<_>) = std::mem::take(&mut state.idle)
+                .into_iter()
+                .partition(|entry| entry.key.owner == key.owner);
+            state.idle = others;
+            let found = mine
+                .iter()
+                .position(|entry| entry.key == *key)
+                .map(|index| mine.swap_remove(index).runtime);
+            (found, mine, state.generation)
+        };
+        for entry in stale {
+            close_later(entry.runtime);
+        }
+        (found, generation)
+    }
+
+    /// Keeps a runtime for the session's next request, or returns it to be
+    /// closed when it may no longer be used.
+    fn keep(
+        self: &Arc<Self>,
+        key: RuntimeKey,
+        runtime: Runtime,
+        generation: u64,
+    ) -> Option<Runtime> {
+        let id = uuid::Uuid::new_v4();
+        let surplus: Vec<_> = {
+            let mut state = self.state();
+            if state.shut_down || state.generation != generation {
+                return Some(runtime);
+            }
+            state.idle.push(Idle { id, key, runtime });
+            let surplus = state.idle.len().saturating_sub(MAX_IDLE);
+            state.idle.drain(..surplus).collect()
+        };
+        for entry in surplus {
+            close_later(entry.runtime);
+        }
+        let pool = Arc::downgrade(self);
+        tokio::spawn(async move {
+            tokio::time::sleep(IDLE_LIMIT).await;
+            if let Some(pool) = pool.upgrade() {
+                close_all(pool.remove(|entry| entry.id == id)).await;
+            }
+        });
+        None
+    }
 }
 
-/// Takes the session's runtime. One started for another credential is stopped.
-fn take_idle(key: &RuntimeKey) -> Option<Runtime> {
-    let mut found = None;
-    for entry in remove_idle(|entry| entry.key.owner == key.owner) {
-        if entry.key == *key {
-            found = Some(entry.runtime);
+async fn close_all(runtimes: Vec<Runtime>) {
+    for runtime in runtimes {
+        if runtime.close().await.is_err() {
+            tracing::warn!("Copilot runtime cleanup failed");
         }
     }
-    found.and_then(|mut runtime| runtime.is_running().then_some(runtime))
 }
 
-fn keep_idle(key: RuntimeKey, runtime: Runtime) {
-    let id = uuid::Uuid::new_v4();
-    let dropped = {
-        let mut idle = idle_runtimes();
-        idle.push(Idle { id, key, runtime });
-        let surplus = idle.len().saturating_sub(MAX_IDLE);
-        idle.drain(..surplus).collect::<Vec<_>>()
-    };
-    drop(dropped);
-    tokio::spawn(async move {
-        tokio::time::sleep(IDLE_LIMIT).await;
-        drop(remove_idle(|entry| entry.id == id));
-    });
-}
-
-/// Stops the runtime kept for a session that has ended.
-pub(crate) fn end_session(session_id: &str) {
-    drop(remove_idle(|entry| entry.key.owner == session_id));
-}
-
-/// Stops every kept runtime, as the agent shuts down.
-pub(crate) fn stop_idle_runtimes() {
-    drop(remove_idle(|_| true));
+fn close_later(runtime: Runtime) {
+    tokio::spawn(close_all(vec![runtime]));
 }
 
 async fn run(
@@ -1383,54 +1469,8 @@ async fn run(
     history: Vec<sessions::ChatTurn>,
 ) -> Result<String, String> {
     let mut timing = crate::timing::Timing::start();
-    let key = RuntimeKey::of(config);
-    let mut kept = key.as_ref().and_then(take_idle);
-    let reused = kept.is_some();
-    let deadline = tokio::time::Instant::now() + config.timeout;
-    let result = loop {
-        let was_kept = kept.is_some();
-        let runtime = match kept.take() {
-            Some(runtime) => runtime,
-            None => start_runtime(config, deadline, &mut timing).await?,
-        };
-        let asked = tokio::time::timeout_at(
-            deadline,
-            ask(
-                &runtime.client,
-                config,
-                message,
-                &history,
-                &runtime.directory.path,
-                &mut timing,
-            ),
-        )
-        .await;
-        match asked {
-            Ok(Ok((reply, reusable))) => {
-                match key {
-                    Some(key) if reusable => keep_idle(key, runtime),
-                    _ => runtime.close().await?,
-                }
-                break if reply.trim().is_empty() {
-                    Err(EMPTY_REPLY.into())
-                } else {
-                    Ok(reply)
-                };
-            }
-            Ok(Err(failure)) => {
-                runtime.close().await?;
-                // A kept runtime may have gone stale; nothing was asked yet.
-                if was_kept && failure == AskFailure::BeforeSending {
-                    continue;
-                }
-                break Err("Copilot chat failed".into());
-            }
-            Err(_) => {
-                runtime.close().await?;
-                break Err("Copilot chat timed out".into());
-            }
-        }
-    };
+    let mut reused = false;
+    let result = exchange(config, message, &history, &mut timing, &mut reused).await;
     timing.mark("closed");
     tracing::debug!(
         target: crate::timing::TARGET,
@@ -1442,6 +1482,93 @@ async fn run(
         "Copilot call"
     );
     result
+}
+
+/// One question and its answer, on the session's kept runtime or a new one.
+async fn exchange(
+    config: &Config,
+    message: &str,
+    history: &[sessions::ChatTurn],
+    timing: &mut crate::timing::Timing,
+    reused: &mut bool,
+) -> Result<String, String> {
+    let keeper = config.pool.as_ref().zip(RuntimeKey::of(config));
+    let (mut kept, generation) = keeper
+        .as_ref()
+        .map_or((None, 0), |(pool, key)| pool.take(key));
+    let deadline = tokio::time::Instant::now() + config.timeout;
+    loop {
+        *reused = kept.is_some();
+        let runtime = match kept.take() {
+            Some(runtime) => runtime,
+            None => start_runtime(config, deadline, timing).await?,
+        };
+        let asked = tokio::time::timeout_at(
+            deadline,
+            ask(
+                &runtime.client,
+                config,
+                message,
+                history,
+                &runtime.directory.path,
+                timing,
+            ),
+        )
+        .await;
+        let failure = match asked {
+            Ok(Ok((reply, session))) => {
+                match keeper {
+                    // The reply is in hand, so closing has its own time limit.
+                    Some((pool, key)) => {
+                        let closed = close_session(&runtime.client, session).await;
+                        let unused = if closed {
+                            pool.keep(key, runtime, generation)
+                        } else {
+                            Some(runtime)
+                        };
+                        if let Some(runtime) = unused {
+                            runtime.close().await?;
+                        }
+                    }
+                    None => {
+                        drop(session);
+                        runtime.close().await?;
+                    }
+                }
+                return if reply.trim().is_empty() {
+                    Err(EMPTY_REPLY.into())
+                } else {
+                    Ok(reply)
+                };
+            }
+            Ok(Err(failure)) => Some(failure),
+            Err(_) => None,
+        };
+        // A kept runtime may have gone stale while it waited; if nothing was
+        // asked yet, a new one gets the question.
+        if *reused && failure == Some(AskFailure::BeforeSending) {
+            close_all(vec![runtime]).await;
+            continue;
+        }
+        runtime.close().await?;
+        return Err(match failure {
+            Some(_) => "Copilot chat failed".into(),
+            None => "Copilot chat timed out".into(),
+        });
+    }
+}
+
+/// Detaches and deletes the answered session, so the next question cannot see it.
+/// Returns whether the runtime may be used again.
+async fn close_session(client: &Client, session: Session) -> bool {
+    let id = session.id().clone();
+    let closing = async {
+        let detached = session.disconnect().await.is_ok();
+        // Nothing is stored for a session in this mode, so deleting may fail.
+        let _ = client.delete_session(&id).await;
+        detached
+    };
+    tokio::time::timeout(CLOSE_LIMIT, closing).await == Ok(true)
 }
 
 /// The servers the runtime's own help lists as built in.
@@ -1607,9 +1734,8 @@ enum AskFailure {
     AfterSending,
 }
 
-/// Asks one question in a new runtime session, which is removed afterwards.
-/// Returns the reply, and whether the session could be closed so that the runtime
-/// may be used again.
+/// Asks one question in a new runtime session and returns the reply with that
+/// session, which the caller closes.
 async fn ask(
     client: &Client,
     config: &Config,
@@ -1617,7 +1743,7 @@ async fn ask(
     history: &[sessions::ChatTurn],
     dir: &std::path::Path,
     timing: &mut crate::timing::Timing,
-) -> Result<(String, bool), AskFailure> {
+) -> Result<(String, Session), AskFailure> {
     let options = CreateSessionOptions::default()
         .with_model(&config.model)
         .with_working_directory(dir)
@@ -1729,13 +1855,7 @@ async fn ask(
         .flatten()
         .and_then(|answer| answer.data["content"].as_str().map(str::to_owned));
     let reply = reply.ok_or(AskFailure::AfterSending)?;
-    // The next question must not see this one. A runtime that cannot close its
-    // session is not used again.
-    let id = session.id().clone();
-    let closed = session.disconnect().await.is_ok();
-    // Nothing is stored for a session in this mode, so there may be nothing to delete.
-    let _ = client.delete_session(&id).await;
-    Ok((reply, closed))
+    Ok((reply, session))
 }
 
 #[cfg(all(test, unix))]

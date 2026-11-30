@@ -77,6 +77,8 @@ while True:
                 json.dump(receipt, out)
             if params["prompt"] == "cleanup-abort":
                 time.sleep(60)
+        if params["prompt"] == "slow":
+            time.sleep(1)
         if params["prompt"] == "timeout":
             time.sleep(60)
         if params["prompt"] == "failure":

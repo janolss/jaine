@@ -1376,17 +1376,20 @@ behov återkalla token hos GitHub. Befintlig chatt kan finnas kvar i sessionshis
 
 En CLI-process startas med tom ärvd miljö, isolerad hem-, cache- och
 tempkatalog, explicit token, ingen autoinloggning eller automatisk uppdatering. I
-chatten behålls den för **samma session, inloggning och runtime** tills nästa
+webbläget behålls den för **samma chattsession, inloggning och runtime** tills nästa
 modellanrop: varje anrop får en ny runtime-session, som kopplas från och raderas
 efter svaret. Processen delas aldrig mellan chattsessioner eller inloggningar; en
 bytt token stoppar sessionens tidigare process. Den stoppas efter fem minuters
-inaktivitet, när sessionens Copilot-konfiguration rensas, när agenten avslutas och
+inaktivitet, när sessionens Copilot-konfiguration rensas, vid en ny inloggning i
+webben, när agenten avslutas och
 efter fel, timeout, avbrott eller en runtime-session som inte kunde stängas. Högst
 fyra vilande processer behålls. En process som avslutats under tiden ersätts, och
 misslyckas ett anrop mot en återanvänd process innan frågan skickats görs ett nytt
 försök med en ny process. **Så länge processen lever finns token kvar i dess miljö
 och minne**, även mellan turerna. Modellistan och inloggningskontrollen använder
-alltid en egen engångsprocess.
+alltid en egen engångsprocess. En inloggning som görs utanför JAIne slår igenom
+först när den vilande processen har stoppats. Med miljökonfigurationen (utanför
+webbläget) får varje anrop en egen process, som tidigare.
 SDK:n 2.0.4 används med `ClientMode::Empty`, tom verktygslista, nekade behörigheter,
 avstängd konfigurationsupptäckt och telemetri. Endast sessionens egna tidigare turer
 importeras. När processen stoppas skickas en stoppsignal till processgruppen,
