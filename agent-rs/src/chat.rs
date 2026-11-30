@@ -429,11 +429,9 @@ async fn run_tool(
         )
         .await
         .map_err(|e| e.to_string())?;
-        return Ok(format_repo_list(
-            result.structured.as_ref(),
-            &result.text,
-            default_repo,
-        ));
+        let list = format_repo_list(result.structured.as_ref(), &result.text, default_repo);
+        // An unrecognised list is passed on as modelM8 wrote it.
+        return Ok(compact_json(&list).unwrap_or(list));
     }
 
     match call_modelm8_tool(config, name, Value::Object(args.clone())).await {
@@ -1735,6 +1733,17 @@ mod write_scope_tests {
             structured: None,
         };
         assert_eq!(tool_text(&result).as_deref(), Ok("Rad ett\n  rad två"));
+        let indented = McpTextResult {
+            text: "{\n  \"a\": 1\n}".into(),
+            structured: None,
+        };
+        let structured = McpTextResult {
+            text: String::new(),
+            structured: Some(json!({"a": 1})),
+        };
+        for result in [indented, structured] {
+            assert_eq!(tool_text(&result).as_deref(), Ok("{\"a\":1}"));
+        }
     }
 
     #[test]
