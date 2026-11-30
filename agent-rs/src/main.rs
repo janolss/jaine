@@ -6,6 +6,7 @@ mod copilot;
 mod doctor;
 mod doctor_modelm8;
 mod grounded;
+mod journal;
 mod mcp;
 mod ollama;
 mod paths;
@@ -351,6 +352,7 @@ async fn chat_handler(
         let turn = approvals::Turn::start(
             session_id,
             approvals::APPROVAL_TIMEOUT,
+            journal::Journal::in_directory(state.project_data.clone()),
             move |approver| async move {
                 let mut parsed = parsed;
                 parsed.approver = Some(approver);

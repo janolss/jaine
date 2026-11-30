@@ -2,7 +2,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
-use crate::approvals::{Approver, Decision};
+use crate::approvals::{Approver, Decision, Outcome};
 use crate::config::Config;
 use crate::mcp::{McpTextResult, call_discovered_modelm8_tool, call_modelm8_tool};
 use crate::provider::{self, LlmProvider, Message, ProviderError, ProviderErrorKind};
@@ -418,15 +418,16 @@ fn extra_rounds(request: &ChatRequest) -> usize {
         .map_or(0, |approver| approver.approved().min(MAX_EXTRA_ROUNDS))
 }
 
-/// Returns `None` when the call may run, otherwise the result to give the model.
+/// Decides whether a call may run. `Ok` carries the approval of a changing call,
+/// `Err` the result to give the model instead of running it.
 async fn confirm_tool_call(
     name: &str,
     args: &Map<String, Value>,
     request: &ChatRequest,
     session_id: &str,
-) -> Option<String> {
+) -> Result<Option<Uuid>, String> {
     if tools::is_read_only_tool(name) {
-        return None;
+        return Ok(None);
     }
     let refusal = match &request.approver {
         None => {
@@ -434,7 +435,13 @@ async fn confirm_tool_call(
              Hänvisa användaren till JAIne:s webbvy."
         }
         Some(approver) => {
-            let (approval, decision) = approver.ask(name, Value::Object(args.clone())).await;
+            let (approval, decision) = approver
+                .ask(
+                    &request.context.repository_id,
+                    name,
+                    Value::Object(args.clone()),
+                )
+                .await;
             // Arguments are left out: they can hold model content.
             tracing::info!(
                 %approval,
@@ -445,20 +452,21 @@ async fn confirm_tool_call(
                 "tool call confirmation"
             );
             match decision {
-                Decision::Approved => return None,
+                Decision::Approved => return Ok(Some(approval)),
                 Decision::Denied => "Användaren nekade anropet.",
                 Decision::TimedOut => "Användaren svarade inte på bekräftelsen i tid.",
                 Decision::Unavailable => "Bekräftelsen kunde inte visas för användaren.",
+                Decision::NotRecorded => {
+                    "Godkännandet kunde inte sparas, så anropet utfördes inte."
+                }
             }
         }
     };
-    Some(
-        json!({
-            "error": format!("{refusal} Inget har ändrats. Försök inte igen utan att användaren ber om det."),
-            "tool": name,
-        })
-        .to_string(),
-    )
+    Err(json!({
+        "error": format!("{refusal} Inget har ändrats. Försök inte igen utan att användaren ber om det."),
+        "tool": name,
+    })
+    .to_string())
 }
 
 async fn run_experimental_tool(
@@ -486,10 +494,20 @@ async fn run_experimental_tool(
         }
         args.insert("repositoryId".into(), json!(repository));
     }
-    if let Some(refused) = confirm_tool_call(name, &args, request, session_id).await {
-        return Ok(refused);
+    let approval = match confirm_tool_call(name, &args, request, session_id).await {
+        Ok(approval) => approval,
+        Err(refused) => return Ok(refused),
+    };
+    let result = call_discovered_modelm8_tool(config, name, Value::Object(args)).await;
+    if let (Some(approval), Some(approver)) = (approval, &request.approver) {
+        let outcome = match &result {
+            Ok(_) => Outcome::Ok,
+            Err(error) if error.stopped_before_execution() => Outcome::NotExecuted,
+            Err(_) => Outcome::Unknown,
+        };
+        approver.record_outcome(approval, outcome).await;
     }
-    match call_discovered_modelm8_tool(config, name, Value::Object(args)).await {
+    match result {
         Ok(result) => tool_text(&result),
         Err(error) if error.interrupted() => Err(error.to_string()),
         Err(error) => Ok(json!({"error": error.to_string(), "tool": name}).to_string()),
@@ -1317,11 +1335,11 @@ mod tests {
         }))
         .unwrap();
         let reading = confirm_tool_call("find_models", &Map::new(), &request, "session").await;
-        assert_eq!(reading, None);
+        assert_eq!(reading, Ok(None));
         for name in ["delete_model", "lock_write_repository", "execute_relation"] {
             let refused = confirm_tool_call(name, &Map::new(), &request, "session")
                 .await
-                .expect("the call must be refused");
+                .expect_err("the call must be refused");
             assert!(refused.contains("Inget har ändrats"), "{refused}");
         }
     }

@@ -160,7 +160,8 @@ function showMessage(role, text) {
 
 function decisionSummary(approvals) {
   const outcomes = { approved: "godkänt", denied: "nekat", timedOut: "inget svar i tid",
-    unavailable: "kunde inte visas" };
+    unavailable: "kunde inte visas",
+    notRecorded: "godkänt men inte sparat, utfördes inte" };
   return approvals.map(item => `${item.tool}: ${outcomes[item.decision] || "okänt"}`).join("\n");
 }
 

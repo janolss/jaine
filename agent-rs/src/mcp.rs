@@ -79,6 +79,17 @@ impl McpError {
         }
     }
 
+    /// Whether a tool call failed before it could have changed anything.
+    pub fn stopped_before_execution(&self) -> bool {
+        match self {
+            Self::Unavailable { .. } => true,
+            Self::Rpc(message) => {
+                message.contains("write blocked") || message.contains("not permitted")
+            }
+            _ => false,
+        }
+    }
+
     pub fn interrupted(&self) -> bool {
         matches!(
             self,

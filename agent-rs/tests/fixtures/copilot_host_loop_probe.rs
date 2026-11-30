@@ -569,7 +569,9 @@ async fn experimental_tool_policy_retains_discovered_write_tools() {
     }))
     .unwrap();
     let planner = crate::copilot::ToolLoopPlanner::new(copilot.clone(), &config).unwrap();
-    let turn = crate::approvals::Turn::start(id.clone(), std::time::Duration::from_secs(30), {
+    let timeout = std::time::Duration::from_secs(30);
+    let journal = crate::journal::Journal::discard();
+    let turn = crate::approvals::Turn::start(id.clone(), timeout, journal, {
         let (config, id) = (config.clone(), id.clone());
         move |approver| async move {
             let mut request = request;

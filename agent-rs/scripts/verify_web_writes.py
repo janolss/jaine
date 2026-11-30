@@ -148,7 +148,19 @@ def answer_questions(base, token, services, session_id, reply, answers):
     return asked, reply
 
 
-def run_scenario(agent, directory, allow_writes, deny_repository=False, answers=None):
+def read_journal(path):
+    if not path.is_file():
+        return []
+    if path.stat().st_mode & 0o777 != 0o600:
+        raise RuntimeError("The approval journal must be private")
+    text = path.read_text("utf-8")
+    if KEY in text or PAYLOAD["text"] in text:
+        raise RuntimeError("The approval journal must not hold keys or argument content")
+    return [json.loads(line) for line in text.splitlines()]
+
+
+def run_scenario(agent, directory, allow_writes, deny_repository=False, answers=None,
+                 block_journal=False):
     """Run one chat that tries to lock the repository and write to it.
 
     `answers` maps tool names to the user's decision. Without it the client does
@@ -162,7 +174,10 @@ def run_scenario(agent, directory, allow_writes, deny_repository=False, answers=
         env = {"OLLAMA_BASE_URL": address}
         if deny_repository:
             env["TWO_C8_WRITE_DENY_REPOSITORY_IDS"] = REPOSITORY
-        with web_agent(agent, directory, env) as (base, token, _):
+        with web_agent(agent, directory, env) as (base, token, home):
+            journal = home / "Library/Application Support/JAIne/Data/approvals.jsonl"
+            if block_journal:
+                journal.mkdir()
             status, started = request_json(base, token, "/simple/connect", {
                 "baseUrl": address + "/mt-backend", "apiKey": KEY, "allowWrites": allow_writes})
             if status != 202:
@@ -191,6 +206,7 @@ def run_scenario(agent, directory, allow_writes, deny_repository=False, answers=
                 asked, reply = answer_questions(
                     base, token, services, session["sessionId"], reply, answers)
             services.asked = asked
+            services.journal = read_journal(journal)
         return services, status, reply
     finally:
         services.shutdown()
@@ -223,6 +239,20 @@ def verify(distribution):
             or [item["decision"] for item in reply.get("approvals", [])] != ["approved"] * 2):
         raise RuntimeError("Approved write failed: {} {} {}".format(
             reply, services.writes, services.tool_results))
+    recorded = [(item["event"], item.get("tool"), item.get("decision", item.get("outcome")))
+                for item in services.journal]
+    expected = [entry for tool in CALLS
+                for entry in (("decision", tool, "approved"), ("result", None, "ok"))]
+    written = services.journal[2] if len(services.journal) == 4 else {}
+    if recorded != expected or written.get("targets", {}).get("modelId") != [MODEL]:
+        raise RuntimeError("Decisions must be recorded: {}".format(services.journal))
+
+    services, status, reply = run_scenario(
+        agent, distribution.parent, allow_writes=True, answers=approve_all, block_journal=True)
+    if (services.writes or reply.get("reply") != "Klart"
+            or {item["decision"] for item in reply.get("approvals", [])} != {"notRecorded"}):
+        raise RuntimeError("An unrecorded approval must not write: {} {}".format(
+            reply, services.writes))
 
     services, status, reply = run_scenario(
         agent, distribution.parent, allow_writes=True,
@@ -234,6 +264,10 @@ def verify(distribution):
 
     services, status, reply = run_scenario(
         agent, distribution.parent, allow_writes=True, deny_repository=True, answers=approve_all)
+    outcomes = [item["outcome"] for item in services.journal if item["event"] == "result"]
+    if outcomes[-1:] != ["notExecuted"]:
+        raise RuntimeError("A blocked write must be recorded as not executed: {}".format(
+            services.journal))
     # JAIne removes modelM8's error details; the otherwise identical run above succeeds.
     if services.writes or "write blocked" not in services.tool_results[-1]:
         raise RuntimeError("The operator deny list must block writes: {} {} {}".format(
