@@ -889,6 +889,9 @@ klart. Copilot och det källgrundade läget förvärms inte. Efter att Ollama la
 ur modellen får nästa fråga vänta som förut.
 Webbvyn kommer ihåg vald nivå per modell tills sidan laddas om.
 
+modelM8:s indragna JSON skickas till modellen utan blanksteg mellan JSON-tecknen.
+Innehållet är oförändrat, och i ett exempel blev svaret 26 procent färre tokens.
+
 I verktygsloopen hålls instruktionerna och verktygskatalogen oförändrade mellan
 frågorna så länge katalogen är densamma, så att Ollama kan återanvända sitt
 arbete med dem. Det som gäller en viss tur (repository, vald modell och
