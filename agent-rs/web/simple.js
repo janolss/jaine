@@ -27,10 +27,20 @@ function updateStart() {
   $("start").disabled = !loggedIn || !$("repository").value || !$("model").value;
 }
 
+// Asks the agent to end the session's running answer. A call already sent to 2c8
+// is not interrupted.
+function stopTurn(sessionId) {
+  return request("/v1/chat/stop", {
+    method: "POST", body: JSON.stringify({ sessionId }), keepalive: true
+  });
+}
+
 function resetSession() {
   sessionGeneration++;
-  // Leaving a chat denies the change it was asking about.
+  // Leaving a chat stops its answer and denies the change it was asking about.
+  if (chatPending && session) stopTurn(session).catch(() => {});
   openDecision?.(false);
+  $("stop").hidden = true;
   chatPending = false;
   session = null;
   sessionProvider = null;
@@ -370,6 +380,8 @@ $("chat-form").addEventListener("submit", async event => {
   $("send").disabled = true;
   $("open-workspace").disabled = true;
   chatPending = true;
+  $("stop").hidden = false;
+  $("stop").disabled = false;
   $("chat-status").textContent = "JAIne arbetar …";
   const approved = [];
   try {
@@ -404,13 +416,34 @@ $("chat-form").addEventListener("submit", async event => {
   } finally {
     if (generation === sessionGeneration) {
       chatPending = false;
+      $("stop").hidden = true;
       $("send").disabled = false;
       $("open-workspace").disabled = false;
     }
   }
 });
 
-globalThis.window?.addEventListener("pagehide", () => openDecision?.(false));
+$("stop").addEventListener("click", async () => {
+  if (!session || !chatPending) return;
+  const generation = sessionGeneration;
+  $("stop").disabled = true;
+  $("chat-status").textContent = "Avbryter …";
+  try {
+    await stopTurn(session);
+  } catch (error) {
+    if (generation !== sessionGeneration || !chatPending) return;
+    $("chat-status").textContent = error.message;
+    $("stop").disabled = false;
+    return;
+  }
+  // The stopped turn no longer waits for the question shown.
+  if (generation === sessionGeneration) openDecision?.(false);
+});
+
+globalThis.window?.addEventListener("pagehide", () => {
+  if (chatPending && session) stopTurn(session).catch(() => {});
+  openDecision?.(false);
+});
 
 if (!token) {
   $("login").disabled = true;

@@ -365,6 +365,7 @@ async fn chat_handler(
                 .await
             },
         );
+        state.approvals.register(&turn);
         return chat_step_response(state.approvals.advance(turn).await);
     }
 
@@ -415,6 +416,43 @@ async fn answer_approval(
             })),
         )
             .into_response(),
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct StopChat {
+    session_id: String,
+}
+
+async fn stop_chat(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let auth = headers.get("authorization").and_then(|v| v.to_str().ok());
+    if !auth_ok(auth, &state.config.agent_token) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "Unauthorized" })),
+        )
+            .into_response();
+    }
+    let Ok(request) = serde_json::from_slice::<StopChat>(&body) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Invalid request" })),
+        )
+            .into_response();
+    };
+    if state.approvals.stop(&request.session_id) {
+        (StatusCode::ACCEPTED, Json(json!({ "stopping": true }))).into_response()
+    } else {
+        (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "Det finns inget pågående svar att avbryta." })),
+        )
+            .into_response()
     }
 }
 
@@ -1520,6 +1558,7 @@ fn router_with_project_data(
         .route("/v1/providers", get(providers_handler))
         .route("/v1/chat", post(chat_handler))
         .route("/v1/approvals/{id}", post(answer_approval))
+        .route("/v1/chat/stop", post(stop_chat))
         .route("/v1/sessions", post(create_provider_session))
         .route("/v1/process-model/review", post(review_process))
         .route("/v1/copilot/sessions", post(create_copilot_session))

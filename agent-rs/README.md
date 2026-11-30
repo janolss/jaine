@@ -1097,6 +1097,18 @@ enligt modelM8:s write-scope och låspolicy. Flaggor och lås kringgår inte ser
 behörighetskontroller. Nyckelinmatning i den avancerade vyn och en extern HTTP-server
 ger inte agenten tillgång till den fullständiga katalogen.
 
+#### Avbryta ett svar
+
+Båda webbvyerna har **Avbryt svaret**. `POST /v1/chat/stop` (Bearer `AGENT_TOKEN`)
+med `{"sessionId":"..."}` avbryter sessionens pågående turer som startats med
+`interactiveApproval`; svaret är `202`, eller `404` om inget pågår. Det väntande
+modellanropet överges, en öppen bekräftelse nekas och inga fler verktyg startas.
+Ett anrop som redan skickats till 2c8 får slutföras, så att journalen får utfallet.
+Den avbrutna turen svarar `Svaret avbröts.`, med en uppmaning att kontrollera 2c8
+om något godkänts. Samma text sparas i sessionens historik. Pluginet och klienter
+utan `interactiveApproval` kan inte avbryta. Att en provider slutar debitera eller
+räkna direkt kan inte garanteras.
+
 #### Bekräftelse av ändringar
 
 Agenten har en egen lista över modelM8-verktyg som endast läser. Alla andra anrop,
@@ -1104,8 +1116,8 @@ Agenten har en egen lista över modelM8-verktyg som endast läser. Alla andra an
 användaren godkänner dem. Webbvyerna visar verktygsnamn och de argument som kommer
 att användas. Ett nekat anrop utförs inte och frågas inte om på nytt med samma
 argument i samma tur. Utan svar inom tio minuter nekas anropet och turens följande
-ändringar. Att lämna chatten eller stänga sidan nekar den öppna frågan; når nekandet
-inte fram gäller tidsgränsen. Varje godkännande ger turen en extra verktygsrunda
+ändringar. Att lämna chatten eller stänga sidan avbryter svaret och nekar den öppna
+frågan; når begäran inte fram gäller tidsgränsen. Varje godkännande ger turen en extra verktygsrunda
 utöver `MAX_TOOL_ROUNDS`, högst 32. Misslyckas turen efter ett godkännande varnar
 webbvyerna för att 2c8 redan kan vara ändrad. En klient som bryter anropet innan
 något godkänts avbryter turen; efter ett godkännande slutförs den.

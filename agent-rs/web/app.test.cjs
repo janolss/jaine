@@ -25,7 +25,7 @@ class Element {
 
 function setup(fetch, fragment = "") {
   const elements = Object.fromEntries(
-    ["token", "repository", "message", "chat-form", "send", "conversation", "status", "new-session",
+    ["token", "repository", "message", "chat-form", "send", "stop-chat", "conversation", "status", "new-session",
       "read-model", "load-models", "models", "select-model", "current-model", "model-status", "new-copilot", "copilot-model", "copilot-mode", "copilot-auth", "copilot-pat", "clear-copilot",
       "stop-modelm8", "stop-modelm8-status", "modelm8-key", "start-modelm8-key", "start-modelm8-key-status",
       "review-model-id", "review-model", "review-status", "review-result", "load-copilot-status", "copilot-status"]
@@ -1716,9 +1716,14 @@ test("chat hides PAT-bearing tool metadata and never displays tool names from fa
 
 test("context changes discard pending responses and start a different session", async () => {
   const requests = [];
+  const stopped = [];
   let resolveFirst;
   const { elements } = setup((url, options) => {
     const body = JSON.parse(options.body);
+    if (url === "/v1/chat/stop") {
+      stopped.push(body);
+      return Promise.resolve({ ok: true, status: 202 });
+    }
     requests.push({ body, signal: options.signal });
     if (requests.length === 1) return new Promise(resolve => { resolveFirst = resolve; });
     return Promise.resolve(jsonResponse({ sessionId: body.sessionId, reply: "new", error: null }));
@@ -1728,6 +1733,7 @@ test("context changes discard pending responses and start a different session", 
   elements.repository.value = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
   elements.repository.emit("input");
   assert.equal(requests[0].signal.aborted, true);
+  assert.deepEqual(stopped, [{ sessionId: requests[0].body.sessionId }]);
   elements.message.value = "new";
   await elements["chat-form"].emit("submit");
   resolveFirst(jsonResponse({ sessionId: requests[0].body.sessionId, reply: "old response", error: null,
@@ -3277,6 +3283,7 @@ async function approvalChat(approvalResponses) {
         approval: { id, tool: "delete_model", arguments: { modelId: "<m>" }, destructive: true, expiresInSeconds: 600 } });
     }
     if (url === `/v1/approvals/${id}`) return approvalResponses(session);
+    if (url === "/v1/chat/stop") return { ok: true, status: 202 };
     throw new Error("unexpected request");
   });
   elements.message.value = "ta bort";
@@ -3310,10 +3317,14 @@ test("the advanced view denies the open question when the session is left", asyn
   chat.elements.token.value = "";
   chat.elements["new-session"].emit("click");
   await chat.pending;
-  assert.equal(JSON.parse(chat.calls[1].options.body).approve, false);
-  assert.equal(chat.calls[1].options.signal, undefined);
-  assert.equal(chat.calls[1].options.keepalive, true);
-  assert.equal(chat.calls[1].options.headers.Authorization, "Bearer secret");
+  assert.deepEqual(chat.calls.map(call => call.url).slice(1),
+    ["/v1/chat/stop", `/v1/approvals/${chat.id}`]);
+  for (const call of chat.calls.slice(1)) {
+    assert.equal(call.options.signal, undefined);
+    assert.equal(call.options.keepalive, true);
+    assert.equal(call.options.headers.Authorization, "Bearer secret");
+  }
+  assert.equal(JSON.parse(chat.calls[2].options.body).approve, false);
   assert.equal(chat.elements.conversation.children.some(item => /Gammalt/.test(item.textContent)), false);
 });
 
@@ -3336,4 +3347,17 @@ test("the advanced view lists decisions and warns when a turn fails after approv
   await failed.pending;
   assert.match(failed.elements.conversation.children.at(-1).textContent,
     /Kontrollera i 2c8.*delete_model/);
+});
+
+test("the advanced view stop button ends the answer and denies the open question", async () => {
+  const chat = await approvalChat(session => jsonResponse({ sessionId: session, reply: "Svaret avbröts." }));
+  assert.equal(chat.elements["stop-chat"].disabled, false);
+  await chat.elements["stop-chat"].emit("click");
+  await chat.pending;
+  assert.deepEqual(chat.calls.map(call => call.url).slice(1),
+    ["/v1/chat/stop", `/v1/approvals/${chat.id}`]);
+  assert.deepEqual(JSON.parse(chat.calls[1].options.body), { sessionId: chat.session() });
+  assert.equal(JSON.parse(chat.calls[2].options.body).approve, false);
+  assert.match(chat.elements.conversation.children.at(-1).textContent, /Svaret avbröts/);
+  assert.equal(chat.elements["stop-chat"].disabled, true);
 });

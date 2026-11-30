@@ -123,6 +123,19 @@ def request_json(base, token, path, body=None):
         return error.code, json.load(error)
 
 
+def stop_at_question(base, token, services, session_id, reply):
+    """Stop instead of answering; a later approval must not revive the call."""
+    approval = reply.get("approval") or {}
+    status, stopping = request_json(base, token, "/v1/chat/stop", {"sessionId": session_id})
+    if status != 202:
+        raise RuntimeError("Stop failed: {} {}".format(status, stopping))
+    status, reply = request_json(base, token, "/v1/approvals/" + approval["id"], {
+        "sessionId": session_id, "approve": True})
+    if status != 200 or reply.get("reply") != "Svaret avbröts." or services.writes:
+        raise RuntimeError("A stopped turn must not write: {} {}".format(reply, services.writes))
+    return [approval["tool"]], reply
+
+
 def answer_questions(base, token, services, session_id, reply, answers):
     """Answer each confirmation; nothing may be written before its approval."""
     asked = []
@@ -160,7 +173,7 @@ def read_journal(path):
 
 
 def run_scenario(agent, directory, allow_writes, deny_repository=False, answers=None,
-                 block_journal=False):
+                 block_journal=False, stop=False):
     """Run one chat that tries to lock the repository and write to it.
 
     `answers` maps tool names to the user's decision. Without it the client does
@@ -198,11 +211,14 @@ def run_scenario(agent, directory, allow_writes, deny_repository=False, answers=
             message = {
                 "sessionId": session["sessionId"], "message": "Uppdatera beskrivningen",
                 "context": {"repositoryId": REPOSITORY}, "expectedProvider": "ollama"}
-            if answers is not None:
+            if answers is not None or stop:
                 message["interactiveApproval"] = True
             status, reply = request_json(base, token, "/v1/chat", message)
             asked = []
-            if answers is not None and status == 200:
+            if stop:
+                asked, reply = stop_at_question(
+                    base, token, services, session["sessionId"], reply)
+            elif answers is not None and status == 200:
                 asked, reply = answer_questions(
                     base, token, services, session["sessionId"], reply, answers)
             services.asked = asked
@@ -261,6 +277,12 @@ def verify(distribution):
             or [item["decision"] for item in reply.get("approvals", [])]
             != ["approved", "denied"]):
         raise RuntimeError("A denied write must not happen: {} {}".format(reply, services.writes))
+
+    services, status, reply = run_scenario(
+        agent, distribution.parent, allow_writes=True, stop=True)
+    if (services.writes or services.asked != CALLS[:1]
+            or [item.get("decision") for item in services.journal] != ["denied"]):
+        raise RuntimeError("Stopping must end the turn: {} {}".format(reply, services.journal))
 
     services, status, reply = run_scenario(
         agent, distribution.parent, allow_writes=True, deny_repository=True, answers=approve_all)
