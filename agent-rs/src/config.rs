@@ -299,8 +299,7 @@ pub(crate) fn simple_web() -> Result<Config, String> {
         // Covers loading a local model, not only reaching the Ollama server.
         ollama_timeout_ms: DEFAULT_OLLAMA_TIMEOUT_MS,
         use_llm: true,
-        // Copilot is asked for one tool call per round.
-        max_tool_rounds: 24,
+        max_tool_rounds: 12,
         source_grounded: true,
         copilot: Some(copilot),
     })

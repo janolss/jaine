@@ -1123,8 +1123,8 @@ räkna direkt kan inte garanteras.
 #### Bekräftelse av ändringar
 
 Agenten har en egen lista över modelM8-verktyg som endast läser. Alla andra anrop,
-även okända verktyg, `execute_relation` och ändring av skrivlåset, väntar på att
-användaren godkänner dem. Webbvyerna visar verktygsnamn och de argument som kommer
+även okända verktyg, `execute_relation` och ändring av skrivlåset, kräver att
+användaren godkänner dem, var för sig eller för sessionen enligt nedan. Webbvyerna visar verktygsnamn och de argument som kommer
 att användas. Ett nekat anrop utförs inte och frågas inte om på nytt med samma
 argument i samma tur. Utan svar inom tio minuter nekas anropet och turens följande
 ändringar. Att lämna chatten eller stänga sidan avbryter svaret och nekar den öppna
@@ -1132,21 +1132,25 @@ frågan; når begäran inte fram gäller tidsgränsen. Varje godkännande ger tu
 utöver `MAX_TOOL_ROUNDS`, högst 32. Misslyckas turen efter ett godkännande varnar
 webbvyerna för att 2c8 redan kan vara ändrad. En klient som bryter anropet innan
 något godkänts avbryter turen; efter ett godkännande slutförs den, om klienten
-inte begär avbrott. Webbvyerna begär avbrott när chatten lämnas, även efter ett
-godkännande: fler ändringar kunde ändå inte ha godkänts.
+inte begär avbrott, men inga fler ändringar startar. Webbvyerna begär avbrott när
+chatten lämnas, även efter ett godkännande.
 
 För API-klienter gäller:
 
 - `POST /v1/chat` med `"interactiveApproval":true` kräver `sessionId`. När en
   bekräftelse behövs svarar agenten `200` med `approval`: `id`, `tool`,
-  `arguments`, `destructive` och `expiresInSeconds`. `reply` är då tom.
+  `arguments`, `destructive`, `sessionApprovable` och `expiresInSeconds`. `reply`
+  är då tom.
 - Svara med `POST /v1/approvals/{id}` och `{"sessionId":"...","approve":true}`
   (eller `false`). Svaret är nästa `approval` eller turens vanliga chattsvar.
   Ett svar efter tidsgränsen godkänner inget men ger turens slutsvar i ytterligare
   tio minuter. `404` betyder att frågan redan besvarats, tillhör en annan session
   eller inte längre finns kvar.
 - Slutsvaret anger besluten i `approvals`: `tool` och `decision` (`approved`,
-  `denied`, `timedOut`, `unavailable` eller `notRecorded`).
+  `denied`, `timedOut`, `unavailable` eller `notRecorded`), samt
+  `bySession: true` för anrop som godkändes för sessionen utan fråga.
+  `forSession` för ett anrop utan `sessionApprovable` ger `400` och frågan står
+  kvar.
 - Utan `interactiveApproval` nekas alla sådana anrop. Det gäller i dag även
   Modeling Tool-pluginet, som inte visar bekräftelser.
 
@@ -1168,6 +1172,32 @@ nycklar. Efter ett godkänt anrop följer en resultatpost (`event: result`) med
 - `unknown`: anropet misslyckades på annat sätt och kan ha ändrat något, helt
   eller delvis. Kontrollera 2c8.
 
+Godkännandet kan också gälla **resten av sessionen**: valet *Godkänn alla
+ändringar i sessionen* i webben, eller `forSession: true` tillsammans med
+`approve: true` i svaret på en fråga med `sessionApprovable: true`. Därefter
+körs sessionens vanliga ändringar i samma repository utan fråga, även i senare
+turer; även `lock_write_repository` hör dit. Alltid var för sig frågas
+borttagningar och upplåsningar, `retarget_vertex_symbol` och
+`move_canvas_vertices` (de kan ta bort och återskapa objekt på ritytan),
+`accept_draft_model` (arkiverar utkastet och skriver till ett annat repository),
+`update_swimlane_settings` (ersätter inställningarna), `create_model_version` och
+`update_model_version` (kan sätta valfri arbetsflödesstatus),
+`execute_relation`, `create_repository` och verktyg som JAIne inte känner till. Ett anrop som
+nekats tidigare i turen förblir nekat. Webben visar när detta är påslaget och
+har knappen *Fråga om varje ändring igen*
+(`POST /v1/session/approval/revoke` med `sessionId`; läget läses med
+`GET /v1/session/approval?sessionId=…`, och chattsvar med
+`interactiveApproval` anger `sessionApproval`). Godkännandet finns bara i
+agentens minne och upphör vid omstart, när sessionen lämnas i webben eller när
+det återkallas. Går klienten ifrån en pågående tur startar inga fler ändringar.
+Journalen anger `sessionApproval: "granted"` för beslutet som slog på läget och
+`"used"` för varje anrop som sedan körs utan fråga (`asked: false`), och
+återkallelsen sparas som händelsen `sessionApprovalRevoked`. Stoppas eller
+lämnas turen, eller återkallas läget, innan det hunnit slås på sparas
+`sessionApprovalCancelled`. Återkallas det medan ett anrop utan fråga skrivs till
+journalen utförs anropet inte (`outcome: notExecuted`), och det kan frågas om på
+nytt.
+
 Godkännandet skrivs till disk **före** anropet. Kan det inte sparas blir beslutet
 `notRecorded`, anropet utförs inte och turens följande ändringar nekas utan ny
 fråga. En rad som inte kunde säkras på disk tas bort igen om filsystemet tillåter
@@ -1181,7 +1211,8 @@ spärrlistor eller 2c8:s behörigheter. Ett sammansatt verktyg, till exempel
 `apply_model_proposal`, kan göra flera ändringar efter en bekräftelse.
 
 Copilot ombeds göra högst ett verktygsanrop per svar, eftersom flera anrop i
-samma svar har gett ogiltig JSON. Webbläget tillåter därför 24 verktygsrundor.
+samma svar har gett ogiltig JSON. Verktygsläget för Copilot får därför dubbelt så
+många rundor som `MAX_TOOL_ROUNDS` anger; i webbläget 24, mot 12 för Ollama.
 
 I testläget kan ett Copilot-svar som inte följer verktygsformatet rättas en
 gång: agenten ber om ett nytt svar innan något verktyg i det svaret har körts.

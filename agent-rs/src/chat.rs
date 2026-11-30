@@ -789,8 +789,10 @@ pub(crate) async fn handle_agent_tool_loop<P: LlmProvider>(
              get_write_scope och använd lock_write_repository för testrepot om lås krävs. \
              Följ modelM8:s lås- och behörighetspolicy. Vid spärr, stanna och fråga användaren. \
              Kontrollera verktygsresultatet innan du påstår att något har ändrats. \
-             Användaren bekräftar varje anrop som kan ändra något. Gör inte om ett nekat \
-             anrop utan att användaren ber om det.",
+             Anrop som kan ändra något kräver användarens godkännande, men kan köras utan \
+             ny fråga om användaren godkänt ändringar för sessionen. Gör bara ändringar \
+             som användaren har bett om, och gör inte om ett nekat anrop utan att \
+             användaren ber om det.",
         );
     }
     let mut messages = vec![Message::new("system", system)];
@@ -810,7 +812,8 @@ pub(crate) async fn handle_agent_tool_loop<P: LlmProvider>(
     let mut tools_used = Vec::new();
 
     let mut round = 0;
-    while round < config.max_tool_rounds + extra_rounds(req) {
+    let max_rounds = client.tool_rounds(config.max_tool_rounds);
+    while round < max_rounds + extra_rounds(req) {
         round += 1;
         if experimental {
             let input = serde_json::to_value((&messages, &tool_schemas)).map_err(|_| {
@@ -901,10 +904,7 @@ pub(crate) async fn handle_agent_tool_loop<P: LlmProvider>(
     }
     Err(GroundedError::Planner(
         ProviderErrorKind::Other,
-        format!(
-            "Max tool-rundor ({}) nåddes utan slutligt svar",
-            config.max_tool_rounds
-        ),
+        format!("Max tool-rundor ({max_rounds}) nåddes utan slutligt svar"),
     ))
 }
 
