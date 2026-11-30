@@ -1171,6 +1171,14 @@ Bekräftelsen gäller agentens verktygsanrop och ersätter inte modelM8:s lås,
 spärrlistor eller 2c8:s behörigheter. Ett sammansatt verktyg, till exempel
 `apply_model_proposal`, kan göra flera ändringar efter en bekräftelse.
 
+I testläget kan ett Copilot-svar som inte följer verktygsformatet rättas en
+gång: agenten ber om ett nytt svar innan något verktyg i det svaret har körts.
+Ett kodblock runt hela JSON-objektet samt utelämnad eller `null` i `content` och
+`tool_calls` godtas direkt. Varje avvisat svar loggas i agentens terminal med en
+fast orsakstext, aldrig med svarets innehåll. Även det andra svaret avvisat ger
+`planner_invalid`; ändringar från tidigare rundor i samma tur kan då redan vara
+utförda.
+
 Vid fel i den experimentella `/v1/chat`-turen ger HTTP 503 en säker, fast
 `error`-text och, för klassificerade fel, `errorCode`: `session_storage`,
 `modelm8`, `planner_unavailable`, `planner_failed`, `planner_timeout`,
