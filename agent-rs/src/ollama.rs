@@ -198,8 +198,12 @@ impl LlmProvider for OllamaClient {
             .collect())
     }
 
+    fn warm_up_key(&self) -> Option<crate::warmup::Key> {
+        Some((self.model.clone(), self.thinking.clone()))
+    }
+
     async fn send(&self, messages: &[Message], tools: &Value) -> Result<Message, OllamaError> {
-        let result = self.chat(messages, tools).await;
+        let result = self.post_chat(&self.request(messages, tools)).await;
         let reply = result.as_ref().ok();
         // Ollama reports its durations in nanoseconds.
         let ms = |nanos: &Value| nanos.as_u64().map(|nanos| nanos / 1_000_000);
@@ -237,6 +241,24 @@ struct ChatResponse {
 }
 
 impl OllamaClient {
+    /// Has the model read these messages and tools, generating next to nothing.
+    pub async fn warm_up(&self, messages: &[Message], tools: &Value) -> Result<(), OllamaError> {
+        let mut request = self.request(messages, tools);
+        request["options"] = json!({"num_predict": 1});
+        let result = self.post_chat(&request).await;
+        tracing::debug!(
+            target: crate::timing::TARGET,
+            model = ?self.model,
+            thinking = ?self.thinking.as_deref().unwrap_or("model default"),
+            prompt_ms = result.as_ref().ok()
+                .and_then(|reply| reply.prompt_eval_duration.as_u64())
+                .map(|nanos| nanos / 1_000_000),
+            ok = result.is_ok(),
+            "Ollama warm-up"
+        );
+        result.map(|_| ())
+    }
+
     fn request(&self, messages: &[Message], tools: &Value) -> Value {
         let mut request = json!({
             "model": self.model,
@@ -254,11 +276,11 @@ impl OllamaClient {
         request
     }
 
-    async fn chat(&self, messages: &[Message], tools: &Value) -> Result<ChatResponse, OllamaError> {
+    async fn post_chat(&self, request: &Value) -> Result<ChatResponse, OllamaError> {
         let response = self
             .client
             .post(format!("{}/api/chat", self.base_url))
-            .json(&self.request(messages, tools))
+            .json(request)
             .send()
             .await?;
         let status = response.status();

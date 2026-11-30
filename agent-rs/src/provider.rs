@@ -38,6 +38,11 @@ pub trait LlmProvider {
         messages: &[Message],
         tools: &Value,
     ) -> impl Future<Output = Result<Message, Self::Error>> + Send;
+    /// What a warm-up has to match to prepare this provider's prompt, if it runs
+    /// a local model that can be warmed up.
+    fn warm_up_key(&self) -> Option<crate::warmup::Key> {
+        None
+    }
     /// The tool rounds this provider needs for a configured limit.
     fn tool_rounds(&self, configured: usize) -> usize {
         configured
@@ -102,6 +107,14 @@ impl LlmProvider for ModelClient {
             Self::Ollama(client) => client.list_models().await.map_err(Into::into),
             Self::CopilotGrounded(client) => client.list_models().await.map_err(Into::into),
             Self::CopilotTools(client) => client.list_models().await.map_err(Into::into),
+        }
+    }
+
+    fn warm_up_key(&self) -> Option<crate::warmup::Key> {
+        match self {
+            Self::Ollama(client) => client.warm_up_key(),
+            Self::CopilotGrounded(client) => client.warm_up_key(),
+            Self::CopilotTools(client) => client.warm_up_key(),
         }
     }
 

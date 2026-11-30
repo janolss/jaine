@@ -17,6 +17,7 @@ mod sessions;
 mod setup;
 mod simple_web;
 mod tools;
+mod warmup;
 mod web;
 
 #[cfg(test)]
@@ -41,6 +42,7 @@ struct AppState {
     config: config::Config,
     project_data: Option<std::path::PathBuf>,
     approvals: approvals::Suspended<chat::ChatResponse>,
+    warmups: warmup::Warmups,
 }
 
 fn auth_ok(header: Option<&str>, token: &str) -> bool {
@@ -357,6 +359,7 @@ async fn chat_handler(
             move |approver| async move {
                 let mut parsed = parsed;
                 parsed.approver = Some(approver);
+                parsed.warmups = Some(owned.warmups.clone());
                 chat::handle_chat(
                     &owned.config,
                     &parsed,
@@ -369,8 +372,77 @@ async fn chat_handler(
         return follow_turn(&state, turn).await;
     }
 
+    let mut parsed = parsed;
+    parsed.warmups = Some(state.warmups.clone());
     let result = chat::handle_chat(&state.config, &parsed, pat, state.project_data.clone()).await;
     chat_response(result, Vec::new(), None)
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct WarmUp {
+    session_id: String,
+    /// As in `/v1/chat`.
+    #[serde(default)]
+    reasoning_effort: Option<String>,
+}
+
+/// Starts reading the prompt's start for a chat in the background, so its first
+/// questions do not wait for it.
+async fn warm_up_chat(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let auth = headers.get("authorization").and_then(|v| v.to_str().ok());
+    if !auth_ok(auth, &state.config.agent_token) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "Unauthorized" })),
+        )
+            .into_response();
+    }
+    let Some(request) = serde_json::from_slice::<WarmUp>(&body)
+        .ok()
+        .filter(|request| {
+            request
+                .reasoning_effort
+                .as_deref()
+                .is_none_or(chat::valid_reasoning_effort)
+        })
+    else {
+        return model_selection_response(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "Invalid request"}),
+        );
+    };
+    let model = match sessions::read_model_selection(&request.session_id) {
+        Ok(Some(Some(selection))) if selection.provider == "ollama" => selection.model,
+        Ok(_) => {
+            return model_selection_response(
+                StatusCode::NOT_FOUND,
+                json!({"error": "Ingen Ollama-chatt med det id:t."}),
+            );
+        }
+        Err(_) => {
+            return model_selection_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({"error": "Session storage unavailable"}),
+            );
+        }
+    };
+    let thinking = request.reasoning_effort;
+    let owned = state.clone();
+    // Warming up now or when the answers in progress are done.
+    let warming = state.config.use_llm && chat::uses_tool_loop(&state.config);
+    if warming {
+        state
+            .warmups
+            .start((model.clone(), thinking.clone()), |wanted| async move {
+                chat::warm_up(&owned.config, &model, thinking.as_deref(), &wanted).await;
+            });
+    }
+    model_selection_response(StatusCode::ACCEPTED, json!({"warming": warming}))
 }
 
 #[derive(serde::Deserialize)]
@@ -1653,6 +1725,7 @@ fn router_with_project_data(
         config,
         project_data,
         approvals: Default::default(),
+        warmups: Default::default(),
     });
     Router::new()
         .route("/ui/", get(web::index))
@@ -1668,6 +1741,7 @@ fn router_with_project_data(
         .route("/v1/session/approval", get(read_session_approval))
         .route("/v1/session/approval/revoke", post(revoke_session_approval))
         .route("/v1/chat/stop", post(stop_chat))
+        .route("/v1/chat/warmup", post(warm_up_chat))
         .route("/v1/sessions", post(create_provider_session))
         .route("/v1/process-model/review", post(review_process))
         .route("/v1/copilot/sessions", post(create_copilot_session))

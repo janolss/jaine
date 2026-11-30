@@ -16,6 +16,10 @@ let openDecision = null;
 let activeTurn = null;
 // The reasoning levels the chat's model lists. No other level is sent.
 let reasoningLevels = [];
+// The level chosen for each model, so a new chat does not change it by itself.
+const chosenReasoning = new Map();
+// The model of the current chat.
+let sessionModel = null;
 // Whether changes in this chat are approved in advance.
 let sessionApproval = false;
 let handingOver = false;
@@ -104,13 +108,35 @@ function showReasoning(model) {
     .filter(level => typeof level === "string" && /^[a-z]{1,16}$/.test(level));
   const standard = metadata?.defaultReasoningEffort;
   const select = $("reasoning");
+  sessionModel = model?.id ?? null;
   select.replaceChildren(
     new Option(typeof standard === "string"
       ? `Modellens standard (${reasoningLabel(standard)})` : "Modellens standard", ""),
     ...reasoningLevels.map(level => new Option(reasoningLabel(level), level)));
-  select.value = "";
+  const chosen = chosenReasoning.get(sessionModel);
+  select.value = reasoningLevels.includes(chosen) ? chosen : "";
   $("reasoning-container").hidden = !reasoningLevels.length;
 }
+
+// The level sent with a request; without one the model's default applies.
+function reasoningChoice() {
+  const level = $("reasoning").value;
+  return reasoningLevels.includes(level) ? { reasoningEffort: level } : {};
+}
+
+// Lets a local model read the instructions and tools before the first question.
+// Nothing depends on it, so a failure only means that question waits.
+function warmUp() {
+  if (!session || sessionProvider !== "ollama") return;
+  request("/v1/chat/warmup", { method: "POST",
+    body: JSON.stringify({ sessionId: session, ...reasoningChoice() }) }).catch(() => {});
+}
+
+$("reasoning").addEventListener("change", () => {
+  if (!sessionModel) return;
+  chosenReasoning.set(sessionModel, $("reasoning").value);
+  warmUp();
+});
 
 async function loadModels() {
   const select = $("model");
@@ -419,6 +445,7 @@ $("start").addEventListener("click", async () => {
     session = result.sessionId;
     sessionProvider = result.provider;
     showReasoning(models.find(item => item.id === selectedModel));
+    warmUp();
     $("session-status").textContent = `Chatt för ${$("repository").selectedOptions[0].textContent} är klar.`;
     $("message").disabled = false;
     $("send").disabled = false;
@@ -461,8 +488,7 @@ $("chat-form").addEventListener("submit", async event => {
     let result = await request("/v1/chat", { method: "POST", body: JSON.stringify({
       sessionId: activeSession, message, context: { repositoryId: activeRepository },
       expectedProvider: activeProvider, interactiveApproval: true,
-      ...(reasoningLevels.includes($("reasoning").value)
-        ? { reasoningEffort: $("reasoning").value } : {})
+      ...reasoningChoice()
     }) });
     while (result.approval) {
       const { approval } = result;
