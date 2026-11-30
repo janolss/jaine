@@ -878,11 +878,13 @@ När en Ollama-chatt startas i `/simple/`, och när resonemangsnivån ändras,
 förvärms modellen i bakgrunden (`POST /v1/chat/warmup`): två anrop med
 instruktionerna och verktygskatalogen som bara genererar en token. Det andra får
 Ollama att spara sitt arbete just där frågorna börjar. Med `gemma4:12b-mlx` tog
-det cirka 37 sekunder, varefter prompten för en fråga lästes in på under en
-sekund. En fråga som ställs under tiden väntar ut det pågående anropet, som mest
-lika länge som utan förvärmning, och det andra anropet hoppas då över. Ingen
-förvärmning görs medan ett svar pågår, för Copilot eller för det källgrundade
-läget. Efter att Ollama laddat ur modellen får nästa fråga vänta som förut.
+det cirka 40 sekunder, varefter prompten för en fråga lästes in på under en
+sekund. En fråga med samma modell och nivå som ställs under tiden väntar ut det
+pågående anropet, och det andra hoppas då över. En fråga till en annan lokal
+modell, med annan nivå eller med en vald projektkälla avbryter förvärmningen.
+En förvärmning som begärs medan en lokal modell svarar startar när svaret är
+klart. Copilot och det källgrundade läget förvärms inte. Efter att Ollama laddat
+ur modellen får nästa fråga vänta som förut.
 Webbvyn kommer ihåg vald nivå per modell tills sidan laddas om.
 
 I verktygsloopen hålls instruktionerna och verktygskatalogen oförändrade mellan

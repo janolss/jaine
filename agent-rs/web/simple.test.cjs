@@ -659,7 +659,9 @@ test("a local model is warmed up with the chosen level, which a new chat keeps",
     "/v1/providers/ollama/models": [{ models: [{ id: "m", name: "M", metadata }] }],
     "/v1/sessions": [{ sessionId: "first", provider: "ollama", model: "m" },
       { sessionId: "second", provider: "ollama", model: "m" }],
-    "/v1/chat/warmup": [{ warming: true }, { warming: true }, { warming: true }],
+    "/v1/chat/warmup": [{ warming: true }, { warming: true }, { warming: true },
+      { warming: true }],
+    "/v1/chat": [{ reply: "Klart", error: null }],
   });
   await ready;
   const warmed = () => calls.filter(call => call.url === "/v1/chat/warmup")
@@ -674,6 +676,13 @@ test("a local model is warmed up with the chosen level, which a new chat keeps",
   await elements.start.emit("click");
   assert.equal(elements.reasoning.value, "off");
   assert.deepEqual(warmed().at(-1), { sessionId: "second", reasoningEffort: "off" });
+  // The agent holds it back until the answer in progress is done.
+  elements.message.value = "Hej";
+  const answered = elements["chat-form"].emit("submit");
+  elements.reasoning.value = "on";
+  await elements.reasoning.emit("change");
+  assert.deepEqual(warmed().at(-1), { sessionId: "second", reasoningEffort: "on" });
+  await answered;
 });
 
 test("a reasoning level is offered only for a model that lists levels", async () => {

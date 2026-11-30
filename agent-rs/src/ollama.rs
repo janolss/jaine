@@ -198,6 +198,10 @@ impl LlmProvider for OllamaClient {
             .collect())
     }
 
+    fn warm_up_key(&self) -> Option<crate::warmup::Key> {
+        Some((self.model.clone(), self.thinking.clone()))
+    }
+
     async fn send(&self, messages: &[Message], tools: &Value) -> Result<Message, OllamaError> {
         let result = self.post_chat(&self.request(messages, tools)).await;
         let reply = result.as_ref().ok();

@@ -357,9 +357,9 @@ async fn chat_handler(
             approvals::APPROVAL_TIMEOUT,
             journal::Journal::in_directory(state.project_data.clone()),
             move |approver| async move {
-                let _turn = owned.warmups.turn();
                 let mut parsed = parsed;
                 parsed.approver = Some(approver);
+                parsed.warmups = Some(owned.warmups.clone());
                 chat::handle_chat(
                     &owned.config,
                     &parsed,
@@ -372,7 +372,8 @@ async fn chat_handler(
         return follow_turn(&state, turn).await;
     }
 
-    let _turn = state.warmups.turn();
+    let mut parsed = parsed;
+    parsed.warmups = Some(state.warmups.clone());
     let result = chat::handle_chat(&state.config, &parsed, pat, state.project_data.clone()).await;
     chat_response(result, Vec::new(), None)
 }
@@ -432,13 +433,15 @@ async fn warm_up_chat(
     };
     let thinking = request.reasoning_effort;
     let owned = state.clone();
-    let warming = state.config.use_llm
-        && chat::uses_tool_loop(&state.config)
-        && state
+    // Warming up now or when the answers in progress are done.
+    let warming = state.config.use_llm && chat::uses_tool_loop(&state.config);
+    if warming {
+        state
             .warmups
             .start((model.clone(), thinking.clone()), |wanted| async move {
                 chat::warm_up(&owned.config, &model, thinking.as_deref(), &wanted).await;
             });
+    }
     model_selection_response(StatusCode::ACCEPTED, json!({"warming": warming}))
 }
 

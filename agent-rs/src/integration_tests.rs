@@ -4116,6 +4116,78 @@ async fn a_warm_up_sends_the_prompt_start_of_the_chat_s_questions() {
 }
 
 #[tokio::test]
+async fn a_warm_up_asked_for_during_an_answer_follows_it() {
+    let state = Arc::new(Mutex::new(MockState {
+        replies: VecDeque::from([
+            call("search_documents", json!({})),
+            json!({"role": "assistant", "content": "Klart"}),
+            json!({"role": "assistant", "content": ""}),
+            json!({"role": "assistant", "content": ""}),
+        ]),
+        tool_delay_ms: 300,
+        ..Default::default()
+    }));
+    let (_mock, agent) = setup(state.clone(), 6).await;
+    let client = reqwest::Client::new();
+    let created: Value = client
+        .post(format!("{}/v1/sessions", agent.url))
+        .bearer_auth("test-token")
+        .json(&json!({"repositoryId": REPO_ID, "provider": "ollama", "model": "test-model"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let session = created["sessionId"].as_str().unwrap().to_owned();
+    let mut question = request("Visa dokument");
+    question["sessionId"] = json!(session);
+    question["expectedProvider"] = json!("ollama");
+    let (answering, other) = (client.clone(), agent.url.clone());
+    let answer = tokio::spawn(async move {
+        answering
+            .post(format!("{other}/v1/chat"))
+            .bearer_auth("test-token")
+            .json(&question)
+            .send()
+            .await
+            .unwrap()
+            .status()
+    });
+    let chats = || state.lock().unwrap().chats.len();
+    let reaches = |count: usize| async move {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while chats() < count {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+    };
+    reaches(1).await;
+    let response = client
+        .post(format!("{}/v1/chat/warmup", agent.url))
+        .bearer_auth("test-token")
+        .json(&json!({"sessionId": session}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    assert_eq!(answer.await.unwrap(), StatusCode::OK);
+    reaches(4).await;
+    let state = state.lock().unwrap();
+    // The answer's two requests come first, then the warm-up's two.
+    let warmed: Vec<_> = state
+        .chats
+        .iter()
+        .map(|chat| chat.get("options").is_some())
+        .collect();
+    assert_eq!(warmed, [false, false, true, true]);
+    drop(state);
+    crate::sessions::clear_session(&session).unwrap();
+}
+
+#[tokio::test]
 async fn provider_overview_requires_auth_and_reports_model_presence() {
     let state = Arc::new(Mutex::new(MockState::default()));
     let (_mock, agent) = setup(state.clone(), 6).await;

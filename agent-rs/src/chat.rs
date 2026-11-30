@@ -62,6 +62,10 @@ pub struct ChatRequest {
     /// Set by the HTTP layer for such a client; never part of the request body.
     #[serde(skip)]
     pub approver: Option<Approver>,
+    /// Set by the HTTP layer, so a local model's answer and its warm-ups can be
+    /// kept apart.
+    #[serde(skip)]
+    pub warmups: Option<crate::warmup::Warmups>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -958,6 +962,12 @@ pub(crate) async fn handle_agent_tool_loop<P: LlmProvider>(
     if let Some(approver) = &req.approver {
         approver.accept_stop();
     }
+    // Held until the turn ends, also while it waits for the user.
+    let _local_turn = match (&req.warmups, client.warm_up_key()) {
+        // A selected source starts the prompt differently.
+        (Some(warmups), Some(key)) => Some(warmups.turn(source_context.is_none().then_some(&key))),
+        _ => None,
+    };
     let web_key = config
         .modelm8_process
         .as_ref()
@@ -1851,6 +1861,7 @@ mod tests {
             },
             interactive_approval: false,
             reasoning_effort: None,
+            warmups: None,
             approver: None,
         };
         assert!(req.validate().is_err());
@@ -1872,6 +1883,7 @@ mod tests {
             },
             interactive_approval: false,
             reasoning_effort: None,
+            warmups: None,
             approver: None,
         };
         assert!(req.validate().is_err());
@@ -1893,6 +1905,7 @@ mod tests {
             },
             interactive_approval: false,
             reasoning_effort: None,
+            warmups: None,
             approver: None,
         };
         assert!(req.validate().is_err());
@@ -1964,6 +1977,7 @@ mod tests {
             },
             interactive_approval: false,
             reasoning_effort: None,
+            warmups: None,
             approver: None,
         };
         assert!(req.validate().is_ok());

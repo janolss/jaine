@@ -127,7 +127,7 @@ function reasoningChoice() {
 // Lets a local model read the instructions and tools before the first question.
 // Nothing depends on it, so a failure only means that question waits.
 function warmUp() {
-  if (!session || sessionProvider !== "ollama" || chatPending) return;
+  if (!session || sessionProvider !== "ollama") return;
   request("/v1/chat/warmup", { method: "POST",
     body: JSON.stringify({ sessionId: session, ...reasoningChoice() }) }).catch(() => {});
 }
