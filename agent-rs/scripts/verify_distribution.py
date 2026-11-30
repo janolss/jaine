@@ -123,6 +123,31 @@ def verify_missing_bundled_launcher(agent):
             raise RuntimeError("Missing bundled modelM8 was not reported: {}".format(result.stderr))
 
 
+def verify_doctor_modelm8(agent, directory, version):
+    """The bundled modelM8 must satisfy the agent's own diagnostic check."""
+    with tempfile.TemporaryDirectory(prefix=".jaine-doctor-test-", dir=directory) as cwd:
+        result = subprocess.run(
+            [str(agent), "doctor", "--modelm8"],
+            cwd=cwd,
+            env={
+                "PATH": "/usr/bin:/bin",
+                "HOME": cwd,
+                "AGENT_TOKEN": "integration-token",
+                "MODELM8_TRANSPORT": "bundled",
+                "TWO_C8_BASE_URL": "https://example.invalid",
+                "TWO_C8_API_KEY": "synthetic-test-key",
+                "USE_LLM": "false",
+            },
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        expected = "OK modelM8 reported version {} and a valid schema-1 diagnostic declaration"
+        if result.returncode != 0 or expected.format(version) not in result.stdout:
+            raise RuntimeError("Bundled modelM8 failed doctor:\n{}{}".format(
+                result.stdout, result.stderr))
+
+
 def verify_bundled_copilot(distribution):
     root = Path(distribution) / "copilot"
     cli = root / "bin/copilot"
@@ -261,9 +286,8 @@ def verify(distribution):
         raise ValueError("Unsupported distribution test host")
     if (distribution / "modelm8.lock.json").read_bytes() != fetch_modelm8.LOCK_PATH.read_bytes():
         raise ValueError("Packaged modelM8 lock does not match source")
-    fetch_modelm8.validate_manifest(
-        distribution / "modelm8", fetch_modelm8.load_lock(fetch_modelm8.LOCK_PATH, target)
-    )
+    lock = fetch_modelm8.load_lock(fetch_modelm8.LOCK_PATH, target)
+    fetch_modelm8.validate_manifest(distribution / "modelm8", lock)
     if target == "macos-arm64":
         verify_bundled_copilot(distribution)
     agent = distribution / "bin" / "jaine-agent"
@@ -361,6 +385,7 @@ def verify(distribution):
         backend.shutdown()
         thread.join()
         backend.server_close()
+    verify_doctor_modelm8(agent, distribution.parent, lock["version"])
 
 
 def main():

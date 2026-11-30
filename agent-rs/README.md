@@ -822,8 +822,9 @@ lokala kontrollerna lyckas initierar det MCP och läser enbart resursen
 Det kontrollerar schema 1, deklarerad diagnostik och redirect-policy, samt att
 resursens namn och numeriska paketversion överensstämmer med MCP-handshake.
 Äldre servrar utan resursen, okänt schema, avvikande värden, timeout och transportfel
-ger `FAIL` utan råa svar. Den medföljande låsta modelM8 2.0.2 saknar resursen;
-en versionssträng ensam bevisar inte att den finns. Ingen automatisk fallback sker.
+ger `FAIL` utan råa svar. Den medföljande låsta modelM8 2.0.3 tillhandahåller
+resursen; en versionssträng ensam bevisar inte att en annan server gör det. Ingen
+automatisk fallback sker.
 
 Resultatet är **serverns deklaration**, inte verifierad identitet, filintegritet,
 faktisk redirect-policy eller backendautentisering. HTTP-kontrollen använder varken
@@ -866,7 +867,7 @@ Vid start visas lyssningsadress, modelM8 och Ollama-konfiguration. Loggnivån ä
 
 ### modelM8-fel och känslig information
 
-Den låsta modelM8 `v2.0.2` utelämnar 2c8:s råa felkropp ur klientfel.
+Den låsta modelM8 `v2.0.3` utelämnar 2c8:s råa felkropp ur klientfel.
 Som ett extra skydd lämnar JAIne inte vidare innehåll eller strukturerade data från modelM8:s
 `isError` till API, provider eller logg. I stället visas verktygsnamn, en begränsad
 felklass och, när det kända 2c8-felformatet matchar, en **rapporterad** HTTP-status.
@@ -964,7 +965,7 @@ Linux-låset måste ett faktiskt släppt paket för samma låsta version granska
 `asset` och verifierade `sha256` anges i `platforms.linux-x64`. Manifest och kompatibilitet
 måste motsvara agenten; versioner eller taggar ska inte ändras utan samordnad release.
 Vid uppdatering ska version, releasetagg, filnamn och granskad SHA-256 i låsfilen ändras
-tillsammans och integrationstestet köras igen. Den låsta releasen är `v2.0.2`.
+tillsammans och integrationstestet köras igen. Den låsta releasen är `v2.0.3`.
 De publicerade manifesten för båda plattformarna anger JAIne `=0.3.3` och den
 testade kandidatrevisionen `977cf6b4b3552cd4c21673eb6740944bbbc293d7`; den
 slutliga distributionens revision blir en senare commit.
@@ -983,7 +984,7 @@ Node-runtime. HTTP är fortfarande standard; se katalogens `README.md` för konf
 STDIO. Inga hemligheter eller lokala `.env`-filer kopieras med.
 På Linux x86_64 väljs `x86_64-unknown-linux-gnu` automatiskt. Övriga plattformar avvisas;
 cross-compilation stöds inte.
-Den paketerade modelM8 `v2.0.2` läser inte arbetskatalogens `.env`; konfigurera
+Den paketerade modelM8 `v2.0.3` läser inte arbetskatalogens `.env`; konfigurera
 JAIne enligt nedan så att agenten förmedlar inställningarna till processen.
 
 CI arkiverar katalogen, packar upp den på en annan plats och testar den faktiska agentbinären
