@@ -1043,7 +1043,7 @@ fn logged_part(reply: &str) -> &str {
 /// Decodes the JSON escapes that can spell out a protected value, anywhere in the
 /// text, also when it is quoted several times. Other escapes are left as written.
 /// `None` means that the text is quoted too deeply to check.
-fn unescaped(text: &str) -> Option<String> {
+pub(crate) fn unescaped(text: &str) -> Option<String> {
     let mut text = text.to_owned();
     // Bounded: crafted text can need a pass for every few characters.
     for _ in 0..8 {

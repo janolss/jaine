@@ -620,22 +620,23 @@ async fn run_experimental_tool(
 /// Characters of the model's thinking kept for debugging a reply without an answer.
 const LOGGED_THINKING: usize = 4000;
 
-/// Notes a reply that held neither an answer nor a tool call. The end of the
-/// thinking shows what the model meant to do; it can hold model content, so it
-/// needs debug logging and is withheld if it holds a known key.
-fn log_unanswered(config: &Config, key: Option<&crate::mcp::WebKey>, thinking: &str) {
-    let characters = thinking.chars().count();
-    tracing::warn!(
-        thinking_chars = characters,
-        "the model returned neither an answer nor a tool call"
-    );
-    if !contains_sensitive_value(&json!(thinking), config, key) {
-        let end: String = thinking
-            .chars()
-            .skip(characters.saturating_sub(LOGGED_THINKING))
-            .collect();
-        tracing::debug!(target: "jaine_agent::ollama", thinking = ?end, "reply without an answer");
+/// A reply without an answer is asked again only if it came this quickly, so a
+/// slow model does not keep a client waiting twice as long.
+const RETRY_WITHIN: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The end of the thinking, which shows what the model meant to do, unless it may
+/// hold a known key, also one written with JSON escapes.
+fn loggable_thinking(
+    config: &Config,
+    key: Option<&crate::mcp::WebKey>,
+    thinking: &str,
+) -> Option<String> {
+    let secret = |text: &str| contains_sensitive_value(&json!(text), config, key);
+    if secret(thinking) || crate::copilot::unescaped(thinking).is_none_or(|text| secret(&text)) {
+        return None;
     }
+    let skipped = thinking.chars().count().saturating_sub(LOGGED_THINKING);
+    Some(thinking.chars().skip(skipped).collect())
 }
 
 fn log_model_time(round: usize, asked: &crate::timing::Timing, outcome: &str) {
@@ -1124,14 +1125,27 @@ pub(crate) async fn handle_agent_tool_loop<P: LlmProvider>(
         if calls.is_empty() {
             if reply.is_empty() {
                 let unanswered = messages.pop().and_then(|message| message.thinking);
-                log_unanswered(
-                    config,
-                    web_key.as_deref(),
-                    unanswered.as_deref().unwrap_or_default(),
-                );
+                let thinking = unanswered.as_deref().unwrap_or_default();
                 // A local model sometimes returns only its thinking. The same
                 // request usually succeeds, and nothing has run for it.
-                if !asked_again {
+                let retrying = !asked_again && asked.elapsed_ms() < RETRY_WITHIN.as_millis();
+                tracing::warn!(
+                    round,
+                    retrying,
+                    session = session_id,
+                    model,
+                    thinking_chars = thinking.chars().count(),
+                    "the model returned neither an answer nor a tool call"
+                );
+                // It can hold model content, so it needs debug logging.
+                if let Some(thinking) = loggable_thinking(config, web_key.as_deref(), thinking) {
+                    tracing::debug!(
+                        target: "jaine_agent::ollama",
+                        thinking = ?thinking,
+                        "reply without an answer"
+                    );
+                }
+                if retrying {
                     asked_again = true;
                     round -= 1;
                     continue;
@@ -1827,9 +1841,8 @@ mod tests {
         assert!(request.approver.is_none() && !request.interactive_approval);
     }
 
-    #[test]
-    fn test_tool_flow_rejects_sensitive_values_even_when_nested_or_escaped() {
-        let config = Config {
+    fn secret_config() -> Config {
+        Config {
             port: 0,
             agent_token: "agent-secret".into(),
             cors_origin: None,
@@ -1844,7 +1857,28 @@ mod tests {
             max_tool_rounds: 1,
             source_grounded: false,
             copilot: None,
-        };
+        }
+    }
+
+    #[test]
+    fn thinking_that_may_hold_a_key_is_not_logged() {
+        let config = secret_config();
+        for thinking in ["Nyckeln agent-secret", "agent-\\u0073ecret"] {
+            assert_eq!(
+                loggable_thinking(&config, None, thinking),
+                None,
+                "{thinking}"
+            );
+        }
+        let long = format!("början{}slut", "x".repeat(LOGGED_THINKING));
+        let shown = loggable_thinking(&config, None, &long).unwrap();
+        assert_eq!(shown.chars().count(), LOGGED_THINKING);
+        assert!(shown.ends_with("slut"), "{shown}");
+    }
+
+    #[test]
+    fn test_tool_flow_rejects_sensitive_values_even_when_nested_or_escaped() {
+        let config = secret_config();
         let key = crate::mcp::WebKey::for_test("quoted\"secret");
         assert!(contains_sensitive_value(
             &json!({"nested": [{"key":"quoted\"secret"}]}),

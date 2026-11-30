@@ -908,8 +908,8 @@ delar det. Håll nivån riktad mot `jaine_agent::copilot`; ett generellt
 
 Får verktygsloopen ett svar utan vare sig text eller verktygsanrop, vilket har
 setts med en lokal modell som bara returnerat sitt resonemang, ställs samma
-fråga till modellen en gång till innan turen avbryts. Händelsen loggas som
-varning. `RUST_LOG=info,jaine_agent::ollama=debug` tar även med slutet av
+fråga till modellen en gång till innan turen avbryts, om det tomma svaret kom
+inom 60 sekunder. Händelsen loggas som varning. `RUST_LOG=info,jaine_agent::ollama=debug` tar även med slutet av
 resonemanget (högst 4000 tecken, inte om någon av agentens kända nycklar finns i
 det); det kan innehålla modellinnehåll och annan känslig text.
 
