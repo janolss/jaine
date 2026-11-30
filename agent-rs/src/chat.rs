@@ -572,7 +572,15 @@ async fn run_experimental_tool(
             .await;
         return Ok(json!({"error": "Svaret avbröts före anropet.", "tool": name}).to_string());
     }
+    let called = crate::timing::Timing::start();
     let result = call_discovered_modelm8_tool(config, name, Value::Object(args)).await;
+    // The name is in the discovered catalogue, checked above.
+    tracing::debug!(
+        target: crate::timing::TARGET,
+        tool = name,
+        ms = called.elapsed_ms(),
+        "modelM8 call"
+    );
     if let (Some(approval), Some(approver)) = (approval, &request.approver) {
         let outcome = match &result {
             Ok(_) => Outcome::Ok,
@@ -764,6 +772,7 @@ pub(crate) async fn handle_agent_tool_loop<P: LlmProvider>(
         ));
     }
 
+    let preparing = crate::timing::Timing::start();
     let tool_schemas = if source_context.is_some() {
         json!([])
     } else if experimental {
@@ -795,6 +804,11 @@ pub(crate) async fn handle_agent_tool_loop<P: LlmProvider>(
              användaren ber om det.",
         );
     }
+    tracing::debug!(
+        target: crate::timing::TARGET,
+        ms = preparing.elapsed_ms(),
+        "tool catalogue"
+    );
     let mut messages = vec![Message::new("system", system)];
     messages.extend(get_session_turns(session_id)?.into_iter().map(|turn| {
         let role = match turn.role {
@@ -829,6 +843,7 @@ pub(crate) async fn handle_agent_tool_loop<P: LlmProvider>(
                 ));
             }
         }
+        let asked = crate::timing::Timing::start();
         let assistant = tokio::select! {
             biased;
             // Dropping the request also ends the provider's work on it.
@@ -853,6 +868,12 @@ pub(crate) async fn handle_agent_tool_loop<P: LlmProvider>(
                 ));
             }
         }
+        tracing::debug!(
+            target: crate::timing::TARGET,
+            round,
+            ms = asked.elapsed_ms(),
+            "model reply"
+        );
         let calls = assistant.tool_calls.clone();
         let reply = assistant.content.trim().to_string();
         messages.push(assistant);
