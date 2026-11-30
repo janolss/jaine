@@ -656,26 +656,36 @@ mod tests {
         .unwrap();
         write(&work.join(".env"), "work");
         let run = |case: &str| {
-            assert!(
-                Command::new(&agent)
-                    .args([
-                        "--exact",
-                        "config::tests::dotenv_legacy_precedence_and_user_config"
-                    ])
-                    .current_dir(&work)
-                    .env_clear()
-                    .env(CHILD, case)
-                    .env("HOME", &home)
-                    .env("APPDATA", &appdata)
-                    .env("LOCALAPPDATA", &local)
-                    .env("XDG_CONFIG_HOME", &xdg_config)
-                    .env("XDG_DATA_HOME", &xdg_data)
-                    .env("JAINE_DOTENV_EXISTING", "environment")
-                    .status()
-                    .unwrap()
-                    .success(),
-                "case {case}"
-            );
+            let mut command = Command::new(&agent);
+            command
+                .args([
+                    "--exact",
+                    "config::tests::dotenv_legacy_precedence_and_user_config",
+                ])
+                .current_dir(&work)
+                .env_clear()
+                .env(CHILD, case)
+                .env("HOME", &home)
+                .env("APPDATA", &appdata)
+                .env("LOCALAPPDATA", &local)
+                .env("XDG_CONFIG_HOME", &xdg_config)
+                .env("XDG_DATA_HOME", &xdg_data)
+                .env("JAINE_DOTENV_EXISTING", "environment");
+            // A process forked by another test can briefly hold the fresh copy
+            // open for writing, which Linux reports as "Text file busy".
+            let started = std::time::Instant::now();
+            let status = loop {
+                match command.status() {
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::ExecutableFileBusy
+                            && started.elapsed() < std::time::Duration::from_secs(10) =>
+                    {
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                    result => break result.unwrap(),
+                }
+            };
+            assert!(status.success(), "case {case}");
         };
         run("work");
         std::fs::remove_file(work.join(".env")).unwrap();

@@ -1,8 +1,48 @@
 # JAIne-agentdistribution
 
+## Installation på macOS
+
+Paketet kräver en Mac med Apple Silicon. Node.js och modelM8 ingår och behöver inte
+installeras. Ollama installeras separat om du vill använda lokala modeller.
+
+1. Hämta `jaine-macos-arm64.tar.gz` och `.sha256`-filen från en release eller en godkänd
+   CI-körning (se nedan) till en ny mapp.
+2. Kontrollera arkivet: `shasum -a 256 -c jaine-macos-arm64.tar.gz.sha256`.
+3. Packa upp i en mapp som bara du kan skriva till, exempelvis
+   `mkdir -p ~/Applications && tar -xzf jaine-macos-arm64.tar.gz -C ~/Applications`.
+   `/Applications` och `/tmp` fungerar inte: JAIne vägrar använda Copilot CLI från en
+   mapp som andra kan skriva till.
+4. Dubbelklicka på **Starta JAIne.command** i den uppackade mappen. Ett terminalfönster
+   öppnas och därefter webbläsaren. Stoppa JAIne med `Ctrl+C` eller stäng fönstret.
+
+Paketet är inte signerat eller notariserat av Apple. En fil som hämtats med webbläsaren
+kan därför stoppas av macOS. Kontrollera checksumman och att du litar på källan. Tillåt
+sedan filen under **Systeminställningar → Integritet och säkerhet**, eller ta bort
+karantänmärkningen med `xattr -dr com.apple.quarantine ~/Applications/jaine-macos-arm64`.
+Det stänger av macOS kontroll för mappen. Installationen är inte provad på en ny Mac.
+
+**Uppdatera:** stoppa JAIne, ta bort den gamla mappen och packa upp den nya.
+Inställningar och data ligger kvar i `~/Library/Application Support/JAIne`.
+**Avinstallera:** ta bort mappen och, om data inte ska sparas, katalogen ovan.
+Uppgifter i nyckelringen tas bort separat i appen Nyckelhanterare.
+
+## Felsökning
+
+| Symptom | Åtgärd |
+|---|---|
+| ”Medföljande Copilot CLI kunde inte verifieras” | Flytta mappen till exempelvis `~/Applications`. Packa upp på nytt om filen har ändrats. |
+| ”Kunde inte förbereda Copilot-katalogen” | Katalogen i meddelandet ska ägas av dig, ha behörigheten `700` och inte vara en symbolisk länk. |
+| ”modelM8 kunde inte starta” | Starta om JAIne och kontrollera 2c8-adressen. Den ska använda HTTPS, eller `http://127.0.0.1` lokalt. |
+| ”Inga repon hittades” eller repon kan inte hämtas | Kontrollera adress och API-nyckel och starta om JAIne; anslutningen kan inte bytas under körning. |
+| Ändringar utförs inte | Skrivrutan måste vara ikryssad vid anslutningen. Låskrav och spärrlistor i modelM8 gäller även då. |
+| ”Ollama HTTP-fel: tidsgränsen överskreds” | Modellen svarade inte inom 120 sekunder. Prova igen när den är laddad, eller välj en mindre modell. |
+| Inga Ollama-modeller visas | Kontrollera att Ollama körs och att `ollama list` visar minst en modell. |
+| Chatten avvisas efter en paus eller omstart | Sessionen har förfallit. Starta en ny chatt. |
+
 ## Prova Copilot och 2c8 i webben
 
-Starta `bin/jaine-agent web`. Webbläsaren öppnas med en enkel testvy;
+Dubbelklicka på **Starta JAIne.command**, eller kör `bin/jaine-agent web` i en
+terminal. Webbläsaren öppnas med en enkel testvy;
 om den inte öppnas, använd länken som skrivs i terminalen.
 Välj provider och logga in om den kräver det. Ange 2c8-backendens adress
 och API-nyckel, välj ett repo och en tillgänglig modell i listorna och
@@ -61,6 +101,7 @@ Copilot-2c8-flödet. Ett separat isolerat CLI-prov använder enbart syntetisk
 modell och syntetisk modelM8; se `tests/copilot-byok-inherited.md` i källträdet.
 Hämta inte ett bygge från en pågående eller misslyckad körning.
 
+- `Starta JAIne.command` — startar webbläget med dubbelklick, endast macOS
 - `bin/jaine-agent` — agentens körbara fil
 - `bin/.env.example` — exempelkonfiguration
 - `modelm8/bin/modelm8` — startkommando för modelM8
@@ -146,8 +187,8 @@ Katalogerna varierar med installation och version. Paketet installerar inte sjä
 
 Starta `bin/jaine-agent` efter konfigurationen. Hela katalogen kan flyttas utan att ändra
 konfigurationen för modelM8. Ollama och en lämplig modell krävs för Ollama-chatten
-om inte `USE_LLM=false`. Detta är ett preliminärt katalogbaserat paket som startas
-från terminalen, inte en macOS `.app` eller en komplett JAIne-installation.
+om inte `USE_LLM=false`. Detta är ett preliminärt katalogbaserat paket, inte en
+signerad macOS `.app` eller en komplett JAIne-installation.
 
 Agenten innehåller en första webbchatt på `http://127.0.0.1:8787/ui/` (anpassa
 porten till konfigurationen). Ange den hemliga agenttoken och ett repository-UUID.

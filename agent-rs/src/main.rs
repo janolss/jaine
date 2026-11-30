@@ -1617,7 +1617,7 @@ async fn main() {
     }
 
     let result = axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
+        .with_graceful_shutdown(shutdown_signal(simple))
         .await;
     if let Some(process) = &config.modelm8_process
         && let Err(error) = process.close().await
@@ -1627,19 +1627,32 @@ async fn main() {
     result.expect("serve");
 }
 
-async fn shutdown_signal() {
+/// Web mode runs in a terminal window, so closing it must also stop cleanly.
+/// Other modes keep the default hangup handling, for example under `nohup`.
+async fn shutdown_signal(stop_on_hangup: bool) {
     #[cfg(unix)]
     {
-        let mut terminate =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-                .expect("install SIGTERM handler");
+        use tokio::signal::unix::{SignalKind, signal};
+
+        let mut terminate = signal(SignalKind::terminate()).expect("install SIGTERM handler");
+        let mut hangup =
+            stop_on_hangup.then(|| signal(SignalKind::hangup()).expect("install SIGHUP handler"));
         tokio::select! {
             result = tokio::signal::ctrl_c() => result.expect("install Ctrl-C handler"),
             _ = terminate.recv() => {}
+            _ = async {
+                match &mut hangup {
+                    Some(hangup) => { hangup.recv().await; }
+                    None => std::future::pending().await,
+                }
+            } => {}
         }
     }
     #[cfg(not(unix))]
-    tokio::signal::ctrl_c()
-        .await
-        .expect("install Ctrl-C handler");
+    {
+        let _ = stop_on_hangup;
+        tokio::signal::ctrl_c()
+            .await
+            .expect("install Ctrl-C handler");
+    }
 }
