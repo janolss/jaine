@@ -1152,6 +1152,15 @@ om något godkänts. Samma text sparas i sessionens historik. Pluginet och klien
 utan `interactiveApproval` kan inte avbryta. Att en provider slutar debitera eller
 räkna direkt kan inte garanteras.
 
+Medan en tur körs visar webbvyerna förloppet: om agenten väntar på modellen eller
+kör ett verktyg, hur länge, och vilka verktyg som körts. API-klienter läser det
+med `GET /v1/chat/progress?sessionId=…` (agenttoken). Svaret har `running` och,
+för en pågående tur med `interactiveApproval`, `phase` (`model`, `tool`,
+`approval` eller `null`), `tool`, `seconds` i fasen, `count` (antal anrop som har
+returnerat) och `steps` (högst de 20 senaste, som `{"tool":…}` med
+`"failed":true` för ett misslyckat anrop). Bara verktygsnamn lämnas ut, aldrig
+argument eller resultat.
+
 #### Bekräftelse av ändringar
 
 Agenten har en egen lista över modelM8-verktyg som endast läser. Alla andra anrop,
