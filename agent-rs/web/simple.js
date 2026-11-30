@@ -284,12 +284,14 @@ function progressText(progress) {
 // The answer being written. It is replaced by the finished one.
 function showDraft(text) {
   const draft = $("chat-draft");
+  if (draft.textContent === text && draft.hidden === (text === "")) return;
   const appears = draft.hidden && text !== "";
+  // Follows the newest words of a long answer, unless the reader has scrolled up.
+  const following = !(draft.scrollHeight - draft.clientHeight - draft.scrollTop > 24);
   draft.textContent = text;
   draft.hidden = text === "";
   if (appears) draft.scrollIntoView({ block: "nearest" });
-  // Follows the newest words in a long answer.
-  draft.scrollTop = draft.scrollHeight;
+  if (following) draft.scrollTop = draft.scrollHeight;
 }
 
 // Shows how far the running answer has come. Returns a function that ends it.
@@ -553,7 +555,7 @@ $("chat-form").addEventListener("submit", async event => {
     while (result.approval) {
       const { approval } = result;
       // The question replaces whatever the model wrote before asking.
-      showDraft("");
+      if (generation === sessionGeneration) showDraft("");
       let answer = false;
       if (generation === sessionGeneration && !turn.stopRequested) {
         showSessionApproval(result.sessionApproval === true);

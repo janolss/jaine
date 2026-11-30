@@ -1172,10 +1172,13 @@ returnerat) och `steps` (högst de 20 senaste, som `{"tool":…}` med
 `"failed":true` för ett misslyckat anrop). Av verktygsanropen lämnas bara namnen
 ut, aldrig argument eller resultat.
 
-**Svaret medan det skrivs.** För en Ollama-tur med `interactiveApproval` begär
-agenten ett strömmat svar. Så länge modellen bara resonerar har förloppet
+**Svaret medan det skrivs.** För en Ollama-tur i verktygsloopen (webblägets
+testläge, `SOURCE_GROUNDED=false` eller en vald projektkälla) med
+`interactiveApproval` begär agenten ett strömmat svar. Det källgrundade läget
+strömmar inte. Så länge modellen bara resonerar har förloppet
 `"thinking":true`; resonemanget lämnas inte ut. När svarstexten börjar komma
-finns den hittills skrivna texten i `draft` (högst 20 000 byte), och
+finns den hittills skrivna texten i `draft` (för ett långt svar de senaste 20 000
+byten efter `…`), och
 webbvyerna visar den tills det färdiga svaret ersätter den. De frågar om
 förloppet var 400:e millisekund. Utkastet är modellens text innan turen är klar:
 modellen kan följa upp den med ett verktygsanrop, och då försvinner utkastet.

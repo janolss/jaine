@@ -770,6 +770,7 @@ test("the answer appears while it is written and gives way to the finished one",
       { ...writing, thinking: true },
       { ...writing, draft: "<b>Det finns" },
       { ...writing, draft: "<b>Det finns två" },
+      { ...writing, draft: "<b>Det finns två roller" },
     ],
   });
   const draft = elements["chat-draft"];
@@ -782,8 +783,14 @@ test("the answer appears while it is written and gives way to the finished one",
   await poll();
   assert.equal(elements["chat-progress"].textContent, "Steg 1: skriver svaret (4 s).");
   assert.deepEqual([draft.hidden, draft.textContent], [false, "<b>Det finns"]);
+  // A reader who has scrolled up stays there; at the end the draft is followed.
+  Object.assign(draft, { scrollHeight: 500, clientHeight: 100, scrollTop: 40 });
   await poll();
   assert.equal(draft.textContent, "<b>Det finns två");
+  assert.equal(draft.scrollTop, 40);
+  Object.assign(draft, { scrollTop: 400 });
+  await poll();
+  assert.equal(draft.scrollTop, 500);
   answer({ reply: "Det finns två roller.", error: null });
   await pending;
   assert.deepEqual([draft.hidden, draft.textContent], [true, ""]);

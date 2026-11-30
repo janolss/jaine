@@ -661,7 +661,7 @@ fn visible_draft<'a>(
     key: Option<&crate::mcp::WebKey>,
     answer: &'a str,
 ) -> &'a str {
-    if contains_sensitive_value(&json!(answer), config, key) {
+    if contains_secret(answer, config, key) {
         return "";
     }
     let environment = std::env::var("TWO_C8_API_KEY").unwrap_or_default();
@@ -669,6 +669,12 @@ fn visible_draft<'a>(
         .iter()
         .map(|secret| begun_at_end(answer, secret))
         .chain(key.map(|key| key.begun_at_end_of(answer)))
+        .chain(
+            config
+                .copilot
+                .as_ref()
+                .map(|copilot| copilot.token_begun_at_end_of(answer)),
+        )
         .max()
         .unwrap_or(0);
     let mut end = answer.len() - hidden;
@@ -908,27 +914,29 @@ fn contains_sensitive_value(
     key: Option<&crate::mcp::WebKey>,
 ) -> bool {
     match value {
-        Value::String(text) => {
-            (!config.agent_token.is_empty() && text.contains(&config.agent_token))
-                || config
-                    .copilot
-                    .as_ref()
-                    .is_some_and(|copilot| copilot.contains_token(text))
-                || std::env::var("TWO_C8_API_KEY")
-                    .ok()
-                    .filter(|secret| !secret.is_empty())
-                    .is_some_and(|secret| text.contains(&secret))
-                || key.is_some_and(|key| key.contains_in(text))
-        }
+        Value::String(text) => contains_secret(text, config, key),
         Value::Array(values) => values
             .iter()
             .any(|value| contains_sensitive_value(value, config, key)),
         Value::Object(values) => values.iter().any(|(name, value)| {
-            contains_sensitive_value(&Value::String(name.clone()), config, key)
-                || contains_sensitive_value(value, config, key)
+            contains_secret(name, config, key) || contains_sensitive_value(value, config, key)
         }),
         _ => false,
     }
+}
+
+/// Whether the text holds one of the keys the agent knows.
+fn contains_secret(text: &str, config: &Config, key: Option<&crate::mcp::WebKey>) -> bool {
+    (!config.agent_token.is_empty() && text.contains(&config.agent_token))
+        || config
+            .copilot
+            .as_ref()
+            .is_some_and(|copilot| copilot.contains_token(text))
+        || std::env::var("TWO_C8_API_KEY")
+            .ok()
+            .filter(|secret| !secret.is_empty())
+            .is_some_and(|secret| text.contains(&secret))
+        || key.is_some_and(|key| key.contains_in(text))
 }
 
 #[cfg(test)]
@@ -1152,9 +1160,11 @@ pub(crate) async fn handle_agent_tool_loop<P: LlmProvider>(
             if let Some(approver) = &req.approver {
                 match written {
                     Written::Thinking => approver.model_thinking(),
-                    Written::Answer(answer) => {
-                        approver.drafting(visible_draft(config, web_key.as_deref(), answer))
-                    }
+                    Written::Answer(answer) => approver.drafting(visible_draft(
+                        config,
+                        web_key.as_deref(),
+                        answer.trim_start(),
+                    )),
                 }
             }
         };
@@ -1980,6 +1990,13 @@ mod tests {
         assert_eq!(shown("Token: agent-secret och mer"), "");
         assert_eq!(shown("Nyckel: webbnyckel"), "");
         assert_eq!(begun_at_end("åäö", "ö-nyckel"), 'ö'.len_utf8());
+        let mut config = secret_config();
+        config.copilot = Some(crate::copilot::Config::with_token("copilot-token"));
+        assert_eq!(
+            visible_draft(&config, None, "Token: copilot-tok"),
+            "Token: "
+        );
+        assert_eq!(visible_draft(&config, None, "copilot-token"), "");
         assert_eq!(begun_at_end("", "nyckel"), 0);
         assert_eq!(begun_at_end("nyckel", ""), 0);
     }

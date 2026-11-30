@@ -8651,6 +8651,7 @@ async fn a_streamed_reply_is_reported_as_it_grows_and_returned_whole() {
     let (url, requests, release) = streaming_ollama(
         vec![
             part(json!({"role": "assistant", "content": "", "thinking": "Jag "})),
+            part(json!({"role": "assistant", "content": "\n\n"})),
             part(json!({"role": "assistant", "content": "", "thinking": "söker."})),
             part(json!({"role": "assistant", "content": "Två "})),
         ],
@@ -8670,13 +8671,13 @@ async fn a_streamed_reply_is_reported_as_it_grows_and_returned_whole() {
         .send_watched(&[Message::new("user", "Hej")], &json!([]), &|written| {
             seen.lock().unwrap().push(format!("{written:?}"));
             // Only an answer reported before the stream ends releases the rest.
-            if written == crate::provider::Written::Answer("Två ") {
+            if written == crate::provider::Written::Answer("\n\nTvå ") {
                 release.notify_one();
             }
         })
         .await
         .unwrap();
-    assert_eq!(reply.content, "Två ord");
+    assert_eq!(reply.content, "\n\nTvå ord");
     assert_eq!(reply.thinking.as_deref(), Some("Jag söker."));
     assert_eq!(reply.tool_calls.len(), 1);
     assert_eq!(reply.tool_calls[0].function.name, "find_models");
@@ -8685,8 +8686,8 @@ async fn a_streamed_reply_is_reported_as_it_grows_and_returned_whole() {
         [
             "Thinking",
             "Thinking",
-            "Answer(\"Två \")",
-            "Answer(\"Två ord\")"
+            "Answer(\"\\n\\nTvå \")",
+            "Answer(\"\\n\\nTvå ord\")"
         ]
     );
     assert_eq!(requests.lock().unwrap()[0]["stream"], true);

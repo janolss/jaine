@@ -217,8 +217,9 @@ pub(crate) struct CallStep {
 /// The most recent calls a progress report lists.
 const REPORTED_STEPS: usize = 20;
 
-/// How far a running turn has come. Tool names only: arguments and results can
-/// hold model content.
+/// How far a running turn has come. Of the calls only the names are given, since
+/// arguments and results can hold model content. `draft` is model content, already
+/// checked for known keys: it is for the user and must not be logged.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct Progress {
     pub phase: Option<Phase>,
@@ -237,7 +238,7 @@ pub(crate) struct Progress {
     pub draft: String,
 }
 
-/// The most of an unfinished answer that a progress report carries, in bytes.
+/// The most of an unfinished answer's end that a progress report carries, in bytes.
 const REPORTED_DRAFT: usize = 20_000;
 
 #[derive(Debug, Default)]
@@ -353,14 +354,18 @@ impl Approver {
     /// Reports the answer the model has written so far. The caller leaves out
     /// whatever must not be shown.
     pub(crate) fn drafting(&self, answer: &str) {
-        let mut end = answer.len().min(REPORTED_DRAFT);
-        while !answer.is_char_boundary(end) {
-            end -= 1;
+        let mut start = answer.len().saturating_sub(REPORTED_DRAFT);
+        while !answer.is_char_boundary(start) {
+            start += 1;
         }
         let mut history = self.log.0.lock().expect("approval log poisoned");
         history.thinking = false;
         history.draft.clear();
-        history.draft.push_str(&answer[..end]);
+        // A long answer is followed at its newest words.
+        if start > 0 {
+            history.draft.push('…');
+        }
+        history.draft.push_str(&answer[start..]);
     }
 
     /// Reports that a tool call is on its way.
@@ -1051,9 +1056,9 @@ mod tests {
         approver.model_thinking();
         approver.asking_model();
         assert_eq!(now(), (false, String::new()));
-        // A very long answer is cut between characters.
-        approver.drafting(&"å".repeat(REPORTED_DRAFT));
-        assert_eq!(now().1, "å".repeat(REPORTED_DRAFT / 2));
+        // Of a very long answer the end is reported, cut between characters.
+        approver.drafting(&format!("{}x", "å".repeat(REPORTED_DRAFT)));
+        assert_eq!(now().1, format!("…{}x", "å".repeat(REPORTED_DRAFT / 2 - 1)));
         release.send(()).unwrap();
     }
 

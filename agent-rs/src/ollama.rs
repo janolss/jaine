@@ -293,13 +293,16 @@ impl Streamed {
                     .thinking
                     .get_or_insert_default()
                     .push_str(&thinking);
-                if self.message.content.is_empty() {
+                if self.message.content.trim().is_empty() {
                     watch(Written::Thinking);
                 }
             }
             if !message.content.is_empty() {
                 self.message.content.push_str(&message.content);
-                watch(Written::Answer(&self.message.content));
+                // Blank lines alone do not begin an answer.
+                if !self.message.content.trim().is_empty() {
+                    watch(Written::Answer(&self.message.content));
+                }
             }
         }
         Ok(part.done.then(|| ChatResponse {

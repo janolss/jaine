@@ -352,10 +352,13 @@
 
   // It is replaced by the finished answer.
   function showDraft(text) {
+    if (chatDraft.textContent === text && chatDraft.hidden === (text === "")) return;
+    // Follows the newest words of a long answer, unless the reader has scrolled up.
+    const following =
+      !(chatDraft.scrollHeight - chatDraft.clientHeight - chatDraft.scrollTop > 24);
     chatDraft.textContent = text;
     chatDraft.hidden = text === "";
-    // Follows the newest words in a long answer.
-    chatDraft.scrollTop = chatDraft.scrollHeight;
+    if (following) chatDraft.scrollTop = chatDraft.scrollHeight;
   }
 
   // Shows how far the running answer has come. Returns a function that ends it.
