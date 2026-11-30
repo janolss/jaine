@@ -1505,6 +1505,7 @@ async fn run(
     timing.mark("closed");
     tracing::debug!(
         target: crate::timing::TARGET,
+        model = ?config.model,
         prompt_bytes = message.len(),
         effort = config.reasoning_effort.as_deref().unwrap_or("default"),
         reused,

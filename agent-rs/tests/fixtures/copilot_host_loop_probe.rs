@@ -45,7 +45,7 @@ impl LlmProvider for TextPlanner {
                 .iter()
                 .find(|message| message.role == "user")
                 .unwrap();
-            if user.content == "synthetic allowed" {
+            if user.content.ends_with("synthetic allowed") {
                 assert!(result.content.contains("synthetic repository"));
             } else {
                 assert!(result.content.contains("Unknown tool"));

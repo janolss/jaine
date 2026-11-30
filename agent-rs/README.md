@@ -867,10 +867,21 @@ Vid start visas lyssningsadress, modelM8 och Ollama-konfiguration. Loggnivån ä
 
 För att se var tiden går i en chattur loggar
 `RUST_LOG=info,jaine_agent::timing=debug` tiden för varje modellsvar och
-modelM8-anrop, verktygskatalogens storlek och för varje Copilot-anrop när
-runtime kontrollerats, anslutits, fått frågan, svarat och stängts (millisekunder
-efter anropets start, samt vilka slags händelser runtime rapporterat). Loggen
-innehåller bara namn och tal.
+modelM8-anrop och verktygskatalogens storlek. För varje Ollama-anrop loggas
+modellen, om svaret innehöll thinking samt de tider och tokenantal Ollama
+rapporterar; JAIne skickar ingen thinking-inställning, så modellens
+standardvärde gäller. För varje Copilot-anrop loggas modellen, vald
+reasoning-nivå och när runtime kontrollerats, anslutits, fått frågan, svarat och
+stängts (millisekunder efter anropets start, samt vilka slags händelser runtime
+rapporterat). Loggen innehåller bara namn och tal.
+
+I verktygsloopen hålls instruktionerna och verktygskatalogen oförändrade mellan
+frågorna så länge katalogen är densamma, så att Ollama kan återanvända sitt
+arbete med dem. Det som gäller en viss tur (repository, vald modell och
+skrivläge) skickas tillsammans med frågan. En lång `prompt_ms` i verktygsloopen
+efter de första frågorna tyder på att återanvändningen inte fungerat, till
+exempel för att Ollama laddat ur modellen. Det källgrundade läget och frågor med
+en vald projektkälla har annat upplägg.
 
 För att felsöka Copilot, till exempel `planner_invalid`, loggar
 `RUST_LOG=info,jaine_agent::copilot=debug` varje svar från Copilot i de
