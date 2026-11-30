@@ -121,6 +121,11 @@ impl WebKey {
     pub(crate) fn contains_in(&self, text: &str) -> bool {
         !self.0.is_empty() && text.contains(&self.0)
     }
+
+    /// How many bytes at the end of the text could be the beginning of the key.
+    pub(crate) fn begun_at_end_of(&self, text: &str) -> usize {
+        crate::chat::begun_at_end(text, &self.0)
+    }
 }
 
 impl std::fmt::Debug for WebKey {

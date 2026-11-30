@@ -29,6 +29,15 @@ pub trait ProviderError: Display {
     fn kind(&self) -> ProviderErrorKind;
 }
 
+/// How far a reply that is being written has come.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Written<'a> {
+    /// The model is reasoning and has not begun the answer.
+    Thinking,
+    /// The answer so far.
+    Answer(&'a str),
+}
+
 pub trait LlmProvider {
     type Error: ProviderError;
 
@@ -38,6 +47,16 @@ pub trait LlmProvider {
         messages: &[Message],
         tools: &Value,
     ) -> impl Future<Output = Result<Message, Self::Error>> + Send;
+    /// As `send`, reporting the reply while it is written if the provider can.
+    fn send_watched(
+        &self,
+        messages: &[Message],
+        tools: &Value,
+        watch: &(dyn Fn(Written<'_>) + Send + Sync),
+    ) -> impl Future<Output = Result<Message, Self::Error>> + Send {
+        let _ = watch;
+        self.send(messages, tools)
+    }
     /// What a warm-up has to match to prepare this provider's prompt, if it runs
     /// a local model that can be warmed up.
     fn warm_up_key(&self) -> Option<crate::warmup::Key> {
@@ -107,6 +126,22 @@ impl LlmProvider for ModelClient {
             Self::Ollama(client) => client.list_models().await.map_err(Into::into),
             Self::CopilotGrounded(client) => client.list_models().await.map_err(Into::into),
             Self::CopilotTools(client) => client.list_models().await.map_err(Into::into),
+        }
+    }
+
+    async fn send_watched(
+        &self,
+        messages: &[Message],
+        tools: &Value,
+        watch: &(dyn Fn(Written<'_>) + Send + Sync),
+    ) -> Result<Message, Self::Error> {
+        match self {
+            Self::Ollama(client) => client
+                .send_watched(messages, tools, watch)
+                .await
+                .map_err(Into::into),
+            // Copilot's tool replies are JSON envelopes, shown once complete.
+            _ => self.send(messages, tools).await,
         }
     }
 

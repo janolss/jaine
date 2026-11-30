@@ -839,7 +839,11 @@ async fn chat(State(state): State<Shared>, Json(body): Json<Value>) -> (StatusCo
     let mut state = state.lock().unwrap();
     state.chats.push(body);
     match state.replies.pop_front() {
-        Some(message) => (StatusCode::OK, Json(json!({"message": message}))),
+        // One line that is also the last one serves a streamed request too.
+        Some(message) => (
+            StatusCode::OK,
+            Json(json!({"message": message, "done": true})),
+        ),
         None => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({"error": "No mock reply"})),
@@ -8563,4 +8567,212 @@ async fn selected_local_source_is_one_turn_only_and_ollama_only() {
     drop(agent);
     drop(mock);
     fs::remove_dir_all(root).unwrap();
+}
+
+/// An Ollama that streams its reply in two parts and holds the second one back
+/// until it is released.
+async fn streaming_ollama(
+    first: Vec<Value>,
+    second: Vec<Value>,
+) -> (String, Arc<Mutex<Vec<Value>>>, Arc<tokio::sync::Notify>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let release = Arc::new(tokio::sync::Notify::new());
+    let (seen, released) = (requests.clone(), release.clone());
+    tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let (seen, released) = (seen.clone(), released.clone());
+            let (first, second) = (first.clone(), second.clone());
+            tokio::spawn(async move {
+                let mut received = Vec::new();
+                let body_start = loop {
+                    let mut chunk = [0; 4096];
+                    let read = socket.read(&mut chunk).await.unwrap();
+                    if read == 0 {
+                        return;
+                    }
+                    received.extend_from_slice(&chunk[..read]);
+                    if let Some(end) = received.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break end + 4;
+                    }
+                };
+                let head = String::from_utf8_lossy(&received[..body_start]).to_lowercase();
+                let length: usize = head
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length:"))
+                    .map_or(0, |value| value.trim().parse().unwrap());
+                while received.len() < body_start + length {
+                    let mut chunk = [0; 4096];
+                    let read = socket.read(&mut chunk).await.unwrap();
+                    assert!(read > 0);
+                    received.extend_from_slice(&chunk[..read]);
+                }
+                let open = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                            Connection: close\r\n\r\n";
+                socket.write_all(open.as_bytes()).await.unwrap();
+                if head.starts_with("get /api/tags") {
+                    let models = json!({"models": [{"name": "test-model"}]}).to_string();
+                    socket.write_all(models.as_bytes()).await.unwrap();
+                    return;
+                }
+                seen.lock()
+                    .unwrap()
+                    .push(serde_json::from_slice(&received[body_start..]).unwrap());
+                for part in first {
+                    let line = format!("{part}\n");
+                    // A line can arrive in pieces.
+                    let (start, rest) = line.as_bytes().split_at(line.len() / 2);
+                    socket.write_all(start).await.unwrap();
+                    socket.flush().await.unwrap();
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    socket.write_all(rest).await.unwrap();
+                }
+                socket.flush().await.unwrap();
+                released.notified().await;
+                for part in second {
+                    let line = format!("{part}\n");
+                    socket.write_all(line.as_bytes()).await.unwrap();
+                }
+            });
+        }
+    });
+    (url, requests, release)
+}
+
+fn part(message: Value) -> Value {
+    json!({"message": message, "done": false})
+}
+
+#[tokio::test]
+async fn a_streamed_reply_is_reported_as_it_grows_and_returned_whole() {
+    let (url, requests, release) = streaming_ollama(
+        vec![
+            part(json!({"role": "assistant", "content": "", "thinking": "Jag "})),
+            part(json!({"role": "assistant", "content": "", "thinking": "söker."})),
+            part(json!({"role": "assistant", "content": "Två "})),
+        ],
+        vec![
+            part(json!({"role": "assistant", "content": "ord"})),
+            part(json!({"role": "assistant", "content": "", "tool_calls": [
+                {"function": {"name": "find_models", "arguments": {"query": "a"}}}]})),
+            json!({"message": {"role": "assistant", "content": ""}, "done": true,
+                "eval_count": 3}),
+        ],
+    )
+    .await;
+    let config = test_config(&url, 5000, true, 6);
+    let client = crate::ollama::OllamaClient::new(&config).unwrap();
+    let seen = Mutex::new(Vec::new());
+    let reply = client
+        .send_watched(&[Message::new("user", "Hej")], &json!([]), &|written| {
+            seen.lock().unwrap().push(format!("{written:?}"));
+            // Only an answer reported before the stream ends releases the rest.
+            if written == crate::provider::Written::Answer("Två ") {
+                release.notify_one();
+            }
+        })
+        .await
+        .unwrap();
+    assert_eq!(reply.content, "Två ord");
+    assert_eq!(reply.thinking.as_deref(), Some("Jag söker."));
+    assert_eq!(reply.tool_calls.len(), 1);
+    assert_eq!(reply.tool_calls[0].function.name, "find_models");
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [
+            "Thinking",
+            "Thinking",
+            "Answer(\"Två \")",
+            "Answer(\"Två ord\")"
+        ]
+    );
+    assert_eq!(requests.lock().unwrap()[0]["stream"], true);
+}
+
+#[tokio::test]
+async fn a_streamed_reply_that_fails_or_stops_early_is_not_accepted() {
+    use crate::provider::{ProviderError, ProviderErrorKind};
+    for last in [
+        None,
+        Some(json!({"error": "synthetic-private-detail"})),
+        Some(json!("not a reply")),
+    ] {
+        let (url, _, release) = streaming_ollama(
+            vec![part(json!({"role": "assistant", "content": "Halva"}))],
+            last.into_iter().collect(),
+        )
+        .await;
+        release.notify_one();
+        let config = test_config(&url, 5000, true, 6);
+        let client = crate::ollama::OllamaClient::new(&config).unwrap();
+        let error = client
+            .send_watched(&[], &json!([]), &|_| {})
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), ProviderErrorKind::InvalidResponse, "{error}");
+        assert!(!error.to_string().contains("synthetic"), "{error}");
+    }
+}
+
+#[tokio::test]
+async fn the_progress_shows_the_answer_while_it_is_written() {
+    let (url, requests, release) = streaming_ollama(
+        vec![part(
+            json!({"role": "assistant", "content": "Det finns agent-"}),
+        )],
+        vec![json!({"message": {"role": "assistant", "content": "ytan klar"}, "done": true})],
+    )
+    .await;
+    let mut config = test_config(&url, 5000, true, 6);
+    // The held back ending could be the start of this.
+    config.agent_token = "agent-secret".into();
+    let agent = serve(crate::router(config)).await;
+    let client = reqwest::Client::new();
+    let session = "streamed-answer";
+    let mut question = request("Hej");
+    question["sessionId"] = json!(session);
+    question["interactiveApproval"] = json!(true);
+    let (asking, address) = (client.clone(), agent.url.clone());
+    let answer = tokio::spawn(async move {
+        asking
+            .post(format!("{address}/v1/chat"))
+            .bearer_auth("agent-secret")
+            .json(&question)
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()
+    });
+    let progress = format!("{}/v1/chat/progress?sessionId={session}", agent.url);
+    let report = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let report: Value = client
+                .get(&progress)
+                .bearer_auth("agent-secret")
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if report.get("draft").is_some() {
+                return report;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(report["phase"], "model");
+    assert_eq!(report["draft"], "Det finns ");
+    release.notify_one();
+    let reply = answer.await.unwrap();
+    assert_eq!(reply["reply"], "Det finns agent-ytan klar");
+    assert_eq!(requests.lock().unwrap()[0]["stream"], true);
+    crate::sessions::clear_session(session).unwrap();
 }

@@ -869,7 +869,8 @@ För att se var tiden går i en chattur loggar
 `RUST_LOG=info,jaine_agent::timing=debug` tiden för varje modellsvar och
 modelM8-anrop och verktygskatalogens storlek. För varje Ollama-anrop loggas
 modellen, om svaret innehöll thinking samt de tider och tokenantal Ollama
-rapporterar, och vald thinking-inställning (`model default` när ingen valts). För varje Copilot-anrop loggas modellen, vald
+rapporterar, och vald thinking-inställning (`model default` när ingen valts).
+För ett strömmat svar anger `first_answer_ms` när den första svarstexten kom. För varje Copilot-anrop loggas modellen, vald
 reasoning-nivå och när runtime kontrollerats, anslutits, fått frågan, svarat och
 stängts (millisekunder efter anropets start, samt vilka slags händelser runtime
 rapporterat). Loggen innehåller bara namn och tal.
@@ -1168,8 +1169,21 @@ med `GET /v1/chat/progress?sessionId=…` (agenttoken). Svaret har `running` och
 för en pågående tur med `interactiveApproval`, `phase` (`model`, `tool`,
 `approval` eller `null`), `tool`, `seconds` i fasen, `count` (antal anrop som har
 returnerat) och `steps` (högst de 20 senaste, som `{"tool":…}` med
-`"failed":true` för ett misslyckat anrop). Bara verktygsnamn lämnas ut, aldrig
-argument eller resultat.
+`"failed":true` för ett misslyckat anrop). Av verktygsanropen lämnas bara namnen
+ut, aldrig argument eller resultat.
+
+**Svaret medan det skrivs.** För en Ollama-tur med `interactiveApproval` begär
+agenten ett strömmat svar. Så länge modellen bara resonerar har förloppet
+`"thinking":true`; resonemanget lämnas inte ut. När svarstexten börjar komma
+finns den hittills skrivna texten i `draft` (högst 20 000 byte), och
+webbvyerna visar den tills det färdiga svaret ersätter den. De frågar om
+förloppet var 400:e millisekund. Utkastet är modellens text innan turen är klar:
+modellen kan följa upp den med ett verktygsanrop, och då försvinner utkastet.
+Texten visas inte om den innehåller någon av agentens kända nycklar, och en
+avslutning som kan vara början på en nyckel hålls tillbaka. Ett strömmat svar
+som innehåller ett fel eller slutar utan Ollamas sista rad godtas inte. Copilot,
+pluginet och klienter utan `interactiveApproval` får svaret först när det är
+klart.
 
 #### Bekräftelse av ändringar
 

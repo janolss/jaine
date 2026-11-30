@@ -63,7 +63,8 @@ agentens README för innehållet.
 För modeller som anger resonemangsnivåer visas **Resonemangsnivå** vid
 meddelanderutan; en lägre nivå svarar oftast snabbare men tänker mindre.
 Medan ett svar tas fram visar chatten vilket steg som pågår, hur länge och vilka
-verktyg som redan körts.
+verktyg som redan körts. Med Ollama visas dessutom svarstexten medan modellen
+skriver den.
 Den valda modellens tillgängliga metadata från Copilot SDK visas under
 modellvalet, inklusive eventuell faktureringsinformation.
 
