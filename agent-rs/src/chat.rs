@@ -266,12 +266,38 @@ pub(crate) fn format_repo_list(
 
 fn tool_text(result: &McpTextResult) -> Result<String, String> {
     if !result.text.trim().is_empty() {
-        return Ok(result.text.clone());
+        return Ok(compact_json(&result.text).unwrap_or_else(|| result.text.clone()));
     }
     if let Some(structured) = result.structured.as_ref().filter(|v| !v.is_null()) {
-        return serde_json::to_string_pretty(structured).map_err(|e| e.to_string());
+        return serde_json::to_string(structured).map_err(|e| e.to_string());
     }
     Ok("(tomt tool-svar)".to_string())
+}
+
+/// modelM8 indents its JSON, which costs a model time to read and tells it
+/// nothing. Only the whitespace between JSON's tokens is removed, so nothing else
+/// can change. `None` for text that is not JSON.
+fn compact_json(text: &str) -> Option<String> {
+    serde_json::from_str::<serde::de::IgnoredAny>(text).ok()?;
+    let mut compact = String::with_capacity(text.len());
+    let (mut quoted, mut escaped) = (false, false);
+    for character in text.chars() {
+        if quoted {
+            if escaped {
+                escaped = false;
+            } else if character == '\\' {
+                escaped = true;
+            } else if character == '"' {
+                quoted = false;
+            }
+        } else if matches!(character, ' ' | '\t' | '\n' | '\r') {
+            continue;
+        } else if character == '"' {
+            quoted = true;
+        }
+        compact.push(character);
+    }
+    Some(compact)
 }
 
 fn is_repo_id(value: &str) -> bool {
@@ -406,7 +432,8 @@ async fn run_tool(
         .await
         .map_err(|e| e.to_string())?;
         let list = format_repo_list(result.structured.as_ref(), &result.text, default_repo);
-        return Ok((list, true));
+        // An unrecognised list is passed on as modelM8 wrote it.
+        return Ok((compact_json(&list).unwrap_or(list), true));
     }
 
     match call_modelm8_tool(config, name, Value::Object(args.clone())).await {
@@ -1759,6 +1786,34 @@ mod reasoning_tests {
 #[cfg(test)]
 mod write_scope_tests {
     use super::*;
+
+    #[test]
+    fn only_the_whitespace_between_json_tokens_is_removed() {
+        let indented = "{\n  \"b\": \"två  ord\\n \\\" kvar \\\\\",\r\n\t\"a\": [ 1.50, 123456789012345678901, null ]\n}\n";
+        assert_eq!(
+            compact_json(indented).as_deref(),
+            Some("{\"b\":\"två  ord\\n \\\" kvar \\\\\",\"a\":[1.50,123456789012345678901,null]}")
+        );
+        for other in ["Inte JSON {\n  }", "{\"a\": 1} efter", ""] {
+            assert_eq!(compact_json(other), None, "{other}");
+        }
+        let result = McpTextResult {
+            text: "Rad ett\n  rad två".into(),
+            structured: None,
+        };
+        assert_eq!(tool_text(&result).as_deref(), Ok("Rad ett\n  rad två"));
+        let indented = McpTextResult {
+            text: "{\n  \"a\": 1\n}".into(),
+            structured: None,
+        };
+        let structured = McpTextResult {
+            text: String::new(),
+            structured: Some(json!({"a": 1})),
+        };
+        for result in [indented, structured] {
+            assert_eq!(tool_text(&result).as_deref(), Ok("{\"a\":1}"));
+        }
+    }
 
     #[test]
     fn a_context_value_cannot_leave_the_turn_details() {
