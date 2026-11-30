@@ -56,7 +56,7 @@ pub struct ChatRequest {
     #[serde(default)]
     pub interactive_approval: bool,
     /// How hard a reasoning model should think; one of the levels its metadata
-    /// lists. Used by Copilot only.
+    /// lists. For Ollama it is the thinking setting: `off`, `on` or a level.
     #[serde(default)]
     pub reasoning_effort: Option<String>,
     /// Set by the HTTP layer for such a client; never part of the request body.

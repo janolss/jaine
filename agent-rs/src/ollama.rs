@@ -116,11 +116,16 @@ impl OllamaClient {
             .post(format!("{}/api/show", self.base_url))
             .timeout(SHOW_TIMEOUT)
             .json(&json!({"model": model}));
-        let details: Value = match request.send().await {
-            Ok(response) if response.status().is_success() => {
-                response.json().await.unwrap_or_default()
-            }
-            _ => Value::Null,
+        let details: Option<Value> = match request.send().await {
+            Ok(response) if response.status().is_success() => response.json().await.ok(),
+            _ => None,
+        };
+        let Some(details) = details else {
+            tracing::warn!(
+                ?model,
+                "Ollama model details unavailable; no thinking setting is offered"
+            );
+            return json!({});
         };
         let levels: Vec<String> = details["thinking"]["values"]
             .as_array()

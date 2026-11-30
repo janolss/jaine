@@ -3993,6 +3993,35 @@ async fn the_chosen_thinking_setting_reaches_ollama() {
         );
     }
     crate::sessions::clear_session(session).unwrap();
+
+    // The web view's chats name their provider and model when they are created.
+    state
+        .lock()
+        .unwrap()
+        .replies
+        .push_back(json!({"role": "assistant", "content": "Klart"}));
+    let created: Value = client
+        .post(format!("{}/v1/sessions", agent.url))
+        .bearer_auth("test-token")
+        .json(&json!({"repositoryId": REPO_ID, "provider": "ollama", "model": "test-model"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let session = created["sessionId"].as_str().unwrap();
+    let mut body = request("Hej");
+    body["sessionId"] = json!(session);
+    body["expectedProvider"] = json!("ollama");
+    body["reasoningEffort"] = json!("off");
+    let (status, result) = send(&client, &agent, body).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(
+        state.lock().unwrap().chats.last().unwrap()["think"],
+        json!(false)
+    );
+    crate::sessions::clear_session(session).unwrap();
 }
 
 #[tokio::test]
