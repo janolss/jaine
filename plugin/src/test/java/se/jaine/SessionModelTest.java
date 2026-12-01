@@ -78,7 +78,7 @@ public final class SessionModelTest {
       if (value.get()) return;
       Thread.sleep(20);
     }
-    throw new AssertionError("UI är upptaget");
+    throw new AssertionError("UI is busy");
   }
 
   @Test
@@ -141,7 +141,7 @@ public final class SessionModelTest {
       });
       click(panel, "send");
       waitFor(panel, "history", "Klart");
-      check(chatBody.get().contains("\"expectedProvider\":\"future\""), "Provider saknas i chatten");
+      check(chatBody.get().contains("\"expectedProvider\":\"future\""), "Provider missing in chat");
       // A rejected session must never be continued silently on another provider.
       expired.set(true);
       for (String message : new String[]{"efter utgång", "igen"}) {
@@ -155,8 +155,8 @@ public final class SessionModelTest {
         });
         click(panel, "send");
         waitFor(panel, "history", "Sessionen kan inte användas");
-        check(chatBody.get().contains("\"expectedProvider\":\"future\""), "Providern tappades efter 409");
-        check(chatBody.get().contains("\"sessionId\":\"provider-session\""), "Sessionen byttes tyst");
+        check(chatBody.get().contains("\"expectedProvider\":\"future\""), "Provider lost after 409");
+        check(chatBody.get().contains("\"sessionId\":\"provider-session\""), "Session switched silently");
       }
     } finally {
       if (ref.get() != null) SwingUtilities.invokeAndWait(ref.get()::dispose);
@@ -186,7 +186,7 @@ public final class SessionModelTest {
     server.createContext("/health", e -> { try { reply(e, 200, "{\"ok\":true}"); } catch (Exception x) { throw new RuntimeException(x); } });
     server.createContext("/v1", e -> {
       try {
-        check(("Bearer " + TOKEN).equals(e.getRequestHeaders().getFirst("Authorization")), "Token saknas");
+        check(("Bearer " + TOKEN).equals(e.getRequestHeaders().getFirst("Authorization")), "Token missing");
         String path = e.getRequestURI().getPath();
         if (path.equals("/v1/chat")) {
           reply(e, 200, "{\"sessionId\":\"session-1\",\"reply\":\"ok\",\"toolsUsed\":[],\"error\":null}");
@@ -200,7 +200,7 @@ public final class SessionModelTest {
               + "\",\"models\":" + (status.equals("reachable") ? "[\"initial\",\"new\\u002dmodel\"]" : "null") + "}]}");
         } else if (path.equals("/v1/session/model")) {
           if (e.getRequestMethod().equals("GET")) {
-            check(e.getRequestURI().getRawQuery().equals("sessionId=session-1"), "Fel sessionquery");
+            check(e.getRequestURI().getRawQuery().equals("sessionId=session-1"), "Wrong session query");
             if (reads.incrementAndGet() == 1) {
               readStarted.countDown();
               check(releaseRead.await(5, TimeUnit.SECONDS), "Read latch timeout");
@@ -210,7 +210,7 @@ public final class SessionModelTest {
             posts.incrementAndGet();
             String body = new String(e.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
             check(body.contains("\"sessionId\":\"session-1\"") && body.contains("\"provider\":\"ollama\"")
-                && body.contains("\"model\":\"new-model\""), "Fel modellbegäran");
+                && body.contains("\"model\":\"new-model\""), "Wrong model request");
             if ((postStatus.get() == 200 && !ackOnly.get()) || postStatus.get() == 503) selected.set("new-model");
             reply(e, postStatus.get(), postStatus.get() == 200
                 ? "{\"sessionId\":\"session-1\",\"provider\":\"ollama\",\"model\":\"new-model\"}"
@@ -228,18 +228,18 @@ public final class SessionModelTest {
     AtomicInteger dialogs = new AtomicInteger();
     try {
       SwingUtilities.invokeAndWait(() -> ref.set(new JaineChatPanel(store, (panel, models, initial) -> {
-        check(SwingUtilities.isEventDispatchThread(), "Dialog utanför EDT");
+        check(SwingUtilities.isEventDispatchThread(), "Dialog outside the EDT");
         dialogs.incrementAndGet(); return "new-model";
       })));
       JaineChatPanel panel = ref.get();
       click(panel, "chooseModel");
-      check(providerGets.get() == 0 && posts.get() == 0, "Provider eller session ändrades före chatt");
+      check(providerGets.get() == 0 && posts.get() == 0, "Provider or session changed before chat");
       SwingUtilities.invokeAndWait(() -> {
         try { ((JTextField) field(panel, "input")).setText("hej"); }
         catch (Exception ex) { throw new RuntimeException(ex); }
       });
       click(panel, "send");
-      check(readStarted.await(5, TimeUnit.SECONDS), "Modelläsning startade inte");
+      check(readStarted.await(5, TimeUnit.SECONDS), "Model read did not start");
       waitFor(panel, "history", "JAIne:\nok");
       waitReady(panel);
       releaseRead.countDown();
@@ -247,13 +247,13 @@ public final class SessionModelTest {
 
       provider.set("disabled"); click(panel, "chooseModel"); waitFor(panel, "history", "inte aktiv"); waitReady(panel);
       provider.set("unavailable"); click(panel, "chooseModel"); waitFor(panel, "history", "inte tillgänglig"); waitReady(panel);
-      check(dialogs.get() == 0 && posts.get() == 0, "Inaktiv provider ändrades");
+      check(dialogs.get() == 0 && posts.get() == 0, "Inactive provider was changed");
 
       provider.set("reachable"); click(panel, "chooseModel"); waitFor(panel, "modelLabel", "new-model"); waitReady(panel);
-      check(posts.get() == 1, "Valet skickades inte");
+      check(posts.get() == 1, "Choice was not sent");
       selected.set("initial"); postStatus.set(400);
       click(panel, "chooseModel"); waitFor(panel, "history", "avvisades (HTTP 400)"); waitFor(panel, "modelLabel", "initial"); waitReady(panel);
-      check(!((JTextArea) field(panel, "history")).getText().contains(TOKEN), "Token läckte");
+      check(!((JTextArea) field(panel, "history")).getText().contains(TOKEN), "Token leaked");
       postStatus.set(503); click(panel, "chooseModel"); waitFor(panel, "history", "utgång är okänd"); waitFor(panel, "modelLabel", "new-model"); waitReady(panel);
 
       selected.set("initial"); postStatus.set(200); ackOnly.set(true);
@@ -261,15 +261,15 @@ public final class SessionModelTest {
       waitFor(panel, "modelLabel", "initial"); waitReady(panel);
       readStatus.set(404); click(panel, "chooseModel"); waitFor(panel, "history", "Sessionen finns inte längre");
       waitFor(panel, "modelLabel", "okänd"); waitReady(panel);
-      check(posts.get() == 4, "Utgången session skapades via modellval");
+      check(posts.get() == 4, "Expired session was created through model choice");
       readStatus.set(200);
 
       CountDownLatch b = new CountDownLatch(1), r = new CountDownLatch(1);
       blocked.set(b); release.set(r);
-      click(panel, "chooseModel"); check(b.await(5, TimeUnit.SECONDS), "Provideranropet startade inte");
+      click(panel, "chooseModel"); check(b.await(5, TimeUnit.SECONDS), "Provider call did not start");
       SwingUtilities.invokeAndWait(() -> listener.get().workspaceOpened(null));
       r.countDown(); waitFor(panel, "modelLabel", "ingen session"); waitReady(panel);
-      check(posts.get() == 4, "Föråldrat val skickades efter workspacebyte");
+      check(posts.get() == 4, "Stale choice sent after workspace switch");
     } finally {
       if (release.get() != null) release.get().countDown();
       releaseRead.countDown();

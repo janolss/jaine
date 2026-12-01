@@ -36,7 +36,7 @@ final class PluginConfigTest {
       assertNotNull(config);
       assertArrayEquals(("jaine.agent.baseUrl=http://127.0.0.1:8787\n"
           + "jaine.agent.token=dev-change-me\n").getBytes(StandardCharsets.UTF_8), config.readAllBytes(),
-          "Konfigurera agenten vid körning, inte i den paketerade konfigurationen");
+          "Configure the agent at run time, not in the packaged configuration");
     }
   }
 }
