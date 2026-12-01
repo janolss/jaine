@@ -1965,11 +1965,11 @@ async fn tool_loop_accepts_or_corrects_a_reply_before_failing() {
         ("synthetic fenced plan", None),
         (
             "synthetic repaired plan",
-            Some("svaret var inte ett enda JSON-objekt"),
+            Some("the answer was not a single JSON object"),
         ),
         (
             "synthetic blank plan",
-            Some("svaret hade varken content eller tool_calls"),
+            Some("the answer had neither content nor tool_calls"),
         ),
     ] {
         let reply = planner
@@ -1981,17 +1981,17 @@ async fn tool_loop_accepts_or_corrects_a_reply_before_failing() {
         let prompt = last_prompt();
         match correction {
             Some(reason) => assert!(prompt.contains(reason)),
-            None => assert!(!prompt.contains("Ditt förra svar")),
+            None => assert!(!prompt.contains("Your previous answer")),
         }
     }
     for (query, reason) in [
         (
             "synthetic malformed plan",
-            "svaret var inte ett enda JSON-objekt",
+            "the answer was not a single JSON object",
         ),
         (
             "synthetic forbidden plan",
-            "ett verktygsnamn fanns inte i katalogen",
+            "a tool name was not in the catalogue",
         ),
     ] {
         let error = planner
@@ -2010,7 +2010,7 @@ async fn tool_loop_accepts_or_corrects_a_reply_before_failing() {
         .await
         .unwrap_err();
     assert!(matches!(error, PlannerError::Safety));
-    assert!(!last_prompt().contains("Ditt förra svar"));
+    assert!(!last_prompt().contains("Your previous answer"));
     std::fs::remove_dir_all(copilot.state).unwrap();
 }
 
@@ -2252,15 +2252,15 @@ async fn the_tool_loop_prompt_shows_calls_and_tools_in_the_reply_format() {
     let created = params("session.create");
     assert_eq!(created["systemMessage"]["mode"], "replace");
     let system = created["systemMessage"]["content"].as_str().unwrap();
-    assert!(system.contains(r#""tool_calls":[{"name":"verktygsnamn","arguments":{}}]"#));
+    assert!(system.contains(r#""tool_calls":[{"name":"tool name","arguments":{}}]"#));
     // Several calls in one reply have come back as broken JSON.
-    assert!(system.contains("Gör högst ett verktygsanrop per svar"));
+    assert!(system.contains("Make at most one tool call per answer"));
     assert!(system.ends_with("\nlist_repositories()"), "{system}");
     let prompt = params("session.sendAndWait")["prompt"].clone();
     let (_, data) = prompt
         .as_str()
         .unwrap()
-        .split_once("\nJSON-data: ")
+        .split_once("\nJSON data: ")
         .unwrap();
     let data: serde_json::Value = serde_json::from_str(data).unwrap();
     assert_eq!(

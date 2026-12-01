@@ -90,9 +90,9 @@ while True:
             send({"jsonrpc": "2.0", "id": request["id"], "error": {"code": -32000, "message": "synthetic-secret-error"}})
             continue
         content = "fixture-pat-a" if params["prompt"] == "fixture-reflect-token" else "synthetic answer"
-        if params["prompt"].startswith("Svara enligt instruktionerna i systemmeddelandet."):
-            envelope = json.loads(params["prompt"].split("\nJSON-data: ", 1)[1])
-            envelope["tools"] = [] if "Inga verktyg finns" in system else ["listed"]
+        if params["prompt"].startswith("Answer according to the instructions in the system message."):
+            envelope = json.loads(params["prompt"].split("\nJSON data: ", 1)[1])
+            envelope["tools"] = [] if "No tools are available" in system else ["listed"]
             messages = envelope["messages"]
             user_index = max(i for i, message in enumerate(messages) if message["role"] == "user")
             query = messages[user_index]["content"].split("[/JAIne]\n\n", 1)[-1]
@@ -119,7 +119,7 @@ while True:
             elif query == "synthetic fenced plan":
                 content = "```json\n" + json.dumps({"role": "assistant", "content": None if not results else results[-1]["content"],
                     "tool_calls": [] if results else [{"function": {"name": "list_repositories", "arguments": {}}}]}) + "\n```"
-            elif query == "synthetic repaired plan" and "Ditt förra svar kunde inte användas" not in params["prompt"]:
+            elif query == "synthetic repaired plan" and "Your previous answer could not be used" not in params["prompt"]:
                 content = "Jag gör det nu."
             elif query == "synthetic control characters":
                 content = "synthetic\x1b[31m\nprose"
@@ -132,7 +132,7 @@ while True:
             elif query == "synthetic flat plan":
                 content = json.dumps({"role": "assistant", "content": "",
                     "tool_calls": [{"name": "list_repositories", "arguments": {}}]})
-            elif query == "synthetic blank plan" and "Ditt förra svar kunde inte användas" not in params["prompt"]:
+            elif query == "synthetic blank plan" and "Your previous answer could not be used" not in params["prompt"]:
                 content = " "
             elif query == "synthetic write":
                 if not results:
@@ -150,8 +150,8 @@ while True:
                     {"function": {"name": "list_repositories", "arguments": {}}}]})
             else:
                 content = json.dumps({"role": "assistant", "content": results[-1]["content"], "tool_calls": []})
-        if params["prompt"].startswith("Välj en plan, kör inga verktyg"):
-            query = json.loads(params["prompt"].split("Fråga som JSON-data: ", 1)[1])
+        if params["prompt"].startswith("Choose a plan, run no tools"):
+            query = json.loads(params["prompt"].split("Question as JSON data: ", 1)[1])
             if query == "synthetic planner timeout":
                 time.sleep(60)
             if query == "synthetic planner failure":
