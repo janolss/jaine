@@ -1007,6 +1007,13 @@ bygger och testar en Linux-distribution med syntetiska tjänster; kontrollera ak
 Detta innebär inte Linux-support eller en publicerad Linux-release.
 Releasejobbet publicerar fortfarande endast macOS.
 
+Innan en ny agentversion kan låsas måste ett modelM8-paket deklarera den. modelM8:s CI
+prövar då den deklarerade revisionen med
+`python3 scripts/verify_modelm8_pair.py /sökväg/till/katalog`, där katalogen bara innehåller
+`bin/jaine-agent` och `modelm8/`. Provet täcker kompatibilitetsspärren, en chattur genom
+paketet mot en syntetisk backend och `doctor --modelm8`. Låsfil, Copilot CLI och webbläge
+kontrolleras av `verify_distribution.py` på en hel distribution.
+
 Lokalt kan samma paket hämtas till en ny katalog med Python 3 och `tar`:
 
 ```bash
