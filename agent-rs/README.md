@@ -622,10 +622,10 @@ returnerar 2c8-nyckeln.
   (`login`: `not_started`, `pending`, `ready` eller `failed`) samt om chattar sparas.
   En Copilot-inloggning som gjordes före starten visas som `ready`.
 - `PUT /v1/settings/2c8` med `{"baseUrl":"…","apiKey":"…","allowWrites":false}` sparar
-  inställningarna. Utelämnas `apiKey` behålls den sparade nyckeln. Väntar modelM8
+  inställningarna. Utelämnas `apiKey` behålls den sparade nyckeln, men bara om `baseUrl` är samma adress som den sparades för; annars svarar agenten 400, så att nyckeln aldrig skickas till en annan adress. Väntar modelM8
   fortfarande på nyckeln startas den (`202 starting`); annars gäller ändringen från
   nästa start (`202`, `appliesAfterRestart`).
-- `DELETE /v1/settings` glömmer de sparade inställningarna. Pågående anslutning berörs inte.
+- `DELETE /v1/settings` glömmer de sparade inställningarna. Pågående anslutning berörs inte. Går de inte att ta bort (eller, för `PUT`, inte att spara) svarar agenten 500 i stället för att låtsas att det lyckades.
 
 Adressen och nyckeln sparas i datakatalogen (`web-2c8.json`) och används för att ansluta
 automatiskt vid nästa start. Nyckeln är krypterad (ChaCha20-Poly1305) med en slumpad
@@ -635,7 +635,7 @@ process som körs som samma användare och kan läsa båda filerna. Saknas den p
 filen eller går det inte att dekryptera den gäller inställningarna som osparade.
 
 Webbläget skriver `agent.json` i datakatalogen (`baseUrl`, `token`, `pid`, läge 0600) när
-det startat och tar bort filen vid avslut. Port och token slumpas vid varje start, så
+det startat och tar bort filen vid avslut, men bara om den fortfarande är dess egen. Port och token slumpas vid varje start, så
 pluginet läser dem därifrån i stället för att användaren skriver in dem. Filen innehåller
 agenttoken och ska behandlas som en hemlighet.
 

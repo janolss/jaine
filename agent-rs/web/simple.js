@@ -435,8 +435,10 @@ $("login").addEventListener("click", async () => {
   }
 });
 
+// Once modelM8 has been started the fields stay editable: a change is saved for
+// the next start, and the saved settings can be forgotten.
 function lockConnection() {
-  for (const id of ["base-url", "api-key", "writes"]) $(id).disabled = true;
+  $("save-settings").hidden = false;
 }
 
 async function loadRepositories() {
@@ -454,8 +456,8 @@ async function loadRepositories() {
   if (typeof data.writesAllowed === "boolean") $("writes").checked = data.writesAllowed;
   const access = $("writes").checked ? "tillåtna" : "avstängda";
   $("connect-status").textContent =
-    `${data.repositories.length} repon hämtade. Ändring och radering är ${access}; ` +
-    "starta om JAIne för att byta anslutning.";
+    `${data.repositories.length} repon hämtade. Ändring och radering är ${access}. ` +
+    "Ändrade inställningar gäller efter att JAIne har startats om.";
   updateStart();
 }
 
@@ -464,7 +466,9 @@ async function waitForModelm8() {
     const health = await request("/health");
     if (health.modelm8ProcessConnected) return;
     if (health.modelm8Process?.state === "failed") {
-      throw new Error("modelM8 kunde inte starta. Kontrollera inställningarna och starta om JAIne.");
+      throw new Error(
+        "modelM8 kunde inte starta med de här inställningarna. Ändra dem och spara, " +
+        "starta sedan om JAIne.");
     }
     await new Promise(resolve => setTimeout(resolve, 1000));
   }
@@ -495,6 +499,31 @@ async function connect() {
 
 $("connect").addEventListener("click", connect);
 
+$("save-settings").addEventListener("click", async () => {
+  $("connect-status").textContent = "Sparar …";
+  try {
+    const body = { baseUrl: $("base-url").value.trim(), allowWrites: $("writes").checked };
+    // Left empty, the saved key is kept for the same address.
+    if ($("api-key").value) body.apiKey = $("api-key").value;
+    await request("/v1/settings/2c8", { method: "PUT", body: JSON.stringify(body) });
+    $("api-key").value = "";
+    $("connect-status").textContent = "Sparat. Starta om JAIne för att använda inställningarna.";
+  } catch (error) {
+    $("connect-status").textContent = error.message;
+  }
+});
+
+confirmed($("forget-settings"), "Bekräfta: glöm sparade inställningar", async () => {
+  try {
+    await request("/v1/settings", { method: "DELETE" });
+    $("api-key").value = "";
+    $("connect-status").textContent =
+      "Sparade inställningar borttagna. JAIne ansluter inte själv nästa gång.";
+  } catch (error) {
+    $("connect-status").textContent = error.message;
+  }
+});
+
 async function resumeConnection() {
   try {
     const health = await request("/health");
@@ -508,6 +537,13 @@ async function resumeConnection() {
         await loadRepositories();
       } else if (health.modelm8Process?.state === "awaiting_key") {
         openSettings();
+      } else if (health.modelm8Process?.state === "failed") {
+        // The saved settings were not accepted. Say so where it is seen.
+        lockConnection();
+        $("connect-status").textContent =
+          "Anslutningen med de sparade inställningarna misslyckades. Ändra dem och spara, " +
+          "starta sedan om JAIne, eller glöm dem.";
+        openSettings();
       }
       return;
     }
@@ -517,6 +553,9 @@ async function resumeConnection() {
   } catch (error) {
     $("connect-status").textContent = error.message;
     $("connect").disabled = false;
+    // Saved settings that no longer work must be possible to change.
+    lockConnection();
+    openSettings();
   }
 }
 
@@ -655,7 +694,8 @@ function enterSession(sessionId, repositoryId, provider, model, status) {
 async function openChat(chat) {
   if ($("provider").value !== chat.provider || !loggedIn || !$("model").value) {
     $("saved-status").textContent =
-      `Välj providern ${chat.provider}, logga in om den kräver det och välj en modell.`;
+      `Klicka på Ny chatt, välj providern ${chat.provider}, logga in om den kräver det ` +
+      "och välj en modell.";
     return;
   }
   // Opening it again would lose the answer on its way.

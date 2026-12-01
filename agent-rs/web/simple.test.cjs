@@ -31,7 +31,8 @@ function harness(modelReplies, extraReplies = {}) {
     "session-approval", "revoke-approval", "reasoning", "reasoning-container",
     "chat-progress", "chat-draft", "save-chats", "saved-status", "saved-chats", "delete-chats", "setup", "setup-notes",
     "session-summary", "connect-hint", "settings", "settings-open", "settings-close",
-    "sidebar", "sidebar-toggle", "new-chat", "copy-address", "copy-token", "copy-status"];
+    "sidebar", "sidebar-toggle", "new-chat", "copy-address", "copy-token", "copy-status",
+    "save-settings", "forget-settings"];
   const elements = Object.fromEntries(ids.map(id => [id, new Element()]));
   const calls = [];
   const timers = new Map();
@@ -230,7 +231,7 @@ test("a saved chat of another provider is not sent to the chosen one", async () 
   await ready;
   await choose(elements);
   await elements["saved-chats"].children[0].children[2].emit("click");
-  assert.match(elements["saved-status"].textContent, /Välj providern copilot-2c8-grounded/);
+  assert.match(elements["saved-status"].textContent, /Ny chatt, välj providern copilot-2c8-grounded/);
   assert.equal(calls.some(call => call.url.endsWith("/open")), false);
 });
 
@@ -358,7 +359,9 @@ test("a reloaded page lists repositories again and shows the running write choic
   assert.equal(elements.repository.disabled, false);
   assert.equal(elements.repository.children[1].textContent, "Testrepo");
   assert.equal(elements.writes.checked, true);
-  assert.equal(elements.writes.disabled, true);
+  // The fields stay editable, so that new settings can be saved for the next start.
+  assert.equal(elements.writes.disabled, false);
+  assert.equal(elements["save-settings"].hidden, false);
   assert.equal(elements.connect.disabled, true);
   assert.match(elements["connect-status"].textContent, /tillåtna/);
   assert.equal(calls.filter(call => call.url === "/simple/connect").length, 0);
@@ -1014,6 +1017,34 @@ test("a start with saved settings connects by itself without opening the setting
   assert.equal(elements.repository.children.length, 2);
   assert.equal(elements["connect-hint"].hidden, true);
   assert.equal(elements["base-url"].value, "https://example.test/mt-backend");
+});
+
+test("saved settings that failed can be changed or forgotten in the settings", async () => {
+  let opened = 0;
+  const failed = { modelm8ProcessConnected: false, modelm8Process: { state: "failed" } };
+  const { elements, calls, ready } = harness([], { ...localProvider(),
+    "/health": [failed],
+    "/simple/chats?repositoryId=": [{ saving: false, chats: [] }],
+    "/v1/settings/2c8": [{ status: "saved", appliesAfterRestart: true }],
+    "/v1/settings": [{ twoC8: {} }, { status: "forgotten" }],
+  });
+  elements.settings.showModal = () => { opened++; };
+  await ready;
+  await settled();
+  assert.equal(opened, 1);
+  assert.match(elements["connect-status"].textContent, /misslyckades/);
+  assert.equal(elements["save-settings"].hidden, false);
+  elements["base-url"].value = " https://example.test/mt ";
+  elements["api-key"].value = "new-key";
+  await elements["save-settings"].emit("click");
+  const put = calls.find(call => call.url === "/v1/settings/2c8");
+  assert.equal(put.options.method, "PUT");
+  assert.deepEqual(JSON.parse(put.options.body),
+    { baseUrl: "https://example.test/mt", allowWrites: false, apiKey: "new-key" });
+  assert.equal(elements["api-key"].value, "");
+  // Without a key typed, none is sent, so the agent keeps the saved one.
+  await elements["save-settings"].emit("click");
+  assert.equal("apiKey" in JSON.parse(calls.filter(call => call.url === "/v1/settings/2c8")[1]?.options.body ?? "{}"), false);
 });
 
 test("a start that waits for the key opens the settings", async () => {

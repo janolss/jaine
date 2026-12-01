@@ -56,8 +56,9 @@ impl Login {
 #[derive(Clone, Debug, Default)]
 pub struct Logins(
     Arc<Mutex<HashMap<String, Login>>>,
-    /// Providers whose saved sign-in has been looked at since the start.
-    Arc<Mutex<std::collections::HashSet<String>>>,
+    /// Providers whose saved sign-in has been looked at since the start. The
+    /// lock is held during the look, so that a second caller waits for it.
+    Arc<tokio::sync::Mutex<std::collections::HashSet<String>>>,
 );
 
 impl Logins {
@@ -77,12 +78,24 @@ impl Logins {
             .insert(id.to_owned(), login);
     }
 
-    /// True the first time it is asked for a provider.
-    fn first_look(&self, id: &str) -> bool {
-        self.1
-            .lock()
-            .expect("login lock poisoned")
-            .insert(id.to_owned())
+    /// Finds out once whether the provider already has a sign-in from before
+    /// the start. Callers that arrive during the look wait for it. A look that
+    /// is dropped halfway (the page was reloaded) is made again.
+    async fn look_for_saved(&self, config: &config::Config, id: &str) {
+        if id != COPILOT {
+            return;
+        }
+        let mut looked = self.1.lock().await;
+        if looked.contains(id) || !matches!(self.get(id), Login::NotStarted) {
+            return;
+        }
+        if let Some(copilot) = &config.copilot
+            && copilot.browser_signed_in().await
+            && matches!(self.get(id), Login::NotStarted)
+        {
+            self.set(id, Login::Ready);
+        }
+        looked.insert(id.to_owned());
     }
 
     /// False if a sign-in is already going on.
@@ -171,6 +184,7 @@ async fn provider_login_status(
     if provider::registered_provider(&id).is_none() {
         return reply(StatusCode::NOT_FOUND, json!({"error":"Okänd provider"}));
     }
+    state.config.logins.look_for_saved(&state.config, &id).await;
     reply(StatusCode::OK, state.config.logins.get(&id).json())
 }
 
@@ -342,6 +356,11 @@ async fn login_status(State(state): State<Arc<SimpleState>>, headers: HeaderMap)
     if !authorized(&headers, &state) {
         return reply(StatusCode::UNAUTHORIZED, json!({"error":"Obehörig"}));
     }
+    state
+        .config
+        .logins
+        .look_for_saved(&state.config, COPILOT)
+        .await;
     reply(StatusCode::OK, state.config.logins.get(COPILOT).json())
 }
 
@@ -769,24 +788,33 @@ async fn apply_settings(
     api_key: Option<String>,
     allow_writes: bool,
 ) -> Response {
-    let api_key = api_key.or_else(|| {
-        state
+    let invalid = || {
+        reply(
+            StatusCode::BAD_REQUEST,
+            json!({"error":"Kontrollera 2c8-adressen och API-nyckeln"}),
+        )
+    };
+    let api_key = match api_key {
+        Some(key) => key,
+        // The saved key is only kept for the address it was saved for. It is
+        // never sent to another one.
+        None => match state
             .data
             .as_deref()
             .and_then(settings_store::load)
-            .map(|saved| saved.api_key)
-    });
-    let Some(api_key) = api_key.filter(|key| valid_api_key(key)) else {
-        return reply(
-            StatusCode::BAD_REQUEST,
-            json!({"error":"Kontrollera 2c8-adressen och API-nyckeln"}),
-        );
+            .filter(|saved| same_address(&saved.base_url) == same_address(&base_url))
+        {
+            Some(saved) => saved.api_key,
+            None => {
+                return reply(
+                    StatusCode::BAD_REQUEST,
+                    json!({"error":"Ange API-nyckeln när adressen ändras"}),
+                );
+            }
+        },
     };
-    if !config::safe_web_key_backend(&base_url) {
-        return reply(
-            StatusCode::BAD_REQUEST,
-            json!({"error":"Kontrollera 2c8-adressen och API-nyckeln"}),
-        );
+    if !valid_api_key(&api_key) || !config::safe_web_key_backend(&base_url) {
+        return invalid();
     }
     let (Some(manager), Some(command)) =
         (&state.config.modelm8_process, &state.config.modelm8_command)
@@ -801,21 +829,24 @@ async fn apply_settings(
         api_key: api_key.clone(),
         allow_writes,
     };
-    let keep = || {
-        // A failure only means that the settings must be entered again.
-        if let Some(data) = &state.data
-            && let Err(error) = settings_store::save(data, &saved)
-        {
+    let keep = || match &state.data {
+        Some(data) => settings_store::save(data, &saved).map_err(|error| {
             tracing::warn!(%error, "could not save the 2c8 settings");
-        }
+        }),
+        None => Err(()),
     };
     if !manager.awaits_web_key() {
         // modelM8 runs with the earlier settings until the next start.
-        keep();
-        return reply(
-            StatusCode::ACCEPTED,
-            json!({"status":"saved","appliesAfterRestart":true}),
-        );
+        return match keep() {
+            Ok(()) => reply(
+                StatusCode::ACCEPTED,
+                json!({"status":"saved","appliesAfterRestart":true}),
+            ),
+            Err(()) => reply(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({"error":"Inställningarna kunde inte sparas"}),
+            ),
+        };
     }
     match manager
         .start_with_web_settings(
@@ -826,10 +857,10 @@ async fn apply_settings(
         )
         .await
     {
-        Ok(()) => {
-            keep();
-            reply(StatusCode::ACCEPTED, json!({"status":"starting"}))
-        }
+        Ok(()) => reply(
+            StatusCode::ACCEPTED,
+            json!({"status":"starting","saved":keep().is_ok()}),
+        ),
         Err(()) => reply(
             StatusCode::CONFLICT,
             json!({"error":"modelM8 är redan startad eller kunde inte startas; starta om JAIne"}),
@@ -857,17 +888,9 @@ async fn settings(State(state): State<Arc<SimpleState>>, headers: HeaderMap) -> 
         }
         let id = registered.id();
         let requires_login = registered.requires_login(&state.config);
-        // A sign-in made before this start is kept by the provider, so it is
-        // looked at once.
-        if requires_login
-            && id == COPILOT
-            && matches!(state.config.logins.get(id), Login::NotStarted)
-            && state.config.logins.first_look(id)
-            && let Some(copilot) = &state.config.copilot
-            && copilot.browser_signed_in().await
-            && matches!(state.config.logins.get(id), Login::NotStarted)
-        {
-            state.config.logins.set(id, Login::Ready);
+        // A sign-in made before this start is kept by the provider.
+        if requires_login {
+            state.config.logins.look_for_saved(&state.config, id).await;
         }
         providers.push(json!({
             "id": id,
@@ -897,8 +920,14 @@ async fn forget_settings(State(state): State<Arc<SimpleState>>, headers: HeaderM
     if !authorized(&headers, &state) {
         return reply(StatusCode::UNAUTHORIZED, json!({"error":"Obehörig"}));
     }
-    if let Some(data) = &state.data {
-        settings_store::forget(data);
+    if let Some(data) = &state.data
+        && let Err(error) = settings_store::forget(data)
+    {
+        tracing::warn!(%error, "could not forget the 2c8 settings");
+        return reply(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!({"error":"Inställningarna kunde inte tas bort"}),
+        );
     }
     reply(StatusCode::OK, json!({"status":"forgotten"}))
 }
@@ -968,7 +997,7 @@ mod tests {
         let start = |path: Option<PathBuf>| {
             Arc::new(SimpleState {
                 config: test_config(String::new()),
-                        choices: Mutex::new(path),
+                choices: Mutex::new(path),
                 chats: None,
                 data: None,
             })
@@ -1149,7 +1178,7 @@ mod tests {
         config.modelm8_process = Some(manager.clone());
         let state = Arc::new(SimpleState {
             config,
-                choices: Mutex::new(None),
+            choices: Mutex::new(None),
             chats: Some(saved_chats::Store::new(&data)),
             data: None,
         });
@@ -1344,7 +1373,7 @@ mod tests {
         let config = test_config(format!("http://{address}/mcp"));
         let state = Arc::new(SimpleState {
             config,
-                choices: Mutex::new(None),
+            choices: Mutex::new(None),
             chats: None,
             data: None,
         });
@@ -1385,7 +1414,7 @@ mod tests {
     async fn settings_update_checks_address_and_key_and_needs_the_token() {
         let state = Arc::new(SimpleState {
             config: test_config(String::new()),
-                choices: Mutex::new(None),
+            choices: Mutex::new(None),
             chats: None,
             data: None,
         });
@@ -1444,6 +1473,57 @@ mod tests {
             ),
             StatusCode::SERVICE_UNAVAILABLE
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_saved_key_is_never_used_for_another_address() {
+        use std::os::unix::fs::DirBuilderExt;
+        let dir = std::env::temp_dir().join(format!("jaine-keep-{}", uuid::Uuid::new_v4()));
+        std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        settings_store::save(
+            &dir,
+            &settings_store::Saved {
+                base_url: "https://example.test/mt".into(),
+                api_key: "saved-key".into(),
+                allow_writes: false,
+            },
+        )
+        .unwrap();
+        let state = Arc::new(SimpleState {
+            config: test_config(String::new()),
+            choices: Mutex::new(None),
+            chats: None,
+            data: Some(dir.clone()),
+        });
+        let mut headers = HeaderMap::new();
+        headers.insert(header::AUTHORIZATION, "Bearer test-token".parse().unwrap());
+        let put = |base: &str| {
+            update_settings(
+                State(state.clone()),
+                headers.clone(),
+                Json(SettingsUpdate {
+                    base_url: base.into(),
+                    api_key: None,
+                    allow_writes: false,
+                }),
+            )
+        };
+        assert_eq!(
+            put("https://other.example/mt").await.status(),
+            StatusCode::BAD_REQUEST
+        );
+        // The same address, also written differently, keeps the key (this
+        // configuration has no modelM8, which comes after the key check).
+        assert_eq!(
+            put("https://EXAMPLE.test/mt/").await.status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            settings_store::load(&dir).unwrap().base_url,
+            "https://example.test/mt"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

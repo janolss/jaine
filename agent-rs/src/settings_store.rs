@@ -115,11 +115,20 @@ pub(crate) fn save(dir: &Path, saved: &Saved) -> Result<(), String> {
     replace_private(&paths(dir).0, &bytes)
 }
 
-/// Removes the saved settings and the key that opened them.
-pub(crate) fn forget(dir: &Path) {
+fn remove(path: &Path) -> Result<(), String> {
+    match std::fs::remove_file(path) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.to_string()),
+        _ => Ok(()),
+    }
+}
+
+/// Removes the saved settings and the key that opened them. Both are tried
+/// even if the first fails.
+pub(crate) fn forget(dir: &Path) -> Result<(), String> {
     let (settings, key) = paths(dir);
-    let _ = std::fs::remove_file(settings);
-    let _ = std::fs::remove_file(key);
+    let first = remove(&settings);
+    let second = remove(&key);
+    first.and(second)
 }
 
 /// Tells the plugin on this computer where the running web agent is. The port
@@ -134,8 +143,19 @@ pub(crate) fn write_agent_file(dir: &Path, base_url: &str, token: &str) -> Resul
     replace_private(&dir.join(AGENT_FILE), &bytes)
 }
 
-pub(crate) fn remove_agent_file(dir: &Path) {
-    let _ = std::fs::remove_file(dir.join(AGENT_FILE));
+/// Removes the file only if it still tells where this process is. Another web
+/// agent may have started since and replaced it.
+pub(crate) fn remove_agent_file(dir: &Path, token: &str) {
+    let path = dir.join(AGENT_FILE);
+    let Some(bytes) = read_private(&path, MAX_BYTES) else {
+        return;
+    };
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return;
+    };
+    if value["pid"] == std::process::id() && value["token"] == token {
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -177,7 +197,10 @@ mod tests {
         let dir = temp();
         save(&dir, &sample()).unwrap();
         for name in [SETTINGS_FILE, KEY_FILE] {
-            let mode = std::fs::metadata(dir.join(name)).unwrap().permissions().mode();
+            let mode = std::fs::metadata(dir.join(name))
+                .unwrap()
+                .permissions()
+                .mode();
             assert_eq!(mode & 0o077, 0, "{name}");
         }
         std::fs::remove_dir_all(dir).unwrap();
@@ -194,12 +217,16 @@ mod tests {
         let path = dir.join(SETTINGS_FILE);
         let text = std::fs::read_to_string(&path).unwrap();
         std::fs::remove_file(&path).unwrap();
-        replace_private(&path, text.replace("\"apiKey\":\"", "\"apiKey\":\"00").as_bytes())
-            .unwrap();
+        replace_private(
+            &path,
+            text.replace("\"apiKey\":\"", "\"apiKey\":\"00").as_bytes(),
+        )
+        .unwrap();
         assert!(load(&dir).is_none());
         save(&dir, &sample()).unwrap();
-        forget(&dir);
+        forget(&dir).unwrap();
         assert!(load(&dir).is_none());
+        forget(&dir).unwrap();
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -209,14 +236,28 @@ mod tests {
         let dir = temp();
         write_agent_file(&dir, "http://127.0.0.1:1234", "tok").unwrap();
         let path = dir.join(AGENT_FILE);
-        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o077, 0);
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o077,
+            0
+        );
         let value: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(value["baseUrl"], "http://127.0.0.1:1234");
         assert_eq!(value["token"], "tok");
         assert_eq!(value["pid"], std::process::id());
-        remove_agent_file(&dir);
+        remove_agent_file(&dir, "someone else");
+        assert!(path.exists());
+        write_agent_file(&dir, "http://127.0.0.1:1234", "tok").unwrap();
+        remove_agent_file(&dir, "tok");
         assert!(!path.exists());
+        // A file of another process is left alone.
+        replace_private(
+            &path,
+            br#"{"baseUrl":"http://127.0.0.1:1","token":"tok","pid":1}"#,
+        )
+        .unwrap();
+        remove_agent_file(&dir, "tok");
+        assert!(path.exists());
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -85,7 +85,8 @@ public final class JaineConfig {
       data = Path.of(local != null && !local.isBlank() ? local : home + "\\AppData\\Local", "JAIne");
     } else {
       String xdg = System.getenv("XDG_DATA_HOME");
-      data = xdg != null && !xdg.isBlank() ? Path.of(xdg, "jaine") : Path.of(home, ".local", "share", "jaine");
+      // A relative value is ignored, as the agent does.
+      data = xdg != null && !xdg.isBlank() && Path.of(xdg).isAbsolute() ? Path.of(xdg, "jaine") : Path.of(home, ".local", "share", "jaine");
     }
     return data.resolve("agent.json");
   }
