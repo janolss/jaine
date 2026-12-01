@@ -161,7 +161,7 @@ not saved. `DELETE /v1/settings` forgets them.
 ## agent.json
 
 While `jaine-agent web` runs it writes `agent.json` (`baseUrl`, `token`, `pid`,
-mode `0600`) to the data directory and deletes it on exit. Port and token are
+mode `0600`) to the data directory and deletes it on exit, but only if the file still points to that process (another web agent may have replaced it). Port and token are
 random at every start, so the plugin reads them from this file instead of the
 user typing them. The plugin only trusts the file if it is private, the address
 is HTTPS or `http://127.0.0.1`, and the process is still alive. The file holds

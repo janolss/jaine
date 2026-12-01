@@ -265,8 +265,8 @@ the 2c8 API key.
 | Endpoint | Purpose |
 |---|---|
 | `GET /v1/settings` | The 2c8 connection (`baseUrl`, `connected`, `state`, `hasKey`, `allowWrites`, `saved`), each provider with `requiresLogin` and `login` (`not_started`, `pending`, `ready` or `failed`), and whether chats are saved. A Copilot login made before the start shows as `ready`. |
-| `PUT /v1/settings/2c8` | `{"baseUrl", "apiKey"?, "allowWrites"}` saves the settings; without `apiKey` the saved key is kept. If modelM8 is still waiting for a key it starts at once (`202`, `starting`); otherwise the change applies from the next start (`202`, `appliesAfterRestart`). |
-| `DELETE /v1/settings` | Forgets the saved settings. A running connection is not affected. |
+| `PUT /v1/settings/2c8` | `{"baseUrl", "apiKey"?, "allowWrites"}` saves the settings; without `apiKey` the saved key is kept, but only if `baseUrl` is the address it was saved for; otherwise the agent answers `400`, so that the key is never sent to another address. If the settings cannot be saved the agent answers `500` instead of reporting success. If modelM8 is still waiting for a key it starts at once (`202`, `starting`); otherwise the change applies from the next start (`202`, `appliesAfterRestart`). |
+| `DELETE /v1/settings` | Forgets the saved settings. A running connection is not affected. If they cannot be removed the agent answers `500`. |
 | `GET /v1/repositories`, `GET /simple/repositories` | Repositories from modelM8 (`list_repositories`). |
 | `GET`, `DELETE /v1/chats` | List the saved chats for a repository (`?repositoryId=`) / delete all. |
 | `POST /v1/chats/saving` | Turn saving on or off. |

@@ -562,22 +562,40 @@ public final class JaineChatPanel extends JPanel {
 
   /** Shows whether the agent answers and, if it does, whether it has a connection to 2c8. */
   private void refreshAgentStatus() {
+    refreshAgentStatus(0);
+  }
+
+  /** While the agent connects by itself the status is looked at again, a few times. */
+  private void refreshAgentStatus(int attempt) {
     AgentClient.AgentTarget target = AgentClient.AgentTarget.current();
     CompletableFuture.runAsync(
         () -> {
           boolean ok = client.healthOk();
           String detail = "";
+          boolean connecting = false;
           if (ok) {
             try {
-              detail = client.settings(target).twoC8Connected() ? ", 2c8 anslutet"
+              AgentClient.AgentSettings settings = client.settings(target);
+              connecting = "starting".equals(settings.twoC8State());
+              detail = settings.twoC8Connected() ? ", 2c8 anslutet"
+                  : connecting ? ", ansluter till 2c8 …"
                   : ", 2c8 inte anslutet (ange adress och nyckel i JAIne-webben)";
             } catch (Exception ignored) {
               // An older agent has no settings; it is then configured where it runs.
             }
           }
           String text = ok ? "agent: ansluten" + detail : "agent: ej nåbar";
+          boolean again = connecting && attempt < 30;
           SwingUtilities.invokeLater(() -> {
-            if (!disposed && target.isCurrent()) status.setText(text);
+            if (disposed || !target.isCurrent()) return;
+            status.setText(text);
+            if (again) {
+              javax.swing.Timer timer = new javax.swing.Timer(2000, e -> {
+                if (!disposed && target.isCurrent()) refreshAgentStatus(attempt + 1);
+              });
+              timer.setRepeats(false);
+              timer.start();
+            }
           });
         });
   }
@@ -1661,18 +1679,34 @@ public final class JaineChatPanel extends JPanel {
 
   /** Opens the web view, where the 2c8 address and key and the sign-in to Copilot are set. */
   private void openWebView() {
+    AgentClient.AgentTarget target = AgentClient.AgentTarget.current();
     JaineConfig.AgentConnection connection = JaineConfig.connection();
     String page = connection.baseUrl() + "/simple/";
-    try {
-      if (!java.awt.Desktop.isDesktopSupported()
-          || !java.awt.Desktop.getDesktop().isSupported(java.awt.Desktop.Action.BROWSE))
-        throw new UnsupportedOperationException();
-      // The token goes in the part of the address that is not sent on, as the agent's own link does.
-      java.awt.Desktop.getDesktop().browse(URI.create(page + "#"
-          + java.net.URLEncoder.encode(connection.token(), java.nio.charset.StandardCharsets.UTF_8)));
-    } catch (Exception ex) {
-      appendSystem("Öppna " + page + " i webbläsaren. Länken med token skrev agenten ut när den startade.");
-    }
+    // Only the web mode of the agent has the web view and the shared settings.
+    CompletableFuture.runAsync(() -> {
+      boolean web;
+      try { client.settings(target); web = true; }
+      catch (Exception ex) { web = false; }
+      boolean webMode = web;
+      SwingUtilities.invokeLater(() -> {
+        if (disposed || !target.isCurrent()) return;
+        if (!webMode) {
+          appendSystem("Webbvyn nåddes inte. Starta JAIne som webbläge (jaine-agent web) och försök igen, "
+              + "eller använd Anslut agent om agenten körs på en annan dator.");
+          return;
+        }
+        try {
+          if (!java.awt.Desktop.isDesktopSupported()
+              || !java.awt.Desktop.getDesktop().isSupported(java.awt.Desktop.Action.BROWSE))
+            throw new UnsupportedOperationException();
+          // The token goes in the part of the address that is not sent on, as the agent's own link does.
+          java.awt.Desktop.getDesktop().browse(URI.create(page + "#"
+              + java.net.URLEncoder.encode(connection.token(), java.nio.charset.StandardCharsets.UTF_8)));
+        } catch (Exception ex) {
+          appendSystem("Öppna " + page + " i webbläsaren. Länken med token skrev agenten ut när den startade.");
+        }
+      });
+    });
   }
 
   /** Lists the chats the agent has saved for the active repo and continues the one that is chosen. */
@@ -1698,7 +1732,9 @@ public final class JaineChatPanel extends JPanel {
         finishOperation(); return;
       }
       if (chats.isEmpty()) {
-        appendSystem("Inga sparade chattar för det här repot. Slå på sparande i JAIne-webbens inställningar.");
+        appendSystem("Inga sparade chattar för det här repot på den anslutna 2c8-adressen. Det kan också bero på att "
+            + "JAIne inte är anslutet till 2c8. Bara chattar som förs i webbvyn sparas, när sparande är påslaget "
+            + "i dess inställningar. Chattar som förs här sparas inte.");
         finishOperation(); return;
       }
       Object choice = modelChooser.choose(this, chats.toArray(), chats.get(0));
@@ -1728,7 +1764,7 @@ public final class JaineChatPanel extends JPanel {
         modelLabel.setText("Modell: " + opened.provider() + " / " + opened.model());
         projectLabel.setText("Projekt: ingen koppling");
         history.setText("");
-        appendSystem("Sparad chatt öppnad. Modellen ser de senaste meddelandena.");
+        appendSystem("Sparad chatt öppnad. Modellen ser de senaste meddelandena. Nya meddelanden här sparas inte.");
         for (AgentClient.HistoryTurn turn : opened.turns()) {
           if ("user".equals(turn.role())) appendUser(turn.content()); else appendAssistant(turn.content());
         }

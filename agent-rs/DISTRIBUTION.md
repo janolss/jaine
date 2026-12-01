@@ -51,7 +51,9 @@ needs to be typed.
    address and API key. Changes and deletion are off by default; tick the box
    before connecting to allow them. The settings are saved encrypted on this
    computer and JAIne connects with them automatically at the next start. A
-   changed connection applies from the next start.
+   changed connection applies from the next start. Leave the key empty to keep the saved
+   one; that works only for the same address. **Glöm sparade inställningar** removes the saved
+   settings and the key.
 2. To use Copilot, choose **Logga in** in the sidebar and complete the GitHub
    login.
 3. Choose repository, provider and model at the top and start the chat with
@@ -104,7 +106,7 @@ and not deleted automatically.
 | "Medföljande Copilot CLI kunde inte verifieras" | Move the folder to e.g. `~/Applications`. Unpack again if the file has changed. |
 | "Kunde inte förbereda Copilot-katalogen" | The directory in the message must be owned by you, have mode `700` and not be a symbolic link. |
 | "modelM8 kunde inte starta" | Restart JAIne and check the 2c8 address. It must use HTTPS, or `http://127.0.0.1` locally. |
-| "Inga repon hittades" or repositories cannot be fetched | Check address and API key in the settings and restart JAIne; a changed connection applies from the next start. |
+| "Inga repon hittades" or repositories cannot be fetched | Open the settings (⚙), change the address or key and choose **Spara för nästa start**, then restart JAIne. The connection cannot be changed while JAIne runs. **Glöm sparade inställningar** removes the saved settings. |
 | Changes are not made | The write box in the settings must be ticked when connecting. modelM8's lock requirements and deny lists apply even then. |
 | "Ollama HTTP-fel: tidsgränsen överskreds" | The model did not answer within 120 seconds. Try again when it is loaded, or choose a smaller model. |
 | No Ollama models are listed | Check that Ollama runs and that `ollama list` shows at least one model. |
