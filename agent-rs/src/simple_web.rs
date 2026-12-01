@@ -24,7 +24,6 @@ type Choices = BTreeMap<String, String>;
 
 struct SimpleState {
     config: config::Config,
-    login: Mutex<Login>,
     /// None without a data directory. Locked while the file is read or written.
     choices: Mutex<Option<PathBuf>>,
     chats: Option<saved_chats::Store>,
@@ -32,24 +31,80 @@ struct SimpleState {
     data: Option<PathBuf>,
 }
 
-#[derive(Clone)]
-enum Login {
+#[derive(Clone, Debug)]
+pub enum Login {
     NotStarted,
     Pending,
     Ready,
     Failed(String),
 }
 
+impl Login {
+    fn json(&self) -> Value {
+        match self {
+            Login::NotStarted => json!({"status":"not_started"}),
+            Login::Pending => json!({"status":"pending"}),
+            Login::Ready => json!({"status":"ready"}),
+            Login::Failed(error) => json!({"status":"failed","error":error}),
+        }
+    }
+}
+
+/// The sign-in state of each provider, shared by the provider routes, the older
+/// browser sign-in and the settings. Kept in memory only: the sign-in itself
+/// is kept by the provider.
+#[derive(Clone, Debug, Default)]
+pub struct Logins(
+    Arc<Mutex<HashMap<String, Login>>>,
+    /// Providers whose saved sign-in has been looked at since the start.
+    Arc<Mutex<std::collections::HashSet<String>>>,
+);
+
+impl Logins {
+    fn get(&self, id: &str) -> Login {
+        self.0
+            .lock()
+            .expect("login lock poisoned")
+            .get(id)
+            .cloned()
+            .unwrap_or(Login::NotStarted)
+    }
+
+    fn set(&self, id: &str, login: Login) {
+        self.0
+            .lock()
+            .expect("login lock poisoned")
+            .insert(id.to_owned(), login);
+    }
+
+    /// True the first time it is asked for a provider.
+    fn first_look(&self, id: &str) -> bool {
+        self.1
+            .lock()
+            .expect("login lock poisoned")
+            .insert(id.to_owned())
+    }
+
+    /// False if a sign-in is already going on.
+    fn begin(&self, id: &str) -> bool {
+        let mut logins = self.0.lock().expect("login lock poisoned");
+        if matches!(logins.get(id), Some(Login::Pending)) {
+            return false;
+        }
+        logins.insert(id.to_owned(), Login::Pending);
+        true
+    }
+}
+
+/// The provider of the older browser sign-in routes.
+const COPILOT: &str = "copilot-2c8-grounded";
+
 struct ProviderState {
     config: config::Config,
-    logins: Mutex<HashMap<String, Login>>,
 }
 
 pub(crate) fn provider_router(config: config::Config) -> Router {
-    let state = Arc::new(ProviderState {
-        config,
-        logins: Mutex::new(HashMap::new()),
-    });
+    let state = Arc::new(ProviderState { config });
     Router::new()
         .route(
             "/v1/providers/{id}/login",
@@ -88,15 +143,11 @@ async fn provider_login(
             json!({"error":"Inloggning är inte tillgänglig för denna provider"}),
         );
     }
-    {
-        let mut logins = state.logins.lock().expect("login lock poisoned");
-        if matches!(logins.get(&id), Some(Login::Pending)) {
-            return reply(
-                StatusCode::CONFLICT,
-                json!({"error":"Inloggning pågår redan"}),
-            );
-        }
-        logins.insert(id.clone(), Login::Pending);
+    if !state.config.logins.begin(&id) {
+        return reply(
+            StatusCode::CONFLICT,
+            json!({"error":"Inloggning pågår redan"}),
+        );
     }
     let background = state.clone();
     tokio::spawn(async move {
@@ -104,11 +155,7 @@ async fn provider_login(
             Ok(()) => Login::Ready,
             Err(_) => Login::Failed("Inloggningen misslyckades eller är inte tillgänglig".into()),
         };
-        background
-            .logins
-            .lock()
-            .expect("login lock poisoned")
-            .insert(id, status);
+        background.config.logins.set(&id, status);
     });
     reply(StatusCode::ACCEPTED, json!({"status":"pending"}))
 }
@@ -124,14 +171,7 @@ async fn provider_login_status(
     if provider::registered_provider(&id).is_none() {
         return reply(StatusCode::NOT_FOUND, json!({"error":"Okänd provider"}));
     }
-    let logins = state.logins.lock().expect("login lock poisoned");
-    let status = match logins.get(&id) {
-        None | Some(Login::NotStarted) => json!({"status":"not_started"}),
-        Some(Login::Pending) => json!({"status":"pending"}),
-        Some(Login::Ready) => json!({"status":"ready"}),
-        Some(Login::Failed(error)) => json!({"status":"failed","error":error}),
-    };
-    reply(StatusCode::OK, status)
+    reply(StatusCode::OK, state.config.logins.get(&id).json())
 }
 
 async fn provider_models(
@@ -171,7 +211,6 @@ async fn provider_models(
 pub(crate) fn router(config: config::Config, data: Option<PathBuf>) -> Router {
     let state = Arc::new(SimpleState {
         config,
-        login: Mutex::new(Login::NotStarted),
         chats: data.as_deref().map(saved_chats::Store::new),
         choices: Mutex::new(data.as_ref().map(|data| data.join(CHOICES_FILE))),
         data,
@@ -264,15 +303,11 @@ async fn login(State(state): State<Arc<SimpleState>>, headers: HeaderMap) -> Res
     if !authorized(&headers, &state) {
         return reply(StatusCode::UNAUTHORIZED, json!({"error":"Obehörig"}));
     }
-    {
-        let mut login = state.login.lock().expect("login lock poisoned");
-        if matches!(*login, Login::Pending) {
-            return reply(
-                StatusCode::CONFLICT,
-                json!({"error":"Inloggning pågår redan"}),
-            );
-        }
-        *login = Login::Pending;
+    if !state.config.logins.begin(COPILOT) {
+        return reply(
+            StatusCode::CONFLICT,
+            json!({"error":"Inloggning pågår redan"}),
+        );
     }
     let background = state.clone();
     tokio::spawn(async move {
@@ -280,10 +315,13 @@ async fn login(State(state): State<Arc<SimpleState>>, headers: HeaderMap) -> Res
             Some(copilot) => copilot.browser_login().await,
             None => Err("Copilot är inte tillgänglig".into()),
         };
-        *background.login.lock().expect("login lock poisoned") = match result {
-            Ok(()) => Login::Ready,
-            Err(error) => Login::Failed(error),
-        };
+        background.config.logins.set(
+            COPILOT,
+            match result {
+                Ok(()) => Login::Ready,
+                Err(error) => Login::Failed(error),
+            },
+        );
     });
     reply(StatusCode::ACCEPTED, json!({"status":"pending"}))
 }
@@ -292,23 +330,14 @@ async fn login_status(State(state): State<Arc<SimpleState>>, headers: HeaderMap)
     if !authorized(&headers, &state) {
         return reply(StatusCode::UNAUTHORIZED, json!({"error":"Obehörig"}));
     }
-    let status = match &*state.login.lock().expect("login lock poisoned") {
-        Login::NotStarted => json!({"status":"not_started"}),
-        Login::Pending => json!({"status":"pending"}),
-        Login::Ready => json!({"status":"ready"}),
-        Login::Failed(error) => json!({"status":"failed","error":error}),
-    };
-    reply(StatusCode::OK, status)
+    reply(StatusCode::OK, state.config.logins.get(COPILOT).json())
 }
 
 async fn models(State(state): State<Arc<SimpleState>>, headers: HeaderMap) -> Response {
     if !authorized(&headers, &state) {
         return reply(StatusCode::UNAUTHORIZED, json!({"error":"Obehörig"}));
     }
-    if !matches!(
-        *state.login.lock().expect("login lock poisoned"),
-        Login::Ready
-    ) {
+    if !matches!(state.config.logins.get(COPILOT), Login::Ready) {
         return reply(
             StatusCode::CONFLICT,
             json!({"error":"Logga in på GitHub först"}),
@@ -786,21 +815,49 @@ async fn settings(State(state): State<Arc<SimpleState>>, headers: HeaderMap) -> 
         .as_deref()
         .and_then(settings_store::load)
         .is_some();
+    let mut providers = Vec::new();
+    for registered in provider::registered_providers() {
+        if !registered.visible(&state.config) {
+            continue;
+        }
+        let id = registered.id();
+        let requires_login = registered.requires_login(&state.config);
+        // A sign-in made before this start is kept by the provider, so it is
+        // looked at once.
+        if requires_login
+            && id == COPILOT
+            && matches!(state.config.logins.get(id), Login::NotStarted)
+            && state.config.logins.first_look(id)
+            && let Some(copilot) = &state.config.copilot
+            && copilot.browser_signed_in().await
+            && matches!(state.config.logins.get(id), Login::NotStarted)
+        {
+            state.config.logins.set(id, Login::Ready);
+        }
+        providers.push(json!({
+            "id": id,
+            "enabled": registered.enabled(&state.config),
+            "requiresLogin": requires_login,
+            "login": state.config.logins.get(id).json()["status"],
+        }));
+    }
     reply(
         StatusCode::OK,
-        json!({"twoC8":{
-            "baseUrl": process.and_then(|process| process.web_backend()),
-            "connected": status.as_ref().is_some_and(|status| status.connected()),
-            "state": status.as_ref().map(|status| status.state_name()),
-            "hasKey": process.is_some_and(|process| process.web_key().is_some()),
-            "allowWrites": process.and_then(|process| process.web_test_writes()),
-            "saved": saved,
-        }}),
+        json!({
+            "twoC8":{
+                "baseUrl": process.and_then(|process| process.web_backend()),
+                "connected": status.as_ref().is_some_and(|status| status.connected()),
+                "state": status.as_ref().map(|status| status.state_name()),
+                "hasKey": process.is_some_and(|process| process.web_key().is_some()),
+                "allowWrites": process.and_then(|process| process.web_test_writes()),
+                "saved": saved,
+            },
+            "providers": providers,
+            "savedChats": {"enabled": state.chats.as_ref().is_some_and(|store| store.enabled())},
+        }),
     )
 }
 
-/// Forgets the saved 2c8 settings, so the next start asks for them again. The
-/// connection of this run is left as it is.
 async fn forget_settings(State(state): State<Arc<SimpleState>>, headers: HeaderMap) -> Response {
     if !authorized(&headers, &state) {
         return reply(StatusCode::UNAUTHORIZED, json!({"error":"Obehörig"}));
@@ -876,8 +933,7 @@ mod tests {
         let start = |path: Option<PathBuf>| {
             Arc::new(SimpleState {
                 config: test_config(String::new()),
-                login: Mutex::new(Login::NotStarted),
-                choices: Mutex::new(path),
+                        choices: Mutex::new(path),
                 chats: None,
                 data: None,
             })
@@ -1017,6 +1073,7 @@ mod tests {
 
     fn test_config(modelm8_url: String) -> config::Config {
         config::Config {
+            logins: Default::default(),
             port: 8787,
             agent_token: "test-token".into(),
             cors_origin: None,
@@ -1057,8 +1114,7 @@ mod tests {
         config.modelm8_process = Some(manager.clone());
         let state = Arc::new(SimpleState {
             config,
-            login: Mutex::new(Login::NotStarted),
-            choices: Mutex::new(None),
+                choices: Mutex::new(None),
             chats: Some(saved_chats::Store::new(&data)),
             data: None,
         });
@@ -1253,8 +1309,7 @@ mod tests {
         let config = test_config(format!("http://{address}/mcp"));
         let state = Arc::new(SimpleState {
             config,
-            login: Mutex::new(Login::NotStarted),
-            choices: Mutex::new(None),
+                choices: Mutex::new(None),
             chats: None,
             data: None,
         });
@@ -1295,8 +1350,7 @@ mod tests {
     async fn settings_update_checks_address_and_key_and_needs_the_token() {
         let state = Arc::new(SimpleState {
             config: test_config(String::new()),
-            login: Mutex::new(Login::NotStarted),
-            choices: Mutex::new(None),
+                choices: Mutex::new(None),
             chats: None,
             data: None,
         });
@@ -1355,5 +1409,39 @@ mod tests {
             ),
             StatusCode::SERVICE_UNAVAILABLE
         );
+    }
+
+    #[tokio::test]
+    async fn settings_report_providers_and_logins_without_a_key() {
+        let state = Arc::new(SimpleState {
+            config: test_config(String::new()),
+            choices: Mutex::new(None),
+            chats: None,
+            data: None,
+        });
+        assert_eq!(
+            settings(State(state.clone()), HeaderMap::new())
+                .await
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        state.config.logins.set(COPILOT, Login::Ready);
+        let mut headers = HeaderMap::new();
+        headers.insert(header::AUTHORIZATION, "Bearer test-token".parse().unwrap());
+        let response = settings(State(state), headers).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 8192)
+            .await
+            .unwrap();
+        let text = String::from_utf8(body.to_vec()).unwrap();
+        assert!(!text.to_lowercase().contains("apikey"));
+        let body: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(body["twoC8"]["connected"], json!(false));
+        assert_eq!(body["savedChats"]["enabled"], json!(false));
+        let providers = body["providers"].as_array().unwrap();
+        let copilot = providers.iter().find(|p| p["id"] == COPILOT);
+        if let Some(copilot) = copilot {
+            assert_eq!(copilot["login"], json!("ready"));
+        }
     }
 }

@@ -46,6 +46,8 @@ pub struct Config {
     pub max_tool_rounds: usize,
     pub source_grounded: bool,
     pub copilot: Option<crate::copilot::Config>,
+    /// Sign-in state per provider, shared by the provider routes and the settings.
+    pub logins: crate::simple_web::Logins,
 }
 
 fn load_dotenv() -> Result<(), ConfigError> {
@@ -289,6 +291,7 @@ pub(crate) fn simple_web() -> Result<Config, String> {
     Ok(Config {
         port: 0,
         agent_token: format!("{}{}", uuid::Uuid::new_v4(), uuid::Uuid::new_v4()),
+        logins: Default::default(),
         cors_origin: None,
         modelm8_url: String::new(),
         modelm8_command: Some(crate::paths::modelm8_launcher(&root)),
@@ -355,6 +358,7 @@ fn load_from_env() -> Result<Config, ConfigError> {
     Ok(Config {
         port,
         agent_token,
+        logins: Default::default(),
         cors_origin,
         modelm8_url,
         modelm8_command,

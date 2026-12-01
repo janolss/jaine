@@ -971,6 +971,7 @@ async fn setup_source(state: Shared) -> (TestServer, TestServer) {
 
 fn test_config(url: &str, mcp_timeout_ms: u64, use_llm: bool, max_tool_rounds: usize) -> Config {
     Config {
+        logins: Default::default(),
         port: 0,
         agent_token: "test-token".into(),
         cors_origin: None,
