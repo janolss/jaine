@@ -195,7 +195,7 @@ final class SourceChatPanelTest {
       click(panel, "selectChatSource");
       ready(panel);
       assertTrue(text(panel, "sourceLabel").contains("ingen"));
-      assertTrue(warning.get().contains("verktygsfri"));
+      assertTrue(warning.get().contains("utan verktyg"));
       assertTrue(warning.get().contains("16 KiB"));
       assertTrue(warning.get().contains("senare verktygsförfrågningar"));
       assertTrue(warning.get().contains("GitHub Copilot"));
