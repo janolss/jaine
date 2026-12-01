@@ -783,13 +783,24 @@ fn describe_write_scope(result: &Value, repository: &str) -> Option<&'static str
     })
 }
 
-fn system_prompt(tool_schemas: &Value) -> String {
+fn system_prompt(named_tools: Option<&Value>) -> String {
+    let tools = match named_tools {
+        Some(schemas) => {
+            let names = schemas
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|tool| tool["function"]["name"].as_str())
+                .map(|name| format!("- {name}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            format!("Använd ENDAST dessa tools (hitta inte på namn):\n{names}")
+        }
+        None => "Använd ENDAST verktyg ur katalogen (hitta inte på namn).".to_string(),
+    };
     let mut lines = vec![
         "Du är JAIne, en assistent i 2c8 Modeling Tool.".to_string(),
-        "Använd ENDAST dessa tools (hitta inte på namn):".to_string(),
-        tool_schemas.as_array().into_iter().flatten()
-            .filter_map(|tool| tool["function"]["name"].as_str())
-            .map(|name| format!("- {name}")).collect::<Vec<_>>().join("\n"),
+        tools,
         "Routing:".to_string(),
         "- Lista repon → list_repositories".to_string(),
         "- Lista processer/modeller → find_models".to_string(),
@@ -976,6 +987,7 @@ const TEST_MODE_INSTRUCTIONS: &str = "\nTestläge: verktygen kan ändra eller ra
 async fn prompt_start(
     config: &Config,
     experimental: bool,
+    named_tools: bool,
 ) -> Result<(String, Value), crate::grounded::GroundedError> {
     use crate::grounded::GroundedError;
     let mut tool_schemas = if experimental {
@@ -990,7 +1002,7 @@ async fn prompt_start(
             None => tools::tools_json(),
         }
     };
-    let mut system = system_prompt(&tool_schemas);
+    let mut system = system_prompt(named_tools.then_some(&tool_schemas));
     if experimental {
         system.push_str(TEST_MODE_INSTRUCTIONS);
     }
@@ -1021,7 +1033,8 @@ pub(crate) async fn warm_up(
     };
     let client = client.with_thinking(thinking);
     let experimental = web_test_tools(config);
-    let Ok((system, tool_schemas)) = prompt_start(config, experimental).await else {
+    let named_tools = client.needs_tool_names();
+    let Ok((system, tool_schemas)) = prompt_start(config, experimental, named_tools).await else {
         tracing::debug!(target: crate::timing::TARGET, "no tool catalogue to warm up with");
         return;
     };
@@ -1093,7 +1106,7 @@ pub(crate) async fn handle_agent_tool_loop<P: LlmProvider>(
         }
         (system, json!([]))
     } else {
-        prompt_start(config, experimental).await?
+        prompt_start(config, experimental, client.needs_tool_names()).await?
     };
     // A selected-source turn has no tools, so it needs no write scope.
     let mut write_scope = None;
@@ -1452,11 +1465,18 @@ async fn handle_legacy_copilot_turn(turn: ProviderTurn<'_>) -> ChatResponse {
             tools_used: vec![],
             error: None,
         },
-        _ => ChatResponse {
+        failure => ChatResponse {
             session_id,
             reply: String::new(),
             tools_used: vec![],
-            error: Some("Copilot chat failed or timed out".into()),
+            error: Some(match failure {
+                Ok(Err(error)) if error == crate::copilot::QUOTA_EXCEEDED => {
+                    crate::copilot::GroundedFailure::PlannerQuota
+                        .message()
+                        .into()
+                }
+                _ => "Copilot chat failed or timed out".into(),
+            }),
         },
     }
 }

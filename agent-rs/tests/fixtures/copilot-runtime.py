@@ -54,6 +54,7 @@ while True:
             {"id": "", "name": "Invalid", "capabilities": {}}
         ]}
     elif method == "session.create":
+        system = params.get("systemMessage", {}).get("content", "")
         session = params["sessionId"]
         result = {"sessionId": session, "workspacePath": os.getcwd()}
     elif method == "session.options.update":
@@ -81,12 +82,17 @@ while True:
             time.sleep(1)
         if params["prompt"] == "timeout":
             time.sleep(60)
+        if params["prompt"] == "synthetic exhausted account":
+            send({"jsonrpc": "2.0", "id": request["id"], "error": {"code": -32603,
+                "message": "You have exceeded your monthly quota (Request ID: synthetic-request)"}})
+            continue
         if params["prompt"] == "failure":
             send({"jsonrpc": "2.0", "id": request["id"], "error": {"code": -32000, "message": "synthetic-secret-error"}})
             continue
         content = "fixture-pat-a" if params["prompt"] == "fixture-reflect-token" else "synthetic answer"
-        if params["prompt"].startswith("Du är JAIne i experimentellt verktygsläge."):
+        if params["prompt"].startswith("Svara enligt instruktionerna i systemmeddelandet."):
             envelope = json.loads(params["prompt"].split("\nJSON-data: ", 1)[1])
+            envelope["tools"] = [] if "Inga verktyg finns" in system else ["listed"]
             messages = envelope["messages"]
             user_index = max(i for i, message in enumerate(messages) if message["role"] == "user")
             query = messages[user_index]["content"].split("[/JAIne]\n\n", 1)[-1]

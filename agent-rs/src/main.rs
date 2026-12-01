@@ -1,4 +1,5 @@
 mod approvals;
+mod catalogue;
 mod chat;
 mod compatibility;
 mod config;
