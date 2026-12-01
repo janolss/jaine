@@ -57,12 +57,15 @@ public final class AgentModelClientTest {
     System.setProperty("jaine.agent.baseUrl", "http://127.0.0.1:" + server.getAddress().getPort());
     try {
       AtomicReference<AgentClient.ApprovalRequest> asked = new AtomicReference<>();
-      AgentClient.ChatResult result = new AgentClient().chatInteractive("Byt namn", "s1", "r", "Repo", null,
+      AgentClient.ChatResult result = new AgentClient().chatInteractive("Byt namn", "s1", "r", "Repo",
+          "11111111-1111-4111-8111-111111111111", "Sälja", null,
           request -> { asked.set(request); return AgentClient.Decision.APPROVE_SESSION; });
       check("lock_write_repository".equals(asked.get().tool()) && asked.get().sessionApprovable(), "Question not shown");
       check(asked.get().arguments().contains("repositoryId"), "Arguments missing");
       check("Klart".equals(result.reply()) && result.error() == null, "Reply missing");
       check(bodies.get(0).contains("\"interactiveApproval\":true"), "Approval mode not requested");
+      check(bodies.get(0).contains("\"modelId\":\"11111111-1111-4111-8111-111111111111\"")
+          && bodies.get(0).contains("\"modelTitle\":\"Sälja\""), "Active model not sent");
       check(bodies.get(1).startsWith("/v1/approvals/a1 ") && bodies.get(1).contains("\"approve\":true")
           && bodies.get(1).contains("\"forSession\":true"), "Answer not sent");
       bodies.clear();

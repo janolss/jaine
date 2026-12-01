@@ -72,6 +72,9 @@ har någon knapp för. Agentens adress och token hittas via `agent.json` (se ned
   inloggad, och en inloggning startas aldrig av sig själv. Att välja en modell startar en ny chatt med den och
   rensar den tidigare. Är en modell vald men ingen chatt startad (till exempel efter ett repobyte) skapas chatten när
   första meddelandet skickas.
+- **Aktiv modell som sammanhang.** Den modell som är öppen i den aktiva fliken skickas med frågan (`context.modelId` och
+  `modelTitle`, modellens UUID och titel), så att "granska den här modellen" kan svara direkt. En rad över listorna visar
+  vilken modell som skickas med, eller att ingen är öppen. Det är bara provat mot Modeling Tool 5.0 BETA 6.
 - **Ändringar och godkännanden.** Pluginet skickar `interactiveApproval`. Vill agenten göra en ändring visas den under
   chatten som ett kort med anropets argument och knapparna **Godkänn**, **Godkänn alla i sessionen** (bara när anropet
   tillåter det) och **Neka**, och beslutet skrivs som en rad i chatten. Utan svar inom tio minuter nekas anropet. Kryssrutan

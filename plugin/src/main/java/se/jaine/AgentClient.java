@@ -1007,6 +1007,13 @@ public final class AgentClient {
    */
   ChatResult chatInteractive(String message, String sessionId, String repositoryId, String repositoryName,
       String expectedProvider, Approver approver) throws IOException, InterruptedException {
+    return chatInteractive(message, sessionId, repositoryId, repositoryName, null, null, expectedProvider, approver);
+  }
+
+  /** As above, with the model that is open in the active tab, if there is one. */
+  ChatResult chatInteractive(String message, String sessionId, String repositoryId, String repositoryName,
+      String modelId, String modelTitle, String expectedProvider, Approver approver)
+      throws IOException, InterruptedException {
     if (sessionId == null || sessionId.isBlank()) throw new IllegalArgumentException("Ogiltig session");
     AgentTarget target = AgentTarget.current();
     String body = "{\"sessionId\":" + jsonString(sessionId)
@@ -1015,6 +1022,9 @@ public final class AgentClient {
         + ",\"context\":{\"repositoryId\":" + jsonString(repositoryId)
         + (repositoryName != null && !repositoryName.isBlank()
             ? ",\"repositoryName\":" + jsonString(repositoryName) : "")
+        + (canonicalUuid(modelId) ? ",\"modelId\":" + jsonString(modelId) : "")
+        + (canonicalUuid(modelId) && modelTitle != null && !modelTitle.isBlank()
+            ? ",\"modelTitle\":" + jsonString(modelTitle) : "")
         + "},\"interactiveApproval\":true}";
     Post result = post(target, "/v1/chat", body);
     for (int round = 0; round < 64; round++) {

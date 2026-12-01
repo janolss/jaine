@@ -528,6 +528,8 @@ public final class JaineChatPanel extends JPanel {
     JPanel above = new JPanel(new BorderLayout(0, 4));
     above.add(approvalCard, BorderLayout.NORTH);
     above.add(choices, BorderLayout.CENTER);
+    activeModelLabel.setForeground(java.awt.Color.GRAY);
+    above.add(activeModelLabel, BorderLayout.SOUTH);
     bottom.add(above, BorderLayout.NORTH);
     bottom.add(composer, BorderLayout.CENTER);
     for (javax.swing.JComponent component : new javax.swing.JComponent[] {status, input, send, providerBox, modelBox,
@@ -719,9 +721,44 @@ public final class JaineChatPanel extends JPanel {
   private volatile se.conciliate.extensions.ui.Shell shell;
   private volatile se.conciliate.extensions.ui.Binder binder;
 
+  private final javax.swing.JLabel activeModelLabel = new javax.swing.JLabel(" ");
+  private final se.conciliate.extensions.ui.BinderAdapter binderListener =
+      new se.conciliate.extensions.ui.BinderAdapter() {
+        @Override public void pageOpened(se.conciliate.extensions.ui.BinderEvent event) { updateActiveModelLabel(); }
+        @Override public void pageSelected(se.conciliate.extensions.ui.BinderEvent event) { updateActiveModelLabel(); }
+        @Override public void pageClosed(se.conciliate.extensions.ui.BinderEvent event) { updateActiveModelLabel(); }
+      };
+
   void setUiServices(se.conciliate.extensions.ui.Shell shell, se.conciliate.extensions.ui.Binder binder) {
     this.shell = shell;
+    se.conciliate.extensions.ui.Binder previous = this.binder;
     this.binder = binder;
+    if (previous != binder) {
+      if (previous != null) previous.removeBinderListener(binderListener);
+      if (binder != null) binder.addBinderListener(binderListener);
+    }
+    SwingUtilities.invokeLater(this::updateActiveModelLabel);
+  }
+
+  /** The id and title of the model that is open in the active tab, or null. Must run on the Swing thread. */
+  private String[] activeModelContext() {
+    se.conciliate.extensions.ui.Binder activeBinder = binder;
+    if (activeBinder == null) return null;
+    try {
+      var page = activeBinder.getSelectedPage();
+      if (page.isPresent() && page.get().getContent() instanceof se.conciliate.extensions.store.MTModelHeader header)
+        return new String[] {header.getUUID(), header.getTitle()};
+    } catch (RuntimeException ignored) {
+      // Without the active model the question is sent without it.
+    }
+    return null;
+  }
+
+  private void updateActiveModelLabel() {
+    if (disposed) return;
+    String[] model = activeModelContext();
+    activeModelLabel.setText(model == null ? "Ingen modell är öppen. Frågan skickas utan aktiv modell."
+        : "Aktiv modell som skickas med: " + model[1]);
   }
 
   /**
@@ -2514,6 +2551,8 @@ public final class JaineChatPanel extends JPanel {
   public void dispose() {
     disposed = true;
     denyPendingApproval();
+    se.conciliate.extensions.ui.Binder activeBinder = binder;
+    if (activeBinder != null) activeBinder.removeBinderListener(binderListener);
     pendingSourceImport = null;
     pendingSourceImportUnknown = false;
     Runnable closeDialogs = () -> {
@@ -2593,12 +2632,14 @@ public final class JaineChatPanel extends JPanel {
     final long requestGeneration = generation;
     clearChatSource();
     final java.util.List<String> approvedTools = new java.util.concurrent.CopyOnWriteArrayList<>();
+    final String[] activeModel = activeModelContext();
     CompletableFuture.supplyAsync(
             () -> {
               try {
                 if (source == null && sid != null)
-                  return client.chatInteractive(message, sid, context.id(), context.name(), expectedProvider,
-                      request -> askApproval(request, approvedTools));
+                  return client.chatInteractive(message, sid, context.id(), context.name(),
+                      activeModel == null ? null : activeModel[0], activeModel == null ? null : activeModel[1],
+                      expectedProvider, request -> askApproval(request, approvedTools));
                 if (source == null) return client.chat(message, sid, context.id(), context.name(), expectedProvider);
                 return client.chatWithSource(message, sid, context.id(), context.name(),
                     source.context().target(), source.context().projectId(), source.sourceId(),
