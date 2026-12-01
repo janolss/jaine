@@ -822,7 +822,7 @@ lokala kontrollerna lyckas initierar det MCP och läser enbart resursen
 Det kontrollerar schema 1, deklarerad diagnostik och redirect-policy, samt att
 resursens namn och numeriska paketversion överensstämmer med MCP-handshake.
 Äldre servrar utan resursen, okänt schema, avvikande värden, timeout och transportfel
-ger `FAIL` utan råa svar. Den medföljande låsta modelM8 2.0.3 tillhandahåller
+ger `FAIL` utan råa svar. Den medföljande låsta modelM8 2.0.4 tillhandahåller
 resursen; en versionssträng ensam bevisar inte att en annan server gör det. Ingen
 automatisk fallback sker.
 
@@ -921,7 +921,7 @@ det); det kan innehålla modellinnehåll och annan känslig text.
 
 ### modelM8-fel och känslig information
 
-Den låsta modelM8 `v2.0.3` utelämnar 2c8:s råa felkropp ur klientfel.
+Den låsta modelM8 `v2.0.4` utelämnar 2c8:s råa felkropp ur klientfel.
 Som ett extra skydd lämnar JAIne inte vidare innehåll eller strukturerade data från modelM8:s
 `isError` till API, provider eller logg. I stället visas verktygsnamn, en begränsad
 felklass och, när det kända 2c8-felformatet matchar, en **rapporterad** HTTP-status.
@@ -1007,6 +1007,13 @@ bygger och testar en Linux-distribution med syntetiska tjänster; kontrollera ak
 Detta innebär inte Linux-support eller en publicerad Linux-release.
 Releasejobbet publicerar fortfarande endast macOS.
 
+Innan en ny agentversion kan låsas måste ett modelM8-paket deklarera den. modelM8:s CI
+prövar då den deklarerade revisionen med
+`python3 scripts/verify_modelm8_pair.py /sökväg/till/katalog`, där katalogen bara innehåller
+`bin/jaine-agent` och `modelm8/`. Provet täcker kompatibilitetsspärren, en chattur genom
+paketet mot en syntetisk backend och `doctor --modelm8`. Låsfil, Copilot CLI och webbläge
+kontrolleras av `verify_distribution.py` på en hel distribution.
+
 Lokalt kan samma paket hämtas till en ny katalog med Python 3 och `tar`:
 
 ```bash
@@ -1019,9 +1026,9 @@ Linux-låset måste ett faktiskt släppt paket för samma låsta version granska
 `asset` och verifierade `sha256` anges i `platforms.linux-x64`. Manifest och kompatibilitet
 måste motsvara agenten; versioner eller taggar ska inte ändras utan samordnad release.
 Vid uppdatering ska version, releasetagg, filnamn och granskad SHA-256 i låsfilen ändras
-tillsammans och integrationstestet köras igen. Den låsta releasen är `v2.0.3`.
-De publicerade manifesten för båda plattformarna anger JAIne `=0.3.3` och den
-testade kandidatrevisionen `977cf6b4b3552cd4c21673eb6740944bbbc293d7`; den
+tillsammans och integrationstestet köras igen. Den låsta releasen är `v2.0.4`.
+De publicerade manifesten för båda plattformarna anger JAIne `=0.4.0` och den
+testade kandidatrevisionen `d064198a727ef73608255bc9163d2ea0464a1ea5`; den
 slutliga distributionens revision blir en senare commit.
 
 ## Bygg en agentdistribution
@@ -1038,7 +1045,7 @@ Node-runtime. HTTP är fortfarande standard; se katalogens `README.md` för konf
 STDIO. Inga hemligheter eller lokala `.env`-filer kopieras med.
 På Linux x86_64 väljs `x86_64-unknown-linux-gnu` automatiskt. Övriga plattformar avvisas;
 cross-compilation stöds inte.
-Den paketerade modelM8 `v2.0.3` läser inte arbetskatalogens `.env`; konfigurera
+Den paketerade modelM8 `v2.0.4` läser inte arbetskatalogens `.env`; konfigurera
 JAIne enligt nedan så att agenten förmedlar inställningarna till processen.
 
 CI arkiverar katalogen, packar upp den på en annan plats och testar den faktiska agentbinären
@@ -1095,7 +1102,8 @@ När den medföljande modelM8-launchern används kontrollerar agenten före star
 plattform, STDIO-stöd och exakta JAIne-versionskrav. Saknad eller inkompatibel metadata stoppar
 starten. Utöver den ursprungliga `jaine`/`jaineRevision`-posten kan manifestet ange fler
 exakta, testade versioner i `additionalJaine`, med samma två fält per post. Intervall och
-felaktiga poster avvisas. Den låsta releasen `v2.0.1` anger `=0.3.0`, `=0.3.1` och `=0.3.2`.
+felaktiga poster avvisas. Den låsta releasen beskrivs under
+[Låst modelM8-release i CI](#låst-modelm8-release-i-ci).
 Manifestets JAIne-revisioner identifierar källrevisioner som modelM8 testades mot;
 de jämförs inte med agentens aktuella revision. JAIne:s CI testar i stället den aktuella
 agenten tillsammans med det låsta paketet. En matchande version ensam bevisar inte att andra

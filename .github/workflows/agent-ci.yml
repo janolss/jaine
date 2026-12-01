@@ -62,6 +62,11 @@ jobs:
           python3 scripts/verify_distribution.py "$RUNNER_TEMP/distribution-test/jaine-macos-arm64"
           python3 scripts/verify_grounded_review.py "$RUNNER_TEMP/distribution-test/jaine-macos-arm64"
           python3 scripts/verify_web_writes.py "$RUNNER_TEMP/distribution-test/jaine-macos-arm64"
+          # modelM8's CI runs this check with nothing but the agent and its package.
+          mkdir -p "$RUNNER_TEMP/pair-test/bin"
+          cp "$RUNNER_TEMP/distribution-test/jaine-macos-arm64/bin/jaine-agent" "$RUNNER_TEMP/pair-test/bin/"
+          cp -R "$RUNNER_TEMP/distribution-test/jaine-macos-arm64/modelm8" "$RUNNER_TEMP/pair-test/"
+          python3 scripts/verify_modelm8_pair.py "$RUNNER_TEMP/pair-test"
           cd "$RUNNER_TEMP"
           shasum -a 256 jaine-macos-arm64.tar.gz > jaine-macos-arm64.tar.gz.sha256
           shasum -a 256 -c jaine-macos-arm64.tar.gz.sha256

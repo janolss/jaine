@@ -292,8 +292,22 @@ def verify(distribution):
         raise ValueError("Packaged modelM8 lock does not match source")
     lock = fetch_modelm8.load_lock(fetch_modelm8.LOCK_PATH, target)
     fetch_modelm8.validate_manifest(distribution / "modelm8", lock)
-    if target == "macos-arm64":
+    # Web mode requires the bundled Copilot CLI, which only the macOS package has.
+    copilot = target == "macos-arm64"
+    if copilot:
         verify_bundled_copilot(distribution)
+    verify_agent_with_modelm8(distribution, lock["version"], copilot)
+    if copilot:
+        verify_simple_web(distribution / "bin" / "jaine-agent", distribution.parent)
+        verify_start_file(distribution)
+
+
+def verify_agent_with_modelm8(distribution, version, copilot):
+    """What the agent and the modelM8 package beside it must do together.
+
+    Needs only `bin/jaine-agent` and `modelm8/`, and the bundled Copilot CLI
+    when `copilot` is set.
+    """
     agent = distribution / "bin" / "jaine-agent"
     modelm8 = distribution / "modelm8" / "bin" / "modelm8"
     for executable in (agent, modelm8):
@@ -301,11 +315,12 @@ def verify(distribution):
             raise ValueError("Missing executable: {}".format(executable))
     verify_incompatible_version(agent, distribution / "modelm8" / "manifest.json")
     verify_missing_bundled_launcher(agent)
-    # Web mode requires the bundled Copilot CLI, which only the macOS package has.
-    if target == "macos-arm64":
-        verify_simple_web(agent, distribution.parent)
-        verify_start_file(distribution)
+    verify_agent_chat(distribution, agent, modelm8, copilot)
+    verify_doctor_modelm8(agent, distribution.parent, version)
 
+
+def verify_agent_chat(distribution, agent, modelm8, copilot):
+    """One chat turn through the bundled modelM8 against a synthetic backend."""
     backend = ThreadingHTTPServer(("127.0.0.1", 0), MockBackend)
     thread = threading.Thread(target=backend.serve_forever)
     thread.start()
@@ -331,7 +346,7 @@ def verify(distribution):
         with tempfile.TemporaryDirectory(prefix=".jaine-dist-test-", dir=distribution.parent) as cwd, \
                 tempfile.TemporaryFile(mode="w+") as log:
             env.update({"HOME": cwd, "XDG_CONFIG_HOME": cwd, "XDG_DATA_HOME": cwd})
-            if target == "macos-arm64":
+            if copilot:
                 state = Path(cwd) / "copilot-state"
                 state.mkdir(mode=0o700)
                 env.update({
@@ -358,7 +373,7 @@ def verify(distribution):
                 ):
                     raise RuntimeError("Bundled modelM8 is not connected")
                 verify_web(base)
-                if target == "macos-arm64":
+                if copilot:
                     capability = request_json(base + "/v1/capabilities")["providers"]["copilotChatOnly"]
                     if capability != {"experimental": True, "enabled": True,
                                       "serverTokenConfigured": False, "verification": "not_checked"}:
@@ -389,7 +404,6 @@ def verify(distribution):
         backend.shutdown()
         thread.join()
         backend.server_close()
-    verify_doctor_modelm8(agent, distribution.parent, lock["version"])
 
 
 def main():

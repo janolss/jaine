@@ -100,7 +100,7 @@ Vid start av den medföljande modelM8 kontrollerar agenten manifestets plattform
 och en av manifestets exakta JAIne-versioner. Manifestets testade JAIne-revisioner är
 spårbarhetsinformation och jämförs inte med agentens revision.
 Agentens och doctors kompatibilitetskontroll stöder även ett korrekt `linux-x64`-manifest
-på Linux x86_64. Låsfilen anger modelM8 `v2.0.3` för macOS ARM64 och Linux x86_64.
+på Linux x86_64. Låsfilen anger modelM8 `v2.0.4` för macOS ARM64 och Linux x86_64.
 Linux-distributionen är ett CI-test, inte en publicerad eller stödd Linux-release.
 Releaseflödet publicerar endast macOS.
 
@@ -249,7 +249,7 @@ konfigurationsvärden, svar eller hemligheter.
 
 `bin/jaine-agent doctor --modelm8` läser uttryckligen modelM8:s MCP-resurs för
 diagnostikdeklaration utan att anropa verktyg eller 2c8. Den låsta medföljande
-modelM8 2.0.3 har resursen; servrar äldre än 2.0.3 saknar den och ger `FAIL`.
+modelM8 2.0.4 har resursen; servrar äldre än 2.0.3 saknar den och ger `FAIL`.
 HTTP kan betjäna olika instanser och STDIO startar en separat process med syntetisk backend
 och platshållarnyckel; ingen konfigurerad hemlighet skickas vidare. Processen är
 inte sandboxad och launchern måste vara betrodd. En giltig deklaration bevisar
