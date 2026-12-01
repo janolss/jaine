@@ -230,6 +230,13 @@ final class SourceImportPanelTest {
             e.getResponseBody().write(bytes);
             e.close();
             return;
+          } else if (path.equals("/v1/settings")) {
+            // The status line asks for the settings; this agent has none.
+            byte[] none = "{}".getBytes(StandardCharsets.UTF_8);
+            e.sendResponseHeaders(200, none.length);
+            e.getResponseBody().write(none);
+            e.close();
+            return;
           } else {
             throw new AssertionError("Unexpected path: " + path);
           }

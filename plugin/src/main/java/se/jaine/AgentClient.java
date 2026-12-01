@@ -57,6 +57,20 @@ public final class AgentClient {
   static String modelMetadata(AvailableModel model) throws IOException {
     return JSON.writerWithDefaultPrettyPrinter().writeValueAsString(model.metadata());
   }
+  /** What the agent knows about the 2c8 connection and the sign-in of each provider. */
+  record ProviderStatus(String id, boolean requiresLogin, String login) {}
+  record AgentSettings(boolean twoC8Connected, String twoC8State, String twoC8Address,
+      List<ProviderStatus> providers) {}
+  /** A chat the agent has saved for a repository. */
+  record SavedChat(String id, String title, String provider, String model, long updated, int turns) {
+    @Override public String toString() {
+      return title + "  (" + provider + " / " + model + ", " + turns + " meddelanden)";
+    }
+  }
+  record OpenedChat(String sessionId, String provider, String model, String chatId,
+      List<HistoryTurn> turns) {
+    @Override public String toString() { return "OpenedChat[redacted]"; }
+  }
   public record Project(String id, String name) {
     @Override public String toString() { return "Projekt: " + name + " [" + id + "]"; }
   }
@@ -201,6 +215,73 @@ public final class AgentClient {
       result.add(new AvailableProvider(id, enabled, requiresLogin));
     }
     return List.copyOf(result);
+  }
+
+  /** The shared settings. The agent never sends the 2c8 key. */
+  AgentSettings settings(AgentTarget target) throws IOException, InterruptedException {
+    Map<?, ?> response = modelRequest(target, "/v1/settings", null);
+    if (!(response.get("twoC8") instanceof Map<?, ?> twoC8)
+        || !(response.get("providers") instanceof List<?> list))
+      throw new IOException("Ogiltigt inställningssvar");
+    List<ProviderStatus> providers = new ArrayList<>();
+    for (Object item : list) {
+      if (!(item instanceof Map<?, ?> provider) || !(provider.get("id") instanceof String id) || id.isBlank()
+          || !(provider.get("requiresLogin") instanceof Boolean requiresLogin)
+          || !(provider.get("login") instanceof String login)
+          || !List.of("not_started", "pending", "ready", "failed").contains(login))
+        throw new IOException("Ogiltigt inställningssvar");
+      providers.add(new ProviderStatus(id, requiresLogin, login));
+    }
+    Object address = twoC8.get("baseUrl");
+    Object state = twoC8.get("state");
+    return new AgentSettings(Boolean.TRUE.equals(twoC8.get("connected")),
+        state instanceof String value ? value : "unknown",
+        address instanceof String value ? value : null, List.copyOf(providers));
+  }
+
+  /** The chats saved for the repository on the connected 2c8 address, newest first. */
+  List<SavedChat> savedChats(AgentTarget target, String repositoryId) throws IOException, InterruptedException {
+    if (!canonicalUuid(repositoryId)) throw new IllegalArgumentException("Ogiltigt repo");
+    Map<?, ?> response = modelRequest(target, "/v1/chats?repositoryId=" + repositoryId, null);
+    if (!(response.get("chats") instanceof List<?> list) || list.size() > 100)
+      throw new IOException("Ogiltig chattlista");
+    List<SavedChat> chats = new ArrayList<>();
+    HashSet<String> ids = new HashSet<>();
+    for (Object item : list) {
+      if (!(item instanceof Map<?, ?> chat) || !(chat.get("id") instanceof String id) || id.isBlank()
+          || id.length() > 128 || !ids.add(id) || !(chat.get("title") instanceof String title)
+          || !(chat.get("provider") instanceof String provider) || provider.isBlank()
+          || !(chat.get("model") instanceof String model) || model.isBlank()
+          || !(chat.get("updated") instanceof Number updated)
+          || !(chat.get("turns") instanceof Number turns))
+        throw new IOException("Ogiltig chattlista");
+      chats.add(new SavedChat(id, title, provider, model, updated.longValue(), turns.intValue()));
+    }
+    chats.sort(java.util.Comparator.comparingLong(SavedChat::updated).reversed());
+    return List.copyOf(chats);
+  }
+
+  /** Continues a saved chat in a new session with the provider and model it was held with. */
+  OpenedChat openSavedChat(AgentTarget target, String repositoryId, SavedChat chat)
+      throws IOException, InterruptedException {
+    if (!canonicalUuid(repositoryId) || chat == null) throw new IllegalArgumentException("Ogiltig chatt");
+    Map<?, ?> response = modelRequest(target, "/v1/chats/" + URLEncoder.encode(chat.id(), StandardCharsets.UTF_8)
+        + "/open", "{\"model\":" + jsonString(chat.model()) + "}");
+    if (!(response.get("sessionId") instanceof String sessionId) || sessionId.isBlank()
+        || !chat.provider().equals(response.get("provider")) || !chat.model().equals(response.get("model"))
+        || !repositoryId.equals(response.get("repositoryId")) || !(response.get("chatId") instanceof String chatId)
+        || !(response.get("turns") instanceof List<?> turns) || turns.size() > 256)
+      throw new IOException("Ogiltigt chattsvar");
+    List<HistoryTurn> result = new ArrayList<>();
+    for (Object turn : turns) {
+      // The agent saves the roles as User and Assistant.
+      if (!(turn instanceof Map<?, ?> entry) || !(entry.get("role") instanceof String role)
+          || !(entry.get("content") instanceof String content)
+          || !(role.equals("User") || role.equals("Assistant")))
+        throw new IOException("Ogiltigt chattsvar");
+      result.add(new HistoryTurn(role.equals("User") ? "user" : "assistant", content));
+    }
+    return new OpenedChat(sessionId, chat.provider(), chat.model(), chatId, List.copyOf(result));
   }
 
   private static String providerPath(String provider) {

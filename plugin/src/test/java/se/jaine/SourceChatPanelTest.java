@@ -155,6 +155,8 @@ final class SourceChatPanelTest {
                 ? "{\"sessionId\":\"s1\",\"reply\":\"synthetic answer\",\"toolsUsed\":[],\"error\":null}"
                 : "{\"sessionId\":\"s1\",\"reply\":\"\",\"toolsUsed\":[],\"error\":\"" + TOKEN + "\"}";
           }
+          // The status line asks for the settings; this agent has none.
+          case "/v1/settings" -> response = "{}";
           default -> throw new AssertionError("Unexpected path " + path);
         }
         byte[] bytes = response.getBytes(StandardCharsets.UTF_8);

@@ -104,10 +104,26 @@ Med **Välj provider och modell** skapas i stället en ny session via agentens
 gemensamma provider-API. Välj provider, logga in om den kräver det och välj en
 modell. Den tidigare chatten lämnas efter bekräftelse. Både agentens adress och
 token måste vara konfigurerade i pluginet; de är samma som för webbklienten.
-För en agent startad med `jaine-agent web`, välj **Anslut agent** och ange
-adressen och token från länken som agenten skriver ut: adressen är delen före
-`/simple/`, token är delen efter `#`. Token sparas bara i processens minne och
-måste anges igen efter omstart. Behandla hela länken som en hemlighet.
+En agent som startats med `jaine-agent web` skriver sin adress och token till
+`agent.json` i användarens datakatalog (privat fil, bara ägaren kan läsa den; den tas bort när
+agenten avslutas). Pluginet läser filen vid varje anrop, eftersom port och token slumpas vid varje
+start, och litar bara på den om filen är privat, adressen är HTTPS eller `http://127.0.0.1` och
+processen fortfarande lever. Ordningen är: det som angetts med **Anslut agent**, därefter
+systemproperties (`jaine.agent.baseUrl`, `jaine.agent.token`), därefter `agent.json` och sist de
+paketerade standardvärdena. **Anslut agent** behövs alltså bara för en agent på en annan dator eller
+när filen inte kan läsas: ange då adressen och token från länken som agenten skriver ut
+(adressen är delen före `/simple/`, token är delen efter `#`). Token sparas bara i processens minne.
+Behandla hela länken och `agent.json` som hemligheter.
+
+Pluginet har ingen egen inställningsdialog för 2c8-adress, API-nyckel eller Copilot-inloggning:
+agenten äger dem och sparar dem krypterat, och webbvyn är där de anges. Statusraden visar om agenten
+är nåbar och om den är ansluten till 2c8 (`GET /v1/settings`, som aldrig innehåller nyckeln), och
+**Inställningar (webb)** öppnar webbvyn. Med **Sparade chattar** listas de chattar som agenten sparat
+för det aktiva repot på den anslutna 2c8-adressen (`GET /v1/chats`, samma som webbvyn visar). Den valda
+chatten fortsätter i en ny session med samma provider och modell, och dess tidigare meddelanden visas
+(`POST /v1/chats/{id}/open`). Funktionen kräver en agent med dessa anrop, alltså webbläget; en äldre
+agent ger ett felmeddelande. Godkännande av ändringar i 2c8 och förloppsvisning ingår inte i pluginet än;
+kör sådana chattar i webbvyn.
 
 Med **Välj projekt** listas lokala JAIne-projekt via agentens autentiserade `GET /v1/projects`, och en befintlig chattsession kan kopplas via GET/POST `/v1/session/project`. Väljaren skapar varken session eller projekt. En befintlig koppling kan inte bytas; starta i så fall en ny session. Efter varje försök återläses kopplingen även vid fel eller okänt POST-utfall; misslyckas återläsningen visas den som okänd. Repo- eller workspacebyte återställer sessionsvisningen; en redan skickad begäran kan ändå slutföras för den tidigare sessionen, men dess svar visas inte i den nya kontexten. Kopplingen ändrar inte chatten, projektpolicy, 2c8-repot eller modelM8 och ger ingen ytterligare behörhetsisolering. Projekten delas av klienter med samma agenttoken. Funktionen är testad mot en syntetisk lokal agent, inte i en verklig Modeling Tool-installation.
 
