@@ -38,7 +38,7 @@ All button labels are in Swedish.
 | **Skapa projekt** / **Överge försök** | Creates a project idempotently; after an unknown outcome the same attempt can be resumed, or abandoned. |
 | **Artefakter** (artifacts) | Lists the linked project's artifacts and reads any revision. Read-only. |
 | **Källor** (sources) | Lists and reads the project's sources. |
-| **Välj källa för nästa meddelande** | Sends one source with the next message. See [sources](../agent-rs/docs/storage.md#sources). |
+| **Välj källa för nästa omgång** | Sends one source with the next message. See [sources](../agent-rs/docs/storage.md#sources). |
 | **Importera källa** / **Överge import** | Imports a local UTF-8 file (at most 1 MiB) as a new immutable source; an unknown outcome can be resumed with the same ID and bytes. |
 | **Sessionshistorik** (session history) | Lists the repository's sessions and reads their history page by page. Does not reopen a session. |
 | **Sparade chattar** (saved chats) | Lists the chats the agent saved for the active repository on the connected 2c8 address, and continues one in a new session with the same provider and model. Needs an agent in web mode. |

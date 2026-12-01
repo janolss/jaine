@@ -38,7 +38,7 @@ public final class JaineChatPanel extends JPanel {
   private final JLabel contextLabel = new JLabel();
   private final JLabel modelLabel = new JLabel("Modell: ingen session");
   private final JLabel projectLabel = new JLabel("Projekt: ingen session");
-  private final JLabel sourceLabel = new JLabel("Källa för nästa meddelande: ingen");
+  private final JLabel sourceLabel = new JLabel("Källa för nästa omgång: ingen");
   private final JTextArea history = new JTextArea();
   private final JTextField input = new JTextField();
   private final JButton send = new JButton("Skicka");
@@ -49,7 +49,7 @@ public final class JaineChatPanel extends JPanel {
   private final JButton chooseProject = new JButton("Välj projekt");
   private final JButton browseArtifacts = new JButton("Artefakter");
   private final JButton browseSources = new JButton("Källor");
-  private final JButton selectChatSource = new JButton("Välj källa för nästa meddelande");
+  private final JButton selectChatSource = new JButton("Välj källa för nästa omgång");
   private final JButton importSource = new JButton("Importera källa");
   private final JButton abandonSourceImport = new JButton("Överge import");
   private final JButton browseHistory = new JButton("Sessionshistorik");
@@ -603,7 +603,7 @@ public final class JaineChatPanel extends JPanel {
   private record SelectedChatSource(ArtifactContext context, String sourceId) {}
   private enum SourceConsent {
     CANCEL, CONFIRM;
-    @Override public String toString() { return this == CANCEL ? "Avbryt" : "Välj för nästa meddelande"; }
+    @Override public String toString() { return this == CANCEL ? "Avbryt" : "Välj för nästa omgång"; }
   }
   private record SourceImportContext(long generation, String sessionId, String repo, long projectVersion,
       AgentClient.AgentTarget target, String projectId) {}
@@ -1581,7 +1581,7 @@ public final class JaineChatPanel extends JPanel {
               new Object[]{SourceConsent.CANCEL, SourceConsent.CONFIRM}));
           if (consent == SourceConsent.CONFIRM && sameSourceContext(context)) {
             selectedChatSource = new SelectedChatSource(context, source.sourceId());
-            sourceLabel.setText("Källa för nästa meddelande: " + source.sourceId());
+            sourceLabel.setText("Källa för nästa omgång: " + source.sourceId());
             selectChatSource.setText("Rensa källval");
           }
           finishOperation(); return;
@@ -1621,8 +1621,8 @@ public final class JaineChatPanel extends JPanel {
 
   private void clearChatSource() {
     selectedChatSource = null;
-    sourceLabel.setText("Källa för nästa meddelande: ingen");
-    selectChatSource.setText("Välj källa för nästa meddelande");
+    sourceLabel.setText("Källa för nästa omgång: ingen");
+    selectChatSource.setText("Välj källa för nästa omgång");
   }
 
   private boolean sourceEpochCurrent(ArtifactContext context) {
