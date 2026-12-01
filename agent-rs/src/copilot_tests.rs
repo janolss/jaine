@@ -58,6 +58,7 @@ fn api_state(copilot: Config) -> std::sync::Arc<crate::AppState> {
         config: crate::config::Config {
             port: 18787,
             agent_token: "agent-secret".into(),
+            logins: Default::default(),
             cors_origin: None,
             modelm8_url: "http://127.0.0.1:1".into(),
             modelm8_command: None,
@@ -1201,6 +1202,7 @@ async fn authenticated_api_routes_chat_without_repository_context_or_tools() {
     let config = crate::config::Config {
         port: 0,
         agent_token: "agent-secret".into(),
+        logins: Default::default(),
         cors_origin: None,
         modelm8_url: "http://127.0.0.1:1".into(),
         modelm8_command: None,
@@ -1340,6 +1342,7 @@ async fn web_key_gate_allows_only_verified_dedicated_copilot_sessions() {
     let config = crate::config::Config {
         port: 0,
         agent_token: "agent-secret".into(),
+        logins: Default::default(),
         cors_origin: None,
         modelm8_url: format!("http://{address}/mcp"),
         modelm8_command: Some("/synthetic/modelm8".into()),

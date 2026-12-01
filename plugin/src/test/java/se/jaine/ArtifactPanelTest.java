@@ -106,6 +106,8 @@ final class ArtifactPanelTest {
         if (!path.equals("/health")) assertEquals("Bearer " + TOKEN, e.getRequestHeaders().getFirst("Authorization"));
         switch (path) {
           case "/health" -> response = "{\"ok\":true}";
+          // The status line asks for the settings; this agent has none.
+          case "/v1/settings" -> response = "{}";
           case "/v1/chat" -> response = "{\"sessionId\":\"s1\",\"reply\":\"ok\",\"toolsUsed\":[],\"error\":null}";
           case "/v1/session/model" -> response = "{\"sessionId\":\"s1\",\"provider\":null,\"model\":null}";
           case "/v1/session/project" -> response = "{\"sessionId\":\"s1\",\"projectId\":"

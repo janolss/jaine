@@ -16,6 +16,7 @@ mod provider;
 mod saved_chats;
 mod session_disk;
 mod sessions;
+mod settings_store;
 mod setup;
 mod simple_web;
 mod tools;
@@ -1941,7 +1942,25 @@ async fn main() {
                         std::process::exit(1);
                     })
             };
-        config.modelm8_process = Some(Arc::new(process));
+        let process = Arc::new(process);
+        // The settings saved by the web view connect again without being typed.
+        if simple
+            && let Some(data) = paths::user_directories().data
+            && let Some(saved) = settings_store::load(&data)
+            && config::safe_web_key_backend(&saved.base_url)
+            && process
+                .start_with_web_settings(
+                    command,
+                    config.mcp_timeout_ms,
+                    saved.api_key,
+                    Some((saved.base_url, saved.allow_writes)),
+                )
+                .await
+                .is_err()
+        {
+            tracing::warn!("the saved 2c8 settings could not be used");
+        }
+        config.modelm8_process = Some(process);
     }
 
     let addr = SocketAddr::from(([127, 0, 0, 1], config.port));
@@ -1961,6 +1980,20 @@ async fn main() {
         tracing::info!("modelM8 → stdio: {}", command.display());
     } else {
         tracing::info!("modelM8 → {}", config.modelm8_url);
+    }
+    let data_directory = if simple {
+        paths::user_directories().data
+    } else {
+        None
+    };
+    if let Some(data) = &data_directory
+        && let Err(error) = settings_store::write_agent_file(
+            data,
+            &format!("http://{bound_addr}"),
+            &config.agent_token,
+        )
+    {
+        tracing::warn!(%error, "could not tell the plugin where the agent is");
     }
     if simple {
         let url = format!("http://{bound_addr}/simple/#{}", config.agent_token);
@@ -1986,6 +2019,9 @@ async fn main() {
             }
         })
         .await;
+    if let Some(data) = &data_directory {
+        settings_store::remove_agent_file(data);
+    }
     if let Some(copilot) = &config.copilot {
         copilot.shut_down().await;
     }

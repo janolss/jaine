@@ -72,6 +72,14 @@ async function refreshSessionApproval(sessionId, generation) {
   if (generation === sessionGeneration) showSessionApproval(state.active === true);
 }
 
+// The choices of a new chat give way to a line about the chat that is going on.
+function showSetup(summary) {
+  $("setup").hidden = summary !== null;
+  $("setup-notes").hidden = summary !== null;
+  $("session-summary").hidden = summary === null;
+  $("session-summary").textContent = summary ?? "";
+}
+
 function resetSession() {
   sessionGeneration++;
   // Leaving a chat stops its answer and denies the change it was asking about.
@@ -90,6 +98,7 @@ function resetSession() {
   $("message").disabled = true;
   $("send").disabled = true;
   $("open-workspace").disabled = true;
+  showSetup(null);
   $("conversation").replaceChildren();
   $("session-status").textContent = "";
   $("chat-status").textContent = "";
@@ -182,7 +191,7 @@ async function loadModels() {
     select.value = data.models.some(model => model.id === saved) ? saved : data.models[0].id;
     select.disabled = false;
     showModelDetails();
-    $("models-status").textContent = `${data.models.length} modeller tillgängliga.`;
+    $("models-status").textContent = `${data.models.length} ${data.models.length === 1 ? "modell" : "modeller"} tillgänglig${data.models.length === 1 ? "" : "a"}.`;
   } catch (error) {
     if (generation !== providerGeneration) return;
     select.replaceChildren(new Option("Inga modeller hämtade", ""));
@@ -439,6 +448,7 @@ async function loadRepositories() {
     throw new Error("Inga repon hittades. Starta om JAIne och kontrollera 2c8-adressen och nyckeln.");
   }
   select.disabled = false;
+  $("connect-hint").hidden = true;
   $("connect").disabled = true;
   // Show the choice the running connection was started with, also after a reload.
   if (typeof data.writesAllowed === "boolean") $("writes").checked = data.writesAllowed;
@@ -488,7 +498,19 @@ $("connect").addEventListener("click", connect);
 async function resumeConnection() {
   try {
     const health = await request("/health");
-    if (!health.modelm8ProcessConnected) return;
+    if (!health.modelm8ProcessConnected) {
+      if (health.modelm8Process?.state === "starting") {
+        // Started by itself with the settings saved at the last start.
+        lockConnection();
+        $("connect").disabled = true;
+        $("connect-status").textContent = "Ansluter med sparade inställningar …";
+        await waitForModelm8();
+        await loadRepositories();
+      } else if (health.modelm8Process?.state === "awaiting_key") {
+        openSettings();
+      }
+      return;
+    }
     lockConnection();
     $("connect").disabled = true;
     await loadRepositories();
@@ -535,7 +557,7 @@ async function deleteChat(id) {
 
 function savedChatCard(chat) {
   const card = document.createElement("div");
-  card.className = "saved-chat";
+  card.className = chat.id === activeChat ? "saved-chat active" : "saved-chat";
   const title = document.createElement("strong");
   title.textContent = chat.title;
   const details = document.createElement("small");
@@ -551,6 +573,10 @@ function savedChatCard(chat) {
   remove.textContent = "Ta bort";
   confirmed(remove, "Bekräfta borttagning", () => deleteChat(chat.id));
   card.append(title, details, open, remove);
+  // The whole row opens the chat; its buttons keep their own meaning.
+  card.addEventListener("click", event => {
+    if (event?.target?.tagName !== "BUTTON") openChat(chat);
+  });
   return card;
 }
 
@@ -619,6 +645,7 @@ function enterSession(sessionId, repositoryId, provider, model, status) {
   showReasoning(models.find(item => item.id === model));
   warmUp();
   $("session-status").textContent = status;
+  showSetup(`${$("repository").selectedOptions[0]?.textContent ?? ""} · ${provider} · ${model}`);
   $("message").disabled = false;
   $("send").disabled = false;
   $("open-workspace").disabled = false;
@@ -858,6 +885,52 @@ globalThis.window?.addEventListener("pagehide", () => {
   handingOver = false;
 });
 
+function openSettings() {
+  const dialog = $("settings");
+  if (!dialog.open) dialog.showModal?.();
+}
+
+$("settings-open").addEventListener("click", openSettings);
+$("settings-close").addEventListener("click", () => $("settings").close?.());
+
+$("sidebar-toggle").addEventListener("click", () => $("sidebar").classList.toggle("open"));
+
+$("new-chat").addEventListener("click", () => {
+  resetSession();
+  updateStart();
+  $("sidebar").classList?.remove("open");
+});
+
+// Enter sends; Shift+Enter makes a new line.
+$("message").addEventListener("keydown", event => {
+  if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
+    event.preventDefault();
+    if (!$("send").disabled) $("chat-form").requestSubmit?.();
+  }
+});
+
+async function copyText(text, what) {
+  try {
+    await navigator.clipboard.writeText(text);
+    $("copy-status").textContent = `${what} kopierad.`;
+  } catch {
+    $("copy-status").textContent = "Kunde inte kopiera. Använd länken som JAIne skrev ut vid start.";
+  }
+}
+
+$("copy-address").addEventListener("click", () => copyText(location.origin, "Adressen"));
+$("copy-token").addEventListener("click", () => copyText(token, "Token"));
+
+// Shows the address that is saved, so it need not be found again.
+async function loadSettings() {
+  try {
+    const { twoC8 } = await request("/v1/settings");
+    if (twoC8?.baseUrl && !$("base-url").value) $("base-url").value = twoC8.baseUrl;
+  } catch {
+    // The settings only help; connecting works without them.
+  }
+}
+
 if (!token) {
   $("login").disabled = true;
   $("connect").disabled = true;
@@ -866,4 +939,5 @@ if (!token) {
   loadProviders();
   resumeConnection();
   refreshChats();
+  loadSettings();
 }
