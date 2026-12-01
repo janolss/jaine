@@ -7,7 +7,7 @@ use axum::{
     extract::{Path, Query, State},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
-    routing::{delete, get, post},
+    routing::{get, post},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -227,14 +227,26 @@ pub(crate) fn router(config: config::Config, data: Option<PathBuf>) -> Router {
             "/simple/model-choice",
             get(model_choice).post(save_model_choice),
         )
-        .route("/simple/chats", get(list_chats).delete(delete_chats))
-        .route("/simple/chats/saving", post(set_saving))
-        .route("/simple/chats/track", post(track_chat))
-        .route("/simple/chats/{id}", delete(delete_chat))
-        .route("/simple/chats/{id}/open", post(open_chat))
         .route("/simple/connect", post(connect))
         .route("/simple/repositories", get(repositories))
+        .route("/v1/repositories", get(repositories))
+        // The saved chats are reached under both prefixes, so that the plugin,
+        // which only knows /v1, and the web view share them.
+        .merge(chat_routes("/simple/chats"))
+        .merge(chat_routes("/v1/chats"))
         .with_state(state)
+}
+
+fn chat_routes(prefix: &str) -> Router<Arc<SimpleState>> {
+    Router::new()
+        .route(prefix, get(list_chats).delete(delete_chats))
+        .route(&format!("{prefix}/saving"), post(set_saving))
+        .route(&format!("{prefix}/track"), post(track_chat))
+        .route(
+            &format!("{prefix}/{{id}}"),
+            get(read_chat).delete(delete_chat),
+        )
+        .route(&format!("{prefix}/{{id}}/open"), post(open_chat))
 }
 
 fn authorized(headers: &HeaderMap, state: &SimpleState) -> bool {
@@ -644,6 +656,29 @@ async fn open_chat(
             "repositoryId":saved.repository_id,"chatId":saved.id,"saving":store.enabled(),
             "turns":saved.turns}),
     )
+}
+
+/// One saved chat with its turns, if it belongs to the connected 2c8 address.
+async fn read_chat(
+    State(state): State<Arc<SimpleState>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if !authorized(&headers, &state) {
+        return reply(StatusCode::UNAUTHORIZED, json!({"error":"Obehörig"}));
+    }
+    let Some((store, backend)) = chats_for(&state) else {
+        return unavailable("Anslut till 2c8 först");
+    };
+    match store.read(&id).filter(|chat| chat.backend == backend) {
+        Some(chat) => reply(
+            StatusCode::OK,
+            json!({"id":chat.id,"title":chat.title,"provider":chat.provider,
+                "model":chat.model,"updated":chat.updated,
+                "repositoryId":chat.repository_id,"turns":chat.turns}),
+        ),
+        None => reply(StatusCode::NOT_FOUND, json!({"error":"Chatten finns inte"})),
+    }
 }
 
 async fn delete_chat(
@@ -1443,5 +1478,35 @@ mod tests {
         if let Some(copilot) = copilot {
             assert_eq!(copilot["login"], json!("ready"));
         }
+    }
+
+    #[tokio::test]
+    async fn saved_chats_answer_alike_under_both_prefixes() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = router(test_config(String::new()), None);
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::new();
+        for prefix in ["/simple/chats", "/v1/chats"] {
+            for path in ["", "/some-chat"] {
+                let url = format!("http://{address}{prefix}{path}");
+                let without = client.get(&url).send().await.unwrap();
+                assert_eq!(without.status(), 401, "{url}");
+                let with = client
+                    .get(&url)
+                    .bearer_auth("test-token")
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(with.status(), 503, "{url}");
+            }
+        }
+        let response = client
+            .get(format!("http://{address}/v1/repositories"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 401);
+        server.abort();
     }
 }
