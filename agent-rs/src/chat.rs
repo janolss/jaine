@@ -937,7 +937,11 @@ fn contains_sensitive_value(
 }
 
 /// Whether the text holds one of the keys the agent knows.
-fn contains_secret(text: &str, config: &Config, key: Option<&crate::mcp::WebKey>) -> bool {
+pub(crate) fn contains_secret(
+    text: &str,
+    config: &Config,
+    key: Option<&crate::mcp::WebKey>,
+) -> bool {
     (!config.agent_token.is_empty() && text.contains(&config.agent_token))
         || config
             .copilot

@@ -369,7 +369,7 @@ async fn web_model_endpoint_returns_the_logged_in_account_catalog() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let server = tokio::spawn(async move {
-        axum::serve(listener, crate::simple_web::router(config))
+        axum::serve(listener, crate::simple_web::router(config, None))
             .await
             .unwrap();
     });
@@ -2546,7 +2546,7 @@ fn usage_is_logged_as_numbers_only() {
         "timeToFirstTokenMs": 12.5, "model": "synthetic", "outputTokens": "secret"});
     assert_eq!(
         usage_summary(&data),
-        "input=100 cached=40 first_token_ms=12.5"
+        "input=100 cached=40 first_token_ms=13"
     );
     assert_eq!(usage_summary(&serde_json::json!({})), "");
 }

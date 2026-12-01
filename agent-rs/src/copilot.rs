@@ -1574,7 +1574,16 @@ fn usage_summary(data: &serde_json::Value) -> String {
         ("request_bytes", "requestBodyBytes"),
     ]
     .iter()
-    .filter_map(|(label, key)| data[*key].as_f64().map(|value| format!("{label}={value}")))
+    .filter_map(|(label, key)| {
+        let value = data[*key].as_f64()?;
+        // The runtime reports this time with fractions of a millisecond.
+        let value = if *label == "first_token_ms" {
+            value.round()
+        } else {
+            value
+        };
+        Some(format!("{label}={value}"))
+    })
     .collect::<Vec<_>>()
     .join(" ")
 }

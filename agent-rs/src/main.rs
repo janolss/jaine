@@ -1948,7 +1948,10 @@ async fn main() {
     let bound_addr = listener.local_addr().expect("listener address");
     config.port = bound_addr.port();
     let app = if simple {
-        router(config.clone()).merge(simple_web::router(config.clone()))
+        router(config.clone()).merge(simple_web::router(
+            config.clone(),
+            paths::user_directories().data,
+        ))
     } else {
         router(config.clone())
     };
