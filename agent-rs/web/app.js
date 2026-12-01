@@ -2047,8 +2047,8 @@
       read.cursor = next;
       historyRead = read;
       historyStatus.textContent = legacy
-        ? "Äldre historik-API: högst de senaste 16 turerna visas."
-        : end >= 256 && next !== null ? "Visningen är begränsad till 256 turer. Sidorna är inte en gemensam ögonblicksbild."
+        ? "Äldre historik-API: högst de senaste 16 meddelandena visas."
+        : end >= 256 && next !== null ? "Visningen är begränsad till 256 meddelanden. Sidorna är inte en gemensam ögonblicksbild."
         : end === 0 ? "Historiken är tom."
         : "Sidorna är inte en gemensam ögonblicksbild; starta om läsningen för en ny genomgång.";
     } catch (error) {
@@ -2224,7 +2224,7 @@
         return;
       }
       if (useSource && response.status === 400) {
-        status.textContent = "Källturen avvisades. Kontrollera källvalet och providern; välj källan på nytt för ett nytt försök.";
+        status.textContent = "Meddelandet med källa avvisades. Kontrollera källvalet och providern; välj källan på nytt för ett nytt försök.";
         return;
       }
       if (response.status === 400 || response.status === 409) {
@@ -2236,7 +2236,7 @@
         return;
       }
       if (response.status === 503 && useSource) {
-        status.textContent = "Källturen misslyckades. Utfallet kan vara okänt; välj källan på nytt för ett nytt försök.";
+        status.textContent = "Meddelandet med källa misslyckades. Utfallet kan vara okänt; välj källan på nytt för ett nytt försök.";
         return;
       }
       if (response.status === 503 && copilotProvider === "copilot-2c8-grounded") {

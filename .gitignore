@@ -25,3 +25,4 @@ dist/
 **/secrets/
 *.pem
 docs/poc-notes.local.md
+docs/history/poc-notes.local.md

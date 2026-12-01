@@ -4,12 +4,12 @@
 use serde_json::{Map, Value};
 
 /// Explains the format to the model that reads it.
-pub(crate) const LEGEND: &str = "Verktygskatalog, ett verktyg per rad: \
-namn(argument: typ «beskrivning», valfritt?: typ=standardvärde) — vad verktyget gör. \
-str, int, num, bool, [typ] är en lista, {…} ett objekt, {*: typ} ett objekt med fria \
-nycklar och a|b alternativ. uuid är en UUID. repositoryId är repots UUID, eller ett \
-utkastalias där verktyget stöder det. Ett verktyg kan i stället visa sina argument som \
-JSON-schema. arguments är ett JSON-objekt med argumentens namn.";
+pub(crate) const LEGEND: &str = "Tool catalogue, one tool per line: \
+name(argument: type «description», optional?: type=default) — what the tool does. \
+Types are str, int, num, bool; [type] is a list, {…} an object, {*: type} an object with \
+free keys, and a|b alternatives. uuid is a UUID. repositoryId is the repository's UUID, \
+or a draft alias where the tool supports it. A tool may instead show its arguments as a \
+JSON schema. arguments is a JSON object keyed by argument name.";
 
 /// Writes tools given as `{name, description, parameters}`, one per line. A tool
 /// whose schema the short form cannot express keeps its JSON schema.

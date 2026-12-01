@@ -272,9 +272,9 @@ def verify(distribution):
             reply, services.writes))
     verify_tool_policy(services.offered_tools)
     # The real modelM8 write scope reaches the model, and schema boilerplate does not.
-    if "skrivlåset är inte satt" not in services.question:
+    if "the write lock is not set" not in services.question:
         raise RuntimeError("The write scope must be stated: {}".format(services.question))
-    if "skrivlåset är inte satt" in services.instructions:
+    if "the write lock is not set" in services.instructions:
         raise RuntimeError("The instructions must not change with the write scope")
     if '"$schema"' in services.catalogue or "[0-9a-fA-F]{8}" in services.catalogue:
         raise RuntimeError("The tool catalogue was not compacted")

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Install 2c8 Extension Framework API jar into a Maven local repo (Fas 0.1).
+# Install 2c8 Extension Framework API jar into a Maven local repo (PoC phase 0.1).
 set -euo pipefail
 
 MT_VER="${MT_VER:-2026.1.12}"
