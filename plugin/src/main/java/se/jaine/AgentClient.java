@@ -49,7 +49,9 @@ public final class AgentClient {
   public record ModelSelection(String provider, String model) {}
   public record CreatedSession(String sessionId, String provider, String model) {}
   public record AvailableProvider(String id, boolean enabled, boolean requiresLogin) {
-    @Override public String toString() { return id; }
+    @Override public String toString() {
+      return "copilot-2c8-grounded".equals(id) ? "GitHub Copilot" : id;
+    }
   }
   public record AvailableModel(String id, String name, Object metadata) {
     @Override public String toString() { return name; }
@@ -968,6 +970,84 @@ public final class AgentClient {
       throw new PreflightException("Projektkopplingen har ändrats; inget meddelande skickades.");
     return chatRequest(message, sessionId, repositoryId, repositoryName, target,
         projectId, sourceId, () -> currentContext.getAsBoolean() && target.isCurrent(), expectedProvider);
+  }
+
+  /** How the user answered a question about a change. */
+  enum Decision { APPROVE, APPROVE_SESSION, DENY }
+
+  /** A change the agent will only make if it is approved. */
+  record ApprovalRequest(String id, String tool, boolean destructive, boolean sessionApprovable,
+      int expiresInSeconds, String arguments) {}
+
+  /** Answers a question about a change. It is called on the thread that waits for the reply. */
+  interface Approver { Decision decide(ApprovalRequest request); }
+
+  private record Post(int status, Map<?, ?> body) {}
+
+  private Post post(AgentTarget target, String path, String body) throws IOException, InterruptedException {
+    HttpRequest request = HttpRequest.newBuilder(URI.create(target.baseUrl() + path))
+        .timeout(Duration.ofSeconds(180))
+        .header("Authorization", "Bearer " + target.token())
+        .header("Content-Type", "application/json")
+        .POST(HttpRequest.BodyPublishers.ofString(body)).build();
+    HttpResponse<String> response = http.send(request, HttpResponse.BodyHandlers.ofString());
+    Map<?, ?> map = Map.of();
+    try {
+      if (JSON.readValue(Objects.requireNonNullElse(response.body(), ""), Object.class) instanceof Map<?, ?> parsed)
+        map = parsed;
+    } catch (IOException ignored) {
+      // The response body is untrusted and must not be included in errors.
+    }
+    return new Post(response.statusCode(), map);
+  }
+
+  /**
+   * Sends a message in an existing session. A change that needs approval comes back as a question,
+   * which the approver answers before the reply is fetched.
+   */
+  ChatResult chatInteractive(String message, String sessionId, String repositoryId, String repositoryName,
+      String expectedProvider, Approver approver) throws IOException, InterruptedException {
+    if (sessionId == null || sessionId.isBlank()) throw new IllegalArgumentException("Ogiltig session");
+    AgentTarget target = AgentTarget.current();
+    String body = "{\"sessionId\":" + jsonString(sessionId)
+        + (expectedProvider != null ? ",\"expectedProvider\":" + jsonString(expectedProvider) : "")
+        + ",\"message\":" + jsonString(message)
+        + ",\"context\":{\"repositoryId\":" + jsonString(repositoryId)
+        + (repositoryName != null && !repositoryName.isBlank()
+            ? ",\"repositoryName\":" + jsonString(repositoryName) : "")
+        + "},\"interactiveApproval\":true}";
+    Post result = post(target, "/v1/chat", body);
+    for (int round = 0; round < 64; round++) {
+      if (result.status() != 200 || !(result.body().get("approval") instanceof Map<?, ?> approval)) break;
+      if (!(approval.get("id") instanceof String id) || id.isBlank() || !(approval.get("tool") instanceof String tool))
+        throw new IOException("Ogiltigt godkännandesvar");
+      int expires = approval.get("expiresInSeconds") instanceof Number number ? number.intValue() : 600;
+      ApprovalRequest request = new ApprovalRequest(id, tool, Boolean.TRUE.equals(approval.get("destructive")),
+          Boolean.TRUE.equals(approval.get("sessionApprovable")), Math.max(1, Math.min(expires, 3600)),
+          JSON.writerWithDefaultPrettyPrinter().writeValueAsString(approval.get("arguments")));
+      Decision decision;
+      try { decision = approver.decide(request); }
+      catch (RuntimeException ex) { decision = Decision.DENY; }
+      result = post(target, "/v1/approvals/" + java.net.URLEncoder.encode(id, StandardCharsets.UTF_8),
+          "{\"sessionId\":" + jsonString(sessionId) + ",\"approve\":" + (decision != Decision.DENY)
+              + (decision == Decision.APPROVE_SESSION ? ",\"forSession\":true" : "") + "}");
+    }
+    Map<?, ?> map = result.body();
+    List<String> tools = new ArrayList<>();
+    if (map.get("toolsUsed") instanceof List<?> used)
+      for (Object item : used) if (item instanceof String name) tools.add(name);
+    String error = map.get("error") instanceof String text ? text : null;
+    if (result.status() == 200 && map.get("approval") != null) error = "För många godkännanden i ett svar";
+    return new ChatResult(result.status(),
+        map.get("sessionId") instanceof String id ? id : sessionId,
+        map.get("reply") instanceof String reply ? reply : "", List.copyOf(tools), error);
+  }
+
+  /** Ends the approval of all changes in the session, so that the agent asks again. */
+  void revokeSessionApproval(String sessionId) throws IOException, InterruptedException {
+    Post result = post(AgentTarget.current(), "/v1/session/approval/revoke",
+        "{\"sessionId\":" + jsonString(sessionId) + "}");
+    if (result.status() < 200 || result.status() >= 300) throw new ApiException(result.status());
   }
 
   private ChatResult chatRequest(String message, String sessionId, String repositoryId, String repositoryName,

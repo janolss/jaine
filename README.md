@@ -57,6 +57,35 @@ Långsiktigt: registrera/aktivera pluginen på MT-servern (Admin / plugin-katalo
 
 Lokalt fil-repo (`isRemote=false`): jar kan ligga i `ext-local/` och kopieras in vid start.
 
+### Pluginets gränssnitt i 0.5.0
+
+Pluginet är förenklat till det som behövs för att chatta och göra ändringar. Längst ner finns två listor,
+**provider** och **modell**, en kryssruta **Tillåt ändringar** och inmatningsrutan med **Skicka**.
+Raderna för repo, modell och projekt ovanför chatten och modellens metadata i chatten visas inte längre, och texten är ett steg större.
+Knapparna för projekt, källor, artefakter, sessionshistorik, sparade chattar, webbvyn och **Anslut agent** visas inte
+i pluginet; avsnitten nedan om dem beskriver funktioner som finns kvar i koden och i agentens API, men som pluginet inte
+har någon knapp för. Agentens adress och token hittas via `agent.json` (se nedan) eller systemproperties.
+
+- **Provider och modell.** Listorna visar en grå text (*Välj provider*, *Välj modell*) tills något är valt.
+  Providern `copilot-2c8-grounded` visas som **GitHub Copilot**. Senast använda provider och modell sparas per användare
+  (Javas användarinställningar) och fylls i nästa gång pluginet visas; modellen fylls bara i om providern redan är
+  inloggad, och en inloggning startas aldrig av sig själv. Att välja en modell startar en ny chatt med den och
+  rensar den tidigare. Är en modell vald men ingen chatt startad (till exempel efter ett repobyte) skapas chatten när
+  första meddelandet skickas.
+- **Ändringar och godkännanden.** Pluginet skickar `interactiveApproval`. Vill agenten göra en ändring visas den under
+  chatten som ett kort med anropets argument och knapparna **Godkänn**, **Godkänn alla i sessionen** (bara när anropet
+  tillåter det) och **Neka**, och beslutet skrivs som en rad i chatten. Utan svar inom tio minuter nekas anropet. Kryssrutan
+  **Tillåt ändringar** godkänner vanliga ändringar i chatten utan att fråga (samma som *Godkänn alla i sessionen*);
+  borttagningar, upplåsningar och övriga anrop som alltid frågas var för sig frågar ändå. Rutan rensas, och godkännandet
+  återkallas i agenten, när chatten lämnas. Skrivningar måste dessutom vara tillåtna i agenten (rutan vid anslutningen
+  till 2c8 i webbvyn). Pluginet kan inte stoppa ett pågående svar och visar inget förlopp.
+- **Uppdatering av modellen.** Efter ett svar där en ändring godkänts uppdaterar pluginet den aktiva modellfliken från
+  databasen genom att trycka på flikens egen knapp *Uppdatera från databasen* (hittas via dess tooltip), så att ändringen
+  syns. Zoom och position behålls då. Hittas inte knappen stängs och öppnas modellen i stället, och zoomnivån och
+  positionen återställs. Detta använder Modeling Tools interna klasser (`DefaultModelingView`) via reflektion, inte
+  Extension Frameworks API, och kan sluta fungera i en ny version av Modeling Tool. Har fliken osparade ändringar rörs
+  den inte. Detta är bara provat mot Modeling Tool 5.0 BETA 6 (klient 2026.1.12).
+
 Pluginet hämtar aktivt repos namn och UUID från 2c8, och stoppar förfrågan om inget giltigt repo är öppet. Vid repo- eller workspacebyte startas en ny chattsession och både tidigare chatttext och oskickat utkast rensas ur panelen. Upptäcks ett repobyte mot en tidigare sessions repo först vid sändning avbryts sändningen och utkastet behöver skrivas på nytt. Upptäckt av workspacebyte och repobyte före första sessionen förutsätter motsvarande 2c8-event. Knappen **Ny session** inom samma kontext behåller däremot utkastet. Försenade svar från den gamla kontexten visas inte, men en redan skickad begäran kan slutföras och tidigare historik kan finnas kvar i agentens lagring. `jaine.properties` / system properties `jaine.agent.*` används för agentadress och token, inte för repoval. modelM8 måste vara ansluten till en server där samma repo finns; aktivt workspace innebär inte nödvändigtvis att osparade ändringar syns i modelM8.
 
 Med **Sessionshistorik** listas det aktiva repots kanoniska sessions-UUID från
@@ -122,8 +151,7 @@ agenten äger dem och sparar dem krypterat, och webbvyn är där de anges. Statu
 för det aktiva repot på den anslutna 2c8-adressen (`GET /v1/chats`, samma som webbvyn visar). Den valda
 chatten fortsätter i en ny session med samma provider och modell, och dess tidigare meddelanden visas
 (`POST /v1/chats/{id}/open`). Funktionen kräver en agent med dessa anrop, alltså webbläget; en äldre
-agent ger ett felmeddelande. Godkännande av ändringar i 2c8 och förloppsvisning ingår inte i pluginet än;
-kör sådana chattar i webbvyn.
+agent ger ett felmeddelande. Förloppsvisning och stoppknapp ingår inte i pluginet; godkännanden av ändringar beskrivs under *Pluginets gränssnitt i 0.5.0*.
 
 Med **Välj projekt** listas lokala JAIne-projekt via agentens autentiserade `GET /v1/projects`, och en befintlig chattsession kan kopplas via GET/POST `/v1/session/project`. Väljaren skapar varken session eller projekt. En befintlig koppling kan inte bytas; starta i så fall en ny session. Efter varje försök återläses kopplingen även vid fel eller okänt POST-utfall; misslyckas återläsningen visas den som okänd. Repo- eller workspacebyte återställer sessionsvisningen; en redan skickad begäran kan ändå slutföras för den tidigare sessionen, men dess svar visas inte i den nya kontexten. Kopplingen ändrar inte chatten, projektpolicy, 2c8-repot eller modelM8 och ger ingen ytterligare behörhetsisolering. Projekten delas av klienter med samma agenttoken. Funktionen är testad mot en syntetisk lokal agent, inte i en verklig Modeling Tool-installation.
 

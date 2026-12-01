@@ -1205,8 +1205,8 @@ inte avbrytas. Det väntande
 modellanropet överges, en öppen bekräftelse nekas och inga fler verktyg startas.
 Ett anrop som redan skickats till 2c8 får slutföras, så att journalen får utfallet.
 Den avbrutna turen svarar `Svaret avbröts.`, med en uppmaning att kontrollera 2c8
-om något godkänts. Samma text sparas i sessionens historik. Pluginet och klienter
-utan `interactiveApproval` kan inte avbryta. Att en provider slutar debitera eller
+om något godkänts. Samma text sparas i sessionens historik. Pluginet (som saknar
+stoppknapp) och klienter utan `interactiveApproval` kan inte avbryta. Att en provider slutar debitera eller
 räkna direkt kan inte garanteras.
 
 Medan en tur körs visar webbvyerna förloppet: om agenten väntar på modellen eller
