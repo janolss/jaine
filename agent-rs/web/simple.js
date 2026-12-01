@@ -140,7 +140,8 @@ $("reasoning").addEventListener("change", () => {
   warmUp();
 });
 
-// The model last used with a provider, kept by the agent. Nothing depends on it.
+// The model last used with a provider, kept by the agent. Without an answer the
+// first listed model is chosen.
 function savedModel(provider) {
   return request(`/simple/model-choice?provider=${encodeURIComponent(provider)}`)
     .then(choice => choice.model, () => undefined);

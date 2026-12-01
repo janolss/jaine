@@ -328,14 +328,22 @@ fn read_choices(path: &std::path::Path) -> Choices {
     }
 }
 
+/// Replaces the whole file, so an interrupted write leaves the earlier choices.
 #[cfg(unix)]
 fn write_choices(path: &std::path::Path, choices: &Choices) -> Result<(), String> {
     use std::io::Write;
     let text = serde_json::to_vec(choices).map_err(|error| error.to_string())?;
-    let mut file = crate::session_disk::open_private(path, true)?;
-    file.set_len(0)
-        .and_then(|()| file.write_all(&text))
-        .map_err(|error| error.to_string())
+    let new = path.with_extension(format!("{}.new", uuid::Uuid::new_v4()));
+    let written = crate::session_disk::open_private(&new, true).and_then(|mut file| {
+        file.write_all(&text)
+            .and_then(|()| file.sync_all())
+            .and_then(|()| std::fs::rename(&new, path))
+            .map_err(|error| error.to_string())
+    });
+    if written.is_err() {
+        let _ = std::fs::remove_file(&new);
+    }
+    written
 }
 
 #[cfg(not(unix))]
@@ -377,16 +385,14 @@ async fn save_model_choice(
     if !authorized(&headers, &state) {
         return reply(StatusCode::UNAUTHORIZED, json!({"error":"Obehörig"}));
     }
+    let key = state
+        .config
+        .modelm8_process
+        .as_ref()
+        .and_then(|manager| manager.web_key());
     // A credential sent as a model name must never reach the file.
-    if provider::registered_provider(&choice.provider).is_none()
-        || choice.validate().is_err()
-        || (!state.config.agent_token.is_empty()
-            && choice.model.contains(&state.config.agent_token))
-        || state
-            .config
-            .copilot
-            .as_ref()
-            .is_some_and(|copilot| copilot.contains_token(&choice.model))
+    if choice.validate().is_err()
+        || chat::contains_secret(&choice.model, &state.config, key.as_deref())
     {
         return reply(
             StatusCode::BAD_REQUEST,
@@ -398,7 +404,9 @@ async fn save_model_choice(
         let mut choices = read_choices(path);
         choices.insert(choice.provider, choice.model);
         write_choices(path, &choices)
-            .inspect_err(|error| tracing::warn!(%error, "could not save the model choice"))
+            .inspect_err(|error| {
+                tracing::warn!(%error, path = %path.display(), "could not save the model choice")
+            })
             .is_ok()
     });
     if saved {
@@ -633,7 +641,7 @@ mod tests {
         );
         assert_eq!(chosen(state, headers.clone(), "ollama").await, "third");
 
-        // Neither a file others can read nor a missing directory is used.
+        // A file others can read is not trusted, and is replaced by a private one.
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
         let state = start(Some(file.clone()));
         assert_eq!(
@@ -641,13 +649,29 @@ mod tests {
             Value::Null
         );
         assert_eq!(
-            save(state, headers.clone(), "ollama", "fourth").await,
-            StatusCode::SERVICE_UNAVAILABLE
+            save(state.clone(), headers.clone(), "ollama", "fourth").await,
+            StatusCode::OK
         );
+        assert_eq!(chosen(state, headers.clone(), "ollama").await, "fourth");
         assert_eq!(
-            save(start(None), headers, "ollama", "fifth").await,
-            StatusCode::SERVICE_UNAVAILABLE
+            std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+            0o600
         );
+        // A save that fails leaves no temporary file behind.
+        let blocked = data.join("blocked");
+        std::fs::create_dir_all(blocked.join("child")).unwrap();
+        for path in [Some(blocked.clone()), None] {
+            assert_eq!(
+                save(start(path), headers.clone(), "ollama", "fifth").await,
+                StatusCode::SERVICE_UNAVAILABLE
+            );
+        }
+        let mut left: Vec<_> = std::fs::read_dir(&data)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["blocked", CHOICES_FILE]);
         std::fs::remove_dir_all(data).unwrap();
     }
 
