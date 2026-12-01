@@ -249,7 +249,7 @@ konfigurationsvärden, svar eller hemligheter.
 
 `bin/jaine-agent doctor --modelm8` läser uttryckligen modelM8:s MCP-resurs för
 diagnostikdeklaration utan att anropa verktyg eller 2c8. Den låsta medföljande
-modelM8 2.0.3 har resursen; servrar äldre än 2.0.3 saknar den och ger `FAIL`.
+modelM8 2.0.4 har resursen; servrar äldre än 2.0.3 saknar den och ger `FAIL`.
 HTTP kan betjäna olika instanser och STDIO startar en separat process med syntetisk backend
 och platshållarnyckel; ingen konfigurerad hemlighet skickas vidare. Processen är
 inte sandboxad och launchern måste vara betrodd. En giltig deklaration bevisar
