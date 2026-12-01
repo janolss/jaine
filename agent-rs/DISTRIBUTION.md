@@ -47,12 +47,15 @@ Keychain Access app.
 open, use the link printed in the terminal. No agent token or repository UUID
 needs to be typed.
 
-1. Choose a provider and log in to GitHub if you chose Copilot. Login is needed
-   after every start.
-2. Enter the 2c8 backend address and API key. Changes and deletion are off by
-   default; tick the box before connecting to allow them. The connection cannot
-   be changed without restarting JAIne.
-3. Choose a repository and a model and start the chat.
+1. Open the settings (⚙ at the bottom of the sidebar) and enter the 2c8 backend
+   address and API key. Changes and deletion are off by default; tick the box
+   before connecting to allow them. The settings are saved encrypted on this
+   computer and JAIne connects with them automatically at the next start. A
+   changed connection applies from the next start.
+2. To use Copilot, choose **Logga in** in the sidebar and complete the GitHub
+   login.
+3. Choose repository, provider and model at the top and start the chat with
+   **Starta chatt**.
 
 When changes are allowed, every call that can change something is shown in the
 chat with its arguments and only runs after you approve it. **Godkänn** (approve)
@@ -75,11 +78,11 @@ Other features:
   model writes it.
 - The model a chat was started with is preselected next time for the same
   provider, also after a restart.
-- **Spara chattar på den här datorn** (save chats on this computer) keeps chats
-  after a restart, in plain text, at most 50 chats. **Öppna** continues a saved
-  chat in a new session; **Ta bort** deletes it.
-- **Öppna projekt och källor i denna session** opens the advanced view with the
-  same session.
+- **Spara chattar på den här datorn** (save chats on this computer) in the
+  settings keeps chats after a restart, in plain text, at most 50 chats. Saved
+  chats are listed in the sidebar; **Öppna** continues one in a new session and
+  **Ta bort** deletes it.
+- **Öppna projekt och källor** opens the advanced view with the same session.
 
 Ollama is reached at `http://127.0.0.1:11434`. The web mode reads no `.env`, but
 the environment variables `OLLAMA_BASE_URL`, `OLLAMA_MODEL` and the operator's
@@ -101,8 +104,8 @@ and not deleted automatically.
 | "Medföljande Copilot CLI kunde inte verifieras" | Move the folder to e.g. `~/Applications`. Unpack again if the file has changed. |
 | "Kunde inte förbereda Copilot-katalogen" | The directory in the message must be owned by you, have mode `700` and not be a symbolic link. |
 | "modelM8 kunde inte starta" | Restart JAIne and check the 2c8 address. It must use HTTPS, or `http://127.0.0.1` locally. |
-| "Inga repon hittades" or repositories cannot be fetched | Check address and API key and restart JAIne; the connection cannot be changed while running. |
-| Changes are not made | The write box must be ticked when connecting. modelM8's lock requirements and deny lists apply even then. |
+| "Inga repon hittades" or repositories cannot be fetched | Check address and API key in the settings and restart JAIne; a changed connection applies from the next start. |
+| Changes are not made | The write box in the settings must be ticked when connecting. modelM8's lock requirements and deny lists apply even then. |
 | "Ollama HTTP-fel: tidsgränsen överskreds" | The model did not answer within 120 seconds. Try again when it is loaded, or choose a smaller model. |
 | No Ollama models are listed | Check that Ollama runs and that `ollama list` shows at least one model. |
 | The chat is rejected after a pause or restart | The session expired. Start a new chat, or open it under **Sparade chattar** if it was saved. |
@@ -137,10 +140,12 @@ signature and does not prove origin. Install the JAR by hand:
   needs the plugin to be registered on the server.
 - For a local file repository, `ext-local/` can be used.
 
-The JAR contains only the default configuration with the development token
-`dev-change-me`. Use **Anslut agent** (connect agent) in the plugin to enter the
-agent's address and token, or set the system property `jaine.agent.token` to the
-agent's `AGENT_TOKEN`.
+While JAIne runs in web mode, the plugin finds the agent by itself through
+`agent.json` in `~/Library/Application Support/JAIne/Data` and uses the same 2c8
+connection and saved chats. For an agent started otherwise, use **Anslut agent**
+(connect agent) in the plugin, or set the system property `jaine.agent.token` to
+the agent's `AGENT_TOKEN`; the JAR itself only contains the development token
+`dev-change-me`.
 
 ## Limitations
 

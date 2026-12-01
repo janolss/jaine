@@ -4,6 +4,7 @@ import java.awt.BorderLayout;
 import java.awt.FlowLayout;
 import java.awt.Font;
 import java.io.IOException;
+import java.net.URI;
 import java.nio.file.Path;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
@@ -52,6 +53,8 @@ public final class JaineChatPanel extends JPanel {
   private final JButton importSource = new JButton("Importera källa");
   private final JButton abandonSourceImport = new JButton("Överge import");
   private final JButton browseHistory = new JButton("Sessionshistorik");
+  private final JButton browseSavedChats = new JButton("Sparade chattar");
+  private final JButton openWebView = new JButton("Inställningar (webb)");
   private final JButton createProject = new JButton("Skapa projekt");
   private final JButton abandonProject = new JButton("Överge försök");
   private final AtomicBoolean busy = new AtomicBoolean(false);
@@ -508,7 +511,9 @@ public final class JaineChatPanel extends JPanel {
     buttons.add(selectChatSource);
     buttons.add(importSource);
     buttons.add(abandonSourceImport);
+    buttons.add(browseSavedChats);
     buttons.add(browseHistory);
+    buttons.add(openWebView);
     buttons.add(createProject);
     buttons.add(abandonProject);
     abandonProject.setEnabled(false);
@@ -534,6 +539,8 @@ public final class JaineChatPanel extends JPanel {
     importSource.addActionListener(e -> importSource());
     abandonSourceImport.addActionListener(e -> abandonSourceImport());
     browseHistory.addActionListener(e -> browseHistory());
+    browseSavedChats.addActionListener(e -> browseSavedChats());
+    openWebView.addActionListener(e -> openWebView());
     createProject.addActionListener(e -> createProject());
     abandonProject.addActionListener(e -> abandonProject());
     newSession.addActionListener(
@@ -550,11 +557,28 @@ public final class JaineChatPanel extends JPanel {
           appendSystem("Ny session.");
         });
 
+    refreshAgentStatus();
+  }
+
+  /** Shows whether the agent answers and, if it does, whether it has a connection to 2c8. */
+  private void refreshAgentStatus() {
+    AgentClient.AgentTarget target = AgentClient.AgentTarget.current();
     CompletableFuture.runAsync(
         () -> {
           boolean ok = client.healthOk();
-          SwingUtilities.invokeLater(
-              () -> status.setText(ok ? "agent: ansluten" : "agent: ej nåbar"));
+          String detail = "";
+          if (ok) {
+            try {
+              detail = client.settings(target).twoC8Connected() ? ", 2c8 anslutet"
+                  : ", 2c8 inte anslutet (ange adress och nyckel i JAIne-webben)";
+            } catch (Exception ignored) {
+              // An older agent has no settings; it is then configured where it runs.
+            }
+          }
+          String text = ok ? "agent: ansluten" + detail : "agent: ej nåbar";
+          SwingUtilities.invokeLater(() -> {
+            if (!disposed && target.isCurrent()) status.setText(text);
+          });
         });
   }
 
@@ -1635,6 +1659,83 @@ public final class JaineChatPanel extends JPanel {
         && current != null && repo.id().equals(current.id()) && target.isCurrent();
   }
 
+  /** Opens the web view, where the 2c8 address and key and the sign-in to Copilot are set. */
+  private void openWebView() {
+    JaineConfig.AgentConnection connection = JaineConfig.connection();
+    String page = connection.baseUrl() + "/simple/";
+    try {
+      if (!java.awt.Desktop.isDesktopSupported()
+          || !java.awt.Desktop.getDesktop().isSupported(java.awt.Desktop.Action.BROWSE))
+        throw new UnsupportedOperationException();
+      // The token goes in the part of the address that is not sent on, as the agent's own link does.
+      java.awt.Desktop.getDesktop().browse(URI.create(page + "#"
+          + java.net.URLEncoder.encode(connection.token(), java.nio.charset.StandardCharsets.UTF_8)));
+    } catch (Exception ex) {
+      appendSystem("Öppna " + page + " i webbläsaren. Länken med token skrev agenten ut när den startade.");
+    }
+  }
+
+  /** Lists the chats the agent has saved for the active repo and continues the one that is chosen. */
+  private void browseSavedChats() {
+    applyPendingContextChange();
+    if (!busy.compareAndSet(false, true)) return;
+    RepositoryContext repo = currentRepository();
+    if (repo == null) {
+      appendSystem("Ett aktivt repo krävs för att visa sparade chattar.");
+      busy.set(false);
+      return;
+    }
+    long generation = contextGeneration.get();
+    AgentClient.AgentTarget target = AgentClient.AgentTarget.current();
+    setBusyUi(true);
+    CompletableFuture.supplyAsync(() -> {
+      try { return client.savedChats(target, repo.id()); }
+      catch (Exception ex) { throw new java.util.concurrent.CompletionException(ex); }
+    }).whenComplete((chats, error) -> SwingUtilities.invokeLater(() -> {
+      if (!providerStartCurrent(generation, repo, target)) { finishOperation(); return; }
+      if (error != null || chats == null) {
+        appendSystem("Kunde inte hämta sparade chattar. Kontrollera att agenten är ansluten till 2c8.");
+        finishOperation(); return;
+      }
+      if (chats.isEmpty()) {
+        appendSystem("Inga sparade chattar för det här repot. Slå på sparande i JAIne-webbens inställningar.");
+        finishOperation(); return;
+      }
+      Object choice = modelChooser.choose(this, chats.toArray(), chats.get(0));
+      if (!(choice instanceof AgentClient.SavedChat chat) || !chats.contains(chat)
+          || !providerStartCurrent(generation, repo, target)) { finishOperation(); return; }
+      if (sessionId != null && JOptionPane.showConfirmDialog(this,
+          "Den sparade chatten öppnas i en ny session och den aktuella chatten lämnas. Fortsätta?",
+          "Sparad chatt", JOptionPane.OK_CANCEL_OPTION) != JOptionPane.OK_OPTION) {
+        finishOperation(); return;
+      }
+      CompletableFuture.supplyAsync(() -> {
+        try { return client.openSavedChat(target, repo.id(), chat); }
+        catch (Exception ex) { throw new java.util.concurrent.CompletionException(ex); }
+      }).whenComplete((opened, openError) -> SwingUtilities.invokeLater(() -> {
+        if (!providerStartCurrent(generation, repo, target)) { finishOperation(); return; }
+        finishOperation();
+        if (openError != null || opened == null) {
+          appendSystem("Kunde inte öppna chatten. Kontrollera inloggningen till " + chat.provider() + ".");
+          return;
+        }
+        sessionId = opened.sessionId();
+        sessionProvider = opened.provider();
+        sessionRepositoryId = repo.id();
+        modelGeneration.incrementAndGet();
+        projectGeneration.incrementAndGet();
+        clearChatSource();
+        modelLabel.setText("Modell: " + opened.provider() + " / " + opened.model());
+        projectLabel.setText("Projekt: ingen koppling");
+        history.setText("");
+        appendSystem("Sparad chatt öppnad. Modellen ser de senaste meddelandena.");
+        for (AgentClient.HistoryTurn turn : opened.turns()) {
+          if ("user".equals(turn.role())) appendUser(turn.content()); else appendAssistant(turn.content());
+        }
+      }));
+    }));
+  }
+
   private void configureAgent() {
     JTextField address = new JTextField(JaineConfig.agentBaseUrl());
     JPasswordField token = new JPasswordField();
@@ -1658,13 +1759,7 @@ public final class JaineChatPanel extends JPanel {
     contextChanged();
     refreshContextLabel();
     status.setText("agent: kontrollerar…");
-    AgentClient.AgentTarget target = AgentClient.AgentTarget.current();
-    CompletableFuture.runAsync(() -> {
-      boolean ok = client.healthOk();
-      SwingUtilities.invokeLater(() -> {
-        if (!disposed && target.isCurrent()) status.setText(ok ? "agent: ansluten" : "agent: ej nåbar");
-      });
-    });
+    refreshAgentStatus();
   }
 
   private boolean providerStartEpochCurrent(long generation, RepositoryContext repo, AgentClient.AgentTarget target) {
@@ -2122,6 +2217,7 @@ public final class JaineChatPanel extends JPanel {
     selectChatSource.setEnabled(!on);
     refreshSourceImportControls();
     browseHistory.setEnabled(!on);
+    browseSavedChats.setEnabled(!on);
     createProject.setEnabled(!on);
     abandonProject.setEnabled(!on && pendingCreation != null);
     refreshSourceImportControls();

@@ -62,7 +62,7 @@ SDK experiment that preceded the Copilot integration is in
 ## The locked modelM8 release
 
 `modelm8.lock.json` pins the modelM8 release, platform assets and their SHA-256
-(currently `v2.0.4`, for `macos-arm64` and `linux-x64`). The archive is verified
+(currently `v2.0.5`, for `macos-arm64` and `linux-x64`). The archive is verified
 against the checksum **before** unpacking; then the manifest's name, version,
 release tag, target platform, STDIO support and exact JAIne version are checked.
 The checksum is the trust anchor; there is no signature.

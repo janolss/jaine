@@ -9,13 +9,13 @@ page memory only (nothing in browser storage). They refuse the default token
 |---|---|---|
 | Available | Only in `jaine-agent web` | Always |
 | Token and repository | From the start link; repository chosen from a list | Entered by hand (token and repository UUID) |
-| Connecting to 2c8 | URL and API key entered in the page; optional write permission | Uses the agent's configuration; optional *Starta med 2c8-nyckel* in web-key mode |
+| Connecting to 2c8 | URL and API key entered in the settings dialog and saved encrypted; optional write permission | Uses the agent's configuration; optional *Starta med 2c8-nyckel* in web-key mode |
 | Providers | Ollama and Copilot with interactive GitHub login | Ollama, legacy Copilot text chat, experimental Copilot 2c8 mode (server token or own PAT) |
 | Write approvals | Yes | Yes |
 | Cancel, progress, streamed drafts | Yes | Yes |
 | Reasoning level | Yes | No (model default) |
 | Saved chats | Yes | No |
-| Projects, sources, artifacts | Via *Öppna projekt och källor i denna session*, which opens `/ui/` with the same session | Yes, including artifact editing |
+| Projects, sources, artifacts | Via *Öppna projekt och källor*, which opens `/ui/` with the same session | Yes, including artifact editing |
 | Session history | No | Yes |
 | Model review button | No | Yes |
 
@@ -23,25 +23,31 @@ page memory only (nothing in browser storage). They refuse the default token
 
 Started by `jaine-agent web` (or *Starta JAIne.command* in the macOS package).
 The terminal prints the link `http://127.0.0.1:<port>/simple/#<token>` and opens
-it. The page walks the user through:
+it. The page is laid out as a chat application:
 
-1. **Välj provider** (choose provider) and log in to GitHub if Copilot is chosen.
-   Login runs through the bundled Copilot CLI and has to be done after every
-   start.
-2. **Anslut till 2c8** (connect to 2c8): backend URL, API key and the checkbox
-   that allows changes and deletion. This starts the bundled modelM8; the
-   connection cannot be changed without restarting JAIne.
-3. **Välj repo och börja chatta**: choose repository and model, then start the
-   chat. The last model used per provider is preselected, also after a restart.
-   Model metadata from the provider (for Copilot including billing information)
-   is shown below the model list.
+- **Sidebar:** *+ Ny chatt* (new chat), the list of saved chats for the selected
+  repository, GitHub login status with *Logga in*, and the settings button (⚙).
+- **Top bar:** repository, provider and model, and *Starta chatt*. The last model
+  used per provider is preselected, also after a restart. Model metadata from the
+  provider (for Copilot including billing information) can be expanded below.
+- **Chat:** the conversation, approvals, progress, the streamed draft, a
+  reasoning level selector for models that offer levels, and *Avbryt svaret*
+  (cancel). An Ollama model is warmed up when a chat starts and when the
+  reasoning level changes.
+- **Settings dialog (⚙):**
+  - *2c8-anslutning*: backend URL, API key and the checkbox that allows changes
+    and deletion. The settings are saved encrypted and used to connect
+    automatically at the next start (see [settings](storage.md#2c8-settings)).
+    While modelM8 is still waiting for a key, saving connects at once; otherwise
+    the change applies from the next start.
+  - *Sparade chattar*: turns [saved chats](storage.md#saved-chats) on or off and
+    deletes all of them.
+  - *Plugin*: copy the agent's address and token for configuring the plugin by
+    hand. Normally the plugin finds the agent by itself through
+    [`agent.json`](storage.md#agentjson).
 
-During a chat the page shows approvals, progress, the streamed draft, a reasoning
-level selector for models that offer levels, and *Avbryt svaret* (cancel). An
-Ollama model is warmed up when a chat starts and when the reasoning level
-changes.
-
-*Spara chattar på den här datorn* turns on [saved chats](storage.md#saved-chats).
+GitHub login runs through the bundled Copilot CLI; a login made before the start
+is shown as ready.
 
 Leaving the page cancels a running turn, denies an open approval and revokes
 session-wide approval, unless the session is being handed over to `/ui/`. The
@@ -49,16 +55,8 @@ handover passes token and session in the URL fragment, which `/ui/` removes from
 the address at once; `/ui/` then checks the session's provider and repository
 binding with the agent before using it.
 
-Endpoints only available in this mode (all need the token):
-
-| Endpoint | Purpose |
-|---|---|
-| `POST`, `GET /simple/login` | Start / poll GitHub login. |
-| `GET /simple/models` | Models of the selected provider. |
-| `GET`, `POST /simple/model-choice` | Last model per provider. |
-| `POST /simple/connect` | `{"baseUrl", "apiKey", "allowWrites"}` — start modelM8. |
-| `GET /simple/repositories` | Repositories from modelM8 (`list_repositories`). |
-| `/simple/chats…` | Saved chats, see [storage](storage.md#saved-chats). |
+The endpoints that only exist in this mode are listed in the
+[API reference](api.md#web-mode-endpoints).
 
 ## Advanced view (`/ui/`)
 

@@ -14,7 +14,7 @@ the agent and modelM8, never through the Extension Framework `store`.
 | Sidebar entry point; creates the chat panel lazily and disposes it when the store goes away | `JaineSidebar.java` |
 | The Swing UI and all user flows | `JaineChatPanel.java` |
 | HTTP client for the agent API (`java.net.http` and a relocated Jackson) | `AgentClient.java` |
-| Agent address and token | `JaineConfig.java`, `src/main/resources/jaine.properties` |
+| Agent address and token (including reading `agent.json`) | `JaineConfig.java`, `src/main/resources/jaine.properties` |
 
 The panel reads the active repository's UUID and name from
 `MTStore.getCurrentRepository()` and sends them as `context` with every chat
@@ -41,6 +41,13 @@ All button labels are in Swedish.
 | **Välj källa för nästa meddelande** | Sends one source with the next message. See [sources](../agent-rs/docs/storage.md#sources). |
 | **Importera källa** / **Överge import** | Imports a local UTF-8 file (at most 1 MiB) as a new immutable source; an unknown outcome can be resumed with the same ID and bytes. |
 | **Sessionshistorik** (session history) | Lists the repository's sessions and reads their history page by page. Does not reopen a session. |
+| **Sparade chattar** (saved chats) | Lists the chats the agent saved for the active repository on the connected 2c8 address, and continues one in a new session with the same provider and model. Needs an agent in web mode. |
+| **Inställningar (webb)** (settings, web) | Points to the agent's web view, where the 2c8 address, API key, Copilot login and chat saving are set. |
+
+The status line shows whether the agent is reachable and, for an agent in web
+mode, whether it is connected to 2c8 (`GET /v1/settings`, which never contains
+the key). The plugin has no settings dialog of its own for 2c8 or Copilot: the
+agent owns those settings.
 
 What projects, sources and artifacts are is described in
 [local storage](../agent-rs/docs/storage.md).
@@ -53,7 +60,8 @@ Compared with the agent's web UIs the plugin lacks:
   agent denies every call that would change 2c8. The plugin can only read.
 - Cancelling a running answer, progress display and streamed drafts.
 - Reasoning level, model warm-up and remembering the last model.
-- Saved chats and the model review button.
+- Turning chat saving on or off (done in the web view) and the model review
+  button.
 
 See [chat behaviour](../agent-rs/docs/chat.md) for what these features do.
 
@@ -63,12 +71,19 @@ The agent address and token come from, in order:
 
 1. what was entered with **Anslut agent** in this MT process,
 2. the Java system properties `jaine.agent.baseUrl` and `jaine.agent.token`,
-3. `jaine.properties` in the JAR (`http://127.0.0.1:8787` and `dev-change-me`).
+3. [`agent.json`](../agent-rs/docs/storage.md#agentjson), written by a running
+   `jaine-agent web` in the user's data directory and read on every call, since
+   port and token change at every start. It is only trusted if the file is
+   private, the address is HTTPS or `http://127.0.0.1` and the agent process is
+   still alive,
+4. `jaine.properties` in the JAR (`http://127.0.0.1:8787` and `dev-change-me`).
 
-The default token is public. Set the agent's `AGENT_TOKEN` to a secret and give
-the plugin the same value; do not build personal settings into the JAR. For an
-agent started with `jaine-agent web`, the address is the part of the printed link
-before `/simple/` and the token is the part after `#`.
+With the web mode on the same computer nothing has to be entered. **Anslut
+agent** is only needed for an agent on another computer or when `agent.json`
+cannot be read; the web view's settings can copy the address and token. For an
+agent started without web mode, set its `AGENT_TOKEN` to a secret and give the
+plugin the same value. The default token is public; do not build personal
+settings into the JAR.
 
 The plugin does not choose the repository from configuration; it always uses the
 repository open in MT. modelM8 must be connected to a server that has the same

@@ -150,6 +150,7 @@ final class SourcePanelTest {
               response = "{\"version\":1,\"project_id\":\"" + PROJECT + "\",\"source_id\":\""
                   + SOURCE_ID + "\",\"sha256\":\"" + digest(TEXT) + "\",\"text\":\"synthetic UTF-8 source Å\\n\"}";
             }
+            case "/v1/settings" -> response = "{}";
             default -> throw new AssertionError("Unexpected path: " + path);
           }
         }

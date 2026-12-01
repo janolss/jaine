@@ -144,14 +144,16 @@ locally managed modelM8 for all sessions; reconnecting needs an agent restart.
 
 - random port and token; the link printed in the terminal (and opened with
   `open` on macOS) is `http://127.0.0.1:<port>/simple/#<token>`;
-- bundled modelM8, started only when the user connects to 2c8 in the web UI,
-  with the URL, key and write setting the user gives;
+- bundled modelM8, started with the [saved 2c8 settings](storage.md#2c8-settings)
+  if there are any, otherwise when the user connects in the web UI's settings;
 - Ollama at `http://127.0.0.1:11434` unless `OLLAMA_BASE_URL` is set, model from
   `OLLAMA_MODEL`, `MAX_TOOL_ROUNDS` 12;
 - Copilot through the bundled CLI with interactive GitHub login and the private
   state directory `<data>/copilot-web`;
 - the operator's `TWO_C8_WRITE_*` variables still apply if set;
-- no session persistence; the user can save chats instead.
+- no session persistence; the user can save chats instead;
+- the address and token are written to [`agent.json`](storage.md#agentjson) so
+  that the plugin can find the agent.
 
 It needs the distribution layout (bundled modelM8 and Copilot CLI next to
 `bin/`).

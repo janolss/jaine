@@ -155,6 +155,10 @@ impl ProcessStatus {
     pub fn connected(&self) -> bool {
         self.state == "running"
     }
+
+    pub(crate) fn state_name(&self) -> &'static str {
+        self.state
+    }
 }
 
 #[derive(Debug)]
@@ -1200,6 +1204,7 @@ done
     #[cfg(unix)]
     fn stdio_config(command: &Path, manager: Arc<StdioManager>) -> Config {
         Config {
+            logins: Default::default(),
             port: 0,
             agent_token: String::new(),
             cors_origin: None,
@@ -2216,6 +2221,7 @@ done
             "string"
         );
         let config = Config {
+            logins: Default::default(),
             port: 0,
             agent_token: "do-not-inherit".into(),
             cors_origin: None,
@@ -2260,6 +2266,7 @@ done
         let command = mock_command();
         let manager = std::sync::Arc::new(StdioManager::start(&command, 5000).await.unwrap());
         let mut config = Config {
+            logins: Default::default(),
             port: 0,
             agent_token: String::new(),
             cors_origin: None,
@@ -2509,6 +2516,7 @@ done
                 .any(|tool| tool["function"]["name"] == "delete_model")
         );
         let config = Config {
+            logins: Default::default(),
             port: 0,
             agent_token: "integration-token".into(),
             cors_origin: None,
@@ -2646,6 +2654,7 @@ done
     #[ignore = "requires a running read-only modelM8 and MODELM8_SMOKE_URL"]
     async fn live_modelm8_process_tools() {
         let config = Config {
+            logins: Default::default(),
             port: 0,
             agent_token: String::new(),
             cors_origin: None,

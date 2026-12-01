@@ -13,6 +13,8 @@ encryption; protect the disk and any backups.
 | [Artifacts](#artifacts) | `workspace/<project>/` and `workspace-history/<project>/` | On first artifact write |
 | [Saved chats](#saved-chats) | `web-chats/` | Opt-in in the simple web UI |
 | Last model per provider | `web-model-choice.json` | Simple web UI |
+| [2c8 settings](#2c8-settings) | `web-2c8.json`, `web-2c8.key` | Saved from the simple web UI's settings |
+| [`agent.json`](#agentjson) | `agent.json` | While `jaine-agent web` runs |
 | [Approval journal](#approval-journal) | `approvals.jsonl` | Whenever a write is approved or denied |
 | Copilot login and logs | `copilot-web/` | `jaine-agent web` |
 
@@ -125,7 +127,8 @@ them.
 ## Saved chats
 
 The simple web UI can save chats when the user ticks *Spara chattar på den här
-datorn* (save chats on this computer). Saving is off by default.
+datorn* (save chats on this computer) in its settings. Saving is off by default.
+The plugin lists and opens the same saved chats.
 
 - One file per chat in `web-chats/`. Questions and answers are saved; tool
   results are not, but 2c8 data quoted in answers is. Known secrets are replaced
@@ -141,9 +144,28 @@ datorn* (save chats on this computer). Saving is off by default.
 - Unticking the box stops saving but keeps what was saved. *Ta bort* deletes a
   chat's file.
 
-The API is only available in web mode: `GET` and `DELETE /simple/chats`,
-`POST /simple/chats/saving`, `POST /simple/chats/track`,
-`POST /simple/chats/{id}/open` and `DELETE /simple/chats/{id}`.
+The API is only available in web mode, under `/v1/chats` and `/simple/chats`; see
+the [API reference](api.md#web-mode-endpoints).
+
+## 2c8 settings
+
+The 2c8 backend address, API key and write setting entered in the simple web UI
+are saved in `web-2c8.json` and used to connect automatically at the next start
+of `jaine-agent web`. The API key is encrypted with ChaCha20-Poly1305 using a
+random key kept in a separate private file, `web-2c8.key` (mode `0600`). That
+protects against the API key leaking through a backup, a log or a single copied
+file, but not against a process running as the same user that can read both
+files. If the key file is missing or decryption fails, the settings count as
+not saved. `DELETE /v1/settings` forgets them.
+
+## agent.json
+
+While `jaine-agent web` runs it writes `agent.json` (`baseUrl`, `token`, `pid`,
+mode `0600`) to the data directory and deletes it on exit. Port and token are
+random at every start, so the plugin reads them from this file instead of the
+user typing them. The plugin only trusts the file if it is private, the address
+is HTTPS or `http://127.0.0.1`, and the process is still alive. The file holds
+the agent token: treat it as a secret.
 
 ## Approval journal
 

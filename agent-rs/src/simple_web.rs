@@ -7,13 +7,13 @@ use axum::{
     extract::{Path, Query, State},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
-    routing::{delete, get, post},
+    routing::{get, post},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::session_disk::{read_private, replace_private};
-use crate::{auth_ok, chat, config, mcp, provider, saved_chats, sessions};
+use crate::{auth_ok, chat, config, mcp, provider, saved_chats, sessions, settings_store};
 
 /// The model last used with each provider. It is kept by the agent, because the
 /// web port, and with it the browser's own storage, changes between starts.
@@ -24,30 +24,87 @@ type Choices = BTreeMap<String, String>;
 
 struct SimpleState {
     config: config::Config,
-    login: Mutex<Login>,
     /// None without a data directory. Locked while the file is read or written.
     choices: Mutex<Option<PathBuf>>,
     chats: Option<saved_chats::Store>,
+    /// Where the 2c8 settings are kept between starts.
+    data: Option<PathBuf>,
 }
 
-#[derive(Clone)]
-enum Login {
+#[derive(Clone, Debug)]
+pub enum Login {
     NotStarted,
     Pending,
     Ready,
     Failed(String),
 }
 
+impl Login {
+    fn json(&self) -> Value {
+        match self {
+            Login::NotStarted => json!({"status":"not_started"}),
+            Login::Pending => json!({"status":"pending"}),
+            Login::Ready => json!({"status":"ready"}),
+            Login::Failed(error) => json!({"status":"failed","error":error}),
+        }
+    }
+}
+
+/// The sign-in state of each provider, shared by the provider routes, the older
+/// browser sign-in and the settings. Kept in memory only: the sign-in itself
+/// is kept by the provider.
+#[derive(Clone, Debug, Default)]
+pub struct Logins(
+    Arc<Mutex<HashMap<String, Login>>>,
+    /// Providers whose saved sign-in has been looked at since the start.
+    Arc<Mutex<std::collections::HashSet<String>>>,
+);
+
+impl Logins {
+    fn get(&self, id: &str) -> Login {
+        self.0
+            .lock()
+            .expect("login lock poisoned")
+            .get(id)
+            .cloned()
+            .unwrap_or(Login::NotStarted)
+    }
+
+    fn set(&self, id: &str, login: Login) {
+        self.0
+            .lock()
+            .expect("login lock poisoned")
+            .insert(id.to_owned(), login);
+    }
+
+    /// True the first time it is asked for a provider.
+    fn first_look(&self, id: &str) -> bool {
+        self.1
+            .lock()
+            .expect("login lock poisoned")
+            .insert(id.to_owned())
+    }
+
+    /// False if a sign-in is already going on.
+    fn begin(&self, id: &str) -> bool {
+        let mut logins = self.0.lock().expect("login lock poisoned");
+        if matches!(logins.get(id), Some(Login::Pending)) {
+            return false;
+        }
+        logins.insert(id.to_owned(), Login::Pending);
+        true
+    }
+}
+
+/// The provider of the older browser sign-in routes.
+const COPILOT: &str = "copilot-2c8-grounded";
+
 struct ProviderState {
     config: config::Config,
-    logins: Mutex<HashMap<String, Login>>,
 }
 
 pub(crate) fn provider_router(config: config::Config) -> Router {
-    let state = Arc::new(ProviderState {
-        config,
-        logins: Mutex::new(HashMap::new()),
-    });
+    let state = Arc::new(ProviderState { config });
     Router::new()
         .route(
             "/v1/providers/{id}/login",
@@ -86,15 +143,11 @@ async fn provider_login(
             json!({"error":"Inloggning är inte tillgänglig för denna provider"}),
         );
     }
-    {
-        let mut logins = state.logins.lock().expect("login lock poisoned");
-        if matches!(logins.get(&id), Some(Login::Pending)) {
-            return reply(
-                StatusCode::CONFLICT,
-                json!({"error":"Inloggning pågår redan"}),
-            );
-        }
-        logins.insert(id.clone(), Login::Pending);
+    if !state.config.logins.begin(&id) {
+        return reply(
+            StatusCode::CONFLICT,
+            json!({"error":"Inloggning pågår redan"}),
+        );
     }
     let background = state.clone();
     tokio::spawn(async move {
@@ -102,11 +155,7 @@ async fn provider_login(
             Ok(()) => Login::Ready,
             Err(_) => Login::Failed("Inloggningen misslyckades eller är inte tillgänglig".into()),
         };
-        background
-            .logins
-            .lock()
-            .expect("login lock poisoned")
-            .insert(id, status);
+        background.config.logins.set(&id, status);
     });
     reply(StatusCode::ACCEPTED, json!({"status":"pending"}))
 }
@@ -122,14 +171,7 @@ async fn provider_login_status(
     if provider::registered_provider(&id).is_none() {
         return reply(StatusCode::NOT_FOUND, json!({"error":"Okänd provider"}));
     }
-    let logins = state.logins.lock().expect("login lock poisoned");
-    let status = match logins.get(&id) {
-        None | Some(Login::NotStarted) => json!({"status":"not_started"}),
-        Some(Login::Pending) => json!({"status":"pending"}),
-        Some(Login::Ready) => json!({"status":"ready"}),
-        Some(Login::Failed(error)) => json!({"status":"failed","error":error}),
-    };
-    reply(StatusCode::OK, status)
+    reply(StatusCode::OK, state.config.logins.get(&id).json())
 }
 
 async fn provider_models(
@@ -169,11 +211,13 @@ async fn provider_models(
 pub(crate) fn router(config: config::Config, data: Option<PathBuf>) -> Router {
     let state = Arc::new(SimpleState {
         config,
-        login: Mutex::new(Login::NotStarted),
         chats: data.as_deref().map(saved_chats::Store::new),
-        choices: Mutex::new(data.map(|data| data.join(CHOICES_FILE))),
+        choices: Mutex::new(data.as_ref().map(|data| data.join(CHOICES_FILE))),
+        data,
     });
     Router::new()
+        .route("/v1/settings", get(settings).delete(forget_settings))
+        .route("/v1/settings/2c8", axum::routing::put(update_settings))
         .route("/simple/", get(index))
         .route("/simple/app.js", get(script))
         .route("/simple/style.css", get(style))
@@ -183,14 +227,26 @@ pub(crate) fn router(config: config::Config, data: Option<PathBuf>) -> Router {
             "/simple/model-choice",
             get(model_choice).post(save_model_choice),
         )
-        .route("/simple/chats", get(list_chats).delete(delete_chats))
-        .route("/simple/chats/saving", post(set_saving))
-        .route("/simple/chats/track", post(track_chat))
-        .route("/simple/chats/{id}", delete(delete_chat))
-        .route("/simple/chats/{id}/open", post(open_chat))
         .route("/simple/connect", post(connect))
         .route("/simple/repositories", get(repositories))
+        .route("/v1/repositories", get(repositories))
+        // The saved chats are reached under both prefixes, so that the plugin,
+        // which only knows /v1, and the web view share them.
+        .merge(chat_routes("/simple/chats"))
+        .merge(chat_routes("/v1/chats"))
         .with_state(state)
+}
+
+fn chat_routes(prefix: &str) -> Router<Arc<SimpleState>> {
+    Router::new()
+        .route(prefix, get(list_chats).delete(delete_chats))
+        .route(&format!("{prefix}/saving"), post(set_saving))
+        .route(&format!("{prefix}/track"), post(track_chat))
+        .route(
+            &format!("{prefix}/{{id}}"),
+            get(read_chat).delete(delete_chat),
+        )
+        .route(&format!("{prefix}/{{id}}/open"), post(open_chat))
 }
 
 fn authorized(headers: &HeaderMap, state: &SimpleState) -> bool {
@@ -259,15 +315,11 @@ async fn login(State(state): State<Arc<SimpleState>>, headers: HeaderMap) -> Res
     if !authorized(&headers, &state) {
         return reply(StatusCode::UNAUTHORIZED, json!({"error":"Obehörig"}));
     }
-    {
-        let mut login = state.login.lock().expect("login lock poisoned");
-        if matches!(*login, Login::Pending) {
-            return reply(
-                StatusCode::CONFLICT,
-                json!({"error":"Inloggning pågår redan"}),
-            );
-        }
-        *login = Login::Pending;
+    if !state.config.logins.begin(COPILOT) {
+        return reply(
+            StatusCode::CONFLICT,
+            json!({"error":"Inloggning pågår redan"}),
+        );
     }
     let background = state.clone();
     tokio::spawn(async move {
@@ -275,10 +327,13 @@ async fn login(State(state): State<Arc<SimpleState>>, headers: HeaderMap) -> Res
             Some(copilot) => copilot.browser_login().await,
             None => Err("Copilot är inte tillgänglig".into()),
         };
-        *background.login.lock().expect("login lock poisoned") = match result {
-            Ok(()) => Login::Ready,
-            Err(error) => Login::Failed(error),
-        };
+        background.config.logins.set(
+            COPILOT,
+            match result {
+                Ok(()) => Login::Ready,
+                Err(error) => Login::Failed(error),
+            },
+        );
     });
     reply(StatusCode::ACCEPTED, json!({"status":"pending"}))
 }
@@ -287,23 +342,14 @@ async fn login_status(State(state): State<Arc<SimpleState>>, headers: HeaderMap)
     if !authorized(&headers, &state) {
         return reply(StatusCode::UNAUTHORIZED, json!({"error":"Obehörig"}));
     }
-    let status = match &*state.login.lock().expect("login lock poisoned") {
-        Login::NotStarted => json!({"status":"not_started"}),
-        Login::Pending => json!({"status":"pending"}),
-        Login::Ready => json!({"status":"ready"}),
-        Login::Failed(error) => json!({"status":"failed","error":error}),
-    };
-    reply(StatusCode::OK, status)
+    reply(StatusCode::OK, state.config.logins.get(COPILOT).json())
 }
 
 async fn models(State(state): State<Arc<SimpleState>>, headers: HeaderMap) -> Response {
     if !authorized(&headers, &state) {
         return reply(StatusCode::UNAUTHORIZED, json!({"error":"Obehörig"}));
     }
-    if !matches!(
-        *state.login.lock().expect("login lock poisoned"),
-        Login::Ready
-    ) {
+    if !matches!(state.config.logins.get(COPILOT), Login::Ready) {
         return reply(
             StatusCode::CONFLICT,
             json!({"error":"Logga in på GitHub först"}),
@@ -612,6 +658,29 @@ async fn open_chat(
     )
 }
 
+/// One saved chat with its turns, if it belongs to the connected 2c8 address.
+async fn read_chat(
+    State(state): State<Arc<SimpleState>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if !authorized(&headers, &state) {
+        return reply(StatusCode::UNAUTHORIZED, json!({"error":"Obehörig"}));
+    }
+    let Some((store, backend)) = chats_for(&state) else {
+        return unavailable("Anslut till 2c8 först");
+    };
+    match store.read(&id).filter(|chat| chat.backend == backend) {
+        Some(chat) => reply(
+            StatusCode::OK,
+            json!({"id":chat.id,"title":chat.title,"provider":chat.provider,
+                "model":chat.model,"updated":chat.updated,
+                "repositoryId":chat.repository_id,"turns":chat.turns}),
+        ),
+        None => reply(StatusCode::NOT_FOUND, json!({"error":"Chatten finns inte"})),
+    }
+}
+
 async fn delete_chat(
     State(state): State<Arc<SimpleState>>,
     Path(id): Path<String>,
@@ -653,14 +722,67 @@ async fn connect(
     if !authorized(&headers, &state) {
         return reply(StatusCode::UNAUTHORIZED, json!({"error":"Obehörig"}));
     }
-    if !config::safe_web_key_backend(&request.base_url)
-        || request.api_key.is_empty()
-        || request.api_key.len() > 4096
-        || !request
-            .api_key
-            .bytes()
-            .all(|byte| (0x21..=0x7e).contains(&byte))
-    {
+    apply_settings(
+        &state,
+        request.base_url,
+        Some(request.api_key),
+        request.allow_writes,
+    )
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SettingsUpdate {
+    base_url: String,
+    /// Left out, the saved key is kept.
+    api_key: Option<String>,
+    allow_writes: bool,
+}
+
+/// Changes the 2c8 settings. They are kept at once; modelM8 is started with them
+/// if it still waits for them, and otherwise they are used from the next start.
+async fn update_settings(
+    State(state): State<Arc<SimpleState>>,
+    headers: HeaderMap,
+    Json(request): Json<SettingsUpdate>,
+) -> Response {
+    if !authorized(&headers, &state) {
+        return reply(StatusCode::UNAUTHORIZED, json!({"error":"Obehörig"}));
+    }
+    apply_settings(
+        &state,
+        request.base_url,
+        request.api_key,
+        request.allow_writes,
+    )
+    .await
+}
+
+fn valid_api_key(key: &str) -> bool {
+    !key.is_empty() && key.len() <= 4096 && key.bytes().all(|byte| (0x21..=0x7e).contains(&byte))
+}
+
+async fn apply_settings(
+    state: &SimpleState,
+    base_url: String,
+    api_key: Option<String>,
+    allow_writes: bool,
+) -> Response {
+    let api_key = api_key.or_else(|| {
+        state
+            .data
+            .as_deref()
+            .and_then(settings_store::load)
+            .map(|saved| saved.api_key)
+    });
+    let Some(api_key) = api_key.filter(|key| valid_api_key(key)) else {
+        return reply(
+            StatusCode::BAD_REQUEST,
+            json!({"error":"Kontrollera 2c8-adressen och API-nyckeln"}),
+        );
+    };
+    if !config::safe_web_key_backend(&base_url) {
         return reply(
             StatusCode::BAD_REQUEST,
             json!({"error":"Kontrollera 2c8-adressen och API-nyckeln"}),
@@ -674,21 +796,111 @@ async fn connect(
             json!({"error":"modelM8 saknas"}),
         );
     };
+    let saved = settings_store::Saved {
+        base_url: base_url.clone(),
+        api_key: api_key.clone(),
+        allow_writes,
+    };
+    let keep = || {
+        // A failure only means that the settings must be entered again.
+        if let Some(data) = &state.data
+            && let Err(error) = settings_store::save(data, &saved)
+        {
+            tracing::warn!(%error, "could not save the 2c8 settings");
+        }
+    };
+    if !manager.awaits_web_key() {
+        // modelM8 runs with the earlier settings until the next start.
+        keep();
+        return reply(
+            StatusCode::ACCEPTED,
+            json!({"status":"saved","appliesAfterRestart":true}),
+        );
+    }
     match manager
         .start_with_web_settings(
             command,
             state.config.mcp_timeout_ms,
-            request.api_key,
-            Some((request.base_url, request.allow_writes)),
+            api_key,
+            Some((base_url, allow_writes)),
         )
         .await
     {
-        Ok(()) => reply(StatusCode::ACCEPTED, json!({"status":"starting"})),
+        Ok(()) => {
+            keep();
+            reply(StatusCode::ACCEPTED, json!({"status":"starting"}))
+        }
         Err(()) => reply(
             StatusCode::CONFLICT,
             json!({"error":"modelM8 är redan startad eller kunde inte startas; starta om JAIne"}),
         ),
     }
+}
+
+/// The shared settings, for the web view and the plugin. The key is never part
+/// of it.
+async fn settings(State(state): State<Arc<SimpleState>>, headers: HeaderMap) -> Response {
+    if !authorized(&headers, &state) {
+        return reply(StatusCode::UNAUTHORIZED, json!({"error":"Obehörig"}));
+    }
+    let process = state.config.modelm8_process.as_ref();
+    let status = process.map(|process| process.status());
+    let saved = state
+        .data
+        .as_deref()
+        .and_then(settings_store::load)
+        .is_some();
+    let mut providers = Vec::new();
+    for registered in provider::registered_providers() {
+        if !registered.visible(&state.config) {
+            continue;
+        }
+        let id = registered.id();
+        let requires_login = registered.requires_login(&state.config);
+        // A sign-in made before this start is kept by the provider, so it is
+        // looked at once.
+        if requires_login
+            && id == COPILOT
+            && matches!(state.config.logins.get(id), Login::NotStarted)
+            && state.config.logins.first_look(id)
+            && let Some(copilot) = &state.config.copilot
+            && copilot.browser_signed_in().await
+            && matches!(state.config.logins.get(id), Login::NotStarted)
+        {
+            state.config.logins.set(id, Login::Ready);
+        }
+        providers.push(json!({
+            "id": id,
+            "enabled": registered.enabled(&state.config),
+            "requiresLogin": requires_login,
+            "login": state.config.logins.get(id).json()["status"],
+        }));
+    }
+    reply(
+        StatusCode::OK,
+        json!({
+            "twoC8":{
+                "baseUrl": process.and_then(|process| process.web_backend()),
+                "connected": status.as_ref().is_some_and(|status| status.connected()),
+                "state": status.as_ref().map(|status| status.state_name()),
+                "hasKey": process.is_some_and(|process| process.web_key().is_some()),
+                "allowWrites": process.and_then(|process| process.web_test_writes()),
+                "saved": saved,
+            },
+            "providers": providers,
+            "savedChats": {"enabled": state.chats.as_ref().is_some_and(|store| store.enabled())},
+        }),
+    )
+}
+
+async fn forget_settings(State(state): State<Arc<SimpleState>>, headers: HeaderMap) -> Response {
+    if !authorized(&headers, &state) {
+        return reply(StatusCode::UNAUTHORIZED, json!({"error":"Obehörig"}));
+    }
+    if let Some(data) = &state.data {
+        settings_store::forget(data);
+    }
+    reply(StatusCode::OK, json!({"status":"forgotten"}))
 }
 
 async fn repositories(State(state): State<Arc<SimpleState>>, headers: HeaderMap) -> Response {
@@ -756,9 +968,9 @@ mod tests {
         let start = |path: Option<PathBuf>| {
             Arc::new(SimpleState {
                 config: test_config(String::new()),
-                login: Mutex::new(Login::NotStarted),
-                choices: Mutex::new(path),
+                        choices: Mutex::new(path),
                 chats: None,
+                data: None,
             })
         };
         let mut headers = HeaderMap::new();
@@ -896,6 +1108,7 @@ mod tests {
 
     fn test_config(modelm8_url: String) -> config::Config {
         config::Config {
+            logins: Default::default(),
             port: 8787,
             agent_token: "test-token".into(),
             cors_origin: None,
@@ -936,9 +1149,9 @@ mod tests {
         config.modelm8_process = Some(manager.clone());
         let state = Arc::new(SimpleState {
             config,
-            login: Mutex::new(Login::NotStarted),
-            choices: Mutex::new(None),
+                choices: Mutex::new(None),
             chats: Some(saved_chats::Store::new(&data)),
+            data: None,
         });
         let mut headers = HeaderMap::new();
         headers.insert(header::AUTHORIZATION, "Bearer test-token".parse().unwrap());
@@ -1131,9 +1344,9 @@ mod tests {
         let config = test_config(format!("http://{address}/mcp"));
         let state = Arc::new(SimpleState {
             config,
-            login: Mutex::new(Login::NotStarted),
-            choices: Mutex::new(None),
+                choices: Mutex::new(None),
             chats: None,
+            data: None,
         });
         assert_eq!(
             models(State(state.clone()), HeaderMap::new())
@@ -1165,6 +1378,135 @@ mod tests {
                 "id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "name":"Testrepo"
             }])
         );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn settings_update_checks_address_and_key_and_needs_the_token() {
+        let state = Arc::new(SimpleState {
+            config: test_config(String::new()),
+                choices: Mutex::new(None),
+            chats: None,
+            data: None,
+        });
+        let update = |base: &str, key: Option<&str>| SettingsUpdate {
+            base_url: base.into(),
+            api_key: key.map(Into::into),
+            allow_writes: false,
+        };
+        let mut headers = HeaderMap::new();
+        headers.insert(header::AUTHORIZATION, "Bearer test-token".parse().unwrap());
+        let status = |response: Response| response.status();
+        assert_eq!(
+            status(
+                update_settings(
+                    State(state.clone()),
+                    HeaderMap::new(),
+                    Json(update("https://example.test", Some("key")))
+                )
+                .await
+            ),
+            StatusCode::UNAUTHORIZED
+        );
+        // No key given and none saved.
+        assert_eq!(
+            status(
+                update_settings(
+                    State(state.clone()),
+                    headers.clone(),
+                    Json(update("https://example.test", None))
+                )
+                .await
+            ),
+            StatusCode::BAD_REQUEST
+        );
+        // An address that may not carry the key.
+        assert_eq!(
+            status(
+                update_settings(
+                    State(state.clone()),
+                    headers.clone(),
+                    Json(update("http://example.test", Some("key")))
+                )
+                .await
+            ),
+            StatusCode::BAD_REQUEST
+        );
+        // Valid, but this configuration has no modelM8.
+        assert_eq!(
+            status(
+                update_settings(
+                    State(state),
+                    headers,
+                    Json(update("https://example.test", Some("key")))
+                )
+                .await
+            ),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
+
+    #[tokio::test]
+    async fn settings_report_providers_and_logins_without_a_key() {
+        let state = Arc::new(SimpleState {
+            config: test_config(String::new()),
+            choices: Mutex::new(None),
+            chats: None,
+            data: None,
+        });
+        assert_eq!(
+            settings(State(state.clone()), HeaderMap::new())
+                .await
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        state.config.logins.set(COPILOT, Login::Ready);
+        let mut headers = HeaderMap::new();
+        headers.insert(header::AUTHORIZATION, "Bearer test-token".parse().unwrap());
+        let response = settings(State(state), headers).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 8192)
+            .await
+            .unwrap();
+        let text = String::from_utf8(body.to_vec()).unwrap();
+        assert!(!text.to_lowercase().contains("apikey"));
+        let body: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(body["twoC8"]["connected"], json!(false));
+        assert_eq!(body["savedChats"]["enabled"], json!(false));
+        let providers = body["providers"].as_array().unwrap();
+        let copilot = providers.iter().find(|p| p["id"] == COPILOT);
+        if let Some(copilot) = copilot {
+            assert_eq!(copilot["login"], json!("ready"));
+        }
+    }
+
+    #[tokio::test]
+    async fn saved_chats_answer_alike_under_both_prefixes() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = router(test_config(String::new()), None);
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::new();
+        for prefix in ["/simple/chats", "/v1/chats"] {
+            for path in ["", "/some-chat"] {
+                let url = format!("http://{address}{prefix}{path}");
+                let without = client.get(&url).send().await.unwrap();
+                assert_eq!(without.status(), 401, "{url}");
+                let with = client
+                    .get(&url)
+                    .bearer_auth("test-token")
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(with.status(), 503, "{url}");
+            }
+        }
+        let response = client
+            .get(format!("http://{address}/v1/repositories"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 401);
         server.abort();
     }
 }

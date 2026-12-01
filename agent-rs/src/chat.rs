@@ -1985,6 +1985,7 @@ mod tests {
         Config {
             port: 0,
             agent_token: "agent-secret".into(),
+            logins: Default::default(),
             cors_origin: None,
             modelm8_url: String::new(),
             modelm8_command: None,

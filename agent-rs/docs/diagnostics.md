@@ -67,7 +67,7 @@ not reuse its cached prompt, for example because it unloaded the model.
 
 ## Errors from modelM8
 
-modelM8 2.0.4 leaves out 2c8's raw error body from client errors. As an extra
+modelM8 2.0.5 leaves out 2c8's raw error body from client errors. As an extra
 protection, JAIne does not pass on content or structured data from modelM8's
 `isError` results to the API, the provider or the log. Instead it shows the tool
 name, a limited error class and, when the known 2c8 error format matches, the

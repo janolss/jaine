@@ -394,6 +394,11 @@ impl Config {
         self.browser_info(true).await
     }
 
+    /// Whether the saved GitHub sign-in is still usable, as it is after a restart.
+    pub(crate) async fn browser_signed_in(&self) -> bool {
+        self.browser_info(false).await.is_ok()
+    }
+
     async fn browser_info(&self, list_models: bool) -> Result<Vec<AvailableModel>, String> {
         if self.token.is_none() && self.interactive_home.is_none() {
             return Err("Copilot-inloggning är inte tillgänglig".into());

@@ -54,8 +54,7 @@ them.
 | `GET /v1/projects/{id}/artifacts/{name}/revisions/{revision}` | Read one revision. |
 
 Web UI assets: `/ui/` (advanced view, always) and `/simple/` (simple view, only
-in `jaine-agent web`, together with the `/simple/*` endpoints described in
-[web UIs](web-ui.md)).
+in `jaine-agent web`, together with the [web mode endpoints](#web-mode-endpoints)).
 
 ## Status and capabilities
 
@@ -257,3 +256,28 @@ same entries paged, with `next_cursor`.
 `{"revisions": ["<uuid>", ...], "next_cursor": …}`, newest first.
 **`GET …/revisions/{revision}`** returns one revision in the same shape as an
 artifact read.
+
+## Web mode endpoints
+
+These exist only in `jaine-agent web`. All need the token, and none ever returns
+the 2c8 API key.
+
+| Endpoint | Purpose |
+|---|---|
+| `GET /v1/settings` | The 2c8 connection (`baseUrl`, `connected`, `state`, `hasKey`, `allowWrites`, `saved`), each provider with `requiresLogin` and `login` (`not_started`, `pending`, `ready` or `failed`), and whether chats are saved. A Copilot login made before the start shows as `ready`. |
+| `PUT /v1/settings/2c8` | `{"baseUrl", "apiKey"?, "allowWrites"}` saves the settings; without `apiKey` the saved key is kept. If modelM8 is still waiting for a key it starts at once (`202`, `starting`); otherwise the change applies from the next start (`202`, `appliesAfterRestart`). |
+| `DELETE /v1/settings` | Forgets the saved settings. A running connection is not affected. |
+| `GET /v1/repositories`, `GET /simple/repositories` | Repositories from modelM8 (`list_repositories`). |
+| `GET`, `DELETE /v1/chats` | List the saved chats for a repository (`?repositoryId=`) / delete all. |
+| `POST /v1/chats/saving` | Turn saving on or off. |
+| `POST /v1/chats/track` | Start saving a session as a chat. |
+| `GET`, `DELETE /v1/chats/{id}` | Read / delete one saved chat. |
+| `POST /v1/chats/{id}/open` | Continue a saved chat in a new session. |
+| `POST`, `GET /simple/login` | Start / poll GitHub login. |
+| `GET /simple/models` | Models of the selected provider. |
+| `GET`, `POST /simple/model-choice` | Last model per provider. |
+| `POST /simple/connect` | `{"baseUrl", "apiKey", "allowWrites"}` — start modelM8 without saving. |
+
+The `/v1/chats…` endpoints are also available under `/simple/chats…`; the web
+view and the plugin share the same saved chats. See
+[storage](storage.md#saved-chats) for what is saved.

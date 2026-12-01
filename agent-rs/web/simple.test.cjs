@@ -29,7 +29,9 @@ function harness(modelReplies, extraReplies = {}) {
     "send", "chat-form", "chat-status", "conversation", "models-status", "retry-models",
     "model-details", "model-details-container", "open-workspace", "stop",
     "session-approval", "revoke-approval", "reasoning", "reasoning-container",
-    "chat-progress", "chat-draft", "save-chats", "saved-status", "saved-chats", "delete-chats"];
+    "chat-progress", "chat-draft", "save-chats", "saved-status", "saved-chats", "delete-chats", "setup", "setup-notes",
+    "session-summary", "connect-hint", "settings", "settings-open", "settings-close",
+    "sidebar", "sidebar-toggle", "new-chat", "copy-address", "copy-token", "copy-status"];
   const elements = Object.fromEntries(ids.map(id => [id, new Element()]));
   const calls = [];
   const timers = new Map();
@@ -42,6 +44,7 @@ function harness(modelReplies, extraReplies = {}) {
     "/v1/providers/copilot-2c8-grounded/login": [{ status: "not_started" }, { status: "pending" }, { status: "ready" }],
     "/v1/providers/copilot-2c8-grounded/models": modelReplies,
     "/simple/connect": [{ status: "starting" }],
+    "/v1/settings": [{ twoC8: {} }],
     // Page load, then the connect click, then the wait for modelM8.
     "/health": [
       { modelm8ProcessConnected: false, modelm8Process: { state: "awaiting_key" } },
@@ -995,4 +998,83 @@ test("a chat that has been left is not asked about its progress", async () => {
   answer({ reply: "Klart", error: null });
   await pending;
   assert.equal(intervals.size, 0);
+});
+
+test("a start with saved settings connects by itself without opening the settings", async () => {
+  const { elements, calls, ready } = harness([], { ...localProvider(),
+    "/health": [{ modelm8ProcessConnected: false, modelm8Process: { state: "starting" } },
+      { modelm8ProcessConnected: true }],
+    "/simple/chats?repositoryId=": [{ saving: false, chats: [] }],
+    "/v1/settings": [{ twoC8: { baseUrl: "https://example.test/mt-backend" } }],
+  });
+  await ready;
+  await settled();
+  await settled();
+  assert.equal(calls.some(call => call.url === "/simple/connect"), false);
+  assert.equal(elements.repository.children.length, 2);
+  assert.equal(elements["connect-hint"].hidden, true);
+  assert.equal(elements["base-url"].value, "https://example.test/mt-backend");
+});
+
+test("a start that waits for the key opens the settings", async () => {
+  let opened = 0;
+  const { elements, ready } = harness([], { ...localProvider(),
+    "/simple/chats?repositoryId=": [{ saving: false, chats: [] }] });
+  elements.settings.showModal = () => { opened++; };
+  await ready;
+  await settled();
+  assert.equal(opened, 1);
+});
+
+test("the choices give way to a summary of the chat, and a new chat brings them back", async () => {
+  const { elements, ready } = harness([], { ...localProvider(),
+    "/simple/chats?repositoryId=": [{ saving: false, chats: [] }],
+    [listing]: [{ saving: false, chats: [] }, { saving: false, chats: [] }],
+    "/v1/sessions": [{ sessionId: "session", provider: "local", model: "m" }],
+  });
+  await ready;
+  await choose(elements);
+  await elements.start.emit("click");
+  await settled();
+  assert.equal(elements.setup.hidden, true);
+  assert.equal(elements["session-summary"].hidden, false);
+  assert.match(elements["session-summary"].textContent, /Testrepo · local · m/);
+  elements["new-chat"].classList = { remove() {} };
+  await elements["new-chat"].emit("click");
+  assert.equal(elements.setup.hidden, false);
+  assert.equal(elements["session-summary"].hidden, true);
+  assert.equal(elements.message.disabled, true);
+});
+
+test("Enter sends the message and Shift+Enter does not", async () => {
+  const { elements, ready } = harness([], localProvider());
+  await ready;
+  let submitted = 0;
+  elements["chat-form"].requestSubmit = () => { submitted++; };
+  elements.send.disabled = false;
+  const press = shiftKey => elements.message.handlers.keydown(
+    { key: "Enter", shiftKey, preventDefault() {} });
+  press(true);
+  assert.equal(submitted, 0);
+  press(false);
+  assert.equal(submitted, 1);
+  elements.send.disabled = true;
+  press(false);
+  assert.equal(submitted, 1);
+});
+
+test("a saved chat opens from a click on its row but not from its buttons", async () => {
+  const { elements, calls, ready } = harness([], { ...localProvider(),
+    "/simple/chats?repositoryId=": [{ saving: true, chats: [] }],
+    [listing]: [{ saving: true, chats: [savedChat] }],
+    "/simple/chats/chat/open": [{ sessionId: "continued", provider: "local", model: "m",
+      repositoryId: savedRepository, saving: true, turns: [] }],
+  });
+  await ready;
+  await choose(elements);
+  const [card] = elements["saved-chats"].children;
+  await card.handlers.click({ target: { tagName: "BUTTON" } });
+  assert.equal(calls.some(call => call.url.endsWith("/open")), false);
+  await card.handlers.click({ target: { tagName: "STRONG" } });
+  assert.equal(calls.filter(call => call.url.endsWith("/open")).length, 1);
 });
