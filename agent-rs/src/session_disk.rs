@@ -156,6 +156,36 @@ mod platform {
         )
     }
 
+    /// The first `limit` bytes of a private file, or nothing if it cannot be trusted.
+    pub(crate) fn read_private(path: &Path, limit: u64) -> Option<Vec<u8>> {
+        let mut bytes = Vec::new();
+        open_private(path, false)
+            .ok()?
+            .take(limit)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        Some(bytes)
+    }
+
+    pub(crate) fn private_exists(path: &Path) -> bool {
+        open_private(path, false).is_ok()
+    }
+
+    /// Replaces the whole file, so an interrupted write leaves the earlier content.
+    pub(crate) fn replace_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
+        let new = path.with_extension(format!("{}.new", uuid::Uuid::new_v4()));
+        let written = open_private(&new, true).and_then(|mut file| {
+            file.write_all(bytes)
+                .and_then(|()| file.sync_all())
+                .and_then(|()| fs::rename(&new, path))
+                .map_err(|error| error.to_string())
+        });
+        if written.is_err() {
+            let _ = fs::remove_file(&new);
+        }
+        written
+    }
+
     /// Opens, creating if needed, a private file whose writes always go to its end.
     pub(crate) fn open_private_append(path: &Path) -> Result<File, String> {
         open_checked(
@@ -468,8 +498,25 @@ pub use platform::Disk;
 #[cfg(unix)]
 pub(crate) use platform::{
     create_parents, no_acl_grants, no_extended_acl, open_private, open_private_append, private,
-    private_dir,
+    private_dir, private_exists, read_private, replace_private,
 };
+
+#[cfg(not(unix))]
+pub(crate) fn private_dir(_: &Path) -> Result<(), String> {
+    Err("private files are not supported on this platform".into())
+}
+#[cfg(not(unix))]
+pub(crate) fn read_private(_: &Path, _: u64) -> Option<Vec<u8>> {
+    None
+}
+#[cfg(not(unix))]
+pub(crate) fn private_exists(_: &Path) -> bool {
+    false
+}
+#[cfg(not(unix))]
+pub(crate) fn replace_private(_: &Path, _: &[u8]) -> Result<(), String> {
+    Err("private files are not supported on this platform".into())
+}
 
 #[cfg(not(unix))]
 pub struct Disk;

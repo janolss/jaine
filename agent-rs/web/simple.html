@@ -44,6 +44,15 @@
       <p id="session-status" role="status"></p>
       <button id="open-workspace" type="button" disabled>Öppna projekt och källor i denna session</button>
     </section>
+    <section class="setup">
+      <h2>Sparade chattar</h2>
+      <label class="checkbox"><input id="save-chats" type="checkbox" disabled> Spara chattar på den här datorn</label>
+      <p>Frågor och svar sparas i klartext, med de uppgifter från 2c8 som står i dem, och högst 50
+        chattar. Listan visar chattarna för det valda repot på den anslutna 2c8-adressen.</p>
+      <p id="saved-status" role="status"></p>
+      <div id="saved-chats"></div>
+      <button id="delete-chats" type="button" class="deny">Ta bort alla sparade chattar</button>
+    </section>
     <section class="chat">
       <h2>Chatt</h2>
       <div id="conversation" aria-live="polite"></div>

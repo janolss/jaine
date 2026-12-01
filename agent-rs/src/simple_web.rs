@@ -7,17 +7,17 @@ use axum::{
     extract::{Path, Query, State},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{delete, get, post},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::{auth_ok, chat, config, mcp, provider, sessions};
+use crate::session_disk::{read_private, replace_private};
+use crate::{auth_ok, chat, config, mcp, provider, saved_chats, sessions};
 
 /// The model last used with each provider. It is kept by the agent, because the
 /// web port, and with it the browser's own storage, changes between starts.
 const CHOICES_FILE: &str = "web-model-choice.json";
-#[cfg(unix)]
 const MAX_CHOICES_BYTES: u64 = 16 * 1024;
 
 type Choices = BTreeMap<String, String>;
@@ -27,6 +27,7 @@ struct SimpleState {
     login: Mutex<Login>,
     /// None without a data directory. Locked while the file is read or written.
     choices: Mutex<Option<PathBuf>>,
+    chats: Option<saved_chats::Store>,
 }
 
 #[derive(Clone)]
@@ -169,6 +170,7 @@ pub(crate) fn router(config: config::Config, data: Option<PathBuf>) -> Router {
     let state = Arc::new(SimpleState {
         config,
         login: Mutex::new(Login::NotStarted),
+        chats: data.as_deref().map(saved_chats::Store::new),
         choices: Mutex::new(data.map(|data| data.join(CHOICES_FILE))),
     });
     Router::new()
@@ -181,6 +183,11 @@ pub(crate) fn router(config: config::Config, data: Option<PathBuf>) -> Router {
             "/simple/model-choice",
             get(model_choice).post(save_model_choice),
         )
+        .route("/simple/chats", get(list_chats).delete(delete_chats))
+        .route("/simple/chats/saving", post(set_saving))
+        .route("/simple/chats/track", post(track_chat))
+        .route("/simple/chats/{id}", delete(delete_chat))
+        .route("/simple/chats/{id}/open", post(open_chat))
         .route("/simple/connect", post(connect))
         .route("/simple/repositories", get(repositories))
         .with_state(state)
@@ -315,45 +322,15 @@ async fn models(State(state): State<Arc<SimpleState>>, headers: HeaderMap) -> Re
 }
 
 /// A missing, unreadable or damaged file means that nothing was chosen.
-#[cfg(unix)]
 fn read_choices(path: &std::path::Path) -> Choices {
-    use std::io::Read;
-    let Ok(file) = crate::session_disk::open_private(path, false) else {
-        return Choices::new();
-    };
-    let mut text = String::new();
-    match file.take(MAX_CHOICES_BYTES).read_to_string(&mut text) {
-        Ok(_) => serde_json::from_str(&text).unwrap_or_default(),
-        Err(_) => Choices::new(),
-    }
+    read_private(path, MAX_CHOICES_BYTES)
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
 }
 
-/// Replaces the whole file, so an interrupted write leaves the earlier choices.
-#[cfg(unix)]
 fn write_choices(path: &std::path::Path, choices: &Choices) -> Result<(), String> {
-    use std::io::Write;
-    let text = serde_json::to_vec(choices).map_err(|error| error.to_string())?;
-    let new = path.with_extension(format!("{}.new", uuid::Uuid::new_v4()));
-    let written = crate::session_disk::open_private(&new, true).and_then(|mut file| {
-        file.write_all(&text)
-            .and_then(|()| file.sync_all())
-            .and_then(|()| std::fs::rename(&new, path))
-            .map_err(|error| error.to_string())
-    });
-    if written.is_err() {
-        let _ = std::fs::remove_file(&new);
-    }
-    written
-}
-
-#[cfg(not(unix))]
-fn read_choices(_: &std::path::Path) -> Choices {
-    Choices::new()
-}
-
-#[cfg(not(unix))]
-fn write_choices(_: &std::path::Path, _: &Choices) -> Result<(), String> {
-    Err("not supported on this platform".into())
+    let bytes = serde_json::to_vec(choices).map_err(|error| error.to_string())?;
+    replace_private(path, &bytes)
 }
 
 #[derive(Deserialize)]
@@ -416,6 +393,235 @@ async fn save_model_choice(
             StatusCode::SERVICE_UNAVAILABLE,
             json!({"error":"Modellvalet kunde inte sparas"}),
         )
+    }
+}
+
+/// The saved chats and the 2c8 address they must belong to.
+fn chats_for(state: &SimpleState) -> Option<(&saved_chats::Store, String)> {
+    let backend = state.config.modelm8_process.as_ref()?.web_backend()?;
+    Some((state.chats.as_ref()?, backend))
+}
+
+/// Keeps the keys the agent knows out of the saved files.
+fn withhold_secrets(config: &config::Config) -> saved_chats::HoldsSecret {
+    let key = config
+        .modelm8_process
+        .as_ref()
+        .and_then(|manager| manager.web_key());
+    let config = config.clone();
+    Box::new(move |text| chat::contains_secret(text, &config, key.as_deref()))
+}
+
+fn unavailable(error: &str) -> Response {
+    reply(StatusCode::SERVICE_UNAVAILABLE, json!({"error":error}))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ChatsQuery {
+    repository_id: Option<String>,
+}
+
+async fn list_chats(
+    State(state): State<Arc<SimpleState>>,
+    headers: HeaderMap,
+    Query(query): Query<ChatsQuery>,
+) -> Response {
+    if !authorized(&headers, &state) {
+        return reply(StatusCode::UNAUTHORIZED, json!({"error":"Obehörig"}));
+    }
+    let Some(store) = &state.chats else {
+        return unavailable("Chattar kan inte sparas på den här datorn");
+    };
+    let chats: Vec<_> = match (chats_for(&state), &query.repository_id) {
+        (Some((store, backend)), Some(repository)) => store
+            .list(repository, &backend)
+            .into_iter()
+            .map(|chat| {
+                json!({"id":chat.id,"title":chat.title,"provider":chat.provider,
+                    "model":chat.model,"updated":chat.updated,"turns":chat.turns.len()})
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
+    reply(
+        StatusCode::OK,
+        json!({"saving":store.enabled(),"chats":chats}),
+    )
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Saving {
+    saving: bool,
+}
+
+async fn set_saving(
+    State(state): State<Arc<SimpleState>>,
+    headers: HeaderMap,
+    Json(request): Json<Saving>,
+) -> Response {
+    if !authorized(&headers, &state) {
+        return reply(StatusCode::UNAUTHORIZED, json!({"error":"Obehörig"}));
+    }
+    let saved = state
+        .chats
+        .as_ref()
+        .ok_or_else(|| "no data directory".to_string())
+        .and_then(|store| store.set_enabled(request.saving));
+    match saved {
+        Ok(()) => reply(StatusCode::OK, json!({"saving":request.saving})),
+        Err(error) => {
+            tracing::warn!(%error, "could not change the chat saving");
+            unavailable("Inställningen kunde inte ändras")
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Track {
+    session_id: String,
+}
+
+/// Starts saving a session of this agent, including what it has said so far.
+async fn track_chat(
+    State(state): State<Arc<SimpleState>>,
+    headers: HeaderMap,
+    Json(request): Json<Track>,
+) -> Response {
+    if !authorized(&headers, &state) {
+        return reply(StatusCode::UNAUTHORIZED, json!({"error":"Obehörig"}));
+    }
+    let Some((store, backend)) = chats_for(&state) else {
+        return unavailable("Anslut till 2c8 först");
+    };
+    let session = (
+        sessions::read_session_binding(&request.session_id),
+        sessions::read_session_turns(&request.session_id),
+    );
+    let (Ok(Some((repository, selection))), Ok(Some(turns))) = session else {
+        return reply(
+            StatusCode::NOT_FOUND,
+            json!({"error":"Sessionen finns inte"}),
+        );
+    };
+    let chat =
+        saved_chats::SavedChat::new(repository, backend, selection.provider, selection.model);
+    match store.track(
+        &request.session_id,
+        chat,
+        &turns,
+        withhold_secrets(&state.config),
+    ) {
+        Ok(()) => reply(StatusCode::OK, json!({"status":"saving"})),
+        Err(_) => unavailable("Chatten kunde inte sparas"),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Open {
+    model: String,
+}
+
+/// Continues a saved chat in a new session with the provider it was held with,
+/// so its content is not sent anywhere it has not already been.
+async fn open_chat(
+    State(state): State<Arc<SimpleState>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Json(request): Json<Open>,
+) -> Response {
+    if !authorized(&headers, &state) {
+        return reply(StatusCode::UNAUTHORIZED, json!({"error":"Obehörig"}));
+    }
+    let Some((store, backend)) = chats_for(&state) else {
+        return unavailable("Anslut till 2c8 först");
+    };
+    let Some(mut saved) = store.read(&id).filter(|chat| chat.backend == backend) else {
+        return reply(StatusCode::NOT_FOUND, json!({"error":"Chatten finns inte"}));
+    };
+    let Some(provider) = provider::registered_provider(&saved.provider) else {
+        return reply(StatusCode::BAD_REQUEST, json!({"error":"Okänd provider"}));
+    };
+    let selection = sessions::ModelSelection {
+        provider: saved.provider.clone(),
+        model: request.model,
+    };
+    if selection.validate().is_err() || chat::contains_secret(&selection.model, &state.config, None)
+    {
+        return reply(
+            StatusCode::BAD_REQUEST,
+            json!({"error":"Ogiltigt modellval"}),
+        );
+    }
+    let authentication = provider::SessionAuthentication {
+        mode: Some("server"),
+        credential: None,
+    };
+    let session = match provider
+        .open_session(
+            &state.config,
+            &saved.repository_id,
+            &selection.model,
+            authentication,
+        )
+        .await
+    {
+        Ok(session) => session,
+        Err(provider::AccessError::ModelUnavailable) => {
+            return reply(
+                StatusCode::BAD_REQUEST,
+                json!({"error":"Modellen finns inte; välj en annan"}),
+            );
+        }
+        Err(_) => return unavailable("Chatten kunde inte öppnas; kontrollera inloggningen"),
+    };
+    // The model sees as much of the chat as it would have within one session.
+    let earlier = saved.turns.len().saturating_sub(sessions::CONTEXT_TURNS);
+    for turn in &saved.turns[earlier..] {
+        if sessions::append_session_turn(&session, turn.role.clone(), &turn.content).is_err() {
+            return unavailable("Chatten kunde inte öppnas");
+        }
+    }
+    saved.model = selection.model.clone();
+    let turns = saved.turns.clone();
+    let repository = saved.repository_id.clone();
+    // With saving turned off the chat is continued without being changed.
+    let saving = store.enabled()
+        && store
+            .track(&session, saved, &[], withhold_secrets(&state.config))
+            .is_ok();
+    reply(
+        StatusCode::CREATED,
+        json!({"sessionId":session,"provider":selection.provider,"model":selection.model,
+            "repositoryId":repository,"saving":saving,"turns":turns}),
+    )
+}
+
+async fn delete_chat(
+    State(state): State<Arc<SimpleState>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if !authorized(&headers, &state) {
+        return reply(StatusCode::UNAUTHORIZED, json!({"error":"Obehörig"}));
+    }
+    match state.chats.as_ref().map(|store| store.delete(&id)) {
+        Some(Ok(true)) => reply(StatusCode::OK, json!({"status":"deleted"})),
+        Some(Ok(false)) => reply(StatusCode::NOT_FOUND, json!({"error":"Chatten finns inte"})),
+        _ => unavailable("Chatten kunde inte tas bort"),
+    }
+}
+
+async fn delete_chats(State(state): State<Arc<SimpleState>>, headers: HeaderMap) -> Response {
+    if !authorized(&headers, &state) {
+        return reply(StatusCode::UNAUTHORIZED, json!({"error":"Obehörig"}));
+    }
+    match state.chats.as_ref().map(|store| store.delete_all()) {
+        Some(Ok(())) => reply(StatusCode::OK, json!({"status":"deleted"})),
+        _ => unavailable("Chattarna kunde inte tas bort"),
     }
 }
 
@@ -540,6 +746,7 @@ mod tests {
                 config: test_config(String::new()),
                 login: Mutex::new(Login::NotStarted),
                 choices: Mutex::new(path),
+                chats: None,
             })
         };
         let mut headers = HeaderMap::new();
@@ -694,6 +901,184 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_saved_chat_is_listed_continued_and_deleted() {
+        use std::os::unix::fs::PermissionsExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let ollama = Router::new().route(
+            "/api/tags",
+            get(|| async { Json(json!({"models":[{"name":"local-model"}]})) }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, ollama).await.unwrap() });
+        let data = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("saved-chat-web-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let manager = Arc::new(mcp::StdioManager::pending_web_key());
+        let mut config = test_config(String::new());
+        config.ollama_base_url = format!("http://{address}");
+        config.ollama_timeout_ms = 5000;
+        config.modelm8_process = Some(manager.clone());
+        let state = Arc::new(SimpleState {
+            config,
+            login: Mutex::new(Login::NotStarted),
+            choices: Mutex::new(None),
+            chats: Some(saved_chats::Store::new(&data)),
+        });
+        let mut headers = HeaderMap::new();
+        headers.insert(header::AUTHORIZATION, "Bearer test-token".parse().unwrap());
+        async fn body(response: Response, expected: StatusCode) -> Value {
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), 65536)
+                .await
+                .unwrap();
+            let value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(status, expected, "{value}");
+            value
+        }
+        let repository = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+        let session = sessions::create_model_session(
+            repository,
+            sessions::ModelSelection {
+                provider: "ollama".into(),
+                model: "local-model".into(),
+            },
+            None,
+        )
+        .unwrap();
+        let track = |headers: HeaderMap, session: &str| {
+            track_chat(
+                State(state.clone()),
+                headers,
+                Json(Track {
+                    session_id: session.into(),
+                }),
+            )
+        };
+        let list = || async {
+            let query = ChatsQuery {
+                repository_id: Some(repository.into()),
+            };
+            let response = list_chats(State(state.clone()), headers.clone(), Query(query)).await;
+            body(response, StatusCode::OK).await
+        };
+        let open = |id: String, model: &str| {
+            open_chat(
+                State(state.clone()),
+                Path(id),
+                headers.clone(),
+                Json(Open {
+                    model: model.into(),
+                }),
+            )
+        };
+        let saving = |headers: HeaderMap, saving: bool| {
+            set_saving(State(state.clone()), headers, Json(Saving { saving }))
+        };
+
+        assert_eq!(list().await, json!({"saving":false,"chats":[]}));
+        body(saving(headers.clone(), true).await, StatusCode::OK).await;
+        // Without a 2c8 connection there is nothing a chat could belong to.
+        body(
+            track(headers.clone(), &session).await,
+            StatusCode::SERVICE_UNAVAILABLE,
+        )
+        .await;
+        manager.connect_web_backend_for_test("https://first.invalid/api");
+        body(
+            track(headers.clone(), "unknown").await,
+            StatusCode::NOT_FOUND,
+        )
+        .await;
+        sessions::append_session_turn(&session, sessions::TurnRole::User, "Visa roller").unwrap();
+        body(track(headers.clone(), &session).await, StatusCode::OK).await;
+        sessions::append_session_turn(
+            &session,
+            sessions::TurnRole::Assistant,
+            "Nio roller, test-token",
+        )
+        .unwrap();
+        let listed = list().await;
+        assert_eq!(listed["saving"], true);
+        assert_eq!(listed["chats"][0]["title"], "Visa roller");
+        assert_eq!(listed["chats"][0]["turns"], 2);
+        let id = listed["chats"][0]["id"].as_str().unwrap().to_owned();
+
+        body(
+            open(id.clone(), "missing-model").await,
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+        let opened = body(open(id.clone(), "local-model").await, StatusCode::CREATED).await;
+        assert_eq!(opened["saving"], true);
+        assert_eq!(opened["repositoryId"], repository);
+        assert_eq!(opened["turns"][0]["content"], "Visa roller");
+        // The key never reached the file.
+        assert!(!opened.to_string().contains("test-token"));
+        let continued = opened["sessionId"].as_str().unwrap().to_owned();
+        assert_ne!(continued, session);
+        assert_eq!(sessions::get_session_turns(&continued).unwrap().len(), 2);
+        sessions::append_session_turn(&continued, sessions::TurnRole::User, "Mer").unwrap();
+        assert_eq!(list().await["chats"][0]["turns"], 3);
+
+        // Turned off, a chat can be continued but is left as it was.
+        body(saving(headers.clone(), false).await, StatusCode::OK).await;
+        let opened = body(open(id.clone(), "local-model").await, StatusCode::CREATED).await;
+        assert_eq!(opened["saving"], false);
+        let unsaved = opened["sessionId"].as_str().unwrap().to_owned();
+        sessions::append_session_turn(&unsaved, sessions::TurnRole::User, "Osparat").unwrap();
+        assert_eq!(list().await["chats"][0]["turns"], 3);
+
+        for response in [
+            saving(HeaderMap::new(), true).await,
+            track(HeaderMap::new(), &session).await,
+            list_chats(
+                State(state.clone()),
+                HeaderMap::new(),
+                Query(ChatsQuery {
+                    repository_id: None,
+                }),
+            )
+            .await,
+            open_chat(
+                State(state.clone()),
+                Path(id.clone()),
+                HeaderMap::new(),
+                Json(Open {
+                    model: "local-model".into(),
+                }),
+            )
+            .await,
+            delete_chat(State(state.clone()), Path(id.clone()), HeaderMap::new()).await,
+            delete_chats(State(state.clone()), HeaderMap::new()).await,
+        ] {
+            body(response, StatusCode::UNAUTHORIZED).await;
+        }
+
+        // Another 2c8 address neither lists nor opens the chat.
+        manager.connect_web_backend_for_test("https://other.invalid/api");
+        assert_eq!(list().await["chats"], json!([]));
+        body(open(id.clone(), "local-model").await, StatusCode::NOT_FOUND).await;
+        for expected in [StatusCode::OK, StatusCode::NOT_FOUND] {
+            let response =
+                delete_chat(State(state.clone()), Path(id.clone()), headers.clone()).await;
+            body(response, expected).await;
+        }
+        body(
+            delete_chats(State(state.clone()), headers.clone()).await,
+            StatusCode::OK,
+        )
+        .await;
+        for session in [session, continued, unsaved] {
+            sessions::clear_session(&session).unwrap();
+        }
+        server.abort();
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
     async fn mock_mcp(Json(body): Json<Value>) -> Response {
         let result = match body["method"].as_str().unwrap_or_default() {
             "notifications/initialized" => return StatusCode::ACCEPTED.into_response(),
@@ -724,6 +1109,7 @@ mod tests {
             config,
             login: Mutex::new(Login::NotStarted),
             choices: Mutex::new(None),
+            chats: None,
         });
         assert_eq!(
             models(State(state.clone()), HeaderMap::new())

@@ -96,7 +96,9 @@ pub(crate) struct SessionRecord {
     #[serde(skip)]
     provider_binding: Option<ProviderBinding>,
 }
-const MAX_TURNS: usize = 16;
+/// The turns of a session that the model is given.
+pub(crate) const CONTEXT_TURNS: usize = 16;
+const MAX_TURNS: usize = CONTEXT_TURNS;
 const MAX_SAVED_TURNS: usize = 256;
 const HISTORY_PAGE_SIZE: usize = 16;
 const MAX_TURN_CHARS: usize = 6_000;
@@ -737,6 +739,10 @@ pub fn clear_copilot_config(id: &str, repository_id: &str) -> Result<bool, Strin
     })?
 }
 pub fn append_session_turn(id: &str, role: TurnRole, content: &str) -> Result<(), String> {
+    let turn = ChatTurn {
+        role,
+        content: trim_content(content),
+    };
     update(|s| {
         let rec = s
             .map
@@ -745,10 +751,7 @@ pub fn append_session_turn(id: &str, role: TurnRole, content: &str) -> Result<()
         if s.extended_history && rec.turns.len() + rec.archived_turns.len() >= MAX_SAVED_TURNS {
             return Err("session history is full; start a new session".to_string());
         }
-        rec.turns.push(ChatTurn {
-            role,
-            content: trim_content(content),
-        });
+        rec.turns.push(turn.clone());
         if rec.turns.len() > MAX_TURNS {
             let oldest = rec.turns.remove(0);
             if s.extended_history {
@@ -756,8 +759,23 @@ pub fn append_session_turn(id: &str, role: TurnRole, content: &str) -> Result<()
             }
         }
         rec.touch();
-        Ok(())
-    })?
+        Ok::<_, String>(())
+    })??;
+    crate::saved_chats::record(id, &turn);
+    Ok(())
+}
+
+/// The repository and model a session that has not expired is bound to.
+pub fn read_session_binding(id: &str) -> Result<Option<(String, ModelSelection)>, String> {
+    let guard = sessions();
+    if guard.failed {
+        return Err("session storage unavailable; restart required".into());
+    }
+    Ok(guard
+        .map
+        .get(id)
+        .filter(|rec| !expired(rec, Instant::now()))
+        .and_then(|rec| Some((rec.repository_id.clone()?, rec.model_selection.clone()?))))
 }
 pub fn get_session_source(id: &str, repository_id: &str) -> Result<Option<Source>, String> {
     update(|s| {

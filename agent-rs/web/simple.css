@@ -26,3 +26,7 @@ button:disabled { cursor: not-allowed; background: #9aa8be; }
 .message.approval pre { max-height: 16rem; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; background: white; padding: 10px; border-radius: 6px; }
 .message.approval button { margin-right: 10px; }
 button.deny:not(:disabled) { background: #5a6a85; }
+#saved-chats { display: grid; gap: 8px; }
+.saved-chat { padding: 10px 15px; border-radius: 9px; background: #f0f4fa; overflow-wrap: anywhere; }
+.saved-chat small { display: block; color: #506079; }
+.saved-chat button { margin: 8px 10px 0 0; }

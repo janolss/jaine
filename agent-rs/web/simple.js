@@ -23,6 +23,9 @@ let sessionModel = null;
 // Whether changes in this chat are approved in advance.
 let sessionApproval = false;
 let handingOver = false;
+let chatListGeneration = 0;
+// Only one saved chat is opened at a time, or the later one would take over its file.
+let openingChat = false;
 
 async function request(path, options = {}) {
   const headers = { Authorization: `Bearer ${token}`, ...options.headers };
@@ -492,7 +495,152 @@ async function resumeConnection() {
   }
 }
 
-$("repository").addEventListener("change", () => { resetSession(); updateStart(); });
+$("repository").addEventListener("change", () => { resetSession(); updateStart(); refreshChats(); });
+
+// A destructive button acts on the second click.
+function confirmed(button, question, action) {
+  const label = button.textContent;
+  button.addEventListener("click", async () => {
+    if (button.textContent !== question) {
+      button.textContent = question;
+      return;
+    }
+    button.textContent = label;
+    await action();
+  });
+}
+
+async function deleteChat(path) {
+  try {
+    await request(path, { method: "DELETE" });
+    $("saved-status").textContent = "";
+  } catch (error) {
+    $("saved-status").textContent = error.message;
+  }
+  await refreshChats();
+}
+
+function savedChatCard(chat) {
+  const card = document.createElement("div");
+  card.className = "saved-chat";
+  const title = document.createElement("strong");
+  title.textContent = chat.title;
+  const details = document.createElement("small");
+  details.textContent = `${new Date(chat.updated * 1000).toLocaleString("sv-SE")} · ` +
+    `${chat.provider} · ${chat.model} · ${chat.turns} meddelanden`;
+  const open = document.createElement("button");
+  open.type = "button";
+  open.textContent = "Öppna";
+  open.addEventListener("click", () => openChat(chat));
+  const remove = document.createElement("button");
+  remove.type = "button";
+  remove.className = "deny";
+  remove.textContent = "Ta bort";
+  confirmed(remove, "Bekräfta borttagning",
+    () => deleteChat(`/simple/chats/${encodeURIComponent(chat.id)}`));
+  card.append(title, details, open, remove);
+  return card;
+}
+
+// The chats the agent keeps for the chosen repository.
+async function refreshChats() {
+  const generation = ++chatListGeneration;
+  try {
+    const data = await request(
+      `/simple/chats?repositoryId=${encodeURIComponent($("repository").value)}`);
+    if (generation !== chatListGeneration) return;
+    $("save-chats").checked = data.saving === true;
+    $("save-chats").disabled = false;
+    $("saved-chats").replaceChildren(...data.chats.map(savedChatCard));
+  } catch (error) {
+    if (generation === chatListGeneration) $("saved-status").textContent = error.message;
+  }
+}
+
+// Asks the agent to save the session. The chat goes on if it cannot.
+async function saveChat(sessionId) {
+  try {
+    await request("/simple/chats/track",
+      { method: "POST", body: JSON.stringify({ sessionId }) });
+    $("saved-status").textContent = "";
+  } catch (error) {
+    $("saved-status").textContent = `Chatten sparas inte: ${error.message}`;
+  }
+}
+
+$("save-chats").addEventListener("change", async () => {
+  const saving = $("save-chats").checked;
+  $("save-chats").disabled = true;
+  try {
+    await request("/simple/chats/saving",
+      { method: "POST", body: JSON.stringify({ saving }) });
+    $("saved-status").textContent = saving
+      ? "" : "Inget nytt sparas. Sparade chattar ligger kvar tills du tar bort dem.";
+    if (saving && session) await saveChat(session);
+  } catch (error) {
+    $("saved-status").textContent = error.message;
+  }
+  await refreshChats();
+});
+
+confirmed($("delete-chats"), "Bekräfta: ta bort alla sparade chattar",
+  () => deleteChat("/simple/chats"));
+
+// Makes the new session the active chat.
+function enterSession(sessionId, repositoryId, provider, model, status) {
+  // Also releases a reply still pending in the previous chat.
+  resetSession();
+  repository = repositoryId;
+  session = sessionId;
+  sessionProvider = provider;
+  saveModel(provider, model);
+  showReasoning(models.find(item => item.id === model));
+  warmUp();
+  $("session-status").textContent = status;
+  $("message").disabled = false;
+  $("send").disabled = false;
+  $("open-workspace").disabled = false;
+  $("message").focus();
+}
+
+async function openChat(chat) {
+  if ($("provider").value !== chat.provider || !loggedIn || !$("model").value) {
+    $("saved-status").textContent =
+      `Välj providern ${chat.provider}, logga in om den kräver det och välj en modell.`;
+    return;
+  }
+  const selectedRepository = $("repository").value;
+  const selectedModel = $("model").value;
+  const generation = providerGeneration;
+  const previousSessionGeneration = sessionGeneration;
+  if (openingChat) return;
+  openingChat = true;
+  $("saved-status").textContent = "Öppnar chatten …";
+  try {
+    const result = await request(`/simple/chats/${encodeURIComponent(chat.id)}/open`,
+      { method: "POST", body: JSON.stringify({ model: selectedModel }) });
+    if (generation !== providerGeneration || previousSessionGeneration !== sessionGeneration
+        || selectedRepository !== $("repository").value) {
+      throw new Error("Repo eller provider ändrades; öppna chatten igen.");
+    }
+    if (typeof result.sessionId !== "string" || !result.sessionId ||
+        result.provider !== chat.provider || result.model !== selectedModel ||
+        result.repositoryId !== selectedRepository || !Array.isArray(result.turns)) {
+      throw new Error("Ogiltigt sessionssvar från agenten.");
+    }
+    enterSession(result.sessionId, selectedRepository, result.provider, result.model,
+      "Sparad chatt öppnad. JAIne ser de 16 senaste meddelandena." +
+      (result.saving ? "" : " Fortsättningen sparas inte."));
+    for (const turn of result.turns) {
+      showMessage(turn.role === "User" ? "Du" : "JAIne", turn.content);
+    }
+    $("saved-status").textContent = "";
+  } catch (error) {
+    $("saved-status").textContent = error.message;
+  } finally {
+    openingChat = false;
+  }
+}
 $("start").addEventListener("click", async () => {
   $("start").disabled = true;
   try {
@@ -513,19 +661,14 @@ $("start").addEventListener("click", async () => {
         result.provider !== selectedProvider || result.model !== selectedModel) {
       throw new Error("Ogiltigt sessionssvar från agenten.");
     }
-    // Also releases a reply still pending in the previous chat.
-    resetSession();
-    repository = selectedRepository;
-    session = result.sessionId;
-    sessionProvider = result.provider;
-    saveModel(selectedProvider, selectedModel);
-    showReasoning(models.find(item => item.id === selectedModel));
-    warmUp();
-    $("session-status").textContent = `Chatt för ${$("repository").selectedOptions[0].textContent} är klar.`;
-    $("message").disabled = false;
-    $("send").disabled = false;
-    $("open-workspace").disabled = false;
-    $("message").focus();
+    // Saved before the first question can be sent.
+    if ($("save-chats").checked) await saveChat(result.sessionId);
+    if (generation !== providerGeneration || previousSessionGeneration !== sessionGeneration
+        || selectedRepository !== $("repository").value) {
+      throw new Error("Repo eller provider ändrades; starta sessionen igen.");
+    }
+    enterSession(result.sessionId, selectedRepository, result.provider, selectedModel,
+      `Chatt för ${$("repository").selectedOptions[0].textContent} är klar.`);
   } catch (error) {
     $("session-status").textContent = error.message;
   } finally { updateStart(); }
@@ -634,6 +777,8 @@ $("chat-form").addEventListener("submit", async event => {
       $("send").disabled = false;
       $("open-workspace").disabled = false;
     }
+    // A saved chat has a new title or length.
+    if ($("save-chats").checked) refreshChats();
   }
 });
 
@@ -690,4 +835,5 @@ if (!token) {
 } else {
   loadProviders();
   resumeConnection();
+  refreshChats();
 }

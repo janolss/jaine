@@ -166,6 +166,8 @@ struct ProcessState {
     web_key: Option<Arc<WebKey>>,
     /// Set only by a web test mode start; holds its explicit write choice.
     web_writes: Option<bool>,
+    /// The 2c8 address given at that start.
+    web_backend: Option<String>,
     peer: Option<Peer<rmcp::RoleClient>>,
     tools: Value,
     #[cfg(test)]
@@ -332,6 +334,7 @@ impl StdioManager {
                 web_key_gated: true,
                 web_key: None,
                 web_writes: None,
+                web_backend: None,
                 peer: None,
                 tools: Value::Null,
                 #[cfg(test)]
@@ -374,6 +377,23 @@ impl StdioManager {
             .web_writes
     }
 
+    /// The 2c8 address the web test view connected to.
+    pub(crate) fn web_backend(&self) -> Option<String> {
+        self.state
+            .read()
+            .expect("MCP process state lock poisoned")
+            .web_backend
+            .clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn connect_web_backend_for_test(&self, backend: &str) {
+        self.state
+            .write()
+            .expect("MCP process state lock poisoned")
+            .web_backend = Some(backend.to_owned());
+    }
+
     pub async fn start_with_web_key(
         &self,
         command: &Path,
@@ -401,6 +421,7 @@ impl StdioManager {
         let state_ref = self.state.clone();
         let mut spec = modelm8_process_spec(command);
         state.web_writes = settings.as_ref().map(|(_, allow_writes)| *allow_writes);
+        state.web_backend = settings.as_ref().map(|(base_url, _)| base_url.clone());
         spec.web_settings = settings;
         let key = Arc::new(WebKey(key));
         state.web_key = Some(key.clone());
@@ -460,6 +481,7 @@ impl StdioManager {
             web_key_gated: false,
             web_key: spec.web_key.clone(),
             web_writes: None,
+            web_backend: None,
             peer: Some(connection.peer.clone()),
             tools: connection.tools.clone(),
             #[cfg(test)]
