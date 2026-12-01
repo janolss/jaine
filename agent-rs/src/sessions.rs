@@ -96,7 +96,9 @@ pub(crate) struct SessionRecord {
     #[serde(skip)]
     provider_binding: Option<ProviderBinding>,
 }
-const MAX_TURNS: usize = 16;
+/// The turns of a session that the model is given.
+pub(crate) const CONTEXT_TURNS: usize = 16;
+const MAX_TURNS: usize = CONTEXT_TURNS;
 const MAX_SAVED_TURNS: usize = 256;
 const HISTORY_PAGE_SIZE: usize = 16;
 const MAX_TURN_CHARS: usize = 6_000;
@@ -240,7 +242,7 @@ fn update<T>(f: impl FnOnce(&mut Sessions) -> T) -> Result<T, String> {
     }
     Ok(result)
 }
-fn trim_content(text: &str) -> String {
+pub(crate) fn trim_content(text: &str) -> String {
     if text.encode_utf16().count() <= MAX_TURN_CHARS {
         return text.to_string();
     }
@@ -737,6 +739,11 @@ pub fn clear_copilot_config(id: &str, repository_id: &str) -> Result<bool, Strin
     })?
 }
 pub fn append_session_turn(id: &str, role: TurnRole, content: &str) -> Result<(), String> {
+    let saved = crate::saved_chats::recorder();
+    let turn = ChatTurn {
+        role,
+        content: content.to_owned(),
+    };
     update(|s| {
         let rec = s
             .map
@@ -746,8 +753,8 @@ pub fn append_session_turn(id: &str, role: TurnRole, content: &str) -> Result<()
             return Err("session history is full; start a new session".to_string());
         }
         rec.turns.push(ChatTurn {
-            role,
-            content: trim_content(content),
+            role: turn.role.clone(),
+            content: trim_content(&turn.content),
         });
         if rec.turns.len() > MAX_TURNS {
             let oldest = rec.turns.remove(0);
@@ -756,8 +763,39 @@ pub fn append_session_turn(id: &str, role: TurnRole, content: &str) -> Result<()
             }
         }
         rec.touch();
-        Ok(())
+        Ok::<_, String>(())
+    })??;
+    saved.record(id, &turn);
+    Ok(())
+}
+
+/// Gives a new session the latest turns of an earlier chat. They are not saved again.
+pub fn seed_session_turns(id: &str, turns: &[ChatTurn]) -> Result<(), String> {
+    update(|s| {
+        let record = s.map.get_mut(id).ok_or("session not found")?;
+        record.turns = turns[turns.len().saturating_sub(CONTEXT_TURNS)..]
+            .iter()
+            .map(|turn| ChatTurn {
+                role: turn.role.clone(),
+                content: trim_content(&turn.content),
+            })
+            .collect();
+        record.touch();
+        Ok::<_, String>(())
     })?
+}
+
+/// The repository and model a session that has not expired is bound to.
+pub fn read_session_binding(id: &str) -> Result<Option<(String, ModelSelection)>, String> {
+    let guard = sessions();
+    if guard.failed {
+        return Err("session storage unavailable; restart required".into());
+    }
+    Ok(guard
+        .map
+        .get(id)
+        .filter(|rec| !expired(rec, Instant::now()))
+        .and_then(|rec| Some((rec.repository_id.clone()?, rec.model_selection.clone()?))))
 }
 pub fn get_session_source(id: &str, repository_id: &str) -> Result<Option<Source>, String> {
     update(|s| {

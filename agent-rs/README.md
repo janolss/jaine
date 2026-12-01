@@ -603,6 +603,13 @@ eller radering, och ingen projektmotor eller
 
 ## Beständiga sessioner (tillval)
 
+Den enkla webbvyn (`jaine-agent web`) använder inte sessionslagringen nedan. Där kan
+användaren i stället välja att spara chattar, se avsnittet om webbläget i
+[DISTRIBUTION.md](DISTRIBUTION.md). Agentens API för det finns bara i webbläget och
+kräver agenttoken: `GET` och `DELETE /simple/chats`, `POST /simple/chats/saving`,
+`POST /simple/chats/track`, `POST /simple/chats/{id}/open` och
+`DELETE /simple/chats/{id}`.
+
 `GET /v1/session/history?sessionId=<id>` returnerar den befintliga sessionens
 bevarade turer i ordning som `{"sessionId":"...","turns":[{"role":"user",
 "content":"..."}]}`; rollerna är `user` och `assistant`. Anropet kräver agenttoken,

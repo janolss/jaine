@@ -29,7 +29,7 @@ function harness(modelReplies, extraReplies = {}) {
     "send", "chat-form", "chat-status", "conversation", "models-status", "retry-models",
     "model-details", "model-details-container", "open-workspace", "stop",
     "session-approval", "revoke-approval", "reasoning", "reasoning-container",
-    "chat-progress", "chat-draft"];
+    "chat-progress", "chat-draft", "save-chats", "saved-status", "saved-chats", "delete-chats"];
   const elements = Object.fromEntries(ids.map(id => [id, new Element()]));
   const calls = [];
   const timers = new Map();
@@ -139,6 +139,166 @@ test("the model last used with a provider is chosen again and saved on start", a
     assert.equal(stored.options.method, "POST");
     assert.deepEqual(JSON.parse(stored.options.body), { provider: "local", model: chosen });
   }
+});
+
+const savedRepository = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+const listing = `/simple/chats?repositoryId=${savedRepository}`;
+const savedChat = { id: "chat", title: "Visa roller", provider: "local", model: "m",
+  updated: 1796119200, turns: 2 };
+// A function, since the harness consumes the replies.
+const localProvider = () => ({ "/v1/providers": [{ providers:
+  [{ id: "local", enabled: true, requiresLogin: false }] }],
+  "/v1/providers/local/models": [{ models: [{ id: "m", name: "M", metadata: {} }] }] });
+
+// Waits for the page to have loaded its models, then picks the repository.
+async function choose(elements) {
+  for (let turn = 0; turn < 10 && !elements.model.value; turn++) await settled();
+  assert.equal(elements.model.value, "m");
+  elements.repository.value = savedRepository;
+  await elements.repository.emit("change");
+  await settled();
+}
+
+test("chats are saved only once the user turns it on, before the first question", async () => {
+  const { elements, calls, ready } = harness([], { ...localProvider(),
+    "/simple/chats?repositoryId=": [{ saving: false, chats: [] }],
+    [listing]: [{ saving: false, chats: [] }, { saving: true, chats: [] },
+      { saving: true, chats: [savedChat] }],
+    "/simple/chats/saving": [{ saving: true }],
+    "/simple/chats/track": [{ chatId: "chat" }],
+    "/v1/sessions": [{ sessionId: "session", provider: "local", model: "m" }],
+  });
+  await ready;
+  await settled();
+  assert.equal(elements["save-chats"].checked, false);
+  assert.equal(elements["save-chats"].disabled, false);
+  await choose(elements);
+  elements["save-chats"].checked = true;
+  await elements["save-chats"].emit("change");
+  assert.deepEqual(JSON.parse(calls.find(call => call.url === "/simple/chats/saving").options.body),
+    { saving: true });
+  assert.equal(calls.some(call => call.url === "/simple/chats/track"), false);
+  await elements.start.emit("click");
+  assert.deepEqual(JSON.parse(calls.find(call => call.url === "/simple/chats/track").options.body),
+    { sessionId: "session" });
+  elements.message.value = "Visa roller";
+  await elements["chat-form"].emit("submit");
+  await settled();
+  const [card] = elements["saved-chats"].children;
+  assert.equal(card.children[0].textContent, "Visa roller");
+  assert.match(card.children[1].textContent, /local · m · 2 meddelanden/);
+});
+
+test("a saved chat is continued in a new session with its earlier messages", async () => {
+  const opened = { sessionId: "continued", provider: "local", model: "m",
+    repositoryId: savedRepository, saving: true, turns: [
+      { role: "User", content: "Visa roller" }, { role: "Assistant", content: "<b>Nio</b>" }] };
+  const { elements, calls, ready } = harness([], { ...localProvider(),
+    "/simple/chats?repositoryId=": [{ saving: true, chats: [] }],
+    [listing]: [{ saving: true, chats: [savedChat] }, { saving: true, chats: [savedChat] }],
+    "/simple/chats/chat/open": [opened],
+  });
+  await ready;
+  await choose(elements);
+  const [card] = elements["saved-chats"].children;
+  const open = card.children[2];
+  const first = open.emit("click");
+  // A second click while the chat opens asks for nothing more.
+  await open.emit("click");
+  await first;
+  assert.equal(calls.filter(call => call.url === "/simple/chats/chat/open").length, 1);
+  assert.deepEqual(elements.conversation.children.map(item => item.children[0].textContent),
+    ["Du", "JAIne"]);
+  assert.equal(elements.conversation.children[1].children[1].textContent, "<b>Nio</b>");
+  assert.match(elements["session-status"].textContent, /Sparad chatt öppnad/);
+  assert.doesNotMatch(elements["session-status"].textContent, /sparas inte/);
+  elements.message.value = "Mer";
+  await elements["chat-form"].emit("submit");
+  const chat = JSON.parse(calls.find(call => call.url === "/v1/chat").options.body);
+  assert.equal(chat.sessionId, "continued");
+  assert.equal(chat.context.repositoryId, savedRepository);
+});
+
+test("a saved chat of another provider is not sent to the chosen one", async () => {
+  const { elements, calls, ready } = harness([], { ...localProvider(),
+    "/simple/chats?repositoryId=": [{ saving: false, chats: [] }],
+    [listing]: [{ saving: false, chats: [{ ...savedChat, provider: "copilot-2c8-grounded" }] }],
+  });
+  await ready;
+  await choose(elements);
+  await elements["saved-chats"].children[0].children[2].emit("click");
+  assert.match(elements["saved-status"].textContent, /Välj providern copilot-2c8-grounded/);
+  assert.equal(calls.some(call => call.url.endsWith("/open")), false);
+});
+
+test("the chat in progress is not opened again while its answer is pending", async () => {
+  let answer;
+  const listed = { saving: true, chats: [savedChat] };
+  const { elements, calls, ready } = harness([], { ...localProvider(),
+    "/simple/chats?repositoryId=": [{ saving: true, chats: [] }],
+    [listing]: [listed, listed],
+    "/simple/chats/track": [{ chatId: "chat" }],
+    "/v1/sessions": [{ sessionId: "session", provider: "local", model: "m" }],
+    "/v1/chat": [new Promise(resolve => { answer = resolve; })],
+  });
+  await ready;
+  await choose(elements);
+  await elements.start.emit("click");
+  await settled();
+  elements.message.value = "Visa roller";
+  const pending = elements["chat-form"].emit("submit");
+  await elements["saved-chats"].children[0].children[2].emit("click");
+  assert.match(elements["saved-status"].textContent, /Vänta på svaret/);
+  assert.equal(calls.some(call => call.url.endsWith("/open")), false);
+  answer({ reply: "Nio", error: null });
+  await pending;
+});
+
+test("removing the chat in progress says that it is no longer saved", async () => {
+  const listed = { saving: true, chats: [savedChat] };
+  const { elements, ready } = harness([], { ...localProvider(),
+    "/simple/chats?repositoryId=": [{ saving: true, chats: [] }],
+    [listing]: [listed, listed, { saving: true, chats: [] }],
+    "/simple/chats/track": [{ chatId: "chat" }],
+    "/simple/chats/chat": [{ status: "deleted" }],
+    "/v1/sessions": [{ sessionId: "session", provider: "local", model: "m" }],
+  });
+  await ready;
+  await choose(elements);
+  await elements.start.emit("click");
+  await settled();
+  const remove = elements["saved-chats"].children[0].children[3];
+  await remove.emit("click");
+  await remove.emit("click");
+  assert.match(elements["saved-status"].textContent, /sparas inte längre/);
+});
+
+test("saved chats are removed only after a confirming click", async () => {
+  const empty = { saving: false, chats: [] };
+  const { elements, calls, ready } = harness([], { ...localProvider(),
+    "/simple/chats?repositoryId=": [empty],
+    [listing]: [{ saving: false, chats: [savedChat] }, empty, empty],
+    "/simple/chats/chat": [{ status: "deleted" }],
+    "/simple/chats": [{ status: "deleted" }],
+  });
+  await ready;
+  await choose(elements);
+  const deleted = () => calls.filter(call => call.options.method === "DELETE")
+    .map(call => call.url);
+  const remove = elements["saved-chats"].children[0].children[3];
+  await remove.emit("click");
+  assert.equal(remove.textContent, "Bekräfta borttagning");
+  assert.deepEqual(deleted(), []);
+  await remove.emit("click");
+  assert.deepEqual(deleted(), ["/simple/chats/chat"]);
+  assert.equal(elements["saved-chats"].children.length, 0);
+  await elements["delete-chats"].emit("click");
+  // Leaving the button takes the question back.
+  elements["delete-chats"].emit("blur");
+  await elements["delete-chats"].emit("click");
+  assert.deepEqual(deleted(), ["/simple/chats/chat"]);
+  await elements["delete-chats"].emit("click");
+  assert.deepEqual(deleted(), ["/simple/chats/chat", "/simple/chats"]);
 });
 
 test("a provider without login uses the same model and session APIs", async () => {

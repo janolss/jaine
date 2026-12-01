@@ -37,7 +37,7 @@ Uppgifter i nyckelringen tas bort separat i appen Nyckelhanterare.
 | Ändringar utförs inte | Skrivrutan måste vara ikryssad vid anslutningen. Låskrav och spärrlistor i modelM8 gäller även då. |
 | ”Ollama HTTP-fel: tidsgränsen överskreds” | Modellen svarade inte inom 120 sekunder. Prova igen när den är laddad, eller välj en mindre modell. |
 | Inga Ollama-modeller visas | Kontrollera att Ollama körs och att `ollama list` visar minst en modell. |
-| Chatten avvisas efter en paus eller omstart | Sessionen har förfallit. Starta en ny chatt. |
+| Chatten avvisas efter en paus eller omstart | Sessionen har förfallit. Starta en ny chatt, eller öppna den under **Sparade chattar** om den sparades. |
 
 ## Prova Copilot och 2c8 i webben
 
@@ -71,6 +71,22 @@ efter omstart. Valet sparas av JAIne i användarens datakatalog
 listan.
 Den valda modellens tillgängliga metadata från Copilot SDK visas under
 modellvalet, inklusive eventuell faktureringsinformation.
+
+Kryssa i **Spara chattar på den här datorn** för att behålla chattar efter omstart.
+Sparandet är avstängt från start. Frågor och svar sparas i klartext, en fil per chatt
+i `web-chats` i användarens datakatalog. Verktygsresultat sparas inte, men uppgifter
+från 2c8 som står i frågor och svar gör det. En chatt sparas från att den startas,
+eller från att du kryssar i rutan under pågående chatt; då sparas högst de 16
+senaste meddelandena bakåt. Det som sägs medan rutan är urkryssad läggs
+inte till i en redan sparad chatt. Högst 50 chattar med 256 meddelanden var behålls, de
+äldsta tas bort först. Kända nycklar byts ut mot en markering.
+
+**Öppna** fortsätter en sparad chatt i en ny session. Listan visar chattar för det
+valda repot och samma 2c8-adress, och en chatt öppnas bara med den provider den
+fördes med, i den modell som är vald. Modellen får de 16 senaste meddelandena.
+Godkännanden av ändringar följer inte med. JAIne kan inte avgöra om innehållet bakom
+adressen har bytts. **Ta bort** raderar filen. Urkryssad ruta stoppar sparandet men
+behåller det som redan sparats.
 
 För Ollama används `http://127.0.0.1:11434`. `web`-läget läser ingen `.env`, men
 miljövariablerna `OLLAMA_BASE_URL`, `OLLAMA_MODEL` och operatörens
