@@ -498,9 +498,11 @@ public final class JaineChatPanel extends JPanel {
     history.setWrapStyleWord(true);
     history.setFont(new Font(Font.MONOSPACED, Font.PLAIN, 12));
 
-    JPanel bottom = new JPanel(new BorderLayout(8, 0));
-    bottom.add(input, BorderLayout.CENTER);
-    JPanel buttons = new JPanel(new FlowLayout(FlowLayout.RIGHT, 4, 0));
+    JPanel bottom = new JPanel(new BorderLayout(8, 4));
+    JPanel composer = new JPanel(new BorderLayout(8, 0));
+    composer.add(input, BorderLayout.CENTER);
+    // The buttons wrap onto more rows, so that none of them is cut off.
+    JPanel buttons = new JPanel(new WrapLayout(FlowLayout.LEFT, 4, 2));
     buttons.add(newSession);
     buttons.add(configureAgent);
     buttons.add(newProviderSession);
@@ -517,8 +519,16 @@ public final class JaineChatPanel extends JPanel {
     buttons.add(createProject);
     buttons.add(abandonProject);
     abandonProject.setEnabled(false);
-    buttons.add(send);
-    bottom.add(buttons, BorderLayout.EAST);
+    // The height of the wrapped rows follows the width, so the layout is redone when it changes.
+    buttons.addComponentListener(new java.awt.event.ComponentAdapter() {
+      private int lastWidth = -1;
+      @Override public void componentResized(java.awt.event.ComponentEvent e) {
+        if (buttons.getWidth() != lastWidth) { lastWidth = buttons.getWidth(); bottom.revalidate(); }
+      }
+    });
+    composer.add(send, BorderLayout.EAST);
+    bottom.add(buttons, BorderLayout.NORTH);
+    bottom.add(composer, BorderLayout.CENTER);
 
     add(header, BorderLayout.NORTH);
     add(new JScrollPane(history), BorderLayout.CENTER);
