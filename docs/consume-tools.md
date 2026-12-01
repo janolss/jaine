@@ -1,38 +1,43 @@
-# JAIne consume — verktyg per fråga
+# Consume tools per question
 
-Alla anrop går via modelM8 MCP. JAIne exponerar endast consume-tools (se `agent-rs/src/tools.rs`).
+JAIne reaches 2c8 only through modelM8's MCP tools. Outside the agent's web mode
+only read-only "consume" tools are exposed (`CONSUME_TOOL_NAMES` in
+`agent-rs/src/tools.rs`).
 
-Rust-agentens källstyrda läge är standard och stöder bland annat användarinitierad granskning av en processmodell med metodik- och layoutfynd. Se agentens README för avgränsningar; detaljmodellernas omfattning och källtrohet kontrolleras inte. Tabellen nedan beskriver verktygen i den tidigare LLM-loopen; dokumentfrågor kräver tills vidare `SOURCE_GROUNDED=false`, vilket inte garanterar källstyrda svar.
+In the default source-grounded mode the agent decides which tools to call itself;
+see [chat behaviour](../agent-rs/docs/chat.md#source-grounded-mode). The table
+below describes the tools the model is pointed to in the tool loop
+(`SOURCE_GROUNDED=false` or web mode). Document questions currently need the tool
+loop, which does not guarantee source-grounded answers.
 
-| Användarfråga | Primära tools |
+| User question | Primary tools |
 |---|---|
-| Lista repon | `list_repositories` |
-| Lista processer / modeller | `find_models` |
-| Lista roller / aktiviteter / applikationer / BO | `search_symbols` (`objectType`: `role`, `activity`, `application`, `businessObject`, …) |
-| Dokument i repo | `search_documents` (bred lista: `query: "-"`) |
-| Dokumentlänkar på objekt | `get_object_documents` |
-| Vad är rollen X ansvarig för? | `describe_role` (`titleQuery`) eller `find_symbol_usage` |
-| RACI i en specifik process | `get_roles_and_responsibilities` + `modelId` från `find_models` |
-| Beskriv processen Y | `find_models` → `describe_process` |
-| Granska en processmodell | `review_process_model` med `modelId`; vid behov `describe_process` eller `search_symbols` för modellens innehåll |
+| List repositories | `list_repositories` |
+| List processes / models | `find_models` |
+| List roles / activities / applications / business objects | `search_symbols` (`objectType`: `role`, `activity`, `application`, `businessObject`, …) |
+| Documents in the repository | `search_documents` (broad list: `query: "-"`), `list_document_roots`, `list_document_types`, `list_document_sources` |
+| Document links on an object | `get_object_documents` |
+| What is role X responsible for? | `describe_role` (`titleQuery`) or `find_symbol_usage` |
+| RACI in a specific process | `get_roles_and_responsibilities` with a `modelId` from `find_models` |
+| Describe process Y | `find_models` → `describe_process` |
+| Review a process model | `review_process_model` with `modelId`; if needed `describe_process` or `search_symbols` for the model's content |
 
-Vid konstaterade metodfel använder agenten uttrycket ”Den ser ut sôm ett åkkôrspök” och förklarar felen. Om modellen har få symboler eller bristande information, men inga konstaterade metodfel, använder den ”Den ä att uschlig men den dôger” och förklarar begränsningarna. Vid båda situationerna går metodfelen först.
+When a review finds method errors, the model is told to say exactly
+"Den ser ut sôm ett åkkôrspök" (dialect: "it looks like a scarecrow") and then
+explain the errors. If the model has few symbols or missing information but no
+confirmed method errors, it says "Den ä att uschlig men den dôger" ("it's rather
+poor but it will do") and explains the limitations. Method errors always come
+first.
 
-## Write-scope (viktigt)
+## Write scope
 
-modelM8 är ofta **write-låst** till ett repo (t.ex. `loop4_TechSeed-IMS`). Vissa “läs”-anrop (t.ex. `search_documents`) går som **HTTP POST** mot 2c8 och blockeras då för **andra** repo-UUID.
+modelM8 is often write-locked to one repository. Some read tools (for example
+`search_documents`) are sent to 2c8 as HTTP POST and are then blocked for
+**other** repository UUIDs.
 
-- Fråga om dokument/symboler i **samma repo som write-scope / plugin-context** (aktivt repo i 2c8).
-- Cross-repo: `list_repositories` och vissa GET-tools funkar; POST-baserade document-sökningar kräver rätt lock (eller unlock i modelM8).
+- Ask about documents and symbols in the same repository as the write scope and
+  the active repository in MT.
+- Across repositories, `list_repositories` and some GET-based tools work;
+  POST-based document searches need the right lock (or an unlock in modelM8).
 
-Kontroll: `get_write_scope`.
-
-## Smoke (loop4_TechSeed-IMS)
-
-Verifierat manuellt via MCP:
-
-- `find_models` → processer  
-- `describe_role` / `find_symbol_usage` titleQuery `Kundansvarig`  
-- `get_roles_and_responsibilities` på en processmodell  
-- `search_documents` query `-` → dokumentlista  
-- `get_object_documents` på process-symbol  
+Check with `get_write_scope`.

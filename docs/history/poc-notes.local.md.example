@@ -1,0 +1,39 @@
+# JAIne PoC — local notes (copy to poc-notes.local.md)
+
+> `poc-notes.local.md` is git-ignored. Template used during the PoC's phase 0;
+> see [poc-plan.md](poc-plan.md).
+
+## MT / Extension Framework
+
+| Field | Value |
+|---|---|
+| MT version (installed) | 2026.1.12 |
+| Launcher (Apps) | 2025.2 |
+| EF Maven JAR | `ExtensionFrameworkMaven-2026.1.1` |
+| EF JAR path | `~/.2conciliate/local/Launcher/resources/…/modeling-tool-2026.1.12/lib/ExtensionFrameworkMaven-2026.1.1.jar` |
+| Plugin `ext/` | `~/.2conciliate/local/2026.1.12/ext` |
+| JDK for the build | MT's bundled Zulu 21 (`2c8 Apps.app/…/bundled.jdk`) or a system JDK 21 |
+
+## modelM8
+
+| Field | Value |
+|---|---|
+| Repository / path | `/path/to/2c8-mcp-server` |
+| Version | 1.5.0 (≥ 1.4.0 OK) |
+| Transport (PoC) | stdio (fallback: http) |
+| Smoke `list_repositories` | *(fill in: OK / fail + date)* |
+
+## Sandbox (needed for 0.3)
+
+| Field | Value |
+|---|---|
+| repositoryName | |
+| repositoryId | |
+| Comment | |
+
+## Agent (0.4)
+
+| Field | Value |
+|---|---|
+| PORT | 8787 |
+| AGENT_TOKEN | *(same as in `agent-rs/.env`; never commit)* |
