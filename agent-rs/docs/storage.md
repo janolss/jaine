@@ -1,0 +1,173 @@
+# Local storage
+
+Everything the agent stores lives in the user data directory (see
+[configuration](configuration.md#directories)), in plain text, readable by
+anyone with the agent token through the API. File system permissions are not
+encryption; protect the disk and any backups.
+
+| What | Where (under the data directory) | Enabled |
+|---|---|---|
+| [Sessions](#sessions) | `sessions/sessions.json` | `JAINE_PERSIST_SESSIONS=true`, otherwise memory only |
+| [Projects](#projects) | `projects/` | On first project API call (Unix only) |
+| [Sources](#sources) | `workspace-sources/<project>/` | On first source upload |
+| [Artifacts](#artifacts) | `workspace/<project>/` and `workspace-history/<project>/` | On first artifact write |
+| [Saved chats](#saved-chats) | `web-chats/` | Opt-in in the simple web UI |
+| Last model per provider | `web-model-choice.json` | Simple web UI |
+| [Approval journal](#approval-journal) | `approvals.jsonl` | Whenever a write is approved or denied |
+| Copilot login and logs | `copilot-web/` | `jaine-agent web` |
+
+Common rules for all storage:
+
+- New directories are created with mode `0700` and files with `0600`. Existing
+  ones must be owned by the user and private; symbolic links are refused, and on
+  macOS extended ACLs too.
+- Writes are atomic (temporary file, sync, rename, directory sync). The file
+  system must support that.
+- A lock file serialises access between agent processes sharing the same data
+  directory.
+- Corrupt, unsafe or unreadable data gives an error (`503` from the API, or a
+  failed start) and is never silently reset or deleted. Stop the agent and
+  inspect the files by hand.
+- Nothing here is per-user isolated: anyone with the agent token can read all of
+  it.
+
+## Sessions
+
+By default sessions are kept in memory only. With `JAINE_PERSIST_SESSIONS=true`
+(Unix only; Windows fails to start) they are saved as one snapshot. Saved are the
+session text, bound repository, provider and model, linked project, selected
+source and a pending follow-up question. Only one agent process may use the
+storage at a time.
+
+- Sessions expire after one hour of inactivity, not while a turn runs. Expired
+  sessions are removed at the next start or session access, so they can remain
+  on disk while the agent is stopped.
+- Only the latest 16 messages are kept by default. With
+  `JAINE_EXTENDED_SESSION_HISTORY=true` up to 256 messages per session are kept;
+  the model still sees only the latest 16, and reading older ones needs the paged
+  history API. Messages longer than 6 000 UTF-16 units are truncated. When there
+  is no room for two more messages, a new chat is refused before any model or
+  tool is called.
+- The whole snapshot is limited to 64 MiB. A larger or corrupt snapshot stops
+  the start.
+- Storage marked as extended cannot be opened with extended history turned off,
+  and older agent versions cannot read newer snapshots. Back up before upgrading
+  and never downgrade against the same storage.
+
+To delete sessions, stop the agent and delete the `sessions` directory (and any
+backups).
+
+## Projects
+
+A project is a local container with a generated UUID, a name (at most 256 bytes)
+and an optional description (at most 8192 bytes). It groups [sources](#sources)
+and [artifacts](#artifacts). It has no link to 2c8 or modelM8, cannot be changed
+or deleted yet, and is not available on Windows (`503`).
+
+A chat session can be linked to one project (`/v1/session/project`). The link is
+metadata only: it does not change the chat, the tool policy or any permission,
+and cannot be changed afterwards; start a new session for another project.
+
+Creation can be made idempotent with an `Idempotency-Key` header (1–128
+characters from `A–Z a–z 0–9 - . _ ~`). Repeating the same key with the same
+definition returns the same project; the same key with another definition gives
+`409`. Clients should check `projectCreation.idempotencyKey` in
+`GET /v1/capabilities` before relying on it. Without a key, do not retry blindly
+after an unknown outcome; check the project list first.
+
+## Sources
+
+A source is an **immutable** UTF-8 text snapshot of at most 1 MiB in a project,
+for example a requirements document the user wants the model to read.
+
+- The client generates the source UUID. `PUT` with the same UUID and the same
+  bytes is idempotent; different bytes give `409`. A new version needs a new
+  UUID; there is no version chain or "latest" pointer.
+- A SHA-256 of the exact bytes is stored and checked on every read. It detects
+  accidental corruption only; it is not a signature.
+- Empty text and a UTF-8 BOM are kept as they are. File names are not stored.
+- There is no deletion, quota, search or indexing. Listing reads every source in
+  the project under the lock, so time grows with the project.
+
+**Using a source in chat.** A client can select a source for the next message
+by sending `projectSource: {projectId, sourceId}` in `/v1/chat`. The agent checks
+that the session is linked to that project and repository, reads the whole
+source and adds at most 16 KiB of it to that single model request. That request
+has no tools and its answer is not checked against modelM8, even in the
+source-grounded mode. The source text itself is not saved in the session history,
+but the assistant's answer may quote it and is saved there, and so can reach
+later model context. With Copilot the text leaves the computer. Artifacts are
+never sent to the model.
+
+## Artifacts
+
+An artifact is a small **mutable**, named text note in a project, with revision
+history. Example names are `CATALOG.md`, `SOURCE-MAP.md`, `STATE.md` and
+`GAPS.md`. Today only clients read and write artifacts; the model does not use
+them.
+
+- Names are 1–64 ASCII characters, starting with a letter or digit, followed by
+  letters, digits, `.`, `-` and `_`. Upper and lower case are distinct, also on
+  case-insensitive file systems.
+- Text is UTF-8, at most 4096 bytes.
+- Create with `{"revision": "new", "text": "..."}`; `new` fails if the artifact
+  exists. Update by sending the revision last read; a stale revision gives
+  `409`, and the client has to read again and merge. Every successful write
+  creates a new revision, even with unchanged text.
+- History is kept indefinitely; there is no pruning or deletion. Listing old
+  revisions walks the chain from the current head, so a full walk of a long
+  history takes quadratic time.
+- Interrupted writes can leave private, unreachable revision records. They are
+  never returned or reused, but also not cleaned up automatically.
+- Artifact files from older agents (format version 1) can be read; their history
+  starts at the next write. Older agents cannot read the current format.
+
+## Saved chats
+
+The simple web UI can save chats when the user ticks *Spara chattar på den här
+datorn* (save chats on this computer). Saving is off by default.
+
+- One file per chat in `web-chats/`. Questions and answers are saved; tool
+  results are not, but 2c8 data quoted in answers is. Known secrets are replaced
+  with a marker.
+- A chat is saved from when it starts, or from when the box is ticked during a
+  chat (then at most the latest 16 messages backwards). Messages sent while the
+  box is unticked are not added later.
+- At most 50 chats with 256 messages each are kept; the oldest are removed first.
+- The list shows chats for the selected repository on the same 2c8 address.
+  *Öppna* (open) continues a chat in a new session with the provider it was
+  started with and the currently selected model; the model gets the latest 16
+  messages. Approvals for the session are not carried over.
+- Unticking the box stops saving but keeps what was saved. *Ta bort* deletes a
+  chat's file.
+
+The API is only available in web mode: `GET` and `DELETE /simple/chats`,
+`POST /simple/chats/saving`, `POST /simple/chats/track`,
+`POST /simple/chats/{id}/open` and `DELETE /simple/chats/{id}`.
+
+## Approval journal
+
+Every approval decision is appended to `approvals.jsonl`, one JSON object per
+line.
+
+- A decision record (`"event": "decision"`) has `time` (Unix seconds),
+  `approvalId`, `sessionId`, `repositoryId`, `tool`, `decision`, `asked`,
+  `argumentsSha256` and `targets`. `asked: false` means no question was shown,
+  for example for a call already denied or approved for the session.
+  `targets` lists, per argument name, the UUIDs found under `…Id`, `…Ids` and
+  `reuseHints` (also nested, but not inside `body`). Other argument content is
+  not stored. `argumentsSha256` is computed over the arguments as compact JSON
+  with sorted keys.
+- After an approved call a result record (`"event": "result"`) has `outcome`:
+  `ok` (modelM8 reported success), `notExecuted` (stopped before anything could
+  change, e.g. by the write lock or because modelM8 was not running) or
+  `unknown` (failed in another way and may have changed something; check 2c8).
+- Session approval is recorded as `sessionApproval: "granted"` on the decision
+  that turned it on and `"used"` on each call that ran without asking. Revoking
+  is recorded as `sessionApprovalRevoked`; a session approval that was cancelled
+  before it took effect as `sessionApprovalCancelled`.
+
+The approval is written to disk **before** the call. A missing result record
+after an approval means the outcome is unknown. Calls denied because the client
+cannot show approvals are not recorded. The file is not rotated, deleted or
+signed.

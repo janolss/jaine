@@ -1,0 +1,84 @@
+# Diagnostics
+
+## `jaine-agent doctor`
+
+Run it in the same working directory and environment as the agent. It reads the
+configuration with the same file and environment priority, changes no files and
+prints no configuration values or secrets.
+
+It checks, among other things: agent settings, that the token is not the
+default, URL formats (stricter than at start: HTTP(S) without credentials, query
+or fragment), the chosen launcher, and for the bundled modelM8 the manifest
+compatibility, the Node file and that the backend URL and key are set. On Unix
+it warns about a group/world-readable `.env` and a symbolic link. It validates
+`JAINE_PERSIST_SESSIONS` and warns that it does not open or check the storage.
+With Copilot enabled it runs the start-up checks of settings, the CLI's trusted
+path and hash, and the state directory's permissions, and stops at the first
+problem.
+
+Exit codes: `1` on `FAIL`, `0` with only warnings, `2` for wrong usage.
+
+A pass does not prove that the installation works: no processes are started, no
+network connections are made, and authentication, services, the Ollama model and
+modelM8's knowledge packages are not verified.
+
+### `doctor --ollama`
+
+Additionally calls `/api/tags` on the configured Ollama, if all local checks
+passed and `USE_LLM` is not `false`, and checks that `OLLAMA_MODEL` is in the
+list by exact name. Timeout is five seconds or a lower `OLLAMA_TIMEOUT_MS`. No
+proxy or redirects are used. Errors are reported without URL, model name or
+response.
+
+### `doctor --modelm8`
+
+Initialises MCP and reads only the resource
+`modelm8://diagnostics/capabilities`; no tools and no 2c8 calls. It checks
+schema 1, the declared diagnostics and redirect policy, and that the resource's
+name and version match the MCP handshake. Servers without the resource (modelM8
+older than 2.0.3) fail.
+
+For STDIO a separate process is started with a synthetic loopback backend, a
+placeholder key and writes off; configured secrets are not passed on. The result
+is the **server's own declaration**, not verified identity or behaviour. The
+launcher must still be trusted, since JAIne does not sandbox it. The rmcp
+transport limits each STDIO line, HTTP JSON response and SSE event to 64 KiB;
+the declaration itself to 16 KiB.
+
+## Logging
+
+The log level is `info` by default; change it with `RUST_LOG`, for example
+`RUST_LOG=warn`. The `rmcp` library's own logging is always off, even with
+`RUST_LOG=trace`, so that untrusted MCP messages are not logged.
+
+| Filter | Logs |
+|---|---|
+| `RUST_LOG=info,jaine_agent::timing=debug` | Time for each model answer and modelM8 call, and the size of the tool catalogue. Per Ollama call: model, whether the answer contained thinking, Ollama's timings and token counts, the thinking setting, and `first_answer_ms` for streamed answers. Per Copilot call: model, reasoning level, when the runtime was checked, connected, got the question, answered and closed, and the provider's usage figures (`Copilot usage`: tokens in, cached and out, time to first token, cost). Only names and numbers. |
+| `RUST_LOG=info,jaine_agent::copilot=debug` | Every Copilot reply in the 2c8 modes, on one line with control characters escaped, cut after 64 KiB. Replies containing a known secret are not logged. |
+| `RUST_LOG=info,jaine_agent::ollama=debug` | The end of the reasoning (at most 4000 characters) when Ollama returned no answer. |
+
+The two debug filters can log model content, project sources and other sensitive
+text. Turn them on only while debugging and review the output before sharing it.
+Keep the filter targeted; a general `RUST_LOG=debug` also enables other
+libraries' logs.
+
+A long `prompt_ms` in the tool loop after the first questions means Ollama did
+not reuse its cached prompt, for example because it unloaded the model.
+
+## Errors from modelM8
+
+modelM8 2.0.4 leaves out 2c8's raw error body from client errors. As an extra
+protection, JAIne does not pass on content or structured data from modelM8's
+`isError` results to the API, the provider or the log. Instead it shows the tool
+name, a limited error class and, when the known 2c8 error format matches, the
+**reported** HTTP status. Write-scope errors get a general hint. Other details,
+including paths, validation messages and "model not found", are lost; free error
+text cannot be reliably separated from secrets.
+
+MCP protocol and transport errors are not passed on either, and the bundled
+modelM8 process's stderr is discarded. This protection does not cover successful
+tool results, user text, or logs kept by providers or a separate modelM8 server.
+
+Ollama transport errors in chat and health do not contain the URL; for HTTP
+errors the status is shown but not the response body. The start-up log does not
+show the Ollama URL.
