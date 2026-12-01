@@ -8,75 +8,115 @@
   <script src="/simple/app.js" defer></script>
 </head>
 <body>
-  <main>
-    <header><h1>JAIne</h1><p>Chatta med dina modeller i 2c8</p></header>
-    <section class="setup">
-      <h2>1. Välj provider</h2>
-      <label for="provider">Provider</label>
-      <select id="provider" disabled><option value="">Hämtar providers …</option></select>
-      <p>Frågor och verktygsresultat skickas till den valda modellen och kan lämna datorn, exempelvis med GitHub Copilot.</p>
-      <button id="login" disabled>Logga in</button>
-      <p id="login-status" role="status"></p>
-    </section>
-    <section class="setup">
-      <h2>2. Anslut till 2c8</h2>
+  <div class="app">
+    <aside id="sidebar" class="sidebar" aria-label="Chattar och profil">
+      <div class="brand">JAIne</div>
+      <button id="new-chat" type="button" class="primary">+ Ny chatt</button>
+      <h2 class="side-title">Sparade chattar</h2>
+      <p id="saved-status" role="status"></p>
+      <div id="saved-chats"></div>
+      <p class="side-hint">Chattarna visas för valt repo på den anslutna 2c8-adressen. Slå på sparande i inställningarna.</p>
+      <footer class="profile">
+        <div class="profile-login">
+          <strong>Inloggning</strong>
+          <p id="login-status" role="status"></p>
+          <button id="login" type="button" disabled>Logga in</button>
+        </div>
+        <button id="settings-open" type="button" class="icon" aria-label="Inställningar" title="Inställningar">⚙</button>
+      </footer>
+    </aside>
+
+    <main class="main">
+      <header class="topbar">
+        <button id="sidebar-toggle" type="button" class="icon" aria-label="Visa eller dölj chattar">☰</button>
+        <div id="setup" class="setup-bar">
+          <div class="field">
+            <label for="repository">2c8-repo</label>
+            <select id="repository" disabled><option>Anslut till 2c8 först</option></select>
+          </div>
+          <div class="field">
+            <label for="provider">Provider</label>
+            <select id="provider" disabled><option value="">Hämtar providers …</option></select>
+          </div>
+          <div class="field">
+            <label for="model">Modell</label>
+            <select id="model" disabled><option value="">Välj provider för att hämta modeller</option></select>
+          </div>
+          <button id="start" type="button" class="primary" disabled>Starta chatt</button>
+        </div>
+        <p id="session-summary" class="session-summary" hidden></p>
+        <button id="open-workspace" type="button" class="quiet" disabled>Öppna projekt och källor</button>
+      </header>
+      <div class="notes">
+        <div id="setup-notes">
+          <p id="connect-hint" class="hint">Anslut till 2c8 i inställningarna (⚙) för att välja repo.</p>
+          <p class="hint">Frågor och verktygsresultat skickas till den valda modellen och kan lämna datorn, exempelvis med GitHub Copilot.</p>
+          <p id="models-status" role="status"></p>
+          <button id="retry-models" type="button" class="quiet" hidden>Försök hämta modeller igen</button>
+          <details id="model-details-container" hidden>
+            <summary>Modelldata från providern</summary>
+            <pre id="model-details"></pre>
+          </details>
+        </div>
+        <p id="session-status" role="status"></p>
+      </div>
+
+      <section class="chat" aria-label="Chatt">
+        <div id="conversation" aria-live="polite"></div>
+        <!-- Outside the live region, so a screen reader is not read every change. -->
+        <div id="chat-draft" class="message draft" hidden></div>
+        <div id="session-approval" class="message approval" role="status" hidden>
+          <span>Vanliga ändringar godkänns automatiskt i den här sessionen. Anrop som kan ta bort
+            eller ersätta något, låsa upp, ändra modellversioner, köra relationsskript eller nå andra
+            repon frågar JAIne fortfarande om.</span>
+          <button id="revoke-approval" type="button">Fråga om varje ändring igen</button>
+        </div>
+      </section>
+
+      <form id="chat-form" class="composer">
+        <div id="reasoning-container" hidden>
+          <label for="reasoning">Resonemangsnivå (lägre svarar snabbare men tänker mindre)</label>
+          <select id="reasoning"></select>
+        </div>
+        <div class="composer-row">
+          <label for="message" class="visually-hidden">Meddelande</label>
+          <textarea id="message" rows="2" placeholder="Vad vill du göra i repot?" disabled></textarea>
+          <button id="send" class="primary" disabled>Skicka</button>
+          <button id="stop" type="button" class="deny" hidden>Avbryt svaret</button>
+        </div>
+        <p id="chat-status" role="status"></p>
+        <p id="chat-progress"></p>
+      </form>
+    </main>
+  </div>
+
+  <dialog id="settings" aria-labelledby="settings-title">
+    <h2 id="settings-title">Inställningar</h2>
+    <section>
+      <h3>2c8-anslutning</h3>
+      <p class="hint">Adress och nyckel sparas krypterat på den här datorn och används nästa gång JAIne startar.</p>
       <label for="base-url">Adress till 2c8-backend</label>
       <input id="base-url" type="url" placeholder="https://.../mt-backend">
       <label for="api-key">2c8 API-nyckel</label>
       <input id="api-key" type="password" autocomplete="off">
       <label class="checkbox"><input id="writes" type="checkbox"> Tillåt ändring och radering i testmiljön (du bekräftar varje anrop)</label>
-      <button id="connect">Anslut och hämta repon</button>
+      <button id="connect" type="button" class="primary">Anslut och hämta repon</button>
       <p id="connect-status" role="status"></p>
     </section>
-    <section class="setup">
-      <h2>3. Välj repo och börja chatta</h2>
-      <label for="repository">2c8-repo</label>
-      <select id="repository" disabled><option>Hämta repon först</option></select>
-      <label for="model">Modell</label>
-      <select id="model" disabled><option value="">Välj provider för att hämta modeller</option></select>
-      <div id="model-details-container" hidden>
-        <p>Modelldata från providern</p>
-        <pre id="model-details"></pre>
-      </div>
-      <p id="models-status" role="status"></p>
-      <button id="retry-models" type="button" hidden>Försök hämta modeller igen</button>
-      <button id="start" disabled>Starta chatt</button>
-      <p id="session-status" role="status"></p>
-      <button id="open-workspace" type="button" disabled>Öppna projekt och källor i denna session</button>
-    </section>
-    <section class="setup">
-      <h2>Sparade chattar</h2>
+    <section>
+      <h3>Sparade chattar</h3>
       <label class="checkbox"><input id="save-chats" type="checkbox" disabled> Spara chattar på den här datorn</label>
-      <p>Frågor och svar sparas i klartext, med de uppgifter från 2c8 som står i dem, och högst 50
-        chattar. Listan visar chattarna för det valda repot på den anslutna 2c8-adressen.</p>
-      <p id="saved-status" role="status"></p>
-      <div id="saved-chats"></div>
+      <p class="hint">Frågor och svar sparas i klartext, med de uppgifter från 2c8 som står i dem, och högst 50 chattar.</p>
       <button id="delete-chats" type="button" class="deny">Ta bort alla sparade chattar</button>
     </section>
-    <section class="chat">
-      <h2>Chatt</h2>
-      <div id="conversation" aria-live="polite"></div>
-      <!-- Outside the live region, so a screen reader is not read every change. -->
-      <div id="chat-draft" class="message draft" hidden></div>
-      <div id="session-approval" class="message approval" role="status" hidden>
-        <span>Vanliga ändringar godkänns automatiskt i den här sessionen. Anrop som kan ta bort
-          eller ersätta något, låsa upp, ändra modellversioner, köra relationsskript eller nå andra
-          repon frågar JAIne fortfarande om.</span>
-        <button id="revoke-approval" type="button">Fråga om varje ändring igen</button>
-      </div>
-      <form id="chat-form">
-        <label for="message">Meddelande</label>
-        <textarea id="message" rows="3" placeholder="Vad vill du göra i repot?" disabled></textarea>
-        <div id="reasoning-container" hidden>
-          <label for="reasoning">Resonemangsnivå (lägre svarar snabbare men tänker mindre)</label>
-          <select id="reasoning"></select>
-        </div>
-        <button id="send" disabled>Skicka</button>
-        <button id="stop" type="button" class="deny" hidden>Avbryt svaret</button>
-      </form>
-      <p id="chat-status" role="status"></p>
-      <p id="chat-progress"></p>
+    <section>
+      <h3>Plugin</h3>
+      <p class="hint">Pluginet i Modeling Tool hittar agenten själv och använder samma inställningar. Behöver du ange dem för hand kan du kopiera dem här.</p>
+      <button id="copy-address" type="button" class="quiet">Kopiera agentens adress</button>
+      <button id="copy-token" type="button" class="quiet">Kopiera agenttoken</button>
+      <p id="copy-status" role="status"></p>
     </section>
-  </main>
+    <div class="dialog-actions"><button id="settings-close" type="button">Stäng</button></div>
+  </dialog>
 </body>
 </html>
