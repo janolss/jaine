@@ -65,6 +65,10 @@ meddelanderutan; en lägre nivå svarar oftast snabbare men tänker mindre.
 Medan ett svar tas fram visar chatten vilket steg som pågår, hur länge och vilka
 verktyg som redan körts. Med Ollama visas dessutom svarstexten medan modellen
 skriver den.
+Modellen som en chatt startas med förväljs nästa gång för samma provider, även
+efter omstart. Valet sparas av JAIne i användarens datakatalog
+(`web-model-choice.json`). Finns modellen inte längre förväljs den första i
+listan.
 Den valda modellens tillgängliga metadata från Copilot SDK visas under
 modellvalet, inklusive eventuell faktureringsinformation.
 

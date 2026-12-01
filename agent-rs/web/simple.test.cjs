@@ -117,6 +117,30 @@ test("login, select an available model and repo, and chat", async () => {
   assert.ok(calls.every(call => call.options.headers.Authorization === "Bearer agent-token"));
 });
 
+test("the model last used with a provider is chosen again and saved on start", async () => {
+  const listed = { models: [{ id: "auto", name: "Auto" }, { id: "fast", name: "Fast" }] };
+  const choice = "/simple/model-choice?provider=local";
+  for (const [saved, chosen] of [[{ model: "fast" }, "fast"], [{ model: "gone" }, "auto"],
+    [{ model: null }, "auto"], [{ error: "saknas", status: 503 }, "auto"]]) {
+    const { elements, calls, ready } = harness([], {
+      "/v1/providers": [{ providers: [{id: "local", enabled: true, requiresLogin: false}] }],
+      "/v1/providers/local/models": [listed],
+      [choice]: [saved],
+      "/v1/sessions": [{ sessionId: "session", provider: "local", model: chosen }],
+      "/simple/model-choice": [{ status: "saved" }],
+    });
+    await ready;
+    assert.equal(elements.model.value, chosen);
+    assert.equal(calls.some(call => call.url === "/simple/model-choice"), false);
+    elements.repository.value = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    elements.repository.emit("change");
+    await elements.start.emit("click");
+    const stored = calls.find(call => call.url === "/simple/model-choice");
+    assert.equal(stored.options.method, "POST");
+    assert.deepEqual(JSON.parse(stored.options.body), { provider: "local", model: chosen });
+  }
+});
+
 test("a provider without login uses the same model and session APIs", async () => {
   const { elements, calls, ready } = harness([], {
     "/v1/providers": [{ providers: [{id: "future-provider", enabled: true, requiresLogin: false}] }],

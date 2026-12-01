@@ -140,6 +140,17 @@ $("reasoning").addEventListener("change", () => {
   warmUp();
 });
 
+// The model last used with a provider, kept by the agent. Nothing depends on it.
+function savedModel(provider) {
+  return request(`/simple/model-choice?provider=${encodeURIComponent(provider)}`)
+    .then(choice => choice.model, () => undefined);
+}
+
+function saveModel(provider, model) {
+  request("/simple/model-choice", { method: "POST",
+    body: JSON.stringify({ provider, model }) }).catch(() => {});
+}
+
 async function loadModels() {
   const select = $("model");
   models = [];
@@ -152,7 +163,8 @@ async function loadModels() {
   const generation = providerGeneration;
   updateStart();
   try {
-    const data = await request(`/v1/providers/${encodeURIComponent(provider)}/models`);
+    const [data, saved] = await Promise.all([
+      request(`/v1/providers/${encodeURIComponent(provider)}/models`), savedModel(provider)]);
     if (generation !== providerGeneration) return;
     if (!Array.isArray(data.models) || !data.models.length) {
       throw new Error("Inga tillgängliga modeller hittades.");
@@ -160,7 +172,7 @@ async function loadModels() {
     models = data.models;
     select.replaceChildren();
     for (const model of data.models) select.add(new Option(model.name, model.id));
-    select.value = data.models[0].id;
+    select.value = data.models.some(model => model.id === saved) ? saved : data.models[0].id;
     select.disabled = false;
     showModelDetails();
     $("models-status").textContent = `${data.models.length} modeller tillgängliga.`;
@@ -505,6 +517,7 @@ $("start").addEventListener("click", async () => {
     repository = selectedRepository;
     session = result.sessionId;
     sessionProvider = result.provider;
+    saveModel(selectedProvider, selectedModel);
     showReasoning(models.find(item => item.id === selectedModel));
     warmUp();
     $("session-status").textContent = `Chatt för ${$("repository").selectedOptions[0].textContent} är klar.`;
