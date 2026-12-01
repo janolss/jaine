@@ -26,6 +26,8 @@ let handingOver = false;
 let chatListGeneration = 0;
 // Only one saved chat is opened at a time, or the later one would take over its file.
 let openingChat = false;
+// The saved chat of the active session, if it has one.
+let activeChat = null;
 
 async function request(path, options = {}) {
   const headers = { Authorization: `Bearer ${token}`, ...options.headers };
@@ -78,6 +80,7 @@ function resetSession() {
   // A chat that is left asks again.
   if (sessionApproval && session) revokeApproval(session).catch(() => {});
   showSessionApproval(false);
+  activeChat = null;
   showReasoning(undefined);
   $("stop").hidden = true;
   chatPending = false;
@@ -497,23 +500,33 @@ async function resumeConnection() {
 
 $("repository").addEventListener("change", () => { resetSession(); updateStart(); refreshChats(); });
 
-// A destructive button acts on the second click.
+// A destructive button acts on a second click that follows soon.
 function confirmed(button, question, action) {
   const label = button.textContent;
+  let asked = 0;
+  const disarm = () => { asked = 0; button.textContent = label; };
+  button.addEventListener("blur", disarm);
   button.addEventListener("click", async () => {
-    if (button.textContent !== question) {
+    if (button.textContent !== question || Date.now() - asked > 10000) {
+      asked = Date.now();
       button.textContent = question;
       return;
     }
-    button.textContent = label;
+    disarm();
     await action();
   });
 }
 
-async function deleteChat(path) {
+// Without an ID every saved chat is removed.
+async function deleteChat(id) {
   try {
-    await request(path, { method: "DELETE" });
-    $("saved-status").textContent = "";
+    await request(id ? `/simple/chats/${encodeURIComponent(id)}` : "/simple/chats",
+      { method: "DELETE" });
+    const active = activeChat && (!id || id === activeChat);
+    if (active) activeChat = null;
+    $("saved-status").textContent = active
+      ? "Den pågående chatten sparas inte längre. Kryssa ur och i rutan för att spara den igen."
+      : "";
   } catch (error) {
     $("saved-status").textContent = error.message;
   }
@@ -536,8 +549,7 @@ function savedChatCard(chat) {
   remove.type = "button";
   remove.className = "deny";
   remove.textContent = "Ta bort";
-  confirmed(remove, "Bekräfta borttagning",
-    () => deleteChat(`/simple/chats/${encodeURIComponent(chat.id)}`));
+  confirmed(remove, "Bekräfta borttagning", () => deleteChat(chat.id));
   card.append(title, details, open, remove);
   return card;
 }
@@ -560,11 +572,13 @@ async function refreshChats() {
 // Asks the agent to save the session. The chat goes on if it cannot.
 async function saveChat(sessionId) {
   try {
-    await request("/simple/chats/track",
+    const result = await request("/simple/chats/track",
       { method: "POST", body: JSON.stringify({ sessionId }) });
     $("saved-status").textContent = "";
+    return result.chatId;
   } catch (error) {
     $("saved-status").textContent = `Chatten sparas inte: ${error.message}`;
+    return null;
   }
 }
 
@@ -576,7 +590,11 @@ $("save-chats").addEventListener("change", async () => {
       { method: "POST", body: JSON.stringify({ saving }) });
     $("saved-status").textContent = saving
       ? "" : "Inget nytt sparas. Sparade chattar ligger kvar tills du tar bort dem.";
-    if (saving && session) await saveChat(session);
+    if (saving && session) {
+      const sessionId = session;
+      const chatId = await saveChat(sessionId);
+      if (session === sessionId) activeChat = chatId;
+    }
   } catch (error) {
     $("saved-status").textContent = error.message;
   }
@@ -584,7 +602,7 @@ $("save-chats").addEventListener("change", async () => {
 });
 
 confirmed($("delete-chats"), "Bekräfta: ta bort alla sparade chattar",
-  () => deleteChat("/simple/chats"));
+  () => deleteChat());
 
 // Makes the new session the active chat.
 function enterSession(sessionId, repositoryId, provider, model, status) {
@@ -631,6 +649,7 @@ async function openChat(chat) {
     enterSession(result.sessionId, selectedRepository, result.provider, result.model,
       "Sparad chatt öppnad. JAIne ser de 16 senaste meddelandena." +
       (result.saving ? "" : " Fortsättningen sparas inte."));
+    activeChat = result.chatId;
     for (const turn of result.turns) {
       showMessage(turn.role === "User" ? "Du" : "JAIne", turn.content);
     }
@@ -662,13 +681,14 @@ $("start").addEventListener("click", async () => {
       throw new Error("Ogiltigt sessionssvar från agenten.");
     }
     // Saved before the first question can be sent.
-    if ($("save-chats").checked) await saveChat(result.sessionId);
+    const chatId = $("save-chats").checked ? await saveChat(result.sessionId) : null;
     if (generation !== providerGeneration || previousSessionGeneration !== sessionGeneration
         || selectedRepository !== $("repository").value) {
       throw new Error("Repo eller provider ändrades; starta sessionen igen.");
     }
     enterSession(result.sessionId, selectedRepository, result.provider, selectedModel,
       `Chatt för ${$("repository").selectedOptions[0].textContent} är klar.`);
+    activeChat = chatId;
   } catch (error) {
     $("session-status").textContent = error.message;
   } finally { updateStart(); }

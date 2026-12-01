@@ -10,7 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::session_disk::{private_exists, read_private, replace_private};
-use crate::sessions::{ChatTurn, TurnRole};
+use crate::sessions::{ChatTurn, TurnRole, trim_content};
 
 const MAX_CHATS: usize = 50;
 const MAX_TURNS: usize = 256;
@@ -56,12 +56,13 @@ impl SavedChat {
         }
     }
 
-    /// Whether a text holding a key is replaced before it is added.
+    /// A text holding a key is replaced. It is checked before it is cut, since a
+    /// cut could leave part of a key.
     fn add(&mut self, turn: &ChatTurn, holds_secret: &HoldsSecret) {
         let content = if holds_secret(&turn.content) {
             WITHHELD.to_owned()
         } else {
-            turn.content.clone()
+            trim_content(&turn.content)
         };
         if self.title.is_empty() && turn.role == TurnRole::User {
             self.title = title_of(&content);
@@ -85,8 +86,9 @@ struct Tracked {
     holds_secret: HoldsSecret,
 }
 
-/// The sessions whose turns are being saved. Its lock also covers every change
-/// of the files, so a deleted chat cannot be written back by a running answer.
+/// The sessions that have a saved chat. Its lock also covers every change of the
+/// files, so a deleted chat cannot be written back by a running answer. Whoever
+/// holds it may take the lock of the sessions, never the other way around.
 static TRACKED: LazyLock<Mutex<HashMap<String, Tracked>>> = LazyLock::new(Default::default);
 
 fn tracked() -> MutexGuard<'static, HashMap<String, Tracked>> {
@@ -116,17 +118,33 @@ fn chat_id(id: &str) -> bool {
     uuid::Uuid::parse_str(id).is_ok_and(|parsed| parsed.to_string() == id)
 }
 
-/// Adds a turn to the saved chat of the session, if it has one.
-pub(crate) fn record(session: &str, turn: &ChatTurn) {
-    let mut tracked = tracked();
-    let Some(entry) = tracked.get_mut(session) else {
-        return;
-    };
-    let new = entry.chat.turns.is_empty();
-    entry.chat.add(turn, &entry.holds_secret);
-    if write(&entry.path, &entry.chat) && new {
-        prune(entry.path.parent());
+/// Held while a session gets a turn, so that starting to save a session cannot
+/// miss the turn or add it twice.
+pub(crate) struct Recorder(MutexGuard<'static, HashMap<String, Tracked>>);
+
+pub(crate) fn recorder() -> Recorder {
+    Recorder(tracked())
+}
+
+impl Recorder {
+    /// Adds the turn to the saved chat of the session, if saving is on for it.
+    pub(crate) fn record(mut self, session: &str, turn: &ChatTurn) {
+        let Some(entry) = self.0.get_mut(session) else {
+            return;
+        };
+        if !entry.path.parent().is_some_and(saving_in) {
+            return;
+        }
+        let new = entry.chat.turns.is_empty();
+        entry.chat.add(turn, &entry.holds_secret);
+        if write(&entry.path, &entry.chat) && new {
+            prune(entry.path.parent());
+        }
     }
+}
+
+fn saving_in(dir: &Path) -> bool {
+    private_exists(&dir.join(ENABLED_FILE))
 }
 
 /// A failure only costs the saved copy, so the chat goes on.
@@ -174,8 +192,29 @@ fn prune(dir: Option<&Path>) {
         .collect();
     chats.sort_by_key(|(updated, _)| std::cmp::Reverse(*updated));
     for (_, path) in chats.into_iter().skip(MAX_CHATS) {
-        let _ = std::fs::remove_file(path);
+        let _ = remove(&path);
     }
+}
+
+/// Removes a chat and what interrupted writes of it left behind. Whether the
+/// chat was there.
+fn remove(path: &Path) -> Result<bool, String> {
+    let removed = match std::fs::remove_file(path) {
+        Ok(()) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => return Err(error.to_string()),
+    };
+    let (Some(dir), Some(id)) = (path.parent(), path.file_stem().and_then(|id| id.to_str())) else {
+        return Ok(removed);
+    };
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let left = entry.path();
+        let name = left.file_name().and_then(|name| name.to_str());
+        if name.is_some_and(|name| name.starts_with(id) && name.ends_with(".new")) {
+            std::fs::remove_file(left).map_err(|error| error.to_string())?;
+        }
+    }
+    Ok(removed)
 }
 
 #[derive(Clone)]
@@ -195,18 +234,18 @@ impl Store {
     }
 
     pub(crate) fn enabled(&self) -> bool {
-        private_exists(&self.dir.join(ENABLED_FILE))
+        saving_in(&self.dir)
     }
 
-    /// Turning saving off also stops it for chats in progress. Saved chats stay.
+    /// Turned off, chats in progress get no more turns. They keep their saved
+    /// chat, so turning saving on again continues it. Saved chats stay.
     pub(crate) fn set_enabled(&self, enabled: bool) -> Result<(), String> {
-        let mut tracked = tracked();
+        let _tracked = tracked();
         let marker = self.dir.join(ENABLED_FILE);
         if enabled {
             crate::session_disk::private_dir(&self.dir)?;
             return replace_private(&marker, b"");
         }
-        tracked.retain(|_, entry| entry.path.parent() != Some(&self.dir));
         match std::fs::remove_file(marker) {
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.to_string()),
             _ => Ok(()),
@@ -230,30 +269,29 @@ impl Store {
         read(&self.path(id)?)
     }
 
-    /// Saves the session's turns from now on, starting with the ones in `chat`
-    /// and `earlier`. The chat is written once it has a turn. Another session
-    /// saving to the same chat stops doing so.
+    /// Saves the session's turns from now on, starting with `chat` and the turns
+    /// `earlier` returns. The chat is written once it has a turn. A session that
+    /// already has a saved chat keeps it. Returns the chat's ID.
     pub(crate) fn track(
         &self,
         session: &str,
         mut chat: SavedChat,
-        earlier: &[ChatTurn],
+        earlier: impl FnOnce() -> Vec<ChatTurn>,
         holds_secret: HoldsSecret,
-    ) -> Result<(), String> {
+    ) -> Result<String, String> {
         let mut tracked = tracked();
         if !self.enabled() {
             return Err("saving is turned off".into());
         }
-        if tracked
+        if let Some(entry) = tracked
             .get(session)
-            .is_some_and(|entry| entry.path.parent() == Some(&self.dir))
+            .filter(|entry| entry.path.parent() == Some(&self.dir))
         {
-            return Ok(());
+            return Ok(entry.chat.id.clone());
         }
         let path = self.path(&chat.id).ok_or("invalid chat ID")?;
-        tracked.retain(|_, entry| entry.path != path);
-        for turn in earlier {
-            chat.add(turn, &holds_secret);
+        for turn in earlier() {
+            chat.add(&turn, &holds_secret);
         }
         if !chat.turns.is_empty() {
             if !write(&path, &chat) {
@@ -261,6 +299,7 @@ impl Store {
             }
             prune(Some(&self.dir));
         }
+        let id = chat.id.clone();
         tracked.insert(
             session.to_owned(),
             Tracked {
@@ -269,7 +308,33 @@ impl Store {
                 holds_secret,
             },
         );
-        Ok(())
+        Ok(id)
+    }
+
+    /// Continues a saved chat in a new session, as it is on disk now. Another
+    /// session of the same chat stops saving to it. `None` if it is gone.
+    pub(crate) fn resume(
+        &self,
+        session: &str,
+        id: &str,
+        model: &str,
+        holds_secret: HoldsSecret,
+    ) -> Option<SavedChat> {
+        let mut tracked = tracked();
+        let path = self.path(id)?;
+        let mut chat = read(&path)?;
+        // Written with the next turn.
+        chat.model = model.to_owned();
+        tracked.retain(|_, entry| entry.path != path);
+        tracked.insert(
+            session.to_owned(),
+            Tracked {
+                path,
+                chat: chat.clone(),
+                holds_secret,
+            },
+        );
+        Some(chat)
     }
 
     /// Whether a chat was removed.
@@ -279,19 +344,17 @@ impl Store {
             return Ok(false);
         };
         tracked.retain(|_, entry| entry.path != path);
-        match std::fs::remove_file(path) {
-            Ok(()) => Ok(true),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-            Err(error) => Err(error.to_string()),
-        }
+        remove(&path)
     }
 
     /// Removes every saved chat, whatever repository or address it belongs to.
     pub(crate) fn delete_all(&self) -> Result<(), String> {
         let mut tracked = tracked();
         tracked.retain(|_, entry| entry.path.parent() != Some(&self.dir));
-        let Ok(entries) = std::fs::read_dir(&self.dir) else {
-            return Ok(());
+        let entries = match std::fs::read_dir(&self.dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.to_string()),
         };
         for entry in entries {
             let path = entry.map_err(|error| error.to_string())?.path();
@@ -337,6 +400,10 @@ mod tests {
         }
     }
 
+    fn record(session: &str, turn: &ChatTurn) {
+        recorder().record(session, turn);
+    }
+
     fn nothing_secret() -> HoldsSecret {
         Box::new(|_| false)
     }
@@ -349,7 +416,12 @@ mod tests {
         assert!(!store.enabled());
         assert!(
             store
-                .track(&session, chat("r", "b"), &[user("hej")], nothing_secret())
+                .track(
+                    &session,
+                    chat("r", "b"),
+                    || vec![user("hej")],
+                    nothing_secret()
+                )
                 .is_err()
         );
         record(&session, &user("hej"));
@@ -359,7 +431,9 @@ mod tests {
         assert!(store.enabled());
         let saved = chat("r", "b");
         let id = saved.id.clone();
-        store.track(&session, saved, &[], nothing_secret()).unwrap();
+        store
+            .track(&session, saved, Vec::new, nothing_secret())
+            .unwrap();
         // A session without a question leaves no chat.
         assert!(store.list("r", "b").is_empty());
         record(&session, &user("\n  Visa roller  \nmer"));
@@ -373,9 +447,24 @@ mod tests {
         );
 
         store.set_enabled(false).unwrap();
-        record(&session, &user("efter"));
+        record(&session, &user("under tiden"));
         assert_eq!(store.read(&id).unwrap().turns.len(), 1);
         store.set_enabled(false).unwrap();
+
+        // Turned on again, the session continues its chat instead of copying it.
+        store.set_enabled(true).unwrap();
+        let again = store
+            .track(
+                &session,
+                chat("r", "b"),
+                || panic!("the session already has a chat"),
+                nothing_secret(),
+            )
+            .unwrap();
+        assert_eq!(again, id);
+        record(&session, &user("efter"));
+        assert_eq!(store.read(&id).unwrap().turns.len(), 2);
+        assert_eq!(store.list("r", "b").len(), 1);
         std::fs::remove_dir_all(data).unwrap();
     }
 
@@ -391,12 +480,15 @@ mod tests {
             .track(
                 &session,
                 first,
-                &[user("nyckeln är HEMLIG"), user(&"å".repeat(200))],
+                || vec![user("nyckeln är HEMLIG"), user(&"å".repeat(200))],
                 Box::new(|text| text.contains("HEMLIG")),
             )
             .unwrap();
         record(&session, &user("HEMLIG igen"));
+        // A key that a cut would split is found before the cut.
+        record(&session, &user(&format!("{}HEMLIG", "a".repeat(5_997))));
         let saved = store.read(&id).unwrap();
+        assert_eq!(saved.turns[3].content, WITHHELD);
         assert_eq!(saved.turns[0].content, WITHHELD);
         assert_eq!(saved.turns[2].content, WITHHELD);
         assert_eq!(saved.title, WITHHELD);
@@ -411,7 +503,7 @@ mod tests {
                 .track(
                     &uuid::Uuid::new_v4().to_string(),
                     chat(repository, backend),
-                    &[user("x")],
+                    || vec![user("x")],
                     nothing_secret(),
                 )
                 .unwrap();
@@ -420,16 +512,28 @@ mod tests {
 
         // A newer session takes over the chat; the older one stops writing to it.
         let newer = uuid::Uuid::new_v4().to_string();
-        store
-            .track(&newer, store.read(&id).unwrap(), &[], nothing_secret())
+        let resumed = store
+            .resume(&newer, &id, "another-model", nothing_secret())
             .unwrap();
+        assert_eq!(resumed.turns.len(), 4);
         record(&session, &user("gammal"));
         record(&newer, &user("ny"));
-        let turns = store.read(&id).unwrap().turns;
-        assert_eq!(turns.len(), 4);
-        assert_eq!(turns[3].content, "ny");
+        let saved = store.read(&id).unwrap();
+        assert_eq!(saved.model, "another-model");
+        assert_eq!(saved.turns.len(), 5);
+        assert_eq!(saved.turns[4].content, "ny");
 
+        let left = data
+            .join("web-chats")
+            .join(format!("{id}.{}.new", uuid::Uuid::new_v4()));
+        std::fs::write(&left, "interrupted").unwrap();
         assert!(store.delete(&id).unwrap());
+        assert!(!left.exists());
+        assert!(
+            store
+                .resume(&newer, &id, "model", nothing_secret())
+                .is_none()
+        );
         assert!(!store.delete(&id).unwrap());
         assert!(!store.delete("../enabled").unwrap());
         record(&newer, &user("kommer inte tillbaka"));
@@ -450,7 +554,7 @@ mod tests {
         let id = long.id.clone();
         let turns: Vec<_> = (0..MAX_TURNS + 2).map(|n| user(&n.to_string())).collect();
         store
-            .track(&session, long, &turns, nothing_secret())
+            .track(&session, long, || turns, nothing_secret())
             .unwrap();
         let saved = store.read(&id).unwrap();
         assert_eq!(saved.turns.len(), MAX_TURNS);
@@ -467,7 +571,7 @@ mod tests {
                 .track(
                     &uuid::Uuid::new_v4().to_string(),
                     chat("r", "b"),
-                    &[user("x")],
+                    || vec![user("x")],
                     nothing_secret(),
                 )
                 .unwrap();

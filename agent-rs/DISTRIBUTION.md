@@ -69,12 +69,16 @@ Modellen som en chatt startas med förväljs nästa gång för samma provider, �
 efter omstart. Valet sparas av JAIne i användarens datakatalog
 (`web-model-choice.json`). Finns modellen inte längre förväljs den första i
 listan.
+Den valda modellens tillgängliga metadata från Copilot SDK visas under
+modellvalet, inklusive eventuell faktureringsinformation.
+
 Kryssa i **Spara chattar på den här datorn** för att behålla chattar efter omstart.
 Sparandet är avstängt från start. Frågor och svar sparas i klartext, en fil per chatt
 i `web-chats` i användarens datakatalog. Verktygsresultat sparas inte, men uppgifter
 från 2c8 som står i frågor och svar gör det. En chatt sparas från att den startas,
 eller från att du kryssar i rutan under pågående chatt; då sparas högst de 16
-senaste meddelandena bakåt. Högst 50 chattar med 256 meddelanden var behålls, de
+senaste meddelandena bakåt. Det som sägs medan rutan är urkryssad läggs
+inte till i en redan sparad chatt. Högst 50 chattar med 256 meddelanden var behålls, de
 äldsta tas bort först. Kända nycklar byts ut mot en markering.
 
 **Öppna** fortsätter en sparad chatt i en ny session. Listan visar chattar för det
@@ -83,8 +87,6 @@ fördes med, i den modell som är vald. Modellen får de 16 senaste meddelandena
 Godkännanden av ändringar följer inte med. JAIne kan inte avgöra om innehållet bakom
 adressen har bytts. **Ta bort** raderar filen. Urkryssad ruta stoppar sparandet men
 behåller det som redan sparats.
-Den valda modellens tillgängliga metadata från Copilot SDK visas under
-modellvalet, inklusive eventuell faktureringsinformation.
 
 För Ollama används `http://127.0.0.1:11434`. `web`-läget läser ingen `.env`, men
 miljövariablerna `OLLAMA_BASE_URL`, `OLLAMA_MODEL` och operatörens

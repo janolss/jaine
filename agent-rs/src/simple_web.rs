@@ -399,7 +399,15 @@ async fn save_model_choice(
 /// The saved chats and the 2c8 address they must belong to.
 fn chats_for(state: &SimpleState) -> Option<(&saved_chats::Store, String)> {
     let backend = state.config.modelm8_process.as_ref()?.web_backend()?;
-    Some((state.chats.as_ref()?, backend))
+    Some((state.chats.as_ref()?, same_address(&backend)))
+}
+
+/// The address is typed at every start, so ways of writing it that mean the same
+/// are made alike.
+fn same_address(address: &str) -> String {
+    reqwest::Url::parse(address)
+        .map(|url| url.as_str().trim_end_matches('/').to_owned())
+        .unwrap_or_else(|_| address.to_owned())
 }
 
 /// Keeps the keys the agent knows out of the saved files.
@@ -496,11 +504,8 @@ async fn track_chat(
     let Some((store, backend)) = chats_for(&state) else {
         return unavailable("Anslut till 2c8 först");
     };
-    let session = (
-        sessions::read_session_binding(&request.session_id),
-        sessions::read_session_turns(&request.session_id),
-    );
-    let (Ok(Some((repository, selection))), Ok(Some(turns))) = session else {
+    let Ok(Some((repository, selection))) = sessions::read_session_binding(&request.session_id)
+    else {
         return reply(
             StatusCode::NOT_FOUND,
             json!({"error":"Sessionen finns inte"}),
@@ -508,13 +513,19 @@ async fn track_chat(
     };
     let chat =
         saved_chats::SavedChat::new(repository, backend, selection.provider, selection.model);
+    let earlier = || {
+        sessions::read_session_turns(&request.session_id)
+            .ok()
+            .flatten()
+            .unwrap_or_default()
+    };
     match store.track(
         &request.session_id,
         chat,
-        &turns,
+        earlier,
         withhold_secrets(&state.config),
     ) {
-        Ok(()) => reply(StatusCode::OK, json!({"status":"saving"})),
+        Ok(chat) => reply(StatusCode::OK, json!({"chatId":chat})),
         Err(_) => unavailable("Chatten kunde inte sparas"),
     }
 }
@@ -539,7 +550,7 @@ async fn open_chat(
     let Some((store, backend)) = chats_for(&state) else {
         return unavailable("Anslut till 2c8 först");
     };
-    let Some(mut saved) = store.read(&id).filter(|chat| chat.backend == backend) else {
+    let Some(saved) = store.read(&id).filter(|chat| chat.backend == backend) else {
         return reply(StatusCode::NOT_FOUND, json!({"error":"Chatten finns inte"}));
     };
     let Some(provider) = provider::registered_provider(&saved.provider) else {
@@ -578,25 +589,26 @@ async fn open_chat(
         }
         Err(_) => return unavailable("Chatten kunde inte öppnas; kontrollera inloggningen"),
     };
+    // Read again, since an answer may have been saved, or the chat removed,
+    // while the session was opened.
+    let Some(saved) = store.resume(
+        &session,
+        &saved.id,
+        &selection.model,
+        withhold_secrets(&state.config),
+    ) else {
+        let _ = sessions::clear_session(&session);
+        return reply(StatusCode::NOT_FOUND, json!({"error":"Chatten finns inte"}));
+    };
     // The model sees as much of the chat as it would have within one session.
-    let earlier = saved.turns.len().saturating_sub(sessions::CONTEXT_TURNS);
-    for turn in &saved.turns[earlier..] {
-        if sessions::append_session_turn(&session, turn.role.clone(), &turn.content).is_err() {
-            return unavailable("Chatten kunde inte öppnas");
-        }
+    if sessions::seed_session_turns(&session, &saved.turns).is_err() {
+        return unavailable("Chatten kunde inte öppnas");
     }
-    saved.model = selection.model.clone();
-    let turns = saved.turns.clone();
-    let repository = saved.repository_id.clone();
-    // With saving turned off the chat is continued without being changed.
-    let saving = store.enabled()
-        && store
-            .track(&session, saved, &[], withhold_secrets(&state.config))
-            .is_ok();
     reply(
         StatusCode::CREATED,
         json!({"sessionId":session,"provider":selection.provider,"model":selection.model,
-            "repositoryId":repository,"saving":saving,"turns":turns}),
+            "repositoryId":saved.repository_id,"chatId":saved.id,"saving":store.enabled(),
+            "turns":saved.turns}),
     )
 }
 
@@ -1024,6 +1036,10 @@ mod tests {
         sessions::append_session_turn(&continued, sessions::TurnRole::User, "Mer").unwrap();
         assert_eq!(list().await["chats"][0]["turns"], 3);
 
+        // The address written another way is the same address.
+        manager.connect_web_backend_for_test("HTTPS://First.invalid:443/api/");
+        assert_eq!(list().await["chats"][0]["id"], id);
+
         // Turned off, a chat can be continued but is left as it was.
         body(saving(headers.clone(), false).await, StatusCode::OK).await;
         let opened = body(open(id.clone(), "local-model").await, StatusCode::CREATED).await;
@@ -1031,6 +1047,14 @@ mod tests {
         let unsaved = opened["sessionId"].as_str().unwrap().to_owned();
         sessions::append_session_turn(&unsaved, sessions::TurnRole::User, "Osparat").unwrap();
         assert_eq!(list().await["chats"][0]["turns"], 3);
+        // Turned on again, it continues the same chat.
+        body(saving(headers.clone(), true).await, StatusCode::OK).await;
+        let tracked = body(track(headers.clone(), &unsaved).await, StatusCode::OK).await;
+        assert_eq!(tracked["chatId"], id);
+        sessions::append_session_turn(&unsaved, sessions::TurnRole::User, "Sparat").unwrap();
+        let listed = list().await;
+        assert_eq!(listed["chats"].as_array().unwrap().len(), 1);
+        assert_eq!(listed["chats"][0]["turns"], 4);
 
         for response in [
             saving(HeaderMap::new(), true).await,

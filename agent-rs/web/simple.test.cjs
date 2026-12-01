@@ -165,7 +165,7 @@ test("chats are saved only once the user turns it on, before the first question"
     [listing]: [{ saving: false, chats: [] }, { saving: true, chats: [] },
       { saving: true, chats: [savedChat] }],
     "/simple/chats/saving": [{ saving: true }],
-    "/simple/chats/track": [{ status: "saving" }],
+    "/simple/chats/track": [{ chatId: "chat" }],
     "/v1/sessions": [{ sessionId: "session", provider: "local", model: "m" }],
   });
   await ready;
@@ -231,6 +231,25 @@ test("a saved chat of another provider is not sent to the chosen one", async () 
   assert.equal(calls.some(call => call.url.endsWith("/open")), false);
 });
 
+test("removing the chat in progress says that it is no longer saved", async () => {
+  const listed = { saving: true, chats: [savedChat] };
+  const { elements, ready } = harness([], { ...localProvider(),
+    "/simple/chats?repositoryId=": [{ saving: true, chats: [] }],
+    [listing]: [listed, listed, { saving: true, chats: [] }],
+    "/simple/chats/track": [{ chatId: "chat" }],
+    "/simple/chats/chat": [{ status: "deleted" }],
+    "/v1/sessions": [{ sessionId: "session", provider: "local", model: "m" }],
+  });
+  await ready;
+  await choose(elements);
+  await elements.start.emit("click");
+  await settled();
+  const remove = elements["saved-chats"].children[0].children[3];
+  await remove.emit("click");
+  await remove.emit("click");
+  assert.match(elements["saved-status"].textContent, /sparas inte längre/);
+});
+
 test("saved chats are removed only after a confirming click", async () => {
   const empty = { saving: false, chats: [] };
   const { elements, calls, ready } = harness([], { ...localProvider(),
@@ -250,6 +269,9 @@ test("saved chats are removed only after a confirming click", async () => {
   await remove.emit("click");
   assert.deepEqual(deleted(), ["/simple/chats/chat"]);
   assert.equal(elements["saved-chats"].children.length, 0);
+  await elements["delete-chats"].emit("click");
+  // Leaving the button takes the question back.
+  elements["delete-chats"].emit("blur");
   await elements["delete-chats"].emit("click");
   assert.deepEqual(deleted(), ["/simple/chats/chat"]);
   await elements["delete-chats"].emit("click");
