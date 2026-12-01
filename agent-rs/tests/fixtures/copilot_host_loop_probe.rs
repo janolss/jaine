@@ -538,7 +538,7 @@ async fn grounded_copilot_uses_normal_tool_policy_and_fails_closed() {
     assert!(
         receipt
             .to_string()
-            .contains("Välj en plan, kör inga verktyg")
+            .contains("Choose a plan, run no tools")
     );
     sessions::clear_session(id).unwrap();
     server.abort();

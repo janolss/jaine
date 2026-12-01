@@ -1,94 +1,79 @@
-# Copilot SDK: offline verifieringsgrind
+# Copilot SDK: offline verification gate
 
-Detta är ett separat experiment, inte en provider och inte ett Agent API. Det
-lägger inte till SDK:n i agentens beroenden. Den testade Rust-SDK-versionen är
-den publicerade `2.0.4`; testresultatet gäller inte automatiskt andra versioner.
-`default-features = false` innebär att SDK-bygget varken hämtar
-eller startar en runtime. Inga 2c8-data, riktiga autentiseringsuppgifter eller
-externa modellförfrågningar behövs.
+A separate experiment from before the Copilot integration. It is not a provider
+or an agent API, and is not part of the agent build. The tested Rust SDK version
+is the published `2.0.4`; results do not automatically apply to other versions.
+`default-features = false` means the SDK build neither downloads nor starts a
+runtime. No 2c8 data, real credentials or external model requests are needed.
 
-## Resultat och begränsningar
+The agent's later Copilot integration is described in
+[chat behaviour](../../docs/chat.md#how-copilot-is-used).
 
-- `transport` använder enbart minnesströmmar och en fabricerad runtime. Det
-  verifierar bland annat `Empty` med tom verktygslista, ett syntetiskt textsvar,
-  och att en deklaration utan handler inte automatiskt ger verktygsresultat.
-  Den fabricerade runtimen fortsätter avsiktligt trots terminalflaggan; det
-  visar vad testdubblen gör, inte vad en riktig runtime skulle göra.
-- `runtime` är ett separat, ignorerat macOS ARM64-test med den verifierade
-  Copilot CLI `1.0.117` och en lokal syntetisk OpenAI-kompatibel BYOK-server.
-  Runtimen startas med tom miljö, isolerad hemkatalog och `sandbox-exec`: all
-  nätverkstrafik nekas utom utgående localhost till testserverns specifika port;
-  läsning under `/Users` utanför experimentkatalogen och skrivningar utanför
-  den nekas (metadata för katalogens föräldrar tillåts).
-  Testet kontrollerar att modellförfrågan saknar verktyg och ger ett syntetiskt
-  textsvar. Den använder inte Copilot-autentisering eller Copilot-modeller.
-  Ett lyckat test bevisar inte hur runtimen hanterar otillåtna eller illvilliga
-  verktygsförslag, verklig autentisering, modellåtkomst eller produktionens
-  isolering. Testet körs inte i vanlig CI.
+## Results and limitations
 
-Agentens senare avskilda chat-only-läge beskrivs i [agentens README](../../README.md).
-Det använder separata sessioner och processer och är inte kopplat till JAIne:s
-2c8-verktygsloop. SDK:ns timeout på `send_and_wait` avbryter inte i sig arbetet;
-agenten måste själv stoppa processen och rensa lokal runtime-lagring. En tom
-verktygslista och ett lyckat syntetiskt svar ensamma bevisar inte säkerhet,
-verklig Copilot-inloggning eller modellåtkomst.
+- `transport` uses only in-memory streams and a fabricated runtime. Among other
+  things it verifies `Empty` mode with an empty tool list, a synthetic text answer,
+  and that a declaration without a handler does not automatically produce tool
+  results. The fabricated runtime deliberately continues despite the terminal
+  flag; that shows what the test double does, not what a real runtime would do.
+- `runtime` is a separate, ignored macOS ARM64 test with the verified Copilot CLI
+  `1.0.117` and a local synthetic OpenAI-compatible BYOK server. The runtime is
+  started with an empty environment, an isolated home directory and
+  `sandbox-exec`: all network traffic is denied except outgoing localhost to the
+  test server's port; reads under `/Users` outside the experiment directory and
+  writes outside it are denied. The test checks that the model request has no
+  tools and yields a synthetic text answer. It uses no Copilot authentication or
+  Copilot models and is not run in regular CI.
 
-SDK:ns [manuella verktygsexempel](https://github.com/microsoft/copilot-sdk/blob/b37e9a311f9fb6a7c31a568af13369ea059aa3e9/rust/examples/manual_tool_resume.rs)
-låter värden svara på ett väntande verktygsanrop, men runtimen fortsätter
-agentarbetet. [Terminalverktyg](https://github.com/microsoft/copilot-sdk/blob/b37e9a311f9fb6a7c31a568af13369ea059aa3e9/rust/src/types.rs)
-stoppar efter ett lyckat anrop; misslyckanden kan fortsätta loopen.
-`maxToolTurns` begränsar modellrundor, men är inte ett bevis för att SDK:n
-överlämnar kontrollen före verktygsfasen. Detta blockerar fortfarande
-Copilot i JAIne:s befintliga verktygsloop, separat från möjligheten att senare
-införa ett uttryckligt chat-only-läge.
+The SDK's timeout on `send_and_wait` does not stop the work by itself; the host
+has to stop the process and clean up local runtime storage. An empty tool list and
+a successful synthetic answer alone prove neither security, real Copilot login
+nor model access.
 
-## Manuell verktygsresume: experimentutkast
+The SDK's
+[manual tool example](https://github.com/microsoft/copilot-sdk/blob/b37e9a311f9fb6a7c31a568af13369ea059aa3e9/rust/examples/manual_tool_resume.rs)
+lets the host answer a pending tool call, but the runtime continues the agent
+work. [Terminal tools](https://github.com/microsoft/copilot-sdk/blob/b37e9a311f9fb6a7c31a568af13369ea059aa3e9/rust/src/types.rs)
+stop after a successful call; failures can continue the loop. `maxToolTurns`
+limits model rounds but does not prove that the SDK hands control back before the
+tool phase. This is why Copilot was kept out of JAIne's tool loop at the time.
 
-`tests/manual_tools.rs` är en separat, ignorerad fixture. Den ändrar inte
-produktionschatten. Den använder CLI 1.0.117,
-SDK 2.0.4 och en syntetisk lokal OpenAI-kompatibel modell, utan autentisering,
-verkliga promptar eller modelM8-data.
+## Manual tool resume: draft experiment
 
-Tre separata sessioner försöker:
+`tests/manual_tools.rs` is a separate, ignored fixture. It does not change the
+production chat. It uses CLI 1.0.117, SDK 2.0.4 and a synthetic local
+OpenAI-compatible model, without authentication, real prompts or modelM8 data.
 
-1. Begära ett deklarerat verktyg utan SDK-handler, kontrollera att anropet
-   förblir väntande och sedan lämna ett syntetiskt resultat manuellt.
-2. Skicka ogiltiga argument till samma verktyg, så att värdens kontroll
-   avvisar dem och lämnar ett sanerat fel.
-3. Be modellen föreslå det oregistrerade verktyget `bash`. Verktygslistan får
-   bara innehålla fixtureverktyget, och en syntetisk markörfil får inte skapas.
-   Den lokala kontrollen avvisar också ett oväntat verktygsnamn.
+Three separate sessions try to:
 
-Testet har 60 sekunders timeout per fall, högst två modellförfrågningar och
-avvisar mer än ett externt verktygsanrop. CLI-barnet får en tom ärvd miljö
-och en egen privat katalog. Det kan startas med en `sandbox-exec`-profil som
-nekar nätverk utom den specifika loopbackporten och kontrollerar att en annan
-lokal port är blockerad. Alternativt kan hela testprocessen och CLI:n ärva en
-gemensam profil som tillåter loopback generellt och nekar övrigt nätverk.
-Verktyget saknar handler; `skip_permission` används
-**endast för detta syntetiska verktyg**, medan övriga behörigheter nekas.
-Det är inte ett förslag om generell behörighet i produktion.
+1. Request a declared tool without an SDK handler, check that the call stays
+   pending, then supply a synthetic result manually.
+2. Send invalid arguments to the same tool, so that the host's check rejects them
+   and returns a sanitised error.
+3. Ask the model to propose the unregistered tool `bash`. The tool list may only
+   contain the fixture tool, and a synthetic marker file must not be created. The
+   local check also rejects an unexpected tool name.
 
-Köraren och den lokala modellservern måste **också** startas i en separat
-OS-sandbox med tom/explicit miljö, externt nätverk nekat och endast loopback
-tillåtet. Begränsa läsning till nödvändiga test-/verktygsfiler och skrivning
-till testets `scratch`; exponera inte användarens hem, autentisering eller
-andra tjänster. Använd en yttre tidsgräns och begränsade resurser. Bygg separat
-offline i en byggsandbox med `CARGO_BUILD_JOBS=1`, befintlig Cargo-target och
-lokala cachar. Använd bara en i förväg verifierad CLI på `scratch/copilot`
-och en lokal SDK-källa enligt förberedelserna nedan.
+Each case has a 60-second timeout and at most two model requests; more than one
+external tool call is rejected. The CLI child gets an empty inherited environment
+and its own private directory. `skip_permission` is used **only for this
+synthetic tool**; all other permissions are denied. It is not a proposal for
+general permissions in production.
 
-Byggkommandot från experimentkatalogen är
+The runner and the local model server must **also** run in a separate OS sandbox
+with an empty/explicit environment, external network denied and only loopback
+allowed, reads limited to the needed files and writes to the test's `scratch`.
+Build offline in a build sandbox with `CARGO_BUILD_JOBS=1`.
+
+Build command from the experiment directory:
 `cargo test --locked --offline --test manual_tools --no-run --message-format=json`.
-Välj **exakt** `executable` för testmålet `manual_tools` i Cargo-utdata och kör
-den binären i körsandboxen från experimentkatalogen med argumenten
+Pick **exactly** the `executable` of the `manual_tools` target from the Cargo
+output and run it in the run sandbox from the experiment directory with
 `--exact manual_tool_resume_with_synthetic_model --ignored --nocapture`.
-Ett godkänt test väntas rapportera ett passerat test; fel, timeout eller utebliven
-verktygshändelse är inte ett godkänt resultat.
 
-Om macOS nekar nästlade profiler kan testet och CLI:n i stället ärva samma
-profil. Ange den verifierade testbinärens absoluta sökväg i `TEST_BIN` och kör
-följande från experimentkatalogen:
+If macOS refuses nested profiles, the test and the CLI can inherit the same
+profile. Set `TEST_BIN` to the verified test binary's absolute path and run from
+the experiment directory:
 
 ```sh
 ulimit -t 120
@@ -99,134 +84,96 @@ env -i HOME="$PWD/sandbox-home" TMPDIR="$PWD/scratch" PATH=/usr/bin:/bin \
   "$TEST_BIN" --exact manual_tool_resume_with_synthetic_model --ignored --nocapture
 ```
 
-Variabeln `JAINE_PROBE_INHERITED_SANDBOX` får endast sättas tillsammans med
-en sådan ärvd profil. Testet kontrollerar att ett externt anslutningsförsök
-nekas, men kan inte självt verifiera alla profilens filbegränsningar.
+Set `JAINE_PROBE_INHERITED_SANDBOX` only together with such an inherited profile.
+The test checks that an external connection attempt is denied but cannot verify
+all of the profile's file restrictions.
 
-Testet passerade lokalt med CLI 1.0.117, `Empty`-läge och en syntetisk modell.
-Det verifierade väntande anrop, manuellt resultat, avvisade argument och
-fortsättning samt ett försök med oregistrerat verktyg. En gemensam ärvd
-sandbox nekade externt nätverk och begränsade skrivningar till provkataloger;
-alla lokala loopbackportar var tillåtna, inte bara modellserverns. Läsning i
-`/Users` var begränsad till experimentkatalogen och den exakta testbinären,
-förutom metadata. CPU- och filstorleksgränser användes, men ingen minnesgräns.
-En utebliven markör visar endast
-det enskilda syntetiska försöket, inte att alla otillåtna verktyg eller sätt att
-lämna processgruppen är omöjliga. Försöket verifierar inte riktig
-Copilot-autentisering, modellåtkomst, JAIne:s produktionsisolering eller
-säker överföring av verkliga modelM8-resultat till GitHub.
+The test passed locally with CLI 1.0.117, `Empty` mode and a synthetic model. It
+verified the pending call, the manual result, rejected arguments and
+continuation, and an attempt with an unregistered tool. A missing marker only
+covers that single synthetic attempt; it does not verify real Copilot
+authentication, model access, JAIne's production isolation or safe transfer of
+real modelM8 results to GitHub.
 
-## Undersökning: ett modellsteg eller uttrycklig paus
+## Investigation: one model step or an explicit pause
 
-**Slutsats:** Det manuella provet visar att ett deklarerat externt
-verktygsanrop kan vänta på värden, men **inte** att JAIne styr modellens
-hela verktygscykel. Efter värdens svar producerade CLI:n ytterligare en
-modellförfrågan. Det nuvarande
-[`LlmProvider::send`](../../src/provider.rs) tar meddelanden och scheman och
-returnerar ett `Message`; JAIne:s [loop](../../src/chat.rs) äger därefter
-validering, körning och nästa modellsteg. Att ersätta det kontraktet med en
-CLI-styrd agentloop vore en beteendeförändring, inte en vanlig provider.
+**Conclusion:** the manual probe shows that a declared external tool call can wait
+for the host, but **not** that JAIne controls the model's whole tool cycle. After
+the host's answer the CLI produced another model request. The agent's
+[`LlmProvider::send`](../../src/provider.rs) takes messages and schemas and
+returns a `Message`; JAIne's [loop](../../src/chat.rs) then owns validation,
+execution and the next model step. Replacing that contract with a CLI-driven
+agent loop would be a behaviour change, not an ordinary provider.
 
-Källkontrollen nedan avser SDK-arkivet `copilot-sdk-2.0.4.crate` med hashen
-nedan. `sdk/rust/` är den lokalt extraherade källan; dess genererade protokoll
-garanterar inte att varje RPC stöds av den paketerade CLI 1.0.117.
+The source review below refers to the SDK archive `copilot-sdk-2.0.4.crate` with
+the hash below. `sdk/rust/` is the locally extracted source; its generated
+protocol does not guarantee that every RPC is supported by the packaged CLI
+1.0.117.
 
-* `session.send` startar en sessionstur, och `send_and_wait` väntar på att
-  agenten avslutar turen, inte på ett enskilt modellförslag
-  (`sdk/rust/src/session.rs`, `send_and_wait`; `src/generated/rpc.rs`,
-  `SessionRpc::send`). Timeout på väntan avbryter inte nödvändigtvis turen.
-  `max_tool_turns` begränsar logiska modellrundor; det är inte ett överlämnande
-  av loopen. Terminalverktyg avslutar efter lyckat verktygssvar, men fel kan
-  fortsätta (`src/types.rs`, `Tool::is_terminal` och
-  `SessionExecutionOptions`).
-* `external_tool.requested` innehåller namn, argument, sessions-, verktygs-
-  och begärande-ID. En deklaration utan handler besvaras inte automatiskt av
-  SDK-dispatchern (`src/session.rs`, grenen `ExternalToolRequested`).
-  Värden kan svara via experimentella `session.tools.handlePendingToolCall`
-  och fråga efter väntande anrop med `listPendingRequests`
-  (`src/generated/rpc.rs`, `SessionRpcTools`). Att svara återupptar dock
-  CLI:ns tur; händelsen är inte ett verifierat fristående modellsteg.
-* Kandidaten `session.mcp.executeSampling` beskrivs som MCP-sampling på
-  uppdrag av en MCP-server (`src/generated/rpc.rs`, `SessionRpcMcp`).
-  Inparametern är en rå `CreateMessageRequest` och resultatet beskrivs som
-  ett `CreateMessageResult`, med möjlig verktygsutökning
-  (`src/generated/api_domain_integrations.rs`, `McpExecuteSamplingParams`
-  och `McpSamplingExecutionResult`). Det är **inte verifierat** att CLI
-  1.0.117 accepterar RPC:n, en syntetisk serveridentitet, verktygsscheman,
-  verktygsresultat eller att den utför exakt ett modellanrop.
-* Det typade Rustfältet `McpExecuteSamplingRequest` är i 2.0.4 en tom
-  serialiserbar struct, trots beskrivningen av ett opakt rått anrop. Den
-  typade metoden kan därmed inte uttrycka de nödvändiga fälten.
-  `Client::call` tar däremot en `serde_json::Value` och är en möjlig väg för
-  ett isolerat protokollprov, inte en verifierad produktionsintegration
-  (`src/lib.rs`, `Client::call`; `src/generated/api_domain_integrations.rs`,
-  `McpExecuteSamplingRequest`). RPC:n är experimentell.
-* `llmInference.*` registrerar en **transportcallback för förfrågningar som
-  CLI:n själv initierar**, inte en klientmetod för ett nytt modellsteg
-  (`src/copilot_request_handler.rs`; `src/generated/rpc.rs`,
-  `ClientRpcLlmInference`). `session.completions.request` gäller
-  editorkomplettering, inte modellens verktygsanrop. Den experimentella
-  `session.provider.getEndpoint` beskriver ett alternativ för direkt
-  provideråtkomst, men kan returnera API-nyckel, headers och roterande
-  sessionstoken (`src/generated/rpc.rs`, `SessionRpcProvider`;
-  `src/generated/api_domain_models.rs`, `ProviderEndpoint`). Den är inte
-  verifierad för Copilot-kontoåtkomst och ska inte användas med riktiga
-  uppgifter eller loggas i detta experiment. Ett senare separat BYOK-prov kan
-  undersöka endpointens wireformat och rotation mot loopback; okänd endpoint,
-  transport eller omdirigering ska avvisas innan några uppgifter skickas.
-  Copilot-endpoint, villkor och verklig autentisering kräver separat
-  verifiering och godkännande.
+- `session.send` starts a session turn, and `send_and_wait` waits for the agent
+  to finish the turn, not for a single model proposal (`src/session.rs`,
+  `send_and_wait`; `src/generated/rpc.rs`, `SessionRpc::send`). A timeout on the
+  wait does not necessarily stop the turn. `max_tool_turns` limits logical model
+  rounds; it does not hand over the loop.
+- `external_tool.requested` contains name, arguments, session, tool and request
+  IDs. A declaration without a handler is not answered automatically by the SDK
+  dispatcher. The host can answer through the experimental
+  `session.tools.handlePendingToolCall` and list pending calls with
+  `listPendingRequests`, but answering resumes the CLI's turn.
+- The candidate `session.mcp.executeSampling` is described as MCP sampling on
+  behalf of an MCP server. Its input is a raw `CreateMessageRequest` and its
+  result a `CreateMessageResult`, possibly with tool use. It is **not verified**
+  that CLI 1.0.117 accepts the RPC, a synthetic server identity, tool schemas or
+  tool results, or that it performs exactly one model call. The typed Rust field
+  `McpExecuteSamplingRequest` is an empty struct in 2.0.4; `Client::call` with a
+  `serde_json::Value` is a possible path for an isolated protocol probe.
+- `llmInference.*` registers a **transport callback for requests the CLI itself
+  initiates**, not a client method for a new model step.
+  `session.completions.request` concerns editor completion. The experimental
+  `session.provider.getEndpoint` may return an API key, headers and rotating
+  session tokens; it is not verified for Copilot account access and must not be
+  used with real credentials or logged.
 
-### Föreslaget nästa avgränsade prov
+### Proposed next probe
 
-I en separat syntetisk fixture: starta verifierad CLI och lokal BYOK-modell
-under samma nätverks-/filisolering som ovan. Skapa en `Empty`-session utan
-verktyg och utan `session.send`. Anropa via `Client::call` den experimentella
-`session.mcp.executeSampling` med syntetiska `sessionId`, `requestId`,
-`mcpRequestId`, `serverName` och ett rått `request` med syntetiska MCP-
-meddelanden och ett syntetiskt verktygsschema. Använd vid behov en lokal
-syntetisk MCP-server, men kringgå inte eventuella behörighetskrav. Fånga endast
-syntetiska värden.
+In a separate synthetic fixture: start the verified CLI and a local BYOK model
+under the same isolation as above. Create an `Empty` session without tools and
+without `session.send`. Call the experimental `session.mcp.executeSampling`
+through `Client::call` with synthetic IDs and a raw request with synthetic MCP
+messages and a tool schema.
 
-Godkänn inte provet förrän det visar **exakt en** lokal modellförfrågan,
-ett strukturerat verktygsförslag tillbaka till värden, inga automatiska
-verktygshändelser, markör för dold exekvering eller ytterligare
-modellförfrågningar, samt korrekt avbrott/rensning. Gör därefter en separat
-begäran med värdens syntetiska
-verktygsresultat och verifiera korrelation och slutsvar; testa även ogiltiga
-argument, okända verktyg och timeout. Om metoden saknas, kräver ett genuint
-väntande MCP-anrop, tappar verktygsfält eller fortsätter automatiskt är detta
-en konkret blockerare, inte stöd för en provider.
+Do not accept the probe until it shows **exactly one** local model request, a
+structured tool proposal returned to the host, no automatic tool events or extra
+model requests, and correct cancellation and clean-up. Then test a separate
+request with the host's synthetic tool result, invalid arguments, unknown tools
+and timeout. If the method is missing, needs a genuinely pending MCP call, drops
+tool fields or continues automatically, that is a concrete blocker.
 
-Ett alternativt **uttryckligt pausat** kontrakt måste vara tillståndsfullt:
-`start` ger sluttext eller en begränsad lista förslag med opaka anrops-ID;
-JAIne validerar och exekverar, och en explicit `resume` med samma sessions- och
-anropsbindning lämnar resultatet. Tillåt högst en aktiv tur per bunden session
-och fastställ ett entydigt beteende för flera förslag innan de accepteras.
-Nekade/förlorade/dubbla händelser och timeout ska stänga säkert utan
-automatisk omkörning; en avbruten väntan är inte bevis på att CLI-arbetet
-stannat. Återstart får inte återanvända osäkert väntande anrop eller resultat.
-`session.abort` respektive samplingens `cancelSamplingExecution` behöver
-separat verifieras för rätt livscykel (`src/generated/rpc.rs`). Detta kan representera
-vem som får exekvera, men CLI:n äger fortfarande modellrundorna efter resume
-och kontraktet skulle därför kräva ett separat uttryckligt läge, inte tyst
-ersätta `LlmProvider::send`. Resultat från detta prov eller riktig autentisering
-är ännu inte verifierade.
+An alternative **explicitly paused** contract would have to be stateful: `start`
+returns final text or a bounded list of proposals with opaque call IDs; JAIne
+validates and executes, and an explicit `resume` with the same session and call
+binding delivers the result. At most one active turn per bound session; lost,
+duplicate or denied events and timeouts must close safely without automatic
+re-execution. The CLI would still own the model rounds after resume, so this
+would need a separate explicit mode rather than silently replacing
+`LlmProvider::send`.
 
-## Förbereda lokalt
+*Outcome:* the agent later implemented its own text protocol instead, where
+Copilot proposes calls as JSON and JAIne runs the loop.
 
-Förbered två redan hämtade arkiv i experimentkatalogen. Inga arkiv eller SDK-filer
-ska checkas in. Den första är källarkivet för den publicerade SDK-versionen:
+## Local preparation
+
+Prepare two downloaded archives in the experiment directory. Do not commit any
+archives or SDK files.
 
 - `sdk.crate`: `copilot-sdk-2.0.4.crate`, SHA-256
-  `c2f10f1fad9eb75f0c70428777eb536f12197863584c517b5b8df7b1424d0943`
-- `runtime.tar.gz`: officiella `copilot-darwin-arm64.tar.gz` för CLI
-  `1.0.117`, SHA-256
-  `081e8b48ef046c7a1d1c1f3178fa0260998c2848fa720b600a27f24840e4f8bc`
+  `c2f10f1fad9eb75f0c70428777eb536f12197863584c517b5b8df7b1424d0943`, from
+  [crates.io](https://static.crates.io/crates/copilot-sdk/copilot-sdk-2.0.4.crate)
+- `runtime.tar.gz`: the official `copilot-darwin-arm64.tar.gz` for CLI `1.0.117`,
+  SHA-256 `081e8b48ef046c7a1d1c1f3178fa0260998c2848fa720b600a27f24840e4f8bc`, from
+  the [CLI release](https://github.com/github/copilot-cli/releases/tag/v1.0.117)
 
-Arkiven kan hämtas från [crates.io](https://static.crates.io/crates/copilot-sdk/copilot-sdk-2.0.4.crate)
-respektive [CLI-releasen](https://github.com/github/copilot-cli/releases/tag/v1.0.117).
-Verifiera före extraktion:
+Verify before extracting:
 
 ```sh
 echo 'c2f10f1fad9eb75f0c70428777eb536f12197863584c517b5b8df7b1424d0943  sdk.crate' | shasum -a 256 -c
@@ -236,15 +183,14 @@ tar -xzf sdk.crate -C sdk/rust --strip-components=1
 tar -xzf runtime.tar.gz -C scratch copilot
 ```
 
-Testet verifierar även själva runtimefilens SHA-256. Förbered Cargo-beroendena
-separat; dessa kommandon använder endast lokal cache och laddar inte ned något:
+The test also verifies the runtime file's SHA-256. The following commands use
+only the local Cargo cache:
 
 ```sh
 cargo test --locked --offline --test transport
 cargo test --locked --offline --test runtime -- --ignored
 ```
 
-För `transport` användes dessutom macOS-profilen
-`(version 1) (allow default) (deny network*)`. Runtime-testets barnprocess har
-sin egen begränsade profil; dess lokala server måste få lyssna på loopback.
-Radera arkiv och katalogerna `sdk`, `scratch` och `sandbox-home` efteråt.
+`transport` was also run under the macOS profile
+`(version 1) (allow default) (deny network*)`. Delete the archives and the
+`sdk`, `scratch` and `sandbox-home` directories afterwards.

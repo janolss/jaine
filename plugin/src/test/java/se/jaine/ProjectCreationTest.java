@@ -64,7 +64,7 @@ final class ProjectCreationTest {
       if (text(panel, name).contains(expected)) return;
       Thread.sleep(20);
     }
-    fail("Saknar " + expected);
+    fail("Missing " + expected);
   }
 
   private static void restore(String key, String value) {

@@ -39,11 +39,11 @@ fn planner_tools() -> Value {
             "type": "function",
             "function": {
                 "name": "source_role",
-                "description": "Hitta en namngiven roll i 2c8 och visa dess ansvar. Använd inte för dokument, granskning eller allmänna frågor.",
+                "description": "Find a named role in 2c8 and show its responsibilities. Do not use for documents, reviews or general questions.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "query": { "type": "string", "description": "Rollens exakta namn eller UUID, ordagrant från frågan. Tom sträng endast för en uttrycklig följdfråga om föregående objekt." }
+                        "query": { "type": "string", "description": "The role's exact name or UUID, verbatim from the question. Empty string only for an explicit follow-up question about the previous object." }
                     },
                     "required": ["query"]
                 }
@@ -53,11 +53,11 @@ fn planner_tools() -> Value {
             "type": "function",
             "function": {
                 "name": "source_process",
-                "description": "Hitta och beskriv en namngiven processmodell i 2c8. Använd inte för granskning, dokument eller allmänna frågor.",
+                "description": "Find and describe a named process model in 2c8. Do not use for reviews, documents or general questions.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "query": { "type": "string", "description": "Processmodellens exakta namn eller UUID, ordagrant från frågan. Tom sträng endast för en uttrycklig följdfråga om föregående objekt." }
+                        "query": { "type": "string", "description": "The process model's exact name or UUID, verbatim from the question. Empty string only for an explicit follow-up question about the previous object." }
                     },
                     "required": ["query"]
                 }
@@ -67,7 +67,7 @@ fn planner_tools() -> Value {
             "type": "function",
             "function": {
                 "name": "source_review",
-                "description": "Granska en processmodell endast på uttrycklig begäran om granskning. Ange modellnamn eller UUID ordagrant, eller tom query för aktuell eller föregående modell.",
+                "description": "Review a process model, only on an explicit request for a review. Give the model name or UUID verbatim, or an empty query for the current or previous model.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -81,11 +81,11 @@ fn planner_tools() -> Value {
             "type": "function",
             "function": {
                 "name": "source_models",
-                "description": "Lista processmodeller, eventuellt filtrerat på namn. Beskriv inte en enskild modell.",
+                "description": "List process models, optionally filtered by name. Do not describe a single model.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "query": { "type": "string", "description": "Modellnamn eller del av namn ordagrant från frågan, eller tom sträng för alla modeller." }
+                        "query": { "type": "string", "description": "Model name or part of a name verbatim from the question, or an empty string for all models." }
                     },
                     "required": ["query"]
                 }
@@ -95,11 +95,11 @@ fn planner_tools() -> Value {
             "type": "function",
             "function": {
                 "name": "source_model_roles",
-                "description": "Lista roller som finns i en processmodell. Använd även när frågan hänvisar till en tidigare vald modell.",
+                "description": "List the roles in a process model. Also use when the question refers to a previously selected model.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "query": { "type": "string", "description": "Modellnamn eller UUID ordagrant från frågan, eller tom sträng för tidigare vald modell." }
+                        "query": { "type": "string", "description": "Model name or UUID verbatim from the question, or an empty string for the previously selected model." }
                     },
                     "required": ["query"]
                 }
@@ -109,12 +109,12 @@ fn planner_tools() -> Value {
             "type": "function",
             "function": {
                 "name": "source_role_in_model",
-                "description": "Kontrollera en namngiven roll i en namngiven processmodell, till exempel 'Finns Koncern-VD i modellen ledningens genomgång?'.",
+                "description": "Check a named role in a named process model, for example 'Finns Koncern-VD i modellen ledningens genomgång?' (is the group CEO in the management review model?).",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "query": { "type": "string", "description": "Modellnamn eller UUID ordagrant från frågan." },
-                        "role_query": { "type": "string", "description": "Rollnamn ordagrant från frågan." }
+                        "query": { "type": "string", "description": "Model name or UUID verbatim from the question." },
+                        "role_query": { "type": "string", "description": "Role name verbatim from the question." }
                     },
                     "required": ["query", "role_query"]
                 }
@@ -124,7 +124,7 @@ fn planner_tools() -> Value {
             "type": "function",
             "function": {
                 "name": "source_repositories",
-                "description": "Lista tillgängliga repositorier, endast när användaren ber om en repolista.",
+                "description": "List the available repositories, only when the user asks for a repository list.",
                 "parameters": { "type": "object", "properties": {} }
             }
         }
@@ -922,7 +922,7 @@ pub(crate) async fn handle_chat_with_planner<P: LlmProvider>(
         let previous_info = if include_previous_info {
             previous
                 .as_ref()
-                .map(|s| format!("Föregående verifierade objekt: {} ({:?}).", s.title, s.kind))
+                .map(|s| format!("Previously verified object: {} ({:?}).", s.title, s.kind))
                 .unwrap_or_default()
         } else {
             String::new()
@@ -931,7 +931,7 @@ pub(crate) async fn handle_chat_with_planner<P: LlmProvider>(
             Message::new(
                 "system",
                 format!(
-                    "Välj exakt ett verktyg för att hitta underlag i 2c8. Kopiera objektets namn eller UUID ordagrant från användarens fråga till query. Vid uttrycklig begäran att granska en modell välj source_review. För en fråga om en namngiven roll finns i en namngiven modell välj source_role_in_model, med modellnamnet i query och rollnamnet i role_query, båda ordagrant från frågan. För en lista över modeller välj source_models. För roller i en modell välj source_model_roles och ange modellnamnet, inte ett rollnamn. För 'denna modell' använd tom query. Om frågan gäller vad en tidigare roll (hen, hon eller han) gör i en namngiven process, välj source_process med processens namn som query; agenten använder den tidigare rollen. Om ett processval väntar och användaren anger ett UUID, välj source_process med detta UUID. Processval väntar: {pending_process}. För en uttrycklig följdfråga om föregående objekt kan query vara tom. Välj inget verktyg för dokument, allmän kunskap eller oklara frågor. Skriv inte ett faktasvar. {previous_info}"
+                    "Choose exactly one tool to find material in 2c8. Copy the object's name or UUID verbatim from the user's question into query. For an explicit request to review a model, choose source_review. For a question whether a named role is in a named model, choose source_role_in_model, with the model name in query and the role name in role_query, both verbatim from the question. For a list of models, choose source_models. For the roles in a model, choose source_model_roles and give the model name, not a role name. For 'denna modell' (this model) use an empty query. If the question is about what an earlier role (hen, hon or han: they, she or he) does in a named process, choose source_process with the process name as query; the agent uses the earlier role. If a process choice is pending and the user gives a UUID, choose source_process with that UUID. Process choice pending: {pending_process}. For an explicit follow-up question about the previous object, query may be empty. Choose no tool for documents, general knowledge or unclear questions. Do not write a factual answer. {previous_info}"
                 ),
             ),
             Message::new("user", req.message.clone()),

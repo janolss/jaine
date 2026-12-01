@@ -63,7 +63,7 @@ public final class SessionProjectTest {
       if (enabled.get()) return;
       Thread.sleep(20);
     }
-    fail("UI är upptaget");
+    fail("UI is busy");
   }
   private static void restore(String key, String value) {
     if (value == null) System.clearProperty(key); else System.setProperty(key, value);
@@ -199,7 +199,7 @@ public final class SessionProjectTest {
         assertTrue(message.contains("endast metadata") && message.contains("ändrar inte chatten")
             && message.contains("2c8-repot") && message.contains("behörigheter"), message);
         for (Object choice : choices) if (((AgentClient.Project) choice).id().equals(desired.get())) return choice;
-        throw new AssertionError("Projekt saknas");
+        throw new AssertionError("Project missing");
       })));
       JaineChatPanel panel = ref.get();
       click(panel, "chooseProject");
@@ -215,7 +215,7 @@ public final class SessionProjectTest {
       releaseFirstRead.countDown();
       Thread.sleep(100);
       SwingUtilities.invokeAndWait(() -> {});
-      assertTrue(((JLabel) field(panel, "projectLabel")).getText().contains(A), "Gammalt svar ersatte kopplingen");
+      assertTrue(((JLabel) field(panel, "projectLabel")).getText().contains(A), "Old reply replaced the link");
       assertEquals(1, posts.get()); assertFalse(((JTextArea) field(panel, "history")).getText().contains(TOKEN));
       desired.set(B); click(panel, "chooseProject"); waitFor(panel, "history", "kan inte kopplas om"); ready(panel);
       assertEquals(1, posts.get());

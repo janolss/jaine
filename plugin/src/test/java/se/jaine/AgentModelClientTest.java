@@ -29,7 +29,7 @@ public final class AgentModelClientTest {
     try {
       AgentClient.Provider provider = new AgentClient().provider("future");
       check("reachable".equals(provider.status()) && provider.models().equals(java.util.List.of("model-1")),
-          "Gemensam modellkatalog användes inte");
+          "Shared model catalogue was not used");
     } finally {
       server.stop(0);
       restoreProperty("jaine.agent.baseUrl", previousUrl);
@@ -85,7 +85,7 @@ public final class AgentModelClientTest {
     AtomicInteger status = new AtomicInteger(200);
     HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
     server.createContext("/v1", exchange -> {
-      check("Bearer synthetic-token".equals(exchange.getRequestHeaders().getFirst("Authorization")), "Authorization saknas");
+      check("Bearer synthetic-token".equals(exchange.getRequestHeaders().getFirst("Authorization")), "Authorization missing");
       query.set(exchange.getRequestURI().getRawQuery());
       body.set(new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
       byte[] bytes = response.get().getBytes(StandardCharsets.UTF_8);
@@ -100,32 +100,32 @@ public final class AgentModelClientTest {
     try {
       AgentClient client = new AgentClient();
       response.set("{\"providers\":[{\"id\":\"other\"},{\"id\":\"ollama\",\"enabled\":true,\"status\":\"reachable\",\"models\":[\"model\\u002d1\",\"quoted\\\"model\"]}]}");
-      check(client.provider("ollama").models().equals(java.util.List.of("model-1", "quoted\"model")), "Fel modellista");
+      check(client.provider("ollama").models().equals(java.util.List.of("model-1", "quoted\"model")), "Wrong model list");
       response.set("{\"sessionId\":\"a +/?\",\"provider\":null,\"model\":null}");
-      check(client.readModel("a +/?") == null && "sessionId=a+%2B%2F%3F".equals(query.get()), "Query eller nullval fel");
+      check(client.readModel("a +/?") == null && "sessionId=a+%2B%2F%3F".equals(query.get()), "Query or null choice wrong");
       response.set("{\"sessionId\":\"a +/?\",\"provider\":\"ollama\",\"model\":\"quoted\\\"model\"}");
-      check(client.selectModel("a +/?", "ollama", "quoted\"model").model().equals("quoted\"model"), "Modellfel");
-      check(body.get().contains("\"model\":\"quoted\\\"model\""), "JSON-escaping saknas");
+      check(client.selectModel("a +/?", "ollama", "quoted\"model").model().equals("quoted\"model"), "Wrong model");
+      check(body.get().contains("\"model\":\"quoted\\\"model\""), "JSON escaping missing");
       AgentClient.AgentTarget target = AgentClient.AgentTarget.current();
       response.set("{\"providers\":[{\"id\":\"ollama\",\"enabled\":true,\"requiresLogin\":false},"
           + "{\"id\":\"copilot-2c8-grounded\",\"enabled\":true,\"requiresLogin\":true},"
           + "{\"id\":\"future\",\"enabled\":true,\"requiresLogin\":false}]}");
       check(client.providers(target).size() == 3 && client.providers(target).get(1).requiresLogin(),
-          "Fel generisk providerlista");
+          "Wrong generic provider list");
       response.set("{\"models\":[{\"id\":\"model-1\",\"name\":\"Model One\",\"metadata\":{\"cost\":1}}]}");
-      check(client.providerModels(target, "future").get(0).id().equals("model-1"), "Fel generisk modellista");
+      check(client.providerModels(target, "future").get(0).id().equals("model-1"), "Wrong generic model list");
       response.set("{\"status\":\"pending\"}");
       client.beginProviderLogin(target, "copilot-2c8-grounded");
       response.set("{\"status\":\"ready\"}");
-      check(client.providerLoginStatus(target, "copilot-2c8-grounded").equals("ready"), "Fel inloggningsstatus");
+      check(client.providerLoginStatus(target, "copilot-2c8-grounded").equals("ready"), "Wrong login status");
       response.set("{\"sessionId\":\"session-1\",\"provider\":\"future\",\"model\":\"model-1\"}");
       check(client.createProviderSession(target, "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
-          "future", "model-1", () -> true).sessionId().equals("session-1"), "Fel generisk session");
-      check(body.get().contains("\"provider\":\"future\""), "Fel provider i sessionsbegäran");
+          "future", "model-1", () -> true).sessionId().equals("session-1"), "Wrong generic session");
+      check(body.get().contains("\"provider\":\"future\""), "Wrong provider in session request");
       try {
         client.createProviderSession(target, "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
             "future", "model-1", () -> false);
-        throw new AssertionError("Föråldrad kontext accepterades");
+        throw new AssertionError("Stale context was accepted");
       } catch (AgentClient.PreflightException expected) { }
       for (String invalid : new String[]{"{", "{\"sessionId\":\"different\",\"provider\":null,\"model\":null}",
           "{\"sessionId\":\"a +/?\",\"provider\":null,\"model\":\"m\"}",
@@ -134,13 +134,13 @@ public final class AgentModelClientTest {
           "{\"synthetic-token\":",
           "{\"sessionId\":\"a +/?\",\"provider\":null,\"model\":\"\\u-123\"}"}) {
         response.set(invalid);
-        try { client.readModel("a +/?"); throw new AssertionError("Ogiltigt svar accepterades"); }
-        catch (java.io.IOException expected) { check(!expected.getMessage().contains("synthetic-token"), "Token läckte"); }
+        try { client.readModel("a +/?"); throw new AssertionError("Invalid response was accepted"); }
+        catch (java.io.IOException expected) { check(!expected.getMessage().contains("synthetic-token"), "Token leaked"); }
       }
       status.set(401); response.set("{\"error\":\"synthetic-token\"}");
-      try { client.provider("ollama"); throw new AssertionError("HTTP-fel accepterades"); }
+      try { client.provider("ollama"); throw new AssertionError("HTTP error was accepted"); }
       catch (AgentClient.ApiException expected) {
-        check(expected.status() == 401 && !expected.getMessage().contains("synthetic-token"), "HTTP-fel läckte token");
+        check(expected.status() == 401 && !expected.getMessage().contains("synthetic-token"), "HTTP error leaked the token");
       }
     } finally {
       server.stop(0);

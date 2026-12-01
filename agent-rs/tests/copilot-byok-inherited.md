@@ -1,162 +1,110 @@
-# Syntetiskt BYOK-prov med ärvd sandbox
+# Synthetic BYOK probe with an inherited sandbox
 
-`copilot_byok_inherited.rs` är en separat, ignorerad testfixture för macOS
-ARM64. Den startar ingen extra sandbox: hela testprocessen, modellservern
-och den verifierade CLI:n måste ärva **en** förberedd OS-sandbox. Inga
-produktionsinställningar ändras.
+`copilot_byok_inherited.rs` is a separate, ignored test fixture for macOS ARM64.
+It starts no sandbox of its own: the whole test process, the model server and
+the verified CLI must inherit **one** prepared OS sandbox. No production settings
+are changed.
 
-Fixturen skapar två skilda JAIne-sessioner och interfolierar två turer per
-session (A1, B1, A2, B2). Varje prompt och svar är unikt och syntetiskt.
-En färsk CLI-process startas per tur och skickar endast till en syntetisk
-modell på en bestämd loopbackport. Modellservern kräver aktuell prompt och
-tidigare egna turer med rätt roller och ordning, avvisar alla andra syntetiska
-turmarkörer och repository-ID i hela förfrågan och accepterar inga verktyg.
-Den returnerar turens eget syntetiska svar. Efter varje tur och vid avslut
-kontrolleras sparad historik. Provet är utformat för att pröva historikimport
-och isolering mellan interfolierade sessioner.
+The fixture creates two separate JAIne sessions and interleaves two messages per
+session (A1, B1, A2, B2). Every prompt and answer is unique and synthetic. A fresh
+CLI process is started per message and talks only to a synthetic model on a fixed
+loopback port. The model server requires the current prompt and the session's
+own earlier messages with the right roles and order, rejects every other
+synthetic message marker and repository ID anywhere in the request, and accepts
+no tools. It returns the message's own synthetic answer. The saved history is
+checked after each message and at the end. The probe tests history import and
+isolation between interleaved sessions.
 
-Providerkonfigurationen är testendast lokal BYOK; ingen PAT eller annan
-autentisering används. Ett lyckat prov visar **inte** Copilot-inloggning,
-konto-/modellåtkomst, JAIne:s verktygsägda providerloop, verktygsexekvering,
-verktygsuppföljning eller produktionssäkerhet. Det anropar den interna
-textchattvägen direkt, inte webb- eller HTTP-API:t.
+The provider configuration is a test-only local BYOK; no PAT or other
+authentication is used. A passing run does **not** show Copilot login,
+account/model access, JAIne's tool-owning provider loop, tool execution or
+production security. It calls the internal text-chat path directly, not the web
+or HTTP API.
 
-Ordinarie CI kör inte denna ignorerade CLI-fixture. Dess separat filtrerade
-prov av paketerad modelM8 påverkar inte denna fixture.
+Regular CI does not run this ignored CLI fixture.
 
-## Experimentellt källgrundat webbflöde
+## Experimental source-grounded web flow
 
-Den separata ignorerade fixturen
+The separate ignored fixture
 `copilot::tests::byok_inherited::real_byok_grounded_web_inherited_sandbox`
-kräver samma ärvda sandbox och hashverifierade CLI. En enda lokal port serverar
-JAIne:s webb-API, en syntetisk OpenAI-kompatibel BYOK-modell och en syntetisk
-modelM8/MCP-server. Den skapar en uttryckligt vald Copilot–2c8-session, skickar
-en syntetisk fråga via `/v1/chat`, och kräver en JSON-plan, JAIne:s
-`list_repositories`-anrop och ett källgrundat svar. Modellservern kräver att
-förfrågan saknar verktyg, repo-ID, syntetiska credentials och MCP-resultat.
-Fixturen kontrollerar en observerad CLI-processgrupp och tom runtimekatalog.
+needs the same inherited sandbox and hash-verified CLI. A single local port
+serves JAIne's web API, a synthetic OpenAI-compatible BYOK model and a synthetic
+modelM8/MCP server. It creates an explicitly chosen Copilot 2c8 session, sends a
+synthetic question through `/v1/chat`, and requires a JSON plan, JAIne's
+`list_repositories` call and a source-grounded answer. The model server requires
+that the request contains no tools, repository ID, synthetic credentials or MCP
+results. The fixture checks an observed CLI process group and an empty runtime
+directory.
 
-Använd samma förberedelse och sandbox som nedan men byt det exakta testnamnet
-i körkommandot. Den vanliga tvåsessionsfixturen ersätts inte av detta prov.
-[Separat GitHub-macOS-körning 46291217405](https://github.com/janolss/jaine/actions/runs/46291217405)
-passerade med fixture-head `c333f2a7f17caad5bc53641e5ed923cbedff009d`
-och runner-head `35c53be`. Den låsta CLI-binärens SHA-256 var
-`154302a5260fa6970b9ff5e887bf3fbc37b42363ac2ba8a9b8ecd99ed261a13a`,
-och arkivets `081e8b48ef046c7a1d1c1f3178fa0260998c2848fa720b600a27f24840e4f8bc`.
-En exakt fixture passerade på 8,98 sekunder. Preflight bekräftade tillåten
-fil- och loopbacktrafik, nekad filläsning/-skrivning samt `EPERM` för annan
-loopbackport, annan loopbackadress och TEST-NET-1. Observerad processgrupp
-och runtimekatalog var städade; runnern rapporterade att dess egna filer
-tagits bort. Det bevisar inte säker radering, processer som lämnat gruppen,
-alla fil-/nätverksoperationer eller isolering mot andra lokala processer.
+Use the same preparation and sandbox as below, with this exact test name in the
+run command.
+[GitHub macOS run 46291217405](https://github.com/janolss/jaine/actions/runs/46291217405)
+passed with fixture head `c333f2a7f17caad5bc53641e5ed923cbedff009d` and runner
+head `35c53be`. The locked CLI binary's SHA-256 was
+`154302a5260fa6970b9ff5e887bf3fbc37b42363ac2ba8a9b8ecd99ed261a13a` and the
+archive's `081e8b48ef046c7a1d1c1f3178fa0260998c2848fa720b600a27f24840e4f8bc`.
+The fixture passed in 8.98 seconds. The preflight confirmed allowed file and
+loopback traffic, denied file reads and writes, and `EPERM` for another loopback
+port, another loopback address and TEST-NET-1. The observed process group and
+runtime directory were cleaned up.
 
-Provet använder inga faktiska Copilot-konton, externa modeller, credentials,
-modelM8 eller 2c8-data och bevisar inte autentisering, verklig modellkvalitet
-eller allmän sandboxsäkerhet.
+## Verified interleaved synthetic runner probe
 
-## Verifierat interfolierat syntetiskt runnerprov
+[GitHub Actions run 46278155116](https://github.com/janolss/jaine/actions/runs/46278155116)
+passed on a separate GitHub-hosted macOS ARM64 VM. The runner job built and ran
+exactly fixture head `9878eed909269b3d736c1ed6e1b6c6646b9f975f`; runner head was
+`aab111be15422a94694284f7954f392c4f46f215`.
 
-[GitHub Actions-run 46278155116](https://github.com/janolss/jaine/actions/runs/46278155116)
-passerade på en separat GitHub-hostad macOS ARM64-VM. Runnerjobbet byggde och
-körde exakt fixture-head `9878eed909269b3d736c1ed6e1b6c6646b9f975f`, inte
-den senare dokumentationscommiten. Runner-head var
-`aab111be15422a94694284f7954f392c4f46f215`; enda ändringen från den tidigare
-granskade runnern `21cae049c905c54a860345c935505d397540347d` var fixturpinnen.
+- CLI archive and binary were hash-verified. Local synthetic BYOK was used without
+  PAT or other authentication; preflight and fixture inherited the same sandbox.
+- Before the CLI started, allowed file reads/writes and loopback traffic to
+  `127.0.0.1:38765` succeeded; disallowed file reads and writes were denied.
+  Connections to `127.0.0.1:38766`, `127.0.0.2:38765` and `192.0.2.1:443` each
+  gave `EPERM`.
+- The ignored fixture passed (`1 passed`, `0 failed`, 33.69 s), with four
+  interleaved messages A1, B1, A2, B2 in two sessions.
+- The fixture checked observed process groups and empty state and cleaned up its
+  sessions and unique directory.
 
-- CLI-arkiv och binär hashverifierades. Lokal syntetisk BYOK användes utan
-  PAT eller annan autentisering; preflight och fixture ärvde samma testsandbox.
-- Före CLI-start lyckades tillåten filläsning/-skrivning och loopbacktrafik
-  till `127.0.0.1:38765`. Otillåten filläsning och -skrivning nekades.
-  Anslutning till `127.0.0.1:38766`, `127.0.0.2:38765` och `192.0.2.1:443`
-  gav var och en `EPERM`.
-- Exakt den ignorerade fixturen passerade: `1 passed`, `0 failed` på
-  33,69 sekunder. Den körde fyra interfolierade syntetiska turer, A1, B1,
-  A2, B2, i två sessioner. Modellservern kontrollerade egen historik med
-  rätt roller och ordning, frånvaro av övriga turmarkörer och repository-ID
-  samt inga verktyg; sparad historik kontrollerades också.
-- Fixturen kontrollerade observerade processgrupper och tomt state samt
-  städade sessioner och sin unika katalog. Runnerns saneringssteg lyckades
-  och rapporterade borttagning av käll-, bygg-, CLI- och testfiler. Det
-  bevisar inte säker radering eller avslut av processer som lämnat grupperna.
+An earlier run,
+[46273602785](https://github.com/janolss/jaine/actions/runs/46273602785) with
+fixture head `938dd9e3cb75e8244617f88d94d80175c647137a`, covered only the first
+message of each of two sessions (13.52 s).
 
-Preflight bevisar endast de testade operationerna och destinationerna, inte
-generell fil- eller nätverksisolering. Begränsningarna för sandbox, processer
-och städning nedan gäller även detta prov. Det bevisar inte riktig Copilot-
-autentisering, konto-/modellåtkomst, webb-API eller JAIne-ägd providerloop.
+The preflight only proves the tested operations and destinations, not general
+file or network isolation. None of the runs proves real Copilot authentication,
+account/model access, the web API or production security.
 
-## Tidigare verifierat syntetiskt runnerprov
+## Preparation
 
-[GitHub Actions-run 46273602785](https://github.com/janolss/jaine/actions/runs/46273602785)
-passerade på en separat GitHub-hostad macOS ARM64-VM. Runnerjobbet byggde och
-körde exakt fixture-head `938dd9e3cb75e8244617f88d94d80175c647137a`;
-runnerworkflow och förberedelse kom från separat head
-`21cae049c905c54a860345c935505d397540347d`. Provets källkod var alltså
-inte samma commit som den senare utökade fixturen. Den utökade fixturen
-har inte verifierats av detta prov.
+Run no other ignored tests. Use a clean separate working copy without private
+files and a dedicated `runtime-test-scratch` with mode at most `0700`, no extended
+ACL and no symbolic links in the path; parent directories must pass the
+production checks `private_directory`/`verified_cli`. Place CLI 1.0.117 at
+`runtime-test-scratch/copilot/bin/copilot`, after verifying the official
+`copilot-darwin-arm64.tar.gz` (SHA-256
+`081e8b48ef046c7a1d1c1f3178fa0260998c2848fa720b600a27f24840e4f8bc`) and the
+unpacked binary (SHA-256
+`154302a5260fa6970b9ff5e887bf3fbc37b42363ac2ba8a9b8ecd99ed261a13a`). Nothing is
+downloaded and no authentication happens during the probe.
 
-- CLI-arkiv och binär hashverifierades enligt grinden ovan. Provet använde
-  en syntetisk lokal BYOK-modell, utan PAT eller annan auth, med avskalad
-  testmiljö och CLI-barnets `env_clear()`. Preflight och fixture ärvde en
-  gemensam testsandbox; byggsandboxen var separat.
-- Före CLI-start lyckades tillåten filläsning/-skrivning och loopbacktrafik
-  till `127.0.0.1:38765`. Otillåten filläsning och -skrivning nekades.
-  Anslutning till `127.0.0.1:38766`, `127.0.0.2:38765` och den externa
-  dokumentationsadressen `192.0.2.1:443` gav var och en `EPERM`.
-- Exakt den ignorerade fixturen kördes: `1 passed`, `0 failed` på 13,52 s.
-  Den kontrollerade två separata sessioners första syntetiska turer, inklusive
-  avvisande av den andra sessionens prompt och repository-ID i modellens
-  meddelanden, samt att modellförfrågningarna saknade verktyg.
-- Vid normalt avslut kontrollerade fixturen de observerade CLI-grupperna och
-  tomt state, och städade sina sessioner och sin unika katalog. Runnerns
-  saneringssteg lyckades och rapporterade borttagning av käll-, bygg-, CLI-
-  och testfiler. Det bevisar inte säker radering eller att processer som
-  lämnat sina grupper har avslutats.
-
-Preflight omfattar endast de angivna operationerna och destinationerna; den
-bevisar inte allmän nätverks- eller filisolering. En trasig sandbox skulle
-kunna låta den externa sonden skicka ett SYN innan den stoppas. Policyn
-tillåter metadata generellt och läsningar utanför `/Users`; `localhost`-filtrets
-fulla innebörd, inklusive IPv6, testades inte. Samma-användarprocesser och
-lokala klienter isoleras inte fullständigt. Det tidigare provet bevisar inte Copilot-
-autentisering, konto-/modellåtkomst, fortsatt historik, webb-API,
-JAIne-ägd provider-/verktygsloop eller produktionssäkerhet. Se även
-städningsbegränsningarna nedan. Fixturen förblir ignorerad i ordinarie CI.
-
-## Förberedelse efter samordning
-
-Kör inga andra ignorerade tester. Använd en ren separat arbetskopia utan
-privata filer och avsätt en egen `runtime-test-scratch` med högst `0700`,
-utan utökad ACL eller symlänkar i sökvägen. Föräldrakatalogerna måste uppfylla
-produktionsgrinden `private_directory`/`verified_cli`. Placera CLI 1.0.117 i
-`runtime-test-scratch/copilot/bin/copilot`. Verifiera det officiella
-`copilot-darwin-arm64.tar.gz` med SHA-256
-`081e8b48ef046c7a1d1c1f3178fa0260998c2848fa720b600a27f24840e4f8bc`
-och den uppackade binären med SHA-256
-`154302a5260fa6970b9ff5e887bf3fbc37b42363ac2ba8a9b8ecd99ed261a13a`.
-Fixturen kontrollerar binärhash och betrodd sökväg igen före användning och
-för varje tur. Ingen hämtning eller autentisering sker under provet.
-
-Bygg efter samordning från `agent-rs`, offline och högst ett jobb, med den
-överenskomna befintliga delade targeten och utan samtidiga byggen. Kontrollera
-först diskutrymme och byggcache. `--offline` hindrar Cargos nätverksåtkomst
-men spärrar inte nödvändigtvis build scripts; använd även OS-nätverksförbud
-under själva bygget. Exempel:
+Build from `agent-rs`, offline, with one job and without concurrent builds.
+`--offline` stops Cargo's network access but not necessarily build scripts, so
+deny network at OS level as well:
 
 ```sh
-CARGO_TARGET_DIR=/Users/jan/github_repo/2c8_ai_tools/jaine/agent-rs/target \
+CARGO_TARGET_DIR=/path/to/shared/target \
   CARGO_BUILD_JOBS=1 /usr/bin/sandbox-exec -p '(version 1)(allow default)(deny network*)' \
   cargo test --locked --offline --bin jaine-agent --no-run --message-format=json
 ```
 
-Välj **exakt** `executable` för testmålet `jaine-agent` (`profile.test=true`)
-från den aktuella Cargo-utdatan och sätt `TEST_BIN` till dess absoluta,
-kanoniska sökväg. Använd inte en gammal binär. Vid återanvänd target över
-arbetskopior: säkerställ att aktuell källkod verkligen byggs, vid behov genom
-att ändra tidsstämpeln på `src/main.rs` i denna separata arbetskopia före
-bygget. Sökvägarna till arbetskopia och testbinär får inte innehålla
-citattecken, backslash eller radbrytning.
+Pick **exactly** the `executable` of the `jaine-agent` test target
+(`profile.test=true`) from the current Cargo output and set `TEST_BIN` to its
+absolute canonical path. Do not use an old binary. Paths must not contain quotes,
+backslashes or newlines.
 
-Välj en ledig hög port, exempelvis 38765. Från den kanoniska `agent-rs`-katalogen:
+Choose a free high port, e.g. 38765, and run from the canonical `agent-rs`
+directory:
 
 ```sh
 TEST_PORT=38765
@@ -181,56 +129,29 @@ done
 )
 ```
 
-Kontrollera att shellens CPU- och filstorleksgränser verkligen gäller och
-rapportera faktiska enheter/värden. Ingen minnesgräns förutsätts. `ulimit -t`
-är CPU-tid per process, inte väggklockstid. En extern övervakare bör begränsa
-hela provets väggklockstid och följa dess processer; vid påtvingat avbrott
-krävs manuell, exakt process- och katalogkontroll enligt nedan.
+`ulimit -t` is CPU time per process, not wall-clock time; no memory limit is
+assumed. An external supervisor should limit the probe's total wall-clock time.
 
-Sandboxtestet kräver `EPERM` vid anslutning till en annan port på
-`127.0.0.1` och till `127.0.0.2` på den valda porten; lyckad modellrunda
-visar att den valda porten fungerar. Fixturens egna spärrsonder försöker inte
-nå en extern adress, inte ens om sandboxen saknas. Dessa två lokala avslag
-bevisar inte själva att externa destinationer nekas eller att hela policyn
-gäller: granska även profilen. Om CLI:n startas utan korrekt full policy kan
-den trots spärrsonderna försöka kommunicera externt.
-Miljömarkören är en avsiktskontroll, inte bevis för att sandboxen är aktiv.
-Fixturen kontrollerar inte filpolicyn eller varje möjlig nätverksadress. Om
-systemets tolkning av `localhost` ger ett annat resultat ska provet stoppas.
-Sandboxen nekar alla nätverksoperationer utom in-/utgående trafik på den
-angivna lokala porten. Läsningar under `/Users` tillåts endast för
-arbetskopian, testbinären och explicita föräldrakataloger; metadata tillåts
-generellt och läsningar utanför `/Users` begränsas inte av profilen. Skrivning
-tillåts endast inom testets scratch och `/dev/null`. Inget känsligt får finnas
-i arbetskopian eller scratch. Om sandboxen, avslagstesterna eller filpolicyn
-inte fungerar, **stoppa**; kör inte oskyddat och kringgå inte grinden.
+The fixture requires `EPERM` when connecting to another port on `127.0.0.1` and
+to `127.0.0.2` on the chosen port. These two local refusals do not prove that
+external destinations are denied; review the profile too. The environment
+marker is a statement of intent, not proof that the sandbox is active. If the
+sandbox, the refusal checks or the file policy do not work, **stop**; never run
+unprotected.
 
-## Timeout och städning
+## Timeout and clean-up
 
-Fixturen har 120 sekunders övergripande asynkron timeout, 45 sekunder per
-CLI-tur och högst 64 KiB per modellrequest. På normalt avslut kontrolleras
-att varje skapad CLI-processgrupp inte längre finns och att state är tom;
-sessionerna och den unika `byok-inherited-<UUID>`-katalogen tas bort.
-Vid panic/timeout försöker guard-städningen avbryta modellservern, signalera
-endast de skapade processgrupperna med samma engångsmarkering som runtimens
-testguard, rensa sessionerna och radera den unika katalogen. Signaler eller
-filsystemfel rapporteras generiskt utan att visa innehåll.
+The fixture has an overall asynchronous timeout of 120 seconds, 45 seconds per
+CLI message and at most 64 KiB per model request. On normal completion it checks
+that every created CLI process group is gone and the state is empty, and removes
+the sessions and its unique `byok-inherited-<UUID>` directory. On panic or
+timeout a guard tries to stop the model server, signal only the created process
+groups (with the same one-shot marker as the runtime's test guard), clear the
+sessions and delete the directory.
 
-Drop-städning är best effort: den inväntar inte hela processgruppen och körs
-inte vid tvångsavslut eller krasch. Processer som lämnar gruppen hanteras inte.
-Vid avbrott kan katalogen tas bort medan en signalerad process fortfarande
-håller filer öppna; signalering och borttagning bevisar inte att samtliga
-efterföljare har terminerat eller att filinnehållet säkert raderats.
-Gruppen identifieras med ett numeriskt PID/PGID, inte ett stabilt
-processhandtag; återanvändning efter oväntat processavslut är en kvarstående
-begränsning. Engångsmarkeringen förhindrar dock en senare andra signal från
-testguard och runtimeguard för samma observerade grupp.
-Även kontrollen att en numerisk grupp saknas bevisar inte att processer som
-lämnat gruppen är avslutade.
-Efteråt, särskilt vid timeout eller varning, kontrollera och stoppa endast
-provets identifierade kvarvarande processer och radera endast dess egen
-`byok-inherited-<UUID>`-katalog. Ta inte bort delad target, andra provfiler
-eller CLI:n utan uttryckligt beslut. Testet bevisar inte säker radering,
-fullständig processisolering eller hantering av fel i operativsystemet.
-Den lokala modellporten autentiserar inte anslutande processer; andra lokala
-processer kan störa provet. Kör det på en betrodd värd utan samtidiga klienter.
+Drop clean-up is best effort: it does not wait for the whole process group and
+does not run on a forced exit or crash. Processes that leave the group are not
+handled, and a numeric PID/PGID can be reused. Afterwards, especially after a
+timeout or warning, stop only the probe's identified remaining processes and
+delete only its own `byok-inherited-<UUID>` directory. The local model port does
+not authenticate clients; run the probe on a trusted host without other clients.
