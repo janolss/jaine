@@ -80,9 +80,13 @@ impl SavedChat {
 
 pub(crate) type HoldsSecret = Box<dyn Fn(&str) -> bool + Send>;
 
+/// The saved chat of a session. The file is what is true once it is written, so a
+/// chat removed meanwhile, also by another agent, is not written back.
 struct Tracked {
     path: PathBuf,
-    chat: SavedChat,
+    model: String,
+    /// The chat until it has been written for the first time.
+    unwritten: Option<SavedChat>,
     holds_secret: HoldsSecret,
 }
 
@@ -135,9 +139,16 @@ impl Recorder {
         if !entry.path.parent().is_some_and(saving_in) {
             return;
         }
-        let new = entry.chat.turns.is_empty();
-        entry.chat.add(turn, &entry.holds_secret);
-        if write(&entry.path, &entry.chat) && new {
+        let first = entry.unwritten.is_some();
+        let Some(mut chat) = entry.unwritten.take().or_else(|| read(&entry.path)) else {
+            self.0.remove(session);
+            return;
+        };
+        chat.model.clone_from(&entry.model);
+        chat.add(turn, &entry.holds_secret);
+        if !write(&entry.path, &chat) {
+            entry.unwritten = first.then_some(chat);
+        } else if first {
             prune(entry.path.parent());
         }
     }
@@ -210,8 +221,10 @@ fn remove(path: &Path) -> Result<bool, String> {
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let left = entry.path();
         let name = left.file_name().and_then(|name| name.to_str());
-        if name.is_some_and(|name| name.starts_with(id) && name.ends_with(".new")) {
-            std::fs::remove_file(left).map_err(|error| error.to_string())?;
+        if name.is_some_and(|name| name.starts_with(id) && name.ends_with(".new"))
+            && let Err(error) = std::fs::remove_file(&left)
+        {
+            tracing::warn!(%error, path = %left.display(), "could not remove a temporary chat file");
         }
     }
     Ok(removed)
@@ -271,7 +284,7 @@ impl Store {
 
     /// Saves the session's turns from now on, starting with `chat` and the turns
     /// `earlier` returns. The chat is written once it has a turn. A session that
-    /// already has a saved chat keeps it. Returns the chat's ID.
+    /// still has a saved chat keeps it. Returns the chat's ID.
     pub(crate) fn track(
         &self,
         session: &str,
@@ -283,17 +296,20 @@ impl Store {
         if !self.enabled() {
             return Err("saving is turned off".into());
         }
-        if let Some(entry) = tracked
-            .get(session)
-            .filter(|entry| entry.path.parent() == Some(&self.dir))
+        if let Some(entry) = tracked.get(session)
+            && entry.path.parent() == Some(&self.dir)
         {
-            return Ok(entry.chat.id.clone());
+            let current = entry.unwritten.clone().or_else(|| read(&entry.path));
+            if let Some(current) = current {
+                return Ok(current.id);
+            }
         }
         let path = self.path(&chat.id).ok_or("invalid chat ID")?;
         for turn in earlier() {
             chat.add(&turn, &holds_secret);
         }
-        if !chat.turns.is_empty() {
+        let unwritten = chat.turns.is_empty();
+        if !unwritten {
             if !write(&path, &chat) {
                 return Err("could not save the chat".into());
             }
@@ -304,7 +320,8 @@ impl Store {
             session.to_owned(),
             Tracked {
                 path,
-                chat,
+                model: chat.model.clone(),
+                unwritten: unwritten.then_some(chat),
                 holds_secret,
             },
         );
@@ -312,7 +329,8 @@ impl Store {
     }
 
     /// Continues a saved chat in a new session, as it is on disk now. Another
-    /// session of the same chat stops saving to it. `None` if it is gone.
+    /// session of the same chat stops saving to it. With saving on it counts as
+    /// used, so it is not the next one removed. `None` if it is gone.
     pub(crate) fn resume(
         &self,
         session: &str,
@@ -323,14 +341,18 @@ impl Store {
         let mut tracked = tracked();
         let path = self.path(id)?;
         let mut chat = read(&path)?;
-        // Written with the next turn.
         chat.model = model.to_owned();
+        if self.enabled() {
+            chat.updated = now();
+            write(&path, &chat);
+        }
         tracked.retain(|_, entry| entry.path != path);
         tracked.insert(
             session.to_owned(),
             Tracked {
                 path,
-                chat: chat.clone(),
+                model: model.to_owned(),
+                unwritten: None,
                 holds_secret,
             },
         );
@@ -343,20 +365,20 @@ impl Store {
         let Some(path) = self.path(id) else {
             return Ok(false);
         };
+        let removed = remove(&path)?;
         tracked.retain(|_, entry| entry.path != path);
-        remove(&path)
+        Ok(removed)
     }
 
     /// Removes every saved chat, whatever repository or address it belongs to.
     pub(crate) fn delete_all(&self) -> Result<(), String> {
         let mut tracked = tracked();
-        tracked.retain(|_, entry| entry.path.parent() != Some(&self.dir));
         let entries = match std::fs::read_dir(&self.dir) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Ok(entries) => Some(entries),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => return Err(error.to_string()),
         };
-        for entry in entries {
+        for entry in entries.into_iter().flatten() {
             let path = entry.map_err(|error| error.to_string())?.path();
             // Also removes what an interrupted write left behind.
             if path
@@ -366,6 +388,8 @@ impl Store {
                 std::fs::remove_file(path).map_err(|error| error.to_string())?;
             }
         }
+        // Also chats not written yet. A chat that could not be removed goes on.
+        tracked.retain(|_, entry| entry.path.parent() != Some(&self.dir));
         Ok(())
     }
 }
@@ -541,6 +565,52 @@ mod tests {
         store.delete_all().unwrap();
         assert!(store.list("other", "b").is_empty());
         assert!(store.enabled());
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn a_removed_chat_stays_removed_and_a_failed_removal_keeps_saving() {
+        let data = directory("removed");
+        let store = Store::new(&data);
+        store.set_enabled(true).unwrap();
+        let session = uuid::Uuid::new_v4().to_string();
+        let first = chat("r", "b");
+        let id = first.id.clone();
+        store
+            .track(&session, first, || vec![user("ett")], nothing_secret())
+            .unwrap();
+        let dir = data.join("web-chats");
+
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        assert!(store.delete(&id).is_err());
+        assert!(store.delete_all().is_err());
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        record(&session, &user("två"));
+        assert_eq!(store.read(&id).unwrap().turns.len(), 2);
+
+        // Removed by another agent or by the limit.
+        std::fs::remove_file(dir.join(format!("{id}.json"))).unwrap();
+        record(&session, &user("tre"));
+        assert!(store.read(&id).is_none());
+        let again = store
+            .track(
+                &session,
+                chat("r", "b"),
+                || vec![user("fyra")],
+                nothing_secret(),
+            )
+            .unwrap();
+        assert_ne!(again, id);
+
+        // An opened chat counts as used.
+        let mut old = store.read(&again).unwrap();
+        old.updated = 1;
+        assert!(write(&dir.join(format!("{again}.json")), &old));
+        store
+            .resume(&session, &again, "model", nothing_secret())
+            .unwrap();
+        assert!(store.read(&again).unwrap().updated > 1);
+        store.delete_all().unwrap();
         std::fs::remove_dir_all(data).unwrap();
     }
 

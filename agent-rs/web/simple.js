@@ -593,7 +593,11 @@ $("save-chats").addEventListener("change", async () => {
     if (saving && session) {
       const sessionId = session;
       const chatId = await saveChat(sessionId);
-      if (session === sessionId) activeChat = chatId;
+      if (session === sessionId) {
+        activeChat = chatId;
+        // An opened chat may have said that it would not be saved.
+        if (chatId) $("session-status").textContent = "Chatten sparas.";
+      }
     }
   } catch (error) {
     $("saved-status").textContent = error.message;
@@ -625,6 +629,12 @@ async function openChat(chat) {
   if ($("provider").value !== chat.provider || !loggedIn || !$("model").value) {
     $("saved-status").textContent =
       `Välj providern ${chat.provider}, logga in om den kräver det och välj en modell.`;
+    return;
+  }
+  // Opening it again would lose the answer on its way.
+  if (chatPending && chat.id === activeChat) {
+    $("saved-status").textContent =
+      "Vänta på svaret eller avbryt det innan du öppnar chatten igen.";
     return;
   }
   const selectedRepository = $("repository").value;

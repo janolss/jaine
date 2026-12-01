@@ -231,6 +231,29 @@ test("a saved chat of another provider is not sent to the chosen one", async () 
   assert.equal(calls.some(call => call.url.endsWith("/open")), false);
 });
 
+test("the chat in progress is not opened again while its answer is pending", async () => {
+  let answer;
+  const listed = { saving: true, chats: [savedChat] };
+  const { elements, calls, ready } = harness([], { ...localProvider(),
+    "/simple/chats?repositoryId=": [{ saving: true, chats: [] }],
+    [listing]: [listed, listed],
+    "/simple/chats/track": [{ chatId: "chat" }],
+    "/v1/sessions": [{ sessionId: "session", provider: "local", model: "m" }],
+    "/v1/chat": [new Promise(resolve => { answer = resolve; })],
+  });
+  await ready;
+  await choose(elements);
+  await elements.start.emit("click");
+  await settled();
+  elements.message.value = "Visa roller";
+  const pending = elements["chat-form"].emit("submit");
+  await elements["saved-chats"].children[0].children[2].emit("click");
+  assert.match(elements["saved-status"].textContent, /Vänta på svaret/);
+  assert.equal(calls.some(call => call.url.endsWith("/open")), false);
+  answer({ reply: "Nio", error: null });
+  await pending;
+});
+
 test("removing the chat in progress says that it is no longer saved", async () => {
   const listed = { saving: true, chats: [savedChat] };
   const { elements, ready } = harness([], { ...localProvider(),
