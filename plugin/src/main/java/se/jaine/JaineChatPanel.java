@@ -37,7 +37,7 @@ public final class JaineChatPanel extends JPanel {
   private final JLabel contextLabel = new JLabel();
   private final JLabel modelLabel = new JLabel("Modell: ingen session");
   private final JLabel projectLabel = new JLabel("Projekt: ingen session");
-  private final JLabel sourceLabel = new JLabel("Källa för nästa tur: ingen");
+  private final JLabel sourceLabel = new JLabel("Källa för nästa meddelande: ingen");
   private final JTextArea history = new JTextArea();
   private final JTextField input = new JTextField();
   private final JButton send = new JButton("Skicka");
@@ -48,7 +48,7 @@ public final class JaineChatPanel extends JPanel {
   private final JButton chooseProject = new JButton("Välj projekt");
   private final JButton browseArtifacts = new JButton("Artefakter");
   private final JButton browseSources = new JButton("Källor");
-  private final JButton selectChatSource = new JButton("Välj källa för nästa tur");
+  private final JButton selectChatSource = new JButton("Välj källa för nästa meddelande");
   private final JButton importSource = new JButton("Importera källa");
   private final JButton abandonSourceImport = new JButton("Överge import");
   private final JButton browseHistory = new JButton("Sessionshistorik");
@@ -579,7 +579,7 @@ public final class JaineChatPanel extends JPanel {
   private record SelectedChatSource(ArtifactContext context, String sourceId) {}
   private enum SourceConsent {
     CANCEL, CONFIRM;
-    @Override public String toString() { return this == CANCEL ? "Avbryt" : "Välj för nästa tur"; }
+    @Override public String toString() { return this == CANCEL ? "Avbryt" : "Välj för nästa meddelande"; }
   }
   private record SourceImportContext(long generation, String sessionId, String repo, long projectVersion,
       AgentClient.AgentTarget target, String projectId) {}
@@ -923,10 +923,10 @@ public final class JaineChatPanel extends JPanel {
       }
       int total = count + page.turns().size();
       boolean hasNext = page.nextCursor() != null && total < 256;
-      String heading = (total == 0 ? "Historiken är tom." : "Sparade turer " + (count + 1) + "–" + total
+      String heading = (total == 0 ? "Historiken är tom." : "Sparade meddelanden " + (count + 1) + "–" + total
           + "; text kan vara avkortad.") + " Sidorna är inte en gemensam ögonblicksbild.\n"
           + "Sessionen kan ändras eller förfalla; börja om för en ny genomgång."
-          + (page.nextCursor() != null && !hasNext ? "\nVisningsgränsen 256 turer har nåtts." : "")
+          + (page.nextCursor() != null && !hasNext ? "\nVisningsgränsen 256 meddelanden har nåtts." : "")
           + "\n\n";
       Boolean next = withHistoryDialog(generation, repo, target,
           () -> historyDialog.showPage(this, formatHistory(heading, page.turns()), hasNext));
@@ -959,7 +959,7 @@ public final class JaineChatPanel extends JPanel {
             + ". Sessionen kan saknas, ha förfallit, tillhöra ett annat repo eller kräva en nyare agent.");
       } else {
         showHistory(generation, repo, target, formatHistory(
-            "Äldre historik-API: högst de senaste 16 turerna; text kan vara avkortad.\n\n", turns));
+            "Äldre historik-API: högst de senaste 16 meddelandena; text kan vara avkortad.\n\n", turns));
       }
       finishOperation();
     }));
@@ -1546,18 +1546,18 @@ public final class JaineChatPanel extends JPanel {
       }, value -> {
         if (forChat) {
           Object consent = withSourceDialog(context, () -> sourceDialog.choose(this,
-              "Källa " + source.sourceId() + "\nNästa meddelande blir en separat verktygsfri tur med vald modell"
+              "Källa " + source.sourceId() + "\nNästa meddelande skickas separat, utan verktyg, till vald modell"
                   + " även i standardläget; svaret är inte verifierat mot modelM8.\n"
                   + "Källtexten skickas till den valda providern och kan lämna datorn, exempelvis till GitHub Copilot.\n"
                   + "Lagringen läser hela källan (högst 1 MiB); högst 16 KiB läggs till i modellbegäran."
-                  + " Endast tillägget gäller en tur.\n"
+                  + " Tillägget gäller bara det meddelandet.\n"
                   + "Assistentens svar kan återge källan, sparas i historiken, ingå i senare modellkontext"
                   + " och påverka senare verktygsförfrågningar.\n"
                   + "Välj uttryckligen för att använda källan i nästa meddelande.",
               new Object[]{SourceConsent.CANCEL, SourceConsent.CONFIRM}));
           if (consent == SourceConsent.CONFIRM && sameSourceContext(context)) {
             selectedChatSource = new SelectedChatSource(context, source.sourceId());
-            sourceLabel.setText("Källa för nästa tur: " + source.sourceId());
+            sourceLabel.setText("Källa för nästa meddelande: " + source.sourceId());
             selectChatSource.setText("Rensa källval");
           }
           finishOperation(); return;
@@ -1597,8 +1597,8 @@ public final class JaineChatPanel extends JPanel {
 
   private void clearChatSource() {
     selectedChatSource = null;
-    sourceLabel.setText("Källa för nästa tur: ingen");
-    selectChatSource.setText("Välj källa för nästa tur");
+    sourceLabel.setText("Källa för nästa meddelande: ingen");
+    selectChatSource.setText("Välj källa för nästa meddelande");
   }
 
   private boolean sourceEpochCurrent(ArtifactContext context) {
@@ -2026,7 +2026,7 @@ public final class JaineChatPanel extends JPanel {
                 return new AgentClient.ChatResult(
                     0, source == null && sid != null ? sid : "", "", java.util.List.of(),
                     source == null ? "Kunde inte kontakta agenten"
-                        : "Källturen kunde inte slutföras. Utfallet kan vara okänt.");
+                        : "Meddelandet med källa kunde inte slutföras. Utfallet kan vara okänt.");
               }
             })
         .whenComplete(
@@ -2048,7 +2048,7 @@ public final class JaineChatPanel extends JPanel {
                         return;
                       }
                       if (source != null && !sameSourceContext(source.context())) {
-                        appendSystem("Källturens kontext har ändrats. Svaret visas inte; utfallet kan vara okänt.");
+                        appendSystem("Kontexten för meddelandet med källa har ändrats. Svaret visas inte; utfallet kan vara okänt.");
                         return;
                       }
                       if (err != null) {
@@ -2060,7 +2060,7 @@ public final class JaineChatPanel extends JPanel {
                           && (result.httpStatus() < 200 || result.httpStatus() >= 300
                           || !sid.equals(result.sessionId()) || result.error() != null
                           || !result.toolsUsed().isEmpty())) {
-                        appendSystem("Källturen avvisades eller misslyckades" + apiStatus(result.httpStatus())
+                        appendSystem("Meddelandet med källa avvisades eller misslyckades" + apiStatus(result.httpStatus())
                             + ". Utfallet kan vara okänt; välj källan på nytt för ett nytt försök.");
                         status.setText("agent: fel");
                         return;

@@ -878,11 +878,11 @@ public final class AgentClient {
     try {
       capabilities = artifactRequest(target, "/v1/capabilities");
     } catch (IOException ex) {
-      throw new PreflightException("Agentens stöd för källturer kunde inte verifieras; inget meddelande skickades.");
+      throw new PreflightException("Agentens stöd för meddelanden med källa kunde inte verifieras; inget meddelande skickades.");
     }
     if (!Integer.valueOf(1).equals(capabilities.get("version"))
         || !Boolean.TRUE.equals(capabilities.get("selectedProjectSourceChat")))
-      throw new PreflightException("Agenten stöder inte källturer; inget meddelande skickades.");
+      throw new PreflightException("Agenten stöder inte meddelanden med källa; inget meddelande skickades.");
     if (!projectId.equals(artifactProject(target, sessionId)))
       throw new PreflightException("Projektkopplingen har ändrats; inget meddelande skickades.");
     return chatRequest(message, sessionId, repositoryId, repositoryName, target,
@@ -928,7 +928,7 @@ public final class AgentClient {
           ? new LimitedBody(MAX_ARTIFACT_RESPONSE, new ArtifactResponseTooLargeException())
           : new StatusOnlyBody());
       if (response.statusCode() != 200)
-        return new ChatResult(response.statusCode(), "", "", List.of(), "Källturen avvisades");
+        return new ChatResult(response.statusCode(), "", "", List.of(), "Meddelandet med källa avvisades");
       try {
         String text = StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(response.body())).toString();
         Object parsed = JSON.readValue(text, Object.class);
@@ -940,7 +940,7 @@ public final class AgentClient {
       } catch (IOException ignored) {
         // Do not expose untrusted response bodies.
       }
-      throw new IOException("Ogiltigt svar för källturen");
+      throw new IOException("Ogiltigt svar på meddelandet med källa");
     }
     HttpResponse<String> res = http.send(req, HttpResponse.BodyHandlers.ofString());
     String json = Objects.requireNonNullElse(res.body(), "");

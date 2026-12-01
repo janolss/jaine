@@ -225,7 +225,7 @@ final class SourceChatPanelTest {
       ready(panel);
       supported.set(false);
       send(panel, "unsupported");
-      awaitText(panel, "history", "stöder inte källturer");
+      awaitText(panel, "history", "stöder inte meddelanden med källa");
       ready(panel);
       assertEquals(3, chats.size());
       supported.set(true);
@@ -245,7 +245,7 @@ final class SourceChatPanelTest {
       ready(panel);
       chatStatus.set(400);
       send(panel, "rejected");
-      awaitText(panel, "history", "Källturen avvisades");
+      awaitText(panel, "history", "Meddelandet med källa avvisades");
       ready(panel);
       assertFalse(text(panel, "history").contains(TOKEN));
       assertTrue(text(panel, "sourceLabel").contains("ingen"));
