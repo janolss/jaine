@@ -33,7 +33,7 @@ Uppgifter i nyckelringen tas bort separat i appen Nyckelhanterare.
 | ”Medföljande Copilot CLI kunde inte verifieras” | Flytta mappen till exempelvis `~/Applications`. Packa upp på nytt om filen har ändrats. |
 | ”Kunde inte förbereda Copilot-katalogen” | Katalogen i meddelandet ska ägas av dig, ha behörigheten `700` och inte vara en symbolisk länk. |
 | ”modelM8 kunde inte starta” | Starta om JAIne och kontrollera 2c8-adressen. Den ska använda HTTPS, eller `http://127.0.0.1` lokalt. |
-| ”Inga repon hittades” eller repon kan inte hämtas | Kontrollera adress och API-nyckel och starta om JAIne; anslutningen kan inte bytas under körning. |
+| ”Inga repon hittades” eller repon kan inte hämtas | Öppna inställningarna (⚙), ändra adress eller nyckel och välj **Spara för nästa start**, och starta sedan om JAIne. Anslutningen kan inte bytas under körning. **Glöm sparade inställningar** tar bort dem. |
 | Ändringar utförs inte | Skrivrutan måste vara ikryssad vid anslutningen. Låskrav och spärrlistor i modelM8 gäller även då. |
 | ”Ollama HTTP-fel: tidsgränsen överskreds” | Modellen svarade inte inom 120 sekunder. Prova igen när den är laddad, eller välj en mindre modell. |
 | Inga Ollama-modeller visas | Kontrollera att Ollama körs och att `ollama list` visar minst en modell. |
@@ -47,7 +47,16 @@ om den inte öppnas, använd länken som skrivs i terminalen.
 Välj provider och logga in om den kräver det. Ange 2c8-backendens adress
 och API-nyckel, välj ett repo och en tillgänglig modell i listorna och
 starta chatten. Ingen repo-UUID eller agenttoken
-behöver matas in. Ändringar och radering är avstängda från start. De kan
+behöver matas in. Adressen, nyckeln och valet att tillåta ändringar sparas på datorn
+och används när JAIne startar nästa gång, så att anslutningen sker av sig själv.
+Nyckeln sparas krypterad i `web-2c8.json`, med krypteringsnyckeln i en separat privat fil
+(`web-2c8.key`, bara ägaren kan läsa den) i användarens datakatalog. Det skyddar mot en
+kopierad enskild fil, en säkerhetskopia eller en logg, men inte mot ett program som körs
+som samma användare och kan läsa båda filerna. Under körning skriver webbläget också
+`agent.json` (adress och agenttoken, privat fil) så att pluginet hittar agenten; filen tas
+bort när JAIne avslutas. Behandla den som en hemlighet. Ändrad adress, nyckel eller
+skrivval sparas för nästa start. Lämnar du nyckeln tom behålls den sparade, men bara för
+samma adress. **Glöm sparade inställningar** tar bort både inställningarna och nyckeln. Ändringar och radering är avstängda från start. De kan
 aktiveras i vyn före anslutning till 2c8. Varje anrop som kan ändra något visas
 då i chatten med sina argument och utförs först när du godkänner det. **Godkänn**
 gäller det visade anropet. **Godkänn alla ändringar i sessionen** gör att vanliga

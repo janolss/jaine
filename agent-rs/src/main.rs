@@ -2020,7 +2020,7 @@ async fn main() {
         })
         .await;
     if let Some(data) = &data_directory {
-        settings_store::remove_agent_file(data);
+        settings_store::remove_agent_file(data, &config.agent_token);
     }
     if let Some(copilot) = &config.copilot {
         copilot.shut_down().await;

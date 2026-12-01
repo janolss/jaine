@@ -98,9 +98,11 @@
       <label for="base-url">Adress till 2c8-backend</label>
       <input id="base-url" type="url" placeholder="https://.../mt-backend">
       <label for="api-key">2c8 API-nyckel</label>
-      <input id="api-key" type="password" autocomplete="off">
+      <input id="api-key" type="password" autocomplete="off" placeholder="Lämna tomt för att behålla den sparade (samma adress)">
       <label class="checkbox"><input id="writes" type="checkbox"> Tillåt ändring och radering i testmiljön (du bekräftar varje anrop)</label>
       <button id="connect" type="button" class="primary">Anslut och hämta repon</button>
+      <button id="save-settings" type="button" hidden>Spara för nästa start</button>
+      <button id="forget-settings" type="button" class="deny">Glöm sparade inställningar</button>
       <p id="connect-status" role="status"></p>
     </section>
     <section>
