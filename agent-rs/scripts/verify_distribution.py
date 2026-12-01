@@ -296,9 +296,10 @@ def verify(distribution):
     copilot = target == "macos-arm64"
     if copilot:
         verify_bundled_copilot(distribution)
+    verify_agent_with_modelm8(distribution, lock["version"], copilot)
+    if copilot:
         verify_simple_web(distribution / "bin" / "jaine-agent", distribution.parent)
         verify_start_file(distribution)
-    verify_agent_with_modelm8(distribution, lock["version"], copilot)
 
 
 def verify_agent_with_modelm8(distribution, version, copilot):
