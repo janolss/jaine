@@ -366,6 +366,58 @@ fn normalize_document_query(args: &mut Map<String, Value>) {
     }
 }
 
+/// A query that only names the kind of object ("roller") is not a title. It would
+/// match nothing and make a list look empty, so it is dropped.
+fn normalize_symbol_query(args: &mut Map<String, Value>) {
+    if args
+        .get("objectType")
+        .map(string_value)
+        .is_none_or(|kind| kind.trim().is_empty())
+    {
+        return;
+    }
+    const KINDS: &[&str] = &[
+        "role",
+        "roles",
+        "roll",
+        "roller",
+        "rollen",
+        "rollerna",
+        "activity",
+        "activities",
+        "aktivitet",
+        "aktiviteter",
+        "application",
+        "applications",
+        "applikation",
+        "applikationer",
+        "businessobject",
+        "businessobjects",
+        "affärsobjekt",
+        "process",
+        "processes",
+        "processer",
+        "position",
+        "positions",
+        "positioner",
+        "organisation",
+        "organisations",
+        "organisationer",
+        "symbol",
+        "symbols",
+        "symboler",
+    ];
+    for key in ["query", "title"] {
+        let named = args
+            .get(key)
+            .map(string_value)
+            .is_some_and(|text| KINDS.contains(&text.trim().to_lowercase().as_str()));
+        if named {
+            args.remove(key);
+        }
+    }
+}
+
 /// Runs a call and returns the result for the model, and whether it succeeded.
 async fn run_tool(
     config: &Config,
@@ -408,6 +460,9 @@ async fn run_tool(
 
     if name == "search_documents" {
         normalize_document_query(&mut args);
+    }
+    if name == "search_symbols" {
+        normalize_symbol_query(&mut args);
     }
 
     if name == "list_repositories" {
@@ -804,7 +859,7 @@ fn system_prompt(named_tools: Option<&Value>) -> String {
         "Routing:".to_string(),
         "- List repositories → list_repositories".to_string(),
         "- List processes/models → find_models".to_string(),
-        "- List roles/activities/applications/business objects → search_symbols with objectType (role|activity|application|businessObject|process)".to_string(),
+        "- List or count roles/activities/applications/business objects → search_symbols with objectType (role|activity|application|businessObject|process) and NO query. query is a title filter: never put the kind of object (such as 'roller') in it. Count the items you were given; if a search for all of a kind returns 0, search again without query before saying there are none.".to_string(),
         "- Document list in a repository → search_documents with query '-' (NOT list_documents/list_files)".to_string(),
         "- Documents on an object → get_object_documents".to_string(),
         "- What is role X responsible for? → describe_role with titleQuery=X (otherwise find_symbol_usage)".to_string(),
@@ -2191,6 +2246,22 @@ mod tests {
         assert_eq!(resolve_repo_from_result("repo", &ambiguous), None);
         assert!(is_repo_id(id));
         assert!(!is_repo_id("Repo"));
+    }
+
+    #[test]
+    fn a_symbol_query_that_only_names_the_kind_is_dropped() {
+        let mut args = Map::new();
+        args.insert("objectType".into(), json!("role"));
+        args.insert("query".into(), json!(" Roller "));
+        normalize_symbol_query(&mut args);
+        assert!(!args.contains_key("query"));
+        args.insert("query".into(), json!("Kund"));
+        normalize_symbol_query(&mut args);
+        assert_eq!(args["query"], "Kund");
+        let mut args = Map::new();
+        args.insert("query".into(), json!("roller"));
+        normalize_symbol_query(&mut args);
+        assert_eq!(args["query"], "roller");
     }
 
     #[test]

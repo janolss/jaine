@@ -10,7 +10,7 @@ the agent and modelM8, never through the Extension Framework `store`.
 | Part | File |
 |---|---|
 | OSGi bundle manifest; imports Swing and the Extension Framework `ui` and `store` packages | `src/main/resources/META-INF/MANIFEST.MF` |
-| Declarative Services component: registers `JaineSidebar` as a `se.conciliate.extensions.ui.Sidebar` and injects the `MTStore` | `src/main/resources/OSGI-INF/service-declaration.xml` |
+| Declarative Services component: registers `JaineSidebar` as a `se.conciliate.extensions.ui.Sidebar` and injects the `MTStore` and, optionally, the `Shell` and `Binder` | `src/main/resources/OSGI-INF/service-declaration.xml` |
 | Sidebar entry point; creates the chat panel lazily and disposes it when the store goes away | `JaineSidebar.java` |
 | The Swing UI and all user flows | `JaineChatPanel.java` |
 | HTTP client for the agent API (`java.net.http` and a relocated Jackson) | `AgentClient.java` |
@@ -25,43 +25,62 @@ calls run off the Swing event thread.
 
 ## Features
 
-All button labels are in Swedish.
+The panel is reduced to choosing a model, chatting and approving changes. All
+text in the panel is Swedish.
 
-| Button | What it does |
-|---|---|
-| **Skicka** (send) | Sends the message to `POST /v1/chat` with the active repository. |
-| **Ny session** (new session) | Starts a new session in the same context; keeps the draft. |
-| **Anslut agent** (connect agent) | Sets the agent address and token for this MT process (memory only). Only HTTPS or `http://127.0.0.1` is accepted. |
-| **Välj provider och modell** | Creates a new session through `POST /v1/sessions`, with login if the provider needs it. |
-| **Välj modell** (choose model) | Changes the model within the session's provider. |
-| **Välj projekt** (choose project) | Links the session to a local JAIne project. The link cannot be changed later. |
-| **Skapa projekt** / **Överge försök** | Creates a project idempotently; after an unknown outcome the same attempt can be resumed, or abandoned. |
-| **Artefakter** (artifacts) | Lists the linked project's artifacts and reads any revision. Read-only. |
-| **Källor** (sources) | Lists and reads the project's sources. |
-| **Välj källa för nästa omgång** | Sends one source with the next message. See [sources](../agent-rs/docs/storage.md#sources). |
-| **Importera källa** / **Överge import** | Imports a local UTF-8 file (at most 1 MiB) as a new immutable source; an unknown outcome can be resumed with the same ID and bytes. |
-| **Sessionshistorik** (session history) | Lists the repository's sessions and reads their history page by page. Does not reopen a session. |
-| **Sparade chattar** (saved chats) | Lists the chats the agent saved for the active repository on the connected 2c8 address, and continues one in a new session with the same provider and model. Needs an agent in web mode. |
-| **Inställningar (webb)** (settings, web) | Points to the agent's web view, where the 2c8 address, API key, Copilot login and chat saving are set. |
+- **Provider and model.** Two selects under the chat show a grey hint (*Välj
+  provider*, *Välj modell*) until something is chosen. `copilot-2c8-grounded` is
+  shown as *GitHub Copilot*. The last provider and model are remembered per user
+  (Java preferences) and filled in at the next start; the model is only filled in
+  if the provider is already signed in, and a sign-in is never started by itself.
+  Choosing a model starts a new chat with it (`POST /v1/sessions`) and clears the
+  previous one. If a model is chosen but there is no chat (for example after a
+  repository change), the chat is created when the first message is sent.
+- **Send** posts the message to `POST /v1/chat` with the active repository and
+  the active model (below).
+- **Active model as context.** The model open in the active tab is sent as
+  `context.modelId` and `context.modelTitle` (its UUID and title), so a question
+  such as "review this model" can be answered directly. A grey line above the
+  selects shows which model is sent, or that none is open.
+- **Write approvals.** The plugin sends `interactiveApproval`. A change the
+  agent wants to make appears below the chat as a card with the call's arguments
+  and *Godkänn*, *Godkänn alla i sessionen* (only when the call allows it) and
+  *Neka*; the decision is written as a line in the chat, and an unanswered
+  question is denied after ten minutes. The checkbox *Tillåt ändringar* approves
+  ordinary changes for the chat without asking (the same as *Godkänn alla i
+  sessionen*); deletions, unlocks and the other calls that are always asked one
+  by one still ask. The checkbox is cleared, and the approval revoked in the agent,
+  when the chat is left. Writes must also be allowed in the agent (the box when
+  connecting to 2c8 in the web view).
+- **Refresh after a change.** After a reply in which a change was approved, the
+  active model tab is refreshed so that the change shows. The plugin presses the
+  tab's own *Uppdatera från databasen* button (found by its tooltip), which keeps
+  the zoom and position. If the button is not found, the model is closed and opened
+  again and the zoom and scroll position are restored. A tab with unsaved changes
+  is left alone. This uses Modeling Tool's internal classes (`DefaultModelingView`)
+  through reflection, not the Extension Framework API, so it may stop working in a
+  new version of Modeling Tool.
 
 The status line shows whether the agent is reachable and, for an agent in web
 mode, whether it is connected to 2c8 (`GET /v1/settings`, which never contains
 the key). The plugin has no settings dialog of its own for 2c8 or Copilot: the
-agent owns those settings.
+agent owns those settings, and the agent address and token are found through
+`agent.json` (see below).
 
-What projects, sources and artifacts are is described in
+Removed from the panel in 0.5.0, while the code and the agent API remain:
+the buttons for connecting an agent, session history, saved chats, projects,
+artifacts, sources and the web view, and the rows for repository, model and
+project. What projects, sources and artifacts are is described in
 [local storage](../agent-rs/docs/storage.md).
 
 ### Not supported yet
 
 Compared with the agent's web UIs the plugin lacks:
 
-- **Write approvals.** The plugin does not send `interactiveApproval`, so the
-  agent denies every call that would change 2c8. The plugin can only read.
 - Cancelling a running answer, progress display and streamed drafts.
-- Reasoning level, model warm-up and remembering the last model.
-- Turning chat saving on or off (done in the web view) and the model review
-  button.
+- Reasoning level and model warm-up.
+- Turning chat saving on or off (done in the web view). Chats held in the plugin
+  are not saved.
 
 See [chat behaviour](../agent-rs/docs/chat.md) for what these features do.
 
@@ -136,8 +155,11 @@ in `ext-local/`, which is copied in at start.
 
 ## Limitations
 
-- Only tested against a synthetic agent, not in a real Modeling Tool installation
-  for all features.
+- The provider and model selects, chatting, approving a change, the active model
+  as context and the refresh after a change were tried by hand in Modeling Tool
+  5.0 BETA 6. Approving the tools that are always asked (deletions, unlocks) and
+  signing in to Copilot from the plugin were not. The other features are only
+  tested against a synthetic agent.
 - The token is shared: anyone with it can read all sessions, projects and sources
   on the agent. The same address and token do not prove that it is the same agent
   or storage after a restart.

@@ -13,5 +13,17 @@
                policy="static"
                bind="bindStore"
                unbind="unbindStore" />
+    <reference name="Shell"
+               interface="se.conciliate.extensions.ui.Shell"
+               cardinality="0..1"
+               policy="dynamic"
+               bind="bindShell"
+               unbind="unbindShell" />
+    <reference name="Binder"
+               interface="se.conciliate.extensions.ui.Binder"
+               cardinality="0..1"
+               policy="dynamic"
+               bind="bindBinder"
+               unbind="unbindBinder" />
   </scr:component>
 </components>

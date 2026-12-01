@@ -37,6 +37,47 @@ public final class AgentModelClientTest {
   }
 
   @Test
+  void aChangeIsAskedAboutAndTheAnswerIsSentBeforeTheReply() throws Exception {
+    java.util.List<String> bodies = new java.util.concurrent.CopyOnWriteArrayList<>();
+    HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+    server.createContext("/v1", exchange -> {
+      String path = exchange.getRequestURI().getPath();
+      bodies.add(path + " " + new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
+      String json = path.equals("/v1/chat")
+          ? "{\"approval\":{\"id\":\"a1\",\"tool\":\"lock_write_repository\",\"destructive\":false,"
+              + "\"sessionApprovable\":true,\"expiresInSeconds\":600,\"arguments\":{\"repositoryId\":\"r\"}}}"
+          : "{\"sessionId\":\"s1\",\"reply\":\"Klart\",\"toolsUsed\":[\"lock_write_repository\"],\"error\":null}";
+      byte[] bytes = json.getBytes(StandardCharsets.UTF_8);
+      exchange.sendResponseHeaders(200, bytes.length);
+      exchange.getResponseBody().write(bytes);
+      exchange.close();
+    });
+    server.start();
+    String previousUrl = System.getProperty("jaine.agent.baseUrl");
+    System.setProperty("jaine.agent.baseUrl", "http://127.0.0.1:" + server.getAddress().getPort());
+    try {
+      AtomicReference<AgentClient.ApprovalRequest> asked = new AtomicReference<>();
+      AgentClient.ChatResult result = new AgentClient().chatInteractive("Byt namn", "s1", "r", "Repo",
+          "11111111-1111-4111-8111-111111111111", "Sälja", null,
+          request -> { asked.set(request); return AgentClient.Decision.APPROVE_SESSION; });
+      check("lock_write_repository".equals(asked.get().tool()) && asked.get().sessionApprovable(), "Question not shown");
+      check(asked.get().arguments().contains("repositoryId"), "Arguments missing");
+      check("Klart".equals(result.reply()) && result.error() == null, "Reply missing");
+      check(bodies.get(0).contains("\"interactiveApproval\":true"), "Approval mode not requested");
+      check(bodies.get(0).contains("\"modelId\":\"11111111-1111-4111-8111-111111111111\"")
+          && bodies.get(0).contains("\"modelTitle\":\"Sälja\""), "Active model not sent");
+      check(bodies.get(1).startsWith("/v1/approvals/a1 ") && bodies.get(1).contains("\"approve\":true")
+          && bodies.get(1).contains("\"forSession\":true"), "Answer not sent");
+      bodies.clear();
+      new AgentClient().chatInteractive("Byt namn", "s1", "r", "Repo", null, request -> AgentClient.Decision.DENY);
+      check(bodies.get(1).contains("\"approve\":false") && !bodies.get(1).contains("forSession"), "Denial not sent");
+    } finally {
+      server.stop(0);
+      restoreProperty("jaine.agent.baseUrl", previousUrl);
+    }
+  }
+
+  @Test
   void syntheticHttpResponses() throws Exception {
     AtomicReference<String> response = new AtomicReference<>("{}");
     AtomicReference<String> query = new AtomicReference<>();

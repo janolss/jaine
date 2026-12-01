@@ -191,7 +191,7 @@ pub fn tools_json() -> serde_json::Value {
             "type": "function",
             "function": {
                 "name": "search_symbols",
-                "description": "Search symbols in one repository. Filter with objectType: activity, role, application, businessObject, process, position, organisation, or|vägval. Optional query = title substring.",
+                "description": "Search symbols in one repository. Filter with objectType: activity, role, application, businessObject, process, position, organisation, or|vägval. Optional query = title substring; leave it out to list all of a kind, and never put the kind itself (such as roller) in it.",
                 "parameters": {
                     "type": "object",
                     "properties": {

@@ -3,6 +3,8 @@ package se.jaine;
 import javax.swing.Icon;
 import javax.swing.JComponent;
 import se.conciliate.extensions.store.MTStore;
+import se.conciliate.extensions.ui.Binder;
+import se.conciliate.extensions.ui.Shell;
 import se.conciliate.extensions.ui.Sidebar;
 import se.conciliate.extensions.ui.SidebarSettings;
 
@@ -13,6 +15,28 @@ public final class JaineSidebar implements Sidebar {
 
   private MTStore store;
   private JaineChatPanel panel;
+  private volatile Shell shell;
+  private volatile Binder binder;
+
+  public void bindShell(Shell shell) {
+    this.shell = shell;
+    if (panel != null) panel.setUiServices(this.shell, binder);
+  }
+
+  public void unbindShell(Shell shell) {
+    if (this.shell == shell) this.shell = null;
+    if (panel != null) panel.setUiServices(this.shell, binder);
+  }
+
+  public void bindBinder(Binder binder) {
+    this.binder = binder;
+    if (panel != null) panel.setUiServices(shell, this.binder);
+  }
+
+  public void unbindBinder(Binder binder) {
+    if (this.binder == binder) this.binder = null;
+    if (panel != null) panel.setUiServices(shell, this.binder);
+  }
 
   public void bindStore(MTStore store) {
     this.store = store;
@@ -57,6 +81,7 @@ public final class JaineSidebar implements Sidebar {
   public JComponent getContent() {
     if (panel == null) {
       panel = new JaineChatPanel(store);
+      panel.setUiServices(shell, binder);
     }
     return panel;
   }

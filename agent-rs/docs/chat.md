@@ -126,8 +126,8 @@ How a client takes part:
 
 Rules:
 
-- Without `interactiveApproval` every such call is denied. **This includes the
-  Modeling Tool plugin today**, which cannot show approvals.
+- Without `interactiveApproval` every such call is denied. The Modeling Tool
+  plugin sends it and shows the question below the chat.
 - A denied call is not executed and not asked again with the same arguments in
   the same turn.
 - An unanswered question is denied after ten minutes, together with the turn's
@@ -179,7 +179,7 @@ finish so that the journal gets its outcome. The turn answers `Svaret avbröts.`
 ("The answer was cancelled"), with a hint to check 2c8 if anything was approved.
 
 The legacy `copilot-chat-only` mode, rule-based mode (`USE_LLM=false`) and
-clients without `interactiveApproval` (including the plugin) cannot cancel.
+clients without `interactiveApproval` cannot cancel, and the plugin has no stop button.
 
 ## Progress and streamed drafts
 
