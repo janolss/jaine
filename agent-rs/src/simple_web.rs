@@ -178,6 +178,7 @@ pub(crate) fn router(config: config::Config, data: Option<PathBuf>) -> Router {
     });
     Router::new()
         .route("/v1/settings", get(settings).delete(forget_settings))
+        .route("/v1/settings/2c8", axum::routing::put(update_settings))
         .route("/simple/", get(index))
         .route("/simple/app.js", get(script))
         .route("/simple/style.css", get(style))
@@ -657,14 +658,67 @@ async fn connect(
     if !authorized(&headers, &state) {
         return reply(StatusCode::UNAUTHORIZED, json!({"error":"Obehörig"}));
     }
-    if !config::safe_web_key_backend(&request.base_url)
-        || request.api_key.is_empty()
-        || request.api_key.len() > 4096
-        || !request
-            .api_key
-            .bytes()
-            .all(|byte| (0x21..=0x7e).contains(&byte))
-    {
+    apply_settings(
+        &state,
+        request.base_url,
+        Some(request.api_key),
+        request.allow_writes,
+    )
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SettingsUpdate {
+    base_url: String,
+    /// Left out, the saved key is kept.
+    api_key: Option<String>,
+    allow_writes: bool,
+}
+
+/// Changes the 2c8 settings. They are kept at once; modelM8 is started with them
+/// if it still waits for them, and otherwise they are used from the next start.
+async fn update_settings(
+    State(state): State<Arc<SimpleState>>,
+    headers: HeaderMap,
+    Json(request): Json<SettingsUpdate>,
+) -> Response {
+    if !authorized(&headers, &state) {
+        return reply(StatusCode::UNAUTHORIZED, json!({"error":"Obehörig"}));
+    }
+    apply_settings(
+        &state,
+        request.base_url,
+        request.api_key,
+        request.allow_writes,
+    )
+    .await
+}
+
+fn valid_api_key(key: &str) -> bool {
+    !key.is_empty() && key.len() <= 4096 && key.bytes().all(|byte| (0x21..=0x7e).contains(&byte))
+}
+
+async fn apply_settings(
+    state: &SimpleState,
+    base_url: String,
+    api_key: Option<String>,
+    allow_writes: bool,
+) -> Response {
+    let api_key = api_key.or_else(|| {
+        state
+            .data
+            .as_deref()
+            .and_then(settings_store::load)
+            .map(|saved| saved.api_key)
+    });
+    let Some(api_key) = api_key.filter(|key| valid_api_key(key)) else {
+        return reply(
+            StatusCode::BAD_REQUEST,
+            json!({"error":"Kontrollera 2c8-adressen och API-nyckeln"}),
+        );
+    };
+    if !config::safe_web_key_backend(&base_url) {
         return reply(
             StatusCode::BAD_REQUEST,
             json!({"error":"Kontrollera 2c8-adressen och API-nyckeln"}),
@@ -679,27 +733,37 @@ async fn connect(
         );
     };
     let saved = settings_store::Saved {
-        base_url: request.base_url.clone(),
-        api_key: request.api_key.clone(),
-        allow_writes: request.allow_writes,
+        base_url: base_url.clone(),
+        api_key: api_key.clone(),
+        allow_writes,
     };
+    let keep = || {
+        // A failure only means that the settings must be entered again.
+        if let Some(data) = &state.data
+            && let Err(error) = settings_store::save(data, &saved)
+        {
+            tracing::warn!(%error, "could not save the 2c8 settings");
+        }
+    };
+    if !manager.awaits_web_key() {
+        // modelM8 runs with the earlier settings until the next start.
+        keep();
+        return reply(
+            StatusCode::ACCEPTED,
+            json!({"status":"saved","appliesAfterRestart":true}),
+        );
+    }
     match manager
         .start_with_web_settings(
             command,
             state.config.mcp_timeout_ms,
-            request.api_key,
-            Some((request.base_url, request.allow_writes)),
+            api_key,
+            Some((base_url, allow_writes)),
         )
         .await
     {
         Ok(()) => {
-            // Kept so that the next start connects by itself. A failure only
-            // means that the settings must be entered again.
-            if let Some(data) = &state.data
-                && let Err(error) = settings_store::save(data, &saved)
-            {
-                tracing::warn!(%error, "could not save the 2c8 settings");
-            }
+            keep();
             reply(StatusCode::ACCEPTED, json!({"status":"starting"}))
         }
         Err(()) => reply(
@@ -1225,5 +1289,71 @@ mod tests {
             }])
         );
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn settings_update_checks_address_and_key_and_needs_the_token() {
+        let state = Arc::new(SimpleState {
+            config: test_config(String::new()),
+            login: Mutex::new(Login::NotStarted),
+            choices: Mutex::new(None),
+            chats: None,
+            data: None,
+        });
+        let update = |base: &str, key: Option<&str>| SettingsUpdate {
+            base_url: base.into(),
+            api_key: key.map(Into::into),
+            allow_writes: false,
+        };
+        let mut headers = HeaderMap::new();
+        headers.insert(header::AUTHORIZATION, "Bearer test-token".parse().unwrap());
+        let status = |response: Response| response.status();
+        assert_eq!(
+            status(
+                update_settings(
+                    State(state.clone()),
+                    HeaderMap::new(),
+                    Json(update("https://example.test", Some("key")))
+                )
+                .await
+            ),
+            StatusCode::UNAUTHORIZED
+        );
+        // No key given and none saved.
+        assert_eq!(
+            status(
+                update_settings(
+                    State(state.clone()),
+                    headers.clone(),
+                    Json(update("https://example.test", None))
+                )
+                .await
+            ),
+            StatusCode::BAD_REQUEST
+        );
+        // An address that may not carry the key.
+        assert_eq!(
+            status(
+                update_settings(
+                    State(state.clone()),
+                    headers.clone(),
+                    Json(update("http://example.test", Some("key")))
+                )
+                .await
+            ),
+            StatusCode::BAD_REQUEST
+        );
+        // Valid, but this configuration has no modelM8.
+        assert_eq!(
+            status(
+                update_settings(
+                    State(state),
+                    headers,
+                    Json(update("https://example.test", Some("key")))
+                )
+                .await
+            ),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
     }
 }
