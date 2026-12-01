@@ -607,8 +607,37 @@ Den enkla webbvyn (`jaine-agent web`) använder inte sessionslagringen nedan. D�
 användaren i stället välja att spara chattar, se avsnittet om webbläget i
 [DISTRIBUTION.md](DISTRIBUTION.md). Agentens API för det finns bara i webbläget och
 kräver agenttoken: `GET` och `DELETE /simple/chats`, `POST /simple/chats/saving`,
-`POST /simple/chats/track`, `POST /simple/chats/{id}/open` och
-`DELETE /simple/chats/{id}`.
+`POST /simple/chats/track`, `GET /simple/chats/{id}`, `POST /simple/chats/{id}/open` och
+`DELETE /simple/chats/{id}`. Samma anrop finns även under `/v1/chats`, så att pluginet
+delar de sparade chattarna med webbvyn. `GET /v1/repositories` motsvarar
+`/simple/repositories`.
+
+### Delade inställningar för webbvyn och pluginet
+
+I webbläget äger agenten inställningarna. Alla anrop kräver agenttoken och ingen
+returnerar 2c8-nyckeln.
+
+- `GET /v1/settings` visar 2c8-anslutningen (`baseUrl`, `connected`, `state`, `hasKey`,
+  `allowWrites`, `saved`), varje provider med `requiresLogin` och inloggningsstatus
+  (`login`: `not_started`, `pending`, `ready` eller `failed`) samt om chattar sparas.
+  En Copilot-inloggning som gjordes före starten visas som `ready`.
+- `PUT /v1/settings/2c8` med `{"baseUrl":"…","apiKey":"…","allowWrites":false}` sparar
+  inställningarna. Utelämnas `apiKey` behålls den sparade nyckeln. Väntar modelM8
+  fortfarande på nyckeln startas den (`202 starting`); annars gäller ändringen från
+  nästa start (`202`, `appliesAfterRestart`).
+- `DELETE /v1/settings` glömmer de sparade inställningarna. Pågående anslutning berörs inte.
+
+Adressen och nyckeln sparas i datakatalogen (`web-2c8.json`) och används för att ansluta
+automatiskt vid nästa start. Nyckeln är krypterad (ChaCha20-Poly1305) med en slumpad
+nyckel i en separat privat fil (`web-2c8.key`, läge 0600). Det skyddar mot att nyckeln
+läcker via en säkerhetskopia, en logg eller en enskild kopierad fil, men inte mot en
+process som körs som samma användare och kan läsa båda filerna. Saknas den privata
+filen eller går det inte att dekryptera den gäller inställningarna som osparade.
+
+Webbläget skriver `agent.json` i datakatalogen (`baseUrl`, `token`, `pid`, läge 0600) när
+det startat och tar bort filen vid avslut. Port och token slumpas vid varje start, så
+pluginet läser dem därifrån i stället för att användaren skriver in dem. Filen innehåller
+agenttoken och ska behandlas som en hemlighet.
 
 `GET /v1/session/history?sessionId=<id>` returnerar den befintliga sessionens
 bevarade turer i ordning som `{"sessionId":"...","turns":[{"role":"user",

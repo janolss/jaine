@@ -1981,6 +1981,20 @@ async fn main() {
     } else {
         tracing::info!("modelM8 → {}", config.modelm8_url);
     }
+    let data_directory = if simple {
+        paths::user_directories().data
+    } else {
+        None
+    };
+    if let Some(data) = &data_directory
+        && let Err(error) = settings_store::write_agent_file(
+            data,
+            &format!("http://{bound_addr}"),
+            &config.agent_token,
+        )
+    {
+        tracing::warn!(%error, "could not tell the plugin where the agent is");
+    }
     if simple {
         let url = format!("http://{bound_addr}/simple/#{}", config.agent_token);
         println!("Öppna JAIne: {url}");
@@ -2005,6 +2019,9 @@ async fn main() {
             }
         })
         .await;
+    if let Some(data) = &data_directory {
+        settings_store::remove_agent_file(data);
+    }
     if let Some(copilot) = &config.copilot {
         copilot.shut_down().await;
     }

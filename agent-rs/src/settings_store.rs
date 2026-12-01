@@ -15,6 +15,7 @@ use crate::session_disk::{read_private, replace_private};
 
 const SETTINGS_FILE: &str = "web-2c8.json";
 const KEY_FILE: &str = "web-2c8.key";
+const AGENT_FILE: &str = "agent.json";
 const MAX_BYTES: u64 = 16 * 1024;
 const NONCE_LEN: usize = 12;
 
@@ -121,6 +122,22 @@ pub(crate) fn forget(dir: &Path) {
     let _ = std::fs::remove_file(key);
 }
 
+/// Tells the plugin on this computer where the running web agent is. The port
+/// and the token change at every start, so the plugin reads them from here.
+pub(crate) fn write_agent_file(dir: &Path, base_url: &str, token: &str) -> Result<(), String> {
+    let bytes = serde_json::to_vec(&serde_json::json!({
+        "baseUrl": base_url,
+        "token": token,
+        "pid": std::process::id(),
+    }))
+    .map_err(|error| error.to_string())?;
+    replace_private(&dir.join(AGENT_FILE), &bytes)
+}
+
+pub(crate) fn remove_agent_file(dir: &Path) {
+    let _ = std::fs::remove_file(dir.join(AGENT_FILE));
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -183,6 +200,23 @@ mod tests {
         save(&dir, &sample()).unwrap();
         forget(&dir);
         assert!(load(&dir).is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_agent_file_is_private_and_removed_again() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp();
+        write_agent_file(&dir, "http://127.0.0.1:1234", "tok").unwrap();
+        let path = dir.join(AGENT_FILE);
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o077, 0);
+        let value: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(value["baseUrl"], "http://127.0.0.1:1234");
+        assert_eq!(value["token"], "tok");
+        assert_eq!(value["pid"], std::process::id());
+        remove_agent_file(&dir);
+        assert!(!path.exists());
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
