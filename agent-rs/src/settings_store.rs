@@ -1,0 +1,188 @@
+//! The 2c8 address and key of the web view, kept between starts.
+//!
+//! The key is encrypted with a random key held in a separate private file. That
+//! keeps it out of backups, logs and a copy of the settings file alone, but not
+//! from a process of the same user that can read both files. Without a private
+//! file system (non-Unix) nothing is kept.
+
+use std::path::{Path, PathBuf};
+
+use chacha20poly1305::aead::{Aead, KeyInit};
+use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
+use serde::{Deserialize, Serialize};
+
+use crate::session_disk::{read_private, replace_private};
+
+const SETTINGS_FILE: &str = "web-2c8.json";
+const KEY_FILE: &str = "web-2c8.key";
+const MAX_BYTES: u64 = 16 * 1024;
+const NONCE_LEN: usize = 12;
+
+/// What the user has chosen for the 2c8 connection.
+pub(crate) struct Saved {
+    pub base_url: String,
+    pub api_key: String,
+    pub allow_writes: bool,
+}
+
+impl std::fmt::Debug for Saved {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Saved")
+            .field("base_url", &self.base_url)
+            .field("api_key", &"[redacted]")
+            .field("allow_writes", &self.allow_writes)
+            .finish()
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct File {
+    base_url: String,
+    allow_writes: bool,
+    /// Hex of the nonce followed by the encrypted key.
+    api_key: String,
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn unhex(text: &str) -> Option<Vec<u8>> {
+    if !text.len().is_multiple_of(2) || !text.is_ascii() {
+        return None;
+    }
+    (0..text.len())
+        .step_by(2)
+        .map(|at| u8::from_str_radix(&text[at..at + 2], 16).ok())
+        .collect()
+}
+
+fn encryption_key(dir: &Path, create: bool) -> Option<[u8; 32]> {
+    let path = dir.join(KEY_FILE);
+    if let Some(bytes) = read_private(&path, 64)
+        && let Ok(key) = <[u8; 32]>::try_from(bytes.as_slice())
+    {
+        return Some(key);
+    }
+    if !create {
+        return None;
+    }
+    let mut key = [0u8; 32];
+    getrandom::fill(&mut key).ok()?;
+    replace_private(&path, &key).ok()?;
+    Some(key)
+}
+
+fn paths(dir: &Path) -> (PathBuf, PathBuf) {
+    (dir.join(SETTINGS_FILE), dir.join(KEY_FILE))
+}
+
+/// Missing, damaged or undecryptable settings mean that nothing was saved.
+pub(crate) fn load(dir: &Path) -> Option<Saved> {
+    let (settings, _) = paths(dir);
+    let file: File = serde_json::from_slice(&read_private(&settings, MAX_BYTES)?).ok()?;
+    let key = encryption_key(dir, false)?;
+    let sealed = unhex(&file.api_key)?;
+    if sealed.len() <= NONCE_LEN {
+        return None;
+    }
+    let (nonce, encrypted) = sealed.split_at(NONCE_LEN);
+    let plain = ChaCha20Poly1305::new(Key::from_slice(&key))
+        .decrypt(Nonce::from_slice(nonce), encrypted)
+        .ok()?;
+    Some(Saved {
+        base_url: file.base_url,
+        api_key: String::from_utf8(plain).ok()?,
+        allow_writes: file.allow_writes,
+    })
+}
+
+pub(crate) fn save(dir: &Path, saved: &Saved) -> Result<(), String> {
+    let key = encryption_key(dir, true).ok_or("cannot create the encryption key")?;
+    let mut nonce = [0u8; NONCE_LEN];
+    getrandom::fill(&mut nonce).map_err(|_| "no random numbers")?;
+    let encrypted = ChaCha20Poly1305::new(Key::from_slice(&key))
+        .encrypt(Nonce::from_slice(&nonce), saved.api_key.as_bytes())
+        .map_err(|_| "cannot encrypt the key")?;
+    let file = File {
+        base_url: saved.base_url.clone(),
+        allow_writes: saved.allow_writes,
+        api_key: hex(&[nonce.as_slice(), &encrypted].concat()),
+    };
+    let bytes = serde_json::to_vec(&file).map_err(|error| error.to_string())?;
+    replace_private(&paths(dir).0, &bytes)
+}
+
+/// Removes the saved settings and the key that opened them.
+pub(crate) fn forget(dir: &Path) {
+    let (settings, key) = paths(dir);
+    let _ = std::fs::remove_file(settings);
+    let _ = std::fs::remove_file(key);
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    fn temp() -> PathBuf {
+        use std::os::unix::fs::DirBuilderExt;
+        let dir = std::env::temp_dir().join(format!("jaine-settings-{}", uuid::Uuid::new_v4()));
+        std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        dir
+    }
+
+    fn sample() -> Saved {
+        Saved {
+            base_url: "https://example.test/mt-backend".into(),
+            api_key: "secret-key-123".into(),
+            allow_writes: true,
+        }
+    }
+
+    #[test]
+    fn settings_survive_a_restart_without_the_key_in_clear() {
+        let dir = temp();
+        save(&dir, &sample()).unwrap();
+        let loaded = load(&dir).unwrap();
+        assert_eq!(loaded.api_key, "secret-key-123");
+        assert_eq!(loaded.base_url, "https://example.test/mt-backend");
+        assert!(loaded.allow_writes);
+        let file = std::fs::read_to_string(dir.join(SETTINGS_FILE)).unwrap();
+        assert!(!file.contains("secret-key-123"));
+        assert!(!format!("{loaded:?}").contains("secret-key-123"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_files_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp();
+        save(&dir, &sample()).unwrap();
+        for name in [SETTINGS_FILE, KEY_FILE] {
+            let mode = std::fs::metadata(dir.join(name)).unwrap().permissions().mode();
+            assert_eq!(mode & 0o077, 0, "{name}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_lost_key_damaged_file_or_forgotten_setting_means_not_configured() {
+        let dir = temp();
+        assert!(load(&dir).is_none());
+        save(&dir, &sample()).unwrap();
+        std::fs::remove_file(dir.join(KEY_FILE)).unwrap();
+        assert!(load(&dir).is_none());
+        save(&dir, &sample()).unwrap();
+        let path = dir.join(SETTINGS_FILE);
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        replace_private(&path, text.replace("\"apiKey\":\"", "\"apiKey\":\"00").as_bytes())
+            .unwrap();
+        assert!(load(&dir).is_none());
+        save(&dir, &sample()).unwrap();
+        forget(&dir);
+        assert!(load(&dir).is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

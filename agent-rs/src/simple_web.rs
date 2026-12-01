@@ -13,7 +13,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::session_disk::{read_private, replace_private};
-use crate::{auth_ok, chat, config, mcp, provider, saved_chats, sessions};
+use crate::{auth_ok, chat, config, mcp, provider, saved_chats, sessions, settings_store};
 
 /// The model last used with each provider. It is kept by the agent, because the
 /// web port, and with it the browser's own storage, changes between starts.
@@ -28,6 +28,8 @@ struct SimpleState {
     /// None without a data directory. Locked while the file is read or written.
     choices: Mutex<Option<PathBuf>>,
     chats: Option<saved_chats::Store>,
+    /// Where the 2c8 settings are kept between starts.
+    data: Option<PathBuf>,
 }
 
 #[derive(Clone)]
@@ -171,9 +173,11 @@ pub(crate) fn router(config: config::Config, data: Option<PathBuf>) -> Router {
         config,
         login: Mutex::new(Login::NotStarted),
         chats: data.as_deref().map(saved_chats::Store::new),
-        choices: Mutex::new(data.map(|data| data.join(CHOICES_FILE))),
+        choices: Mutex::new(data.as_ref().map(|data| data.join(CHOICES_FILE))),
+        data,
     });
     Router::new()
+        .route("/v1/settings", get(settings).delete(forget_settings))
         .route("/simple/", get(index))
         .route("/simple/app.js", get(script))
         .route("/simple/style.css", get(style))
@@ -674,6 +678,11 @@ async fn connect(
             json!({"error":"modelM8 saknas"}),
         );
     };
+    let saved = settings_store::Saved {
+        base_url: request.base_url.clone(),
+        api_key: request.api_key.clone(),
+        allow_writes: request.allow_writes,
+    };
     match manager
         .start_with_web_settings(
             command,
@@ -683,12 +692,59 @@ async fn connect(
         )
         .await
     {
-        Ok(()) => reply(StatusCode::ACCEPTED, json!({"status":"starting"})),
+        Ok(()) => {
+            // Kept so that the next start connects by itself. A failure only
+            // means that the settings must be entered again.
+            if let Some(data) = &state.data
+                && let Err(error) = settings_store::save(data, &saved)
+            {
+                tracing::warn!(%error, "could not save the 2c8 settings");
+            }
+            reply(StatusCode::ACCEPTED, json!({"status":"starting"}))
+        }
         Err(()) => reply(
             StatusCode::CONFLICT,
             json!({"error":"modelM8 är redan startad eller kunde inte startas; starta om JAIne"}),
         ),
     }
+}
+
+/// The shared settings, for the web view and the plugin. The key is never part
+/// of it.
+async fn settings(State(state): State<Arc<SimpleState>>, headers: HeaderMap) -> Response {
+    if !authorized(&headers, &state) {
+        return reply(StatusCode::UNAUTHORIZED, json!({"error":"Obehörig"}));
+    }
+    let process = state.config.modelm8_process.as_ref();
+    let status = process.map(|process| process.status());
+    let saved = state
+        .data
+        .as_deref()
+        .and_then(settings_store::load)
+        .is_some();
+    reply(
+        StatusCode::OK,
+        json!({"twoC8":{
+            "baseUrl": process.and_then(|process| process.web_backend()),
+            "connected": status.as_ref().is_some_and(|status| status.connected()),
+            "state": status.as_ref().map(|status| status.state_name()),
+            "hasKey": process.is_some_and(|process| process.web_key().is_some()),
+            "allowWrites": process.and_then(|process| process.web_test_writes()),
+            "saved": saved,
+        }}),
+    )
+}
+
+/// Forgets the saved 2c8 settings, so the next start asks for them again. The
+/// connection of this run is left as it is.
+async fn forget_settings(State(state): State<Arc<SimpleState>>, headers: HeaderMap) -> Response {
+    if !authorized(&headers, &state) {
+        return reply(StatusCode::UNAUTHORIZED, json!({"error":"Obehörig"}));
+    }
+    if let Some(data) = &state.data {
+        settings_store::forget(data);
+    }
+    reply(StatusCode::OK, json!({"status":"forgotten"}))
 }
 
 async fn repositories(State(state): State<Arc<SimpleState>>, headers: HeaderMap) -> Response {
@@ -759,6 +815,7 @@ mod tests {
                 login: Mutex::new(Login::NotStarted),
                 choices: Mutex::new(path),
                 chats: None,
+                data: None,
             })
         };
         let mut headers = HeaderMap::new();
@@ -939,6 +996,7 @@ mod tests {
             login: Mutex::new(Login::NotStarted),
             choices: Mutex::new(None),
             chats: Some(saved_chats::Store::new(&data)),
+            data: None,
         });
         let mut headers = HeaderMap::new();
         headers.insert(header::AUTHORIZATION, "Bearer test-token".parse().unwrap());
@@ -1134,6 +1192,7 @@ mod tests {
             login: Mutex::new(Login::NotStarted),
             choices: Mutex::new(None),
             chats: None,
+            data: None,
         });
         assert_eq!(
             models(State(state.clone()), HeaderMap::new())

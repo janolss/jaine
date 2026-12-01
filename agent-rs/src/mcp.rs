@@ -155,6 +155,10 @@ impl ProcessStatus {
     pub fn connected(&self) -> bool {
         self.state == "running"
     }
+
+    pub(crate) fn state_name(&self) -> &'static str {
+        self.state
+    }
 }
 
 #[derive(Debug)]
