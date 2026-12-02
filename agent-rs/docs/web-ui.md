@@ -6,10 +6,15 @@ keeps the agent token and conversation in page memory (not browser storage),
 refuses the default token `dev-change-me`, and only answers requests with
 `Host: 127.0.0.1:<port>`.
 
-The macOS package starts the same interface with *Starta JAIne.command*. The
-tray app can also launch it; see the [tray app documentation](../../tray/README.md).
+The macOS package starts the same interface with *Starta JAIne.command* and the
+Windows package with *Starta JAIne.cmd*. The tray app (macOS and Windows) can also
+launch it; see the [tray app documentation](../../tray/README.md).
 `jaine-agent web --no-browser` (or `JAINE_NO_BROWSER=1`) does not open the
-browser; the address is still printed as `Öppna JAIne: …`. Only one web agent
+browser; the address is still printed as `Öppna JAIne: …`.
+`jaine-agent web --stop-on-stdin-close` ends the agent cleanly when its standard
+input is closed, which is how the tray app stops it (the tray has no console on
+Windows) and how the agent ends if the tray app dies; see
+[web mode](configuration.md#web-mode). Only one web agent
 can run per user: a second `jaine-agent web` refuses to start while the one in
 `agent.json` is alive. The terminal prints the link
 `http://127.0.0.1:<port>/simple/#<token>` and opens it. The page is laid out as

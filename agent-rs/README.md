@@ -16,22 +16,42 @@ plugin / web UI ──HTTP──▶ jaine-agent ──MCP──▶ modelM8 ─�
 | Command | What it does |
 |---|---|
 | `jaine-agent` | Starts the agent API on `127.0.0.1:$PORT` (default 8787) using `.env` and environment variables. |
-| `jaine-agent web` | Packaged test mode: random port and token, opens the simple web UI at `/simple/`. Reads no `.env`. Requires the macOS distribution, which bundles modelM8 and the Copilot CLI. |
+| `jaine-agent web [--no-browser] [--stop-on-stdin-close]` | Packaged mode: random port and token, opens the simple web UI at `/simple/`. Reads no `.env`. Requires a distribution (macOS or Windows), which bundles modelM8 and the Copilot CLI. `--no-browser` (or `JAINE_NO_BROWSER=1`) does not open the browser; `--stop-on-stdin-close` ends the agent cleanly when its standard input closes, for supervising apps such as the [tray app](../tray/README.md). |
 | `jaine-agent setup` | Interactive first-time configuration; writes a private `.env` in the user configuration directory. |
 | `jaine-agent doctor [--ollama \| --modelm8]` | Local configuration check. See [diagnostics](docs/diagnostics.md). |
 
-End users of the macOS package should read [DISTRIBUTION.md](DISTRIBUTION.md),
-which is shipped as the package's `README.md`.
+End users of the macOS or Windows package should read
+[DISTRIBUTION.md](DISTRIBUTION.md), which is shipped as the package's
+`README.md`.
+
+## Supported platforms
+
+| Platform | Status |
+|---|---|
+| macOS arm64 | Supported; built, tested and released. |
+| Windows x64 | Supported; built, tested and released. |
+| macOS x64, Windows arm64 | Listed in the platform tables but not supported: no verified Copilot CLI hash and no modelM8 package yet. |
+| Linux x64 | Only a CI check (`agent-linux-ci.yml`) that keeps the Unix code shared with macOS healthy. No release, no Copilot CLI, no start file. |
+
+All operating-system specific code lives in `src/platform/`
+(`private_fs`, `process`, `trust`, `shell`, `layout`); the rest of the agent
+calls it through platform-neutral functions. A CI check enforces that
+([development](docs/development.md#platform-layer)).
 
 ## Build and run from source
 
-Rust 1.98.1 or later is required.
+Rust 1.98.1 or later is required. On Windows, use the MSVC toolchain
+(`x86_64-pc-windows-msvc`) and see
+[development](docs/development.md#building-and-testing-on-each-system) for the
+extra tools.
 
 ```bash
 cd agent-rs
 cp .env.example .env   # then edit AGENT_TOKEN and the modelM8/Ollama settings
 cargo run --release
 ```
+
+In PowerShell, copy the example with `Copy-Item .env.example .env`.
 
 For a development setup with a separate modelM8 HTTP server, start modelM8 on
 `http://127.0.0.1:3028/mcp` and Ollama on `http://localhost:11434` first.
@@ -53,10 +73,11 @@ curl -s -H "Authorization: Bearer $AGENT_TOKEN" -H "Content-Type: application/js
 | [Configuration](docs/configuration.md) | `.env` lookup, environment variables, modelM8 transports, directories, CORS |
 | [Chat behaviour](docs/chat.md) | Source-grounded mode, tool loop, providers, Copilot modes, write approvals, cancelling, progress |
 | [Web UI](docs/web-ui.md) | The browser interface at `/simple/` |
-| [Local storage](docs/storage.md) | Sessions, projects, sources, artifacts, saved chats, approval journal |
+| [Local storage](docs/storage.md) | Sessions, projects, sources, artifacts, saved chats, approval journal, and the private-storage rules on macOS and Windows |
 | [HTTP API](docs/api.md) | Endpoint reference |
 | [Diagnostics](docs/diagnostics.md) | `doctor`, logging, how errors from modelM8 are handled |
-| [Development](docs/development.md) | Tests, the locked modelM8 release, building a distribution, CI and releases |
+| [Development](docs/development.md) | Building and testing on macOS and Windows, the platform layer, the locked modelM8 release, building a distribution, CI and releases |
+| [Distribution guide](DISTRIBUTION.md) | Installing the macOS and Windows packages, directories, troubleshooting, known limitations |
 
 ## Security model in short
 

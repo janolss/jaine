@@ -99,7 +99,9 @@ The agent address and token come from, in order:
 1. what was entered with **Anslut agent** in this MT process,
 2. the Java system properties `jaine.agent.baseUrl` and `jaine.agent.token`,
 3. [`agent.json`](../agent-rs/docs/storage.md#agentjson), written by a running
-   `jaine-agent web` in the user's data directory and read on every call, since
+   `jaine-agent web` in the user's data directory (macOS
+   `~/Library/Application Support/JAIne/Data`, Windows
+   `%LOCALAPPDATA%\JAIne\Data`) and read on every call, since
    port and token change at every start. It is only trusted if the file is
    private, the address is HTTPS or `http://127.0.0.1` and the agent process is
    still alive,
@@ -127,16 +129,29 @@ Requirements: Java 21+, Maven, and a licensed Extension Framework 2026.1.1
 ./plugin/scripts/build.sh             # runs the tests and packages the JAR
 ```
 
-Without a local Modeling Tool, `plugin/scripts/fetch-ef.sh <folder>` downloads the
+On Windows use the PowerShell twins of the scripts (there is no PowerShell version
+of `install-ef-deps.sh`; use `fetch-ef.ps1` or `-EfJar` instead):
+
+```powershell
+$ef = .\plugin\scripts\fetch-ef.ps1 "$env:LOCALAPPDATA\jaine\cache\extension-framework"
+.\plugin\scripts\build.ps1 -EfJar $ef    # runs the tests and packages the JAR
+```
+
+`build.ps1` takes `-JavaHome` (default `JAVA_HOME`) and `-EfJar` (default the
+`EF_JAR` environment variable), and passes any further arguments on to Maven.
+
+Without a local Modeling Tool, `plugin/scripts/fetch-ef.sh <folder>` (`fetch-ef.ps1`
+on Windows) downloads the
 Extension Framework 2025.2-SNAPSHOT JAR from the open dependency folder of
 extension.2c8.com (checked against a pinned SHA-256) and prints its path, for
 `EF_JAR` below. The plugin compiles to the same classes as against 2026.1.1, and
 both export the packages the manifest requires (store 12.0, ui 5.0). CI builds the
-plugin this way.
+plugin this way on macOS and on Windows.
 
 Alternatively point the build at an existing file without installing it:
-`EF_JAR=/path/to/ExtensionFrameworkMaven-2026.1.1.jar ./plugin/scripts/build.sh`.
-The script uses `JAVA_HOME` or looks for a local JDK.
+`EF_JAR=/path/to/ExtensionFrameworkMaven-2026.1.1.jar ./plugin/scripts/build.sh`
+(on Windows `build.ps1 -EfJar C:\path\to\ExtensionFrameworkMaven-2026.1.1.jar`).
+The scripts use `JAVA_HOME` or look for a local JDK.
 
 Maven shades and relocates Jackson 2.18.4 to `se.jaine.internal.jackson`; its
 licence and notices are included under `META-INF/`. The Extension Framework is
@@ -149,6 +164,10 @@ The tests run headless against a synthetic local agent:
 mvn -f plugin/pom.xml test
 ```
 
+The tests also run on Windows. There the plugin decides whether `agent.json` is
+private from the file's owner and access list (only the owner, `SYSTEM` and
+`Administrators` may have allow entries) instead of POSIX permissions.
+
 ## Install in Modeling Tool
 
 For a server repository, MT synchronises `ext/` with the server's active plugins
@@ -160,6 +179,10 @@ So, for testing:
    ```bash
    cp plugin/target/jaine-0.1.0-SNAPSHOT.jar ~/.2conciliate/local/2026.1.12/ext/
    ```
+   On Windows copy the JAR to the matching `ext\` folder of your Modeling Tool
+   version (the tray app assumes `%USERPROFILE%\.2conciliate\local\<version>\ext`;
+   that location has not been confirmed on Windows, so look for the `ext` folder
+   under `.2conciliate`).
 3. Wait 2–4 seconds for Felix fileinstall.
 4. Open the **JAIne** sidebar (on the same row as the tree and list panels).
 

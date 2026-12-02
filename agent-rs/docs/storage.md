@@ -8,8 +8,8 @@ encryption; protect the disk and any backups.
 | What | Where (under the data directory) | Enabled |
 |---|---|---|
 | [Sessions](#sessions) | `sessions/sessions.json` | `JAINE_PERSIST_SESSIONS=true`, otherwise memory only |
-| [Projects](#projects) | `projects/` | On first project API call (Unix only) |
-| [IMS runs](#ims-runs) | `ims-workflows/<project>/` | On first run creation (Unix only) |
+| [Projects](#projects) | `projects/` | On first project API call |
+| [IMS runs](#ims-runs) | `ims-workflows/<project>/` | On first run creation |
 | [Sources](#sources) | `workspace-sources/<project>/` | On first source upload |
 | [Artifacts](#artifacts) | `workspace/<project>/` and `workspace-history/<project>/` | On first artifact write |
 | [Saved chats](#saved-chats) | `web-chats/` | Opt-in in the simple web UI |
@@ -22,23 +22,52 @@ encryption; protect the disk and any backups.
 
 Common rules for all storage:
 
-- New directories are created with mode `0700` and files with `0600`. Existing
-  ones must be owned by the user and private; symbolic links are refused, and on
-  macOS extended ACLs too.
-- Writes are atomic (temporary file, sync, rename, directory sync). The file
-  system must support that.
+- Everything is **private to the user**, with the same guarantees on macOS and
+  Windows; see [private storage on each system](#private-storage-on-each-system).
+  Existing files and directories must already be private, or the agent fails
+  instead of using them.
+- Writes are atomic (temporary file, sync, rename, directory sync where the
+  system supports it). The file system must support that.
 - A lock file serialises access between agent processes sharing the same data
-  directory.
+  directory (the same file lock on both systems).
 - Corrupt, unsafe or unreadable data gives an error (`503` from the API, or a
   failed start) and is never silently reset or deleted. Stop the agent and
   inspect the files by hand.
 - Nothing here is per-user isolated: anyone with the agent token can read all of
   it.
 
+## Private storage on each system
+
+"Private" means that only the current user (and, on Windows, `SYSTEM` and
+administrators) can read and change the file or directory, and that it is not a
+link to somewhere else. The code that decides this is the platform layer
+(`src/platform/private_fs`).
+
+| Rule | macOS | Windows |
+|---|---|---|
+| Owner | the user running the agent | the user's SID (the process token's user) |
+| Access | directories `0700`, files `0600`; no group or other bits, and no extended ACL | a **protected DACL** (no inherited entries) with allow entries only for the user, `SYSTEM` and `Administrators`. Any other allow entry (Everyone, Users, Authenticated Users, …) makes the file not private; deny entries are accepted |
+| Creation | with the mode in the creating call | with the protected DACL in the creating call (`CreateDirectoryW`, `CreateFileW`), so there is no moment when others can read the new file |
+| Links | symbolic links are refused | symbolic links, junctions and every other **reparse point** are refused: files are opened without following them and checked |
+| Hard links | a file must have link count 1 | a file must have link count 1 |
+| Sharing while open | not applicable | files are opened with read, write and delete sharing, so a file can be replaced or removed while another handle is open |
+| Atomic replace | temporary private file, sync, rename, directory sync | temporary private file, flush, rename over the old file; flushing the directory is skipped when Windows does not allow it (NTFS journals metadata) |
+| Long paths | – | paths the agent creates use the `\\?\` form, so they may pass 260 characters (saved-chat history paths can) |
+| Directories for the Copilot CLI | each directory on the path owned by the user or root and not writable by others (`/Applications` and `/tmp` fail) | each directory on the path is a real directory owned by the user, `Administrators`, `SYSTEM` or `TrustedInstaller`, with no allow entry that lets anyone else write, delete or change permissions. `%LOCALAPPDATA%\Programs\JAIne` and `C:\Program Files\JAIne` pass; a folder that inherits *Authenticated Users: Modify* (such as `C:\JAIne`) does not |
+
+The agent also keeps its child processes (modelM8, the Copilot CLI) under control
+on each system; see [development](development.md#platform-layer). On Windows the
+agent runs inside a job object that ends all its child processes if the agent
+itself dies.
+
+The Windows rules have unit tests that run in the Windows CI job. That job has not
+been run yet, and the behaviour has not been checked by hand on a real Windows
+computer. `icacls <path>` shows the access list of a file.
+
 ## Sessions
 
 By default sessions are kept in memory only. With `JAINE_PERSIST_SESSIONS=true`
-(Unix only; Windows fails to start) they are saved as one snapshot. Saved are the
+they are saved as one snapshot. Saved are the
 session text, bound repository, provider and model, linked project, selected
 source and a pending follow-up question. Only one agent process may use the
 storage at a time.
@@ -66,7 +95,7 @@ backups).
 A project is a local container with a generated UUID, a name (at most 256 bytes)
 and an optional description (at most 8192 bytes). It groups [sources](#sources)
 and [artifacts](#artifacts). It has no link to 2c8 or modelM8, cannot be changed
-or deleted yet, and is not available on Windows (`503`).
+or deleted yet.
 
 A chat session can be linked to one project (`/v1/session/project`). The link is
 metadata only: it does not change the chat, the tool policy or any permission,
@@ -95,7 +124,7 @@ reusing it for different input is a conflict. Records are read-only through
 the current API, so reading project history cannot reopen or mutate a run.
 Creation is bounded to 64 source references, 64 KiB per record and 1,000 runs
 per project. Corrupt or unsafe records fail closed. As with project storage,
-this local persistence is currently available only on Unix.
+this local persistence uses the same private storage as projects.
 
 ## Sources
 
@@ -182,7 +211,7 @@ the [API reference](api.md#web-mode-endpoints).
 The 2c8 backend address, API key and write setting entered in the simple web UI
 are saved in `web-2c8.json` and used to connect automatically at the next start
 of `jaine-agent web`. The API key is encrypted with ChaCha20-Poly1305 using a
-random key kept in a separate private file, `web-2c8.key` (mode `0600`). That
+random key kept in a separate private file, `web-2c8.key`. That
 protects against the API key leaking through a backup, a log or a single copied
 file, but not against a process running as the same user that can read both
 files. If the key file is missing or decryption fails, the settings count as
@@ -190,8 +219,8 @@ not saved. `DELETE /v1/settings` forgets them.
 
 ## agent.json
 
-While `jaine-agent web` runs it writes `agent.json` (`baseUrl`, `token`, `pid`,
-mode `0600`) to the data directory and deletes it on exit, but only if the file still points to that process (another web agent may have replaced it). Port and token are
+While `jaine-agent web` runs it writes `agent.json` (`baseUrl`, `token`, `pid`;
+a private file) to the data directory and deletes it on exit, but only if the file still points to that process (another web agent may have replaced it). Port and token are
 random at every start, so the plugin reads them from this file instead of the
 user typing them. The plugin only trusts the file if it is private, the address
 is HTTPS or `http://127.0.0.1`, and the process is still alive. The file holds

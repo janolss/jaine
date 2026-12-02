@@ -115,7 +115,9 @@ updater artifacts.
 
 ## Build
 
-Requires Rust, Node.js and Python 3 (as for the agent distribution):
+Requires Rust, Node.js and Python 3 (as for the agent distribution). The Windows
+build also needs the MSVC toolchain, as for the
+[agent](../agent-rs/docs/development.md#building-and-testing-on-each-system):
 
 ```bash
 ./tray/scripts/build.sh   # agent distribution -> JAIne.app and .dmg in tray/src-tauri/target/release/bundle/
@@ -128,6 +130,14 @@ On Windows: `tray\scripts\build.ps1` (same variables) builds the NSIS installer 
 
 Tests and checks: `cd tray && npm run lint && npm test` (the supervisor tests start
 `src-tauri/examples/fake-agent.rs`, a stand-in agent that cargo builds for the tests).
+`tray-ci.yml` runs them on macOS and Windows, with a trial bundle on each.
+
+Releases are built by `.github/workflows/agent-release.yml` from the tested agent
+distributions, signed with the updater key from the GitHub environment `release`
+(`TAURI_SIGNING_PRIVATE_KEY`, `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`) and published with
+`latest.json`; see [releases and automatic updates](../agent-rs/docs/development.md#releases-and-automatic-updates).
+The release asset names are `JAIne_<version>_aarch64.dmg`,
+`JAIne_<version>_aarch64.app.tar.gz` and `JAIne_<version>_x64-setup.exe`.
 
 ## Icons
 
@@ -141,4 +151,7 @@ and copy the app icon files (not the Android/iOS ones) to `src-tauri/icons/`.
 - Not signed or notarized (the macOS bundle is only ad-hoc signed). After downloading the
   `.dmg`, run `xattr -dr com.apple.quarantine JAIne.app` or allow it in System Settings;
   on Windows see SmartScreen above. Updates the app fetches itself carry no such mark.
-- Not tried on a clean Mac or a clean Windows machine.
+- Not tried on a clean Mac or a clean Windows machine; the Windows CI job and the
+  manual test matrix have not been run yet.
+- The Windows release also needs the modelM8 Windows package, which does not exist
+  yet (see the [distribution guide](../agent-rs/DISTRIBUTION.md#known-limitations)).
