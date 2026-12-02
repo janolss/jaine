@@ -116,7 +116,8 @@ How a client takes part:
 1. Send `POST /v1/chat` with `"interactiveApproval": true` and a `sessionId`.
 2. When approval is needed the agent answers `200` with an `approval` object
    (`id`, `tool`, `arguments`, `destructive`, `sessionApprovable`,
-   `expiresInSeconds`) and an empty `reply`.
+   `expiresInSeconds`, and `modelTitle` when the call names a model whose title
+   the agent could look up) and an empty `reply`.
 3. Answer with `POST /v1/approvals/{id}` and `{"sessionId": "...", "approve": true}`
    (or `false`). The response is either the next `approval` or the turn's final
    reply.
@@ -143,17 +144,9 @@ Rules:
 
 If `sessionApprovable` is `true`, the client can answer with
 `"approve": true, "forSession": true` (in the web UI: *Godkänn alla ändringar i
-sessionen*). Ordinary changes in the same repository then run without asking,
-also in later turns, including `lock_write_repository`.
-
-These are always asked one by one: deletions and unlocks,
-`retarget_vertex_symbol` and `move_canvas_vertices` (they can remove and
-recreate canvas objects), `accept_draft_model` (archives the draft and writes to
-another repository), `update_swimlane_settings` (replaces the settings),
-`create_model_version` and `update_model_version` (can set any workflow status),
-`execute_relation`, `create_repository` and tools unknown to JAIne. Sending
-`forSession` for a call that is not session-approvable gives `400` and the
-question stays open.
+sessionen*). Every change in the same repository then runs without asking, also
+in later turns: deletions, unlocks, scripts and tools unknown to JAIne included.
+`sessionApprovable` is `true` for every changing call.
 
 Session approval lives only in the agent's memory. It ends when the agent
 restarts, when the web UI leaves the session, or when it is revoked with

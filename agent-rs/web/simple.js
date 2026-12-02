@@ -20,6 +20,8 @@ let reasoningLevels = [];
 const chosenReasoning = new Map();
 // The model of the current chat.
 let sessionModel = null;
+// The repository text of the chat that is going on.
+let summaryPrefix = "";
 // Whether changes in this chat are approved in advance.
 let sessionApproval = false;
 let handingOver = false;
@@ -44,6 +46,11 @@ async function request(path, options = {}) {
 
 function updateStart() {
   $("start").disabled = !loggedIn || !$("repository").value || !$("model").value;
+  // The chat starts with the first message, so it can be written as soon as one could start.
+  if (!session) {
+    $("message").disabled = $("start").disabled;
+    $("send").disabled = $("start").disabled;
+  }
 }
 
 // Asks the agent to end the session's running answer. A call already sent to 2c8
@@ -72,9 +79,8 @@ async function refreshSessionApproval(sessionId, generation) {
   if (generation === sessionGeneration) showSessionApproval(state.active === true);
 }
 
-// The choices of a new chat give way to a line about the chat that is going on.
+// The provider choice of a new chat gives way to a line about the chat that is going on.
 function showSetup(summary) {
-  $("setup").hidden = summary !== null;
   $("setup-notes").hidden = summary !== null;
   $("session-summary").hidden = summary === null;
   $("session-summary").textContent = summary ?? "";
@@ -90,13 +96,12 @@ function resetSession() {
   showSessionApproval(false);
   activeChat = null;
   showReasoning(undefined);
+  $("model").disabled = models.length === 0;
   $("stop").hidden = true;
   chatPending = false;
   session = null;
   sessionProvider = null;
   repository = null;
-  $("message").disabled = true;
-  $("send").disabled = true;
   $("open-workspace").disabled = true;
   showSetup(null);
   $("conversation").replaceChildren();
@@ -104,12 +109,15 @@ function resetSession() {
   $("chat-status").textContent = "";
   $("chat-progress").textContent = "";
   showDraft("");
+  updateStart();
 }
 
 function showModelDetails() {
   const model = models.find(item => item.id === $("model").value);
   $("model-details-container").hidden = !model;
   $("model-details").textContent = model ? JSON.stringify(model.metadata, null, 2) : "";
+  // The reasoning level of the chosen model is offered before the chat starts too.
+  if (!session) showReasoning(model);
 }
 
 // A model that can only switch thinking lists off and on.
@@ -167,6 +175,17 @@ function saveModel(provider, model) {
     body: JSON.stringify({ provider, model }) }).catch(() => {});
 }
 
+// The provider and repository chosen last, kept by the agent like the model.
+let lastChoice = {};
+const lastChoiceLoaded = token
+  ? request("/simple/last-choice").then(choice => { lastChoice = choice || {}; }, () => {})
+  : Promise.resolve();
+
+function saveLast(part) {
+  Object.assign(lastChoice, part);
+  request("/simple/last-choice", { method: "POST", body: JSON.stringify(part) }).catch(() => {});
+}
+
 async function loadModels() {
   const select = $("model");
   models = [];
@@ -202,7 +221,12 @@ async function loadModels() {
 }
 
 $("retry-models").addEventListener("click", loadModels);
-$("model").addEventListener("change", () => { showModelDetails(); updateStart(); });
+$("model").addEventListener("change", () => {
+  if (session) return changeModel();
+  if ($("model").value) saveModel($("provider").value, $("model").value);
+  showModelDetails();
+  updateStart();
+});
 
 async function selectProvider() {
   providerGeneration++;
@@ -249,16 +273,40 @@ async function selectProvider() {
 
 $("provider").addEventListener("change", selectProvider);
 
+// The providers are listed in the middle until a chat has started.
+function showProviderChoices() {
+  $("provider-choices").replaceChildren(...providers.map(provider => {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "choice";
+    button.setAttribute("role", "radio");
+    button.setAttribute("aria-checked", String(provider.id === $("provider").value));
+    const name = document.createElement("span");
+    name.textContent = provider.name || provider.id;
+    button.append(name);
+    button.addEventListener("click", () => {
+      if ($("provider").value === provider.id) return;
+      $("provider").value = provider.id;
+      saveLast({ provider: provider.id });
+      showProviderChoices();
+      selectProvider();
+    });
+    return button;
+  }));
+}
+
 async function loadProviders() {
   try {
+    await lastChoiceLoaded;
     const data = await request("/v1/providers");
     if (!Array.isArray(data.providers)) throw new Error("Ogiltigt providersvar.");
     providers = data.providers.filter(provider => provider.enabled);
     if (!providers.length) throw new Error("Inga aktiva providers hittades.");
     $("provider").replaceChildren();
-    for (const provider of providers) $("provider").add(new Option(provider.id, provider.id));
-    $("provider").value = providers[0].id;
+    for (const provider of providers) $("provider").add(new Option(provider.name || provider.id, provider.id));
+    $("provider").value = (providers.find(item => item.id === lastChoice.provider) ?? providers[0]).id;
     $("provider").disabled = false;
+    showProviderChoices();
     await selectProvider();
   } catch (error) {
     $("login-status").textContent = error.message;
@@ -350,6 +398,46 @@ function watchProgress(sessionId, generation) {
   };
 }
 
+const CALL_VERBS = {
+  move_canvas_vertices: "Flytta symboler",
+  update_titles: "Ändra titlar",
+  update_model_description: "Ändra beskrivningen av modellen",
+  update_symbol_description: "Ändra beskrivningen av symboler",
+  add_process_step: "Lägga till processteg",
+  place_in_swimlane: "Placera objekt i simbanor",
+  create_canvas_edge: "Skapa kopplingar",
+  update_canvas_edges: "Ändra kopplingar",
+  reuse_symbol: "Återanvända symboler",
+  retarget_vertex_symbol: "Byta symbol på objekt",
+  set_step_io: "Ändra in- och utdata för ett steg",
+  set_activity_performer: "Ändra vem som utför en aktivitet",
+  set_activity_used_by: "Ändra vem som använder en aktivitet",
+  set_activity_controls: "Ändra styrning av en aktivitet",
+  create_breakdown: "Skapa nedbrytning",
+  link_breakdown: "Länka nedbrytning",
+  link_document: "Länka dokument",
+  create_layer: "Skapa lager",
+  create_process_model: "Skapa processmodell",
+  create_process_map: "Skapa processkarta",
+  apply_model_proposal: "Genomföra ett förslag till modellen",
+  update_swimlane_settings: "Ändra inställningar för simbanor",
+  confirm_translations: "Bekräfta översättningar",
+  delete_model: "Ta bort modellen",
+  lock_write_repository: "Låsa upp repot för skrivning",
+};
+
+// Says in plain words what is changed, so that the user knows what is approved.
+function describeCall(approval) {
+  const verb = CALL_VERBS[approval.tool] || `Köra ${approval.tool}`;
+  const args = approval.arguments || {};
+  let what = verb;
+  if (approval.tool === "move_canvas_vertices" && Array.isArray(args.vertices)) {
+    what = args.vertices.length === 1 ? "Flytta 1 symbol" : `Flytta ${args.vertices.length} symboler`;
+  }
+  if (approval.modelTitle) return `${what} i modellen "${approval.modelTitle}"`;
+  return args.modelId ? `${what} i en modell` : what;
+}
+
 // Resolves with false, true or "session".
 function askApproval(approval) {
   return new Promise(resolve => {
@@ -358,14 +446,11 @@ function askApproval(approval) {
     const title = document.createElement("strong");
     title.textContent = "Bekräfta ändring i 2c8";
     const summary = document.createElement("div");
-    summary.textContent = `JAIne vill köra ${approval.tool}.` +
+    summary.textContent = `${describeCall(approval)}. (Anrop: ${approval.tool}.)` +
       (approval.destructive ? " Anropet tar bort eller låser upp något och kan inte ångras här." : "") +
       ` Utan svar inom ${Math.round(approval.expiresInSeconds / 60)} minuter nekas det.` +
       (approval.sessionApprovable === true
-        ? " Godkänner du alla i sessionen frågar JAIne inte om fler vanliga ändringar här. " +
-          "Anrop som kan ta bort eller ersätta något, låsa upp, ändra modellversioner, " +
-          "köra relationsskript eller nå andra repon " +
-          "frågar JAIne alltid om."
+        ? " Godkänner du alla i sessionen frågar JAIne inte om några fler ändringar här."
         : "");
     const details = document.createElement("pre");
     details.textContent = JSON.stringify(approval.arguments, null, 2);
@@ -377,27 +462,32 @@ function askApproval(approval) {
     approve.textContent = "Godkänn";
     deny.textContent = "Neka";
     deny.className = "deny";
-    const outcome = document.createElement("div");
-    const decide = approved => {
+    // The answer is written below the card, as a message of its own.
+    const answered = text => {
+      const note = document.createElement("div");
+      note.className = "approval-note";
+      note.textContent = text;
+      $("conversation").append(note);
+    };
+    const decide = (approved, text) => {
       if (openDecision !== decide) return;
       openDecision = null;
       clearTimeout(expiry);
       approve.disabled = deny.disabled = approveAll.disabled = true;
-      outcome.textContent = approved === "session" ? "Godkänt för sessionen."
-        : approved ? "Godkänt." : "Nekat.";
+      answered(text || (approved === "session" ? "Godkänt för sessionen."
+        : approved ? "Godkänt." : "Nekat."));
       resolve(approved);
     };
     openDecision = decide;
     // An unanswered question is denied here too, which also fetches the final reply.
     const expiry = setTimeout(() => {
-      decide(false);
-      outcome.textContent = "Tiden gick ut. Nekat.";
+      decide(false, "Tiden gick ut. Nekat.");
     }, approval.expiresInSeconds * 1000);
     approve.addEventListener("click", () => decide(true));
     deny.addEventListener("click", () => decide(false));
     approveAll.addEventListener("click", () => decide("session"));
     const choices = approval.sessionApprovable === true ? [approve, approveAll, deny] : [approve, deny];
-    card.append(title, summary, details, ...choices, outcome);
+    card.append(title, summary, details, ...choices);
     $("conversation").append(card);
     card.scrollIntoView({ block: "nearest" });
   });
@@ -443,6 +533,7 @@ function lockConnection() {
 
 async function loadRepositories() {
   const data = await request("/simple/repositories");
+  await lastChoiceLoaded;
   const select = $("repository");
   select.replaceChildren(new Option("Välj repo", ""));
   for (const repo of data.repositories) select.add(new Option(repo.name, repo.id));
@@ -450,6 +541,10 @@ async function loadRepositories() {
     throw new Error("Inga repon hittades. Starta om JAIne och kontrollera 2c8-adressen och nyckeln.");
   }
   select.disabled = false;
+  if (data.repositories.some(repo => repo.id === lastChoice.repositoryId)) {
+    select.value = lastChoice.repositoryId;
+    refreshChats();
+  }
   $("connect-hint").hidden = true;
   $("connect").disabled = true;
   // Show the choice the running connection was started with, also after a reload.
@@ -559,7 +654,12 @@ async function resumeConnection() {
   }
 }
 
-$("repository").addEventListener("change", () => { resetSession(); updateStart(); refreshChats(); });
+$("repository").addEventListener("change", () => {
+  if ($("repository").value) saveLast({ repositoryId: $("repository").value });
+  resetSession();
+  updateStart();
+  refreshChats();
+});
 
 // A destructive button acts on a second click that follows soon.
 function confirmed(button, question, action) {
@@ -601,7 +701,7 @@ function savedChatCard(chat) {
   title.textContent = chat.title;
   const details = document.createElement("small");
   details.textContent = `${new Date(chat.updated * 1000).toLocaleString("sv-SE")} · ` +
-    `${chat.provider} · ${chat.model} · ${chat.turns} meddelanden`;
+    `${providerName(chat.provider)} · ${chat.model} · ${chat.turns} meddelanden`;
   const open = document.createElement("button");
   open.type = "button";
   open.textContent = "Öppna";
@@ -673,6 +773,50 @@ $("save-chats").addEventListener("change", async () => {
 confirmed($("delete-chats"), "Bekräfta: ta bort alla sparade chattar",
   () => deleteChat());
 
+function providerName(id) {
+  return providers.find(item => item.id === id)?.name || id;
+}
+
+function showSummary(model) {
+  showSetup(`${summaryPrefix} · ${providerName(sessionProvider)} · ${model}`);
+}
+
+// A line in the chat only; saved chats do not hold it.
+function showNote(text) {
+  const element = document.createElement("div");
+  element.className = "model-note";
+  element.textContent = text;
+  $("conversation").append(element);
+  element.scrollIntoView({ block: "nearest" });
+}
+
+// The model can be changed in a chat, but not the provider.
+async function changeModel() {
+  const model = $("model").value;
+  const previous = sessionModel;
+  if (!session || !model || model === previous || chatPending) return;
+  const generation = sessionGeneration;
+  $("model").disabled = true;
+  $("chat-status").textContent = "";
+  try {
+    const result = await request("/v1/session/model", { method: "POST",
+      body: JSON.stringify({ sessionId: session, provider: sessionProvider, model }) });
+    if (generation !== sessionGeneration) return;
+    if (result.model !== model) throw new Error("Ogiltigt svar från agenten.");
+    saveModel(sessionProvider, model);
+    showReasoning(models.find(item => item.id === model));
+    showSummary(model);
+    warmUp();
+    showNote(`Modell: ${models.find(item => item.id === model)?.name || model}`);
+  } catch (error) {
+    if (generation !== sessionGeneration) return;
+    $("model").value = previous;
+    $("chat-status").textContent = `Modellen kunde inte bytas: ${error.message}`;
+  } finally {
+    if (generation === sessionGeneration) $("model").disabled = chatPending;
+  }
+}
+
 // Makes the new session the active chat.
 function enterSession(sessionId, repositoryId, provider, model, status) {
   // Also releases a reply still pending in the previous chat.
@@ -684,7 +828,8 @@ function enterSession(sessionId, repositoryId, provider, model, status) {
   showReasoning(models.find(item => item.id === model));
   warmUp();
   $("session-status").textContent = status;
-  showSetup(`${$("repository").selectedOptions[0]?.textContent ?? ""} · ${provider} · ${model}`);
+  summaryPrefix = $("repository").selectedOptions[0]?.textContent ?? "";
+  showSummary(model);
   $("message").disabled = false;
   $("send").disabled = false;
   $("open-workspace").disabled = false;
@@ -694,7 +839,7 @@ function enterSession(sessionId, repositoryId, provider, model, status) {
 async function openChat(chat) {
   if ($("provider").value !== chat.provider || !loggedIn || !$("model").value) {
     $("saved-status").textContent =
-      `Klicka på Ny chatt, välj providern ${chat.provider}, logga in om den kräver det ` +
+      `Klicka på Ny chatt, välj providern ${providerName(chat.provider)}, logga in om den kräver det ` +
       "och välj en modell.";
     return;
   }
@@ -737,7 +882,8 @@ async function openChat(chat) {
     openingChat = false;
   }
 }
-$("start").addEventListener("click", async () => {
+// Starts the chat from the choices; true if it started.
+async function startChat() {
   $("start").disabled = true;
   try {
     const selectedRepository = $("repository").value;
@@ -766,10 +912,14 @@ $("start").addEventListener("click", async () => {
     enterSession(result.sessionId, selectedRepository, result.provider, selectedModel,
       `Chatt för ${$("repository").selectedOptions[0].textContent} är klar.`);
     activeChat = chatId;
+    return true;
   } catch (error) {
     $("session-status").textContent = error.message;
+    return false;
   } finally { updateStart(); }
-});
+}
+
+$("start").addEventListener("click", startChat);
 
 $("open-workspace").addEventListener("click", () => {
   if (!session || !repository || !sessionProvider || chatPending) return;
@@ -782,7 +932,10 @@ $("open-workspace").addEventListener("click", () => {
 $("chat-form").addEventListener("submit", async event => {
   event.preventDefault();
   const message = $("message").value.trim();
-  if (!session || !message || chatPending) return;
+  if (!message || chatPending) return;
+  // The chat starts with the first message.
+  if (!session && ($("start").disabled || !(await startChat()))) return;
+  if (!session) return;
   const generation = sessionGeneration;
   const activeSession = session;
   const activeRepository = repository;
@@ -792,6 +945,7 @@ $("chat-form").addEventListener("submit", async event => {
   $("send").disabled = true;
   $("open-workspace").disabled = true;
   chatPending = true;
+  $("model").disabled = true;
   $("stop").hidden = false;
   $("stop").disabled = false;
   $("chat-status").textContent = "JAIne arbetar …";
@@ -870,6 +1024,7 @@ $("chat-form").addEventListener("submit", async event => {
     endProgress();
     if (generation === sessionGeneration) {
       chatPending = false;
+      $("model").disabled = false;
       $("stop").hidden = true;
       $("send").disabled = false;
       $("open-workspace").disabled = false;

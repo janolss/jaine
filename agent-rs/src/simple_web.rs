@@ -19,6 +19,8 @@ use crate::{auth_ok, chat, config, mcp, provider, saved_chats, sessions, setting
 /// web port, and with it the browser's own storage, changes between starts.
 const CHOICES_FILE: &str = "web-model-choice.json";
 const MAX_CHOICES_BYTES: u64 = 16 * 1024;
+/// The provider and the repository chosen last, kept in the same way.
+const LAST_FILE: &str = "web-last-choice.json";
 
 type Choices = BTreeMap<String, String>;
 
@@ -241,6 +243,10 @@ pub(crate) fn router(config: config::Config, data: Option<PathBuf>) -> Router {
             "/simple/model-choice",
             get(model_choice).post(save_model_choice),
         )
+        .route(
+            "/simple/last-choice",
+            get(last_choice).post(save_last_choice),
+        )
         .route("/simple/connect", post(connect))
         .route("/simple/repositories", get(repositories))
         .route("/v1/repositories", get(repositories))
@@ -457,6 +463,81 @@ async fn save_model_choice(
         reply(
             StatusCode::SERVICE_UNAVAILABLE,
             json!({"error":"Modellvalet kunde inte sparas"}),
+        )
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct LastChoice {
+    provider: Option<String>,
+    repository_id: Option<String>,
+}
+
+fn last_path(path: &std::path::Path) -> PathBuf {
+    path.with_file_name(LAST_FILE)
+}
+
+/// The provider and repository chosen last, so that the page opens as it was left.
+async fn last_choice(State(state): State<Arc<SimpleState>>, headers: HeaderMap) -> Response {
+    if !authorized(&headers, &state) {
+        return reply(StatusCode::UNAUTHORIZED, json!({"error":"Obehörig"}));
+    }
+    let path = state.choices.lock().expect("model choice lock poisoned");
+    let mut last = path
+        .as_deref()
+        .map(|path| read_choices(&last_path(path)))
+        .unwrap_or_default();
+    reply(
+        StatusCode::OK,
+        json!({"provider": last.remove("provider"), "repositoryId": last.remove("repositoryId")}),
+    )
+}
+
+async fn save_last_choice(
+    State(state): State<Arc<SimpleState>>,
+    headers: HeaderMap,
+    Json(choice): Json<LastChoice>,
+) -> Response {
+    if !authorized(&headers, &state) {
+        return reply(StatusCode::UNAUTHORIZED, json!({"error":"Obehörig"}));
+    }
+    let valid_repository = |id: &str| {
+        (1..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    };
+    if choice
+        .provider
+        .as_deref()
+        .is_some_and(|id| provider::registered_provider(id).is_none())
+        || choice
+            .repository_id
+            .as_deref()
+            .is_some_and(|id| !valid_repository(id))
+    {
+        return reply(StatusCode::BAD_REQUEST, json!({"error":"Ogiltigt val"}));
+    }
+    let path = state.choices.lock().expect("model choice lock poisoned");
+    let saved = path.as_deref().is_some_and(|path| {
+        let file = last_path(path);
+        let mut last = read_choices(&file);
+        if let Some(provider) = choice.provider {
+            last.insert("provider".into(), provider);
+        }
+        if let Some(repository) = choice.repository_id {
+            last.insert("repositoryId".into(), repository);
+        }
+        write_choices(&file, &last)
+            .inspect_err(|error| {
+                tracing::warn!(%error, path = %file.display(), "could not save the last choice")
+            })
+            .is_ok()
+    });
+    if saved {
+        reply(StatusCode::OK, json!({"status":"saved"}))
+    } else {
+        reply(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error":"Valet kunde inte sparas"}),
         )
     }
 }
@@ -894,6 +975,7 @@ async fn settings(State(state): State<Arc<SimpleState>>, headers: HeaderMap) -> 
         }
         providers.push(json!({
             "id": id,
+            "name": registered.display_name(),
             "enabled": registered.enabled(&state.config),
             "requiresLogin": requires_login,
             "login": state.config.logins.get(id).json()["status"],
@@ -984,6 +1066,85 @@ async fn repositories(State(state): State<Arc<SimpleState>>, headers: HeaderMap)
 mod tests {
     use super::*;
     use axum::routing::post;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_last_provider_and_repository_are_kept_between_starts() {
+        let data = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("last-choice-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&data).unwrap();
+        let start = || {
+            Arc::new(SimpleState {
+                config: test_config(String::new()),
+                choices: Mutex::new(Some(data.join(CHOICES_FILE))),
+                chats: None,
+                data: None,
+            })
+        };
+        let mut headers = HeaderMap::new();
+        headers.insert(header::AUTHORIZATION, "Bearer test-token".parse().unwrap());
+        let save = |state: Arc<SimpleState>, headers: HeaderMap, body: Value| async move {
+            save_last_choice(
+                State(state),
+                headers,
+                Json(serde_json::from_value(body).unwrap()),
+            )
+            .await
+            .status()
+        };
+        let read = |state: Arc<SimpleState>, headers: HeaderMap| async move {
+            let response = last_choice(State(state), headers).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            serde_json::from_slice::<Value>(&body).unwrap()
+        };
+        assert_eq!(
+            read(start(), headers.clone()).await,
+            json!({"provider": null, "repositoryId": null})
+        );
+        // The parts are saved one by one.
+        let repository = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+        assert_eq!(
+            save(start(), headers.clone(), json!({"provider": "ollama"})).await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            save(
+                start(),
+                headers.clone(),
+                json!({"repositoryId": repository})
+            )
+            .await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            read(start(), headers.clone()).await,
+            json!({"provider": "ollama", "repositoryId": repository})
+        );
+        for bad in [
+            json!({"provider": "unknown"}),
+            json!({"repositoryId": ""}),
+            json!({"repositoryId": "../etc"}),
+        ] {
+            assert_eq!(
+                save(start(), headers.clone(), bad.clone()).await,
+                StatusCode::BAD_REQUEST,
+                "{bad}"
+            );
+        }
+        assert_eq!(
+            save(start(), HeaderMap::new(), json!({"provider": "ollama"})).await,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            last_choice(State(start()), HeaderMap::new()).await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+        std::fs::remove_dir_all(data).unwrap();
+    }
 
     #[cfg(unix)]
     #[tokio::test]

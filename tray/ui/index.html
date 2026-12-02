@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="sv">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>JAIne</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <main>
+    <h1>JAIne</h1>
+    <p id="status" class="status" role="status"></p>
+    <p id="message" class="problem" role="status"></p>
+    <p id="problem" class="problem" hidden></p>
+
+    <form id="two-c8">
+      <h2>2c8</h2>
+      <label>Adress till 2c8
+        <input id="base-url" type="url" placeholder="https://…/mt-backend" autocomplete="off" spellcheck="false">
+      </label>
+      <label>API-nyckel
+        <input id="api-key" type="password" autocomplete="off" spellcheck="false">
+        <small id="key-hint"></small>
+      </label>
+      <label class="check"><input id="allow-writes" type="checkbox"> Tillåt att JAIne ändrar modeller i 2c8</label>
+      <div class="row">
+        <button id="save" type="submit">Spara</button>
+        <span id="save-result" role="status"></span>
+      </div>
+    </form>
+
+    <section>
+      <h2>GitHub Copilot</h2>
+      <div class="row">
+        <span id="copilot-status"></span>
+        <button id="copilot-login" type="button">Logga in</button>
+      </div>
+    </section>
+
+    <section>
+      <h2>Program</h2>
+      <label class="check"><input id="autostart" type="checkbox"> Starta JAIne vid inloggning</label>
+      <label class="check"><input id="notify" type="checkbox"> Visa notis när JAIne slutar fungera</label>
+      <div class="row"><button id="restart" type="button">Starta om agenten</button></div>
+    </section>
+  </main>
+  <script src="main.js"></script>
+</body>
+</html>

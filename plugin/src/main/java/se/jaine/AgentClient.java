@@ -48,10 +48,9 @@ public final class AgentClient {
   public record Provider(String id, boolean enabled, String status, List<String> models) {}
   public record ModelSelection(String provider, String model) {}
   public record CreatedSession(String sessionId, String provider, String model) {}
-  public record AvailableProvider(String id, boolean enabled, boolean requiresLogin) {
-    @Override public String toString() {
-      return "copilot-2c8-grounded".equals(id) ? "GitHub Copilot" : id;
-    }
+  /** {@code name} is what the agent says users should see; older agents send none. */
+  public record AvailableProvider(String id, String name, boolean enabled, boolean requiresLogin) {
+    @Override public String toString() { return name; }
   }
   public record AvailableModel(String id, String name, Object metadata) {
     @Override public String toString() { return name; }
@@ -214,7 +213,9 @@ public final class AgentClient {
           || id.isBlank() || !ids.add(id) || !(provider.get("enabled") instanceof Boolean enabled)
           || !(provider.get("requiresLogin") instanceof Boolean requiresLogin))
         throw new IOException("Ogiltigt providersvar");
-      result.add(new AvailableProvider(id, enabled, requiresLogin));
+      String name = provider.get("name") instanceof String text && !text.isBlank() ? text
+          : "copilot-2c8-grounded".equals(id) ? "GitHub Copilot" : id;
+      result.add(new AvailableProvider(id, name, enabled, requiresLogin));
     }
     return List.copyOf(result);
   }
@@ -1051,6 +1052,37 @@ public final class AgentClient {
     return new ChatResult(result.status(),
         map.get("sessionId") instanceof String id ? id : sessionId,
         map.get("reply") instanceof String reply ? reply : "", List.copyOf(tools), error);
+  }
+
+  /** A change made in 2c8 through the agent, from any chat. Only the models it names are of interest here. */
+  public record Change(long seq, String repositoryId, String tool, List<String> modelIds) {}
+
+  public record ChangeBatch(long latest, List<Change> changes) {}
+
+  /**
+   * The changes after {@code since}, waiting up to {@code waitSeconds} for one if there is none. Without
+   * {@code since} the answer comes at once, with no changes, and {@code latest} tells where to start.
+   */
+  ChangeBatch changes(AgentTarget target, Long since, int waitSeconds) throws IOException, InterruptedException {
+    String path = "/v1/changes" + (since == null ? "" : "?since=" + since + "&wait=" + waitSeconds);
+    Map<?, ?> response = modelRequest(target, path, null);
+    long latest = response.get("latest") instanceof Number number ? number.longValue() : 0;
+    List<Change> found = new ArrayList<>();
+    if (response.get("changes") instanceof List<?> list) {
+      for (Object item : list) {
+        if (!(item instanceof Map<?, ?> change)) continue;
+        List<String> models = new ArrayList<>();
+        if (change.get("targets") instanceof Map<?, ?> targets) {
+          for (String key : new String[] {"modelId", "modelIds"})
+            if (targets.get(key) instanceof List<?> ids)
+              for (Object id : ids) if (id instanceof String text && !models.contains(text)) models.add(text);
+        }
+        found.add(new Change(change.get("seq") instanceof Number n ? n.longValue() : 0,
+            change.get("repositoryId") instanceof String repo ? repo : "",
+            change.get("tool") instanceof String tool ? tool : "", List.copyOf(models)));
+      }
+    }
+    return new ChangeBatch(latest, List.copyOf(found));
   }
 
   /** Ends the approval of all changes in the session, so that the agent asks again. */

@@ -1,0 +1,14 @@
+{
+  "name": "jaine-tray",
+  "private": true,
+  "version": "0.5.0",
+  "license": "MIT",
+  "scripts": {
+    "tauri": "tauri",
+    "test": "cargo test --manifest-path src-tauri/Cargo.toml",
+    "lint": "cargo fmt --manifest-path src-tauri/Cargo.toml -- --check && cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings && node --check ui/main.js"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2"
+  }
+}

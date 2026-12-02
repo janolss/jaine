@@ -1,0 +1,19 @@
+:root { color-scheme: light dark; --fg: #1d1d1f; --bg: #f5f5f7; --muted: #6e6e73; --line: #d2d2d7; --accent: #0a64d6; --bad: #b3261e; --ok: #1b7f3b; }
+@media (prefers-color-scheme: dark) { :root { --fg: #f5f5f7; --bg: #1d1d1f; --muted: #a1a1a6; --line: #3a3a3c; --accent: #4c9aff; --bad: #ff8a80; --ok: #6bd68a; } }
+* { box-sizing: border-box; }
+body { margin: 0; font: 14px/1.45 -apple-system, BlinkMacSystemFont, sans-serif; color: var(--fg); background: var(--bg); }
+main { padding: 20px 24px; }
+h1 { margin: 0 0 4px; font-size: 20px; }
+h2 { margin: 20px 0 8px; font-size: 14px; }
+.status { margin: 0; font-weight: 600; }
+.status.running { color: var(--ok); }
+.status.failed, .status.disconnected { color: var(--bad); }
+.problem { color: var(--bad); margin: 6px 0 0; word-break: break-word; }
+label { display: block; margin: 8px 0; }
+label.check { display: flex; gap: 8px; align-items: center; }
+input[type=url], input[type=password] { display: block; width: 100%; margin-top: 4px; padding: 6px 8px; border: 1px solid var(--line); border-radius: 6px; background: transparent; color: inherit; font: inherit; }
+small { display: block; color: var(--muted); margin-top: 2px; }
+.row { display: flex; align-items: center; gap: 12px; margin-top: 12px; }
+button { padding: 6px 14px; border: 1px solid var(--line); border-radius: 6px; background: transparent; color: inherit; font: inherit; cursor: pointer; }
+button[type=submit] { background: var(--accent); border-color: var(--accent); color: #fff; }
+button:disabled { opacity: .5; cursor: default; }

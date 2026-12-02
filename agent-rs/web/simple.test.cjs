@@ -15,6 +15,7 @@ class Element {
     this.selectedOptions = [{ textContent: "Testrepo" }];
   }
   addEventListener(event, handler) { this.handlers[event] = handler; }
+  setAttribute(name, value) { (this.attributes ??= {})[name] = value; }
   emit(event) { return this.handlers[event]({ preventDefault() {} }); }
   append(...items) { this.children.push(...items); }
   replaceChildren(...items) { this.children = items; }
@@ -28,7 +29,7 @@ function harness(modelReplies, extraReplies = {}) {
     "connect-status", "repository", "model", "start", "session-status", "message",
     "send", "chat-form", "chat-status", "conversation", "models-status", "retry-models",
     "model-details", "model-details-container", "open-workspace", "stop",
-    "session-approval", "revoke-approval", "reasoning", "reasoning-container",
+    "session-approval", "revoke-approval", "reasoning", "reasoning-container", "provider-choices",
     "chat-progress", "chat-draft", "save-chats", "saved-status", "saved-chats", "delete-chats", "setup", "setup-notes",
     "session-summary", "connect-hint", "settings", "settings-open", "settings-close",
     "sidebar", "sidebar-toggle", "new-chat", "copy-address", "copy-token", "copy-status",
@@ -143,6 +144,83 @@ test("the model last used with a provider is chosen again and saved on start", a
     assert.equal(stored.options.method, "POST");
     assert.deepEqual(JSON.parse(stored.options.body), { provider: "local", model: chosen });
   }
+});
+
+test("the model is changed in a running chat, within the provider, and the chat shows it", async () => {
+  const listed = { models: [{ id: "auto", name: "Auto" },
+    { id: "fast", name: "Fast", metadata: { supportedReasoningEfforts: ["low", "high"] } }] };
+  const { elements, calls, ready } = harness([], {
+    "/v1/providers": [{ providers: [{ id: "local", name: "Lokal", enabled: true, requiresLogin: false }] }],
+    "/v1/providers/local/models": [listed],
+    "/simple/model-choice?provider=local": [{ model: "auto" }],
+    "/v1/sessions": [{ sessionId: "session", provider: "local", model: "auto" }],
+    "/simple/model-choice": [{ status: "saved" }, { status: "saved" }],
+    "/v1/session/model": [{ sessionId: "session", provider: "local", model: "fast" },
+      { error: "Session busy", status: 409 }],
+  });
+  await ready;
+  elements.repository.value = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  elements.repository.emit("change");
+  await elements.start.emit("click");
+  // The provider is shown by its name and the reasoning level follows the model.
+  assert.match(elements["session-summary"].textContent, /Lokal · auto/);
+  assert.equal(elements["reasoning-container"].hidden, true);
+  elements.model.value = "fast";
+  await elements.model.emit("change");
+  assert.deepEqual(JSON.parse(calls.find(call => call.url === "/v1/session/model").options.body),
+    { sessionId: "session", provider: "local", model: "fast" });
+  assert.equal(calls.filter(call => call.url === "/v1/sessions").length, 1);
+  assert.match(elements["session-summary"].textContent, /Lokal · fast/);
+  assert.equal(elements["reasoning-container"].hidden, false);
+  assert.equal(elements.conversation.children.at(-1).textContent, "Modell: Fast");
+  assert.equal(elements.model.disabled, false);
+  // A refused change leaves the chat and the select as they were.
+  elements.model.value = "auto";
+  await elements.model.emit("change");
+  assert.equal(elements.model.value, "fast");
+  assert.match(elements["chat-status"].textContent, /Modellen kunde inte bytas/);
+  assert.equal(elements.conversation.children.length, 1);
+});
+
+test("the first message starts the chat and is then sent in it", async () => {
+  const { elements, calls, ready } = harness([], { ...localProvider(),
+    "/v1/sessions": [{ sessionId: "session", provider: "local", model: "m" }],
+    "/v1/chat": [{ reply: "Hej själv", error: null }],
+  });
+  await ready;
+  // Nothing can be written before a repository and a model are chosen.
+  assert.equal(elements.message.disabled, true);
+  await choose(elements);
+  assert.equal(elements.message.disabled, false);
+  elements.message.value = "Hej";
+  await elements["chat-form"].emit("submit");
+  await settled();
+  const urls = calls.map(call => call.url);
+  assert.ok(urls.indexOf("/v1/sessions") < urls.indexOf("/v1/chat"));
+  assert.equal(JSON.parse(calls.find(call => call.url === "/v1/chat").options.body).message, "Hej");
+  assert.equal(elements["setup-notes"].hidden, true);
+  assert.equal(elements.conversation.children.length, 2);
+});
+
+test("a provider is chosen from the list in the middle", async () => {
+  const { elements, calls, ready } = harness([], {
+    "/v1/providers": [{ providers: [
+      { id: "local", name: "Lokal", enabled: true, requiresLogin: false },
+      { id: "other", name: "Annan", enabled: true, requiresLogin: false }] }],
+    "/v1/providers/local/models": [{ models: [{ id: "m", name: "M", metadata: {} }] }],
+    "/v1/providers/other/models": [{ models: [{ id: "o", name: "O", metadata: {} }] }],
+  });
+  await ready;
+  await settled();
+  const choices = elements["provider-choices"].children;
+  assert.deepEqual(choices.map(choice => choice.children[0].textContent), ["Lokal", "Annan"]);
+  assert.equal(choices[0].attributes["aria-checked"], "true");
+  await choices[1].emit("click");
+  await settled();
+  assert.equal(elements.provider.value, "other");
+  assert.equal(elements["provider-choices"].children[1].attributes["aria-checked"], "true");
+  assert.equal(elements.model.value, "o");
+  assert.ok(calls.some(call => call.url === "/v1/providers/other/models"));
 });
 
 const savedRepository = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
@@ -367,6 +445,35 @@ test("a reloaded page lists repositories again and shows the running write choic
   assert.equal(calls.filter(call => call.url === "/simple/connect").length, 0);
 });
 
+test("the provider, model and repository chosen last are chosen again when the page opens", async () => {
+  const { elements, calls, ready } = harness([], {
+    "/health": [connected],
+    "/simple/repositories": [{ repositories: [
+      { id: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", name: "Annat" },
+      { id: savedRepository, name: "Testrepo" }] }],
+    "/simple/last-choice": [{ provider: "other", repositoryId: savedRepository }],
+    "/v1/providers": [{ providers: [
+      { id: "local", name: "Lokal", enabled: true, requiresLogin: false },
+      { id: "other", name: "Annan", enabled: true, requiresLogin: false }] }],
+    "/v1/providers/local/models": [{ models: [{ id: "l", name: "L", metadata: {} }] }],
+    "/v1/providers/other/models": [{ models: [{ id: "a", name: "A", metadata: {} }, { id: "b", name: "B", metadata: {} }] }],
+    "/simple/model-choice?provider=other": [{ model: "b" }],
+  });
+  await ready;
+  for (let turn = 0; turn < 10; turn++) await settled();
+  assert.equal(elements.provider.value, "other");
+  assert.equal(elements["provider-choices"].children[1].attributes["aria-checked"], "true");
+  assert.equal(elements.model.value, "b");
+  assert.equal(elements.repository.value, savedRepository);
+  assert.equal(elements.start.disabled, false);
+  // Choosing again is saved, part by part.
+  elements.repository.value = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+  await elements.repository.emit("change");
+  const saved = calls.filter(call => call.url === "/simple/last-choice" && call.options.method === "POST");
+  assert.deepEqual(saved.map(call => JSON.parse(call.options.body)),
+    [{ repositoryId: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb" }]);
+});
+
 test("a failed repository fetch can be retried without sending the settings again", async () => {
   const awaiting = { modelm8ProcessConnected: false, modelm8Process: { state: "awaiting_key" } };
   const { elements, calls, ready } = harness([], {
@@ -441,7 +548,8 @@ test("changing repository discards an in-flight reply", async () => {
   release({ reply: "Gammalt svar", error: null });
   await pending;
   assert.equal(elements.conversation.children.length, 0);
-  assert.equal(elements.send.disabled, true);
+  // The new choices can start a chat, with the first message.
+  assert.equal(elements.send.disabled, false);
 });
 
 test("model fetch failure and empty list keep chat disabled and permit retry", async () => {
@@ -506,6 +614,27 @@ async function localChat(extraReplies) {
   run.elements.message.value = "Ändra";
   return run;
 }
+
+test("the card says what is changed, and the answer is written below it", async () => {
+  const id = "cccccccc-cccc-4ccc-8ccc-cccccccccc09";
+  const { elements } = await localChat({
+    "/v1/chat": [{ sessionId: "session", reply: "", error: null, approval: { id, tool: "move_canvas_vertices",
+      arguments: { modelId: "m", vertices: [{}, {}, {}] }, modelTitle: "Översikt sälj", destructive: false,
+      sessionApprovable: false, expiresInSeconds: 600 } }],
+    [`/v1/approvals/${id}`]: [{ reply: "Klart", error: null }],
+  });
+  const pending = elements["chat-form"].emit("submit");
+  await settled();
+  const [card] = cards(elements);
+  const [, summary, , approve] = card.children;
+  assert.match(summary.textContent, /^Flytta 3 symboler i modellen "Översikt sälj"\./);
+  approve.emit("click");
+  await pending;
+  assert.equal(card.children.length, 5);
+  const note = elements.conversation.children.find(item => item.className === "approval-note");
+  assert.equal(note.textContent, "Godkänt.");
+  assert.ok(elements.conversation.children.indexOf(note) === elements.conversation.children.indexOf(card) + 1);
+});
 
 test("each change waits for the user's approval or denial", async () => {
   const [first, second] = ["cccccccc-cccc-4ccc-8ccc-cccccccccc01", "cccccccc-cccc-4ccc-8ccc-cccccccccc02"];
@@ -717,7 +846,7 @@ test("a change can be approved for the whole session and revoked again", async (
   const [, summary, , approve, all, deny] = cards(elements)[0].children;
   assert.deepEqual([approve.textContent, all.textContent, deny.textContent],
     ["Godkänn", "Godkänn alla ändringar i sessionen", "Neka"]);
-  assert.match(summary.textContent, /ta bort eller ersätta något.*alltid/);
+  assert.match(summary.textContent, /inte om (några )?fler/);
   all.emit("click");
   await pending;
   const answer = calls.find(call => call.url === `/v1/approvals/${id}`);
@@ -1067,14 +1196,15 @@ test("the choices give way to a summary of the chat, and a new chat brings them 
   await choose(elements);
   await elements.start.emit("click");
   await settled();
-  assert.equal(elements.setup.hidden, true);
+  assert.equal(elements["setup-notes"].hidden, true);
   assert.equal(elements["session-summary"].hidden, false);
   assert.match(elements["session-summary"].textContent, /Testrepo · local · m/);
   elements["new-chat"].classList = { remove() {} };
   await elements["new-chat"].emit("click");
-  assert.equal(elements.setup.hidden, false);
+  assert.equal(elements["setup-notes"].hidden, false);
   assert.equal(elements["session-summary"].hidden, true);
-  assert.equal(elements.message.disabled, true);
+  // The repository and model are still chosen, so the next chat can start with a message.
+  assert.equal(elements.message.disabled, false);
 });
 
 test("Enter sends the message and Shift+Enter does not", async () => {

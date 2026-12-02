@@ -1,0 +1,419 @@
+mod agent_api;
+mod plugin;
+mod runtime;
+mod status;
+mod supervisor;
+
+use agent_api::{Endpoint, Saved, Settings};
+use serde::Serialize;
+use status::Phase;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use supervisor::Supervisor;
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+use tauri::tray::TrayIconBuilder;
+use tauri::{AppHandle, Manager, RunEvent, WindowEvent};
+use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
+use tauri_plugin_notification::NotificationExt;
+use tauri_plugin_opener::OpenerExt;
+
+const POLL: Duration = Duration::from_secs(3);
+const COPILOT: &str = "copilot-2c8-grounded";
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct View {
+    phase: Phase,
+    label: String,
+    /// Why the agent is not working, when it is not.
+    problem: Option<String>,
+    settings: Option<Settings>,
+    notify: bool,
+    autostart: bool,
+}
+
+struct App {
+    agent: Supervisor,
+    view: Mutex<View>,
+    /// A restart is under way; the agent being gone is then not a failure.
+    restarting: Mutex<()>,
+    root: Mutex<Option<PathBuf>>,
+    notify: Mutex<bool>,
+    /// Why the agent could not be started, until it has been.
+    start_error: Mutex<Option<String>>,
+}
+
+fn data_dir(app: &AppHandle) -> PathBuf {
+    app.path()
+        .app_data_dir()
+        .unwrap_or_else(|_| PathBuf::from("."))
+}
+
+fn notify_enabled(app: &AppHandle) -> bool {
+    std::fs::read(data_dir(app).join("tray.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .is_none_or(|value| value["notify"] != false)
+}
+
+fn save_notify(app: &AppHandle, enabled: bool) -> Result<(), String> {
+    let dir = data_dir(app);
+    std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+    std::fs::write(
+        dir.join("tray.json"),
+        serde_json::json!({"notify": enabled}).to_string(),
+    )
+    .map_err(|error| error.to_string())
+}
+
+/// Finds (and on first use copies) the agent, then starts it.
+fn start_agent(app: &AppHandle, state: &App) -> Result<(), String> {
+    let root = {
+        let mut cached = state.root.lock().unwrap();
+        if cached.is_none() {
+            let bundled = app
+                .path()
+                .resource_dir()
+                .map_err(|error| error.to_string())?
+                .join("jaine");
+            let runtime = app
+                .path()
+                .home_dir()
+                .map_err(|error| error.to_string())?
+                .join("Library/Application Support/JAIne/runtime");
+            *cached = Some(runtime::agent_root(
+                std::env::var_os("JAINE_AGENT_ROOT").map(PathBuf::from),
+                &bundled,
+                &runtime,
+                &app.package_info().version.to_string(),
+                runtime::ditto,
+            )?);
+        }
+        cached.clone().unwrap()
+    };
+    // An agent that an earlier run of the app left behind would make the new one refuse.
+    if let Ok(home) = app.path().home_dir() {
+        supervisor::stop_orphan(
+            &home.join("Library/Application Support/JAIne/Data"),
+            &root.join("bin/jaine-agent"),
+            Duration::from_secs(10),
+        );
+    }
+    state.agent.start(&root)
+}
+
+/// Starts the agent and remembers why it could not be started.
+fn start_and_note(app: &AppHandle, state: &App) {
+    let result = start_agent(app, state);
+    if let Err(error) = &result {
+        eprintln!("jaine-tray: {error}");
+    }
+    *state.start_error.lock().unwrap() = result.err();
+}
+
+fn restart_agent(app: &AppHandle, state: &App) -> Result<(), String> {
+    let _restarting = state.restarting.lock().unwrap();
+    state.agent.stop(Duration::from_secs(10));
+    let result = start_agent(app, state);
+    *state.start_error.lock().unwrap() = result.clone().err();
+    result
+}
+
+/// One look at the agent. Never blocks for long.
+fn observe(state: &App) -> (Phase, Option<String>, Option<Settings>) {
+    if let Some(reason) = state.agent.exit_reason() {
+        let reason = state.start_error.lock().unwrap().clone().unwrap_or(reason);
+        return (Phase::Failed, Some(reason), None);
+    }
+    let Some(endpoint) = state.agent.endpoint() else {
+        return (Phase::Starting, None, None);
+    };
+    match endpoint.settings() {
+        Ok(settings) => {
+            let phase = status::phase_from_state(
+                settings.two_c8.state.as_deref(),
+                settings.two_c8.connected,
+            );
+            (phase, None, Some(settings))
+        }
+        Err(_) => (Phase::Starting, None, None),
+    }
+}
+
+fn refresh(app: &AppHandle, state: &App, status_item: &MenuItem<tauri::Wry>) {
+    let _guard = state.restarting.lock().unwrap();
+    let (phase, problem, settings) = observe(state);
+    let notify = *state.notify.lock().unwrap();
+    let view_problem = problem.clone();
+    let previous = {
+        let mut view = state.view.lock().unwrap();
+        let previous = view.phase;
+        *view = View {
+            phase,
+            label: phase.label().to_string(),
+            problem,
+            settings,
+            notify,
+            autostart: app.autolaunch().is_enabled().unwrap_or(false),
+        };
+        previous
+    };
+    // The reason is in the menu too, not only in the settings window.
+    let text = match &view_problem {
+        Some(reason) => format!("{}: {}", phase.label(), shorten(reason, 70)),
+        None => phase.label().to_string(),
+    };
+    let _ = status_item.set_text(text);
+    if notify && let Some((title, body)) = status::notification(previous, phase) {
+        let _ = app.notification().builder().title(title).body(body).show();
+    }
+}
+
+/// The plugin of the package and the folder Modeling Tool loads extensions from.
+fn find_plugin_files(app: &AppHandle) -> Option<(PathBuf, PathBuf)> {
+    let root = std::env::var_os("JAINE_AGENT_ROOT")
+        .map(PathBuf::from)
+        .or_else(|| app.path().resource_dir().ok().map(|dir| dir.join("jaine")))?;
+    let ext = plugin::find_ext_dir(&app.path().home_dir().ok()?.join(".2conciliate"))?;
+    Some((plugin::find_jar(&root)?, ext))
+}
+
+fn shorten(text: &str, max: usize) -> String {
+    let text = text.lines().next().unwrap_or("");
+    if text.chars().count() <= max {
+        text.to_string()
+    } else {
+        format!("{}…", text.chars().take(max).collect::<String>())
+    }
+}
+
+fn endpoint(state: &App) -> Result<Endpoint, String> {
+    state
+        .agent
+        .endpoint()
+        .ok_or_else(|| "Agenten är inte igång än".to_string())
+}
+
+fn show_settings(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("settings") {
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+}
+
+fn open_jaine(app: &AppHandle, state: &App) {
+    match endpoint(state) {
+        Ok(endpoint) => {
+            let _ = app.opener().open_url(endpoint.open_url(), None::<&str>);
+        }
+        Err(_) => show_settings(app),
+    }
+}
+
+#[tauri::command]
+fn get_view(state: tauri::State<'_, Arc<App>>) -> View {
+    state.view.lock().unwrap().clone()
+}
+
+/// Saves the 2c8 settings in the agent; if the agent has to be restarted for
+/// them to apply, that is done here.
+#[tauri::command]
+async fn save_2c8(
+    app: AppHandle,
+    state: tauri::State<'_, Arc<App>>,
+    base_url: String,
+    api_key: Option<String>,
+    allow_writes: bool,
+) -> Result<String, String> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let saved =
+            endpoint(&state)?.save_2c8(base_url.trim(), api_key.as_deref(), allow_writes)?;
+        if saved == Saved::AppliesAfterRestart {
+            restart_agent(&app, &state)?;
+        }
+        Ok("Sparat".to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn copilot_login(state: tauri::State<'_, Arc<App>>) -> Result<(), String> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || endpoint(&state)?.start_login(COPILOT))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+fn set_options(
+    app: AppHandle,
+    state: tauri::State<'_, Arc<App>>,
+    notify: bool,
+    autostart: bool,
+) -> Result<(), String> {
+    // A debug build must not register itself as a login item.
+    if autostart && !cfg!(debug_assertions) {
+        app.autolaunch()
+            .enable()
+            .map_err(|error| error.to_string())?;
+    } else if !autostart {
+        app.autolaunch()
+            .disable()
+            .map_err(|error| error.to_string())?;
+    }
+    save_notify(&app, notify)?;
+    *state.notify.lock().unwrap() = notify;
+    Ok(())
+}
+
+#[tauri::command]
+async fn restart(app: AppHandle, state: tauri::State<'_, Arc<App>>) -> Result<(), String> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || restart_agent(&app, &state))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+pub fn run() {
+    let app = tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _, _| {
+            show_settings(app)
+        }))
+        .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_autostart::init(
+            MacosLauncher::LaunchAgent,
+            None,
+        ))
+        .invoke_handler(tauri::generate_handler![
+            get_view,
+            save_2c8,
+            copilot_login,
+            set_options,
+            restart
+        ])
+        .setup(|app| {
+            let handle = app.handle().clone();
+            let state = Arc::new(App {
+                agent: Supervisor::default(),
+                view: Mutex::new(View {
+                    phase: Phase::Starting,
+                    label: Phase::Starting.label().into(),
+                    problem: None,
+                    settings: None,
+                    notify: true,
+                    autostart: false,
+                }),
+                restarting: Mutex::new(()),
+                root: Mutex::new(None),
+                notify: Mutex::new(notify_enabled(&handle)),
+                start_error: Mutex::new(None),
+            });
+            app.manage(state.clone());
+
+            let status_item =
+                MenuItem::with_id(app, "status", Phase::Starting.label(), false, None::<&str>)?;
+            // Looked for once, at start: the menu item is grey if either is missing.
+            let plugin_files = find_plugin_files(&handle);
+            let plugin_item = MenuItem::with_id(
+                app,
+                "plugin",
+                "Aktivera plugin",
+                plugin_files.is_some(),
+                None::<&str>,
+            )?;
+            let menu = Menu::with_items(
+                app,
+                &[
+                    &status_item,
+                    &PredefinedMenuItem::separator(app)?,
+                    &MenuItem::with_id(app, "open", "Öppna JAIne", true, None::<&str>)?,
+                    &MenuItem::with_id(app, "settings", "Inställningar…", true, None::<&str>)?,
+                    &MenuItem::with_id(app, "restart", "Starta om", true, None::<&str>)?,
+                    &plugin_item,
+                    &PredefinedMenuItem::separator(app)?,
+                    &MenuItem::with_id(app, "quit", "Avsluta", true, None::<&str>)?,
+                ],
+            )?;
+            let menu_state = state.clone();
+            TrayIconBuilder::with_id("jaine")
+                .icon_templated(tauri::image::Image::from_bytes(include_bytes!(
+                    "../icons/tray.png"
+                ))?)
+                .tooltip("JAIne")
+                .menu(&menu)
+                .on_menu_event(move |app, event| match event.id().as_ref() {
+                    "open" => open_jaine(app, &menu_state),
+                    "settings" => show_settings(app),
+                    "restart" => {
+                        let (app, state) = (app.clone(), menu_state.clone());
+                        std::thread::spawn(move || {
+                            let _ = restart_agent(&app, &state);
+                        });
+                    }
+                    "plugin" => {
+                        if let Some((jar, ext)) = plugin_files.clone() {
+                            let app = app.clone();
+                            std::thread::spawn(move || {
+                                let text = match plugin::install(&jar, &ext) {
+                                    Ok(target) => format!(
+                                        "Pluginet kopierades till {}. Modeling Tool läser in det inom några sekunder.",
+                                        target.display()
+                                    ),
+                                    Err(error) => error,
+                                };
+                                let _ = app.notification().builder().title("JAIne").body(text).show();
+                            });
+                        }
+                    }
+                    "quit" => app.exit(0),
+                    _ => {}
+                })
+                .build(app)?;
+
+            if let Some(window) = app.get_webview_window("settings") {
+                let hidden = window.clone();
+                window.on_window_event(move |event| {
+                    if let WindowEvent::CloseRequested { api, .. } = event {
+                        api.prevent_close();
+                        let _ = hidden.hide();
+                    }
+                });
+            }
+
+            // Ctrl-C, `kill` and a closed terminal end the agent too.
+            let mut signals = signal_hook::iterator::Signals::new([
+                signal_hook::consts::SIGINT,
+                signal_hook::consts::SIGTERM,
+                signal_hook::consts::SIGHUP,
+            ])?;
+            let (signal_state, signal_handle) = (state.clone(), handle.clone());
+            std::thread::spawn(move || {
+                if signals.forever().next().is_some() {
+                    signal_state.agent.stop(Duration::from_secs(10));
+                    signal_handle.exit(0);
+                }
+            });
+
+            std::thread::spawn(move || {
+                start_and_note(&handle, &state);
+                loop {
+                    refresh(&handle, &state, &status_item);
+                    std::thread::sleep(POLL);
+                }
+            });
+            Ok(())
+        })
+        .build(tauri::generate_context!())
+        .expect("error while building JAIne");
+    app.run(|app, event| {
+        if let RunEvent::Exit = event
+            && let Some(state) = app.try_state::<Arc<App>>()
+        {
+            state.agent.stop(Duration::from_secs(10));
+        }
+    });
+}

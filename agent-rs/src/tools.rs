@@ -93,44 +93,10 @@ pub fn is_read_only_tool(name: &str) -> bool {
     READ_ONLY_TOOL_NAMES.contains(&name)
 }
 
-/// Changes the user may approve for the rest of a chat. Like the read-only list,
-/// this names every tool, judged by what modelM8 does rather than by the name.
-/// Asked about one at a time are removals and unlocking, `retarget_vertex_symbol`
-/// and `move_canvas_vertices` (which delete and recreate canvas objects),
-/// `accept_draft_model` (which archives the draft and writes to another
-/// repository), `update_swimlane_settings` (which replaces the settings),
-/// `create_model_version` and `update_model_version` (which set any workflow
-/// state), `execute_relation` (which runs any script), `create_repository` and
-/// tools JAIne does not know.
-const SESSION_APPROVABLE_TOOL_NAMES: &[&str] = &[
-    "add_process_step",
-    "apply_model_proposal",
-    "confirm_translations",
-    "create_breakdown",
-    "create_canvas_edge",
-    "create_description_type",
-    "create_document_root",
-    "create_document_type",
-    "create_layer",
-    "create_process_map",
-    "create_process_model",
-    "link_breakdown",
-    "link_document",
-    "lock_write_repository",
-    "place_in_swimlane",
-    "reuse_symbol",
-    "set_activity_controls",
-    "set_activity_performer",
-    "set_activity_used_by",
-    "set_step_io",
-    "update_canvas_edges",
-    "update_model_description",
-    "update_symbol_description",
-    "update_titles",
-];
-
-pub fn is_session_approvable_tool(name: &str) -> bool {
-    SESSION_APPROVABLE_TOOL_NAMES.contains(&name)
+/// Every changing call may be approved for the rest of a chat: approving all changes
+/// means all of them, removals, unlocking and scripts included.
+pub fn is_session_approvable_tool(_name: &str) -> bool {
+    true
 }
 
 /// Drops schema boilerplate that tells a model nothing but is sent with every
@@ -377,28 +343,17 @@ mod tests {
     }
 
     #[test]
-    fn approval_for_a_session_never_covers_removals_or_arbitrary_scripts() {
-        for name in SESSION_APPROVABLE_TOOL_NAMES {
-            assert!(!is_read_only_tool(name), "{name}");
-            assert!(
-                !["delete_", "unlink_", "unlock_"]
-                    .iter()
-                    .any(|prefix| name.starts_with(prefix)),
-                "{name}"
-            );
-        }
+    fn approval_for_a_session_covers_every_changing_call() {
         for name in [
-            "accept_draft_model",
-            "create_model_version",
-            "create_repository",
-            "update_model_version",
-            "update_swimlane_settings",
+            "delete_model",
+            "unlock_repository",
             "execute_relation",
+            "create_repository",
+            "accept_draft_model",
             "move_canvas_vertices",
-            "retarget_vertex_symbol",
             "a_new_tool",
         ] {
-            assert!(!is_session_approvable_tool(name), "{name}");
+            assert!(is_session_approvable_tool(name), "{name}");
         }
     }
 

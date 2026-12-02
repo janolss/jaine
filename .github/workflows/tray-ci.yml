@@ -1,0 +1,29 @@
+name: Tray app checks
+
+on:
+  push:
+    branches: [main]
+    paths: ["tray/**", ".github/workflows/tray-ci.yml"]
+  pull_request:
+    branches: [main]
+    paths: ["tray/**", ".github/workflows/tray-ci.yml"]
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    runs-on: macos-15
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: tray
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "26"
+      - run: rustup toolchain install 1.100.0 --profile minimal --component clippy,rustfmt
+      - run: npm ci
+      - run: npm run lint
+      - run: npm test
