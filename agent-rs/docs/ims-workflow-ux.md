@@ -121,6 +121,8 @@ To rerun from an agreed document state:
 
 The source baseline, plan revision and outputs must remain distinguishable.
 Editing a document after a run must not silently rewrite that run's history.
+See the current persisted identity and baseline contract in the
+[workflow data model](ims-workflow-data-model.md).
 
 ## Current implementation boundary
 

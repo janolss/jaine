@@ -443,6 +443,185 @@ async fn source_pages_are_bounded_isolated_and_fail_closed() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn ims_run_identity_is_snapshot_bound_and_survives_restart() {
+    use std::{fs, path::PathBuf};
+    use uuid::Uuid;
+
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join(format!("ims-run-{}", Uuid::new_v4()));
+    fs::create_dir_all(&root).unwrap();
+    let data = root.join("Data");
+    let make_router = || {
+        crate::router_with_project_data(
+            test_config("http://127.0.0.1:1", 5000, false, 1),
+            Some(data.clone()),
+        )
+    };
+    let agent = serve(make_router()).await;
+    let client = reqwest::Client::new();
+    let project: Value = client
+        .post(format!("{}/v1/projects", agent.url))
+        .bearer_auth("test-token")
+        .json(&json!({"name":"IMS test"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let project_id = project["id"].as_str().unwrap();
+    let plan_id = Uuid::new_v4();
+    let source_id = Uuid::new_v4();
+    for (id, text) in [(plan_id, "confirmed plan"), (source_id, "source snapshot")] {
+        let response = client
+            .put(format!(
+                "{}/v1/projects/{project_id}/sources/{id}",
+                agent.url
+            ))
+            .bearer_auth("test-token")
+            .body(text.to_owned())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    let run_id = Uuid::new_v4();
+    let request = json!({
+        "runId": run_id.to_string(),
+        "planSourceId": plan_id.to_string(),
+        "sourceIds": [source_id.to_string()],
+    });
+    let url = format!("{}/v1/projects/{project_id}/ims/runs", agent.url);
+    let response = client
+        .post(&url)
+        .bearer_auth("test-token")
+        .json(&request)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    let run = response.json::<Value>().await.unwrap();
+    assert_eq!(run["id"], run_id.to_string());
+    assert_eq!(run["projectId"], project_id);
+    assert_eq!(run["phase"], "g0");
+    assert_eq!(run["status"], "in_progress");
+    assert_eq!(run["plan"]["sourceId"], plan_id.to_string());
+    assert_eq!(run["sourceBaseline"][0]["sourceId"], source_id.to_string());
+    assert_eq!(run["gateEvidence"], json!([]));
+    assert_eq!(run["decisions"], json!([]));
+    assert_eq!(run["generatedModels"], json!([]));
+    assert_eq!(run["baselineSha256"].as_str().unwrap().len(), 64);
+    for (id, reference) in [
+        (plan_id, &run["plan"]),
+        (source_id, &run["sourceBaseline"][0]),
+    ] {
+        let stored: Value = client
+            .get(format!(
+                "{}/v1/projects/{project_id}/sources/{id}",
+                agent.url
+            ))
+            .bearer_auth("test-token")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(reference["sha256"], stored["sha256"]);
+    }
+
+    let replay = client
+        .post(&url)
+        .bearer_auth("test-token")
+        .json(&request)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(replay.status(), StatusCode::OK);
+    assert_eq!(replay.json::<Value>().await.unwrap(), run);
+    let mut conflicting = request.clone();
+    conflicting["targetRepositoryId"] = json!(Uuid::new_v4().to_string());
+    assert_eq!(
+        client
+            .post(&url)
+            .bearer_auth("test-token")
+            .json(&conflicting)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CONFLICT
+    );
+    let missing_source_request = json!({
+        "runId": Uuid::new_v4().to_string(),
+        "planSourceId": Uuid::new_v4().to_string(),
+    });
+    assert_eq!(
+        client
+            .post(&url)
+            .bearer_auth("test-token")
+            .json(&missing_source_request)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+
+    let listed: Value = client
+        .get(&url)
+        .bearer_auth("test-token")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(listed["runs"][0]["id"], run_id.to_string());
+    assert_eq!(listed["runs"][0]["baselineSha256"], run["baselineSha256"]);
+    assert_eq!(
+        client.get(&url).send().await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        client
+            .get(format!(
+                "{}/v1/projects/{}/ims/runs/{run_id}",
+                agent.url,
+                Uuid::new_v4()
+            ))
+            .bearer_auth("test-token")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+
+    drop(agent);
+    let restarted = serve(make_router()).await;
+    let restored: Value = client
+        .get(format!(
+            "{}/v1/projects/{project_id}/ims/runs/{run_id}",
+            restarted.url
+        ))
+        .bearer_auth("test-token")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(restored, run);
+    drop(restarted);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn source_snapshots_are_private_bounded_immutable_and_persistent() {
     use std::os::unix::fs::symlink;
     use std::{fs, path::PathBuf};

@@ -134,6 +134,26 @@ fn source_digest(text: &str) -> String {
     digest
 }
 
+pub(crate) enum SourceDigestError {
+    ProjectNotFound,
+    Corrupt,
+    Storage,
+}
+
+pub(crate) fn source_digest_for_run(
+    data: &std::path::Path,
+    project_id: Uuid,
+    source_id: Uuid,
+) -> Result<Option<String>, SourceDigestError> {
+    match disk::source_get(data, project_id, source_id) {
+        Ok(Some(source)) => Ok(Some(source.sha256)),
+        Ok(None) => Ok(None),
+        Err(ArtifactError::ProjectNotFound) => Err(SourceDigestError::ProjectNotFound),
+        Err(ArtifactError::Corrupt) => Err(SourceDigestError::Corrupt),
+        Err(ArtifactError::Storage | ArtifactError::Conflict) => Err(SourceDigestError::Storage),
+    }
+}
+
 fn source_result(result: Result<Option<Source>, ArtifactError>) -> Response {
     match result {
         Ok(Some(source)) => response(StatusCode::OK, json!(source)),

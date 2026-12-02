@@ -45,6 +45,8 @@ them.
 | `POST`, `GET /v1/projects` | Create / list all projects. |
 | `GET /v1/project-pages` | List projects, paged. |
 | `GET /v1/projects/{id}` | Read a project. |
+| `POST`, `GET /v1/projects/{id}/ims/runs` | Create an immutable IMS run baseline / list run summaries. |
+| `GET /v1/projects/{id}/ims/runs/{runId}` | Read an IMS run without opening a chat session. |
 | `GET /v1/projects/{id}/sources` | List source IDs, paged. |
 | `GET`, `PUT /v1/projects/{id}/sources/{sourceId}` | Read / store a source. |
 | `GET /v1/projects/{id}/artifacts` | List all artifacts (unpaged). |
@@ -236,6 +238,29 @@ an agent restart. A separate HTTP modelM8 server is not affected.
 **`GET /v1/project-pages?limit=50&after=<uuid>`** returns
 `{"projects": [...], "nextCursor": …}`; `limit` 1–100, default 50.
 **`GET /v1/projects/{id}`** returns one project.
+
+### IMS runs
+
+**`POST /v1/projects/{id}/ims/runs`** creates a persisted run identity from
+`{"runId": "<client-generated UUID>", "planSourceId": "<source UUID>",
+"sourceIds": ["<source UUID>"], "targetRepositoryId": "<optional 2c8 UUID>"}`.
+The plan and source IDs must already exist in that project. JAIne reads each
+snapshot and records its SHA-256; clients cannot supply or override the hashes.
+The run stores IDs and hashes, not duplicate document text. A new run returns
+`201`; repeating the same run ID and baseline returns the same record with
+`200`; reusing it for different input returns `409`.
+
+The initial record contains the project/run IDs, immutable source baseline and
+digest, optional target repository, `phase: "g0"` and `status: "in_progress"`.
+Gate evidence, human decisions and generated model references start empty. The
+optional target UUID is recorded but is **not** verified against 2c8 at creation.
+
+**`GET /v1/projects/{id}/ims/runs?limit=50&after=<uuid>`** returns summaries in
+UUID order (`limit` 1–100) and `nextCursor`. **`GET
+/v1/projects/{id}/ims/runs/{runId}`** returns the immutable record. These GETs
+do not create or reopen chat sessions. At this stage the API creates and reads
+the initial G0 record; later workflow milestones add persisted phase updates
+and their gate checks.
 
 ## Sources
 

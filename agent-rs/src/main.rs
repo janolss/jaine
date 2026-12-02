@@ -8,6 +8,7 @@ mod copilot;
 mod doctor;
 mod doctor_modelm8;
 mod grounded;
+mod ims_workflow;
 mod journal;
 mod mcp;
 mod ollama;
@@ -1836,6 +1837,14 @@ fn router_with_project_data(
             post(bind_session_project).get(read_session_project),
         )
         .route("/v1/projects", post(projects::create).get(projects::list))
+        .route(
+            "/v1/projects/{id}/ims/runs",
+            post(ims_workflow::create_run).get(ims_workflow::list_runs),
+        )
+        .route(
+            "/v1/projects/{id}/ims/runs/{run_id}",
+            get(ims_workflow::get_run),
+        )
         .route("/v1/project-pages", get(projects::list_page))
         .route("/v1/projects/{id}", get(projects::get))
         .route("/v1/projects/{id}/artifacts", get(projects::list_artifacts))

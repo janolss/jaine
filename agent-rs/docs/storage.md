@@ -9,6 +9,7 @@ encryption; protect the disk and any backups.
 |---|---|---|
 | [Sessions](#sessions) | `sessions/sessions.json` | `JAINE_PERSIST_SESSIONS=true`, otherwise memory only |
 | [Projects](#projects) | `projects/` | On first project API call (Unix only) |
+| [IMS runs](#ims-runs) | `ims-workflows/<project>/` | On first run creation (Unix only) |
 | [Sources](#sources) | `workspace-sources/<project>/` | On first source upload |
 | [Artifacts](#artifacts) | `workspace/<project>/` and `workspace-history/<project>/` | On first artifact write |
 | [Saved chats](#saved-chats) | `web-chats/` | Opt-in in the simple web UI |
@@ -77,6 +78,24 @@ definition returns the same project; the same key with another definition gives
 `409`. Clients should check `projectCreation.idempotencyKey` in
 `GET /v1/capabilities` before relying on it. Without a key, do not retry blindly
 after an unknown outcome; check the project list first.
+
+## IMS runs
+
+An IMS run is a project-bound snapshot identity, separate from a chat session.
+Its record contains the client-generated run UUID, project UUID, creation time,
+plan source UUID and verified SHA-256, source UUID/hash baseline, a digest of
+that baseline, optional target-repository UUID, current phase/status, and
+references for gate evidence, human decisions and generated 2c8 models. It
+stores no source text or credentials. The initial state is G0 / in progress;
+workflow transitions are added by later milestones.
+
+Runs are stored under `ims-workflows/<project UUID>/` as private, validated
+records. A run UUID is idempotent for the same project and exact baseline;
+reusing it for different input is a conflict. Records are read-only through
+the current API, so reading project history cannot reopen or mutate a run.
+Creation is bounded to 64 source references, 64 KiB per record and 1,000 runs
+per project. Corrupt or unsafe records fail closed. As with project storage,
+this local persistence is currently available only on Unix.
 
 ## Sources
 
