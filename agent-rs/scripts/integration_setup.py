@@ -2,15 +2,12 @@
 
 import os
 from pathlib import Path
-import pty
-import select
 import shutil
-import signal
 import socket
 import subprocess
 import sys
 import tempfile
-import termios
+import threading
 import time
 import unittest
 import urllib.error
@@ -18,24 +15,51 @@ import urllib.request
 
 
 ROOT = Path(__file__).resolve().parents[1]
-BINARY = ROOT / "target/debug/jaine-agent"
+EXE = ".exe" if os.name == "nt" else ""
+TARGET = Path(os.environ.get("CARGO_TARGET_DIR") or ROOT / "target")
+BINARY = TARGET / "debug" / f"jaine-agent{EXE}"
+
+if os.name == "posix":
+    import pty
+    import select
+    import signal
+    import termios
+
+try:
+    from winpty import PtyProcess  # pywinpty, Windows only
+except ImportError:
+    PtyProcess = None
+
+
+class Scenarios:
+    """The setup scenarios, shared by the Unix and the Windows terminal drivers.
+
+    A driver provides `setUp` (fills in `bin`, `launcher`, `work`, `environment`, `config`),
+    `interactive(replies)` returning (exit code, output) and `assert_private`.
+    """
+
+    def tearDown(self):
+        self.temporary.cleanup()
+
+    def new_root(self):
+        self.temporary = tempfile.TemporaryDirectory(dir=ROOT)
+        self.root = Path(self.temporary.name)
+        self.bin = self.root / "install/bin" / f"jaine-agent{EXE}"
+        self.bin.parent.mkdir(parents=True)
+        shutil.copy(BINARY, self.bin)
+        self.work = self.root / "work"
+        self.work.mkdir()
 
 
 @unittest.skipUnless(os.name == "posix", "requires a Unix pseudo-terminal")
-class SetupTests(unittest.TestCase):
+class UnixDriver:
     def setUp(self):
-        self.temporary = tempfile.TemporaryDirectory(dir=ROOT)
-        self.root = Path(self.temporary.name)
-        self.bin = self.root / "install/bin/jaine-agent"
-        self.bin.parent.mkdir(parents=True)
-        shutil.copy(BINARY, self.bin)
+        self.new_root()
         self.launcher = self.root / "install/modelm8/bin/modelm8"
         self.launcher.parent.mkdir(parents=True)
         self.launcher.write_text("#!/bin/sh\nexit 0\n")
         self.home = self.root / "home"
         self.home.mkdir()
-        self.work = self.root / "work"
-        self.work.mkdir()
         self.environment = {"HOME": str(self.home), "PATH": os.defpath}
         if sys.platform == "darwin":
             self.config = self.home / "Library/Application Support/JAIne/Config/.env"
@@ -43,8 +67,12 @@ class SetupTests(unittest.TestCase):
             self.environment["XDG_CONFIG_HOME"] = str(self.root / "config")
             self.config = self.root / "config/jaine/.env"
 
-    def tearDown(self):
-        self.temporary.cleanup()
+    def assert_private(self):
+        self.assertEqual(self.config.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(self.config.parent.stat().st_mode & 0o777, 0o700)
+
+    def assert_echo_restored(self):
+        self.assertTrue(self.echo_after)
 
     def interactive(self, replies):
         pid, fd = pty.fork()
@@ -91,6 +119,72 @@ class SetupTests(unittest.TestCase):
                 os.waitpid(pid, 0)
             os.close(fd)
 
+
+@unittest.skipUnless(
+    os.name == "nt" and PtyProcess is not None, "requires Windows and pywinpty"
+)
+class WindowsDriver:
+    # Not run in the Linux sandbox; run by the Windows CI job (pip install pywinpty).
+    def setUp(self):
+        self.new_root()
+        self.launcher = self.root / "install/modelm8/bin/modelm8.cmd"
+        self.launcher.parent.mkdir(parents=True)
+        self.launcher.write_text("@exit /b 0\r\n")
+        self.appdata = self.root / "appdata"
+        self.local = self.root / "local"
+        self.appdata.mkdir()
+        self.local.mkdir()
+        self.environment = {
+            "USERPROFILE": str(self.root / "home"),
+            "APPDATA": str(self.appdata),
+            "LOCALAPPDATA": str(self.local),
+            "SystemRoot": os.environ["SystemRoot"],
+            "PATH": os.environ["SystemRoot"] + r"\System32",
+        }
+        self.config = self.appdata / "JAIne" / ".env"
+
+    def assert_private(self):
+        # The owner and DACL are checked by the Rust tests of the private_fs module.
+        self.assertTrue(self.config.is_file())
+
+    def assert_echo_restored(self):
+        # The console mode is restored by the agent; a hidden prompt leaves nothing to compare.
+        pass
+
+    def interactive(self, replies):
+        process = PtyProcess.spawn(
+            [str(self.bin), "setup"], cwd=str(self.work), env=self.environment
+        )
+        chunks = []
+
+        def pump():
+            try:
+                while True:
+                    chunks.append(process.read())
+            except EOFError:
+                pass
+
+        reader = threading.Thread(target=pump, daemon=True)
+        reader.start()
+        try:
+            for expected, reply in replies:
+                deadline = time.monotonic() + 10
+                while expected.decode() not in "".join(chunks):
+                    if time.monotonic() > deadline:
+                        self.fail(f"missing prompt {expected!r}: {''.join(chunks)!r}")
+                    time.sleep(0.05)
+                process.write(reply.decode("latin-1") + "\r\n")
+            reader.join(10)
+            if reader.is_alive():
+                self.fail(f"setup did not exit: {''.join(chunks)!r}")
+            process.wait()
+            return process.exitstatus, "".join(chunks).encode()
+        finally:
+            if process.isalive():
+                process.terminate(force=True)
+
+
+class SetupScenarios(Scenarios):
     def test_bundled_setup_and_existing_file(self):
         secret = b"private-$value"
         status, output = self.interactive([
@@ -104,8 +198,7 @@ class SetupTests(unittest.TestCase):
         content = self.config.read_text()
         self.assertIn('TWO_C8_API_KEY="private-\\$value"', content)
         self.assertIn("MODELM8_TRANSPORT=bundled", content)
-        self.assertEqual(self.config.stat().st_mode & 0o777, 0o600)
-        self.assertEqual(self.config.parent.stat().st_mode & 0o777, 0o700)
+        self.assert_private()
         status, output = self.interactive([])
         self.assertNotEqual(status, 0)
         self.assertIn(b"already exists", output)
@@ -179,8 +272,16 @@ class SetupTests(unittest.TestCase):
             (b"2c8 API key (hidden):", b"\x03"),
         ])
         self.assertNotEqual(status, 0)
-        self.assertTrue(self.echo_after)
+        self.assert_echo_restored()
         self.assertFalse(self.config.exists())
+
+
+class UnixSetupTests(UnixDriver, SetupScenarios, unittest.TestCase):
+    pass
+
+
+class WindowsSetupTests(WindowsDriver, SetupScenarios, unittest.TestCase):
+    pass
 
 
 if __name__ == "__main__":

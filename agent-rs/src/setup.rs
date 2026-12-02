@@ -122,15 +122,63 @@ fn read_secret() -> SetupResult<String> {
     Ok(rpassword::prompt_password("2c8 API key (hidden): ")?)
 }
 
-#[cfg(not(unix))]
+/// Reads the key without echo. `rpassword` turns echo off on the console input; if Ctrl+C
+/// ends the process while it is off, the console would stay silent for the user's next
+/// program. A console control handler puts the original mode back before the default
+/// handler ends the process, and the guard does the same on every other way out.
+#[cfg(windows)]
 fn read_secret() -> SetupResult<String> {
-    Err("setup is not supported on this OS".into())
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::System::Console::{
+        GetConsoleMode, GetStdHandle, STD_INPUT_HANDLE, SetConsoleCtrlHandler, SetConsoleMode,
+    };
+
+    static SAVED_MODE: AtomicU32 = AtomicU32::new(0);
+    static SAVED: AtomicBool = AtomicBool::new(false);
+
+    fn restore(input: HANDLE) {
+        if SAVED.load(Ordering::SeqCst) {
+            // SAFETY: `input` is the process's console input handle.
+            unsafe { SetConsoleMode(input, SAVED_MODE.load(Ordering::SeqCst)) };
+        }
+    }
+
+    // Runs on a thread of its own; returning FALSE lets the default handler end the process.
+    unsafe extern "system" fn on_control(_: u32) -> i32 {
+        // SAFETY: querying the standard input handle has no preconditions.
+        restore(unsafe { GetStdHandle(STD_INPUT_HANDLE) });
+        0
+    }
+
+    struct ConsoleGuard(HANDLE);
+    impl Drop for ConsoleGuard {
+        fn drop(&mut self) {
+            // SAFETY: removes the handler added below and restores the saved mode.
+            unsafe { SetConsoleCtrlHandler(Some(on_control), 0) };
+            restore(self.0);
+            SAVED.store(false, Ordering::SeqCst);
+        }
+    }
+
+    // SAFETY: plain Win32 calls on the console input handle of this process.
+    let input = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
+    let mut mode = 0u32;
+    if unsafe { GetConsoleMode(input, &mut mode) } == 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    SAVED_MODE.store(mode, Ordering::SeqCst);
+    SAVED.store(true, Ordering::SeqCst);
+    if unsafe { SetConsoleCtrlHandler(Some(on_control), 1) } == 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    let _guard = ConsoleGuard(input);
+    Ok(rpassword::prompt_password("2c8 API key (hidden): ")?)
 }
 
 #[cfg(unix)]
-fn write_config(path: &Path, contents: &str) -> SetupResult<()> {
-    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-    let parent = path.parent().ok_or("invalid configuration path")?;
+fn create_config_dir(parent: &Path) -> SetupResult<()> {
+    use std::os::unix::fs::DirBuilderExt;
     let mut builder = std::fs::DirBuilder::new();
     builder.recursive(true).mode(0o700);
     builder.create(parent).map_err(|e| {
@@ -139,17 +187,48 @@ fn write_config(path: &Path, contents: &str) -> SetupResult<()> {
             parent.display()
         )
     })?;
-    let mut file = std::fs::OpenOptions::new()
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn create_config_dir(parent: &Path) -> SetupResult<()> {
+    use crate::platform::private_fs::{create_parents, private_dir};
+    create_parents(parent)
+        .and_then(|()| private_dir(parent))
+        .map_err(|e| {
+            format!(
+                "cannot create configuration directory {}: {e}",
+                parent.display()
+            )
+        })?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn create_config_file(path: &Path) -> Result<std::fs::File, String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(path)
-        .map_err(|e| {
-            format!(
-                "cannot create {} (existing files are never replaced): {e}",
-                path.display()
-            )
-        })?;
+        .map_err(|e| e.to_string())
+}
+
+#[cfg(not(unix))]
+fn create_config_file(path: &Path) -> Result<std::fs::File, String> {
+    crate::platform::private_fs::create_new_private(path)
+}
+
+fn write_config(path: &Path, contents: &str) -> SetupResult<()> {
+    let parent = path.parent().ok_or("invalid configuration path")?;
+    create_config_dir(parent)?;
+    let mut file = create_config_file(path).map_err(|e| {
+        format!(
+            "cannot create {} (existing files are never replaced): {e}",
+            path.display()
+        )
+    })?;
     if let Err(error) = file
         .write_all(contents.as_bytes())
         .and_then(|_| file.sync_all())
@@ -167,11 +246,6 @@ fn write_config(path: &Path, contents: &str) -> SetupResult<()> {
         .into());
     }
     Ok(())
-}
-
-#[cfg(not(unix))]
-fn write_config(_path: &Path, _contents: &str) -> SetupResult<()> {
-    Err("setup is not supported on this OS; configure the agent manually".into())
 }
 
 fn warn_precedence(config_dir: &Path) -> SetupResult<()> {
@@ -201,9 +275,6 @@ fn warn_precedence(config_dir: &Path) -> SetupResult<()> {
 }
 
 pub fn run() -> SetupResult<()> {
-    if !cfg!(unix) {
-        return Err("setup is not supported on this OS; configure the agent manually".into());
-    }
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return Err("setup requires an interactive terminal; no configuration was written".into());
     }
@@ -267,7 +338,10 @@ pub fn run() -> SetupResult<()> {
         }
         _ => return Err("choose 1 or 2; no configuration was written".into()),
     };
-    let model = prompt("Ollama model", "gemma4:12b-mlx")?;
+    let model = prompt(
+        "Ollama model",
+        crate::config::default_ollama_model(std::env::consts::OS, std::env::consts::ARCH),
+    )?;
     let settings = Settings {
         transport,
         modelm8_url,
@@ -323,6 +397,23 @@ mod tests {
         }
         assert!(!valid_text(""));
         assert!(!valid_text("key\nother"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "W-A: needs the Windows private_fs; unrun until track A lands"]
+    fn private_creation_and_no_overwrite_windows() {
+        use crate::platform::private_fs::{existing_private_dir, is_private_file};
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("setup-test-{}", uuid::Uuid::new_v4()));
+        let dir = root.join("config");
+        let path = dir.join(".env");
+        write_config(&path, "original").unwrap();
+        assert!(existing_private_dir(&dir).unwrap());
+        assert!(is_private_file(&std::fs::File::open(&path).unwrap()));
+        assert!(write_config(&path, "replacement").is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "original");
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(unix)]

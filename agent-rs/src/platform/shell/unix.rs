@@ -9,11 +9,19 @@ pub(crate) fn open_browser(url: &str) -> Result<(), String> {
     } else {
         "xdg-open"
     };
-    std::process::Command::new(program)
+    use std::process::Stdio;
+    let mut child = std::process::Command::new(program)
         .arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .spawn()
-        .map(|_| ())
-        .map_err(|error| error.to_string())
+        .map_err(|error| error.to_string())?;
+    // Reaped on a thread of its own so that it does not linger as a zombie.
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
 }
 
 /// Web mode runs in a terminal window, so closing it must also stop cleanly. Other modes
