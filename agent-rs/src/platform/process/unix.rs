@@ -107,6 +107,12 @@ pub(crate) fn is_alive(pid: u32) -> bool {
     found || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
+/// Ends one process (SIGTERM), for tests that provoke a crash of a child.
+#[cfg(test)]
+pub(crate) fn kill_process(pid: u32) -> bool {
+    libc::pid_t::try_from(pid).is_ok_and(|pid| unsafe { libc::kill(pid, libc::SIGTERM) } == 0)
+}
+
 /// Creates the private directory of one Copilot runtime (mode 0700).
 pub(crate) fn create_private_runtime_dir(path: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::DirBuilderExt;
