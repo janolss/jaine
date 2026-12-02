@@ -5,7 +5,7 @@ Production code outside the platform layer must not use `libc`, `std::os::unix`,
 `std::os::windows` or `cfg(unix)`/`cfg(windows)`. These are not checked:
 
 - everything in `src/platform/` (that is where they belong),
-- `*_tests.rs` files and `integration_tests.rs`,
+- `*_tests.rs` files, `integration_tests.rs` and `test_support.rs`,
 - `#[cfg(test)] mod name { ... }` blocks,
 - the files in `ALLOWLIST`, each with the reason it is still there.
 """
@@ -27,7 +27,7 @@ ALLOWLIST = {
 def is_exempt(relative):
     return (relative.startswith("platform/")
             or relative.endswith("_tests.rs")
-            or relative == "integration_tests.rs"
+            or relative in ("integration_tests.rs", "test_support.rs")
             or relative in ALLOWLIST)
 
 
