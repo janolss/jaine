@@ -20,6 +20,11 @@ class Element {
   addEventListener(name, callback) { this.handlers[name] = callback; }
   appendChild(element) { this.children.push(element); }
   replaceChildren() { this.children = []; }
+  querySelectorAll(selector) {
+    if (selector !== "input") return [];
+    return this.children.flatMap(child =>
+      child.tagName === "INPUT" ? [child] : child.querySelectorAll ? child.querySelectorAll(selector) : []);
+  }
   emit(name) { return this.handlers[name]({ preventDefault() {} }); }
 }
 
@@ -34,7 +39,12 @@ function setup(fetch, fragment = "") {
       .concat(["load-projects", "projects", "more-projects", "select-project", "current-project", "project-status"])
       .concat(["project-name", "create-project", "abandon-project", "creation-status"])
       .concat(["load-ims-projects", "ims-project-list", "more-ims-projects", "ims-project-status",
-        "ims-project-detail", "ims-project-title", "ims-project-summary", "ims-project-next", "ims-runs", "ims-run-status"])
+        "ims-project-detail", "ims-project-title", "ims-project-summary", "ims-project-next", "ims-runs", "ims-run-status",
+        "ims-workspace", "ims-source-file", "ims-import-source", "ims-abandon-source", "ims-source-status",
+        "ims-load-sources", "ims-plan-source", "ims-source-choices", "ims-target-repository", "ims-create-run",
+        "ims-abandon-run", "ims-workflow-status", "ims-g0-stage", "ims-g0-parameters", "ims-g0-extract",
+        "ims-g0-methodology", "ims-g0-repositories", "ims-g0-notes", "ims-save-g0", "ims-submit-g0",
+        "ims-g1-stage", "ims-g1-design", "ims-save-g1", "ims-approve-g1", "ims-reject-g1"])
       .concat(["load-artifacts", "artifacts", "more-artifacts", "view-artifact", "artifact-status", "artifact-content"])
       .concat(["artifact-edit-name", "artifact-edit-selected", "artifact-edit-open", "artifact-edit-new",
         "artifact-draft", "artifact-save", "artifact-reconcile", "artifact-comparison", "artifact-accept-head",
@@ -49,6 +59,9 @@ function setup(fetch, fragment = "") {
   const window = new Element();
   window.history = { replaceState() { window.fragmentCleared = true; } };
   elements["source-file"].files = [];
+  elements["ims-source-file"].files = [];
+  elements["ims-source-choices"].querySelectorAll = Element.prototype.querySelectorAll;
+  const createTextNode = text => ({ textContent: text });
   Object.defineProperty(elements["source-file"], "value", {
     get() { return ""; },
     set(value) { if (value === "") this.files = []; },
@@ -57,7 +70,12 @@ function setup(fetch, fragment = "") {
   const context = {
     document: {
       getElementById: id => elements[id],
-      createElement: () => new Element(),
+      createElement: tag => {
+        const element = new Element();
+        element.tagName = String(tag).toUpperCase();
+        return element;
+      },
+      createTextNode,
     },
     location: { protocol: "http:", hostname: "127.0.0.1", pathname: "/ui/", hash: fragment },
     crypto: { randomUUID, subtle: webcrypto.subtle },
@@ -1537,6 +1555,7 @@ test("IMS project library reads paginated run history without an active chat", a
       projectId,
       createdAtMs: (index + 1) * 1000,
       planSourceId,
+      revision: 1,
       sourceCount: 2,
       baselineSha256: "a".repeat(64),
       targetRepositoryId: null,
@@ -1545,6 +1564,23 @@ test("IMS project library reads paginated run history without an active chat", a
     };
   });
   const calls = [];
+  const latestRun = {
+    version: 1,
+    revision: 1,
+    id: runs[100].id,
+    projectId,
+    createdAtMs: runs[100].createdAtMs,
+    plan: { sourceId: planSourceId, sha256: "b".repeat(64) },
+    sourceBaseline: [{ sourceId: "cccccccc-cccc-cccc-cccc-cccccccccccc", sha256: "c".repeat(64) },
+      { sourceId: "dddddddd-dddd-dddd-dddd-dddddddddddd", sha256: "d".repeat(64) }],
+    baselineSha256: "a".repeat(64),
+    targetRepositoryId: null,
+    phase: "g0",
+    status: "in_progress",
+    gateEvidence: [],
+    decisions: [],
+    generatedModels: [],
+  };
   const { elements } = setup(async url => {
     calls.push(url);
     if (url === "/v1/project-pages?limit=10") {
@@ -1559,6 +1595,12 @@ test("IMS project library reads paginated run history without an active chat", a
     if (url === `/v1/projects/${projectId}/ims/runs?limit=100&after=${runs[99].id}`) {
       return jsonResponse({ runs: runs.slice(100), nextCursor: null });
     }
+    if (url === `/v1/projects/${projectId}/sources?limit=100`) {
+      return jsonResponse({ sources: [], next_cursor: null });
+    }
+    if (url === `/v1/projects/${projectId}/ims/runs/${runs[100].id}`) {
+      return jsonResponse(latestRun);
+    }
     throw new Error(`unexpected request: ${url}`);
   });
   elements.repository.value = "";
@@ -1566,7 +1608,7 @@ test("IMS project library reads paginated run history without an active chat", a
   assert.equal(elements["ims-project-list"].children.length, 1);
   const projectCard = elements["ims-project-list"].children[0];
   await projectCard.children[2].emit("click");
-  assert.equal(calls.length, 3);
+  assert.equal(calls.length, 5);
   assert.equal(elements["ims-runs"].children.length, 101);
   assert.match(elements["ims-project-summary"].textContent, /Senaste fas: G0/);
   assert.match(elements["ims-project-summary"].textContent, /Pågår/);
@@ -1574,6 +1616,257 @@ test("IMS project library reads paginated run history without an active chat", a
   assert.match(elements["ims-runs"].children[0].children[0].children[0].textContent, /Senaste körning/);
   assert.match(elements["ims-runs"].children[0].children[0].children[4].textContent, new RegExp(runs[100].id));
   assert.ok(calls.every(url => !url.includes("/session/") && !url.includes("/chat")));
+});
+
+test("IMS workspace imports a plan and starts G0 without opening a chat", async () => {
+  const projectId = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+  const sourceText = "# Filled IMS plan\nOrganization: Example\n";
+  const sourceBytes = new TextEncoder().encode(sourceText);
+  const sourceHash = createHash("sha256").update(sourceBytes).digest("hex");
+  const calls = [];
+  let runRecord = null;
+  let sourceId = null;
+  const fetch = async (url, options = {}) => {
+    calls.push({url, options});
+    if (url === "/v1/project-pages?limit=10") {
+      return jsonResponse({
+        projects: [{ version: 1, id: projectId, definition: { name: "IMS-plan", description: "" } }],
+        nextCursor: null,
+      });
+    }
+    if (url.startsWith(`/v1/projects/${projectId}/ims/runs?`)) {
+      const runs = runRecord ? [{
+        id: runRecord.id, projectId, revision: runRecord.revision, createdAtMs: runRecord.createdAtMs,
+        planSourceId: runRecord.plan.sourceId, sourceCount: runRecord.sourceBaseline.length,
+        baselineSha256: runRecord.baselineSha256, targetRepositoryId: runRecord.targetRepositoryId,
+        phase: runRecord.phase, status: runRecord.status,
+      }] : [];
+      return jsonResponse({ runs, nextCursor: null });
+    }
+    if (url === `/v1/projects/${projectId}/sources?limit=100`) {
+      return jsonResponse({ sources: sourceId ? [sourceId] : [], next_cursor: null });
+    }
+    if (url.startsWith(`/v1/projects/${projectId}/sources/`) && options.method === "PUT") {
+      sourceId = url.split("/").at(-1);
+      assert.equal(new TextDecoder().decode(options.body), sourceText);
+      return jsonResponse({ version: 1, project_id: projectId, source_id: sourceId, sha256: sourceHash, text: sourceText });
+    }
+    if (sourceId && url === `/v1/projects/${projectId}/sources/${sourceId}`) {
+      return jsonResponse({ version: 1, project_id: projectId, source_id: sourceId, sha256: sourceHash, text: sourceText });
+    }
+    if (url === `/v1/projects/${projectId}/ims/runs` && options.method === "POST") {
+      const payload = JSON.parse(options.body);
+      assert.deepEqual(payload, {
+        runId: payload.runId, planSourceId: sourceId, sourceIds: [], targetRepositoryId: null,
+      });
+      runRecord = {
+        version: 1, revision: 1, id: payload.runId, projectId, createdAtMs: 1,
+        plan: { sourceId, sha256: sourceHash }, sourceBaseline: [], baselineSha256: "c".repeat(64),
+        targetRepositoryId: null, phase: "g0", status: "in_progress", gateEvidence: [],
+        decisions: [], generatedModels: [],
+      };
+      return jsonResponse(runRecord);
+    }
+    if (runRecord && url === `/v1/projects/${projectId}/ims/runs/${runRecord.id}`) {
+      return jsonResponse(runRecord);
+    }
+    throw new Error(`unexpected request: ${url}`);
+  };
+  const { elements } = setup(fetch);
+  elements.repository.value = "";
+  await elements["load-ims-projects"].emit("click");
+  await elements["ims-project-list"].children[0].children[2].emit("click");
+  elements["ims-source-file"].files = [{
+    name: "filled-plan.md", size: sourceBytes.length, arrayBuffer: async () => sourceBytes.buffer,
+  }];
+  await elements["ims-source-file"].emit("change");
+  await elements["ims-import-source"].emit("click");
+  assert.match(elements["ims-source-status"].textContent, /filled-plan\.md importerad/);
+  elements["ims-plan-source"].value = sourceId;
+  await elements["ims-create-run"].emit("click");
+  assert.equal(runRecord.phase, "g0");
+  assert.equal(elements["ims-g0-stage"].hidden, false);
+  assert.match(elements["ims-workflow-status"].textContent, /G0 pågår/);
+  assert.ok(calls.every(call => !call.url.includes("/session/") && !call.url.includes("/chat")));
+});
+
+test("IMS source import resumes an uncertain write with the same ID and bytes", async () => {
+  const projectId = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+  const sourceText = "# Plan\nOrganization: Example\n";
+  const sourceBytes = new TextEncoder().encode(sourceText);
+  const sourceHash = createHash("sha256").update(sourceBytes).digest("hex");
+  const writes = [];
+  let sourceId = null;
+  const { elements } = setup(async (url, options = {}) => {
+    if (url === "/v1/project-pages?limit=10") {
+      return jsonResponse({
+        projects: [{ version: 1, id: projectId, definition: { name: "IMS-plan", description: "" } }],
+        nextCursor: null,
+      });
+    }
+    if (url.startsWith(`/v1/projects/${projectId}/ims/runs?`)) {
+      return jsonResponse({ runs: [], nextCursor: null });
+    }
+    if (url === `/v1/projects/${projectId}/sources?limit=100`) {
+      return jsonResponse({ sources: sourceId ? [sourceId] : [], next_cursor: null });
+    }
+    if (url.startsWith(`/v1/projects/${projectId}/sources/`) && options.method === "PUT") {
+      sourceId = url.split("/").at(-1);
+      writes.push({ id: sourceId, bytes: new Uint8Array(options.body) });
+      if (writes.length === 1) throw new Error("connection lost after dispatch");
+      return jsonResponse({
+        version: 1, project_id: projectId, source_id: sourceId, sha256: sourceHash, text: sourceText,
+      });
+    }
+    throw new Error(`unexpected request: ${url}`);
+  });
+  elements.repository.value = "";
+  await elements["load-ims-projects"].emit("click");
+  await elements["ims-project-list"].children[0].children[2].emit("click");
+  elements["ims-source-file"].files = [{
+    name: "plan.md", size: sourceBytes.length, arrayBuffer: async () => sourceBytes.buffer,
+  }];
+  await elements["ims-source-file"].emit("change");
+  await elements["ims-import-source"].emit("click");
+  assert.match(elements["ims-source-status"].textContent, /utfall är okänt/);
+  await elements["ims-import-source"].emit("click");
+  assert.equal(writes.length, 2);
+  assert.equal(writes[1].id, writes[0].id);
+  assert.deepEqual(writes[1].bytes, writes[0].bytes);
+  assert.equal(elements["ims-source-choices"].children.length, 1);
+  assert.match(elements["ims-source-status"].textContent, /plan\.md importerad/);
+});
+
+test("IMS workspace rejects an unfilled plan before creating a run", async () => {
+  const projectId = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+  const sourceId = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
+  const sourceText = "# Plan {{ORG_NAME}}\n";
+  const sourceBytes = new TextEncoder().encode(sourceText);
+  const sourceHash = createHash("sha256").update(sourceBytes).digest("hex");
+  const calls = [];
+  const { elements } = setup(async (url, options = {}) => {
+    calls.push({url, options});
+    if (url === "/v1/project-pages?limit=10") {
+      return jsonResponse({
+        projects: [{ version: 1, id: projectId, definition: { name: "IMS-plan", description: "" } }],
+        nextCursor: null,
+      });
+    }
+    if (url.startsWith(`/v1/projects/${projectId}/ims/runs?`)) {
+      return jsonResponse({ runs: [], nextCursor: null });
+    }
+    if (url === `/v1/projects/${projectId}/sources?limit=100`) {
+      return jsonResponse({ sources: [sourceId], next_cursor: null });
+    }
+    if (url === `/v1/projects/${projectId}/sources/${sourceId}`) {
+      return jsonResponse({ version: 1, project_id: projectId, source_id: sourceId, sha256: sourceHash, text: sourceText });
+    }
+    throw new Error(`unexpected request: ${url}`);
+  });
+  elements.repository.value = "";
+  await elements["load-ims-projects"].emit("click");
+  await elements["ims-project-list"].children[0].children[2].emit("click");
+  elements["ims-plan-source"].value = sourceId;
+  await elements["ims-create-run"].emit("click");
+  assert.match(elements["ims-workflow-status"].textContent, /mallplatshållare/);
+  assert.equal(calls.some(call => call.url === `/v1/projects/${projectId}/ims/runs` && call.options.method === "POST"), false);
+});
+
+test("G0 and G1 evidence is saved and only accepted G1 can enter handoff", async () => {
+  const projectId = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+  const planSourceId = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
+  const runId = "cccccccc-cccc-cccc-cccc-cccccccccccc";
+  const artifactRevisions = new Map();
+  const calls = [];
+  let runRecord = {
+    version: 1, revision: 1, id: runId, projectId, createdAtMs: 1,
+    plan: { sourceId: planSourceId, sha256: "a".repeat(64) }, sourceBaseline: [],
+    baselineSha256: "b".repeat(64), targetRepositoryId: null, phase: "g0", status: "in_progress",
+    gateEvidence: [], decisions: [], generatedModels: [],
+  };
+  const fetch = async (url, options = {}) => {
+    calls.push({url, options});
+    if (url === "/v1/project-pages?limit=10") {
+      return jsonResponse({
+        projects: [{ version: 1, id: projectId, definition: { name: "IMS-plan", description: "" } }],
+        nextCursor: null,
+      });
+    }
+    if (url.startsWith(`/v1/projects/${projectId}/ims/runs?`)) {
+      return jsonResponse({ runs: [{
+        id: runId, projectId, revision: runRecord.revision, createdAtMs: 1, planSourceId,
+        sourceCount: 0, baselineSha256: runRecord.baselineSha256, targetRepositoryId: null,
+        phase: runRecord.phase, status: runRecord.status,
+      }], nextCursor: null });
+    }
+    if (url === `/v1/projects/${projectId}/sources?limit=100`) {
+      return jsonResponse({ sources: [planSourceId], next_cursor: null });
+    }
+    if (url === `/v1/projects/${projectId}/ims/runs/${runId}` && options.method !== "PATCH") {
+      return jsonResponse(runRecord);
+    }
+    const artifactPath = `/v1/projects/${projectId}/artifacts/`;
+    if (url.startsWith(artifactPath)) {
+      const rest = url.slice(artifactPath.length);
+      const [name, revisions, revision] = rest.split("/");
+      if (options.method === "PUT") {
+        const body = JSON.parse(options.body);
+        const artifact = {
+          version: 1, project_id: projectId, name, revision: randomUUID(), text: body.text,
+        };
+        artifactRevisions.set(`${name}:${artifact.revision}`, artifact);
+        return jsonResponse(artifact);
+      }
+      if (revisions === "revisions") {
+        const artifact = artifactRevisions.get(`${name}:${revision}`);
+        return artifact ? jsonResponse(artifact) : { ...jsonResponse({}), ok: false, status: 404 };
+      }
+      const latest = [...artifactRevisions.values()].filter(item => item.name === name).at(-1);
+      return latest ? jsonResponse(latest) : { ...jsonResponse({}), ok: false, status: 404 };
+    }
+    if (url === `/v1/projects/${projectId}/ims/runs/${runId}` && options.method === "PATCH") {
+      const body = JSON.parse(options.body);
+      assert.equal(body.expectedRevision, runRecord.revision);
+      runRecord = {
+        ...runRecord,
+        revision: runRecord.revision + 1,
+        phase: body.phase, status: body.status, targetRepositoryId: body.targetRepositoryId,
+        gateEvidence: body.gateEvidence, decisions: body.decisions,
+      };
+      return jsonResponse(runRecord);
+    }
+    throw new Error(`unexpected request: ${url}`);
+  };
+  const { elements } = setup(fetch);
+  elements.repository.value = "";
+  await elements["load-ims-projects"].emit("click");
+  await elements["ims-project-list"].children[0].children[2].emit("click");
+  await new Promise(resolve => setImmediate(resolve));
+  elements["ims-g0-parameters"].checked = true;
+  elements["ims-g0-extract"].checked = true;
+  elements["ims-g0-methodology"].checked = true;
+  elements["ims-g0-repositories"].checked = true;
+  elements["ims-g0-notes"].value = "Plan and source inventory reviewed.";
+  await elements["ims-submit-g0"].emit("click");
+  assert.equal(runRecord.phase, "g1");
+  assert.equal(runRecord.gateEvidence[0].artifactName, "STATE.md");
+  assert.equal(runRecord.decisions[0].outcome, "accepted");
+  assert.equal(elements["ims-g1-stage"].hidden, false);
+  assert.match(elements["ims-g1-design"].value, /## SOURCE-MAP\.md/);
+
+  await elements["ims-save-g1"].emit("click");
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(runRecord.phase, "g1");
+  assert.equal(runRecord.status, "waiting_for_user");
+  assert.equal(runRecord.gateEvidence.some(item => item.artifactName === "G1-DESIGN.md"), true);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(elements["ims-approve-g1"].disabled, false);
+  await elements["ims-approve-g1"].emit("click");
+  assert.equal(runRecord.phase, "handoff");
+  assert.equal(runRecord.decisions.at(-1).gate, "g1");
+  assert.equal(runRecord.decisions.at(-1).actor, "business_specialist");
+  assert.equal(runRecord.decisions.at(-1).outcome, "accepted");
+  assert.equal(calls.some(call => call.url.includes("/chat")), false);
 });
 
 test("missing capability and invalid names never send a project", async () => {

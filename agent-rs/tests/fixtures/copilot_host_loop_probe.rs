@@ -535,11 +535,7 @@ async fn grounded_copilot_uses_normal_tool_policy_and_fails_closed() {
         serde_json::from_slice(&std::fs::read(copilot.state.join("receipt.json")).unwrap())
             .unwrap();
     assert!(!receipt.to_string().contains("synthetic-token"));
-    assert!(
-        receipt
-            .to_string()
-            .contains("Choose a plan, run no tools")
-    );
+    assert!(receipt.to_string().contains("Choose a plan, run no tools"));
     sessions::clear_session(id).unwrap();
     server.abort();
     mcp_server.abort();
@@ -584,6 +580,7 @@ async fn experimental_tool_policy_retains_discovered_write_tools() {
                 &planner,
                 None,
                 true,
+                None,
             )
             .await
             .map_err(|error| error.to_string())

@@ -571,6 +571,183 @@ async fn ims_run_identity_is_snapshot_bound_and_survives_restart() {
         StatusCode::NOT_FOUND
     );
 
+    let artifact: Value = client
+        .put(format!(
+            "{}/v1/projects/{project_id}/artifacts/STATE.md",
+            agent.url
+        ))
+        .bearer_auth("test-token")
+        .json(&json!({"revision":"new","text":"G0 assessment"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let checkpoint_url = format!("{}/v1/projects/{project_id}/ims/runs/{run_id}", agent.url);
+    let decision_id = Uuid::new_v4();
+    let checkpoint = json!({
+        "expectedRevision": 1,
+        "phase": "g1",
+        "status": "in_progress",
+        "targetRepositoryId": null,
+        "gateEvidence": [{
+            "gate": "g0",
+            "artifactName": "STATE.md",
+            "artifactRevision": artifact["revision"],
+        }],
+        "decisions": [{
+            "id": decision_id.to_string(),
+            "gate": "g0",
+            "actor": "consultant",
+            "outcome": "accepted",
+            "decidedAtMs": 1,
+        }],
+    });
+    let missing_decision = json!({
+        "expectedRevision": 1,
+        "phase": "g1",
+        "status": "in_progress",
+        "targetRepositoryId": null,
+        "gateEvidence": checkpoint["gateEvidence"],
+        "decisions": [],
+    });
+    assert_eq!(
+        client
+            .patch(&checkpoint_url)
+            .bearer_auth("test-token")
+            .json(&missing_decision)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        client
+            .patch(&checkpoint_url)
+            .bearer_auth("test-token")
+            .json(&checkpoint)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    let updated_run: Value = client
+        .get(&checkpoint_url)
+        .bearer_auth("test-token")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(updated_run["revision"], 2);
+    assert_eq!(updated_run["phase"], "g1");
+    assert_eq!(updated_run["gateEvidence"], checkpoint["gateEvidence"]);
+    assert_eq!(updated_run["decisions"], checkpoint["decisions"]);
+    let g1_artifact: Value = client
+        .put(format!(
+            "{}/v1/projects/{project_id}/artifacts/G1-DESIGN.md",
+            agent.url
+        ))
+        .bearer_auth("test-token")
+        .json(&json!({"revision":"new","text":"G1 process design"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let g1_decision_id = Uuid::new_v4();
+    let handoff = json!({
+        "expectedRevision": 2,
+        "phase": "handoff",
+        "status": "in_progress",
+        "targetRepositoryId": null,
+        "gateEvidence": [
+            checkpoint["gateEvidence"][0],
+            {
+                "gate": "g1",
+                "artifactName": "G1-DESIGN.md",
+                "artifactRevision": g1_artifact["revision"],
+            }
+        ],
+        "decisions": [
+            checkpoint["decisions"][0],
+            {
+                "id": g1_decision_id.to_string(),
+                "gate": "g1",
+                "actor": "business_specialist",
+                "outcome": "accepted",
+                "decidedAtMs": 2,
+            }
+        ],
+    });
+    let missing_g1_decision = json!({
+        "expectedRevision": 2,
+        "phase": "handoff",
+        "status": "in_progress",
+        "targetRepositoryId": null,
+        "gateEvidence": handoff["gateEvidence"],
+        "decisions": checkpoint["decisions"],
+    });
+    assert_eq!(
+        client
+            .patch(&checkpoint_url)
+            .bearer_auth("test-token")
+            .json(&missing_g1_decision)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        client
+            .patch(&checkpoint_url)
+            .bearer_auth("test-token")
+            .json(&handoff)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    let handoff_run: Value = client
+        .get(&checkpoint_url)
+        .bearer_auth("test-token")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(handoff_run["revision"], 3);
+    assert_eq!(handoff_run["phase"], "handoff");
+    assert_eq!(handoff_run["gateEvidence"], handoff["gateEvidence"]);
+    assert_eq!(handoff_run["decisions"], handoff["decisions"]);
+    let stale_checkpoint = json!({
+        "expectedRevision": 1,
+        "phase": "handoff",
+        "status": "in_progress",
+        "targetRepositoryId": null,
+        "gateEvidence": handoff["gateEvidence"],
+        "decisions": handoff["decisions"],
+    });
+    assert_eq!(
+        client
+            .patch(&checkpoint_url)
+            .bearer_auth("test-token")
+            .json(&stale_checkpoint)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CONFLICT
+    );
+
     let listed: Value = client
         .get(&url)
         .bearer_auth("test-token")
@@ -581,7 +758,11 @@ async fn ims_run_identity_is_snapshot_bound_and_survives_restart() {
         .await
         .unwrap();
     assert_eq!(listed["runs"][0]["id"], run_id.to_string());
-    assert_eq!(listed["runs"][0]["baselineSha256"], run["baselineSha256"]);
+    assert_eq!(
+        listed["runs"][0]["baselineSha256"],
+        handoff_run["baselineSha256"]
+    );
+    assert_eq!(listed["runs"][0]["revision"], handoff_run["revision"]);
     assert_eq!(
         client.get(&url).send().await.unwrap().status(),
         StatusCode::UNAUTHORIZED
@@ -615,7 +796,7 @@ async fn ims_run_identity_is_snapshot_bound_and_survives_restart() {
         .json()
         .await
         .unwrap();
-    assert_eq!(restored, run);
+    assert_eq!(restored, handoff_run);
     drop(restarted);
     fs::remove_dir_all(root).unwrap();
 }

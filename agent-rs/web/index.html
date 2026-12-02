@@ -35,6 +35,48 @@
         <h4>Arbetskörningar</h4>
         <ol id="ims-runs"></ol>
         <p id="ims-run-status" role="status"></p>
+        <section id="ims-workspace" aria-label="Guidad IMS-arbetsyta" hidden>
+          <h4>Underlag och G0</h4>
+          <p>Importera plan och källor till projektet. De förblir separata från chatten och skickas inte till 2c8.</p>
+          <label for="ims-source-file">Lokal UTF-8-textfil (högst 4 MiB)</label>
+          <input id="ims-source-file" type="file">
+          <button id="ims-import-source" type="button" disabled>Importera källa</button>
+          <button id="ims-abandon-source" type="button" disabled>Överge osäkert importförsök</button>
+          <p id="ims-source-status" role="status"></p>
+          <button id="ims-load-sources" type="button" disabled>Uppdatera källinventering</button>
+          <label for="ims-plan-source">Plan för den här körningen</label>
+          <select id="ims-plan-source" disabled></select>
+          <fieldset>
+            <legend>Övriga källor i baslinjen</legend>
+            <div id="ims-source-choices"></div>
+          </fieldset>
+          <label for="ims-target-repository">Målrepository-UUID (om redan känt)</label>
+          <input id="ims-target-repository" type="text" autocomplete="off" spellcheck="false">
+          <button id="ims-create-run" type="button" disabled>Starta G0-körning</button>
+          <button id="ims-abandon-run" type="button" disabled>Överge osäkert körningsförsök</button>
+          <p id="ims-workflow-status" role="status"></p>
+          <div id="ims-g0-stage" hidden>
+            <h4>G0 — Förberedelser</h4>
+            <p>Konsultens bekräftelser: planens parametrar är fastställda, extrakt finns, metodiken är läst och tillgängliga repositoryn är kontrollerade.</p>
+            <label><input id="ims-g0-parameters" type="checkbox"> Parametrar bekräftade med verksamheten</label>
+            <label><input id="ims-g0-extract" type="checkbox"> Källornas extrakt finns och är inventerade</label>
+            <label><input id="ims-g0-methodology" type="checkbox"> Relevant modelM8-metodik är läst</label>
+            <label><input id="ims-g0-repositories" type="checkbox"> modelM8-repositoryn är kontrollerade</label>
+            <label for="ims-g0-notes">STATE.md — parametrar, källinventering och G0-evidens</label>
+            <textarea id="ims-g0-notes" maxlength="524288"></textarea>
+            <button id="ims-save-g0" type="button" disabled>Spara G0-utkast</button>
+            <button id="ims-submit-g0" type="button" disabled>Spara G0 och börja G1</button>
+          </div>
+          <div id="ims-g1-stage" hidden>
+            <h4>G1 — Processdesign och verksamhetsgranskning</h4>
+            <p>Dokumentera processkort, katalog, SOURCE-MAP-skelett och föreslagna dokumentrötter. Granskningen är mänsklig; inget 2c8-skrivande sker här.</p>
+            <label for="ims-g1-design">G1-DESIGN.md — samlat granskningsunderlag</label>
+            <textarea id="ims-g1-design" maxlength="524288"></textarea>
+            <button id="ims-save-g1" type="button" disabled>Spara designutkast</button>
+            <button id="ims-approve-g1" type="button" disabled>Godkänn design och fortsätt</button>
+            <button id="ims-reject-g1" type="button" disabled>Begär korrigering</button>
+          </div>
+        </section>
       </section>
     </section>
     <section aria-label="Lokal modelM8">

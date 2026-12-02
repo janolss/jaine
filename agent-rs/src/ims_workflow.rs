@@ -48,7 +48,7 @@ enum WorkflowStatus {
     Complete,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case")]
 enum WorkflowGate {
     G0,
@@ -74,7 +74,7 @@ enum DecisionOutcome {
     Rejected,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct GateEvidenceRef {
     gate: WorkflowGate,
@@ -110,6 +110,8 @@ struct SourceSnapshot {
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct RunRecord {
     version: u8,
+    #[serde(default = "initial_revision")]
+    revision: u64,
     id: String,
     project_id: String,
     created_at_ms: u64,
@@ -122,6 +124,10 @@ struct RunRecord {
     gate_evidence: Vec<GateEvidenceRef>,
     decisions: Vec<GateDecision>,
     generated_models: Vec<GeneratedModelRef>,
+}
+
+fn initial_revision() -> u64 {
+    1
 }
 
 impl RunRecord {
@@ -142,6 +148,7 @@ impl RunRecord {
             .map_err(|_| RunError::Storage)?;
         Ok(Self {
             version: 1,
+            revision: 1,
             id: run_id.to_string(),
             project_id: project_id.to_string(),
             created_at_ms,
@@ -164,6 +171,7 @@ impl RunRecord {
             .iter()
             .all(|source| valid_source_snapshot(source) && ids.insert(source.source_id.clone()));
         self.version == 1
+            && self.revision > 0
             && self.id == run_id.to_string()
             && self.project_id == project_id.to_string()
             && self.created_at_ms > 0
@@ -180,11 +188,19 @@ impl RunRecord {
                 .as_deref()
                 .is_none_or(|value| canonical_uuid(value).is_some())
             && self.gate_evidence.len() <= 64
+            && self.gate_evidence.iter().collect::<BTreeSet<_>>().len() == self.gate_evidence.len()
             && self.gate_evidence.iter().all(|evidence| {
                 valid_artifact_name(&evidence.artifact_name)
                     && canonical_uuid(&evidence.artifact_revision).is_some()
             })
             && self.decisions.len() <= 64
+            && self
+                .decisions
+                .iter()
+                .map(|decision| &decision.id)
+                .collect::<BTreeSet<_>>()
+                .len()
+                == self.decisions.len()
             && self.decisions.iter().all(|decision| {
                 canonical_uuid(&decision.id).is_some() && decision.decided_at_ms > 0
             })
@@ -214,6 +230,7 @@ impl RunRecord {
         RunSummary {
             id: self.id.clone(),
             project_id: self.project_id.clone(),
+            revision: self.revision,
             created_at_ms: self.created_at_ms,
             plan_source_id: self.plan.source_id.clone(),
             source_count: self.source_baseline.len(),
@@ -285,6 +302,7 @@ pub(crate) struct RunPageQuery {
 struct RunSummary {
     id: String,
     project_id: String,
+    revision: u64,
     created_at_ms: u64,
     plan_source_id: String,
     source_count: usize,
@@ -292,6 +310,130 @@ struct RunSummary {
     target_repository_id: Option<String>,
     phase: WorkflowPhase,
     status: WorkflowStatus,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct CheckpointUpdate {
+    expected_revision: u64,
+    phase: WorkflowPhase,
+    status: WorkflowStatus,
+    target_repository_id: Option<String>,
+    gate_evidence: Vec<GateEvidenceRef>,
+    decisions: Vec<GateDecision>,
+}
+
+impl CheckpointUpdate {
+    fn valid(&self) -> bool {
+        self.expected_revision > 0
+            && self
+                .target_repository_id
+                .as_deref()
+                .is_none_or(|id| canonical_uuid(id).is_some())
+            && self.gate_evidence.len() <= 64
+            && self.gate_evidence.iter().all(|evidence| {
+                valid_artifact_name(&evidence.artifact_name)
+                    && canonical_uuid(&evidence.artifact_revision).is_some()
+                    && matches!(evidence.gate, WorkflowGate::G0 | WorkflowGate::G1)
+            })
+            && self.gate_evidence.iter().collect::<BTreeSet<_>>().len() == self.gate_evidence.len()
+            && self.decisions.len() <= 64
+            && self.decisions.iter().all(|decision| {
+                canonical_uuid(&decision.id).is_some()
+                    && decision.decided_at_ms > 0
+                    && matches!(decision.gate, WorkflowGate::G0 | WorkflowGate::G1)
+            })
+            && self
+                .decisions
+                .iter()
+                .map(|decision| &decision.id)
+                .collect::<BTreeSet<_>>()
+                .len()
+                == self.decisions.len()
+            && self.status != WorkflowStatus::Complete
+            && matches!(
+                self.phase,
+                WorkflowPhase::G0 | WorkflowPhase::G1 | WorkflowPhase::Handoff
+            )
+    }
+}
+
+impl RunRecord {
+    fn with_checkpoint(&self, update: CheckpointUpdate) -> Result<Self, RunError> {
+        if !update.valid()
+            || update.expected_revision != self.revision
+            || !self
+                .gate_evidence
+                .iter()
+                .all(|evidence| update.gate_evidence.contains(evidence))
+            || !update.decisions.starts_with(&self.decisions)
+            || (self.target_repository_id.is_some()
+                && update.target_repository_id != self.target_repository_id)
+        {
+            return Err(RunError::Conflict);
+        }
+
+        let allowed_phase = update.phase == self.phase
+            || matches!(
+                (&self.phase, &update.phase),
+                (WorkflowPhase::G0, WorkflowPhase::G1)
+                    | (WorkflowPhase::G1, WorkflowPhase::Handoff)
+            );
+        if !allowed_phase {
+            return Err(RunError::Conflict);
+        }
+
+        if self.phase == WorkflowPhase::G0 && update.phase == WorkflowPhase::G1 {
+            let has_state = update.gate_evidence.iter().any(|evidence| {
+                evidence.gate == WorkflowGate::G0 && evidence.artifact_name == "STATE.md"
+            });
+            let accepted =
+                latest_decision(&update.decisions, WorkflowGate::G0).is_some_and(|decision| {
+                    decision.actor == DecisionActor::Consultant
+                        && decision.outcome == DecisionOutcome::Accepted
+                });
+            if !has_state || !accepted {
+                return Err(RunError::Conflict);
+            }
+        }
+
+        if self.phase == WorkflowPhase::G1 && update.phase == WorkflowPhase::Handoff {
+            let evidence_complete = update.gate_evidence.iter().any(|evidence| {
+                evidence.gate == WorkflowGate::G1 && evidence.artifact_name == "G1-DESIGN.md"
+            });
+            let accepted =
+                latest_decision(&update.decisions, WorkflowGate::G1).is_some_and(|decision| {
+                    decision.actor == DecisionActor::BusinessSpecialist
+                        && decision.outcome == DecisionOutcome::Accepted
+                });
+            if !evidence_complete || !accepted || update.status != WorkflowStatus::InProgress {
+                return Err(RunError::Conflict);
+            }
+        }
+
+        let revision = self.revision.checked_add(1).ok_or(RunError::Storage)?;
+        let mut updated = self.clone();
+        updated.revision = revision;
+        updated.phase = update.phase;
+        updated.status = update.status;
+        updated.target_repository_id = update.target_repository_id;
+        updated.gate_evidence = update.gate_evidence;
+        updated.decisions = update.decisions;
+        if !updated.valid(
+            Uuid::parse_str(&updated.project_id).map_err(|_| RunError::Corrupt)?,
+            Uuid::parse_str(&updated.id).map_err(|_| RunError::Corrupt)?,
+        ) {
+            return Err(RunError::Conflict);
+        }
+        Ok(updated)
+    }
+}
+
+fn latest_decision(decisions: &[GateDecision], gate: WorkflowGate) -> Option<&GateDecision> {
+    decisions
+        .iter()
+        .rev()
+        .find(|decision| decision.gate == gate)
 }
 
 #[derive(Serialize)]
@@ -304,6 +446,7 @@ struct RunPage {
 #[derive(Debug)]
 enum RunError {
     ProjectNotFound,
+    RunNotFound,
     SourceNotFound,
     Conflict,
     Limit,
@@ -344,6 +487,7 @@ fn run_error(error: RunError) -> Response {
         RunError::ProjectNotFound => {
             response(StatusCode::NOT_FOUND, json!({"error": "Project not found"}))
         }
+        RunError::RunNotFound => response(StatusCode::NOT_FOUND, json!({"error": "Run not found"})),
         RunError::SourceNotFound => response(
             StatusCode::NOT_FOUND,
             json!({"error": "Run baseline contains a missing source"}),
@@ -530,6 +674,101 @@ pub async fn get_run(
         Ok(Err(error)) => run_error(error),
         Err(_) => run_error(RunError::Storage),
     }
+}
+
+pub async fn update_checkpoint(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    ApiPath((project_id, run_id)): ApiPath<(String, String)>,
+    body: Bytes,
+) -> Response {
+    if !authorized(&headers, &state) {
+        return response(StatusCode::UNAUTHORIZED, json!({"error": "Unauthorized"}));
+    }
+    let (Some(project_id), Some(run_id)) = (canonical_uuid(&project_id), canonical_uuid(&run_id))
+    else {
+        return response(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "Invalid project or run ID"}),
+        );
+    };
+    let update = match serde_json::from_slice::<CheckpointUpdate>(&body) {
+        Ok(update) if update.valid() => update,
+        _ => {
+            return response(
+                StatusCode::BAD_REQUEST,
+                json!({"error": "Invalid workflow checkpoint"}),
+            );
+        }
+    };
+    let Some(data) = state.project_data.clone() else {
+        return response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error": "Project storage unavailable"}),
+        );
+    };
+    let outcome = tokio::task::spawn_blocking(move || {
+        project_error(projects::lookup(&data, project_id))?;
+        for evidence in &update.gate_evidence {
+            if !projects::artifact_revision_exists(
+                &data,
+                project_id,
+                &evidence.artifact_name,
+                &evidence.artifact_revision,
+            )
+            .map_err(|_| RunError::Storage)?
+            {
+                return Err(RunError::Conflict);
+            }
+        }
+        disk::update(&data, project_id, run_id, update)
+    })
+    .await;
+    match outcome {
+        Ok(Ok(run)) => response(StatusCode::OK, json!(run)),
+        Ok(Err(RunError::ProjectNotFound)) => run_error(RunError::ProjectNotFound),
+        Ok(Err(RunError::RunNotFound)) => run_error(RunError::RunNotFound),
+        Ok(Err(RunError::Conflict)) => response(
+            StatusCode::CONFLICT,
+            json!({"error": "Workflow checkpoint is stale or does not satisfy its gate"}),
+        ),
+        Ok(Err(error)) => run_error(error),
+        Err(_) => run_error(RunError::Storage),
+    }
+}
+
+pub(crate) fn model_writes_allowed(
+    data: &std::path::Path,
+    project_id: &str,
+    repository_id: &str,
+) -> Result<bool, String> {
+    let project_id = canonical_uuid(project_id).ok_or("invalid IMS project ID")?;
+    if canonical_uuid(repository_id).is_none() {
+        return Err("invalid repository ID".into());
+    }
+    project_error(projects::lookup(data, project_id)).map_err(|_| "IMS project unavailable")?;
+    let latest = disk::latest(data, project_id).map_err(|_| "IMS run state unavailable")?;
+    Ok(run_allows_model_writes(latest.as_ref(), repository_id))
+}
+
+fn run_allows_model_writes(run: Option<&RunRecord>, repository_id: &str) -> bool {
+    run.is_some_and(|run| {
+        run.target_repository_id.as_deref() == Some(repository_id)
+            && run.status == WorkflowStatus::InProgress
+            && run.decisions.iter().any(|decision| {
+                decision.gate == WorkflowGate::G1
+                    && decision.actor == DecisionActor::BusinessSpecialist
+                    && decision.outcome == DecisionOutcome::Accepted
+            })
+            && matches!(
+                run.phase,
+                WorkflowPhase::Pilot
+                    | WorkflowPhase::Expansion
+                    | WorkflowPhase::L0
+                    | WorkflowPhase::Q4Q5
+                    | WorkflowPhase::Acceptance
+            )
+    })
 }
 
 #[cfg(unix)]
@@ -762,6 +1001,45 @@ mod disk {
         Ok((run, true))
     }
 
+    pub(super) fn update(
+        data: &Path,
+        project_id: Uuid,
+        run_id: Uuid,
+        update: CheckpointUpdate,
+    ) -> Result<RunRecord, RunError> {
+        let Some(store) = Store::open(data, project_id, false)? else {
+            return Err(RunError::RunNotFound);
+        };
+        let current = read_run(&store.dir, project_id, run_id)?.ok_or(RunError::RunNotFound)?;
+        let updated = current.with_checkpoint(update)?;
+        let bytes = serde_json::to_vec(&updated).map_err(|_| RunError::Storage)?;
+        if bytes.len() as u64 > MAX_RUN_BYTES {
+            return Err(RunError::Limit);
+        }
+        let temporary = store.dir.join(format!(".{run_id}.new"));
+        let target = store.dir.join(format!("{run_id}.json"));
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&temporary)
+            .map_err(|_| RunError::Storage)?;
+        if !private(&file.metadata().map_err(|_| RunError::Storage)?, false)
+            || !no_extended_acl(&file)
+        {
+            return Err(RunError::Storage);
+        }
+        file.write_all(&bytes)
+            .and_then(|_| file.sync_all())
+            .map_err(|_| RunError::Storage)?;
+        fs::rename(&temporary, &target).map_err(|_| RunError::Storage)?;
+        File::open(&store.dir)
+            .and_then(|dir| dir.sync_all())
+            .map_err(|_| RunError::Storage)?;
+        Ok(updated)
+    }
+
     pub(super) fn list(
         data: &Path,
         project_id: Uuid,
@@ -823,10 +1101,103 @@ mod disk {
         read_run(&store.dir, project_id, run_id)
     }
 
+    pub(super) fn latest(data: &Path, project_id: Uuid) -> Result<Option<RunRecord>, RunError> {
+        let Some(store) = Store::open(data, project_id, false)? else {
+            return Ok(None);
+        };
+        let mut latest: Option<RunRecord> = None;
+        for entry in fs::read_dir(&store.dir).map_err(|_| RunError::Storage)? {
+            let entry = entry.map_err(|_| RunError::Storage)?;
+            let name = entry.file_name();
+            let name = name.to_str().ok_or(RunError::Corrupt)?;
+            if name == "lock" {
+                continue;
+            }
+            let Some(raw_id) = name.strip_suffix(".json") else {
+                return Err(RunError::Corrupt);
+            };
+            let Some(run_id) = canonical_uuid(raw_id) else {
+                return Err(RunError::Corrupt);
+            };
+            let run = read_run(&store.dir, project_id, run_id)?.ok_or(RunError::Corrupt)?;
+            if latest.as_ref().is_none_or(|current| {
+                (run.created_at_ms, &run.id) > (current.created_at_ms, &current.id)
+            }) {
+                latest = Some(run);
+            }
+        }
+        Ok(latest)
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
         use std::{fs, path::PathBuf};
+
+        fn run(phase: WorkflowPhase, status: WorkflowStatus, approved: bool) -> RunRecord {
+            let project_id = Uuid::new_v4();
+            let mut run = RunRecord::new(
+                project_id,
+                Uuid::new_v4(),
+                SourceSnapshot {
+                    source_id: Uuid::new_v4().to_string(),
+                    sha256: "a".repeat(64),
+                },
+                Vec::new(),
+                Some("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa".into()),
+            )
+            .unwrap();
+            run.phase = phase;
+            run.status = status;
+            if approved {
+                run.decisions.push(GateDecision {
+                    id: Uuid::new_v4().to_string(),
+                    gate: WorkflowGate::G1,
+                    actor: DecisionActor::BusinessSpecialist,
+                    outcome: DecisionOutcome::Accepted,
+                    decided_at_ms: 1,
+                });
+            }
+            run
+        }
+
+        #[test]
+        fn model_writes_require_an_active_run_past_g2_for_the_target_repository() {
+            let repository = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+
+            assert!(!run_allows_model_writes(None, repository));
+            for phase in [
+                WorkflowPhase::G0,
+                WorkflowPhase::G1,
+                WorkflowPhase::Handoff,
+                WorkflowPhase::G2,
+            ] {
+                assert!(!run_allows_model_writes(
+                    Some(&run(phase, WorkflowStatus::InProgress, true)),
+                    repository
+                ));
+            }
+            assert!(run_allows_model_writes(
+                Some(&run(WorkflowPhase::Pilot, WorkflowStatus::InProgress, true)),
+                repository
+            ));
+            assert!(!run_allows_model_writes(
+                Some(&run(WorkflowPhase::Pilot, WorkflowStatus::Blocked, true)),
+                repository
+            ));
+            assert!(!run_allows_model_writes(
+                Some(&run(
+                    WorkflowPhase::Pilot,
+                    WorkflowStatus::InProgress,
+                    false
+                )),
+                repository
+            ));
+
+            let mut mismatched = run(WorkflowPhase::Pilot, WorkflowStatus::InProgress, true);
+            mismatched.target_repository_id = Some("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb".into());
+            assert!(!run_allows_model_writes(Some(&mismatched), repository));
+        }
 
         fn temp() -> (PathBuf, PathBuf, Uuid, RunRecord) {
             let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -859,6 +1230,72 @@ mod disk {
         }
 
         #[test]
+        fn checkpoints_use_revision_cas_and_require_gate_evidence_and_decisions() {
+            let (root, data, project_id, run) = temp();
+            let run_id = Uuid::parse_str(&run.id).unwrap();
+            create(&data, project_id, run.clone()).unwrap();
+
+            let state_revision = Uuid::new_v4().to_string();
+            let g0_decision = GateDecision {
+                id: Uuid::new_v4().to_string(),
+                gate: WorkflowGate::G0,
+                actor: DecisionActor::Consultant,
+                outcome: DecisionOutcome::Accepted,
+                decided_at_ms: 1,
+            };
+            let g0 = CheckpointUpdate {
+                expected_revision: 1,
+                phase: WorkflowPhase::G1,
+                status: WorkflowStatus::InProgress,
+                target_repository_id: Some("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa".into()),
+                gate_evidence: vec![GateEvidenceRef {
+                    gate: WorkflowGate::G0,
+                    artifact_name: "STATE.md".into(),
+                    artifact_revision: state_revision,
+                }],
+                decisions: vec![g0_decision],
+            };
+            let updated = update(&data, project_id, run_id, g0.clone()).unwrap();
+            assert_eq!(updated.phase, WorkflowPhase::G1);
+            assert_eq!(updated.revision, 2);
+            assert_eq!(get(&data, project_id, run_id).unwrap().unwrap(), updated);
+            assert!(matches!(
+                update(&data, project_id, run_id, g0),
+                Err(RunError::Conflict)
+            ));
+
+            let mut incomplete = CheckpointUpdate {
+                expected_revision: 2,
+                phase: WorkflowPhase::Handoff,
+                status: WorkflowStatus::InProgress,
+                target_repository_id: updated.target_repository_id.clone(),
+                gate_evidence: updated.gate_evidence.clone(),
+                decisions: updated.decisions.clone(),
+            };
+            assert!(matches!(
+                update(&data, project_id, run_id, incomplete.clone()),
+                Err(RunError::Conflict)
+            ));
+
+            incomplete.gate_evidence.push(GateEvidenceRef {
+                gate: WorkflowGate::G1,
+                artifact_name: "G1-DESIGN.md".into(),
+                artifact_revision: Uuid::new_v4().to_string(),
+            });
+            incomplete.decisions.push(GateDecision {
+                id: Uuid::new_v4().to_string(),
+                gate: WorkflowGate::G1,
+                actor: DecisionActor::BusinessSpecialist,
+                outcome: DecisionOutcome::Accepted,
+                decided_at_ms: 2,
+            });
+            let handoff = update(&data, project_id, run_id, incomplete).unwrap();
+            assert_eq!(handoff.phase, WorkflowPhase::Handoff);
+            assert_eq!(handoff.revision, 3);
+            fs::remove_dir_all(root).unwrap();
+        }
+
+        #[test]
         fn corrupt_run_and_wrong_project_fail_closed() {
             let (root, data, project_id, run) = temp();
             let run_id = Uuid::parse_str(&run.id).unwrap();
@@ -878,6 +1315,26 @@ mod disk {
             ));
             fs::remove_dir_all(root).unwrap();
         }
+
+        #[test]
+        fn latest_run_is_selected_by_creation_time() {
+            let (root, data, project_id, mut older) = temp();
+            older.created_at_ms = 1;
+            let mut newer = RunRecord::new(
+                project_id,
+                Uuid::new_v4(),
+                older.plan.clone(),
+                Vec::new(),
+                older.target_repository_id.clone(),
+            )
+            .unwrap();
+            newer.created_at_ms = 2;
+            create(&data, project_id, older).unwrap();
+            create(&data, project_id, newer.clone()).unwrap();
+
+            assert_eq!(latest(&data, project_id).unwrap(), Some(newer));
+            fs::remove_dir_all(root).unwrap();
+        }
     }
 }
 
@@ -895,6 +1352,19 @@ mod disk {
     }
 
     pub(super) fn get(_: &Path, _: Uuid, _: Uuid) -> Result<Option<RunRecord>, RunError> {
+        Err(RunError::Storage)
+    }
+
+    pub(super) fn update(
+        _: &Path,
+        _: Uuid,
+        _: Uuid,
+        _: CheckpointUpdate,
+    ) -> Result<RunRecord, RunError> {
+        Err(RunError::Storage)
+    }
+
+    pub(super) fn latest(_: &Path, _: Uuid) -> Result<Option<RunRecord>, RunError> {
         Err(RunError::Storage)
     }
 }

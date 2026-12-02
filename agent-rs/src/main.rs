@@ -1843,7 +1843,9 @@ fn router_with_project_data(
         )
         .route(
             "/v1/projects/{id}/ims/runs/{run_id}",
-            get(ims_workflow::get_run),
+            get(ims_workflow::get_run)
+                .patch(ims_workflow::update_checkpoint)
+                .layer(DefaultBodyLimit::max(64 * 1024)),
         )
         .route("/v1/project-pages", get(projects::list_page))
         .route("/v1/projects/{id}", get(projects::get))

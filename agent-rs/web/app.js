@@ -63,6 +63,31 @@
   const imsProjectNext = document.getElementById("ims-project-next");
   const imsRuns = document.getElementById("ims-runs");
   const imsRunStatus = document.getElementById("ims-run-status");
+  const imsWorkspace = document.getElementById("ims-workspace");
+  const imsSourceFile = document.getElementById("ims-source-file");
+  const imsImportSource = document.getElementById("ims-import-source");
+  const imsAbandonSource = document.getElementById("ims-abandon-source");
+  const imsSourceStatus = document.getElementById("ims-source-status");
+  const imsLoadSources = document.getElementById("ims-load-sources");
+  const imsPlanSource = document.getElementById("ims-plan-source");
+  const imsSourceChoices = document.getElementById("ims-source-choices");
+  const imsTargetRepository = document.getElementById("ims-target-repository");
+  const imsCreateRun = document.getElementById("ims-create-run");
+  const imsAbandonRun = document.getElementById("ims-abandon-run");
+  const imsWorkflowStatus = document.getElementById("ims-workflow-status");
+  const imsG0Stage = document.getElementById("ims-g0-stage");
+  const imsG0Parameters = document.getElementById("ims-g0-parameters");
+  const imsG0Extract = document.getElementById("ims-g0-extract");
+  const imsG0Methodology = document.getElementById("ims-g0-methodology");
+  const imsG0Repositories = document.getElementById("ims-g0-repositories");
+  const imsG0Notes = document.getElementById("ims-g0-notes");
+  const imsSaveG0 = document.getElementById("ims-save-g0");
+  const imsSubmitG0 = document.getElementById("ims-submit-g0");
+  const imsG1Stage = document.getElementById("ims-g1-stage");
+  const imsG1Design = document.getElementById("ims-g1-design");
+  const imsSaveG1 = document.getElementById("ims-save-g1");
+  const imsApproveG1 = document.getElementById("ims-approve-g1");
+  const imsRejectG1 = document.getElementById("ims-reject-g1");
   const loadArtifacts = document.getElementById("load-artifacts");
   const artifacts = document.getElementById("artifacts");
   const moreArtifacts = document.getElementById("more-artifacts");
@@ -129,6 +154,17 @@
   let imsLibraryProjects = new Map();
   let imsProjectOpenButtons = new Set();
   let imsRunSelection = 0;
+  let imsActiveProject = null;
+  let imsActiveGeneration = 0;
+  let imsActiveRun = null;
+  let imsSources = new Set();
+  let imsSelectedSources = new Set();
+  let imsSourceNames = new Map();
+  let imsSavedG1Text = null;
+  let imsSourceSelection = 0;
+  let imsUploadAttempt = null;
+  let imsRunAttempt = null;
+  let imsCheckpointPending = false;
   let availableArtifacts = new Map();
   let artifactCursor = null;
   let availableRevisions = new Set();
@@ -185,6 +221,36 @@
     moreImsProjects.disabled = Boolean(pending) || !token.value || imsProjectPageCursor === null ||
       imsLibraryProjects.size >= 5000;
     for (const button of imsProjectOpenButtons) button.disabled = Boolean(pending) || !token.value;
+    imsSourceFile.disabled = Boolean(pending) || !imsActiveProject || Boolean(imsUploadAttempt);
+    imsImportSource.disabled = Boolean(pending) || !imsActiveProject ||
+      (imsUploadAttempt ? !sameImsUploadContext(imsUploadAttempt) :
+        !imsSourceFile.files || imsSourceFile.files.length !== 1);
+    imsAbandonSource.disabled = Boolean(pending) || !imsUploadAttempt;
+    imsLoadSources.disabled = Boolean(pending) || !imsActiveProject;
+    imsPlanSource.disabled = Boolean(pending) || !imsActiveProject || imsSources.size === 0 || Boolean(imsRunAttempt);
+    imsSourceChoices.querySelectorAll?.("input").forEach(input => {
+      input.disabled = Boolean(pending) || !imsActiveProject || Boolean(imsRunAttempt);
+    });
+    imsTargetRepository.disabled = Boolean(pending) || !imsActiveProject || Boolean(imsRunAttempt) || Boolean(imsActiveRun);
+    imsCreateRun.disabled = Boolean(pending) || !imsActiveProject ||
+      Boolean(imsActiveRun && imsActiveRun.status !== "complete") ||
+      (imsRunAttempt ? !sameImsRunContext(imsRunAttempt) :
+        (!imsSources.has(imsPlanSource.value) ||
+          (!uuid.test(imsTargetRepository.value.trim()) && imsTargetRepository.value.trim() !== "")));
+    imsCreateRun.textContent = imsRunAttempt ? "Återuppta G0-körning" : "Starta G0-körning";
+    imsAbandonRun.disabled = Boolean(pending) || !imsRunAttempt;
+    imsSubmitG0.disabled = Boolean(pending) || !imsActiveRun || imsActiveRun.phase !== "g0" ||
+      imsCheckpointPending || !imsG0Parameters.checked || !imsG0Extract.checked ||
+      !imsG0Methodology.checked || !imsG0Repositories.checked || !imsG0Notes.value.trim();
+    imsSaveG0.disabled = Boolean(pending) || !imsActiveRun || imsActiveRun.phase !== "g0" ||
+      imsCheckpointPending || !imsG0Notes.value.trim();
+    const g1Ready = imsActiveRun && imsActiveRun.phase === "g1" && !imsCheckpointPending;
+    imsG1Design.readOnly = Boolean(pending) || !g1Ready;
+    imsSaveG1.disabled = Boolean(pending) || !g1Ready || !imsG1Design.value.trim();
+    const g1Saved = g1Ready && imsSavedG1Text === imsG1Design.value &&
+      Boolean(workflowEvidence(imsActiveRun, "g1", "G1-DESIGN.md"));
+    imsApproveG1.disabled = Boolean(pending) || !g1Saved;
+    imsRejectG1.disabled = Boolean(pending) || !g1Saved;
     loadArtifacts.disabled = Boolean(pending) || legacyTextOnly() || !sessionReady || typeof projectBinding !== "string";
     artifacts.disabled = Boolean(pending) || legacyTextOnly() || availableArtifacts.size === 0;
     moreArtifacts.disabled = Boolean(pending) || legacyTextOnly() || artifactCursor === null || availableArtifacts.size >= 5000;
@@ -298,6 +364,12 @@
 
   function clearImsLibrary() {
     imsRunSelection += 1;
+    imsActiveProject = null;
+    imsActiveRun = null;
+    imsSources = new Set();
+    imsSelectedSources = new Set();
+    imsSourceNames = new Map();
+    imsSavedG1Text = null;
     imsProjectPageCursor = null;
     imsLibraryProjects = new Map();
     imsProjectOpenButtons = new Set();
@@ -307,6 +379,13 @@
     imsProjectSummary.textContent = "";
     imsProjectNext.textContent = "";
     imsRuns.replaceChildren();
+    imsWorkspace.hidden = true;
+    imsG0Stage.hidden = true;
+    imsG1Stage.hidden = true;
+    imsSourceChoices.replaceChildren();
+    imsPlanSource.replaceChildren();
+    imsSourceStatus.textContent = "";
+    imsWorkflowStatus.textContent = "";
     imsProjectStatus.textContent = "";
     imsRunStatus.textContent = "";
   }
@@ -1253,6 +1332,667 @@
       IMS_PHASES.has(run.phase) && IMS_STATUSES.has(run.status);
   }
 
+  function validImsRunRecord(run, projectId) {
+    if (!run || run.version !== 1 || !Number.isSafeInteger(run.revision) || run.revision < 1 ||
+        typeof run.id !== "string" || !uuid.test(run.id) || run.id !== run.id.toLowerCase() ||
+        run.projectId !== projectId || !Number.isSafeInteger(run.createdAtMs) || run.createdAtMs < 1 ||
+        !run.plan || typeof run.plan.sourceId !== "string" || !uuid.test(run.plan.sourceId) ||
+        run.plan.sourceId !== run.plan.sourceId.toLowerCase() ||
+        typeof run.plan.sha256 !== "string" || !/^[0-9a-f]{64}$/.test(run.plan.sha256) ||
+        !Array.isArray(run.sourceBaseline) || run.sourceBaseline.length > 64 ||
+        typeof run.baselineSha256 !== "string" || !/^[0-9a-f]{64}$/.test(run.baselineSha256) ||
+        (run.targetRepositoryId !== null &&
+          (typeof run.targetRepositoryId !== "string" || !uuid.test(run.targetRepositoryId) ||
+            run.targetRepositoryId !== run.targetRepositoryId.toLowerCase())) ||
+        !IMS_PHASES.has(run.phase) || !IMS_STATUSES.has(run.status) ||
+        !Array.isArray(run.gateEvidence) || run.gateEvidence.length > 64 ||
+        !Array.isArray(run.decisions) || run.decisions.length > 64 ||
+        !Array.isArray(run.generatedModels) || run.generatedModels.length > 128) return false;
+    const sourceIds = new Set([run.plan.sourceId]);
+    for (const source of run.sourceBaseline) {
+      if (!source || typeof source.sourceId !== "string" || !uuid.test(source.sourceId) ||
+          source.sourceId !== source.sourceId.toLowerCase() || sourceIds.has(source.sourceId) ||
+          typeof source.sha256 !== "string" || !/^[0-9a-f]{64}$/.test(source.sha256)) return false;
+      sourceIds.add(source.sourceId);
+    }
+    return run.gateEvidence.every(evidence => evidence &&
+      ["g0", "g1", "g2", "g3", "q4", "q5", "delivery"].includes(evidence.gate) &&
+      validArtifactName(evidence.artifactName) && typeof evidence.artifactRevision === "string" &&
+      uuid.test(evidence.artifactRevision) && evidence.artifactRevision === evidence.artifactRevision.toLowerCase()) &&
+      run.decisions.every(decision => decision && typeof decision.id === "string" && uuid.test(decision.id) &&
+        decision.id === decision.id.toLowerCase() &&
+        ["g0", "g1", "g2", "g3", "q4", "q5", "delivery"].includes(decision.gate) &&
+        ["consultant", "business_specialist"].includes(decision.actor) &&
+        ["accepted", "rejected"].includes(decision.outcome) &&
+        Number.isSafeInteger(decision.decidedAtMs) && decision.decidedAtMs > 0) &&
+      run.generatedModels.every(model => model && typeof model.repositoryId === "string" &&
+        uuid.test(model.repositoryId) && typeof model.modelId === "string" && uuid.test(model.modelId));
+  }
+
+  function sameImsUploadContext(attempt) {
+    return attempt.project === imsActiveProject && Boolean(token.value);
+  }
+
+  function sameImsRunContext(attempt) {
+    return attempt.project === imsActiveProject && Boolean(token.value);
+  }
+
+  function renderImsSources() {
+    imsSources = new Set([...imsSources].sort());
+    const selectedPlan = imsSources.has(imsPlanSource.value) ? imsPlanSource.value : "";
+    imsPlanSource.replaceChildren();
+    const placeholder = document.createElement("option");
+    placeholder.value = "";
+    placeholder.textContent = "Välj importerad plan";
+    imsPlanSource.appendChild(placeholder);
+    for (const id of imsSources) {
+      const option = document.createElement("option");
+      option.value = id;
+      option.textContent = `${imsSourceNames.get(id) || "Källa"} · ${id}`;
+      imsPlanSource.appendChild(option);
+    }
+    imsPlanSource.value = selectedPlan;
+    imsSourceChoices.replaceChildren();
+    for (const id of imsSources) {
+      const label = document.createElement("label");
+      const checkbox = document.createElement("input");
+      checkbox.type = "checkbox";
+      checkbox.value = id;
+      checkbox.checked = imsSelectedSources.has(id);
+      checkbox.addEventListener("change", () => {
+        if (checkbox.checked) imsSelectedSources.add(id);
+        else imsSelectedSources.delete(id);
+        controls();
+      });
+      label.appendChild(checkbox);
+      label.appendChild(document.createTextNode(` ${imsSourceNames.get(id) || "Källa"} · ${id}`));
+      imsSourceChoices.appendChild(label);
+    }
+    controls();
+  }
+
+  async function loadImsSources(projectId, controller) {
+    const selection = imsRunSelection;
+    const loaded = [];
+    let after = null;
+    do {
+      const query = `limit=100${after === null ? "" : `&after=${encodeURIComponent(after)}`}`;
+      const response = await api(`/v1/projects/${encodeURIComponent(projectId)}/sources?${query}`, {
+        signal: controller.signal,
+      });
+      if (!response.ok) throw new Error("source list failed");
+      const page = await readJson(response, 16 * 1024);
+      if (generation !== imsActiveGeneration || selection !== imsRunSelection ||
+          !page || Object.keys(page).length !== 2 || !Array.isArray(page.sources) ||
+          page.sources.length > 100 || !("next_cursor" in page)) throw new Error("invalid source page");
+      let previous = after;
+      for (const id of page.sources) {
+        if (typeof id !== "string" || !uuid.test(id) || id !== id.toLowerCase() ||
+            (previous !== null && id <= previous)) throw new Error("invalid source");
+        previous = id;
+      }
+      if (page.next_cursor !== null &&
+          (page.sources.length !== 100 || page.next_cursor !== previous)) throw new Error("invalid source cursor");
+      loaded.push(...page.sources);
+      if (loaded.length > 5000) throw new Error("source limit");
+      after = page.next_cursor;
+    } while (after !== null);
+    if (generation !== imsActiveGeneration || selection !== imsRunSelection) return;
+    imsSources = new Set(loaded);
+    imsSelectedSources = new Set([...imsSelectedSources].filter(id => imsSources.has(id)));
+    renderImsSources();
+    imsSourceStatus.textContent = `${loaded.length} projektkälla${loaded.length === 1 ? "" : "or"} inventerade.`;
+  }
+
+  async function readImsRun(projectId, runId, signal) {
+    const response = await api(
+      `/v1/projects/${encodeURIComponent(projectId)}/ims/runs/${encodeURIComponent(runId)}`,
+      { signal },
+    );
+    if (!response.ok) throw new Error("run read failed");
+    const run = await readJson(response, 64 * 1024);
+    if (!validImsRunRecord(run, projectId) || run.id !== runId) throw new Error("invalid run");
+    return run;
+  }
+
+  function workflowEvidence(run, gate, name) {
+    return run.gateEvidence.find(item => item.gate === gate && item.artifactName === name) || null;
+  }
+
+  async function readImsArtifact(projectId, evidence, signal) {
+    const response = await api(
+      `/v1/projects/${encodeURIComponent(projectId)}/artifacts/${encodeURIComponent(evidence.artifactName)}` +
+        `/revisions/${encodeURIComponent(evidence.artifactRevision)}`,
+      { signal },
+    );
+    if (!response.ok) throw new Error("evidence read failed");
+    const artifact = parseArtifact(await readJson(response, MAX_ARTIFACT_RECORD_BYTES), projectId, evidence.artifactName);
+    if (artifact.revision !== evidence.artifactRevision) throw new Error("evidence revision mismatch");
+    return artifact;
+  }
+
+  async function saveImsArtifact(projectId, name, text, signal, isCurrent = () => true) {
+    if (!validArtifactText(text) || !validArtifactName(name)) throw new Error("invalid workflow artifact");
+    let revision = "new";
+    const headResponse = await api(
+      `/v1/projects/${encodeURIComponent(projectId)}/artifacts/${encodeURIComponent(name)}`,
+      { signal },
+    );
+    if (!isCurrent()) throw new Error("workflow context changed");
+    if (headResponse.status === 200) {
+      const head = parseArtifact(await readJson(headResponse, MAX_ARTIFACT_RECORD_BYTES), projectId, name);
+      if (head.text === text) return head;
+      revision = head.revision;
+    } else if (headResponse.status !== 404) {
+      throw new Error("workflow artifact head unavailable");
+    }
+    const write = async () => api(
+      `/v1/projects/${encodeURIComponent(projectId)}/artifacts/${encodeURIComponent(name)}`,
+      { method: "PUT", body: JSON.stringify({ revision, text }), signal },
+    );
+    try {
+      const response = await write();
+      if (!isCurrent()) throw new Error("workflow context changed");
+      if (response.status === 409) throw new Error("workflow artifact conflict");
+      if (response.status === 507) throw new Error("workflow artifact quota");
+      if (!response.ok) throw new Error("workflow artifact write failed");
+      const artifact = parseArtifact(await readJson(response, MAX_ARTIFACT_RECORD_BYTES), projectId, name);
+      if (artifact.text !== text || artifact.revision === revision) throw new Error("invalid workflow artifact result");
+      return artifact;
+    } catch (error) {
+      if (error.message === "workflow artifact conflict" || error.message === "workflow artifact quota") throw error;
+      if (!isCurrent()) throw error;
+      const verify = await api(
+        `/v1/projects/${encodeURIComponent(projectId)}/artifacts/${encodeURIComponent(name)}`,
+        { signal },
+      );
+      if (!isCurrent()) throw new Error("workflow context changed");
+      if (!verify.ok) throw new Error("workflow artifact outcome unknown");
+      const artifact = parseArtifact(await readJson(verify, MAX_ARTIFACT_RECORD_BYTES), projectId, name);
+      if (artifact.text !== text) throw new Error("workflow artifact outcome unknown");
+      return artifact;
+    }
+  }
+
+  async function saveImsCheckpoint(run, fields, signal, isCurrent = () => true) {
+    const projectId = run.projectId;
+    const body = {
+      expectedRevision: run.revision,
+      phase: fields.phase,
+      status: fields.status,
+      targetRepositoryId: fields.targetRepositoryId === undefined
+        ? run.targetRepositoryId : fields.targetRepositoryId,
+      gateEvidence: fields.gateEvidence || run.gateEvidence,
+      decisions: fields.decisions || run.decisions,
+    };
+    const request = () => api(
+      `/v1/projects/${encodeURIComponent(projectId)}/ims/runs/${encodeURIComponent(run.id)}`,
+      { method: "PATCH", body: JSON.stringify(body), signal },
+    );
+    try {
+      const response = await request();
+      if (!isCurrent()) throw new Error("workflow context changed");
+      if (response.status === 409) throw new Error("checkpoint conflict");
+      if (!response.ok) throw new Error("checkpoint update failed");
+      const updated = await readJson(response, 64 * 1024);
+      if (!validImsRunRecord(updated, projectId) || updated.revision <= run.revision ||
+          updated.phase !== body.phase || updated.status !== body.status) throw new Error("invalid checkpoint response");
+      return updated;
+    } catch (error) {
+      if (!isCurrent()) throw error;
+      const current = await readImsRun(projectId, run.id, signal);
+      if (!isCurrent()) throw error;
+      const evidenceApplied = body.gateEvidence.every(item => current.gateEvidence.some(existing =>
+        existing.gate === item.gate && existing.artifactName === item.artifactName &&
+        existing.artifactRevision === item.artifactRevision));
+      const decisionsApplied = body.decisions.every(item => current.decisions.some(existing =>
+        existing.id === item.id && existing.outcome === item.outcome));
+      if (current.phase !== body.phase || current.status !== body.status ||
+          current.targetRepositoryId !== body.targetRepositoryId || !evidenceApplied || !decisionsApplied) {
+        throw new Error(error.message === "checkpoint conflict"
+          ? "checkpoint conflict" : "checkpoint outcome unknown");
+      }
+      return current;
+    }
+  }
+
+  function renderImsWorkflow(run) {
+    imsActiveRun = run;
+    imsSavedG1Text = null;
+    imsG0Notes.value = "";
+    imsG0Parameters.checked = false;
+    imsG0Extract.checked = false;
+    imsG0Methodology.checked = false;
+    imsG0Repositories.checked = false;
+    imsG1Design.value = "";
+    imsG0Stage.hidden = run.phase !== "g0";
+    imsG1Stage.hidden = run.phase !== "g1";
+    if (run.phase === "g0") {
+      imsWorkflowStatus.textContent = "G0 pågår. Spara STATE.md-utkastet eller bekräfta alla krav för att fortsätta till G1.";
+      const evidence = workflowEvidence(run, "g0", "STATE.md");
+      if (evidence) {
+        readImsArtifact(run.projectId, evidence, new AbortController().signal).then(artifact => {
+          if (imsActiveRun !== run) return;
+          imsG0Notes.value = artifact.text.replace(/^# G0 preparation evidence\n[\s\S]*?\n## Consultant notes\n/, "");
+          imsG0Parameters.checked = /^- Parameters confirmed: yes$/m.test(artifact.text);
+          imsG0Extract.checked = /^- Extract exists: yes$/m.test(artifact.text);
+          imsG0Methodology.checked = /^- Methodology read: yes$/m.test(artifact.text);
+          imsG0Repositories.checked = /^- Repository inventory checked: yes$/m.test(artifact.text);
+          controls();
+        }).catch(() => {
+          imsWorkflowStatus.textContent = "G0-evidensen kunde inte läsas; körningen är oförändrad.";
+        });
+      }
+    } else if (run.phase === "g1") {
+      imsWorkflowStatus.textContent = run.status === "needs_correction"
+        ? "G1 behöver korrigeras enligt granskningsbeslutet." : "G1 pågår. Spara designen för verksamhetsspecialistens granskning.";
+      const evidence = workflowEvidence(run, "g1", "G1-DESIGN.md");
+      if (evidence) {
+        readImsArtifact(run.projectId, evidence, new AbortController().signal).then(artifact => {
+          if (imsActiveRun !== run) return;
+          imsG1Design.value = artifact.text;
+          imsSavedG1Text = artifact.text;
+          controls();
+        }).catch(() => {
+          imsWorkflowStatus.textContent = "G1-designrevisionen kunde inte läsas; körningen är oförändrad.";
+        });
+      } else {
+        imsG1Design.value = `## Process cards
+
+Document candidate processes, sources, scope, process steps, roles, inputs, outputs and open questions.
+
+## CATALOG.md
+
+List roles, systems, governing documents and shared business objects. Record canonical names and aliases.
+
+## SOURCE-MAP.md
+
+Create a skeleton mapping each source document and section to candidate processes. Do not invent coverage.
+
+## Proposed document roots
+
+For each shared document base, record a key, absolute proposed value, title and covered documents or areas.
+`;
+      }
+    } else {
+      imsWorkflowStatus.textContent = run.phase === "handoff"
+        ? "G1 är godkänd. Handoff och G2 fortsätter i nästa workflow-steg; modellskrivning är fortfarande spärrad."
+        : "Den här körningen fortsätter i ett senare IMS-steg.";
+    }
+    controls();
+  }
+
+  function localImsWriteOrigin() {
+    return location.protocol === "http:" && location.hostname === "127.0.0.1";
+  }
+
+  function appendEvidence(run, gate, artifact) {
+    const ref = { gate, artifactName: artifact.name, artifactRevision: artifact.revision };
+    return run.gateEvidence.some(item => item.gate === ref.gate &&
+      item.artifactName === ref.artifactName && item.artifactRevision === ref.artifactRevision)
+      ? run.gateEvidence : [...run.gateEvidence, ref];
+  }
+
+  function newImsDecision(gate, actor, outcome) {
+    return { id: crypto.randomUUID(), gate, actor, outcome, decidedAtMs: Date.now() };
+  }
+
+  function g0ArtifactText(run) {
+    return `# G0 preparation evidence
+
+Project: ${run.projectId}
+Run: ${run.id}
+Plan source: ${run.plan.sourceId}
+Source baseline: ${run.sourceBaseline.map(source => source.sourceId).join(", ") || "none"}
+Target repository UUID: ${run.targetRepositoryId || "not assigned"}
+
+- Parameters confirmed: ${imsG0Parameters.checked ? "yes" : "no"}
+- Extract exists: ${imsG0Extract.checked ? "yes" : "no"}
+- Methodology read: ${imsG0Methodology.checked ? "yes" : "no"}
+- Repository inventory checked: ${imsG0Repositories.checked ? "yes" : "no"}
+
+## Consultant notes
+${imsG0Notes.value.trim()}
+`;
+  }
+
+  function validG1Design(text) {
+    const sections = [
+      /^##\s+Process cards\s*$/m,
+      /^##\s+CATALOG\.md\s*$/m,
+      /^##\s+SOURCE-MAP\.md\s*$/m,
+      /^##\s+Proposed document roots\s*$/m,
+    ];
+    return validArtifactText(text) && sections.every(pattern => pattern.test(text)) &&
+      !/\{\{[^{}]+\}\}/.test(text);
+  }
+
+  function activeImsContext(projectId, run, generationAtStart, selection) {
+    return generation === generationAtStart && imsRunSelection === selection &&
+      imsActiveProject === projectId && (!run || imsActiveRun === run);
+  }
+
+  async function saveG0(advance) {
+    const run = imsActiveRun;
+    if (pending || !run || run.phase !== "g0" || !imsG0Notes.value.trim()) return;
+    if (advance && !(imsG0Parameters.checked && imsG0Extract.checked &&
+        imsG0Methodology.checked && imsG0Repositories.checked)) {
+      imsWorkflowStatus.textContent = "Bekräfta alla fyra G0-krav och dokumentera evidensen innan du fortsätter.";
+      return;
+    }
+    if (!localImsWriteOrigin()) {
+      imsWorkflowStatus.textContent = "Öppna JAIne via http://127.0.0.1 för att spara arbetsflödesdata.";
+      return;
+    }
+    const message = advance
+      ? "Spara STATE.md och registrera din uttryckliga G0-bekräftelse? Detta utför inga modelM8- eller 2c8-skrivningar."
+      : "Spara G0-utkastet lokalt i projektet? Inga modelM8- eller 2c8-anrop görs.";
+    if (!window.confirm(message)) return;
+    const projectId = run.projectId;
+    const generationAtStart = generation;
+    const selection = imsRunSelection;
+    const controller = new AbortController();
+    pending = controller;
+    imsCheckpointPending = true;
+    controls();
+    imsWorkflowStatus.textContent = "Sparar G0-evidens …";
+    try {
+      const current = () => activeImsContext(projectId, run, generationAtStart, selection);
+      const artifact = await saveImsArtifact(projectId, "STATE.md", g0ArtifactText(run), controller.signal, current);
+      if (!current()) return;
+      const decisions = advance
+        ? [...run.decisions, newImsDecision("g0", "consultant", "accepted")]
+        : run.decisions;
+      const updated = await saveImsCheckpoint(run, {
+        phase: advance ? "g1" : "g0",
+        status: "in_progress",
+        gateEvidence: appendEvidence(run, "g0", artifact),
+        decisions,
+      }, controller.signal, current);
+      if (!current()) return;
+      imsWorkflowStatus.textContent = advance
+        ? "G0 sparad och bekräftad. G1-design kan nu dokumenteras och återupptas."
+        : "G0-utkastet sparades lokalt. Det är ännu inte bekräftat och låser inte upp nästa steg.";
+      renderImsWorkflow(updated);
+    } catch (error) {
+      if (activeImsContext(projectId, run, generationAtStart, selection)) {
+        imsWorkflowStatus.textContent = error.message === "workflow artifact conflict"
+          ? "STATE.md ändrades samtidigt. Läs in projektet igen och stäm av revisionen."
+          : error.message === "workflow artifact quota"
+            ? "Projektets lagringskvot är full; G0-utkastet sparades inte."
+            : error.message === "checkpoint conflict"
+              ? "Körningen ändrades i en annan vy. Öppna projektet igen innan du försöker fortsätta."
+              : "G0 kunde inte bekräftas säkert. Kontrollera STATE.md och körningen innan du försöker igen.";
+      }
+    } finally {
+      if (pending === controller) pending = null;
+      imsCheckpointPending = false;
+      if (generationAtStart === generation) controls();
+    }
+  }
+
+  async function saveG1Design(decisionOutcome) {
+    const run = imsActiveRun;
+    const text = imsG1Design.value;
+    if (pending || !run || run.phase !== "g1" || !validG1Design(text)) {
+      imsWorkflowStatus.textContent = "G1-DESIGN.md behöver innehålla processkort, CATALOG.md, SOURCE-MAP.md och föreslagna dokumentrötter utan mallplatshållare.";
+      return;
+    }
+    if (!localImsWriteOrigin()) {
+      imsWorkflowStatus.textContent = "Öppna JAIne via http://127.0.0.1 för att spara arbetsflödesdata.";
+      return;
+    }
+    const action = decisionOutcome === "accepted" ? "godkänna designen och gå vidare till handoff" :
+      decisionOutcome === "rejected" ? "begära korrigering av designen" : "spara designutkastet";
+    if (!window.confirm(`Vill du ${action}? Ingen modelM8- eller 2c8-skrivning utförs.`)) return;
+    const projectId = run.projectId;
+    const generationAtStart = generation;
+    const selection = imsRunSelection;
+    const controller = new AbortController();
+    pending = controller;
+    imsCheckpointPending = true;
+    controls();
+    imsWorkflowStatus.textContent = "Sparar G1-design …";
+    try {
+      const current = () => activeImsContext(projectId, run, generationAtStart, selection);
+      const artifact = await saveImsArtifact(projectId, "G1-DESIGN.md", text, controller.signal, current);
+      if (!current()) return;
+      const evidence = appendEvidence(run, "g1", artifact);
+      const decision = decisionOutcome
+        ? newImsDecision("g1", "business_specialist", decisionOutcome) : null;
+      const updated = await saveImsCheckpoint(run, {
+        phase: decisionOutcome === "accepted" ? "handoff" : "g1",
+        status: decisionOutcome === "rejected" ? "needs_correction" :
+          decisionOutcome === "accepted" ? "in_progress" : "waiting_for_user",
+        gateEvidence: evidence,
+        decisions: decision ? [...run.decisions, decision] : run.decisions,
+      }, controller.signal, current);
+      if (!current()) return;
+      imsSavedG1Text = text;
+      imsWorkflowStatus.textContent = decisionOutcome === "accepted"
+        ? "G1-design godkänd och sparad. Handoff/G2 återstår; modellskrivning är fortsatt spärrad."
+        : decisionOutcome === "rejected"
+          ? "Korrigeringsbeslutet sparades. Uppdatera designen och spara en ny revision för granskning."
+          : "G1-designen sparades som utkast. Granska den och välj uttryckligen godkänn eller begär korrigering.";
+      renderImsWorkflow(updated);
+    } catch (error) {
+      if (activeImsContext(projectId, run, generationAtStart, selection)) {
+        imsWorkflowStatus.textContent = error.message === "workflow artifact conflict"
+          ? "G1-DESIGN.md ändrades samtidigt. Öppna projektet igen och stäm av revisionen."
+          : error.message === "workflow artifact quota"
+            ? "Projektets lagringskvot är full; G1-designen sparades inte."
+            : error.message === "checkpoint conflict"
+              ? "Körningen ändrades i en annan vy. Öppna projektet igen innan du fortsätter."
+              : "G1 kunde inte bekräftas säkert. Kontrollera artefakt och körning innan ett nytt försök.";
+      }
+    } finally {
+      if (pending === controller) pending = null;
+      imsCheckpointPending = false;
+      if (generationAtStart === generation) controls();
+    }
+  }
+
+  async function importImsSource() {
+    if (pending || !imsActiveProject || (imsUploadAttempt && !sameImsUploadContext(imsUploadAttempt))) return;
+    if (!localImsWriteOrigin()) {
+      imsSourceStatus.textContent = "Öppna JAIne via http://127.0.0.1 för att importera källor.";
+      return;
+    }
+    const generationAtStart = generation;
+    const selection = imsRunSelection;
+    const sourceSelection = imsSourceSelection;
+    const file = imsUploadAttempt ? null : imsSourceFile.files && imsSourceFile.files[0];
+    if (!imsUploadAttempt && (!file || imsSourceFile.files.length !== 1)) return;
+    const controller = new AbortController();
+    pending = controller;
+    controls();
+    let attempt = imsUploadAttempt;
+    let imported = false;
+    try {
+      if (!attempt) {
+        if (file.size > MAX_SOURCE_BYTES) throw new Error("file size");
+        const bytes = new Uint8Array(await file.arrayBuffer());
+        if (generation !== generationAtStart || imsRunSelection !== selection ||
+            imsSourceSelection !== sourceSelection || imsActiveProject === null) return;
+        if (bytes.length !== file.size || bytes.length > MAX_SOURCE_BYTES) throw new Error("file size");
+        const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+        const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+        if (generation !== generationAtStart || imsRunSelection !== selection ||
+            imsSourceSelection !== sourceSelection || imsActiveProject === null) return;
+        attempt = {
+          generation: generationAtStart, project: imsActiveProject, selection: sourceSelection,
+          id: crypto.randomUUID(), bytes, text,
+          sha256: Array.from(digest, byte => byte.toString(16).padStart(2, "0")).join(""),
+          name: file.name, uncertain: false,
+        };
+      }
+      if (!window.confirm(`Importera ${attempt.name} som en oföränderlig källa i projekt ${attempt.project}?\nKäll-ID: ${attempt.id}. Innehållet skickas inte till chatten eller 2c8.`)) return;
+      if (!sameImsUploadContext(attempt)) return;
+      imsUploadAttempt = attempt;
+      attempt.uncertain = true;
+      imsSourceStatus.textContent = `Importerar ${attempt.name} …`;
+      const response = await api(
+        `/v1/projects/${encodeURIComponent(attempt.project)}/sources/${encodeURIComponent(attempt.id)}`,
+        { method: "PUT", headers: { "Content-Type": "text/plain; charset=utf-8" },
+          body: attempt.bytes, signal: controller.signal },
+      );
+      if (!sameImsUploadContext(attempt)) return;
+      if (response.status === 409) {
+        attempt.uncertain = false;
+        throw new Error("source conflict");
+      }
+      if (response.status === 507) {
+        attempt.uncertain = false;
+        throw new Error("source quota");
+      }
+      if (!response.ok) throw new Error("source write");
+      const saved = await readJson(response, MAX_SOURCE_RECORD_BYTES);
+      if (!sameImsUploadContext(attempt) || !saved || Object.keys(saved).length !== 5 ||
+          saved.version !== 1 || saved.project_id !== attempt.project || saved.source_id !== attempt.id ||
+          saved.sha256 !== attempt.sha256 || saved.text !== attempt.text) throw new Error("invalid source response");
+      imsSourceNames.set(attempt.id, attempt.name);
+      imsUploadAttempt = null;
+      imported = true;
+      imsSourceFile.value = "";
+      imsSourceSelection += 1;
+      await loadImsSources(attempt.project, controller);
+      if (imsActiveProject === attempt.project) {
+        imsSourceStatus.textContent = `Källa ${attempt.name} importerad (${attempt.id}). ${imsSources.size} källor inventerade.`;
+      }
+    } catch (error) {
+      if (attempt && imsUploadAttempt === attempt && sameImsUploadContext(attempt)) {
+        imsSourceStatus.textContent = error.message === "source conflict"
+          ? `Käll-ID-konflikt för ${attempt.id}; inget innehåll har ersatts. Överge försöket och kontrollera källinventeringen.`
+          : error.message === "source quota"
+            ? "Projektets lagringskvot är full; filen importerades inte."
+            : attempt.uncertain
+              ? `Importens utfall är okänt för ${attempt.id}. Återuppta med samma ID och innehåll eller överge försöket efter kontroll.`
+              : "Källan importerades inte. Kontrollera filens UTF-8-format och projektets lagring.";
+      } else if (imported && generationAtStart === generation && imsActiveProject === attempt.project) {
+        imsSourceStatus.textContent = `Källa ${attempt.name} importerades, men inventeringen kunde inte uppdateras. Uppdatera projektet för att kontrollera källan.`;
+      } else if (error.message === "file size") {
+        imsSourceStatus.textContent = "Källfilen överskrider gränsen på 4 MiB.";
+      } else if (generationAtStart === generation) {
+        imsSourceStatus.textContent = "Källfilen måste vara giltig UTF-8-text.";
+      }
+    } finally {
+      if (pending === controller) pending = null;
+      if (generationAtStart === generation) controls();
+    }
+  }
+
+  async function loadImsSourceInventory() {
+    if (pending || !imsActiveProject) return;
+    const controller = new AbortController();
+    pending = controller;
+    controls();
+    imsSourceStatus.textContent = "Läser källinventering …";
+    try {
+      await loadImsSources(imsActiveProject, controller);
+    } catch {
+      if (imsActiveProject) imsSourceStatus.textContent = "Källinventeringen kunde inte hämtas.";
+    } finally {
+      if (pending === controller) pending = null;
+      controls();
+    }
+  }
+
+  async function createImsRun() {
+    if (pending || !imsActiveProject || (imsActiveRun && imsActiveRun.status !== "complete")) return;
+    if (!localImsWriteOrigin()) {
+      imsWorkflowStatus.textContent = "Öppna JAIne via http://127.0.0.1 för att starta en körning.";
+      return;
+    }
+    const projectId = imsActiveProject;
+    const generationAtStart = generation;
+    const selection = imsRunSelection;
+    const controller = new AbortController();
+    pending = controller;
+    controls();
+    let created = false;
+    imsWorkflowStatus.textContent = imsRunAttempt
+      ? `Återupptar G0-körning ${imsRunAttempt.payload.runId} …`
+      : "Kontrollerar plan och baslinje …";
+    try {
+      let attempt = imsRunAttempt;
+      if (!attempt) {
+        const planSourceId = imsPlanSource.value;
+        const sourceIds = [...imsSelectedSources].filter(id => id !== planSourceId).sort();
+        const target = imsTargetRepository.value.trim();
+        if (!imsSources.has(planSourceId) || sourceIds.length > 64 ||
+            (target && (!uuid.test(target) || target !== target.toLowerCase()))) {
+          imsWorkflowStatus.textContent = "Välj en plan, högst 64 övriga källor och ett giltigt målrepository-UUID (eller lämna det tomt).";
+          return;
+        }
+        const sourceResponse = await api(
+          `/v1/projects/${encodeURIComponent(projectId)}/sources/${encodeURIComponent(planSourceId)}`,
+          { signal: controller.signal },
+        );
+        if (generationAtStart !== generation || selection !== imsRunSelection || imsActiveProject !== projectId) return;
+        if (!sourceResponse.ok) throw new Error("plan unavailable");
+        const source = await readJson(sourceResponse, MAX_SOURCE_RECORD_BYTES);
+        if (!source || source.version !== 1 || source.project_id !== projectId ||
+            source.source_id !== planSourceId || typeof source.text !== "string" ||
+            typeof source.sha256 !== "string" || !/^[0-9a-f]{64}$/.test(source.sha256)) {
+          throw new Error("invalid plan");
+        }
+        const planBytes = new TextEncoder().encode(source.text);
+        const planHash = new Uint8Array(await crypto.subtle.digest("SHA-256", planBytes));
+        if (generationAtStart !== generation || selection !== imsRunSelection || imsActiveProject !== projectId) return;
+        const observedHash = Array.from(planHash, byte => byte.toString(16).padStart(2, "0")).join("");
+        if (observedHash !== source.sha256) throw new Error("invalid plan hash");
+        const placeholders = source.text.match(/\{\{[^{}]+\}\}/g) || [];
+        if (placeholders.length) {
+          throw new Error(`placeholders:${placeholders.slice(0, 5).join(", ")}`);
+        }
+        attempt = {
+          generation: generationAtStart,
+          project: projectId,
+          payload: {
+            runId: crypto.randomUUID(), planSourceId, sourceIds,
+            targetRepositoryId: target || null,
+          },
+        };
+        if (!window.confirm(`Starta G0 med plan ${planSourceId} och ${sourceIds.length} källor? Målrepository: ${target || "ännu inte tilldelat"}. Detta skapar endast en lokal körningspost.`)) return;
+        imsRunAttempt = attempt;
+      } else if (!sameImsRunContext(attempt)) {
+        return;
+      }
+      if (generationAtStart !== generation || selection !== imsRunSelection ||
+          imsActiveProject !== projectId || !sameImsRunContext(attempt)) return;
+      imsWorkflowStatus.textContent = `Skapar G0-körning ${attempt.payload.runId} …`;
+      const response = await api(
+        `/v1/projects/${encodeURIComponent(attempt.project)}/ims/runs`,
+        { method: "POST", body: JSON.stringify(attempt.payload), signal: controller.signal },
+      );
+      if (!sameImsRunContext(attempt)) return;
+      if (!response.ok) throw new Error("run create");
+      const run = await readJson(response, 64 * 1024);
+      if (!validImsRunRecord(run, attempt.project) || run.id !== attempt.payload.runId ||
+          run.phase !== "g0" || run.revision !== 1) throw new Error("invalid run response");
+      imsRunAttempt = null;
+      created = true;
+      imsWorkflowStatus.textContent = "G0-körningen skapades. Fortsätt med konsultens förberedelsechecklista.";
+      renderImsWorkflow(run);
+    } catch (error) {
+      if (generationAtStart === generation && selection === imsRunSelection && imsActiveProject === projectId) {
+        imsWorkflowStatus.textContent = error.message.startsWith("placeholders:")
+          ? `Planen innehåller mallplatshållare (${error.message.slice("placeholders:".length)}). Importera en ifylld plan; ingen körning skapades.`
+          : error.message === "plan unavailable" || error.message === "invalid plan" || error.message === "invalid plan hash"
+            ? "Planens källa kunde inte verifieras; ingen körning startades."
+            : imsRunAttempt
+              ? `Körningens utfall kan vara okänt. Återuppta med samma ID ${imsRunAttempt.payload.runId}, eller kontrollera historiken innan du överger försöket.`
+              : "Körningen kunde inte startas. Kontrollera plan, källor och projektlagring.";
+      }
+    } finally {
+      if (pending === controller) pending = null;
+      controls();
+    }
+    if (created && generationAtStart === generation && imsActiveProject === projectId) {
+      await openImsProject(projectId);
+    }
+  }
+
   function renderImsRuns(project, runs) {
     const phases = {
       g0: "G0 — Förbered", g1: "G1 — Analys och design", handoff: "Handoff-kontrakt",
@@ -1265,16 +2005,22 @@
     };
     imsProjectTitle.textContent = project.definition.name;
     imsProjectDetail.hidden = false;
+    imsWorkspace.hidden = false;
     imsRuns.replaceChildren();
     if (runs.length === 0) {
+      imsActiveRun = null;
+      imsG0Stage.hidden = true;
+      imsG1Stage.hidden = true;
       imsProjectSummary.textContent = `Projekt-ID: ${project.id} · Inga arbetskörningar ännu.`;
-      imsProjectNext.textContent = "Nästa steg: lägg till plan och källunderlag. Den guidade G0-arbetsgången är ännu inte tillgänglig.";
+      imsProjectNext.textContent = "Nästa steg: importera planen och källunderlaget, välj baslinje och starta G0.";
       imsRunStatus.textContent = "Inga arbetskörningar sparade ännu.";
+      imsWorkflowStatus.textContent = "Välj en plan bland projektets källor för att starta en beständig G0-körning.";
+      controls();
       return;
     }
     const latest = runs[0];
     imsProjectSummary.textContent = `Projekt-ID: ${project.id} · Senaste fas: ${phases[latest.phase]} · Status: ${statuses[latest.status]} · Målrepository: ${latest.targetRepositoryId || "Ej angivet"}`;
-    imsProjectNext.textContent = `Senaste baslinje: plan ${latest.planSourceId}, ${latest.sourceCount} källor. Arbetsflödesstegen är ännu inte kopplade till den här projektöversikten.`;
+    imsProjectNext.textContent = `Senaste baslinje: plan ${latest.planSourceId}, ${latest.sourceCount} källor.`;
     for (const [index, run] of runs.entries()) {
       const item = document.createElement("li");
       const card = document.createElement("article");
@@ -1298,6 +2044,7 @@
       imsRuns.appendChild(item);
     }
     imsRunStatus.textContent = `Visar ${runs.length} arbetskörning${runs.length === 1 ? "" : "ar"}${runs.length >= 1000 ? " (lagringens historikgräns nådd)." : "."}`;
+    controls();
   }
 
   async function openImsProject(projectId) {
@@ -1305,6 +2052,22 @@
     const project = imsLibraryProjects.get(projectId);
     const generationAtStart = generation;
     const selection = ++imsRunSelection;
+    imsActiveProject = projectId;
+    imsActiveGeneration = generationAtStart;
+    imsActiveRun = null;
+    imsSources = new Set();
+    imsSelectedSources = new Set();
+    imsPlanSource.replaceChildren();
+    imsSourceChoices.replaceChildren();
+    imsSourceStatus.textContent = "";
+    imsWorkflowStatus.textContent = "Hämtar projektets källor och körningshistorik …";
+    imsWorkspace.hidden = false;
+    if (imsUploadAttempt && imsUploadAttempt.project !== projectId) {
+      imsSourceStatus.textContent = `Importförsöket för projekt ${imsUploadAttempt.project} måste återupptas där eller överges uttryckligen.`;
+    }
+    if (imsRunAttempt && imsRunAttempt.project !== projectId) {
+      imsWorkflowStatus.textContent = `Körningsförsöket för projekt ${imsRunAttempt.project} måste återupptas där eller överges uttryckligen.`;
+    }
     const controller = new AbortController();
     pending = controller;
     imsProjectDetail.hidden = false;
@@ -1345,6 +2108,12 @@
       if (generationAtStart !== generation || selection !== imsRunSelection) return;
       runs.sort((left, right) => right.createdAtMs - left.createdAtMs || right.id.localeCompare(left.id));
       renderImsRuns(project, runs);
+      await loadImsSources(projectId, controller);
+      if (runs.length) {
+        const run = await readImsRun(projectId, runs[0].id, controller.signal);
+        if (generationAtStart !== generation || selection !== imsRunSelection) return;
+        renderImsWorkflow(run);
+      }
     } catch {
       controller.abort();
       if (generationAtStart === generation && selection === imsRunSelection) {
@@ -1364,6 +2133,47 @@
       return loadImsProjectPage(imsProjectPageCursor);
     }
   });
+  imsSourceFile.addEventListener("change", () => {
+    imsSourceSelection += 1;
+    if (imsUploadAttempt && !imsUploadAttempt.uncertain) imsUploadAttempt = null;
+    imsSourceStatus.textContent = imsUploadAttempt
+      ? `Importens utfall är okänt för ${imsUploadAttempt.id}; återuppta samma fil eller överge försöket.`
+      : "";
+    controls();
+  });
+  imsImportSource.addEventListener("click", importImsSource);
+  imsAbandonSource.addEventListener("click", () => {
+    const attempt = imsUploadAttempt;
+    if (pending || !attempt ||
+        !window.confirm(`Överge importförsöket ${attempt.id}? Källan kan redan finnas. Kontrollera projektets källinventering först.`)) return;
+    imsUploadAttempt = null;
+    imsSourceFile.value = "";
+    imsSourceSelection += 1;
+    imsSourceStatus.textContent = `Försöket övergavs. Kontrollera om ${attempt.id} redan finns innan du importerar igen.`;
+    controls();
+  });
+  imsLoadSources.addEventListener("click", loadImsSourceInventory);
+  imsPlanSource.addEventListener("change", controls);
+  imsTargetRepository.addEventListener("input", controls);
+  imsCreateRun.addEventListener("click", createImsRun);
+  imsAbandonRun.addEventListener("click", () => {
+    const attempt = imsRunAttempt;
+    if (pending || !attempt ||
+        !window.confirm(`Överge körningsförsöket ${attempt.payload.runId}? Det kan redan finnas. Kontrollera historiken innan du startar en ny körning.`)) return;
+    imsRunAttempt = null;
+    imsWorkflowStatus.textContent = `Försöket övergavs. Kontrollera historiken för ${attempt.payload.runId} innan en ny körning skapas.`;
+    controls();
+  });
+  for (const checkbox of [imsG0Parameters, imsG0Extract, imsG0Methodology, imsG0Repositories]) {
+    checkbox.addEventListener("change", controls);
+  }
+  imsG0Notes.addEventListener("input", controls);
+  imsSaveG0.addEventListener("click", () => saveG0(false));
+  imsSubmitG0.addEventListener("click", () => saveG0(true));
+  imsG1Design.addEventListener("input", controls);
+  imsSaveG1.addEventListener("click", () => saveG1Design(null));
+  imsApproveG1.addEventListener("click", () => saveG1Design("accepted"));
+  imsRejectG1.addEventListener("click", () => saveG1Design("rejected"));
   readModel.addEventListener("click", async () => {
     if (pending || !sessionReady || !session) return;
     const generationAtStart = generation;

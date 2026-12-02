@@ -18,3 +18,10 @@ button { margin-top: .75rem; padding: .6rem 1rem; font: inherit; cursor: pointer
 .ims-project-card h3, .ims-run-card h4 { margin: 0; }
 #ims-project-detail { margin-top: 1rem; padding-top: .5rem; border-top: 1px solid #c7d2de; }
 #ims-project-detail[hidden] { display: none; }
+#ims-workspace { margin-top: 1rem; padding: 1rem; background: #f7f9fb; border: 1px solid #d5e0eb; border-radius: .5rem; }
+#ims-workspace[hidden], #ims-g0-stage[hidden], #ims-g1-stage[hidden] { display: none; }
+#ims-workspace fieldset { margin-block: 1rem; border: 1px solid #c7d2de; border-radius: .4rem; }
+#ims-source-choices { max-height: 14rem; overflow: auto; }
+#ims-source-choices label, #ims-g0-stage label { display: block; margin-block: .4rem; overflow-wrap: anywhere; }
+#ims-g0-stage, #ims-g1-stage { margin-top: 1rem; padding: 1rem; background: white; border: 1px solid #c7d2de; border-radius: .4rem; }
+#ims-g0-notes, #ims-g1-design { display: block; min-height: 14rem; width: 100%; box-sizing: border-box; margin-block: .5rem; font-family: ui-monospace, monospace; }

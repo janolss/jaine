@@ -159,6 +159,22 @@ pub(crate) fn source_digest_for_run(
     }
 }
 
+pub(crate) fn artifact_revision_exists(
+    data: &std::path::Path,
+    project_id: Uuid,
+    name: &str,
+    revision: &str,
+) -> Result<bool, String> {
+    if !valid_artifact_name(name) || canonical_uuid(revision).is_none() {
+        return Ok(false);
+    }
+    match disk::artifact_revision(data, project_id, name, revision) {
+        Ok(Some(_)) => Ok(true),
+        Ok(None) | Err(ArtifactError::ProjectNotFound) => Ok(false),
+        Err(_) => Err("Artifact storage unavailable".into()),
+    }
+}
+
 fn source_result(result: Result<Option<Source>, ArtifactError>) -> Response {
     match result {
         Ok(Some(source)) => response(StatusCode::OK, json!(source)),
@@ -1309,6 +1325,34 @@ mod disk {
             .unwrap()
             .unwrap();
             (root, data, id, artifact)
+        }
+
+        #[test]
+        fn gate_evidence_must_reference_a_stored_artifact_revision() {
+            let (root, data, id, artifact) = fixture();
+            assert!(
+                super::super::artifact_revision_exists(
+                    &data,
+                    id,
+                    &artifact.name,
+                    &artifact.revision
+                )
+                .unwrap()
+            );
+            assert!(
+                !super::super::artifact_revision_exists(
+                    &data,
+                    id,
+                    &artifact.name,
+                    &Uuid::new_v4().to_string()
+                )
+                .unwrap()
+            );
+            assert!(
+                !super::super::artifact_revision_exists(&data, id, "../state", &artifact.revision)
+                    .unwrap()
+            );
+            fs::remove_dir_all(root).unwrap();
         }
 
         #[test]

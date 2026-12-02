@@ -29,6 +29,7 @@ The record schema is versioned and uses camelCase JSON fields:
   "version": 1,
   "id": "<run UUID>",
   "projectId": "<project UUID>",
+  "revision": 1,
   "createdAtMs": 1,
   "plan": { "sourceId": "<source UUID>", "sha256": "<64 lowercase hex>" },
   "sourceBaseline": [],
@@ -45,8 +46,13 @@ The record schema is versioned and uses camelCase JSON fields:
 The model defines phases `g0`, `g1`, `handoff`, `g2`, `pilot`, `expansion`,
 `l0`, `q4_q5` and `acceptance`. Run statuses are `in_progress`,
 `waiting_for_user`, `needs_correction`, `blocked` and `complete`. Creation
-currently starts at G0 / in progress; the later workflow milestones add
-validated state transitions and persisted checkpoints.
+starts at G0 / in progress. The checkpoint `PATCH
+/v1/projects/{id}/ims/runs/{runId}` uses `expectedRevision` for compare-and-swap
+updates; it currently supports same-phase checkpoint updates, G0 → G1, and
+G1 → Handoff only. G0 → G1 requires a stored `STATE.md` revision and an
+accepted consultant decision. G1 → Handoff requires a stored `G1-DESIGN.md`
+revision and an accepted business-specialist decision. Later phases do not yet
+have transition support.
 
 ## Invariants
 
@@ -59,11 +65,22 @@ validated state transitions and persisted checkpoints.
   changed source must be imported under a new source UUID and used by a new run.
 - Run records contain only IDs, hashes, workflow status and references; they
   do not contain source text, API keys, chat history or 2c8 model payloads.
+- Every checkpoint update increments the run's `revision`; a stale
+  `expectedRevision` is rejected. Existing evidence and decisions cannot be
+  removed, target repository identity cannot be changed after it is set, and
+  evidence references must point to an existing immutable artifact revision in
+  the same project.
 - GET/list operations return persisted records and do not open sessions or
   change run state. Historical runs are read-only; a rerun creates a new run.
-- Gate evidence and decisions are references/records, not proof by themselves.
-  Later gate implementations must validate required evidence and human decisions
-  before advancing phase or enabling modelM8 writes.
+- G0/G1 gate transitions validate the required evidence and latest decision by
+  the required actor before advancing. These persisted references do not replace
+  review of the artifact content by the human decision-maker.
+- A non-read-only modelM8 call from a project-bound session is currently denied
+  unless the latest run targets the session repository, is in progress at Pilot
+  or later, and records an accepted G1 decision by a business specialist. A
+  missing run or unreadable project/run state also denies the call. Since later
+  phase transitions through G2 and Pilot are not implemented yet,
+  project-bound model writes remain unavailable.
 
 ## Current storage contract
 
