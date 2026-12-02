@@ -53,6 +53,27 @@
           <label for="ims-target-repository">Målrepository-UUID (om redan känt)</label>
           <input id="ims-target-repository" type="text" autocomplete="off" spellcheck="false">
           <button id="ims-create-run" type="button" disabled>Starta G0-körning</button>
+          <details id="ims-rerun-panel">
+            <summary>Starta en ny körning från en tidigare avstämd baslinje</summary>
+            <p>En ny körning återanvänder aldrig verktygsanrop. En mellanfas får bara väljas när plan, källor och målrepository exakt matchar den tidigare baslinjen och alla föregående grindar är godkända. Ändringar i 2c8 kan inte återställas av JAIne.</p>
+            <label for="ims-rerun-source">Tidigare körning</label>
+            <select id="ims-rerun-source"></select>
+            <label for="ims-rerun-phase">Ny körnings startfas</label>
+            <select id="ims-rerun-phase">
+              <option value="g0">G0 — börja om från början</option>
+            </select>
+            <button id="ims-rerun-compare" type="button" disabled>Jämför plan och källbaslinje</button>
+            <p id="ims-rerun-source-diff" role="status"></p>
+            <label for="ims-rerun-expected">Förväntade ändringar i 2c8</label>
+            <textarea id="ims-rerun-expected" maxlength="16384"></textarea>
+            <label for="ims-rerun-current">Observerat aktuellt 2c8-läge (readback)</label>
+            <textarea id="ims-rerun-current" maxlength="16384"></textarea>
+            <p>Dokumentjämförelsen verifierar lokala källsnapshots. 2c8-läget hämtas inte automatiskt: instruktionen nedan är skrivskyddad, måste granskas och skickas manuellt i den verifierade chatten, och resultatet registreras av dig.</p>
+            <button id="ims-rerun-prompt" type="button" disabled>Förbered skrivskyddad jämförelseinstruktion i chatten</button>
+            <label><input id="ims-rerun-confirm" type="checkbox"> Jag har granskat baslinje- och 2c8-jämförelsen; framtida skrivningar kräver separata godkännanden.</label>
+            <button id="ims-create-rerun" type="button" disabled>Skapa ny körning från avstämt läge</button>
+            <p id="ims-rerun-status" role="status"></p>
+          </details>
           <button id="ims-abandon-run" type="button" disabled>Överge osäkert körningsförsök</button>
           <p id="ims-workflow-status" role="status"></p>
           <button id="ims-bind-chat" type="button" disabled>Koppla aktuell chatt till IMS-projektet</button>

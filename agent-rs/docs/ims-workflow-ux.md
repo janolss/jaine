@@ -1,10 +1,9 @@
 # IMS workflow in `/simple`: UX journey and information architecture
 
-Status: UX-01 design deliverable, updated through UX-08. UX-01–08 are
-implemented in the current `feat/ims-workflow-ux` branch. UX-09 (baseline
-comparison and safe reruns) and UX-10 (end-to-end acceptance and release
-verification) remain outstanding. Evidence-entry forms record user-observed
-results; they do not capture modelM8 output automatically.
+Status: UX-01 design deliverable, updated through UX-09. UX-01–09 are
+implemented in the current `feat/ims-workflow-ux` branch. UX-10 (end-to-end
+acceptance and release verification) remains outstanding. Evidence-entry forms
+record user-observed results; they do not capture modelM8 output automatically.
 
 ## Goal
 
@@ -146,9 +145,21 @@ These are attestations entered by a person, not results pulled automatically
 from modelM8. Q4/Q5 prompts request an audit without repair mutations; any
 findings must be reviewed before a separately approved correction.
 
-UX-09 still needs baseline comparison and controlled creation of a new run from
-an agreed document state; historical runs are currently readable but cannot be
-replayed or compared automatically. The agent still relies on user-managed
+UX-09 adds a history selector and safe-fork flow. The UI verifies the selected
+plan and source snapshots against their SHA-256 hashes, displays added,
+removed, changed and unchanged inputs, and permits a later starting phase only
+when the source baseline, target repository and preceding accepted gates match.
+The server creates a new run linked to its source run; inherited evidence keeps
+its original artifact revisions. A changed baseline or target restricts the
+fork to G0. The flow never replays previous tool calls and explicitly disclaims
+rollback.
+
+The 2c8 comparison is deliberately not automatic: the UI can prepare a
+read-only instruction in the verified project-bound chat, which the user must
+review and send. Expected changes and observed current state are manually
+recorded in the new run; these entries are attestations, not captured or
+independently verified modelM8 results. UX-10 end-to-end acceptance and release
+verification remains outstanding. The agent still relies on user-managed
 repository/type preparation and Modeling Tool tasks documented above. Sources
 are plain UTF-8 text only; extraction from PDF, DOCX or other formats, user-
 facing deletion and automatic history pruning are not implemented. Source and

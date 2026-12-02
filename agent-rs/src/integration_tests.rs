@@ -1861,6 +1861,101 @@ async fn ims_run_identity_is_snapshot_bound_and_survives_restart() {
         .await
         .unwrap();
     assert_eq!(restored, completed);
+    let rerun_url = format!("{}/v1/projects/{project_id}/ims/runs", restarted.url);
+    let rerun_id = Uuid::new_v4();
+    let rerun_review = json!({
+        "sourceChanges": "No plan or source snapshot changed.",
+        "expectedChanges": "Recheck the approved support models and their handoffs.",
+        "observedCurrentState": "Read-only 2c8 review completed; the current model IDs and navigation were recorded.",
+    });
+    let forked: Value = client
+        .post(&rerun_url)
+        .bearer_auth("test-token")
+        .json(&json!({
+            "runId": rerun_id.to_string(),
+            "planSourceId": plan_id.to_string(),
+            "sourceIds": [source_id.to_string()],
+            "targetRepositoryId": target_repository_id,
+            "sourceRunId": run_id.to_string(),
+            "startPhase": "expansion",
+            "rerunReview": rerun_review,
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(forked["phase"], "expansion");
+    assert_eq!(forked["forkedFromRunId"], run_id.to_string());
+    assert_eq!(forked["inheritedRunIds"], json!([run_id.to_string()]));
+    assert_eq!(forked["rerunReview"], rerun_review);
+    let inherited_gates = forked["gateEvidence"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|evidence| evidence["gate"].as_str().unwrap())
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(
+        inherited_gates,
+        ["g0", "g1", "g2", "g3"].into_iter().collect(),
+        "only prior gates required by the selected start phase are carried forward"
+    );
+    assert!(
+        crate::ims_workflow::model_tool_allowed(
+            &data,
+            project_id,
+            &target_repository_id,
+            "create_process_model",
+            &serde_json::Map::new(),
+        )
+        .unwrap(),
+        "forked evidence remains pinned to immutable revisions from the source run"
+    );
+
+    let changed_baseline = client
+        .post(&rerun_url)
+        .bearer_auth("test-token")
+        .json(&json!({
+            "runId": Uuid::new_v4().to_string(),
+            "planSourceId": source_id.to_string(),
+            "sourceIds": [],
+            "targetRepositoryId": target_repository_id,
+            "sourceRunId": run_id.to_string(),
+            "startPhase": "expansion",
+            "rerunReview": rerun_review,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        changed_baseline.status(),
+        StatusCode::CONFLICT,
+        "an intermediate-phase fork must use the exact approved source baseline"
+    );
+    let restarted_at_g0: Value = client
+        .post(&rerun_url)
+        .bearer_auth("test-token")
+        .json(&json!({
+            "runId": Uuid::new_v4().to_string(),
+            "planSourceId": source_id.to_string(),
+            "sourceIds": [],
+            "targetRepositoryId": target_repository_id,
+            "sourceRunId": run_id.to_string(),
+            "startPhase": "g0",
+            "rerunReview": rerun_review,
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(restarted_at_g0["phase"], "g0");
+    assert_eq!(restarted_at_g0["forkedFromRunId"], run_id.to_string());
+    assert_eq!(restarted_at_g0["inheritedRunIds"], json!([]));
+    assert_eq!(restarted_at_g0["gateEvidence"], json!([]));
+    assert_eq!(restarted_at_g0["decisions"], json!([]));
     drop(restarted);
     fs::remove_dir_all(root).unwrap();
 }

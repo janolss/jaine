@@ -74,6 +74,17 @@
   const imsSourceChoices = document.getElementById("ims-source-choices");
   const imsTargetRepository = document.getElementById("ims-target-repository");
   const imsCreateRun = document.getElementById("ims-create-run");
+  const imsRerunPanel = document.getElementById("ims-rerun-panel");
+  const imsRerunSource = document.getElementById("ims-rerun-source");
+  const imsRerunPhase = document.getElementById("ims-rerun-phase");
+  const imsRerunCompare = document.getElementById("ims-rerun-compare");
+  const imsRerunSourceDiff = document.getElementById("ims-rerun-source-diff");
+  const imsRerunExpected = document.getElementById("ims-rerun-expected");
+  const imsRerunCurrent = document.getElementById("ims-rerun-current");
+  const imsRerunPrompt = document.getElementById("ims-rerun-prompt");
+  const imsRerunConfirm = document.getElementById("ims-rerun-confirm");
+  const imsCreateRerun = document.getElementById("ims-create-rerun");
+  const imsRerunStatus = document.getElementById("ims-rerun-status");
   const imsAbandonRun = document.getElementById("ims-abandon-run");
   const imsWorkflowStatus = document.getElementById("ims-workflow-status");
   const imsG0Stage = document.getElementById("ims-g0-stage");
@@ -273,6 +284,8 @@
   let imsSourceSelection = 0;
   let imsUploadAttempt = null;
   let imsRunAttempt = null;
+  let imsRerunSourceRun = null;
+  let imsRerunComparison = null;
   let imsCheckpointPending = false;
   let availableArtifacts = new Map();
   let artifactCursor = null;
@@ -340,13 +353,31 @@
     imsSourceChoices.querySelectorAll?.("input").forEach(input => {
       input.disabled = Boolean(pending) || !imsActiveProject || Boolean(imsRunAttempt);
     });
-    imsTargetRepository.disabled = Boolean(pending) || !imsActiveProject || Boolean(imsRunAttempt) || Boolean(imsActiveRun);
+    imsTargetRepository.disabled = Boolean(pending) || !imsActiveProject || Boolean(imsRunAttempt) ||
+      Boolean(imsActiveRun && imsActiveRun.status !== "complete");
     imsCreateRun.disabled = Boolean(pending) || !imsActiveProject ||
       Boolean(imsActiveRun && imsActiveRun.status !== "complete") ||
       (imsRunAttempt ? !sameImsRunContext(imsRunAttempt) :
         (!imsSources.has(imsPlanSource.value) ||
           (!uuid.test(imsTargetRepository.value.trim()) && imsTargetRepository.value.trim() !== "")));
-    imsCreateRun.textContent = imsRunAttempt ? "Återuppta G0-körning" : "Starta G0-körning";
+    imsCreateRun.textContent = imsRunAttempt ? "Återuppta körningsförsök" : "Starta G0-körning";
+    const rerunComparisonReady = rerunComparisonMatchesSelection();
+    imsRerunSource.disabled = Boolean(pending) || !imsActiveProject || Boolean(imsRunAttempt);
+    imsRerunPhase.disabled = Boolean(pending) || !imsRerunSourceRun || Boolean(imsRunAttempt);
+    imsRerunCompare.disabled = Boolean(pending) || !imsActiveProject || !imsRerunSourceRun ||
+      Boolean(imsRunAttempt) || !imsSources.has(imsPlanSource.value) ||
+      [...imsSelectedSources].filter(id => id !== imsPlanSource.value).length > 64;
+    for (const input of [imsRerunExpected, imsRerunCurrent, imsRerunConfirm]) {
+      input.disabled = Boolean(pending) || !imsRerunSourceRun || Boolean(imsRunAttempt);
+    }
+    imsRerunPrompt.disabled = Boolean(pending) || !imsRerunSourceRun || !rerunComparisonReady ||
+      !sessionReady || legacyTextOnly() || !uuid.test(imsTargetRepository.value.trim().toLowerCase()) ||
+      repository.value.trim().toLowerCase() !== imsTargetRepository.value.trim().toLowerCase() ||
+      projectBinding !== imsActiveProject;
+    imsCreateRerun.disabled = Boolean(pending) || !imsRerunSourceRun || !rerunComparisonReady ||
+      !imsRerunConfirm.checked || !imsRerunExpected.value.trim() || !imsRerunCurrent.value.trim() ||
+      Boolean(imsRunAttempt) || !imsActiveProject ||
+      Boolean(imsActiveRun && imsActiveRun.status !== "complete");
     imsAbandonRun.disabled = Boolean(pending) || !imsRunAttempt;
     imsSubmitG0.disabled = Boolean(pending) || !imsActiveRun || imsActiveRun.phase !== "g0" ||
       imsCheckpointPending || !imsG0Parameters.checked || !imsG0Extract.checked ||
@@ -611,6 +642,16 @@
     imsProjectSummary.textContent = "";
     imsProjectNext.textContent = "";
     imsRuns.replaceChildren();
+    imsRerunSource.replaceChildren();
+    imsRerunSourceRun = null;
+    imsRerunComparison = null;
+    imsRerunSource.value = "";
+    imsRerunExpected.value = "";
+    imsRerunCurrent.value = "";
+    imsRerunConfirm.checked = false;
+    imsTargetRepository.value = "";
+    imsRerunSourceDiff.textContent = "";
+    imsRerunStatus.textContent = "";
     imsWorkspace.hidden = true;
     imsG0Stage.hidden = true;
     imsG1Stage.hidden = true;
@@ -1566,6 +1607,7 @@
   }
 
   function validImsRunRecord(run, projectId) {
+    const inheritedRunIds = run?.inheritedRunIds ?? [];
     if (!run || run.version !== 1 || !Number.isSafeInteger(run.revision) || run.revision < 1 ||
         typeof run.id !== "string" || !uuid.test(run.id) || run.id !== run.id.toLowerCase() ||
         run.projectId !== projectId || !Number.isSafeInteger(run.createdAtMs) || run.createdAtMs < 1 ||
@@ -1606,7 +1648,22 @@
         typeof model.modelId === "string" && uuid.test(model.modelId) &&
         model.modelId === model.modelId.toLowerCase()) &&
       new Set(run.generatedModels.map(model => `${model.repositoryId}:${model.modelId}`)).size ===
-        run.generatedModels.length;
+        run.generatedModels.length &&
+      Array.isArray(inheritedRunIds) && inheritedRunIds.length <= 100 &&
+      inheritedRunIds.every(id => typeof id === "string" && uuid.test(id) && id === id.toLowerCase()) &&
+      new Set(inheritedRunIds).size === inheritedRunIds.length &&
+      (run.forkedFromRunId === undefined ||
+        (typeof run.forkedFromRunId === "string" && uuid.test(run.forkedFromRunId) &&
+          run.forkedFromRunId === run.forkedFromRunId.toLowerCase())) &&
+      (run.rerunReview === undefined ||
+        (typeof run.rerunReview.sourceChanges === "string" && run.rerunReview.sourceChanges.trim() &&
+          typeof run.rerunReview.expectedChanges === "string" && run.rerunReview.expectedChanges.trim() &&
+          typeof run.rerunReview.observedCurrentState === "string" &&
+          run.rerunReview.observedCurrentState.trim())) &&
+      ((run.forkedFromRunId === undefined) === (run.rerunReview === undefined)) &&
+      (run.forkedFromRunId === undefined
+        ? inheritedRunIds.length === 0
+        : run.phase === "g0" || inheritedRunIds.includes(run.forkedFromRunId));
   }
 
   function validG2Setup(setup) {
@@ -1942,6 +1999,15 @@
     return attempt.project === imsActiveProject && Boolean(token.value);
   }
 
+  function invalidateRerunComparison() {
+    if (imsRerunComparison) {
+      imsRerunComparison = null;
+      imsRerunConfirm.checked = false;
+      imsRerunSourceDiff.textContent = "Baslinjevalet har ändrats. Kör jämförelsen igen innan du fortsätter.";
+    }
+    controls();
+  }
+
   function renderImsSources() {
     imsSources = new Set([...imsSources].sort());
     const selectedPlan = imsSources.has(imsPlanSource.value) ? imsPlanSource.value : "";
@@ -1967,7 +2033,7 @@
       checkbox.addEventListener("change", () => {
         if (checkbox.checked) imsSelectedSources.add(id);
         else imsSelectedSources.delete(id);
-        controls();
+        invalidateRerunComparison();
       });
       label.appendChild(checkbox);
       label.appendChild(document.createTextNode(` ${imsSourceNames.get(id) || "Källa"} · ${id}`));
@@ -3174,6 +3240,254 @@ ${imsG0Notes.value.trim()}
     }
   }
 
+  function rerunComparisonMatchesSelection() {
+    if (!imsRerunComparison || !imsRerunSourceRun ||
+        imsRerunComparison.sourceRunId !== imsRerunSourceRun.id ||
+        imsRerunSource.value !== imsRerunSourceRun.id) return false;
+    const sourceIds = [...imsSelectedSources].filter(id => id !== imsPlanSource.value).sort();
+    return imsRerunComparison.planSourceId === imsPlanSource.value &&
+      JSON.stringify(imsRerunComparison.sourceIds) === JSON.stringify(sourceIds) &&
+      imsRerunComparison.targetRepositoryId === (imsTargetRepository.value.trim().toLowerCase() || null);
+  }
+
+  function phaseLabel(phase) {
+    return ({
+      g0: "G0 — börja om från början",
+      g1: "G1 — analys och design",
+      handoff: "Handoff-kontrakt",
+      g2: "G2 — målrepository",
+      pilot: "Pilot G3",
+      expansion: "Områdesexpansion",
+      l0: "L0 — navigering",
+      q4_q5: "Q4/Q5 — konsolidering",
+      acceptance: "Leveransacceptans",
+    })[phase] || phase;
+  }
+
+  function priorGatesForPhase(phase) {
+    const gates = {
+      g0: [],
+      g1: ["g0"],
+      handoff: ["g0", "g1"],
+      g2: ["g0", "g1"],
+      pilot: ["g0", "g1", "g2"],
+      expansion: ["g0", "g1", "g2", "g3"],
+      l0: ["g0", "g1", "g2", "g3", "expansion"],
+      q4_q5: ["g0", "g1", "g2", "g3", "expansion", "l0"],
+      acceptance: ["g0", "g1", "g2", "g3", "expansion", "l0", "q4", "q5"],
+    };
+    return gates[phase] || null;
+  }
+
+  function canRerunAtPhase(run, phase) {
+    const required = priorGatesForPhase(phase);
+    if (!required || run.status === "blocked" || run.status === "needs_correction") return false;
+    const ranks = ["g0", "g1", "handoff", "g2", "pilot", "expansion", "l0", "q4_q5", "acceptance"];
+    if (ranks.indexOf(run.phase) < ranks.indexOf(phase)) return false;
+    const actors = {g0: "consultant", g1: "business_specialist", g2: "consultant",
+      g3: "business_specialist", expansion: "consultant", l0: "consultant",
+      q4: "consultant", q5: "consultant"};
+    return required.every(gate => {
+      const decision = [...run.decisions].reverse().find(item => item.gate === gate);
+      return decision?.outcome === "accepted" && decision.actor === actors[gate] &&
+        run.gateEvidence.some(item => item.gate === gate);
+    });
+  }
+
+  function renderRerunPhases(run, baselineMatches = false, targetMatches = false) {
+    imsRerunPhase.replaceChildren();
+    const phases = [["g0", phaseLabel("g0")]];
+    if (baselineMatches && targetMatches) {
+      for (const phase of ["g1", "handoff", "g2", "pilot", "expansion", "l0", "q4_q5", "acceptance"]) {
+        if (canRerunAtPhase(run, phase)) phases.push([phase, phaseLabel(phase)]);
+      }
+    }
+    for (const [value, label] of phases) {
+      const option = document.createElement("option");
+      option.value = value;
+      option.textContent = label;
+      imsRerunPhase.appendChild(option);
+    }
+    imsRerunPhase.value = "g0";
+  }
+
+  async function selectRerunSource(runId) {
+    if (pending || !imsActiveProject) return;
+    imsRerunSourceRun = null;
+    imsRerunComparison = null;
+    imsRerunConfirm.checked = false;
+    imsRerunExpected.value = "";
+    imsRerunCurrent.value = "";
+    imsRerunSourceDiff.textContent = "";
+    renderRerunPhases(null);
+    if (!runId) {
+      imsRerunStatus.textContent = "";
+      controls();
+      return;
+    }
+    const projectId = imsActiveProject;
+    const selection = imsRunSelection;
+    const generationAtStart = generation;
+    const controller = new AbortController();
+    pending = controller;
+    imsRerunStatus.textContent = "Läser avstämd körning …";
+    controls();
+    try {
+      const run = await readImsRun(projectId, runId, controller.signal);
+      if (generationAtStart !== generation || selection !== imsRunSelection || imsActiveProject !== projectId) return;
+      imsRerunSourceRun = run;
+      imsTargetRepository.value = run.targetRepositoryId || "";
+      imsRerunExpected.value = "";
+      imsRerunCurrent.value = "";
+      renderRerunPhases(run);
+      imsRerunSourceDiff.textContent = `Vald baslinje: körning ${run.id}, fas ${phaseLabel(run.phase)}, ` +
+        `plan ${run.plan.sourceId}, ${run.sourceBaseline.length} källor. Välj den nya plan- och källbaslinjen ovan och jämför.`;
+      imsRerunStatus.textContent = "Historisk körning inläst skrivskyddat.";
+    } catch {
+      if (generationAtStart === generation && selection === imsRunSelection) {
+        imsRerunSourceRun = null;
+        imsRerunStatus.textContent = "Körningen kunde inte verifieras; ingen omkörning är förberedd.";
+      }
+    } finally {
+      if (pending === controller) pending = null;
+      controls();
+    }
+  }
+
+  async function compareRerunBaseline() {
+    if (pending || !imsActiveProject || !imsRerunSourceRun ||
+        !imsSources.has(imsPlanSource.value)) return;
+    const projectId = imsActiveProject;
+    const sourceRun = imsRerunSourceRun;
+    const selection = imsRunSelection;
+    const generationAtStart = generation;
+    const planSourceId = imsPlanSource.value;
+    const sourceIds = [...imsSelectedSources].filter(id => id !== planSourceId).sort();
+    const targetRepositoryId = imsTargetRepository.value.trim().toLowerCase() || null;
+    if (sourceIds.length > 64 ||
+        (targetRepositoryId !== null && !uuid.test(targetRepositoryId))) return;
+    const controller = new AbortController();
+    pending = controller;
+    imsRerunComparison = null;
+    imsRerunSourceDiff.textContent = "Verifierar valda källsnapshots och beräknar skillnader …";
+    controls();
+    try {
+      const readSnapshot = async sourceId => {
+        const response = await api(
+          `/v1/projects/${encodeURIComponent(projectId)}/sources/${encodeURIComponent(sourceId)}`,
+          { signal: controller.signal },
+        );
+        if (!response.ok) throw new Error("source unavailable");
+        const source = await readJson(response, MAX_SOURCE_RECORD_BYTES);
+        if (!source || source.version !== 1 || source.project_id !== projectId ||
+            source.source_id !== sourceId || typeof source.text !== "string" ||
+            typeof source.sha256 !== "string" || !/^[0-9a-f]{64}$/.test(source.sha256)) {
+          throw new Error("invalid source");
+        }
+        const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(source.text)));
+        const observed = Array.from(digest, byte => byte.toString(16).padStart(2, "0")).join("");
+        if (observed !== source.sha256) throw new Error("source hash mismatch");
+        return {sourceId, sha256: observed, text: source.text};
+      };
+      const [newPlan, ...newSources] = await Promise.all([planSourceId, ...sourceIds].map(readSnapshot));
+      if (generationAtStart !== generation || selection !== imsRunSelection ||
+          imsActiveProject !== projectId || imsRerunSourceRun !== sourceRun) return;
+      const old = new Map([
+        [sourceRun.plan.sourceId, sourceRun.plan.sha256],
+        ...sourceRun.sourceBaseline.map(source => [source.sourceId, source.sha256]),
+      ]);
+      const current = new Map([
+        [newPlan.sourceId, newPlan.sha256],
+        ...newSources.map(source => [source.sourceId, source.sha256]),
+      ]);
+      const added = [...current.keys()].filter(id => !old.has(id)).sort();
+      const removed = [...old.keys()].filter(id => !current.has(id)).sort();
+      const changed = [...current.keys()].filter(id => old.has(id) && old.get(id) !== current.get(id)).sort();
+      const planChanged = sourceRun.plan.sourceId !== newPlan.sourceId ||
+        sourceRun.plan.sha256 !== newPlan.sha256;
+      const lines = [
+        `Plan: ${planChanged ? `${sourceRun.plan.sourceId} → ${newPlan.sourceId} (ändrad)` : `${newPlan.sourceId} (oförändrad)`}`,
+        `Tillagda källor: ${added.join(", ") || "inga"}`,
+        `Borttagna källor: ${removed.join(", ") || "inga"}`,
+        `Ändrade innehållshashar med samma ID: ${changed.join(", ") || "inga"}`,
+        `Baslinje: ${old.size === current.size && !planChanged && !added.length && !removed.length && !changed.length ? "exakt match" : "ändrad"}`,
+      ];
+      const baselineMatches = old.size === current.size && !planChanged && !added.length && !removed.length && !changed.length;
+      const targetMatches = targetRepositoryId === sourceRun.targetRepositoryId;
+      if (!baselineMatches || !targetMatches) {
+        imsRerunPhase.value = "g0";
+        renderRerunPhases(sourceRun, false, false);
+        lines.push("Startfas begränsad till G0; tidigare grindar kan inte ärvas när baslinje eller målrepository ändras.");
+      } else {
+        renderRerunPhases(sourceRun, true, true);
+      }
+      imsRerunComparison = {
+        sourceRunId: sourceRun.id,
+        planSourceId,
+        sourceIds,
+        targetRepositoryId,
+        baselineMatches,
+        targetMatches,
+        sourceChanges: lines.join("\n"),
+      };
+      imsRerunSourceDiff.textContent = imsRerunComparison.sourceChanges;
+      imsRerunStatus.textContent = "Jämförelsen är klar. Kontrollera 2c8-läget separat innan du startar.";
+    } catch {
+      if (generationAtStart === generation && selection === imsRunSelection &&
+          imsActiveProject === projectId && imsRerunSourceRun === sourceRun) {
+        imsRerunComparison = null;
+        imsRerunSourceDiff.textContent = "Källbaslinjen kunde inte verifieras.";
+        imsRerunStatus.textContent = "Baslinjen kunde inte verifieras; ingen omkörning är förberedd.";
+      }
+    } finally {
+      if (pending === controller) pending = null;
+      controls();
+    }
+  }
+
+  function prepareRerunPrompt() {
+    if (pending || !imsRerunSourceRun || !rerunComparisonMatchesSelection() ||
+        !sessionReady || !session || legacyTextOnly() || projectBinding !== imsActiveProject ||
+        repository.value.trim().toLowerCase() !== imsTargetRepository.value.trim().toLowerCase()) return;
+    message.value = `Perform a read-only 2c8 state review for repository ${imsTargetRepository.value.trim().toLowerCase()} before a new IMS run. Source run: ${
+      imsRerunSourceRun.id
+    }. Proposed starting phase: ${imsRerunPhase.value}. Compare the expected changes entered in the IMS rerun form with the current repository. Use read-only modelM8 calls only, including get_navigation_tree and get_process_overview where applicable. Do not replay old calls, propose or apply writes, or claim rollback. Report observed model IDs, navigation and differences; stop if the repository cannot be read or the target does not match.`;
+    message.dispatchEvent?.(new Event("input", { bubbles: true }));
+    message.focus?.();
+    imsRerunStatus.textContent = "Skrivskyddad jämförelseinstruktion ifylld i den verifierat projektkopplade chatten. Läs igenom och skicka manuellt.";
+  }
+
+  async function createImsRerun() {
+    if (pending || !imsActiveProject || !imsRerunSourceRun ||
+        !rerunComparisonMatchesSelection() || !imsRerunConfirm.checked ||
+        !imsRerunExpected.value.trim() || !imsRerunCurrent.value.trim()) return;
+    if (!localImsWriteOrigin()) {
+      imsRerunStatus.textContent = "Öppna JAIne via http://127.0.0.1 för att skapa en omkörning.";
+      return;
+    }
+    const runId = crypto.randomUUID();
+    const payload = {
+      runId,
+      planSourceId: imsPlanSource.value,
+      sourceIds: [...imsSelectedSources].filter(id => id !== imsPlanSource.value).sort(),
+      targetRepositoryId: imsTargetRepository.value.trim().toLowerCase() || null,
+      sourceRunId: imsRerunSourceRun.id,
+      startPhase: imsRerunPhase.value,
+      rerunReview: {
+        sourceChanges: imsRerunComparison.sourceChanges,
+        expectedChanges: imsRerunExpected.value.trim(),
+        observedCurrentState: imsRerunCurrent.value.trim(),
+      },
+    };
+    if (!window.confirm(`Skapa en ny körning ${runId} från ${payload.sourceRunId} vid ${phaseLabel(payload.startPhase)}? Detta anropar inte modelM8 och återspelar inga 2c8-ändringar. Inga ändringar i 2c8 kan garanteras återställda; framtida skrivningar kräver separata godkännanden.`)) return;
+    imsRunAttempt = {
+      generation,
+      project: imsActiveProject,
+      payload,
+    };
+    await createImsRun();
+  }
+
   async function createImsRun() {
     if (pending || !imsActiveProject || (imsActiveRun && imsActiveRun.status !== "complete")) return;
     if (!localImsWriteOrigin()) {
@@ -3188,7 +3502,7 @@ ${imsG0Notes.value.trim()}
     controls();
     let created = false;
     imsWorkflowStatus.textContent = imsRunAttempt
-      ? `Återupptar G0-körning ${imsRunAttempt.payload.runId} …`
+    ? `Återupptar körning ${imsRunAttempt.payload.runId} …`
       : "Kontrollerar plan och baslinje …";
     try {
       let attempt = imsRunAttempt;
@@ -3246,10 +3560,14 @@ ${imsG0Notes.value.trim()}
       if (!response.ok) throw new Error("run create");
       const run = await readJson(response, 64 * 1024);
       if (!validImsRunRecord(run, attempt.project) || run.id !== attempt.payload.runId ||
-          run.phase !== "g0" || run.revision !== 1) throw new Error("invalid run response");
+          run.phase !== (attempt.payload.startPhase || "g0") || run.revision !== 1) {
+        throw new Error("invalid run response");
+      }
       imsRunAttempt = null;
       created = true;
-      imsWorkflowStatus.textContent = "G0-körningen skapades. Fortsätt med konsultens förberedelsechecklista.";
+      imsWorkflowStatus.textContent = run.forkedFromRunId
+        ? `Ny omkörning skapades från ${run.forkedFromRunId} vid ${phaseLabel(run.phase)}. Ingen modellåtgärd återspelades.`
+        : "G0-körningen skapades. Fortsätt med konsultens förberedelsechecklista.";
       renderImsWorkflow(run);
     } catch (error) {
       if (generationAtStart === generation && selection === imsRunSelection && imsActiveProject === projectId) {
@@ -3284,6 +3602,20 @@ ${imsG0Notes.value.trim()}
     imsProjectDetail.hidden = false;
     imsWorkspace.hidden = false;
     imsRuns.replaceChildren();
+    imsRerunSource.replaceChildren();
+    const rerunPlaceholder = document.createElement("option");
+    rerunPlaceholder.value = "";
+    rerunPlaceholder.textContent = "Välj en tidigare körning";
+    imsRerunSource.appendChild(rerunPlaceholder);
+    imsRerunSourceRun = null;
+    imsRerunComparison = null;
+    imsRerunSource.value = "";
+    imsRerunExpected.value = "";
+    imsRerunCurrent.value = "";
+    imsRerunConfirm.checked = false;
+    imsRerunSourceDiff.textContent = "";
+    imsRerunStatus.textContent = "";
+    renderRerunPhases(null);
     if (runs.length === 0) {
       imsActiveRun = null;
       imsG0Stage.hidden = true;
@@ -3314,11 +3646,23 @@ ${imsG0Notes.value.trim()}
       baseline.textContent = `Plan: ${run.planSourceId} · Källor: ${run.sourceCount} · SHA-256: ${run.baselineSha256}`;
       const identity = document.createElement("p");
       identity.textContent = `Körnings-ID: ${run.id}`;
+      const rerunOption = document.createElement("option");
+      rerunOption.value = run.id;
+      rerunOption.textContent = `${phases[run.phase]} · ${run.id}`;
+      imsRerunSource.appendChild(rerunOption);
+      const rerunButton = document.createElement("button");
+      rerunButton.type = "button";
+      rerunButton.textContent = "Granska som omkörningsbas";
+      rerunButton.addEventListener("click", () => {
+        imsRerunSource.value = run.id;
+        return selectRerunSource(run.id);
+      });
       card.appendChild(heading);
       card.appendChild(created);
       card.appendChild(target);
       card.appendChild(baseline);
       card.appendChild(identity);
+      card.appendChild(rerunButton);
       item.appendChild(card);
       imsRuns.appendChild(item);
     }
@@ -3336,6 +3680,7 @@ ${imsG0Notes.value.trim()}
     imsActiveRun = null;
     imsSources = new Set();
     imsSelectedSources = new Set();
+    imsTargetRepository.value = "";
     imsPlanSource.replaceChildren();
     imsSourceChoices.replaceChildren();
     imsSourceStatus.textContent = "";
@@ -3432,9 +3777,20 @@ ${imsG0Notes.value.trim()}
     controls();
   });
   imsLoadSources.addEventListener("click", loadImsSourceInventory);
-  imsPlanSource.addEventListener("change", controls);
-  imsTargetRepository.addEventListener("input", controls);
+  imsPlanSource.addEventListener("change", invalidateRerunComparison);
+  imsTargetRepository.addEventListener("input", invalidateRerunComparison);
   imsCreateRun.addEventListener("click", createImsRun);
+  imsRerunSource.addEventListener("change", () => selectRerunSource(imsRerunSource.value));
+  imsRerunPhase.addEventListener("change", () => {
+    imsRerunConfirm.checked = false;
+    controls();
+  });
+  imsRerunCompare.addEventListener("click", compareRerunBaseline);
+  imsRerunPrompt.addEventListener("click", prepareRerunPrompt);
+  imsRerunExpected.addEventListener("input", controls);
+  imsRerunCurrent.addEventListener("input", controls);
+  imsRerunConfirm.addEventListener("change", controls);
+  imsCreateRerun.addEventListener("click", createImsRerun);
   imsAbandonRun.addEventListener("click", () => {
     const attempt = imsRunAttempt;
     if (pending || !attempt ||

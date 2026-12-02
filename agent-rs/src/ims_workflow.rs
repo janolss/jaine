@@ -30,6 +30,44 @@ enum WorkflowPhase {
     Acceptance,
 }
 
+fn phase_rank(phase: &WorkflowPhase) -> u8 {
+    match phase {
+        WorkflowPhase::G0 => 0,
+        WorkflowPhase::G1 => 1,
+        WorkflowPhase::Handoff => 2,
+        WorkflowPhase::G2 => 3,
+        WorkflowPhase::Pilot => 4,
+        WorkflowPhase::Expansion => 5,
+        WorkflowPhase::L0 => 6,
+        WorkflowPhase::Q4Q5 => 7,
+        WorkflowPhase::Acceptance => 8,
+    }
+}
+
+fn gates_before_phase(phase: &WorkflowPhase) -> Vec<WorkflowGate> {
+    let gates = [
+        WorkflowGate::G0,
+        WorkflowGate::G1,
+        WorkflowGate::G2,
+        WorkflowGate::G3,
+        WorkflowGate::Expansion,
+        WorkflowGate::L0,
+        WorkflowGate::Q4,
+        WorkflowGate::Q5,
+    ];
+    let required = match phase {
+        WorkflowPhase::G0 => 0,
+        WorkflowPhase::G1 => 1,
+        WorkflowPhase::Handoff | WorkflowPhase::G2 => 2,
+        WorkflowPhase::Pilot => 3,
+        WorkflowPhase::Expansion => 4,
+        WorkflowPhase::L0 => 5,
+        WorkflowPhase::Q4Q5 => 6,
+        WorkflowPhase::Acceptance => 8,
+    };
+    gates[..required].to_vec()
+}
+
 fn valid_artifact_name(name: &str) -> bool {
     let mut bytes = name.bytes();
     bytes
@@ -573,6 +611,43 @@ struct RunRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pilot_evidence: Option<PilotEvidence>,
     generated_models: Vec<GeneratedModelRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    forked_from_run_id: Option<String>,
+    #[serde(default)]
+    inherited_run_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rerun_review: Option<RerunReview>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct RerunReview {
+    source_changes: String,
+    expected_changes: String,
+    observed_current_state: String,
+}
+
+impl RerunReview {
+    fn valid(&self) -> bool {
+        !self.source_changes.trim().is_empty()
+            && self.source_changes.len() <= 16_384
+            && !self
+                .source_changes
+                .chars()
+                .any(|character| character.is_control() && !matches!(character, '\n' | '\r' | '\t'))
+            && !self.expected_changes.trim().is_empty()
+            && self.expected_changes.len() <= 16_384
+            && !self
+                .expected_changes
+                .chars()
+                .any(|character| character.is_control() && !matches!(character, '\n' | '\r' | '\t'))
+            && !self.observed_current_state.trim().is_empty()
+            && self.observed_current_state.len() <= 16_384
+            && !self
+                .observed_current_state
+                .chars()
+                .any(|character| character.is_control() && !matches!(character, '\n' | '\r' | '\t'))
+    }
 }
 
 fn initial_revision() -> u64 {
@@ -612,7 +687,99 @@ impl RunRecord {
             g2_setup: None,
             pilot_evidence: None,
             generated_models: Vec::new(),
+            forked_from_run_id: None,
+            inherited_run_ids: Vec::new(),
+            rerun_review: None,
         })
+    }
+
+    fn fork(
+        &self,
+        run_id: Uuid,
+        plan: SourceSnapshot,
+        source_baseline: Vec<SourceSnapshot>,
+        target_repository_id: Option<String>,
+        start_phase: WorkflowPhase,
+        rerun_review: RerunReview,
+    ) -> Result<Self, RunError> {
+        if !rerun_review.valid()
+            || phase_rank(&self.phase) < phase_rank(&start_phase)
+            || matches!(
+                self.status,
+                WorkflowStatus::Blocked | WorkflowStatus::NeedsCorrection
+            )
+        {
+            return Err(RunError::Conflict);
+        }
+        let mut run = Self::new(
+            Uuid::parse_str(&self.project_id).map_err(|_| RunError::Storage)?,
+            run_id,
+            plan,
+            source_baseline,
+            target_repository_id,
+        )?;
+        run.forked_from_run_id = Some(self.id.clone());
+        run.rerun_review = Some(rerun_review);
+        if start_phase != WorkflowPhase::G0 {
+            if run.plan != self.plan
+                || run.source_baseline != self.source_baseline
+                || run.target_repository_id != self.target_repository_id
+            {
+                return Err(RunError::Conflict);
+            }
+            let required_gates = gates_before_phase(&start_phase);
+            for gate in &required_gates {
+                let accepted =
+                    latest_decision(&self.decisions, gate.clone()).is_some_and(|decision| {
+                        decision.outcome == DecisionOutcome::Accepted
+                            && match gate {
+                                WorkflowGate::G1 | WorkflowGate::G3 => {
+                                    decision.actor == DecisionActor::BusinessSpecialist
+                                }
+                                WorkflowGate::G0
+                                | WorkflowGate::G2
+                                | WorkflowGate::Expansion
+                                | WorkflowGate::L0
+                                | WorkflowGate::Q4
+                                | WorkflowGate::Q5 => decision.actor == DecisionActor::Consultant,
+                                WorkflowGate::Delivery => {
+                                    decision.actor == DecisionActor::BusinessSpecialist
+                                }
+                            }
+                    });
+                if !accepted
+                    || !self
+                        .gate_evidence
+                        .iter()
+                        .any(|evidence| &evidence.gate == gate)
+                {
+                    return Err(RunError::Conflict);
+                }
+            }
+            run.inherited_run_ids = self.inherited_run_ids.clone();
+            run.inherited_run_ids.push(self.id.clone());
+            run.phase = start_phase.clone();
+            run.gate_evidence = self
+                .gate_evidence
+                .iter()
+                .filter(|evidence| required_gates.contains(&evidence.gate))
+                .cloned()
+                .collect();
+            run.decisions = self
+                .decisions
+                .iter()
+                .filter(|decision| required_gates.contains(&decision.gate))
+                .cloned()
+                .collect();
+            if phase_rank(&start_phase) >= phase_rank(&WorkflowPhase::G2) {
+                run.g2_setup = self.g2_setup.clone();
+            }
+            if phase_rank(&start_phase) >= phase_rank(&WorkflowPhase::Pilot) {
+                run.pilot_evidence = self.pilot_evidence.clone();
+                run.generated_models = self.generated_models.clone();
+            }
+        }
+        Ok(run)
     }
 
     fn valid(&self, project_id: Uuid, run_id: Uuid) -> bool {
@@ -704,6 +871,22 @@ impl RunRecord {
                         .as_deref()
                         .is_none_or(|repository| repository == model.repository_id)
             })
+            && self
+                .forked_from_run_id
+                .as_deref()
+                .is_none_or(|id| canonical_uuid(id).is_some() && id != self.id)
+            && self.inherited_run_ids.len() <= 100
+            && self.inherited_run_ids.iter().collect::<BTreeSet<_>>().len()
+                == self.inherited_run_ids.len()
+            && self.inherited_run_ids.iter().all(|id| {
+                canonical_uuid(id).is_some()
+                    && id != &self.id
+                    && self.forked_from_run_id.as_ref().is_some_and(|origin| {
+                        id == origin || self.inherited_run_ids.contains(origin)
+                    })
+            })
+            && self.rerun_review.as_ref().is_none_or(RerunReview::valid)
+            && (self.forked_from_run_id.is_some() == self.rerun_review.is_some())
             && baseline_digest(&self.plan, &self.source_baseline)
                 .is_ok_and(|digest| digest == self.baseline_sha256)
             && (self.status != WorkflowStatus::Complete || self.phase == WorkflowPhase::Acceptance)
@@ -716,6 +899,10 @@ impl RunRecord {
             && self.source_baseline == other.source_baseline
             && self.baseline_sha256 == other.baseline_sha256
             && self.target_repository_id == other.target_repository_id
+            && self.phase == other.phase
+            && self.forked_from_run_id == other.forked_from_run_id
+            && self.inherited_run_ids == other.inherited_run_ids
+            && self.rerun_review == other.rerun_review
     }
 
     fn summary(&self) -> RunSummary {
@@ -762,6 +949,12 @@ struct CreateRun {
     #[serde(default)]
     source_ids: Vec<String>,
     target_repository_id: Option<String>,
+    #[serde(default)]
+    source_run_id: Option<String>,
+    #[serde(default)]
+    start_phase: Option<WorkflowPhase>,
+    #[serde(default)]
+    rerun_review: Option<RerunReview>,
 }
 
 impl CreateRun {
@@ -779,6 +972,19 @@ impl CreateRun {
                 .target_repository_id
                 .as_deref()
                 .is_none_or(|id| canonical_uuid(id).is_some())
+            && self
+                .source_run_id
+                .as_deref()
+                .is_none_or(|id| canonical_uuid(id).is_some())
+            && match (
+                self.source_run_id.as_deref(),
+                self.start_phase.as_ref(),
+                self.rerun_review.as_ref(),
+            ) {
+                (None, None, None) => true,
+                (Some(_), Some(_), Some(review)) => review.valid(),
+                _ => false,
+            }
     }
 }
 
@@ -1230,6 +1436,10 @@ fn latest_decision(decisions: &[GateDecision], gate: WorkflowGate) -> Option<&Ga
         .find(|decision| decision.gate == gate)
 }
 
+fn artifact_run_matches(run: &RunRecord, artifact_run_id: &str) -> bool {
+    artifact_run_id == run.id || run.inherited_run_ids.iter().any(|id| id == artifact_run_id)
+}
+
 fn read_gate_artifact<T: for<'de> Deserialize<'de>>(
     data: &std::path::Path,
     project_id: Uuid,
@@ -1380,13 +1590,27 @@ pub async fn create_run(
             });
         }
         let run_id = canonical_uuid(&body.run_id).ok_or(RunError::Storage)?;
-        let run = RunRecord::new(
-            project_id,
-            run_id,
-            plan,
-            source_baseline,
-            body.target_repository_id,
-        )?;
+        let run = if let Some(source_run_id) = body.source_run_id.as_deref() {
+            let source_run_id = canonical_uuid(source_run_id).ok_or(RunError::Conflict)?;
+            let source_run =
+                disk::get(&data, project_id, source_run_id)?.ok_or(RunError::RunNotFound)?;
+            source_run.fork(
+                run_id,
+                plan,
+                source_baseline,
+                body.target_repository_id,
+                body.start_phase.ok_or(RunError::Conflict)?,
+                body.rerun_review.ok_or(RunError::Conflict)?,
+            )?
+        } else {
+            RunRecord::new(
+                project_id,
+                run_id,
+                plan,
+                source_baseline,
+                body.target_repository_id,
+            )?
+        };
         disk::create(&data, project_id, run)
     })
     .await;
@@ -1568,7 +1792,7 @@ pub async fn update_checkpoint(
             if evidence.artifact_name != "G2-REPOSITORY.json"
                 || artifact.version != 1
                 || artifact.project_id != project_id.to_string()
-                || artifact.run_id != run_id.to_string()
+                || !artifact_run_matches(&current, &artifact.run_id)
                 || artifact.target_repository_id
                     != update.target_repository_id.as_deref().unwrap_or_default()
                 || &artifact.setup != setup
@@ -1602,7 +1826,7 @@ pub async fn update_checkpoint(
             };
             if artifact.version != 1
                 || artifact.project_id != project_id.to_string()
-                || artifact.run_id != run_id.to_string()
+                || !artifact_run_matches(&current, &artifact.run_id)
                 || artifact.target_repository_id
                     != update.target_repository_id.as_deref().unwrap_or_default()
                 || &artifact.evidence != pilot_evidence
@@ -1619,7 +1843,7 @@ pub async fn update_checkpoint(
             "IMS-EXPANSION.json",
         )? && (artifact.version != 1
             || artifact.project_id != project_id.to_string()
-            || artifact.run_id != run_id.to_string()
+            || !artifact_run_matches(&current, &artifact.run_id)
             || artifact.target_repository_id != target_repository_id
             || !artifact.valid()
             || (update.phase == WorkflowPhase::L0 && !artifact.complete()))
@@ -1634,7 +1858,7 @@ pub async fn update_checkpoint(
             "L0-DELIVERY.json",
         )? && (artifact.version != 1
             || artifact.project_id != project_id.to_string()
-            || artifact.run_id != run_id.to_string()
+            || !artifact_run_matches(&current, &artifact.run_id)
             || artifact.target_repository_id != target_repository_id
             || !artifact.valid())
         {
@@ -1648,7 +1872,7 @@ pub async fn update_checkpoint(
             "Q4-VALIDATION.json",
         )? && (artifact.version != 1
             || artifact.project_id != project_id.to_string()
-            || artifact.run_id != run_id.to_string()
+            || !artifact_run_matches(&current, &artifact.run_id)
             || artifact.target_repository_id != target_repository_id
             || !artifact.valid())
         {
@@ -1662,7 +1886,7 @@ pub async fn update_checkpoint(
             "Q5-SOURCE-MAP.json",
         )? && (artifact.version != 1
             || artifact.project_id != project_id.to_string()
-            || artifact.run_id != run_id.to_string()
+            || !artifact_run_matches(&current, &artifact.run_id)
             || artifact.target_repository_id != target_repository_id
             || !artifact.valid_for(&current))
         {
@@ -1676,7 +1900,7 @@ pub async fn update_checkpoint(
             "IMS-DELIVERY.json",
         )? && (artifact.version != 1
             || artifact.project_id != project_id.to_string()
-            || artifact.run_id != run_id.to_string()
+            || !artifact_run_matches(&current, &artifact.run_id)
             || artifact.target_repository_id != target_repository_id
             || !artifact.valid())
         {
@@ -1791,7 +2015,7 @@ fn expansion_artifact_matches(
     };
     Ok(artifact.version == 1
         && artifact.project_id == run.project_id
-        && artifact.run_id == run.id
+        && artifact_run_matches(run, &artifact.run_id)
         && artifact.target_repository_id == run.target_repository_id.as_deref().unwrap_or_default()
         && artifact.valid())
 }
@@ -1814,7 +2038,7 @@ fn l0_artifact_matches(
     };
     Ok(artifact.version == 1
         && artifact.project_id == run.project_id
-        && artifact.run_id == run.id
+        && artifact_run_matches(run, &artifact.run_id)
         && artifact.target_repository_id == run.target_repository_id.as_deref().unwrap_or_default()
         && artifact.valid())
 }
@@ -1837,7 +2061,7 @@ fn optional_q4_artifact_matches(
     };
     Ok(artifact.version == 1
         && artifact.project_id == run.project_id
-        && artifact.run_id == run.id
+        && artifact_run_matches(run, &artifact.run_id)
         && artifact.target_repository_id == run.target_repository_id.as_deref().unwrap_or_default()
         && artifact.valid())
 }
@@ -1860,7 +2084,7 @@ fn optional_q5_artifact_matches(
     };
     Ok(artifact.version == 1
         && artifact.project_id == run.project_id
-        && artifact.run_id == run.id
+        && artifact_run_matches(run, &artifact.run_id)
         && artifact.target_repository_id == run.target_repository_id.as_deref().unwrap_or_default()
         && artifact.valid_for(run))
 }
@@ -1895,7 +2119,7 @@ fn g2_artifact_matches(
     };
     Ok(artifact.version == 1
         && artifact.project_id == run.project_id
-        && artifact.run_id == run.id
+        && artifact_run_matches(run, &artifact.run_id)
         && artifact.target_repository_id == run.target_repository_id.as_deref().unwrap_or_default()
         && run.g2_setup.as_ref() == Some(&artifact.setup))
 }
@@ -1930,7 +2154,7 @@ fn pilot_artifact_matches(
     };
     Ok(artifact.version == 1
         && artifact.project_id == run.project_id
-        && artifact.run_id == run.id
+        && artifact_run_matches(run, &artifact.run_id)
         && artifact.target_repository_id == run.target_repository_id.as_deref().unwrap_or_default()
         && run.pilot_evidence.as_ref() == Some(&artifact.evidence))
 }

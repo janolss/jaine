@@ -45,6 +45,23 @@ The record schema is versioned and uses camelCase JSON fields:
 }
 ```
 
+## Forked runs and rerun review
+
+The run-creation endpoint accepts `sourceRunId`, `startPhase` and `rerunReview`
+only as a complete set. A rerun review stores bounded, non-empty user-entered
+text for the source changes, expected 2c8 changes and observed current state.
+These fields are review notes, not independently verified modelM8 results.
+
+The server creates a new run with `forkedFromRunId`, `inheritedRunIds` and the
+review notes. A G0 fork may use a changed plan, source baseline or target
+repository. Any later start phase requires an unchanged plan/source snapshot
+set and target repository, a source run that has reached that phase, and every
+preceding gate accepted by its required actor with evidence present. Blocked
+and correction-needed runs cannot be forked. The new record inherits only the
+required gate decisions, evidence references and phase-relevant setup; the
+referenced artifact revisions remain immutable and are accepted under the
+inherited run identity. No modelM8 tool calls are replayed.
+
 The model defines phases `g0`, `g1`, `handoff`, `g2`, `pilot`, `expansion`,
 `l0`, `q4_q5` and `acceptance`. Run statuses are `in_progress`,
 `waiting_for_user`, `needs_correction`, `blocked` and `complete`. Creation

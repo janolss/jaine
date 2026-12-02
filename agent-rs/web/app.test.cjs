@@ -42,6 +42,9 @@ function setup(fetch, fragment = "") {
         "ims-project-detail", "ims-project-title", "ims-project-summary", "ims-project-next", "ims-runs", "ims-run-status",
         "ims-workspace", "ims-source-file", "ims-import-source", "ims-abandon-source", "ims-source-status",
         "ims-load-sources", "ims-plan-source", "ims-source-choices", "ims-target-repository", "ims-create-run",
+        "ims-rerun-panel", "ims-rerun-source", "ims-rerun-phase", "ims-rerun-compare",
+        "ims-rerun-source-diff", "ims-rerun-expected", "ims-rerun-current", "ims-rerun-prompt",
+        "ims-rerun-confirm", "ims-create-rerun", "ims-rerun-status",
         "ims-abandon-run", "ims-workflow-status", "ims-g0-stage", "ims-g0-parameters", "ims-g0-extract",
         "ims-g0-methodology", "ims-g0-repositories", "ims-g0-notes", "ims-save-g0", "ims-submit-g0",
         "ims-g1-stage", "ims-g1-design", "ims-save-g1", "ims-approve-g1", "ims-reject-g1",
@@ -1650,6 +1653,148 @@ test("IMS project library reads paginated run history without an active chat", a
   assert.match(elements["ims-runs"].children[0].children[0].children[0].textContent, /Senaste körning/);
   assert.match(elements["ims-runs"].children[0].children[0].children[4].textContent, new RegExp(runs[100].id));
   assert.ok(calls.every(url => !url.includes("/session/") && !url.includes("/chat")));
+});
+
+test("IMS rerun selects a historical baseline, compares sources and creates a gated fork", async () => {
+  const projectId = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+  const planSourceId = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
+  const sourceRunId = "cccccccc-cccc-cccc-cccc-cccccccccccc";
+  const evidenceRevision = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+  const supplementalSourceId = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
+  const sourceText = "# Filled IMS plan\n";
+  const sourceHash = createHash("sha256").update(sourceText).digest("hex");
+  const supplementalText = "# Supplemental source\n";
+  const supplementalHash = createHash("sha256").update(supplementalText).digest("hex");
+  const sourceRun = {
+    version: 1, revision: 1, id: sourceRunId, projectId, createdAtMs: 1,
+    plan: { sourceId: planSourceId, sha256: sourceHash },
+    sourceBaseline: [{ sourceId: supplementalSourceId, sha256: supplementalHash }],
+    baselineSha256: "e".repeat(64), targetRepositoryId: repo, phase: "g1", status: "complete",
+    gateEvidence: [{ gate: "g0", artifactName: "G0-CONSULTANT.md", artifactRevision: evidenceRevision }],
+    decisions: [{
+      id: "ffffffff-ffff-4fff-8fff-ffffffffffff", gate: "g0", actor: "consultant",
+      outcome: "accepted", decidedAtMs: 1,
+    }],
+    generatedModels: [], inheritedRunIds: [],
+  };
+  const calls = [];
+  let rerunRecord = null;
+  const fetch = async (url, options = {}) => {
+    calls.push({url, options});
+    if (url === "/v1/project-pages?limit=10") {
+      return jsonResponse({
+        projects: [{ version: 1, id: projectId, definition: { name: "IMS test", description: "" } }],
+        nextCursor: null,
+      });
+    }
+    if (url === `/v1/projects/${projectId}/ims/runs?limit=100`) {
+      const run = rerunRecord || sourceRun;
+      return jsonResponse({ runs: [{
+        id: run.id, projectId, revision: run.revision, createdAtMs: run.createdAtMs,
+        planSourceId, sourceCount: run.sourceBaseline.length, baselineSha256: run.baselineSha256,
+        targetRepositoryId: run.targetRepositoryId, phase: run.phase, status: run.status,
+      }], nextCursor: null });
+    }
+    if (url === `/v1/projects/${projectId}/sources?limit=100`) {
+      return jsonResponse({ sources: [planSourceId, supplementalSourceId], next_cursor: null });
+    }
+    if ([planSourceId, supplementalSourceId].some(id => url === `/v1/projects/${projectId}/sources/${id}`)) {
+      const sourceId = url.split("/").at(-1);
+      const text = sourceId === planSourceId ? sourceText : supplementalText;
+      const sha256 = sourceId === planSourceId ? sourceHash : supplementalHash;
+      return jsonResponse({
+        version: 1, project_id: projectId, source_id: sourceId, sha256, text,
+      });
+    }
+    if (url === `/v1/projects/${projectId}/ims/runs/${sourceRunId}`) {
+      return jsonResponse(sourceRun);
+    }
+    if (url === `/v1/projects/${projectId}/ims/runs` && options.method === "POST") {
+      const payload = JSON.parse(options.body);
+      assert.equal(payload.planSourceId, planSourceId);
+      assert.deepEqual(payload.sourceIds, [supplementalSourceId]);
+      assert.equal(payload.targetRepositoryId, repo);
+      assert.equal(payload.sourceRunId, sourceRunId);
+      assert.equal(payload.startPhase, "g1");
+      assert.match(payload.rerunReview.sourceChanges, /Baslinje: exakt match/);
+      assert.equal(payload.rerunReview.expectedChanges, "Keep the approved model unchanged.");
+      assert.equal(payload.rerunReview.observedCurrentState, "Readback matches the approved model.");
+      rerunRecord = {
+        version: 1, revision: 1, id: payload.runId, projectId, createdAtMs: 2,
+        plan: sourceRun.plan, sourceBaseline: sourceRun.sourceBaseline,
+        baselineSha256: sourceRun.baselineSha256,
+        targetRepositoryId: repo, phase: "g1", status: "in_progress",
+        gateEvidence: sourceRun.gateEvidence, decisions: sourceRun.decisions,
+        generatedModels: [], forkedFromRunId: sourceRunId, inheritedRunIds: [sourceRunId],
+        rerunReview: payload.rerunReview,
+      };
+      return jsonResponse(rerunRecord);
+    }
+    if (rerunRecord && url === `/v1/projects/${projectId}/ims/runs/${rerunRecord.id}`) {
+      return jsonResponse(rerunRecord);
+    }
+    throw new Error(`unexpected request: ${url}`);
+  };
+  const { elements } = setup(fetch);
+  elements.repository.value = repo;
+  await elements["load-ims-projects"].emit("click");
+  await elements["ims-project-list"].children[0].children[2].emit("click");
+  const sourceCard = elements["ims-runs"].children[0].children[0];
+  await sourceCard.children[5].emit("click");
+  const supplementalChoice = elements["ims-source-choices"].children[1].children[0];
+  supplementalChoice.checked = true;
+  supplementalChoice.emit("change");
+  elements["ims-plan-source"].value = planSourceId;
+  await elements["ims-rerun-compare"].emit("click");
+  assert.match(elements["ims-rerun-source-diff"].textContent, /Baslinje: exakt match/,
+    elements["ims-rerun-status"].textContent);
+  assert.ok(elements["ims-rerun-phase"].children.some(option => option.value === "g1"));
+  elements["ims-rerun-confirm"].checked = true;
+  elements["ims-rerun-confirm"].emit("change");
+  elements["ims-plan-source"].value = supplementalSourceId;
+  elements["ims-plan-source"].emit("change");
+  assert.equal(elements["ims-rerun-confirm"].checked, false);
+  assert.equal(elements["ims-create-rerun"].disabled, true);
+  elements["ims-plan-source"].value = planSourceId;
+  elements["ims-plan-source"].emit("change");
+  await elements["ims-rerun-compare"].emit("click");
+  elements["ims-rerun-confirm"].checked = true;
+  elements["ims-rerun-confirm"].emit("change");
+  supplementalChoice.checked = false;
+  supplementalChoice.emit("change");
+  assert.equal(elements["ims-rerun-confirm"].checked, false);
+  await elements["ims-rerun-compare"].emit("click");
+  assert.match(elements["ims-rerun-source-diff"].textContent, /Startfas begränsad till G0/);
+  assert.equal(elements["ims-rerun-phase"].children.some(option => option.value === "g1"), false);
+  supplementalChoice.checked = true;
+  supplementalChoice.emit("change");
+  await elements["ims-rerun-compare"].emit("click");
+  elements["ims-rerun-confirm"].checked = true;
+  elements["ims-rerun-confirm"].emit("change");
+  elements["ims-target-repository"].value = "99999999-9999-4999-8999-999999999999";
+  elements["ims-target-repository"].emit("input");
+  assert.equal(elements["ims-rerun-confirm"].checked, false);
+  elements["ims-target-repository"].value = repo;
+  elements["ims-target-repository"].emit("input");
+  await elements["ims-rerun-compare"].emit("click");
+  elements["ims-rerun-phase"].value = "g1";
+  elements["ims-rerun-phase"].emit("change");
+  elements["ims-rerun-expected"].value = "Keep the approved model unchanged.";
+  elements["ims-rerun-expected"].emit("input");
+  elements["ims-rerun-current"].value = "Readback matches the approved model.";
+  elements["ims-rerun-current"].emit("input");
+  elements["ims-rerun-confirm"].checked = true;
+  elements["ims-rerun-confirm"].emit("change");
+  assert.equal(elements["ims-create-rerun"].disabled, false);
+  assert.equal(elements["ims-create-rerun"].disabled, false);
+  await elements["ims-create-rerun"].emit("click");
+  assert.ok(calls.some(call => call.url === `/v1/projects/${projectId}/ims/runs` && call.options.method === "POST"),
+    `${elements["ims-rerun-status"].textContent} ${elements["ims-workflow-status"].textContent}`);
+  assert.ok(rerunRecord, JSON.stringify(calls.map(call => [call.url, call.options.method])));
+  assert.equal(rerunRecord.forkedFromRunId, sourceRunId);
+  assert.equal(rerunRecord.phase, "g1");
+  assert.equal(elements["ims-rerun-status"].textContent, "");
+  assert.ok(calls.every(call => !call.url.includes("/modelm8/") && !call.url.includes("/chat")));
 });
 
 test("IMS workspace imports a plan and starts G0 without opening a chat", async () => {
