@@ -1,9 +1,9 @@
 # IMS workflow in `/simple`: UX journey and information architecture
 
-Status: UX-01 design deliverable, updated through UX-09. UX-01–09 are
-implemented in the current `feat/ims-workflow-ux` branch. UX-10 (end-to-end
-acceptance and release verification) remains outstanding. Evidence-entry forms
-record user-observed results; they do not capture modelM8 output automatically.
+Status: UX-01 is the design deliverable. Backend foundations for project
+storage, workflow gates and run forks remain implemented, but the user-facing
+IMS journey is not yet implemented in `/simple`; the former separate workflow
+view has been removed. `/simple` remains chat-focused.
 
 ## Goal
 
@@ -21,8 +21,8 @@ modelM8's MCP tools rather than implement a second modeling engine.
 
 ## UX principles carried over from `/simple`
 
-- Keep one clear primary action at a time. Do not expose the advanced view's
-  full set of independent controls as the main workflow.
+- Keep one clear primary action at a time. Do not expose a full set of
+  independent controls as the main workflow.
 - Keep chat available in the project context. A user can ask questions or
   clarify a decision without losing the current step.
 - Keep provider/model choice, repository identity, connection status and write
@@ -76,10 +76,9 @@ has four conceptual areas:
    primary screens.
 
 This is a conceptual layout, not a commitment to a specific route or component
-structure. Existing project/source/artifact functions in `/ui` should be
-progressively brought into this flow when they serve a step. `/ui` may remain
-an advanced/operator view; it should not be required to complete the guided
-workflow.
+structure. Existing project/source/artifact APIs should be integrated into the
+guided `/simple` flow only when they serve the current step. A separate
+operator-style web view is not part of this user journey.
 
 ### 3. Guided stages and human responsibilities
 
@@ -127,43 +126,24 @@ See the current persisted identity and baseline contract in the
 
 ## Current implementation boundary
 
-The simple workflow combines the IMS project library, immutable plan/source
-baselines, revisioned artifacts, persisted runs, the project-bound chat and the
-G0 → G1 → handoff → G2 → G3 → expansion → L0 → Q4/Q5 → acceptance journey.
-Each run can be revisited independently of chat history. G0/G1 and the later
-stages expose the evidence and human decisions needed at their gates; G2/G3
-prompts and expansion/L0/Q4/Q5 prompts are prepared in the verified project
-chat and must still be reviewed and sent by the user. Rejected pilot and
-delivery reviews preserve the run and require an explicit correction/resubmit
-path. Completing delivery blocks further model writes for that run.
+The backend has persisted IMS projects, immutable sources, revisioned
+artifacts, workflow runs, gate validation and safe run-fork APIs. The previous
+workflow interface was a separate collection of forms and prompts, not the
+guided `/simple` journey described here; that interface and its route have now
+been removed. `/simple` remains chat-focused. A project library, one-current-
+step presentation, contextual instructions and next-action flow still need to
+be designed and implemented there before UX-09 can be considered a user-facing
+milestone.
 
-Expansion areas can be saved incrementally, with completed or explicitly
-out-of-scope dispositions. L0, Q4, Q5 and delivery evidence is identity-bound
-to the project, run and target repository. The server validates required tool
-names, result text, source-map coverage, gate decisions and artifact revisions.
-These are attestations entered by a person, not results pulled automatically
-from modelM8. Q4/Q5 prompts request an audit without repair mutations; any
-findings must be reviewed before a separately approved correction.
-
-UX-09 adds a history selector and safe-fork flow. The UI verifies the selected
-plan and source snapshots against their SHA-256 hashes, displays added,
-removed, changed and unchanged inputs, and permits a later starting phase only
-when the source baseline, target repository and preceding accepted gates match.
-The server creates a new run linked to its source run; inherited evidence keeps
-its original artifact revisions. A changed baseline or target restricts the
-fork to G0. The flow never replays previous tool calls and explicitly disclaims
-rollback.
-
-The 2c8 comparison is deliberately not automatic: the UI can prepare a
-read-only instruction in the verified project-bound chat, which the user must
-review and send. Expected changes and observed current state are manually
-recorded in the new run; these entries are attestations, not captured or
-independently verified modelM8 results. UX-10 end-to-end acceptance and release
-verification remains outstanding. The agent still relies on user-managed
-repository/type preparation and Modeling Tool tasks documented above. Sources
-are plain UTF-8 text only; extraction from PDF, DOCX or other formats, user-
-facing deletion and automatic history pruning are not implemented. Source and
-artifact limits and retention details remain in [storage.md](storage.md).
+The backend's fork support can compare immutable plan/source hashes, retain
+source-run references and restrict a changed-baseline fork to G0. Any future
+UI must preserve these controls, make the user-facing 2c8 comparison explicit,
+and distinguish manual attestations from captured modelM8 results. The agent
+still relies on user-managed repository/type preparation and Modeling Tool
+tasks documented above. Sources are plain UTF-8 text only; extraction from PDF,
+DOCX or other formats, user-facing deletion and automatic history pruning are
+not implemented. Source and artifact limits and retention details remain in
+[storage.md](storage.md).
 
 ## Open decisions for later milestones
 

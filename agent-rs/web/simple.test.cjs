@@ -28,7 +28,7 @@ function harness(modelReplies, extraReplies = {}) {
   const ids = ["provider", "login", "login-status", "base-url", "api-key", "writes", "connect",
     "connect-status", "repository", "model", "start", "session-status", "message",
     "send", "chat-form", "chat-status", "conversation", "models-status", "retry-models",
-    "model-details", "model-details-container", "open-workspace", "stop",
+    "model-details", "model-details-container", "stop",
     "session-approval", "revoke-approval", "reasoning", "reasoning-container", "provider-choices",
     "chat-progress", "chat-draft", "save-chats", "saved-status", "saved-chats", "delete-chats", "setup", "setup-notes",
     "session-summary", "connect-hint", "settings", "settings-open", "settings-close",
@@ -402,28 +402,6 @@ test("a provider without login uses the same model and session APIs", async () =
   assert.equal(JSON.parse(calls.find(call => call.url === "/v1/chat").options.body).expectedProvider, "future-provider");
 });
 
-test("workspace handoff keeps the active provider and session in the local fragment", async () => {
-  const { elements, context, ready } = harness([], {
-    "/v1/providers": [{ providers: [{id: "ollama", enabled: true, requiresLogin: false}] }],
-    "/v1/providers/ollama/models": [{ models: [{ id: "local", name: "Local", metadata: {} }] }],
-    "/v1/sessions": [{ sessionId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", provider: "ollama", model: "local" }],
-  });
-  await ready;
-  elements.repository.value = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
-  elements.repository.emit("change");
-  await elements.start.emit("click");
-  assert.equal(elements["open-workspace"].disabled, false);
-  elements["open-workspace"].emit("click");
-  assert.ok(context.location.href.startsWith("/ui/#"));
-  const handoff = JSON.parse(decodeURIComponent(context.location.href.split("#")[1]));
-  assert.deepEqual(handoff, {
-    token: "agent-token", sessionId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
-    repositoryId: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", provider: "ollama",
-  });
-  elements.repository.emit("change");
-  assert.equal(elements["open-workspace"].disabled, true);
-});
-
 const connected = { modelm8ProcessConnected: true, modelm8Process: { state: "running" } };
 const repositories = { repositories: [{ id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", name: "Testrepo" }] };
 
@@ -528,7 +506,7 @@ test("reuses a login already started by another client", async () => {
 test("changing repository discards an in-flight reply", async () => {
   let release;
   const delayed = new Promise(resolve => { release = resolve; });
-  const { elements, context, ready } = harness([], {
+  const { elements, ready } = harness([], {
     "/v1/providers": [{ providers: [{id: "local", enabled: true, requiresLogin: false}] }],
     "/v1/providers/local/models": [{ models: [{ id: "m", name: "M", metadata: {} }] }],
     "/v1/sessions": [{ sessionId: "session", provider: "local", model: "m" }],
@@ -540,9 +518,7 @@ test("changing repository discards an in-flight reply", async () => {
   await elements.start.emit("click");
   elements.message.value = "Hej";
   const pending = elements["chat-form"].emit("submit");
-  assert.equal(elements["open-workspace"].disabled, true);
-  elements["open-workspace"].emit("click");
-  assert.equal(context.location.href, undefined);
+  assert.equal(elements.send.disabled, true);
   elements.repository.value = "second";
   elements.repository.emit("change");
   release({ reply: "Gammalt svar", error: null });
@@ -931,17 +907,12 @@ async function sessionApprovedChat(extraReplies = {}) {
   return { ...run, revocations };
 }
 
-test("closing the page ends the approval, moving to the project view keeps it", async () => {
+test("closing the page ends the session approval", async () => {
   const closed = await sessionApprovedChat();
   closed.windowHandlers.pagehide();
   assert.equal(closed.revocations().length, 1);
   assert.equal(closed.revocations()[0].options.keepalive, true);
   assert.equal(closed.elements["session-approval"].hidden, true);
-
-  const moved = await sessionApprovedChat();
-  moved.elements["open-workspace"].emit("click");
-  moved.windowHandlers.pagehide();
-  assert.equal(moved.revocations().length, 0);
 });
 
 test("a rejected request warns about nothing and the banner follows the agent", async () => {

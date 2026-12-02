@@ -55,8 +55,8 @@ them.
 | `GET /v1/projects/{id}/artifacts/{name}/revisions` | List revisions, newest first. |
 | `GET /v1/projects/{id}/artifacts/{name}/revisions/{revision}` | Read one revision. |
 
-Web UI assets: `/ui/` (advanced view, always) and `/simple/` (simple view, only
-in `jaine-agent web`, together with the [web mode endpoints](#web-mode-endpoints)).
+The browser UI assets are served at `/simple/` only in `jaine-agent web`,
+together with the [web mode endpoints](#web-mode-endpoints).
 
 ## Status and capabilities
 

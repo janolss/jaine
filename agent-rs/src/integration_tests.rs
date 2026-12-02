@@ -2785,21 +2785,8 @@ async fn rejected_provider_chat_creates_no_session_record() {
 }
 
 #[tokio::test]
-async fn web_assets_require_numeric_loopback_and_a_nondefault_token() {
+async fn removed_advanced_web_routes_are_not_available() {
     let client = reqwest::Client::new();
-    let mut config = test_config("http://127.0.0.1:1", 5000, false, 1);
-    config.agent_token = "dev-change-me".into();
-    let disabled = serve(crate::router(config)).await;
-    assert_eq!(
-        client
-            .get(format!("{}/ui/", disabled.url))
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::SERVICE_UNAVAILABLE
-    );
-
     let agent = serve(crate::router(test_config(
         "http://127.0.0.1:1",
         5000,
@@ -2807,38 +2794,17 @@ async fn web_assets_require_numeric_loopback_and_a_nondefault_token() {
         1,
     )))
     .await;
-    for (path, content_type) in [
-        ("/ui/", "text/html"),
-        ("/ui/app.js", "text/javascript"),
-        ("/ui/style.css", "text/css"),
-    ] {
-        let url = format!("{}{path}", agent.url);
-        let response = client.get(&url).send().await.unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        assert!(
-            response.headers()[header::CONTENT_TYPE]
-                .to_str()
-                .unwrap()
-                .starts_with(content_type)
-        );
-        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    for path in ["/ui", "/ui/", "/ui/app.js", "/ui/style.css"] {
         assert_eq!(
-            response.headers()[header::X_CONTENT_TYPE_OPTIONS],
-            "nosniff"
-        );
-        assert!(
-            response.headers()[header::CONTENT_SECURITY_POLICY]
-                .to_str()
+            client
+                .get(format!("{}{path}", agent.url))
+                .send()
+                .await
                 .unwrap()
-                .contains("frame-ancestors 'none'")
+                .status(),
+            StatusCode::NOT_FOUND,
+            "{path} must not be routed"
         );
-        let response = client
-            .get(&url)
-            .header(header::HOST, "attacker.example:8787")
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::FORBIDDEN);
     }
 }
 

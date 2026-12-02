@@ -23,7 +23,6 @@ mod setup;
 mod simple_web;
 mod tools;
 mod warmup;
-mod web;
 
 #[cfg(test)]
 mod integration_tests;
@@ -1798,9 +1797,6 @@ fn router_with_project_data(
         warmups: Default::default(),
     });
     Router::new()
-        .route("/ui/", get(web::index))
-        .route("/ui/app.js", get(web::script))
-        .route("/ui/style.css", get(web::style))
         .route("/health", get(health))
         .route("/v1/capabilities", get(capabilities_handler))
         .route("/v1/modelm8/stop", post(stop_modelm8))

@@ -24,7 +24,6 @@ let sessionModel = null;
 let summaryPrefix = "";
 // Whether changes in this chat are approved in advance.
 let sessionApproval = false;
-let handingOver = false;
 let chatListGeneration = 0;
 // Only one saved chat is opened at a time, or the later one would take over its file.
 let openingChat = false;
@@ -102,7 +101,6 @@ function resetSession() {
   session = null;
   sessionProvider = null;
   repository = null;
-  $("open-workspace").disabled = true;
   showSetup(null);
   $("conversation").replaceChildren();
   $("session-status").textContent = "";
@@ -832,7 +830,6 @@ function enterSession(sessionId, repositoryId, provider, model, status) {
   showSummary(model);
   $("message").disabled = false;
   $("send").disabled = false;
-  $("open-workspace").disabled = false;
   $("message").focus();
 }
 
@@ -921,14 +918,6 @@ async function startChat() {
 
 $("start").addEventListener("click", startChat);
 
-$("open-workspace").addEventListener("click", () => {
-  if (!session || !repository || !sessionProvider || chatPending) return;
-  const handoff = { token, sessionId: session, repositoryId: repository, provider: sessionProvider };
-  // The session moves on with its approval.
-  handingOver = true;
-  location.href = `/ui/#${encodeURIComponent(JSON.stringify(handoff))}`;
-});
-
 $("chat-form").addEventListener("submit", async event => {
   event.preventDefault();
   const message = $("message").value.trim();
@@ -943,7 +932,6 @@ $("chat-form").addEventListener("submit", async event => {
   $("message").value = "";
   showMessage("Du", message);
   $("send").disabled = true;
-  $("open-workspace").disabled = true;
   chatPending = true;
   $("model").disabled = true;
   $("stop").hidden = false;
@@ -1027,7 +1015,6 @@ $("chat-form").addEventListener("submit", async event => {
       $("model").disabled = false;
       $("stop").hidden = true;
       $("send").disabled = false;
-      $("open-workspace").disabled = false;
     }
     // A saved chat has a new title or length.
     if ($("save-chats").checked) refreshChats();
@@ -1073,11 +1060,10 @@ $("stop").addEventListener("click", async () => {
 globalThis.window?.addEventListener("pagehide", () => {
   if (chatPending && session) stopTurn(session).catch(() => {});
   openDecision?.(false);
-  if (sessionApproval && session && !handingOver) {
+  if (sessionApproval && session) {
     revokeApproval(session).catch(() => {});
     showSessionApproval(false);
   }
-  handingOver = false;
 });
 
 function openSettings() {
