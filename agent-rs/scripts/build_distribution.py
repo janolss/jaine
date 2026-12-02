@@ -2,27 +2,34 @@
 """Build a native agent distribution with the pinned modelM8 release."""
 
 import argparse
+import gzip
 import hashlib
 import io
 from pathlib import Path
 import platform
 import re
 import shutil
+import stat
 import subprocess
+import tarfile
 import tempfile
 import zipfile
 
 import fetch_modelm8
 import fetch_copilot
+import platforms
 
 AGENT_DIR = Path(__file__).resolve().parent.parent
-TARGET = "aarch64-apple-darwin"
-HOSTS = {
-    ("Darwin", "arm64"): ("macos-arm64", TARGET),
-    ("Linux", "x86_64"): ("linux-x64", "x86_64-unknown-linux-gnu"),
-}
+TARGET = platforms.TARGETS["macos-arm64"]["rust"]
+BUILD_TARGETS = ("macos-arm64", "windows-x64", "linux-x64")
+HOSTS = {platforms.TARGETS[name]["host"]: name for name in BUILD_TARGETS}
 PLUGIN_DIR = AGENT_DIR.parent / "plugin"
-START_FILE = "Starta JAIne.command"
+START_FILE = "Starta JAIne.command"  # macOS name; kept for verify_distribution.py
+START_FILES = {name: platforms.TARGETS[name]["start_file"] for name in BUILD_TARGETS}
+START_SOURCE_DIRS = {"macos-arm64": "macos", "windows-x64": "windows"}
+MAX_PACKAGE_PATH = 200
+ARCHIVE_MTIME = 946684800  # 2000-01-01T00:00:00Z
+ZIP_DATE_TIME = (2000, 1, 1, 0, 0, 0)
 PLUGIN_CLASSES = ("AgentClient", "ChangeFollower", "JaineChatPanel", "JaineConfig", "JaineIcon",
                   "JaineSidebar")
 STOCK_CONFIG = b"jaine.agent.baseUrl=http://127.0.0.1:8787\njaine.agent.token=dev-change-me\n"
@@ -130,16 +137,114 @@ def read_plugin_jar(path):
     return data
 
 
-def build(destination, plugin_jar=None):
+def start_file_for(target):
+    """The start file name shipped for a target name, or None (Linux has none)."""
+    return START_FILES[target]
+
+
+def check_path_lengths(root, limit=MAX_PACKAGE_PATH):
+    root = Path(root)
+    for path in root.rglob("*"):
+        relative = path.relative_to(root).as_posix()
+        if len(relative) > limit:
+            raise ValueError("Path in the package is longer than {} characters: {}".format(
+                limit, relative))
+
+
+def _entries(root):
+    return sorted(root.rglob("*"), key=lambda path: path.relative_to(root).as_posix())
+
+
+def _arcname(root, path):
+    if path == root:
+        return root.name
+    return root.name + "/" + path.relative_to(root).as_posix()
+
+
+def _executable(path):
+    return bool(path.stat().st_mode & stat.S_IXUSR)
+
+
+def _write_tar_gz(root, archive):
+    with archive.open("wb") as raw:
+        # The gzip header mtime is fixed so that the bytes do not depend on the clock.
+        with gzip.GzipFile(filename="", mode="wb", fileobj=raw, compresslevel=9,
+                           mtime=ARCHIVE_MTIME) as gz:
+            with tarfile.open(fileobj=gz, mode="w", format=tarfile.PAX_FORMAT) as tar:
+                for path in [root] + _entries(root):
+                    info = tarfile.TarInfo(_arcname(root, path))
+                    info.mtime = ARCHIVE_MTIME
+                    info.uid = info.gid = 0
+                    info.uname = info.gname = ""
+                    if path.is_dir():
+                        info.type = tarfile.DIRTYPE
+                        info.mode = 0o755
+                        tar.addfile(info)
+                    else:
+                        info.size = path.stat().st_size
+                        info.mode = 0o755 if _executable(path) else 0o644
+                        with path.open("rb") as file:
+                            tar.addfile(info, file)
+
+
+def _write_zip(root, archive):
+    with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+        for path in [root] + _entries(root):
+            name = _arcname(root, path)
+            if path.is_dir():
+                info = zipfile.ZipInfo(name + "/", ZIP_DATE_TIME)
+                info.create_system = 3
+                info.external_attr = ((stat.S_IFDIR | 0o755) << 16) | 0x10
+                zf.writestr(info, b"")
+            else:
+                info = zipfile.ZipInfo(name, ZIP_DATE_TIME)
+                info.create_system = 3
+                info.external_attr = (stat.S_IFREG | (0o755 if _executable(path) else 0o644)) << 16
+                zf.writestr(info, path.read_bytes(), zipfile.ZIP_DEFLATED, 9)
+
+
+def make_archive(distribution, archive, kind=None):
+    """Write a deterministic archive of `distribution` (top-level entry: its own name)."""
+    distribution, archive = Path(distribution).absolute(), Path(archive).absolute()
+    if kind is None:
+        kind = "zip" if archive.name.endswith(".zip") else "tar.gz"
+    if archive.exists() or archive.is_symlink():
+        raise FileExistsError("Archive already exists: {}".format(archive))
+    if not archive.parent.is_dir():
+        raise ValueError("Archive parent does not exist: {}".format(archive.parent))
+    try:
+        (_write_zip if kind == "zip" else _write_tar_gz)(distribution, archive)
+    except BaseException:
+        archive.unlink(missing_ok=True)
+        raise
+    digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+    checksum = archive.with_name(archive.name + ".sha256")
+    checksum.write_text("{}  {}\n".format(digest, archive.name), encoding="ascii", newline="\n")
+    return archive
+
+
+def host_target():
+    name = HOSTS.get((platform.system(), platform.machine()))
+    if name is None:
+        raise ValueError(
+            "Building this distribution requires macOS ARM64, Windows x64 or Linux x86_64")
+    return name
+
+
+def build(destination, plugin_jar=None, archive=None):
     destination = Path(destination).absolute()
     if destination.exists() or destination.is_symlink():
         raise FileExistsError("Destination already exists: {}".format(destination))
     if not destination.parent.is_dir():
         raise ValueError("Destination parent does not exist: {}".format(destination.parent))
-    host = HOSTS.get((platform.system(), platform.machine()))
-    if host is None:
-        raise ValueError("Building this distribution requires macOS ARM64 or Linux x86_64")
-    model_target, rust_target = host
+    if archive is not None:
+        archive = Path(archive).absolute()
+        if archive.exists() or archive.is_symlink():
+            raise FileExistsError("Archive already exists: {}".format(archive))
+    model_target = host_target()
+    info = platforms.TARGETS[model_target]
+    rust_target, exe = info["rust"], info["exe"]
+    start_name = info["start_file"]
 
     plugin_data = read_plugin_jar(plugin_jar) if plugin_jar is not None else None
     lock = fetch_modelm8.load_lock(fetch_modelm8.LOCK_PATH, model_target)
@@ -147,8 +252,8 @@ def build(destination, plugin_jar=None):
         distribution = Path(temp) / "jaine"
         distribution.mkdir()
         fetch_modelm8.fetch(lock, distribution / "modelm8")
-        if model_target == "macos-arm64":
-            fetch_copilot.fetch(distribution / "copilot")
+        if info["tier"] == 1:
+            fetch_copilot.fetch(distribution / "copilot", model_target)
         target_dir = AGENT_DIR / "target"
         subprocess.run(
             ["cargo", "build", "--locked", "--release", "--target", rust_target,
@@ -158,15 +263,18 @@ def build(destination, plugin_jar=None):
         )
         bin_dir = distribution / "bin"
         bin_dir.mkdir()
-        shutil.copy2(target_dir / rust_target / "release" / "jaine-agent", bin_dir / "jaine-agent")
+        shutil.copy2(target_dir / rust_target / "release" / ("jaine-agent" + exe),
+                     bin_dir / ("jaine-agent" + exe))
         shutil.copy2(AGENT_DIR / ".env.example", bin_dir / ".env.example")
         shutil.copy2(fetch_modelm8.LOCK_PATH, distribution / "modelm8.lock.json")
         shutil.copy2(AGENT_DIR / "DISTRIBUTION.md", distribution / "README.md")
-        # Web mode needs the bundled Copilot CLI, so only macOS gets a start file.
-        if model_target == "macos-arm64":
-            start_file = distribution / START_FILE
-            shutil.copy2(AGENT_DIR / "packaging" / "macos" / START_FILE, start_file)
-            start_file.chmod(0o755)
+        # Web mode needs the bundled Copilot CLI, so only tier 1 targets get a start file.
+        if start_name is not None:
+            start_file = distribution / start_name
+            shutil.copy2(AGENT_DIR / "packaging" / START_SOURCE_DIRS[model_target] / start_name,
+                         start_file)
+            if platform.system() != "Windows":
+                start_file.chmod(0o755)
         if plugin_data is not None:
             plugin_dir = distribution / "plugin"
             plugin_dir.mkdir()
@@ -174,7 +282,15 @@ def build(destination, plugin_jar=None):
             (plugin_dir / "jaine.jar.sha256").write_text(
                 "{}  jaine.jar\n".format(hashlib.sha256(plugin_data).hexdigest()), encoding="ascii"
             )
+        if model_target == "windows-x64":
+            check_path_lengths(distribution)
         distribution.rename(destination)
+    if archive is not None:
+        try:
+            make_archive(destination, archive, info["archive"])
+        except BaseException:
+            shutil.rmtree(destination, ignore_errors=True)
+            raise
     return destination
 
 
@@ -182,9 +298,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("destination", type=Path, help="New directory for the distribution")
     parser.add_argument("--plugin-jar", type=Path, help="Trusted JAIne JAR built with plugin/scripts/build.sh")
+    parser.add_argument("--archive", type=Path,
+                        help="Also write a deterministic .tar.gz (.zip on Windows) and <archive>.sha256")
     args = parser.parse_args()
     try:
-        result = build(args.destination, args.plugin_jar)
+        result = build(args.destination, args.plugin_jar, args.archive)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         parser.exit(1, "Distribution build failed: {}\n".format(error))
     print(result)
