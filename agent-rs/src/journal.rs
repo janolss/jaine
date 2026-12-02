@@ -203,7 +203,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[cfg_attr(windows, ignore = "W-A: needs the Windows private_fs implementation")]
     async fn entries_are_appended_to_a_private_file() {
         let root = Directory::new();
         let data = root.0.join("Data");
@@ -234,7 +233,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[cfg_attr(windows, ignore = "W-A: needs the Windows private_fs implementation")]
     async fn an_interrupted_write_does_not_swallow_the_next_entry() {
         let root = Directory::new();
         let data = root.0.join("Data");
@@ -252,7 +250,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[cfg_attr(windows, ignore = "W-A: needs the Windows private_fs implementation")]
     async fn an_unsafe_or_missing_location_is_refused() {
         assert!(
             Journal::in_directory(None)

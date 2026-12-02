@@ -5,7 +5,6 @@ use std::path::PathBuf;
 use std::sync::{Arc, mpsc};
 
 #[test]
-#[cfg_attr(windows, ignore = "W-A: needs the Windows private_fs implementation")]
 fn lock_remains_held_until_last_disk_user_finishes() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("target")

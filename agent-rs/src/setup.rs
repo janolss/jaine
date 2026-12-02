@@ -401,7 +401,6 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    #[ignore = "W-A: needs the Windows private_fs; unrun until track A lands"]
     fn private_creation_and_no_overwrite_windows() {
         use crate::platform::private_fs::{existing_private_dir, is_private_file};
         let root = Path::new(env!("CARGO_MANIFEST_DIR"))

@@ -1109,7 +1109,6 @@ mod disk {
         }
 
         #[test]
-        #[cfg_attr(windows, ignore = "W-A: needs the Windows private_fs implementation")]
         fn source_recovers_at_publication_stages() {
             for stage in [
                 "after_create",
@@ -1165,7 +1164,6 @@ mod disk {
         }
 
         #[test]
-        #[cfg_attr(windows, ignore = "W-A: needs the Windows private_fs implementation")]
         fn source_sync_failures_are_recoverable_without_overwrite() {
             for stage in ["file", "directory"] {
                 let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -1209,7 +1207,6 @@ mod disk {
         }
 
         #[test]
-        #[cfg_attr(windows, ignore = "W-A: needs the Windows private_fs implementation")]
         fn source_parent_sync_failures_prevent_publication_even_on_retry() {
             for stage in ["data-parent", "data", "source-root"] {
                 let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -1259,7 +1256,6 @@ mod disk {
         }
 
         #[test]
-        #[cfg_attr(windows, ignore = "W-A: needs the Windows private_fs implementation")]
         fn source_concurrency_across_processes() {
             let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
                 .join("target")
@@ -1343,7 +1339,6 @@ mod disk {
         }
 
         #[test]
-        #[cfg_attr(windows, ignore = "W-A: needs the Windows private_fs implementation")]
         fn interrupted_history_migration_and_append_are_atomic() {
             for legacy in [true, false] {
                 for stage in [
@@ -1417,7 +1412,6 @@ mod disk {
         }
 
         #[test]
-        #[cfg_attr(windows, ignore = "W-A: needs the Windows private_fs implementation")]
         fn sync_failure_reports_unknown_outcome() {
             for stage in ["record", "head"] {
                 let (root, data, id, initial) = fixture();
@@ -1448,7 +1442,6 @@ mod disk {
         }
 
         #[test]
-        #[cfg_attr(windows, ignore = "W-A: needs the Windows private_fs implementation")]
         fn version_one_migration_preserves_data_and_rejects_corruption() {
             let (root, data, id, initial) = fixture();
             let path = artifact_file(&data.join("workspace").join(id.to_string()), "state");
@@ -1528,7 +1521,6 @@ mod disk {
         }
 
         #[test]
-        #[cfg_attr(windows, ignore = "W-A: needs the Windows private_fs implementation")]
         fn interrupted_version_one_migration_preserves_original_revision() {
             let (root, data, id, initial) = fixture();
             let path = artifact_file(&data.join("workspace").join(id.to_string()), "state");
@@ -1575,7 +1567,6 @@ mod disk {
         }
 
         #[test]
-        #[cfg_attr(windows, ignore = "W-A: needs the Windows private_fs implementation")]
         fn unreachable_records_never_become_history_and_unsafe_files_are_not_followed() {
             let (root, data, id, first) = fixture();
             let hdir = history_dir(&data, id, "state", false).unwrap();
@@ -1646,7 +1637,6 @@ mod disk {
             fs::remove_dir_all(root).unwrap();
         }
         #[test]
-        #[cfg_attr(windows, ignore = "W-A: needs the Windows private_fs implementation")]
         fn interrupted_initial_publication_is_recoverable() {
             for stage in [
                 "after_record_create",
@@ -1709,7 +1699,6 @@ mod disk {
         }
 
         #[test]
-        #[cfg_attr(windows, ignore = "W-A: needs the Windows private_fs implementation")]
         fn survives_process_restart() {
             let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
                 .join("target")
@@ -1740,7 +1729,6 @@ mod disk {
         }
 
         #[test]
-        #[cfg_attr(windows, ignore = "W-A: needs the Windows private_fs implementation")]
         fn interrupted_create_recovers_both_link_states_after_process_exit() {
             let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
                 .join("target")
@@ -1820,7 +1808,6 @@ mod disk {
         }
 
         #[test]
-        #[cfg_attr(windows, ignore = "W-A: needs the Windows private_fs implementation")]
         fn keyed_create_recovers_after_each_publication_stage() {
             for stage in ["before_link", "after_link", "after_unlink", "after_sync"] {
                 let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -1871,7 +1858,6 @@ mod disk {
         }
 
         #[test]
-        #[cfg_attr(windows, ignore = "W-A: needs the Windows private_fs implementation")]
         fn keyed_create_serializes_across_processes() {
             let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
                 .join("target")
@@ -1912,7 +1898,6 @@ mod disk {
         }
 
         #[test]
-        #[cfg_attr(windows, ignore = "W-A: needs the Windows private_fs implementation")]
         fn unsafe_stale_entries_are_never_removed_or_followed() {
             let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
                 .join("target")

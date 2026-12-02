@@ -466,7 +466,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(windows, ignore = "W-A: needs the Windows private_fs")]
     fn web_copilot_state_is_private_and_reused() {
         use crate::platform::private_fs::existing_private_dir;
 
