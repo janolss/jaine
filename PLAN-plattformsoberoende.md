@@ -19,6 +19,43 @@ jobbet helt är det en separat enradsbeslut som inte påverkar planen.
 
 ---
 
+## Genomförandestatus
+
+**Fas 0 – genomförd (commit "Add the platform layer…").** Verifierat här: `cargo fmt --check`,
+`cargo clippy --all-targets -- -D warnings` på värden (Linux/Unix) **och** på `x86_64-pc-windows-gnu`
+(korskompilering, inkl. tester och exempel), 342 av 343 enhetstester, 21 integrationstester, 37
+Python- och 187 JS-tester gröna. Det enda röda testet,
+`saved_chats::tests::a_removed_chat_stays_removed_and_a_failed_removal_keeps_saving`, förutsätter att
+processen inte är root (skrivskydd på katalog ignoreras för root) och faller därför i den här
+containern; det är oberoende av fas 0. **Inte verifierat:** att något körs på Windows – ingen
+Windows-maskin finns här, så `agent-windows-ci.yml` har aldrig körts och Windows-testerna har inte
+bedömts. Fas 0 räknas därför som klar först när det jobbet har körts (pull request eller push till
+`main`).
+
+Avvikelser från texten i avsnitt 5:
+- **5.4 (testfiler):** bara `session_disk.rs`-testerna flyttades (`session_disk_tests.rs`), eftersom
+  den filen skrevs om. Övriga `mod tests` ligger kvar: i varje fil har samma spår äganderätt över
+  produktionskod och tester, så uppdelningen skulle bara ha skapat mer flytt utan att förhindra
+  konflikter. (`sessions.rs` persistence_tests ägs av B1, produktionskoden i filen av ingen.)
+- **`W-`-markeringar (5.6 punkt 17)** sattes inte, eftersom vilka tester som faller på Windows inte
+  går att avgöra utan körning. `cargo test`-steget i Windows-jobbet har `continue-on-error`; spåren
+  markerar tester när jobbet visar vilka. Dödkod som bara uppstår på Windows (de ännu inte
+  portabla lagringsmodulerna) är dämpad med `#![cfg_attr(not(unix), allow(dead_code))]`, märkt
+  `W-B1/B3`.
+- **`EnvProfile`** blev `Modelm8`, `Diagnostics`, `CopilotRuntime { dir, interactive }` och
+  `CopilotLogin { home, state }`, eftersom de fyra start-lägena som finns i koden i dag behöver
+  precis de värdena (testade i `platform/process/unix.rs`).
+- **`--stop-on-stdin-close`** är redan implementerad i `platform/shell/mod.rs` (en läsartråd tills
+  EOF) i stället för att vänta på spår E; E6 återstår för test på båda OS.
+- **`process::apply_base_env` för Windows** är en första version (miljön enligt 3.1), inte bara en
+  stubb; C3 granskar den.
+- `ProcessTree` har ingen `Drop`; `RuntimeGroup` i `copilot.rs` behåller sin egen, så beteendet är
+  oförändrat.
+- Windows-implementationerna av `private_fs` och `trust` är stubbar som vägrar (säkert fel), enligt
+  planen. `is_alive`, `open_browser`, `shutdown_signal` och `home_dir` är riktiga.
+
+---
+
 ## 1. Läget idag – vad som faktiskt går sönder
 
 ### 1.1 Verifierade fel och fakta

@@ -164,23 +164,16 @@ pub(crate) fn remove_agent_file(dir: &Path, token: &str) {
 pub(crate) fn running_agent(dir: &Path) -> Option<String> {
     let bytes = read_private(&dir.join(AGENT_FILE), MAX_BYTES)?;
     let value = serde_json::from_slice::<serde_json::Value>(&bytes).ok()?;
-    let pid = i32::try_from(value["pid"].as_i64()?).ok()?;
+    let pid = u32::try_from(value["pid"].as_u64()?).ok()?;
     let base_url = value["baseUrl"].as_str()?;
     let address = base_url
         .strip_prefix("http://")?
         .parse::<std::net::SocketAddr>()
         .ok()?;
-    if pid == i32::try_from(std::process::id()).ok()? || !address.ip().is_loopback() {
+    if pid == std::process::id() || !address.ip().is_loopback() {
         return None;
     }
-    #[cfg(unix)]
-    let alive = {
-        // SAFETY: signal 0 only checks that the process exists.
-        let found = unsafe { libc::kill(pid, 0) } == 0;
-        found || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
-    };
-    #[cfg(not(unix))]
-    let alive = true;
+    let alive = crate::platform::process::is_alive(pid);
     (alive
         && std::net::TcpStream::connect_timeout(&address, std::time::Duration::from_millis(500))
             .is_ok())

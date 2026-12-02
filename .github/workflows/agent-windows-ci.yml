@@ -1,0 +1,64 @@
+name: Rust agent Windows checks
+
+on:
+  workflow_call:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  windows-x64:
+    runs-on: windows-2025
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: agent-rs
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install Rust
+        run: rustup toolchain install 1.98.1 --profile minimal --component clippy,rustfmt
+
+      # aws-lc-sys (through reqwest and rustls) assembles with NASM. If the job also passes
+      # without this step, remove it.
+      - name: Install NASM
+        shell: pwsh
+        run: |
+          choco install nasm -y --no-progress
+          "C:\Program Files\NASM" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+
+      - name: Install Node.js for web tests
+        uses: actions/setup-node@v4
+        with:
+          node-version: "26"
+
+      - name: Test web client
+        run: node --test web/app.test.cjs web/simple.test.cjs
+
+      - name: Test platform table
+        run: python -m unittest discover -s scripts -p "test_platforms.py"
+
+      - name: Check formatting
+        run: cargo +1.98.1 fmt --check
+
+      - name: Build agent
+        run: cargo +1.98.1 build --locked
+
+      - name: Lint agent
+        run: cargo +1.98.1 clippy --locked --all-targets -- -D warnings
+
+      # Tests that cannot pass on Windows yet are marked `#[cfg_attr(windows, ignore = "W-..")]`
+      # by the track that owns them. Until the platform tracks are merged this step may fail;
+      # the platform CI track (L) removes `continue-on-error`.
+      - name: Test agent
+        continue-on-error: true
+        run: cargo +1.98.1 test --locked --no-fail-fast
+
+      - name: List tests that are still ignored for Windows
+        shell: bash
+        run: grep -rn 'ignore = "W-' src tests || true

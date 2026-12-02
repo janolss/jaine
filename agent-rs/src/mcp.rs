@@ -391,6 +391,7 @@ impl StdioManager {
     }
 
     #[cfg(test)]
+    #[cfg_attr(not(unix), allow(dead_code))] // W-C1: used by the unix-only tests
     pub(crate) fn connect_web_backend_for_test(&self, backend: &str) {
         self.state
             .write()
@@ -523,6 +524,7 @@ impl StdioManager {
     }
 
     #[cfg(test)]
+    #[cfg_attr(not(unix), allow(dead_code))] // W-C1: used by the unix-only tests
     fn connected(&self) -> bool {
         self.status().connected()
     }
@@ -1273,7 +1275,6 @@ done
         std::fs::remove_dir_all(command.parent().unwrap()).unwrap();
     }
 
-    #[cfg(unix)]
     async fn wait_for_state(manager: &StdioManager, expected: &str, limit: Duration) {
         tokio::time::timeout(limit, async {
             while manager.status().state != expected {

@@ -1,3 +1,7 @@
+// W-B1/B3: on Windows the storage is still a stub, so its types are unused. Track B makes the
+// storage portable and removes this line.
+#![cfg_attr(not(unix), allow(dead_code))]
+
 use axum::{
     body::Bytes,
     extract::{Path as ApiPath, Query, State, rejection::QueryRejection},
@@ -95,6 +99,12 @@ pub(crate) fn lookup(data: &std::path::Path, id: Uuid) -> ProjectLookup {
         Err(GetError::Corrupt) => ProjectLookup::Corrupt,
         Err(GetError::Storage) => ProjectLookup::Unavailable,
     }
+}
+
+/// Whether this platform can make project creation idempotent (it needs the private
+/// project storage, which only Unix has so far).
+pub(crate) fn idempotency_supported() -> bool {
+    cfg!(unix)
 }
 
 const MAX_ARTIFACT_TEXT: usize = 4096;

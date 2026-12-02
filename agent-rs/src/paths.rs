@@ -69,7 +69,7 @@ pub fn distribution_root(executable: &Path) -> Option<PathBuf> {
 }
 
 pub fn modelm8_launcher(root: &Path) -> PathBuf {
-    root.join("modelm8/bin/modelm8")
+    crate::platform::layout::modelm8_launcher(root)
 }
 
 #[cfg(test)]

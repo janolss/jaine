@@ -782,7 +782,7 @@ fn cli_rejects_doctor_arguments_without_starting_the_server() {
     assert_eq!(output.status.code(), Some(2));
     assert!(
         text(&output)
-            .contains("Usage: jaine-agent [web [--no-browser]|setup|doctor [--ollama|--modelm8]]")
+            .contains("Usage: jaine-agent [web [--no-browser] [--stop-on-stdin-close]|setup|doctor [--ollama|--modelm8]]")
     );
 }
 
