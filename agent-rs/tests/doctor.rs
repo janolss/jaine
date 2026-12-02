@@ -5,6 +5,53 @@ use std::path::PathBuf;
 use std::process::{Command, Output};
 use std::time::{Duration, Instant};
 
+/// A test double built by `cargo test` (see `tests/support`), next to `target/<profile>/deps`.
+fn example(name: &str) -> PathBuf {
+    let exe = std::env::current_exe().unwrap();
+    let mut path = exe
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("examples")
+        .join(name);
+    if cfg!(windows) {
+        path.set_extension("exe");
+    }
+    assert!(path.is_file(), "missing example {}", path.display());
+    path
+}
+
+/// A copy of the example at `path`; the doubles keep their control files next to themselves.
+fn install(name: &str, path: &std::path::Path) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::copy(example(name), path).unwrap();
+}
+
+#[cfg(unix)]
+fn make_world_readable(path: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o644)).unwrap();
+}
+
+#[cfg(not(unix))]
+fn make_world_readable(path: &std::path::Path) {
+    let status = Command::new("icacls")
+        .arg(path)
+        .args(["/grant", "*S-1-1-0:(R)"])
+        .stdout(std::process::Stdio::null())
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+fn symlink(target: &std::path::Path, link: &std::path::Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).unwrap();
+    #[cfg(not(unix))]
+    std::os::windows::fs::symlink_file(target, link).unwrap();
+}
+
 struct Fixture {
     root: PathBuf,
     agent: PathBuf,
@@ -20,6 +67,23 @@ impl Fixture {
         let agent = root.join(format!("bin/jaine-agent{}", std::env::consts::EXE_SUFFIX));
         fs::hard_link(env!("CARGO_BIN_EXE_jaine-agent"), &agent).unwrap();
         Self { root, agent }
+    }
+
+    /// The launcher of the bundled modelM8.
+    fn launcher(&self) -> PathBuf {
+        self.root.join("modelm8/bin").join(if cfg!(windows) {
+            "modelm8.cmd"
+        } else {
+            "modelm8"
+        })
+    }
+
+    /// Exists once the bundled modelM8 has been started (see `bundle`).
+    fn ran(&self) -> PathBuf {
+        self.root
+            .join("modelm8")
+            .join(if cfg!(windows) { "runtime" } else { "bin" })
+            .join("starts")
     }
 
     fn run(&self, env: &[(&str, &str)]) -> Output {
@@ -54,32 +118,22 @@ impl Fixture {
         let root = self.root.join("modelm8");
         fs::create_dir_all(root.join("bin")).unwrap();
         fs::create_dir_all(root.join("runtime")).unwrap();
-        let marker = self.root.join("ran");
-        let node = root
-            .join("runtime")
-            .join(if cfg!(windows) { "node.exe" } else { "node" });
-        #[cfg(unix)]
-        let launcher = root.join("bin/modelm8");
-        #[cfg(unix)]
-        fs::write(
-            &launcher,
-            format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
-        )
-        .unwrap();
-        #[cfg(windows)]
-        let launcher = root.join("bin").join("modelm8.cmd");
-        #[cfg(windows)]
-        fs::write(
-            &launcher,
-            format!("@echo off\r\ntype nul > \"{}\"\r\n", marker.display()),
-        )
-        .unwrap();
-        fs::write(&node, "not a runtime").unwrap();
+        // Whatever starts the modelM8 of the bundle is a mock that records its start (see `ran`):
+        // the launcher on Unix, the Node.js runtime on Windows, which runs it directly.
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755)).unwrap();
+            install("mock-mcp", &self.launcher());
+            let node = root.join("runtime/node");
+            fs::write(&node, "not a runtime").unwrap();
             fs::set_permissions(&node, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            fs::write(self.launcher(), "@echo off\r\n").unwrap();
+            install("mock-mcp", &root.join("runtime/node.exe"));
+            fs::create_dir_all(root.join("app/dist")).unwrap();
+            fs::write(root.join("app/dist/index.js"), "").unwrap();
         }
         fs::write(
             root.join("manifest.json"),
@@ -130,7 +184,7 @@ fn web_key_doctor_does_not_require_a_stored_key() {
     ]);
     assert!(output.status.success(), "{}", text(&output));
     assert!(text(&output).contains("key must be supplied"));
-    assert!(!fixture.root.join("ran").exists());
+    assert!(!fixture.ran().exists());
 }
 
 #[test]
@@ -165,7 +219,7 @@ fn web_key_agent_rejects_unsafe_modes_before_start() {
         assert!(!output.status.success());
         assert!(text(&output).contains("config error"));
     }
-    assert!(!fixture.root.join("ran").exists());
+    assert!(!fixture.ran().exists());
 }
 
 #[cfg(any(
@@ -222,7 +276,7 @@ async fn web_key_agent_waits_for_explicit_request_without_logging_key() {
     });
     let address = receiver.recv_timeout(Duration::from_secs(10)).unwrap();
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
-    assert!(!fixture.root.join("ran").exists());
+    assert!(!fixture.ran().exists());
     let capabilities: serde_json::Value = client
         .get(format!("http://{address}/v1/capabilities"))
         .bearer_auth("test-token")
@@ -243,7 +297,7 @@ async fn web_key_agent_waits_for_explicit_request_without_logging_key() {
     assert_eq!(response.status(), reqwest::StatusCode::ACCEPTED);
     assert!(!response.text().await.unwrap().contains("synthetic-web-key"));
     tokio::time::timeout(Duration::from_secs(5), async {
-        while !fixture.root.join("ran").exists() {
+        while !fixture.ran().exists() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
@@ -499,19 +553,8 @@ fn copilot_doctor_is_offline_and_reports_sanitized_local_errors() {
     let (listener, url) = loopback();
     listener.set_nonblocking(true).unwrap();
     let cli = fixture.root.join("fake-secret-cli");
-    fs::write(
-        &cli,
-        format!(
-            "#!/bin/sh\ntouch '{}'\n",
-            fixture.root.join("ran").display()
-        ),
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    // Never to be run; the mock leaves `receipt.json` next to the working directory if it is.
+    install("mock-copilot", &cli);
     let cli = cli.to_str().unwrap();
     let state = fixture.root.join("secret-state");
     let state = state.to_str().unwrap();
@@ -573,7 +616,7 @@ fn copilot_doctor_is_offline_and_reports_sanitized_local_errors() {
         ] {
             assert!(!output_text.contains(secret), "{output_text}");
         }
-        assert!(!fixture.root.join("ran").exists());
+        assert!(!fixture.root.join("receipt.json").exists());
         assert_eq!(
             listener.accept().unwrap_err().kind(),
             std::io::ErrorKind::WouldBlock
@@ -647,7 +690,7 @@ fn ollama_opt_in_does_not_run_or_contact_modelm8_or_2c8() {
     );
     server.join().unwrap();
     assert!(output.status.success(), "{}", text(&output));
-    assert!(!fixture.root.join("ran").exists());
+    assert!(!fixture.ran().exists());
     assert_eq!(
         backend.accept().unwrap_err().kind(),
         std::io::ErrorKind::WouldBlock
@@ -757,6 +800,8 @@ fn persistent_session_flag_is_validated_without_touching_user_data() {
     );
     assert_eq!(fs::read_dir(&home).unwrap().count(), 1);
 
+    // The data directory differs per OS (`paths` tests its Windows form), so the rest of this
+    // test names the Unix ones.
     #[cfg(unix)]
     {
         #[cfg(target_os = "macos")]
@@ -775,6 +820,7 @@ fn persistent_session_flag_is_validated_without_touching_user_data() {
     }
 }
 
+// Environment values that are not text exist only on Unix.
 #[cfg(unix)]
 #[test]
 fn non_unicode_persistent_session_flag_is_rejected_without_printing_it() {
@@ -831,16 +877,18 @@ fn synthetic_declaration() -> serde_json::Value {
     })
 }
 
-#[cfg(unix)]
 #[test]
 fn modelm8_stdio_probe_uses_placeholder_environment_and_no_tools() {
-    use std::os::unix::fs::PermissionsExt;
-
     let fixture = Fixture::new();
-    let launcher = fixture.root.join("diagnostic-launcher");
-    let requests = fixture.root.join("methods");
-    let legacy = fixture.root.join("legacy");
-    let oversized = fixture.root.join("oversized");
+    let launcher = fixture.root.join("diagnostics").join(format!(
+        "diagnostic-launcher{}",
+        std::env::consts::EXE_SUFFIX
+    ));
+    install("mock-diagnostics", &launcher);
+    let dir = launcher.parent().unwrap();
+    let requests = dir.join("methods");
+    let legacy = dir.join("legacy");
+    let oversized = dir.join("oversized");
     let content = serde_json::json!({
         "contents": [{
             "uri": "modelm8://diagnostics/capabilities",
@@ -848,44 +896,7 @@ fn modelm8_stdio_probe_uses_placeholder_environment_and_no_tools() {
             "text": synthetic_declaration().to_string()
         }]
     });
-    let script = format!(
-        r#"#!/bin/sh
-test "${{AGENT_TOKEN-unset}}" = unset || exit 1
-test "$TWO_C8_API_KEY" = jaine-doctor-placeholder || exit 1
-test "$TWO_C8_BASE_URL" = http://127.0.0.1:1 || exit 1
-test "$TWO_C8_ALLOW_WRITES" = false || exit 1
-test "$TWO_C8_ALLOW_DELETES" = false || exit 1
-printf 'synthetic-stderr-secret\n' >&2
-while IFS= read -r line; do
-  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
-  case "$line" in
-    *'"initialize"'*)
-      printf 'initialize\n' >> '{requests}'
-      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":"2025-11-25","capabilities":{{"resources":{{}}}},"serverInfo":{{"name":"modelM8","version":"2.0.2"}}}}}}\n' "$id" ;;
-    *'"resources/read"'*)
-      printf 'resources/read\n' >> '{requests}'
-      if [ -f '{legacy}' ]; then
-        printf '{{"jsonrpc":"2.0","id":%s,"error":{{"code":-32002,"message":"synthetic-error-secret"}}}}\n' "$id"
-        continue
-      fi
-      if [ -f '{oversized}' ]; then
-        printf '{{"jsonrpc":"2.0","id":%s,"result":%s,"padding":"' "$id" '{content}'
-        head -c 70000 /dev/zero | tr '\000' x
-        printf '"}}\n'
-        continue
-      fi
-      printf '{{"jsonrpc":"2.0","id":%s,"result":%s}}\n' "$id" '{content}' ;;
-    *'"tools/call"'*) printf 'tools/call\n' >> '{requests}' ;;
-  esac
-done
-"#,
-        requests = requests.display(),
-        legacy = legacy.display(),
-        oversized = oversized.display(),
-        content = content
-    );
-    fs::write(&launcher, script).unwrap();
-    fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(dir.join("declaration.json"), content.to_string()).unwrap();
     let env = [
         ("MODELM8_TRANSPORT", "stdio"),
         ("MODELM8_COMMAND", launcher.to_str().unwrap()),
@@ -1183,23 +1194,17 @@ async fn modelm8_http_offline_and_redirect_do_not_contact_destination() {
     target_task.abort();
 }
 
-#[cfg(unix)]
 #[test]
 fn modelm8_stdio_timeout_reaps_the_diagnostic_process() {
-    use std::os::unix::fs::PermissionsExt;
-
     let fixture = Fixture::new();
-    let launcher = fixture.root.join("slow-launcher");
-    let pid_path = fixture.root.join("pid");
-    fs::write(
-        &launcher,
-        format!(
-            "#!/bin/sh\nprintf '%s' $$ > '{}'\nexec /bin/sleep 30\n",
-            pid_path.display()
-        ),
-    )
-    .unwrap();
-    fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755)).unwrap();
+    let launcher = fixture
+        .root
+        .join("slow")
+        .join(format!("slow-launcher{}", std::env::consts::EXE_SUFFIX));
+    install("mock-mcp", &launcher);
+    let dir = launcher.parent().unwrap();
+    // The mock sleeps without answering, holding a lock that only its end releases.
+    fs::write(dir.join("hang-start"), "").unwrap();
     let output = fixture.run_args(
         &["doctor", "--modelm8"],
         &[
@@ -1211,11 +1216,14 @@ fn modelm8_stdio_timeout_reaps_the_diagnostic_process() {
     );
     assert!(!output.status.success());
     assert!(text(&output).contains("timed out"), "{}", text(&output));
-    let pid: libc::pid_t = fs::read_to_string(pid_path).unwrap().parse().unwrap();
-    assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
-    assert_eq!(
-        std::io::Error::last_os_error().raw_os_error(),
-        Some(libc::ESRCH)
+    assert!(dir.join("pid").is_file());
+    let alive = fs::OpenOptions::new()
+        .write(true)
+        .open(dir.join("alive"))
+        .unwrap();
+    assert!(
+        alive.try_lock().is_ok(),
+        "the diagnostic process still runs"
     );
 }
 
@@ -1236,7 +1244,7 @@ fn bundled_checks_are_offline_and_validate_layout_and_secrets() {
     let valid = fixture.run(&env);
     assert!(valid.status.success(), "{}", text(&valid));
     assert!(!text(&valid).contains("backend-secret"));
-    assert!(!fixture.root.join("ran").exists());
+    assert!(!fixture.ran().exists());
     let manifest_path = fixture.root.join("modelm8/manifest.json");
     let original = fs::read_to_string(&manifest_path).unwrap();
     let other_target = if cfg!(target_os = "linux") {
@@ -1275,11 +1283,9 @@ fn bundled_checks_are_offline_and_validate_layout_and_secrets() {
     assert!(!invalid.status.success());
     assert!(text(&invalid).contains("manifest missing, invalid or incompatible"));
     assert!(!text(&invalid).contains("manifest-secret"));
-    #[cfg(unix)]
     {
-        let launcher = fixture.root.join("modelm8/bin/modelm8");
         let alias = fixture.root.join("alias");
-        std::os::unix::fs::symlink(launcher, &alias).unwrap();
+        symlink(&fixture.launcher(), &alias);
         let aliased = fixture.run(&[
             ("MODELM8_TRANSPORT", "stdio"),
             ("MODELM8_COMMAND", alias.to_str().unwrap()),
@@ -1294,23 +1300,19 @@ fn bundled_checks_are_offline_and_validate_layout_and_secrets() {
     assert!(text(&no_key).contains("TWO_C8_API_KEY"));
 }
 
-#[cfg(unix)]
 #[test]
 fn external_stdio_is_not_executed_and_file_permissions_warn() {
-    use std::os::unix::fs::PermissionsExt;
-
     let fixture = Fixture::new();
-    let launcher = fixture.root.join("launcher");
-    let marker = fixture.root.join("ran");
-    fs::write(
-        &launcher,
-        format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
-    )
-    .unwrap();
-    fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755)).unwrap();
+    let launcher = fixture
+        .root
+        .join("launcher")
+        .join(format!("launcher{}", std::env::consts::EXE_SUFFIX));
+    install("mock-mcp", &launcher);
+    // The mock records every start in `starts`.
+    let marker = launcher.parent().unwrap().join("starts");
     let dotenv = fixture.root.join("work/.env");
     fs::write(&dotenv, "USE_LLM=false\n").unwrap();
-    fs::set_permissions(&dotenv, fs::Permissions::from_mode(0o644)).unwrap();
+    make_world_readable(&dotenv);
     let output = fixture.run(&[
         ("MODELM8_TRANSPORT", "stdio"),
         ("MODELM8_COMMAND", launcher.to_str().unwrap()),
@@ -1319,14 +1321,19 @@ fn external_stdio_is_not_executed_and_file_permissions_warn() {
     assert!(text(&output).contains("accessible to group or others"));
     assert!(text(&output).contains("external launcher configuration"));
     assert!(!marker.exists());
-    fs::set_permissions(&launcher, fs::Permissions::from_mode(0o644)).unwrap();
-    assert!(
-        !fixture
-            .run(&[
-                ("MODELM8_TRANSPORT", "stdio"),
-                ("MODELM8_COMMAND", launcher.to_str().unwrap()),
-            ])
-            .status
-            .success()
-    );
+    // Only Unix has an executable permission to take away.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&launcher, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(
+            !fixture
+                .run(&[
+                    ("MODELM8_TRANSPORT", "stdio"),
+                    ("MODELM8_COMMAND", launcher.to_str().unwrap()),
+                ])
+                .status
+                .success()
+        );
+    }
 }

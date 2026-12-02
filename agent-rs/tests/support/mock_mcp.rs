@@ -8,7 +8,8 @@
 //! - `calls`: one byte appended per `tools/call`.
 //! - `secret-stderr`: write a marker line to stderr at start.
 //! - `fail-start`: exit 1 at once.
-//! - `hang-start`: write `pid`, then sleep 30 s.
+//! - `hang-start`: write `pid`, hold an exclusive lock on `alive` (the OS releases it when this
+//!   process ends, so a test can tell that it is gone without OS-specific calls), then sleep.
 //! - `crash-after-init`: exit 1 after `tools/list` when generation > 1.
 use std::{
     fs::{self, OpenOptions},
@@ -70,6 +71,15 @@ fn main() {
     }
     if dir.join("hang-start").exists() {
         let _ = fs::write(dir.join("pid"), std::process::id().to_string());
+        let alive = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(dir.join("alive"))
+            .ok();
+        if let Some(alive) = &alive {
+            let _ = alive.lock();
+        }
         sleep(Duration::from_secs(30));
         exit(0);
     }

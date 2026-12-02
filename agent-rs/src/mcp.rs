@@ -22,7 +22,13 @@ use tokio::{
     task::JoinHandle,
 };
 
-use crate::config::Config;
+use crate::{
+    config::Config,
+    platform::{
+        layout::modelm8_launch,
+        process::{EnvProfile, ProcessTree, apply_base_env},
+    },
+};
 
 #[derive(Debug, Clone)]
 pub struct McpTextResult {
@@ -182,6 +188,7 @@ struct ProcessState {
 struct StdioConnection {
     client: rmcp::service::RunningService<rmcp::RoleClient, ClientConfig>,
     child: tokio::process::Child,
+    tree: ProcessTree,
     peer: Peer<rmcp::RoleClient>,
     tools: Value,
 }
@@ -217,6 +224,7 @@ impl StdioConnection {
         if let Some((base_url, allow_writes)) = &spec.web_settings {
             apply_web_settings(&mut process, base_url, *allow_writes);
         }
+        ProcessTree::prepare(&mut process);
         process
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -230,14 +238,12 @@ impl StdioConnection {
             server: spec.name,
             error,
         })?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| McpError::Rpc(format!("{} stdout missing", spec.name)))?;
-        let stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| McpError::Rpc(format!("{} stdin missing", spec.name)))?;
+        let mut tree = ProcessTree::attach(&child).unwrap_or_else(|_| ProcessTree::empty());
+        let (Some(stdout), Some(stdin)) = (child.stdout.take(), child.stdin.take()) else {
+            let _ = tree.terminate();
+            let _ = child.kill().await;
+            return Err(McpError::Rpc(format!("{} stdio missing", spec.name)));
+        };
         let startup = tokio::time::timeout(timeout, async {
             let client = client_info().serve((stdout, stdin)).await.map_err(|e| {
                 McpError::Initialization {
@@ -272,11 +278,13 @@ impl StdioConnection {
                 Ok(Self {
                     client,
                     child,
+                    tree,
                     peer,
                     tools,
                 })
             }
             Err(error) => {
+                let _ = tree.terminate();
                 if let Err(cleanup) = child.kill().await {
                     return Err(McpError::Cleanup {
                         server: spec.name,
@@ -308,6 +316,7 @@ impl StdioConnection {
             ))),
             Err(error) => Err(error),
         };
+        let _ = self.tree.terminate();
         match tokio::time::timeout(Duration::from_secs(5), self.child.wait()).await {
             Ok(Ok(_)) => {}
             Ok(Err(error)) => {
@@ -829,17 +838,20 @@ fn modelm8_process_spec(command: &Path) -> StdioProcessSpec {
     }
 }
 
+/// The distribution root when `command` is the bundled launcher of this installation.
+pub(crate) fn bundled_root(command: &Path) -> Option<PathBuf> {
+    let root = crate::paths::distribution_root(&std::env::current_exe().ok()?)?;
+    (crate::platform::layout::modelm8_launcher(&root) == command).then_some(root)
+}
+
 fn prepare_modelm8_command(command: &Path) -> Result<Command, McpError> {
-    let mut process = Command::new(command);
-    process
-        .env_clear()
-        .env("PATH", "/usr/bin:/bin")
-        .env("NODE_ENV", "production");
-    process.current_dir(
-        command
-            .parent()
-            .ok_or_else(|| McpError::Rpc("modelM8 command has no parent directory".into()))?,
-    );
+    let launch =
+        modelm8_launch(command, bundled_root(command).as_deref()).map_err(McpError::Rpc)?;
+    let mut process = Command::new(&launch.program);
+    process.args(&launch.args);
+    apply_base_env(&mut process, EnvProfile::Modelm8);
+    process.envs(launch.env.iter().map(|(name, value)| (name, value)));
+    process.current_dir(&launch.cwd);
     for name in [
         "TWO_C8_BASE_URL",
         "TWO_C8_API_KEY",
@@ -1166,44 +1178,10 @@ mod tests {
         assert_eq!(attempts_after_uptime(3, Duration::from_secs(60)), 0);
     }
 
-    #[cfg(unix)]
     fn mock_command() -> std::path::PathBuf {
-        use std::os::unix::fs::PermissionsExt;
-        let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
-        std::fs::create_dir_all(&parent).unwrap();
-        let dir = parent.join(format!("jaine-mcp-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir(&dir).unwrap();
-        let path = dir.join("server");
-        std::fs::write(&path, r#"#!/bin/sh
-dir=${0%/*}
-printf x >> "$dir/starts"
-if [ -f "$dir/secret-stderr" ]; then printf 'synthetic-server-stderr-secret\n' >&2; fi
-if [ -f "$dir/fail-start" ]; then exit 1; fi
-if [ -f "$dir/hang-start" ]; then printf '%s' "$$" > "$dir/pid"; exec /bin/sleep 30; fi
-generation=$(wc -c < "$dir/starts" | tr -d ' ')
-while IFS= read -r line; do
-  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
-  case "$line" in
-    *'"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"mock","version":"1"}}}\n' "$id" ;;
-    *'"tools/list"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"list_repositories","description":"discovered schema %s","inputSchema":{"type":"object","properties":{"query":{"type":"string"}}}},{"name":"find_models","inputSchema":{"type":"object"}},{"name":"delete_model","inputSchema":{"type":"object"}}]}}\n' "$id" "$generation"; if [ "$generation" -gt 1 ] && [ -f "$dir/crash-after-init" ]; then exit 1; fi ;;
-    *'"tools/call"'*)
-      printf x >> "$dir/calls"
-      case "$line" in
-        *'"exit"'*) exit 1 ;;
-        *'"delay"'*) sleep 1 ;;
-        *'"key-check"'*) case "${TWO_C8_API_KEY-unset}" in synthetic-key-one) marker=one ;; synthetic-key-two) marker=two ;; *) marker=other ;; esac; printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"%s"}]}}\n' "$id" "$marker"; continue ;;
-        *'"secret-error"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"isError":true,"content":[{"type":"text","text":"2c8 API GET /secret-stdio failed with 403: secret-stdio"}],"structuredContent":{"secret":"secret-stdio"}}}\n' "$id"; continue ;;
-        *'"secret-rpc"'*) printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32603,"message":"secret-rpc"}}\n' "$id"; continue ;;
-      esac
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"pid:%s agent_token:%s"}]}}\n' "$id" "$$" "${AGENT_TOKEN-unset}" ;;
-  esac
-done
-"#).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        path
+        crate::test_support::mock_mcp()
     }
 
-    #[cfg(unix)]
     fn stdio_config(command: &Path, manager: Arc<StdioManager>) -> Config {
         Config {
             logins: Default::default(),
@@ -1224,7 +1202,6 @@ done
         }
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn modelm8_stdio_errors_are_redacted_before_return() {
         let command = mock_command();
@@ -1245,7 +1222,6 @@ done
         std::fs::remove_dir_all(command.parent().unwrap()).unwrap();
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn modelm8_stdio_stderr_is_not_inherited() {
         const MARKER: &str = "JAINE_TEST_SECRET_STDERR_CHILD";
@@ -1285,7 +1261,6 @@ done
         .expect("modelM8 state transition timed out");
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn independent_process_policy_is_reapplied_after_restart() {
         fn prepare(command: &Path) -> Result<Command, McpError> {
@@ -1396,7 +1371,6 @@ done
         ));
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn experimental_catalog_can_call_discovered_write_without_changing_default_policy() {
         let command = mock_command();
@@ -1440,7 +1414,6 @@ done
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn web_test_ollama_uses_discovered_tools_and_blocks_secrets() {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1542,7 +1515,6 @@ done
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn modelm8_process_does_not_inherit_agent_token() {
         const CHILD: &str = "JAINE_TEST_ENV_CHILD";
@@ -1579,7 +1551,6 @@ done
         std::fs::remove_dir_all(command.parent().unwrap()).unwrap();
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn restart_refreshes_tools_without_replaying_interrupted_call() {
         let command = mock_command();
@@ -1634,7 +1605,6 @@ done
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn interrupted_tool_stops_the_llm_loop_without_a_retry() {
         for (query, expected) in [
@@ -1645,7 +1615,6 @@ done
         }
     }
 
-    #[cfg(unix)]
     async fn assert_llm_does_not_retry(query: &'static str, expected: &str) {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let command = mock_command();
@@ -1698,7 +1667,6 @@ done
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn repeated_restart_failures_stop_after_backoff_limit() {
         let command = mock_command();
@@ -1728,7 +1696,6 @@ done
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn repeated_crashes_after_successful_handshake_are_bounded() {
         let command = mock_command();
@@ -1749,7 +1716,6 @@ done
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn shutdown_cancels_backoff_and_does_not_restart() {
         let command = mock_command();
@@ -1772,7 +1738,6 @@ done
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn explicit_stop_denies_new_calls_and_survives_request_completion() {
         let command = mock_command();
@@ -1860,7 +1825,6 @@ done
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn explicit_stop_during_backoff_prevents_restart() {
         let command = mock_command();
@@ -1882,7 +1846,6 @@ done
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn explicit_stop_during_hung_restart_reaps_child() {
         let command = mock_command();
@@ -1906,14 +1869,7 @@ done
         let pid = std::fs::read_to_string(pidfile).unwrap();
         manager.begin_stop();
         wait_for_state(&manager, "stopped", Duration::from_secs(3)).await;
-        assert!(
-            !std::process::Command::new("/bin/kill")
-                .args(["-0", &pid])
-                .output()
-                .unwrap()
-                .status
-                .success()
-        );
+        assert!(!crate::platform::process::is_alive(pid.parse().unwrap()));
         assert!(manager.tools().is_err());
         tokio::time::sleep(Duration::from_millis(1100)).await;
         assert_eq!(std::fs::read(dir.join("starts")).unwrap().len(), 2);
@@ -1921,7 +1877,6 @@ done
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn web_key_start_is_one_shot_authenticated_and_preserved_on_restart() {
         let command = mock_command();
@@ -2070,7 +2025,6 @@ done
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn web_key_start_failure_and_stop_never_allow_a_second_key() {
         for stop_during_start in [false, true] {
@@ -2102,14 +2056,7 @@ done
                 let pid = std::fs::read_to_string(pidfile).unwrap();
                 manager.begin_stop();
                 wait_for_state(&manager, "stopped", Duration::from_secs(3)).await;
-                assert!(
-                    !std::process::Command::new("/bin/kill")
-                        .args(["-0", &pid])
-                        .output()
-                        .unwrap()
-                        .status
-                        .success()
-                );
+                crate::test_support::assert_gone(&pid);
             } else {
                 wait_for_state(&manager, "failed", Duration::from_secs(3)).await;
             }
@@ -2127,7 +2074,6 @@ done
         }
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn web_key_cannot_replace_an_already_active_process() {
         let command = mock_command();
@@ -2172,7 +2118,6 @@ done
         assert!(!format!("{spec:?}").contains("synthetic-web-key"));
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn shutdown_cancels_a_hung_restart_and_reaps_child() {
         let command = mock_command();
@@ -2198,16 +2143,11 @@ done
             .await
             .unwrap()
             .unwrap();
-        let output = std::process::Command::new("/bin/kill")
-            .args(["-0", &pid])
-            .output()
-            .unwrap();
-        assert!(!output.status.success(), "restarting child still runs");
+        crate::test_support::assert_gone(&pid);
         assert_eq!(manager.status().state, "stopped");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn stdio_process_reuses_connection_enforces_policy_and_cleans_up() {
         let command = mock_command();
@@ -2261,7 +2201,6 @@ done
         std::fs::remove_dir_all(command.parent().unwrap()).unwrap();
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn stdio_timeout_and_unexpected_exit_are_reported() {
         let command = mock_command();
@@ -2316,15 +2255,10 @@ done
         std::fs::remove_dir_all(command.parent().unwrap()).unwrap();
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn startup_timeout_terminates_the_child() {
         let command = mock_command();
-        std::fs::write(
-            &command,
-            "#!/bin/sh\nprintf '%s' \"$$\" > \"$(dirname \"$0\")/pid\"\nexec /bin/sleep 10\n",
-        )
-        .unwrap();
+        std::fs::write(command.parent().unwrap().join("hang-start"), "").unwrap();
         let child_command = command.clone();
         let startup = tokio::spawn(async move { StdioManager::start(&child_command, 2000).await });
         let pidfile = command.parent().unwrap().join("pid");
@@ -2340,18 +2274,10 @@ done
             startup.await.unwrap(),
             Err(McpError::Timeout(2000))
         ));
-        let output = std::process::Command::new("/bin/kill")
-            .args(["-0", &pid])
-            .output()
-            .unwrap();
-        assert!(
-            !output.status.success(),
-            "timed-out modelM8 child still runs"
-        );
+        crate::test_support::assert_gone(&pid);
         std::fs::remove_dir_all(command.parent().unwrap()).unwrap();
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     #[ignore = "requires JAINE_TEST_MODELM8_COMMAND pointing to an unpacked modelM8 package"]
     async fn packaged_web_key_start_with_local_backend() {
@@ -2441,13 +2367,7 @@ done
             assert!(!result.text.contains(KEY));
             if iteration == 0 {
                 let pid = manager.state.read().unwrap().child_id.unwrap();
-                assert!(
-                    std::process::Command::new("/bin/kill")
-                        .args(["-TERM", &pid.to_string()])
-                        .status()
-                        .unwrap()
-                        .success()
-                );
+                assert!(crate::platform::process::kill_process(pid));
                 wait_for_state(&manager, "restarting", Duration::from_secs(3)).await;
                 wait_for_state(&manager, "running", Duration::from_secs(10)).await;
             }
@@ -2572,14 +2492,9 @@ done
             );
         }
         web_manager.close().await.unwrap();
-        #[cfg(unix)]
         {
             let pid = manager.state.read().unwrap().child_id.unwrap();
-            let status = std::process::Command::new("/bin/kill")
-                .args(["-TERM", &pid.to_string()])
-                .status()
-                .unwrap();
-            assert!(status.success());
+            assert!(crate::platform::process::kill_process(pid));
             wait_for_state(&manager, "restarting", Duration::from_secs(5)).await;
             wait_for_state(&manager, "running", Duration::from_secs(10)).await;
             assert_ne!(manager.state.read().unwrap().child_id, Some(pid));

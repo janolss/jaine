@@ -57,6 +57,10 @@ name = "mock-mcp"
 path = "tests/support/mock_mcp.rs"
 
 [[example]]
+name = "mock-diagnostics"
+path = "tests/support/mock_diagnostics.rs"
+
+[[example]]
 name = "mock-copilot"
 path = "tests/support/mock_copilot.rs"
 

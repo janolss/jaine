@@ -1,9 +1,10 @@
 //! Mock Copilot runtime: Content-Length framed JSON-RPC over stdin/stdout.
 //!
-//! A faithful port of `tests/fixtures/copilot-runtime.py`. Besides the
+//! A Rust test double of the Copilot CLI runtime. Besides the
 //! protocol it supports two argument modes:
 //!
-//! - `login --web-flow`: exits 0 without output.
+//! - `login --web-flow`: exits 0 without output, after writing `$COPILOT_HOME/login-receipt`
+//!   (arguments, home, state), or exits 1 when `$COPILOT_HOME/login-failure` exists.
 //! - `--sleep <seconds>`: sleeps (used as the helper child of the cleanup
 //!   tests, started as a re-exec of this same executable).
 //!
@@ -133,11 +134,11 @@ fn tool_loop_content(request_id: &Value, prompt: &str, system: &str) -> Result<S
     } else if query == "synthetic control characters" {
         "synthetic\x1b[31m\nprose".to_string()
     } else if query == "synthetic escaped secret" {
-        r#"{"role":"assistant","content":"synthetic-token","tool_calls":[]}"#.to_string()
+        r#"{"role":"assistant","content":"synthetic-\u0074oken","tool_calls":[]}"#.to_string()
     } else if query == "synthetic escaped prose" {
-        r#"Here: {"content":"synthetic-token"}"#.to_string()
+        r#"Here: {"content":"synthetic-\u0074oken"}"#.to_string()
     } else if query == "synthetic duplicate secret" {
-        r#"{"role":"assistant","content":"synthetic-token","content":"ok","tool_calls":[]}"#
+        r#"{"role":"assistant","content":"synthetic-\u0074oken","content":"ok","tool_calls":[]}"#
             .to_string()
     } else if query == "synthetic flat plan" {
         assistant(
@@ -198,7 +199,7 @@ fn plan_content(request_id: &Value, prompt: &str) -> Result<String, ()> {
                 .to_string()
         }
         "synthetic escaped secret" => {
-            r#"{"tool":"source_repositories","query":"synthetic-token","role_query":""}"#
+            r#"{"tool":"source_repositories","query":"synthetic-\u0074oken","role_query":""}"#
                 .to_string()
         }
         "synthetic malformed plan" => "not json".to_string(),
@@ -265,6 +266,22 @@ fn main() {
         return;
     }
     if args == ["login", "--web-flow"] {
+        // Records what the login was started with next to the state it is given, and fails
+        // when that state holds a `login-failure` file.
+        if let Ok(state) = env::var("COPILOT_HOME") {
+            let state = PathBuf::from(state);
+            if state.join("login-failure").exists() {
+                exit(1);
+            }
+            let _ = std::fs::write(
+                state.join("login-receipt"),
+                format!(
+                    "login\n--web-flow\n{}\n{}\n",
+                    home().unwrap_or_default(),
+                    state.display()
+                ),
+            );
+        }
         return;
     }
     let cwd = env::current_dir().unwrap();
@@ -288,6 +305,7 @@ fn main() {
         "fixture_pat_a": token.as_deref() == Some("fixture-pat-a"),
         "fixture_pat_b": token.as_deref() == Some("fixture-pat-b"),
     })];
+    let mut system = String::new();
     let stdin = std::io::stdin();
     let mut input = stdin.lock();
     loop {
@@ -324,20 +342,23 @@ fn main() {
                 }
                 models()
             }
-            "session.create" => json!({
-                "sessionId": params["sessionId"],
-                "workspacePath": cwd_text,
-            }),
+            "session.create" => {
+                // The system message of the session applies to the prompts sent to it.
+                system = params["systemMessage"]["content"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_string();
+                json!({
+                    "sessionId": params["sessionId"],
+                    "workspacePath": cwd_text,
+                })
+            }
             "session.options.update" => json!({"success":true}),
             "session.history.importConversation" => json!({}),
             "session.detach" => json!({"success": !sibling("detach-failure").exists()}),
             "session.delete" => json!({"success":true}),
             "session.sendAndWait" => {
                 let prompt = params["prompt"].as_str().unwrap().to_string();
-                let system = params["systemMessage"]["content"]
-                    .as_str()
-                    .unwrap_or("")
-                    .to_string();
                 if prompt == "cleanup-abort" || prompt == "cleanup-normal" {
                     let _ = std::fs::write(
                         "synthetic-pat-marker",

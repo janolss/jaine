@@ -1873,6 +1873,6 @@ async fn ask(
     Ok((reply, session))
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 #[path = "copilot_tests.rs"]
 mod tests;

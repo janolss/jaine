@@ -245,6 +245,22 @@ pub(crate) fn is_alive(pid: u32) -> bool {
     }
 }
 
+/// Ends one process, for tests that provoke a crash of a child.
+#[cfg(test)]
+pub(crate) fn kill_process(pid: u32) -> bool {
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE, TerminateProcess};
+    // SAFETY: plain Win32 calls; the handle is closed before returning.
+    unsafe {
+        let handle = OpenProcess(PROCESS_TERMINATE, 0, pid);
+        if handle.is_null() {
+            return false;
+        }
+        let done = TerminateProcess(handle, 1) != 0;
+        CloseHandle(handle);
+        done
+    }
+}
+
 /// Creates the private directory of one Copilot runtime. Its parent already exists. The
 /// directory must be new, as on Unix.
 pub(crate) fn create_private_runtime_dir(path: &Path) -> std::io::Result<()> {
