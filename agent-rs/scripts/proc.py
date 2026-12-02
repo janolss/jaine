@@ -1,0 +1,215 @@
+"""Portable helpers the distribution checks use to run, stop and clean up the agent.
+
+Nothing here assumes POSIX: process groups, signals, search paths and file names are chosen per
+operating system. The Linux branch is the behaviour the checks always had.
+"""
+
+import contextlib
+import os
+from pathlib import Path
+import platform
+import shutil
+import signal
+import subprocess
+
+import platforms
+
+WINDOWS = os.name == "nt"
+# Windows-only creation flags; the attributes do not exist on other systems.
+CREATE_NEW_PROCESS_GROUP = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x200)
+CREATE_NEW_CONSOLE = getattr(subprocess, "CREATE_NEW_CONSOLE", 0x10)
+EXE = ".exe" if WINDOWS else ""
+POSIX_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
+
+
+def host_target():
+    """The target name for this machine, or None."""
+    return platforms.target_for_host(platform.system(), platform.machine())
+
+
+def agent_path(distribution):
+    return Path(distribution) / "bin" / ("jaine-agent" + EXE)
+
+
+def modelm8_path(distribution):
+    return Path(distribution) / "modelm8" / "bin" / ("modelm8.cmd" if WINDOWS else "modelm8")
+
+
+def copilot_path(distribution):
+    return Path(distribution) / "copilot" / "bin" / ("copilot" + EXE)
+
+
+def data_dir(home):
+    """Where the agent keeps its data when `home` is the user's home directory."""
+    home = Path(home)
+    if WINDOWS:
+        return home / "AppData" / "Local" / "JAIne" / "Data"
+    if platform.system() == "Darwin":
+        return home / "Library" / "Application Support" / "JAIne" / "Data"
+    return home / "jaine"
+
+
+def base_env(home, extra=None, path=None):
+    """A minimal environment for the agent with every user directory inside `home`.
+
+    `path` replaces the search path; by default it holds only the system directories.
+    """
+    home = Path(home)
+    if WINDOWS:
+        root = os.environ.get("SystemRoot", r"C:\Windows")
+        env = {
+            "SystemRoot": root,
+            "SystemDrive": os.environ.get("SystemDrive", "C:"),
+            "windir": root,
+            "ComSpec": os.environ.get("ComSpec", str(Path(root) / "System32" / "cmd.exe")),
+            "PATH": path if path is not None else os.pathsep.join(
+                [str(Path(root) / "System32"), root]),
+            "PATHEXT": ".COM;.EXE;.BAT;.CMD",
+            "USERPROFILE": str(home),
+            "HOME": str(home),
+            "APPDATA": str(home / "AppData" / "Roaming"),
+            "LOCALAPPDATA": str(home / "AppData" / "Local"),
+            "TEMP": str(home),
+            "TMP": str(home),
+        }
+        for name in ("APPDATA", "LOCALAPPDATA"):
+            Path(env[name]).mkdir(parents=True, exist_ok=True)
+    else:
+        env = {
+            "PATH": path if path is not None else POSIX_PATH,
+            "HOME": str(home),
+            "XDG_CONFIG_HOME": str(home),
+            "XDG_DATA_HOME": str(home),
+        }
+    env.update(extra or {})
+    return env
+
+
+def web_env(home, extra=None):
+    """The base environment for web mode, which must never open a browser."""
+    return base_env(home, dict(extra or {}, JAINE_NO_BROWSER="1"))
+
+
+def write_stub(path, marker=None):
+    """Write an executable stub program, which creates `marker` when it runs.
+
+    Returns the path actually written (`.cmd` is appended on Windows).
+    """
+    path = Path(path)
+    if WINDOWS:
+        path = path.with_name(path.name + ".cmd")
+        body = "@echo off\r\n"
+        if marker is not None:
+            body += 'type nul > "{}"\r\n'.format(marker)
+        path.write_bytes(body.encode())
+    else:
+        body = "#!/bin/sh\n"
+        if marker is not None:
+            body += ": > '{}'\n".format(str(marker).replace("'", "'\\''"))
+        path.write_text(body)
+        path.chmod(path.stat().st_mode | 0o111)
+    return path
+
+
+def is_executable(path):
+    path = Path(path)
+    return path.is_file() and (WINDOWS or os.access(path, os.X_OK))
+
+
+def start(args, new_session=False, **kwargs):
+    """Start a process that can be stopped without touching this one.
+
+    On Windows it gets its own process group, so that CTRL_BREAK reaches it alone. Elsewhere it
+    keeps the caller's group unless `new_session` is set.
+    """
+    if WINDOWS:
+        kwargs["creationflags"] = kwargs.get("creationflags", 0) | CREATE_NEW_PROCESS_GROUP
+    elif new_session:
+        kwargs["start_new_session"] = True
+    return subprocess.Popen([str(arg) for arg in args], **kwargs)
+
+
+def stop(process, timeout=10):
+    """Stop the process as a user would (SIGTERM, CTRL_BREAK on Windows); return its exit code."""
+    if WINDOWS:
+        process.send_signal(signal.CTRL_BREAK_EVENT)
+    else:
+        process.send_signal(signal.SIGTERM)
+    return process.wait(timeout=timeout)
+
+
+def kill_tree(process):
+    """Kill the process and everything it started, then reap it."""
+    if process.poll() is None:
+        if WINDOWS:
+            subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"],
+                           capture_output=True, check=False)
+        else:
+            # Only a process that leads its own group (see `start(new_session=True)`) has a group
+            # to kill; the caller's own group must never be touched.
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                if os.getpgid(process.pid) == process.pid:
+                    os.killpg(process.pid, getattr(signal, "SIGKILL"))
+            with contextlib.suppress(ProcessLookupError):
+                process.kill()
+    with contextlib.suppress(subprocess.TimeoutExpired):
+        process.wait(timeout=10)
+
+
+def terminate_or_kill(process):
+    """End a process that is still running: ask first, then kill its tree."""
+    if process.poll() is None:
+        process.terminate()
+        try:
+            process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            kill_tree(process)
+
+
+def pid_alive(pid):
+    """Whether a process with this id is running."""
+    if WINDOWS:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.OpenProcess.restype = wintypes.HANDLE
+        handle = kernel.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            return False
+        try:
+            code = wintypes.DWORD()
+            return bool(kernel.GetExitCodeProcess(handle, ctypes.byref(code))) and code.value == 259
+        finally:
+            kernel.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def group_alive(group):
+    """Whether any process of a POSIX process group is left (`os.killpg` with signal 0)."""
+    try:
+        os.killpg(group, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        # macOS answers so while the group's last processes are exiting.
+        return True
+    return True
+
+
+def processes_under(directory):
+    """Ids of running programs whose executable lies below `directory` (Windows only)."""
+    directory = str(Path(directory).resolve()).replace("'", "''")
+    script = ("Get-CimInstance Win32_Process | Where-Object "
+              "{{ $_.ExecutablePath -and $_.ExecutablePath -like '{}\\*' }} | "
+              "ForEach-Object {{ $_.ProcessId }}").format(directory)
+    powershell = shutil.which("powershell") or "powershell"
+    result = subprocess.run([powershell, "-NoProfile", "-NonInteractive", "-Command", script],
+                            capture_output=True, text=True, timeout=60, check=False)
+    return [int(line) for line in result.stdout.split() if line.isdigit()]

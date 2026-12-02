@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 
+import proc
 import verify_distribution
 
 
@@ -18,7 +19,7 @@ class VerifyDistributionTests(unittest.TestCase):
             (PermissionError(1, "Operation not permitted"), True),
             (ProcessLookupError(3, "No such process"), False),
         ):
-            with mock.patch.object(verify_distribution.os, "killpg", side_effect=answer):
+            with mock.patch.object(verify_distribution.os, "killpg", side_effect=answer, create=True):
                 self.assertIs(verify_distribution.process_group_alive(1), alive)
 
     def test_web_requires_exact_packaged_assets(self):
@@ -59,12 +60,16 @@ class VerifyDistributionTests(unittest.TestCase):
             root = Path(temp)
             package = root / "copilot"
             (package / "bin").mkdir(parents=True)
-            cli = package / "bin/copilot"
+            cli = package / "bin" / ("copilot" + proc.EXE)
             license_path = package / "LICENSE.md"
             cli.write_bytes(b"synthetic cli")
-            cli.chmod(0o755)
+            if not proc.WINDOWS:
+                cli.chmod(0o755)
             license_path.write_bytes(b"synthetic license")
-            with mock.patch("verify_distribution.fetch_copilot.CLI_SHA256", hashlib.sha256(b"synthetic cli").hexdigest()), \
+            cli_digest = hashlib.sha256(b"synthetic cli").hexdigest()
+            with mock.patch("verify_distribution.fetch_copilot.CLI_SHA256", cli_digest), \
+                    mock.patch.dict(verify_distribution.platforms.TARGETS["windows-x64"],
+                                    copilot_cli_sha256=cli_digest), \
                     mock.patch("verify_distribution.fetch_copilot.LICENSE_SHA256", hashlib.sha256(b"synthetic license").hexdigest()):
                 verify_distribution.verify_bundled_copilot(root)
                 cli.write_bytes(b"modified")

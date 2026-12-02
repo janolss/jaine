@@ -7,10 +7,8 @@ import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
-import platform
 from pathlib import Path
 import re
-import shlex
 import shutil
 import signal
 import socket
@@ -21,9 +19,11 @@ import time
 import urllib.error
 import urllib.request
 
-from build_distribution import START_FILE
+from build_distribution import start_file_for
 import fetch_copilot
 import fetch_modelm8
+import platforms
+import proc
 
 
 REPOSITORY = "11111111-1111-4111-8111-111111111111"
@@ -77,12 +77,10 @@ def verify_incompatible_version(agent, manifest_path):
         modelm8_bin = root / "modelm8" / "bin"
         bin_dir.mkdir()
         modelm8_bin.mkdir(parents=True)
-        copied_agent = bin_dir / "jaine-agent"
+        copied_agent = bin_dir / Path(agent).name
         shutil.copy2(agent, copied_agent)
         marker = root / "modelm8-started"
-        command = modelm8_bin / "modelm8"
-        command.write_text("#!/bin/sh\n: > {}\n".format(shlex.quote(str(marker))))
-        command.chmod(0o755)
+        command = proc.write_stub(modelm8_bin / "modelm8", marker)
         with manifest_path.open(encoding="utf-8") as file:
             manifest = json.load(file)
         manifest["compatibility"]["jaine"] = "=999.0.0"
@@ -91,12 +89,11 @@ def verify_incompatible_version(agent, manifest_path):
         result = subprocess.run(
             [str(copied_agent)],
             cwd=root,
-            env={
-                "PATH": "/usr/bin:/bin",
+            env=proc.base_env(root, {
                 "MODELM8_TRANSPORT": "stdio",
                 "MODELM8_COMMAND": str(command),
                 "AGENT_TOKEN": "integration-token",
-            },
+            }),
             capture_output=True,
             text=True,
             timeout=15,
@@ -109,12 +106,12 @@ def verify_missing_bundled_launcher(agent):
     with tempfile.TemporaryDirectory(prefix="jaine-missing-bundle-test-") as temp:
         root = Path(temp)
         (root / "bin").mkdir()
-        copied_agent = root / "bin" / "jaine-agent"
+        copied_agent = root / "bin" / Path(agent).name
         shutil.copy2(agent, copied_agent)
         result = subprocess.run(
             [str(copied_agent)],
             cwd=root,
-            env={"PATH": "/usr/bin:/bin", "MODELM8_TRANSPORT": "bundled"},
+            env=proc.base_env(root, {"MODELM8_TRANSPORT": "bundled"}),
             capture_output=True,
             text=True,
             timeout=15,
@@ -129,15 +126,13 @@ def verify_doctor_modelm8(agent, directory, version):
         result = subprocess.run(
             [str(agent), "doctor", "--modelm8"],
             cwd=cwd,
-            env={
-                "PATH": "/usr/bin:/bin",
-                "HOME": cwd,
+            env=proc.base_env(cwd, {
                 "AGENT_TOKEN": "integration-token",
                 "MODELM8_TRANSPORT": "bundled",
                 "TWO_C8_BASE_URL": "https://example.invalid",
                 "TWO_C8_API_KEY": "synthetic-test-key",
                 "USE_LLM": "false",
-            },
+            }),
             capture_output=True,
             text=True,
             timeout=30,
@@ -148,13 +143,16 @@ def verify_doctor_modelm8(agent, directory, version):
                 result.stdout, result.stderr))
 
 
-def verify_bundled_copilot(distribution):
+def verify_bundled_copilot(distribution, target=None):
+    target = target or ("windows-x64" if proc.WINDOWS else "macos-arm64")
     root = Path(distribution) / "copilot"
-    cli = root / "bin/copilot"
+    cli = root / "bin" / ("copilot" + platforms.TARGETS[target]["exe"])
     license_path = root / "LICENSE.md"
-    if not cli.is_file() or cli.is_symlink() or not os.access(cli, os.X_OK):
+    if cli.is_symlink() or not proc.is_executable(cli):
         raise ValueError("Missing bundled Copilot CLI")
-    for path, expected in ((cli, fetch_copilot.CLI_SHA256), (license_path, fetch_copilot.LICENSE_SHA256)):
+    cli_sha256 = (fetch_copilot.CLI_SHA256 if target == "macos-arm64"
+                  else platforms.TARGETS[target]["copilot_cli_sha256"])
+    for path, expected in ((cli, cli_sha256), (license_path, fetch_copilot.LICENSE_SHA256)):
         if path.is_symlink() or not path.is_file():
             raise ValueError("Missing Copilot distribution file")
         digest = hashlib.sha256()
@@ -178,13 +176,8 @@ def verify_web(base, assets=UI_ASSETS):
 
 
 def web_environment(home, extra_env=None):
-    """An environment whose `open` is a stub, so a test never opens a browser."""
-    stubs = home / "stubs"
-    stubs.mkdir()
-    browser = stubs / "open"
-    browser.write_text("#!/bin/sh\nexit 0\n")
-    browser.chmod(0o755)
-    return dict(extra_env or {}, PATH=str(stubs), HOME=str(home))
+    """An environment that keeps web mode from opening a browser."""
+    return proc.web_env(home, extra_env)
 
 
 def wait_for_web(process, log_path):
@@ -210,96 +203,105 @@ def web_agent(agent, directory, extra_env=None):
         env = web_environment(home, extra_env)
         log_path = home / "agent.log"
         with log_path.open("wb") as log:
-            process = subprocess.Popen(
-                [str(agent), "web"], cwd=home, env=env, stdout=log, stderr=log,
-            )
+            process = proc.start([agent, "web"], cwd=home, env=env, stdout=log, stderr=log)
         try:
             base, token = wait_for_web(process, log_path)
             yield base, token, home
-            process.send_signal(signal.SIGTERM)
-            if process.wait(timeout=10) != 0:
+            if proc.stop(process) != 0:
                 raise RuntimeError("Web mode did not shut down cleanly")
         except Exception:
             print(log_path.read_text(encoding="utf-8", errors="replace"))
             raise
         finally:
-            if process.poll() is None:
-                process.kill()
-                process.wait()
+            proc.kill_tree(process)
 
 
 def process_group_alive(group):
-    try:
-        os.killpg(group, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        # macOS answers so while the group's last processes are exiting.
-        return True
-    return True
+    return proc.group_alive(group)
 
 
-def verify_start_file(distribution):
+def verify_start_file(distribution, target="macos-arm64"):
     """The double-click file starts web mode, and closing its terminal stops it."""
+    start_file = distribution / start_file_for(target)
     with tempfile.TemporaryDirectory(prefix=".jaine-start-test-", dir=distribution.parent) as temp:
         home = Path(temp)
         env = web_environment(home)
-        # The start file uses ordinary tools; the `open` stub still comes first.
-        env["PATH"] += ":/usr/bin:/bin"
         log_path = home / "agent.log"
         with log_path.open("wb") as log:
-            process = subprocess.Popen(
-                [str(distribution / START_FILE)], cwd=home, env=env, stdin=subprocess.DEVNULL,
-                stdout=log, stderr=log, start_new_session=True,
-            )
+            if proc.WINDOWS:
+                # A new console, as when the file is double-clicked.
+                process = subprocess.Popen(
+                    [str(start_file)], cwd=home, env=env, stdin=subprocess.DEVNULL,
+                    stdout=log, stderr=log, creationflags=proc.CREATE_NEW_CONSOLE)
+            else:
+                process = proc.start([start_file], new_session=True, cwd=home, env=env,
+                                     stdin=subprocess.DEVNULL, stdout=log, stderr=log)
         try:
             wait_for_web(process, log_path)
-            # Closing a terminal window hangs up its whole process group.
-            os.killpg(process.pid, signal.SIGHUP)
-            process.wait(timeout=10)
-            deadline = time.monotonic() + 10
-            while process_group_alive(process.pid):
-                if time.monotonic() >= deadline:
-                    raise RuntimeError("Web mode survived its closed terminal")
-                time.sleep(0.1)
+            if proc.WINDOWS:
+                close_console_and_wait(process, distribution)
+            else:
+                # Closing a terminal window hangs up its whole process group.
+                os.killpg(process.pid, getattr(signal, "SIGHUP"))
+                process.wait(timeout=10)
+                deadline = time.monotonic() + 10
+                while process_group_alive(process.pid):
+                    if time.monotonic() >= deadline:
+                        raise RuntimeError("Web mode survived its closed terminal")
+                    time.sleep(0.1)
         except Exception:
             print(log_path.read_text(encoding="utf-8", errors="replace"))
             raise
         finally:
-            if process_group_alive(process.pid):
-                with contextlib.suppress(ProcessLookupError, PermissionError):
-                    os.killpg(process.pid, signal.SIGKILL)
+            if proc.WINDOWS or process_group_alive(process.pid):
+                proc.kill_tree(process)
             process.wait()
+
+
+def close_console_and_wait(process, distribution):
+    """Windows: close the start file's console window, then expect every program of the package
+    (the agent and modelM8's Node.js) to be gone."""
+    running = proc.processes_under(distribution)
+    if not running:
+        raise RuntimeError("No program of the package is running in the console")
+    # Without /F, taskkill asks the window to close (WM_CLOSE): the agent gets CTRL_CLOSE_EVENT.
+    subprocess.run(["taskkill", "/PID", str(process.pid)], capture_output=True, check=False)
+    deadline = time.monotonic() + 20
+    while True:
+        remaining = [pid for pid in proc.processes_under(distribution) if proc.pid_alive(pid)]
+        if process.poll() is not None and not remaining:
+            return
+        if time.monotonic() >= deadline:
+            raise RuntimeError("Web mode survived its closed console: {}".format(remaining))
+        time.sleep(0.2)
 
 
 def verify_simple_web(agent, directory):
     """Start `jaine-agent web` and check its assets and private Copilot directory."""
     with web_agent(agent, directory) as (base, _, home):
         verify_web(base, SIMPLE_ASSETS + UI_ASSETS)
-        state = home / "Library/Application Support/JAIne/Data/copilot-web"
+        state = proc.data_dir(home) / "copilot-web"
         if not state.is_dir() or list(home.glob(".jaine-copilot-*")):
             raise RuntimeError("Web mode did not use the fixed Copilot directory")
 
 
 def verify(distribution):
     distribution = Path(distribution).resolve(strict=True)
-    host = (platform.system(), platform.machine())
-    target = {("Darwin", "arm64"): "macos-arm64",
-              ("Linux", "x86_64"): "linux-x64"}.get(host)
-    if target is None:
+    target = proc.host_target()
+    if target not in ("macos-arm64", "windows-x64", "linux-x64"):
         raise ValueError("Unsupported distribution test host")
     if (distribution / "modelm8.lock.json").read_bytes() != fetch_modelm8.LOCK_PATH.read_bytes():
         raise ValueError("Packaged modelM8 lock does not match source")
     lock = fetch_modelm8.load_lock(fetch_modelm8.LOCK_PATH, target)
     fetch_modelm8.validate_manifest(distribution / "modelm8", lock)
-    # Web mode requires the bundled Copilot CLI, which only the macOS package has.
-    copilot = target == "macos-arm64"
+    # Web mode requires the bundled Copilot CLI, which only the packages with a start file have.
+    copilot = start_file_for(target) is not None
     if copilot:
-        verify_bundled_copilot(distribution)
+        verify_bundled_copilot(distribution, target)
     verify_agent_with_modelm8(distribution, lock["version"], copilot)
     if copilot:
-        verify_simple_web(distribution / "bin" / "jaine-agent", distribution.parent)
-        verify_start_file(distribution)
+        verify_simple_web(proc.agent_path(distribution), distribution.parent)
+        verify_start_file(distribution, target)
 
 
 def verify_agent_with_modelm8(distribution, version, copilot):
@@ -308,10 +310,10 @@ def verify_agent_with_modelm8(distribution, version, copilot):
     Needs only `bin/jaine-agent` and `modelm8/`, and the bundled Copilot CLI
     when `copilot` is set.
     """
-    agent = distribution / "bin" / "jaine-agent"
-    modelm8 = distribution / "modelm8" / "bin" / "modelm8"
+    agent = proc.agent_path(distribution)
+    modelm8 = proc.modelm8_path(distribution)
     for executable in (agent, modelm8):
-        if not executable.is_file() or not os.access(executable, os.X_OK):
+        if not proc.is_executable(executable):
             raise ValueError("Missing executable: {}".format(executable))
     verify_incompatible_version(agent, distribution / "modelm8" / "manifest.json")
     verify_missing_bundled_launcher(agent)
@@ -330,12 +332,11 @@ def verify_agent_chat(distribution, agent, modelm8, copilot):
             port = sock.getsockname()[1]
         base = "http://127.0.0.1:{}".format(port)
         backend_url = "http://127.0.0.1:{}".format(backend.server_port)
-        env = {
-            "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
+        extra = {
             "PORT": str(port),
             "AGENT_TOKEN": "integration-token",
             "MODELM8_TRANSPORT": "bundled",
-            "MODELM8_COMMAND": "/unused/explicit-modelm8",
+            "MODELM8_COMMAND": str(Path(distribution.anchor) / "unused" / "explicit-modelm8"),
             "MODELM8_TIMEOUT_MS": "10000",
             "TWO_C8_BASE_URL": backend_url,
             "TWO_C8_API_KEY": "synthetic-test-key",
@@ -345,7 +346,7 @@ def verify_agent_chat(distribution, agent, modelm8, copilot):
         }
         with tempfile.TemporaryDirectory(prefix=".jaine-dist-test-", dir=distribution.parent) as cwd, \
                 tempfile.TemporaryFile(mode="w+") as log:
-            env.update({"HOME": cwd, "XDG_CONFIG_HOME": cwd, "XDG_DATA_HOME": cwd})
+            env = proc.base_env(cwd, extra)
             if copilot:
                 state = Path(cwd) / "copilot-state"
                 state.mkdir(mode=0o700)
@@ -354,7 +355,7 @@ def verify_agent_chat(distribution, agent, modelm8, copilot):
                     "JAINE_COPILOT_STATE": str(state),
                     "JAINE_COPILOT_MODEL": "synthetic-model",
                 })
-            process = subprocess.Popen([str(agent)], cwd=cwd, env=env, stdout=log, stderr=log)
+            process = proc.start([agent], cwd=cwd, env=env, stdout=log, stderr=log)
             try:
                 deadline = time.monotonic() + 30
                 while True:
@@ -385,21 +386,14 @@ def verify_agent_chat(distribution, agent, modelm8, copilot):
                 if ("Test Repo ({}) ← context".format(REPOSITORY) not in reply.get("reply", "")
                         or reply.get("toolsUsed") != ["list_repositories"]):
                     raise RuntimeError("Unexpected chat response: {}".format(reply))
-                process.send_signal(signal.SIGTERM)
-                if process.wait(timeout=10) != 0:
+                if proc.stop(process) != 0:
                     raise RuntimeError("Bundled agent did not shut down cleanly")
             except Exception:
                 log.seek(0)
                 print(log.read())
                 raise
             finally:
-                if process.poll() is None:
-                    process.terminate()
-                    try:
-                        process.wait(timeout=10)
-                    except subprocess.TimeoutExpired:
-                        process.kill()
-                        process.wait()
+                proc.terminate_or_kill(process)
     finally:
         backend.shutdown()
         thread.join()

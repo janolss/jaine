@@ -40,8 +40,16 @@ jobs:
       - name: Test web client
         run: node --test web/app.test.cjs web/simple.test.cjs
 
-      - name: Test platform table
-        run: python -m unittest discover -s scripts -p "test_platforms.py"
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Test scripts
+        run: python -m unittest discover -s scripts -p "test_*.py"
+
+      - name: Check that OS details stay in the platform layer
+        run: python scripts/check_platform_boundary.py
 
       - name: Check formatting
         run: cargo +1.98.1 fmt --check
@@ -53,11 +61,82 @@ jobs:
         run: cargo +1.98.1 clippy --locked --all-targets -- -D warnings
 
       # Tests that cannot pass on Windows yet are marked `#[cfg_attr(windows, ignore = "W-..")]`
-      # by the track that owns them. Until the platform tracks are merged this step may fail;
-      # the platform CI track (L) removes `continue-on-error`.
+      # by the track that owns them.
       - name: Test agent
-        continue-on-error: true
         run: cargo +1.98.1 test --locked --no-fail-fast
+
+      - name: Install pywinpty for the interactive setup test
+        run: python -m pip install pywinpty
+
+      - name: Test interactive setup
+        run: python scripts/integration_setup.py
+
+      - name: Set up Java for the plugin
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      # The Extension Framework comes from the open dependency folder of
+      # extension.2c8.com, checked against a pinned SHA-256.
+      - name: Build the Modeling Tool plugin
+        working-directory: .
+        shell: pwsh
+        run: |
+          $ef = plugin/scripts/fetch-ef.ps1 "$env:RUNNER_TEMP\extension-framework"
+          plugin/scripts/build.ps1 -EfJar $ef
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $jar = Get-ChildItem plugin/target -Filter 'jaine-*.jar' | Select-Object -First 1
+          Copy-Item $jar.FullName "$env:RUNNER_TEMP\jaine-plugin.jar"
+
+      - name: Build agent distribution
+        shell: pwsh
+        run: >
+          python scripts/build_distribution.py "$env:RUNNER_TEMP\jaine-windows-x64"
+          --plugin-jar "$env:RUNNER_TEMP\jaine-plugin.jar"
+          --archive "$env:RUNNER_TEMP\jaine-windows-x64.zip"
+        env:
+          RUSTUP_TOOLCHAIN: "1.98.1"
+
+      - name: Test packaged modelM8 with mock backend
+        run: cargo +1.98.1 test --locked packaged_modelm8_stdio_with_mock_backend -- --ignored
+        env:
+          JAINE_TEST_MODELM8_COMMAND: ${{ runner.temp }}\jaine-windows-x64\modelm8\bin\modelm8.cmd
+
+      - name: Unpack and test distribution
+        shell: pwsh
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP 'jaine-windows-x64.zip'
+          $expected = (Get-Content "$zip.sha256" -Raw).Split(' ')[0].Trim().ToLowerInvariant()
+          if ((Get-FileHash -Algorithm SHA256 $zip).Hash.ToLowerInvariant() -ne $expected) {
+            throw 'The archive does not match its .sha256 file'
+          }
+          $test = Join-Path $env:RUNNER_TEMP 'distribution-test'
+          New-Item -ItemType Directory $test | Out-Null
+          Expand-Archive -LiteralPath $zip -DestinationPath $test
+          $dist = Join-Path $test 'jaine-windows-x64'
+          python scripts/verify_distribution.py $dist
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/verify_grounded_review.py $dist
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/verify_web_writes.py $dist
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # modelM8's CI runs this check with nothing but the agent and its package.
+          $pair = Join-Path $env:RUNNER_TEMP 'pair-test'
+          New-Item -ItemType Directory "$pair\bin" | Out-Null
+          Copy-Item "$dist\bin\jaine-agent.exe" "$pair\bin\"
+          Copy-Item -Recurse "$dist\modelm8" "$pair\modelm8"
+          python scripts/verify_modelm8_pair.py $pair
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload tested distribution
+        uses: actions/upload-artifact@v4
+        with:
+          name: jaine-windows-x64
+          path: |
+            ${{ runner.temp }}\jaine-windows-x64.zip
+            ${{ runner.temp }}\jaine-windows-x64.zip.sha256
+          if-no-files-found: error
 
       - name: List tests that are still ignored for Windows
         shell: bash
