@@ -1,5 +1,12 @@
 #!/usr/bin/env python3
-"""Publish the tested JAIne agent distribution without overwriting release assets."""
+"""Publish the tested JAIne release (agent archives, tray installers, latest.json) without
+overwriting release assets.
+
+The directory holds already downloaded artifacts under fixed names:
+  jaine-macos-arm64.tar.gz + .sha256    jaine-windows-x64.zip + .sha256   (tested agent distributions)
+  JAIne.dmg                             JAIne.app.tar.gz + .sig           JAIne-setup.exe + .sig
+Each is published as <asset> and <asset>.sha256 under a versioned name; latest.json is created
+here, byte-identical on a re-run. The .sig files are embedded in latest.json, not uploaded."""
 
 import argparse
 import hashlib
@@ -59,32 +66,112 @@ def missing_assets(release, files):
     return missing
 
 
-def publish(repo, tag, directory, gh=run_gh):
+# Fixed input names inside the artifact directory. The release workflow downloads the
+# artifacts of the test jobs and the tray jobs into one directory with exactly these names.
+# `sha256_required` inputs must come with a `<name>.sha256` made by the job that tested them;
+# the others get their checksum from this script. `.sig` files are read, never uploaded.
+AGENT_MACOS = "jaine-macos-arm64.tar.gz"
+AGENT_WINDOWS = "jaine-windows-x64.zip"
+TRAY_DMG = "JAIne.dmg"
+TRAY_APP = "JAIne.app.tar.gz"
+TRAY_APP_SIG = "JAIne.app.tar.gz.sig"
+TRAY_EXE = "JAIne-setup.exe"
+TRAY_EXE_SIG = "JAIne-setup.exe.sig"
+
+# (input name, sha256 file required, release asset name for version V)
+INPUTS = [
+    (AGENT_MACOS, True, "jaine-agent-{v}-macos-arm64.tar.gz"),
+    (AGENT_WINDOWS, True, "jaine-agent-{v}-windows-x64.zip"),
+    (TRAY_DMG, False, "JAIne_{v}_aarch64.dmg"),
+    (TRAY_APP, False, "JAIne_{v}_aarch64.app.tar.gz"),
+    (TRAY_EXE, False, "JAIne_{v}_x64-setup.exe"),
+]
+
+TAG_PATTERN = re.compile(
+    r"v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)"
+    r"(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?"
+    r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?"
+)
+PUB_DATE_PATTERN = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z")
+
+
+def read_signature(path):
+    if not path.is_file():
+        raise ValueError("Missing signature file: {}".format(path.name))
+    signature = path.read_text(encoding="utf-8").strip()
+    if not signature:
+        raise ValueError("Empty signature file: {}".format(path.name))
+    return signature
+
+
+def download_url(repo, tag, name):
+    return "https://github.com/{}/releases/download/{}/{}".format(repo, quote(tag, safe=""), quote(name, safe=""))
+
+
+def latest_json(repo, tag, pub_date, signatures, names):
+    """The updater manifest. Deterministic: sorted keys, fixed indent, trailing newline."""
+    manifest = {
+        "version": tag[1:],
+        "pub_date": pub_date,
+        "platforms": {
+            "windows-x86_64": {
+                "signature": signatures[TRAY_EXE],
+                "url": download_url(repo, tag, names[TRAY_EXE]),
+            },
+            "darwin-aarch64": {
+                "signature": signatures[TRAY_APP],
+                "url": download_url(repo, tag, names[TRAY_APP]),
+            },
+        },
+    }
+    return json.dumps(manifest, indent=2, sort_keys=True) + "\n"
+
+
+def publish(repo, tag, directory, pub_date, gh=run_gh):
     if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo):
         raise ValueError("Invalid repository")
-    match = re.fullmatch(
-        r"v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)"
-        r"(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?"
-        r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?",
-        tag,
-    )
+    match = TAG_PATTERN.fullmatch(tag)
     if not match:
         raise ValueError("Invalid release tag; expected a v-prefixed version")
+    if not PUB_DATE_PATTERN.fullmatch(pub_date):
+        raise ValueError("Invalid pub date; expected UTC RFC 3339, e.g. 2026-01-02T03:04:05Z")
+    version = tag[1:]
     directory = Path(directory)
-    original = directory / "jaine-macos-arm64.tar.gz"
-    digest = sha256(original)
-    expected_checksum = "{}  {}\n".format(digest, original.name)
-    if (directory / (original.name + ".sha256")).read_text(encoding="utf-8") != expected_checksum:
-        raise ValueError("Downloaded distribution checksum mismatch")
+
+    # Everything is checked before anything is created or uploaded.
+    sources = []
+    for name, sha_required, release_name in INPUTS:
+        source = directory / name
+        if not source.is_file():
+            raise ValueError("Missing release input: {}".format(name))
+        digest = sha256(source)
+        checksum_file = directory / (name + ".sha256")
+        if checksum_file.is_file():
+            if checksum_file.read_text(encoding="utf-8") != "{}  {}\n".format(digest, name):
+                raise ValueError("Downloaded {} checksum mismatch".format(name))
+        elif sha_required:
+            raise ValueError("Missing checksum file: {}.sha256".format(name))
+        sources.append((source, digest, release_name.format(v=version)))
+    signatures = {name: read_signature(directory / (name + ".sig")) for name in (TRAY_APP, TRAY_EXE)}
+    names = {name: release_name.format(v=version) for name, _, release_name in INPUTS}
 
     with tempfile.TemporaryDirectory(prefix="jaine-release-") as temp:
-        asset = Path(temp) / "jaine-agent-{}-macos-arm64.tar.gz".format(tag[1:])
-        shutil.copyfile(original, asset)
-        if sha256(asset) != digest:
-            raise ValueError("Distribution changed during release preparation")
-        checksum = Path(str(asset) + ".sha256")
-        checksum.write_text("{}  {}\n".format(digest, asset.name), encoding="utf-8")
-        files = [(asset, digest), (checksum, sha256(checksum))]
+        files = []
+
+        def add(asset):
+            checksum = Path(str(asset) + ".sha256")
+            checksum.write_text("{}  {}\n".format(sha256(asset), asset.name), encoding="utf-8")
+            files.extend([(asset, sha256(asset)), (checksum, sha256(checksum))])
+
+        for source, digest, release_name in sources:
+            asset = Path(temp) / release_name
+            shutil.copyfile(source, asset)
+            if sha256(asset) != digest:
+                raise ValueError("{} changed during release preparation".format(source.name))
+            add(asset)
+        manifest = Path(temp) / "latest.json"
+        manifest.write_text(latest_json(repo, tag, pub_date, signatures, names), encoding="utf-8", newline="\n")
+        add(manifest)
 
         release = get_release(repo, tag, gh)
         if release is None:
@@ -116,9 +203,10 @@ def main():
     parser.add_argument("repository")
     parser.add_argument("tag")
     parser.add_argument("directory", type=Path)
+    parser.add_argument("--pub-date", required=True, help="tag commit time in UTC, e.g. 2026-01-02T03:04:05Z")
     args = parser.parse_args()
     try:
-        uploaded = publish(args.repository, args.tag, args.directory)
+        uploaded = publish(args.repository, args.tag, args.directory, args.pub_date)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         parser.exit(1, "Release publication failed: {}\n".format(error))
     print("Release verified; {} missing asset(s) uploaded separately.".format(uploaded))
