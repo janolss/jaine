@@ -1015,12 +1015,14 @@ async fn handle_chat_with_llm(
     handle_agent_tool_loop(
         config,
         req,
-        session_id,
         &config.ollama_model,
         &client,
-        source_context,
-        experimental,
-        project_data,
+        AgentToolLoopContext {
+            session_id,
+            source_context,
+            experimental,
+            project_data,
+        },
     )
     .await
     .map_err(|error| error.to_string())
@@ -1101,12 +1103,14 @@ pub(crate) async fn handle_chat_with_provider<P: LlmProvider>(
     handle_agent_tool_loop(
         config,
         req,
-        session_id,
         model,
         client,
-        source_context,
-        false,
-        None,
+        AgentToolLoopContext {
+            session_id,
+            source_context,
+            experimental: false,
+            project_data: None,
+        },
     )
     .await
     .map_err(|error| error.to_string())
@@ -1198,17 +1202,27 @@ pub(crate) async fn warm_up(
     }
 }
 
+pub(crate) struct AgentToolLoopContext<'a> {
+    pub(crate) session_id: &'a str,
+    pub(crate) source_context: Option<(&'a str, &'a str)>,
+    pub(crate) experimental: bool,
+    pub(crate) project_data: Option<&'a std::path::Path>,
+}
+
 pub(crate) async fn handle_agent_tool_loop<P: LlmProvider>(
     config: &Config,
     req: &ChatRequest,
-    session_id: &str,
     model: &str,
     client: &P,
-    source_context: Option<(&str, &str)>,
-    experimental: bool,
-    project_data: Option<&std::path::Path>,
+    context: AgentToolLoopContext<'_>,
 ) -> Result<ChatResponse, crate::grounded::GroundedError> {
     use crate::grounded::GroundedError;
+    let AgentToolLoopContext {
+        session_id,
+        source_context,
+        experimental,
+        project_data,
+    } = context;
     if let Some(approver) = &req.approver {
         approver.accept_stop();
     }
@@ -1731,12 +1745,14 @@ async fn handle_provider_turn(
             handle_agent_tool_loop(
                 &selected,
                 &request,
-                &id,
                 &selection.model,
                 &client,
-                source,
-                experimental,
-                project_data.as_deref(),
+                AgentToolLoopContext {
+                    session_id: &id,
+                    source_context: source,
+                    experimental,
+                    project_data: project_data.as_deref(),
+                },
             )
             .await
         }

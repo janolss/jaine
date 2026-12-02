@@ -575,12 +575,14 @@ async fn experimental_tool_policy_retains_discovered_write_tools() {
             crate::chat::handle_agent_tool_loop(
                 &config,
                 &request,
-                &id,
                 "synthetic-model",
                 &planner,
-                None,
-                true,
-                None,
+                crate::chat::AgentToolLoopContext {
+                    session_id: &id,
+                    source_context: None,
+                    experimental: true,
+                    project_data: None,
+                },
             )
             .await
             .map_err(|error| error.to_string())
