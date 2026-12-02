@@ -17,11 +17,6 @@
       <div id="saved-chats"></div>
       <p class="side-hint">Chattarna visas för valt repo på den anslutna 2c8-adressen. Slå på sparande i inställningarna.</p>
       <footer class="profile">
-        <div class="profile-login">
-          <strong>Inloggning</strong>
-          <p id="login-status" role="status"></p>
-          <button id="login" type="button" disabled>Logga in</button>
-        </div>
         <button id="settings-open" type="button" class="icon" aria-label="Inställningar" title="Inställningar">⚙</button>
       </footer>
     </aside>
@@ -29,26 +24,23 @@
     <main class="main">
       <header class="topbar">
         <button id="sidebar-toggle" type="button" class="icon" aria-label="Visa eller dölj chattar">☰</button>
-        <div id="setup" class="setup-bar">
-          <div class="field">
-            <label for="repository">2c8-repo</label>
-            <select id="repository" disabled><option>Anslut till 2c8 först</option></select>
-          </div>
-          <div class="field">
-            <label for="provider">Provider</label>
-            <select id="provider" disabled><option value="">Hämtar providers …</option></select>
-          </div>
-          <div class="field">
-            <label for="model">Modell</label>
-            <select id="model" disabled><option value="">Välj provider för att hämta modeller</option></select>
-          </div>
-          <button id="start" type="button" class="primary" disabled>Starta chatt</button>
-        </div>
         <p id="session-summary" class="session-summary" hidden></p>
         <button id="open-workspace" type="button" class="quiet" disabled>Öppna projekt och källor</button>
       </header>
       <div class="notes">
-        <div id="setup-notes">
+        <p id="session-status" role="status"></p>
+      </div>
+
+      <section class="chat" aria-label="Chatt">
+        <!-- Shown until a chat has started: the provider is chosen here. -->
+        <div id="setup-notes" class="empty-state">
+          <h1>Vad vill du göra?</h1>
+          <div id="provider-choices" class="choices" role="radiogroup" aria-label="Provider"></div>
+          <select id="provider" class="visually-hidden" aria-hidden="true" tabindex="-1" disabled><option value="">Hämtar providers …</option></select>
+          <div class="login-row">
+            <button id="login" type="button" class="quiet" disabled>Logga in</button>
+            <span id="login-status" role="status"></span>
+          </div>
           <p id="connect-hint" class="hint">Anslut till 2c8 i inställningarna (⚙) för att välja repo.</p>
           <p class="hint">Frågor och verktygsresultat skickas till den valda modellen och kan lämna datorn, exempelvis med GitHub Copilot.</p>
           <p id="models-status" role="status"></p>
@@ -58,10 +50,6 @@
             <pre id="model-details"></pre>
           </details>
         </div>
-        <p id="session-status" role="status"></p>
-      </div>
-
-      <section class="chat" aria-label="Chatt">
         <div id="conversation" aria-live="polite"></div>
         <!-- Outside the live region, so a screen reader is not read every change. -->
         <div id="chat-draft" class="message draft" hidden></div>
@@ -74,18 +62,32 @@
       </section>
 
       <form id="chat-form" class="composer">
-        <div id="reasoning-container" hidden>
-          <label for="reasoning">Resonemangsnivå (lägre svarar snabbare men tänker mindre)</label>
-          <select id="reasoning"></select>
-        </div>
+        <p id="chat-status" role="status"></p>
+        <p id="chat-progress"></p>
         <div class="composer-row">
           <label for="message" class="visually-hidden">Meddelande</label>
-          <textarea id="message" rows="2" placeholder="Vad vill du göra i repot?" disabled></textarea>
+          <textarea id="message" rows="6" placeholder="Vad vill du göra i repot?" disabled></textarea>
           <button id="send" class="primary" disabled>Skicka</button>
           <button id="stop" type="button" class="deny" hidden>Avbryt svaret</button>
         </div>
-        <p id="chat-status" role="status"></p>
-        <p id="chat-progress"></p>
+        <!-- Repository, model and reasoning level, in that order. -->
+        <div id="setup" class="composer-bar">
+          <div class="pick-group">
+            <div class="pick">
+              <label for="repository" class="visually-hidden">2c8-repo</label>
+              <select id="repository" disabled><option>Anslut till 2c8 först</option></select>
+            </div>
+            <div class="pick">
+              <label for="model" class="visually-hidden">Modell</label>
+              <select id="model" disabled><option value="">Välj provider för att hämta modeller</option></select>
+            </div>
+            <div id="reasoning-container" class="pick" hidden>
+              <label for="reasoning" class="visually-hidden">Resonemangsnivå</label>
+              <select id="reasoning"></select>
+            </div>
+          </div>
+        </div>
+        <button id="start" type="button" hidden disabled>Starta chatt</button>
       </form>
     </main>
   </div>

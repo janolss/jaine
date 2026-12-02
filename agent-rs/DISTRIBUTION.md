@@ -11,7 +11,7 @@ Node.js runtime and, on macOS, the GitHub Copilot CLI. Ollama is not included.
 | `modelm8/bin/modelm8` | modelM8 launcher. |
 | `modelm8.lock.json` | modelM8 release and verified archive checksum. |
 | `copilot/bin/copilot`, `copilot/LICENSE.md` | Unmodified GitHub Copilot CLI 1.0.117 and its licence (macOS ARM64 only). |
-| `plugin/jaine.jar`, `plugin/jaine.jar.sha256` | Optional: the Modeling Tool plugin, only in locally built packages. |
+| `plugin/jaine.jar`, `plugin/jaine.jar.sha256` | The Modeling Tool plugin. Optional when a package is built by hand without `--plugin-jar`. |
 
 ## Install on macOS
 

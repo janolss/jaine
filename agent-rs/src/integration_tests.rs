@@ -4252,7 +4252,7 @@ async fn provider_overview_requires_auth_and_reports_model_presence() {
         assert_eq!(
             body,
             json!({"providers": [{
-                "id": "ollama", "enabled": true, "configuredModel": "test-model",
+                "id": "ollama", "name": "Ollama", "enabled": true, "configuredModel": "test-model",
                 "status": "reachable", "models": models, "configuredModelPresent": present,
                 "requiresLogin": false
             }]})
@@ -4278,7 +4278,7 @@ async fn provider_overview_handles_disabled_and_failed_checks_without_leaking_de
     assert_eq!(
         response,
         json!({"providers": [{
-            "id": "ollama", "enabled": false, "configuredModel": "test-model",
+            "id": "ollama", "name": "Ollama", "enabled": false, "configuredModel": "test-model",
             "status": "not_checked", "models": null, "configuredModelPresent": null,
             "requiresLogin": false
         }]})
@@ -4308,7 +4308,7 @@ async fn provider_overview_handles_disabled_and_failed_checks_without_leaking_de
         assert_eq!(
             response,
             json!({"providers": [{
-                "id": "ollama", "enabled": true, "configuredModel": "test-model",
+                "id": "ollama", "name": "Ollama", "enabled": true, "configuredModel": "test-model",
                 "status": "unavailable", "models": null, "configuredModelPresent": null,
                 "requiresLogin": false
             }]})

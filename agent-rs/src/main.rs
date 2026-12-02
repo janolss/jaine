@@ -1834,7 +1834,13 @@ fn router_with_project_data(
 #[tokio::main]
 async fn main() {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    let simple = args.len() == 1 && args[0] == "web";
+    // `--no-browser` lets a supervising app start the web agent without a browser tab.
+    let simple = !args.is_empty()
+        && args[0] == "web"
+        && args.len() <= 2
+        && args.get(1).is_none_or(|flag| flag == "--no-browser");
+    let open_browser = !args.iter().any(|arg| arg == "--no-browser")
+        && std::env::var_os("JAINE_NO_BROWSER").is_none_or(|value| value.is_empty());
     if !args.is_empty() && !simple {
         match args.as_slice() {
             [arg] if arg == "setup" => {
@@ -1860,15 +1866,22 @@ async fn main() {
             }
             [arg] if arg == "--help" || arg == "-h" => {
                 println!(
-                    "Usage: jaine-agent [web|setup|doctor [--ollama|--modelm8]]\n\nWithout arguments, start the agent. Doctor is offline unless a diagnostic option is specified."
+                    "Usage: jaine-agent [web [--no-browser]|setup|doctor [--ollama|--modelm8]]\n\nWithout arguments, start the agent. Doctor is offline unless a diagnostic option is specified."
                 );
             }
             _ => {
-                eprintln!("Usage: jaine-agent [setup|doctor [--ollama|--modelm8]]");
+                eprintln!("Usage: jaine-agent [web [--no-browser]|setup|doctor [--ollama|--modelm8]]");
                 std::process::exit(2);
             }
         }
         return;
+    }
+    if simple
+        && let Some(data) = paths::user_directories().data
+        && let Some(url) = settings_store::running_agent(&data)
+    {
+        eprintln!("jaine-agent: JAIne körs redan på {url}. Avsluta den först.");
+        std::process::exit(1);
     }
     let mut config = if simple {
         config::simple_web().unwrap_or_else(|e| {
@@ -1998,7 +2011,9 @@ async fn main() {
     if simple {
         let url = format!("http://{bound_addr}/simple/#{}", config.agent_token);
         println!("Öppna JAIne: {url}");
-        if let Err(error) = std::process::Command::new("open").arg(&url).spawn() {
+        if open_browser
+            && let Err(error) = std::process::Command::new("open").arg(&url).spawn()
+        {
             eprintln!("Kunde inte öppna webbläsaren: {error}. Använd länken ovan.");
         }
     } else {

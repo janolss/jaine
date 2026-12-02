@@ -44,8 +44,23 @@ jobs:
           cargo +1.98.1 build --locked
           python3 scripts/integration_setup.py
 
+      - name: Set up Java for the plugin
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      # The Extension Framework comes from the open dependency folder of
+      # extension.2c8.com, checked against a pinned SHA-256.
+      - name: Build the Modeling Tool plugin
+        working-directory: .
+        run: |
+          EF_JAR="$(plugin/scripts/fetch-ef.sh "$RUNNER_TEMP/extension-framework")"
+          EF_JAR="$EF_JAR" plugin/scripts/build.sh
+          cp plugin/target/jaine-*.jar "$RUNNER_TEMP/jaine-plugin.jar"
+
       - name: Build agent distribution
-        run: python3 scripts/build_distribution.py "$RUNNER_TEMP/jaine-macos-arm64"
+        run: python3 scripts/build_distribution.py "$RUNNER_TEMP/jaine-macos-arm64" --plugin-jar "$RUNNER_TEMP/jaine-plugin.jar"
         env:
           RUSTUP_TOOLCHAIN: "1.98.1"
 

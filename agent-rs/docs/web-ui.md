@@ -21,18 +21,28 @@ page memory only (nothing in browser storage). They refuse the default token
 
 ## Simple view (`/simple/`)
 
-Started by `jaine-agent web` (or *Starta JAIne.command* in the macOS package).
+Started by `jaine-agent web` (or *Starta JAIne.command* in the macOS package, or by the [tray app](../../tray/README.md)).
+`jaine-agent web --no-browser` (or `JAINE_NO_BROWSER=1`) does not open the browser; the address is still printed as `Öppna JAIne: …`. Only one web agent can run per user: a second `jaine-agent web` refuses to start while the one in `agent.json` is alive.
 The terminal prints the link `http://127.0.0.1:<port>/simple/#<token>` and opens
 it. The page is laid out as a chat application:
 
 - **Sidebar:** *+ Ny chatt* (new chat), the list of saved chats for the selected
-  repository, GitHub login status with *Logga in*, and the settings button (⚙).
-- **Top bar:** repository, provider and model, and *Starta chatt*. The last model
-  used per provider is preselected, also after a restart. Model metadata from the
-  provider (for Copilot including billing information) can be expanded below.
-- **Chat:** the conversation, approvals, progress, the streamed draft, a
-  reasoning level selector for models that offer levels, and *Avbryt svaret*
-  (cancel). An Ollama model is warmed up when a chat starts and when the
+  repository, and the settings button (⚙).
+- **Empty state (no chat yet):** the providers are listed in the middle as a
+  choice (by name, such as *GitHub Copilot*), with *Logga in* and the sign-in
+  status under them, the model count, and the model metadata from the provider
+  (for Copilot including billing information) to expand.
+- **Under the message box:** the repository, the model and, for models that offer
+  levels, the reasoning level, next to each other on the left. The last provider, repository and
+  model per provider are chosen again when the page opens, also after a restart
+  (the agent keeps them, since the port and the browser's own storage change). There is no start button:
+  the chat starts with the first message, once a repository and a model are
+  chosen. Another repository starts a new chat, and so does another provider
+  (chosen with *+ Ny chatt*).
+- **Chat:** the conversation, approvals, progress, the streamed draft and
+  *Avbryt svaret* (cancel). The model can be changed in a running chat, within the
+  provider (`POST /v1/session/model`); the chat shows a line about it and saved
+  chats do not. An Ollama model is warmed up when a chat starts and when the
   reasoning level changes.
 - **Settings dialog (⚙):**
   - *2c8-anslutning*: backend URL, API key and the checkbox that allows changes

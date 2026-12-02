@@ -85,7 +85,7 @@ support, not that storage or providers are reachable right now.
 
 ## Providers and sessions
 
-**`GET /v1/providers`** lists `ollama` and, if configured, the Copilot provider.
+**`GET /v1/providers`** lists `ollama` and, if configured, the Copilot provider. Each provider has an `id` for the API and a `name` for people (*Ollama*, *GitHub Copilot*); clients show the name.
 Each entry has `id`, `enabled`, `status` and `requiresLogin`. Ollama also has
 `configuredModel`, `models` and `configuredModelPresent`; the model list is
 fetched on every call. When Ollama cannot be reached, `status` is `unavailable`
@@ -276,6 +276,7 @@ the 2c8 API key.
 | `POST`, `GET /simple/login` | Start / poll GitHub login. |
 | `GET /simple/models` | Models of the selected provider. |
 | `GET`, `POST /simple/model-choice` | Last model per provider. |
+| `GET`, `POST /simple/last-choice` | Last provider and repository: `{"provider"?, "repositoryId"?}`; the parts are saved one by one. |
 | `POST /simple/connect` | `{"baseUrl", "apiKey", "allowWrites"}` — start modelM8 without saving. |
 
 The `/v1/chats…` endpoints are also available under `/simple/chats…`; the web

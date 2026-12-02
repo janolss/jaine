@@ -29,12 +29,14 @@ The panel is reduced to choosing a model, chatting and approving changes. All
 text in the panel is Swedish.
 
 - **Provider and model.** Two selects under the chat show a grey hint (*Välj
-  provider*, *Välj modell*) until something is chosen. `copilot-2c8-grounded` is
-  shown as *GitHub Copilot*. The last provider and model are remembered per user
-  (Java preferences) and filled in at the next start; the model is only filled in
+  provider*, *Välj modell*) until something is chosen. The providers are listed by the names the
+  agent gives them, such as *GitHub Copilot*. The last provider and model are
+  remembered per user (Java preferences) and filled in at the next start; the model is only filled in
   if the provider is already signed in, and a sign-in is never started by itself.
-  Choosing a model starts a new chat with it (`POST /v1/sessions`) and clears the
-  previous one. If a model is chosen but there is no chat (for example after a
+  Choosing a model when there is no chat starts one (`POST /v1/sessions`). In a
+  running chat, choosing another model of the same provider changes the model
+  (`POST /v1/session/model`) and keeps the chat, with a line in it; choosing
+  another provider starts a new chat and clears the previous one. If a model is chosen but there is no chat (for example after a
   repository change), the chat is created when the first message is sent.
 - **Send** posts the message to `POST /v1/chat` with the active repository and
   the active model (below).
@@ -118,6 +120,13 @@ Requirements: Java 21+, Maven, and a licensed Extension Framework 2026.1.1
 ./plugin/scripts/install-ef-deps.sh   # copy the Extension Framework from a local MT installation into ~/.m2
 ./plugin/scripts/build.sh             # runs the tests and packages the JAR
 ```
+
+Without a local Modeling Tool, `plugin/scripts/fetch-ef.sh <folder>` downloads the
+Extension Framework 2025.2-SNAPSHOT JAR from the open dependency folder of
+extension.2c8.com (checked against a pinned SHA-256) and prints its path, for
+`EF_JAR` below. The plugin compiles to the same classes as against 2026.1.1, and
+both export the packages the manifest requires (store 12.0, ui 5.0). CI builds the
+plugin this way.
 
 Alternatively point the build at an existing file without installing it:
 `EF_JAR=/path/to/ExtensionFrameworkMaven-2026.1.1.jar ./plugin/scripts/build.sh`.

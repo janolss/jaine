@@ -89,6 +89,8 @@ public final class JaineChatPanel extends JPanel {
   private String sessionRepositoryId;
   private String sessionId;
   private String sessionProvider;
+  /** The model the running chat uses; changing it keeps the chat, changing provider starts a new one. */
+  private String sessionModelId;
   private AgentClient.ProjectCreation pendingCreation;
   private boolean pendingUncertain;
   private PendingSourceImport pendingSourceImport;
@@ -552,7 +554,7 @@ public final class JaineChatPanel extends JPanel {
     modelBox.addActionListener(e -> {
       if (!updatingBoxes && modelBox.getSelectedItem() instanceof AgentClient.AvailableModel model
           && providerBox.getSelectedItem() instanceof AgentClient.AvailableProvider provider)
-        startSession(provider, model);
+        changeModel(provider, model);
     });
     approveButton.addActionListener(e -> answerApproval(AgentClient.Decision.APPROVE));
     approveSessionButton.addActionListener(e -> answerApproval(AgentClient.Decision.APPROVE_SESSION));
@@ -588,6 +590,7 @@ public final class JaineChatPanel extends JPanel {
           endSessionApproval(sessionId);
           sessionId = null;
           sessionProvider = null;
+          sessionModelId = null;
           modelGeneration.incrementAndGet();
           projectGeneration.incrementAndGet();
           clearChatSource();
@@ -995,6 +998,43 @@ public final class JaineChatPanel extends JPanel {
     startSession(provider, model, null);
   }
 
+  /** In a running chat the model is changed within the provider; another provider starts a new chat. */
+  private void changeModel(AgentClient.AvailableProvider provider, AgentClient.AvailableModel model) {
+    applyPendingContextChange();
+    String sid = sessionId;
+    String previous = sessionModelId;
+    String repo = sessionRepositoryId;
+    if (sid == null || previous == null || repo == null || !provider.id().equals(sessionProvider)) {
+      startSession(provider, model);
+      return;
+    }
+    if (model.id().equals(previous)) return;
+    if (!busy.compareAndSet(false, true)) return;
+    long generation = contextGeneration.get();
+    setBusyUi(true);
+    CompletableFuture.supplyAsync(() -> {
+      try { return client.selectModel(sid, provider.id(), model.id()); }
+      catch (Exception ex) { throw new java.util.concurrent.CompletionException(ex); }
+    }).whenComplete((response, error) -> SwingUtilities.invokeLater(() -> {
+      if (disposed) return;
+      finishOperation();
+      if (!sameSession(generation, sid, repo)) return;
+      if (error != null || response == null || !model.id().equals(response.model())) {
+        updatingBoxes = true;
+        try {
+          for (int i = 0; i < modelBox.getItemCount(); i++)
+            if (modelBox.getItemAt(i).id().equals(previous)) modelBox.setSelectedIndex(i);
+        } finally { updatingBoxes = false; }
+        appendSystem("Modellen kunde inte bytas.");
+        return;
+      }
+      sessionModelId = model.id();
+      modelLabel.setText("Modell: " + provider + " / " + model);
+      appendSystem("Modell: " + model + ".");
+      rememberChoice(provider.id(), model.id());
+    }));
+  }
+
   private void startSession(AgentClient.AvailableProvider provider, AgentClient.AvailableModel model,
       Runnable afterCreated) {
     applyPendingContextChange();
@@ -1021,6 +1061,7 @@ public final class JaineChatPanel extends JPanel {
       endSessionApproval(sessionId);
       sessionId = created.sessionId();
       sessionProvider = created.provider();
+      sessionModelId = created.model();
       sessionRepositoryId = repo.id();
       modelGeneration.incrementAndGet();
       projectGeneration.incrementAndGet();
@@ -2534,6 +2575,7 @@ public final class JaineChatPanel extends JPanel {
     endSessionApproval(sessionId);
     sessionId = null;
     sessionProvider = null;
+    sessionModelId = null;
     sessionRepositoryId = null;
     modelLabel.setText("Modell: ingen session");
     projectLabel.setText("Projekt: ingen session");
@@ -2609,6 +2651,7 @@ public final class JaineChatPanel extends JPanel {
       endSessionApproval(sessionId);
       sessionId = null;
       sessionProvider = null;
+      sessionModelId = null;
       sessionRepositoryId = context.id();
       modelLabel.setText("Modell: ingen session");
       projectGeneration.incrementAndGet();

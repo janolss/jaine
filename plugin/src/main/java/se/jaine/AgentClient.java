@@ -48,10 +48,9 @@ public final class AgentClient {
   public record Provider(String id, boolean enabled, String status, List<String> models) {}
   public record ModelSelection(String provider, String model) {}
   public record CreatedSession(String sessionId, String provider, String model) {}
-  public record AvailableProvider(String id, boolean enabled, boolean requiresLogin) {
-    @Override public String toString() {
-      return "copilot-2c8-grounded".equals(id) ? "GitHub Copilot" : id;
-    }
+  /** {@code name} is what the agent says users should see; older agents send none. */
+  public record AvailableProvider(String id, String name, boolean enabled, boolean requiresLogin) {
+    @Override public String toString() { return name; }
   }
   public record AvailableModel(String id, String name, Object metadata) {
     @Override public String toString() { return name; }
@@ -214,7 +213,9 @@ public final class AgentClient {
           || id.isBlank() || !ids.add(id) || !(provider.get("enabled") instanceof Boolean enabled)
           || !(provider.get("requiresLogin") instanceof Boolean requiresLogin))
         throw new IOException("Ogiltigt providersvar");
-      result.add(new AvailableProvider(id, enabled, requiresLogin));
+      String name = provider.get("name") instanceof String text && !text.isBlank() ? text
+          : "copilot-2c8-grounded".equals(id) ? "GitHub Copilot" : id;
+      result.add(new AvailableProvider(id, name, enabled, requiresLogin));
     }
     return List.copyOf(result);
   }
