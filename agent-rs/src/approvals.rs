@@ -1527,8 +1527,8 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[tokio::test]
+    #[cfg_attr(windows, ignore = "W-A: needs the Windows private_fs implementation")]
     async fn decisions_and_outcomes_are_written_down() {
         let root = std::env::temp_dir()
             .canonicalize()
