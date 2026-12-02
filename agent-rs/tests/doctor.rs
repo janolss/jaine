@@ -33,7 +33,12 @@ impl Fixture {
             .current_dir(self.root.join("work"))
             .env_clear()
             .env("HOME", self.root.join("home"))
+            .env("USERPROFILE", self.root.join("home"))
             .env("AGENT_TOKEN", "test-token");
+        // Windows sockets and process start need the system directory.
+        if let Some(system_root) = std::env::var_os("SystemRoot") {
+            command.env("SystemRoot", system_root);
+        }
         for (key, value) in env {
             command.env(key, value);
         }
@@ -42,31 +47,51 @@ impl Fixture {
 
     #[cfg(any(
         all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "windows", target_arch = "x86_64"),
         all(target_os = "linux", target_arch = "x86_64")
     ))]
     fn bundle(&self) {
         let root = self.root.join("modelm8");
         fs::create_dir_all(root.join("bin")).unwrap();
         fs::create_dir_all(root.join("runtime")).unwrap();
+        let marker = self.root.join("ran");
+        let node = root
+            .join("runtime")
+            .join(if cfg!(windows) { "node.exe" } else { "node" });
+        #[cfg(unix)]
         let launcher = root.join("bin/modelm8");
+        #[cfg(unix)]
         fs::write(
             &launcher,
-            format!("#!/bin/sh\ntouch '{}'\n", self.root.join("ran").display()),
+            format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
         )
         .unwrap();
-        fs::write(root.join("runtime/node"), "not a runtime").unwrap();
+        #[cfg(windows)]
+        let launcher = root.join("bin").join("modelm8.cmd");
+        #[cfg(windows)]
+        fs::write(
+            &launcher,
+            format!("@echo off\r\ntype nul > \"{}\"\r\n", marker.display()),
+        )
+        .unwrap();
+        fs::write(&node, "not a runtime").unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755)).unwrap();
-            fs::set_permissions(root.join("runtime/node"), fs::Permissions::from_mode(0o755))
-                .unwrap();
+            fs::set_permissions(&node, fs::Permissions::from_mode(0o755)).unwrap();
         }
         fs::write(
             root.join("manifest.json"),
             format!(
                 r#"{{"name":"modelM8","target":"{}","mcp":{{"transports":["stdio"]}},"compatibility":{{"jaine":"={}","jaineRevision":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}}}"#,
-                if cfg!(target_os = "linux") { "linux-x64" } else { "macos-arm64" },
+                if cfg!(target_os = "linux") {
+                    "linux-x64"
+                } else if cfg!(windows) {
+                    "windows-x64"
+                } else {
+                    "macos-arm64"
+                },
                 env!("CARGO_PKG_VERSION")
             ),
         )
@@ -90,6 +115,7 @@ fn text(output: &Output) -> String {
 
 #[cfg(any(
     all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "windows", target_arch = "x86_64"),
     all(target_os = "linux", target_arch = "x86_64")
 ))]
 #[test]
@@ -144,6 +170,7 @@ fn web_key_agent_rejects_unsafe_modes_before_start() {
 
 #[cfg(any(
     all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "windows", target_arch = "x86_64"),
     all(target_os = "linux", target_arch = "x86_64")
 ))]
 #[tokio::test]
@@ -589,6 +616,7 @@ fn ollama_redirect_is_not_followed() {
 
 #[cfg(any(
     all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "windows", target_arch = "x86_64"),
     all(target_os = "linux", target_arch = "x86_64")
 ))]
 #[test]
@@ -1193,6 +1221,7 @@ fn modelm8_stdio_timeout_reaps_the_diagnostic_process() {
 
 #[cfg(any(
     all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "windows", target_arch = "x86_64"),
     all(target_os = "linux", target_arch = "x86_64")
 ))]
 #[test]
@@ -1228,7 +1257,12 @@ fn bundled_checks_are_offline_and_validate_layout_and_secrets() {
     assert!(!wrong_version.status.success());
     assert!(text(&wrong_version).contains("manifest missing, invalid or incompatible"));
     fs::write(&manifest_path, original).unwrap();
-    fs::remove_file(fixture.root.join("modelm8/runtime/node")).unwrap();
+    fs::remove_file(fixture.root.join("modelm8/runtime").join(if cfg!(windows) {
+        "node.exe"
+    } else {
+        "node"
+    }))
+    .unwrap();
     let missing = fixture.run(&env);
     assert!(!missing.status.success());
     assert!(text(&missing).contains("Node runtime is missing"));
@@ -1241,17 +1275,20 @@ fn bundled_checks_are_offline_and_validate_layout_and_secrets() {
     assert!(!invalid.status.success());
     assert!(text(&invalid).contains("manifest missing, invalid or incompatible"));
     assert!(!text(&invalid).contains("manifest-secret"));
-    let launcher = fixture.root.join("modelm8/bin/modelm8");
-    let alias = fixture.root.join("alias");
-    std::os::unix::fs::symlink(launcher, &alias).unwrap();
-    let aliased = fixture.run(&[
-        ("MODELM8_TRANSPORT", "stdio"),
-        ("MODELM8_COMMAND", alias.to_str().unwrap()),
-        ("TWO_C8_BASE_URL", "https://example.test/backend"),
-        ("TWO_C8_API_KEY", "backend-secret"),
-    ]);
-    assert!(!aliased.status.success());
-    assert!(text(&aliased).contains("manifest missing, invalid or incompatible"));
+    #[cfg(unix)]
+    {
+        let launcher = fixture.root.join("modelm8/bin/modelm8");
+        let alias = fixture.root.join("alias");
+        std::os::unix::fs::symlink(launcher, &alias).unwrap();
+        let aliased = fixture.run(&[
+            ("MODELM8_TRANSPORT", "stdio"),
+            ("MODELM8_COMMAND", alias.to_str().unwrap()),
+            ("TWO_C8_BASE_URL", "https://example.test/backend"),
+            ("TWO_C8_API_KEY", "backend-secret"),
+        ]);
+        assert!(!aliased.status.success());
+        assert!(text(&aliased).contains("manifest missing, invalid or incompatible"));
+    }
     let no_key = fixture.run(&[("MODELM8_TRANSPORT", "bundled")]);
     assert!(!no_key.status.success());
     assert!(text(&no_key).contains("TWO_C8_API_KEY"));

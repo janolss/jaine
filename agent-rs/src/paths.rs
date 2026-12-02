@@ -2,6 +2,8 @@ use std::env;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, PartialEq, Eq)]
+/// Per-user directories: macOS `~/Library/Application Support/JAIne/{Config,Data}`, Windows
+/// `%APPDATA%\JAIne` (config) and `%LOCALAPPDATA%\JAIne\Data` (data), Linux XDG directories.
 pub struct UserDirectories {
     pub config: Option<PathBuf>,
     #[allow(dead_code)]
@@ -21,7 +23,9 @@ fn user_directories_from(get: impl Fn(&str) -> Option<std::ffi::OsString>) -> Us
     {
         UserDirectories {
             config: absolute(get("APPDATA")).map(|path| path.join("JAIne")),
-            data: absolute(get("LOCALAPPDATA")).map(|path| path.join("JAIne")),
+            // Machine-local state (sessions, journals, caches) does not roam: it lives under
+            // %LOCALAPPDATA%\JAIne\Data, while the configuration stays under %APPDATA%\JAIne.
+            data: absolute(get("LOCALAPPDATA")).map(|path| path.join("JAIne").join("Data")),
         }
     }
     #[cfg(target_os = "macos")]
@@ -109,7 +113,7 @@ mod tests {
         );
         assert_eq!(
             result.data,
-            Some(PathBuf::from(r"C:\Users\test\AppData\Local\JAIne"))
+            Some(PathBuf::from(r"C:\Users\test\AppData\Local\JAIne\Data"))
         );
         assert_eq!(dirs(&[("APPDATA", "relative")]), dirs(&[]));
     }
