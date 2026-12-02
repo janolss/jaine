@@ -1,8 +1,16 @@
 # JAIne på macOS och Windows – genomförandeplan
 
-Datum: 2026-12-02. Underlag: alla 120 spårade filer i `janolss/jaine` (commit `7ec7fbc`) plus
-paketeringsskripten i `janolss/modelM8` (läsklon). Påståenden märkta **[verifierat]** har
-körts eller mätts; resten är läst ur koden med fil och rad angiven.
+Datum: 2026-12-02. Underlag: `janolss/jaine` på `main` = `b864220` ("Tray app, new simple web
+layout, followed changes and approve-all (#129)"), dvs. de ursprungliga 120 filerna plus de 66
+filer som #129 ändrade eller lade till (bl.a. hela `tray/`), samt paketeringsskripten i
+`janolss/modelM8` (läsklon). Påståenden märkta **[verifierat]** har körts eller mätts; resten är
+läst ur koden med fil och rad angiven.
+
+**Ändrat i planen efter #129:** ny tray-app (spår T), befintlig `web --no-browser` /
+`JAINE_NO_BROWSER` ersätter det tidigare föreslagna `JAINE_OPEN_BROWSER`, pluginet byggs och
+paketeras nu i CI mot en hämtad Extension Framework-JAR (spår K/L förenklas), agenten vägrar en
+andra webbagent (`settings_store::running_agent`, Unix-only processkontroll), och den nya filen
+`web-last-choice.json` använder samma privata lagring.
 
 **Avgränsning:** målet är macOS och Windows. Linux är inget mål. Det befintliga Linux-CI-jobbet
 (`agent-linux-ci.yml`) lämnas orört: Unix-koden delas med macOS, så jobbet fortsätter att fånga
@@ -17,7 +25,7 @@ jobbet helt är det en separat enradsbeslut som inte påverkar planen.
 
 | # | Fynd | Bevis |
 |---|---|---|
-| V1 | **Agenten kompilerar inte för Windows.** | **[verifierat]** `cargo +1.98.1 check --target x86_64-pc-windows-gnu --all-targets` → `error[E0425]: cannot find value create_parents in module crate::session_disk` i `src/config.rs:255`. |
+| V1 | **Agenten kompilerar inte för Windows.** | **[verifierat, även på `b864220`]** `cargo +1.98.1 check --target x86_64-pc-windows-gnu --all-targets` → `error[E0425]: cannot find value create_parents in module crate::session_disk` i `src/config.rs:255`. #129 ändrade inget av detta. |
 | V2 | Testbygget för Windows faller också. | **[verifierat]** samma körning: `src/mcp.rs:2562` anropar `wait_for_state` som bara finns under `#[cfg(unix)]`. |
 | V3 | Clippy `-D warnings` skulle fälla Windows även efter V1/V2. | **[verifierat]** oanvända importer `src/session_disk.rs:2-4`, oåtkomlig kod `src/copilot.rs:1788`, oanvända variabler `deadline`/`timing`/`directory` `src/copilot.rs:1756-1779`. |
 | V4 | Windows-bygget kräver en C-kompilator för `aws-lc-sys` (via `reqwest`/`rustls`). | **[verifierat]** utan `x86_64-w64-mingw32-gcc` stoppar bygget i `aws-lc-sys v0.47.0`; med mingw går det vidare. |
@@ -26,6 +34,8 @@ jobbet helt är det en separat enradsbeslut som inte påverkar planen.
 | V7 | Kontrollsummor för Windows x64-CLI:n. | **[verifierat]** `copilot-win32-x64.zip` = `57a7101fb6d7e3fc43b34f35c58a527c2a42762fb493a75630a17a47c3f115e7`, enda medlem `copilot.exe` = `2cb31175c781ab41a46ae6916c7332d9f05dca3fe298aaa29c8b71b7e11b9734`. (macOS arm64 finns redan i `scripts/fetch_copilot.py`.) |
 | V8 | modelM8 har inget Windows-paket. | **[verifierat]** `modelM8/scripts/package-runtime.mjs` känner bara `macos-arm64` och `linux-x64`; startfilen `bin/modelm8` är ett `#!/bin/sh`-skript som kör `runtime/node app/dist/index.js` med `MODELM8_ENV=production`. |
 | V9 | `windows-sys 0.61.2` finns redan i `Cargo.lock` (via `copilot-sdk` och `mio`). | **[verifierat]** `cargo tree -i windows-sys@0.61.2 --target x86_64-pc-windows-gnu`. Att lägga till den som direkt beroende ger minimal låsfilsändring. |
+| V10 | Tray-appen (`tray/`) är byggd enbart för macOS och kan inte kompilera för Windows. | Läst: `runtime.rs` använder `std::os::unix::fs::DirBuilderExt` och `/usr/bin/ditto`; `supervisor.rs` använder `libc::kill(SIGTERM/SIGKILL)` och `/bin/ps` utan `cfg`; `lib.rs` hårdkodar `Library/Application Support/JAIne/{runtime,Data}`, `MacosLauncher` och Unix-signaler via `signal-hook`; `tauri.conf.json` buntar bara `app,dmg`; `tray-ci.yml` kör bara `macos-15`. Verktygskedjan är 1.100.0 (agenten 1.98.1). `icons/icon.ico` finns redan. |
+| V11 | Extension Framework-JAR:en kan hämtas i CI. | Läst: `plugin/scripts/fetch-ef.sh` hämtar `ExtensionFrameworkMaven-2025.2-SNAPSHOT.jar` från `extension.2c8.com` med fäst SHA-256 `c9638f45…656f7f`; `agent-ci.yml` bygger nu pluginet och paketerar det med `--plugin-jar`. (Värden är blockerad från den här sessionens nätverk, men macOS-CI på `main` använder den.) |
 
 Inte kontrollerbart härifrån (nätverket blockerar `ollama.com`; ingen Windows-maskin eller
 MT-installation finns): vilka Ollama-taggar som finns, om `aws-lc-sys` bygger med MSVC utan NASM,
@@ -38,8 +48,10 @@ avgörande steg (avsnitt 9.3).
 |---|---|---|
 | Kompilerar | ja | **nej** (V1) |
 | `jaine-agent web` | ja | **nej**: `HOME` krävs (`src/config.rs:282`) och `copilot::Config::for_web()` returnerar fel eftersom `verified_cli()` är `false` utanför macOS arm64 (`src/copilot.rs:214-217`), vilket stoppar hela webbläget |
-| Öppna webbläsaren | `open` (`src/main.rs:2001`) | saknas |
-| Avsluta rent | SIGTERM/SIGHUP | bara Ctrl+C; stängt konsolfönster ger ingen städning (`src/main.rs:2057-2063`) → `agent.json` blir kvar, modelM8/Copilot dör okontrollerat |
+| Öppna webbläsaren | `open` (`src/main.rs:2054`), avstängbart med `--no-browser`/`JAINE_NO_BROWSER` | saknas (`open` finns inte; flaggan fungerar) |
+| Avsluta rent | SIGTERM/SIGHUP | bara Ctrl+C; stängt konsolfönster ger ingen städning (`src/main.rs:2091-2117`) → `agent.json` blir kvar, modelM8/Copilot dör okontrollerat |
+| Andra webbagent nekas | ja (`settings_store::running_agent`, `libc::kill(pid, 0)` + port) | processkontrollen är `alive = true` (`src/settings_store.rs:182`); fungerar bara via portkontrollen, och `agent.json` skrivs ändå inte |
+| Tray-app | ja (Tauri, macOS arm64) | **nej** (V10) |
 | Privat lagring (sessioner, projekt, källor, artefakter, sparade chattar, 2c8-inställningar, `agent.json`, modellval) | ja | **nej**: alla funktioner är stubbar som returnerar fel (`src/session_disk.rs:504-531`, `src/projects.rs:2917-2999`) |
 | Godkännandejournal | ja | **nej** (`src/journal.rs:111-114`) ⇒ varje godkännande blir `notRecorded` ⇒ **inga skrivningar till 2c8 är möjliga** |
 | `setup` | ja | **nej** (`src/setup.rs:204`) |
@@ -47,8 +59,8 @@ avgörande steg (avsnitt 9.3).
 | modelM8 som STDIO | ja | **nej**: `env_clear()` + `PATH=/usr/bin:/bin` (`src/mcp.rs:830-835`) tar bort `SystemRoot` m.m.; startfilen är ett sh-skript; inget Windows-paket (V8) |
 | Barnprocesser städas | processgrupp + SIGKILL (Copilot) / `kill_on_drop` (modelM8) | `TerminateProcess` bara på direkt barn ⇒ barnbarn blir kvar |
 | Standardmodell Ollama | `gemma4:12b-mlx` | samma MLX-tagg, som bara finns på Apple |
-| Distribution och release | `.tar.gz` + `Starta JAIne.command` + Copilot | finns inte |
-| Plugin | ja | koden ok; `agent.json` skrivs aldrig av agenten; `PluginConfigTest` kastar `UnsupportedOperationException` (POSIX-rättigheter) |
+| Distribution och release | `.tar.gz` + `Starta JAIne.command` + Copilot + plugin (CI-byggt); tray som `.app`/`.dmg` (inte i release) | finns inte |
+| Plugin | ja, byggs i macOS-CI | koden ok; `agent.json` skrivs aldrig av agenten; `PluginConfigTest` kastar `UnsupportedOperationException` (POSIX-rättigheter); `fetch-ef.sh`/`build.sh` är bash |
 | Radslut | – | **ingen `.gitattributes`**: med `core.autocrlf=true` får `jaine.properties` CRLF ⇒ `PluginConfigTest.packagedConfigurationContainsOnlyPublicDefaults` och `build_distribution.STOCK_CONFIG`-kontrollen fallerar; sh-skript och Python-shebangs förstörs |
 
 ---
@@ -58,7 +70,7 @@ avgörande steg (avsnitt 9.3).
 | Nivå | Plattform | Rust-target | Krav |
 |---|---|---|---|
 | 1 | macOS arm64 | `aarch64-apple-darwin` | Allt som idag, oförändrat beteende. |
-| 1 | Windows x64 | `x86_64-pc-windows-msvc` (statisk CRT) | Full funktion: webbläge, Copilot, privat lagring, journal, skrivningar, `setup`, releasepaket `.zip`. |
+| 1 | Windows x64 | `x86_64-pc-windows-msvc` (statisk CRT) | Full funktion: webbläge, Copilot, privat lagring, journal, skrivningar, `setup`, plugin i paketet, releasepaket `.zip`, tray-app i systemfältet med installerare (motsvarar `.dmg`). |
 | 2 (valfritt, efter nivå 1) | macOS x64, Windows arm64 | `x86_64-apple-darwin`, `aarch64-pc-windows-msvc` | Kräver modelM8-paket för respektive mål (spår J). Copilot-binärer finns (V6). |
 
 Princip: **samma säkerhetsgarantier på båda plattformarna**. Där Windows saknar en POSIX-mekanism
@@ -190,13 +202,23 @@ pub fn private_directory(path: &Path) -> bool;
 
 ```rust
 pub fn open_browser(url: &str) -> Result<(), String>; // mac: open, win: ShellExecuteW
-pub async fn shutdown_signal(stop_on_hangup: bool);
+pub async fn shutdown_signal(stop_on_hangup: bool, stop_on_stdin_close: bool);
 ```
 
-`open_browser` gör ingenting om `JAINE_OPEN_BROWSER=false` (ersätter dagens trick med en
-`open`-stubb först i `PATH`, som inte fungerar på Windows). Windows-`shutdown_signal` lyssnar på
-`ctrl_c`, `ctrl_break`, `ctrl_close`, `ctrl_shutdown`, `ctrl_logoff` (tokio har alla). `ctrl_break`
-används av testskripten för att stoppa agenten (motsvarar SIGTERM).
+Webbläsaren styrs av det som redan finns på `main`: `web --no-browser` och `JAINE_NO_BROWSER`
+(`src/main.rs:1875-1881`). `open_browser` anropas bara när ingen av dem är satt. Testskripten byter
+dagens trick med en `open`-stubb först i `PATH` (fungerar inte på Windows) mot `JAINE_NO_BROWSER=1`.
+
+Windows-`shutdown_signal` lyssnar på `ctrl_c`, `ctrl_break`, `ctrl_close`, `ctrl_shutdown`,
+`ctrl_logoff` (tokio har alla). `ctrl_break` används av testskripten för att stoppa agenten
+(motsvarar SIGTERM).
+
+**Ny flagga för övervakande appar: `web --no-browser --stop-on-stdin-close`.** Agenten avslutas
+rent när stdin stängs. Skäl: tray-appen på Windows är en GUI-process utan konsol och kan inte skicka
+SIGTERM eller Ctrl+Break till sitt barn. Med flaggan stoppar tray-appen agenten genom att stänga
+dess stdin, och kraschar tray-appen stängs stdin av operativsystemet – agenten städar då själv
+(`agent.json`, modelM8, Copilot) i stället för att bli föräldralös. Fungerar likadant på macOS, där
+tray-appen kan gå över till samma mekanism och slippa `stop_orphan`/`/bin/ps`.
 
 ### 3.2 Säkerhetsmodell på Windows (motsvarighet till 0700/0600)
 
@@ -224,13 +246,21 @@ jaine-<os>-<arch>/
   bin/.env.example
   modelm8/{bin/modelm8[.cmd], runtime/node[.exe], app/…, manifest.json, LICENSE}
   copilot/bin/copilot[.exe], copilot/LICENSE.md
-  plugin/jaine.jar(.sha256)        (endast lokalt byggd)
+  plugin/jaine.jar(.sha256)        (byggs i CI mot fetch-ef-JAR:en, som på macOS sedan #129)
   macOS:   Starta JAIne.command
   Windows: Starta JAIne.cmd
 ```
 
 Arkiv: `.tar.gz` för macOS, `.zip` för Windows (skapas med Python `zipfile`, inte `tar`).
 Rekommenderad installationsplats: macOS `~/Applications`, Windows `%LOCALAPPDATA%\Programs\JAIne`.
+
+Tray-appen buntar samma distribution som resurs (`Resources/jaine` på macOS). På Windows byggs en
+NSIS-installerare med `installMode: currentUser`, som installerar under
+`%LOCALAPPDATA%\JAIne`-tray-katalogen (Tauri-standard `%LOCALAPPDATA%\<productName>`). Den platsen
+är användarägd och godkänns av `trusted_directory` (3.2), så kopieringen till en privat
+runtime-katalog som macOS behöver (för att `/Applications` är skrivbar för admin-gruppen) behövs
+inte på Windows; agenten körs direkt från installationskatalogen. En installation per maskin under
+`C:\Program Files` godkänns också.
 
 ### 3.4 Windows-bygget
 
@@ -280,9 +310,13 @@ Rekommenderad installationsplats: macOS `~/Applications`, Windows `%LOCALAPPDATA
    *.bat text eol=crlf
    *.ps1 text eol=crlf
    *.png binary
+   *.ico binary
+   *.icns binary
    *.jar binary
    *.zip binary
    *.gz binary
+   *.dmg binary
+   *.exe binary
    ```
    Kör `git add --renormalize .` och verifiera att diffen är tom (alla filer är LF idag).
 
@@ -330,9 +364,17 @@ Rekommenderad installationsplats: macOS `~/Applications`, Windows `%LOCALAPPDATA
     kompilerar oförändrade. Ta bort de gamla `#[cfg(not(unix))]`-stubbarna i `session_disk.rs` –
     nu kommer stubbarna från plattformslagret ⇒ V1 löst.
 11. `main.rs`: lägg till `mod platform;`, anropa `platform::process::init()` först i `main`,
-    `platform::shell::open_browser` och `platform::shell::shutdown_signal`. Ersätt
-    `"idempotencyKey": cfg!(unix)` (rad 170) med `projects::idempotency_supported()` (funktion i
-    `projects.rs` som returnerar `cfg!(unix)` tills B3 ändrar den). Inget annat spår rör `main.rs`.
+    `platform::shell::open_browser` (rad 2054, fortfarande villkorad av `open_browser`) och
+    `platform::shell::shutdown_signal`. Ersätt `"idempotencyKey": cfg!(unix)` (rad 171) med
+    `projects::idempotency_supported()` (funktion i `projects.rs` som returnerar `cfg!(unix)` tills
+    B3 ändrar den). Utöka argumenttolkningen (rad 1875-1881) med `--stop-on-stdin-close` (bara
+    tillsammans med `web`, i valfri ordning med `--no-browser`; usage-texterna och testet i
+    `tests/doctor.rs:780-786` uppdateras i samma PR) och skicka flaggan till
+    `shutdown_signal(stop_on_hangup, stop_on_stdin_close)` – signaturen i 3.1 utökas med den
+    parametern. Inget annat spår rör `main.rs`.
+11b. `settings_store::running_agent`: ersätt `#[cfg(unix)] libc::kill(pid, 0)` / `#[cfg(not(unix))]
+    alive = true` (rad 176-186) med `platform::process::is_alive(pid)`, så att Windows-kontrollen
+    blir riktig när agenten väl skriver `agent.json` där.
 12. `copilot.rs`: ersätt de flyttade funktionerna med `use crate::platform::trust::*` och
     `ProcessTree` (beteende oförändrat). Ta bort den oåtkomliga `#[cfg(not(unix))] return Err` och
     gör katalogskapandet till `platform::process::create_private_runtime_dir` (V3 löst; på Windows
@@ -375,7 +417,10 @@ Rekommenderad installationsplats: macOS `~/Applications`, Windows `%LOCALAPPDATA
 16. Ny `.github/workflows/agent-windows-ci.yml` (`windows-2025`, `workflow_call` + push/PR mot
     `main`): checkout, rustup 1.98.1 + clippy, NASM, `node --test web/app.test.cjs
     web/simple.test.cjs`, `python -m unittest` för de portabla skripttesterna, `cargo build
-    --locked`, `cargo clippy --locked --all-targets -- -D warnings`, `cargo test --locked`.
+    --locked`, `cargo clippy --locked --all-targets -- -D warnings`, `cargo test --locked`, och
+    pluginet som i macOS-jobbet: `actions/setup-java` (temurin 21) och
+    `bash plugin/scripts/fetch-ef.sh` + `bash plugin/scripts/build.sh` (Git Bash finns på
+    Windows-runnern; `fetch-ef.sh` faller tillbaka på `sha256sum`, som Git Bash har).
 17. Kör Windows-jobbet, markera varje test som faller med `#[cfg_attr(windows, ignore = "W-<spår>: …")]`
     enligt ägarmatrisen. **Fas 0 är klar när macOS-, Linux- och Windows-jobben är gröna.**
 
@@ -411,7 +456,7 @@ Fyra oberoende delspår; var och en tar bort all `libc`/`std::os::unix` ur sin f
 - **B1 `session_disk.rs` + `sessions_persistence_tests.rs`**: `Disk::open_with` använder `lock_exclusive(…, TryOnce)`, `create_new_private`, `rename_replace`, `sync_dir`; städning av `.<uuid>.new` via `is_private_file`. Testerna: dela upp i plattformsneutrala (persistens, omstart, lås, korrupt data) som körs överallt och `#[cfg(unix)]`-delar (läge `0o644`, `chmod +a`, `fork/execl`). Lägg `#[cfg(windows)]`-motsvarighet för "osäker fil avvisas" med `icacls`. Ersätt `fork`+`execl("/usr/bin/true")`-testet (CLOEXEC/flock-arv) med en plattformsneutral variant via `Command::new(current_exe())`.
 - **B2 `journal.rs` + `journal_tests.rs`** (samt testet `decisions_and_outcomes_are_written_down` i `approvals.rs`, rad 1517): ta bort `#[cfg(unix)]`/`#[cfg(not(unix))] write_line`; en implementation med `create_parents`, `private_dir`, `open_private_append`, `lock_exclusive(Wait)`, `sync_dir`. Testerna körs på båda OS; rättighetsdelen delas som i B1. **Detta låser upp skrivningar till 2c8 på Windows.**
 - **B3 `projects.rs` (disk-modulen + `idempotency_supported()`) + `projects_disk_tests.rs`**: ta bort `#[cfg(unix)] mod disk` / `#[cfg(not(unix))] mod disk`; en implementation. Ersätt `libc::flock` → `lock_exclusive(Wait)`, `custom_flags(O_NOFOLLOW…)` → `open_private`/`create_new_private`, `uid/mode/nlink`-kontroller i `recovery_file` → `is_private_file` + `link_count ∈ 1..=2` + `file_identity`, `File::open(dir).sync_all()` → `sync_dir`, `libc::_exit(79)` i krasch-krokar → `std::process::exit(79)`. `fs::hard_link`-publiceringen fungerar på NTFS. `idempotency_supported()` returnerar `true`.
-- **B4 `settings_store.rs`, `saved_chats.rs`, `simple_web.rs` + deras `_tests.rs`**: inga funktionsändringar behövs efter fas 0 (de använder redan API:et) – B4 gör testerna plattformsneutrala: `#[cfg(all(test, unix))]` → `#[cfg(test)]`, rättighetsassertioner via `platform::private_fs::is_private_file` i stället för `mode() & 0o077`; testet som gör katalogen `0o500` för att framkalla raderingsfel får en Windows-variant (neka-ACE `DE` via `icacls`).
+- **B4 `settings_store.rs`, `saved_chats.rs`, `simple_web.rs` + deras `_tests.rs`**: inga funktionsändringar behövs efter fas 0 (de använder redan API:et; det gäller även `web-last-choice.json` från #129, `simple_web.rs:23`) – B4 gör testerna plattformsneutrala, inklusive `a_running_agent_is_found_only_while_its_process_and_port_are_alive`, som använder `std::os::unix::process::parent_id()` (byt till en barnprocess via `current_exe` vars pid skrivs i filen), och de fyra `#[cfg(unix)]`-testerna i `simple_web.rs` (rad 1070, 1149, 1319, 1639): `#[cfg(all(test, unix))]` → `#[cfg(test)]`, rättighetsassertioner via `platform::private_fs::is_private_file` i stället för `mode() & 0o077`; testet som gör katalogen `0o500` för att framkalla raderingsfel får en Windows-variant (neka-ACE `DE` via `icacls`).
 Klart när: inga `libc`, `std::os::unix` eller `#[cfg(unix)]` i produktionskoden i B-filerna;
 alla B-tester gröna på båda OS.
 Beror på: fas 0 (macOS-delen), A (för att ta bort `W-B*`-markeringar).
@@ -444,11 +489,13 @@ Steg:
 - E1 `config::simple_web()`: hemkatalog via `layout::home_dir()` (inte `HOME`); Copilot via `layout::copilot_cli(root)`.
 - E2 Webbläget startar även när Copilot inte kan verifieras: `copilot = None`, logga en varning och visa i `/v1/settings` att Copilot inte är tillgänglig (simple.js hanterar redan en provider som inte är `enabled`). Varningstexten är OS-specifik (`~/Applications` resp. `%LOCALAPPDATA%\Programs`).
 - E3 Standardmodell för Ollama: `gemma4:12b-mlx` på macOS arm64; på Windows en icke-MLX-tagg. Avgörs med kontrollsteget i 9.3 innan värdet sätts.
-- E4 `shell/windows.rs`: `JAINE_OPEN_BROWSER=false`, `ShellExecuteW(…, "open", url, …, SW_SHOWNORMAL)`; `shell/unix.rs` får samma `JAINE_OPEN_BROWSER`-kontroll.
+- E4 `shell/windows.rs`: `ShellExecuteW(…, "open", url, …, SW_SHOWNORMAL)` (anropas bara utan `--no-browser`/`JAINE_NO_BROWSER`).
+- E6 `--stop-on-stdin-close` i `shell/unix.rs` och `shell/windows.rs`: en blockerande tråd läser stdin tills EOF och löser då ut nedstängningen (samma väg som Ctrl+C). Test: starta agenten i `web --no-browser --stop-on-stdin-close` med pipe, stäng pipen, kontrollera exitkod 0 och att `agent.json` är borta – på båda OS.
 - E5 `config_tests.rs`: `dotenv_search_order_and_development_fallback` jämför `PathBuf::from("/work/.env")` med `Path::new("/work").join(".env")` – på Windows blir det `\work\.env` mot `/work/.env`; bygg förväntade värden med `join`. `bundled_launcher_is_resolved_relative_to_the_relocated_agent` använder hårdkodat `bin/jaine-agent` och `modelm8/bin/modelm8` → `layout::`-funktioner. `web_copilot_state_is_private_and_reused` blir plattformsneutralt via `is_private_dir`. Alla `env_clear()`-barnprocesstester skickar med `SystemRoot` på Windows.
 Klart när: `jaine-agent web` startar på båda OS (med och utan Copilot-binär), öppnar webbläsaren
-(eller inte, med `JAINE_OPEN_BROWSER=false`), skriver `agent.json` och tar bort den vid Ctrl+C,
-Ctrl+Break och stängt konsolfönster på Windows samt SIGTERM/SIGHUP på macOS.
+(eller inte, med `--no-browser`/`JAINE_NO_BROWSER`), skriver `agent.json` och tar bort den vid
+Ctrl+C, Ctrl+Break, stängt konsolfönster och stängd stdin (med `--stop-on-stdin-close`) på Windows
+samt SIGTERM/SIGHUP/stängd stdin på macOS.
 Beror på: fas 0; `agent.json` och Copilot-katalog på Windows dessutom A.
 
 ### Spår F – `jaine-agent setup` på Windows
@@ -486,7 +533,7 @@ Beror på: fas 0 (H1–H3); H4 dessutom A, B3.
 
 ### Spår I – Paketering, verifiering och release (Python)
 - **I1 modelM8-låset** – äger `scripts/fetch_modelm8.py`, `scripts/test_fetch_modelm8.py`, `modelm8.lock.json`, `verify_modelm8_pair.py`: `TARGETS` från `platforms.py`; låsschemat tillåter `platforms`-nyckeln `windows-x64` (och nivå 2) utöver befintliga `linux-x64`; arkiv `.tar.gz` eller `.zip`; uppackning med `tarfile`/`zipfile` (med skydd mot `..`, absoluta vägar och länkar) i stället för `tar`-processen; startfilskontroll `bin/modelm8` (macOS, körbar) respektive `bin/modelm8.cmd` + `runtime/node.exe` (Windows). Lägg in riktiga Windows-hashar när spår J har publicerat.
-- **I2 Distributionsbygget** – äger `scripts/build_distribution.py`, `scripts/test_build_distribution.py`, `test_plugin_jar_shaded.py`, `packaging/windows/` (ny; `packaging/macos/` orörd): värdkarta från `platforms.py`; `jaine-agent.exe`; Copilot och startfil för båda nivå 1-målen; `chmod` bara på macOS; nytt `--archive`-steg som skapar `.zip` (Windows) eller `.tar.gz` deterministiskt (sorterade poster, fast tidsstämpel) – CI:s `tar`-anrop ersätts. Kontroll att ingen sökväg i Windows-paketet relativt rot är längre än 200 tecken. `packaging/windows/Starta JAIne.cmd`:
+- **I2 Distributionsbygget** – äger `scripts/build_distribution.py`, `scripts/test_build_distribution.py`, `test_plugin_jar_shaded.py`, `packaging/windows/` (ny; `packaging/macos/` orörd): värdkarta från `platforms.py`; `--plugin-jar` (sedan #129 med klasslistan `AgentClient, ChangeFollower, JaineChatPanel, JaineConfig, JaineIcon, JaineSidebar`) fungerar oförändrat på Windows, men JAR-kontrollen jämför `jaine.properties` byte för byte och kräver därför `.gitattributes` från fas 0; `jaine-agent.exe`; Copilot och startfil för båda nivå 1-målen; `chmod` bara på macOS; nytt `--archive`-steg som skapar `.zip` (Windows) eller `.tar.gz` deterministiskt (sorterade poster, fast tidsstämpel) – CI:s `tar`-anrop ersätts. Kontroll att ingen sökväg i Windows-paketet relativt rot är längre än 200 tecken. `packaging/windows/Starta JAIne.cmd`:
   ```bat
   @echo off
   cd /d "%~dp0"
@@ -499,7 +546,7 @@ Beror på: fas 0 (H1–H3); H4 dessutom A, B3.
   )
   exit /b %status%
   ```
-- **I3 Verifieringsskripten** – äger `scripts/verify_distribution.py`, `verify_grounded_review.py`, `verify_web_writes.py`, `test_verify_distribution.py`, `scripts/proc.py` (ny): gemensam hjälpmodul för att starta agenten (`CREATE_NEW_PROCESS_GROUP` på Windows), stoppa den (`CTRL_BREAK_EVENT` resp. `SIGTERM`), basmiljö per OS (Windows: `SystemRoot` m.fl., `USERPROFILE`, `APPDATA`, `LOCALAPPDATA` pekade in i testkatalogen; macOS: `HOME`), datakatalog per OS (`Library/Application Support/JAIne/Data` resp. `AppData\Local\JAIne`), `JAINE_OPEN_BROWSER=false` i stället för `open`-stubben, `.cmd`-stubbar i stället för `#!/bin/sh` på Windows. Startfilstestet: macOS som idag (SIGHUP på processgruppen); Windows: starta `Starta JAIne.cmd` i en ny konsol (`CREATE_NEW_CONSOLE`), stäng konsolfönstret (`taskkill /PID <cmd.exe-pid>` utan `/F` skickar WM_CLOSE, som ger agenten `CTRL_CLOSE_EVENT`; fungerar det inte på runnern används `CTRL_BREAK_EVENT` och stängningsfallet testas manuellt, rad 10 i avsnitt 10) och kontrollera att agenten och modelM8 är borta (`OpenProcess` via `ctypes`). `verify_distribution.verify` kör webbläget och `verify_web_writes` på båda OS. `test_verify_distribution.py`: `mock.patch.object(os, "killpg", …, create=True)` så att testet går på Windows. Linux-grenen i skripten lämnas som den är.
+- **I3 Verifieringsskripten** – äger `scripts/verify_distribution.py`, `verify_grounded_review.py`, `verify_web_writes.py`, `test_verify_distribution.py`, `scripts/proc.py` (ny): gemensam hjälpmodul för att starta agenten (`CREATE_NEW_PROCESS_GROUP` på Windows), stoppa den (`CTRL_BREAK_EVENT` resp. `SIGTERM`), basmiljö per OS (Windows: `SystemRoot` m.fl., `USERPROFILE`, `APPDATA`, `LOCALAPPDATA` pekade in i testkatalogen; macOS: `HOME`), datakatalog per OS (`Library/Application Support/JAIne/Data` resp. `AppData\Local\JAIne`), `JAINE_NO_BROWSER=1` i stället för `open`-stubben, `.cmd`-stubbar i stället för `#!/bin/sh` på Windows. Startfilstestet: macOS som idag (SIGHUP på processgruppen); Windows: starta `Starta JAIne.cmd` i en ny konsol (`CREATE_NEW_CONSOLE`), stäng konsolfönstret (`taskkill /PID <cmd.exe-pid>` utan `/F` skickar WM_CLOSE, som ger agenten `CTRL_CLOSE_EVENT`; fungerar det inte på runnern används `CTRL_BREAK_EVENT` och stängningsfallet testas manuellt, rad 10 i avsnitt 10) och kontrollera att agenten och modelM8 är borta (`OpenProcess` via `ctypes`). `verify_distribution.verify` kör webbläget och `verify_web_writes` på båda OS. `test_verify_distribution.py`: `mock.patch.object(os, "killpg", …, create=True)` så att testet går på Windows. Linux-grenen i skripten lämnas som den är.
 - **I4 Release** – äger `scripts/publish_release.py`, `scripts/test_publish_release.py`, `.github/workflows/agent-release.yml`: publicera `jaine-agent-<v>-macos-arm64.tar.gz` och `jaine-agent-<v>-windows-x64.zip` + `.sha256`; samma "lägg bara till saknade, kräv lika hash"-logik per fil; jobbet `build-and-test` anropar `agent-ci.yml` och `agent-windows-ci.yml`.
 Klart när: CI bygger, packar upp och verifierar distributionen på båda OS; release-arbetsflödet kan
 köras torrt (`publish_release.py` mot en fejkad `gh` i testerna) med två arkiv.
@@ -527,26 +574,49 @@ Beror på: inget i JAIne; kan starta direkt.
 Steg:
 - K1 `JaineConfig.announcedAgent`: på filsystem utan `posix`-vy kontrolleras `agent.json` med `AclFileAttributeView`: ägare = `UserPrincipalLookupService.lookupPrincipalByName(System.getProperty("user.name"))` och inga ACL-poster för andra än ägaren, `NT AUTHORITY\SYSTEM` och `BUILTIN\Administrators`; annars `null` (i dag accepteras filen utan kontroll på Windows).
 - K2 `PluginConfigTest`: POSIX-delen körs när `FileSystems.getDefault().supportedFileAttributeViews().contains("posix")`, ACL-delen när `"acl"` finns.
-- K3 `scripts/build.ps1` och `scripts/install-ef-deps.ps1` med samma logik som sh-skripten: `JAVA_HOME` från miljön eller en `-JavaHome`-parameter; `-ResourceRoot` (standard härleds bara om den fysiskt finns, annars obligatorisk); `mvn`-anrop identiska.
+- K3 `scripts/build.ps1` och `scripts/fetch-ef.ps1` med samma logik som `build.sh` och `fetch-ef.sh` (URL och SHA-256 flyttas ur `fetch-ef.sh` till en ny `plugin/scripts/ef.lock` som båda skripten läser, så att det bara finns en källa), för Windows-användare utan Git Bash. `install-ef-deps.ps1` behövs inte längre för bygget eftersom EF-JAR:en hämtas; `install-ef-deps.sh` lämnas för den som vill bygga mot en lokal MT-installation.
 - K4 `BuildScriptTest`: kör `build.ps1` med en stub-`mvn.cmd` när `pwsh` finns.
-- K5 Plugintesterna kan inte köras i CI: de kompilerar mot Extension Framework-klasserna, och den licensierade JAR:en finns inte i repot eller på runnern (samma skäl som `docs/development.md` anger för att CI inte bygger pluginet). De körs lokalt på macOS och Windows. Ett CI-jobb läggs till av L först om en EF-JAR får hämtas från ett privat paketregister.
-Klart när: plugintesterna gröna lokalt på Windows och macOS; `agent.json` från en Windows-agent hittas och accepteras.
+- K5 Plugintesterna körs nu i CI på båda OS, eftersom `fetch-ef.sh` ger EF-JAR:en (V11): macOS-jobbet bygger redan pluginet sedan #129; Windows-jobbet får samma steg i fas 0. `ChangeFollower` och `JaineIcon` (nya i #129) är ren Java/Swing utan OS-beroenden.
+Klart när: plugintesterna gröna i CI på Windows och macOS; `agent.json` från en Windows-agent hittas och accepteras.
 Beror på: fas 0 (`.gitattributes`); verklig verifiering kräver E och A.
 
 ### Spår L – CI
 Äger: `.github/workflows/agent-ci.yml`, `agent-windows-ci.yml`.
 Steg:
-- L1 Windows-jobbet bygger distributionen (`--target x86_64-pc-windows-msvc`), packar `.zip`, packar upp i en ny katalog under `%RUNNER_TEMP%`, kör `verify_distribution.py`, `verify_grounded_review.py`, `verify_web_writes.py`, `verify_modelm8_pair.py`, `Get-FileHash` för `.sha256`; dessutom `integration_setup.py` (F) och Copilot-verifieringen (D).
+- L1 Windows-jobbet bygger distributionen (`--target x86_64-pc-windows-msvc`, `--plugin-jar` med pluginet från fas 0-steget), packar `.zip`, packar upp i en ny katalog under `%RUNNER_TEMP%`, kör `verify_distribution.py`, `verify_grounded_review.py`, `verify_web_writes.py`, `verify_modelm8_pair.py`, `Get-FileHash` för `.sha256`; dessutom `integration_setup.py` (F) och Copilot-verifieringen (D).
 - L2 `cargo fmt --check` på båda OS.
 - L3 Grindsteg "inga OS-detaljer utanför plattformslagret": `rg -n 'libc::|std::os::(unix|windows)|cfg\((unix|windows|not\(unix\))' agent-rs/src --glob '!platform/**' --glob '!*_tests.rs' --glob '!integration_tests.rs'` ska vara tomt (aktiveras när B, C, F är klara).
 - L4 Rapportsteg som listar kvarvarande `ignore = "W-`.
 - L5 (nivå 2) en x64-macOS-runner och `windows-11-arm`.
-`agent-linux-ci.yml` ändras inte.
+`agent-linux-ci.yml` ändras inte. `tray-ci.yml` ägs av spår T.
 Beror på: fas 0; L1 dessutom I2–I3.
+
+### Spår T – Tray-appen på Windows (`tray/`)
+Äger: `tray/**`, `.github/workflows/tray-ci.yml`. Tray-appen är ett eget Cargo-projekt (egen
+`Cargo.lock`, verktygskedja 1.100.0) och kan inte använda agentens `src/platform/`; den får en egen
+liten OS-modul. Agentens kontrakt används bara via kommandoraden och HTTP-API:et.
+Steg:
+- T1 `src-tauri/src/os/{mod,unix,windows}.rs` (ny): `data_dir()` som matchar agentens `paths.rs` (macOS `~/Library/Application Support/JAIne/Data`, Windows `%LOCALAPPDATA%\JAIne`) i stället för de hårdkodade macOS-vägarna i `lib.rs` (`start_agent`, `stop_orphan`-anropet); `agent_exe(root)` = `bin/jaine-agent[.exe]` (`runtime.rs`, `supervisor.rs`, `lib.rs` använder i dag `bin/jaine-agent`); `conciliate_dir()` för `plugin::find_ext_dir` (macOS `~/.2conciliate`; Windows-platsen avgörs enligt 9.3).
+- T2 `runtime.rs`: på Windows ingen kopiering – `agent_root` returnerar resurskatalogen direkt (motivering i 3.3); `private_dir` (`DirBuilderExt`) och `ditto` blir `#[cfg(target_os = "macos")]`. Testerna delas likadant.
+- T3 `supervisor.rs`: starta agenten med `web --no-browser --stop-on-stdin-close`, `stdin(Stdio::piped())` och på Windows `CREATE_NO_WINDOW` (annars öppnas ett konsolfönster från GUI-appen). `stop()` stänger stdin, väntar `wait`, och dödar först därefter (`Child::kill`). `libc::kill(SIGTERM)` försvinner. `stop_orphan`/`runs()` (`/bin/ps`, `libc::kill`) behövs inte längre med stdin-mekanismen och tas bort på båda OS – en tray som kraschar stänger stdin, och agenten avslutar sig själv. Sh-skripten i testerna ersätts med en liten testbinär (`examples/fake-agent.rs`) som tolkar samma argument, skriver startraden och väntar på stdin-EOF.
+- T4 `lib.rs`: `signal-hook` (SIGINT/SIGTERM/SIGHUP) blir `#[cfg(unix)]`; på Windows räcker `RunEvent::Exit` (Avsluta i menyn, utloggning) eftersom stdin-stängningen sköter resten. `MacosLauncher::LaunchAgent` påverkar bara macOS; `tauri-plugin-autostart` använder registret (`HKCU\…\Run`) på Windows. `icon_templated` är macOS-begrepp – på Windows används `icons/tray.png` som vanlig ikon (template-bilden är svart; ta fram en ljus variant för mörkt aktivitetsfält i `icon-src/make_icons.py`). Notiser via `tauri-plugin-notification` kräver på Windows en installerad app (AppUserModelID), dvs. de fungerar i NSIS-installationen men inte vid `tauri dev`.
+- T5 `Cargo.toml`: `libc` och `signal-hook` till `[target.'cfg(unix)'.dependencies]`; inga nya beroenden för Windows behövs om stdin-mekanismen används (`CREATE_NO_WINDOW` sätts via `std::os::windows::process::CommandExt`).
+- T6 `tauri.conf.json`: `bundle.targets` blir `["app", "dmg", "nsis"]`; `bundle.windows.nsis.installMode = "currentUser"`; `bundle.windows.webviewInstallMode = {"type": "downloadBootstrapper"}` (WebView2 saknas på en del Windows 10-installationer); resursen `jaine` läggs under `bundle.resources` så att den gäller båda OS (i dag bara `bundle.macOS.files`). `icons/icon.ico` finns redan.
+- T7 `scripts/build.ps1` (ny) motsvarande `build.sh`: `fetch-ef.ps1` + `build.ps1` för pluginet, `python build_distribution.py tray\dist\jaine --plugin-jar …`, `npm ci`, `npm run tauri -- build --bundles nsis`.
+- T8 `tray-ci.yml`: matris `macos-15` och `windows-2025` för `npm run lint` och `npm test`; Windows-jobbet bygger dessutom installeraren med en syntetisk `dist/jaine` (agentbygget görs i agentens CI) och laddar upp den som artefakt.
+- T9 `README.md` för tray: Windows-avsnitt (installerare, SmartScreen för osignerad installerare, var agenten körs från, autostart, plugin-aktivering).
+Tester: `cargo test` för tray på båda OS; T3-testerna (adress från startraden, stopp via stdin, krasch med sista felrad, agent som ignorerar stopp dödas) körs mot `fake-agent` på båda OS.
+Klart när: tray-appen installeras med NSIS på Windows, startar agenten utan konsolfönster, visar
+status, sparar 2c8-inställningar, startar Copilot-inloggning, startar om och avslutar agenten utan
+kvarlämnade processer; när tray-processen dödas via Aktivitetshanteraren avslutas agenten inom några
+sekunder och `agent.json` tas bort.
+Beror på: fas 0 (flaggan `--stop-on-stdin-close` i argumenttolkningen), E6 (beteendet), A
+(`agent.json` på Windows), I2 (distributionen som buntas). T1, T2, T4–T6 och T9 kan starta direkt
+efter fas 0.
 
 ---
 
-## 7. Ägarmatris (alla 120 filer + nya)
+## 7. Ägarmatris (alla filer på `b864220` + nya)
 
 `0` = fas 0, bokstav = spår, `Z` = slutfas, `–` = ingen ändring behövs (genomläst, plattformsneutral eller utanför målet).
 
@@ -560,6 +630,8 @@ Beror på: fas 0; L1 dessutom I2–I3.
 | `.github/workflows/agent-linux-ci.yml` | – | lämnas orörd |
 | `.github/workflows/agent-windows-ci.yml` (ny) | 0, sedan L | |
 | `.github/workflows/agent-release.yml` | I4 | |
+| `.github/workflows/tray-ci.yml` | T | |
+| `tray/**` (README, package.json, scripts, src-tauri, ui, icon-src, ikoner) | T | `tray/package-lock.json`, `tray/src-tauri/Cargo.lock`, ikonbilderna och `ui/*` behöver inga ändringar utöver låsfilsposter från T5 |
 | `docs/architecture.md` | Z | "Deployment": lägg till OS |
 | `docs/consume-tools.md` | – | |
 | `docs/history/poc-plan.md`, `poc-notes.local.md.example` | – | historik |
@@ -573,6 +645,7 @@ Beror på: fas 0; L1 dessutom I2–I3.
 | `agent-rs/third-party/copilot-cli-LICENSE.md` | – (D verifierar hash) | |
 | `src/platform/**` (ny) | 0 skapar; A (`private_fs/windows*`), C3 (`process/windows*`), D (`trust/**`), E (`shell/**`), G (`layout.rs`) | |
 | `src/main.rs` | 0 | inget spår rör den efter fas 0 |
+| `src/changes.rs` (ny i #129) | – | ändringsflödet ligger i minnet, inga filer eller OS-anrop |
 | `src/config.rs`, `config_tests.rs` | E | |
 | `src/paths.rs` | G | |
 | `src/setup.rs`, `setup_tests.rs` | F | |
@@ -580,13 +653,13 @@ Beror på: fas 0; L1 dessutom I2–I3.
 | `src/sessions.rs` | – efter fas 0 | logik plattformsneutral |
 | `src/journal.rs`, `journal_tests.rs` | B2 | |
 | `src/projects.rs`, `projects_disk_tests.rs` | B3 | |
-| `src/settings_store.rs`, `src/saved_chats.rs`, `src/simple_web.rs` + `_tests.rs` | B4 | |
+| `src/settings_store.rs`, `src/saved_chats.rs`, `src/simple_web.rs` + `_tests.rs` | B4 | fas 0 gör enradsändringen i `running_agent` (steg 11b) före B4 |
 | `src/mcp.rs`, `mcp_tests.rs`, `src/doctor_modelm8.rs` | C1 | |
 | `src/copilot.rs`, `src/copilot_tests.rs` | C2 | |
 | `src/compatibility.rs`, `compatibility_tests.rs`, `src/doctor.rs` | G | |
 | `src/web.rs`, `chat.rs`, `approvals.rs`, `grounded.rs`, `provider.rs`, `ollama.rs`, `tools.rs`, `catalogue.rs`, `warmup.rs`, `timing.rs` | – | plattformsneutrala. Undantag: testet `decisions_and_outcomes_are_written_down` i `approvals.rs` (rad 1517, `#[cfg(unix)]`) ägs av B2 |
 | `src/integration_tests.rs` | H | |
-| `tests/doctor.rs` | G | |
+| `tests/doctor.rs` | G | fas 0 uppdaterar usage-assertionen (rad 780-786) för `--stop-on-stdin-close` |
 | `tests/modelm8_error_logs.rs` | H | |
 | `tests/support/mock_mcp.rs`, `mock_copilot.rs` (nya) | 0 skapar, H fyller | |
 | `tests/fixtures/copilot-runtime.py` | H (tas bort) | |
@@ -601,7 +674,7 @@ Beror på: fas 0; L1 dessutom I2–I3.
 | `scripts/publish_release.py`, `test_publish_release.py` | I4 | |
 | `scripts/integration_setup.py` | F | |
 | `experiments/copilot-sdk-offline-probe/**` | – | fristående macOS-experiment, ingår inte i bygget |
-| `plugin/**` (30 filer) | K | `MANIFEST.MF`, `service-declaration.xml`, `jaine.properties`, `pom.xml`, `JaineSidebar`, `AgentClient`, `JaineChatPanel` och 17 av 19 testfiler behöver inga ändringar |
+| `plugin/**` | K | `MANIFEST.MF`, `service-declaration.xml`, `jaine.properties`, `pom.xml`, `JaineSidebar`, `AgentClient`, `JaineChatPanel`, `ChangeFollower`, `JaineIcon`, `fetch-ef.sh` och alla testfiler utom `PluginConfigTest`/`BuildScriptTest` behöver inga ändringar |
 
 ---
 
@@ -613,14 +686,15 @@ Beror på: fas 0; L1 dessutom I2–I3.
 2. Dokumentation (engelska, enligt repots regel):
    - `README.md`: "Getting started" för macOS och Windows.
    - `agent-rs/DISTRIBUTION.md`: installation per OS (plats, uppackning, SmartScreen/`Unblock-File` på Windows, `xattr` på macOS), start, uppdatering, avinstallation, katalogtabell (`~/Library/Application Support/JAIne`, `%APPDATA%\JAIne`, `%LOCALAPPDATA%\JAIne`), Copilot-inloggningens lagring (Keychain / Windows Credential Manager), felsökningstabell med OS-specifika rader. Meningen om att Linux bara är en CI-kontroll står kvar.
-   - `docs/configuration.md`: ta bort "not supported on Windows yet" för `setup`, persistenta sessioner och projekt; `JAINE_OPEN_BROWSER`; Windows-miljön för modelM8; Copilot-hash per plattform.
+   - `docs/configuration.md`: ta bort "not supported on Windows yet" för `setup`, persistenta sessioner och projekt; `--stop-on-stdin-close`; Windows-miljön för modelM8; Copilot-hash per plattform.
    - `docs/storage.md`: Windows-semantiken från 3.2 (ACL, reparse-punkter, `sync_dir`).
    - `docs/diagnostics.md`: `doctor` på Windows.
    - `docs/development.md`: bygg och test på Windows, NASM/MSVC, `pywinpty`, nya mockar.
    - `plugin/README.md`: Windows-sökvägar (`ext\`), PowerShell-skripten.
-3. Versionsbump `Cargo.toml` → `0.6.0`; modelM8 (J4) lägger till kompatibilitetsposten; I1 uppdaterar låset till den nya modelM8-releasen.
+   - `agent-rs/docs/configuration.md` och `web-ui.md`: `--stop-on-stdin-close`.
+3. Versionsbump `Cargo.toml`, `tray/package.json`, `tray/src-tauri/Cargo.toml` och `tauri.conf.json` → `0.6.0`; modelM8 (J4) lägger till kompatibilitetsposten; I1 uppdaterar låset till den nya modelM8-releasen.
 4. Manuell testmatris (avsnitt 10) på riktiga maskiner.
-5. Tagga `v0.6.0`; release-arbetsflödet publicerar två arkiv.
+5. Tagga `v0.6.0`; release-arbetsflödet publicerar två arkiv. Beslut i Z: om tray-paketen (`.dmg`, NSIS-`.exe`) också ska publiceras i releasen – i dag finns tray-appen inte i `agent-release.yml` på någon plattform; tillägget är i så fall en I4-ändring.
 
 ---
 
@@ -629,19 +703,19 @@ Beror på: fas 0; L1 dessutom I2–I3.
 ```
 Våg 0 (seriellt):  FAS 0
                       │
-Våg 1 (parallellt):  A   B1 B2 B3 B4   C3   D   E   F   G   H(1–3)   I1(syntetiskt)   J   K
+Våg 1 (parallellt):  A   B1 B2 B3 B4   C3   D   E   F   G   H(1–3)   I1(syntetiskt)   J   K   T(1,2,4–6,9)
                       │                 │    │   │       │   │
-Våg 2 (parallellt):  H4   C1 (←G,H,C3)   C2 (←C3,D,H)   I2 (←I1,D3,G)
+Våg 2 (parallellt):  H4   C1 (←G,H,C3)   C2 (←C3,D,H)   I2 (←I1,D3,G)   T3 (←E6)
                                                  │
-Våg 3:               I3 (←I2,E,B2,C1)   L1 (←I3)   I1 riktiga hashar (←J)
+Våg 3:               I3 (←I2,E,B2,C1)   L1 (←I3)   T7–T8 (←I2)   I1 riktiga hashar (←J)
 Våg 4:               I4 → FAS Z
 ```
 
-Kritisk väg: fas 0 → A → B2/C1 → I3 → L1 → Z, parallellt med J → I1. Med 4–5 personer:
-fas 0 (3 d) + våg 1 (5–8 d) + våg 2 (4 d) + våg 3 (3 d) + Z (3 d) ≈ 3,5–4 veckor.
+Kritisk väg: fas 0 → A → B2/C1 → I3 → L1 → Z, parallellt med J → I1. Med 5–6 personer:
+fas 0 (3 d) + våg 1 (5–8 d) + våg 2 (4 d) + våg 3 (3 d) + Z (3 d) ≈ 4 veckor.
 
 Grova uppskattningar per spår: A 5 d, B1 2 d, B2 1 d, B3 3 d, B4 1 d, C1 2 d, C2 3 d, C3 3 d,
-D 2 d, E 2 d, F 2 d, G 2 d, H 5 d, I1 2 d, I2 2 d, I3 3 d, I4 1 d, J 3 d, K 3 d, L 2 d.
+D 2 d, E 3 d, F 2 d, G 2 d, H 5 d, I1 2 d, I2 2 d, I3 3 d, I4 1 d, J 3 d, K 2 d, L 2 d, T 6 d.
 
 ### 9.1 Mergeregler per PR
 - Grön CI på macOS, Windows och det befintliga Linux-jobbet (Windows får ha kvar `W-`-markeringar som inte tillhör PR:ens spår).
@@ -649,7 +723,9 @@ D 2 d, E 2 d, F 2 d, G 2 d, H 5 d, I1 2 d, I2 2 d, I3 3 d, I4 1 d, J 3 d, K 3 d,
 - Rebasa på `main` före merge; konflikter i filer utanför ägarmatrisen = PR:en har brutit regel 2.
 
 ### 9.2 Gemensamma kontrakt som inte får ändras efter fas 0 utan beslut
-API:erna i 3.1, `platforms.py`-nycklarna, `JAINE_OPEN_BROWSER`, distributionslayouten i 3.3,
+API:erna i 3.1, `platforms.py`-nycklarna, `--no-browser`/`JAINE_NO_BROWSER`,
+`--stop-on-stdin-close`, startraden `Öppna JAIne: http://127.0.0.1:<port>/simple/#<token>` (tray-appen
+tolkar den, `tray/src-tauri/src/agent_api.rs:51-55`), distributionslayouten i 3.3,
 felmeddelandetexterna från `private_fs` (testerna jämför dem).
 
 ### 9.3 Öppna punkter och exakt hur de avgörs
@@ -657,7 +733,8 @@ felmeddelandetexterna från `private_fs` (testerna jämför dem).
 |---|---|---|
 | MSVC-bygge av `aws-lc-sys` kräver NASM? | Fas 0 | Windows-CI-jobbet; grönt med eller utan `choco install nasm`. |
 | Ollama-tagg för Windows | E3 | CI-steg på Windows: `curl -fsI https://registry.ollama.ai/v2/library/gemma4/manifests/12b` (byt tagg tills 200). `ollama.com` är blockerat från den här sessionens nätverk, därför står ingen tagg fast i planen. |
-| EF-JAR:ens plats på Windows | K3 | Kör `Get-ChildItem -Recurse -Filter "ExtensionFrameworkMaven-*.jar"` under `%USERPROFILE%\.2conciliate` och `%LOCALAPPDATA%` på en Windows-dator med MT; sätt standardvärdet i `install-ef-deps.ps1` efter resultatet. |
+| Modeling Tools `ext`-katalog på Windows (för tray-appens *Aktivera plugin* och README:ns installationsinstruktion) | T1 | Kör `Get-ChildItem -Recurse -Directory -Filter ext` under `%USERPROFILE%\.2conciliate` och `%LOCALAPPDATA%` på en Windows-dator med MT; sätt `conciliate_dir()` efter resultatet. (EF-JAR:ens plats behövs inte längre för bygget, se V11.) |
+| WebView2 på målmaskinerna | T6 | `downloadBootstrapper` täcker saknad WebView2; testas på en Windows 10-maskin utan Edge-uppdateringar (rad 15 i avsnitt 10). |
 | Copilot CLI:s inloggningslagring på Windows med JAIne:s miljö | C2/D | Manuellt test (avsnitt 10, rad 6) – inloggning, omstart av JAIne, "Inloggad" ska visas. |
 | Windows-runner för arm64 | L5 | Nivå 2. |
 
@@ -680,6 +757,9 @@ felmeddelandetexterna från `private_fs` (testerna jämför dem).
 | 11 | `jaine-agent setup`, sedan `jaine-agent`, sedan `jaine-agent doctor --modelm8` | `.env` privat; agenten startar; doctor OK |
 | 12 | `JAINE_PERSIST_SESSIONS=true`, starta om mitt i en chatt | Sessionen finns kvar |
 | 13 | Lägg distributionen i en katalog som andra kan skriva i (`/tmp`, `C:\JAIne`) | Copilot vägras med begriplig text, webbläget startar ändå (E2) |
+| 14 | Tray: installera (`.dmg` resp. NSIS), starta, spara 2c8-inställningar, logga in på Copilot, *Öppna JAIne*, *Starta om*, *Aktivera plugin*, *Avsluta* | Allt fungerar; Windows: inget konsolfönster syns; efter Avsluta finns inga `jaine-agent`/`node`/`copilot`-processer kvar |
+| 15 | Tray: döda tray-processen hårt (Aktivitetshanteraren / `kill -9`), starta tray igen | Agenten har avslutat sig själv (stdin stängd), `agent.json` borta, ny start lyckas utan "JAIne körs redan" |
+| 16 | Tray: *Starta vid inloggning*, logga ut och in | Tray startar och agenten blir "Körs" |
 
 ---
 
@@ -689,7 +769,7 @@ felmeddelandetexterna från `private_fs` (testerna jämför dem).
 lämnas), `agent-release.yml` (publicerar bara `jaine-macos-arm64`). Ingen Windows-CI. `.gitignore`
 ok. Ingen `.gitattributes`.
 
-**`src/main.rs`.** `open` (rad 2001), `cfg!(unix)` för idempotensnyckel (170), signaler (2038-2064),
+**`src/main.rs`.** `open` (rad 2054), `cfg!(unix)` för idempotensnyckel (171), signaler (2091-2117),
 `127.0.0.1`-bindning ok, `agent.json` skrivs bara i webbläget.
 **`src/config.rs`.** `HOME` krävs (282), Copilot-fel stoppar webbläget (290), standardmodell MLX (8),
 test med `/`-sökvägar (580-606) faller på Windows.
@@ -729,3 +809,16 @@ rättighetskontrollen där; `PluginConfigTest` använder POSIX-rättigheter; byg
 macOS-JDK-sökvägar; `BuildScriptTest` hoppar över utan `/bin/bash`.
 **modelM8 (uppströms).** Paketering bara macOS arm64/Linux x64, POSIX-startfil, `otool`/`ldd`-kontroller;
 källkoden normaliserar redan `\` till `/` i dokumentvägar.
+
+**Tillkommet i #129 (`b864220`).**
+- `src/main.rs`: `/v1/changes`, `web --no-browser`/`JAINE_NO_BROWSER`, vägran av andra webbagent. Plattformsneutralt utom `open` (rad 2054).
+- `src/changes.rs`: i minnet, neutral.
+- `src/settings_store.rs`: `running_agent` med `libc::kill` under `#[cfg(unix)]`, `alive = true` annars; testet använder `std::os::unix::process::parent_id`.
+- `src/simple_web.rs`: `web-last-choice.json` via `read_private`/`replace_private` ⇒ sparas inte på Windows förrän A är klart.
+- `src/approvals.rs`, `chat.rs`, `tools.rs`, `provider.rs`: godkänn-alla för sessionen omfattar nu allt, providers har visningsnamn – neutralt.
+- `web/*`: ny layout, neutral.
+- `tests/doctor.rs`: ny usage-text.
+- `scripts/build_distribution.py`: nya pluginklasser.
+- `.github/workflows/agent-ci.yml`: bygger pluginet med Java 21 och `fetch-ef.sh` och paketerar det.
+- `plugin/`: `ChangeFollower`, `JaineIcon`, `ChangeFollowerTest`, `fetch-ef.sh` (bash, `curl`, `shasum`/`sha256sum`) – Java-delen neutral.
+- `tray/` (Tauri 2): macOS-only enligt V10; `agent_api.rs` (ureq mot `127.0.0.1`, tolkar startraden) och `status.rs` är neutrala, `plugin.rs` är neutral utom sökvägen `~/.2conciliate/local/<version>/ext`, `ui/` är neutral, `icon-src/make_icons.py` (Pillow) är neutral.
