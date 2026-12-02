@@ -47,13 +47,36 @@ class VerifyDistributionTests(unittest.TestCase):
             with mock.patch("verify_distribution.urllib.request.build_opener", return_value=opener):
                 verify_distribution.verify_web("http://127.0.0.1:1234", assets)
 
-        for assets, script_route in (
-            (verify_distribution.UI_ASSETS, "ui/app.js"),
-            (verify_distribution.SIMPLE_ASSETS, "simple/app.js"),
-        ):
-            check(assets, False)
-            with self.assertRaisesRegex(RuntimeError, script_route):
-                check(assets, True)
+        assets = verify_distribution.SIMPLE_ASSETS
+        check(assets, False)
+        with self.assertRaisesRegex(RuntimeError, "simple/app.js"):
+            check(assets, True)
+
+    def test_removed_ui_routes_must_return_404(self):
+        opener = mock.Mock()
+
+        def not_found(url, **kwargs):
+            raise verify_distribution.urllib.error.HTTPError(
+                url, 404, "Not Found", None, None
+            )
+
+        opener.open.side_effect = not_found
+        with mock.patch("verify_distribution.urllib.request.build_opener", return_value=opener):
+            verify_distribution.verify_removed_ui("http://127.0.0.1:1234")
+        self.assertEqual(
+            [call.args[0] for call in opener.open.call_args_list],
+            [
+                "http://127.0.0.1:1234/ui",
+                "http://127.0.0.1:1234/ui/",
+                "http://127.0.0.1:1234/ui/app.js",
+            ],
+        )
+
+        served = io.BytesIO(b"legacy UI")
+        opener.open.side_effect = [served]
+        with mock.patch("verify_distribution.urllib.request.build_opener", return_value=opener):
+            with self.assertRaisesRegex(RuntimeError, "Removed /ui route is still available"):
+                verify_distribution.verify_removed_ui("http://127.0.0.1:1234")
 
     def test_copilot_package_requires_exact_executable_and_license(self):
         with tempfile.TemporaryDirectory() as temp:

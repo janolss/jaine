@@ -45,6 +45,8 @@ them.
 | `POST`, `GET /v1/projects` | Create / list all projects. |
 | `GET /v1/project-pages` | List projects, paged. |
 | `GET /v1/projects/{id}` | Read a project. |
+| `POST`, `GET /v1/projects/{id}/ims/runs` | Create an immutable IMS run baseline / list run summaries. |
+| `GET /v1/projects/{id}/ims/runs/{runId}` | Read an IMS run without opening a chat session. |
 | `GET /v1/projects/{id}/sources` | List source IDs, paged. |
 | `GET`, `PUT /v1/projects/{id}/sources/{sourceId}` | Read / store a source. |
 | `GET /v1/projects/{id}/artifacts` | List all artifacts (unpaged). |
@@ -53,8 +55,8 @@ them.
 | `GET /v1/projects/{id}/artifacts/{name}/revisions` | List revisions, newest first. |
 | `GET /v1/projects/{id}/artifacts/{name}/revisions/{revision}` | Read one revision. |
 
-Web UI assets: `/ui/` (advanced view, always) and `/simple/` (simple view, only
-in `jaine-agent web`, together with the [web mode endpoints](#web-mode-endpoints)).
+The browser UI assets are served at `/simple/` only in `jaine-agent web`,
+together with the [web mode endpoints](#web-mode-endpoints).
 
 ## Status and capabilities
 
@@ -237,12 +239,61 @@ an agent restart. A separate HTTP modelM8 server is not affected.
 `{"projects": [...], "nextCursor": …}`; `limit` 1–100, default 50.
 **`GET /v1/projects/{id}`** returns one project.
 
+### IMS runs
+
+**`POST /v1/projects/{id}/ims/runs`** creates a persisted run identity from
+`{"runId": "<client-generated UUID>", "planSourceId": "<source UUID>",
+"sourceIds": ["<source UUID>"], "targetRepositoryId": "<optional 2c8 UUID>"}`.
+The plan and source IDs must already exist in that project. JAIne reads each
+snapshot and records its SHA-256; clients cannot supply or override the hashes.
+The run stores IDs and hashes, not duplicate document text. A new run returns
+`201`; repeating the same run ID and baseline returns the same record with
+`200`; reusing it for different input returns `409`.
+
+The initial record contains the project/run IDs, immutable source baseline and
+digest, optional target repository, `phase: "g0"` and `status: "in_progress"`.
+Gate evidence, human decisions and generated model references start empty. The
+optional target UUID is recorded but is **not** verified against 2c8 at creation.
+
+**`GET /v1/projects/{id}/ims/runs?limit=50&after=<uuid>`** returns summaries in
+UUID order (`limit` 1–100) and `nextCursor`. **`GET
+/v1/projects/{id}/ims/runs/{runId}`** returns the current full run record.
+These GETs do not create or reopen chat sessions. Clients can page through
+summaries and sort them by `createdAtMs`; use the full-record endpoint before
+comparing a run or creating a fork.
+
+**`PATCH /v1/projects/{id}/ims/runs/{runId}`** updates a persisted checkpoint
+with `expectedRevision`, `phase`, `status`, `targetRepositoryId`,
+`gateEvidence`, `decisions` and `generatedModels`; optional `g2Setup` and
+`pilotEvidence` hold phase-specific evidence. `expectedRevision` is a
+compare-and-swap guard: a stale revision returns `409`. Existing evidence
+cannot be removed; decisions and generated-model references cannot be removed
+or reordered, and a set target repository cannot be changed. Each evidence
+reference names an existing artifact revision in the project.
+
+Phases can advance only in order:
+`g0 → g1 → handoff → g2 → pilot → expansion → l0 → q4_q5 → acceptance`.
+G0 → G1 requires `STATE.md` evidence and an accepted consultant decision;
+G1 → Handoff requires `G1-DESIGN.md` and an accepted business-specialist
+decision. Later transitions have their own evidence and actor checks. API
+validation enforces the structured checkpoint; it does not prove that a
+human-attested result was actually observed in 2c8.
+
+To fork, include all three fields `sourceRunId`, `startPhase` and
+`rerunReview` in the same `POST`. `rerunReview` is
+`{"sourceChanges", "expectedChanges", "observedCurrentState"}` and every value
+must be non-empty. A changed plan/source baseline may only start from G0.
+Starting later requires the exact same plan, source baseline and target
+repository, an eligible source run and accepted evidence-backed prior gates.
+The new run retains its source-run relationship and does not replay old tool
+calls. Run IDs remain idempotent; a retry must use the same request values.
+
 ## Sources
 
 Note: source and artifact responses use snake_case field names.
 
 **`PUT /v1/projects/{id}/sources/{sourceId}`** — the body is the raw UTF-8 text
-(not JSON), at most 1 MiB. **`GET`** on the same path reads it back. Both return
+(not JSON), at most 4 MiB. **`GET`** on the same path reads it back. Both return
 `{"version": 1, "project_id", "source_id", "sha256", "text"}`. Same ID with
 different bytes gives `409`.
 
@@ -252,10 +303,13 @@ different bytes gives `409`.
 ## Artifacts
 
 **`GET /v1/projects/{id}/artifacts/{name}`** returns
-`{"version": 1, "project_id", "name", "revision", "text"}`.
+`{"version": 2, "project_id", "name", "revision", "sha256", "text"}`.
 **`PUT`** on the same path with `{"revision": "new" | "<uuid>", "text"}` creates
-or updates it and returns the same shape with the new revision. A stale revision
-or `new` for an existing name gives `409`.
+or updates it and returns the same shape with the new revision. Legacy version-1
+artifacts are readable and include a digest computed on read. Text is UTF-8, at
+most 512 KiB. A stale revision or `new` for an existing name gives `409`.
+Writes that would exceed the 256 MiB per-project source-and-artifact-history
+quota fail with `507` without publishing the new content.
 
 **`GET /v1/projects/{id}/artifacts`** returns
 `{"artifacts": [{"name", "revision"}]}` for all artifacts.
@@ -265,7 +319,8 @@ same entries paged, with `next_cursor`.
 **`GET …/artifacts/{name}/revisions?limit=50&before=<revision>`** returns
 `{"revisions": ["<uuid>", ...], "next_cursor": …}`, newest first.
 **`GET …/revisions/{revision}`** returns one revision in the same shape as an
-artifact read.
+artifact read. To restore an older revision, read its text and `PUT` it using
+the current head's revision; this creates a new revision and keeps history.
 
 ## Web mode endpoints
 

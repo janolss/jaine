@@ -11,7 +11,10 @@
   <div class="app">
     <aside id="sidebar" class="sidebar" aria-label="Chattar och profil">
       <div class="brand">JAIne</div>
-      <button id="new-chat" type="button" class="primary">+ Ny chatt</button>
+      <button id="project-new" type="button" class="primary">+ Nytt IMS-projekt</button>
+      <h2 class="side-title">Projekt</h2>
+      <div id="project-nav" class="project-nav"></div>
+      <button id="new-chat" type="button" class="quiet">+ Ny chatt</button>
       <h2 class="side-title">Sparade chattar</h2>
       <p id="saved-status" role="status"></p>
       <div id="saved-chats"></div>
@@ -24,13 +27,158 @@
     <main class="main">
       <header class="topbar">
         <button id="sidebar-toggle" type="button" class="icon" aria-label="Visa eller dölj chattar">☰</button>
+        <button id="workspace-back" type="button" class="quiet" hidden>← Alla projekt</button>
+        <p id="page-title" class="page-title">IMS-projekt</p>
         <p id="session-summary" class="session-summary" hidden></p>
-        <button id="open-workspace" type="button" class="quiet" disabled>Öppna projekt och källor</button>
       </header>
       <div class="notes">
+        <p id="project-status" role="status"></p>
         <p id="session-status" role="status"></p>
       </div>
 
+      <section id="project-library" class="project-library" aria-labelledby="library-title">
+        <div class="library-heading">
+          <div>
+            <p class="eyebrow">IMS FRÅN PLAN</p>
+            <h1 id="library-title">Ett projekt i taget. Hela vägen till ett avstämt IMS.</h1>
+            <p>Plan, underlag, beslut och körningar hålls ihop här. Du bestämmer när varje grind är godkänd.</p>
+          </div>
+          <button id="library-new" type="button" class="primary">Skapa projekt</button>
+        </div>
+        <div class="journey-preview" aria-label="Arbetsgång">
+          <div><span>01</span><strong>Förbered</strong><small>Plan och underlag</small></div>
+          <div><span>02</span><strong>Utforma</strong><small>G0 och G1, inga modellskrivningar</small></div>
+          <div><span>03</span><strong>Bygg och granska</strong><small>G2 till leverans</small></div>
+        </div>
+        <div class="library-list-heading">
+          <div>
+            <h2>Dina projekt</h2>
+            <p class="hint">Öppna ett projekt för att se var arbetet senast stannade.</p>
+          </div>
+          <p id="project-list-status" role="status"></p>
+        </div>
+        <div id="project-cards" class="project-cards"></div>
+        <div id="project-empty" class="empty-projects" hidden>
+          <h2>Inga IMS-projekt ännu</h2>
+          <p>Skapa ett projekt. Börja med den ifyllda planen; JAIne sparar den som en oföränderlig baslinje innan ni går vidare.</p>
+          <button id="empty-new" type="button" class="primary">Skapa ditt första projekt</button>
+        </div>
+      </section>
+
+      <section id="project-workspace" class="project-workspace" hidden aria-labelledby="project-title">
+        <header class="project-heading">
+          <div>
+            <p class="eyebrow">IMS-PROJEKT</p>
+            <h1 id="project-title"></h1>
+            <p id="project-description" class="hint"></p>
+          </div>
+          <div class="project-heading-actions">
+            <span id="run-status" class="status-chip"></span>
+            <button id="rerun-open" type="button" class="quiet" hidden>Ny körning från baslinje</button>
+          </div>
+        </header>
+
+        <nav id="workflow-stepper" class="workflow-stepper" aria-label="Steg i IMS-arbetet"></nav>
+
+        <div class="workflow-columns">
+          <article class="step-card" aria-live="polite">
+            <p id="step-kicker" class="eyebrow"></p>
+            <h2 id="step-title"></h2>
+            <p id="step-purpose" class="step-purpose"></p>
+            <div class="step-ownership">
+              <span id="step-owner"></span>
+              <span id="step-write-policy"></span>
+            </div>
+            <ol id="step-instructions" class="step-instructions"></ol>
+
+            <form id="plan-import-form" class="step-form" hidden>
+              <label for="plan-file">Ifylld IMS-plan <span>Obligatorisk</span></label>
+              <input id="plan-file" type="file" accept=".txt,.md,text/plain,text/markdown">
+              <p class="hint">Endast UTF-8-text, högst 4 MiB. Planen sparas som en oföränderlig källversion.</p>
+              <label for="plan-support-files">Kompletterande underlag <span>Valfritt</span></label>
+              <input id="plan-support-files" type="file" accept=".txt,.md,text/plain,text/markdown" multiple>
+              <p id="plan-import-status" role="status"></p>
+              <button id="plan-import-submit" type="submit" class="primary">Spara baslinje och starta G0</button>
+            </form>
+
+            <form id="g0-form" class="step-form" hidden>
+              <label class="review-check"><input id="g0-plan-reviewed" type="checkbox">
+                Jag har läst planen och bekräftar att den är ifylld och redo för analys.</label>
+              <label for="g0-state">Vad är uppdragets omfattning, mål och bekräftade förutsättningar?</label>
+              <textarea id="g0-state" rows="8" placeholder="Skriv det ni faktiskt har stämt av. Ta med mål, avgränsningar och språk."></textarea>
+              <label for="g0-target-repository">Överenskommet namn på målrepository <span>Valfritt</span></label>
+              <input id="g0-target-repository" type="text" autocomplete="off" placeholder="Lämna tomt om det väljs i G2">
+              <label class="review-check"><input id="g0-target-repository-reviewed" type="checkbox">
+                Namnet är avstämt med verksamheten. Repository-ID och åtkomst verifieras i G2.</label>
+              <p class="hint">Detta blir projektets versionshanterade <code>STATE.md</code>. Inga ändringar görs i 2c8 i G0.</p>
+              <button id="g0-submit" type="submit" class="primary">Spara G0-underlag och godkänn förberedelsen</button>
+            </form>
+
+            <form id="g1-form" class="step-form" hidden>
+              <label for="g1-design">G1-designunderlag</label>
+              <textarea id="g1-design" rows="12" placeholder="Klistra in eller skriv granskad design: processkort, katalog, källkarta, föreslagna dokumentrötter och öppna frågor."></textarea>
+              <p class="hint">Öppna arbetschatten för ett källbundet utkast. Kopiera in det som är granskat här och rätta allt som är osäkert innan beslutet.</p>
+              <label class="review-check"><input id="g1-specialist-reviewed" type="checkbox">
+                Jag är verksamhetsspecialist och godkänner designen för handoff.</label>
+              <p class="hint">Godkännandet är ett mänskligt beslut. G1 har fortfarande ingen modellskrivning.</p>
+              <button id="g1-submit" type="submit" class="primary">Spara design och godkänn G1</button>
+            </form>
+
+            <div id="completed-step" class="completed-step" hidden>
+              <h3>Steget är avstämt</h3>
+              <p id="completed-summary"></p>
+              <pre id="completed-evidence"></pre>
+            </div>
+
+            <div id="later-step" class="later-step" hidden>
+              <h3 id="later-step-title">Nästa del av arbetsgången</h3>
+              <p id="later-step-content">Här fortsätter arbetet i samma projekt och körning. Detaljflödet för denna grind är ännu inte aktiverat i webbgränssnittet; inga steg markeras automatiskt som klara.</p>
+            </div>
+
+            <div class="step-actions">
+              <button id="step-chat" type="button" class="quiet">Öppna arbetschatt för det här steget</button>
+              <button id="step-back" type="button" class="quiet" hidden>← Tillbaka till aktuellt steg</button>
+            </div>
+          </article>
+
+          <aside class="project-rail">
+            <section class="rail-card">
+              <h3>Den här körningen</h3>
+              <p id="run-baseline"></p>
+              <ul id="run-sources" class="source-list"></ul>
+              <p id="run-target" class="hint"></p>
+            </section>
+            <section class="rail-card">
+              <div class="rail-title-row">
+                <h3>Körningshistorik</h3>
+                <span id="run-count" class="hint"></span>
+              </div>
+              <div id="run-history" class="run-history"></div>
+            </section>
+            <form id="add-sources-form" class="rail-card add-sources" hidden>
+              <h3>Lägg till projektunderlag</h3>
+              <p class="hint">Nya dokument ändrar inte den aktiva körningens baslinje. Ta med dem i en ny körning när du är redo.</p>
+              <label for="additional-kind">Typ av dokument</label>
+              <select id="additional-kind">
+                <option value="source">Kompletterande underlag</option>
+                <option value="plan">Ny planversion</option>
+              </select>
+              <input id="additional-files" type="file" accept=".txt,.md,text/plain,text/markdown" multiple>
+              <button type="submit" class="quiet">Spara underlag</button>
+              <p id="additional-status" role="status"></p>
+            </form>
+          </aside>
+        </div>
+      </section>
+
+      <div id="chat-view" class="chat-view" hidden>
+        <div id="project-chat-banner" class="project-chat-banner" hidden>
+          <div>
+            <strong id="chat-project-name"></strong>
+            <span id="chat-step-name"></span>
+          </div>
+          <button id="chat-back" type="button" class="quiet">Tillbaka till projektsteget</button>
+        </div>
       <section class="chat" aria-label="Chatt">
         <!-- Shown until a chat has started: the provider is chosen here. -->
         <div id="setup-notes" class="empty-state">
@@ -83,12 +231,61 @@
               <label for="reasoning" class="visually-hidden">Resonemangsnivå</label>
               <select id="reasoning"></select>
             </div>
+            <div id="project-source-pick" class="pick" hidden>
+              <label for="project-source" class="visually-hidden">Projektkälla för nästa meddelande</label>
+              <select id="project-source" disabled><option value="">Välj projektunderlag</option></select>
+            </div>
           </div>
         </div>
         <button id="start" type="button" hidden disabled>Starta chatt</button>
       </form>
+      </div>
     </main>
   </div>
+
+  <dialog id="project-create" aria-labelledby="project-create-title">
+    <h2 id="project-create-title">Skapa IMS-projekt</h2>
+    <p class="hint">Projektet håller ihop planversioner, underlag, beslut och separata körningar.</p>
+    <form id="project-create-form">
+      <label for="project-name">Projektnamn</label>
+      <input id="project-name" maxlength="256" required placeholder="Till exempel: Kundserviceprocesser">
+      <label for="project-scope">Kort beskrivning <span>Valfritt</span></label>
+      <textarea id="project-scope" rows="3" maxlength="8192" placeholder="Vad ska IMS-arbetet omfatta?"></textarea>
+      <p id="project-create-status" role="status"></p>
+      <div class="dialog-actions">
+        <button id="project-create-cancel" type="button">Avbryt</button>
+        <button id="project-create-submit" type="submit" class="primary">Skapa projekt</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="rerun-dialog" aria-labelledby="rerun-title">
+    <h2 id="rerun-title">Starta en ny körning</h2>
+    <p class="hint">En ny körning ändrar inte den gamla. Inga tidigare 2c8-verktygsanrop spelas upp igen.</p>
+    <form id="rerun-form">
+      <label for="rerun-source-run">Utgå från avstämd körning</label>
+      <select id="rerun-source-run"></select>
+      <label for="rerun-plan-source">Planversion</label>
+      <select id="rerun-plan-source"></select>
+      <fieldset id="rerun-source-list">
+        <legend>Underlag i den nya baslinjen</legend>
+      </fieldset>
+      <div id="rerun-diff" class="baseline-diff" aria-live="polite"></div>
+      <label for="rerun-start-phase">Börja från fas</label>
+      <select id="rerun-start-phase"></select>
+      <label for="rerun-source-changes">Vad har ändrats i plan eller underlag?</label>
+      <textarea id="rerun-source-changes" rows="3" required></textarea>
+      <label for="rerun-expected">Vilka ändringar förväntar du dig i 2c8?</label>
+      <textarea id="rerun-expected" rows="3" required></textarea>
+      <label for="rerun-current-state">Vad ser du i 2c8 just nu?</label>
+      <textarea id="rerun-current-state" rows="3" required></textarea>
+      <p id="rerun-status" role="status"></p>
+      <div class="dialog-actions">
+        <button id="rerun-cancel" type="button">Avbryt</button>
+        <button id="rerun-submit" type="submit" class="primary">Skapa separat körning</button>
+      </div>
+    </form>
+  </dialog>
 
   <dialog id="settings" aria-labelledby="settings-title">
     <h2 id="settings-title">Inställningar</h2>

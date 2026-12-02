@@ -8,6 +8,7 @@ mod copilot;
 mod doctor;
 mod doctor_modelm8;
 mod grounded;
+mod ims_workflow;
 mod journal;
 mod mcp;
 mod ollama;
@@ -23,7 +24,6 @@ mod setup;
 mod simple_web;
 mod tools;
 mod warmup;
-mod web;
 
 #[cfg(test)]
 mod integration_tests;
@@ -1800,9 +1800,6 @@ fn router_with_project_data(
         warmups: Default::default(),
     });
     Router::new()
-        .route("/ui/", get(web::index))
-        .route("/ui/app.js", get(web::script))
-        .route("/ui/style.css", get(web::style))
         .route("/health", get(health))
         .route("/v1/capabilities", get(capabilities_handler))
         .route("/v1/modelm8/stop", post(stop_modelm8))
@@ -1839,6 +1836,16 @@ fn router_with_project_data(
             post(bind_session_project).get(read_session_project),
         )
         .route("/v1/projects", post(projects::create).get(projects::list))
+        .route(
+            "/v1/projects/{id}/ims/runs",
+            post(ims_workflow::create_run).get(ims_workflow::list_runs),
+        )
+        .route(
+            "/v1/projects/{id}/ims/runs/{run_id}",
+            get(ims_workflow::get_run)
+                .patch(ims_workflow::update_checkpoint)
+                .layer(DefaultBodyLimit::max(64 * 1024)),
+        )
         .route("/v1/project-pages", get(projects::list_page))
         .route("/v1/projects/{id}", get(projects::get))
         .route("/v1/projects/{id}/artifacts", get(projects::list_artifacts))
@@ -1848,7 +1855,9 @@ fn router_with_project_data(
         )
         .route(
             "/v1/projects/{id}/artifacts/{name}",
-            get(projects::get_artifact).put(projects::put_artifact),
+            get(projects::get_artifact)
+                .put(projects::put_artifact)
+                .layer(DefaultBodyLimit::max(projects::MAX_ARTIFACT_BODY_BYTES)),
         )
         .route(
             "/v1/projects/{id}/artifacts/{name}/revisions",

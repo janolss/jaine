@@ -630,9 +630,39 @@ async fn confirm_tool_call(
     args: &Map<String, Value>,
     request: &ChatRequest,
     session_id: &str,
+    project_data: Option<&std::path::Path>,
 ) -> Result<Option<Uuid>, String> {
     if tools::is_read_only_tool(name) {
         return Ok(None);
+    }
+    let write_allowed = match crate::sessions::read_project(session_id) {
+        Ok(Some((_, Some(project_id)))) => project_data.as_ref().ok_or(()).and_then(|data| {
+            crate::ims_workflow::model_tool_allowed(
+                data,
+                &project_id,
+                &request.context.repository_id,
+                name,
+                args,
+            )
+            .map_err(|_| ())
+        }),
+        Ok(_) => Ok(true),
+        Err(_) => Err(()),
+    };
+    match write_allowed {
+        Ok(true) => {}
+        Ok(false) => {
+            return Err(json!({
+                "error": "This modelM8 write is not permitted by the current IMS phase or G2 fixture policy. Nothing was changed; do not retry unless the workflow permits this exact operation.",
+                "tool": name,
+            }).to_string());
+        }
+        Err(()) => {
+            return Err(json!({
+                "error": "The IMS workflow state could not be verified. Nothing was changed; do not retry until the project state is available.",
+                "tool": name,
+            }).to_string());
+        }
     }
     let refusal = match &request.approver {
         None => {
@@ -683,6 +713,7 @@ async fn run_experimental_tool(
     schemas: &Value,
     request: &ChatRequest,
     session_id: &str,
+    project_data: Option<&std::path::Path>,
 ) -> Result<String, String> {
     let repository = request.context.repository_id.as_str();
     let schema = schemas
@@ -701,10 +732,11 @@ async fn run_experimental_tool(
         }
         args.insert("repositoryId".into(), json!(repository));
     }
-    let approval = match confirm_tool_call(config, name, &args, request, session_id).await {
-        Ok(approval) => approval,
-        Err(refused) => return Ok(refused),
-    };
+    let approval =
+        match confirm_tool_call(config, name, &args, request, session_id, project_data).await {
+            Ok(approval) => approval,
+            Err(refused) => return Ok(refused),
+        };
     if let (Some(approval), Some(approver)) = (approval, &request.approver)
         && approver.is_stopped()
     {
@@ -971,6 +1003,7 @@ async fn handle_chat_with_llm(
     req: &ChatRequest,
     session_id: &str,
     source_context: Option<(String, String)>,
+    project_data: Option<&std::path::Path>,
 ) -> Result<ChatResponse, String> {
     let client = crate::ollama::OllamaClient::new(config)
         .map_err(|e| e.to_string())?
@@ -987,6 +1020,7 @@ async fn handle_chat_with_llm(
         &client,
         source_context,
         experimental,
+        project_data,
     )
     .await
     .map_err(|error| error.to_string())
@@ -1072,6 +1106,7 @@ pub(crate) async fn handle_chat_with_provider<P: LlmProvider>(
         client,
         source_context,
         false,
+        None,
     )
     .await
     .map_err(|error| error.to_string())
@@ -1163,6 +1198,7 @@ pub(crate) async fn warm_up(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle_agent_tool_loop<P: LlmProvider>(
     config: &Config,
     req: &ChatRequest,
@@ -1171,6 +1207,7 @@ pub(crate) async fn handle_agent_tool_loop<P: LlmProvider>(
     client: &P,
     source_context: Option<(&str, &str)>,
     experimental: bool,
+    project_data: Option<&std::path::Path>,
 ) -> Result<ChatResponse, crate::grounded::GroundedError> {
     use crate::grounded::GroundedError;
     if let Some(approver) = &req.approver {
@@ -1381,7 +1418,16 @@ pub(crate) async fn handle_agent_tool_loop<P: LlmProvider>(
             let name = &call.function.name;
             tools_used.push(name.clone());
             let result = if experimental {
-                run_experimental_tool(config, name, args, &tool_schemas, req, session_id).await
+                run_experimental_tool(
+                    config,
+                    name,
+                    args,
+                    &tool_schemas,
+                    req,
+                    session_id,
+                    project_data,
+                )
+                .await
             } else {
                 // A model can invent a name, so only a listed one is shown or logged.
                 let listed = tool_schemas.as_array().is_some_and(|tools| {
@@ -1649,6 +1695,7 @@ async fn handle_provider_turn(
     });
     let mut request = request.clone();
     request.context.repository_id = repository_id;
+    let project_data = project_data.map(std::path::Path::to_path_buf);
     let credential = credential.map(str::to_owned);
     let id = session_id.clone();
     let result = tokio::spawn(async move {
@@ -1690,6 +1737,7 @@ async fn handle_provider_turn(
                 &client,
                 source,
                 experimental,
+                project_data.as_deref(),
             )
             .await
         }
@@ -1933,7 +1981,15 @@ pub async fn handle_chat(
     if !config.use_llm {
         return handle_chat_rule_based(config, req, &session_id).await;
     }
-    match handle_chat_with_llm(config, req, &session_id, source_context).await {
+    match handle_chat_with_llm(
+        config,
+        req,
+        &session_id,
+        source_context,
+        project_data.as_deref(),
+    )
+    .await
+    {
         Ok(response) => response,
         Err(error) => ChatResponse {
             session_id,
@@ -2068,14 +2124,21 @@ mod tests {
             &Map::new(),
             &request,
             "session",
+            None,
         )
         .await;
         assert_eq!(reading, Ok(None));
         for name in ["delete_model", "lock_write_repository", "execute_relation"] {
-            let refused =
-                confirm_tool_call(&secret_config(), name, &Map::new(), &request, "session")
-                    .await
-                    .expect_err("the call must be refused");
+            let refused = confirm_tool_call(
+                &secret_config(),
+                name,
+                &Map::new(),
+                &request,
+                "session",
+                None,
+            )
+            .await
+            .expect_err("the call must be refused");
             assert!(refused.contains("Nothing was changed"), "{refused}");
         }
     }

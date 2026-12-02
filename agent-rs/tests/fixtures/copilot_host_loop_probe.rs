@@ -580,6 +580,7 @@ async fn experimental_tool_policy_retains_discovered_write_tools() {
                 &planner,
                 None,
                 true,
+                None,
             )
             .await
             .map_err(|error| error.to_string())
