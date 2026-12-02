@@ -6,7 +6,7 @@ filer som #129 ändrade eller lade till (bl.a. hela `tray/`), samt paketeringssk
 `janolss/modelM8` (läsklon). Påståenden märkta **[verifierat]** har körts eller mätts; resten är
 läst ur koden med fil och rad angiven.
 
-**Ändrat i planen efter #129:** ny tray-app (spår T), befintlig `web --no-browser` /
+**Ändrat efter #129 och beslutet om release/uppdateringar:** osignerade tray-paket publiceras, Windows-bygget signeras med en Tauri-uppdateringsnyckel och tray-appen uppdaterar sig automatiskt (3.5, jämförelse med `janolss/rawlabelprint`); agentens datakatalog på Windows blir `%LOCALAPPDATA%\JAIne\Data` för att inte krocka med NSIS-installationen. Tidigare ändringar efter #129: ny tray-app (spår T), befintlig `web --no-browser` /
 `JAINE_NO_BROWSER` ersätter det tidigare föreslagna `JAINE_OPEN_BROWSER`, pluginet byggs och
 paketeras nu i CI mot en hämtad Extension Framework-JAR (spår K/L förenklas), agenten vägrar en
 andra webbagent (`settings_store::running_agent`, Unix-only processkontroll), och den nya filen
@@ -233,7 +233,7 @@ tray-appen kan gå över till samma mekanism och slippa `stop_orphan`/`/bin/ps`.
 | `flock` | `File::lock/try_lock` (V5) |
 | atomär ersättning `rename` + dir-fsync | `FlushFileBuffers` + `std::fs::rename` (ersätter befintlig fil); `sync_dir` öppnar katalogen med `FILE_FLAG_BACKUP_SEMANTICS` och gör `FlushFileBuffers`; `ERROR_ACCESS_DENIED` behandlas som "stöds inte" och returnerar `Ok` (NTFS journalför metadata) – dokumenteras som skillnad |
 | fildelning | alla öppningar med `FILE_SHARE_READ \| FILE_SHARE_WRITE \| FILE_SHARE_DELETE`, så att borttagning/ersättning av t.ex. `agent.json` och sparade chattar fungerar medan filen är öppen |
-| långa sökvägar | egna `CreateFileW`/`CreateDirectoryW`-anrop får `\\?\`-prefix; `workspace-history\<uuid>\<128 hex>.json\<uuid>.json` under `%LOCALAPPDATA%\JAIne` kan passera 260 tecken |
+| långa sökvägar | egna `CreateFileW`/`CreateDirectoryW`-anrop får `\\?\`-prefix; `workspace-history\<uuid>\<128 hex>.json\<uuid>.json` under `%LOCALAPPDATA%\JAIne\Data` kan passera 260 tecken |
 | betrodd katalog för Copilot-CLI | ägare ∈ {användaren, Administrators, SYSTEM, TrustedInstaller} och ingen skriv-/ändra-ACE för andra än dessa längs hela sökvägen. `%LOCALAPPDATA%\Programs\JAIne` och `C:\Program Files\JAIne` godkänns; `C:\JAIne` (ärver "Authenticated Users: Modify") underkänns – samma tanke som `/Applications` och `/tmp` på macOS idag. |
 
 ### 3.3 Distributionslayout
@@ -254,13 +254,24 @@ jaine-<os>-<arch>/
 Arkiv: `.tar.gz` för macOS, `.zip` för Windows (skapas med Python `zipfile`, inte `tar`).
 Rekommenderad installationsplats: macOS `~/Applications`, Windows `%LOCALAPPDATA%\Programs\JAIne`.
 
-Tray-appen buntar samma distribution som resurs (`Resources/jaine` på macOS). På Windows byggs en
-NSIS-installerare med `installMode: currentUser`, som installerar under
-`%LOCALAPPDATA%\JAIne`-tray-katalogen (Tauri-standard `%LOCALAPPDATA%\<productName>`). Den platsen
-är användarägd och godkänns av `trusted_directory` (3.2), så kopieringen till en privat
-runtime-katalog som macOS behöver (för att `/Applications` är skrivbar för admin-gruppen) behövs
-inte på Windows; agenten körs direkt från installationskatalogen. En installation per maskin under
-`C:\Program Files` godkänns också.
+Tray-appen buntar samma distribution som resurs (`Resources/jaine` på macOS, `jaine\` i
+installationskatalogen på Windows). På Windows byggs en NSIS-installerare med
+`installMode: currentUser`. **[verifierat i Tauris `installer.nsi`]** Per-användarinstallationen
+hamnar i `$LOCALAPPDATA\${PRODUCTNAME}` = `%LOCALAPPDATA%\JAIne` – exakt den katalog som
+`paths.rs` i dag använder som agentens datakatalog på Windows. Avinstallationen tar bara bort
+installerade filer och en tom katalog, så data försvinner inte, men installation och privata data
+skulle blandas i samma katalog (och NSIS skapar katalogen med ärvd ACL, inte den privata DACL:en).
+
+**Beslut:** agentens datakatalog på Windows blir `%LOCALAPPDATA%\JAIne\Data` (samma form som
+macOS `~/Library/Application Support/JAIne/Data`); konfigurationen ligger kvar i
+`%APPDATA%\JAIne`. Ingen migrering behövs, eftersom agenten aldrig har kunnat spara något på
+Windows. Ändringen görs i `paths.rs` (G), `JaineConfig.agentFile()` (K) och tray-appens
+`data_dir()` (T1), och måste vara mergad före första Windows-release.
+
+Installationskatalogen `%LOCALAPPDATA%\JAIne` är användarägd och godkänns av `trusted_directory`
+(3.2), så kopieringen till en privat runtime-katalog som macOS behöver (för att `/Applications` är
+skrivbar för admin-gruppen) behövs inte på Windows; agenten körs direkt från
+`%LOCALAPPDATA%\JAIne\jaine\bin\jaine-agent.exe`.
 
 ### 3.4 Windows-bygget
 
@@ -269,6 +280,54 @@ inte på Windows; agenten körs direkt från installationskatalogen. En installa
 - `aws-lc-sys` (V4): CI-jobbet installerar NASM (`choco install nasm`), CMake finns på
   `windows-2025`-runnern; alternativt `AWS_LC_SYS_PREBUILT_NASM=1`. Fas 0 avgör vilket som krävs
   genom att jobbet går grönt.
+
+### 3.5 Release och automatiska uppdateringar
+
+**Beslut (från uppdragsgivaren):** tray-paketen publiceras **osignerade** (ingen Apple-notarisering,
+ingen Authenticode). Windows-bygget signeras med en **Tauri-uppdateringsnyckel** och tray-appen
+**uppdaterar sig automatiskt**. Förebild: `janolss/rawlabelprint` (läst på `5e98d3b`:
+`.github/workflows/release.yml`, `ci.yml`, `src-tauri/tauri.conf.json`, `tauri.updater.conf.json`,
+`src/update_check.rs`, `scripts/sync-version.mjs`, README).
+
+#### Jämförelse
+
+| Punkt | rawlabelprint | JAIne i dag (`b864220`) | JAIne enligt planen |
+|---|---|---|---|
+| Utlösare | tagg `v*` | tagg `v*` | samma |
+| Versionskontroll | `sync-version.mjs` håller `package.json`, `tauri.conf.json`, `Cargo.toml` och `Cargo.lock` lika; CI kör `--check`; taggen kontrolleras inte mot versionen | `verify-tag` kräver tagg = `agent-rs/Cargo.toml`; tray-versionen (0.5.0 på fyra ställen) kontrolleras inte | `scripts/sync_version.py` för agent och tray tillsammans; `verify-tag` och CI kör `--check` (I4, T15) |
+| Vad releasen innehåller | `.deb`, AppImage, NSIS-`.exe` och `latest.json`; **ingen macOS** | bara `jaine-agent-<v>-macos-arm64.tar.gz` + `.sha256`; tray-appen publiceras inte | agentarkiv för macOS och Windows, `JAIne_<v>_aarch64.dmg`, `JAIne_<v>_x64-setup.exe` och `latest.json`, allt med `.sha256` |
+| Hur paketen byggs | varje release-jobb bygger från källkod | release återanvänder `agent-ci.yml`, som bygger och testar distributionen | tray-jobben **laddar ned den testade distributionen** från `agent-ci`/`agent-windows-ci` och buntar den, så att releasen innehåller exakt den agent som testerna körde mot |
+| Kodsignering | ingen; README beskriver SmartScreen och högerklick→Öppna på macOS | ingen; DISTRIBUTION.md beskriver `xattr` | ingen (beslut); SmartScreen-texten och `xattr`/Systeminställningar dokumenteras (T9, Z) |
+| Uppdateringsnyckel | `TAURI_SIGNING_PRIVATE_KEY`(+`_PASSWORD`) som repo-secrets, används bara i Windows- och AppImage-jobben; `createUpdaterArtifacts` bara via `tauri.updater.conf.json`, så CI-byggen är osignerade | finns inte | samma mönster, men **egen nyckel för JAIne** (inte rawlabelprints), och secrets i GitHub-miljön `release` så att bara release-arbetsflödet kommer åt dem; bara Windows-jobbet |
+| Uppdateringsmanifest | `jq` i publiceringsjobbet; `pub_date` = nu; `.sig` tas bort efter att ha bäddats in | – | Python i `publish_release.py`; `pub_date` = taggens commit-tid, eftersom JAIne:s publicering kräver att en omkörning ger samma bytes; `.sig` publiceras inte |
+| Publicering | `softprops/action-gh-release` laddar upp allt i ett steg | `publish_release.py` via `gh`: skapar releasen, lägger bara till saknade filer, kräver samma SHA-256 som redan uppladdade filer | `publish_release.py` behålls (det är striktare) och utökas med fler filer |
+| Kontroll i appen | GitHub API `releases/latest` var 6:e timme (första efter 30 s), utan autentisering; notis och menyrad; URL-vitlista | – | samma (T12), plus av/på-ruta i inställningarna (T14) |
+| Automatisk installation | Windows: `tauri-plugin-updater` hämtar, verifierar signaturen och installerar när användaren väljer "Restart to update" (`installMode: passive`); Linux AppImage likadant; macOS: bara notis | – | Windows som rawlabelprint, **men agenten stoppas före installationen** (T13); macOS: notis och länk till release-sidan |
+| NSIS | `currentUser`, `downloadBootstrapper`, svenska och engelska | ingen Windows-bunt | samma; installationskatalogen krävde beslutet om datakatalog i 3.3 |
+| Övrigt i CI | `cargo audit` på `Cargo.lock` | inget | `cargo audit` för `agent-rs/Cargo.lock` och `tray/src-tauri/Cargo.lock` (L, T8); rekommenderas, inte ett krav för att planen ska fungera |
+
+#### Skillnader som JAIne måste hantera men rawlabelprint inte har
+1. **Paketets storlek.** Installeraren innehåller agent, modelM8 med Node och Copilot CLI
+   (`copilot.exe` är ensam 205 MB, V7). rawlabelprints mönster håller den nedladdade installeraren i
+   minnet (`Vec<u8>`) tills användaren startar om. Det fungerar, men innebär flera hundra MB minne
+   under väntetiden. Storleken mäts i T8, och kravet är högst 500 MB. Blir den större används
+   `download_and_install` direkt när användaren väljer att uppdatera, i stället för att hålla
+   installeraren i minnet.
+2. **Barnprocesser låser filer.** Se T13.
+3. **Allt uppdateras tillsammans.** Agent, modelM8-paket och Copilot-hash följer med i samma
+   installerare, så kompatibilitetskontrollen (`compatibility.rs`, exakt JAIne-version i
+   modelM8-manifestet) blir aldrig inkonsekvent efter en uppdatering. Nedgradering stöds inte
+   (sessionslagringen kan inte läsas av äldre agenter, `docs/storage.md`). Uppdateraren erbjuder
+   bara nyare versioner; för att backa en trasig release publiceras en ny, högre version.
+4. **Nyckeln.** Den skapas en gång med `npm run tauri signer generate -- -w <fil>`. Den publika delen
+   checkas in i `tauri.conf.json`; den privata nyckeln och lösenordet läggs i miljön `release` och
+   säkerhetskopieras offline. Förloras nyckeln kan installerade versioner inte uppdatera sig själva,
+   och användarna måste installera nästa version manuellt. Läcker den kan någon som också kan
+   publicera releaser i repot distribuera godtyckliga uppdateringar, och nyckeln måste då bytas i
+   en version som installeras manuellt.
+5. **Osignerat på Windows.** SmartScreen varnar vid första installationen, för att den nedladdade
+   filen har Mark-of-the-Web. Installerare som tray-appen själv hämtar har ingen sådan markering och
+   körs passivt utan varning. Det är Tauri-signaturen som skyddar mot manipulerade uppdateringar.
 
 ---
 
@@ -513,6 +572,7 @@ Beror på: fas 0, A.
 Äger: `src/platform/layout.rs`, `src/paths.rs`, `src/compatibility.rs`, `compatibility_tests.rs`,
 `src/doctor.rs`, `tests/doctor.rs`.
 Steg:
+- G0 `paths.rs`: Windows-datakatalogen blir `%LOCALAPPDATA%\JAIne\Data` (beslut i 3.3); testet `windows_user_directories` uppdateras. Görs först i G och mergas tidigt, eftersom K och T följer samma väg.
 - G1 `compatibility::validate_manifest`: målkarta `("windows","x86_64") → "windows-x64"`, och nivå 2 `("macos","x86_64") → "macos-x64"`, `("windows","aarch64") → "windows-arm64"`; befintlig `linux-x64` behålls för Linux-CI. Felmeddelandet listar de stödda målen. `Fixture` i testerna använder `layout::agent_binary_name()`/`modelm8_launcher()`; testet `manifest_platforms_are_exact_and_host_specific` utökas med alla mål.
 - G2 `layout::modelm8_launch` på Windows enligt 3.1 (direkt `node.exe`), inklusive kontroll att `runtime\node.exe` och `app\dist\index.js` finns. Läser manifestfältet `launch` om modelM8 inför det (J3).
 - G3 `doctor.rs`: `executable_file` för `runtime/node[.exe]`; `.env`-kontrollen använder `is_private_file` (varning) på båda OS i stället för `mode & 0o077` bara på Unix.
@@ -546,8 +606,13 @@ Beror på: fas 0 (H1–H3); H4 dessutom A, B3.
   )
   exit /b %status%
   ```
-- **I3 Verifieringsskripten** – äger `scripts/verify_distribution.py`, `verify_grounded_review.py`, `verify_web_writes.py`, `test_verify_distribution.py`, `scripts/proc.py` (ny): gemensam hjälpmodul för att starta agenten (`CREATE_NEW_PROCESS_GROUP` på Windows), stoppa den (`CTRL_BREAK_EVENT` resp. `SIGTERM`), basmiljö per OS (Windows: `SystemRoot` m.fl., `USERPROFILE`, `APPDATA`, `LOCALAPPDATA` pekade in i testkatalogen; macOS: `HOME`), datakatalog per OS (`Library/Application Support/JAIne/Data` resp. `AppData\Local\JAIne`), `JAINE_NO_BROWSER=1` i stället för `open`-stubben, `.cmd`-stubbar i stället för `#!/bin/sh` på Windows. Startfilstestet: macOS som idag (SIGHUP på processgruppen); Windows: starta `Starta JAIne.cmd` i en ny konsol (`CREATE_NEW_CONSOLE`), stäng konsolfönstret (`taskkill /PID <cmd.exe-pid>` utan `/F` skickar WM_CLOSE, som ger agenten `CTRL_CLOSE_EVENT`; fungerar det inte på runnern används `CTRL_BREAK_EVENT` och stängningsfallet testas manuellt, rad 10 i avsnitt 10) och kontrollera att agenten och modelM8 är borta (`OpenProcess` via `ctypes`). `verify_distribution.verify` kör webbläget och `verify_web_writes` på båda OS. `test_verify_distribution.py`: `mock.patch.object(os, "killpg", …, create=True)` så att testet går på Windows. Linux-grenen i skripten lämnas som den är.
-- **I4 Release** – äger `scripts/publish_release.py`, `scripts/test_publish_release.py`, `.github/workflows/agent-release.yml`: publicera `jaine-agent-<v>-macos-arm64.tar.gz` och `jaine-agent-<v>-windows-x64.zip` + `.sha256`; samma "lägg bara till saknade, kräv lika hash"-logik per fil; jobbet `build-and-test` anropar `agent-ci.yml` och `agent-windows-ci.yml`.
+- **I3 Verifieringsskripten** – äger `scripts/verify_distribution.py`, `verify_grounded_review.py`, `verify_web_writes.py`, `test_verify_distribution.py`, `scripts/proc.py` (ny): gemensam hjälpmodul för att starta agenten (`CREATE_NEW_PROCESS_GROUP` på Windows), stoppa den (`CTRL_BREAK_EVENT` resp. `SIGTERM`), basmiljö per OS (Windows: `SystemRoot` m.fl., `USERPROFILE`, `APPDATA`, `LOCALAPPDATA` pekade in i testkatalogen; macOS: `HOME`), datakatalog per OS (`Library/Application Support/JAIne/Data` resp. `AppData\Local\JAIne\Data`), `JAINE_NO_BROWSER=1` i stället för `open`-stubben, `.cmd`-stubbar i stället för `#!/bin/sh` på Windows. Startfilstestet: macOS som idag (SIGHUP på processgruppen); Windows: starta `Starta JAIne.cmd` i en ny konsol (`CREATE_NEW_CONSOLE`), stäng konsolfönstret (`taskkill /PID <cmd.exe-pid>` utan `/F` skickar WM_CLOSE, som ger agenten `CTRL_CLOSE_EVENT`; fungerar det inte på runnern används `CTRL_BREAK_EVENT` och stängningsfallet testas manuellt, rad 10 i avsnitt 10) och kontrollera att agenten och modelM8 är borta (`OpenProcess` via `ctypes`). `verify_distribution.verify` kör webbläget och `verify_web_writes` på båda OS. `test_verify_distribution.py`: `mock.patch.object(os, "killpg", …, create=True)` så att testet går på Windows. Linux-grenen i skripten lämnas som den är.
+- **I4 Release** – äger `scripts/publish_release.py`, `scripts/test_publish_release.py`, `.github/workflows/agent-release.yml` och ett nytt `scripts/sync_version.py` (repo-rot) – fullständig utformning i 3.5:
+  - `sync_version.py [--check]`: håller `agent-rs/Cargo.toml`, `tray/package.json`, `tray/src-tauri/Cargo.toml`, `tray/src-tauri/Cargo.lock` och `tray/src-tauri/tauri.conf.json` på samma version (motsvarar rawlabelprints `sync-version.mjs`, men utökat till agenten). `verify-tag` använder `--check` och kräver taggen `v<version>`.
+  - Jobb: `verify-tag` → `build-and-test` (anropar `agent-ci.yml` och `agent-windows-ci.yml`, som laddar upp de testade distributionerna) → `tray-macos` (laddar ned `jaine-macos-arm64`, packar upp till `tray/dist/jaine`, `npm run tauri -- build --bundles app,dmg`, osignerad, utan uppdaterarartefakter) och `tray-windows` (laddar ned `jaine-windows-x64` till `tray\dist\jaine`, `npm run tauri -- build --bundles nsis --config src-tauri/tauri.updater.conf.json` med `TAURI_SIGNING_PRIVATE_KEY` och `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` ur GitHub-miljön `release`) → `publish`.
+  - `publish_release.py` publicerar, per fil med `.sha256`: `jaine-agent-<v>-macos-arm64.tar.gz`, `jaine-agent-<v>-windows-x64.zip`, `JAIne_<v>_aarch64.dmg`, `JAIne_<v>_x64-setup.exe` och `latest.json`. Befintlig logik behålls: lägg bara till saknade filer och kräv samma hash för filer som redan finns. Skriptet skapar `latest.json` själv i Python (inte `jq`) med `version`, `platforms.windows-x86_64.{signature,url}` och `pub_date` = taggens commit-tid, inte "nu". Det gör filen byte-identisk vid ett omkört jobb, vilket hash-kontrollen kräver. `.sig`-filen publiceras inte separat, eftersom signaturen finns i `latest.json`.
+  - Förhandsversioner (`v0.6.0-beta.1`) markeras som prerelease, som i dag. Uppdateringsadressen `releases/latest/download/latest.json` pekar alltid på senaste stabila release, så förhandsversioner når aldrig vanliga användare automatiskt.
+  - Tester: `test_publish_release.py` utökas med fem filer och ett deterministiskt `latest.json`. Ett test kontrollerar att en omkörning inte laddar upp något, och ett att ett ändrat `latest.json` stoppas före uppladdning.
 Klart när: CI bygger, packar upp och verifierar distributionen på båda OS; release-arbetsflödet kan
 köras torrt (`publish_release.py` mot en fejkad `gh` i testerna) med två arkiv.
 Beror på: I1 ← J (riktiga Windows-hashar; till dess syntetiska paket i testerna); I2 ← I1, D3, G;
@@ -572,6 +637,7 @@ Beror på: inget i JAIne; kan starta direkt.
 ### Spår K – Pluginet
 Äger: `plugin/**`.
 Steg:
+- K0 `JaineConfig.agentFile()`: Windows-vägen blir `%LOCALAPPDATA%\JAIne\Data\agent.json` (i dag `…\JAIne\agent.json`), i takt med G0.
 - K1 `JaineConfig.announcedAgent`: på filsystem utan `posix`-vy kontrolleras `agent.json` med `AclFileAttributeView`: ägare = `UserPrincipalLookupService.lookupPrincipalByName(System.getProperty("user.name"))` och inga ACL-poster för andra än ägaren, `NT AUTHORITY\SYSTEM` och `BUILTIN\Administrators`; annars `null` (i dag accepteras filen utan kontroll på Windows).
 - K2 `PluginConfigTest`: POSIX-delen körs när `FileSystems.getDefault().supportedFileAttributeViews().contains("posix")`, ACL-delen när `"acl"` finns.
 - K3 `scripts/build.ps1` och `scripts/fetch-ef.ps1` med samma logik som `build.sh` och `fetch-ef.sh` (URL och SHA-256 flyttas ur `fetch-ef.sh` till en ny `plugin/scripts/ef.lock` som båda skripten läser, så att det bara finns en källa), för Windows-användare utan Git Bash. `install-ef-deps.ps1` behövs inte längre för bygget eftersom EF-JAR:en hämtas; `install-ef-deps.sh` lämnas för den som vill bygga mot en lokal MT-installation.
@@ -596,7 +662,7 @@ Beror på: fas 0; L1 dessutom I2–I3.
 `Cargo.lock`, verktygskedja 1.100.0) och kan inte använda agentens `src/platform/`; den får en egen
 liten OS-modul. Agentens kontrakt används bara via kommandoraden och HTTP-API:et.
 Steg:
-- T1 `src-tauri/src/os/{mod,unix,windows}.rs` (ny): `data_dir()` som matchar agentens `paths.rs` (macOS `~/Library/Application Support/JAIne/Data`, Windows `%LOCALAPPDATA%\JAIne`) i stället för de hårdkodade macOS-vägarna i `lib.rs` (`start_agent`, `stop_orphan`-anropet); `agent_exe(root)` = `bin/jaine-agent[.exe]` (`runtime.rs`, `supervisor.rs`, `lib.rs` använder i dag `bin/jaine-agent`); `conciliate_dir()` för `plugin::find_ext_dir` (macOS `~/.2conciliate`; Windows-platsen avgörs enligt 9.3).
+- T1 `src-tauri/src/os/{mod,unix,windows}.rs` (ny): `data_dir()` som matchar agentens `paths.rs` (macOS `~/Library/Application Support/JAIne/Data`, Windows `%LOCALAPPDATA%\JAIne\Data`, se 3.3) i stället för de hårdkodade macOS-vägarna i `lib.rs` (`start_agent`, `stop_orphan`-anropet); `agent_exe(root)` = `bin/jaine-agent[.exe]` (`runtime.rs`, `supervisor.rs`, `lib.rs` använder i dag `bin/jaine-agent`); `conciliate_dir()` för `plugin::find_ext_dir` (macOS `~/.2conciliate`; Windows-platsen avgörs enligt 9.3).
 - T2 `runtime.rs`: på Windows ingen kopiering – `agent_root` returnerar resurskatalogen direkt (motivering i 3.3); `private_dir` (`DirBuilderExt`) och `ditto` blir `#[cfg(target_os = "macos")]`. Testerna delas likadant.
 - T3 `supervisor.rs`: starta agenten med `web --no-browser --stop-on-stdin-close`, `stdin(Stdio::piped())` och på Windows `CREATE_NO_WINDOW` (annars öppnas ett konsolfönster från GUI-appen). `stop()` stänger stdin, väntar `wait`, och dödar först därefter (`Child::kill`). `libc::kill(SIGTERM)` försvinner. `stop_orphan`/`runs()` (`/bin/ps`, `libc::kill`) behövs inte längre med stdin-mekanismen och tas bort på båda OS – en tray som kraschar stänger stdin, och agenten avslutar sig själv. Sh-skripten i testerna ersätts med en liten testbinär (`examples/fake-agent.rs`) som tolkar samma argument, skriver startraden och väntar på stdin-EOF.
 - T4 `lib.rs`: `signal-hook` (SIGINT/SIGTERM/SIGHUP) blir `#[cfg(unix)]`; på Windows räcker `RunEvent::Exit` (Avsluta i menyn, utloggning) eftersom stdin-stängningen sköter resten. `MacosLauncher::LaunchAgent` påverkar bara macOS; `tauri-plugin-autostart` använder registret (`HKCU\…\Run`) på Windows. `icon_templated` är macOS-begrepp – på Windows används `icons/tray.png` som vanlig ikon (template-bilden är svart; ta fram en ljus variant för mörkt aktivitetsfält i `icon-src/make_icons.py`). Notiser via `tauri-plugin-notification` kräver på Windows en installerad app (AppUserModelID), dvs. de fungerar i NSIS-installationen men inte vid `tauri dev`.
@@ -604,7 +670,13 @@ Steg:
 - T6 `tauri.conf.json`: `bundle.targets` blir `["app", "dmg", "nsis"]`; `bundle.windows.nsis.installMode = "currentUser"`; `bundle.windows.webviewInstallMode = {"type": "downloadBootstrapper"}` (WebView2 saknas på en del Windows 10-installationer); resursen `jaine` läggs under `bundle.resources` så att den gäller båda OS (i dag bara `bundle.macOS.files`). `icons/icon.ico` finns redan.
 - T7 `scripts/build.ps1` (ny) motsvarande `build.sh`: `fetch-ef.ps1` + `build.ps1` för pluginet, `python build_distribution.py tray\dist\jaine --plugin-jar …`, `npm ci`, `npm run tauri -- build --bundles nsis`.
 - T8 `tray-ci.yml`: matris `macos-15` och `windows-2025` för `npm run lint` och `npm test`; Windows-jobbet bygger dessutom installeraren med en syntetisk `dist/jaine` (agentbygget görs i agentens CI) och laddar upp den som artefakt.
-- T9 `README.md` för tray: Windows-avsnitt (installerare, SmartScreen för osignerad installerare, var agenten körs från, autostart, plugin-aktivering).
+- T9 `README.md` för tray: Windows-avsnitt (installerare, SmartScreen för osignerad installerare, var agenten körs från, autostart, plugin-aktivering, uppdateringar).
+- T10 Uppdaterarkonfiguration (beslut och motivering i 3.5): `tauri.conf.json` får `plugins.updater` med `pubkey` (JAIne:s egen nyckel), `endpoints: ["https://github.com/janolss/jaine/releases/latest/download/latest.json"]` och `windows.installMode: "passive"`; `bundle.windows.nsis.languages: ["Swedish", "English"]`. Ny `src-tauri/tauri.updater.conf.json` med bara `{"bundle": {"createUpdaterArtifacts": true}}`, som används enbart av release-bygget på Windows.
+- T11 `Cargo.toml`: `tauri-plugin-updater = { version = "2", default-features = false, features = ["rustls-tls", "system-proxy"] }`; `ureq` får featuren `rustls` (i dag bara `json`, eftersom tray-appen hittills bara pratat med `127.0.0.1`). `lib.rs` registrerar `tauri_plugin_updater::Builder::new().build()`.
+- T12 `src-tauri/src/update_check.rs` (ny), portad från rawlabelprint: kontroll mot `https://api.github.com/repos/janolss/jaine/releases/latest` 30 s efter start och sedan var 6:e timme; versionsjämförelse `major.minor.patch`; bara URL:er under `https://github.com/janolss/jaine/releases/` öppnas. Ny version ⇒ notis och menyrad direkt under statusraden. Windows: `updater().check()` + `download()` (signaturen verifieras mot `pubkey`), därefter menyraden *Starta om och uppdatera till vX*. macOS: menyraden *Ny version vX…* öppnar release-sidan. Svenska texter.
+- T13 **Stoppa agenten före installation.** Före `update.install(bytes)` anropas `agent.stop(10 s)` och tray-appen kontrollerar att `jaine-agent.exe` har avslutats. Annars är `jaine-agent.exe`, `node.exe` och `copilot.exe` öppna och NSIS kan inte skriva över dem. NSIS-installerarens `CheckIfAppIsRunning` tittar bara på huvudprogrammet (`jaine-tray.exe`), inte på barnprocesserna. Misslyckas stoppet visas ett fel i stället för att installationen startas. Tauris `install` avslutar processen på Windows utan att `RunEvent::Exit` säkert hinner köras, så stoppet kan inte läggas där.
+- T14 Inställningsfönstret får kryssrutan *Sök efter uppdateringar* (sparas i `tray.json` bredvid `notify`; standard på). Det är tray-appens enda trafik utanför datorn utöver Copilot, och README:n ska säga det.
+- T15 Versionssynk: `tray/package.json`, `tray/src-tauri/Cargo.toml`, tray-posten i `tray/src-tauri/Cargo.lock` och `tauri.conf.json` ska ha samma version som `agent-rs/Cargo.toml` (kontrolleras av skriptet från I4; `tray-ci.yml` kör kontrollen).
 Tester: `cargo test` för tray på båda OS; T3-testerna (adress från startraden, stopp via stdin, krasch med sista felrad, agent som ignorerar stopp dödas) körs mot `fake-agent` på båda OS.
 Klart när: tray-appen installeras med NSIS på Windows, startar agenten utan konsolfönster, visar
 status, sparar 2c8-inställningar, startar Copilot-inloggning, startar om och avslutar agenten utan
@@ -629,9 +701,10 @@ efter fas 0.
 | `.github/workflows/agent-ci.yml` | L | |
 | `.github/workflows/agent-linux-ci.yml` | – | lämnas orörd |
 | `.github/workflows/agent-windows-ci.yml` (ny) | 0, sedan L | |
-| `.github/workflows/agent-release.yml` | I4 | |
+| `.github/workflows/agent-release.yml` | I4 | inklusive tray-jobben och publiceringen av `latest.json` |
+| `scripts/sync_version.py` (ny, repo-rot) | I4 | |
 | `.github/workflows/tray-ci.yml` | T | |
-| `tray/**` (README, package.json, scripts, src-tauri, ui, icon-src, ikoner) | T | `tray/package-lock.json`, `tray/src-tauri/Cargo.lock`, ikonbilderna och `ui/*` behöver inga ändringar utöver låsfilsposter från T5 |
+| `tray/**` (README, package.json, scripts, src-tauri, ui, icon-src, ikoner) | T | inklusive `update_check.rs` och `tauri.updater.conf.json` (nya); `ui/*` får kryssrutan från T14; låsfilerna ändras bara av T5/T11 |
 | `docs/architecture.md` | Z | "Deployment": lägg till OS |
 | `docs/consume-tools.md` | – | |
 | `docs/history/poc-plan.md`, `poc-notes.local.md.example` | – | historik |
@@ -685,7 +758,7 @@ efter fas 0.
 1. Ta bort sista `W-`-markeringarna; L3-grinden aktiveras.
 2. Dokumentation (engelska, enligt repots regel):
    - `README.md`: "Getting started" för macOS och Windows.
-   - `agent-rs/DISTRIBUTION.md`: installation per OS (plats, uppackning, SmartScreen/`Unblock-File` på Windows, `xattr` på macOS), start, uppdatering, avinstallation, katalogtabell (`~/Library/Application Support/JAIne`, `%APPDATA%\JAIne`, `%LOCALAPPDATA%\JAIne`), Copilot-inloggningens lagring (Keychain / Windows Credential Manager), felsökningstabell med OS-specifika rader. Meningen om att Linux bara är en CI-kontroll står kvar.
+   - `agent-rs/DISTRIBUTION.md`: installation per OS (plats, uppackning, SmartScreen/`Unblock-File` på Windows, `xattr` på macOS), start, uppdatering, avinstallation, katalogtabell (`~/Library/Application Support/JAIne`, `%APPDATA%\JAIne`, `%LOCALAPPDATA%\JAIne\Data`), Copilot-inloggningens lagring (Keychain / Windows Credential Manager), felsökningstabell med OS-specifika rader. Meningen om att Linux bara är en CI-kontroll står kvar.
    - `docs/configuration.md`: ta bort "not supported on Windows yet" för `setup`, persistenta sessioner och projekt; `--stop-on-stdin-close`; Windows-miljön för modelM8; Copilot-hash per plattform.
    - `docs/storage.md`: Windows-semantiken från 3.2 (ACL, reparse-punkter, `sync_dir`).
    - `docs/diagnostics.md`: `doctor` på Windows.
@@ -694,7 +767,8 @@ efter fas 0.
    - `agent-rs/docs/configuration.md` och `web-ui.md`: `--stop-on-stdin-close`.
 3. Versionsbump `Cargo.toml`, `tray/package.json`, `tray/src-tauri/Cargo.toml` och `tauri.conf.json` → `0.6.0`; modelM8 (J4) lägger till kompatibilitetsposten; I1 uppdaterar låset till den nya modelM8-releasen.
 4. Manuell testmatris (avsnitt 10) på riktiga maskiner.
-5. Tagga `v0.6.0`; release-arbetsflödet publicerar två arkiv. Beslut i Z: om tray-paketen (`.dmg`, NSIS-`.exe`) också ska publiceras i releasen – i dag finns tray-appen inte i `agent-release.yml` på någon plattform; tillägget är i så fall en I4-ändring.
+5. Skapa uppdateringsnyckeln (3.5 punkt 4), lägg in den publika delen (T10) och de hemliga värdena i GitHub-miljön `release`. Tagga `v0.6.0-beta.1` och kontrollera hela kedjan: fem filer + `latest.json`, och att `latest.json` inte används eftersom det är en förhandsversion. Tagga sedan `v0.6.0`.
+6. Uppdateringsprov: installera `v0.6.0` på Windows, publicera `v0.6.1` och kontrollera att tray-appen hittar, laddar ned, stoppar agenten, installerar och startar om (rad 17–18 i avsnitt 10).
 
 ---
 
@@ -707,15 +781,15 @@ Våg 1 (parallellt):  A   B1 B2 B3 B4   C3   D   E   F   G   H(1–3)   I1(synte
                       │                 │    │   │       │   │
 Våg 2 (parallellt):  H4   C1 (←G,H,C3)   C2 (←C3,D,H)   I2 (←I1,D3,G)   T3 (←E6)
                                                  │
-Våg 3:               I3 (←I2,E,B2,C1)   L1 (←I3)   T7–T8 (←I2)   I1 riktiga hashar (←J)
-Våg 4:               I4 → FAS Z
+Våg 3:               I3 (←I2,E,B2,C1)   L1 (←I3)   T7–T8, T10–T15 (←I2)   I1 riktiga hashar (←J)
+Våg 4:               I4 (←L1, T8) → FAS Z (nyckel, beta-release, uppdateringsprov)
 ```
 
 Kritisk väg: fas 0 → A → B2/C1 → I3 → L1 → Z, parallellt med J → I1. Med 5–6 personer:
-fas 0 (3 d) + våg 1 (5–8 d) + våg 2 (4 d) + våg 3 (3 d) + Z (3 d) ≈ 4 veckor.
+fas 0 (3 d) + våg 1 (5–8 d) + våg 2 (4 d) + våg 3 (4 d) + våg 4/Z inkl. beta-release och uppdateringsprov (5 d) ≈ 4,5 veckor.
 
 Grova uppskattningar per spår: A 5 d, B1 2 d, B2 1 d, B3 3 d, B4 1 d, C1 2 d, C2 3 d, C3 3 d,
-D 2 d, E 3 d, F 2 d, G 2 d, H 5 d, I1 2 d, I2 2 d, I3 3 d, I4 1 d, J 3 d, K 2 d, L 2 d, T 6 d.
+D 2 d, E 3 d, F 2 d, G 2 d, H 5 d, I1 2 d, I2 2 d, I3 3 d, I4 3 d, J 3 d, K 2 d, L 2 d, T 9 d.
 
 ### 9.1 Mergeregler per PR
 - Grön CI på macOS, Windows och det befintliga Linux-jobbet (Windows får ha kvar `W-`-markeringar som inte tillhör PR:ens spår).
@@ -734,6 +808,7 @@ felmeddelandetexterna från `private_fs` (testerna jämför dem).
 | MSVC-bygge av `aws-lc-sys` kräver NASM? | Fas 0 | Windows-CI-jobbet; grönt med eller utan `choco install nasm`. |
 | Ollama-tagg för Windows | E3 | CI-steg på Windows: `curl -fsI https://registry.ollama.ai/v2/library/gemma4/manifests/12b` (byt tagg tills 200). `ollama.com` är blockerat från den här sessionens nätverk, därför står ingen tagg fast i planen. |
 | Modeling Tools `ext`-katalog på Windows (för tray-appens *Aktivera plugin* och README:ns installationsinstruktion) | T1 | Kör `Get-ChildItem -Recurse -Directory -Filter ext` under `%USERPROFILE%\.2conciliate` och `%LOCALAPPDATA%` på en Windows-dator med MT; sätt `conciliate_dir()` efter resultatet. (EF-JAR:ens plats behövs inte längre för bygget, se V11.) |
+| Automatisk uppdatering även på macOS? | Utanför beslutet | Går tekniskt med samma nyckel (`.app.tar.gz` + `.sig` och en `darwin-aarch64`-rad i `latest.json`) utan Apple-signering. Det är inte beställt, så macOS får bara notis, som i rawlabelprint. |
 | WebView2 på målmaskinerna | T6 | `downloadBootstrapper` täcker saknad WebView2; testas på en Windows 10-maskin utan Edge-uppdateringar (rad 15 i avsnitt 10). |
 | Copilot CLI:s inloggningslagring på Windows med JAIne:s miljö | C2/D | Manuellt test (avsnitt 10, rad 6) – inloggning, omstart av JAIne, "Inloggad" ska visas. |
 | Windows-runner för arm64 | L5 | Nivå 2. |
@@ -760,6 +835,10 @@ felmeddelandetexterna från `private_fs` (testerna jämför dem).
 | 14 | Tray: installera (`.dmg` resp. NSIS), starta, spara 2c8-inställningar, logga in på Copilot, *Öppna JAIne*, *Starta om*, *Aktivera plugin*, *Avsluta* | Allt fungerar; Windows: inget konsolfönster syns; efter Avsluta finns inga `jaine-agent`/`node`/`copilot`-processer kvar |
 | 15 | Tray: döda tray-processen hårt (Aktivitetshanteraren / `kill -9`), starta tray igen | Agenten har avslutat sig själv (stdin stängd), `agent.json` borta, ny start lyckas utan "JAIne körs redan" |
 | 16 | Tray: *Starta vid inloggning*, logga ut och in | Tray startar och agenten blir "Körs" |
+| 17 | Windows: installerad äldre version, ny release publicerad, starta tray | Inom 30 s: notis och *Starta om och uppdatera till vX*; vid val stoppas agenten, installationen körs passivt utan SmartScreen, tray och agent startar i ny version; data i `%LOCALAPPDATA%\JAIne\Data` finns kvar |
+| 18 | Windows: ändra en byte i den publicerade installeraren (lokal testserver som `endpoints`) | Nedladdningen avvisas med signaturfel, inget installeras |
+| 19 | macOS: äldre version, ny release | Notis och menyraden *Ny version vX…* öppnar release-sidan |
+| 20 | *Sök efter uppdateringar* avstängd | Ingen trafik till `api.github.com` eller `github.com` från tray-appen |
 
 ---
 
