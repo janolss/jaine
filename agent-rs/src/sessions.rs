@@ -2080,6 +2080,7 @@ mod persistence_tests {
     }
 
     #[test]
+    #[cfg_attr(windows, ignore = "W-A: needs the Windows private_fs implementation")]
     fn lock_release_is_not_delayed_by_a_child_process() {
         let root = root();
         let data = root.join("Data");
@@ -2171,6 +2172,7 @@ mod persistence_tests {
     }
 
     #[test]
+    #[cfg_attr(windows, ignore = "W-A: needs the Windows private_fs implementation")]
     fn restart_isolation_concurrency_and_write_error() {
         let root = root();
         child(&root, "memory-write");
@@ -2206,6 +2208,7 @@ mod persistence_tests {
     }
 
     #[test]
+    #[cfg_attr(windows, ignore = "W-A: needs the Windows private_fs implementation")]
     fn rejects_corruption_symlinks_and_insecure_files() {
         let root = root();
         let data = root.join("Data");
