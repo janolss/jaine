@@ -1,4 +1,9 @@
-name: Rust agent release
+name: Release
+
+# A v* tag builds and tests the agent on both systems (agent-ci.yml, agent-windows-ci.yml),
+# bundles the TESTED distributions into the tray app (signed with the Tauri updater key from
+# the GitHub environment `release`) and publishes archives, installers and latest.json.
+# See PLAN-plattformsoberoende.md section 3.5.
 
 on:
   push:
@@ -14,22 +19,182 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
 
-      - name: Verify release tag
-        run: |
-          VERSION="$(python3 -c 'import tomllib; print(tomllib.load(open("agent-rs/Cargo.toml", "rb"))["package"]["version"])')"
-          if [ "$GITHUB_REF_NAME" != "v$VERSION" ]; then
-            echo "Release tag $GITHUB_REF_NAME does not match agent version $VERSION" >&2
-            exit 1
-          fi
+      - name: Verify versions and release tag
+        run: python3 scripts/sync_version.py --check --tag "$GITHUB_REF_NAME"
 
-  build-and-test:
+  # Both workflows upload the tested distribution as an artifact:
+  #   jaine-macos-arm64 (jaine-macos-arm64.tar.gz + .sha256)
+  #   jaine-windows-x64 (jaine-windows-x64.zip + .sha256)
+  build-and-test-macos:
     needs: verify-tag
     uses: ./.github/workflows/agent-ci.yml
     permissions:
       contents: read
 
+  build-and-test-windows:
+    needs: verify-tag
+    uses: ./.github/workflows/agent-windows-ci.yml
+    permissions:
+      contents: read
+
+  tray-macos:
+    needs: build-and-test-macos
+    runs-on: macos-15
+    timeout-minutes: 90
+    environment: release
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "26"
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install 1.100.0 --profile minimal
+          rustup default 1.100.0
+
+      - name: Download tested distribution
+        uses: actions/download-artifact@v4
+        with:
+          name: jaine-macos-arm64
+          path: ${{ runner.temp }}/agent
+
+      - name: Unpack the distribution into the tray bundle
+        run: |
+          cd "$RUNNER_TEMP/agent"
+          shasum -a 256 -c jaine-macos-arm64.tar.gz.sha256
+          mkdir unpacked
+          tar -xzf jaine-macos-arm64.tar.gz -C unpacked
+          mkdir -p "$GITHUB_WORKSPACE/tray/dist"
+          mv unpacked/jaine-macos-arm64 "$GITHUB_WORKSPACE/tray/dist/jaine"
+          test -x "$GITHUB_WORKSPACE/tray/dist/jaine/bin/jaine-agent"
+
+      - name: The updater public key is not the placeholder
+        run: python3 tray/scripts/check_updater_key.py
+
+      - name: Install tray dependencies
+        working-directory: tray
+        run: npm ci
+
+      - name: Build the tray app
+        working-directory: tray
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: npm run tauri -- build --bundles app,dmg --config src-tauri/tauri.updater.conf.json
+
+      - name: Check the bundle and collect it under fixed names
+        run: |
+          bundle=tray/src-tauri/target/release/bundle
+          codesign --verify --deep --strict --verbose=2 "$bundle/macos/JAIne.app"
+          test -x "$bundle/macos/JAIne.app/Contents/Resources/jaine/bin/jaine-agent"
+          mkdir "$RUNNER_TEMP/tray-macos"
+          dmg=("$bundle"/dmg/JAIne_*_aarch64.dmg)
+          test "${#dmg[@]}" -eq 1
+          cp "${dmg[0]}" "$RUNNER_TEMP/tray-macos/JAIne.dmg"
+          cp "$bundle/macos/JAIne.app.tar.gz" "$RUNNER_TEMP/tray-macos/JAIne.app.tar.gz"
+          cp "$bundle/macos/JAIne.app.tar.gz.sig" "$RUNNER_TEMP/tray-macos/JAIne.app.tar.gz.sig"
+          ls -l "$RUNNER_TEMP/tray-macos"
+
+      - name: Upload macOS tray artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: jaine-tray-macos
+          path: ${{ runner.temp }}/tray-macos/*
+          if-no-files-found: error
+
+  tray-windows:
+    needs: build-and-test-windows
+    runs-on: windows-2025
+    timeout-minutes: 90
+    environment: release
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "26"
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install 1.100.0 --profile minimal
+          rustup default 1.100.0
+
+      - name: Download tested distribution
+        uses: actions/download-artifact@v4
+        with:
+          name: jaine-windows-x64
+          path: ${{ runner.temp }}/agent
+
+      - name: Unpack the distribution into the tray bundle
+        env:
+          AGENT_DIR: ${{ runner.temp }}/agent
+        run: |
+          python3 - <<'PY'
+          import hashlib, os, pathlib, shutil, zipfile
+          agent = pathlib.Path(os.environ["AGENT_DIR"])
+          archive = agent / "jaine-windows-x64.zip"
+          expected = (agent / "jaine-windows-x64.zip.sha256").read_text().split()[0]
+          if hashlib.sha256(archive.read_bytes()).hexdigest() != expected:
+              raise SystemExit("checksum mismatch: " + archive.name)
+          unpacked = agent / "unpacked"
+          with zipfile.ZipFile(archive) as zip_file:
+              zip_file.extractall(unpacked)
+          entries = list(unpacked.iterdir())
+          root = entries[0] if len(entries) == 1 and entries[0].is_dir() else unpacked
+          target = pathlib.Path("tray/dist/jaine")
+          target.parent.mkdir(parents=True, exist_ok=True)
+          shutil.move(str(root), str(target))
+          if not (target / "bin" / "jaine-agent.exe").is_file():
+              raise SystemExit("bin/jaine-agent.exe is missing from the distribution")
+          PY
+
+      - name: The updater public key is not the placeholder
+        run: python3 tray/scripts/check_updater_key.py
+
+      - name: Install tray dependencies
+        working-directory: tray
+        run: npm ci
+
+      - name: Build the tray installer
+        working-directory: tray
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: npm run tauri -- build --bundles nsis --config src-tauri/tauri.updater.conf.json
+
+      - name: Collect the installer under fixed names
+        run: |
+          bundle=tray/src-tauri/target/release/bundle/nsis
+          out="$RUNNER_TEMP/tray-windows"
+          mkdir "$out"
+          exe=("$bundle"/JAIne_*_x64-setup.exe)
+          test "${#exe[@]}" -eq 1
+          cp "${exe[0]}" "$out/JAIne-setup.exe"
+          cp "${exe[0]}.sig" "$out/JAIne-setup.exe.sig"
+          ls -l "$out"
+
+      - name: Upload Windows tray artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: jaine-tray-windows
+          path: ${{ runner.temp }}/tray-windows/*
+          if-no-files-found: error
+
   publish:
-    needs: build-and-test
+    needs: [tray-macos, tray-windows]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -37,13 +202,19 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
 
-      - name: Download tested distribution
+      # jaine-macos-arm64, jaine-windows-x64, jaine-tray-macos and jaine-tray-windows end up
+      # side by side under the fixed names publish_release.py documents.
+      - name: Download tested distributions and tray installers
         uses: actions/download-artifact@v4
         with:
-          name: jaine-macos-arm64
+          pattern: jaine-*
+          merge-multiple: true
           path: ${{ runner.temp }}/release
 
-      - name: Publish agent release
+      - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 agent-rs/scripts/publish_release.py "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME" "$RUNNER_TEMP/release"
+        run: |
+          # The commit time of the tag in UTC keeps latest.json identical when the job is re-run.
+          PUB_DATE="$(TZ=UTC git log -1 --format=%cd --date='format-local:%Y-%m-%dT%H:%M:%SZ' HEAD)"
+          python3 agent-rs/scripts/publish_release.py "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME" "$RUNNER_TEMP/release" --pub-date "$PUB_DATE"
