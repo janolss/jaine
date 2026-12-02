@@ -23,12 +23,16 @@ class PlatformTableTest(unittest.TestCase):
                 if value is not None:
                     self.assertRegex(value, r"^[0-9a-f]{64}$", name)
 
-    def test_the_agent_trusts_the_same_macos_hash(self):
+    def test_pins_and_platforms_agree_for_every_target(self):
         text = PINS.read_text(encoding="utf-8")
         found = dict(re.findall(r'"([a-z0-9-]+)"\s*=>\s*Some\("([0-9a-f]{64})"\)', text))
         for name, value in found.items():
+            self.assertIn(name, platforms.TARGETS)
             self.assertEqual(platforms.TARGETS[name]["copilot_cli_sha256"], value, name)
+        for name, target in platforms.TARGETS.items():
+            self.assertEqual(target["copilot_cli_sha256"], found.get(name), name)
         self.assertIn("macos-arm64", found)
+        self.assertIn("windows-x64", found)
 
 
 if __name__ == "__main__":

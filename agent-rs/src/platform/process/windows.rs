@@ -1,13 +1,17 @@
-//! Windows. `init`, `ProcessTree` and the private runtime directory are filled in by track C3
-//! (job objects); until then they do nothing or fail closed.
+//! Windows: job objects for the process tree, the environment profiles and liveness checks.
 
 use super::EnvProfile;
 use std::path::Path;
 use tokio::process::Command;
-
-/// Called first in `main`. Track C3 puts the agent in a job object that ends every
-/// descendant when the agent ends.
-pub(crate) fn init() {}
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+use windows_sys::Win32::System::JobObjects::{
+    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+    SetInformationJobObject, TerminateJobObject,
+};
+use windows_sys::Win32::System::Threading::{
+    CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, GetCurrentProcess,
+};
 
 fn inherited(command: &mut Command, names: &[&str]) {
     for name in names {
@@ -34,6 +38,8 @@ fn system(command: &mut Command) {
     );
     let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
     let root = std::path::PathBuf::from(root);
+    // Without SystemRoot Winsock cannot start, so it is always set.
+    command.env("SystemRoot", &root);
     let path = std::env::join_paths([
         root.join("System32"),
         root.clone(),
@@ -100,26 +106,121 @@ pub(crate) fn apply_base_env(command: &mut Command, profile: EnvProfile<'_>) {
     }
 }
 
-/// A started process and what it started. Track C3 makes this a job object.
+/// An owned job object handle.
 #[derive(Debug)]
-pub(crate) struct ProcessTree;
+struct JobHandle(HANDLE);
+
+// SAFETY: a job object handle is a plain kernel handle; it may be used from any thread.
+unsafe impl Send for JobHandle {}
+unsafe impl Sync for JobHandle {}
+
+impl Drop for JobHandle {
+    fn drop(&mut self) {
+        // SAFETY: the handle is owned by this value and closed exactly once.
+        unsafe { CloseHandle(self.0) };
+    }
+}
+
+/// With `kill_on_close` the job ends its processes when its last handle closes.
+fn create_job(kill_on_close: bool) -> Option<JobHandle> {
+    // SAFETY: no security attributes and no name; the result is checked.
+    let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+    if handle.is_null() {
+        return None;
+    }
+    let job = JobHandle(handle);
+    if !kill_on_close {
+        return Some(job);
+    }
+    // SAFETY: an all-zero JOBOBJECT_EXTENDED_LIMIT_INFORMATION is a valid value.
+    let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+    info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    // SAFETY: `info` is a live, correctly sized structure of the class that is named.
+    let set = unsafe {
+        SetInformationJobObject(
+            job.0,
+            JobObjectExtendedLimitInformation,
+            (&raw const info).cast(),
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        )
+    };
+    (set != 0).then_some(job)
+}
+
+/// Called first in `main`. Puts the agent in a job object that ends every descendant when the
+/// agent ends (even if it crashes). If the agent already is in a job that forbids this, a
+/// warning is logged and the agent runs without it.
+pub(crate) fn init() {
+    let Some(job) = create_job(true) else {
+        tracing::warn!("cannot create a job object; child processes may outlive the agent");
+        return;
+    };
+    // SAFETY: the pseudo handle of the current process is always valid.
+    if unsafe { AssignProcessToJobObject(job.0, GetCurrentProcess()) } == 0 {
+        tracing::warn!(
+            "cannot put the agent in a job object ({}); child processes may outlive the agent",
+            std::io::Error::last_os_error()
+        );
+        return;
+    }
+    // The job must stay open as long as the agent runs: closing it would end the agent.
+    std::mem::forget(job);
+}
+
+/// A started process and what it started: a job object nested in the agent's own.
+///
+/// Grandchildren that the process starts before `attach` has run stay in the agent's job only
+/// and end when the agent ends.
+#[derive(Debug)]
+pub(crate) struct ProcessTree {
+    job: Option<JobHandle>,
+    pid: Option<u32>,
+}
 
 impl ProcessTree {
-    pub(crate) fn prepare(_: &mut Command) {}
-
-    pub(crate) fn empty() -> Self {
-        Self
+    /// Gives the process its own process group and no console window. Call before `spawn`.
+    pub(crate) fn prepare(command: &mut Command) {
+        command.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
     }
 
-    pub(crate) fn attach(_: &tokio::process::Child) -> Result<Self, ()> {
-        Ok(Self)
+    /// A tree that holds nothing; `terminate` does nothing.
+    pub(crate) fn empty() -> Self {
+        Self {
+            job: None,
+            pid: None,
+        }
+    }
+
+    /// Puts the started process in a new job object.
+    pub(crate) fn attach(child: &tokio::process::Child) -> Result<Self, ()> {
+        let pid = child.id().ok_or(())?;
+        let process = child.raw_handle().ok_or(())?;
+        let job = create_job(false).ok_or(())?;
+        // SAFETY: both handles are valid; the child handle is owned by `child`.
+        if unsafe { AssignProcessToJobObject(job.0, process as HANDLE) } == 0 {
+            return Err(());
+        }
+        Ok(Self {
+            job: Some(job),
+            pid: Some(pid),
+        })
     }
 
     pub(crate) fn pid(&self) -> Option<u32> {
-        None
+        self.pid
     }
 
+    /// Ends the process and everything in its job. It is done once; the handle is closed when
+    /// the tree is dropped.
     pub(crate) fn terminate(&mut self) -> Result<(), ()> {
+        self.pid = None;
+        let Some(job) = self.job.take() else {
+            return Ok(());
+        };
+        // SAFETY: the handle is valid until `job` is dropped below.
+        if unsafe { TerminateJobObject(job.0, 1) } == 0 {
+            return Err(());
+        }
         Ok(())
     }
 }
@@ -144,9 +245,15 @@ pub(crate) fn is_alive(pid: u32) -> bool {
     }
 }
 
-/// Track A (private directories) and C3 fill this in; until then no runtime can start.
-pub(crate) fn create_private_runtime_dir(_: &Path) -> std::io::Result<()> {
-    Err(std::io::Error::other(
-        "private directories are not supported on this platform yet",
-    ))
+/// Creates the private directory of one Copilot runtime. Its parent already exists. The
+/// directory must be new, as on Unix.
+pub(crate) fn create_private_runtime_dir(path: &Path) -> std::io::Result<()> {
+    if path.symlink_metadata().is_ok() {
+        return Err(std::io::ErrorKind::AlreadyExists.into());
+    }
+    crate::platform::private_fs::private_dir(path).map_err(std::io::Error::other)
 }
+
+#[cfg(test)]
+#[path = "windows_tests.rs"]
+mod tests;
