@@ -59,6 +59,14 @@ function harness(modelReplies, extraReplies = {}) {
     "plan-import-status", "plan-import-submit", "g0-form", "g0-plan-reviewed", "g0-state",
     "g0-target-repository", "g0-target-repository-reviewed", "g0-submit",
     "g1-form", "g1-design", "g1-specialist-reviewed", "g1-submit",
+    "handoff-form", "handoff-contract", "handoff-contract-reviewed",
+    "handoff-target-repository", "handoff-repository-status", "handoff-retry-repositories",
+    "handoff-repository-confirmed", "handoff-empty-confirmed", "handoff-language-ids",
+    "handoff-root-key", "handoff-root-value", "handoff-submit",
+    "g2-form", "g2-target-summary", "g2-language-ids", "g2-root-key", "g2-root-value",
+    "g2-repository-confirmed", "g2-empty-confirmed", "g2-scope-locked", "g2-smoke-symbol",
+    "g2-smoke-link-verified", "g2-languages-verified", "g2-fixture-removed", "g2-status",
+    "g2-save", "g2-approve",
     "completed-step", "completed-summary", "completed-evidence", "later-step",
     "later-step-title", "later-step-content", "step-chat", "step-back", "run-baseline",
     "run-sources", "run-target", "run-count", "run-history", "add-sources-form",
@@ -147,9 +155,16 @@ test("the IMS journey records G0/G1 decisions and recovers from a stale revision
   let sourceIndex = null;
   let stateArtifact = null;
   let designArtifact = null;
+  let handoffArtifact = null;
+  let g2Artifact = null;
+  let g2RevisionCount = 0;
   let rejectNextPatch = true;
   const missing = () => ({ status: 404, error: "Artifact not found" });
   const { elements, calls, ready } = harness([], {
+    "/simple/repositories": [
+      { repositories: [{ id: "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee", name: "Kundservice IMS" }] },
+      { repositories: [{ id: "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee", name: "Kundservice IMS" }] }
+    ],
     __fetch: async (url, options) => {
       const method = options.method || "GET";
       if (url === "/v1/projects" && method === "POST") {
@@ -230,6 +245,34 @@ test("the IMS journey records G0/G1 decisions and recovers from a stale revision
           revision: artifactRevision, text: update.text
         };
         return designArtifact;
+      }
+      if (url === `/v1/projects/${projectId}/artifacts/HANDOFF-${run?.id}.json`) {
+        if (method === "GET") return handoffArtifact || missing();
+        const update = JSON.parse(options.body);
+        handoffArtifact = {
+          version: 2, project_id: projectId, name: `HANDOFF-${run.id}.json`,
+          revision: artifactRevision, text: update.text
+        };
+        return handoffArtifact;
+      }
+      if (url === `/v1/projects/${projectId}/artifacts/G2-REPOSITORY.json`) {
+        if (method === "GET") return g2Artifact || missing();
+        const update = JSON.parse(options.body);
+        g2RevisionCount += 1;
+        g2Artifact = {
+          version: 2, project_id: projectId, name: "G2-REPOSITORY.json",
+          revision: g2RevisionCount === 1
+            ? "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"
+            : "ffffffff-ffff-4fff-8fff-ffffffffffff",
+          text: update.text
+        };
+        return g2Artifact;
+      }
+      const g2RevisionMatch = url.match(
+        new RegExp(`/v1/projects/${projectId}/artifacts/G2-REPOSITORY.json/revisions/([^/?]+)$`)
+      );
+      if (g2RevisionMatch) {
+        return g2Artifact?.revision === decodeURIComponent(g2RevisionMatch[1]) ? g2Artifact : missing();
       }
       return undefined;
     }
@@ -322,6 +365,64 @@ test("the IMS journey records G0/G1 decisions and recovers from a stale revision
   assert.equal(handoff.phase, "handoff");
   assert.equal(handoff.gateEvidence[1].artifactName, "G1-DESIGN.md");
   assert.equal(handoff.decisions[1].actor, "business_specialist");
+  assert.equal(elements["handoff-form"].hidden, false);
+
+  await settled();
+  elements["handoff-contract"].value =
+    "Kundorder produceras av sälj och används av planering; avvikelser går till kundservice.";
+  elements["handoff-contract-reviewed"].checked = true;
+  elements["handoff-target-repository"].value = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
+  elements["handoff-repository-confirmed"].checked = true;
+  elements["handoff-empty-confirmed"].checked = true;
+  elements["handoff-root-key"].value = "ims-docs";
+  elements["handoff-root-value"].value = "https://example.test/ims/";
+  elements["handoff-language-ids"].value =
+    "11111111-1111-4111-8111-111111111111\n11111111-1111-4111-8111-111111111111";
+  await elements["handoff-form"].emit("submit");
+  assert.equal(handoffArtifact, null);
+  assert.match(elements["project-status"].textContent, /unika/);
+  elements["handoff-language-ids"].value = "11111111-1111-4111-8111-111111111111";
+  await elements["handoff-form"].emit("submit");
+  assert.ok(handoffArtifact, elements["project-status"].textContent);
+  assert.equal(JSON.parse(handoffArtifact.text).handoffContract,
+    elements["handoff-contract"].value);
+  assert.equal(run.phase, "g2");
+  assert.equal(run.targetRepositoryId, "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee");
+  assert.equal(run.g2Setup.writeScopeRepositoryId, run.targetRepositoryId);
+  assert.equal(run.g2Setup.writeScopeLocked, false);
+  assert.equal(elements["g2-form"].hidden, false);
+  await elements["step-chat"].emit("click");
+  assert.equal(elements.repository.value, run.targetRepositoryId);
+  assert.equal(elements.repository.disabled, true);
+  assert.match(elements.message.value, new RegExp(run.targetRepositoryId));
+  await elements["chat-back"].emit("click");
+  assert.equal(elements.repository.disabled, false);
+
+  elements["g2-language-ids"].value = "11111111-1111-4111-8111-111111111111";
+  elements["g2-root-key"].value = "ims-docs";
+  elements["g2-root-value"].value = "https://example.test/ims/";
+  elements["g2-repository-confirmed"].checked = true;
+  elements["g2-empty-confirmed"].checked = true;
+  await elements["g2-form"].emit("submit");
+  assert.equal(run.phase, "g2");
+  assert.equal(run.g2Setup.documentRootKey, "ims-docs");
+  assert.equal(run.gateEvidence.at(-1).gate, "g2");
+  assert.equal(run.decisions.length, 2);
+  assert.equal(JSON.parse(g2Artifact.text).setup.writeScopeLocked, false);
+
+  elements["g2-scope-locked"].checked = true;
+  elements["g2-smoke-symbol"].value = "22222222-2222-4222-8222-222222222222";
+  elements["g2-smoke-link-verified"].checked = true;
+  elements["g2-languages-verified"].checked = true;
+  elements["g2-fixture-removed"].checked = true;
+  elements["g2-form"].emit("input");
+  assert.equal(elements["g2-approve"].disabled, false);
+  await elements["g2-approve"].emit("click");
+  assert.equal(run.phase, "pilot");
+  assert.equal(run.g2Setup.smokeSymbolId, "22222222-2222-4222-8222-222222222222");
+  assert.equal(run.decisions.at(-1).gate, "g2");
+  assert.equal(run.decisions.at(-1).actor, "consultant");
+  assert.equal(run.gateEvidence.at(-1).artifactRevision, g2Artifact.revision);
   assert.equal(elements["later-step"].hidden, false);
 
   elements["workspace-back"].emit("click");
@@ -329,9 +430,10 @@ test("the IMS journey records G0/G1 decisions and recovers from a stale revision
   await settled();
   const projectCard = elements["project-cards"].children[0];
   const cardStatus = projectCard.children[3].children[0].textContent;
-  assert.equal(cardStatus, "Handoff · Pågår");
-  assert.match(projectCard.children[2].textContent, /Stäm av handoff-kontraktet/);
-  assert.match(projectCard.children[3].children[1].textContent, /målrepo inte valt/);
+  assert.equal(cardStatus, "Pilot · Pågår");
+  assert.match(projectCard.children[2].textContent, /Granska pilotresultatet/);
+  assert.equal(elements["run-target"].textContent,
+    "Målrepository: eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee");
 });
 
 test("reruns load the full historical baseline and restrict changed plans to G0", async () => {

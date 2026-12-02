@@ -192,6 +192,11 @@ button.deny:not(:disabled) { background: var(--quiet); color: #fff; }
 .step-form .review-check { display: flex; gap: 9px; align-items: flex-start; line-height: 1.4; }
 .review-check input { flex: 0 0 auto; width: auto; margin-top: 3px; }
 .step-form button { justify-self: start; margin-top: 10px; }
+.guided-form { gap: 16px; }
+.guided-section { display: grid; gap: 6px; padding: 14px; border: 1px solid var(--line); border-radius: 7px; background: var(--panel); }
+.guided-section h3 { margin: 0; font-size: 15px; }
+.guided-section > p { margin: 0; color: var(--muted); font-size: 13px; line-height: 1.45; }
+.guided-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .step-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 18px; }
 .completed-step, .later-step { padding: 16px; margin-top: 18px; border-left: 3px solid var(--accent); background: var(--soft); }
 .completed-step h3, .later-step h3 { font-size: 15px; margin: 0 0 5px; }

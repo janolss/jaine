@@ -124,6 +124,76 @@
               <button id="g1-submit" type="submit" class="primary">Spara design och godkänn G1</button>
             </form>
 
+            <form id="handoff-form" class="step-form guided-form" hidden>
+              <section class="guided-section">
+                <h3>1. Stäm av handoff-kontraktet</h3>
+                <p>Samla de kanoniska verksamhetsobjekten och vem som producerar eller använder dem. Utgå från G1 och rätta oklarheter tillsammans innan målrepositoryt byggs.</p>
+                <label for="handoff-contract">Avstämt kontrakt <span>Obligatoriskt</span></label>
+                <textarea id="handoff-contract" rows="5" required placeholder="Objekt, kanoniska namn och relationer mellan producent och användare."></textarea>
+                <label class="review-check"><input id="handoff-contract-reviewed" type="checkbox">
+                  Jag har stämt av kontraktet och olösta frågor med verksamheten.</label>
+              </section>
+              <section class="guided-section">
+                <h3>2. Förbered G2 i 2c8</h3>
+                <p>Välj rätt repository och använd arbetschatten för readbacks. Skapa repository och saknade typer manuellt i Modeling Tool.</p>
+                <label for="handoff-target-repository">Målrepository i 2c8</label>
+                <select id="handoff-target-repository" required>
+                  <option value="">Hämtar repositoryn …</option>
+                </select>
+                <p id="handoff-repository-status" class="hint" role="status"></p>
+                <button id="handoff-retry-repositories" type="button" class="quiet" hidden>Försök hämta målrepositoryn igen</button>
+                <label class="review-check"><input id="handoff-repository-confirmed" type="checkbox">
+                  Jag har verifierat att det här är målrepositoryt som verksamheten har stämt av.</label>
+                <label class="review-check"><input id="handoff-empty-confirmed" type="checkbox">
+                  Jag har kontrollerat i 2c8 att repositoryt saknar modeller.</label>
+                <label for="handoff-language-ids">Språk-ID:n <span>1–16, ett per rad</span></label>
+                <textarea id="handoff-language-ids" rows="3" required placeholder="Kopiera språkens UUID:n från 2c8."></textarea>
+                <label for="handoff-root-key">Nyckel för dokumentrot</label>
+                <input id="handoff-root-key" type="text" maxlength="64" required placeholder="Till exempel: ims-docs">
+                <label for="handoff-root-value">Dokumentrotens URL</label>
+                <input id="handoff-root-value" type="text" maxlength="2048" required placeholder="https://… eller file:///…">
+              </section>
+              <p class="hint">Inga 2c8-ändringar görs när du sparar detta steg. G2-verktygen aktiveras först när repository och tomt inventarium är bekräftade.</p>
+              <button id="handoff-submit" type="submit" class="primary">Spara handoff och börja G2</button>
+            </form>
+
+            <form id="g2-form" class="step-form guided-form" hidden>
+              <section class="guided-section">
+                <h3>1. Bekräfta scope och dokumentrot</h3>
+                <p id="g2-target-summary" class="hint"></p>
+                <label for="g2-language-ids">Språk-ID:n <span>1–16, ett per rad</span></label>
+                <textarea id="g2-language-ids" rows="3" required></textarea>
+                <label for="g2-root-key">Nyckel för dokumentrot</label>
+                <input id="g2-root-key" type="text" maxlength="64" required>
+                <label for="g2-root-value">Dokumentrotens URL</label>
+                <input id="g2-root-value" type="text" maxlength="2048" required>
+                <label class="review-check"><input id="g2-repository-confirmed" type="checkbox">
+                  Repository och åtkomst verifierade i 2c8.</label>
+                <label class="review-check"><input id="g2-empty-confirmed" type="checkbox">
+                  Modellinventariet är tomt.</label>
+                <label class="review-check"><input id="g2-scope-locked" type="checkbox">
+                  Jag har läst tillbaka att skrivscope är låst till målrepositoryt.</label>
+              </section>
+              <section class="guided-section">
+                <h3>2. Verifiera smoke-länken</h3>
+                <p>Skapa en tillfällig symbol manuellt i Modeling Tool. JAIne får bara länka den run-specifika smoke-filen; ta bort symbol, länk och dokument manuellt efter kontroll.</p>
+                <label for="g2-smoke-symbol">UUID för den tillfälliga smoke-symbolen</label>
+                <input id="g2-smoke-symbol" type="text" autocomplete="off" placeholder="00000000-0000-4000-8000-000000000000">
+                <label class="review-check"><input id="g2-smoke-link-verified" type="checkbox">
+                  Jag har verifierat att smoke-länken pekar på rätt symbol och dokument.</label>
+                <label class="review-check"><input id="g2-languages-verified" type="checkbox">
+                  Jag har verifierat dokumentlänkar för samtliga språk.</label>
+                <label class="review-check"><input id="g2-fixture-removed" type="checkbox">
+                  Jag har manuellt tagit bort smoke-symbolen, länken och dokumentet.</label>
+              </section>
+              <p id="g2-status" role="status"></p>
+              <div class="guided-actions">
+                <button id="g2-save" type="submit" class="quiet">Spara G2-framsteg</button>
+                <button id="g2-approve" type="button" class="primary">Godkänn G2 och fortsätt till Pilot</button>
+              </div>
+              <p class="hint">Godkännandet är konsultens intyg, inte en automatisk 2c8-verifiering. Varje modelländring kräver fortfarande separat verktygsgodkännande.</p>
+            </form>
+
             <div id="completed-step" class="completed-step" hidden>
               <h3>Steget är avstämt</h3>
               <p id="completed-summary"></p>
