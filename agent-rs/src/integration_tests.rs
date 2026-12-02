@@ -990,6 +990,84 @@ fn test_config(url: &str, mcp_timeout_ms: u64, use_llm: bool, max_tool_rounds: u
 }
 
 #[tokio::test]
+async fn changes_need_a_token_and_start_from_now_without_since() {
+    let agent = serve(crate::router(test_config(
+        "http://127.0.0.1:1",
+        100,
+        false,
+        1,
+    )))
+    .await;
+    let client = reqwest::Client::new();
+    let url = format!("{}/v1/changes", agent.url);
+    assert_eq!(
+        client.get(&url).send().await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        client
+            .get(format!("{url}?since=x"))
+            .bearer_auth("test-token")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    let now: serde_json::Value = client
+        .get(&url)
+        .bearer_auth("test-token")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let latest = now["latest"].as_u64().unwrap();
+    assert_eq!(now["changes"], json!([]));
+    let waiting = {
+        let client = client.clone();
+        let url = url.clone();
+        tokio::spawn(async move {
+            // Other tests record changes too, so the answers are followed until ours comes.
+            let mut since = latest;
+            loop {
+                let answer: serde_json::Value = client
+                    .get(format!("{url}?since={since}&wait=5"))
+                    .bearer_auth("test-token")
+                    .send()
+                    .await
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
+                if let Some(found) = answer["changes"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|c| c["repositoryId"] == "repo-http")
+                {
+                    return found.clone();
+                }
+                since = answer["latest"].as_u64().unwrap();
+            }
+        })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    crate::changes::record(
+        "repo-http",
+        "update_titles",
+        &json!({"modelId": "6f1d7b0e-2c8a-4a53-9a39-0d3a1f5e7c12"}),
+    );
+    let found = waiting.await.unwrap();
+    assert_eq!(found["tool"], "update_titles");
+    assert_eq!(
+        found["targets"]["modelId"],
+        json!(["6f1d7b0e-2c8a-4a53-9a39-0d3a1f5e7c12"])
+    );
+}
+
+#[tokio::test]
 async fn approval_requests_require_a_token_an_open_question_and_a_session() {
     let agent = serve(crate::router(test_config(
         "http://127.0.0.1:1",

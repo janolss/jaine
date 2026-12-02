@@ -615,6 +615,27 @@ async function localChat(extraReplies) {
   return run;
 }
 
+test("the card says what is changed, and the answer is written below it", async () => {
+  const id = "cccccccc-cccc-4ccc-8ccc-cccccccccc09";
+  const { elements } = await localChat({
+    "/v1/chat": [{ sessionId: "session", reply: "", error: null, approval: { id, tool: "move_canvas_vertices",
+      arguments: { modelId: "m", vertices: [{}, {}, {}] }, modelTitle: "Översikt sälj", destructive: false,
+      sessionApprovable: false, expiresInSeconds: 600 } }],
+    [`/v1/approvals/${id}`]: [{ reply: "Klart", error: null }],
+  });
+  const pending = elements["chat-form"].emit("submit");
+  await settled();
+  const [card] = cards(elements);
+  const [, summary, , approve] = card.children;
+  assert.match(summary.textContent, /^Flytta 3 symboler i modellen "Översikt sälj"\./);
+  approve.emit("click");
+  await pending;
+  assert.equal(card.children.length, 5);
+  const note = elements.conversation.children.find(item => item.className === "approval-note");
+  assert.equal(note.textContent, "Godkänt.");
+  assert.ok(elements.conversation.children.indexOf(note) === elements.conversation.children.indexOf(card) + 1);
+});
+
 test("each change waits for the user's approval or denial", async () => {
   const [first, second] = ["cccccccc-cccc-4ccc-8ccc-cccccccccc01", "cccccccc-cccc-4ccc-8ccc-cccccccccc02"];
   const { elements, calls } = await localChat({
@@ -825,7 +846,7 @@ test("a change can be approved for the whole session and revoked again", async (
   const [, summary, , approve, all, deny] = cards(elements)[0].children;
   assert.deepEqual([approve.textContent, all.textContent, deny.textContent],
     ["Godkänn", "Godkänn alla ändringar i sessionen", "Neka"]);
-  assert.match(summary.textContent, /ta bort eller ersätta något.*alltid/);
+  assert.match(summary.textContent, /inte om (några )?fler/);
   all.emit("click");
   await pending;
   const answer = calls.find(call => call.url === `/v1/approvals/${id}`);

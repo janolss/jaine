@@ -49,11 +49,17 @@ text in the panel is Swedish.
   and *Godkänn*, *Godkänn alla i sessionen* (only when the call allows it) and
   *Neka*; the decision is written as a line in the chat, and an unanswered
   question is denied after ten minutes. The checkbox *Tillåt ändringar* approves
-  ordinary changes for the chat without asking (the same as *Godkänn alla i
-  sessionen*); deletions, unlocks and the other calls that are always asked one
-  by one still ask. The checkbox is cleared, and the approval revoked in the agent,
+  every change for the chat without asking, deletions and unlocks included (the
+  same as *Godkänn alla i sessionen*). The checkbox is cleared, and the approval revoked in the agent,
   when the chat is left. Writes must also be allowed in the agent (the box when
   connecting to 2c8 in the web view).
+- **Follow changes.** The checkbox *Följ ändringar* makes the plugin follow the
+  changes made through the agent from any chat, also the JAIne web view
+  (`GET /v1/changes`). Changes in the active repository are collected for a second;
+  then the model that was changed last is shown: opened if it was not open,
+  otherwise read again from the database (see below). A model with unsaved changes
+  is not read again, and the chat says so. Unchecking the box ends it. Nothing is
+  followed from before the box was checked.
 - **Refresh after a change.** After a reply in which a change was approved, the
   active model tab is refreshed so that the change shows. The plugin presses the
   tab's own *Uppdatera från databasen* button (found by its tooltip), which keeps
@@ -166,8 +172,7 @@ in `ext-local/`, which is copied in at start.
 
 - The provider and model selects, chatting, approving a change, the active model
   as context and the refresh after a change were tried by hand in Modeling Tool
-  5.0 BETA 6. Approving the tools that are always asked (deletions, unlocks) and
-  signing in to Copilot from the plugin were not. The other features are only
+  5.0 BETA 6. Signing in to Copilot from the plugin were not. The other features are only
   tested against a synthetic agent.
 - The token is shared: anyone with it can read all sessions, projects and sources
   on the agent. The same address and token do not prove that it is the same agent

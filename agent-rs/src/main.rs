@@ -1,5 +1,6 @@
 mod approvals;
 mod catalogue;
+mod changes;
 mod chat;
 mod compatibility;
 mod config;
@@ -569,6 +570,42 @@ async fn read_session_approval(
         StatusCode::OK,
         json!({"sessionId": request.session_id, "active": active}),
     )
+}
+
+#[derive(serde::Deserialize)]
+struct ChangesQuery {
+    since: Option<u64>,
+    /// Seconds to wait for a change when there is none yet.
+    wait: Option<u64>,
+}
+
+/// The changes made in 2c8 through the agent after `since`, from any chat. Waits for
+/// one if there is none; without `since` it answers at once with the latest number,
+/// so that a client starts from now.
+async fn read_changes(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    query: Result<axum::extract::Query<ChangesQuery>, axum::extract::rejection::QueryRejection>,
+) -> Response {
+    let auth = headers.get("authorization").and_then(|v| v.to_str().ok());
+    if !auth_ok(auth, &state.config.agent_token) {
+        return model_selection_response(
+            StatusCode::UNAUTHORIZED,
+            json!({"error": "Unauthorized"}),
+        );
+    }
+    let Ok(axum::extract::Query(request)) = query else {
+        return model_selection_response(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "Invalid request"}),
+        );
+    };
+    let wait = std::time::Duration::from_secs(request.wait.unwrap_or(0)).min(changes::LONGEST_WAIT);
+    let (latest, found) = match request.since {
+        Some(since) => changes::wait_after(since, wait).await,
+        None => (changes::latest(), Vec::new()),
+    };
+    model_selection_response(StatusCode::OK, json!({"latest": latest, "changes": found}))
 }
 
 /// Makes the chat ask about every change again.
@@ -1772,6 +1809,7 @@ fn router_with_project_data(
         .route("/v1/approvals/{id}", post(answer_approval))
         .route("/v1/session/approval", get(read_session_approval))
         .route("/v1/session/approval/revoke", post(revoke_session_approval))
+        .route("/v1/changes", get(read_changes))
         .route("/v1/chat/stop", post(stop_chat))
         .route("/v1/chat/warmup", post(warm_up_chat))
         .route("/v1/chat/progress", get(read_chat_progress))
@@ -1870,7 +1908,9 @@ async fn main() {
                 );
             }
             _ => {
-                eprintln!("Usage: jaine-agent [web [--no-browser]|setup|doctor [--ollama|--modelm8]]");
+                eprintln!(
+                    "Usage: jaine-agent [web [--no-browser]|setup|doctor [--ollama|--modelm8]]"
+                );
                 std::process::exit(2);
             }
         }
@@ -2011,9 +2051,7 @@ async fn main() {
     if simple {
         let url = format!("http://{bound_addr}/simple/#{}", config.agent_token);
         println!("Öppna JAIne: {url}");
-        if open_browser
-            && let Err(error) = std::process::Command::new("open").arg(&url).spawn()
-        {
+        if open_browser && let Err(error) = std::process::Command::new("open").arg(&url).spawn() {
             eprintln!("Kunde inte öppna webbläsaren: {error}. Använd länken ovan.");
         }
     } else {

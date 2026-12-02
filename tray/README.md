@@ -24,6 +24,11 @@ before; the tray only replaces `jaine-agent web`.
   server repository it deletes JARs that the server does not list when a
   repository is opened (see the [plugin](../plugin/README.md#install-in-modeling-tool)),
   so the item may have to be used again after switching repository.
+- Ctrl-C, `kill` or a closed terminal stops the agent too. If the app was killed
+  without that and left its agent running (a second web agent is refused), the
+  next start ends that agent, but only if it was started from the same program
+  file; another JAIne is left alone. Why the agent is not running is shown in the
+  menu, after the status.
 - Notifies when a working agent stops or loses 2c8, and when it works again.
 
 ## Where the agent runs from

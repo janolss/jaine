@@ -93,6 +93,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 .message.approval pre { max-height: 16rem; overflow: auto; white-space: pre-wrap;
   overflow-wrap: anywhere; background: var(--panel); padding: 10px; border-radius: 4px; }
 .message.approval button { margin-right: 10px; margin-top: 8px; }
+.approval-note { max-width: 860px; margin: 6px auto 0; padding: 0 15px; font-size: 13px; color: var(--muted); }
 button.deny:not(:disabled) { background: var(--quiet); color: #fff; }
 
 .composer { padding: 8px 18px 0; max-width: 896px; width: 100%; margin: 0 auto; }

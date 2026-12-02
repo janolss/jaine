@@ -40,6 +40,8 @@ struct App {
     restarting: Mutex<()>,
     root: Mutex<Option<PathBuf>>,
     notify: Mutex<bool>,
+    /// Why the agent could not be started, until it has been.
+    start_error: Mutex<Option<String>>,
 }
 
 fn data_dir(app: &AppHandle) -> PathBuf {
@@ -90,18 +92,38 @@ fn start_agent(app: &AppHandle, state: &App) -> Result<(), String> {
         }
         cached.clone().unwrap()
     };
+    // An agent that an earlier run of the app left behind would make the new one refuse.
+    if let Ok(home) = app.path().home_dir() {
+        supervisor::stop_orphan(
+            &home.join("Library/Application Support/JAIne/Data"),
+            &root.join("bin/jaine-agent"),
+            Duration::from_secs(10),
+        );
+    }
     state.agent.start(&root)
+}
+
+/// Starts the agent and remembers why it could not be started.
+fn start_and_note(app: &AppHandle, state: &App) {
+    let result = start_agent(app, state);
+    if let Err(error) = &result {
+        eprintln!("jaine-tray: {error}");
+    }
+    *state.start_error.lock().unwrap() = result.err();
 }
 
 fn restart_agent(app: &AppHandle, state: &App) -> Result<(), String> {
     let _restarting = state.restarting.lock().unwrap();
     state.agent.stop(Duration::from_secs(10));
-    start_agent(app, state)
+    let result = start_agent(app, state);
+    *state.start_error.lock().unwrap() = result.clone().err();
+    result
 }
 
 /// One look at the agent. Never blocks for long.
 fn observe(state: &App) -> (Phase, Option<String>, Option<Settings>) {
     if let Some(reason) = state.agent.exit_reason() {
+        let reason = state.start_error.lock().unwrap().clone().unwrap_or(reason);
         return (Phase::Failed, Some(reason), None);
     }
     let Some(endpoint) = state.agent.endpoint() else {
@@ -123,6 +145,7 @@ fn refresh(app: &AppHandle, state: &App, status_item: &MenuItem<tauri::Wry>) {
     let _guard = state.restarting.lock().unwrap();
     let (phase, problem, settings) = observe(state);
     let notify = *state.notify.lock().unwrap();
+    let view_problem = problem.clone();
     let previous = {
         let mut view = state.view.lock().unwrap();
         let previous = view.phase;
@@ -136,7 +159,12 @@ fn refresh(app: &AppHandle, state: &App, status_item: &MenuItem<tauri::Wry>) {
         };
         previous
     };
-    let _ = status_item.set_text(phase.label());
+    // The reason is in the menu too, not only in the settings window.
+    let text = match &view_problem {
+        Some(reason) => format!("{}: {}", phase.label(), shorten(reason, 70)),
+        None => phase.label().to_string(),
+    };
+    let _ = status_item.set_text(text);
     if notify && let Some((title, body)) = status::notification(previous, phase) {
         let _ = app.notification().builder().title(title).body(body).show();
     }
@@ -149,6 +177,15 @@ fn find_plugin_files(app: &AppHandle) -> Option<(PathBuf, PathBuf)> {
         .or_else(|| app.path().resource_dir().ok().map(|dir| dir.join("jaine")))?;
     let ext = plugin::find_ext_dir(&app.path().home_dir().ok()?.join(".2conciliate"))?;
     Some((plugin::find_jar(&root)?, ext))
+}
+
+fn shorten(text: &str, max: usize) -> String {
+    let text = text.lines().next().unwrap_or("");
+    if text.chars().count() <= max {
+        text.to_string()
+    } else {
+        format!("{}…", text.chars().take(max).collect::<String>())
+    }
 }
 
 fn endpoint(state: &App) -> Result<Endpoint, String> {
@@ -273,6 +310,7 @@ pub fn run() {
                 restarting: Mutex::new(()),
                 root: Mutex::new(None),
                 notify: Mutex::new(notify_enabled(&handle)),
+                start_error: Mutex::new(None),
             });
             app.manage(state.clone());
 
@@ -346,11 +384,22 @@ pub fn run() {
                 });
             }
 
+            // Ctrl-C, `kill` and a closed terminal end the agent too.
+            let mut signals = signal_hook::iterator::Signals::new([
+                signal_hook::consts::SIGINT,
+                signal_hook::consts::SIGTERM,
+                signal_hook::consts::SIGHUP,
+            ])?;
+            let (signal_state, signal_handle) = (state.clone(), handle.clone());
             std::thread::spawn(move || {
-                if let Err(error) = start_agent(&handle, &state) {
-                    eprintln!("jaine-tray: {error}");
-                    state.view.lock().unwrap().problem = Some(error);
+                if signals.forever().next().is_some() {
+                    signal_state.agent.stop(Duration::from_secs(10));
+                    signal_handle.exit(0);
                 }
+            });
+
+            std::thread::spawn(move || {
+                start_and_note(&handle, &state);
                 loop {
                     refresh(&handle, &state, &status_item);
                     std::thread::sleep(POLL);

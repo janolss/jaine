@@ -398,6 +398,46 @@ function watchProgress(sessionId, generation) {
   };
 }
 
+const CALL_VERBS = {
+  move_canvas_vertices: "Flytta symboler",
+  update_titles: "Ändra titlar",
+  update_model_description: "Ändra beskrivningen av modellen",
+  update_symbol_description: "Ändra beskrivningen av symboler",
+  add_process_step: "Lägga till processteg",
+  place_in_swimlane: "Placera objekt i simbanor",
+  create_canvas_edge: "Skapa kopplingar",
+  update_canvas_edges: "Ändra kopplingar",
+  reuse_symbol: "Återanvända symboler",
+  retarget_vertex_symbol: "Byta symbol på objekt",
+  set_step_io: "Ändra in- och utdata för ett steg",
+  set_activity_performer: "Ändra vem som utför en aktivitet",
+  set_activity_used_by: "Ändra vem som använder en aktivitet",
+  set_activity_controls: "Ändra styrning av en aktivitet",
+  create_breakdown: "Skapa nedbrytning",
+  link_breakdown: "Länka nedbrytning",
+  link_document: "Länka dokument",
+  create_layer: "Skapa lager",
+  create_process_model: "Skapa processmodell",
+  create_process_map: "Skapa processkarta",
+  apply_model_proposal: "Genomföra ett förslag till modellen",
+  update_swimlane_settings: "Ändra inställningar för simbanor",
+  confirm_translations: "Bekräfta översättningar",
+  delete_model: "Ta bort modellen",
+  lock_write_repository: "Låsa upp repot för skrivning",
+};
+
+// Says in plain words what is changed, so that the user knows what is approved.
+function describeCall(approval) {
+  const verb = CALL_VERBS[approval.tool] || `Köra ${approval.tool}`;
+  const args = approval.arguments || {};
+  let what = verb;
+  if (approval.tool === "move_canvas_vertices" && Array.isArray(args.vertices)) {
+    what = args.vertices.length === 1 ? "Flytta 1 symbol" : `Flytta ${args.vertices.length} symboler`;
+  }
+  if (approval.modelTitle) return `${what} i modellen "${approval.modelTitle}"`;
+  return args.modelId ? `${what} i en modell` : what;
+}
+
 // Resolves with false, true or "session".
 function askApproval(approval) {
   return new Promise(resolve => {
@@ -406,14 +446,11 @@ function askApproval(approval) {
     const title = document.createElement("strong");
     title.textContent = "Bekräfta ändring i 2c8";
     const summary = document.createElement("div");
-    summary.textContent = `JAIne vill köra ${approval.tool}.` +
+    summary.textContent = `${describeCall(approval)}. (Anrop: ${approval.tool}.)` +
       (approval.destructive ? " Anropet tar bort eller låser upp något och kan inte ångras här." : "") +
       ` Utan svar inom ${Math.round(approval.expiresInSeconds / 60)} minuter nekas det.` +
       (approval.sessionApprovable === true
-        ? " Godkänner du alla i sessionen frågar JAIne inte om fler vanliga ändringar här. " +
-          "Anrop som kan ta bort eller ersätta något, låsa upp, ändra modellversioner, " +
-          "köra relationsskript eller nå andra repon " +
-          "frågar JAIne alltid om."
+        ? " Godkänner du alla i sessionen frågar JAIne inte om några fler ändringar här."
         : "");
     const details = document.createElement("pre");
     details.textContent = JSON.stringify(approval.arguments, null, 2);
@@ -425,27 +462,32 @@ function askApproval(approval) {
     approve.textContent = "Godkänn";
     deny.textContent = "Neka";
     deny.className = "deny";
-    const outcome = document.createElement("div");
-    const decide = approved => {
+    // The answer is written below the card, as a message of its own.
+    const answered = text => {
+      const note = document.createElement("div");
+      note.className = "approval-note";
+      note.textContent = text;
+      $("conversation").append(note);
+    };
+    const decide = (approved, text) => {
       if (openDecision !== decide) return;
       openDecision = null;
       clearTimeout(expiry);
       approve.disabled = deny.disabled = approveAll.disabled = true;
-      outcome.textContent = approved === "session" ? "Godkänt för sessionen."
-        : approved ? "Godkänt." : "Nekat.";
+      answered(text || (approved === "session" ? "Godkänt för sessionen."
+        : approved ? "Godkänt." : "Nekat."));
       resolve(approved);
     };
     openDecision = decide;
     // An unanswered question is denied here too, which also fetches the final reply.
     const expiry = setTimeout(() => {
-      decide(false);
-      outcome.textContent = "Tiden gick ut. Nekat.";
+      decide(false, "Tiden gick ut. Nekat.");
     }, approval.expiresInSeconds * 1000);
     approve.addEventListener("click", () => decide(true));
     deny.addEventListener("click", () => decide(false));
     approveAll.addEventListener("click", () => decide("session"));
     const choices = approval.sessionApprovable === true ? [approve, approveAll, deny] : [approve, deny];
-    card.append(title, summary, details, ...choices, outcome);
+    card.append(title, summary, details, ...choices);
     $("conversation").append(card);
     card.scrollIntoView({ block: "nearest" });
   });

@@ -23,7 +23,8 @@ HOSTS = {
 }
 PLUGIN_DIR = AGENT_DIR.parent / "plugin"
 START_FILE = "Starta JAIne.command"
-PLUGIN_CLASSES = ("AgentClient", "JaineChatPanel", "JaineConfig", "JaineSidebar")
+PLUGIN_CLASSES = ("AgentClient", "ChangeFollower", "JaineChatPanel", "JaineConfig", "JaineIcon",
+                  "JaineSidebar")
 STOCK_CONFIG = b"jaine.agent.baseUrl=http://127.0.0.1:8787\njaine.agent.token=dev-change-me\n"
 MAX_JAR_SIZE = 16 * 1024 * 1024
 SHADED_ROOT = "se/jaine/internal/jackson/"

@@ -3460,7 +3460,7 @@ test("the advanced view can approve the changes of a whole session", async () =>
   const [summary, , approve, all, deny] = chat.card.children;
   assert.deepEqual([approve.textContent, all.textContent, deny.textContent],
     ["Godkänn", "Godkänn alla ändringar i sessionen", "Neka"]);
-  assert.match(summary.textContent, /ta bort eller ersätta något.*alltid/);
+  assert.match(summary.textContent, /inte om (några )?fler/);
   all.emit("click");
   await chat.pending;
   assert.deepEqual(JSON.parse(chat.calls[1].options.body),

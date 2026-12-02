@@ -1085,14 +1085,20 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert(header::AUTHORIZATION, "Bearer test-token".parse().unwrap());
         let save = |state: Arc<SimpleState>, headers: HeaderMap, body: Value| async move {
-            save_last_choice(State(state), headers, Json(serde_json::from_value(body).unwrap()))
-                .await
-                .status()
+            save_last_choice(
+                State(state),
+                headers,
+                Json(serde_json::from_value(body).unwrap()),
+            )
+            .await
+            .status()
         };
         let read = |state: Arc<SimpleState>, headers: HeaderMap| async move {
             let response = last_choice(State(state), headers).await;
             assert_eq!(response.status(), StatusCode::OK);
-            let body = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
+            let body = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
             serde_json::from_slice::<Value>(&body).unwrap()
         };
         assert_eq!(
@@ -1106,7 +1112,12 @@ mod tests {
             StatusCode::OK
         );
         assert_eq!(
-            save(start(), headers.clone(), json!({"repositoryId": repository})).await,
+            save(
+                start(),
+                headers.clone(),
+                json!({"repositoryId": repository})
+            )
+            .await,
             StatusCode::OK
         );
         assert_eq!(

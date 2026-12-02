@@ -167,6 +167,16 @@ cancelled. See [cancelling](chat.md#cancelling-a-turn).
 **`POST /v1/session/approval/revoke`** with `{"sessionId"}`: read and revoke
 session-wide approval.
 
+**`GET /v1/changes?since=N&wait=S`**: the changes made in 2c8 through the agent
+by any chat, after change number `N`. If there is none, the call waits up to `S`
+seconds (at most 30) for one. Returns `{"latest": N, "changes": [{"seq",
+"repositoryId", "tool", "targets", "atMs"}]}`; `targets` holds the identifiers the
+call named (such as `modelId`), never any content. Without `since` it answers at
+once with no changes and the latest number, which is where a client starts. A
+call that failed in a way that may have changed something is included. The
+changes are kept in memory (the latest 200) and the numbering starts again when
+the agent restarts, which a client sees as a `latest` lower than its `since`.
+
 ## History
 
 All history endpoints are read-only: they do not create, reopen or extend a

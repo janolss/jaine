@@ -108,6 +108,53 @@ impl Supervisor {
     }
 }
 
+/// Ends an agent that a killed or crashed tray left running, so that the new one
+/// can start (a second web agent is refused while `agent.json` points to a live
+/// one). Only an agent started from `agent` is ended; another JAIne, such as one
+/// started in a terminal from elsewhere, is left alone and its start refused as
+/// before. True if one was ended.
+pub fn stop_orphan(data_dir: &Path, agent: &Path, wait: Duration) -> bool {
+    let Some(pid) = std::fs::read(data_dir.join("agent.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .and_then(|value| value["pid"].as_i64())
+        .and_then(|pid| i32::try_from(pid).ok())
+        .filter(|pid| *pid > 1)
+    else {
+        return false;
+    };
+    // SAFETY: signal 0 only checks that the process exists.
+    let alive = |pid: i32| unsafe { libc::kill(pid, 0) } == 0;
+    if !alive(pid) || !runs(pid, agent) {
+        return false;
+    }
+    // SAFETY: SIGTERM to the process that agent.json names, which is checked above.
+    unsafe { libc::kill(pid, libc::SIGTERM) };
+    let deadline = Instant::now() + wait;
+    while alive(pid) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    if alive(pid) {
+        // SAFETY: as above.
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+    }
+    true
+}
+
+/// Whether the process was started from this program file. A script shows up
+/// through its interpreter, so the whole command line is looked at.
+fn runs(pid: i32, agent: &Path) -> bool {
+    let Ok(output) = Command::new("/bin/ps")
+        .args(["-o", "command=", "-p", &pid.to_string()])
+        .output()
+    else {
+        return false;
+    };
+    let command = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let path = agent.to_string_lossy();
+    command.starts_with(path.as_ref()) || command.contains(&format!(" {path}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -178,6 +225,53 @@ while true; do sleep 0.05; done"#,
         supervisor.stop(Duration::from_millis(300));
         assert!(started.elapsed() < Duration::from_secs(5));
         assert!(supervisor.exit_reason().is_some());
+    }
+
+    fn write_agent_file(data: &Path, pid: u32) {
+        std::fs::write(
+            data.join("agent.json"),
+            format!(r#"{{"baseUrl":"http://127.0.0.1:1","token":"t","pid":{pid}}}"#),
+        )
+        .unwrap();
+    }
+
+    /// Reaps the child when it ends, as its real parent (the old tray) is gone.
+    fn reaped(mut child: std::process::Child) -> std::thread::JoinHandle<()> {
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        })
+    }
+
+    #[test]
+    fn an_agent_left_by_an_earlier_tray_is_ended_but_another_one_is_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        let root = dir.path().join("with space/root");
+        fake_agent(&root, "trap 'exit 0' TERM\nwhile true; do sleep 0.05; done");
+        let agent = root.join("bin/jaine-agent");
+        // No file, or a stale one, means nothing to end.
+        assert!(!stop_orphan(&data, &agent, Duration::from_secs(1)));
+        write_agent_file(&data, 999_999);
+        assert!(!stop_orphan(&data, &agent, Duration::from_secs(1)));
+
+        let ours = Command::new(&agent).spawn().unwrap();
+        let pid = ours.id();
+        let reaper = reaped(ours);
+        write_agent_file(&data, pid);
+        assert!(stop_orphan(&data, &agent, Duration::from_secs(5)));
+        reaper.join().unwrap();
+        assert_eq!(unsafe { libc::kill(pid as i32, 0) }, -1);
+
+        // A process that is not this agent is left alone.
+        let other = Command::new("sleep").arg("30").spawn().unwrap();
+        let other_pid = other.id();
+        write_agent_file(&data, other_pid);
+        assert!(!stop_orphan(&data, &agent, Duration::from_secs(1)));
+        assert_eq!(unsafe { libc::kill(other_pid as i32, 0) }, 0);
+        let mut other = other;
+        other.kill().unwrap();
+        other.wait().unwrap();
     }
 
     #[test]
