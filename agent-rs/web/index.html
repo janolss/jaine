@@ -55,6 +55,8 @@
           <button id="ims-create-run" type="button" disabled>Starta G0-körning</button>
           <button id="ims-abandon-run" type="button" disabled>Överge osäkert körningsförsök</button>
           <p id="ims-workflow-status" role="status"></p>
+          <button id="ims-bind-chat" type="button" disabled>Koppla aktuell chatt till IMS-projektet</button>
+          <p id="ims-bind-chat-status" role="status"></p>
           <div id="ims-g0-stage" hidden>
             <h4>G0 — Förberedelser</h4>
             <p>Konsultens bekräftelser: planens parametrar är fastställda, extrakt finns, metodiken är läst och tillgängliga repositoryn är kontrollerade.</p>
@@ -79,8 +81,6 @@
           <div id="ims-g2-stage" hidden>
             <h4>G2 — Målrepository</h4>
             <p>Välj eller skapa målrepo och nödvändiga dokument-/beskrivningstyper före G2. Kontrollera språk, dokumentrot och skrivscope i modelM8. Projektkopplad chatt tillåter endast låsning av målrepo, den angivna dokumentroten och en länk till den unika smoke-fixturen; varje skrivning kräver godkännande. Skapa och ta bort den tillfälliga symbolen manuellt i Modeling Tool. Efter rot/länkning måste dokumentrötter matchas manuellt i 2c8 UI. Kryssrutorna är konsultens explicita intyg, inte automatiskt insamlade verktygsresultat.</p>
-            <button id="ims-bind-chat" type="button" disabled>Koppla aktuell chatt till IMS-projektet</button>
-            <p id="ims-bind-chat-status" role="status"></p>
             <label for="ims-g2-target-repository">Målrepository-UUID (skapa eller välj före G2)</label>
             <input id="ims-g2-target-repository" type="text" autocomplete="off" spellcheck="false">
             <label><input id="ims-g2-repository-confirmed" type="checkbox"> Målrepository-ID verifierat i modelM8</label>
@@ -104,6 +104,39 @@
               <button id="ims-save-g2" type="button" disabled>Spara G2-evidensutkast</button>
               <button id="ims-approve-g2" type="button" disabled>Bekräfta G2 och lås upp pilot</button>
             </div>
+          </div>
+          <div id="ims-pilot-stage" hidden>
+            <h4>Pilot G3 — modellera, verifiera och få verksamhetsbeslut</h4>
+            <p>Följ planens ordning: detaljmodeller först (propose/apply/review/fix, därefter breakdown, översättning och dokumentlänkar), sedan områdeskarta från scopes och handoff-kontroll. Verktygsfel eller avbrott stoppar inte sparade checkpoints; läs tillbaka resultat innan du fortsätter. Projektartefakten bekräftar inte automatiskt verktygsresultat.</p>
+            <label for="ims-pilot-area">Pilotområde och avgränsning</label>
+            <input id="ims-pilot-area" type="text" maxlength="160" autocomplete="off">
+            <label for="ims-pilot-details">Detaljmodellernas UUID:n, separerade med kommatecken</label>
+            <input id="ims-pilot-details" type="text" autocomplete="off" spellcheck="false">
+            <label for="ims-pilot-overview">Områdeskarta/L1 UUID (lämna tomt om endast en detaljmodell)</label>
+            <input id="ims-pilot-overview" type="text" autocomplete="off" spellcheck="false">
+            <button id="ims-pilot-prompt" type="button" disabled>Förbered pilotinstruktion i chatten</button>
+            <fieldset>
+              <legend>Konsultens intyg om verktygsresultat</legend>
+              <label><input id="ims-pilot-models-reviewed" type="checkbox"> Alla detaljmodeller och eventuell områdeskarta granskade</label>
+              <label><input id="ims-pilot-findings-resolved" type="checkbox"> Review-fynd åtgärdade eller uttryckligen dokumenterade</label>
+              <label><input id="ims-pilot-breakdowns-linked" type="checkbox"> Breakdown-länkar kontrollerade</label>
+              <label><input id="ims-pilot-translations" type="checkbox"> Titlar och översättningar verifierade</label>
+              <label><input id="ims-pilot-documents" type="checkbox"> Dokumentlänkar verifierade för alla språk</label>
+              <label><input id="ims-pilot-handoffs" type="checkbox"> Pilotens handoffs verifierade</label>
+            </fieldset>
+            <fieldset>
+              <legend>Verksamhetsspecialistens granskning i Modeling Tool</legend>
+              <label><input id="ims-pilot-client-reviewed" type="checkbox"> Dokumentpanel, språk, breakdown-navigering och källtrohet granskade</label>
+              <label><input id="ims-pilot-source-fidelity" type="checkbox"> Steg, RACI, vägval, dokumentnivå och handoffs jämförda med källorna</label>
+              <label for="ims-pilot-review-notes">Beslut eller åtgärdslista</label>
+              <textarea id="ims-pilot-review-notes" maxlength="16384"></textarea>
+            </fieldset>
+            <p id="ims-pilot-status" role="status"></p>
+            <button id="ims-save-pilot" type="button" disabled>Spara pilotens arbetsläge</button>
+            <button id="ims-submit-pilot" type="button" disabled>Skicka piloten till verksamhetsgranskning</button>
+            <button id="ims-resume-pilot" type="button" disabled>Återuppta pilotkorrigering</button>
+            <button id="ims-reject-pilot" type="button" disabled>Begär korrigering (Nej)</button>
+            <button id="ims-approve-pilot" type="button" disabled>Godkänn pilot och lås upp expansion (Ja)</button>
           </div>
         </section>
       </section>

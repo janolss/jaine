@@ -50,7 +50,12 @@ function setup(fetch, fragment = "") {
         "ims-g2-root-key", "ims-g2-root-value", "ims-g2-smoke-symbol", "ims-g2-scope-locked",
         "ims-g2-prompt", "ims-start-g2", "ims-g2-active-controls", "ims-g2-smoke-path",
         "ims-g2-smoke-linked", "ims-g2-all-languages", "ims-g2-fixture-removed",
-        "ims-save-g2", "ims-approve-g2"])
+        "ims-save-g2", "ims-approve-g2", "ims-pilot-stage", "ims-pilot-area", "ims-pilot-details",
+        "ims-pilot-overview", "ims-pilot-models-reviewed", "ims-pilot-findings-resolved",
+        "ims-pilot-breakdowns-linked", "ims-pilot-translations", "ims-pilot-documents",
+        "ims-pilot-handoffs", "ims-pilot-client-reviewed", "ims-pilot-source-fidelity",
+        "ims-pilot-review-notes", "ims-pilot-status", "ims-pilot-prompt", "ims-save-pilot",
+        "ims-submit-pilot", "ims-resume-pilot", "ims-reject-pilot", "ims-approve-pilot"])
       .concat(["load-artifacts", "artifacts", "more-artifacts", "view-artifact", "artifact-status", "artifact-content"])
       .concat(["artifact-edit-name", "artifact-edit-selected", "artifact-edit-open", "artifact-edit-new",
         "artifact-draft", "artifact-save", "artifact-reconcile", "artifact-comparison", "artifact-accept-head",
@@ -1778,7 +1783,7 @@ test("IMS workspace rejects an unfilled plan before creating a run", async () =>
   assert.equal(calls.some(call => call.url === `/v1/projects/${projectId}/ims/runs` && call.options.method === "POST"), false);
 });
 
-test("G0 and G1 evidence is saved and only accepted G1 can enter handoff", async () => {
+test("G0-G3 evidence persists, rejection resumes correction, and approval unlocks expansion", async () => {
   const projectId = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
   const planSourceId = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
   const runId = "cccccccc-cccc-cccc-cccc-cccccccccccc";
@@ -1837,7 +1842,8 @@ test("G0 and G1 evidence is saved and only accepted G1 can enter handoff", async
         ...runRecord,
         revision: runRecord.revision + 1,
         phase: body.phase, status: body.status, targetRepositoryId: body.targetRepositoryId,
-        gateEvidence: body.gateEvidence, decisions: body.decisions, g2Setup: body.g2Setup,
+        gateEvidence: body.gateEvidence, decisions: body.decisions,
+        g2Setup: body.g2Setup, pilotEvidence: body.pilotEvidence,
       };
       return jsonResponse(runRecord);
     }
@@ -1923,6 +1929,55 @@ test("G0 and G1 evidence is saved and only accepted G1 can enter handoff", async
   assert.equal(runRecord.g2Setup.allLanguagesVerified, true);
   const g2Artifact = [...artifactRevisions.values()].find(item => item.name === "G2-REPOSITORY.json");
   assert.equal(JSON.parse(g2Artifact.text).setup.writeScopeRepositoryId, targetRepositoryId);
+  assert.equal(elements["ims-pilot-stage"].hidden, false);
+  const detailModelId = "11111111-1111-4111-8111-111111111111";
+  elements["ims-pilot-area"].value = "Core operations";
+  elements["ims-pilot-area"].emit("input");
+  await elements["ims-save-pilot"].emit("click");
+  assert.deepEqual(runRecord.pilotEvidence.detailModelIds, []);
+  assert.equal(runRecord.status, "in_progress");
+  elements["ims-pilot-details"].value = detailModelId;
+  elements["ims-pilot-details"].emit("input");
+  for (const id of [
+    "ims-pilot-models-reviewed", "ims-pilot-findings-resolved",
+    "ims-pilot-breakdowns-linked", "ims-pilot-translations",
+    "ims-pilot-documents", "ims-pilot-handoffs",
+  ]) {
+    elements[id].checked = true;
+    elements[id].emit("change");
+  }
+  assert.equal(elements["ims-submit-pilot"].disabled, false);
+  await elements["ims-submit-pilot"].emit("click");
+  assert.equal(runRecord.phase, "pilot");
+  assert.equal(runRecord.status, "waiting_for_user");
+  assert.equal(runRecord.gateEvidence.at(-1).gate, "g3");
+  assert.equal(elements["ims-reject-pilot"].disabled, true);
+
+  elements["ims-pilot-client-reviewed"].checked = true;
+  elements["ims-pilot-client-reviewed"].emit("change");
+  elements["ims-pilot-review-notes"].value = "Correct the support handoff.";
+  elements["ims-pilot-review-notes"].emit("input");
+  assert.equal(elements["ims-reject-pilot"].disabled, false);
+  await elements["ims-reject-pilot"].emit("click");
+  assert.equal(runRecord.phase, "pilot");
+  assert.equal(runRecord.status, "needs_correction");
+  assert.equal(runRecord.decisions.at(-1).outcome, "rejected");
+  assert.equal(elements["ims-resume-pilot"].disabled, false);
+  await elements["ims-resume-pilot"].emit("click");
+  assert.equal(runRecord.status, "in_progress");
+
+  elements["ims-pilot-review-notes"].value = "Support handoff corrected.";
+  elements["ims-pilot-review-notes"].emit("input");
+  elements["ims-pilot-source-fidelity"].checked = true;
+  elements["ims-pilot-source-fidelity"].emit("change");
+  await elements["ims-submit-pilot"].emit("click");
+  assert.equal(runRecord.status, "waiting_for_user");
+  assert.equal(elements["ims-approve-pilot"].disabled, false);
+  await elements["ims-approve-pilot"].emit("click");
+  assert.equal(runRecord.phase, "expansion");
+  assert.equal(runRecord.status, "in_progress");
+  assert.equal(runRecord.decisions.at(-1).gate, "g3");
+  assert.equal(runRecord.decisions.at(-1).outcome, "accepted");
 });
 
 test("missing capability and invalid names never send a project", async () => {

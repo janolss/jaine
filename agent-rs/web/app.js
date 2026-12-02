@@ -108,6 +108,26 @@
   const imsG2FixtureRemoved = document.getElementById("ims-g2-fixture-removed");
   const imsSaveG2 = document.getElementById("ims-save-g2");
   const imsApproveG2 = document.getElementById("ims-approve-g2");
+  const imsPilotStage = document.getElementById("ims-pilot-stage");
+  const imsPilotArea = document.getElementById("ims-pilot-area");
+  const imsPilotDetails = document.getElementById("ims-pilot-details");
+  const imsPilotOverview = document.getElementById("ims-pilot-overview");
+  const imsPilotModelsReviewed = document.getElementById("ims-pilot-models-reviewed");
+  const imsPilotFindingsResolved = document.getElementById("ims-pilot-findings-resolved");
+  const imsPilotBreakdownsLinked = document.getElementById("ims-pilot-breakdowns-linked");
+  const imsPilotTranslations = document.getElementById("ims-pilot-translations");
+  const imsPilotDocuments = document.getElementById("ims-pilot-documents");
+  const imsPilotHandoffs = document.getElementById("ims-pilot-handoffs");
+  const imsPilotClientReviewed = document.getElementById("ims-pilot-client-reviewed");
+  const imsPilotSourceFidelity = document.getElementById("ims-pilot-source-fidelity");
+  const imsPilotReviewNotes = document.getElementById("ims-pilot-review-notes");
+  const imsPilotStatus = document.getElementById("ims-pilot-status");
+  const imsPilotPrompt = document.getElementById("ims-pilot-prompt");
+  const imsSavePilot = document.getElementById("ims-save-pilot");
+  const imsSubmitPilot = document.getElementById("ims-submit-pilot");
+  const imsResumePilot = document.getElementById("ims-resume-pilot");
+  const imsRejectPilot = document.getElementById("ims-reject-pilot");
+  const imsApprovePilot = document.getElementById("ims-approve-pilot");
   const loadArtifacts = document.getElementById("load-artifacts");
   const artifacts = document.getElementById("artifacts");
   const moreArtifacts = document.getElementById("more-artifacts");
@@ -297,6 +317,29 @@
     imsSaveG2.disabled = Boolean(pending) || !g2Active || !g2SetupValid;
     imsApproveG2.disabled = Boolean(pending) || !g2Active || !g2SetupValid ||
       !g2SetupComplete(g2Setup, g2Target);
+    const pilotActive = Boolean(imsActiveRun && imsActiveRun.phase === "pilot" && !imsCheckpointPending);
+    const pilotEvidence = pilotActive ? pilotEvidenceFromForm() : null;
+    const pilotValid = Boolean(pilotActive && validPilotEvidence(pilotEvidence));
+    const pilotReady = pilotValid && pilotReadyForReview(pilotEvidence);
+    const pilotDone = pilotValid && pilotComplete(pilotEvidence);
+    for (const input of [
+      imsPilotArea, imsPilotDetails, imsPilotOverview, imsPilotModelsReviewed,
+      imsPilotFindingsResolved, imsPilotBreakdownsLinked, imsPilotTranslations,
+      imsPilotDocuments, imsPilotHandoffs, imsPilotClientReviewed,
+      imsPilotSourceFidelity, imsPilotReviewNotes,
+    ]) input.disabled = Boolean(pending) || !pilotActive;
+    imsPilotPrompt.disabled = Boolean(pending) || !pilotActive ||
+      imsActiveRun.status !== "in_progress" || !imsPilotArea.value.trim() ||
+      !sessionReady || legacyTextOnly() || !uuid.test(g2Target) ||
+      repository.value.trim().toLowerCase() !== g2Target || projectBinding !== imsActiveRun.projectId;
+    imsSavePilot.disabled = Boolean(pending) || !pilotValid || imsActiveRun.status !== "in_progress";
+    imsSubmitPilot.disabled = Boolean(pending) || !pilotReady || imsActiveRun.status !== "in_progress";
+    imsResumePilot.disabled = Boolean(pending) || !pilotValid || imsActiveRun.status !== "needs_correction";
+    imsRejectPilot.disabled = Boolean(pending) || !pilotValid ||
+      imsActiveRun.status !== "waiting_for_user" || !pilotEvidence.clientReviewed ||
+      !pilotEvidence.reviewNotes.trim();
+    imsApprovePilot.disabled = Boolean(pending) || !pilotDone ||
+      imsActiveRun.status !== "waiting_for_user";
     loadArtifacts.disabled = Boolean(pending) || legacyTextOnly() || !sessionReady || typeof projectBinding !== "string";
     artifacts.disabled = Boolean(pending) || legacyTextOnly() || availableArtifacts.size === 0;
     moreArtifacts.disabled = Boolean(pending) || legacyTextOnly() || artifactCursor === null || availableArtifacts.size >= 5000;
@@ -1396,6 +1439,8 @@
         !Array.isArray(run.decisions) || run.decisions.length > 64 ||
         !Array.isArray(run.generatedModels) || run.generatedModels.length > 128) return false;
     if (run.g2Setup !== undefined && run.g2Setup !== null && !validG2Setup(run.g2Setup)) return false;
+    if (run.pilotEvidence !== undefined && run.pilotEvidence !== null &&
+        !validPilotEvidence(run.pilotEvidence)) return false;
     const sourceIds = new Set([run.plan.sourceId]);
     for (const source of run.sourceBaseline) {
       if (!source || typeof source.sourceId !== "string" || !uuid.test(source.sourceId) ||
@@ -1469,6 +1514,61 @@
       Boolean(setup.smokeSymbolId) && setup.smokeLinkVerified && setup.allLanguagesVerified &&
       setup.fixtureRemoved && setup.writeScopeLocked &&
       setup.writeScopeRepositoryId === repositoryId;
+  }
+
+  function validPilotEvidence(evidence) {
+    const fields = [
+      "pilotArea", "detailModelIds", "overviewModelId", "modelsReviewed", "findingsResolved",
+      "breakdownsLinked", "translationsVerified", "documentsVerified", "handoffsVerified",
+      "clientReviewed", "sourceFidelityReviewed", "reviewNotes",
+    ];
+    return Boolean(evidence) && Object.keys(evidence).length === fields.length &&
+      fields.every(field => Object.hasOwn(evidence, field)) &&
+      typeof evidence.pilotArea === "string" && evidence.pilotArea.trim().length > 0 &&
+      evidence.pilotArea.length <= 160 && !/[\u0000-\u001f\u007f]/.test(evidence.pilotArea) &&
+      Array.isArray(evidence.detailModelIds) && evidence.detailModelIds.length <= 32 &&
+      evidence.detailModelIds.every(id =>
+        typeof id === "string" && uuid.test(id) && id === id.toLowerCase()) &&
+      new Set(evidence.detailModelIds).size === evidence.detailModelIds.length &&
+      (evidence.overviewModelId === null ||
+        (typeof evidence.overviewModelId === "string" && uuid.test(evidence.overviewModelId) &&
+          evidence.overviewModelId === evidence.overviewModelId.toLowerCase() &&
+          !evidence.detailModelIds.includes(evidence.overviewModelId))) &&
+      [
+        "modelsReviewed", "findingsResolved", "breakdownsLinked", "translationsVerified",
+        "documentsVerified", "handoffsVerified", "clientReviewed", "sourceFidelityReviewed",
+      ].every(field => typeof evidence[field] === "boolean") &&
+      typeof evidence.reviewNotes === "string" && evidence.reviewNotes.length <= 16384;
+  }
+
+  function pilotEvidenceFromForm() {
+    return {
+      pilotArea: imsPilotArea.value.trim(),
+      detailModelIds: imsPilotDetails.value.split(/[,\s]+/).map(id => id.trim().toLowerCase()).filter(Boolean),
+      overviewModelId: imsPilotOverview.value.trim().toLowerCase() || null,
+      modelsReviewed: imsPilotModelsReviewed.checked,
+      findingsResolved: imsPilotFindingsResolved.checked,
+      breakdownsLinked: imsPilotBreakdownsLinked.checked,
+      translationsVerified: imsPilotTranslations.checked,
+      documentsVerified: imsPilotDocuments.checked,
+      handoffsVerified: imsPilotHandoffs.checked,
+      clientReviewed: imsPilotClientReviewed.checked,
+      sourceFidelityReviewed: imsPilotSourceFidelity.checked,
+      reviewNotes: imsPilotReviewNotes.value.trim(),
+    };
+  }
+
+  function pilotReadyForReview(evidence) {
+    return validPilotEvidence(evidence) && evidence.detailModelIds.length > 0 &&
+      ((evidence.detailModelIds.length === 1 && evidence.overviewModelId === null) ||
+        (evidence.detailModelIds.length > 1 && evidence.overviewModelId !== null)) &&
+      evidence.modelsReviewed && evidence.findingsResolved &&
+      evidence.breakdownsLinked && evidence.translationsVerified && evidence.documentsVerified &&
+      evidence.handoffsVerified;
+  }
+
+  function pilotComplete(evidence) {
+    return pilotReadyForReview(evidence) && evidence.clientReviewed && evidence.sourceFidelityReviewed;
   }
 
   function sameImsUploadContext(attempt) {
@@ -1627,6 +1727,7 @@
       gateEvidence: fields.gateEvidence || run.gateEvidence,
       decisions: fields.decisions || run.decisions,
       g2Setup: fields.g2Setup === undefined ? (run.g2Setup || null) : fields.g2Setup,
+      pilotEvidence: fields.pilotEvidence === undefined ? (run.pilotEvidence || null) : fields.pilotEvidence,
     };
     const request = () => api(
       `/v1/projects/${encodeURIComponent(projectId)}/ims/runs/${encodeURIComponent(run.id)}`,
@@ -1641,7 +1742,8 @@
       if (!validImsRunRecord(updated, projectId) || updated.revision <= run.revision ||
           updated.phase !== body.phase || updated.status !== body.status ||
           updated.targetRepositoryId !== body.targetRepositoryId ||
-          JSON.stringify(updated.g2Setup || null) !== JSON.stringify(body.g2Setup)) {
+          JSON.stringify(updated.g2Setup || null) !== JSON.stringify(body.g2Setup) ||
+          JSON.stringify(updated.pilotEvidence || null) !== JSON.stringify(body.pilotEvidence)) {
         throw new Error("invalid checkpoint response");
       }
       return updated;
@@ -1655,9 +1757,10 @@
       const decisionsApplied = body.decisions.every(item => current.decisions.some(existing =>
         existing.id === item.id && existing.outcome === item.outcome));
       const g2Applied = JSON.stringify(current.g2Setup || null) === JSON.stringify(body.g2Setup);
+      const pilotApplied = JSON.stringify(current.pilotEvidence || null) === JSON.stringify(body.pilotEvidence);
       if (current.phase !== body.phase || current.status !== body.status ||
           current.targetRepositoryId !== body.targetRepositoryId || !evidenceApplied ||
-          !decisionsApplied || !g2Applied) {
+          !decisionsApplied || !g2Applied || !pilotApplied) {
         throw new Error(error.message === "checkpoint conflict"
           ? "checkpoint conflict" : "checkpoint outcome unknown");
       }
@@ -1698,16 +1801,43 @@
     imsG2SmokeLinked.checked = setup.smokeLinkVerified;
     imsG2AllLanguages.checked = setup.allLanguagesVerified;
     imsG2FixtureRemoved.checked = setup.fixtureRemoved;
+    const pilot = run.pilotEvidence || {
+      pilotArea: "",
+      detailModelIds: [],
+      overviewModelId: null,
+      modelsReviewed: false,
+      findingsResolved: false,
+      breakdownsLinked: false,
+      translationsVerified: false,
+      documentsVerified: false,
+      handoffsVerified: false,
+      clientReviewed: false,
+      sourceFidelityReviewed: false,
+      reviewNotes: "",
+    };
+    imsPilotArea.value = pilot.pilotArea;
+    imsPilotDetails.value = pilot.detailModelIds.join(", ");
+    imsPilotOverview.value = pilot.overviewModelId || "";
+    imsPilotModelsReviewed.checked = pilot.modelsReviewed;
+    imsPilotFindingsResolved.checked = pilot.findingsResolved;
+    imsPilotBreakdownsLinked.checked = pilot.breakdownsLinked;
+    imsPilotTranslations.checked = pilot.translationsVerified;
+    imsPilotDocuments.checked = pilot.documentsVerified;
+    imsPilotHandoffs.checked = pilot.handoffsVerified;
+    imsPilotClientReviewed.checked = pilot.clientReviewed;
+    imsPilotSourceFidelity.checked = pilot.sourceFidelityReviewed;
+    imsPilotReviewNotes.value = pilot.reviewNotes;
     imsG2SmokePath.textContent = `jaine-g2-smoke-${run.id}.md`;
     imsG0Stage.hidden = run.phase !== "g0";
     imsG1Stage.hidden = run.phase !== "g1";
     imsG2Stage.hidden = run.phase !== "handoff" && run.phase !== "g2";
     imsG2ActiveControls.hidden = run.phase !== "g2";
+    imsPilotStage.hidden = run.phase !== "pilot";
     imsBindChatStatus.textContent = projectBinding === run.projectId
       ? "Den aktuella chatten är kopplad till det här IMS-projektet."
       : projectBinding
         ? "Den aktuella chatten är kopplad till ett annat projekt; välj en separat, obunden chatt."
-        : "Koppla en befintlig chatt till projektet för att aktivera den begränsade G2-verktygspolicyn.";
+        : "Koppla en befintlig chatt till projektet för att aktivera IMS-verktygspolicyn.";
     if (run.phase === "g0") {
       imsWorkflowStatus.textContent = "G0 pågår. Spara STATE.md-utkastet eller bekräfta alla krav för att fortsätta till G1.";
       const evidence = workflowEvidence(run, "g0", "STATE.md");
@@ -1760,7 +1890,18 @@ For each shared document base, record a key, absolute proposed value, title and 
         ? "G1 är godkänd. Kontrollera repository, språk, dokumentrot och skrivscope i läsande chattsteg; starta G2 först när målet är bekräftat."
         : run.phase === "g2"
           ? "G2 pågår. Endast låsning, den angivna dokumentroten och den unika smoke-länken är tillåtna genom projektkopplad chatt."
-        : "Den här körningen fortsätter i ett senare IMS-steg.";
+          : run.phase === "pilot"
+            ? run.status === "waiting_for_user"
+              ? "Piloten är inskickad. Vänta på verksamhetsspecialistens granskning i Modeling Tool."
+              : run.status === "needs_correction"
+                ? "Piloten har avvisats. Granska åtgärdslistan och återuppta korrigering innan ny granskning."
+                : "Pilot G3 pågår. Spara checkpoints ofta; avbrott kan återupptas från senast sparade evidens."
+            : "Den här körningen fortsätter i ett senare IMS-steg.";
+      imsPilotStatus.textContent = run.phase === "pilot"
+        ? `Pilotläge: ${run.status.replaceAll("_", " ")}. Senaste G3-beslut: ${
+          run.decisions.filter(decision => decision.gate === "g3").at(-1)?.outcome || "inget"
+        }.`
+        : "";
     }
     controls();
   }
@@ -1983,7 +2124,7 @@ ${imsG0Notes.value.trim()}
       if (generationAtStart !== generation || imsActiveRun !== run) return;
       showProjectBinding(binding);
       imsBindChatStatus.textContent = binding === run.projectId
-        ? "Chatten är verifierat kopplad till IMS-projektet. G2-verktygspolicyn gäller nu."
+        ? "Chatten är verifierat kopplad till IMS-projektet. IMS-verktygspolicyn gäller nu."
         : accepted === false
           ? "Kopplingen avvisades. Chatten är oförändrad."
           : "Kopplingens utfall är osäkert; kontrollera aktuell sessionskoppling innan du försöker igen.";
@@ -2102,6 +2243,137 @@ ${imsG0Notes.value.trim()}
             : error.message === "checkpoint conflict"
               ? "Körningen ändrades i en annan vy. Öppna projektet igen innan du fortsätter."
               : "G2 kunde inte bekräftas säkert. Kontrollera artefakt, repository och scope innan ett nytt försök.";
+      }
+    } finally {
+      if (pending === controller) pending = null;
+      imsCheckpointPending = false;
+      if (generationAtStart === generation) controls();
+    }
+  }
+
+  function preparePilotPrompt() {
+    const run = imsActiveRun;
+    const target = imsG2TargetRepository.value.trim().toLowerCase();
+    const area = imsPilotArea.value.trim();
+    const detailModelIds = imsPilotDetails.value.split(/[,\s]+/).map(id => id.trim().toLowerCase()).filter(Boolean);
+    const overviewModelId = imsPilotOverview.value.trim().toLowerCase();
+    if (pending || !run || run.phase !== "pilot" || !area ||
+        !sessionReady || !session || legacyTextOnly() || repository.value.trim().toLowerCase() !== target ||
+        projectBinding !== run.projectId || !uuid.test(target)) return;
+    const correction = run.decisions.filter(decision => decision.gate === "g3").at(-1)?.outcome === "rejected"
+      ? `Address the business specialist's correction list: ${imsPilotReviewNotes.value.trim()}.`
+      : "";
+    message.value = `Continue pilot G3 for area "${area}" in repository ${target}. Existing detail model IDs: ${
+      detailModelIds.join(", ") || "not yet recorded"
+    }. Area overview model ID: ${overviewModelId || "not yet recorded"}. Configured languages: ${
+      run.g2Setup?.languageIds.join(", ") || "not available"
+    }. Use only source material, G1 design and handoff contracts explicitly provided in this chat; if missing, stop and ask instead of inventing content. ${
+      correction
+    } Model details first: use find_models to avoid duplicates; propose from source-backed text, apply only after explicit approval, run review_process_model and fix/re-review findings. Link each breakdown immediately. Set real translated titles with update_titles (never just flip flags), add only source-backed document links with titles for every language, run verify_document_links without languageId and list_untranslated_symbols. Fetch get_detail_process_scope for every detail; only after all details pass, build the area overview with create_process_map and verify its scope/review. Run verify_handoffs for the pilot contract. Do not start expansion. On tool errors, stop, report the exact tool/error and perform only safe readbacks before any retry. Summarize model IDs and verification outcomes for the consultant; do not claim a check passed unless its tool result was observed.`;
+    message.dispatchEvent?.(new Event("input", { bubbles: true }));
+    message.focus?.();
+    imsPilotStatus.textContent = "Pilotinstruktionen är ifylld i den verifierat projektkopplade chatten. Läs igenom och skicka manuellt.";
+  }
+
+  function pilotArtifactText(run, evidence) {
+    return JSON.stringify({
+      version: 1,
+      projectId: run.projectId,
+      runId: run.id,
+      targetRepositoryId: run.targetRepositoryId,
+      evidence,
+    }, null, 2);
+  }
+
+  async function savePilot(action) {
+    const run = imsActiveRun;
+    const evidence = pilotEvidenceFromForm();
+    const ready = pilotReadyForReview(evidence);
+    const complete = pilotComplete(evidence);
+    const approve = action === "approve";
+    const reject = action === "reject";
+    const submit = action === "submit";
+    const resume = action === "resume";
+    const allowedStatus = action === "save"
+      ? run?.status === "in_progress"
+      : submit
+        ? run?.status === "in_progress"
+        : resume
+          ? run?.status === "needs_correction"
+          : approve || reject
+            ? run?.status === "waiting_for_user"
+            : false;
+    if (pending || !run || run.phase !== "pilot" || !uuid.test(run.targetRepositoryId || "") ||
+        !validPilotEvidence(evidence) || !allowedStatus ||
+        (submit && !ready) || (approve && !complete) ||
+        (reject && (!evidence.clientReviewed || !evidence.reviewNotes.trim()))) {
+      imsPilotStatus.textContent = reject
+        ? "Begäran om korrigering kräver genomförd klientgranskning och en dokumenterad åtgärdslista."
+        : submit && !ready
+          ? "Skicka till granskning först när modeller, fynd, breakdowns, översättningar, dokumentlänkar och handoffs är kontrollerade."
+          : approve && !complete
+            ? "Godkännande kräver samtliga tekniska kontroller samt klientgranskning och källtrohet."
+            : "Kontrollera pilotområde, modell-UUID:n och körningens aktuella status.";
+      return;
+    }
+    if (!localImsWriteOrigin()) {
+      imsPilotStatus.textContent = "Öppna JAIne via http://127.0.0.1 för att spara pilotens evidens.";
+      return;
+    }
+    const actionText = approve ? "godkänna piloten och låsa upp expansion" :
+      reject ? "begära korrigering och pausa skrivningar" :
+        submit ? "skicka piloten till verksamhetsgranskning och pausa skrivningar" :
+          resume ? "återuppta korrigering och aktivera godkända pilotverktyg" : "spara pilotens arbetsläge";
+    if (!window.confirm(`Vill du ${actionText}? G3-beslutet påverkar projektets modellskrivningar.`)) return;
+    const projectId = run.projectId;
+    const generationAtStart = generation;
+    const selection = imsRunSelection;
+    const controller = new AbortController();
+    pending = controller;
+    imsCheckpointPending = true;
+    controls();
+    imsPilotStatus.textContent = "Sparar pilotens versionsbundna evidens …";
+    try {
+      const current = () => activeImsContext(projectId, run, generationAtStart, selection);
+      const artifact = await saveImsArtifact(
+        projectId,
+        "PILOT-DELIVERY.json",
+        pilotArtifactText(run, evidence),
+        controller.signal,
+        current,
+      );
+      if (!current()) return;
+      const decision = approve || reject
+        ? newImsDecision("g3", "business_specialist", approve ? "accepted" : "rejected")
+        : null;
+      const updated = await saveImsCheckpoint(run, {
+        phase: approve ? "expansion" : "pilot",
+        status: approve ? "in_progress" : reject ? "needs_correction" :
+          submit ? "waiting_for_user" : "in_progress",
+        gateEvidence: appendEvidence(run, "g3", artifact),
+        decisions: decision ? [...run.decisions, decision] : run.decisions,
+        pilotEvidence: evidence,
+      }, controller.signal, current);
+      if (!current()) return;
+      imsPilotStatus.textContent = approve
+        ? "Verksamhetsspecialistens G3-beslut sparat. Expansion är upplåst."
+        : reject
+          ? "G3-avslag och åtgärdslista sparade. Skrivningar är pausade tills korrigering uttryckligen återupptas."
+          : submit
+            ? "Pilotunderlaget sparat och inskickat. Invänta verksamhetsspecialistens beslut i Modeling Tool."
+            : resume
+              ? "Korrigering återupptagen. Fortsätt i chatten och spara nya evidensrevisioner."
+              : "Pilotens arbetsläge sparades. Du kan återuppta det efter avbrott.";
+      renderImsWorkflow(updated);
+    } catch (error) {
+      if (activeImsContext(projectId, run, generationAtStart, selection)) {
+        imsPilotStatus.textContent = error.message === "workflow artifact conflict"
+          ? "PILOT-DELIVERY.json ändrades samtidigt. Läs in projektet igen och stäm av revisionen."
+          : error.message === "workflow artifact quota"
+            ? "Projektets lagringskvot är full; pilotunderlaget sparades inte."
+            : error.message === "checkpoint conflict"
+              ? "Körningen ändrades i en annan vy. Öppna projektet igen innan du fortsätter."
+              : "Pilotens checkpoint kunde inte sparas säkert. Kontrollera artefakt och körning innan nytt försök.";
       }
     } finally {
       if (pending === controller) pending = null;
@@ -2330,6 +2602,7 @@ ${imsG0Notes.value.trim()}
       imsG0Stage.hidden = true;
       imsG1Stage.hidden = true;
       imsG2Stage.hidden = true;
+      imsPilotStage.hidden = true;
       imsProjectSummary.textContent = `Projekt-ID: ${project.id} · Inga arbetskörningar ännu.`;
       imsProjectNext.textContent = "Nästa steg: importera planen och källunderlaget, välj baslinje och starta G0.";
       imsRunStatus.textContent = "Inga arbetskörningar sparade ännu.";
@@ -2506,6 +2779,20 @@ ${imsG0Notes.value.trim()}
   imsStartG2.addEventListener("click", () => saveG2("start"));
   imsSaveG2.addEventListener("click", () => saveG2("draft"));
   imsApproveG2.addEventListener("click", () => saveG2("approve"));
+  for (const input of [
+    imsPilotArea, imsPilotDetails, imsPilotOverview, imsPilotReviewNotes,
+  ]) input.addEventListener("input", controls);
+  for (const input of [
+    imsPilotModelsReviewed, imsPilotFindingsResolved, imsPilotBreakdownsLinked,
+    imsPilotTranslations, imsPilotDocuments, imsPilotHandoffs,
+    imsPilotClientReviewed, imsPilotSourceFidelity,
+  ]) input.addEventListener("change", controls);
+  imsPilotPrompt.addEventListener("click", preparePilotPrompt);
+  imsSavePilot.addEventListener("click", () => savePilot("save"));
+  imsSubmitPilot.addEventListener("click", () => savePilot("submit"));
+  imsResumePilot.addEventListener("click", () => savePilot("resume"));
+  imsRejectPilot.addEventListener("click", () => savePilot("reject"));
+  imsApprovePilot.addEventListener("click", () => savePilot("approve"));
   readModel.addEventListener("click", async () => {
     if (pending || !sessionReady || !session) return;
     const generationAtStart = generation;

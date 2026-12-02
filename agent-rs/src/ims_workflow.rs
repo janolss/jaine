@@ -132,6 +132,69 @@ struct G2EvidenceArtifact {
     setup: G2Setup,
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct PilotEvidence {
+    pilot_area: String,
+    detail_model_ids: Vec<String>,
+    overview_model_id: Option<String>,
+    models_reviewed: bool,
+    findings_resolved: bool,
+    breakdowns_linked: bool,
+    translations_verified: bool,
+    documents_verified: bool,
+    handoffs_verified: bool,
+    client_reviewed: bool,
+    source_fidelity_reviewed: bool,
+    review_notes: String,
+}
+
+#[derive(Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct PilotEvidenceArtifact {
+    version: u8,
+    project_id: String,
+    run_id: String,
+    target_repository_id: String,
+    evidence: PilotEvidence,
+}
+
+impl PilotEvidence {
+    fn valid(&self) -> bool {
+        !self.pilot_area.trim().is_empty()
+            && self.pilot_area.len() <= 160
+            && !self.pilot_area.chars().any(char::is_control)
+            && self.detail_model_ids.len() <= 32
+            && self
+                .detail_model_ids
+                .iter()
+                .all(|id| canonical_uuid(id).is_some())
+            && self.detail_model_ids.iter().collect::<BTreeSet<_>>().len()
+                == self.detail_model_ids.len()
+            && self.overview_model_id.as_deref().is_none_or(|id| {
+                canonical_uuid(id).is_some() && !self.detail_model_ids.contains(&id.to_string())
+            })
+            && self.review_notes.len() <= 16_384
+    }
+
+    fn ready_for_review(&self) -> bool {
+        self.valid()
+            && !self.detail_model_ids.is_empty()
+            && ((self.detail_model_ids.len() == 1 && self.overview_model_id.is_none())
+                || (self.detail_model_ids.len() > 1 && self.overview_model_id.is_some()))
+            && self.models_reviewed
+            && self.findings_resolved
+            && self.breakdowns_linked
+            && self.translations_verified
+            && self.documents_verified
+            && self.handoffs_verified
+    }
+
+    fn complete(&self) -> bool {
+        self.ready_for_review() && self.client_reviewed && self.source_fidelity_reviewed
+    }
+}
+
 impl G2Setup {
     fn valid(&self) -> bool {
         !self.language_ids.is_empty()
@@ -198,6 +261,8 @@ struct RunRecord {
     decisions: Vec<GateDecision>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     g2_setup: Option<G2Setup>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pilot_evidence: Option<PilotEvidence>,
     generated_models: Vec<GeneratedModelRef>,
 }
 
@@ -236,6 +301,7 @@ impl RunRecord {
             gate_evidence: Vec::new(),
             decisions: Vec::new(),
             g2_setup: None,
+            pilot_evidence: None,
             generated_models: Vec::new(),
         })
     }
@@ -304,6 +370,14 @@ impl RunRecord {
                             | WorkflowPhase::Acceptance
                     )
             })
+            && self.gate_evidence.iter().all(|evidence| {
+                evidence.gate != WorkflowGate::G3
+                    || matches!(self.phase, WorkflowPhase::Pilot | WorkflowPhase::Expansion)
+            })
+            && self.decisions.iter().all(|decision| {
+                decision.gate != WorkflowGate::G3
+                    || matches!(self.phase, WorkflowPhase::Pilot | WorkflowPhase::Expansion)
+            })
             && (self.g2_setup.is_none()
                 || matches!(
                     self.phase,
@@ -316,6 +390,12 @@ impl RunRecord {
                         | WorkflowPhase::Acceptance
                 ))
             && self.g2_setup.as_ref().is_none_or(G2Setup::valid)
+            && (self.pilot_evidence.is_none()
+                || matches!(self.phase, WorkflowPhase::Pilot | WorkflowPhase::Expansion))
+            && self
+                .pilot_evidence
+                .as_ref()
+                .is_none_or(PilotEvidence::valid)
             && self.generated_models.len() <= 128
             && self.generated_models.iter().all(|model| {
                 canonical_uuid(&model.repository_id).is_some()
@@ -435,6 +515,8 @@ struct CheckpointUpdate {
     decisions: Vec<GateDecision>,
     #[serde(default)]
     g2_setup: Option<G2Setup>,
+    #[serde(default)]
+    pilot_evidence: Option<PilotEvidence>,
 }
 
 impl CheckpointUpdate {
@@ -450,7 +532,7 @@ impl CheckpointUpdate {
                     && canonical_uuid(&evidence.artifact_revision).is_some()
                     && matches!(
                         evidence.gate,
-                        WorkflowGate::G0 | WorkflowGate::G1 | WorkflowGate::G2
+                        WorkflowGate::G0 | WorkflowGate::G1 | WorkflowGate::G2 | WorkflowGate::G3
                     )
             })
             && self.gate_evidence.iter().collect::<BTreeSet<_>>().len() == self.gate_evidence.len()
@@ -460,7 +542,7 @@ impl CheckpointUpdate {
                     && decision.decided_at_ms > 0
                     && matches!(
                         decision.gate,
-                        WorkflowGate::G0 | WorkflowGate::G1 | WorkflowGate::G2
+                        WorkflowGate::G0 | WorkflowGate::G1 | WorkflowGate::G2 | WorkflowGate::G3
                     )
             })
             && self
@@ -472,19 +554,42 @@ impl CheckpointUpdate {
                 == self.decisions.len()
             && self.gate_evidence.iter().all(|evidence| {
                 evidence.gate != WorkflowGate::G2
-                    || matches!(self.phase, WorkflowPhase::G2 | WorkflowPhase::Pilot)
+                    || matches!(
+                        self.phase,
+                        WorkflowPhase::G2 | WorkflowPhase::Pilot | WorkflowPhase::Expansion
+                    )
+            })
+            && self.gate_evidence.iter().all(|evidence| {
+                evidence.gate != WorkflowGate::G3
+                    || matches!(self.phase, WorkflowPhase::Pilot | WorkflowPhase::Expansion)
             })
             && self.decisions.iter().all(|decision| {
                 decision.gate != WorkflowGate::G2
-                    || matches!(self.phase, WorkflowPhase::G2 | WorkflowPhase::Pilot)
+                    || matches!(
+                        self.phase,
+                        WorkflowPhase::G2 | WorkflowPhase::Pilot | WorkflowPhase::Expansion
+                    )
+            })
+            && self.decisions.iter().all(|decision| {
+                decision.gate != WorkflowGate::G3
+                    || matches!(self.phase, WorkflowPhase::Pilot | WorkflowPhase::Expansion)
             })
             && (self.g2_setup.is_none()
                 || matches!(
                     self.phase,
-                    WorkflowPhase::Handoff | WorkflowPhase::G2 | WorkflowPhase::Pilot
+                    WorkflowPhase::Handoff
+                        | WorkflowPhase::G2
+                        | WorkflowPhase::Pilot
+                        | WorkflowPhase::Expansion
                 ))
+            && (self.pilot_evidence.is_none()
+                || matches!(self.phase, WorkflowPhase::Pilot | WorkflowPhase::Expansion))
             && self.status != WorkflowStatus::Complete
             && self.g2_setup.as_ref().is_none_or(G2Setup::valid)
+            && self
+                .pilot_evidence
+                .as_ref()
+                .is_none_or(PilotEvidence::valid)
             && matches!(
                 self.phase,
                 WorkflowPhase::G0
@@ -492,6 +597,7 @@ impl CheckpointUpdate {
                     | WorkflowPhase::Handoff
                     | WorkflowPhase::G2
                     | WorkflowPhase::Pilot
+                    | WorkflowPhase::Expansion
             )
     }
 }
@@ -518,6 +624,7 @@ impl RunRecord {
                     | (WorkflowPhase::G1, WorkflowPhase::Handoff)
                     | (WorkflowPhase::Handoff, WorkflowPhase::G2)
                     | (WorkflowPhase::G2, WorkflowPhase::Pilot)
+                    | (WorkflowPhase::Pilot, WorkflowPhase::Expansion)
             );
         if !allowed_phase {
             return Err(RunError::Conflict);
@@ -595,6 +702,77 @@ impl RunRecord {
             }
         }
 
+        if self.phase == WorkflowPhase::Pilot && update.phase == WorkflowPhase::Pilot {
+            let added_g3_decision =
+                update
+                    .decisions
+                    .get(self.decisions.len()..)
+                    .and_then(|decisions| {
+                        decisions
+                            .iter()
+                            .rev()
+                            .find(|decision| decision.gate == WorkflowGate::G3)
+                    });
+            if update.status == WorkflowStatus::WaitingForUser
+                && (self.status != WorkflowStatus::InProgress
+                    || !update
+                        .pilot_evidence
+                        .as_ref()
+                        .is_some_and(PilotEvidence::ready_for_review)
+                    || !update.gate_evidence.iter().any(|evidence| {
+                        evidence.gate == WorkflowGate::G3
+                            && evidence.artifact_name == "PILOT-DELIVERY.json"
+                    }))
+            {
+                return Err(RunError::Conflict);
+            }
+            if update.status == WorkflowStatus::NeedsCorrection
+                && !added_g3_decision.is_some_and(|decision| {
+                    decision.gate == WorkflowGate::G3
+                        && decision.outcome == DecisionOutcome::Rejected
+                })
+            {
+                return Err(RunError::Conflict);
+            }
+            if let Some(decision) = added_g3_decision {
+                let Some(evidence) = update.pilot_evidence.as_ref() else {
+                    return Err(RunError::Conflict);
+                };
+                if decision.actor != DecisionActor::BusinessSpecialist
+                    || decision.outcome != DecisionOutcome::Rejected
+                    || self.status != WorkflowStatus::WaitingForUser
+                    || update.status != WorkflowStatus::NeedsCorrection
+                    || !evidence.valid()
+                    || !evidence.client_reviewed
+                    || evidence.review_notes.trim().is_empty()
+                {
+                    return Err(RunError::Conflict);
+                }
+            }
+        }
+
+        if self.phase == WorkflowPhase::Pilot && update.phase == WorkflowPhase::Expansion {
+            let has_evidence = update.gate_evidence.iter().any(|evidence| {
+                evidence.gate == WorkflowGate::G3 && evidence.artifact_name == "PILOT-DELIVERY.json"
+            });
+            let accepted =
+                latest_decision(&update.decisions, WorkflowGate::G3).is_some_and(|decision| {
+                    decision.actor == DecisionActor::BusinessSpecialist
+                        && decision.outcome == DecisionOutcome::Accepted
+                });
+            if !has_evidence
+                || !accepted
+                || self.status != WorkflowStatus::WaitingForUser
+                || update.status != WorkflowStatus::InProgress
+                || !update
+                    .pilot_evidence
+                    .as_ref()
+                    .is_some_and(PilotEvidence::complete)
+            {
+                return Err(RunError::Conflict);
+            }
+        }
+
         let revision = self.revision.checked_add(1).ok_or(RunError::Storage)?;
         let mut updated = self.clone();
         updated.revision = revision;
@@ -604,6 +782,9 @@ impl RunRecord {
         updated.gate_evidence = update.gate_evidence;
         updated.decisions = update.decisions;
         updated.g2_setup = update.g2_setup.or_else(|| self.g2_setup.clone());
+        updated.pilot_evidence = update
+            .pilot_evidence
+            .or_else(|| self.pilot_evidence.clone());
         if !updated.valid(
             Uuid::parse_str(&updated.project_id).map_err(|_| RunError::Corrupt)?,
             Uuid::parse_str(&updated.id).map_err(|_| RunError::Corrupt)?,
@@ -938,6 +1119,40 @@ pub async fn update_checkpoint(
                 return Err(RunError::Conflict);
             }
         }
+        if let Some(evidence) = update
+            .gate_evidence
+            .iter()
+            .rev()
+            .find(|evidence| evidence.gate == WorkflowGate::G3)
+        {
+            if evidence.artifact_name != "PILOT-DELIVERY.json" {
+                return Err(RunError::Conflict);
+            }
+            let Some(text) = projects::artifact_revision_text(
+                &data,
+                project_id,
+                &evidence.artifact_name,
+                &evidence.artifact_revision,
+            )
+            .map_err(|_| RunError::Storage)?
+            else {
+                return Err(RunError::Conflict);
+            };
+            let artifact = serde_json::from_str::<PilotEvidenceArtifact>(&text)
+                .map_err(|_| RunError::Conflict)?;
+            let Some(pilot_evidence) = update.pilot_evidence.as_ref() else {
+                return Err(RunError::Conflict);
+            };
+            if artifact.version != 1
+                || artifact.project_id != project_id.to_string()
+                || artifact.run_id != run_id.to_string()
+                || artifact.target_repository_id
+                    != update.target_repository_id.as_deref().unwrap_or_default()
+                || &artifact.evidence != pilot_evidence
+            {
+                return Err(RunError::Conflict);
+            }
+        }
         disk::update(&data, project_id, run_id, update)
     })
     .await;
@@ -969,7 +1184,9 @@ pub(crate) fn model_tool_allowed(
     let latest = disk::latest(data, project_id).map_err(|_| "IMS run state unavailable")?;
     if run_allows_model_writes(latest.as_ref(), repository_id) {
         let run = latest.as_ref().ok_or("IMS run state unavailable")?;
-        return g2_artifact_matches(data, project_id, run);
+        return Ok(g2_artifact_matches(data, project_id, run)?
+            && (run.phase == WorkflowPhase::Pilot
+                || pilot_artifact_matches(data, project_id, run)?));
     }
     Ok(g2_tool_allowed(latest.as_ref(), repository_id, name, args))
 }
@@ -978,14 +1195,12 @@ fn run_allows_model_writes(run: Option<&RunRecord>, repository_id: &str) -> bool
     run.is_some_and(|run| {
         run.target_repository_id.as_deref() == Some(repository_id)
             && run.status == WorkflowStatus::InProgress
-            && run.decisions.iter().any(|decision| {
-                decision.gate == WorkflowGate::G1
-                    && decision.actor == DecisionActor::BusinessSpecialist
+            && latest_decision(&run.decisions, WorkflowGate::G1).is_some_and(|decision| {
+                decision.actor == DecisionActor::BusinessSpecialist
                     && decision.outcome == DecisionOutcome::Accepted
             })
-            && run.decisions.iter().any(|decision| {
-                decision.gate == WorkflowGate::G2
-                    && decision.actor == DecisionActor::Consultant
+            && latest_decision(&run.decisions, WorkflowGate::G2).is_some_and(|decision| {
+                decision.actor == DecisionActor::Consultant
                     && decision.outcome == DecisionOutcome::Accepted
             })
             && run
@@ -995,6 +1210,18 @@ fn run_allows_model_writes(run: Option<&RunRecord>, repository_id: &str) -> bool
             && run.gate_evidence.iter().any(|evidence| {
                 evidence.gate == WorkflowGate::G2 && evidence.artifact_name == "G2-REPOSITORY.json"
             })
+            && (run.phase == WorkflowPhase::Pilot
+                || (latest_decision(&run.decisions, WorkflowGate::G3).is_some_and(|decision| {
+                    decision.actor == DecisionActor::BusinessSpecialist
+                        && decision.outcome == DecisionOutcome::Accepted
+                }) && run
+                    .pilot_evidence
+                    .as_ref()
+                    .is_some_and(PilotEvidence::complete)
+                    && run.gate_evidence.iter().any(|evidence| {
+                        evidence.gate == WorkflowGate::G3
+                            && evidence.artifact_name == "PILOT-DELIVERY.json"
+                    })))
             && matches!(
                 run.phase,
                 WorkflowPhase::Pilot
@@ -1039,6 +1266,41 @@ fn g2_artifact_matches(
         && artifact.run_id == run.id
         && artifact.target_repository_id == run.target_repository_id.as_deref().unwrap_or_default()
         && run.g2_setup.as_ref() == Some(&artifact.setup))
+}
+
+fn pilot_artifact_matches(
+    data: &std::path::Path,
+    project_id: Uuid,
+    run: &RunRecord,
+) -> Result<bool, String> {
+    let Some(evidence) = run
+        .gate_evidence
+        .iter()
+        .rev()
+        .find(|evidence| evidence.gate == WorkflowGate::G3)
+    else {
+        return Ok(false);
+    };
+    if evidence.artifact_name != "PILOT-DELIVERY.json" {
+        return Ok(false);
+    }
+    let Some(text) = projects::artifact_revision_text(
+        data,
+        project_id,
+        &evidence.artifact_name,
+        &evidence.artifact_revision,
+    )?
+    else {
+        return Ok(false);
+    };
+    let Ok(artifact) = serde_json::from_str::<PilotEvidenceArtifact>(&text) else {
+        return Ok(false);
+    };
+    Ok(artifact.version == 1
+        && artifact.project_id == run.project_id
+        && artifact.run_id == run.id
+        && artifact.target_repository_id == run.target_repository_id.as_deref().unwrap_or_default()
+        && run.pilot_evidence.as_ref() == Some(&artifact.evidence))
 }
 
 fn g2_tool_allowed(
@@ -1576,6 +1838,14 @@ mod disk {
                 repository
             ));
             assert!(!run_allows_model_writes(
+                Some(&run(
+                    WorkflowPhase::Expansion,
+                    WorkflowStatus::InProgress,
+                    true
+                )),
+                repository
+            ));
+            assert!(!run_allows_model_writes(
                 Some(&run(WorkflowPhase::Pilot, WorkflowStatus::Blocked, true)),
                 repository
             ));
@@ -1587,10 +1857,48 @@ mod disk {
                 )),
                 repository
             ));
+            let mut revoked_g2 = run(WorkflowPhase::Pilot, WorkflowStatus::InProgress, true);
+            revoked_g2.decisions.push(GateDecision {
+                id: Uuid::new_v4().to_string(),
+                gate: WorkflowGate::G2,
+                actor: DecisionActor::Consultant,
+                outcome: DecisionOutcome::Rejected,
+                decided_at_ms: 3,
+            });
+            assert!(!run_allows_model_writes(Some(&revoked_g2), repository));
 
             let mut mismatched = run(WorkflowPhase::Pilot, WorkflowStatus::InProgress, true);
             mismatched.target_repository_id = Some("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb".into());
             assert!(!run_allows_model_writes(Some(&mismatched), repository));
+
+            let mut expansion = run(WorkflowPhase::Expansion, WorkflowStatus::InProgress, true);
+            expansion.decisions.push(GateDecision {
+                id: Uuid::new_v4().to_string(),
+                gate: WorkflowGate::G3,
+                actor: DecisionActor::BusinessSpecialist,
+                outcome: DecisionOutcome::Accepted,
+                decided_at_ms: 3,
+            });
+            expansion.gate_evidence.push(GateEvidenceRef {
+                gate: WorkflowGate::G3,
+                artifact_name: "PILOT-DELIVERY.json".into(),
+                artifact_revision: Uuid::new_v4().to_string(),
+            });
+            expansion.pilot_evidence = Some(PilotEvidence {
+                pilot_area: "Core operations".into(),
+                detail_model_ids: vec!["bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb".into()],
+                overview_model_id: None,
+                models_reviewed: true,
+                findings_resolved: true,
+                breakdowns_linked: true,
+                translations_verified: true,
+                documents_verified: true,
+                handoffs_verified: true,
+                client_reviewed: true,
+                source_fidelity_reviewed: true,
+                review_notes: String::new(),
+            });
+            assert!(run_allows_model_writes(Some(&expansion), repository));
         }
 
         #[test]
@@ -1737,6 +2045,7 @@ mod disk {
                 }],
                 decisions: vec![g0_decision],
                 g2_setup: None,
+                pilot_evidence: None,
             };
             let updated = update(&data, project_id, run_id, g0.clone()).unwrap();
             assert_eq!(updated.phase, WorkflowPhase::G1);
@@ -1755,6 +2064,7 @@ mod disk {
                 gate_evidence: updated.gate_evidence.clone(),
                 decisions: updated.decisions.clone(),
                 g2_setup: None,
+                pilot_evidence: None,
             };
             assert!(matches!(
                 update(&data, project_id, run_id, incomplete.clone()),

@@ -981,6 +981,431 @@ async fn ims_run_identity_is_snapshot_bound_and_survives_restart() {
         )
         .unwrap()
     );
+    let pilot_evidence = json!({
+        "pilotArea": "Core operations",
+        "detailModelIds": [Uuid::new_v4().to_string()],
+        "overviewModelId": null,
+        "modelsReviewed": true,
+        "findingsResolved": true,
+        "breakdownsLinked": true,
+        "translationsVerified": true,
+        "documentsVerified": true,
+        "handoffsVerified": true,
+        "clientReviewed": true,
+        "sourceFidelityReviewed": true,
+        "reviewNotes": "",
+    });
+    let pilot_artifact_text = |project_id: &str, evidence: &Value| {
+        serde_json::to_string(&json!({
+            "version": 1,
+            "projectId": project_id,
+            "runId": run_id.to_string(),
+            "targetRepositoryId": target_repository_id,
+            "evidence": evidence,
+        }))
+        .unwrap()
+    };
+    let broken_pilot_artifact: Value = client
+        .put(format!(
+            "{}/v1/projects/{project_id}/artifacts/PILOT-DELIVERY.json",
+            agent.url
+        ))
+        .bearer_auth("test-token")
+        .json(&json!({
+            "revision": "new",
+            "text": pilot_artifact_text("00000000-0000-4000-8000-000000000000", &pilot_evidence)
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let broken_pilot_ref = json!({
+        "gate": "g3",
+        "artifactName": "PILOT-DELIVERY.json",
+        "artifactRevision": broken_pilot_artifact["revision"],
+    });
+    let mut broken_pilot_refs = pilot_run["gateEvidence"].as_array().unwrap().clone();
+    broken_pilot_refs.push(broken_pilot_ref);
+    let mismatched_g3 = json!({
+        "expectedRevision": pilot_run["revision"],
+        "phase": "pilot",
+        "status": "waiting_for_user",
+        "targetRepositoryId": target_repository_id,
+        "gateEvidence": broken_pilot_refs,
+        "decisions": pilot_run["decisions"],
+        "g2Setup": g2_setup,
+        "pilotEvidence": pilot_evidence,
+    });
+    assert_eq!(
+        client
+            .patch(&checkpoint_url)
+            .bearer_auth("test-token")
+            .json(&mismatched_g3)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CONFLICT,
+        "the pilot artifact must match the checkpoint identity"
+    );
+
+    let waiting_artifact: Value = client
+        .put(format!(
+            "{}/v1/projects/{project_id}/artifacts/PILOT-DELIVERY.json",
+            agent.url
+        ))
+        .bearer_auth("test-token")
+        .json(&json!({
+            "revision": broken_pilot_artifact["revision"],
+            "text": pilot_artifact_text(project_id, &pilot_evidence)
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let waiting_ref = json!({
+        "gate": "g3",
+        "artifactName": "PILOT-DELIVERY.json",
+        "artifactRevision": waiting_artifact["revision"],
+    });
+    let mut waiting_refs = pilot_run["gateEvidence"].as_array().unwrap().clone();
+    waiting_refs.push(waiting_ref);
+    let submit_pilot = json!({
+        "expectedRevision": pilot_run["revision"],
+        "phase": "pilot",
+        "status": "waiting_for_user",
+        "targetRepositoryId": target_repository_id,
+        "gateEvidence": waiting_refs,
+        "decisions": pilot_run["decisions"],
+        "g2Setup": g2_setup,
+        "pilotEvidence": pilot_evidence,
+    });
+    let waiting_response = client
+        .patch(&checkpoint_url)
+        .bearer_auth("test-token")
+        .json(&submit_pilot)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(waiting_response.status(), StatusCode::OK);
+    let waiting_run: Value = waiting_response.json().await.unwrap();
+    assert_eq!(waiting_run["status"], "waiting_for_user");
+    assert!(
+        !crate::ims_workflow::model_tool_allowed(
+            &data,
+            project_id,
+            &target_repository_id,
+            "create_process_model",
+            &serde_json::Map::new(),
+        )
+        .unwrap()
+    );
+
+    let rejected_evidence = json!({
+        "pilotArea": "Core operations",
+        "detailModelIds": pilot_evidence["detailModelIds"],
+        "overviewModelId": null,
+        "modelsReviewed": true,
+        "findingsResolved": true,
+        "breakdownsLinked": true,
+        "translationsVerified": true,
+        "documentsVerified": true,
+        "handoffsVerified": true,
+        "clientReviewed": true,
+        "sourceFidelityReviewed": false,
+        "reviewNotes": "Correct the handoff to the support process.",
+    });
+    let rejected_artifact: Value = client
+        .put(format!(
+            "{}/v1/projects/{project_id}/artifacts/PILOT-DELIVERY.json",
+            agent.url
+        ))
+        .bearer_auth("test-token")
+        .json(&json!({
+            "revision": waiting_artifact["revision"],
+            "text": pilot_artifact_text(project_id, &rejected_evidence)
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let rejected_ref = json!({
+        "gate": "g3",
+        "artifactName": "PILOT-DELIVERY.json",
+        "artifactRevision": rejected_artifact["revision"],
+    });
+    let mut rejected_refs = waiting_run["gateEvidence"].as_array().unwrap().clone();
+    rejected_refs.push(rejected_ref);
+    let rejected_decision = json!({
+        "id": Uuid::new_v4().to_string(),
+        "gate": "g3",
+        "actor": "business_specialist",
+        "outcome": "rejected",
+        "decidedAtMs": 4,
+    });
+    let reject_pilot = json!({
+        "expectedRevision": waiting_run["revision"],
+        "phase": "pilot",
+        "status": "needs_correction",
+        "targetRepositoryId": target_repository_id,
+        "gateEvidence": rejected_refs,
+        "decisions": [
+            waiting_run["decisions"][0],
+            waiting_run["decisions"][1],
+            waiting_run["decisions"][2],
+            rejected_decision,
+        ],
+        "g2Setup": g2_setup,
+        "pilotEvidence": rejected_evidence,
+    });
+    let rejected_response = client
+        .patch(&checkpoint_url)
+        .bearer_auth("test-token")
+        .json(&reject_pilot)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rejected_response.status(), StatusCode::OK);
+    let rejected_run: Value = rejected_response.json().await.unwrap();
+    assert_eq!(rejected_run["status"], "needs_correction");
+    assert_eq!(
+        rejected_run["decisions"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()["outcome"],
+        "rejected"
+    );
+    assert!(
+        !crate::ims_workflow::model_tool_allowed(
+            &data,
+            project_id,
+            &target_repository_id,
+            "create_process_model",
+            &serde_json::Map::new(),
+        )
+        .unwrap()
+    );
+
+    drop(agent);
+    let agent = serve(make_router()).await;
+    let url = format!("{}/v1/projects/{project_id}/ims/runs", agent.url);
+    let checkpoint_url = format!("{}/v1/projects/{project_id}/ims/runs/{run_id}", agent.url);
+    let restored_correction: Value = client
+        .get(&checkpoint_url)
+        .bearer_auth("test-token")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(restored_correction["status"], "needs_correction");
+    assert_eq!(restored_correction["pilotEvidence"], rejected_evidence);
+
+    let corrected_evidence = json!({
+        "pilotArea": "Core operations",
+        "detailModelIds": pilot_evidence["detailModelIds"],
+        "overviewModelId": null,
+        "modelsReviewed": true,
+        "findingsResolved": true,
+        "breakdownsLinked": true,
+        "translationsVerified": true,
+        "documentsVerified": true,
+        "handoffsVerified": true,
+        "clientReviewed": false,
+        "sourceFidelityReviewed": false,
+        "reviewNotes": "",
+    });
+    let corrected_artifact: Value = client
+        .put(format!(
+            "{}/v1/projects/{project_id}/artifacts/PILOT-DELIVERY.json",
+            agent.url
+        ))
+        .bearer_auth("test-token")
+        .json(&json!({
+            "revision": rejected_artifact["revision"],
+            "text": pilot_artifact_text(project_id, &corrected_evidence)
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let corrected_ref = json!({
+        "gate": "g3",
+        "artifactName": "PILOT-DELIVERY.json",
+        "artifactRevision": corrected_artifact["revision"],
+    });
+    let mut corrected_refs = restored_correction["gateEvidence"]
+        .as_array()
+        .unwrap()
+        .clone();
+    corrected_refs.push(corrected_ref);
+    let resume_pilot = json!({
+        "expectedRevision": restored_correction["revision"],
+        "phase": "pilot",
+        "status": "in_progress",
+        "targetRepositoryId": target_repository_id,
+        "gateEvidence": corrected_refs,
+        "decisions": restored_correction["decisions"],
+        "g2Setup": g2_setup,
+        "pilotEvidence": corrected_evidence,
+    });
+    let resumed: Value = client
+        .patch(&checkpoint_url)
+        .bearer_auth("test-token")
+        .json(&resume_pilot)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(resumed["status"], "in_progress");
+    assert!(
+        crate::ims_workflow::model_tool_allowed(
+            &data,
+            project_id,
+            &target_repository_id,
+            "create_process_model",
+            &serde_json::Map::new(),
+        )
+        .unwrap()
+    );
+
+    let reviewed_evidence = json!({
+        "pilotArea": "Core operations",
+        "detailModelIds": pilot_evidence["detailModelIds"],
+        "overviewModelId": null,
+        "modelsReviewed": true,
+        "findingsResolved": true,
+        "breakdownsLinked": true,
+        "translationsVerified": true,
+        "documentsVerified": true,
+        "handoffsVerified": true,
+        "clientReviewed": true,
+        "sourceFidelityReviewed": true,
+        "reviewNotes": "Reviewed in Modeling Tool.",
+    });
+    let final_pilot_artifact: Value = client
+        .put(format!(
+            "{}/v1/projects/{project_id}/artifacts/PILOT-DELIVERY.json",
+            agent.url
+        ))
+        .bearer_auth("test-token")
+        .json(&json!({
+            "revision": corrected_artifact["revision"],
+            "text": pilot_artifact_text(project_id, &reviewed_evidence)
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let final_pilot_ref = json!({
+        "gate": "g3",
+        "artifactName": "PILOT-DELIVERY.json",
+        "artifactRevision": final_pilot_artifact["revision"],
+    });
+    let mut final_pilot_refs = resumed["gateEvidence"].as_array().unwrap().clone();
+    final_pilot_refs.push(final_pilot_ref);
+    let submit_review = json!({
+        "expectedRevision": resumed["revision"],
+        "phase": "pilot",
+        "status": "waiting_for_user",
+        "targetRepositoryId": target_repository_id,
+        "gateEvidence": final_pilot_refs,
+        "decisions": resumed["decisions"],
+        "g2Setup": g2_setup,
+        "pilotEvidence": reviewed_evidence,
+    });
+    let review_waiting: Value = client
+        .patch(&checkpoint_url)
+        .bearer_auth("test-token")
+        .json(&submit_review)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(review_waiting["status"], "waiting_for_user");
+    let accepted_decision = json!({
+        "id": Uuid::new_v4().to_string(),
+        "gate": "g3",
+        "actor": "business_specialist",
+        "outcome": "accepted",
+        "decidedAtMs": 5,
+    });
+    let approve_pilot = json!({
+        "expectedRevision": review_waiting["revision"],
+        "phase": "expansion",
+        "status": "in_progress",
+        "targetRepositoryId": target_repository_id,
+        "gateEvidence": review_waiting["gateEvidence"],
+        "decisions": [
+            review_waiting["decisions"][0],
+            review_waiting["decisions"][1],
+            review_waiting["decisions"][2],
+            review_waiting["decisions"][3],
+            accepted_decision,
+        ],
+        "g2Setup": g2_setup,
+        "pilotEvidence": reviewed_evidence,
+    });
+    let without_g3_approval = json!({
+        "expectedRevision": review_waiting["revision"],
+        "phase": "expansion",
+        "status": "in_progress",
+        "targetRepositoryId": target_repository_id,
+        "gateEvidence": approve_pilot["gateEvidence"],
+        "decisions": review_waiting["decisions"],
+        "g2Setup": g2_setup,
+        "pilotEvidence": reviewed_evidence,
+    });
+    assert_eq!(
+        client
+            .patch(&checkpoint_url)
+            .bearer_auth("test-token")
+            .json(&without_g3_approval)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CONFLICT,
+        "expansion requires the business specialist's accepted G3 decision"
+    );
+    let expanded: Value = client
+        .patch(&checkpoint_url)
+        .bearer_auth("test-token")
+        .json(&approve_pilot)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(expanded["phase"], "expansion");
+    assert_eq!(expanded["pilotEvidence"], reviewed_evidence);
+    assert!(
+        crate::ims_workflow::model_tool_allowed(
+            &data,
+            project_id,
+            &target_repository_id,
+            "create_process_model",
+            &serde_json::Map::new(),
+        )
+        .unwrap()
+    );
 
     let listed: Value = client
         .get(&url)
@@ -994,9 +1419,9 @@ async fn ims_run_identity_is_snapshot_bound_and_survives_restart() {
     assert_eq!(listed["runs"][0]["id"], run_id.to_string());
     assert_eq!(
         listed["runs"][0]["baselineSha256"],
-        pilot_run["baselineSha256"]
+        expanded["baselineSha256"]
     );
-    assert_eq!(listed["runs"][0]["revision"], pilot_run["revision"]);
+    assert_eq!(listed["runs"][0]["revision"], expanded["revision"]);
     assert_eq!(
         client.get(&url).send().await.unwrap().status(),
         StatusCode::UNAUTHORIZED
@@ -1030,7 +1455,7 @@ async fn ims_run_identity_is_snapshot_bound_and_survives_restart() {
         .json()
         .await
         .unwrap();
-    assert_eq!(restored, pilot_run);
+    assert_eq!(restored, expanded);
     drop(restarted);
     fs::remove_dir_all(root).unwrap();
 }

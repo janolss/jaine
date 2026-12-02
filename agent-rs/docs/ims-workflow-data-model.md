@@ -40,6 +40,7 @@ The record schema is versioned and uses camelCase JSON fields:
   "gateEvidence": [],
   "decisions": [],
   "g2Setup": null,
+  "pilotEvidence": null,
   "generatedModels": []
 }
 ```
@@ -64,6 +65,12 @@ The G2 artifact is JSON with `version`, `projectId`, `runId`,
 `targetRepositoryId`, and a `setup` object equal to the checkpoint. The API
 validates identity and structural consistency; the checkbox values are
 consultant attestations, not tool results captured automatically from 2c8.
+Pilot checkpoints persist the pilot area, detail/overview model UUIDs, review
+checks and business-specialist notes in `pilotEvidence`. The pinned
+`PILOT-DELIVERY.json` must match that state. Pilot → Expansion requires the
+latest G3 evidence, complete pilot checks and an accepted business-specialist
+decision. A rejection remains in Pilot with `needs_correction`; model writes
+stay paused until the user explicitly resumes corrections.
 
 ## Invariants
 
@@ -74,8 +81,9 @@ consultant attestations, not tool results captured automatically from 2c8.
   record; using the ID for a different baseline returns `409`.
 - The baseline is a point-in-time reference to immutable source snapshots. A
   changed source must be imported under a new source UUID and used by a new run.
-- Run records contain only IDs, hashes, workflow status and references; they
-  do not contain source text, API keys, chat history or 2c8 model payloads.
+- Run records contain IDs, hashes, workflow status, bounded structured gate
+  attestations and references; they do not contain source documents, API keys,
+  chat history or 2c8 model payloads.
 - Every checkpoint update increments the run's `revision`; a stale
   `expectedRevision` is rejected. Existing evidence and decisions cannot be
   removed, target repository identity cannot be changed after it is set, and
@@ -83,7 +91,7 @@ consultant attestations, not tool results captured automatically from 2c8.
   the same project.
 - GET/list operations return persisted records and do not open sessions or
   change run state. Historical runs are read-only; a rerun creates a new run.
-- G0/G1/G2 gate transitions validate the required evidence and latest decision by
+- G0/G1/G2/G3 gate transitions validate the required evidence and latest decision by
   the required actor before advancing. These persisted references do not replace
   review of the artifact content by the human decision-maker.
 - In G2, a project-bound modelM8 session can only call `lock_write_repository`
@@ -94,12 +102,18 @@ consultant attestations, not tool results captured automatically from 2c8.
   Other G2 writes, including model/symbol creation and deletion, are denied.
 - General non-read-only modelM8 calls from a project-bound session require the
   target repository to match, an in-progress run in Pilot or later, accepted G1
-  and G2 decisions, complete G2 setup and a G2 evidence reference. A missing
-  run or unreadable project/run state denies the call. The pinned G2 artifact
-  revision is re-read and must still match the checkpoint before such writes
-  are allowed. Repository creation, any missing document/description types,
-  and creation/removal of the temporary smoke fixture remain user-managed
-  prerequisites in modelM8/Modeling Tool.
+  and G2 decisions, complete G2 setup and a matching G2 evidence revision.
+  Expansion and later additionally require complete pilot evidence and the
+  latest accepted G3 decision. A missing run or unreadable project/run state
+  denies the call. The pinned G2 artifact is re-read before model writes; after
+  expansion is unlocked, the pinned G3 artifact is also re-read and must still
+  match its checkpoint. Repository creation, any missing document/description
+  types, and creation/removal of the temporary smoke fixture remain
+  user-managed prerequisites in modelM8/Modeling Tool.
+- G3 artifact checklist values are consultant attestations, not automatically
+  captured modelM8 results. The business specialist must review the pilot in
+  Modeling Tool and explicitly accept or reject it; rejection keeps the run in
+  Pilot and does not unlock writes until correction is resumed.
 
 ## Current storage contract
 
