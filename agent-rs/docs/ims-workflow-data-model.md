@@ -70,6 +70,12 @@ validated state transitions and persisted checkpoints.
 Runs are stored below `ims-workflows/<project UUID>/` in JAIne's private local
 data directory. Records are limited to 64 source references, 64 KiB each and
 1,000 runs per project. The run store is currently Unix-only, like the existing
-project/source/artifact stores. This metadata does not yet provide the larger
-versioned workspace required for plans, extracted documents and workflow files;
-that is the next milestone.
+project/source/artifact stores. Run metadata has its own bounds and does not
+count toward the project workspace quota.
+
+The project workspace accepts immutable UTF-8 source snapshots up to 4 MiB and
+revisioned artifacts up to 512 KiB. Source and artifact content is private,
+hash-verified and limited to 256 MiB per project. The current import accepts
+plain UTF-8 text only; document extraction, user-facing deletion and automatic
+history pruning are not implemented. See [storage.md](storage.md) for the full
+retention and capacity contract.

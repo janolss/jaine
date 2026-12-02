@@ -689,7 +689,7 @@ test("import explicitly sends exact UTF-8 bytes and verifies the returned identi
 
 test("import rejects invalid and oversized files without sending", async () => {
   for (const [bytes, error] of [[Buffer.from([0xc3, 0x28]), /giltig UTF-8/],
-    [Buffer.alloc(1024 * 1024 + 1), /större än 1 MiB/]]) {
+    [Buffer.alloc(4 * 1024 * 1024 + 1), /större än 4 MiB/]]) {
     const { elements, requests } = await sourceFixture(() => {});
     chooseFile(elements, bytes);
     await elements["import-source"].emit("click");
@@ -713,8 +713,8 @@ test("import accepts an empty file and rejects mismatched success data", async (
   }
 });
 
-test("import accepts exactly 1 MiB and retains identity and bytes after uncertain outcomes", async () => {
-  const bytes = Buffer.alloc(1024 * 1024, 97);
+test("import accepts exactly 4 MiB and retains identity and bytes after uncertain outcomes", async () => {
+  const bytes = Buffer.alloc(4 * 1024 * 1024, 97);
   const puts = [];
   const { elements } = await sourceFixture(({ url, options }) => {
     if (options.method !== "PUT") return;
@@ -730,6 +730,17 @@ test("import accepts exactly 1 MiB and retains identity and bytes after uncertai
   assert.equal(puts[0].url, puts[1].url);
   assert.deepEqual(puts[0].bytes, puts[1].bytes);
   assert.match(elements["import-status"].textContent, /importerades lokalt/);
+});
+
+test("import reports a full project quota as a definite non-write", async () => {
+  const { elements } = await sourceFixture(({ options }) => {
+    if (options.method === "PUT") return { ok: false, status: 507 };
+  });
+  chooseFile(elements, Buffer.from("source"));
+  await elements["import-source"].emit("click");
+  assert.match(elements["import-status"].textContent, /lagringsutrymme är fullt/);
+  assert.match(elements["import-status"].textContent, /Inget innehåll sparades/);
+  assert.doesNotMatch(elements["import-status"].textContent, /Utfallet kan vara okänt/);
 });
 
 test("invalid import response and context changes never claim success or retry automatically", async () => {
@@ -1169,8 +1180,8 @@ test("source reads enforce identities, digest, valid UTF-8 and exact byte limit"
   for (const [record, accepted] of [
     [sourceRecord("\ufeffsynthetic"), true],
     [sourceRecord(valid), true],
-    [sourceRecord("\0".repeat(1024 * 1024)), true],
-    [sourceRecord(valid + "x"), false],
+    [sourceRecord("\0".repeat(4 * 1024 * 1024)), true],
+    [sourceRecord("\0".repeat(4 * 1024 * 1024) + "x"), false],
     [sourceRecord("\ud800"), false],
     [sourceRecord("synthetic", { project_id: sourceId(2) }), false],
     [sourceRecord("synthetic", { source_id: sourceId(2) }), false],
@@ -2577,12 +2588,12 @@ test("new artifacts, name and UTF-8 limits require explicit valid local writes",
   elements["artifact-edit-name"].value = "GAPS.md";
   elements["artifact-edit-name"].emit("input");
   await elements["artifact-edit-new"].emit("click");
-  for (const text of ["😀".repeat(1025), "\ud800"]) {
+  for (const text of ["😀".repeat(131073), "\ud800"]) {
     setDraft(elements, text);
     await elements["artifact-save"].emit("click");
-    assert.match(elements["artifact-edit-status"].textContent, /4 096/);
+    assert.match(elements["artifact-edit-status"].textContent, /512 KiB/);
   }
-  setDraft(elements, "😀".repeat(1024));
+  setDraft(elements, "😀".repeat(131072));
   context.window.confirm = () => false;
   await elements["artifact-save"].emit("click");
   assert.equal(requests.filter(r => r.options.method === "PUT").length, 0);
@@ -2591,7 +2602,23 @@ test("new artifacts, name and UTF-8 limits require explicit valid local writes",
   const put = requests.filter(r => r.options.method === "PUT");
   assert.equal(put.length, 1);
   assert.equal(JSON.parse(put[0].options.body).revision, "new");
-  assert.equal(elements["artifact-draft"].value.length, 2048);
+  assert.equal(elements["artifact-draft"].value.length, 262144);
+});
+
+test("artifact quota failures keep the draft and report that nothing was saved", async () => {
+  const { elements, requests, context } = await sourceFixture(({ options }) => {
+    if (options.method === "PUT") return { ok: false, status: 507 };
+  });
+  elements["artifact-edit-name"].value = "GAPS.md";
+  elements["artifact-edit-name"].emit("input");
+  await elements["artifact-edit-new"].emit("click");
+  setDraft(elements, "Local gaps");
+  context.window.confirm = () => true;
+  await elements["artifact-save"].emit("click");
+  assert.equal(requests.filter(r => r.options.method === "PUT").length, 1);
+  assert.equal(elements["artifact-draft"].value, "Local gaps");
+  assert.match(elements["artifact-edit-status"].textContent, /lagringsutrymme är fullt/);
+  assert.match(elements["artifact-edit-status"].textContent, /utkastet är inte sparat/);
 });
 
 test("conflict and unknown save outcomes preserve drafts, block retries and require manual reconciliation", async () => {
@@ -2660,7 +2687,8 @@ test("manual edits reject changed project and malformed heads without writing", 
         return jsonResponse({ sessionId: session, projectId: null });
       if (url.endsWith("/artifacts/state")) {
         if (mode === "missing") return { ok: false, status: 404 };
-        return jsonResponse(artifactRecord("state", randomUUID(), mode === "oversize" ? "x".repeat(4097) : "x",
+        return jsonResponse(artifactRecord("state", randomUUID(),
+          mode === "oversize" ? "x".repeat(512 * 1024 + 1) : "x",
           mode === "wrong" ? { project_id: sourceId(1) } : {}));
       }
     });
@@ -2938,11 +2966,11 @@ test("artifact reader rejects mismatched revision data", async () => {
   assert.match(elements["artifact-status"].textContent, /kunde inte läsas/i);
 });
 
-test("artifact reader limits displayed text to 4096 UTF-8 bytes", async () => {
+test("artifact reader limits displayed text to 512 KiB of UTF-8", async () => {
   const projectId = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
   const revision = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
   let session;
-  let text = "😀".repeat(1024);
+  let text = "😀".repeat(131072);
   const { elements } = setup(async (url, options) => {
     if (url === "/v1/chat") {
       session = JSON.parse(options.body).sessionId;

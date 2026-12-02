@@ -88,7 +88,7 @@ a repository UUID. The view offers:
   user can read the current head, compare and confirm before saving again.
   Browsers may normalise CR/CRLF to LF in the text box; the page warns about it.
 - **Sources**: list, read (also by ID), and import a local UTF-8 file of at most
-  1 MiB, with resume after an unknown outcome. A source can be selected for the
+  4 MiB, with resume after an unknown outcome. A source can be selected for the
   next message.
 - **Session history**: list sessions for the repository and read their history
   page by page.

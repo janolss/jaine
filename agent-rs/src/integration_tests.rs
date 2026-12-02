@@ -724,13 +724,13 @@ async fn source_snapshots_are_private_bounded_immutable_and_persistent() {
     let oversized = client
         .put(&url)
         .bearer_auth("test-token")
-        .body(vec![b'x'; 1024 * 1024 + 1])
+        .body(vec![b'x'; 4 * 1024 * 1024 + 1])
         .send()
         .await
         .unwrap();
     assert_eq!(oversized.status(), StatusCode::PAYLOAD_TOO_LARGE);
     assert_eq!(oversized.headers()[header::CACHE_CONTROL], "no-store");
-    let text = "\0".repeat(1024 * 1024);
+    let text = "\0".repeat(4 * 1024 * 1024);
     let known_url = format!("{projects}/{id}/sources/{}", Uuid::new_v4());
     let known: Value = client
         .put(&known_url)
@@ -1833,7 +1833,37 @@ async fn project_api_survives_process_restart() {
         .unwrap();
     assert_eq!(old.status(), StatusCode::OK);
     assert_eq!(old.headers()[header::CACHE_CONTROL], "no-store");
-    assert_eq!(old.json::<Value>().await.unwrap()["text"], "synthetic");
+    let old: Value = old.json().await.unwrap();
+    assert_eq!(old["text"], "synthetic");
+    let restored = client
+        .put(format!("{url}/v1/projects/{id}/artifacts/state"))
+        .bearer_auth("test-token")
+        .json(&json!({"revision":updated["revision"],"text":old["text"]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(restored.status(), StatusCode::OK);
+    let restored: Value = restored.json().await.unwrap();
+    assert_eq!(restored["text"], old["text"]);
+    assert_eq!(restored["sha256"], old["sha256"]);
+    assert_ne!(restored["revision"], updated["revision"]);
+    let history: Value = client
+        .get(format!("{url}/v1/projects/{id}/artifacts/state/revisions"))
+        .bearer_auth("test-token")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        history["revisions"],
+        json!([
+            restored["revision"],
+            updated["revision"],
+            update["revision"]
+        ])
+    );
     let retry = client
         .post(format!("{url}/v1/projects"))
         .bearer_auth("test-token")
@@ -2193,6 +2223,12 @@ async fn artifact_api_is_isolated_bounded_and_fail_closed() {
         let created: Value = created.json().await.unwrap();
         assert_eq!(created["name"], name);
         assert_eq!(created["text"], format!("synthetic {name}"));
+        use sha2::{Digest, Sha256};
+        let expected_digest: String = Sha256::digest(format!("synthetic {name}").as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        assert_eq!(created["sha256"], expected_digest);
         let fetched = client
             .get(&artifact_url)
             .bearer_auth("test-token")
@@ -2352,8 +2388,8 @@ async fn artifact_api_is_isolated_bounded_and_fail_closed() {
     for body in [
         json!({"text":"x"}),
         json!({"revision":"bad","text":"x"}),
-        json!({"revision":"new","text":"x".repeat(4097)}),
-        json!({"revision":"new","text":"å".repeat(2049)}),
+        json!({"revision":"new","text":"x".repeat(512 * 1024 + 1)}),
+        json!({"revision":"new","text":"å".repeat(262145)}),
         json!({"revision":"new","text":"x","path":"/etc/passwd"}),
     ] {
         assert_eq!(
@@ -2372,7 +2408,7 @@ async fn artifact_api_is_isolated_bounded_and_fail_closed() {
         client
             .put(&url)
             .bearer_auth("test-token")
-            .body("x".repeat(32769))
+            .body(vec![b'x'; 512 * 1024 * 6 + 1025])
             .send()
             .await
             .unwrap()
@@ -2382,14 +2418,14 @@ async fn artifact_api_is_isolated_bounded_and_fail_closed() {
     let created = client
         .put(&url)
         .bearer_auth("test-token")
-        .json(&json!({"revision":"new","text":"x".repeat(4096)}))
+        .json(&json!({"revision":"new","text":"x".repeat(512 * 1024)}))
         .send()
         .await
         .unwrap();
     assert_eq!(created.status(), StatusCode::OK);
     assert_eq!(created.headers()[header::CACHE_CONTROL], "no-store");
     let created: Value = created.json().await.unwrap();
-    assert_eq!(created["text"].as_str().unwrap().len(), 4096);
+    assert_eq!(created["text"].as_str().unwrap().len(), 512 * 1024);
     let bounded = format!("{projects}/{}/artifacts/bounded", ids[0]);
     let mut revision = "new".to_owned();
     let mut written = Vec::new();
@@ -3071,11 +3107,19 @@ async fn artifact_list_is_private_consistent_and_fail_closed() {
         .join("73746174652e6d64.json")
         .join(format!("{}.json", head["record_id"].as_str().unwrap()));
     let original_record = fs::read(&record_path).unwrap();
-    for field in ["name", "project_id", "revision", "version", "text"] {
+    for field in [
+        "name",
+        "project_id",
+        "revision",
+        "version",
+        "text",
+        "sha256",
+    ] {
         let mut bad: Value = serde_json::from_slice(&original_record).unwrap();
         bad["artifact"][field] = match field {
-            "version" => json!(2),
-            "text" => json!("x".repeat(4097)),
+            "version" => json!(3),
+            "text" => json!("x".repeat(512 * 1024 + 1)),
+            "sha256" => json!("0".repeat(64)),
             _ => json!("invalid"),
         };
         fs::write(&record_path, serde_json::to_vec(&bad).unwrap()).unwrap();
@@ -3095,7 +3139,7 @@ async fn artifact_list_is_private_consistent_and_fail_closed() {
         assert!(!body.contains(root.to_str().unwrap()));
     }
     fs::write(&record_path, original_record).unwrap();
-    fs::write(&path, vec![b'x'; 32 * 1024 + 1]).unwrap();
+    fs::write(&path, vec![b'x'; 3 * 1024 * 1024 + 4097]).unwrap();
     assert_eq!(
         client
             .get(&list)

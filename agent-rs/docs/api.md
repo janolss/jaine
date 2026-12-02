@@ -267,7 +267,7 @@ and their gate checks.
 Note: source and artifact responses use snake_case field names.
 
 **`PUT /v1/projects/{id}/sources/{sourceId}`** — the body is the raw UTF-8 text
-(not JSON), at most 1 MiB. **`GET`** on the same path reads it back. Both return
+(not JSON), at most 4 MiB. **`GET`** on the same path reads it back. Both return
 `{"version": 1, "project_id", "source_id", "sha256", "text"}`. Same ID with
 different bytes gives `409`.
 
@@ -277,10 +277,13 @@ different bytes gives `409`.
 ## Artifacts
 
 **`GET /v1/projects/{id}/artifacts/{name}`** returns
-`{"version": 1, "project_id", "name", "revision", "text"}`.
+`{"version": 2, "project_id", "name", "revision", "sha256", "text"}`.
 **`PUT`** on the same path with `{"revision": "new" | "<uuid>", "text"}` creates
-or updates it and returns the same shape with the new revision. A stale revision
-or `new` for an existing name gives `409`.
+or updates it and returns the same shape with the new revision. Legacy version-1
+artifacts are readable and include a digest computed on read. Text is UTF-8, at
+most 512 KiB. A stale revision or `new` for an existing name gives `409`.
+Writes that would exceed the 256 MiB per-project source-and-artifact-history
+quota fail with `507` without publishing the new content.
 
 **`GET /v1/projects/{id}/artifacts`** returns
 `{"artifacts": [{"name", "revision"}]}` for all artifacts.
@@ -290,7 +293,8 @@ same entries paged, with `next_cursor`.
 **`GET …/artifacts/{name}/revisions?limit=50&before=<revision>`** returns
 `{"revisions": ["<uuid>", ...], "next_cursor": …}`, newest first.
 **`GET …/revisions/{revision}`** returns one revision in the same shape as an
-artifact read.
+artifact read. To restore an older revision, read its text and `PUT` it using
+the current head's revision; this creates a new revision and keeps history.
 
 ## Web mode endpoints
 

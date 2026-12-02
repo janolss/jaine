@@ -1854,7 +1854,9 @@ fn router_with_project_data(
         )
         .route(
             "/v1/projects/{id}/artifacts/{name}",
-            get(projects::get_artifact).put(projects::put_artifact),
+            get(projects::get_artifact)
+                .put(projects::put_artifact)
+                .layer(DefaultBodyLimit::max(projects::MAX_ARTIFACT_BODY_BYTES)),
         )
         .route(
             "/v1/projects/{id}/artifacts/{name}/revisions",

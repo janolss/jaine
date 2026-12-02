@@ -99,7 +99,7 @@ this local persistence is currently available only on Unix.
 
 ## Sources
 
-A source is an **immutable** UTF-8 text snapshot of at most 1 MiB in a project,
+A source is an **immutable** UTF-8 text snapshot of at most 4 MiB in a project,
 for example a requirements document the user wants the model to read.
 
 - The client generates the source UUID. `PUT` with the same UUID and the same
@@ -108,8 +108,13 @@ for example a requirements document the user wants the model to read.
 - A SHA-256 of the exact bytes is stored and checked on every read. It detects
   accidental corruption only; it is not a signature.
 - Empty text and a UTF-8 BOM are kept as they are. File names are not stored.
-- There is no deletion, quota, search or indexing. Listing reads every source in
-  the project under the lock, so time grows with the project.
+- Sources and all artifact revisions share a 256 MiB per-project storage quota.
+  A write that would exceed it fails with `507` before publishing. There is no
+  automatic pruning or user-facing deletion, so the current API cannot reclaim
+  that space. Run metadata has its own bounds and does not count toward this
+  quota.
+  Listing reads every source in the project under the lock, so time grows with
+  the project.
 
 **Using a source in chat.** A client can select a source for the next message
 by sending `projectSource: {projectId, sourceId}` in `/v1/chat`. The agent checks
@@ -123,7 +128,7 @@ never sent to the model.
 
 ## Artifacts
 
-An artifact is a small **mutable**, named text note in a project, with revision
+An artifact is a **mutable**, named text document in a project, with revision
 history. Example names are `CATALOG.md`, `SOURCE-MAP.md`, `STATE.md` and
 `GAPS.md`. Today only clients read and write artifacts; the model does not use
 them.
@@ -131,14 +136,19 @@ them.
 - Names are 1–64 ASCII characters, starting with a letter or digit, followed by
   letters, digits, `.`, `-` and `_`. Upper and lower case are distinct, also on
   case-insensitive file systems.
-- Text is UTF-8, at most 4096 bytes.
+- Text is UTF-8, at most 512 KiB.
+- New revisions store and verify a SHA-256 digest of the exact UTF-8 text.
+  Legacy version-1 records remain readable; their digest is computed when read
+  and their next write migrates them to the hashed format.
 - Create with `{"revision": "new", "text": "..."}`; `new` fails if the artifact
   exists. Update by sending the revision last read; a stale revision gives
   `409`, and the client has to read again and merge. Every successful write
   creates a new revision, even with unchanged text.
-- History is kept indefinitely; there is no pruning or deletion. Listing old
-  revisions walks the chain from the current head, so a full walk of a long
-  history takes quadratic time.
+- To restore an older revision, read its text and save it against the current
+  head revision. This appends a new revision rather than rewriting history.
+- History is kept until the project storage quota is reached; there is no
+  pruning or deletion. Listing old revisions walks the chain from the current
+  head, so a full walk of a long history takes quadratic time.
 - Interrupted writes can leave private, unreachable revision records. They are
   never returned or reused, but also not cleaned up automatically.
 - Artifact files from older agents (format version 1) can be read; their history

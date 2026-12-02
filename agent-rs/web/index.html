@@ -106,7 +106,7 @@
       <p>Sparande ändrar endast lokal projektlagring. Texten läggs inte automatiskt i chatten eller modellkontext och godkänner inte 2c8-skrivningar.</p>
     </section>
     <section aria-label="Projektkällor">
-      <label for="source-file">Lokal UTF-8-textfil (högst 1 MiB)</label>
+      <label for="source-file">Lokal UTF-8-textfil (högst 4 MiB)</label>
       <input id="source-file" type="file" disabled>
       <button id="import-source" type="button" disabled>Importera vald fil</button>
       <button id="abandon-source-import" type="button" disabled>Överge importförsök</button>
@@ -123,7 +123,7 @@
       <button id="view-source-id" type="button" disabled>Visa källa med ID</button>
       <p id="source-status" role="status"></p>
       <pre id="source-content" aria-live="polite"></pre>
-      <p>Att visa eller importera en källa skickar den inte till en modell. Markerar du rutan skickas nästa meddelande separat, utan verktyg, till vald provider. Källtexten kan lämna datorn, exempelvis till GitHub Copilot. Svaret är inte verifierat mot modelM8. Lagringen läser hela källan (högst 1 MiB), men högst 16 KiB läggs till i modellbegäran endast för det meddelandet. Källtexten läggs inte direkt i historiken, men assistentens svar kan återge den och sparas där. Sådana svar kan ingå i senare modellkontext och påverka senare verktygsförfrågningar; begränsningen till ett meddelande gäller inte innehåll som assistenten återger. Direkt läsning kan användas för att kontrollera en import med okänt utfall; visningen lägger inte innehållet till i chatten.</p>
+      <p>Att visa eller importera en källa skickar den inte till en modell. Markerar du rutan skickas nästa meddelande separat, utan verktyg, till vald provider. Källtexten kan lämna datorn, exempelvis till GitHub Copilot. Svaret är inte verifierat mot modelM8. Lagringen läser hela källan (högst 4 MiB), men högst 16 KiB läggs till i modellbegäran endast för det meddelandet. Källtexten läggs inte direkt i historiken, men assistentens svar kan återge den och sparas där. Sådana svar kan ingå i senare modellkontext och påverka senare verktygsförfrågningar; begränsningen till ett meddelande gäller inte innehåll som assistenten återger. Direkt läsning kan användas för att kontrollera en import med okänt utfall; visningen lägger inte innehållet till i chatten.</p>
     </section>
     <section aria-label="Sessionshistorik">
       <button id="load-sessions" type="button" disabled>Hämta sessioner</button>

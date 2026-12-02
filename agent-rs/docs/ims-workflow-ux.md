@@ -132,17 +132,12 @@ progress/cancel, optional saved chats and settings. It currently sends users to
 artifact APIs, but its storage documentation says that clients—not the model—
 read and write artifacts.
 
-Before implementing the project record, resolve the storage mismatch:
-
-- source snapshots are currently UTF-8 text up to 1 MiB, immutable, with no
-  deletion, quota, search or indexing;
-- artifacts are currently UTF-8 text up to 4096 bytes, revisioned, with no
-  deletion or automatic history pruning;
-- the workflow needs plans, extracted source material, process cards, catalogs,
-  state, gaps, evidence and reports, some of which exceed those limits.
-
-The UI must not promise a durable project workspace or safe reruns until the
-server can store and retrieve the required versioned project data reliably.
+The source and artifact stores now support UTF-8 snapshots up to 4 MiB and
+revisioned artifacts up to 512 KiB, sharing a 256 MiB per-project quota. Neither
+has user-facing deletion or automatic pruning. The current import accepts plain
+UTF-8 text only; extracting source material from PDF, DOCX or other formats is
+not implemented. These APIs provide storage primitives, not the complete
+workspace UX, durable phase transitions or safe reruns.
 
 ## Open decisions for later milestones
 

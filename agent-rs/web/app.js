@@ -1,6 +1,10 @@
 "use strict";
 
 (() => {
+  const MAX_SOURCE_BYTES = 4 * 1024 * 1024;
+  const MAX_SOURCE_RECORD_BYTES = MAX_SOURCE_BYTES * 6 + 1024;
+  const MAX_ARTIFACT_BYTES = 512 * 1024;
+  const MAX_ARTIFACT_RECORD_BYTES = MAX_ARTIFACT_BYTES * 6 + 4096;
   const token = document.getElementById("token");
   const repository = document.getElementById("repository");
   const message = document.getElementById("message");
@@ -901,14 +905,14 @@
     let attempt = sourceImport;
     try {
       if (!attempt) {
-        if (file.size > 1024 * 1024) {
-          importStatus.textContent = "Filen är större än 1 MiB.";
+        if (file.size > MAX_SOURCE_BYTES) {
+          importStatus.textContent = "Filen är större än 4 MiB.";
           return;
         }
         const bytes = new Uint8Array(await file.arrayBuffer());
         if (!sameImportContext(context)) return;
         if (controller.signal.aborted) throw new Error("aborted");
-        if (bytes.length !== file.size || bytes.length > 1024 * 1024) throw new Error("file size");
+        if (bytes.length !== file.size || bytes.length > MAX_SOURCE_BYTES) throw new Error("file size");
         let text;
         try {
           text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
@@ -952,12 +956,18 @@
           404: "Projektet eller käll-API:t saknas (HTTP 404).",
           409: "Käll-ID används redan för annat innehåll (HTTP 409).",
           413: "Agenten avvisade en för stor källa (HTTP 413).",
+          507: "Projektets lokala lagringsutrymme är fullt (HTTP 507).",
           503: "Källagringen är otillgänglig (HTTP 503).",
         }[response.status] || "Agenten kunde inte bekräfta importen.";
+        if (response.status === 507) {
+          attempt.uncertain = false;
+          importStatus.textContent = `${explanation} Inget innehåll sparades; hantera lagringsutrymmet innan du försöker igen.`;
+          return;
+        }
         importStatus.textContent = `${explanation} Utfallet kan vara okänt för käll-ID ${attempt.id}. Återuppta med samma ID eller kontrollera och överge försöket.`;
         return;
       }
-      const result = await readJson(response, 6 * 1024 * 1024 + 1024);
+      const result = await readJson(response, MAX_SOURCE_RECORD_BYTES);
       if (!sameImportContext(attempt)) return;
       if (controller.signal.aborted) throw new Error("aborted");
       if (!result || Object.keys(result).length !== 5 || result.version !== 1 ||
@@ -1421,11 +1431,13 @@
   function validArtifactText(text) {
     if (typeof text !== "string") return false;
     const bytes = new TextEncoder().encode(text);
-    return bytes.length <= 4096 && new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes) === text;
+    return bytes.length <= MAX_ARTIFACT_BYTES &&
+      new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes) === text;
   }
 
   function parseArtifact(result, project, name) {
-    if (!result || result.version !== 1 || result.project_id !== project || result.name !== name ||
+    if (!result || (result.version !== 1 && result.version !== 2) ||
+        result.project_id !== project || result.name !== name ||
         typeof result.revision !== "string" || !uuid.test(result.revision) ||
         result.revision !== result.revision.toLowerCase() || !validArtifactText(result.text)) {
       throw new Error("invalid artifact");
@@ -1458,7 +1470,7 @@
       const response = await api(`/v1/projects/${project}/artifacts/${encodeURIComponent(name)}`, { signal: controller.signal });
       if (currentGeneration !== generation || selection !== artifactEditSelection || selected !== artifactSelection) return;
       if (controller.signal.aborted || !response.ok) throw new Error("read");
-      const result = parseArtifact(await readJson(response, 32768), project, name);
+      const result = parseArtifact(await readJson(response, MAX_ARTIFACT_RECORD_BYTES), project, name);
       if (currentGeneration !== generation || selection !== artifactEditSelection || selected !== artifactSelection) return;
       if (controller.signal.aborted) throw new Error("aborted");
       artifactDraft = artifactDraftRecord(name, result.revision, result.text);
@@ -1518,7 +1530,7 @@
       return;
     }
     if (!validArtifactText(draft.text)) {
-      artifactEditStatus.textContent = "Utkastet måste vara giltig UTF-8 och högst 4 096 byte.";
+      artifactEditStatus.textContent = "Utkastet måste vara giltig UTF-8 och högst 512 KiB.";
       return;
     }
     if (!window.confirm(`Spara ${draft.name} lokalt i projekt ${draft.project} med revision ${draft.revision}? Ingen modell eller 2c8 används.` +
@@ -1557,8 +1569,14 @@
         artifactEditStatus.textContent = "Revisionskonflikt. Utkastet är kvar; läs aktuellt huvud och stäm av manuellt.";
         return;
       }
+      if (response.status === 507) {
+        draft.uncertain = false;
+        draft.state = "ready";
+        artifactEditStatus.textContent = "Projektets lokala lagringsutrymme är fullt (HTTP 507); utkastet är inte sparat.";
+        return;
+      }
       if (!response.ok) throw new Error("write");
-      const result = parseArtifact(await readJson(response, 32768), draft.project, draft.name);
+      const result = parseArtifact(await readJson(response, MAX_ARTIFACT_RECORD_BYTES), draft.project, draft.name);
       if (!sameArtifactDraftContext(draft) || artifactDraft !== draft) return;
       if (controller.signal.aborted || result.text !== submitted || result.revision === revision) throw new Error("write");
       draft.revision = result.revision;
@@ -1607,7 +1625,7 @@
         artifactComparison.textContent = "404: projektet eller artefakten saknas. Ett nytt sparande med new skapar aldrig över en befintlig artefakt.";
       } else {
         if (!response.ok) throw new Error("read");
-        const result = parseArtifact(await readJson(response, 32768), draft.project, draft.name);
+        const result = parseArtifact(await readJson(response, MAX_ARTIFACT_RECORD_BYTES), draft.project, draft.name);
         if (!sameArtifactDraftContext(draft) || artifactDraft !== draft) return;
         if (controller.signal.aborted) throw new Error("aborted");
         draft.comparison = { revision: result.revision };
@@ -1740,9 +1758,10 @@
       if (!response.ok) throw new Error("artifact read failed");
       const result = await readJson(response);
       if (generationAtStart !== generation || selectionAtStart !== artifactSelection) return;
-      if (result.version !== 1 || result.project_id !== project || result.name !== name ||
+      if ((result.version !== 1 && result.version !== 2) ||
+          result.project_id !== project || result.name !== name ||
           result.revision !== revision || typeof result.text !== "string" ||
-          new TextEncoder().encode(result.text).length > 4096) throw new Error("invalid artifact");
+          new TextEncoder().encode(result.text).length > MAX_ARTIFACT_BYTES) throw new Error("invalid artifact");
       artifactContent.textContent = result.text;
       artifactStatus.textContent = `Visar revision ${revision}.`;
     } catch {
@@ -1862,14 +1881,14 @@
       if (current !== project) throw new Error("project binding changed");
       const response = await api(`/v1/projects/${project}/sources/${source}`, { signal: controller.signal });
       if (!response.ok) throw new Error("source read failed");
-      const result = await readJson(response, 6 * 1024 * 1024 + 1024);
+      const result = await readJson(response, MAX_SOURCE_RECORD_BYTES);
       if (generationAtStart !== generation || selectionAtStart !== sourceSelection) return;
       if (!result || Object.keys(result).length !== 5 || result.version !== 1 ||
           result.project_id !== project || result.source_id !== source ||
           typeof result.sha256 !== "string" || !/^[0-9a-f]{64}$/.test(result.sha256) ||
           typeof result.text !== "string") throw new Error("invalid source");
       const bytes = new TextEncoder().encode(result.text);
-      if (bytes.length > 1024 * 1024 ||
+      if (bytes.length > MAX_SOURCE_BYTES ||
           new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes) !== result.text) {
         throw new Error("invalid source text");
       }
