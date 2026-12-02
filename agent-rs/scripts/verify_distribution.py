@@ -27,11 +27,6 @@ import fetch_modelm8
 
 
 REPOSITORY = "11111111-1111-4111-8111-111111111111"
-UI_ASSETS = (
-    ("ui/", "index.html", "text/html"),
-    ("ui/app.js", "app.js", "text/javascript"),
-    ("ui/style.css", "style.css", "text/css"),
-)
 SIMPLE_ASSETS = (
     ("simple/", "simple.html", "text/html"),
     ("simple/app.js", "simple.js", "text/javascript"),
@@ -165,7 +160,7 @@ def verify_bundled_copilot(distribution):
             raise ValueError("Copilot distribution checksum mismatch")
 
 
-def verify_web(base, assets=UI_ASSETS):
+def verify_web(base, assets=SIMPLE_ASSETS):
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     source = Path(__file__).resolve().parent.parent / "web"
     for route, filename, content_type in assets:
@@ -175,6 +170,18 @@ def verify_web(base, assets=UI_ASSETS):
                     or response.headers.get("Cache-Control") != "no-store"
                     or response.read() != (source / filename).read_bytes()):
                 raise RuntimeError("Packaged web asset mismatch: {}".format(route))
+
+
+def verify_removed_ui(base):
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    for route in ("/ui", "/ui/", "/ui/app.js"):
+        try:
+            with opener.open(base + route, timeout=5):
+                raise RuntimeError("Removed /ui route is still available: {}".format(route))
+        except urllib.error.HTTPError as error:
+            if error.code != 404:
+                raise RuntimeError("Removed /ui route returned {}: {}".format(
+                    error.code, route)) from error
 
 
 def web_environment(home, extra_env=None):
@@ -275,7 +282,8 @@ def verify_start_file(distribution):
 def verify_simple_web(agent, directory):
     """Start `jaine-agent web` and check its assets and private Copilot directory."""
     with web_agent(agent, directory) as (base, _, home):
-        verify_web(base, SIMPLE_ASSETS + UI_ASSETS)
+        verify_web(base)
+        verify_removed_ui(base)
         state = home / "Library/Application Support/JAIne/Data/copilot-web"
         if not state.is_dir() or list(home.glob(".jaine-copilot-*")):
             raise RuntimeError("Web mode did not use the fixed Copilot directory")
