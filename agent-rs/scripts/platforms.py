@@ -31,7 +31,7 @@ TARGETS = {
         "archive": "zip",
         "copilot_asset": "copilot-win32-x64.zip",
         "copilot_member": "copilot.exe",
-        # Measured 2026-12-02; track D adds them to pins.rs and checks them again.
+        # Measured and re-verified 2026-12-02; the CLI hash is also in pins.rs.
         "copilot_archive_sha256": "57a7101fb6d7e3fc43b34f35c58a527c2a42762fb493a75630a17a47c3f115e7",
         "copilot_cli_sha256": "2cb31175c781ab41a46ae6916c7332d9f05dca3fe298aaa29c8b71b7e11b9734",
         "start_file": "Starta JAIne.cmd",
