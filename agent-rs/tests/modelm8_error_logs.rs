@@ -50,8 +50,17 @@ async fn real_agent_logs_do_not_include_modelm8_errors_even_at_trace() {
     let reservation = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = reservation.local_addr().unwrap().port();
     drop(reservation);
-    let mut child = Command::new(env!("CARGO_BIN_EXE_jaine-agent"))
-        .env_clear()
+    let mut command = Command::new(env!("CARGO_BIN_EXE_jaine-agent"));
+    command.env_clear();
+    if cfg!(windows) {
+        // Windows needs these to load system DLLs and to resolve executables.
+        for key in ["SystemRoot", "PATHEXT", "ComSpec"] {
+            if let Some(value) = std::env::var_os(key) {
+                command.env(key, value);
+            }
+        }
+    }
+    let mut child = command
         .env("PORT", port.to_string())
         .env("AGENT_TOKEN", "test-token")
         .env("MODELM8_URL", format!("http://{mock_addr}/mcp"))
