@@ -196,6 +196,8 @@ impl ModelClient {
 
 pub trait RegisteredProvider: Sync {
     fn id(&self) -> &'static str;
+    /// The name users see, instead of the identifier.
+    fn display_name(&self) -> &'static str;
     fn requires_binding(&self) -> bool;
     fn requires_login(&self, config: &Config) -> bool;
     fn enabled(&self, config: &Config) -> bool;
@@ -265,6 +267,10 @@ impl RegisteredProvider for OllamaProvider {
         "ollama"
     }
 
+    fn display_name(&self) -> &'static str {
+        "Ollama"
+    }
+
     fn requires_binding(&self) -> bool {
         false
     }
@@ -301,7 +307,7 @@ impl RegisteredProvider for OllamaProvider {
                 None => ("not_checked", None, None),
             };
             serde_json::json!({
-                "id": self.id(), "enabled": self.enabled(config),
+                "id": self.id(), "name": self.display_name(), "enabled": self.enabled(config),
                 "configuredModel": config.ollama_model, "status": status, "models": models,
                 "configuredModelPresent": present, "requiresLogin": self.requires_login(config)
             })
@@ -402,6 +408,14 @@ impl RegisteredProvider for CopilotProvider {
         self.id
     }
 
+    fn display_name(&self) -> &'static str {
+        if self.needs_tools {
+            "GitHub Copilot"
+        } else {
+            "GitHub Copilot (endast text)"
+        }
+    }
+
     fn requires_binding(&self) -> bool {
         true
     }
@@ -445,7 +459,7 @@ impl RegisteredProvider for CopilotProvider {
     fn overview<'a>(&'a self, config: &'a Config) -> OverviewFuture<'a> {
         Box::pin(async move {
             serde_json::json!({
-                "id": self.id(), "enabled": self.enabled(config),
+                "id": self.id(), "name": self.display_name(), "enabled": self.enabled(config),
                 "status": if self.enabled(config) && self.requires_login(config) { "login_required" }
                     else if self.enabled(config) { "available" } else { "not_checked" },
                 "models": null, "requiresLogin": self.requires_login(config)

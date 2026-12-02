@@ -45,6 +45,13 @@ public final class JaineChatPanel extends JPanel {
   private boolean updatingBoxes;
   private final javax.swing.JCheckBox allowChanges = new javax.swing.JCheckBox("Tillåt ändringar");
   private volatile boolean allowChangesOn;
+  private final javax.swing.JCheckBox followChanges = new javax.swing.JCheckBox("Följ ändringar");
+  private final ChangeFollower follower = new ChangeFollower(client, changes ->
+      SwingUtilities.invokeLater(() -> changesFollowed(changes)));
+  /** The models changed since the last look, the latest last. */
+  private final java.util.LinkedHashSet<String> followedModels = new java.util.LinkedHashSet<>();
+  private boolean followedUnknown;
+  private final javax.swing.Timer followTimer = new javax.swing.Timer(1000, e -> showFollowedChanges());
   private final JPanel approvalCard = new JPanel(new BorderLayout(8, 4));
   private final JTextArea approvalText = new JTextArea(6, 40);
   private final JButton approveButton = new JButton("Godkänn");
@@ -89,6 +96,8 @@ public final class JaineChatPanel extends JPanel {
   private String sessionRepositoryId;
   private String sessionId;
   private String sessionProvider;
+  /** The model the running chat uses; changing it keeps the chat, changing provider starts a new one. */
+  private String sessionModelId;
   private AgentClient.ProjectCreation pendingCreation;
   private boolean pendingUncertain;
   private PendingSourceImport pendingSourceImport;
@@ -487,16 +496,14 @@ public final class JaineChatPanel extends JPanel {
     setBorder(new EmptyBorder(8, 8, 8, 8));
 
     JPanel top = new JPanel(new BorderLayout());
-    JLabel title = new JLabel("JAIne");
-    title.setFont(title.getFont().deriveFont(Font.BOLD, 17f));
-    top.add(title, BorderLayout.WEST);
-    top.add(status, BorderLayout.EAST);
+    top.add(status, BorderLayout.WEST);
     contextLabel.setBorder(BorderFactory.createEmptyBorder(4, 0, 4, 0));
     store.addRepositoryStateListener(repositoryListener);
     refreshContextLabel();
 
     JPanel header = new JPanel(new BorderLayout());
     header.add(top, BorderLayout.NORTH);
+    header.add(activeModelLabel, BorderLayout.CENTER);
 
     history.setEditable(false);
     history.setLineWrap(true);
@@ -507,12 +514,15 @@ public final class JaineChatPanel extends JPanel {
     JPanel composer = new JPanel(new BorderLayout(8, 0));
     composer.add(input, BorderLayout.CENTER);
     composer.add(send, BorderLayout.EAST);
-    JPanel choices = new JPanel(new java.awt.GridLayout(1, 3, 8, 0));
+    JPanel choices = new JPanel(new java.awt.GridLayout(2, 2, 8, 4));
     choices.add(providerBox);
     choices.add(modelBox);
     choices.add(allowChanges);
-    allowChanges.setToolTipText("Godkänner vanliga ändringar i den här chatten utan att fråga. "
-        + "Borttagningar och upplåsningar frågar ändå.");
+    choices.add(followChanges);
+    followChanges.setToolTipText("Öppnar och läser om modellen i 2c8 när den ändras via agenten, "
+        + "även när ändringen görs från JAIne-webben.");
+    followTimer.setRepeats(false);
+    allowChanges.setToolTipText("Godkänner alla ändringar i den här chatten utan att fråga.");
     approvalText.setEditable(false);
     approvalText.setLineWrap(true);
     approvalText.setWrapStyleWord(true);
@@ -529,11 +539,10 @@ public final class JaineChatPanel extends JPanel {
     above.add(approvalCard, BorderLayout.NORTH);
     above.add(choices, BorderLayout.CENTER);
     activeModelLabel.setForeground(java.awt.Color.GRAY);
-    above.add(activeModelLabel, BorderLayout.SOUTH);
     bottom.add(above, BorderLayout.NORTH);
     bottom.add(composer, BorderLayout.CENTER);
     for (javax.swing.JComponent component : new javax.swing.JComponent[] {status, input, send, providerBox, modelBox,
-        allowChanges, approveButton, approveSessionButton, denyButton}) {
+        allowChanges, followChanges, approveButton, approveSessionButton, denyButton}) {
       component.setFont(component.getFont().deriveFont(component.getFont().getSize2D() + 1f));
     }
     providerBox.setToolTipText("Provider");
@@ -552,7 +561,7 @@ public final class JaineChatPanel extends JPanel {
     modelBox.addActionListener(e -> {
       if (!updatingBoxes && modelBox.getSelectedItem() instanceof AgentClient.AvailableModel model
           && providerBox.getSelectedItem() instanceof AgentClient.AvailableProvider provider)
-        startSession(provider, model);
+        changeModel(provider, model);
     });
     approveButton.addActionListener(e -> answerApproval(AgentClient.Decision.APPROVE));
     approveSessionButton.addActionListener(e -> answerApproval(AgentClient.Decision.APPROVE_SESSION));
@@ -562,6 +571,15 @@ public final class JaineChatPanel extends JPanel {
       String sid = sessionId;
       // Switched off, the agent asks again.
       if (!allowChangesOn && sid != null) revokeApproval(sid);
+    });
+    followChanges.addActionListener(e -> {
+      if (followChanges.isSelected()) follower.start();
+      else {
+        follower.stop();
+        followTimer.stop();
+        followedModels.clear();
+        followedUnknown = false;
+      }
     });
     send.addActionListener(e -> sendMessage());
     input.addActionListener(e -> sendMessage());
@@ -588,6 +606,7 @@ public final class JaineChatPanel extends JPanel {
           endSessionApproval(sessionId);
           sessionId = null;
           sessionProvider = null;
+          sessionModelId = null;
           modelGeneration.incrementAndGet();
           projectGeneration.incrementAndGet();
           clearChatSource();
@@ -648,7 +667,8 @@ public final class JaineChatPanel extends JPanel {
   }
 
   /** Waits for the reopened model to be shown and puts the zoom and scroll position back. */
-  private void restoreView(se.conciliate.extensions.ui.Binder activeBinder, String title, ViewState state) {
+  private void restoreView(se.conciliate.extensions.ui.Binder activeBinder, String title, ViewState state,
+      boolean quiet) {
     int[] tries = {0};
     javax.swing.Timer timer = new javax.swing.Timer(150, null);
     timer.addActionListener(e -> {
@@ -660,7 +680,7 @@ public final class JaineChatPanel extends JPanel {
       }
       if (done || disposed || ++tries[0] >= 25) {
         timer.stop();
-        if (!disposed) appendSystem(done ? "Zoomnivån och positionen återställdes."
+        if (!disposed && !(done && quiet)) appendSystem(done ? "Zoomnivån och positionen återställdes."
             : "Kunde inte återställa zoomnivån och positionen.");
       }
     });
@@ -758,7 +778,7 @@ public final class JaineChatPanel extends JPanel {
     if (disposed) return;
     String[] model = activeModelContext();
     activeModelLabel.setText(model == null ? "Ingen modell är öppen. Frågan skickas utan aktiv modell."
-        : "Aktiv modell som skickas med: " + model[1]);
+        : "Aktiv modell för kontext: " + model[1]);
   }
 
   /**
@@ -766,6 +786,11 @@ public final class JaineChatPanel extends JPanel {
    * whether Modeling Tool then shows the change. It reports what it found in the chat.
    */
   private void reopenActiveModel() {
+    reopenModel(false);
+  }
+
+  /** As {@link #reopenActiveModel()}; quiet, it says nothing when the model was read again. */
+  private void reopenModel(boolean quiet) {
     se.conciliate.extensions.ui.Shell activeShell = shell;
     se.conciliate.extensions.ui.Binder activeBinder = binder;
     if (activeShell == null || activeBinder == null) {
@@ -793,7 +818,7 @@ public final class JaineChatPanel extends JPanel {
       // The tab's own refresh button keeps the zoom and position, so it is used when it is found.
       javax.swing.JComponent refresh = findRefreshButton(page.get().getComponent());
       if (refresh != null && pressButton(refresh)) {
-        appendSystem("Modellen " + title + " uppdaterades från databasen.");
+        if (!quiet) appendSystem("Modellen " + title + " uppdaterades från databasen.");
         return;
       }
       ViewState viewState = readViewState(page.get().getComponent());
@@ -803,8 +828,8 @@ public final class JaineChatPanel extends JPanel {
         closed.set(true);
         try {
           activeShell.open(header);
-          appendSystem("Modellen " + title + " stängdes och öppnades igen.");
-          if (viewState != null) restoreView(activeBinder, title, viewState);
+          if (!quiet) appendSystem("Modellen " + title + " stängdes och öppnades igen.");
+          if (viewState != null) restoreView(activeBinder, title, viewState, quiet);
         } catch (RuntimeException ex) {
           appendSystem("Modellen " + title + " stängdes men kunde inte öppnas igen: "
               + ex.getClass().getSimpleName() + (ex.getMessage() == null ? "" : " – " + ex.getMessage()));
@@ -818,6 +843,76 @@ public final class JaineChatPanel extends JPanel {
       check.start();
     } catch (RuntimeException ex) {
       appendSystem("Kunde inte läsa om modellen: " + ex.getClass().getSimpleName()
+          + (ex.getMessage() == null ? "" : " – " + ex.getMessage()));
+    }
+  }
+
+  /** Whether any of the approved calls can change a model. Taking or releasing the write lock cannot. */
+  private static boolean changedModels(java.util.List<String> tools) {
+    for (String tool : tools) if (!tool.startsWith("lock_") && !tool.startsWith("unlock_")) return true;
+    return false;
+  }
+
+  /** Changes made through the agent reached the panel. Runs on the Swing thread. */
+  private void changesFollowed(java.util.List<AgentClient.Change> changes) {
+    if (disposed || !followChanges.isSelected()) return;
+    RepositoryContext repo = currentRepository();
+    if (repo == null) return;
+    for (AgentClient.Change change : changes) {
+      if (!repo.id().equalsIgnoreCase(change.repositoryId())) continue;
+      if (change.modelIds().isEmpty()) followedUnknown = true;
+      for (String model : change.modelIds()) {
+        // The latest change goes last.
+        followedModels.remove(model);
+        followedModels.add(model);
+      }
+    }
+    // A reply often makes several calls, so they are collected for a moment.
+    if (!followedModels.isEmpty() || followedUnknown) followTimer.restart();
+  }
+
+  private void showFollowedChanges() {
+    String model = null;
+    for (String id : followedModels) model = id;
+    boolean unknown = followedUnknown;
+    followedModels.clear();
+    followedUnknown = false;
+    if (disposed || !followChanges.isSelected()) return;
+    if (model != null) followModel(model);
+    else if (unknown) reopenModel(true);
+  }
+
+  /** Shows the model that was changed: opened if it was not open, otherwise read again. */
+  private void followModel(String modelId) {
+    se.conciliate.extensions.ui.Shell activeShell = shell;
+    se.conciliate.extensions.ui.Binder activeBinder = binder;
+    if (activeShell == null || activeBinder == null) return;
+    try {
+      var selected = activeBinder.getSelectedPage();
+      for (var page : activeBinder.findAllPages()) {
+        if (!(page.getContent() instanceof se.conciliate.extensions.store.MTModelHeader header)
+            || !modelId.equalsIgnoreCase(header.getUUID())) continue;
+        if (selected.isPresent() && selected.get().equals(page)) {
+          reopenModel(true);
+        } else {
+          activeShell.open(header);
+          // The tab is shown first, since only the shown tab has the button for reading it again.
+          javax.swing.Timer later = new javax.swing.Timer(400, e -> {
+            if (!disposed && followChanges.isSelected()) reopenModel(true);
+          });
+          later.setRepeats(false);
+          later.start();
+        }
+        return;
+      }
+      var headers = store.getCurrentWorkspace().findModelHeadersByUUID(java.util.List.of(modelId));
+      try {
+        if (headers.hasNext()) activeShell.open(headers.next());
+      } finally {
+        headers.dispose();
+      }
+    } catch (Exception ex) {
+      appendSystem("Kunde inte visa den ändrade modellen: " + ex.getClass().getSimpleName()
           + (ex.getMessage() == null ? "" : " – " + ex.getMessage()));
     }
   }
@@ -995,6 +1090,43 @@ public final class JaineChatPanel extends JPanel {
     startSession(provider, model, null);
   }
 
+  /** In a running chat the model is changed within the provider; another provider starts a new chat. */
+  private void changeModel(AgentClient.AvailableProvider provider, AgentClient.AvailableModel model) {
+    applyPendingContextChange();
+    String sid = sessionId;
+    String previous = sessionModelId;
+    String repo = sessionRepositoryId;
+    if (sid == null || previous == null || repo == null || !provider.id().equals(sessionProvider)) {
+      startSession(provider, model);
+      return;
+    }
+    if (model.id().equals(previous)) return;
+    if (!busy.compareAndSet(false, true)) return;
+    long generation = contextGeneration.get();
+    setBusyUi(true);
+    CompletableFuture.supplyAsync(() -> {
+      try { return client.selectModel(sid, provider.id(), model.id()); }
+      catch (Exception ex) { throw new java.util.concurrent.CompletionException(ex); }
+    }).whenComplete((response, error) -> SwingUtilities.invokeLater(() -> {
+      if (disposed) return;
+      finishOperation();
+      if (!sameSession(generation, sid, repo)) return;
+      if (error != null || response == null || !model.id().equals(response.model())) {
+        updatingBoxes = true;
+        try {
+          for (int i = 0; i < modelBox.getItemCount(); i++)
+            if (modelBox.getItemAt(i).id().equals(previous)) modelBox.setSelectedIndex(i);
+        } finally { updatingBoxes = false; }
+        appendSystem("Modellen kunde inte bytas.");
+        return;
+      }
+      sessionModelId = model.id();
+      modelLabel.setText("Modell: " + provider + " / " + model);
+      appendSystem("Modell: " + model + ".");
+      rememberChoice(provider.id(), model.id());
+    }));
+  }
+
   private void startSession(AgentClient.AvailableProvider provider, AgentClient.AvailableModel model,
       Runnable afterCreated) {
     applyPendingContextChange();
@@ -1018,9 +1150,13 @@ public final class JaineChatPanel extends JPanel {
         appendSystem("Kunde inte skapa chatten med den modellen.");
         return;
       }
+      // A choice made before the first message carries over to the new chat.
+      boolean keepChoice = sessionId == null && allowChangesOn;
       endSessionApproval(sessionId);
+      if (keepChoice) setAllowChanges(true);
       sessionId = created.sessionId();
       sessionProvider = created.provider();
+      sessionModelId = created.model();
       sessionRepositoryId = repo.id();
       modelGeneration.incrementAndGet();
       projectGeneration.incrementAndGet();
@@ -1058,7 +1194,7 @@ public final class JaineChatPanel extends JPanel {
               // An older agent has no settings; it is then configured where it runs.
             }
           }
-          String text = ok ? "agent: ansluten" + detail : "agent: ej nåbar";
+          String text = ok ? "Agent: ansluten" + detail : "Agent: ej nåbar";
           boolean again = connecting && attempt < 30;
           SwingUtilities.invokeLater(() -> {
             if (disposed || !target.isCurrent()) return;
@@ -2534,6 +2670,7 @@ public final class JaineChatPanel extends JPanel {
     endSessionApproval(sessionId);
     sessionId = null;
     sessionProvider = null;
+    sessionModelId = null;
     sessionRepositoryId = null;
     modelLabel.setText("Modell: ingen session");
     projectLabel.setText("Projekt: ingen session");
@@ -2550,6 +2687,7 @@ public final class JaineChatPanel extends JPanel {
 
   public void dispose() {
     disposed = true;
+    follower.stop();
     denyPendingApproval();
     se.conciliate.extensions.ui.Binder activeBinder = binder;
     if (activeBinder != null) activeBinder.removeBinderListener(binderListener);
@@ -2609,6 +2747,7 @@ public final class JaineChatPanel extends JPanel {
       endSessionApproval(sessionId);
       sessionId = null;
       sessionProvider = null;
+      sessionModelId = null;
       sessionRepositoryId = context.id();
       modelLabel.setText("Modell: ingen session");
       projectGeneration.incrementAndGet();
@@ -2730,7 +2869,8 @@ public final class JaineChatPanel extends JPanel {
                         return;
                       }
                       appendAssistant(result.reply());
-                      if (!approvedTools.isEmpty()) {
+                      // Followed changes are read again by the follower, also those made here.
+                      if (changedModels(approvedTools) && !followChanges.isSelected()) {
                         // The change may not have reached the client yet, so the model is opened again a moment later.
                         javax.swing.Timer later = new javax.swing.Timer(500, e -> {
                           if (!disposed) reopenActiveModel();

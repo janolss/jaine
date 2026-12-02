@@ -64,17 +64,17 @@ public final class JaineSidebar implements Sidebar {
 
   @Override
   public Icon getIcon() {
-    return null;
+    return new JaineIcon(32);
   }
 
   @Override
   public Icon getMediumIcon() {
-    return null;
+    return new JaineIcon(24);
   }
 
   @Override
   public Icon getSmallIcon() {
-    return null;
+    return new JaineIcon(16);
   }
 
   @Override

@@ -199,6 +199,7 @@ async fn server_token_can_list_models_without_interactive_login() {
         .find(|item| item["id"] == "copilot-2c8-grounded")
         .unwrap();
     assert_eq!(registered["requiresLogin"], false);
+    assert_eq!(registered["name"], "GitHub Copilot");
     let response: serde_json::Value = client
         .get(format!("{base}/v1/providers/copilot-2c8-grounded/models"))
         .bearer_auth("agent-secret")

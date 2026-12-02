@@ -11,7 +11,7 @@ Node.js runtime and, on macOS, the GitHub Copilot CLI. Ollama is not included.
 | `modelm8/bin/modelm8` | modelM8 launcher. |
 | `modelm8.lock.json` | modelM8 release and verified archive checksum. |
 | `copilot/bin/copilot`, `copilot/LICENSE.md` | Unmodified GitHub Copilot CLI 1.0.117 and its licence (macOS ARM64 only). |
-| `plugin/jaine.jar`, `plugin/jaine.jar.sha256` | Optional: the Modeling Tool plugin, only in locally built packages. |
+| `plugin/jaine.jar`, `plugin/jaine.jar.sha256` | The Modeling Tool plugin. Optional when a package is built by hand without `--plugin-jar`. |
 
 ## Install on macOS
 
@@ -62,11 +62,9 @@ needs to be typed.
 When changes are allowed, every call that can change something is shown in the
 chat with its arguments and only runs after you approve it. **Godkänn** (approve)
 applies to the call shown. **Godkänn alla ändringar i sessionen** (approve all
-changes in the session) lets ordinary changes run without asking until you
+changes in the session) lets every change run without asking until you
 choose **Fråga om varje ändring igen** (ask about every change again), leave the
-session or restart JAIne. Deletions, unlocks, changing a symbol or moving objects
-on the canvas, swimlane settings, model versions, accepting drafts, custom
-relation scripts and new repositories are always asked. An unanswered call is
+session or restart JAIne. Nothing is excepted, deletions and scripts included. An unanswered call is
 denied after ten minutes. Use a test environment: an approved call cannot be
 undone in JAIne, and some tools make several changes in one call. Decisions are
 logged in `~/Library/Application Support/JAIne/Data/approvals.jsonl`.

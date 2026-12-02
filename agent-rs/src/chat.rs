@@ -184,7 +184,10 @@ fn source_context_system_prompt(context: &ChatContext) -> String {
             lines.push(format!("{name}: {value}"));
         }
     }
-    lines.push("Answer in the language of the user's message, briefly and clearly. Do not invent data.".to_string());
+    lines.push(
+        "Answer in the language of the user's message, briefly and clearly. Do not invent data."
+            .to_string(),
+    );
     lines.join("\n")
 }
 
@@ -586,9 +589,43 @@ fn extra_rounds(request: &ChatRequest) -> usize {
         .map_or(0, |approver| approver.approved().min(MAX_EXTRA_ROUNDS))
 }
 
+/// The title of the model a call is about, so that the user is told which model is changed.
+/// Nothing is shown if the call names no model or the title cannot be found quickly.
+async fn model_title(
+    config: &Config,
+    repository_id: &str,
+    args: &Map<String, Value>,
+) -> Option<String> {
+    let model_id = args.get("modelId")?.as_str()?;
+    let lookup = call_modelm8_tool(
+        config,
+        "find_models",
+        json!({"repositoryId": repository_id, "maxResults": "500"}),
+    );
+    let result = tokio::time::timeout(std::time::Duration::from_secs(5), lookup)
+        .await
+        .ok()?
+        .ok()?;
+    let found: Value = match result.structured {
+        Some(value) => value,
+        None => serde_json::from_str(&result.text).ok()?,
+    };
+    found["models"]
+        .as_array()?
+        .iter()
+        .find(|model| {
+            model["uuid"]
+                .as_str()
+                .is_some_and(|uuid| uuid.eq_ignore_ascii_case(model_id))
+        })
+        .and_then(|model| model["title"].as_str())
+        .map(str::to_owned)
+}
+
 /// Decides whether a call may run. `Ok` carries the approval of a changing call,
 /// `Err` the result to give the model instead of running it.
 async fn confirm_tool_call(
+    config: &Config,
     name: &str,
     args: &Map<String, Value>,
     request: &ChatRequest,
@@ -603,11 +640,13 @@ async fn confirm_tool_call(
              Refer the user to JAIne's web view."
         }
         Some(approver) => {
+            let model_title = model_title(config, &request.context.repository_id, args).await;
             let (approval, decision) = approver
-                .ask(
+                .ask_about(
                     &request.context.repository_id,
                     name,
                     Value::Object(args.clone()),
+                    model_title,
                 )
                 .await;
             // Arguments are left out: they can hold model content.
@@ -662,7 +701,7 @@ async fn run_experimental_tool(
         }
         args.insert("repositoryId".into(), json!(repository));
     }
-    let approval = match confirm_tool_call(name, &args, request, session_id).await {
+    let approval = match confirm_tool_call(config, name, &args, request, session_id).await {
         Ok(approval) => approval,
         Err(refused) => return Ok(refused),
     };
@@ -672,13 +711,16 @@ async fn run_experimental_tool(
         approver
             .record_outcome(approval, Outcome::NotExecuted)
             .await;
-        return Ok(json!({"error": "The answer was cancelled before the call.", "tool": name}).to_string());
+        return Ok(
+            json!({"error": "The answer was cancelled before the call.", "tool": name}).to_string(),
+        );
     }
     if let Some(approver) = &request.approver {
         approver.running_tool(name);
     }
     let called = crate::timing::Timing::start();
-    let result = call_discovered_modelm8_tool(config, name, Value::Object(args)).await;
+    let arguments = Value::Object(args);
+    let result = call_discovered_modelm8_tool(config, name, arguments.clone()).await;
     // The name is in the discovered catalogue, checked above.
     log_tool_time(name, &called);
     if let Some(approver) = &request.approver {
@@ -691,6 +733,10 @@ async fn run_experimental_tool(
             Err(_) => Outcome::Unknown,
         };
         approver.record_outcome(approval, outcome).await;
+        // Clients that follow the changes are told, also after a failure that may have changed something.
+        if outcome != Outcome::NotExecuted && crate::changes::changes_models(name) {
+            crate::changes::record(repository, name, &arguments);
+        }
     }
     match result {
         Ok(result) => tool_text(&result),
@@ -876,7 +922,10 @@ fn system_prompt(named_tools: Option<&Value>) -> String {
         "Shared responsibility: compare RACI with get_roles_and_responsibilities (per model) or describe_role for other roles; do not invent.".to_string(),
         "Before the user's latest message JAIne adds details for this message, marked [JAIne]: the current repository and any selected model.".to_string(),
     ];
-    lines.push("Answer in the language of the user's message, briefly and clearly. Do not invent data.".to_string());
+    lines.push(
+        "Answer in the language of the user's message, briefly and clearly. Do not invent data."
+            .to_string(),
+    );
     lines.join("\n")
 }
 
@@ -901,10 +950,7 @@ fn one_line(value: &str) -> String {
 fn turn_message(context: &ChatContext, write_scope: Option<&str>, message: &str) -> String {
     let mut lines = vec![
         "[JAIne] Details for this message, not written by the user:".to_string(),
-        format!(
-            "Current repositoryId (fallback): {}",
-            context.repository_id
-        ),
+        format!("Current repositoryId (fallback): {}", context.repository_id),
     ];
     for (name, value) in [
         ("repositoryName", &context.repository_name),
@@ -2016,12 +2062,20 @@ mod tests {
             "context": {"repositoryId": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"}
         }))
         .unwrap();
-        let reading = confirm_tool_call("find_models", &Map::new(), &request, "session").await;
+        let reading = confirm_tool_call(
+            &secret_config(),
+            "find_models",
+            &Map::new(),
+            &request,
+            "session",
+        )
+        .await;
         assert_eq!(reading, Ok(None));
         for name in ["delete_model", "lock_write_repository", "execute_relation"] {
-            let refused = confirm_tool_call(name, &Map::new(), &request, "session")
-                .await
-                .expect_err("the call must be refused");
+            let refused =
+                confirm_tool_call(&secret_config(), name, &Map::new(), &request, "session")
+                    .await
+                    .expect_err("the call must be refused");
             assert!(refused.contains("Nothing was changed"), "{refused}");
         }
     }

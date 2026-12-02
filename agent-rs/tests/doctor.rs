@@ -780,7 +780,10 @@ fn cli_rejects_doctor_arguments_without_starting_the_server() {
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(2));
-    assert!(text(&output).contains("Usage: jaine-agent [setup|doctor [--ollama|--modelm8]]"));
+    assert!(
+        text(&output)
+            .contains("Usage: jaine-agent [web [--no-browser]|setup|doctor [--ollama|--modelm8]]")
+    );
 }
 
 fn synthetic_declaration() -> serde_json::Value {

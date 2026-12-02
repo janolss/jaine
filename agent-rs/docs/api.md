@@ -85,7 +85,7 @@ support, not that storage or providers are reachable right now.
 
 ## Providers and sessions
 
-**`GET /v1/providers`** lists `ollama` and, if configured, the Copilot provider.
+**`GET /v1/providers`** lists `ollama` and, if configured, the Copilot provider. Each provider has an `id` for the API and a `name` for people (*Ollama*, *GitHub Copilot*); clients show the name.
 Each entry has `id`, `enabled`, `status` and `requiresLogin`. Ollama also has
 `configuredModel`, `models` and `configuredModelPresent`; the model list is
 fetched on every call. When Ollama cannot be reached, `status` is `unavailable`
@@ -166,6 +166,16 @@ cancelled. See [cancelling](chat.md#cancelling-a-turn).
 **`GET /v1/session/approval?sessionId=…`** and
 **`POST /v1/session/approval/revoke`** with `{"sessionId"}`: read and revoke
 session-wide approval.
+
+**`GET /v1/changes?since=N&wait=S`**: the changes made in 2c8 through the agent
+by any chat, after change number `N`. If there is none, the call waits up to `S`
+seconds (at most 30) for one. Returns `{"latest": N, "changes": [{"seq",
+"repositoryId", "tool", "targets", "atMs"}]}`; `targets` holds the identifiers the
+call named (such as `modelId`), never any content. Without `since` it answers at
+once with no changes and the latest number, which is where a client starts. A
+call that failed in a way that may have changed something is included. The
+changes are kept in memory (the latest 200) and the numbering starts again when
+the agent restarts, which a client sees as a `latest` lower than its `since`.
 
 ## History
 
@@ -276,6 +286,7 @@ the 2c8 API key.
 | `POST`, `GET /simple/login` | Start / poll GitHub login. |
 | `GET /simple/models` | Models of the selected provider. |
 | `GET`, `POST /simple/model-choice` | Last model per provider. |
+| `GET`, `POST /simple/last-choice` | Last provider and repository: `{"provider"?, "repositoryId"?}`; the parts are saved one by one. |
 | `POST /simple/connect` | `{"baseUrl", "apiKey", "allowWrites"}` — start modelM8 without saving. |
 
 The `/v1/chats…` endpoints are also available under `/simple/chats…`; the web

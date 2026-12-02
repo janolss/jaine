@@ -13,6 +13,7 @@ encryption; protect the disk and any backups.
 | [Artifacts](#artifacts) | `workspace/<project>/` and `workspace-history/<project>/` | On first artifact write |
 | [Saved chats](#saved-chats) | `web-chats/` | Opt-in in the simple web UI |
 | Last model per provider | `web-model-choice.json` | Simple web UI |
+| Last provider and repository | `web-last-choice.json` | Simple web UI |
 | [2c8 settings](#2c8-settings) | `web-2c8.json`, `web-2c8.key` | Saved from the simple web UI's settings |
 | [`agent.json`](#agentjson) | `agent.json` | While `jaine-agent web` runs |
 | [Approval journal](#approval-journal) | `approvals.jsonl` | Whenever a write is approved or denied |

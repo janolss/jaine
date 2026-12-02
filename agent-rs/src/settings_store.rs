@@ -158,6 +158,35 @@ pub(crate) fn remove_agent_file(dir: &Path, token: &str) {
     }
 }
 
+/// The address of another web agent that is still running, if any. The file
+/// may be left over from a crash, so the process must be alive and its port
+/// must accept a connection.
+pub(crate) fn running_agent(dir: &Path) -> Option<String> {
+    let bytes = read_private(&dir.join(AGENT_FILE), MAX_BYTES)?;
+    let value = serde_json::from_slice::<serde_json::Value>(&bytes).ok()?;
+    let pid = i32::try_from(value["pid"].as_i64()?).ok()?;
+    let base_url = value["baseUrl"].as_str()?;
+    let address = base_url
+        .strip_prefix("http://")?
+        .parse::<std::net::SocketAddr>()
+        .ok()?;
+    if pid == i32::try_from(std::process::id()).ok()? || !address.ip().is_loopback() {
+        return None;
+    }
+    #[cfg(unix)]
+    let alive = {
+        // SAFETY: signal 0 only checks that the process exists.
+        let found = unsafe { libc::kill(pid, 0) } == 0;
+        found || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    };
+    #[cfg(not(unix))]
+    let alive = true;
+    (alive
+        && std::net::TcpStream::connect_timeout(&address, std::time::Duration::from_millis(500))
+            .is_ok())
+    .then(|| base_url.to_string())
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -227,6 +256,27 @@ mod tests {
         forget(&dir).unwrap();
         assert!(load(&dir).is_none());
         forget(&dir).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_running_agent_is_found_only_while_its_process_and_port_are_alive() {
+        let dir = temp();
+        assert_eq!(running_agent(&dir), None);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        // Our own process is never "another" agent.
+        write_agent_file(&dir, &url, "tok").unwrap();
+        assert_eq!(running_agent(&dir), None);
+        // A live parent process (the test runner) with an open port counts.
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join(AGENT_FILE)).unwrap()).unwrap();
+        value["pid"] = serde_json::json!(std::os::unix::process::parent_id());
+        replace_private(&dir.join(AGENT_FILE), &serde_json::to_vec(&value).unwrap()).unwrap();
+        assert_eq!(running_agent(&dir), Some(url));
+        // A closed port means a stale file.
+        drop(listener);
+        assert_eq!(running_agent(&dir), None);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

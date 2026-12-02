@@ -186,6 +186,9 @@ pub(crate) struct PendingCall {
     /// Whether the answer may cover later changes in the chat.
     pub session_approvable: bool,
     pub expires_in_seconds: u64,
+    /// The title of the model the call changes, when it names one and the title is known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_title: Option<String>,
 }
 
 fn hyphenated<S: serde::Serializer>(id: &Uuid, serializer: S) -> Result<S::Ok, S::Error> {
@@ -455,11 +458,23 @@ impl Approver {
     /// denied, or any call after an unanswered one or a journal failure, is not
     /// asked about again. Nor is a change the user has approved for the chat.
     /// An approval only counts once it has been written down.
+    #[cfg(test)]
     pub(crate) async fn ask(
         &self,
         repository_id: &str,
         tool: &str,
         arguments: Value,
+    ) -> (Uuid, Decision) {
+        self.ask_about(repository_id, tool, arguments, None).await
+    }
+
+    /// As [`Self::ask`], telling the user the title of the model the call is about.
+    pub(crate) async fn ask_about(
+        &self,
+        repository_id: &str,
+        tool: &str,
+        arguments: Value,
+        model_title: Option<String>,
     ) -> (Uuid, Decision) {
         let id = Uuid::new_v4();
         let settled = {
@@ -489,7 +504,9 @@ impl Approver {
             Some(decision) => (decision, false, None),
             None if covered.is_some() => (Decision::Approved, false, Some("used")),
             None => {
-                let (decision, grant) = self.wait_for_answer(id, tool, arguments.clone()).await;
+                let (decision, grant) = self
+                    .wait_for_answer(id, tool, arguments.clone(), model_title)
+                    .await;
                 grant_from = grant;
                 let session = grant.map(|_| "granted");
                 (decision, decision != Decision::Unavailable, session)
@@ -591,6 +608,7 @@ impl Approver {
         id: Uuid,
         tool: &str,
         arguments: Value,
+        model_title: Option<String>,
     ) -> (Decision, Option<u64>) {
         let (answer, answered) = oneshot::channel();
         let asked_at = self.grants.asking(&self.session_id);
@@ -602,6 +620,7 @@ impl Approver {
                 destructive: is_destructive(tool),
                 session_approvable: tools::is_session_approvable_tool(tool),
                 expires_in_seconds: self.timeout.as_secs(),
+                model_title,
             },
             answer,
         };
@@ -1232,7 +1251,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_approval_for_the_session_covers_only_ordinary_changes_in_its_repository() {
+    async fn an_approval_for_the_session_covers_every_change_in_its_repository() {
         let suspended = Suspended::default();
         let calls = vec![
             ("repository", "update_titles", json!({"title": "refused"})),
@@ -1262,13 +1281,6 @@ mod tests {
         let decisions = loop {
             match step {
                 Step::Ask { call, .. } => {
-                    // A call that must be approved alone stays open when refused.
-                    if !call.session_approvable {
-                        assert_eq!(
-                            suspended.answer(call.id, "session", Answer::Session).err(),
-                            Some(Rejected::OnlyOnce)
-                        );
-                    }
                     questions.push(call.tool.clone());
                     let resumed = suspended.answer(call.id, "session", true).unwrap();
                     step = suspended.advance(resumed).await;
@@ -1279,21 +1291,22 @@ mod tests {
                         .filter(|record| record.by_session)
                         .map(|record| record.tool.as_str())
                         .collect();
-                    assert_eq!(silent, ["reuse_symbol"]);
+                    assert_eq!(
+                        silent,
+                        [
+                            "reuse_symbol",
+                            "delete_model",
+                            "execute_relation",
+                            "create_repository",
+                            "a_tool_added_later"
+                        ]
+                    );
                     break result.unwrap();
                 }
             }
         };
-        assert_eq!(
-            questions,
-            [
-                "delete_model",
-                "execute_relation",
-                "create_repository",
-                "a_tool_added_later",
-                "update_titles"
-            ]
-        );
+        // Only a call in another repository is asked about.
+        assert_eq!(questions, ["update_titles"]);
         // The call refused earlier stays refused.
         assert_eq!(decisions[3], Decision::Denied);
         assert_eq!(decisions[2], Decision::Approved);
