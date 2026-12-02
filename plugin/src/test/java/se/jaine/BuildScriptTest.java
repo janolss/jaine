@@ -23,7 +23,6 @@ final class BuildScriptTest {
 
   @BeforeEach
   void setup() throws Exception {
-    assumeTrue(Files.isExecutable(Path.of("/bin/bash")));
     javaHome = Path.of(System.getProperty("java.home"));
     assumeTrue(Files.isExecutable(javaHome.resolve("bin/javac")) && Files.isExecutable(javaHome.resolve("bin/jar")));
     Path candidate = Path.of("target", "build-script-regression").toAbsolutePath();
@@ -33,6 +32,8 @@ final class BuildScriptTest {
     Path mvn = bin.resolve("mvn");
     Files.writeString(mvn, "#!/bin/bash\nprintf 'JAVA_HOME=%s\\n' \"$JAVA_HOME\"\nprintf '<%s>\\n' \"$@\"\n");
     assertTrue(mvn.toFile().setExecutable(true));
+    Files.writeString(bin.resolve("mvn.cmd"),
+        "@echo off\r\necho JAVA_HOME=%JAVA_HOME%\r\n:loop\r\nif \"%~1\"==\"\" exit /b 0\r\necho ^<%~1^>\r\nshift\r\ngoto loop\r\n");
   }
 
   @AfterEach
@@ -47,6 +48,7 @@ final class BuildScriptTest {
   private record Result(int status, String output) {}
 
   private Result run(Map<String, String> environment, String... args) throws Exception {
+    assumeTrue(Files.isExecutable(Path.of("/bin/bash")));
     var command = new java.util.ArrayList<>(List.of("/bin/bash", "scripts/build.sh"));
     command.addAll(List.of(args));
     ProcessBuilder pb = new ProcessBuilder(command).redirectErrorStream(true);
@@ -105,5 +107,54 @@ final class BuildScriptTest {
     Result result = run(Map.of("JAVA_HOME", dir.resolve("missing-java").toString()));
     assertEquals(0, result.status(), result.output());
     assertTrue(result.output().contains("JAVA_HOME=" + expected), result.output());
+  }
+
+  private static String powershell() {
+    for (String candidate : List.of("pwsh", "powershell")) {
+      try {
+        Process p = new ProcessBuilder(candidate, "-NoProfile", "-Command", "exit 0").redirectErrorStream(true).start();
+        p.getInputStream().readAllBytes();
+        if (p.waitFor() == 0) return candidate;
+      } catch (Exception ignored) {
+        // not installed
+      }
+    }
+    return null;
+  }
+
+  @Test
+  void powershellScriptPassesJavaHomeAndValidatedJarToMaven() throws Exception {
+    String shell = powershell();
+    assumeTrue(shell != null);
+    boolean windows = System.getProperty("os.name", "").toLowerCase(java.util.Locale.ROOT).contains("win");
+    // The stub is mvn.cmd on Windows; elsewhere the bash stub named mvn serves pwsh.
+    Path jar = dir.resolve("framework.jar");
+    try (JarOutputStream out = new JarOutputStream(Files.newOutputStream(jar))) {
+      out.putNextEntry(new JarEntry("synthetic"));
+      out.closeEntry();
+    }
+    var command = new java.util.ArrayList<>(List.of(shell, "-NoProfile", "-File", "scripts/build.ps1", "-EfJar", jar.toString()));
+    ProcessBuilder pb = new ProcessBuilder(command).redirectErrorStream(true);
+    pb.environment().remove("EF_JAR");
+    pb.environment().put("JAVA_HOME", javaHome.toString());
+    String sep = windows ? ";" : ":";
+    pb.environment().put("PATH", dir.resolve("bin") + sep + System.getenv("PATH"));
+    Process process = pb.start();
+    ByteArrayOutputStream output = new ByteArrayOutputStream();
+    process.getInputStream().transferTo(output);
+    String text = output.toString(StandardCharsets.UTF_8);
+    assertEquals(0, process.waitFor(), text);
+    assertTrue(text.contains("JAVA_HOME=" + javaHome), text);
+    assertTrue(text.contains("<-Djaine.ef.jar=" + jar.toRealPath() + ">"), text);
+
+    pb = new ProcessBuilder(shell, "-NoProfile", "-File", "scripts/build.ps1", "-EfJar", dir.resolve("missing.jar").toString())
+        .redirectErrorStream(true);
+    pb.environment().put("JAVA_HOME", javaHome.toString());
+    pb.environment().put("PATH", dir.resolve("bin") + sep + System.getenv("PATH"));
+    process = pb.start();
+    output = new ByteArrayOutputStream();
+    process.getInputStream().transferTo(output);
+    assertNotEquals(0, process.waitFor());
+    assertTrue(output.toString(StandardCharsets.UTF_8).contains("EF_JAR"));
   }
 }

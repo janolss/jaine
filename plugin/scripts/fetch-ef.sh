@@ -10,8 +10,13 @@
 # export the packages store 12.0 and ui 5.0 that the plugin's manifest requires.
 set -euo pipefail
 
-URL="https://extension.2c8.com/api/2025.2/dependencies/ExtensionFrameworkMaven-2025.2-SNAPSHOT.jar"
-SHA256="c9638f45ce82e849e7fc3904b6840bcef24241779deb789faad73e4083656f7f"
+LOCK="$(cd "$(dirname "$0")" && pwd)/ef.lock"
+URL="$(sed -n 's/^URL=//p' "$LOCK" | tr -d '\r')"
+SHA256="$(sed -n 's/^SHA256=//p' "$LOCK" | tr -d '\r')"
+if [[ -z "$URL" || -z "$SHA256" ]]; then
+  echo "ef.lock must define URL and SHA256." >&2
+  exit 1
+fi
 
 DEST="${1:?usage: fetch-ef.sh <folder>}"
 JAR="$DEST/ExtensionFrameworkMaven-2025.2-SNAPSHOT.jar"

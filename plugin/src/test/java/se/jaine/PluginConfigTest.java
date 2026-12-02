@@ -5,6 +5,10 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import java.util.List;
 
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
@@ -36,6 +40,8 @@ final class PluginConfigTest {
 
   @Test
   void theWebAgentIsFoundThroughItsPrivateFileUnlessSomethingElseIsSet() throws Exception {
+    org.junit.jupiter.api.Assumptions.assumeTrue(
+        java.nio.file.FileSystems.getDefault().supportedFileAttributeViews().contains("posix"));
     var field = JaineConfig.class.getDeclaredField("runtimeConnection");
     field.setAccessible(true);
     Object previous = field.get(null);
@@ -91,6 +97,56 @@ final class PluginConfigTest {
       restore("jaine.agent.file", oldFile);
       restore("jaine.agent.baseUrl", oldUrl);
       restore("jaine.agent.token", oldToken);
+      java.nio.file.Files.deleteIfExists(file);
+      java.nio.file.Files.deleteIfExists(dir);
+    }
+  }
+
+  private static JaineConfig.AclRule allow(String who) { return new JaineConfig.AclRule(true, who); }
+
+  @Test
+  void aclDecisionAcceptsOnlyOwnerSystemAndAdministrators() {
+    String me = "PC\\alice";
+    assertTrue(JaineConfig.aclIsPrivate(me, List.of(allow("PC\\alice"))));
+    assertTrue(JaineConfig.aclIsPrivate(me, List.of(allow("pc\\ALICE"), allow("NT AUTHORITY\\SYSTEM"),
+        allow("BUILTIN\\Administrators"))));
+    assertTrue(JaineConfig.aclIsPrivate(me, List.of()));
+    assertTrue(JaineConfig.aclIsPrivate(me, List.of(new JaineConfig.AclRule(false, "BUILTIN\\Users"))),
+        "deny entries do not grant access");
+    assertFalse(JaineConfig.aclIsPrivate(me, List.of(allow("PC\\alice"), allow("BUILTIN\\Users"))));
+    assertFalse(JaineConfig.aclIsPrivate(me, List.of(allow("Everyone"))));
+    assertFalse(JaineConfig.aclIsPrivate(me, List.of(allow("PC\\bob"))));
+    assertFalse(JaineConfig.aclIsPrivate(me, List.of(allow(null))));
+    assertFalse(JaineConfig.aclIsPrivate(null, List.of()));
+  }
+
+  @Test
+  void theWebAgentFileIsCheckedWithItsAclWhereThereIsNoPosixView() throws Exception {
+    var fs = java.nio.file.FileSystems.getDefault().supportedFileAttributeViews();
+    org.junit.jupiter.api.Assumptions.assumeTrue(fs.contains("acl") && !fs.contains("posix"));
+    String oldFile = System.getProperty("jaine.agent.file");
+    java.nio.file.Path dir = java.nio.file.Files.createTempDirectory("jaine-agent-acl");
+    java.nio.file.Path file = dir.resolve("agent.json");
+    try {
+      System.setProperty("jaine.agent.file", file.toString());
+      java.nio.file.Files.writeString(file, "{\"baseUrl\":\"http://127.0.0.1:4321\",\"token\":\"found-token\",\"pid\":"
+          + ProcessHandle.current().pid() + "}");
+      var view = java.nio.file.Files.getFileAttributeView(file, java.nio.file.attribute.AclFileAttributeView.class);
+      var me = file.getFileSystem().getUserPrincipalLookupService().lookupPrincipalByName(System.getProperty("user.name"));
+      var users = file.getFileSystem().getUserPrincipalLookupService().lookupPrincipalByName("BUILTIN\\Users");
+      var entry = java.nio.file.attribute.AclEntry.newBuilder()
+          .setType(java.nio.file.attribute.AclEntryType.ALLOW).setPrincipal(me)
+          .setPermissions(java.nio.file.attribute.AclEntryPermission.READ_DATA,
+              java.nio.file.attribute.AclEntryPermission.WRITE_DATA,
+              java.nio.file.attribute.AclEntryPermission.READ_ATTRIBUTES,
+              java.nio.file.attribute.AclEntryPermission.READ_ACL).build();
+      view.setAcl(List.of(entry));
+      assertNotNull(JaineConfig.announcedAgent(), "only the owner may read");
+
+      view.setAcl(List.of(entry, java.nio.file.attribute.AclEntry.newBuilder(entry).setPrincipal(users).build()));
+      assertNull(JaineConfig.announcedAgent(), "another principal may read");
+    } finally {
+      restore("jaine.agent.file", oldFile);
       java.nio.file.Files.deleteIfExists(file);
       java.nio.file.Files.deleteIfExists(dir);
     }
