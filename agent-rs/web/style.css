@@ -13,3 +13,8 @@ button { margin-top: .75rem; padding: .6rem 1rem; font: inherit; cursor: pointer
 .approval { padding: .75rem; background: #fff6e0; border: 1px solid #e0b95b; border-radius: .4rem; }
 .approval pre { max-height: 16rem; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; background: white; padding: .5rem; }
 .approval button { margin-right: .6rem; }
+#ims-project-library { margin-block: 1.5rem; padding: 1rem; background: #eef3f8; border: 1px solid #d5e0eb; border-radius: .6rem; }
+.ims-project-card, .ims-run-card { margin-block: .75rem; padding: .75rem; background: white; border: 1px solid #d9e0e7; border-radius: .4rem; overflow-wrap: anywhere; }
+.ims-project-card h3, .ims-run-card h4 { margin: 0; }
+#ims-project-detail { margin-top: 1rem; padding-top: .5rem; border-top: 1px solid #c7d2de; }
+#ims-project-detail[hidden] { display: none; }

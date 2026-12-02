@@ -33,6 +33,8 @@ function setup(fetch, fragment = "") {
       .concat(["load-sessions", "sessions", "more-sessions", "view-history", "more-history", "history-status", "history", "history-id"])
       .concat(["load-projects", "projects", "more-projects", "select-project", "current-project", "project-status"])
       .concat(["project-name", "create-project", "abandon-project", "creation-status"])
+      .concat(["load-ims-projects", "ims-project-list", "more-ims-projects", "ims-project-status",
+        "ims-project-detail", "ims-project-title", "ims-project-summary", "ims-project-next", "ims-runs", "ims-run-status"])
       .concat(["load-artifacts", "artifacts", "more-artifacts", "view-artifact", "artifact-status", "artifact-content"])
       .concat(["artifact-edit-name", "artifact-edit-selected", "artifact-edit-open", "artifact-edit-new",
         "artifact-draft", "artifact-save", "artifact-reconcile", "artifact-comparison", "artifact-accept-head",
@@ -1513,6 +1515,7 @@ test("project creation is explicit, capability-gated and independent of a sessio
     if (url === "/v1/capabilities") return jsonResponse({ version: 1, projectCreation: { idempotencyKey: true } });
     return { ...jsonResponse({ version: 1, id: projectId, definition: { name: "<projekt>", description: "" } }), status: 201 };
   });
+  elements.repository.value = "";
   elements["project-name"].value = "<projekt>";
   assert.equal(calls.length, 0);
   await elements["create-project"].emit("click");
@@ -1522,6 +1525,55 @@ test("project creation is explicit, capability-gated and independent of a sessio
   assert.deepEqual(JSON.parse(calls[1].options.body), { name: "<projekt>", description: "" });
   assert.match(elements["creation-status"].textContent, /<projekt>/);
   assert.match(elements["creation-status"].textContent, /Ingen session/);
+});
+
+test("IMS project library reads paginated run history without an active chat", async () => {
+  const projectId = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+  const planSourceId = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
+  const runs = Array.from({ length: 101 }, (_, index) => {
+    const id = (index + 1).toString(16).padStart(8, "0");
+    return {
+      id: `${id}-0000-0000-0000-${id}0000`,
+      projectId,
+      createdAtMs: (index + 1) * 1000,
+      planSourceId,
+      sourceCount: 2,
+      baselineSha256: "a".repeat(64),
+      targetRepositoryId: null,
+      phase: "g0",
+      status: "in_progress",
+    };
+  });
+  const calls = [];
+  const { elements } = setup(async url => {
+    calls.push(url);
+    if (url === "/v1/project-pages?limit=10") {
+      return jsonResponse({
+        projects: [{ version: 1, id: projectId, definition: { name: "IMS-plan", description: "" } }],
+        nextCursor: null,
+      });
+    }
+    if (url === `/v1/projects/${projectId}/ims/runs?limit=100`) {
+      return jsonResponse({ runs: runs.slice(0, 100), nextCursor: runs[99].id });
+    }
+    if (url === `/v1/projects/${projectId}/ims/runs?limit=100&after=${runs[99].id}`) {
+      return jsonResponse({ runs: runs.slice(100), nextCursor: null });
+    }
+    throw new Error(`unexpected request: ${url}`);
+  });
+  elements.repository.value = "";
+  await elements["load-ims-projects"].emit("click");
+  assert.equal(elements["ims-project-list"].children.length, 1);
+  const projectCard = elements["ims-project-list"].children[0];
+  await projectCard.children[2].emit("click");
+  assert.equal(calls.length, 3);
+  assert.equal(elements["ims-runs"].children.length, 101);
+  assert.match(elements["ims-project-summary"].textContent, /Senaste fas: G0/);
+  assert.match(elements["ims-project-summary"].textContent, /Pågår/);
+  assert.match(elements["ims-project-next"].textContent, /2 källor/);
+  assert.match(elements["ims-runs"].children[0].children[0].children[0].textContent, /Senaste körning/);
+  assert.match(elements["ims-runs"].children[0].children[0].children[4].textContent, new RegExp(runs[100].id));
+  assert.ok(calls.every(url => !url.includes("/session/") && !url.includes("/chat")));
 });
 
 test("missing capability and invalid names never send a project", async () => {
@@ -1587,12 +1639,18 @@ test("stale preflight cannot send with a new token or repository", async () => {
   assert.equal(elements["creation-status"].textContent, "");
 });
 
-test("late project success cannot leak into new context and requires explicit abandonment", async () => {
+test("late project success is hidden after context changes and retried with the same key", async () => {
   let resolve;
   const calls = [];
-  const { elements, context } = setup(async (url, options) => {
+  let posts = 0;
+  const { elements } = setup(async (url, options) => {
     calls.push({ url, options });
     if (url === "/v1/capabilities") return jsonResponse({ version: 1, projectCreation: { idempotencyKey: true } });
+    posts++;
+    if (posts > 1) return {
+      ...jsonResponse({ version: 1, id: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+        definition: { name: "old", description: "" } }), status: 201,
+    };
     return new Promise(r => { resolve = r; });
   });
   elements["project-name"].value = "old";
@@ -1606,14 +1664,10 @@ test("late project success cannot leak into new context and requires explicit ab
   assert.match(elements["creation-status"].textContent, /okänt/);
   assert.doesNotMatch(elements["creation-status"].textContent, /old/);
   await elements["create-project"].emit("click");
-  assert.equal(calls.length, 2);
-  context.window.confirm = () => false;
-  elements["abandon-project"].emit("click");
-  assert.equal(elements["create-project"].disabled, true);
-  context.window.confirm = () => true;
-  elements["abandon-project"].emit("click");
-  assert.equal(elements["create-project"].disabled, false);
-  assert.match(elements["creation-status"].textContent, /dubblett/);
+  assert.equal(posts, 2);
+  assert.match(elements["creation-status"].textContent, /skapat/);
+  assert.equal(elements["ims-project-list"].children.length, 1);
+  assert.equal(calls[1].options.headers["Idempotency-Key"], calls[3].options.headers["Idempotency-Key"]);
 });
 
 test("invalid success or error after an uncertain attempt cannot discard its key", async () => {
@@ -1634,12 +1688,16 @@ test("invalid success or error after an uncertain attempt cannot discard its key
   assert.equal(elements["abandon-project"].disabled, false);
 });
 
-test("starting a first chat locks a previously uncertain project attempt", async () => {
+test("a project creation can be resumed with its same key after a chat starts", async () => {
   const calls = [];
+  const projectKeys = [];
   const { elements } = setup(async (url, options) => {
     calls.push(url);
     if (url === "/v1/capabilities") return jsonResponse({ version: 1, projectCreation: { idempotencyKey: true } });
-    if (url === "/v1/projects") throw new Error("lost");
+    if (url === "/v1/projects") {
+      projectKeys.push(options.headers["Idempotency-Key"]);
+      throw new Error("lost");
+    }
     const body = JSON.parse(options.body);
     return jsonResponse({ sessionId: body.sessionId, reply: "Svar", error: null });
   });
@@ -1647,10 +1705,12 @@ test("starting a first chat locks a previously uncertain project attempt", async
   await elements["create-project"].emit("click");
   elements.message.value = "Hej";
   await elements["chat-form"].emit("submit");
-  assert.equal(elements["create-project"].disabled, true);
-  assert.match(elements["creation-status"].textContent, /Sessionen har ändrats/);
+  assert.equal(elements["create-project"].disabled, false);
   await elements["create-project"].emit("click");
-  assert.deepEqual(calls, ["/v1/capabilities", "/v1/projects", "/v1/chat"]);
+  assert.deepEqual(projectKeys[0], projectKeys[1]);
+  assert.deepEqual(calls, [
+    "/v1/capabilities", "/v1/projects", "/v1/chat", "/v1/capabilities", "/v1/projects",
+  ]);
 });
 
 test("chat sends only to the same-origin agent and renders untrusted text as text", async () => {

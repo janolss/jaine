@@ -5,6 +5,8 @@
   const MAX_SOURCE_RECORD_BYTES = MAX_SOURCE_BYTES * 6 + 1024;
   const MAX_ARTIFACT_BYTES = 512 * 1024;
   const MAX_ARTIFACT_RECORD_BYTES = MAX_ARTIFACT_BYTES * 6 + 4096;
+  const IMS_PHASES = new Set(["g0", "g1", "handoff", "g2", "pilot", "expansion", "l0", "q4_q5", "acceptance"]);
+  const IMS_STATUSES = new Set(["in_progress", "waiting_for_user", "needs_correction", "blocked", "complete"]);
   const token = document.getElementById("token");
   const repository = document.getElementById("repository");
   const message = document.getElementById("message");
@@ -51,6 +53,16 @@
   const createProject = document.getElementById("create-project");
   const abandonProject = document.getElementById("abandon-project");
   const creationStatus = document.getElementById("creation-status");
+  const loadImsProjects = document.getElementById("load-ims-projects");
+  const imsProjectList = document.getElementById("ims-project-list");
+  const moreImsProjects = document.getElementById("more-ims-projects");
+  const imsProjectStatus = document.getElementById("ims-project-status");
+  const imsProjectDetail = document.getElementById("ims-project-detail");
+  const imsProjectTitle = document.getElementById("ims-project-title");
+  const imsProjectSummary = document.getElementById("ims-project-summary");
+  const imsProjectNext = document.getElementById("ims-project-next");
+  const imsRuns = document.getElementById("ims-runs");
+  const imsRunStatus = document.getElementById("ims-run-status");
   const loadArtifacts = document.getElementById("load-artifacts");
   const artifacts = document.getElementById("artifacts");
   const moreArtifacts = document.getElementById("more-artifacts");
@@ -113,6 +125,10 @@
   let projectCursor = null;
   let projectBinding = undefined;
   let creation = null;
+  let imsProjectPageCursor = null;
+  let imsLibraryProjects = new Map();
+  let imsProjectOpenButtons = new Set();
+  let imsRunSelection = 0;
   let availableArtifacts = new Map();
   let artifactCursor = null;
   let availableRevisions = new Set();
@@ -161,11 +177,14 @@
     moreProjects.disabled = Boolean(pending) || legacyTextOnly() || projectCursor === null || availableProjects.size >= 5000;
     selectProject.disabled = Boolean(pending) || legacyTextOnly() || !sessionReady || projectBinding !== null ||
       availableProjects.size === 0;
-    createProject.disabled = Boolean(pending) || !token.value || !uuid.test(repository.value) ||
-      Boolean(creation && creation.generation !== generation);
+    createProject.disabled = Boolean(pending) || !token.value;
     createProject.textContent = creation ? "Återuppta projekt" : "Skapa projekt";
     projectName.disabled = Boolean(pending) || Boolean(creation);
     abandonProject.disabled = Boolean(pending) || !creation;
+    loadImsProjects.disabled = Boolean(pending) || !token.value;
+    moreImsProjects.disabled = Boolean(pending) || !token.value || imsProjectPageCursor === null ||
+      imsLibraryProjects.size >= 5000;
+    for (const button of imsProjectOpenButtons) button.disabled = Boolean(pending) || !token.value;
     loadArtifacts.disabled = Boolean(pending) || legacyTextOnly() || !sessionReady || typeof projectBinding !== "string";
     artifacts.disabled = Boolean(pending) || legacyTextOnly() || availableArtifacts.size === 0;
     moreArtifacts.disabled = Boolean(pending) || legacyTextOnly() || artifactCursor === null || availableArtifacts.size >= 5000;
@@ -232,9 +251,8 @@
     chatProgress.textContent = "";
     showDraft("");
     if (creation && !creation.uncertain) creation = null;
-    projectName.value = "";
     creationStatus.textContent = creation
-      ? "Ett tidigare projektskapande har okänt utfall. Kontexten har ändrats; överge uttryckligen innan ett nytt försök. Det kan skapa en dubblett."
+      ? "Ett tidigare projektskapande har okänt utfall. Återuppta med samma nyckel eller överge uttryckligen; ett nytt försök kan skapa en dubblett."
       : "";
     session = null;
     sessionReady = false;
@@ -276,6 +294,21 @@
     modelm8Key.value = "";
     startModelm8KeyStatus.textContent = "";
     controls();
+  }
+
+  function clearImsLibrary() {
+    imsRunSelection += 1;
+    imsProjectPageCursor = null;
+    imsLibraryProjects = new Map();
+    imsProjectOpenButtons = new Set();
+    imsProjectList.replaceChildren();
+    imsProjectDetail.hidden = true;
+    imsProjectTitle.textContent = "";
+    imsProjectSummary.textContent = "";
+    imsProjectNext.textContent = "";
+    imsRuns.replaceChildren();
+    imsProjectStatus.textContent = "";
+    imsRunStatus.textContent = "";
   }
 
   function addTurn(label, content) {
@@ -586,7 +619,10 @@
     artifactStatus.textContent = "";
   }
 
-  token.addEventListener("input", reset);
+  token.addEventListener("input", () => {
+    clearImsLibrary();
+    reset();
+  });
   repository.addEventListener("input", reset);
   newSession.addEventListener("click", reset);
   loadCopilotStatus.addEventListener("click", async () => {
@@ -1010,8 +1046,7 @@
     controls();
   });
   createProject.addEventListener("click", async () => {
-    if (pending || !token.value || !uuid.test(repository.value) ||
-        (creation && creation.generation !== generation)) return;
+    if (pending || !token.value) return;
     if (location.protocol !== "http:" || location.hostname !== "127.0.0.1") {
       creationStatus.textContent = "Öppna JAIne via http://127.0.0.1 och försök igen.";
       return;
@@ -1023,7 +1058,7 @@
         creationStatus.textContent = "Projektnamnet måste innehålla 1–256 giltiga UTF-8-byte.";
         return;
       }
-      creation = { name, key: crypto.randomUUID(), generation, uncertain: false };
+      creation = { name, key: crypto.randomUUID(), uncertain: false };
     }
     const attempt = creation;
     const current = generation;
@@ -1088,6 +1123,9 @@
       creation = null;
       projectName.value = "";
       creationStatus.textContent = `Lokalt projekt skapat: ${attempt.name} [${result.id}]. Ingen session eller 2c8-koppling skapades.`;
+      imsLibraryProjects.set(result.id, result);
+      renderImsProject(result);
+      imsProjectStatus.textContent = "Projektet finns i biblioteket. Öppna det för att läsa körningshistoriken.";
     } catch {
       controller.abort();
       if (current === generation) {
@@ -1105,6 +1143,225 @@
         pending = null;
         controls();
       }
+    }
+  });
+  function renderImsProject(project) {
+    const card = document.createElement("article");
+    card.className = "ims-project-card";
+    const title = document.createElement("h3");
+    title.textContent = project.definition.name;
+    const identity = document.createElement("p");
+    identity.textContent = `Projekt-ID: ${project.id}`;
+    card.appendChild(title);
+    card.appendChild(identity);
+    if (project.definition.description) {
+      const description = document.createElement("p");
+      description.textContent = project.definition.description;
+      card.appendChild(description);
+    }
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = "Öppna arbetsyta";
+    button.disabled = Boolean(pending) || !token.value;
+    button.addEventListener("click", () => openImsProject(project.id));
+    imsProjectOpenButtons.add(button);
+    card.appendChild(button);
+    imsProjectList.appendChild(card);
+  }
+
+  async function loadImsProjectPage(after) {
+    if (pending || !token.value) return;
+    const generationAtStart = generation;
+    const controller = new AbortController();
+    pending = controller;
+    if (after === null) {
+      imsProjectPageCursor = null;
+      imsLibraryProjects = new Map();
+      imsProjectOpenButtons = new Set();
+      imsProjectList.replaceChildren();
+      imsRunSelection += 1;
+      imsProjectDetail.hidden = true;
+      imsProjectTitle.textContent = "";
+      imsProjectSummary.textContent = "";
+      imsProjectNext.textContent = "";
+      imsRuns.replaceChildren();
+      imsRunStatus.textContent = "";
+    }
+    controls();
+    imsProjectStatus.textContent = "Hämtar projekt …";
+    try {
+      const query = `limit=10${after === null ? "" : `&after=${encodeURIComponent(after)}`}`;
+      const response = await api(`/v1/project-pages?${query}`, { signal: controller.signal });
+      if (!response.ok) throw new Error("project list failed");
+      const result = await readJson(response);
+      if (generationAtStart !== generation) return;
+      if (!Array.isArray(result.projects) || result.projects.length > 10 || !("nextCursor" in result)) {
+        throw new Error("invalid project page");
+      }
+      let previous = after;
+      const encoder = new TextEncoder();
+      for (const project of result.projects) {
+        if (!project || project.version !== 1 || typeof project.id !== "string" ||
+            !uuid.test(project.id) || project.id !== project.id.toLowerCase() ||
+            (previous !== null && project.id <= previous) || !project.definition ||
+            typeof project.definition.name !== "string" || !project.definition.name.trim() ||
+            encoder.encode(project.definition.name).length > 256 ||
+            typeof project.definition.description !== "string" ||
+            encoder.encode(project.definition.description).length > 8192) {
+          throw new Error("invalid project");
+        }
+        previous = project.id;
+      }
+      if (result.nextCursor !== null &&
+          (result.projects.length !== 10 || result.nextCursor !== previous)) {
+        throw new Error("invalid project cursor");
+      }
+      for (const project of result.projects) {
+        if (imsLibraryProjects.has(project.id)) continue;
+        imsLibraryProjects.set(project.id, project);
+        renderImsProject(project);
+      }
+      imsProjectPageCursor = result.nextCursor;
+      imsProjectStatus.textContent = imsLibraryProjects.size >= 5000 && imsProjectPageCursor
+        ? "Visningen är begränsad till 5 000 projekt."
+        : imsLibraryProjects.size ? "Välj Öppna arbetsyta för att läsa ett projekts körningshistorik."
+          : "Inga IMS-projekt hittades.";
+    } catch {
+      controller.abort();
+      if (generationAtStart === generation) {
+        imsProjectStatus.textContent = "Projektbiblioteket kunde inte hämtas.";
+      }
+    } finally {
+      if (generationAtStart === generation && pending === controller) {
+        pending = null;
+        controls();
+      }
+    }
+  }
+
+  function validImsRun(run, projectId, previousId) {
+    return Boolean(run) && typeof run.id === "string" && uuid.test(run.id) &&
+      run.id === run.id.toLowerCase() && (previousId === null || run.id > previousId) &&
+      run.projectId === projectId && Number.isSafeInteger(run.createdAtMs) && run.createdAtMs > 0 &&
+      typeof run.planSourceId === "string" && uuid.test(run.planSourceId) &&
+      run.planSourceId === run.planSourceId.toLowerCase() &&
+      Number.isSafeInteger(run.sourceCount) && run.sourceCount >= 0 && run.sourceCount <= 64 &&
+      typeof run.baselineSha256 === "string" && /^[0-9a-f]{64}$/.test(run.baselineSha256) &&
+      (run.targetRepositoryId === null ||
+        (typeof run.targetRepositoryId === "string" && uuid.test(run.targetRepositoryId) &&
+          run.targetRepositoryId === run.targetRepositoryId.toLowerCase())) &&
+      IMS_PHASES.has(run.phase) && IMS_STATUSES.has(run.status);
+  }
+
+  function renderImsRuns(project, runs) {
+    const phases = {
+      g0: "G0 — Förbered", g1: "G1 — Analys och design", handoff: "Handoff-kontrakt",
+      g2: "G2 — Målrepository", pilot: "Pilot", expansion: "Områdesexpansion",
+      l0: "L0 — Navigering", q4_q5: "Q4–Q5 — Konsolidering", acceptance: "Leveransgodkännande",
+    };
+    const statuses = {
+      in_progress: "Pågår", waiting_for_user: "Väntar på användare",
+      needs_correction: "Behöver korrigeras", blocked: "Blockerad", complete: "Klar",
+    };
+    imsProjectTitle.textContent = project.definition.name;
+    imsProjectDetail.hidden = false;
+    imsRuns.replaceChildren();
+    if (runs.length === 0) {
+      imsProjectSummary.textContent = `Projekt-ID: ${project.id} · Inga arbetskörningar ännu.`;
+      imsProjectNext.textContent = "Nästa steg: lägg till plan och källunderlag. Den guidade G0-arbetsgången är ännu inte tillgänglig.";
+      imsRunStatus.textContent = "Inga arbetskörningar sparade ännu.";
+      return;
+    }
+    const latest = runs[0];
+    imsProjectSummary.textContent = `Projekt-ID: ${project.id} · Senaste fas: ${phases[latest.phase]} · Status: ${statuses[latest.status]} · Målrepository: ${latest.targetRepositoryId || "Ej angivet"}`;
+    imsProjectNext.textContent = `Senaste baslinje: plan ${latest.planSourceId}, ${latest.sourceCount} källor. Arbetsflödesstegen är ännu inte kopplade till den här projektöversikten.`;
+    for (const [index, run] of runs.entries()) {
+      const item = document.createElement("li");
+      const card = document.createElement("article");
+      card.className = "ims-run-card";
+      const heading = document.createElement("h4");
+      heading.textContent = `${index === 0 ? "Senaste körning · " : ""}${phases[run.phase]} — ${statuses[run.status]}`;
+      const created = document.createElement("p");
+      created.textContent = `Skapad: ${new Date(run.createdAtMs).toLocaleString()}`;
+      const target = document.createElement("p");
+      target.textContent = `Målrepository: ${run.targetRepositoryId || "Ej angivet"}`;
+      const baseline = document.createElement("p");
+      baseline.textContent = `Plan: ${run.planSourceId} · Källor: ${run.sourceCount} · SHA-256: ${run.baselineSha256}`;
+      const identity = document.createElement("p");
+      identity.textContent = `Körnings-ID: ${run.id}`;
+      card.appendChild(heading);
+      card.appendChild(created);
+      card.appendChild(target);
+      card.appendChild(baseline);
+      card.appendChild(identity);
+      item.appendChild(card);
+      imsRuns.appendChild(item);
+    }
+    imsRunStatus.textContent = `Visar ${runs.length} arbetskörning${runs.length === 1 ? "" : "ar"}${runs.length >= 1000 ? " (lagringens historikgräns nådd)." : "."}`;
+  }
+
+  async function openImsProject(projectId) {
+    if (pending || !token.value || !imsLibraryProjects.has(projectId)) return;
+    const project = imsLibraryProjects.get(projectId);
+    const generationAtStart = generation;
+    const selection = ++imsRunSelection;
+    const controller = new AbortController();
+    pending = controller;
+    imsProjectDetail.hidden = false;
+    imsProjectTitle.textContent = project.definition.name;
+    imsProjectSummary.textContent = `Projekt-ID: ${projectId}`;
+    imsProjectNext.textContent = "";
+    imsRuns.replaceChildren();
+    imsProjectStatus.textContent = "";
+    imsRunStatus.textContent = "Hämtar körningshistorik …";
+    controls();
+    const runs = [];
+    let after = null;
+    try {
+      do {
+        const query = `limit=100${after === null ? "" : `&after=${encodeURIComponent(after)}`}`;
+        const response = await api(`/v1/projects/${encodeURIComponent(projectId)}/ims/runs?${query}`, {
+          signal: controller.signal,
+        });
+        if (!response.ok) throw new Error("run history failed");
+        const page = await readJson(response);
+        if (generationAtStart !== generation || selection !== imsRunSelection) return;
+        if (!Array.isArray(page.runs) || page.runs.length > 100 || !("nextCursor" in page)) {
+          throw new Error("invalid run page");
+        }
+        let previous = after;
+        for (const run of page.runs) {
+          if (!validImsRun(run, projectId, previous)) throw new Error("invalid run");
+          previous = run.id;
+        }
+        if (page.nextCursor !== null &&
+            (page.runs.length !== 100 || page.nextCursor !== previous)) {
+          throw new Error("invalid run cursor");
+        }
+        runs.push(...page.runs);
+        if (runs.length > 1000) throw new Error("run history limit exceeded");
+        after = page.nextCursor;
+      } while (after !== null);
+      if (generationAtStart !== generation || selection !== imsRunSelection) return;
+      runs.sort((left, right) => right.createdAtMs - left.createdAtMs || right.id.localeCompare(left.id));
+      renderImsRuns(project, runs);
+    } catch {
+      controller.abort();
+      if (generationAtStart === generation && selection === imsRunSelection) {
+        imsRunStatus.textContent = "Körningshistoriken kunde inte hämtas. Projektet har inte ändrats.";
+      }
+    } finally {
+      if (generationAtStart === generation && pending === controller) {
+        pending = null;
+        controls();
+      }
+    }
+  }
+
+  loadImsProjects.addEventListener("click", () => loadImsProjectPage(null));
+  moreImsProjects.addEventListener("click", () => {
+    if (imsProjectPageCursor !== null && imsLibraryProjects.size < 5000) {
+      return loadImsProjectPage(imsProjectPageCursor);
     }
   });
   readModel.addEventListener("click", async () => {

@@ -127,8 +127,11 @@ See the current persisted identity and baseline contract in the
 ## Current implementation boundary
 
 The simple view already supplies provider/model choice, chat, write approvals,
-progress/cancel, optional saved chats and settings. It currently sends users to
-`/ui` for projects, sources and artifacts. JAIne has project, source and
+progress/cancel, optional saved chats and settings. It now also has a project
+library that lists IMS projects independently of chats and opens persisted run
+history. The existing session-bound project controls and source/artifact tools
+remain separate; the library does not yet guide users through workflow phases
+or connect a run to chat, sources or artifacts. JAIne has project, source and
 artifact APIs, but its storage documentation says that clients—not the model—
 read and write artifacts.
 

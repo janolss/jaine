@@ -10,12 +10,33 @@
 <body>
   <main>
     <h1>JAIne</h1>
-    <p>En första chattvy. Ange agenttoken och repository-UUID. De sparas inte i webbläsaren.</p>
+    <p>JAIne har chattsessioner och ett separat IMS-projektbibliotek. Agenttoken lagras inte i webbläsaren; repository-UUID används för chattens kontext.</p>
     <label for="token">Agenttoken</label>
     <input id="token" type="password" autocomplete="off" spellcheck="false">
     <label for="repository">Repository-UUID</label>
     <input id="repository" type="text" autocomplete="off" spellcheck="false">
     <button id="new-session" type="button">Ny session</button>
+    <section id="ims-project-library" aria-label="IMS-projektbibliotek">
+      <h2>IMS från plan</h2>
+      <p>Projekt och körningshistorik sparas separat från chattar. Att öppna ett projekt skapar eller återupptar ingen chattsession.</p>
+      <label for="project-name">Namn på nytt IMS-projekt</label>
+      <input id="project-name" type="text" autocomplete="off">
+      <button id="create-project" type="button" disabled>Skapa projekt</button>
+      <button id="abandon-project" type="button" disabled>Överge försök</button>
+      <p id="creation-status" role="status"></p>
+      <button id="load-ims-projects" type="button" disabled>Hämta IMS-projekt</button>
+      <button id="more-ims-projects" type="button" disabled>Nästa projektsida</button>
+      <div id="ims-project-list" aria-live="polite"></div>
+      <p id="ims-project-status" role="status"></p>
+      <section id="ims-project-detail" aria-label="Valt IMS-projekt" hidden>
+        <h3 id="ims-project-title"></h3>
+        <p id="ims-project-summary"></p>
+        <p id="ims-project-next"></p>
+        <h4>Arbetskörningar</h4>
+        <ol id="ims-runs"></ol>
+        <p id="ims-run-status" role="status"></p>
+      </section>
+    </section>
     <section aria-label="Lokal modelM8">
       <h2>Lokal modelM8</h2>
       <p>För att aktivera nyckelinmatning krävs uttryckligt tillval vid agentstart. Nyckeln används globalt av den medföljande processen och skickas till den förkonfigurerade 2c8-servern. Den sparas inte här; nästa agentstart kräver ny inmatning. Även ett avbrutet svar kan betyda att start har påbörjats.</p>
@@ -60,12 +81,8 @@
       <p>Sessionsvalet kan läsas utan att hämta modellistan. Det visar inte om modellen är tillgänglig.</p>
     </section>
     <section aria-label="Projektval">
-      <label for="project-name">Namn på nytt lokalt projekt</label>
-      <input id="project-name" type="text" autocomplete="off">
-      <button id="create-project" type="button" disabled>Skapa projekt</button>
-      <button id="abandon-project" type="button" disabled>Överge försök</button>
-      <p id="creation-status" role="status"></p>
-      <p>Skapande kopplar inte projektet till en session eller 2c8.</p>
+      <h2>Chattens projektkoppling</h2>
+      <p>Den här separata inställningen kopplar ett projekt till den aktiva chattsessionen. Projektbiblioteket ovan blandar inte projekt med chattar.</p>
       <p id="current-project">Aktuellt projekt: okänt</p>
       <button id="load-projects" type="button" disabled>Hämta projekt</button>
       <label for="projects">Lokala projekt</label>
@@ -94,7 +111,7 @@
       <button id="artifact-edit-selected" type="button" disabled>Öppna vald artefakt för redigering</button>
       <button id="artifact-edit-open" type="button" disabled>Öppna med namn</button>
       <button id="artifact-edit-new" type="button" disabled>Nytt utkast med namn</button>
-      <label for="artifact-draft">Lokalt utkast (högst 4 096 UTF-8-byte)</label>
+      <label for="artifact-draft">Lokalt utkast (högst 512 KiB UTF-8)</label>
       <textarea id="artifact-draft" readonly></textarea>
       <button id="artifact-save" type="button" disabled>Spara lokalt</button>
       <button id="artifact-reconcile" type="button" disabled>Läs aktuellt huvud för avstämning</button>
