@@ -1,7 +1,3 @@
-// W-B1/B3: on Windows the storage is still a stub, so its types are unused. Track B makes the
-// storage portable and removes this line.
-#![cfg_attr(not(unix), allow(dead_code))]
-
 use std::collections::HashMap;
 
 use crate::sessions::SessionRecord;
@@ -16,57 +12,23 @@ pub(crate) use crate::platform::private_fs::{
     private_dir, private_exists, read_private, replace_private,
 };
 
-#[cfg(unix)]
-use std::fs::{self, File, OpenOptions};
-#[cfg(unix)]
+use std::fs::{self, File};
 use std::io::{Read, Write};
-#[cfg(unix)]
-use std::os::fd::AsRawFd;
-#[cfg(unix)]
-use std::os::unix::fs::OpenOptionsExt;
-#[cfg(unix)]
 use std::path::{Path, PathBuf};
 
-#[cfg(unix)]
+use crate::platform::private_fs::{
+    FileLock, LockMode, create_new_private, is_private_file, lock_exclusive, rename_replace,
+    sync_dir,
+};
+
+/// The session store. The directory lock is held for as long as the value lives, so it is
+/// released only when the last user (for example a worker thread) has dropped its `Arc`.
 pub struct Disk {
     dir: PathBuf,
-    _lock: File,
+    _lock: FileLock,
     extended_history: bool,
 }
 
-#[cfg(unix)]
-fn unlock_with_retry(mut unlock: impl FnMut() -> std::io::Result<()>) {
-    loop {
-        match unlock() {
-            Ok(()) => break,
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => {
-                let _ = writeln!(
-                    std::io::stderr().lock(),
-                    "jaine-agent: failed to release session storage lock"
-                );
-                break;
-            }
-        }
-    }
-}
-
-#[cfg(unix)]
-impl Drop for Disk {
-    fn drop(&mut self) {
-        // A forked child can retain this open file description until exec,
-        // even though Rust opens the descriptor close-on-exec.
-        unlock_with_retry(|| {
-            if unsafe { libc::flock(self._lock.as_raw_fd(), libc::LOCK_UN) } == 0 {
-                Ok(())
-            } else {
-                Err(std::io::Error::last_os_error())
-            }
-        });
-    }
-}
-
-#[cfg(unix)]
 impl Disk {
     #[cfg(test)]
     pub fn open(data: &Path) -> Result<(Self, HashMap<String, SessionRecord>), String> {
@@ -99,15 +61,14 @@ impl Disk {
         let dir = data.join("sessions");
         private_dir(&dir)?;
         let lock = open_private(&dir.join("lock"), true)?;
-        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            return Err("session store is already in use or cannot be locked".into());
-        }
+        let lock = lock_exclusive(lock, LockMode::TryOnce)
+            .map_err(|_| "session store is already in use or cannot be locked")?;
         let disk = Self {
             dir,
             _lock: lock,
             extended_history,
         };
-        hook(&disk._lock);
+        hook(disk._lock.file());
         let path = disk.dir.join("sessions.json");
         let records = match fs::symlink_metadata(&path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => HashMap::new(),
@@ -158,7 +119,10 @@ impl Disk {
             {
                 let metadata = fs::symlink_metadata(entry.path())
                     .map_err(|_| "cannot inspect stale session data")?;
-                if !private(&metadata, false) {
+                // The file is closed again before it is removed.
+                if metadata.file_type().is_symlink()
+                    || !open_private(&entry.path(), false).is_ok_and(|file| is_private_file(&file))
+                {
                     return Err("unsafe stale session data".into());
                 }
                 fs::remove_file(entry.path()).map_err(|_| "cannot remove stale session data")?;
@@ -179,28 +143,13 @@ impl Disk {
         }
         let tmp = self.dir.join(format!(".{}.new", uuid::Uuid::new_v4()));
         let result = (|| {
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .custom_flags(libc::O_NOFOLLOW)
-                .open(&tmp)
-                .map_err(|_| "cannot create session data")?;
-            if !private(
-                &file.metadata().map_err(|_| "cannot inspect session data")?,
-                false,
-            ) || !no_extended_acl(&file)
-            {
-                return Err("new session data is not private".into());
-            }
+            let mut file = create_new_private(&tmp)?;
             file.write_all(&bytes)
                 .and_then(|_| file.sync_all())
                 .map_err(|_| "cannot write session data")?;
-            fs::rename(&tmp, self.dir.join("sessions.json"))
+            rename_replace(&tmp, &self.dir.join("sessions.json"))
                 .map_err(|_| "cannot replace session data")?;
-            File::open(&self.dir)
-                .and_then(|f| f.sync_all())
-                .map_err(|_| "cannot sync session directory")?;
+            sync_dir(&self.dir).map_err(|_| "cannot sync session directory")?;
             Ok(())
         })();
         if result.is_err() {
@@ -227,21 +176,6 @@ struct SnapshotRef<'a> {
     records: &'a HashMap<String, SessionRecord>,
 }
 
-#[cfg(not(unix))]
-pub struct Disk;
-#[cfg(not(unix))]
-impl Disk {
-    pub fn open_mode(
-        _: &std::path::Path,
-        _: bool,
-    ) -> Result<(Self, HashMap<String, SessionRecord>), String> {
-        Err("persistent sessions are not supported on this platform".into())
-    }
-    pub fn save(&self, _: &HashMap<String, SessionRecord>) -> Result<(), String> {
-        Err("persistent sessions are not supported on this platform".into())
-    }
-}
-
-#[cfg(all(test, unix))]
+#[cfg(test)]
 #[path = "session_disk_tests.rs"]
 mod tests;

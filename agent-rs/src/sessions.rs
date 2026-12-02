@@ -1434,12 +1434,10 @@ mod tests {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod persistence_tests {
     use super::*;
     use std::fs;
-    use std::os::fd::AsRawFd;
-    use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
     use std::path::PathBuf;
     use std::process::Command;
 
@@ -1842,13 +1840,7 @@ mod persistence_tests {
         let stale = data
             .join("sessions")
             .join(format!(".{}.new", uuid::Uuid::new_v4()));
-        use std::os::unix::fs::OpenOptionsExt;
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&stale)
-            .unwrap();
+        crate::platform::private_fs::create_new_private(&stale).unwrap();
         child(&root, "history-disable");
         assert!(enable_persistence_disabled_for_test(&data));
         assert_eq!(fs::read(&path).unwrap(), before);
@@ -2056,88 +2048,72 @@ mod persistence_tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    /// A child process that lives until its standard input is closed.
+    fn lingering_child() -> std::process::Child {
+        use std::process::Stdio;
+        Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "sessions::persistence_tests::lingering_child_process",
+                "--nocapture",
+            ])
+            .env("JAINE_TEST_LINGERING_CHILD", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap()
+    }
+
+    fn finish(mut child: std::process::Child) -> bool {
+        drop(child.stdin.take());
+        child.wait().unwrap().success()
+    }
+
     #[test]
-    fn lock_release_is_not_delayed_by_a_forked_child() {
-        const CHILD: &str = "JAINE_TEST_FORKED_LOCK";
-        if std::env::var_os(CHILD).is_none() {
-            let output = Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "sessions::persistence_tests::lock_release_is_not_delayed_by_a_forked_child",
-                    "--nocapture",
-                ])
-                .env(CHILD, "1")
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "isolated test failed: {}{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
+    fn lingering_child_process() {
+        if std::env::var_os("JAINE_TEST_LINGERING_CHILD").is_none() {
             return;
         }
+        let mut sink = Vec::new();
+        let _ = std::io::Read::read_to_end(&mut std::io::stdin(), &mut sink);
+    }
 
+    #[test]
+    #[cfg_attr(windows, ignore = "W-A: needs the Windows private_fs implementation")]
+    fn lock_release_is_not_delayed_by_a_child_process() {
         let root = root();
         let data = root.join("Data");
         let (disk, _) = crate::session_disk::Disk::open(&data).unwrap();
-        let fork_holding_descriptors = || {
-            let mut fds = [-1; 2];
-            assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
-            let pid = unsafe { libc::fork() };
-            assert!(pid >= 0);
-            if pid == 0 {
-                unsafe {
-                    libc::close(fds[1]);
-                    let mut byte = 0u8;
-                    libc::read(fds[0], (&mut byte as *mut u8).cast(), 1);
-                    libc::execl(
-                        c"/usr/bin/true".as_ptr(),
-                        c"true".as_ptr(),
-                        std::ptr::null::<libc::c_char>(),
-                    );
-                    libc::_exit(127);
-                }
-            }
-            unsafe { libc::close(fds[0]) };
-            (pid, fds[1])
-        };
         disk.save(&HashMap::new()).unwrap();
-        let (pid, release) = fork_holding_descriptors();
+        let child = lingering_child();
         let conflict = crate::session_disk::Disk::open(&data).err();
         drop(disk);
         let reopened = crate::session_disk::Disk::open(&data);
         let error = reopened.as_ref().err().cloned();
         drop(reopened);
-        unsafe { libc::close(release) };
-        let mut status = 0;
-        let waited = unsafe { libc::waitpid(pid, &mut status, 0) };
+        let first_child_ok = finish(child);
 
         assert_eq!(
             conflict.as_deref(),
             Some("session store is already in use or cannot be locked")
         );
         assert!(error.is_none(), "released lock remained held: {error:?}");
-        assert_eq!(waited, pid);
-        assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0);
+        assert!(first_child_ok);
 
         fs::write(data.join("sessions/sessions.json"), b"{broken").unwrap();
         let mut child = None;
-        let invalid = crate::session_disk::Disk::open_with_lock_hook(&data, |lock| {
-            let flags = unsafe { libc::fcntl(lock.as_raw_fd(), libc::F_GETFD) };
-            assert!(flags >= 0 && flags & libc::FD_CLOEXEC != 0);
-            child = Some(fork_holding_descriptors());
+        let invalid = crate::session_disk::Disk::open_with_lock_hook(&data, |_| {
+            child = Some(lingering_child());
         })
         .err();
-        let (pid, release) = child.unwrap();
+        let child = child.unwrap();
         let invalid_again = crate::session_disk::Disk::open(&data).err();
         fs::remove_file(data.join("sessions/sessions.json")).unwrap();
         let recovered = crate::session_disk::Disk::open(&data);
         let recovery_error = recovered.as_ref().err().cloned();
         drop(recovered);
-        unsafe { libc::close(release) };
-        let mut status = 0;
-        let waited = unsafe { libc::waitpid(pid, &mut status, 0) };
+        let second_child_ok = finish(child);
         fs::remove_dir_all(root).unwrap();
         assert_eq!(invalid.as_deref(), Some("invalid session data"));
         assert_eq!(invalid_again.as_deref(), Some("invalid session data"));
@@ -2145,8 +2121,7 @@ mod persistence_tests {
             recovery_error.is_none(),
             "error path retained lock: {recovery_error:?}"
         );
-        assert_eq!(waited, pid);
-        assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0);
+        assert!(second_child_ok);
     }
 
     #[test]
@@ -2197,6 +2172,7 @@ mod persistence_tests {
     }
 
     #[test]
+    #[cfg_attr(windows, ignore = "W-A: needs the Windows private_fs implementation")]
     fn restart_isolation_concurrency_and_write_error() {
         let root = root();
         child(&root, "memory-write");
@@ -2209,11 +2185,21 @@ mod persistence_tests {
         }
         child(&root, "read");
         let data = root.join("Data/sessions");
-        assert_eq!(fs::metadata(&data).unwrap().mode() & 0o777, 0o700);
-        assert_eq!(
-            fs::metadata(data.join("sessions.json")).unwrap().mode() & 0o777,
-            0o600
-        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(fs::metadata(&data).unwrap().mode() & 0o777, 0o700);
+            assert_eq!(
+                fs::metadata(data.join("sessions.json")).unwrap().mode() & 0o777,
+                0o600
+            );
+        }
+        assert!(crate::platform::private_fs::is_private_dir(
+            &fs::File::open(&data).unwrap()
+        ));
+        assert!(crate::platform::private_fs::is_private_file(
+            &fs::File::open(data.join("sessions.json")).unwrap()
+        ));
         assert!(!root.join("outside").exists());
         child(&root, "write-expired");
         child(&root, "read-expired");
@@ -2222,6 +2208,7 @@ mod persistence_tests {
     }
 
     #[test]
+    #[cfg_attr(windows, ignore = "W-A: needs the Windows private_fs implementation")]
     fn rejects_corruption_symlinks_and_insecure_files() {
         let root = root();
         let data = root.join("Data");
@@ -2251,12 +2238,40 @@ mod persistence_tests {
         }
         fs::write(&path, b"{broken").unwrap();
         assert!(crate::session_disk::Disk::open(&data).is_err());
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
-        assert!(crate::session_disk::Disk::open(&data).is_err());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(crate::session_disk::Disk::open(&data).is_err());
+        }
+        #[cfg(windows)]
+        {
+            // Unrun: grants "Everyone" read access, which a private file must not have.
+            let run = |args: &[&str]| {
+                Command::new("icacls")
+                    .arg(&path)
+                    .args(args)
+                    .status()
+                    .unwrap()
+                    .success()
+            };
+            assert!(run(&["/grant", "*S-1-1-0:(R)"]));
+            assert!(crate::session_disk::Disk::open(&data).is_err());
+            assert!(run(&["/remove", "*S-1-1-0"]));
+        }
         fs::remove_file(&path).unwrap();
-        symlink(root.join("elsewhere"), &path).unwrap();
-        assert!(crate::session_disk::Disk::open(&data).is_err());
-        assert!(!root.join("elsewhere").exists());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(root.join("elsewhere"), &path).unwrap();
+            assert!(crate::session_disk::Disk::open(&data).is_err());
+            assert!(!root.join("elsewhere").exists());
+        }
+        #[cfg(windows)]
+        if std::os::windows::fs::symlink_file(root.join("elsewhere"), &path).is_ok() {
+            // Unrun: creating symbolic links needs a privilege that may be missing.
+            assert!(crate::session_disk::Disk::open(&data).is_err());
+            assert!(!root.join("elsewhere").exists());
+        }
         fs::remove_dir_all(root).unwrap();
     }
 }
