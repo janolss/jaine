@@ -10,30 +10,66 @@ class Element {
     this.value = "";
     this.textContent = "";
     this.disabled = false;
+    this.hidden = false;
     this.checked = false;
+    this.files = [];
+    this.dataset = {};
     this.children = [];
     this.selectedOptions = [{ textContent: "Testrepo" }];
+    this.className = "";
+    this.classList = {
+      add: value => { this.className = `${this.className} ${value}`.trim(); },
+      remove: value => { this.className = this.className.split(/\s+/).filter(item => item !== value).join(" "); },
+      toggle: value => {
+        const values = this.className.split(/\s+/).filter(Boolean);
+        this.className = values.includes(value)
+          ? values.filter(item => item !== value).join(" ")
+          : [...values, value].join(" ");
+      }
+    };
   }
   addEventListener(event, handler) { this.handlers[event] = handler; }
   setAttribute(name, value) { (this.attributes ??= {})[name] = value; }
-  emit(event) { return this.handlers[event]({ preventDefault() {} }); }
+  getAttribute(name) { return this.attributes?.[name] ?? null; }
+  emit(event) { return this.handlers[event]({ preventDefault() {}, target: this }); }
   append(...items) { this.children.push(...items); }
   replaceChildren(...items) { this.children = items; }
   add(item) { this.children.push(item); }
   scrollIntoView() {}
   focus() {}
+  showModal() { this.open = true; }
+  close() { this.open = false; }
 }
 
 function harness(modelReplies, extraReplies = {}) {
   const ids = ["provider", "login", "login-status", "base-url", "api-key", "writes", "connect",
     "connect-status", "repository", "model", "start", "session-status", "message",
     "send", "chat-form", "chat-status", "conversation", "models-status", "retry-models",
-    "model-details", "model-details-container", "open-workspace", "stop",
+    "model-details", "model-details-container", "stop",
     "session-approval", "revoke-approval", "reasoning", "reasoning-container", "provider-choices",
     "chat-progress", "chat-draft", "save-chats", "saved-status", "saved-chats", "delete-chats", "setup", "setup-notes",
     "session-summary", "connect-hint", "settings", "settings-open", "settings-close",
     "sidebar", "sidebar-toggle", "new-chat", "copy-address", "copy-token", "copy-status",
-    "save-settings", "forget-settings"];
+    "save-settings", "forget-settings", "project-new", "project-nav", "project-library",
+    "library-title", "library-new", "project-list-status", "project-cards", "project-empty",
+    "empty-new", "project-workspace", "workspace-back", "page-title", "project-status",
+    "project-title", "project-description", "run-status", "rerun-open", "workflow-stepper",
+    "step-kicker", "step-title", "step-purpose", "step-owner", "step-write-policy",
+    "step-instructions", "plan-import-form", "plan-file", "plan-support-files",
+    "plan-import-status", "plan-import-submit", "g0-form", "g0-plan-reviewed", "g0-state",
+    "g0-target-repository", "g0-target-repository-reviewed", "g0-submit",
+    "g1-form", "g1-design", "g1-specialist-reviewed", "g1-submit",
+    "completed-step", "completed-summary", "completed-evidence", "later-step",
+    "later-step-title", "later-step-content", "step-chat", "step-back", "run-baseline",
+    "run-sources", "run-target", "run-count", "run-history", "add-sources-form",
+    "additional-kind", "additional-files", "additional-status", "chat-view",
+    "project-chat-banner", "chat-project-name", "chat-step-name", "chat-back",
+    "project-source-pick", "project-source", "project-create", "project-create-form",
+    "project-create-title", "project-name", "project-scope", "project-create-status",
+    "project-create-cancel", "project-create-submit", "rerun-dialog", "rerun-form",
+    "rerun-source-run", "rerun-plan-source", "rerun-source-list", "rerun-diff",
+    "rerun-start-phase", "rerun-source-changes", "rerun-expected", "rerun-current-state",
+    "rerun-status", "rerun-cancel", "rerun-submit"];
   const elements = Object.fromEntries(ids.map(id => [id, new Element()]));
   const calls = [];
   const timers = new Map();
@@ -47,6 +83,7 @@ function harness(modelReplies, extraReplies = {}) {
     "/v1/providers/copilot-2c8-grounded/models": modelReplies,
     "/simple/connect": [{ status: "starting" }],
     "/v1/settings": [{ twoC8: {} }],
+    "/v1/project-pages?limit=100": [{ projects: [], nextCursor: null }],
     // Page load, then the connect click, then the wait for modelM8.
     "/health": [
       { modelm8ProcessConnected: false, modelm8Process: { state: "awaiting_key" } },
@@ -58,10 +95,16 @@ function harness(modelReplies, extraReplies = {}) {
     "/v1/chat": [{ reply: "Klart", error: null }],
     ...extraReplies,
   };
+  let uuid = 0;
   const context = {
     document: { getElementById: id => elements[id], createElement: () => new Element() },
     location: { hash: "#agent-token", pathname: "/simple/" },
     history: { replaceState() {} },
+    crypto: { randomUUID: () =>
+      `00000000-0000-4000-8000-${String(++uuid).padStart(12, "0")}` },
+    TextEncoder,
+    TextDecoder,
+    Intl,
     Option: class { constructor(text, value) { this.textContent = text; this.value = value; } },
     // Waits resolve at once; the confirmation expiry only fires when a test calls it.
     setTimeout: (callback, delay) => {
@@ -74,8 +117,14 @@ function harness(modelReplies, extraReplies = {}) {
     window: { addEventListener: (event, handler) => { windowHandlers[event] = handler; } },
     fetch: async (url, options) => {
       calls.push({ url, options });
-      const reply = await replies[url].shift();
-      return { ok: !reply.error, status: reply.status, json: async () => reply };
+      let reply = await extraReplies.__fetch?.(url, options, calls);
+      if (reply === undefined) {
+        const queue = replies[url];
+        if (!queue?.length) throw new Error(`Unexpected request: ${url}`);
+        reply = await queue.shift();
+      }
+      const ok = !reply.error && !(typeof reply.status === "number" && reply.status >= 400);
+      return { ok, status: reply.status || (ok ? 200 : 500), json: async () => reply };
     },
   };
   vm.runInNewContext(fs.readFileSync(path.join(__dirname, "simple.js"), "utf8"), context);
@@ -87,6 +136,290 @@ test("write and delete access is off until the user selects it", () => {
   const html = fs.readFileSync(path.join(__dirname, "simple.html"), "utf8");
   const [writes] = html.match(/<input[^>]*id="writes"[^>]*>/);
   assert.doesNotMatch(writes, /\schecked\b/);
+});
+
+test("the IMS journey records G0/G1 decisions and recovers from a stale revision", async () => {
+  const projectId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  const artifactRevision = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+  const sourceRows = new Map();
+  let project = null;
+  let run = null;
+  let sourceIndex = null;
+  let stateArtifact = null;
+  let designArtifact = null;
+  let rejectNextPatch = true;
+  const missing = () => ({ status: 404, error: "Artifact not found" });
+  const { elements, calls, ready } = harness([], {
+    __fetch: async (url, options) => {
+      const method = options.method || "GET";
+      if (url === "/v1/projects" && method === "POST") {
+        project = { version: 1, id: projectId, definition: JSON.parse(options.body) };
+        return project;
+      }
+      if (url === "/v1/project-pages?limit=100") {
+        return { projects: project ? [project] : [], nextCursor: null };
+      }
+      const sourceMatch = url.match(new RegExp(`/v1/projects/${projectId}/sources/([^/?]+)$`));
+      if (sourceMatch && method === "PUT") {
+        const sourceId = decodeURIComponent(sourceMatch[1]);
+        const row = {
+          version: 1, project_id: projectId, source_id: sourceId,
+          sha256: "c".repeat(64), text: options.body
+        };
+        sourceRows.set(sourceId, row);
+        return row;
+      }
+      if (url === `/v1/projects/${projectId}/sources?limit=100`) {
+        return { sources: [...sourceRows.keys()], next_cursor: null };
+      }
+      if (url === `/v1/projects/${projectId}/artifacts/IMS-SOURCE-INDEX.json`) {
+        if (method === "GET") return sourceIndex || missing();
+        const update = JSON.parse(options.body);
+        sourceIndex = {
+          version: 2, project_id: projectId, name: "IMS-SOURCE-INDEX.json",
+          revision: artifactRevision, text: update.text
+        };
+        return sourceIndex;
+      }
+      if (url === `/v1/projects/${projectId}/ims/runs?limit=100`) {
+        return { runs: run ? [{
+          id: run.id, projectId, revision: run.revision, createdAtMs: run.createdAtMs,
+          phase: run.phase, status: run.status, baselineSha256: run.baselineSha256
+        }] : [], nextCursor: null };
+      }
+      if (url === `/v1/projects/${projectId}/ims/runs` && method === "POST") {
+        const body = JSON.parse(options.body);
+        run = {
+          version: 1, revision: 1, id: body.runId, projectId, createdAtMs: 1,
+          plan: { sourceId: body.planSourceId, sha256: sourceRows.get(body.planSourceId).sha256 },
+          sourceBaseline: body.sourceIds.map(sourceId => ({
+            sourceId, sha256: sourceRows.get(sourceId).sha256
+          })),
+          baselineSha256: "d".repeat(64), targetRepositoryId: null,
+          phase: "g0", status: "in_progress", gateEvidence: [], decisions: [],
+          generatedModels: []
+        };
+        return run;
+      }
+      if (url === `/v1/projects/${projectId}/artifacts/STATE.md`) {
+        if (method === "GET") return stateArtifact || missing();
+        const update = JSON.parse(options.body);
+        stateArtifact = {
+          version: 2, project_id: projectId, name: "STATE.md",
+          revision: artifactRevision, text: update.text
+        };
+        return stateArtifact;
+      }
+      if (url === `/v1/projects/${projectId}/ims/runs/${run?.id}`) {
+        if (method === "GET") return run;
+        if (method === "PATCH") {
+          if (rejectNextPatch) {
+            rejectNextPatch = false;
+            return { status: 409, error: "Revision conflict" };
+          }
+          const update = JSON.parse(options.body);
+          run = { ...run, ...update, revision: run.revision + 1 };
+          return run;
+        }
+      }
+      if (url === `/v1/projects/${projectId}/artifacts/G1-DESIGN.md`) {
+        if (method === "GET") return designArtifact || missing();
+        const update = JSON.parse(options.body);
+        designArtifact = {
+          version: 2, project_id: projectId, name: "G1-DESIGN.md",
+          revision: artifactRevision, text: update.text
+        };
+        return designArtifact;
+      }
+      return undefined;
+    }
+  });
+  await ready;
+  assert.equal(elements["project-library"].hidden, false);
+  assert.equal(elements["chat-view"].hidden, true);
+
+  elements["project-name"].value = "Kundservice";
+  elements["project-scope"].value = "Order till leverans";
+  await elements["project-create-form"].emit("submit");
+  assert.equal(project.definition.name, "Kundservice");
+  assert.equal(calls.some(call => call.url === "/v1/sessions"), false);
+  const createRequest = calls.find(call => call.url === "/v1/projects");
+  assert.match(createRequest.options.headers["Idempotency-Key"], /^[0-9a-f-]{36}$/);
+  assert.equal(elements["project-workspace"].hidden, false);
+  assert.equal(elements["plan-import-form"].hidden, false);
+
+  const unresolvedPlan = "# IMS-plan\nOrganisation: {{ORG_NAME}}";
+  elements["plan-file"].files = [{
+    name: "plan-incomplete.md",
+    size: new TextEncoder().encode(unresolvedPlan).length,
+    arrayBuffer: async () => new TextEncoder().encode(unresolvedPlan).buffer
+  }];
+  await elements["plan-import-form"].emit("submit");
+  assert.match(elements["plan-import-status"].textContent, /\{\{ORG_NAME\}\}/);
+  assert.equal(calls.some(call => call.url.includes("/sources/")), false);
+
+  const planText = "# IMS-plan\nMål: skapa en verifierbar processmodell.";
+  elements["plan-file"].files = [{
+    name: "plan.md",
+    size: new TextEncoder().encode(planText).length,
+    arrayBuffer: async () => new TextEncoder().encode(planText).buffer
+  }];
+  await elements["plan-import-form"].emit("submit");
+  assert.equal(elements["g0-form"].hidden, false);
+  assert.equal(elements["run-status"].textContent, "Pågår");
+  const sourceUpload = calls.find(call => call.url.includes("/sources/"));
+  assert.equal(sourceUpload.options.headers["Content-Type"], "text/plain; charset=utf-8");
+  assert.equal(sourceUpload.options.body, planText);
+  const runCreate = calls.find(call =>
+    call.url.endsWith("/ims/runs") && call.options.method === "POST");
+  assert.equal(JSON.parse(runCreate.options.body).planSourceId, run.plan.sourceId);
+  assert.equal(elements["run-baseline"].textContent.includes("plan.md"), true);
+
+  await elements["step-chat"].emit("click");
+  assert.match(elements.message.value, /Bekräfta mål, omfattning, språk/);
+  assert.equal(elements["project-source"].value, run.plan.sourceId);
+  elements["workspace-back"].emit("click");
+
+  elements["g0-plan-reviewed"].checked = true;
+  elements["g0-state"].value = "Omfattning och mål är bekräftade av konsulten.";
+  elements["g0-target-repository"].value = " Kundservice   IMS ";
+  await elements["g0-form"].emit("submit");
+  assert.match(elements["project-status"].textContent, /målrepositorynamnet är avstämt/);
+  assert.equal(calls.some(call =>
+    call.url.endsWith("/artifacts/STATE.md") && call.options.method === "PUT"), false);
+  elements["g0-target-repository-reviewed"].checked = true;
+  await elements["g0-form"].emit("submit");
+  assert.match(stateArtifact.text, /Avstämt namn: Kundservice IMS/);
+  assert.match(stateArtifact.text, /Repository-ID och åtkomst verifieras i G2/);
+  assert.equal(run.phase, "g0");
+  assert.match(elements["project-status"].textContent, /grinden är inte markerad som godkänd/);
+  await elements["workspace-back"].emit("click");
+  await elements["project-cards"].children[0].children[4].emit("click");
+  assert.equal(elements["g0-state"].value, "Omfattning och mål är bekräftade av konsulten.");
+  assert.equal(elements["g0-target-repository"].value, "Kundservice IMS");
+  assert.equal(elements["g0-target-repository-reviewed"].checked, true);
+  await elements["g0-form"].emit("submit");
+  const patch = calls.find(call =>
+    call.url.endsWith(`/ims/runs/${run.id}`) && call.options.method === "PATCH");
+  const checkpoint = JSON.parse(patch.options.body);
+  assert.equal(checkpoint.phase, "g1");
+  assert.deepEqual(checkpoint.gateEvidence, [{
+    gate: "g0", artifactName: "STATE.md", artifactRevision
+  }]);
+  assert.equal(checkpoint.decisions[0].actor, "consultant");
+  assert.equal(elements["g1-form"].hidden, false);
+
+  elements["g1-design"].value = "Processkort, katalog, källkarta, dokumentrötter och öppna frågor.";
+  await elements["g1-form"].emit("submit");
+  assert.match(elements["project-status"].textContent, /uttryckliga granskning/);
+  assert.equal(calls.some(call =>
+    call.url.endsWith("/artifacts/G1-DESIGN.md") && call.options.method === "PUT"), false);
+  elements["g1-specialist-reviewed"].checked = true;
+  await elements["g1-form"].emit("submit");
+  const patches = calls.filter(call =>
+    call.url.endsWith(`/ims/runs/${run.id}`) && call.options.method === "PATCH");
+  const handoff = JSON.parse(patches.at(-1).options.body);
+  assert.equal(handoff.phase, "handoff");
+  assert.equal(handoff.gateEvidence[1].artifactName, "G1-DESIGN.md");
+  assert.equal(handoff.decisions[1].actor, "business_specialist");
+  assert.equal(elements["later-step"].hidden, false);
+
+  elements["workspace-back"].emit("click");
+  await settled();
+  await settled();
+  const projectCard = elements["project-cards"].children[0];
+  const cardStatus = projectCard.children[3].children[0].textContent;
+  assert.equal(cardStatus, "Handoff · Pågår");
+  assert.match(projectCard.children[2].textContent, /Stäm av handoff-kontraktet/);
+  assert.match(projectCard.children[3].children[1].textContent, /målrepo inte valt/);
+});
+
+test("reruns load the full historical baseline and restrict changed plans to G0", async () => {
+  const projectId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  const runId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+  const firstPlanId = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+  const artifactRevision = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+  const project = {
+    version: 1, id: projectId,
+    definition: { name: "Kundservice", description: "Order till leverans" }
+  };
+  const run = {
+    version: 1, revision: 3, id: runId, projectId, createdAtMs: 1,
+    plan: { sourceId: firstPlanId, sha256: "a".repeat(64) },
+    sourceBaseline: [], baselineSha256: "b".repeat(64), targetRepositoryId: null,
+    phase: "handoff", status: "in_progress",
+    gateEvidence: [
+      { gate: "g0", artifactName: "STATE.md", artifactRevision },
+      { gate: "g1", artifactName: "G1-DESIGN.md", artifactRevision }
+    ],
+    decisions: [
+      { gate: "g0", actor: "consultant", outcome: "accepted" },
+      { gate: "g1", actor: "business_specialist", outcome: "accepted" }
+    ],
+    generatedModels: []
+  };
+  const sources = new Map([[firstPlanId, { source_id: firstPlanId, sha256: "a".repeat(64) }]]);
+  let sourceIndex = {
+    version: 2, project_id: projectId, name: "IMS-SOURCE-INDEX.json",
+    revision: artifactRevision,
+    text: JSON.stringify({ version: 1, entries: [{
+      sourceId: firstPlanId, name: "plan.md", kind: "plan", sha256: "a".repeat(64)
+    }] })
+  };
+  const { elements, calls, ready } = harness([], {
+    "/v1/project-pages?limit=100": [{ projects: [project], nextCursor: null }],
+    __fetch: async (url, options) => {
+      const method = options.method || "GET";
+      if (url === `/v1/projects/${projectId}/ims/runs?limit=100`) {
+        return { runs: [{
+          id: runId, projectId, revision: run.revision, createdAtMs: run.createdAtMs,
+          phase: run.phase, status: run.status, baselineSha256: run.baselineSha256
+        }], nextCursor: null };
+      }
+      if (url === `/v1/projects/${projectId}/ims/runs/${runId}`) return run;
+      if (url === `/v1/projects/${projectId}/sources?limit=100`) {
+        return { sources: [...sources.keys()], next_cursor: null };
+      }
+      if (url === `/v1/projects/${projectId}/artifacts/IMS-SOURCE-INDEX.json`) {
+        if (method === "GET") return sourceIndex;
+        const update = JSON.parse(options.body);
+        sourceIndex = { ...sourceIndex, revision: artifactRevision, text: update.text };
+        return sourceIndex;
+      }
+      const sourceMatch = url.match(new RegExp(`/v1/projects/${projectId}/sources/([^/?]+)$`));
+      if (sourceMatch && method === "PUT") {
+        const sourceId = decodeURIComponent(sourceMatch[1]);
+        const source = { source_id: sourceId, sha256: "e".repeat(64) };
+        sources.set(sourceId, source);
+        return source;
+      }
+      return undefined;
+    }
+  });
+  await ready;
+  await elements["project-nav"].children[0].emit("click");
+  await elements["rerun-open"].emit("click");
+  assert.deepEqual(elements["rerun-start-phase"].children.map(option => option.value),
+    ["g0", "g1", "handoff"]);
+  assert.ok(calls.some(call => call.url === `/v1/projects/${projectId}/ims/runs/${runId}`));
+  elements["rerun-cancel"].emit("click");
+
+  const newPlan = "# Ny IMS-plan\nNytt avstämt mål och en uppdaterad omfattning.";
+  elements["additional-kind"].value = "plan";
+  elements["additional-files"].files = [{
+    name: "plan-v2.md",
+    size: new TextEncoder().encode(newPlan).length,
+    arrayBuffer: async () => new TextEncoder().encode(newPlan).buffer
+  }];
+  await elements["add-sources-form"].emit("submit");
+  const newPlanId = [...sources.keys()].find(id => id !== firstPlanId);
+  assert.ok(newPlanId);
+
+  await elements["rerun-open"].emit("click");
+  elements["rerun-plan-source"].value = newPlanId;
+  elements["rerun-plan-source"].emit("change");
+  assert.deepEqual(elements["rerun-start-phase"].children.map(option => option.value), ["g0"]);
+  assert.match(elements["rerun-diff"].children[0].textContent, /Baslinjen skiljer sig/);
 });
 
 test("login, select an available model and repo, and chat", async () => {
@@ -402,28 +735,6 @@ test("a provider without login uses the same model and session APIs", async () =
   assert.equal(JSON.parse(calls.find(call => call.url === "/v1/chat").options.body).expectedProvider, "future-provider");
 });
 
-test("workspace handoff keeps the active provider and session in the local fragment", async () => {
-  const { elements, context, ready } = harness([], {
-    "/v1/providers": [{ providers: [{id: "ollama", enabled: true, requiresLogin: false}] }],
-    "/v1/providers/ollama/models": [{ models: [{ id: "local", name: "Local", metadata: {} }] }],
-    "/v1/sessions": [{ sessionId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", provider: "ollama", model: "local" }],
-  });
-  await ready;
-  elements.repository.value = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
-  elements.repository.emit("change");
-  await elements.start.emit("click");
-  assert.equal(elements["open-workspace"].disabled, false);
-  elements["open-workspace"].emit("click");
-  assert.ok(context.location.href.startsWith("/ui/#"));
-  const handoff = JSON.parse(decodeURIComponent(context.location.href.split("#")[1]));
-  assert.deepEqual(handoff, {
-    token: "agent-token", sessionId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
-    repositoryId: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", provider: "ollama",
-  });
-  elements.repository.emit("change");
-  assert.equal(elements["open-workspace"].disabled, true);
-});
-
 const connected = { modelm8ProcessConnected: true, modelm8Process: { state: "running" } };
 const repositories = { repositories: [{ id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", name: "Testrepo" }] };
 
@@ -528,7 +839,7 @@ test("reuses a login already started by another client", async () => {
 test("changing repository discards an in-flight reply", async () => {
   let release;
   const delayed = new Promise(resolve => { release = resolve; });
-  const { elements, context, ready } = harness([], {
+  const { elements, ready } = harness([], {
     "/v1/providers": [{ providers: [{id: "local", enabled: true, requiresLogin: false}] }],
     "/v1/providers/local/models": [{ models: [{ id: "m", name: "M", metadata: {} }] }],
     "/v1/sessions": [{ sessionId: "session", provider: "local", model: "m" }],
@@ -540,9 +851,7 @@ test("changing repository discards an in-flight reply", async () => {
   await elements.start.emit("click");
   elements.message.value = "Hej";
   const pending = elements["chat-form"].emit("submit");
-  assert.equal(elements["open-workspace"].disabled, true);
-  elements["open-workspace"].emit("click");
-  assert.equal(context.location.href, undefined);
+  assert.equal(elements.send.disabled, true);
   elements.repository.value = "second";
   elements.repository.emit("change");
   release({ reply: "Gammalt svar", error: null });
@@ -931,17 +1240,12 @@ async function sessionApprovedChat(extraReplies = {}) {
   return { ...run, revocations };
 }
 
-test("closing the page ends the approval, moving to the project view keeps it", async () => {
+test("closing the page ends the session approval", async () => {
   const closed = await sessionApprovedChat();
   closed.windowHandlers.pagehide();
   assert.equal(closed.revocations().length, 1);
   assert.equal(closed.revocations()[0].options.keepalive, true);
   assert.equal(closed.elements["session-approval"].hidden, true);
-
-  const moved = await sessionApprovedChat();
-  moved.elements["open-workspace"].emit("click");
-  moved.windowHandlers.pagehide();
-  assert.equal(moved.revocations().length, 0);
 });
 
 test("a rejected request warns about nothing and the banner follows the agent", async () => {

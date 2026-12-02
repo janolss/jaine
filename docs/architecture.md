@@ -25,7 +25,7 @@ flowchart LR
   subgraph MT["2c8 Modeling Tool"]
     Sidebar["JAIne sidebar<br/>Swing chat"]
   end
-  Browser["Agent web UI<br/>/simple/ or /ui/"]
+  Browser["Agent web UI<br/>/simple/"]
 
   subgraph Agent["jaine-agent (127.0.0.1)"]
     API["HTTP API"]

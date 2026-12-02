@@ -52,7 +52,7 @@ curl -s -H "Authorization: Bearer $AGENT_TOKEN" -H "Content-Type: application/js
 |---|---|
 | [Configuration](docs/configuration.md) | `.env` lookup, environment variables, modelM8 transports, directories, CORS |
 | [Chat behaviour](docs/chat.md) | Source-grounded mode, tool loop, providers, Copilot modes, write approvals, cancelling, progress |
-| [Web UIs](docs/web-ui.md) | The simple view `/simple/` and the advanced view `/ui/` |
+| [Web UI](docs/web-ui.md) | The browser interface at `/simple/` |
 | [Local storage](docs/storage.md) | Sessions, projects, sources, artifacts, saved chats, approval journal |
 | [HTTP API](docs/api.md) | Endpoint reference |
 | [Diagnostics](docs/diagnostics.md) | `doctor`, logging, how errors from modelM8 are handled |

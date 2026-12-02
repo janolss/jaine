@@ -82,8 +82,6 @@ Other features:
   settings keeps chats after a restart, in plain text, at most 50 chats. Saved
   chats are listed in the sidebar; **Öppna** continues one in a new session and
   **Ta bort** deletes it.
-- **Öppna projekt och källor** opens the advanced view with the same session.
-
 Ollama is reached at `http://127.0.0.1:11434`. The web mode reads no `.env`, but
 the environment variables `OLLAMA_BASE_URL`, `OLLAMA_MODEL` and the operator's
 `TWO_C8_WRITE_*` settings apply if they are set at start. A changed Ollama
@@ -122,9 +120,9 @@ plugin:
 2. Start `bin/jaine-agent`. It listens on `http://127.0.0.1:8787`.
 3. Run `bin/jaine-agent doctor` to check the configuration.
 
-The advanced web view is at `http://127.0.0.1:8787/ui/`; enter the agent token
-and a repository UUID. Copilot, persistent sessions and the other options are
-described in the [agent documentation](https://github.com/janolss/jaine/tree/main/agent-rs/docs).
+The browser UI is available through `bin/jaine-agent web`. Copilot, persistent
+sessions and the other options are described in the
+[agent documentation](https://github.com/janolss/jaine/tree/main/agent-rs/docs).
 Never share a filled-in `.env` or credentials together with the package.
 
 ## The plugin

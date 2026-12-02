@@ -6,7 +6,7 @@
 cd agent-rs
 cargo test
 cargo clippy --all-targets -- -D warnings
-node --test web/app.test.cjs web/simple.test.cjs
+node --test web/simple.test.cjs
 python3 -m unittest discover -s scripts -p 'test_*.py'
 python3 scripts/integration_setup.py
 ```

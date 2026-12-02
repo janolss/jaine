@@ -97,8 +97,11 @@ pub(crate) fn lookup(data: &std::path::Path, id: Uuid) -> ProjectLookup {
     }
 }
 
-const MAX_ARTIFACT_TEXT: usize = 4096;
-pub(crate) const MAX_SOURCE_BYTES: usize = 1024 * 1024;
+const MAX_ARTIFACT_TEXT: usize = 512 * 1024;
+pub(crate) const MAX_ARTIFACT_BODY_BYTES: usize = MAX_ARTIFACT_TEXT * 6 + 1024;
+const MAX_ARTIFACT_RECORD: usize = MAX_ARTIFACT_TEXT * 6 + 4096;
+const MAX_WORKSPACE_BYTES: u64 = 256 * 1024 * 1024;
+pub(crate) const MAX_SOURCE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_SOURCE_RECORD: usize = MAX_SOURCE_BYTES * 6 + 1024;
 const MAX_SOURCE_PAGE: usize = 100;
 
@@ -134,6 +137,60 @@ fn source_digest(text: &str) -> String {
     digest
 }
 
+pub(crate) enum SourceDigestError {
+    ProjectNotFound,
+    Corrupt,
+    Storage,
+}
+
+pub(crate) fn source_digest_for_run(
+    data: &std::path::Path,
+    project_id: Uuid,
+    source_id: Uuid,
+) -> Result<Option<String>, SourceDigestError> {
+    match disk::source_get(data, project_id, source_id) {
+        Ok(Some(source)) => Ok(Some(source.sha256)),
+        Ok(None) => Ok(None),
+        Err(ArtifactError::ProjectNotFound) => Err(SourceDigestError::ProjectNotFound),
+        Err(ArtifactError::Corrupt) => Err(SourceDigestError::Corrupt),
+        Err(ArtifactError::Storage | ArtifactError::Conflict | ArtifactError::Quota) => {
+            Err(SourceDigestError::Storage)
+        }
+    }
+}
+
+pub(crate) fn artifact_revision_exists(
+    data: &std::path::Path,
+    project_id: Uuid,
+    name: &str,
+    revision: &str,
+) -> Result<bool, String> {
+    if !valid_artifact_name(name) || canonical_uuid(revision).is_none() {
+        return Ok(false);
+    }
+    match disk::artifact_revision(data, project_id, name, revision) {
+        Ok(Some(_)) => Ok(true),
+        Ok(None) | Err(ArtifactError::ProjectNotFound) => Ok(false),
+        Err(_) => Err("Artifact storage unavailable".into()),
+    }
+}
+
+pub(crate) fn artifact_revision_text(
+    data: &std::path::Path,
+    project_id: Uuid,
+    name: &str,
+    revision: &str,
+) -> Result<Option<String>, String> {
+    if !valid_artifact_name(name) || canonical_uuid(revision).is_none() {
+        return Ok(None);
+    }
+    match disk::artifact_revision(data, project_id, name, revision) {
+        Ok(Some(artifact)) => Ok(Some(artifact.text)),
+        Ok(None) | Err(ArtifactError::ProjectNotFound) => Ok(None),
+        Err(_) => Err("Artifact storage unavailable".into()),
+    }
+}
+
 fn source_result(result: Result<Option<Source>, ArtifactError>) -> Response {
     match result {
         Ok(Some(source)) => response(StatusCode::OK, json!(source)),
@@ -144,6 +201,10 @@ fn source_result(result: Result<Option<Source>, ArtifactError>) -> Response {
         Err(ArtifactError::Conflict) => response(
             StatusCode::CONFLICT,
             json!({"error": "Source ID already contains different content"}),
+        ),
+        Err(ArtifactError::Quota) => response(
+            StatusCode::INSUFFICIENT_STORAGE,
+            json!({"error": "Project workspace storage quota exceeded"}),
         ),
         Err(ArtifactError::Corrupt) => response(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -303,6 +364,8 @@ struct Artifact {
     name: String,
     revision: String,
     text: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    sha256: String,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -314,7 +377,7 @@ struct ArtifactHead {
     record_id: String,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct RevisionRecord {
     version: u8,
@@ -369,6 +432,7 @@ enum ArtifactError {
     Corrupt,
     ProjectNotFound,
     Conflict,
+    Quota,
 }
 
 fn valid_artifact_name(name: &str) -> bool {
@@ -391,7 +455,12 @@ fn canonical_uuid(value: &str) -> Option<Uuid> {
 
 fn artifact_result(result: Result<Option<Artifact>, ArtifactError>) -> Response {
     match result {
-        Ok(Some(artifact)) => response(StatusCode::OK, json!(artifact)),
+        Ok(Some(mut artifact)) => {
+            if artifact.sha256.is_empty() {
+                artifact.sha256 = source_digest(&artifact.text);
+            }
+            response(StatusCode::OK, json!(artifact))
+        }
         Ok(None) => response(
             StatusCode::NOT_FOUND,
             json!({"error": "Artifact not found"}),
@@ -402,6 +471,10 @@ fn artifact_result(result: Result<Option<Artifact>, ArtifactError>) -> Response 
         Err(ArtifactError::Conflict) => response(
             StatusCode::CONFLICT,
             json!({"error": "Artifact revision conflict"}),
+        ),
+        Err(ArtifactError::Quota) => response(
+            StatusCode::INSUFFICIENT_STORAGE,
+            json!({"error": "Project workspace storage quota exceeded"}),
         ),
         Err(ArtifactError::Corrupt) => response(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -1271,6 +1344,90 @@ mod disk {
         }
 
         #[test]
+        fn gate_evidence_must_reference_a_stored_artifact_revision() {
+            let (root, data, id, artifact) = fixture();
+            assert!(
+                super::super::artifact_revision_exists(
+                    &data,
+                    id,
+                    &artifact.name,
+                    &artifact.revision
+                )
+                .unwrap()
+            );
+            assert!(
+                !super::super::artifact_revision_exists(
+                    &data,
+                    id,
+                    &artifact.name,
+                    &Uuid::new_v4().to_string()
+                )
+                .unwrap()
+            );
+            assert!(
+                !super::super::artifact_revision_exists(&data, id, "../state", &artifact.revision)
+                    .unwrap()
+            );
+            fs::remove_dir_all(root).unwrap();
+        }
+
+        #[test]
+        fn workspace_quota_rejects_source_and_artifact_writes_without_publishing() {
+            let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("target")
+                .join(format!("workspace-quota-{}", Uuid::new_v4()));
+            let data = root.join("Data");
+            let project = disk::create(
+                &data,
+                Definition {
+                    name: "Synthetic".into(),
+                    description: String::new(),
+                },
+                None,
+            )
+            .unwrap();
+            let id = Uuid::parse_str(&project.id).unwrap();
+            let history_dir = history_dir(&data, id, "state", true).unwrap();
+            let existing =
+                open_private(&history_dir.join(format!("{}.json", Uuid::new_v4())), true).unwrap();
+            existing.set_len(MAX_WORKSPACE_BYTES).unwrap();
+            drop(existing);
+
+            assert!(matches!(
+                disk::source_put(&data, id, Uuid::new_v4(), "new source".into()),
+                Err(ArtifactError::Quota)
+            ));
+            assert!(matches!(
+                disk::artifact_put(
+                    &data,
+                    id,
+                    "state",
+                    ArtifactUpdate {
+                        revision: "new".into(),
+                        text: "new artifact".into(),
+                    }
+                ),
+                Err(ArtifactError::Quota)
+            ));
+            assert!(
+                disk::source_page(&data, id, None, 100)
+                    .unwrap()
+                    .sources
+                    .is_empty()
+            );
+            assert!(disk::artifact_list(&data, id).unwrap().is_empty());
+            assert_eq!(
+                super::super::source_result(Err(ArtifactError::Quota)).status(),
+                StatusCode::INSUFFICIENT_STORAGE
+            );
+            assert_eq!(
+                super::super::artifact_result(Err(ArtifactError::Quota)).status(),
+                StatusCode::INSUFFICIENT_STORAGE
+            );
+            fs::remove_dir_all(root).unwrap();
+        }
+
+        #[test]
         fn interrupted_history_migration_and_append_are_atomic() {
             for legacy in [true, false] {
                 for stage in [
@@ -1297,7 +1454,12 @@ mod disk {
                         .env("JAINE_ARTIFACT_TEST_CRASH", stage)
                         .output()
                         .unwrap();
-                    assert_eq!(result.status.code(), Some(79), "{stage}");
+                    assert_eq!(
+                        result.status.code(),
+                        Some(79),
+                        "{stage}: {}",
+                        String::from_utf8_lossy(&result.stderr)
+                    );
                     let recovered = disk::artifact_get(&data, id, "state").unwrap().unwrap();
                     let published = matches!(stage, "after_rename" | "after_sync");
                     assert_eq!(
@@ -1375,7 +1537,9 @@ mod disk {
 
         #[test]
         fn version_one_migration_preserves_data_and_rejects_corruption() {
-            let (root, data, id, initial) = fixture();
+            let (root, data, id, mut initial) = fixture();
+            initial.version = 1;
+            initial.sha256.clear();
             let path = artifact_file(&data.join("workspace").join(id.to_string()), "state");
             let original = serde_json::to_vec(&initial).unwrap();
             fs::write(&path, &original).unwrap();
@@ -1468,7 +1632,12 @@ mod disk {
                 .env("JAINE_ARTIFACT_TEST_CRASH_COUNT", "2")
                 .output()
                 .unwrap();
-            assert_eq!(result.status.code(), Some(79));
+            assert_eq!(
+                result.status.code(),
+                Some(79),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
             assert_eq!(fs::read(&path).unwrap(), original);
             assert_eq!(
                 disk::artifact_history(&data, id, "state", None, 100)
@@ -1507,7 +1676,8 @@ mod disk {
             let mut hidden = first.clone();
             hidden.revision = Uuid::new_v4().to_string();
             hidden.text = "unpublished".into();
-            let orphan = write_record(&hdir, hidden.clone(), None).unwrap();
+            let (orphan, orphan_bytes) = prepare_record(hidden.clone(), None).unwrap();
+            write_record(&hdir, &orphan, &orphan_bytes).unwrap();
             let orphan_path = hdir.join(format!("{}.json", orphan.record_id));
             let orphan_bytes = fs::read(&orphan_path).unwrap();
             assert!(
@@ -2159,6 +2329,72 @@ mod disk {
         Ok(dir)
     }
 
+    fn workspace_path_bytes(path: &Path) -> Result<u64, ArtifactError> {
+        let metadata = match fs::symlink_metadata(path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(_) => return Err(ArtifactError::Storage),
+        };
+        if metadata.is_file() {
+            let file = open_private(path, false).map_err(|_| ArtifactError::Storage)?;
+            let metadata = file.metadata().map_err(|_| ArtifactError::Storage)?;
+            if !private(&metadata, false) || !no_extended_acl(&file) {
+                return Err(ArtifactError::Storage);
+            }
+            return Ok(metadata.len());
+        }
+        if !metadata.is_dir() {
+            return Err(ArtifactError::Storage);
+        }
+        let directory = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+            .open(path)
+            .map_err(|_| ArtifactError::Storage)?;
+        if !private(
+            &directory.metadata().map_err(|_| ArtifactError::Storage)?,
+            true,
+        ) || !no_extended_acl(&directory)
+        {
+            return Err(ArtifactError::Storage);
+        }
+        fs::read_dir(path)
+            .map_err(|_| ArtifactError::Storage)?
+            .try_fold(0_u64, |total, entry| {
+                let entry = entry.map_err(|_| ArtifactError::Storage)?;
+                total
+                    .checked_add(workspace_path_bytes(&entry.path())?)
+                    .ok_or(ArtifactError::Storage)
+            })
+    }
+
+    fn ensure_workspace_capacity(
+        data: &Path,
+        id: Uuid,
+        additional_bytes: usize,
+        replaced_bytes: u64,
+    ) -> Result<(), ArtifactError> {
+        let project_id = id.to_string();
+        let mut used = 0_u64;
+        for root_name in ["workspace-sources", "workspace", "workspace-history"] {
+            let root = data.join(root_name);
+            private_dir(&root).map_err(|_| ArtifactError::Storage)?;
+            let project = root.join(&project_id);
+            private_dir(&project).map_err(|_| ArtifactError::Storage)?;
+            used = used
+                .checked_add(workspace_path_bytes(&project)?)
+                .ok_or(ArtifactError::Storage)?;
+        }
+        let used_after_replace = used.saturating_sub(replaced_bytes);
+        if used_after_replace
+            .checked_add(additional_bytes as u64)
+            .is_none_or(|total| total > MAX_WORKSPACE_BYTES)
+        {
+            return Err(ArtifactError::Quota);
+        }
+        Ok(())
+    }
+
     fn read_source(dir: &Path, id: Uuid, source_id: Uuid) -> Result<Option<Source>, ArtifactError> {
         let path = dir.join(format!("{source_id}.json"));
         match fs::symlink_metadata(&path) {
@@ -2291,6 +2527,7 @@ mod disk {
         if bytes.len() > MAX_SOURCE_RECORD {
             return Err(ArtifactError::Storage);
         }
+        ensure_workspace_capacity(data, id, bytes.len(), 0)?;
         let tmp = dir.join(format!(".{}.new", Uuid::new_v4()));
         let mut file = OpenOptions::new()
             .write(true)
@@ -2376,7 +2613,12 @@ mod disk {
     }
 
     fn valid_artifact(a: &Artifact, id: Uuid, name: &str) -> bool {
-        a.version == 1
+        let valid_hash = match a.version {
+            1 => a.sha256.is_empty(),
+            2 => a.sha256 == source_digest(&a.text),
+            _ => false,
+        };
+        valid_hash
             && a.project_id == id.to_string()
             && a.name == name
             && canonical_uuid(&a.revision).is_some()
@@ -2443,9 +2685,15 @@ mod disk {
             Err(_) => return Err(ArtifactError::Storage),
             Ok(_) => {}
         }
-        let record: RevisionRecord = serde_json::from_slice(&read_bounded(&path, 32 * 1024)?)
-            .map_err(|_| ArtifactError::Corrupt)?;
-        if record.version != 3
+        let record: RevisionRecord =
+            serde_json::from_slice(&read_bounded(&path, MAX_ARTIFACT_RECORD)?)
+                .map_err(|_| ArtifactError::Corrupt)?;
+        let valid_record_version = match record.version {
+            3 => record.artifact.version == 1 && record.artifact.sha256.is_empty(),
+            4 => record.artifact.version == 2,
+            _ => false,
+        };
+        if !valid_record_version
             || record.record_id != record_id
             || !valid_artifact(&record.artifact, id, name)
             || record.sequence == 0
@@ -2490,11 +2738,11 @@ mod disk {
             Err(_) => return Err(ArtifactError::Storage),
             Ok(_) => {}
         }
-        let bytes = read_bounded(&path, 32 * 1024)?;
+        let bytes = read_bounded(&path, MAX_ARTIFACT_RECORD)?;
         let value: serde_json::Value =
             serde_json::from_slice(&bytes).map_err(|_| ArtifactError::Corrupt)?;
         match value.get("version").and_then(|v| v.as_u64()) {
-            Some(1) => {
+            Some(1) | Some(2) => {
                 let artifact: Artifact =
                     serde_json::from_slice(&bytes).map_err(|_| ArtifactError::Corrupt)?;
                 if !valid_artifact(&artifact, id, name) {
@@ -2699,23 +2947,35 @@ mod disk {
         })
     }
 
-    fn write_record(
-        dir: &Path,
-        artifact: Artifact,
+    fn prepare_record(
+        mut artifact: Artifact,
         previous: Option<&RevisionRecord>,
-    ) -> Result<RevisionRecord, ArtifactError> {
+    ) -> Result<(RevisionRecord, Vec<u8>), ArtifactError> {
+        artifact.version = 2;
+        artifact.sha256 = source_digest(&artifact.text);
         let sequence = match previous {
             Some(p) => p.sequence.checked_add(1).ok_or(ArtifactError::Storage)?,
             None => 1,
         };
         let record = RevisionRecord {
-            version: 3,
+            version: 4,
             record_id: Uuid::new_v4().to_string(),
             sequence,
             previous: previous.map(|p| p.record_id.clone()),
             artifact,
         };
         let bytes = serde_json::to_vec(&record).map_err(|_| ArtifactError::Storage)?;
+        if bytes.len() > MAX_ARTIFACT_RECORD {
+            return Err(ArtifactError::Storage);
+        }
+        Ok((record, bytes))
+    }
+
+    fn write_record(
+        dir: &Path,
+        record: &RevisionRecord,
+        bytes: &[u8],
+    ) -> Result<(), ArtifactError> {
         let path = dir.join(format!("{}.json", record.record_id));
         let mut file = OpenOptions::new()
             .write(true)
@@ -2731,7 +2991,7 @@ mod disk {
         }
         #[cfg(test)]
         artifact_crash("after_record_create");
-        file.write_all(&bytes).map_err(|_| ArtifactError::Storage)?;
+        file.write_all(bytes).map_err(|_| ArtifactError::Storage)?;
         #[cfg(test)]
         artifact_crash("after_record_write");
         #[cfg(test)]
@@ -2746,7 +3006,7 @@ mod disk {
             .map_err(|_| ArtifactError::Storage)?;
         #[cfg(test)]
         artifact_crash("after_record_dir_sync");
-        Ok(record)
+        Ok(())
     }
 
     #[cfg(test)]
@@ -2779,29 +3039,55 @@ mod disk {
         } {
             return Err(ArtifactError::Conflict);
         }
-        let history_dir = history_dir(data, id, name, true)?;
+        let head_path = artifact_file(&dir, name);
+        let replaced_bytes = match fs::symlink_metadata(&head_path) {
+            Ok(_) => open_private(&head_path, false)
+                .map_err(|_| ArtifactError::Storage)?
+                .metadata()
+                .map_err(|_| ArtifactError::Storage)?
+                .len(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
+            Err(_) => return Err(ArtifactError::Storage),
+        };
+        let mut prepared = Vec::new();
         let previous = match existing {
             Some(LoadedHistory::Linked { head, .. }) => Some(head),
             Some(LoadedHistory::Legacy(artifact)) => {
-                Some(write_record(&history_dir, artifact, None)?)
+                let (record, bytes) = prepare_record(artifact, None)?;
+                prepared.push((record.clone(), bytes));
+                Some(record)
             }
             None => None,
         };
+        let sha256 = source_digest(&update.text);
         let artifact = Artifact {
-            version: 1,
+            version: 2,
             project_id: id.to_string(),
             name: name.to_owned(),
             revision: Uuid::new_v4().to_string(),
             text: update.text,
+            sha256,
         };
-        let record = write_record(&history_dir, artifact.clone(), previous.as_ref())?;
+        let (record, record_bytes) = prepare_record(artifact.clone(), previous.as_ref())?;
+        prepared.push((record.clone(), record_bytes));
         let head = ArtifactHead {
             version: 3,
             project_id: id.to_string(),
             name: name.to_owned(),
             record_id: record.record_id,
         };
-        let bytes = serde_json::to_vec(&head).map_err(|_| ArtifactError::Storage)?;
+        let head_bytes = serde_json::to_vec(&head).map_err(|_| ArtifactError::Storage)?;
+        let additional_bytes = prepared
+            .iter()
+            .try_fold(head_bytes.len(), |total, (_, bytes)| {
+                total.checked_add(bytes.len())
+            })
+            .ok_or(ArtifactError::Storage)?;
+        ensure_workspace_capacity(data, id, additional_bytes, replaced_bytes)?;
+        let history_dir = history_dir(data, id, name, true)?;
+        for (record, bytes) in &prepared {
+            write_record(&history_dir, record, bytes)?;
+        }
         let tmp = dir.join(format!(".{}.new", Uuid::new_v4()));
         let mut file = OpenOptions::new()
             .write(true)
@@ -2815,7 +3101,7 @@ mod disk {
         {
             return Err(ArtifactError::Storage);
         }
-        file.write_all(&bytes)
+        file.write_all(&head_bytes)
             .and_then(|_| file.sync_all())
             .map_err(|_| ArtifactError::Storage)?;
         #[cfg(test)]

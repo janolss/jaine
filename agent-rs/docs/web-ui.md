@@ -1,31 +1,37 @@
-# Web UIs
+# Web UI
 
-The agent serves two browser UIs from the same binary. Both are in Swedish, talk
-only to the agent on `127.0.0.1`, and keep the agent token and conversation in
-page memory only (nothing in browser storage). They refuse the default token
-`dev-change-me` and only answer requests with `Host: 127.0.0.1:<port>`.
+The agent's browser interface is available at `/simple/` when started with
+`jaine-agent web`. It is in Swedish, talks only to the agent on `127.0.0.1`,
+keeps the agent token and conversation in page memory (not browser storage),
+refuses the default token `dev-change-me`, and only answers requests with
+`Host: 127.0.0.1:<port>`.
 
-| | Simple view `/simple/` | Advanced view `/ui/` |
-|---|---|---|
-| Available | Only in `jaine-agent web` | Always |
-| Token and repository | From the start link; repository chosen from a list | Entered by hand (token and repository UUID) |
-| Connecting to 2c8 | URL and API key entered in the settings dialog and saved encrypted; optional write permission | Uses the agent's configuration; optional *Starta med 2c8-nyckel* in web-key mode |
-| Providers | Ollama and Copilot with interactive GitHub login | Ollama, legacy Copilot text chat, experimental Copilot 2c8 mode (server token or own PAT) |
-| Write approvals | Yes | Yes |
-| Cancel, progress, streamed drafts | Yes | Yes |
-| Reasoning level | Yes | No (model default) |
-| Saved chats | Yes | No |
-| Projects, sources, artifacts | Via *Öppna projekt och källor*, which opens `/ui/` with the same session | Yes, including artifact editing |
-| Session history | No | Yes |
-| Model review button | No | Yes |
+The macOS package starts the same interface with *Starta JAIne.command*. The
+tray app can also launch it; see the [tray app documentation](../../tray/README.md).
+`jaine-agent web --no-browser` (or `JAINE_NO_BROWSER=1`) does not open the
+browser; the address is still printed as `Öppna JAIne: …`. Only one web agent
+can run per user: a second `jaine-agent web` refuses to start while the one in
+`agent.json` is alive. The terminal prints the link
+`http://127.0.0.1:<port>/simple/#<token>` and opens it. The page is laid out as
+a chat application:
 
-## Simple view (`/simple/`)
-
-Started by `jaine-agent web` (or *Starta JAIne.command* in the macOS package, or by the [tray app](../../tray/README.md)).
-`jaine-agent web --no-browser` (or `JAINE_NO_BROWSER=1`) does not open the browser; the address is still printed as `Öppna JAIne: …`. Only one web agent can run per user: a second `jaine-agent web` refuses to start while the one in `agent.json` is alive.
-The terminal prints the link `http://127.0.0.1:<port>/simple/#<token>` and opens
-it. The page is laid out as a chat application:
-
+- **IMS projects (`/simple/`):** the landing view lists projects separately
+  from chats. Create/open a project without starting a chat; cards show the
+  latest run's phase, state, next action, baseline digest, target repository
+  and start time. The workspace guides plan/source import, a G0 consultant
+  decision and a G1 business-specialist decision. G0/G1 evidence is stored as
+  revisioned project artifacts. G0 records an agreed target-repository name
+  separately in `STATE.md`; the repository ID and access are verified in G2.
+  A stale checkpoint response reloads the current run without marking the gate
+  approved. Handoff and later stages are visible but not yet active in the web
+  workflow.
+- **Project chat and history:** open the workspace's chat for the current step;
+  the session is bound to the project and may include one selected source in a
+  question. Run history is read-only. A new run can be forked from a selected
+  prior run after reviewing plan/source changes, the expected 2c8 changes and
+  the observed current state. Changed baselines can restart only at G0; earlier
+  tool calls are never replayed. The UI does not claim that a manual checklist
+  or current-state entry is a captured modelM8 result.
 - **Sidebar:** *+ Ny chatt* (new chat), the list of saved chats for the selected
   repository, and the settings button (⚙).
 - **Empty state (no chat yet):** the providers are listed in the middle as a
@@ -60,40 +66,7 @@ GitHub login runs through the bundled Copilot CLI; a login made before the start
 is shown as ready.
 
 Leaving the page cancels a running turn, denies an open approval and revokes
-session-wide approval, unless the session is being handed over to `/ui/`. The
-handover passes token and session in the URL fragment, which `/ui/` removes from
-the address at once; `/ui/` then checks the session's provider and repository
-binding with the agent before using it.
+session-wide approval.
 
 The endpoints that only exist in this mode are listed in the
 [API reference](api.md#web-mode-endpoints).
-
-## Advanced view (`/ui/`)
-
-Open `http://127.0.0.1:8787/ui/` (adjust the port) and enter the agent token and
-a repository UUID. The view offers:
-
-- **Chat** with *Ny session* (new session), model listing and selection, approvals,
-  cancel and progress.
-- **Local modelM8**: *Starta med 2c8-nyckel* in web-key mode and *Stoppa lokal
-  modelM8*. See [configuration](configuration.md#2c8-key-entered-in-the-web-ui).
-- **Copilot**: check the configuration, start a *Ny Copilot-chatt (opt-in)* in
-  text-only mode or the experimental 2c8 mode, with the server token or an own
-  PAT (kept only in that tab), and *Avsluta Copilot-session*.
-- **Projects**: create (idempotent, with resume after an unknown outcome), list
-  and link to the session.
-- **Artifacts**: list, read revisions, page through history, and edit. Editing
-  always starts from the current head; saving sends one `PUT` with that revision
-  after confirmation. On a conflict or unknown outcome the draft is kept and the
-  user can read the current head, compare and confirm before saving again.
-  Browsers may normalise CR/CRLF to LF in the text box; the page warns about it.
-- **Sources**: list, read (also by ID), and import a local UTF-8 file of at most
-  1 MiB, with resume after an unknown outcome. A source can be selected for the
-  next message.
-- **Session history**: list sessions for the repository and read their history
-  page by page.
-- **Granska en processmodell** (review a process model): enter a model UUID and
-  run the [model-free review](api.md#process-model-review).
-
-Changing token, repository or session clears the shown data and discards late
-answers. A request already sent may still complete on the agent.
