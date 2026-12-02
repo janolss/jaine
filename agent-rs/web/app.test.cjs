@@ -55,7 +55,30 @@ function setup(fetch, fragment = "") {
         "ims-pilot-breakdowns-linked", "ims-pilot-translations", "ims-pilot-documents",
         "ims-pilot-handoffs", "ims-pilot-client-reviewed", "ims-pilot-source-fidelity",
         "ims-pilot-review-notes", "ims-pilot-status", "ims-pilot-prompt", "ims-save-pilot",
-        "ims-submit-pilot", "ims-resume-pilot", "ims-reject-pilot", "ims-approve-pilot"])
+        "ims-submit-pilot", "ims-resume-pilot", "ims-reject-pilot", "ims-approve-pilot",
+        "ims-expansion-stage", "ims-expansion-planned-areas", "ims-load-expansion",
+        "ims-expansion-area-name", "ims-expansion-disposition", "ims-expansion-model-controls",
+        "ims-expansion-details", "ims-expansion-overview", "ims-expansion-reason",
+        "ims-save-expansion-area", "ims-expansion-area-list", "ims-expansion-status",
+        "ims-approve-expansion", "ims-expansion-review-passed", "ims-expansion-review-result",
+        "ims-expansion-review-exception", "ims-expansion-handoffs-passed",
+        "ims-expansion-handoffs-result", "ims-expansion-handoffs-exception",
+        "ims-expansion-prompt", "ims-expansion-documents-passed", "ims-expansion-documents-result",
+        "ims-expansion-documents-exception", "ims-expansion-translations-passed",
+        "ims-expansion-translations-result", "ims-expansion-translations-exception",
+        "ims-l0-stage", "ims-l0-model", "ims-l0-prompt", "ims-load-l0", "ims-l0-breakdowns-passed",
+        "ims-l0-breakdowns", "ims-l0-breakdowns-exception", "ims-l0-navigation-passed",
+        "ims-l0-navigation", "ims-l0-navigation-exception", "ims-l0-status", "ims-save-l0",
+        "ims-q4q5-stage", "ims-q4q5-prompt", "ims-q5-source-list", "ims-q5-source-map", "ims-q4q5-status",
+        "ims-load-q4q5", "ims-submit-q4q5", "ims-acceptance-stage", "ims-delivery-summary",
+        "ims-delivery-human-tasks", "ims-delivery-review-notes", "ims-delivery-status",
+        "ims-load-delivery", "ims-submit-delivery", "ims-reject-delivery", "ims-approve-delivery",
+        "ims-q4-navigation-passed", "ims-q4-navigation-result", "ims-q4-navigation-exception",
+        "ims-q4-coverage-passed", "ims-q4-coverage-result", "ims-q4-coverage-exception",
+        "ims-q4-handoffs-passed", "ims-q4-handoffs-result", "ims-q4-handoffs-exception",
+        "ims-q4-documents-passed", "ims-q4-documents-result", "ims-q4-documents-exception",
+        "ims-q4-orphans-passed", "ims-q4-orphans-result", "ims-q4-orphans-exception",
+        "ims-q4-translations-passed", "ims-q4-translations-result", "ims-q4-translations-exception"])
       .concat(["load-artifacts", "artifacts", "more-artifacts", "view-artifact", "artifact-status", "artifact-content"])
       .concat(["artifact-edit-name", "artifact-edit-selected", "artifact-edit-open", "artifact-edit-new",
         "artifact-draft", "artifact-save", "artifact-reconcile", "artifact-comparison", "artifact-accept-head",
@@ -1844,6 +1867,7 @@ test("G0-G3 evidence persists, rejection resumes correction, and approval unlock
         phase: body.phase, status: body.status, targetRepositoryId: body.targetRepositoryId,
         gateEvidence: body.gateEvidence, decisions: body.decisions,
         g2Setup: body.g2Setup, pilotEvidence: body.pilotEvidence,
+        generatedModels: body.generatedModels,
       };
       return jsonResponse(runRecord);
     }
@@ -1978,6 +2002,67 @@ test("G0-G3 evidence persists, rejection resumes correction, and approval unlock
   assert.equal(runRecord.status, "in_progress");
   assert.equal(runRecord.decisions.at(-1).gate, "g3");
   assert.equal(runRecord.decisions.at(-1).outcome, "accepted");
+});
+
+test("IMS later-stage prompts require the verified project-bound chat", async () => {
+  const projectId = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+  const planSourceId = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
+  const runId = "cccccccc-cccc-cccc-cccc-cccccccccccc";
+  const targetRepositoryId = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+  const sessionId = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
+  const run = {
+    version: 1, revision: 1, id: runId, projectId, createdAtMs: 1,
+    plan: { sourceId: planSourceId, sha256: "a".repeat(64) }, sourceBaseline: [],
+    baselineSha256: "b".repeat(64), targetRepositoryId, phase: "expansion", status: "in_progress",
+    gateEvidence: [], decisions: [], generatedModels: [],
+  };
+  const fetch = async url => {
+    if (url.startsWith("/v1/session/repository-history?")) {
+      return jsonResponse({ sessionId, repositoryId: targetRepositoryId, turns: [] });
+    }
+    if (url.startsWith("/v1/session/model?")) {
+      return jsonResponse({ sessionId, provider: "ollama", model: "test-model" });
+    }
+    if (url.startsWith("/v1/session/approval?")) return jsonResponse({ sessionId, active: false });
+    if (url.startsWith("/v1/session/project?")) return jsonResponse({ sessionId, projectId });
+    if (url === "/v1/project-pages?limit=10") {
+      return jsonResponse({
+        projects: [{ version: 1, id: projectId, definition: { name: "IMS test", description: "" } }],
+        nextCursor: null,
+      });
+    }
+    if (url === `/v1/projects/${projectId}/ims/runs?limit=100`) {
+      return jsonResponse({ runs: [{
+        id: runId, projectId, revision: 1, createdAtMs: 1, planSourceId,
+        sourceCount: 0, baselineSha256: run.baselineSha256, targetRepositoryId,
+        phase: run.phase, status: run.status,
+      }], nextCursor: null });
+    }
+    if (url === `/v1/projects/${projectId}/sources?limit=100`) {
+      return jsonResponse({ sources: [planSourceId], next_cursor: null });
+    }
+    if (url === `/v1/projects/${projectId}/ims/runs/${runId}`) return jsonResponse(run);
+    throw new Error(`unexpected request: ${url}`);
+  };
+  const fragment = "#" + encodeURIComponent(JSON.stringify({
+    token: "secret", sessionId, repositoryId: targetRepositoryId, provider: "ollama",
+  }));
+  const { elements } = setup(fetch, fragment);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(elements["ims-expansion-prompt"].disabled, true);
+
+  await elements["load-projects"].emit("click");
+  await elements["load-ims-projects"].emit("click");
+  await elements["ims-project-list"].children[0].children[2].emit("click");
+  await new Promise(resolve => setImmediate(resolve));
+  elements["ims-expansion-area-name"].value = "Support";
+  elements["ims-expansion-area-name"].emit("input");
+  assert.equal(elements["ims-expansion-prompt"].disabled, false);
+  await elements["ims-expansion-prompt"].emit("click");
+  assert.match(elements.message.value, /Continue IMS expansion for area "Support"/);
+  assert.match(elements.message.value, /review_process_model/);
+  assert.match(elements.message.value, /Do not mark an area complete unless all four results were observed/);
+  assert.match(elements["ims-expansion-status"].textContent, /skicka manuellt/);
 });
 
 test("missing capability and invalid names never send a project", async () => {

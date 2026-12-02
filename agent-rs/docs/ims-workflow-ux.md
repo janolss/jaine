@@ -1,8 +1,10 @@
 # IMS workflow in `/simple`: UX journey and information architecture
 
-Status: deliverable for `IMS-UX-01`. This proposes the user experience and
-workflow contract; it does not claim that the workflow or project persistence
-is implemented.
+Status: UX-01 design deliverable, updated through UX-08. UX-01–08 are
+implemented in the current `feat/ims-workflow-ux` branch. UX-09 (baseline
+comparison and safe reruns) and UX-10 (end-to-end acceptance and release
+verification) remain outstanding. Evidence-entry forms record user-observed
+results; they do not capture modelM8 output automatically.
 
 ## Goal
 
@@ -126,21 +128,31 @@ See the current persisted identity and baseline contract in the
 
 ## Current implementation boundary
 
-The simple view already supplies provider/model choice, chat, write approvals,
-progress/cancel, optional saved chats and settings. It now also has a project
-library that lists IMS projects independently of chats and opens persisted run
-history. The existing session-bound project controls and source/artifact tools
-remain separate; the library does not yet guide users through workflow phases
-or connect a run to chat, sources or artifacts. JAIne has project, source and
-artifact APIs, but its storage documentation says that clients—not the model—
-read and write artifacts.
+The simple workflow combines the IMS project library, immutable plan/source
+baselines, revisioned artifacts, persisted runs, the project-bound chat and the
+G0 → G1 → handoff → G2 → G3 → expansion → L0 → Q4/Q5 → acceptance journey.
+Each run can be revisited independently of chat history. G0/G1 and the later
+stages expose the evidence and human decisions needed at their gates; G2/G3
+prompts and expansion/L0/Q4/Q5 prompts are prepared in the verified project
+chat and must still be reviewed and sent by the user. Rejected pilot and
+delivery reviews preserve the run and require an explicit correction/resubmit
+path. Completing delivery blocks further model writes for that run.
 
-The source and artifact stores now support UTF-8 snapshots up to 4 MiB and
-revisioned artifacts up to 512 KiB, sharing a 256 MiB per-project quota. Neither
-has user-facing deletion or automatic pruning. The current import accepts plain
-UTF-8 text only; extracting source material from PDF, DOCX or other formats is
-not implemented. These APIs provide storage primitives, not the complete
-workspace UX, durable phase transitions or safe reruns.
+Expansion areas can be saved incrementally, with completed or explicitly
+out-of-scope dispositions. L0, Q4, Q5 and delivery evidence is identity-bound
+to the project, run and target repository. The server validates required tool
+names, result text, source-map coverage, gate decisions and artifact revisions.
+These are attestations entered by a person, not results pulled automatically
+from modelM8. Q4/Q5 prompts request an audit without repair mutations; any
+findings must be reviewed before a separately approved correction.
+
+UX-09 still needs baseline comparison and controlled creation of a new run from
+an agreed document state; historical runs are currently readable but cannot be
+replayed or compared automatically. The agent still relies on user-managed
+repository/type preparation and Modeling Tool tasks documented above. Sources
+are plain UTF-8 text only; extraction from PDF, DOCX or other formats, user-
+facing deletion and automatic history pruning are not implemented. Source and
+artifact limits and retention details remain in [storage.md](storage.md).
 
 ## Open decisions for later milestones
 
@@ -153,8 +165,7 @@ workspace UX, durable phase transitions or safe reruns.
 - How changed or deleted source files affect a previously accepted baseline.
 - Which modelM8 operations can be previewed as proposals and which require
   direct, individually approved writes.
-- Which evidence is sufficient for each gate, including human checks in
-  Modeling Tool and document-root matching.
-- How a final delivery rejection should return to correction while preserving
-  the reviewed run and its evidence.
+- Which additional evidence is sufficient for each gate, including human checks
+  in Modeling Tool and document-root matching. Current structured checklists
+  are bounded attestations and do not replace specialist review.
 - How project storage is bounded, exported, deleted and backed up.

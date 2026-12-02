@@ -1407,6 +1407,411 @@ async fn ims_run_identity_is_snapshot_bound_and_survives_restart() {
         .unwrap()
     );
 
+    async fn put_ims_artifact(
+        client: &reqwest::Client,
+        base_url: &str,
+        project_id: &str,
+        name: &str,
+        revision: &str,
+        text: String,
+    ) -> Value {
+        let response = client
+            .put(format!(
+                "{base_url}/v1/projects/{project_id}/artifacts/{name}"
+            ))
+            .bearer_auth("test-token")
+            .json(&json!({"revision": revision, "text": text}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "saving {name}");
+        response.json().await.unwrap()
+    }
+
+    let expansion_model_id = Uuid::new_v4().to_string();
+    let expansion_checks = [
+        ("review_process_model", "Review passed"),
+        ("verify_handoffs", "Handoffs verified"),
+        ("verify_document_links", "Document links verified"),
+        ("list_untranslated_symbols", "No untranslated symbols"),
+    ]
+    .into_iter()
+    .map(
+        |(tool, result)| json!({"tool": tool, "passed": true, "result": result, "exception": null}),
+    )
+    .collect::<Vec<_>>();
+    let expansion_artifact = json!({
+        "version": 1,
+        "projectId": project_id,
+        "runId": run_id.to_string(),
+        "targetRepositoryId": target_repository_id,
+        "plannedAreas": ["Support"],
+        "areas": [{
+            "name": "Support",
+            "disposition": "completed",
+            "detailModelIds": [expansion_model_id],
+            "overviewModelId": null,
+            "checks": expansion_checks,
+            "reason": "",
+        }],
+    });
+    let expansion_saved = put_ims_artifact(
+        &client,
+        &agent.url,
+        project_id,
+        "IMS-EXPANSION.json",
+        "new",
+        expansion_artifact.to_string(),
+    )
+    .await;
+    let mut expanded_refs = expanded["gateEvidence"].as_array().unwrap().clone();
+    expanded_refs.push(json!({
+        "gate": "expansion",
+        "artifactName": "IMS-EXPANSION.json",
+        "artifactRevision": expansion_saved["revision"],
+    }));
+    let expansion_decision = json!({
+        "id": Uuid::new_v4().to_string(),
+        "gate": "expansion",
+        "actor": "consultant",
+        "outcome": "accepted",
+        "decidedAtMs": 6,
+    });
+    let mut expansion_decisions = expanded["decisions"].as_array().unwrap().clone();
+    expansion_decisions.push(expansion_decision);
+    let enter_l0: Value = client
+        .patch(&checkpoint_url)
+        .bearer_auth("test-token")
+        .json(&json!({
+            "expectedRevision": expanded["revision"],
+            "phase": "l0",
+            "status": "in_progress",
+            "targetRepositoryId": target_repository_id,
+            "gateEvidence": expanded_refs,
+            "decisions": expansion_decisions,
+            "g2Setup": g2_setup,
+            "pilotEvidence": reviewed_evidence,
+            "generatedModels": [{
+                "repositoryId": target_repository_id,
+                "modelId": expansion_model_id,
+            }],
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(enter_l0["phase"], "l0");
+    let l0_model_id = Uuid::new_v4().to_string();
+    let l0_artifact = json!({
+        "version": 1,
+        "projectId": project_id,
+        "runId": run_id.to_string(),
+        "targetRepositoryId": target_repository_id,
+        "modelId": l0_model_id,
+        "breakdowns": {
+            "tool": "get_breakdowns",
+            "passed": true,
+            "result": "All approved details are covered",
+            "exception": null,
+        },
+        "navigation": {
+            "tool": "get_navigation_tree",
+            "passed": true,
+            "result": "Navigation is coherent",
+            "exception": null,
+        },
+    });
+    let l0_saved = put_ims_artifact(
+        &client,
+        &agent.url,
+        project_id,
+        "L0-DELIVERY.json",
+        "new",
+        l0_artifact.to_string(),
+    )
+    .await;
+    let mut l0_refs = enter_l0["gateEvidence"].as_array().unwrap().clone();
+    l0_refs.push(json!({
+        "gate": "l0",
+        "artifactName": "L0-DELIVERY.json",
+        "artifactRevision": l0_saved["revision"],
+    }));
+    let l0_decision = json!({
+        "id": Uuid::new_v4().to_string(),
+        "gate": "l0",
+        "actor": "consultant",
+        "outcome": "accepted",
+        "decidedAtMs": 7,
+    });
+    let mut l0_decisions = enter_l0["decisions"].as_array().unwrap().clone();
+    l0_decisions.push(l0_decision);
+    let l0_generated_models = json!([
+        {"repositoryId": target_repository_id, "modelId": expansion_model_id},
+        {"repositoryId": target_repository_id, "modelId": l0_model_id},
+    ]);
+    let enter_q4: Value = client
+        .patch(&checkpoint_url)
+        .bearer_auth("test-token")
+        .json(&json!({
+            "expectedRevision": enter_l0["revision"],
+            "phase": "q4_q5",
+            "status": "in_progress",
+            "targetRepositoryId": target_repository_id,
+            "gateEvidence": l0_refs,
+            "decisions": l0_decisions,
+            "g2Setup": g2_setup,
+            "pilotEvidence": reviewed_evidence,
+            "generatedModels": l0_generated_models,
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(enter_q4["phase"], "q4_q5");
+    assert_eq!(enter_q4["generatedModels"].as_array().unwrap().len(), 2);
+
+    let q4_checks = [
+        ("get_navigation_tree", "Navigation checked"),
+        ("verify_process_coverage", "Process coverage complete"),
+        ("verify_handoffs", "Handoffs verified"),
+        ("verify_document_links", "Document links verified"),
+        ("list_orphan_symbols", "No orphan symbols"),
+        ("list_untranslated_symbols", "No untranslated symbols"),
+    ]
+    .into_iter()
+    .map(
+        |(tool, result)| json!({"tool": tool, "passed": true, "result": result, "exception": null}),
+    )
+    .collect::<Vec<_>>();
+    let invalid_q4 = json!({
+        "version": 1,
+        "projectId": project_id,
+        "runId": run_id.to_string(),
+        "targetRepositoryId": target_repository_id,
+        "checks": &q4_checks[..5],
+    });
+    let invalid_q4_saved = put_ims_artifact(
+        &client,
+        &agent.url,
+        project_id,
+        "Q4-VALIDATION.json",
+        "new",
+        invalid_q4.to_string(),
+    )
+    .await;
+    let mut invalid_q4_refs = enter_q4["gateEvidence"].as_array().unwrap().clone();
+    invalid_q4_refs.push(json!({
+        "gate": "q4",
+        "artifactName": "Q4-VALIDATION.json",
+        "artifactRevision": invalid_q4_saved["revision"],
+    }));
+    let invalid_q4_update = client
+        .patch(&checkpoint_url)
+        .bearer_auth("test-token")
+        .json(&json!({
+            "expectedRevision": enter_q4["revision"],
+            "phase": "q4_q5",
+            "status": "in_progress",
+            "targetRepositoryId": target_repository_id,
+            "gateEvidence": invalid_q4_refs,
+            "decisions": enter_q4["decisions"],
+            "g2Setup": g2_setup,
+            "pilotEvidence": reviewed_evidence,
+            "generatedModels": l0_generated_models,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        invalid_q4_update.status(),
+        StatusCode::CONFLICT,
+        "Q4 evidence must include every required observed check"
+    );
+    let q4_saved = put_ims_artifact(
+        &client,
+        &agent.url,
+        project_id,
+        "Q4-VALIDATION.json",
+        invalid_q4_saved["revision"].as_str().unwrap(),
+        json!({
+            "version": 1,
+            "projectId": project_id,
+            "runId": run_id.to_string(),
+            "targetRepositoryId": target_repository_id,
+            "checks": q4_checks,
+        })
+        .to_string(),
+    )
+    .await;
+    let source_map = format!(
+        "{} is the confirmed plan snapshot; {} is the confirmed supporting source snapshot.",
+        plan_id, source_id
+    );
+    let q5_saved = put_ims_artifact(
+        &client,
+        &agent.url,
+        project_id,
+        "Q5-SOURCE-MAP.json",
+        "new",
+        json!({
+            "version": 1,
+            "projectId": project_id,
+            "runId": run_id.to_string(),
+            "targetRepositoryId": target_repository_id,
+            "mappedSourceIds": [plan_id.to_string(), source_id.to_string()],
+            "sourceMap": source_map,
+        })
+        .to_string(),
+    )
+    .await;
+    let mut q4q5_refs = enter_q4["gateEvidence"].as_array().unwrap().clone();
+    q4q5_refs.push(json!({
+        "gate": "q4",
+        "artifactName": "Q4-VALIDATION.json",
+        "artifactRevision": q4_saved["revision"],
+    }));
+    q4q5_refs.push(json!({
+        "gate": "q5",
+        "artifactName": "Q5-SOURCE-MAP.json",
+        "artifactRevision": q5_saved["revision"],
+    }));
+    let q4_decision = json!({
+        "id": Uuid::new_v4().to_string(),
+        "gate": "q4",
+        "actor": "consultant",
+        "outcome": "accepted",
+        "decidedAtMs": 8,
+    });
+    let q5_decision = json!({
+        "id": Uuid::new_v4().to_string(),
+        "gate": "q5",
+        "actor": "consultant",
+        "outcome": "accepted",
+        "decidedAtMs": 9,
+    });
+    let mut q4q5_decisions = enter_q4["decisions"].as_array().unwrap().clone();
+    q4q5_decisions.push(q4_decision);
+    q4q5_decisions.push(q5_decision);
+    let enter_acceptance: Value = client
+        .patch(&checkpoint_url)
+        .bearer_auth("test-token")
+        .json(&json!({
+            "expectedRevision": enter_q4["revision"],
+            "phase": "acceptance",
+            "status": "in_progress",
+            "targetRepositoryId": target_repository_id,
+            "gateEvidence": q4q5_refs,
+            "decisions": q4q5_decisions,
+            "g2Setup": g2_setup,
+            "pilotEvidence": reviewed_evidence,
+            "generatedModels": l0_generated_models,
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(enter_acceptance["phase"], "acceptance");
+    assert!(
+        !crate::ims_workflow::model_tool_allowed(
+            &data,
+            project_id,
+            &target_repository_id,
+            "create_process_model",
+            &serde_json::Map::new(),
+        )
+        .unwrap()
+    );
+    let delivery_artifact = json!({
+        "version": 1,
+        "projectId": project_id,
+        "runId": run_id.to_string(),
+        "targetRepositoryId": target_repository_id,
+        "summary": "Delivery reviewed against the agreed workflow.",
+        "humanTasks": "The business specialist confirms remaining operational ownership.",
+        "reviewNotes": "",
+    });
+    let delivery_saved = put_ims_artifact(
+        &client,
+        &agent.url,
+        project_id,
+        "IMS-DELIVERY.json",
+        "new",
+        delivery_artifact.to_string(),
+    )
+    .await;
+    let mut delivery_refs = enter_acceptance["gateEvidence"].as_array().unwrap().clone();
+    delivery_refs.push(json!({
+        "gate": "delivery",
+        "artifactName": "IMS-DELIVERY.json",
+        "artifactRevision": delivery_saved["revision"],
+    }));
+    let waiting_delivery: Value = client
+        .patch(&checkpoint_url)
+        .bearer_auth("test-token")
+        .json(&json!({
+            "expectedRevision": enter_acceptance["revision"],
+            "phase": "acceptance",
+            "status": "waiting_for_user",
+            "targetRepositoryId": target_repository_id,
+            "gateEvidence": delivery_refs,
+            "decisions": enter_acceptance["decisions"],
+            "g2Setup": g2_setup,
+            "pilotEvidence": reviewed_evidence,
+            "generatedModels": l0_generated_models,
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let delivery_decision = json!({
+        "id": Uuid::new_v4().to_string(),
+        "gate": "delivery",
+        "actor": "business_specialist",
+        "outcome": "accepted",
+        "decidedAtMs": 10,
+    });
+    let mut delivery_decisions = waiting_delivery["decisions"].as_array().unwrap().clone();
+    delivery_decisions.push(delivery_decision);
+    let completed: Value = client
+        .patch(&checkpoint_url)
+        .bearer_auth("test-token")
+        .json(&json!({
+            "expectedRevision": waiting_delivery["revision"],
+            "phase": "acceptance",
+            "status": "complete",
+            "targetRepositoryId": target_repository_id,
+            "gateEvidence": waiting_delivery["gateEvidence"],
+            "decisions": delivery_decisions,
+            "g2Setup": g2_setup,
+            "pilotEvidence": reviewed_evidence,
+            "generatedModels": l0_generated_models,
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(completed["status"], "complete");
+    assert!(
+        !crate::ims_workflow::model_tool_allowed(
+            &data,
+            project_id,
+            &target_repository_id,
+            "create_process_model",
+            &serde_json::Map::new(),
+        )
+        .unwrap()
+    );
+
     let listed: Value = client
         .get(&url)
         .bearer_auth("test-token")
@@ -1421,7 +1826,7 @@ async fn ims_run_identity_is_snapshot_bound_and_survives_restart() {
         listed["runs"][0]["baselineSha256"],
         expanded["baselineSha256"]
     );
-    assert_eq!(listed["runs"][0]["revision"], expanded["revision"]);
+    assert_eq!(listed["runs"][0]["revision"], completed["revision"]);
     assert_eq!(
         client.get(&url).send().await.unwrap().status(),
         StatusCode::UNAUTHORIZED
@@ -1455,7 +1860,7 @@ async fn ims_run_identity_is_snapshot_bound_and_survives_restart() {
         .json()
         .await
         .unwrap();
-    assert_eq!(restored, expanded);
+    assert_eq!(restored, completed);
     drop(restarted);
     fs::remove_dir_all(root).unwrap();
 }

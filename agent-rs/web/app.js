@@ -6,6 +6,7 @@
   const MAX_ARTIFACT_BYTES = 512 * 1024;
   const MAX_ARTIFACT_RECORD_BYTES = MAX_ARTIFACT_BYTES * 6 + 4096;
   const IMS_PHASES = new Set(["g0", "g1", "handoff", "g2", "pilot", "expansion", "l0", "q4_q5", "acceptance"]);
+  const IMS_GATES = new Set(["g0", "g1", "g2", "g3", "expansion", "l0", "q4", "q5", "delivery"]);
   const IMS_STATUSES = new Set(["in_progress", "waiting_for_user", "needs_correction", "blocked", "complete"]);
   const token = document.getElementById("token");
   const repository = document.getElementById("repository");
@@ -128,6 +129,72 @@
   const imsResumePilot = document.getElementById("ims-resume-pilot");
   const imsRejectPilot = document.getElementById("ims-reject-pilot");
   const imsApprovePilot = document.getElementById("ims-approve-pilot");
+  const imsExpansionStage = document.getElementById("ims-expansion-stage");
+  const imsExpansionPlannedAreas = document.getElementById("ims-expansion-planned-areas");
+  const imsLoadExpansion = document.getElementById("ims-load-expansion");
+  const imsExpansionAreaName = document.getElementById("ims-expansion-area-name");
+  const imsExpansionPrompt = document.getElementById("ims-expansion-prompt");
+  const imsExpansionDisposition = document.getElementById("ims-expansion-disposition");
+  const imsExpansionModelControls = document.getElementById("ims-expansion-model-controls");
+  const imsExpansionDetails = document.getElementById("ims-expansion-details");
+  const imsExpansionOverview = document.getElementById("ims-expansion-overview");
+  const imsExpansionReason = document.getElementById("ims-expansion-reason");
+  const imsSaveExpansionArea = document.getElementById("ims-save-expansion-area");
+  const imsExpansionAreaList = document.getElementById("ims-expansion-area-list");
+  const imsExpansionStatus = document.getElementById("ims-expansion-status");
+  const imsApproveExpansion = document.getElementById("ims-approve-expansion");
+  const imsExpansionChecks = [
+    {tool: "review_process_model", key: "review"},
+    {tool: "verify_handoffs", key: "handoffs"},
+    {tool: "verify_document_links", key: "documents"},
+    {tool: "list_untranslated_symbols", key: "translations"},
+  ].map(check => ({
+    ...check,
+    passed: document.getElementById(`ims-expansion-${check.key}-passed`),
+    result: document.getElementById(`ims-expansion-${check.key}-result`),
+    exception: document.getElementById(`ims-expansion-${check.key}-exception`),
+  }));
+  const imsL0Stage = document.getElementById("ims-l0-stage");
+  const imsL0Model = document.getElementById("ims-l0-model");
+  const imsL0Prompt = document.getElementById("ims-l0-prompt");
+  const imsLoadL0 = document.getElementById("ims-load-l0");
+  const imsL0BreakdownsPassed = document.getElementById("ims-l0-breakdowns-passed");
+  const imsL0Breakdowns = document.getElementById("ims-l0-breakdowns");
+  const imsL0BreakdownsException = document.getElementById("ims-l0-breakdowns-exception");
+  const imsL0NavigationPassed = document.getElementById("ims-l0-navigation-passed");
+  const imsL0Navigation = document.getElementById("ims-l0-navigation");
+  const imsL0NavigationException = document.getElementById("ims-l0-navigation-exception");
+  const imsL0Status = document.getElementById("ims-l0-status");
+  const imsSaveL0 = document.getElementById("ims-save-l0");
+  const imsQ4Q5Stage = document.getElementById("ims-q4q5-stage");
+  const imsQ4Q5Prompt = document.getElementById("ims-q4q5-prompt");
+  const imsQ5SourceList = document.getElementById("ims-q5-source-list");
+  const imsQ5SourceMap = document.getElementById("ims-q5-source-map");
+  const imsQ4Q5Status = document.getElementById("ims-q4q5-status");
+  const imsLoadQ4Q5 = document.getElementById("ims-load-q4q5");
+  const imsSubmitQ4Q5 = document.getElementById("ims-submit-q4q5");
+  const imsQ4Checks = [
+    {tool: "get_navigation_tree", key: "navigation"},
+    {tool: "verify_process_coverage", key: "coverage"},
+    {tool: "verify_handoffs", key: "handoffs"},
+    {tool: "verify_document_links", key: "documents"},
+    {tool: "list_orphan_symbols", key: "orphans"},
+    {tool: "list_untranslated_symbols", key: "translations"},
+  ].map(check => ({
+    ...check,
+    passed: document.getElementById(`ims-q4-${check.key}-passed`),
+    result: document.getElementById(`ims-q4-${check.key}-result`),
+    exception: document.getElementById(`ims-q4-${check.key}-exception`),
+  }));
+  const imsAcceptanceStage = document.getElementById("ims-acceptance-stage");
+  const imsDeliverySummary = document.getElementById("ims-delivery-summary");
+  const imsDeliveryHumanTasks = document.getElementById("ims-delivery-human-tasks");
+  const imsDeliveryReviewNotes = document.getElementById("ims-delivery-review-notes");
+  const imsDeliveryStatus = document.getElementById("ims-delivery-status");
+  const imsLoadDelivery = document.getElementById("ims-load-delivery");
+  const imsSubmitDelivery = document.getElementById("ims-submit-delivery");
+  const imsRejectDelivery = document.getElementById("ims-reject-delivery");
+  const imsApproveDelivery = document.getElementById("ims-approve-delivery");
   const loadArtifacts = document.getElementById("load-artifacts");
   const artifacts = document.getElementById("artifacts");
   const moreArtifacts = document.getElementById("more-artifacts");
@@ -201,6 +268,8 @@
   let imsSelectedSources = new Set();
   let imsSourceNames = new Map();
   let imsSavedG1Text = null;
+  let imsExpansionRunId = null;
+  let imsExpansionAreas = { plannedAreas: [], areas: [] };
   let imsSourceSelection = 0;
   let imsUploadAttempt = null;
   let imsRunAttempt = null;
@@ -339,6 +408,80 @@
       imsActiveRun.status !== "waiting_for_user" || !pilotEvidence.clientReviewed ||
       !pilotEvidence.reviewNotes.trim();
     imsApprovePilot.disabled = Boolean(pending) || !pilotDone ||
+      imsActiveRun.status !== "waiting_for_user";
+    const expansionActive = Boolean(imsActiveRun && imsActiveRun.phase === "expansion" &&
+      imsActiveRun.status === "in_progress" && !imsCheckpointPending);
+    const expansionDraft = imsActiveRun
+      ? expansionArtifactFromForm(imsActiveRun, upsertExpansionArea(imsExpansionAreas.areas, expansionAreaFromForm()))
+      : null;
+    const expansionDraftValid = Boolean(expansionActive && validExpansionArtifact(expansionDraft, imsActiveRun));
+    const expansionEvidence = imsActiveRun && workflowEvidence(imsActiveRun, "expansion", "IMS-EXPANSION.json");
+    const plannedAreas = plannedAreasFromForm();
+    const expansionComplete = Boolean(expansionDraftValid && plannedAreas.length === expansionDraft.areas.length &&
+      plannedAreas.every(area => expansionDraft.areas.some(item => item.name === area)) && expansionEvidence);
+    imsExpansionStage.hidden = !imsActiveRun || imsActiveRun.phase !== "expansion";
+    imsExpansionModelControls.hidden = imsExpansionDisposition.value !== "completed";
+    imsExpansionPrompt.disabled = Boolean(pending) || !expansionActive ||
+      imsActiveRun.status !== "in_progress" || !imsExpansionAreaName.value.trim() ||
+      !sessionReady || legacyTextOnly() || !uuid.test(g2Target) ||
+      repository.value.trim().toLowerCase() !== g2Target || projectBinding !== imsActiveRun.projectId;
+    for (const input of [
+      imsExpansionPlannedAreas, imsExpansionAreaName, imsExpansionDisposition,
+      imsExpansionDetails, imsExpansionOverview, imsExpansionReason,
+      ...imsExpansionChecks.flatMap(check => [check.passed, check.result, check.exception]),
+    ]) input.disabled = Boolean(pending) || !expansionActive;
+    imsLoadExpansion.disabled = Boolean(pending) || !imsActiveRun || !expansionEvidence;
+    imsSaveExpansionArea.disabled = Boolean(pending) || !expansionDraftValid ||
+      !plannedAreas.includes(imsExpansionAreaName.value.trim());
+    imsApproveExpansion.disabled = Boolean(pending) || !expansionComplete;
+    const l0Active = Boolean(imsActiveRun && imsActiveRun.phase === "l0" &&
+      imsActiveRun.status === "in_progress" && !imsCheckpointPending);
+    const l0Evidence = imsActiveRun && workflowEvidence(imsActiveRun, "l0", "L0-DELIVERY.json");
+    const l0Artifact = imsActiveRun ? l0ArtifactFromForm(imsActiveRun) : null;
+    const l0Ready = Boolean(l0Active && validL0Artifact(l0Artifact, imsActiveRun));
+    imsL0Stage.hidden = !imsActiveRun || imsActiveRun.phase !== "l0";
+    imsL0Prompt.disabled = Boolean(pending) || !l0Active || !sessionReady || legacyTextOnly() ||
+      !uuid.test(g2Target) || repository.value.trim().toLowerCase() !== g2Target ||
+      projectBinding !== imsActiveRun.projectId;
+    for (const input of [
+      imsL0Model, imsL0BreakdownsPassed, imsL0Breakdowns, imsL0BreakdownsException,
+      imsL0NavigationPassed, imsL0Navigation, imsL0NavigationException,
+    ]) input.disabled = Boolean(pending) || !l0Active;
+    imsLoadL0.disabled = Boolean(pending) || !imsActiveRun || !l0Evidence;
+    imsSaveL0.disabled = Boolean(pending) || !l0Ready;
+    const q4q5Active = Boolean(imsActiveRun && imsActiveRun.phase === "q4_q5" &&
+      imsActiveRun.status === "in_progress" && !imsCheckpointPending);
+    const q4Artifact = imsActiveRun ? q4ArtifactFromForm(imsActiveRun) : null;
+    const q5Artifact = imsActiveRun ? q5ArtifactFromForm(imsActiveRun) : null;
+    const q4q5Ready = Boolean(q4q5Active && validQ4Artifact(q4Artifact, imsActiveRun) &&
+      validQ5Artifact(q5Artifact, imsActiveRun));
+    const q4Evidence = imsActiveRun && workflowEvidence(imsActiveRun, "q4", "Q4-VALIDATION.json");
+    const q5Evidence = imsActiveRun && workflowEvidence(imsActiveRun, "q5", "Q5-SOURCE-MAP.json");
+    imsQ4Q5Stage.hidden = !imsActiveRun || imsActiveRun.phase !== "q4_q5";
+    imsQ4Q5Prompt.disabled = Boolean(pending) || !q4q5Active || !sessionReady || legacyTextOnly() ||
+      !uuid.test(g2Target) || repository.value.trim().toLowerCase() !== g2Target ||
+      projectBinding !== imsActiveRun.projectId;
+    for (const input of [
+      imsQ5SourceMap, ...imsQ4Checks.flatMap(check => [check.passed, check.result, check.exception]),
+    ]) input.disabled = Boolean(pending) || !q4q5Active;
+    imsQ5SourceList.textContent = imsActiveRun ? sourceIdsForRun(imsActiveRun).join("\n") : "";
+    imsLoadQ4Q5.disabled = Boolean(pending) || !imsActiveRun || !q4Evidence || !q5Evidence;
+    imsSubmitQ4Q5.disabled = Boolean(pending) || !q4q5Ready;
+    const acceptanceActive = Boolean(imsActiveRun && imsActiveRun.phase === "acceptance" &&
+      !imsCheckpointPending && imsActiveRun.status !== "complete");
+    const deliveryEvidence = imsActiveRun && workflowEvidence(imsActiveRun, "delivery", "IMS-DELIVERY.json");
+    const deliveryArtifact = imsActiveRun ? deliveryArtifactFromForm(imsActiveRun) : null;
+    const deliveryReady = Boolean(acceptanceActive && validDeliveryArtifact(deliveryArtifact, imsActiveRun));
+    imsAcceptanceStage.hidden = !imsActiveRun || imsActiveRun.phase !== "acceptance";
+    for (const input of [imsDeliverySummary, imsDeliveryHumanTasks, imsDeliveryReviewNotes]) {
+      input.disabled = Boolean(pending) || !acceptanceActive;
+    }
+    imsLoadDelivery.disabled = Boolean(pending) || !imsActiveRun || !deliveryEvidence;
+    imsSubmitDelivery.disabled = Boolean(pending) || !deliveryReady ||
+      !["in_progress", "needs_correction"].includes(imsActiveRun.status);
+    imsRejectDelivery.disabled = Boolean(pending) || !deliveryReady ||
+      imsActiveRun.status !== "waiting_for_user" || !imsDeliveryReviewNotes.value.trim();
+    imsApproveDelivery.disabled = Boolean(pending) || !deliveryReady ||
       imsActiveRun.status !== "waiting_for_user";
     loadArtifacts.disabled = Boolean(pending) || legacyTextOnly() || !sessionReady || typeof projectBinding !== "string";
     artifacts.disabled = Boolean(pending) || legacyTextOnly() || availableArtifacts.size === 0;
@@ -1449,17 +1592,21 @@
       sourceIds.add(source.sourceId);
     }
     return run.gateEvidence.every(evidence => evidence &&
-      ["g0", "g1", "g2", "g3", "q4", "q5", "delivery"].includes(evidence.gate) &&
+      IMS_GATES.has(evidence.gate) &&
       validArtifactName(evidence.artifactName) && typeof evidence.artifactRevision === "string" &&
       uuid.test(evidence.artifactRevision) && evidence.artifactRevision === evidence.artifactRevision.toLowerCase()) &&
       run.decisions.every(decision => decision && typeof decision.id === "string" && uuid.test(decision.id) &&
         decision.id === decision.id.toLowerCase() &&
-        ["g0", "g1", "g2", "g3", "q4", "q5", "delivery"].includes(decision.gate) &&
+        IMS_GATES.has(decision.gate) &&
         ["consultant", "business_specialist"].includes(decision.actor) &&
         ["accepted", "rejected"].includes(decision.outcome) &&
         Number.isSafeInteger(decision.decidedAtMs) && decision.decidedAtMs > 0) &&
       run.generatedModels.every(model => model && typeof model.repositoryId === "string" &&
-        uuid.test(model.repositoryId) && typeof model.modelId === "string" && uuid.test(model.modelId));
+        uuid.test(model.repositoryId) && model.repositoryId === model.repositoryId.toLowerCase() &&
+        typeof model.modelId === "string" && uuid.test(model.modelId) &&
+        model.modelId === model.modelId.toLowerCase()) &&
+      new Set(run.generatedModels.map(model => `${model.repositoryId}:${model.modelId}`)).size ===
+        run.generatedModels.length;
   }
 
   function validG2Setup(setup) {
@@ -1571,6 +1718,222 @@
     return pilotReadyForReview(evidence) && evidence.clientReviewed && evidence.sourceFidelityReviewed;
   }
 
+  function validToolCheck(check, tool) {
+    return Boolean(check) && Object.keys(check).length === 4 &&
+      Object.hasOwn(check, "tool") && Object.hasOwn(check, "passed") &&
+      Object.hasOwn(check, "result") && Object.hasOwn(check, "exception") &&
+      check.tool === tool && typeof check.passed === "boolean" &&
+      typeof check.result === "string" && check.result.trim().length > 0 &&
+      new TextEncoder().encode(check.result).length <= 8192 &&
+      !/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(check.result) &&
+      (check.exception === null ||
+        (typeof check.exception === "string" &&
+          new TextEncoder().encode(check.exception).length <= 4096 &&
+          !/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(check.exception))) &&
+      (check.passed ? !check.exception?.trim() : Boolean(check.exception?.trim()));
+  }
+
+  const expansionTools = [
+    "review_process_model", "verify_handoffs", "verify_document_links", "list_untranslated_symbols",
+  ];
+  const q4Tools = [
+    "get_navigation_tree", "verify_process_coverage", "verify_handoffs",
+    "verify_document_links", "list_orphan_symbols", "list_untranslated_symbols",
+  ];
+
+  function validExpansionArtifact(artifact, run) {
+    if (!artifact || artifact.version !== 1 || artifact.projectId !== run.projectId ||
+        artifact.runId !== run.id || artifact.targetRepositoryId !== run.targetRepositoryId ||
+        !Array.isArray(artifact.plannedAreas) || artifact.plannedAreas.length < 1 ||
+        artifact.plannedAreas.length > 32 || !Array.isArray(artifact.areas) ||
+        artifact.areas.length > artifact.plannedAreas.length) return false;
+    const planned = artifact.plannedAreas;
+    if (planned.some(area => typeof area !== "string" || !area.trim() ||
+        area.length > 160 || /[\u0000-\u001f\u007f]/.test(area)) ||
+        new Set(planned).size !== planned.length) return false;
+    const areas = artifact.areas;
+    if (areas.some(area => !area || typeof area.name !== "string" || !planned.includes(area.name) ||
+        !["completed", "out_of_scope"].includes(area.disposition) ||
+        !Array.isArray(area.detailModelIds) || area.detailModelIds.length > 32 ||
+        area.detailModelIds.some(id => typeof id !== "string" || !uuid.test(id) || id !== id.toLowerCase()) ||
+        new Set(area.detailModelIds).size !== area.detailModelIds.length ||
+        (area.overviewModelId !== null && (typeof area.overviewModelId !== "string" ||
+          !uuid.test(area.overviewModelId) || area.overviewModelId !== area.overviewModelId.toLowerCase() ||
+          area.detailModelIds.includes(area.overviewModelId))) ||
+        typeof area.reason !== "string" || new TextEncoder().encode(area.reason).length > 4096 ||
+        !Array.isArray(area.checks))) return false;
+    if (new Set(areas.map(area => area.name)).size !== areas.length) return false;
+    return areas.every(area => area.disposition === "completed"
+      ? area.detailModelIds.length > 0 &&
+        ((area.detailModelIds.length === 1 && area.overviewModelId === null) ||
+          (area.detailModelIds.length > 1 && area.overviewModelId !== null)) &&
+        !area.reason.trim() && area.checks.length === expansionTools.length &&
+        expansionTools.every(tool => area.checks.some(check => check.tool === tool && validToolCheck(check, tool)))
+      : area.reason.trim().length > 0 && area.detailModelIds.length === 0 &&
+        area.overviewModelId === null && area.checks.length === 0);
+  }
+
+  function validL0Artifact(artifact, run) {
+    return Boolean(artifact) && artifact.version === 1 && artifact.projectId === run.projectId &&
+      artifact.runId === run.id && artifact.targetRepositoryId === run.targetRepositoryId &&
+      typeof artifact.modelId === "string" && uuid.test(artifact.modelId) &&
+      artifact.modelId === artifact.modelId.toLowerCase() &&
+      validToolCheck(artifact.breakdowns, "get_breakdowns") &&
+      validToolCheck(artifact.navigation, "get_navigation_tree");
+  }
+
+  function validQ4Artifact(artifact, run) {
+    return Boolean(artifact) && artifact.version === 1 && artifact.projectId === run.projectId &&
+      artifact.runId === run.id && artifact.targetRepositoryId === run.targetRepositoryId &&
+      Array.isArray(artifact.checks) && artifact.checks.length === q4Tools.length &&
+      new Set(artifact.checks.map(check => check?.tool)).size === q4Tools.length &&
+      q4Tools.every(tool => artifact.checks.some(check => validToolCheck(check, tool)));
+  }
+
+  function sourceIdsForRun(run) {
+    return [run.plan.sourceId, ...run.sourceBaseline.map(source => source.sourceId)];
+  }
+
+  function validQ5Artifact(artifact, run) {
+    const expected = sourceIdsForRun(run);
+    return Boolean(artifact) && artifact.version === 1 && artifact.projectId === run.projectId &&
+      artifact.runId === run.id && artifact.targetRepositoryId === run.targetRepositoryId &&
+      Array.isArray(artifact.mappedSourceIds) &&
+      artifact.mappedSourceIds.length === expected.length &&
+      new Set(artifact.mappedSourceIds).size === expected.length &&
+      expected.every(id => artifact.mappedSourceIds.includes(id)) &&
+      typeof artifact.sourceMap === "string" &&
+      new TextEncoder().encode(artifact.sourceMap).length <= MAX_ARTIFACT_BYTES &&
+      artifact.sourceMap.trim().length > 0 &&
+      !artifact.sourceMap.includes("{{") && !artifact.sourceMap.includes("}}") &&
+      !artifact.sourceMap.includes("[TODO]") &&
+      expected.every(id => artifact.sourceMap.includes(id));
+  }
+
+  function validDeliveryArtifact(artifact, run) {
+    return Boolean(artifact) && artifact.version === 1 && artifact.projectId === run.projectId &&
+      artifact.runId === run.id && artifact.targetRepositoryId === run.targetRepositoryId &&
+      typeof artifact.summary === "string" && artifact.summary.trim().length > 0 &&
+      new TextEncoder().encode(artifact.summary).length <= 16384 &&
+      typeof artifact.humanTasks === "string" && artifact.humanTasks.trim().length > 0 &&
+      new TextEncoder().encode(artifact.humanTasks).length <= 16384 &&
+      typeof artifact.reviewNotes === "string" &&
+      new TextEncoder().encode(artifact.reviewNotes).length <= 16384;
+  }
+
+  function plannedAreasFromForm() {
+    return imsExpansionPlannedAreas.value.split(/\r?\n/).map(area => area.trim()).filter(Boolean);
+  }
+
+  function toolChecksFromForm(controls) {
+    return controls.map(check => ({
+      tool: check.tool,
+      passed: check.passed.checked,
+      result: check.result.value.trim(),
+      exception: check.passed.checked ? null : check.exception.value.trim(),
+    }));
+  }
+
+  function expansionArtifactFromForm(run, areas = imsExpansionAreas.areas) {
+    return {
+      version: 1,
+      projectId: run.projectId,
+      runId: run.id,
+      targetRepositoryId: run.targetRepositoryId,
+      plannedAreas: plannedAreasFromForm(),
+      areas,
+    };
+  }
+
+  function expansionAreaFromForm() {
+    const disposition = imsExpansionDisposition.value;
+    return {
+      name: imsExpansionAreaName.value.trim(),
+      disposition,
+      detailModelIds: disposition === "completed"
+        ? imsExpansionDetails.value.split(/[,\s]+/).map(id => id.trim().toLowerCase()).filter(Boolean)
+        : [],
+      overviewModelId: disposition === "completed"
+        ? imsExpansionOverview.value.trim().toLowerCase() || null
+        : null,
+      checks: disposition === "completed" ? toolChecksFromForm(imsExpansionChecks) : [],
+      reason: disposition === "out_of_scope" ? imsExpansionReason.value.trim() : "",
+    };
+  }
+
+  function l0ArtifactFromForm(run) {
+    return {
+      version: 1,
+      projectId: run.projectId,
+      runId: run.id,
+      targetRepositoryId: run.targetRepositoryId,
+      modelId: imsL0Model.value.trim().toLowerCase(),
+      breakdowns: {
+        tool: "get_breakdowns",
+        passed: imsL0BreakdownsPassed.checked,
+        result: imsL0Breakdowns.value.trim(),
+        exception: imsL0BreakdownsPassed.checked ? null : imsL0BreakdownsException.value.trim(),
+      },
+      navigation: {
+        tool: "get_navigation_tree",
+        passed: imsL0NavigationPassed.checked,
+        result: imsL0Navigation.value.trim(),
+        exception: imsL0NavigationPassed.checked ? null : imsL0NavigationException.value.trim(),
+      },
+    };
+  }
+
+  function q4ArtifactFromForm(run) {
+    return {
+      version: 1,
+      projectId: run.projectId,
+      runId: run.id,
+      targetRepositoryId: run.targetRepositoryId,
+      checks: toolChecksFromForm(imsQ4Checks),
+    };
+  }
+
+  function q5ArtifactFromForm(run) {
+    return {
+      version: 1,
+      projectId: run.projectId,
+      runId: run.id,
+      targetRepositoryId: run.targetRepositoryId,
+      mappedSourceIds: sourceIdsForRun(run),
+      sourceMap: imsQ5SourceMap.value,
+    };
+  }
+
+  function deliveryArtifactFromForm(run) {
+    return {
+      version: 1,
+      projectId: run.projectId,
+      runId: run.id,
+      targetRepositoryId: run.targetRepositoryId,
+      summary: imsDeliverySummary.value.trim(),
+      humanTasks: imsDeliveryHumanTasks.value.trim(),
+      reviewNotes: imsDeliveryReviewNotes.value.trim(),
+    };
+  }
+
+  function upsertExpansionArea(areas, next) {
+    const index = areas.findIndex(area => area.name === next.name);
+    if (index < 0) return [...areas, next];
+    return areas.map((area, itemIndex) => itemIndex === index ? next : area);
+  }
+
+  function renderExpansionAreas() {
+    imsExpansionAreaList.replaceChildren();
+    for (const area of imsExpansionAreas.areas) {
+      const item = document.createElement("li");
+      item.textContent = area.disposition === "completed"
+        ? `${area.name}: ${area.detailModelIds.length} detaljmodell(er) och ${area.checks.length} verktygsresultat`
+        : `${area.name}: utanför omfattning — ${area.reason}`;
+      imsExpansionAreaList.appendChild(item);
+    }
+    controls();
+  }
+
   function sameImsUploadContext(attempt) {
     return attempt.project === imsActiveProject && Boolean(token.value);
   }
@@ -1658,7 +2021,8 @@
   }
 
   function workflowEvidence(run, gate, name) {
-    return run.gateEvidence.find(item => item.gate === gate && item.artifactName === name) || null;
+    return [...run.gateEvidence].reverse()
+      .find(item => item.gate === gate && item.artifactName === name) || null;
   }
 
   async function readImsArtifact(projectId, evidence, signal) {
@@ -1728,6 +2092,7 @@
       decisions: fields.decisions || run.decisions,
       g2Setup: fields.g2Setup === undefined ? (run.g2Setup || null) : fields.g2Setup,
       pilotEvidence: fields.pilotEvidence === undefined ? (run.pilotEvidence || null) : fields.pilotEvidence,
+      generatedModels: fields.generatedModels || run.generatedModels,
     };
     const request = () => api(
       `/v1/projects/${encodeURIComponent(projectId)}/ims/runs/${encodeURIComponent(run.id)}`,
@@ -1743,7 +2108,8 @@
           updated.phase !== body.phase || updated.status !== body.status ||
           updated.targetRepositoryId !== body.targetRepositoryId ||
           JSON.stringify(updated.g2Setup || null) !== JSON.stringify(body.g2Setup) ||
-          JSON.stringify(updated.pilotEvidence || null) !== JSON.stringify(body.pilotEvidence)) {
+          JSON.stringify(updated.pilotEvidence || null) !== JSON.stringify(body.pilotEvidence) ||
+          JSON.stringify(updated.generatedModels) !== JSON.stringify(body.generatedModels)) {
         throw new Error("invalid checkpoint response");
       }
       return updated;
@@ -1758,9 +2124,10 @@
         existing.id === item.id && existing.outcome === item.outcome));
       const g2Applied = JSON.stringify(current.g2Setup || null) === JSON.stringify(body.g2Setup);
       const pilotApplied = JSON.stringify(current.pilotEvidence || null) === JSON.stringify(body.pilotEvidence);
+      const generatedModelsApplied = JSON.stringify(current.generatedModels) === JSON.stringify(body.generatedModels);
       if (current.phase !== body.phase || current.status !== body.status ||
           current.targetRepositoryId !== body.targetRepositoryId || !evidenceApplied ||
-          !decisionsApplied || !g2Applied || !pilotApplied) {
+          !decisionsApplied || !g2Applied || !pilotApplied || !generatedModelsApplied) {
         throw new Error(error.message === "checkpoint conflict"
           ? "checkpoint conflict" : "checkpoint outcome unknown");
       }
@@ -1769,6 +2136,36 @@
   }
 
   function renderImsWorkflow(run) {
+    if (imsExpansionRunId !== run.id) {
+      imsExpansionRunId = run.id;
+      imsExpansionAreas = {plannedAreas: [], areas: []};
+      imsExpansionPlannedAreas.value = "";
+      imsExpansionAreaName.value = "";
+      imsExpansionDetails.value = "";
+      imsExpansionOverview.value = "";
+      imsExpansionReason.value = "";
+      for (const check of imsExpansionChecks) {
+        check.passed.checked = false;
+        check.result.value = "";
+        check.exception.value = "";
+      }
+      imsL0Model.value = "";
+      imsL0BreakdownsPassed.checked = false;
+      imsL0Breakdowns.value = "";
+      imsL0BreakdownsException.value = "";
+      imsL0NavigationPassed.checked = false;
+      imsL0Navigation.value = "";
+      imsL0NavigationException.value = "";
+      imsQ5SourceMap.value = "";
+      for (const check of imsQ4Checks) {
+        check.passed.checked = false;
+        check.result.value = "";
+        check.exception.value = "";
+      }
+      imsDeliverySummary.value = "";
+      imsDeliveryHumanTasks.value = "";
+      imsDeliveryReviewNotes.value = "";
+    }
     imsActiveRun = run;
     imsSavedG1Text = null;
     imsG0Notes.value = "";
@@ -1833,6 +2230,11 @@
     imsG2Stage.hidden = run.phase !== "handoff" && run.phase !== "g2";
     imsG2ActiveControls.hidden = run.phase !== "g2";
     imsPilotStage.hidden = run.phase !== "pilot";
+    imsExpansionStage.hidden = run.phase !== "expansion";
+    imsL0Stage.hidden = run.phase !== "l0";
+    imsQ4Q5Stage.hidden = run.phase !== "q4_q5";
+    imsAcceptanceStage.hidden = run.phase !== "acceptance";
+    renderExpansionAreas();
     imsBindChatStatus.textContent = projectBinding === run.projectId
       ? "Den aktuella chatten är kopplad till det här IMS-projektet."
       : projectBinding
@@ -1896,6 +2298,20 @@ For each shared document base, record a key, absolute proposed value, title and 
               : run.status === "needs_correction"
                 ? "Piloten har avvisats. Granska åtgärdslistan och återuppta korrigering innan ny granskning."
                 : "Pilot G3 pågår. Spara checkpoints ofta; avbrott kan återupptas från senast sparade evidens."
+          : run.phase === "expansion"
+            ? "Expandera område för område. Spara varje områdes kontrollresultat innan nästa."
+            : run.phase === "l0"
+              ? "Skapa och verifiera L0. Fortsätt till Q4/Q5 först när verktygsresultaten är dokumenterade."
+              : run.phase === "q4_q5"
+                ? "Slutför samtliga Q4-kontroller och mappa varje baslinjekälla i SOURCE-MAP."
+                : run.phase === "acceptance"
+                  ? run.status === "complete"
+                    ? "Leveransen är godkänd och körningen är slutförd."
+                    : run.status === "waiting_for_user"
+                      ? "Slutrapporten väntar på verksamhetsspecialistens beslut."
+                      : run.status === "needs_correction"
+                        ? "Slutrapporten behöver korrigeras innan den skickas in igen."
+                        : "Förbered den evidensbaserade slutrapporten och lista kvarstående mänskliga uppgifter."
             : "Den här körningen fortsätter i ett senare IMS-steg.";
       imsPilotStatus.textContent = run.phase === "pilot"
         ? `Pilotläge: ${run.status.replaceAll("_", " ")}. Senaste G3-beslut: ${
@@ -1915,6 +2331,17 @@ For each shared document base, record a key, absolute proposed value, title and 
     return run.gateEvidence.some(item => item.gate === ref.gate &&
       item.artifactName === ref.artifactName && item.artifactRevision === ref.artifactRevision)
       ? run.gateEvidence : [...run.gateEvidence, ref];
+  }
+
+  function appendGeneratedModels(run, modelIds) {
+    const models = [...run.generatedModels];
+    for (const modelId of modelIds) {
+      if (!models.some(model => model.repositoryId === run.targetRepositoryId &&
+          model.modelId === modelId)) {
+        models.push({ repositoryId: run.targetRepositoryId, modelId });
+      }
+    }
+    return models;
   }
 
   function newImsDecision(gate, actor, outcome) {
@@ -2275,6 +2702,45 @@ ${imsG0Notes.value.trim()}
     imsPilotStatus.textContent = "Pilotinstruktionen är ifylld i den verifierat projektkopplade chatten. Läs igenom och skicka manuellt.";
   }
 
+  function prepareImsStagePrompt(stage) {
+    const run = imsActiveRun;
+    const target = imsG2TargetRepository.value.trim().toLowerCase();
+    if (pending || !run || run.phase !== stage || run.status !== "in_progress" ||
+        !sessionReady || !session || legacyTextOnly() || !uuid.test(target) ||
+        repository.value.trim().toLowerCase() !== target || projectBinding !== run.projectId) return;
+
+    let instructions;
+    if (stage === "expansion") {
+      const area = imsExpansionAreaName.value.trim();
+      if (!area) return;
+      const plannedAreas = plannedAreasFromForm();
+      const details = imsExpansionDetails.value.trim();
+      const overview = imsExpansionOverview.value.trim();
+      instructions = `Continue IMS expansion for area "${area}" in repository ${target}. Planned areas: ${
+        plannedAreas.join(", ") || "not recorded"
+      }. Existing detail model IDs: ${details || "not recorded"}. Existing overview model ID: ${
+        overview || "not recorded"
+      }. Work from the approved G1 design, handoff and source material explicitly present in this project/chat; if any required input is missing, stop and ask instead of inventing it. For completed areas, identify existing models with find_models before proposing; only apply changes after the user approves each write. Review every detail with review_process_model, link its breakdown, verify document links and handoffs, and check untranslated symbols. Build an overview with create_process_map only after all detail models for that area are reviewed and linked. Report observed model IDs and the exact result of review_process_model, verify_handoffs, verify_document_links and list_untranslated_symbols. Do not mark an area complete unless all four results were observed. On tool errors, stop and report the exact error; do not retry mutations blindly.`;
+    } else if (stage === "l0") {
+      const modelId = imsL0Model.value.trim().toLowerCase();
+      const generatedModels = Array.isArray(run.generatedModels) ? run.generatedModels.join(", ") : "";
+      instructions = `Continue the IMS L0 stage in repository ${target}. Approved generated model IDs: ${
+        generatedModels || "not recorded"
+      }. L0 model UUID entered in the workflow: ${modelId || "not recorded"}. Use only these approved models and the recorded handoff/source scope; do not invent missing process content. Review existing process breakdowns and the navigation tree with get_breakdowns and get_navigation_tree, verify that the L0 model covers the approved detail processes, and record the exact observed outputs. Do not create or alter models unless the user explicitly approves the proposed write. If the required scope or any tool output is missing, stop and ask.`;
+    } else if (stage === "q4_q5") {
+      instructions = `Run the IMS Q4/Q5 verification for repository ${target} as an audit, without repair mutations. Use exactly these checks and report each observed result: get_navigation_tree, verify_process_coverage, verify_handoffs, verify_document_links, list_orphan_symbols, list_untranslated_symbols. For Q5, map every plan/source UUID shown in the workflow to its role and location in the SOURCE-MAP; do not omit IDs or claim coverage without evidence. If a check fails or a source cannot be mapped, report the exact finding and stop for review. Any correction must be separately reviewed and explicitly approved.`;
+    } else {
+      return;
+    }
+
+    message.value = instructions;
+    message.dispatchEvent?.(new Event("input", { bubbles: true }));
+    message.focus?.();
+    const statusElement = stage === "expansion" ? imsExpansionStatus
+      : stage === "l0" ? imsL0Status : imsQ4Q5Status;
+    statusElement.textContent = "Instruktionen är ifylld i den verifierat projektkopplade chatten. Läs igenom och skicka manuellt.";
+  }
+
   function pilotArtifactText(run, evidence) {
     return JSON.stringify({
       version: 1,
@@ -2353,6 +2819,10 @@ ${imsG0Notes.value.trim()}
         gateEvidence: appendEvidence(run, "g3", artifact),
         decisions: decision ? [...run.decisions, decision] : run.decisions,
         pilotEvidence: evidence,
+        generatedModels: appendGeneratedModels(run, [
+          ...evidence.detailModelIds,
+          ...(evidence.overviewModelId ? [evidence.overviewModelId] : []),
+        ]),
       }, controller.signal, current);
       if (!current()) return;
       imsPilotStatus.textContent = approve
@@ -2380,6 +2850,223 @@ ${imsG0Notes.value.trim()}
       imsCheckpointPending = false;
       if (generationAtStart === generation) controls();
     }
+  }
+
+  async function persistImsEvidenceStage(config) {
+    const run = imsActiveRun;
+    if (pending || !run || run.phase !== config.expectedPhase) return false;
+    if (!localImsWriteOrigin()) {
+      config.statusElement.textContent = "Öppna JAIne via http://127.0.0.1 för att spara arbetsflödesdata.";
+      return false;
+    }
+    const projectId = run.projectId;
+    const generationAtStart = generation;
+    const selection = imsRunSelection;
+    const controller = new AbortController();
+    pending = controller;
+    imsCheckpointPending = true;
+    controls();
+    config.statusElement.textContent = "Sparar revisionsbunden evidens …";
+    try {
+      const current = () => activeImsContext(projectId, run, generationAtStart, selection);
+      let gateEvidence = run.gateEvidence;
+      for (const item of config.artifacts) {
+        const artifact = await saveImsArtifact(
+          projectId,
+          item.name,
+          JSON.stringify(item.value, null, 2),
+          controller.signal,
+          current,
+        );
+        if (!current()) return;
+        gateEvidence = appendEvidence({...run, gateEvidence}, item.gate, artifact);
+      }
+      const updated = await saveImsCheckpoint(run, {
+        phase: config.phase || run.phase,
+        status: config.status,
+        gateEvidence,
+        decisions: [...run.decisions, ...(config.decisions || [])],
+        generatedModels: appendGeneratedModels(run, config.modelIds || []),
+      }, controller.signal, current);
+      if (!current()) return false;
+      config.statusElement.textContent = config.successText;
+      renderImsWorkflow(updated);
+      return true;
+    } catch (error) {
+      if (activeImsContext(projectId, run, generationAtStart, selection)) {
+        config.statusElement.textContent = error.message === "workflow artifact conflict"
+          ? "Evidensen ändrades samtidigt. Läs in körningen igen innan du försöker på nytt."
+          : error.message === "workflow artifact quota"
+            ? "Projektets lagringskvot är full; evidensen sparades inte."
+            : error.message === "checkpoint conflict"
+              ? "Körningen ändrades i en annan vy. Öppna projektet igen innan du fortsätter."
+              : "Evidensen kunde inte bekräftas säkert. Kontrollera artefakt och körning innan nytt försök.";
+      }
+      return false;
+    } finally {
+      if (pending === controller) pending = null;
+      imsCheckpointPending = false;
+      if (generationAtStart === generation) controls();
+    }
+  }
+
+  async function loadImsEvidenceStage(config) {
+    const run = imsActiveRun;
+    const evidence = run && workflowEvidence(run, config.gate, config.name);
+    if (pending || !run || !evidence) return;
+    const projectId = run.projectId;
+    const generationAtStart = generation;
+    const selection = imsRunSelection;
+    const controller = new AbortController();
+    pending = controller;
+    controls();
+    config.statusElement.textContent = "Läser sparad evidens …";
+    try {
+      const artifact = await readImsArtifact(projectId, evidence, controller.signal);
+      if (!activeImsContext(projectId, run, generationAtStart, selection)) return;
+      const value = JSON.parse(artifact.text);
+      if (!config.valid(value, run)) throw new Error("invalid evidence");
+      config.apply(value);
+      config.statusElement.textContent = "Sparad evidens inläst. Kontrollera innehållet innan du fortsätter.";
+    } catch {
+      if (activeImsContext(projectId, run, generationAtStart, selection)) {
+        config.statusElement.textContent = "Sparad evidens kunde inte läsas eller valideras.";
+      }
+    } finally {
+      if (pending === controller) pending = null;
+      controls();
+    }
+  }
+
+  async function saveExpansionArea() {
+    const run = imsActiveRun;
+    const artifact = run && expansionArtifactFromForm(run, upsertExpansionArea(
+      imsExpansionAreas.areas,
+      expansionAreaFromForm(),
+    ));
+    if (!run || !artifact || !validExpansionArtifact(artifact, run) ||
+        !artifact.plannedAreas.includes(imsExpansionAreaName.value.trim())) {
+      imsExpansionStatus.textContent = "Kontrollera planerade områden, modell-ID:n och varje verktygsresultat eller dokumenterat undantag.";
+      return;
+    }
+    if (artifact.areas.some(area => area.name === imsExpansionAreaName.value.trim()) &&
+        !window.confirm("Ersätta områdets senast sparade checkpoint?")) return;
+    const savedArea = artifact.areas.find(area => area.name === imsExpansionAreaName.value.trim());
+    const saved = await persistImsEvidenceStage({
+      expectedPhase: "expansion",
+      phase: "expansion",
+      status: "in_progress",
+      artifacts: [{gate: "expansion", name: "IMS-EXPANSION.json", value: artifact}],
+      modelIds: savedArea?.detailModelIds.concat(savedArea.overviewModelId || []) || [],
+      statusElement: imsExpansionStatus,
+      successText: "Områdets evidens sparad. Nästa område kan nu dokumenteras.",
+    });
+    if (!saved) return;
+    imsExpansionAreas = {plannedAreas: artifact.plannedAreas, areas: artifact.areas};
+    renderExpansionAreas();
+  }
+
+  async function approveExpansion() {
+    const run = imsActiveRun;
+    const artifact = run && expansionArtifactFromForm(run, imsExpansionAreas.areas);
+    if (!run || !validExpansionArtifact(artifact, run) ||
+        artifact.areas.length !== artifact.plannedAreas.length ||
+        !workflowEvidence(run, "expansion", "IMS-EXPANSION.json")) {
+      imsExpansionStatus.textContent = "Spara samtliga planerade områden innan expansionen kan godkännas.";
+      return;
+    }
+    if (!window.confirm("Bekräfta att alla områden är slutförda eller uttryckligen avgränsade. Fortsätta till L0?")) return;
+    await persistImsEvidenceStage({
+      expectedPhase: "expansion",
+      phase: "l0",
+      status: "in_progress",
+      artifacts: [],
+      decisions: [newImsDecision("expansion", "consultant", "accepted")],
+      statusElement: imsExpansionStatus,
+      successText: "Expansionen är avstämd. Nästa steg är L0.",
+    });
+  }
+
+  async function saveL0() {
+    const run = imsActiveRun;
+    const artifact = run && l0ArtifactFromForm(run);
+    if (!run || !validL0Artifact(artifact, run)) {
+      imsL0Status.textContent = "Ange L0-modellens UUID samt observerade breakdown- och navigationresultat. Undantag kräver förklaring.";
+      return;
+    }
+    if (!window.confirm("Bekräfta konsultens L0-avstämning och fortsätt till Q4/Q5?")) return;
+    await persistImsEvidenceStage({
+      expectedPhase: "l0",
+      phase: "q4_q5",
+      status: "in_progress",
+      artifacts: [{gate: "l0", name: "L0-DELIVERY.json", value: artifact}],
+      decisions: [newImsDecision("l0", "consultant", "accepted")],
+      modelIds: [artifact.modelId],
+      statusElement: imsL0Status,
+      successText: "L0-resultat och avstämning sparade. Fortsätt med Q4/Q5.",
+    });
+  }
+
+  async function submitQ4Q5() {
+    const run = imsActiveRun;
+    const q4 = run && q4ArtifactFromForm(run);
+    const q5 = run && q5ArtifactFromForm(run);
+    if (!run || !validQ4Artifact(q4, run) || !validQ5Artifact(q5, run)) {
+      imsQ4Q5Status.textContent = "Varje Q4-verktyg kräver ett resultat och godkänt eller dokumenterat undantag. SOURCE-MAP måste innehålla samtliga baslinje-ID:n.";
+      return;
+    }
+    if (!window.confirm("Bekräfta att Q4-resultat och komplett SOURCE-MAP har stämts av?")) return;
+    await persistImsEvidenceStage({
+      expectedPhase: "q4_q5",
+      phase: "acceptance",
+      status: "in_progress",
+      artifacts: [
+        {gate: "q4", name: "Q4-VALIDATION.json", value: q4},
+        {gate: "q5", name: "Q5-SOURCE-MAP.json", value: q5},
+      ],
+      decisions: [
+        newImsDecision("q4", "consultant", "accepted"),
+        newImsDecision("q5", "consultant", "accepted"),
+      ],
+      statusElement: imsQ4Q5Status,
+      successText: "Q4/Q5 avstämt. Förbered slutrapport och kvarstående mänskliga uppgifter.",
+    });
+  }
+
+  async function saveDelivery(action) {
+    const run = imsActiveRun;
+    const artifact = run && deliveryArtifactFromForm(run);
+    const valid = run && validDeliveryArtifact(artifact, run);
+    if (!valid) {
+      imsDeliveryStatus.textContent = "Sammanfattningen och kvarstående mänskliga uppgifter måste vara dokumenterade.";
+      return;
+    }
+    const submit = action === "submit";
+    const reject = action === "reject";
+    const approve = action === "approve";
+    if (reject && !artifact.reviewNotes.trim()) {
+      imsDeliveryStatus.textContent = "Avslag kräver en tydlig korrigeringsnotering.";
+      return;
+    }
+    if ((reject || approve) &&
+        !window.confirm(reject
+          ? "Begära korrigering? Modellskrivningar förblir spärrade tills körningen återupptas."
+          : "Godkänna leveransen och slutföra körningen? Efter godkännande blir den skrivskyddad.")) return;
+    await persistImsEvidenceStage({
+      expectedPhase: "acceptance",
+      phase: "acceptance",
+      status: approve ? "complete" : reject ? "needs_correction" : "waiting_for_user",
+      artifacts: [{gate: "delivery", name: "IMS-DELIVERY.json", value: artifact}],
+      decisions: reject || approve
+        ? [newImsDecision("delivery", "business_specialist", approve ? "accepted" : "rejected")]
+        : [],
+      statusElement: imsDeliveryStatus,
+      successText: approve
+        ? "Leveransen är godkänd och körningen slutförd."
+        : reject
+          ? "Avslag sparat. Uppdatera rapporten och skicka in på nytt efter korrigering."
+          : "Slutrapporten är inskickad för verksamhetsspecialistens granskning.",
+    });
   }
 
   async function importImsSource() {
@@ -2793,6 +3480,98 @@ ${imsG0Notes.value.trim()}
   imsResumePilot.addEventListener("click", () => savePilot("resume"));
   imsRejectPilot.addEventListener("click", () => savePilot("reject"));
   imsApprovePilot.addEventListener("click", () => savePilot("approve"));
+  for (const input of [
+    imsExpansionPlannedAreas, imsExpansionAreaName, imsExpansionDetails,
+    imsExpansionOverview, imsExpansionReason,
+    ...imsExpansionChecks.flatMap(check => [check.result, check.exception]),
+  ]) input.addEventListener("input", controls);
+  imsExpansionDisposition.addEventListener("change", controls);
+  for (const check of imsExpansionChecks) check.passed.addEventListener("change", controls);
+  imsLoadExpansion.addEventListener("click", () => loadImsEvidenceStage({
+    gate: "expansion",
+    name: "IMS-EXPANSION.json",
+    statusElement: imsExpansionStatus,
+    valid: validExpansionArtifact,
+    apply: artifact => {
+      imsExpansionAreas = {plannedAreas: artifact.plannedAreas, areas: artifact.areas};
+      imsExpansionPlannedAreas.value = artifact.plannedAreas.join("\n");
+      renderExpansionAreas();
+    },
+  }));
+  imsSaveExpansionArea.addEventListener("click", saveExpansionArea);
+  imsApproveExpansion.addEventListener("click", approveExpansion);
+  imsExpansionPrompt.addEventListener("click", () => prepareImsStagePrompt("expansion"));
+  for (const input of [
+    imsL0Model, imsL0Breakdowns, imsL0BreakdownsException,
+    imsL0Navigation, imsL0NavigationException,
+  ]) input.addEventListener("input", controls);
+  for (const input of [imsL0BreakdownsPassed, imsL0NavigationPassed]) {
+    input.addEventListener("change", controls);
+  }
+  imsL0Prompt.addEventListener("click", () => prepareImsStagePrompt("l0"));
+  imsLoadL0.addEventListener("click", () => loadImsEvidenceStage({
+    gate: "l0",
+    name: "L0-DELIVERY.json",
+    statusElement: imsL0Status,
+    valid: validL0Artifact,
+    apply: artifact => {
+      imsL0Model.value = artifact.modelId;
+      imsL0BreakdownsPassed.checked = artifact.breakdowns.passed;
+      imsL0Breakdowns.value = artifact.breakdowns.result;
+      imsL0BreakdownsException.value = artifact.breakdowns.exception || "";
+      imsL0NavigationPassed.checked = artifact.navigation.passed;
+      imsL0Navigation.value = artifact.navigation.result;
+      imsL0NavigationException.value = artifact.navigation.exception || "";
+    },
+  }));
+  imsSaveL0.addEventListener("click", saveL0);
+  for (const input of [
+    imsQ5SourceMap, ...imsQ4Checks.flatMap(check => [check.result, check.exception]),
+  ]) input.addEventListener("input", controls);
+  for (const check of imsQ4Checks) check.passed.addEventListener("change", controls);
+  imsQ4Q5Prompt.addEventListener("click", () => prepareImsStagePrompt("q4_q5"));
+  imsLoadQ4Q5.addEventListener("click", async () => {
+    await loadImsEvidenceStage({
+      gate: "q4",
+      name: "Q4-VALIDATION.json",
+      statusElement: imsQ4Q5Status,
+      valid: validQ4Artifact,
+      apply: artifact => {
+        for (const check of imsQ4Checks) {
+          const saved = artifact.checks.find(item => item.tool === check.tool);
+          if (!saved) continue;
+          check.passed.checked = saved.passed;
+          check.result.value = saved.result;
+          check.exception.value = saved.exception || "";
+        }
+      },
+    });
+    await loadImsEvidenceStage({
+      gate: "q5",
+      name: "Q5-SOURCE-MAP.json",
+      statusElement: imsQ4Q5Status,
+      valid: validQ5Artifact,
+      apply: artifact => { imsQ5SourceMap.value = artifact.sourceMap; },
+    });
+  });
+  imsSubmitQ4Q5.addEventListener("click", submitQ4Q5);
+  for (const input of [imsDeliverySummary, imsDeliveryHumanTasks, imsDeliveryReviewNotes]) {
+    input.addEventListener("input", controls);
+  }
+  imsLoadDelivery.addEventListener("click", () => loadImsEvidenceStage({
+    gate: "delivery",
+    name: "IMS-DELIVERY.json",
+    statusElement: imsDeliveryStatus,
+    valid: validDeliveryArtifact,
+    apply: artifact => {
+      imsDeliverySummary.value = artifact.summary;
+      imsDeliveryHumanTasks.value = artifact.humanTasks;
+      imsDeliveryReviewNotes.value = artifact.reviewNotes;
+    },
+  }));
+  imsSubmitDelivery.addEventListener("click", () => saveDelivery("submit"));
+  imsRejectDelivery.addEventListener("click", () => saveDelivery("reject"));
+  imsApproveDelivery.addEventListener("click", () => saveDelivery("approve"));
   readModel.addEventListener("click", async () => {
     if (pending || !sessionReady || !session) return;
     const generationAtStart = generation;

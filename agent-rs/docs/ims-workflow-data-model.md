@@ -72,6 +72,34 @@ latest G3 evidence, complete pilot checks and an accepted business-specialist
 decision. A rejection remains in Pilot with `needs_correction`; model writes
 stay paused until the user explicitly resumes corrections.
 
+Expansion evidence is stored in revisioned `IMS-EXPANSION.json` artifacts.
+Each artifact records the planned areas and the latest saved evidence per area.
+A completed area must identify its detail model UUIDs and include observed
+results for `review_process_model`, `verify_handoffs`,
+`verify_document_links` and `list_untranslated_symbols`. An out-of-scope area
+must have a reason and no model IDs or checks. Expansion → L0 requires every
+planned area to be completed or explicitly scoped out, plus an accepted
+consultant decision.
+
+L0 evidence is stored in `L0-DELIVERY.json`, including the L0 model UUID and
+observed `get_breakdowns` and `get_navigation_tree` results. L0 → Q4/Q5 requires
+this evidence and an accepted consultant decision. Q4 is recorded in
+`Q4-VALIDATION.json` with results for `get_navigation_tree`,
+`verify_process_coverage`, `verify_handoffs`, `verify_document_links`,
+`list_orphan_symbols` and `list_untranslated_symbols`. Q5 is recorded in
+`Q5-SOURCE-MAP.json`; its mapped IDs must exactly cover the run's plan and
+source baseline, and its map cannot contain known template placeholders.
+Q4/Q5 → Acceptance requires both artifacts and separate accepted consultant
+decisions for both gates.
+
+Delivery evidence is stored in `IMS-DELIVERY.json` with the final summary,
+remaining human tasks and review notes. Submission pauses in
+`waiting_for_user`; a business specialist can reject for correction or accept.
+Rejection retains the run and its history, and resubmission creates a new
+artifact revision. `complete` is valid only in Acceptance after a delivery
+artifact and accepted business-specialist decision exist. Model-writing tools
+are denied once the run reaches Acceptance.
+
 ## Invariants
 
 - A project ID and run ID must be canonical UUIDs. The optional target repository
@@ -114,6 +142,12 @@ stay paused until the user explicitly resumes corrections.
   captured modelM8 results. The business specialist must review the pilot in
   Modeling Tool and explicitly accept or reject it; rejection keeps the run in
   Pilot and does not unlock writes until correction is resumed.
+- Expansion, L0, Q4/Q5 and delivery checklist results are persisted as
+  evidence text and are validated for identity, required tool names and
+  non-empty results. They are not automatically captured from modelM8; the
+  person recording them must confirm the observed result. A failed check
+  requires a documented exception, and a human decision is still required at
+  each phase gate.
 
 ## Current storage contract
 

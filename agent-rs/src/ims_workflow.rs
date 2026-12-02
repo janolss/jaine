@@ -55,9 +55,50 @@ enum WorkflowGate {
     G1,
     G2,
     G3,
+    Expansion,
+    L0,
     Q4,
     Q5,
     Delivery,
+}
+
+fn gate_allowed_in_phase(gate: &WorkflowGate, phase: &WorkflowPhase) -> bool {
+    match gate {
+        WorkflowGate::G0 => true,
+        WorkflowGate::G1 => !matches!(phase, WorkflowPhase::G0),
+        WorkflowGate::G2 => matches!(
+            phase,
+            WorkflowPhase::G2
+                | WorkflowPhase::Pilot
+                | WorkflowPhase::Expansion
+                | WorkflowPhase::L0
+                | WorkflowPhase::Q4Q5
+                | WorkflowPhase::Acceptance
+        ),
+        WorkflowGate::G3 => matches!(
+            phase,
+            WorkflowPhase::Pilot
+                | WorkflowPhase::Expansion
+                | WorkflowPhase::L0
+                | WorkflowPhase::Q4Q5
+                | WorkflowPhase::Acceptance
+        ),
+        WorkflowGate::Expansion => matches!(
+            phase,
+            WorkflowPhase::Expansion
+                | WorkflowPhase::L0
+                | WorkflowPhase::Q4Q5
+                | WorkflowPhase::Acceptance
+        ),
+        WorkflowGate::L0 => matches!(
+            phase,
+            WorkflowPhase::L0 | WorkflowPhase::Q4Q5 | WorkflowPhase::Acceptance
+        ),
+        WorkflowGate::Q4 | WorkflowGate::Q5 => {
+            matches!(phase, WorkflowPhase::Q4Q5 | WorkflowPhase::Acceptance)
+        }
+        WorkflowGate::Delivery => matches!(phase, WorkflowPhase::Acceptance),
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -157,6 +198,274 @@ struct PilotEvidenceArtifact {
     run_id: String,
     target_repository_id: String,
     evidence: PilotEvidence,
+}
+
+#[derive(Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct ToolCheckEvidence {
+    tool: String,
+    passed: bool,
+    result: String,
+    exception: Option<String>,
+}
+
+impl ToolCheckEvidence {
+    fn valid(&self, allowed_tools: &[&str]) -> bool {
+        allowed_tools.contains(&self.tool.as_str())
+            && !self.result.trim().is_empty()
+            && self.result.len() <= 8192
+            && !self
+                .result
+                .chars()
+                .any(|character| character.is_control() && !matches!(character, '\n' | '\r' | '\t'))
+            && self.exception.as_ref().is_none_or(|exception| {
+                exception.len() <= 4096
+                    && !exception.chars().any(|character| {
+                        character.is_control() && !matches!(character, '\n' | '\r' | '\t')
+                    })
+                    && (!self.passed || exception.trim().is_empty())
+                    && (self.passed || !exception.trim().is_empty())
+            })
+            && (self.passed
+                || self
+                    .exception
+                    .as_ref()
+                    .is_some_and(|text| !text.trim().is_empty()))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+enum AreaDisposition {
+    Completed,
+    OutOfScope,
+}
+
+#[derive(Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct ExpansionAreaEvidence {
+    name: String,
+    disposition: AreaDisposition,
+    detail_model_ids: Vec<String>,
+    overview_model_id: Option<String>,
+    checks: Vec<ToolCheckEvidence>,
+    reason: String,
+}
+
+impl ExpansionAreaEvidence {
+    fn valid(&self) -> bool {
+        !self.name.trim().is_empty()
+            && self.name.len() <= 160
+            && !self.name.chars().any(char::is_control)
+            && self.detail_model_ids.len() <= 32
+            && self
+                .detail_model_ids
+                .iter()
+                .all(|id| canonical_uuid(id).is_some())
+            && self.detail_model_ids.iter().collect::<BTreeSet<_>>().len()
+                == self.detail_model_ids.len()
+            && self.overview_model_id.as_deref().is_none_or(|id| {
+                canonical_uuid(id).is_some()
+                    && !self.detail_model_ids.iter().any(|detail| detail == id)
+            })
+            && match self.disposition {
+                AreaDisposition::Completed => {
+                    !self.detail_model_ids.is_empty()
+                        && ((self.detail_model_ids.len() == 1 && self.overview_model_id.is_none())
+                            || (self.detail_model_ids.len() > 1
+                                && self.overview_model_id.is_some()))
+                        && self.reason.trim().is_empty()
+                        && self.checks.len() == 4
+                        && self
+                            .checks
+                            .iter()
+                            .map(|check| check.tool.as_str())
+                            .collect::<BTreeSet<_>>()
+                            .len()
+                            == 4
+                        && self.checks.iter().all(|check| {
+                            check.valid(&[
+                                "review_process_model",
+                                "verify_handoffs",
+                                "verify_document_links",
+                                "list_untranslated_symbols",
+                            ])
+                        })
+                        && [
+                            "review_process_model",
+                            "verify_handoffs",
+                            "verify_document_links",
+                            "list_untranslated_symbols",
+                        ]
+                        .iter()
+                        .all(|tool| self.checks.iter().any(|check| check.tool == *tool))
+                }
+                AreaDisposition::OutOfScope => {
+                    !self.reason.trim().is_empty()
+                        && self.reason.len() <= 4096
+                        && self.detail_model_ids.is_empty()
+                        && self.overview_model_id.is_none()
+                        && self.checks.is_empty()
+                }
+            }
+    }
+}
+
+#[derive(Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct ExpansionEvidenceArtifact {
+    version: u8,
+    project_id: String,
+    run_id: String,
+    target_repository_id: String,
+    planned_areas: Vec<String>,
+    areas: Vec<ExpansionAreaEvidence>,
+}
+
+impl ExpansionEvidenceArtifact {
+    fn valid(&self) -> bool {
+        !self.planned_areas.is_empty()
+            && self.planned_areas.len() <= 32
+            && self.planned_areas.iter().all(|area| {
+                !area.trim().is_empty() && area.len() <= 160 && !area.chars().any(char::is_control)
+            })
+            && self.planned_areas.iter().collect::<BTreeSet<_>>().len() == self.planned_areas.len()
+            && self.areas.len() <= self.planned_areas.len()
+            && self.areas.iter().all(ExpansionAreaEvidence::valid)
+            && self
+                .areas
+                .iter()
+                .map(|area| area.name.as_str())
+                .collect::<BTreeSet<_>>()
+                .len()
+                == self.areas.len()
+            && self
+                .areas
+                .iter()
+                .all(|area| self.planned_areas.iter().any(|name| name == &area.name))
+    }
+
+    fn complete(&self) -> bool {
+        self.valid() && self.areas.len() == self.planned_areas.len()
+    }
+}
+
+#[derive(Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct L0EvidenceArtifact {
+    version: u8,
+    project_id: String,
+    run_id: String,
+    target_repository_id: String,
+    model_id: String,
+    breakdowns: ToolCheckEvidence,
+    navigation: ToolCheckEvidence,
+}
+
+impl L0EvidenceArtifact {
+    fn valid(&self) -> bool {
+        canonical_uuid(&self.model_id).is_some()
+            && self.breakdowns.tool == "get_breakdowns"
+            && self.breakdowns.valid(&["get_breakdowns"])
+            && self.navigation.tool == "get_navigation_tree"
+            && self.navigation.valid(&["get_navigation_tree"])
+    }
+}
+
+#[derive(Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Q4EvidenceArtifact {
+    version: u8,
+    project_id: String,
+    run_id: String,
+    target_repository_id: String,
+    checks: Vec<ToolCheckEvidence>,
+}
+
+impl Q4EvidenceArtifact {
+    fn valid(&self) -> bool {
+        let required = [
+            "get_navigation_tree",
+            "verify_process_coverage",
+            "verify_handoffs",
+            "verify_document_links",
+            "list_orphan_symbols",
+            "list_untranslated_symbols",
+        ];
+        self.checks.len() == required.len()
+            && self
+                .checks
+                .iter()
+                .map(|check| check.tool.as_str())
+                .collect::<BTreeSet<_>>()
+                .len()
+                == required.len()
+            && required
+                .iter()
+                .all(|tool| self.checks.iter().any(|check| check.tool == *tool))
+            && self.checks.iter().all(|check| check.valid(&required))
+    }
+}
+
+#[derive(Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Q5EvidenceArtifact {
+    version: u8,
+    project_id: String,
+    run_id: String,
+    target_repository_id: String,
+    mapped_source_ids: Vec<String>,
+    source_map: String,
+}
+
+impl Q5EvidenceArtifact {
+    fn valid_for(&self, run: &RunRecord) -> bool {
+        let expected = std::iter::once(&run.plan)
+            .chain(run.source_baseline.iter())
+            .map(|source| source.source_id.as_str())
+            .collect::<BTreeSet<_>>();
+        let mapped = self
+            .mapped_source_ids
+            .iter()
+            .map(String::as_str)
+            .collect::<BTreeSet<_>>();
+        !self.source_map.trim().is_empty()
+            && self.source_map.len() <= 512 * 1024
+            && !self.source_map.contains("{{")
+            && !self.source_map.contains("}}")
+            && !self.source_map.contains("[TODO]")
+            && self.mapped_source_ids.len() == expected.len()
+            && self
+                .mapped_source_ids
+                .iter()
+                .all(|id| canonical_uuid(id).is_some())
+            && mapped == expected
+            && expected
+                .iter()
+                .all(|source_id| self.source_map.contains(source_id))
+    }
+}
+
+#[derive(Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct DeliveryEvidenceArtifact {
+    version: u8,
+    project_id: String,
+    run_id: String,
+    target_repository_id: String,
+    summary: String,
+    human_tasks: String,
+    review_notes: String,
+}
+
+impl DeliveryEvidenceArtifact {
+    fn valid(&self) -> bool {
+        !self.summary.trim().is_empty()
+            && self.summary.len() <= 16_384
+            && !self.human_tasks.trim().is_empty()
+            && self.human_tasks.len() <= 16_384
+            && self.review_notes.len() <= 16_384
+    }
 }
 
 impl PilotEvidence {
@@ -346,38 +655,14 @@ impl RunRecord {
             && self.decisions.iter().all(|decision| {
                 canonical_uuid(&decision.id).is_some() && decision.decided_at_ms > 0
             })
-            && self.gate_evidence.iter().all(|evidence| {
-                evidence.gate != WorkflowGate::G2
-                    || matches!(
-                        self.phase,
-                        WorkflowPhase::G2
-                            | WorkflowPhase::Pilot
-                            | WorkflowPhase::Expansion
-                            | WorkflowPhase::L0
-                            | WorkflowPhase::Q4Q5
-                            | WorkflowPhase::Acceptance
-                    )
-            })
-            && self.decisions.iter().all(|decision| {
-                decision.gate != WorkflowGate::G2
-                    || matches!(
-                        self.phase,
-                        WorkflowPhase::G2
-                            | WorkflowPhase::Pilot
-                            | WorkflowPhase::Expansion
-                            | WorkflowPhase::L0
-                            | WorkflowPhase::Q4Q5
-                            | WorkflowPhase::Acceptance
-                    )
-            })
-            && self.gate_evidence.iter().all(|evidence| {
-                evidence.gate != WorkflowGate::G3
-                    || matches!(self.phase, WorkflowPhase::Pilot | WorkflowPhase::Expansion)
-            })
-            && self.decisions.iter().all(|decision| {
-                decision.gate != WorkflowGate::G3
-                    || matches!(self.phase, WorkflowPhase::Pilot | WorkflowPhase::Expansion)
-            })
+            && self
+                .gate_evidence
+                .iter()
+                .all(|evidence| gate_allowed_in_phase(&evidence.gate, &self.phase))
+            && self
+                .decisions
+                .iter()
+                .all(|decision| gate_allowed_in_phase(&decision.gate, &self.phase))
             && (self.g2_setup.is_none()
                 || matches!(
                     self.phase,
@@ -391,12 +676,26 @@ impl RunRecord {
                 ))
             && self.g2_setup.as_ref().is_none_or(G2Setup::valid)
             && (self.pilot_evidence.is_none()
-                || matches!(self.phase, WorkflowPhase::Pilot | WorkflowPhase::Expansion))
+                || matches!(
+                    self.phase,
+                    WorkflowPhase::Pilot
+                        | WorkflowPhase::Expansion
+                        | WorkflowPhase::L0
+                        | WorkflowPhase::Q4Q5
+                        | WorkflowPhase::Acceptance
+                ))
             && self
                 .pilot_evidence
                 .as_ref()
                 .is_none_or(PilotEvidence::valid)
             && self.generated_models.len() <= 128
+            && self
+                .generated_models
+                .iter()
+                .map(|model| (&model.repository_id, &model.model_id))
+                .collect::<BTreeSet<_>>()
+                .len()
+                == self.generated_models.len()
             && self.generated_models.iter().all(|model| {
                 canonical_uuid(&model.repository_id).is_some()
                     && canonical_uuid(&model.model_id).is_some()
@@ -407,6 +706,7 @@ impl RunRecord {
             })
             && baseline_digest(&self.plan, &self.source_baseline)
                 .is_ok_and(|digest| digest == self.baseline_sha256)
+            && (self.status != WorkflowStatus::Complete || self.phase == WorkflowPhase::Acceptance)
     }
 
     fn same_request(&self, other: &Self) -> bool {
@@ -517,6 +817,8 @@ struct CheckpointUpdate {
     g2_setup: Option<G2Setup>,
     #[serde(default)]
     pilot_evidence: Option<PilotEvidence>,
+    #[serde(default)]
+    generated_models: Vec<GeneratedModelRef>,
 }
 
 impl CheckpointUpdate {
@@ -530,20 +832,14 @@ impl CheckpointUpdate {
             && self.gate_evidence.iter().all(|evidence| {
                 valid_artifact_name(&evidence.artifact_name)
                     && canonical_uuid(&evidence.artifact_revision).is_some()
-                    && matches!(
-                        evidence.gate,
-                        WorkflowGate::G0 | WorkflowGate::G1 | WorkflowGate::G2 | WorkflowGate::G3
-                    )
+                    && gate_allowed_in_phase(&evidence.gate, &self.phase)
             })
             && self.gate_evidence.iter().collect::<BTreeSet<_>>().len() == self.gate_evidence.len()
             && self.decisions.len() <= 64
             && self.decisions.iter().all(|decision| {
                 canonical_uuid(&decision.id).is_some()
                     && decision.decided_at_ms > 0
-                    && matches!(
-                        decision.gate,
-                        WorkflowGate::G0 | WorkflowGate::G1 | WorkflowGate::G2 | WorkflowGate::G3
-                    )
+                    && gate_allowed_in_phase(&decision.gate, &self.phase)
             })
             && self
                 .decisions
@@ -552,28 +848,6 @@ impl CheckpointUpdate {
                 .collect::<BTreeSet<_>>()
                 .len()
                 == self.decisions.len()
-            && self.gate_evidence.iter().all(|evidence| {
-                evidence.gate != WorkflowGate::G2
-                    || matches!(
-                        self.phase,
-                        WorkflowPhase::G2 | WorkflowPhase::Pilot | WorkflowPhase::Expansion
-                    )
-            })
-            && self.gate_evidence.iter().all(|evidence| {
-                evidence.gate != WorkflowGate::G3
-                    || matches!(self.phase, WorkflowPhase::Pilot | WorkflowPhase::Expansion)
-            })
-            && self.decisions.iter().all(|decision| {
-                decision.gate != WorkflowGate::G2
-                    || matches!(
-                        self.phase,
-                        WorkflowPhase::G2 | WorkflowPhase::Pilot | WorkflowPhase::Expansion
-                    )
-            })
-            && self.decisions.iter().all(|decision| {
-                decision.gate != WorkflowGate::G3
-                    || matches!(self.phase, WorkflowPhase::Pilot | WorkflowPhase::Expansion)
-            })
             && (self.g2_setup.is_none()
                 || matches!(
                     self.phase,
@@ -581,15 +855,41 @@ impl CheckpointUpdate {
                         | WorkflowPhase::G2
                         | WorkflowPhase::Pilot
                         | WorkflowPhase::Expansion
+                        | WorkflowPhase::L0
+                        | WorkflowPhase::Q4Q5
+                        | WorkflowPhase::Acceptance
                 ))
             && (self.pilot_evidence.is_none()
-                || matches!(self.phase, WorkflowPhase::Pilot | WorkflowPhase::Expansion))
-            && self.status != WorkflowStatus::Complete
+                || matches!(
+                    self.phase,
+                    WorkflowPhase::Pilot
+                        | WorkflowPhase::Expansion
+                        | WorkflowPhase::L0
+                        | WorkflowPhase::Q4Q5
+                        | WorkflowPhase::Acceptance
+                ))
             && self.g2_setup.as_ref().is_none_or(G2Setup::valid)
             && self
                 .pilot_evidence
                 .as_ref()
                 .is_none_or(PilotEvidence::valid)
+            && self.generated_models.len() <= 128
+            && self
+                .generated_models
+                .iter()
+                .map(|model| (&model.repository_id, &model.model_id))
+                .collect::<BTreeSet<_>>()
+                .len()
+                == self.generated_models.len()
+            && self.generated_models.iter().all(|model| {
+                canonical_uuid(&model.repository_id).is_some()
+                    && canonical_uuid(&model.model_id).is_some()
+                    && self
+                        .target_repository_id
+                        .as_deref()
+                        .is_none_or(|repository| repository == model.repository_id)
+            })
+            && (self.status != WorkflowStatus::Complete || self.phase == WorkflowPhase::Acceptance)
             && matches!(
                 self.phase,
                 WorkflowPhase::G0
@@ -598,6 +898,9 @@ impl CheckpointUpdate {
                     | WorkflowPhase::G2
                     | WorkflowPhase::Pilot
                     | WorkflowPhase::Expansion
+                    | WorkflowPhase::L0
+                    | WorkflowPhase::Q4Q5
+                    | WorkflowPhase::Acceptance
             )
     }
 }
@@ -611,6 +914,7 @@ impl RunRecord {
                 .iter()
                 .all(|evidence| update.gate_evidence.contains(evidence))
             || !update.decisions.starts_with(&self.decisions)
+            || !update.generated_models.starts_with(&self.generated_models)
             || (self.target_repository_id.is_some()
                 && update.target_repository_id != self.target_repository_id)
         {
@@ -625,6 +929,9 @@ impl RunRecord {
                     | (WorkflowPhase::Handoff, WorkflowPhase::G2)
                     | (WorkflowPhase::G2, WorkflowPhase::Pilot)
                     | (WorkflowPhase::Pilot, WorkflowPhase::Expansion)
+                    | (WorkflowPhase::Expansion, WorkflowPhase::L0)
+                    | (WorkflowPhase::L0, WorkflowPhase::Q4Q5)
+                    | (WorkflowPhase::Q4Q5, WorkflowPhase::Acceptance)
             );
         if !allowed_phase {
             return Err(RunError::Conflict);
@@ -773,6 +1080,126 @@ impl RunRecord {
             }
         }
 
+        if self.phase == WorkflowPhase::Expansion && update.phase == WorkflowPhase::L0 {
+            let has_evidence = update.gate_evidence.iter().any(|evidence| {
+                evidence.gate == WorkflowGate::Expansion
+                    && evidence.artifact_name == "IMS-EXPANSION.json"
+            });
+            let accepted = latest_decision(&update.decisions, WorkflowGate::Expansion).is_some_and(
+                |decision| {
+                    decision.actor == DecisionActor::Consultant
+                        && decision.outcome == DecisionOutcome::Accepted
+                },
+            );
+            if !has_evidence || !accepted || update.status != WorkflowStatus::InProgress {
+                return Err(RunError::Conflict);
+            }
+        }
+
+        if self.phase == WorkflowPhase::L0 && update.phase == WorkflowPhase::Q4Q5 {
+            let has_evidence = update.gate_evidence.iter().any(|evidence| {
+                evidence.gate == WorkflowGate::L0 && evidence.artifact_name == "L0-DELIVERY.json"
+            });
+            let accepted =
+                latest_decision(&update.decisions, WorkflowGate::L0).is_some_and(|decision| {
+                    decision.actor == DecisionActor::Consultant
+                        && decision.outcome == DecisionOutcome::Accepted
+                });
+            if !has_evidence || !accepted || update.status != WorkflowStatus::InProgress {
+                return Err(RunError::Conflict);
+            }
+        }
+
+        if self.phase == WorkflowPhase::Q4Q5 && update.phase == WorkflowPhase::Acceptance {
+            let q4_evidence = update.gate_evidence.iter().any(|evidence| {
+                evidence.gate == WorkflowGate::Q4 && evidence.artifact_name == "Q4-VALIDATION.json"
+            });
+            let q5_evidence = update.gate_evidence.iter().any(|evidence| {
+                evidence.gate == WorkflowGate::Q5 && evidence.artifact_name == "Q5-SOURCE-MAP.json"
+            });
+            let q4_accepted =
+                latest_decision(&update.decisions, WorkflowGate::Q4).is_some_and(|decision| {
+                    decision.actor == DecisionActor::Consultant
+                        && decision.outcome == DecisionOutcome::Accepted
+                });
+            let q5_accepted =
+                latest_decision(&update.decisions, WorkflowGate::Q5).is_some_and(|decision| {
+                    decision.actor == DecisionActor::Consultant
+                        && decision.outcome == DecisionOutcome::Accepted
+                });
+            if !q4_evidence
+                || !q5_evidence
+                || !q4_accepted
+                || !q5_accepted
+                || update.status != WorkflowStatus::InProgress
+            {
+                return Err(RunError::Conflict);
+            }
+        }
+
+        if self.phase == WorkflowPhase::Acceptance && update.phase == WorkflowPhase::Acceptance {
+            let has_delivery = update.gate_evidence.iter().any(|evidence| {
+                evidence.gate == WorkflowGate::Delivery
+                    && evidence.artifact_name == "IMS-DELIVERY.json"
+            });
+            let added_delivery_decision =
+                update
+                    .decisions
+                    .get(self.decisions.len()..)
+                    .and_then(|decisions| {
+                        decisions
+                            .iter()
+                            .rev()
+                            .find(|decision| decision.gate == WorkflowGate::Delivery)
+                    });
+            match update.status {
+                WorkflowStatus::WaitingForUser => {
+                    if !has_delivery
+                        || !matches!(
+                            self.status,
+                            WorkflowStatus::InProgress | WorkflowStatus::NeedsCorrection
+                        )
+                    {
+                        return Err(RunError::Conflict);
+                    }
+                }
+                WorkflowStatus::NeedsCorrection => {
+                    if self.status != WorkflowStatus::WaitingForUser
+                        || !has_delivery
+                        || !added_delivery_decision.is_some_and(|decision| {
+                            decision.actor == DecisionActor::BusinessSpecialist
+                                && decision.outcome == DecisionOutcome::Rejected
+                        })
+                    {
+                        return Err(RunError::Conflict);
+                    }
+                }
+                WorkflowStatus::Complete => {
+                    if self.status != WorkflowStatus::WaitingForUser
+                        || !has_delivery
+                        || !latest_decision(&update.decisions, WorkflowGate::Delivery).is_some_and(
+                            |decision| {
+                                decision.actor == DecisionActor::BusinessSpecialist
+                                    && decision.outcome == DecisionOutcome::Accepted
+                            },
+                        )
+                    {
+                        return Err(RunError::Conflict);
+                    }
+                }
+                _ => return Err(RunError::Conflict),
+            }
+            if let Some(decision) = added_delivery_decision
+                && (decision.actor != DecisionActor::BusinessSpecialist
+                    || (decision.outcome == DecisionOutcome::Accepted
+                        && update.status != WorkflowStatus::Complete)
+                    || (decision.outcome == DecisionOutcome::Rejected
+                        && update.status != WorkflowStatus::NeedsCorrection))
+            {
+                return Err(RunError::Conflict);
+            }
+        }
+
         let revision = self.revision.checked_add(1).ok_or(RunError::Storage)?;
         let mut updated = self.clone();
         updated.revision = revision;
@@ -785,6 +1212,7 @@ impl RunRecord {
         updated.pilot_evidence = update
             .pilot_evidence
             .or_else(|| self.pilot_evidence.clone());
+        updated.generated_models = update.generated_models;
         if !updated.valid(
             Uuid::parse_str(&updated.project_id).map_err(|_| RunError::Corrupt)?,
             Uuid::parse_str(&updated.id).map_err(|_| RunError::Corrupt)?,
@@ -800,6 +1228,34 @@ fn latest_decision(decisions: &[GateDecision], gate: WorkflowGate) -> Option<&Ga
         .iter()
         .rev()
         .find(|decision| decision.gate == gate)
+}
+
+fn read_gate_artifact<T: for<'de> Deserialize<'de>>(
+    data: &std::path::Path,
+    project_id: Uuid,
+    evidence: &[GateEvidenceRef],
+    gate: WorkflowGate,
+    artifact_name: &str,
+) -> Result<Option<T>, RunError> {
+    let Some(reference) = evidence.iter().rev().find(|item| item.gate == gate) else {
+        return Ok(None);
+    };
+    if reference.artifact_name != artifact_name {
+        return Err(RunError::Conflict);
+    }
+    let Some(text) = projects::artifact_revision_text(
+        data,
+        project_id,
+        &reference.artifact_name,
+        &reference.artifact_revision,
+    )
+    .map_err(|_| RunError::Storage)?
+    else {
+        return Err(RunError::Conflict);
+    };
+    serde_json::from_str(&text)
+        .map(Some)
+        .map_err(|_| RunError::Conflict)
 }
 
 #[derive(Serialize)]
@@ -1075,6 +1531,7 @@ pub async fn update_checkpoint(
     };
     let outcome = tokio::task::spawn_blocking(move || {
         project_error(projects::lookup(&data, project_id))?;
+        let current = disk::get(&data, project_id, run_id)?.ok_or(RunError::RunNotFound)?;
         for evidence in &update.gate_evidence {
             if !projects::artifact_revision_exists(
                 &data,
@@ -1153,6 +1610,78 @@ pub async fn update_checkpoint(
                 return Err(RunError::Conflict);
             }
         }
+        let target_repository_id = update.target_repository_id.as_deref().unwrap_or_default();
+        if let Some(artifact) = read_gate_artifact::<ExpansionEvidenceArtifact>(
+            &data,
+            project_id,
+            &update.gate_evidence,
+            WorkflowGate::Expansion,
+            "IMS-EXPANSION.json",
+        )? && (artifact.version != 1
+            || artifact.project_id != project_id.to_string()
+            || artifact.run_id != run_id.to_string()
+            || artifact.target_repository_id != target_repository_id
+            || !artifact.valid()
+            || (update.phase == WorkflowPhase::L0 && !artifact.complete()))
+        {
+            return Err(RunError::Conflict);
+        }
+        if let Some(artifact) = read_gate_artifact::<L0EvidenceArtifact>(
+            &data,
+            project_id,
+            &update.gate_evidence,
+            WorkflowGate::L0,
+            "L0-DELIVERY.json",
+        )? && (artifact.version != 1
+            || artifact.project_id != project_id.to_string()
+            || artifact.run_id != run_id.to_string()
+            || artifact.target_repository_id != target_repository_id
+            || !artifact.valid())
+        {
+            return Err(RunError::Conflict);
+        }
+        if let Some(artifact) = read_gate_artifact::<Q4EvidenceArtifact>(
+            &data,
+            project_id,
+            &update.gate_evidence,
+            WorkflowGate::Q4,
+            "Q4-VALIDATION.json",
+        )? && (artifact.version != 1
+            || artifact.project_id != project_id.to_string()
+            || artifact.run_id != run_id.to_string()
+            || artifact.target_repository_id != target_repository_id
+            || !artifact.valid())
+        {
+            return Err(RunError::Conflict);
+        }
+        if let Some(artifact) = read_gate_artifact::<Q5EvidenceArtifact>(
+            &data,
+            project_id,
+            &update.gate_evidence,
+            WorkflowGate::Q5,
+            "Q5-SOURCE-MAP.json",
+        )? && (artifact.version != 1
+            || artifact.project_id != project_id.to_string()
+            || artifact.run_id != run_id.to_string()
+            || artifact.target_repository_id != target_repository_id
+            || !artifact.valid_for(&current))
+        {
+            return Err(RunError::Conflict);
+        }
+        if let Some(artifact) = read_gate_artifact::<DeliveryEvidenceArtifact>(
+            &data,
+            project_id,
+            &update.gate_evidence,
+            WorkflowGate::Delivery,
+            "IMS-DELIVERY.json",
+        )? && (artifact.version != 1
+            || artifact.project_id != project_id.to_string()
+            || artifact.run_id != run_id.to_string()
+            || artifact.target_repository_id != target_repository_id
+            || !artifact.valid())
+        {
+            return Err(RunError::Conflict);
+        }
         disk::update(&data, project_id, run_id, update)
     })
     .await;
@@ -1184,9 +1713,21 @@ pub(crate) fn model_tool_allowed(
     let latest = disk::latest(data, project_id).map_err(|_| "IMS run state unavailable")?;
     if run_allows_model_writes(latest.as_ref(), repository_id) {
         let run = latest.as_ref().ok_or("IMS run state unavailable")?;
+        let stage_evidence_matches = match run.phase {
+            WorkflowPhase::Pilot | WorkflowPhase::Expansion => true,
+            WorkflowPhase::L0 => expansion_artifact_matches(data, project_id, run)?,
+            WorkflowPhase::Q4Q5 => {
+                expansion_artifact_matches(data, project_id, run)?
+                    && l0_artifact_matches(data, project_id, run)?
+                    && optional_q4_artifact_matches(data, project_id, run)?
+                    && optional_q5_artifact_matches(data, project_id, run)?
+            }
+            _ => false,
+        };
         return Ok(g2_artifact_matches(data, project_id, run)?
             && (run.phase == WorkflowPhase::Pilot
-                || pilot_artifact_matches(data, project_id, run)?));
+                || pilot_artifact_matches(data, project_id, run)?)
+            && stage_evidence_matches);
     }
     Ok(g2_tool_allowed(latest.as_ref(), repository_id, name, args))
 }
@@ -1228,9 +1769,100 @@ fn run_allows_model_writes(run: Option<&RunRecord>, repository_id: &str) -> bool
                     | WorkflowPhase::Expansion
                     | WorkflowPhase::L0
                     | WorkflowPhase::Q4Q5
-                    | WorkflowPhase::Acceptance
             )
     })
+}
+
+fn expansion_artifact_matches(
+    data: &std::path::Path,
+    project_id: Uuid,
+    run: &RunRecord,
+) -> Result<bool, String> {
+    let Some(artifact) = read_gate_artifact::<ExpansionEvidenceArtifact>(
+        data,
+        project_id,
+        &run.gate_evidence,
+        WorkflowGate::Expansion,
+        "IMS-EXPANSION.json",
+    )
+    .map_err(|_| "IMS expansion evidence unavailable")?
+    else {
+        return Ok(false);
+    };
+    Ok(artifact.version == 1
+        && artifact.project_id == run.project_id
+        && artifact.run_id == run.id
+        && artifact.target_repository_id == run.target_repository_id.as_deref().unwrap_or_default()
+        && artifact.valid())
+}
+
+fn l0_artifact_matches(
+    data: &std::path::Path,
+    project_id: Uuid,
+    run: &RunRecord,
+) -> Result<bool, String> {
+    let Some(artifact) = read_gate_artifact::<L0EvidenceArtifact>(
+        data,
+        project_id,
+        &run.gate_evidence,
+        WorkflowGate::L0,
+        "L0-DELIVERY.json",
+    )
+    .map_err(|_| "L0 evidence unavailable")?
+    else {
+        return Ok(false);
+    };
+    Ok(artifact.version == 1
+        && artifact.project_id == run.project_id
+        && artifact.run_id == run.id
+        && artifact.target_repository_id == run.target_repository_id.as_deref().unwrap_or_default()
+        && artifact.valid())
+}
+
+fn optional_q4_artifact_matches(
+    data: &std::path::Path,
+    project_id: Uuid,
+    run: &RunRecord,
+) -> Result<bool, String> {
+    let Some(artifact) = read_gate_artifact::<Q4EvidenceArtifact>(
+        data,
+        project_id,
+        &run.gate_evidence,
+        WorkflowGate::Q4,
+        "Q4-VALIDATION.json",
+    )
+    .map_err(|_| "Q4 evidence unavailable")?
+    else {
+        return Ok(true);
+    };
+    Ok(artifact.version == 1
+        && artifact.project_id == run.project_id
+        && artifact.run_id == run.id
+        && artifact.target_repository_id == run.target_repository_id.as_deref().unwrap_or_default()
+        && artifact.valid())
+}
+
+fn optional_q5_artifact_matches(
+    data: &std::path::Path,
+    project_id: Uuid,
+    run: &RunRecord,
+) -> Result<bool, String> {
+    let Some(artifact) = read_gate_artifact::<Q5EvidenceArtifact>(
+        data,
+        project_id,
+        &run.gate_evidence,
+        WorkflowGate::Q5,
+        "Q5-SOURCE-MAP.json",
+    )
+    .map_err(|_| "Q5 evidence unavailable")?
+    else {
+        return Ok(true);
+    };
+    Ok(artifact.version == 1
+        && artifact.project_id == run.project_id
+        && artifact.run_id == run.id
+        && artifact.target_repository_id == run.target_repository_id.as_deref().unwrap_or_default()
+        && artifact.valid_for(run))
 }
 
 fn g2_artifact_matches(
@@ -2046,6 +2678,7 @@ mod disk {
                 decisions: vec![g0_decision],
                 g2_setup: None,
                 pilot_evidence: None,
+                generated_models: Vec::new(),
             };
             let updated = update(&data, project_id, run_id, g0.clone()).unwrap();
             assert_eq!(updated.phase, WorkflowPhase::G1);
@@ -2065,6 +2698,7 @@ mod disk {
                 decisions: updated.decisions.clone(),
                 g2_setup: None,
                 pilot_evidence: None,
+                generated_models: updated.generated_models.clone(),
             };
             assert!(matches!(
                 update(&data, project_id, run_id, incomplete.clone()),

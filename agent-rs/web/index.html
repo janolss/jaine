@@ -138,6 +138,124 @@
             <button id="ims-reject-pilot" type="button" disabled>Begär korrigering (Nej)</button>
             <button id="ims-approve-pilot" type="button" disabled>Godkänn pilot och lås upp expansion (Ja)</button>
           </div>
+          <div id="ims-expansion-stage" hidden>
+            <h4>Expansion — slutför planerade områden</h4>
+            <p>Lista områdena från den godkända G1-designen. Spara varje område separat med modell-ID:n och faktiska kontrollresultat. Om ett område inte ska byggas, dokumentera varför. Dessa resultat är konsultens intyg, inte automatiskt hämtade från 2c8.</p>
+            <label for="ims-expansion-planned-areas">Planerade områden, ett per rad</label>
+            <textarea id="ims-expansion-planned-areas" maxlength="8192"></textarea>
+            <button id="ims-load-expansion" type="button" disabled>Läs in sparade områden</button>
+            <label for="ims-expansion-area-name">Område att spara</label>
+            <input id="ims-expansion-area-name" type="text" maxlength="160" autocomplete="off">
+            <button id="ims-expansion-prompt" type="button" disabled>Förbered områdets arbetsinstruktion i chatten</button>
+            <label for="ims-expansion-disposition">Utfall</label>
+            <select id="ims-expansion-disposition">
+              <option value="completed">Modellerat och verifierat</option>
+              <option value="out_of_scope">Utanför omfattning</option>
+            </select>
+            <div id="ims-expansion-model-controls">
+              <label for="ims-expansion-details">Detaljmodellernas UUID:n, separerade med kommatecken</label>
+              <input id="ims-expansion-details" type="text" autocomplete="off" spellcheck="false">
+              <label for="ims-expansion-overview">Områdeskarta/L1 UUID (krävs vid flera detaljmodeller)</label>
+              <input id="ims-expansion-overview" type="text" autocomplete="off" spellcheck="false">
+              <fieldset>
+                <legend>Konsultens intyg: lägg in resultat från varje verktyg</legend>
+                <label><input id="ims-expansion-review-passed" type="checkbox"> review_process_model godkänd</label>
+                <label for="ims-expansion-review-result">Resultat från review_process_model</label>
+                <textarea id="ims-expansion-review-result" maxlength="8192"></textarea>
+                <label for="ims-expansion-review-exception">Avvikelse/undantag, om inte godkänd</label>
+                <textarea id="ims-expansion-review-exception" maxlength="4096"></textarea>
+                <label><input id="ims-expansion-handoffs-passed" type="checkbox"> verify_handoffs godkänd</label>
+                <label for="ims-expansion-handoffs-result">Resultat från verify_handoffs</label>
+                <textarea id="ims-expansion-handoffs-result" maxlength="8192"></textarea>
+                <label for="ims-expansion-handoffs-exception">Avvikelse/undantag, om inte godkänd</label>
+                <textarea id="ims-expansion-handoffs-exception" maxlength="4096"></textarea>
+                <label><input id="ims-expansion-documents-passed" type="checkbox"> verify_document_links godkänd</label>
+                <label for="ims-expansion-documents-result">Resultat från verify_document_links</label>
+                <textarea id="ims-expansion-documents-result" maxlength="8192"></textarea>
+                <label for="ims-expansion-documents-exception">Avvikelse/undantag, om inte godkänd</label>
+                <textarea id="ims-expansion-documents-exception" maxlength="4096"></textarea>
+                <label><input id="ims-expansion-translations-passed" type="checkbox"> list_untranslated_symbols godkänd</label>
+                <label for="ims-expansion-translations-result">Resultat från list_untranslated_symbols</label>
+                <textarea id="ims-expansion-translations-result" maxlength="8192"></textarea>
+                <label for="ims-expansion-translations-exception">Avvikelse/undantag, om inte godkänd</label>
+                <textarea id="ims-expansion-translations-exception" maxlength="4096"></textarea>
+              </fieldset>
+            </div>
+            <label for="ims-expansion-reason">Skäl om området ligger utanför omfattning</label>
+            <textarea id="ims-expansion-reason" maxlength="4096"></textarea>
+            <button id="ims-save-expansion-area" type="button" disabled>Spara områdets checkpoint</button>
+            <ol id="ims-expansion-area-list"></ol>
+            <p id="ims-expansion-status" role="status"></p>
+            <button id="ims-approve-expansion" type="button" disabled>Bekräfta expansion och fortsätt till L0</button>
+          </div>
+          <div id="ims-l0-stage" hidden>
+            <h4>L0 — huvudkarta och navigation</h4>
+            <p>Skapa eller kontrollera L0 i 2c8. Fortsätt först när breakdowns och navigation har lästs tillbaka. Resultaten intygas av konsulten.</p>
+            <label for="ims-l0-model">L0-modellens UUID</label>
+            <input id="ims-l0-model" type="text" autocomplete="off" spellcheck="false">
+            <button id="ims-l0-prompt" type="button" disabled>Förbered L0-instruktion i chatten</button>
+            <button id="ims-load-l0" type="button" disabled>Läs in sparat L0-underlag</button>
+            <label><input id="ims-l0-breakdowns-passed" type="checkbox"> Breakdown-länkar verifierade</label>
+            <label for="ims-l0-breakdowns">Resultat från get_breakdowns</label>
+            <textarea id="ims-l0-breakdowns" maxlength="8192"></textarea>
+            <label for="ims-l0-breakdowns-exception">Undantag om ej godkänd</label>
+            <textarea id="ims-l0-breakdowns-exception" maxlength="4096"></textarea>
+            <label><input id="ims-l0-navigation-passed" type="checkbox"> Navigation verifierad</label>
+            <label for="ims-l0-navigation">Resultat från get_navigation_tree</label>
+            <textarea id="ims-l0-navigation" maxlength="8192"></textarea>
+            <label for="ims-l0-navigation-exception">Undantag om ej godkänd</label>
+            <textarea id="ims-l0-navigation-exception" maxlength="4096"></textarea>
+            <p id="ims-l0-status" role="status"></p>
+            <button id="ims-save-l0" type="button" disabled>Spara L0 och fortsätt till Q4/Q5</button>
+          </div>
+          <div id="ims-q4q5-stage" hidden>
+            <h4>Q4/Q5 — slutkontroll och SOURCE-MAP</h4>
+            <p>För varje verktyg: klistra in det observerade resultatet och markera godkänt eller dokumenterat undantag. Undantag godkänns av konsulten vid övergången. Kartlägg varje plan- och käll-ID nedan i SOURCE-MAP; listan måste täcka hela körningens baslinje.</p>
+            <button id="ims-q4q5-prompt" type="button" disabled>Förbered skrivskyddad Q4/Q5-instruktion i chatten</button>
+            <fieldset>
+              <legend>Q4 — resultat från modelM8</legend>
+              <label><input id="ims-q4-navigation-passed" type="checkbox"> get_navigation_tree godkänd</label>
+              <label for="ims-q4-navigation-result">Resultat</label><textarea id="ims-q4-navigation-result" maxlength="8192"></textarea>
+              <label for="ims-q4-navigation-exception">Undantag om ej godkänd</label><textarea id="ims-q4-navigation-exception" maxlength="4096"></textarea>
+              <label><input id="ims-q4-coverage-passed" type="checkbox"> verify_process_coverage godkänd</label>
+              <label for="ims-q4-coverage-result">Resultat</label><textarea id="ims-q4-coverage-result" maxlength="8192"></textarea>
+              <label for="ims-q4-coverage-exception">Undantag om ej godkänd</label><textarea id="ims-q4-coverage-exception" maxlength="4096"></textarea>
+              <label><input id="ims-q4-handoffs-passed" type="checkbox"> verify_handoffs godkänd</label>
+              <label for="ims-q4-handoffs-result">Resultat</label><textarea id="ims-q4-handoffs-result" maxlength="8192"></textarea>
+              <label for="ims-q4-handoffs-exception">Undantag om ej godkänd</label><textarea id="ims-q4-handoffs-exception" maxlength="4096"></textarea>
+              <label><input id="ims-q4-documents-passed" type="checkbox"> verify_document_links godkänd</label>
+              <label for="ims-q4-documents-result">Resultat</label><textarea id="ims-q4-documents-result" maxlength="8192"></textarea>
+              <label for="ims-q4-documents-exception">Undantag om ej godkänd</label><textarea id="ims-q4-documents-exception" maxlength="4096"></textarea>
+              <label><input id="ims-q4-orphans-passed" type="checkbox"> list_orphan_symbols godkänd</label>
+              <label for="ims-q4-orphans-result">Resultat</label><textarea id="ims-q4-orphans-result" maxlength="8192"></textarea>
+              <label for="ims-q4-orphans-exception">Undantag om ej godkänd</label><textarea id="ims-q4-orphans-exception" maxlength="4096"></textarea>
+              <label><input id="ims-q4-translations-passed" type="checkbox"> list_untranslated_symbols godkänd</label>
+              <label for="ims-q4-translations-result">Resultat</label><textarea id="ims-q4-translations-result" maxlength="8192"></textarea>
+              <label for="ims-q4-translations-exception">Undantag om ej godkänd</label><textarea id="ims-q4-translations-exception" maxlength="4096"></textarea>
+            </fieldset>
+            <label for="ims-q5-source-list">Plan- och käll-ID:n som måste mappas</label>
+            <pre id="ims-q5-source-list"></pre>
+            <label for="ims-q5-source-map">SOURCE-MAP.md — komplett käll-till-processmappning</label>
+            <textarea id="ims-q5-source-map" maxlength="524288"></textarea>
+            <p id="ims-q4q5-status" role="status"></p>
+            <button id="ims-load-q4q5" type="button" disabled>Läs in sparade Q4/Q5-resultat</button>
+            <button id="ims-submit-q4q5" type="button" disabled>Bekräfta Q4/Q5 och skapa leveransrapport</button>
+          </div>
+          <div id="ims-acceptance-stage" hidden>
+            <h4>Leverans — verksamhetsbeslut</h4>
+            <p>Granska rapport och öppna uppgifter i Modeling Tool. Godkännande stänger körningen och låser modellskrivningar. Avslag kräver motivering och en ny granskning.</p>
+            <button id="ims-load-delivery" type="button" disabled>Läs in sparad slutrapport</button>
+            <label for="ims-delivery-summary">Evidensbaserad sammanfattning</label>
+            <textarea id="ims-delivery-summary" maxlength="16384"></textarea>
+            <label for="ims-delivery-human-tasks">Kvarstående mänskliga uppgifter (skriv “Inga” om inga återstår)</label>
+            <textarea id="ims-delivery-human-tasks" maxlength="16384"></textarea>
+            <label for="ims-delivery-review-notes">Beslut eller korrigeringsnotering</label>
+            <textarea id="ims-delivery-review-notes" maxlength="16384"></textarea>
+            <p id="ims-delivery-status" role="status"></p>
+            <button id="ims-submit-delivery" type="button" disabled>Skicka slutrapport till verksamhetsspecialist</button>
+            <button id="ims-reject-delivery" type="button" disabled>Begär korrigering</button>
+            <button id="ims-approve-delivery" type="button" disabled>Godkänn leverans och slutför körning</button>
+          </div>
         </section>
       </section>
     </section>
