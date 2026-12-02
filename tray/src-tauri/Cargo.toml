@@ -1,6 +1,6 @@
 [package]
 name = "jaine-tray"
-version = "0.5.0"
+version = "0.6.0"
 description = "Menu-bar app that starts the JAIne agent and holds its 2c8 settings"
 authors = ["Jan Olsson"]
 license = "MIT"
