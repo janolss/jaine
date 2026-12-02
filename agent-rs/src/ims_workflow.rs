@@ -108,6 +108,79 @@ struct SourceSnapshot {
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct G2Setup {
+    repository_confirmed: bool,
+    empty_repository_confirmed: bool,
+    language_ids: Vec<String>,
+    document_root_key: String,
+    document_root_value: String,
+    smoke_symbol_id: Option<String>,
+    smoke_link_verified: bool,
+    all_languages_verified: bool,
+    fixture_removed: bool,
+    write_scope_locked: bool,
+    write_scope_repository_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct G2EvidenceArtifact {
+    version: u8,
+    project_id: String,
+    run_id: String,
+    target_repository_id: String,
+    setup: G2Setup,
+}
+
+impl G2Setup {
+    fn valid(&self) -> bool {
+        !self.language_ids.is_empty()
+            && self.language_ids.len() <= 16
+            && self
+                .language_ids
+                .iter()
+                .all(|id| canonical_uuid(id).is_some())
+            && self.language_ids.iter().collect::<BTreeSet<_>>().len() == self.language_ids.len()
+            && !self.document_root_key.is_empty()
+            && self.document_root_key.len() <= 64
+            && self
+                .document_root_key
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_alphanumeric)
+            && self
+                .document_root_key
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+            && !self.document_root_value.is_empty()
+            && self.document_root_value.len() <= 2048
+            && (self.document_root_value.starts_with("https://")
+                || self.document_root_value.starts_with("file:///"))
+            && self
+                .smoke_symbol_id
+                .as_deref()
+                .is_none_or(|id| canonical_uuid(id).is_some())
+            && self
+                .write_scope_repository_id
+                .as_deref()
+                .is_none_or(|id| canonical_uuid(id).is_some())
+    }
+
+    fn complete_for(&self, repository_id: &str) -> bool {
+        self.valid()
+            && self.repository_confirmed
+            && self.empty_repository_confirmed
+            && self.smoke_symbol_id.is_some()
+            && self.smoke_link_verified
+            && self.all_languages_verified
+            && self.fixture_removed
+            && self.write_scope_locked
+            && self.write_scope_repository_id.as_deref() == Some(repository_id)
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct RunRecord {
     version: u8,
     #[serde(default = "initial_revision")]
@@ -123,6 +196,8 @@ struct RunRecord {
     status: WorkflowStatus,
     gate_evidence: Vec<GateEvidenceRef>,
     decisions: Vec<GateDecision>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    g2_setup: Option<G2Setup>,
     generated_models: Vec<GeneratedModelRef>,
 }
 
@@ -160,6 +235,7 @@ impl RunRecord {
             status: WorkflowStatus::InProgress,
             gate_evidence: Vec::new(),
             decisions: Vec::new(),
+            g2_setup: None,
             generated_models: Vec::new(),
         })
     }
@@ -204,6 +280,42 @@ impl RunRecord {
             && self.decisions.iter().all(|decision| {
                 canonical_uuid(&decision.id).is_some() && decision.decided_at_ms > 0
             })
+            && self.gate_evidence.iter().all(|evidence| {
+                evidence.gate != WorkflowGate::G2
+                    || matches!(
+                        self.phase,
+                        WorkflowPhase::G2
+                            | WorkflowPhase::Pilot
+                            | WorkflowPhase::Expansion
+                            | WorkflowPhase::L0
+                            | WorkflowPhase::Q4Q5
+                            | WorkflowPhase::Acceptance
+                    )
+            })
+            && self.decisions.iter().all(|decision| {
+                decision.gate != WorkflowGate::G2
+                    || matches!(
+                        self.phase,
+                        WorkflowPhase::G2
+                            | WorkflowPhase::Pilot
+                            | WorkflowPhase::Expansion
+                            | WorkflowPhase::L0
+                            | WorkflowPhase::Q4Q5
+                            | WorkflowPhase::Acceptance
+                    )
+            })
+            && (self.g2_setup.is_none()
+                || matches!(
+                    self.phase,
+                    WorkflowPhase::Handoff
+                        | WorkflowPhase::G2
+                        | WorkflowPhase::Pilot
+                        | WorkflowPhase::Expansion
+                        | WorkflowPhase::L0
+                        | WorkflowPhase::Q4Q5
+                        | WorkflowPhase::Acceptance
+                ))
+            && self.g2_setup.as_ref().is_none_or(G2Setup::valid)
             && self.generated_models.len() <= 128
             && self.generated_models.iter().all(|model| {
                 canonical_uuid(&model.repository_id).is_some()
@@ -321,6 +433,8 @@ struct CheckpointUpdate {
     target_repository_id: Option<String>,
     gate_evidence: Vec<GateEvidenceRef>,
     decisions: Vec<GateDecision>,
+    #[serde(default)]
+    g2_setup: Option<G2Setup>,
 }
 
 impl CheckpointUpdate {
@@ -334,14 +448,20 @@ impl CheckpointUpdate {
             && self.gate_evidence.iter().all(|evidence| {
                 valid_artifact_name(&evidence.artifact_name)
                     && canonical_uuid(&evidence.artifact_revision).is_some()
-                    && matches!(evidence.gate, WorkflowGate::G0 | WorkflowGate::G1)
+                    && matches!(
+                        evidence.gate,
+                        WorkflowGate::G0 | WorkflowGate::G1 | WorkflowGate::G2
+                    )
             })
             && self.gate_evidence.iter().collect::<BTreeSet<_>>().len() == self.gate_evidence.len()
             && self.decisions.len() <= 64
             && self.decisions.iter().all(|decision| {
                 canonical_uuid(&decision.id).is_some()
                     && decision.decided_at_ms > 0
-                    && matches!(decision.gate, WorkflowGate::G0 | WorkflowGate::G1)
+                    && matches!(
+                        decision.gate,
+                        WorkflowGate::G0 | WorkflowGate::G1 | WorkflowGate::G2
+                    )
             })
             && self
                 .decisions
@@ -350,10 +470,28 @@ impl CheckpointUpdate {
                 .collect::<BTreeSet<_>>()
                 .len()
                 == self.decisions.len()
+            && self.gate_evidence.iter().all(|evidence| {
+                evidence.gate != WorkflowGate::G2
+                    || matches!(self.phase, WorkflowPhase::G2 | WorkflowPhase::Pilot)
+            })
+            && self.decisions.iter().all(|decision| {
+                decision.gate != WorkflowGate::G2
+                    || matches!(self.phase, WorkflowPhase::G2 | WorkflowPhase::Pilot)
+            })
+            && (self.g2_setup.is_none()
+                || matches!(
+                    self.phase,
+                    WorkflowPhase::Handoff | WorkflowPhase::G2 | WorkflowPhase::Pilot
+                ))
             && self.status != WorkflowStatus::Complete
+            && self.g2_setup.as_ref().is_none_or(G2Setup::valid)
             && matches!(
                 self.phase,
-                WorkflowPhase::G0 | WorkflowPhase::G1 | WorkflowPhase::Handoff
+                WorkflowPhase::G0
+                    | WorkflowPhase::G1
+                    | WorkflowPhase::Handoff
+                    | WorkflowPhase::G2
+                    | WorkflowPhase::Pilot
             )
     }
 }
@@ -378,6 +516,8 @@ impl RunRecord {
                 (&self.phase, &update.phase),
                 (WorkflowPhase::G0, WorkflowPhase::G1)
                     | (WorkflowPhase::G1, WorkflowPhase::Handoff)
+                    | (WorkflowPhase::Handoff, WorkflowPhase::G2)
+                    | (WorkflowPhase::G2, WorkflowPhase::Pilot)
             );
         if !allowed_phase {
             return Err(RunError::Conflict);
@@ -411,6 +551,50 @@ impl RunRecord {
             }
         }
 
+        if self.phase == WorkflowPhase::Handoff && update.phase == WorkflowPhase::G2 {
+            let accepted =
+                latest_decision(&update.decisions, WorkflowGate::G1).is_some_and(|decision| {
+                    decision.actor == DecisionActor::BusinessSpecialist
+                        && decision.outcome == DecisionOutcome::Accepted
+                });
+            if !accepted
+                || update.target_repository_id.is_none()
+                || !update.g2_setup.as_ref().is_some_and(|setup| {
+                    setup.repository_confirmed
+                        && setup.empty_repository_confirmed
+                        && setup.write_scope_repository_id.as_deref()
+                            == update.target_repository_id.as_deref()
+                })
+                || update.status != WorkflowStatus::InProgress
+            {
+                return Err(RunError::Conflict);
+            }
+        }
+
+        if self.phase == WorkflowPhase::G2 && update.phase == WorkflowPhase::Pilot {
+            let Some(repository_id) = update.target_repository_id.as_deref() else {
+                return Err(RunError::Conflict);
+            };
+            let has_evidence = update.gate_evidence.iter().any(|evidence| {
+                evidence.gate == WorkflowGate::G2 && evidence.artifact_name == "G2-REPOSITORY.json"
+            });
+            let accepted =
+                latest_decision(&update.decisions, WorkflowGate::G2).is_some_and(|decision| {
+                    decision.actor == DecisionActor::Consultant
+                        && decision.outcome == DecisionOutcome::Accepted
+                });
+            if !has_evidence
+                || !accepted
+                || update.status != WorkflowStatus::InProgress
+                || !update
+                    .g2_setup
+                    .as_ref()
+                    .is_some_and(|setup| setup.complete_for(repository_id))
+            {
+                return Err(RunError::Conflict);
+            }
+        }
+
         let revision = self.revision.checked_add(1).ok_or(RunError::Storage)?;
         let mut updated = self.clone();
         updated.revision = revision;
@@ -419,6 +603,7 @@ impl RunRecord {
         updated.target_repository_id = update.target_repository_id;
         updated.gate_evidence = update.gate_evidence;
         updated.decisions = update.decisions;
+        updated.g2_setup = update.g2_setup.or_else(|| self.g2_setup.clone());
         if !updated.valid(
             Uuid::parse_str(&updated.project_id).map_err(|_| RunError::Corrupt)?,
             Uuid::parse_str(&updated.id).map_err(|_| RunError::Corrupt)?,
@@ -721,6 +906,38 @@ pub async fn update_checkpoint(
                 return Err(RunError::Conflict);
             }
         }
+        if let Some(evidence) = update
+            .gate_evidence
+            .iter()
+            .rev()
+            .find(|evidence| evidence.gate == WorkflowGate::G2)
+        {
+            let Some(text) = projects::artifact_revision_text(
+                &data,
+                project_id,
+                &evidence.artifact_name,
+                &evidence.artifact_revision,
+            )
+            .map_err(|_| RunError::Storage)?
+            else {
+                return Err(RunError::Conflict);
+            };
+            let artifact = serde_json::from_str::<G2EvidenceArtifact>(&text)
+                .map_err(|_| RunError::Conflict)?;
+            let Some(setup) = update.g2_setup.as_ref() else {
+                return Err(RunError::Conflict);
+            };
+            if evidence.artifact_name != "G2-REPOSITORY.json"
+                || artifact.version != 1
+                || artifact.project_id != project_id.to_string()
+                || artifact.run_id != run_id.to_string()
+                || artifact.target_repository_id
+                    != update.target_repository_id.as_deref().unwrap_or_default()
+                || &artifact.setup != setup
+            {
+                return Err(RunError::Conflict);
+            }
+        }
         disk::update(&data, project_id, run_id, update)
     })
     .await;
@@ -737,10 +954,12 @@ pub async fn update_checkpoint(
     }
 }
 
-pub(crate) fn model_writes_allowed(
+pub(crate) fn model_tool_allowed(
     data: &std::path::Path,
     project_id: &str,
     repository_id: &str,
+    name: &str,
+    args: &serde_json::Map<String, serde_json::Value>,
 ) -> Result<bool, String> {
     let project_id = canonical_uuid(project_id).ok_or("invalid IMS project ID")?;
     if canonical_uuid(repository_id).is_none() {
@@ -748,7 +967,11 @@ pub(crate) fn model_writes_allowed(
     }
     project_error(projects::lookup(data, project_id)).map_err(|_| "IMS project unavailable")?;
     let latest = disk::latest(data, project_id).map_err(|_| "IMS run state unavailable")?;
-    Ok(run_allows_model_writes(latest.as_ref(), repository_id))
+    if run_allows_model_writes(latest.as_ref(), repository_id) {
+        let run = latest.as_ref().ok_or("IMS run state unavailable")?;
+        return g2_artifact_matches(data, project_id, run);
+    }
+    Ok(g2_tool_allowed(latest.as_ref(), repository_id, name, args))
 }
 
 fn run_allows_model_writes(run: Option<&RunRecord>, repository_id: &str) -> bool {
@@ -760,6 +983,18 @@ fn run_allows_model_writes(run: Option<&RunRecord>, repository_id: &str) -> bool
                     && decision.actor == DecisionActor::BusinessSpecialist
                     && decision.outcome == DecisionOutcome::Accepted
             })
+            && run.decisions.iter().any(|decision| {
+                decision.gate == WorkflowGate::G2
+                    && decision.actor == DecisionActor::Consultant
+                    && decision.outcome == DecisionOutcome::Accepted
+            })
+            && run
+                .g2_setup
+                .as_ref()
+                .is_some_and(|setup| setup.complete_for(repository_id))
+            && run.gate_evidence.iter().any(|evidence| {
+                evidence.gate == WorkflowGate::G2 && evidence.artifact_name == "G2-REPOSITORY.json"
+            })
             && matches!(
                 run.phase,
                 WorkflowPhase::Pilot
@@ -769,6 +1004,129 @@ fn run_allows_model_writes(run: Option<&RunRecord>, repository_id: &str) -> bool
                     | WorkflowPhase::Acceptance
             )
     })
+}
+
+fn g2_artifact_matches(
+    data: &std::path::Path,
+    project_id: Uuid,
+    run: &RunRecord,
+) -> Result<bool, String> {
+    let Some(evidence) = run
+        .gate_evidence
+        .iter()
+        .rev()
+        .find(|evidence| evidence.gate == WorkflowGate::G2)
+    else {
+        return Ok(false);
+    };
+    if evidence.artifact_name != "G2-REPOSITORY.json" {
+        return Ok(false);
+    }
+    let Some(text) = projects::artifact_revision_text(
+        data,
+        project_id,
+        &evidence.artifact_name,
+        &evidence.artifact_revision,
+    )?
+    else {
+        return Ok(false);
+    };
+    let Ok(artifact) = serde_json::from_str::<G2EvidenceArtifact>(&text) else {
+        return Ok(false);
+    };
+    Ok(artifact.version == 1
+        && artifact.project_id == run.project_id
+        && artifact.run_id == run.id
+        && artifact.target_repository_id == run.target_repository_id.as_deref().unwrap_or_default()
+        && run.g2_setup.as_ref() == Some(&artifact.setup))
+}
+
+fn g2_tool_allowed(
+    run: Option<&RunRecord>,
+    repository_id: &str,
+    name: &str,
+    args: &serde_json::Map<String, serde_json::Value>,
+) -> bool {
+    let Some(run) = run.filter(|run| {
+        run.target_repository_id.as_deref() == Some(repository_id)
+            && run.status == WorkflowStatus::InProgress
+            && run.phase == WorkflowPhase::G2
+    }) else {
+        return false;
+    };
+    let Some(setup) = run.g2_setup.as_ref() else {
+        return false;
+    };
+    if !setup.valid() || !setup.repository_confirmed || !setup.empty_repository_confirmed {
+        return false;
+    }
+    let scope_matches = setup.write_scope_repository_id.as_deref() == Some(repository_id);
+    let exact_keys = |required: &[&str], optional: &[&str]| {
+        required.iter().all(|key| args.contains_key(*key))
+            && args
+                .keys()
+                .all(|key| required.contains(&key.as_str()) || optional.contains(&key.as_str()))
+    };
+    let repo_matches =
+        args.get("repositoryId").and_then(serde_json::Value::as_str) == Some(repository_id);
+    match name {
+        "create_document_root" => {
+            repo_matches
+                && setup.write_scope_locked
+                && scope_matches
+                && exact_keys(&["repositoryId", "key", "value"], &[])
+                && args.get("key").and_then(serde_json::Value::as_str)
+                    == Some(setup.document_root_key.as_str())
+                && args.get("value").and_then(serde_json::Value::as_str)
+                    == Some(setup.document_root_value.as_str())
+        }
+        "lock_write_repository" => {
+            repo_matches && scope_matches && exact_keys(&["repositoryId"], &[])
+        }
+        "link_document" => {
+            let expected_path = format!("jaine-g2-smoke-{}.md", run.id);
+            let expected_title = format!("JAIne G2 Smoke {}", run.id);
+            let expected_titles = setup
+                .language_ids
+                .iter()
+                .map(|language| {
+                    (
+                        language.clone(),
+                        serde_json::Value::String(expected_title.clone()),
+                    )
+                })
+                .collect::<serde_json::Map<_, _>>();
+            let titles_match =
+                args.get("titles").and_then(serde_json::Value::as_object) == Some(&expected_titles);
+            repo_matches
+                && setup.write_scope_locked
+                && scope_matches
+                && setup.smoke_symbol_id.as_deref().is_some_and(|symbol_id| {
+                    args.get("symbolId").and_then(serde_json::Value::as_str) == Some(symbol_id)
+                })
+                && exact_keys(
+                    &[
+                        "repositoryId",
+                        "symbolId",
+                        "documentRootKey",
+                        "relativePath",
+                        "titles",
+                    ],
+                    &["type"],
+                )
+                && args
+                    .get("documentRootKey")
+                    .and_then(serde_json::Value::as_str)
+                    == Some(setup.document_root_key.as_str())
+                && args.get("relativePath").and_then(serde_json::Value::as_str)
+                    == Some(expected_path.as_str())
+                && titles_match
+                && args
+                    .get("type")
+                    .is_none_or(|value| value.as_str() == Some("file"))
+        }
+        _ => false,
+    }
 }
 
 #[cfg(unix)]
@@ -1136,6 +1494,14 @@ mod disk {
 
         fn run(phase: WorkflowPhase, status: WorkflowStatus, approved: bool) -> RunRecord {
             let project_id = Uuid::new_v4();
+            let past_g2 = matches!(
+                phase,
+                WorkflowPhase::Pilot
+                    | WorkflowPhase::Expansion
+                    | WorkflowPhase::L0
+                    | WorkflowPhase::Q4Q5
+                    | WorkflowPhase::Acceptance
+            );
             let mut run = RunRecord::new(
                 project_id,
                 Uuid::new_v4(),
@@ -1156,6 +1522,34 @@ mod disk {
                     actor: DecisionActor::BusinessSpecialist,
                     outcome: DecisionOutcome::Accepted,
                     decided_at_ms: 1,
+                });
+            }
+            if approved && past_g2 {
+                let repository_id = run.target_repository_id.clone().unwrap();
+                run.decisions.push(GateDecision {
+                    id: Uuid::new_v4().to_string(),
+                    gate: WorkflowGate::G2,
+                    actor: DecisionActor::Consultant,
+                    outcome: DecisionOutcome::Accepted,
+                    decided_at_ms: 2,
+                });
+                run.gate_evidence.push(GateEvidenceRef {
+                    gate: WorkflowGate::G2,
+                    artifact_name: "G2-REPOSITORY.json".into(),
+                    artifact_revision: Uuid::new_v4().to_string(),
+                });
+                run.g2_setup = Some(G2Setup {
+                    repository_confirmed: true,
+                    empty_repository_confirmed: true,
+                    language_ids: vec!["bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb".into()],
+                    document_root_key: "jaine-g2".into(),
+                    document_root_value: "https://example.test/docs/".into(),
+                    smoke_symbol_id: Some("cccccccc-cccc-4ccc-8ccc-cccccccccccc".into()),
+                    smoke_link_verified: true,
+                    all_languages_verified: true,
+                    fixture_removed: true,
+                    write_scope_locked: true,
+                    write_scope_repository_id: Some(repository_id),
                 });
             }
             run
@@ -1197,6 +1591,94 @@ mod disk {
             let mut mismatched = run(WorkflowPhase::Pilot, WorkflowStatus::InProgress, true);
             mismatched.target_repository_id = Some("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb".into());
             assert!(!run_allows_model_writes(Some(&mismatched), repository));
+        }
+
+        #[test]
+        fn g2_tool_policy_only_allows_the_configured_root_lock_and_smoke_link() {
+            let repository = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+            let mut run = run(WorkflowPhase::G2, WorkflowStatus::InProgress, true);
+            run.target_repository_id = Some(repository.into());
+            run.g2_setup = Some(G2Setup {
+                repository_confirmed: true,
+                empty_repository_confirmed: true,
+                language_ids: vec!["bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb".into()],
+                document_root_key: "jaine-g2".into(),
+                document_root_value: "https://example.test/docs/".into(),
+                smoke_symbol_id: Some("cccccccc-cccc-4ccc-8ccc-cccccccccccc".into()),
+                smoke_link_verified: false,
+                all_languages_verified: false,
+                fixture_removed: false,
+                write_scope_locked: true,
+                write_scope_repository_id: Some(repository.into()),
+            });
+
+            let root = serde_json::from_value::<serde_json::Value>(serde_json::json!({
+                "repositoryId": repository,
+                "key": "jaine-g2",
+                "value": "https://example.test/docs/"
+            }))
+            .unwrap();
+            assert!(g2_tool_allowed(
+                Some(&run),
+                repository,
+                "create_document_root",
+                root.as_object().unwrap()
+            ));
+
+            let lock = serde_json::json!({"repositoryId": repository});
+            assert!(g2_tool_allowed(
+                Some(&run),
+                repository,
+                "lock_write_repository",
+                lock.as_object().unwrap()
+            ));
+
+            let path = format!("jaine-g2-smoke-{}.md", run.id);
+            let title = format!("JAIne G2 Smoke {}", run.id);
+            let link = serde_json::json!({
+                "repositoryId": repository,
+                "symbolId": "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+                "documentRootKey": "jaine-g2",
+                "relativePath": path,
+                "titles": {"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb": title},
+            });
+            assert!(g2_tool_allowed(
+                Some(&run),
+                repository,
+                "link_document",
+                link.as_object().unwrap()
+            ));
+            assert!(!g2_tool_allowed(
+                Some(&run),
+                repository,
+                "create_process_model",
+                link.as_object().unwrap()
+            ));
+
+            let mut wrong_symbol = link.clone();
+            wrong_symbol["symbolId"] = serde_json::json!("dddddddd-dddd-4ddd-8ddd-dddddddddddd");
+            assert!(!g2_tool_allowed(
+                Some(&run),
+                repository,
+                "link_document",
+                wrong_symbol.as_object().unwrap()
+            ));
+            let mut wrong_path = link.clone();
+            wrong_path["relativePath"] = serde_json::json!("customer-contract.md");
+            assert!(!g2_tool_allowed(
+                Some(&run),
+                repository,
+                "link_document",
+                wrong_path.as_object().unwrap()
+            ));
+
+            run.g2_setup.as_mut().unwrap().write_scope_locked = false;
+            assert!(!g2_tool_allowed(
+                Some(&run),
+                repository,
+                "link_document",
+                link.as_object().unwrap()
+            ));
         }
 
         fn temp() -> (PathBuf, PathBuf, Uuid, RunRecord) {
@@ -1254,6 +1736,7 @@ mod disk {
                     artifact_revision: state_revision,
                 }],
                 decisions: vec![g0_decision],
+                g2_setup: None,
             };
             let updated = update(&data, project_id, run_id, g0.clone()).unwrap();
             assert_eq!(updated.phase, WorkflowPhase::G1);
@@ -1271,6 +1754,7 @@ mod disk {
                 target_repository_id: updated.target_repository_id.clone(),
                 gate_evidence: updated.gate_evidence.clone(),
                 decisions: updated.decisions.clone(),
+                g2_setup: None,
             };
             assert!(matches!(
                 update(&data, project_id, run_id, incomplete.clone()),

@@ -175,6 +175,22 @@ pub(crate) fn artifact_revision_exists(
     }
 }
 
+pub(crate) fn artifact_revision_text(
+    data: &std::path::Path,
+    project_id: Uuid,
+    name: &str,
+    revision: &str,
+) -> Result<Option<String>, String> {
+    if !valid_artifact_name(name) || canonical_uuid(revision).is_none() {
+        return Ok(None);
+    }
+    match disk::artifact_revision(data, project_id, name, revision) {
+        Ok(Some(artifact)) => Ok(Some(artifact.text)),
+        Ok(None) | Err(ArtifactError::ProjectNotFound) => Ok(None),
+        Err(_) => Err("Artifact storage unavailable".into()),
+    }
+}
+
 fn source_result(result: Result<Option<Source>, ArtifactError>) -> Response {
     match result {
         Ok(Some(source)) => response(StatusCode::OK, json!(source)),

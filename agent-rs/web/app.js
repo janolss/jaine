@@ -88,6 +88,26 @@
   const imsSaveG1 = document.getElementById("ims-save-g1");
   const imsApproveG1 = document.getElementById("ims-approve-g1");
   const imsRejectG1 = document.getElementById("ims-reject-g1");
+  const imsG2Stage = document.getElementById("ims-g2-stage");
+  const imsBindChat = document.getElementById("ims-bind-chat");
+  const imsBindChatStatus = document.getElementById("ims-bind-chat-status");
+  const imsG2TargetRepository = document.getElementById("ims-g2-target-repository");
+  const imsG2RepositoryConfirmed = document.getElementById("ims-g2-repository-confirmed");
+  const imsG2EmptyConfirmed = document.getElementById("ims-g2-empty-confirmed");
+  const imsG2Languages = document.getElementById("ims-g2-languages");
+  const imsG2RootKey = document.getElementById("ims-g2-root-key");
+  const imsG2RootValue = document.getElementById("ims-g2-root-value");
+  const imsG2SmokeSymbol = document.getElementById("ims-g2-smoke-symbol");
+  const imsG2ScopeLocked = document.getElementById("ims-g2-scope-locked");
+  const imsG2Prompt = document.getElementById("ims-g2-prompt");
+  const imsStartG2 = document.getElementById("ims-start-g2");
+  const imsG2ActiveControls = document.getElementById("ims-g2-active-controls");
+  const imsG2SmokePath = document.getElementById("ims-g2-smoke-path");
+  const imsG2SmokeLinked = document.getElementById("ims-g2-smoke-linked");
+  const imsG2AllLanguages = document.getElementById("ims-g2-all-languages");
+  const imsG2FixtureRemoved = document.getElementById("ims-g2-fixture-removed");
+  const imsSaveG2 = document.getElementById("ims-save-g2");
+  const imsApproveG2 = document.getElementById("ims-approve-g2");
   const loadArtifacts = document.getElementById("load-artifacts");
   const artifacts = document.getElementById("artifacts");
   const moreArtifacts = document.getElementById("more-artifacts");
@@ -251,6 +271,32 @@
       Boolean(workflowEvidence(imsActiveRun, "g1", "G1-DESIGN.md"));
     imsApproveG1.disabled = Boolean(pending) || !g1Saved;
     imsRejectG1.disabled = Boolean(pending) || !g1Saved;
+    const g2Target = imsG2TargetRepository.value.trim().toLowerCase();
+    const g2Editable = imsActiveRun &&
+      (imsActiveRun.phase === "handoff" || imsActiveRun.phase === "g2") &&
+      !imsCheckpointPending;
+    const g2Setup = g2Editable ? g2SetupFromForm(g2Target) : null;
+    const g2SetupValid = Boolean(g2Editable) && uuid.test(g2Target) &&
+      g2Target === g2Target.toLowerCase() && validG2Setup(g2Setup);
+    imsG2TargetRepository.disabled = Boolean(pending) || !imsActiveRun ||
+      imsActiveRun.phase !== "handoff" || Boolean(imsActiveRun.targetRepositoryId);
+    for (const input of [
+      imsG2RepositoryConfirmed, imsG2EmptyConfirmed, imsG2Languages, imsG2RootKey,
+      imsG2RootValue, imsG2SmokeSymbol, imsG2ScopeLocked,
+    ]) input.disabled = Boolean(pending) || !g2Editable;
+    imsBindChat.disabled = Boolean(pending) || !sessionReady || legacyTextOnly() ||
+      !uuid.test(g2Target) || repository.value.trim().toLowerCase() !== g2Target ||
+      projectBinding === imsActiveProject ||
+      (projectBinding !== null && projectBinding !== undefined && projectBinding !== imsActiveProject);
+    imsG2Prompt.disabled = Boolean(pending) || !imsActiveRun ||
+      !sessionReady || !["handoff", "g2"].includes(imsActiveRun.phase) ||
+      !uuid.test(g2Target) || repository.value.trim().toLowerCase() !== g2Target;
+    imsStartG2.disabled = Boolean(pending) || !imsActiveRun || imsActiveRun.phase !== "handoff" ||
+      !g2SetupValid || !g2Setup.repositoryConfirmed || !g2Setup.emptyRepositoryConfirmed;
+    const g2Active = Boolean(imsActiveRun && imsActiveRun.phase === "g2" && !imsCheckpointPending);
+    imsSaveG2.disabled = Boolean(pending) || !g2Active || !g2SetupValid;
+    imsApproveG2.disabled = Boolean(pending) || !g2Active || !g2SetupValid ||
+      !g2SetupComplete(g2Setup, g2Target);
     loadArtifacts.disabled = Boolean(pending) || legacyTextOnly() || !sessionReady || typeof projectBinding !== "string";
     artifacts.disabled = Boolean(pending) || legacyTextOnly() || availableArtifacts.size === 0;
     moreArtifacts.disabled = Boolean(pending) || legacyTextOnly() || artifactCursor === null || availableArtifacts.size >= 5000;
@@ -382,6 +428,7 @@
     imsWorkspace.hidden = true;
     imsG0Stage.hidden = true;
     imsG1Stage.hidden = true;
+    imsG2Stage.hidden = true;
     imsSourceChoices.replaceChildren();
     imsPlanSource.replaceChildren();
     imsSourceStatus.textContent = "";
@@ -1348,6 +1395,7 @@
         !Array.isArray(run.gateEvidence) || run.gateEvidence.length > 64 ||
         !Array.isArray(run.decisions) || run.decisions.length > 64 ||
         !Array.isArray(run.generatedModels) || run.generatedModels.length > 128) return false;
+    if (run.g2Setup !== undefined && run.g2Setup !== null && !validG2Setup(run.g2Setup)) return false;
     const sourceIds = new Set([run.plan.sourceId]);
     for (const source of run.sourceBaseline) {
       if (!source || typeof source.sourceId !== "string" || !uuid.test(source.sourceId) ||
@@ -1367,6 +1415,60 @@
         Number.isSafeInteger(decision.decidedAtMs) && decision.decidedAtMs > 0) &&
       run.generatedModels.every(model => model && typeof model.repositoryId === "string" &&
         uuid.test(model.repositoryId) && typeof model.modelId === "string" && uuid.test(model.modelId));
+  }
+
+  function validG2Setup(setup) {
+    const fields = [
+      "repositoryConfirmed", "emptyRepositoryConfirmed", "languageIds", "documentRootKey",
+      "documentRootValue", "smokeSymbolId", "smokeLinkVerified", "allLanguagesVerified",
+      "fixtureRemoved", "writeScopeLocked", "writeScopeRepositoryId",
+    ];
+    return Boolean(setup) && Object.keys(setup).length === fields.length &&
+      fields.every(field => Object.hasOwn(setup, field)) &&
+      typeof setup.repositoryConfirmed === "boolean" &&
+      typeof setup.emptyRepositoryConfirmed === "boolean" &&
+      Array.isArray(setup.languageIds) && setup.languageIds.length > 0 &&
+      setup.languageIds.length <= 16 && setup.languageIds.every(id =>
+        typeof id === "string" && uuid.test(id) && id === id.toLowerCase()) &&
+      new Set(setup.languageIds).size === setup.languageIds.length &&
+      typeof setup.documentRootKey === "string" && setup.documentRootKey.length > 0 &&
+      setup.documentRootKey.length <= 64 && /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(setup.documentRootKey) &&
+      typeof setup.documentRootValue === "string" && setup.documentRootValue.length <= 2048 &&
+      (setup.documentRootValue.startsWith("https://") || setup.documentRootValue.startsWith("file:///")) &&
+      (setup.smokeSymbolId === null ||
+        (typeof setup.smokeSymbolId === "string" && uuid.test(setup.smokeSymbolId) &&
+          setup.smokeSymbolId === setup.smokeSymbolId.toLowerCase())) &&
+      typeof setup.smokeLinkVerified === "boolean" &&
+      typeof setup.allLanguagesVerified === "boolean" &&
+      typeof setup.fixtureRemoved === "boolean" &&
+      typeof setup.writeScopeLocked === "boolean" &&
+      (setup.writeScopeRepositoryId === null ||
+        (typeof setup.writeScopeRepositoryId === "string" && uuid.test(setup.writeScopeRepositoryId) &&
+          setup.writeScopeRepositoryId === setup.writeScopeRepositoryId.toLowerCase()));
+  }
+
+  function g2SetupFromForm(repositoryId) {
+    const languageIds = imsG2Languages.value.split(/[,\s]+/).map(id => id.trim().toLowerCase()).filter(Boolean);
+    return {
+      repositoryConfirmed: imsG2RepositoryConfirmed.checked,
+      emptyRepositoryConfirmed: imsG2EmptyConfirmed.checked,
+      languageIds,
+      documentRootKey: imsG2RootKey.value.trim(),
+      documentRootValue: imsG2RootValue.value.trim(),
+      smokeSymbolId: imsG2SmokeSymbol.value.trim().toLowerCase() || null,
+      smokeLinkVerified: imsG2SmokeLinked.checked,
+      allLanguagesVerified: imsG2AllLanguages.checked,
+      fixtureRemoved: imsG2FixtureRemoved.checked,
+      writeScopeLocked: imsG2ScopeLocked.checked,
+      writeScopeRepositoryId: repositoryId || null,
+    };
+  }
+
+  function g2SetupComplete(setup, repositoryId) {
+    return validG2Setup(setup) && setup.repositoryConfirmed && setup.emptyRepositoryConfirmed &&
+      Boolean(setup.smokeSymbolId) && setup.smokeLinkVerified && setup.allLanguagesVerified &&
+      setup.fixtureRemoved && setup.writeScopeLocked &&
+      setup.writeScopeRepositoryId === repositoryId;
   }
 
   function sameImsUploadContext(attempt) {
@@ -1524,6 +1626,7 @@
         ? run.targetRepositoryId : fields.targetRepositoryId,
       gateEvidence: fields.gateEvidence || run.gateEvidence,
       decisions: fields.decisions || run.decisions,
+      g2Setup: fields.g2Setup === undefined ? (run.g2Setup || null) : fields.g2Setup,
     };
     const request = () => api(
       `/v1/projects/${encodeURIComponent(projectId)}/ims/runs/${encodeURIComponent(run.id)}`,
@@ -1536,7 +1639,11 @@
       if (!response.ok) throw new Error("checkpoint update failed");
       const updated = await readJson(response, 64 * 1024);
       if (!validImsRunRecord(updated, projectId) || updated.revision <= run.revision ||
-          updated.phase !== body.phase || updated.status !== body.status) throw new Error("invalid checkpoint response");
+          updated.phase !== body.phase || updated.status !== body.status ||
+          updated.targetRepositoryId !== body.targetRepositoryId ||
+          JSON.stringify(updated.g2Setup || null) !== JSON.stringify(body.g2Setup)) {
+        throw new Error("invalid checkpoint response");
+      }
       return updated;
     } catch (error) {
       if (!isCurrent()) throw error;
@@ -1547,8 +1654,10 @@
         existing.artifactRevision === item.artifactRevision));
       const decisionsApplied = body.decisions.every(item => current.decisions.some(existing =>
         existing.id === item.id && existing.outcome === item.outcome));
+      const g2Applied = JSON.stringify(current.g2Setup || null) === JSON.stringify(body.g2Setup);
       if (current.phase !== body.phase || current.status !== body.status ||
-          current.targetRepositoryId !== body.targetRepositoryId || !evidenceApplied || !decisionsApplied) {
+          current.targetRepositoryId !== body.targetRepositoryId || !evidenceApplied ||
+          !decisionsApplied || !g2Applied) {
         throw new Error(error.message === "checkpoint conflict"
           ? "checkpoint conflict" : "checkpoint outcome unknown");
       }
@@ -1565,8 +1674,40 @@
     imsG0Methodology.checked = false;
     imsG0Repositories.checked = false;
     imsG1Design.value = "";
+    imsG2TargetRepository.value = run.targetRepositoryId || "";
+    const setup = run.g2Setup || {
+      repositoryConfirmed: false,
+      emptyRepositoryConfirmed: false,
+      languageIds: [],
+      documentRootKey: "jaine-g2",
+      documentRootValue: "",
+      smokeSymbolId: null,
+      smokeLinkVerified: false,
+      allLanguagesVerified: false,
+      fixtureRemoved: false,
+      writeScopeLocked: false,
+      writeScopeRepositoryId: run.targetRepositoryId || null,
+    };
+    imsG2RepositoryConfirmed.checked = setup.repositoryConfirmed;
+    imsG2EmptyConfirmed.checked = setup.emptyRepositoryConfirmed;
+    imsG2Languages.value = setup.languageIds.join(", ");
+    imsG2RootKey.value = setup.documentRootKey;
+    imsG2RootValue.value = setup.documentRootValue;
+    imsG2SmokeSymbol.value = setup.smokeSymbolId || "";
+    imsG2ScopeLocked.checked = setup.writeScopeLocked;
+    imsG2SmokeLinked.checked = setup.smokeLinkVerified;
+    imsG2AllLanguages.checked = setup.allLanguagesVerified;
+    imsG2FixtureRemoved.checked = setup.fixtureRemoved;
+    imsG2SmokePath.textContent = `jaine-g2-smoke-${run.id}.md`;
     imsG0Stage.hidden = run.phase !== "g0";
     imsG1Stage.hidden = run.phase !== "g1";
+    imsG2Stage.hidden = run.phase !== "handoff" && run.phase !== "g2";
+    imsG2ActiveControls.hidden = run.phase !== "g2";
+    imsBindChatStatus.textContent = projectBinding === run.projectId
+      ? "Den aktuella chatten är kopplad till det här IMS-projektet."
+      : projectBinding
+        ? "Den aktuella chatten är kopplad till ett annat projekt; välj en separat, obunden chatt."
+        : "Koppla en befintlig chatt till projektet för att aktivera den begränsade G2-verktygspolicyn.";
     if (run.phase === "g0") {
       imsWorkflowStatus.textContent = "G0 pågår. Spara STATE.md-utkastet eller bekräfta alla krav för att fortsätta till G1.";
       const evidence = workflowEvidence(run, "g0", "STATE.md");
@@ -1616,7 +1757,9 @@ For each shared document base, record a key, absolute proposed value, title and 
       }
     } else {
       imsWorkflowStatus.textContent = run.phase === "handoff"
-        ? "G1 är godkänd. Handoff och G2 fortsätter i nästa workflow-steg; modellskrivning är fortfarande spärrad."
+        ? "G1 är godkänd. Kontrollera repository, språk, dokumentrot och skrivscope i läsande chattsteg; starta G2 först när målet är bekräftat."
+        : run.phase === "g2"
+          ? "G2 pågår. Endast låsning, den angivna dokumentroten och den unika smoke-länken är tillåtna genom projektkopplad chatt."
         : "Den här körningen fortsätter i ett senare IMS-steg.";
     }
     controls();
@@ -1784,6 +1927,181 @@ ${imsG0Notes.value.trim()}
             : error.message === "checkpoint conflict"
               ? "Körningen ändrades i en annan vy. Öppna projektet igen innan du fortsätter."
               : "G1 kunde inte bekräftas säkert. Kontrollera artefakt och körning innan ett nytt försök.";
+      }
+    } finally {
+      if (pending === controller) pending = null;
+      imsCheckpointPending = false;
+      if (generationAtStart === generation) controls();
+    }
+  }
+
+  async function bindImsChat() {
+    const run = imsActiveRun;
+    const target = imsG2TargetRepository.value.trim().toLowerCase();
+    if (pending || !run || !sessionReady || !session || legacyTextOnly() ||
+        !uuid.test(target) || repository.value.trim().toLowerCase() !== target ||
+        (projectBinding !== null && projectBinding !== undefined && projectBinding !== run.projectId)) return;
+    if (projectBinding === run.projectId) {
+      imsBindChatStatus.textContent = "Den aktuella chatten är redan kopplad till det här projektet.";
+      return;
+    }
+    if (!window.confirm(`Koppla den aktuella chatten till IMS-projekt ${run.projectId}? Chatten måste använda målrepository ${target}; ändringar kräver separat användargodkännande.`)) return;
+    const generationAtStart = generation;
+    const id = session;
+    const controller = new AbortController();
+    pending = controller;
+    controls();
+    imsBindChatStatus.textContent = "Kopplar och verifierar chattsessionen …";
+    try {
+      if (projectBinding === undefined) {
+        const existing = await readCurrentProject(id, controller.signal);
+        if (generationAtStart !== generation || imsActiveRun !== run) return;
+        showProjectBinding(existing);
+        if (existing && existing !== run.projectId) {
+          imsBindChatStatus.textContent = "Chatten är redan kopplad till ett annat projekt; inget ändrades.";
+          return;
+        }
+        if (existing === run.projectId) {
+          imsBindChatStatus.textContent = "Chatten är redan kopplad till det här IMS-projektet.";
+          return;
+        }
+      }
+      let accepted = null;
+      try {
+        const response = await api("/v1/session/project", {
+          method: "POST",
+          body: JSON.stringify({ sessionId: id, projectId: run.projectId }),
+          signal: controller.signal,
+        });
+        if (response.ok) accepted = true;
+        else if (response.status < 500) accepted = false;
+      } catch {
+        // The server may have applied the binding before the response was lost.
+      }
+      if (generationAtStart !== generation || imsActiveRun !== run) return;
+      const binding = await readCurrentProject(id, controller.signal);
+      if (generationAtStart !== generation || imsActiveRun !== run) return;
+      showProjectBinding(binding);
+      imsBindChatStatus.textContent = binding === run.projectId
+        ? "Chatten är verifierat kopplad till IMS-projektet. G2-verktygspolicyn gäller nu."
+        : accepted === false
+          ? "Kopplingen avvisades. Chatten är oförändrad."
+          : "Kopplingens utfall är osäkert; kontrollera aktuell sessionskoppling innan du försöker igen.";
+    } catch {
+      controller.abort();
+      if (generationAtStart === generation) {
+        imsBindChatStatus.textContent = "Kopplingens utfall är okänt. Läs in sessionskopplingen innan ett nytt försök.";
+      }
+    } finally {
+      if (pending === controller) pending = null;
+      if (generationAtStart === generation) controls();
+    }
+  }
+
+  function prepareG2Prompt() {
+    const run = imsActiveRun;
+    const target = imsG2TargetRepository.value.trim().toLowerCase();
+    if (pending || !run || !uuid.test(target) || !["handoff", "g2"].includes(run.phase)) return;
+    const prompt = run.phase === "handoff"
+      ? `Read-only IMS G2 preflight for repository ${target}. Use only list_languages, find_models, list_document_roots, and get_write_scope. Report the exact language UUIDs, whether find_models returned zero models, existing document-root keys/values, and the current write scope. Do not create, link, update, or delete anything.`
+      : `Continue only IMS G2 for repository ${target}. Use read-only list_languages/find_models/list_document_roots/get_write_scope as needed. Do not create any model or symbol. The user owns the temporary smoke symbol in Modeling Tool. ${
+        imsG2ScopeLocked.checked
+          ? `The approved write scope is locked to ${target}. If the exact root ${imsG2RootKey.value.trim()} at ${imsG2RootValue.value.trim()} is absent, create only that root. Link only symbol ${imsG2SmokeSymbol.value.trim().toLowerCase()} to the unique file jaine-g2-smoke-${run.id}.md with title "JAIne G2 Smoke ${run.id}" in every listed language, using that root. Then run verify_document_links without languageId to verify all languages.`
+          : `First lock write scope to ${target} and read get_write_scope to confirm it. Stop after reporting; the user must record the lock before any root or link write is allowed.`
+      } After the checks, stop. Do not unlink or delete; the user will remove the smoke link, document, and symbol manually in Modeling Tool. Do not perform any other writes.`;
+    message.value = prompt;
+    message.dispatchEvent?.(new Event("input", { bubbles: true }));
+    message.focus?.();
+    imsBindChatStatus.textContent = projectBinding === run.projectId
+      ? "G2-instruktionen är ifylld i chatten. Läs den och skicka manuellt."
+      : "G2-instruktionen är ifylld, men koppla först chatten till IMS-projektet för att tillämpa G2-verktygspolicyn.";
+  }
+
+  function g2ArtifactText(run, targetRepositoryId, setup) {
+    return JSON.stringify({
+      version: 1,
+      projectId: run.projectId,
+      runId: run.id,
+      targetRepositoryId,
+      setup,
+    }, null, 2);
+  }
+
+  async function saveG2(action) {
+    const run = imsActiveRun;
+    const targetRepositoryId = imsG2TargetRepository.value.trim().toLowerCase();
+    const setup = g2SetupFromForm(targetRepositoryId);
+    const start = action === "start";
+    const approve = action === "approve";
+    if (pending || !run || !uuid.test(targetRepositoryId) || !validG2Setup(setup) ||
+        (start && run.phase !== "handoff") || (!start && run.phase !== "g2")) {
+      imsWorkflowStatus.textContent = "G2 kräver ett giltigt målrepository, språk-UUID:n och en dokumentrot.";
+      return;
+    }
+    if (start && (!setup.repositoryConfirmed || !setup.emptyRepositoryConfirmed)) {
+      imsWorkflowStatus.textContent = "Verifiera målrepository och att find_models visade tomt repository innan G2 startas.";
+      return;
+    }
+    if (approve && !g2SetupComplete(setup, targetRepositoryId)) {
+      imsWorkflowStatus.textContent = "Pilot kräver verifierad smoke-länk, allPass för samtliga språk, borttagen fixture och låst skrivscope till målrepository.";
+      return;
+    }
+    if (!localImsWriteOrigin()) {
+      imsWorkflowStatus.textContent = "Öppna JAIne via http://127.0.0.1 för att spara arbetsflödesdata.";
+      return;
+    }
+    const actionText = start ? "bekräfta G2-förkontrollen" :
+      approve ? "bekräfta G2 och låsa upp pilot" : "spara G2-evidensutkastet";
+    if (!window.confirm(`Vill du ${actionText}? G2-fixturen måste tas bort manuellt i Modeling Tool innan Pilot låses upp.`)) return;
+    const projectId = run.projectId;
+    const generationAtStart = generation;
+    const selection = imsRunSelection;
+    const controller = new AbortController();
+    pending = controller;
+    imsCheckpointPending = true;
+    controls();
+    imsWorkflowStatus.textContent = start ? "Startar G2-checkpoint …" : "Sparar G2-evidens …";
+    try {
+      const current = () => activeImsContext(projectId, run, generationAtStart, selection);
+      let gateEvidence = run.gateEvidence;
+      let artifact;
+      if (!start) {
+        artifact = await saveImsArtifact(
+          projectId,
+          "G2-REPOSITORY.json",
+          g2ArtifactText(run, targetRepositoryId, setup),
+          controller.signal,
+          current,
+        );
+        if (!current()) return;
+        gateEvidence = appendEvidence(run, "g2", artifact);
+      }
+      const decision = approve
+        ? newImsDecision("g2", "consultant", "accepted") : null;
+      const updated = await saveImsCheckpoint(run, {
+        phase: start ? "g2" : approve ? "pilot" : "g2",
+        status: "in_progress",
+        targetRepositoryId,
+        gateEvidence,
+        decisions: decision ? [...run.decisions, decision] : run.decisions,
+        g2Setup: setup,
+      }, controller.signal, current);
+      if (!current()) return;
+      imsWorkflowStatus.textContent = start
+        ? "G2 startad. Skrivningar är fortsatt begränsade till verifierat scope och den angivna smoke-fixturen."
+        : approve
+          ? "G2-evidens sparad och konsultens beslut registrerat. Pilot är nu upplåst."
+          : "G2-evidensutkast sparat som en versionsbunden projektartefakt.";
+      renderImsWorkflow(updated);
+    } catch (error) {
+      if (activeImsContext(projectId, run, generationAtStart, selection)) {
+        imsWorkflowStatus.textContent = error.message === "workflow artifact conflict"
+          ? "G2-REPOSITORY.json ändrades samtidigt. Läs in projektet igen och stäm av revisionen."
+          : error.message === "workflow artifact quota"
+            ? "Projektets lagringskvot är full; G2-evidensen sparades inte."
+            : error.message === "checkpoint conflict"
+              ? "Körningen ändrades i en annan vy. Öppna projektet igen innan du fortsätter."
+              : "G2 kunde inte bekräftas säkert. Kontrollera artefakt, repository och scope innan ett nytt försök.";
       }
     } finally {
       if (pending === controller) pending = null;
@@ -2011,6 +2329,7 @@ ${imsG0Notes.value.trim()}
       imsActiveRun = null;
       imsG0Stage.hidden = true;
       imsG1Stage.hidden = true;
+      imsG2Stage.hidden = true;
       imsProjectSummary.textContent = `Projekt-ID: ${project.id} · Inga arbetskörningar ännu.`;
       imsProjectNext.textContent = "Nästa steg: importera planen och källunderlaget, välj baslinje och starta G0.";
       imsRunStatus.textContent = "Inga arbetskörningar sparade ännu.";
@@ -2174,6 +2493,19 @@ ${imsG0Notes.value.trim()}
   imsSaveG1.addEventListener("click", () => saveG1Design(null));
   imsApproveG1.addEventListener("click", () => saveG1Design("accepted"));
   imsRejectG1.addEventListener("click", () => saveG1Design("rejected"));
+  imsG2TargetRepository.addEventListener("input", controls);
+  for (const input of [
+    imsG2RepositoryConfirmed, imsG2EmptyConfirmed, imsG2ScopeLocked,
+    imsG2SmokeLinked, imsG2AllLanguages, imsG2FixtureRemoved,
+  ]) input.addEventListener("change", controls);
+  for (const input of [imsG2Languages, imsG2RootKey, imsG2RootValue, imsG2SmokeSymbol]) {
+    input.addEventListener("input", controls);
+  }
+  imsBindChat.addEventListener("click", bindImsChat);
+  imsG2Prompt.addEventListener("click", prepareG2Prompt);
+  imsStartG2.addEventListener("click", () => saveG2("start"));
+  imsSaveG2.addEventListener("click", () => saveG2("draft"));
+  imsApproveG2.addEventListener("click", () => saveG2("approve"));
   readModel.addEventListener("click", async () => {
     if (pending || !sessionReady || !session) return;
     const generationAtStart = generation;

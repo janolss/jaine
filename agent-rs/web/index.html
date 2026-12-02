@@ -76,6 +76,35 @@
             <button id="ims-approve-g1" type="button" disabled>Godkänn design och fortsätt</button>
             <button id="ims-reject-g1" type="button" disabled>Begär korrigering</button>
           </div>
+          <div id="ims-g2-stage" hidden>
+            <h4>G2 — Målrepository</h4>
+            <p>Välj eller skapa målrepo och nödvändiga dokument-/beskrivningstyper före G2. Kontrollera språk, dokumentrot och skrivscope i modelM8. Projektkopplad chatt tillåter endast låsning av målrepo, den angivna dokumentroten och en länk till den unika smoke-fixturen; varje skrivning kräver godkännande. Skapa och ta bort den tillfälliga symbolen manuellt i Modeling Tool. Efter rot/länkning måste dokumentrötter matchas manuellt i 2c8 UI. Kryssrutorna är konsultens explicita intyg, inte automatiskt insamlade verktygsresultat.</p>
+            <button id="ims-bind-chat" type="button" disabled>Koppla aktuell chatt till IMS-projektet</button>
+            <p id="ims-bind-chat-status" role="status"></p>
+            <label for="ims-g2-target-repository">Målrepository-UUID (skapa eller välj före G2)</label>
+            <input id="ims-g2-target-repository" type="text" autocomplete="off" spellcheck="false">
+            <label><input id="ims-g2-repository-confirmed" type="checkbox"> Målrepository-ID verifierat i modelM8</label>
+            <label><input id="ims-g2-empty-confirmed" type="checkbox"> find_models visade tomt repository före smoke-fixturen</label>
+            <label for="ims-g2-languages">Språk-UUID:n, separerade med kommatecken</label>
+            <input id="ims-g2-languages" type="text" autocomplete="off" spellcheck="false">
+            <label for="ims-g2-root-key">Dokumentrotens nyckel</label>
+            <input id="ims-g2-root-key" type="text" autocomplete="off" spellcheck="false">
+            <label for="ims-g2-root-value">Dokumentrotens absoluta URL eller file:/// sökväg</label>
+            <input id="ims-g2-root-value" type="text" autocomplete="off" spellcheck="false">
+            <label for="ims-g2-smoke-symbol">UUID för den manuellt skapade, tillfälliga smoke-symbolen</label>
+            <input id="ims-g2-smoke-symbol" type="text" autocomplete="off" spellcheck="false">
+            <label><input id="ims-g2-scope-locked" type="checkbox"> get_write_scope bekräftade låsning till målrepository</label>
+            <button id="ims-g2-prompt" type="button" disabled>Förbered G2-instruktion i chatten</button>
+            <button id="ims-start-g2" type="button" disabled>Bekräfta förkontroll och starta G2</button>
+            <div id="ims-g2-active-controls" hidden>
+              <p>Smoke-fil: <code id="ims-g2-smoke-path"></code> · Titeln anges automatiskt per språk. Använd bara den här unika länken. Efter verifiering tar du bort testlänken, dokumentet och symbolen i Modeling Tool; ingen automatisk radering tillåts.</p>
+              <label><input id="ims-g2-smoke-linked" type="checkbox"> link_document lyckades för smoke-symbolen</label>
+              <label><input id="ims-g2-all-languages" type="checkbox"> verify_document_links gav allPass för samtliga språk</label>
+              <label><input id="ims-g2-fixture-removed" type="checkbox"> Testlänk, dokument och smoke-symbol har tagits bort i Modeling Tool</label>
+              <button id="ims-save-g2" type="button" disabled>Spara G2-evidensutkast</button>
+              <button id="ims-approve-g2" type="button" disabled>Bekräfta G2 och lås upp pilot</button>
+            </div>
+          </div>
         </section>
       </section>
     </section>

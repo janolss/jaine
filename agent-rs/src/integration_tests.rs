@@ -748,6 +748,240 @@ async fn ims_run_identity_is_snapshot_bound_and_survives_restart() {
         StatusCode::CONFLICT
     );
 
+    let target_repository_id = Uuid::new_v4().to_string();
+    let language_id = Uuid::new_v4().to_string();
+    let smoke_symbol_id = Uuid::new_v4().to_string();
+    let g2_setup = json!({
+        "repositoryConfirmed": true,
+        "emptyRepositoryConfirmed": true,
+        "languageIds": [language_id],
+        "documentRootKey": "jaine-g2",
+        "documentRootValue": "https://example.test/docs/",
+        "smokeSymbolId": smoke_symbol_id,
+        "smokeLinkVerified": true,
+        "allLanguagesVerified": true,
+        "fixtureRemoved": true,
+        "writeScopeLocked": true,
+        "writeScopeRepositoryId": target_repository_id,
+    });
+    let start_g2 = json!({
+        "expectedRevision": 3,
+        "phase": "g2",
+        "status": "in_progress",
+        "targetRepositoryId": target_repository_id,
+        "gateEvidence": handoff["gateEvidence"],
+        "decisions": handoff["decisions"],
+        "g2Setup": {
+            "repositoryConfirmed": true,
+            "emptyRepositoryConfirmed": true,
+            "languageIds": [language_id],
+            "documentRootKey": "jaine-g2",
+            "documentRootValue": "https://example.test/docs/",
+            "smokeSymbolId": null,
+            "smokeLinkVerified": false,
+            "allLanguagesVerified": false,
+            "fixtureRemoved": false,
+            "writeScopeLocked": false,
+            "writeScopeRepositoryId": target_repository_id,
+        },
+    });
+    assert_eq!(
+        client
+            .patch(&checkpoint_url)
+            .bearer_auth("test-token")
+            .json(&start_g2)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    let fake_g2_text = serde_json::to_string(&json!({
+        "version": 1,
+        "projectId": project_id,
+        "runId": run_id.to_string(),
+        "targetRepositoryId": target_repository_id,
+        "setup": {
+            "repositoryConfirmed": true,
+            "emptyRepositoryConfirmed": true,
+            "languageIds": [language_id],
+            "documentRootKey": "jaine-g2",
+            "documentRootValue": "https://example.test/docs/",
+            "smokeSymbolId": smoke_symbol_id,
+            "smokeLinkVerified": true,
+            "allLanguagesVerified": true,
+            "fixtureRemoved": true,
+            "writeScopeLocked": false,
+            "writeScopeRepositoryId": target_repository_id,
+        },
+    }))
+    .unwrap();
+    let fake_g2_artifact: Value = client
+        .put(format!(
+            "{}/v1/projects/{project_id}/artifacts/G2-REPOSITORY.json",
+            agent.url
+        ))
+        .bearer_auth("test-token")
+        .json(&json!({"revision":"new","text":fake_g2_text}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let fake_g2_evidence = json!({
+        "gate": "g2",
+        "artifactName": "G2-REPOSITORY.json",
+        "artifactRevision": fake_g2_artifact["revision"],
+    });
+    let mismatched_g2 = json!({
+        "expectedRevision": 4,
+        "phase": "g2",
+        "status": "in_progress",
+        "targetRepositoryId": target_repository_id,
+        "gateEvidence": [
+            handoff["gateEvidence"][0],
+            handoff["gateEvidence"][1],
+            fake_g2_evidence,
+        ],
+        "decisions": handoff["decisions"],
+        "g2Setup": g2_setup,
+    });
+    assert_eq!(
+        client
+            .patch(&checkpoint_url)
+            .bearer_auth("test-token")
+            .json(&mismatched_g2)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CONFLICT,
+        "the stored G2 artifact must match the checkpoint"
+    );
+
+    let correct_g2_text = serde_json::to_string(&json!({
+        "version": 1,
+        "projectId": project_id,
+        "runId": run_id.to_string(),
+        "targetRepositoryId": target_repository_id,
+        "setup": g2_setup,
+    }))
+    .unwrap();
+    let g2_artifact: Value = client
+        .put(format!(
+            "{}/v1/projects/{project_id}/artifacts/G2-REPOSITORY.json",
+            agent.url
+        ))
+        .bearer_auth("test-token")
+        .json(&json!({"revision":fake_g2_artifact["revision"],"text":correct_g2_text}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let g2_evidence = json!({
+        "gate": "g2",
+        "artifactName": "G2-REPOSITORY.json",
+        "artifactRevision": g2_artifact["revision"],
+    });
+    let g2_checkpoint = json!({
+        "expectedRevision": 4,
+        "phase": "g2",
+        "status": "in_progress",
+        "targetRepositoryId": target_repository_id,
+        "gateEvidence": [
+            handoff["gateEvidence"][0],
+            handoff["gateEvidence"][1],
+            g2_evidence,
+        ],
+        "decisions": handoff["decisions"],
+        "g2Setup": g2_setup,
+    });
+    assert_eq!(
+        client
+            .patch(&checkpoint_url)
+            .bearer_auth("test-token")
+            .json(&g2_checkpoint)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    let missing_g2_decision = json!({
+        "expectedRevision": 5,
+        "phase": "pilot",
+        "status": "in_progress",
+        "targetRepositoryId": target_repository_id,
+        "gateEvidence": g2_checkpoint["gateEvidence"],
+        "decisions": handoff["decisions"],
+        "g2Setup": g2_setup,
+    });
+    assert_eq!(
+        client
+            .patch(&checkpoint_url)
+            .bearer_auth("test-token")
+            .json(&missing_g2_decision)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CONFLICT
+    );
+    let pilot = json!({
+        "expectedRevision": 5,
+        "phase": "pilot",
+        "status": "in_progress",
+        "targetRepositoryId": target_repository_id,
+        "gateEvidence": g2_checkpoint["gateEvidence"],
+        "decisions": [
+            handoff["decisions"][0],
+            handoff["decisions"][1],
+            {
+                "id": Uuid::new_v4().to_string(),
+                "gate": "g2",
+                "actor": "consultant",
+                "outcome": "accepted",
+                "decidedAtMs": 3,
+            }
+        ],
+        "g2Setup": g2_setup,
+    });
+    assert_eq!(
+        client
+            .patch(&checkpoint_url)
+            .bearer_auth("test-token")
+            .json(&pilot)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    let pilot_run: Value = client
+        .get(&checkpoint_url)
+        .bearer_auth("test-token")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(pilot_run["phase"], "pilot");
+    assert_eq!(pilot_run["g2Setup"], g2_setup);
+    assert!(
+        crate::ims_workflow::model_tool_allowed(
+            &data,
+            project_id,
+            &target_repository_id,
+            "create_process_model",
+            &serde_json::Map::new(),
+        )
+        .unwrap()
+    );
+
     let listed: Value = client
         .get(&url)
         .bearer_auth("test-token")
@@ -760,9 +994,9 @@ async fn ims_run_identity_is_snapshot_bound_and_survives_restart() {
     assert_eq!(listed["runs"][0]["id"], run_id.to_string());
     assert_eq!(
         listed["runs"][0]["baselineSha256"],
-        handoff_run["baselineSha256"]
+        pilot_run["baselineSha256"]
     );
-    assert_eq!(listed["runs"][0]["revision"], handoff_run["revision"]);
+    assert_eq!(listed["runs"][0]["revision"], pilot_run["revision"]);
     assert_eq!(
         client.get(&url).send().await.unwrap().status(),
         StatusCode::UNAUTHORIZED
@@ -796,7 +1030,7 @@ async fn ims_run_identity_is_snapshot_bound_and_survives_restart() {
         .json()
         .await
         .unwrap();
-    assert_eq!(restored, handoff_run);
+    assert_eq!(restored, pilot_run);
     drop(restarted);
     fs::remove_dir_all(root).unwrap();
 }

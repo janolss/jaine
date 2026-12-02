@@ -637,10 +637,12 @@ async fn confirm_tool_call(
     }
     let write_allowed = match crate::sessions::read_project(session_id) {
         Ok(Some((_, Some(project_id)))) => project_data.as_ref().ok_or(()).and_then(|data| {
-            crate::ims_workflow::model_writes_allowed(
+            crate::ims_workflow::model_tool_allowed(
                 data,
                 &project_id,
                 &request.context.repository_id,
+                name,
+                args,
             )
             .map_err(|_| ())
         }),
@@ -651,7 +653,7 @@ async fn confirm_tool_call(
         Ok(true) => {}
         Ok(false) => {
             return Err(json!({
-                "error": "The IMS run has not passed the required workflow gates. Nothing was changed; do not retry before G2 is complete and the design is approved.",
+                "error": "This modelM8 write is not permitted by the current IMS phase or G2 fixture policy. Nothing was changed; do not retry unless the workflow permits this exact operation.",
                 "tool": name,
             }).to_string());
         }

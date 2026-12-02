@@ -44,7 +44,13 @@ function setup(fetch, fragment = "") {
         "ims-load-sources", "ims-plan-source", "ims-source-choices", "ims-target-repository", "ims-create-run",
         "ims-abandon-run", "ims-workflow-status", "ims-g0-stage", "ims-g0-parameters", "ims-g0-extract",
         "ims-g0-methodology", "ims-g0-repositories", "ims-g0-notes", "ims-save-g0", "ims-submit-g0",
-        "ims-g1-stage", "ims-g1-design", "ims-save-g1", "ims-approve-g1", "ims-reject-g1"])
+        "ims-g1-stage", "ims-g1-design", "ims-save-g1", "ims-approve-g1", "ims-reject-g1",
+        "ims-g2-stage", "ims-bind-chat", "ims-bind-chat-status", "ims-g2-target-repository",
+        "ims-g2-repository-confirmed", "ims-g2-empty-confirmed", "ims-g2-languages",
+        "ims-g2-root-key", "ims-g2-root-value", "ims-g2-smoke-symbol", "ims-g2-scope-locked",
+        "ims-g2-prompt", "ims-start-g2", "ims-g2-active-controls", "ims-g2-smoke-path",
+        "ims-g2-smoke-linked", "ims-g2-all-languages", "ims-g2-fixture-removed",
+        "ims-save-g2", "ims-approve-g2"])
       .concat(["load-artifacts", "artifacts", "more-artifacts", "view-artifact", "artifact-status", "artifact-content"])
       .concat(["artifact-edit-name", "artifact-edit-selected", "artifact-edit-open", "artifact-edit-new",
         "artifact-draft", "artifact-save", "artifact-reconcile", "artifact-comparison", "artifact-accept-head",
@@ -1831,7 +1837,7 @@ test("G0 and G1 evidence is saved and only accepted G1 can enter handoff", async
         ...runRecord,
         revision: runRecord.revision + 1,
         phase: body.phase, status: body.status, targetRepositoryId: body.targetRepositoryId,
-        gateEvidence: body.gateEvidence, decisions: body.decisions,
+        gateEvidence: body.gateEvidence, decisions: body.decisions, g2Setup: body.g2Setup,
       };
       return jsonResponse(runRecord);
     }
@@ -1867,6 +1873,56 @@ test("G0 and G1 evidence is saved and only accepted G1 can enter handoff", async
   assert.equal(runRecord.decisions.at(-1).actor, "business_specialist");
   assert.equal(runRecord.decisions.at(-1).outcome, "accepted");
   assert.equal(calls.some(call => call.url.includes("/chat")), false);
+
+  const targetRepositoryId = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+  elements["ims-g2-target-repository"].value = targetRepositoryId;
+  elements["ims-g2-target-repository"].emit("input");
+  elements["ims-g2-repository-confirmed"].checked = true;
+  elements["ims-g2-repository-confirmed"].emit("change");
+  elements["ims-g2-empty-confirmed"].checked = true;
+  elements["ims-g2-empty-confirmed"].emit("change");
+  elements["ims-g2-languages"].value = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
+  elements["ims-g2-languages"].emit("input");
+  elements["ims-g2-root-key"].value = "jaine-g2";
+  elements["ims-g2-root-key"].emit("input");
+  elements["ims-g2-root-value"].value = "https://example.test/docs/";
+  elements["ims-g2-root-value"].emit("input");
+  elements["ims-g2-root-key"].value = ".invalid";
+  elements["ims-g2-root-key"].emit("input");
+  assert.equal(elements["ims-start-g2"].disabled, true);
+  elements["ims-g2-root-key"].value = "jaine-g2";
+  elements["ims-g2-root-key"].emit("input");
+  assert.equal(elements["ims-start-g2"].disabled, false);
+  await elements["ims-start-g2"].emit("click");
+  assert.equal(runRecord.phase, "g2");
+  assert.equal(runRecord.targetRepositoryId, targetRepositoryId);
+  assert.equal(elements["ims-g2-stage"].hidden, false);
+  assert.equal(elements["ims-g2-active-controls"].hidden, false);
+
+  await elements["ims-save-g2"].emit("click");
+  assert.equal(runRecord.phase, "g2");
+  assert.equal(runRecord.gateEvidence.some(item =>
+    item.gate === "g2" && item.artifactName === "G2-REPOSITORY.json"), true);
+  assert.equal(elements["ims-approve-g2"].disabled, true);
+
+  elements["ims-g2-smoke-symbol"].value = "ffffffff-ffff-4fff-8fff-ffffffffffff";
+  elements["ims-g2-smoke-symbol"].emit("input");
+  elements["ims-g2-scope-locked"].checked = true;
+  elements["ims-g2-scope-locked"].emit("change");
+  elements["ims-g2-smoke-linked"].checked = true;
+  elements["ims-g2-smoke-linked"].emit("change");
+  elements["ims-g2-all-languages"].checked = true;
+  elements["ims-g2-all-languages"].emit("change");
+  elements["ims-g2-fixture-removed"].checked = true;
+  elements["ims-g2-fixture-removed"].emit("change");
+  assert.equal(elements["ims-approve-g2"].disabled, false);
+  await elements["ims-approve-g2"].emit("click");
+  assert.equal(runRecord.phase, "pilot");
+  assert.equal(runRecord.decisions.at(-1).gate, "g2");
+  assert.equal(runRecord.decisions.at(-1).actor, "consultant");
+  assert.equal(runRecord.g2Setup.allLanguagesVerified, true);
+  const g2Artifact = [...artifactRevisions.values()].find(item => item.name === "G2-REPOSITORY.json");
+  assert.equal(JSON.parse(g2Artifact.text).setup.writeScopeRepositoryId, targetRepositoryId);
 });
 
 test("missing capability and invalid names never send a project", async () => {

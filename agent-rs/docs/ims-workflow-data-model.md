@@ -39,6 +39,7 @@ The record schema is versioned and uses camelCase JSON fields:
   "status": "in_progress",
   "gateEvidence": [],
   "decisions": [],
+  "g2Setup": null,
   "generatedModels": []
 }
 ```
@@ -48,11 +49,21 @@ The model defines phases `g0`, `g1`, `handoff`, `g2`, `pilot`, `expansion`,
 `waiting_for_user`, `needs_correction`, `blocked` and `complete`. Creation
 starts at G0 / in progress. The checkpoint `PATCH
 /v1/projects/{id}/ims/runs/{runId}` uses `expectedRevision` for compare-and-swap
-updates; it currently supports same-phase checkpoint updates, G0 → G1, and
-G1 → Handoff only. G0 → G1 requires a stored `STATE.md` revision and an
-accepted consultant decision. G1 → Handoff requires a stored `G1-DESIGN.md`
-revision and an accepted business-specialist decision. Later phases do not yet
-have transition support.
+updates. G0 → G1 requires a stored `STATE.md` revision and an accepted
+consultant decision. G1 → Handoff requires a stored `G1-DESIGN.md` revision
+and an accepted business-specialist decision. Handoff → G2 requires the
+accepted G1 decision, a target repository ID and structurally valid G2 setup.
+G2 → Pilot requires the latest `G2-REPOSITORY.json` artifact to exactly match
+the persisted setup, a complete G2 checklist and an accepted consultant
+decision.
+
+`g2Setup` stores repository/empty-repository confirmation, language UUIDs,
+document-root key/value, the disposable smoke-symbol UUID, all-language smoke
+and cleanup confirmations, and the repository whose write scope was locked.
+The G2 artifact is JSON with `version`, `projectId`, `runId`,
+`targetRepositoryId`, and a `setup` object equal to the checkpoint. The API
+validates identity and structural consistency; the checkbox values are
+consultant attestations, not tool results captured automatically from 2c8.
 
 ## Invariants
 
@@ -72,15 +83,23 @@ have transition support.
   the same project.
 - GET/list operations return persisted records and do not open sessions or
   change run state. Historical runs are read-only; a rerun creates a new run.
-- G0/G1 gate transitions validate the required evidence and latest decision by
+- G0/G1/G2 gate transitions validate the required evidence and latest decision by
   the required actor before advancing. These persisted references do not replace
   review of the artifact content by the human decision-maker.
-- A non-read-only modelM8 call from a project-bound session is currently denied
-  unless the latest run targets the session repository, is in progress at Pilot
-  or later, and records an accepted G1 decision by a business specialist. A
-  missing run or unreadable project/run state also denies the call. Since later
-  phase transitions through G2 and Pilot are not implemented yet,
-  project-bound model writes remain unavailable.
+- In G2, a project-bound modelM8 session can only call `lock_write_repository`
+  for the configured target, `create_document_root` with the exact configured
+  key/value after the user records a matching scope lock, and `link_document`
+  for the configured smoke symbol and run-specific smoke path with titles for
+  every configured language. Every call still requires explicit user approval.
+  Other G2 writes, including model/symbol creation and deletion, are denied.
+- General non-read-only modelM8 calls from a project-bound session require the
+  target repository to match, an in-progress run in Pilot or later, accepted G1
+  and G2 decisions, complete G2 setup and a G2 evidence reference. A missing
+  run or unreadable project/run state denies the call. The pinned G2 artifact
+  revision is re-read and must still match the checkpoint before such writes
+  are allowed. Repository creation, any missing document/description types,
+  and creation/removal of the temporary smoke fixture remain user-managed
+  prerequisites in modelM8/Modeling Tool.
 
 ## Current storage contract
 
