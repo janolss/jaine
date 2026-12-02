@@ -257,10 +257,36 @@ optional target UUID is recorded but is **not** verified against 2c8 at creation
 
 **`GET /v1/projects/{id}/ims/runs?limit=50&after=<uuid>`** returns summaries in
 UUID order (`limit` 1–100) and `nextCursor`. **`GET
-/v1/projects/{id}/ims/runs/{runId}`** returns the immutable record. These GETs
-do not create or reopen chat sessions. At this stage the API creates and reads
-the initial G0 record; later workflow milestones add persisted phase updates
-and their gate checks.
+/v1/projects/{id}/ims/runs/{runId}`** returns the current full run record.
+These GETs do not create or reopen chat sessions. Clients can page through
+summaries and sort them by `createdAtMs`; use the full-record endpoint before
+comparing a run or creating a fork.
+
+**`PATCH /v1/projects/{id}/ims/runs/{runId}`** updates a persisted checkpoint
+with `expectedRevision`, `phase`, `status`, `targetRepositoryId`,
+`gateEvidence`, `decisions` and `generatedModels`; optional `g2Setup` and
+`pilotEvidence` hold phase-specific evidence. `expectedRevision` is a
+compare-and-swap guard: a stale revision returns `409`. Existing evidence
+cannot be removed; decisions and generated-model references cannot be removed
+or reordered, and a set target repository cannot be changed. Each evidence
+reference names an existing artifact revision in the project.
+
+Phases can advance only in order:
+`g0 → g1 → handoff → g2 → pilot → expansion → l0 → q4_q5 → acceptance`.
+G0 → G1 requires `STATE.md` evidence and an accepted consultant decision;
+G1 → Handoff requires `G1-DESIGN.md` and an accepted business-specialist
+decision. Later transitions have their own evidence and actor checks. API
+validation enforces the structured checkpoint; it does not prove that a
+human-attested result was actually observed in 2c8.
+
+To fork, include all three fields `sourceRunId`, `startPhase` and
+`rerunReview` in the same `POST`. `rerunReview` is
+`{"sourceChanges", "expectedChanges", "observedCurrentState"}` and every value
+must be non-empty. A changed plan/source baseline may only start from G0.
+Starting later requires the exact same plan, source baseline and target
+repository, an eligible source run and accepted evidence-backed prior gates.
+The new run retains its source-run relationship and does not replay old tool
+calls. Run IDs remain idempotent; a retry must use the same request values.
 
 ## Sources
 

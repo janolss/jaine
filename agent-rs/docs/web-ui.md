@@ -15,6 +15,23 @@ can run per user: a second `jaine-agent web` refuses to start while the one in
 `http://127.0.0.1:<port>/simple/#<token>` and opens it. The page is laid out as
 a chat application:
 
+- **IMS projects (`/simple/`):** the landing view lists projects separately
+  from chats. Create/open a project without starting a chat; cards show the
+  latest run's phase, state, next action, baseline digest, target repository
+  and start time. The workspace guides plan/source import, a G0 consultant
+  decision and a G1 business-specialist decision. G0/G1 evidence is stored as
+  revisioned project artifacts. G0 records an agreed target-repository name
+  separately in `STATE.md`; the repository ID and access are verified in G2.
+  A stale checkpoint response reloads the current run without marking the gate
+  approved. Handoff and later stages are visible but not yet active in the web
+  workflow.
+- **Project chat and history:** open the workspace's chat for the current step;
+  the session is bound to the project and may include one selected source in a
+  question. Run history is read-only. A new run can be forked from a selected
+  prior run after reviewing plan/source changes, the expected 2c8 changes and
+  the observed current state. Changed baselines can restart only at G0; earlier
+  tool calls are never replayed. The UI does not claim that a manual checklist
+  or current-state entry is a captured modelM8 result.
 - **Sidebar:** *+ Ny chatt* (new chat), the list of saved chats for the selected
   repository, and the settings button (⚙).
 - **Empty state (no chat yet):** the providers are listed in the middle as a

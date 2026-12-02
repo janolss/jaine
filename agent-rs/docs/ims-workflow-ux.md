@@ -1,9 +1,9 @@
 # IMS workflow in `/simple`: UX journey and information architecture
 
-Status: UX-01 is the design deliverable. Backend foundations for project
-storage, workflow gates and run forks remain implemented, but the user-facing
-IMS journey is not yet implemented in `/simple`; the former separate workflow
-view has been removed. `/simple` remains chat-focused.
+Status: UX-01 is the design deliverable. `/simple` now has a project library,
+a guided baseline/G0/G1 workspace, project-bound step chat, run history and a
+baseline-aware fork dialog. Handoff and later stages remain visible as
+inactive steps; they are not yet user-guided in the web UI.
 
 ## Goal
 
@@ -46,7 +46,7 @@ modelM8's MCP tools rather than implement a second modeling engine.
 ### 1. Project library
 
 The landing view is a list of IMS projects, separate from saved chats. Each
-project card should make it possible to choose confidently between projects by
+project card makes it possible to choose confidently between projects by
 showing:
 
 - project name and target 2c8 repository;
@@ -126,24 +126,41 @@ See the current persisted identity and baseline contract in the
 
 ## Current implementation boundary
 
-The backend has persisted IMS projects, immutable sources, revisioned
-artifacts, workflow runs, gate validation and safe run-fork APIs. The previous
-workflow interface was a separate collection of forms and prompts, not the
-guided `/simple` journey described here; that interface and its route have now
-been removed. `/simple` remains chat-focused. A project library, one-current-
-step presentation, contextual instructions and next-action flow still need to
-be designed and implemented there before UX-09 can be considered a user-facing
-milestone.
+The `/simple` project library creates, lists and opens persistent projects
+without creating a chat session. Project cards show the latest run's phase,
+status, next action, baseline digest, target repository and start time. The
+workspace guides plan/source import, a locked run baseline, the consultant's
+G0 checklist and the business specialist's G1 design decision. Gate evidence
+is stored as revisioned artifacts and the API validates phase transitions.
+Step chat is bound to the active project and can include one selected source.
+Plan import blocks remaining `{{UPPERCASE_PLACEHOLDERS}}` from the linked
+modelM8 template. The G1 step chat is prefilled with the design deliverables
+and asks the model to separate source evidence, proposals and questions. G0
+captures an agreed target-repository name separately in `STATE.md`, or records
+that it is not decided; the repository ID and access are verified in G2. A
+stale checkpoint response reloads the current run and explicitly leaves the
+gate unapproved; reopening G0 restores its structured repository entry.
 
-The backend's fork support can compare immutable plan/source hashes, retain
-source-run references and restrict a changed-baseline fork to G0. Any future
-UI must preserve these controls, make the user-facing 2c8 comparison explicit,
-and distinguish manual attestations from captured modelM8 results. The agent
-still relies on user-managed repository/type preparation and Modeling Tool
-tasks documented above. Sources are plain UTF-8 text only; extraction from PDF,
-DOCX or other formats, user-facing deletion and automatic history pruning are
-not implemented. Source and artifact limits and retention details remain in
-[storage.md](storage.md).
+Run history is paged and can be reopened read-only. The fork dialog loads the
+selected run record, compares plan/source IDs by baseline, requires the
+source-change review fields and permits a later start phase only when the
+baseline is unchanged and required prior decisions are accepted. A changed
+baseline is restricted to G0. No previous tool calls are replayed. It does not
+perform a 2c8 readback; the current-state field is a user-provided observation.
+
+The web UI currently implements only the baseline, G0 and G1 user-guided
+stages. G1 design content is supplied/reviewed in the workspace; automatic
+generation of process cards, catalog, source map or document roots is not
+implemented. The user reviews and copies the project chat's draft into
+`G1-DESIGN.md`. Handoff and later stages show their purpose and write policy
+but do not expose active forms or model-writing actions. These limits must
+remain explicit until their milestones are implemented and verified.
+
+The agent still relies on user-managed repository/type preparation and
+Modeling Tool tasks documented above. Sources are plain UTF-8 text only;
+extraction from PDF, DOCX or other formats, user-facing deletion and automatic
+history pruning are not implemented. Source and artifact limits and retention
+details remain in [storage.md](storage.md).
 
 ## Open decisions for later milestones
 
