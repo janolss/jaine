@@ -95,6 +95,32 @@ Everything runs on the user's computer: MT with the plugin, the agent on
 `127.0.0.1`, and modelM8 either bundled with the agent (STDIO) or as a separate
 HTTP server. Only the 2c8 backend and, with Copilot, GitHub are remote.
 
+JAIne supports **macOS on Apple silicon** and **Windows on x64**; Linux only runs
+as a CI check. The same agent code runs on both systems. What differs is kept in
+one place, the agent's *platform layer* (`agent-rs/src/platform/`): private
+storage (Unix permissions on macOS, a protected access list and no reparse points
+on Windows), the process tree of modelM8 and the Copilot CLI (a process group on
+macOS, a job object on Windows), the trusted-directory check and the pinned
+Copilot CLI hash per platform, opening the browser and the shutdown signals. A CI
+check (`scripts/check_platform_boundary.py`) keeps operating-system code out of the
+rest of the agent. See the [agent development guide](../agent-rs/docs/development.md#platform-layer).
+
+User data lives outside the installation:
+
+| | macOS | Windows |
+|---|---|---|
+| Configuration | `~/Library/Application Support/JAIne/Config` | `%APPDATA%\JAIne` |
+| Data (including `agent.json`, which the plugin reads) | `~/Library/Application Support/JAIne/Data` | `%LOCALAPPDATA%\JAIne\Data` |
+
+There are three ways to run it: the directory-based package (*Starta
+JAIne.command* or *Starta JAIne.cmd*), the **tray app** (`tray/`, a Tauri app in
+the menu bar or notification area that starts `jaine-agent web --no-browser
+--stop-on-stdin-close` and holds the settings), and from source. The tray app
+carries the same package and updates itself from GitHub releases using JAIne's own
+update signing key; the packages are not code-signed. See the
+[distribution guide](../agent-rs/DISTRIBUTION.md) and
+[releases and automatic updates](../agent-rs/docs/development.md#releases-and-automatic-updates).
+
 The agent is authenticated with a shared bearer token. There is no per-user
 isolation; one agent per user is the intended setup.
 

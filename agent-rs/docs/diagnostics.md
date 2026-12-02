@@ -9,8 +9,11 @@ prints no configuration values or secrets.
 It checks, among other things: agent settings, that the token is not the
 default, URL formats (stricter than at start: HTTP(S) without credentials, query
 or fragment), the chosen launcher, and for the bundled modelM8 the manifest
-compatibility, the Node file and that the backend URL and key are set. On Unix
-it warns about a group/world-readable `.env` and a symbolic link. It validates
+compatibility, the Node file and that the backend URL and key are set. On macOS
+it warns about a group/world-readable `.env` and a symbolic link; on Windows that
+check is not made, so look at the access list of the file yourself (`icacls`).
+`doctor` works the same way on macOS and Windows otherwise: it uses the Windows
+paths (`%APPDATA%\JAIne\.env`) and the bundled `modelm8\runtime\node.exe`. It validates
 `JAINE_PERSIST_SESSIONS` and warns that it does not open or check the storage.
 With Copilot enabled it runs the start-up checks of settings, the CLI's trusted
 path and hash, and the state directory's permissions, and stops at the first
@@ -39,11 +42,26 @@ name and version match the MCP handshake. Servers without the resource (modelM8
 older than 2.0.3) fail.
 
 For STDIO a separate process is started with a synthetic loopback backend, a
-placeholder key and writes off; configured secrets are not passed on. The result
+placeholder key and writes off; configured secrets are not passed on. On Windows
+it runs with the same restricted environment as the agent's own modelM8 process
+(see [configuration](configuration.md#modelm8-transports)) and in its own job
+object, so it leaves no child processes behind. The result
 is the **server's own declaration**, not verified identity or behaviour. The
 launcher must still be trusted, since JAIne does not sandbox it. The rmcp
 transport limits each STDIO line, HTTP JSON response and SSE event to 64 KiB;
 the declaration itself to 16 KiB.
+
+## Windows notes
+
+- When `Starta JAIne.cmd` starts the agent, the console stays open after an error
+  and waits for a key, so the message can be read.
+- If a file in the data directory is reported as unsafe, check that it is owned by
+  you and that `icacls <path>` lists only you, `SYSTEM` and `Administrators`, and
+  that it is not a symbolic link or junction (`dir /AL`). The agent never repairs
+  or deletes such files. See
+  [private storage](storage.md#private-storage-on-each-system).
+- The Windows support has not been checked on a real computer yet (see the
+  [known limitations](../DISTRIBUTION.md#known-limitations)).
 
 ## Logging
 

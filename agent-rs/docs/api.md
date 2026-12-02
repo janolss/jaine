@@ -82,7 +82,7 @@ configured model, the models found or an error.
 }
 ```
 
-`idempotencyKey` is `false` on non-Unix platforms. The flags announce API
+`idempotencyKey` is `true` on macOS and Windows. The flags announce API
 support, not that storage or providers are reachable right now.
 
 ## Providers and sessions
