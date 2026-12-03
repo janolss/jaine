@@ -176,7 +176,7 @@ async fn terminate_ends_the_child_and_its_grandchild() {
         let line = next
             .unwrap()
             .unwrap_or_else(|| panic!("the helper ended before it reported: {seen:?}"));
-        if let Some(pid) = line.strip_prefix("LEAF_PID=") {
+        if let Some((_, pid)) = line.split_once("LEAF_PID=") {
             break pid.trim().parse().unwrap();
         }
         seen.push(line);

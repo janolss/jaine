@@ -1182,6 +1182,23 @@ impl crate::provider::LlmProvider for ToolLoopPlanner {
     }
 }
 
+/// Removes a runtime directory. Windows cannot delete files that a process still has open, and
+/// a process that was just ended needs a moment to let go of them, so a failure is retried for
+/// a short while.
+fn remove_runtime_directory(path: &std::path::Path) -> std::io::Result<()> {
+    let mut attempts = 0;
+    loop {
+        match std::fs::remove_dir_all(path) {
+            Err(error) if cfg!(windows) && path.exists() && attempts < 40 => {
+                attempts += 1;
+                tracing::debug!(%error, "Retrying the runtime directory removal");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            result => return result,
+        }
+    }
+}
+
 struct RuntimeDirectory {
     path: PathBuf,
     armed: bool,
@@ -1190,13 +1207,13 @@ struct RuntimeDirectory {
 impl RuntimeDirectory {
     fn cleanup(&mut self) -> Result<(), String> {
         self.armed = false;
-        std::fs::remove_dir_all(&self.path).map_err(|_| "Copilot runtime cleanup failed".into())
+        remove_runtime_directory(&self.path).map_err(|_| "Copilot runtime cleanup failed".into())
     }
 }
 
 impl Drop for RuntimeDirectory {
     fn drop(&mut self) {
-        if self.armed && std::fs::remove_dir_all(&self.path).is_err() {
+        if self.armed && remove_runtime_directory(&self.path).is_err() {
             tracing::warn!("Copilot runtime cleanup failed");
         }
     }
