@@ -4,6 +4,12 @@ const vm = require("node:vm");
 const fs = require("node:fs");
 const path = require("node:path");
 
+function g1Design(projectId, runId, pilotArea, plannedAreas, narrative = "Granskad design med processkort, källor och dokument.") {
+  return `<!-- IMS-G1-SCOPE\n${JSON.stringify({
+    version: 1, projectId, runId, pilotArea, pilotProcess: "Hantera ärende", plannedAreas
+  })}\n-->\n${narrative}`;
+}
+
 class Element {
   constructor() {
     this.handlers = {};
@@ -31,10 +37,24 @@ class Element {
   addEventListener(event, handler) { this.handlers[event] = handler; }
   setAttribute(name, value) { (this.attributes ??= {})[name] = value; }
   getAttribute(name) { return this.attributes?.[name] ?? null; }
-  emit(event) { return this.handlers[event]({ preventDefault() {}, target: this }); }
-  append(...items) { this.children.push(...items); }
-  replaceChildren(...items) { this.children = items; }
-  add(item) { this.children.push(item); }
+  emit(event) {
+    const eventObject = { preventDefault() {}, target: this };
+    let result;
+    for (let element = this; element; element = element.parentElement) {
+      const current = element.handlers[event]?.(eventObject);
+      if (element === this) result = current;
+    }
+    return result;
+  }
+  append(...items) {
+    for (const item of items) item.parentElement = this;
+    this.children.push(...items);
+  }
+  replaceChildren(...items) {
+    this.children = items;
+    for (const item of items) item.parentElement = this;
+  }
+  add(item) { this.append(item); }
   scrollIntoView() {}
   focus() {}
   showModal() { this.open = true; }
@@ -58,8 +78,9 @@ function harness(modelReplies, extraReplies = {}) {
     "step-instructions", "plan-import-form", "plan-file", "plan-support-files",
     "plan-import-status", "plan-import-submit", "g0-form", "g0-plan-reviewed", "g0-state",
     "g0-target-repository", "g0-target-repository-reviewed", "g0-submit",
-    "g1-form", "g1-design", "g1-specialist-reviewed", "g1-submit",
-    "handoff-form", "handoff-contract", "handoff-contract-reviewed",
+    "g1-form", "g1-design", "g1-pilot-area", "g1-pilot-process", "g1-planned-areas", "g1-process-register", "g1-specialist-reviewed", "g1-submit",
+    "q4-process-register", "q4-process-register-retry",
+    "handoff-form", "handoff-contract", "handoff-contract-rows", "handoff-contract-reviewed",
     "handoff-target-repository", "handoff-repository-status", "handoff-retry-repositories",
     "handoff-repository-confirmed", "handoff-empty-confirmed", "handoff-language-ids",
     "handoff-root-key", "handoff-root-value", "handoff-submit",
@@ -67,16 +88,43 @@ function harness(modelReplies, extraReplies = {}) {
     "g2-repository-confirmed", "g2-empty-confirmed", "g2-scope-locked", "g2-smoke-symbol",
     "g2-smoke-link-verified", "g2-languages-verified", "g2-fixture-removed", "g2-status",
     "g2-save", "g2-approve",
-    "pilot-workflow", "pilot-work-section", "pilot-target-summary", "pilot-area",
-    "pilot-detail-ids", "pilot-overview-id", "pilot-models-reviewed", "pilot-findings-resolved",
+    "pilot-workflow", "pilot-work-section", "pilot-target-summary", "pilot-saved-area",
+    "pilot-design-status", "pilot-design", "pilot-design-retry", "pilot-handoff-status", "pilot-handoff",
+    "pilot-handoff-retry", "pilot-area",
+    "pilot-detail-ids", "pilot-overview-id", "pilot-model-reviews", "pilot-checks", "pilot-models-reviewed", "pilot-findings-resolved",
     "pilot-breakdowns-linked", "pilot-translations-verified", "pilot-documents-verified",
     "pilot-handoffs-verified", "pilot-save", "pilot-submit-review", "pilot-review-section",
     "pilot-review-summary", "pilot-review-evidence", "pilot-client-reviewed",
     "pilot-source-fidelity-reviewed", "pilot-review-notes", "pilot-reject", "pilot-accept",
     "pilot-correction-section", "pilot-correction-notes", "pilot-corrections-confirmed",
     "pilot-resume", "pilot-status",
+    "expansion-workflow", "expansion-planned-areas", "expansion-save-plan", "expansion-design-retry",
+    "expansion-activate-area", "expansion-active-area",
+    "expansion-saved-summary", "expansion-area-select", "expansion-disposition",
+    "expansion-completed-fields", "expansion-detail-ids", "expansion-overview-id",
+    "expansion-checks", "expansion-model-reviews", "expansion-out-of-scope-fields", "expansion-out-of-scope-reason",
+    "expansion-save-area", "expansion-status", "expansion-review-summary",
+    "expansion-reviewed", "expansion-approve",
+    "l0-workflow", "l0-target-summary", "l0-model-id", "l0-checks", "l0-reviewed", "l0-navigation-warnings",
+    "l0-save", "l0-approve", "l0-status",
+    "consolidation-workflow", "consolidation-target-summary", "consolidation-process-models", "consolidation-checks",
+    "consolidation-reviewed", "consolidation-save", "consolidation-approve", "consolidation-status",
+    "q4q5-workflow", "q4-section", "q4-checks", "q4-reviewed", "q4-save",
+    "q4-approve", "q4-status", "q5-section", "q5-source-ids", "q5-source-links", "q5-source-map",
+    "q5-model-evidence-status", "q5-model-evidence-retry", "q5-model-evidence",
+    "q5-reviewed", "q5-save", "q5-approve", "q5-status", "q4q5-review-summary", "q4q5-continue",
+    "acceptance-workflow", "delivery-correction-section", "delivery-correction-notes",
+    "delivery-corrections-confirmed",
+    "delivery-work-section", "delivery-target-summary", "delivery-support", "delivery-support-retry",
+    "delivery-support-status", "delivery-summary",
+    "delivery-human-tasks", "delivery-submit", "delivery-status",
+    "delivery-review-section", "delivery-review-evidence", "delivery-business-reviewed",
+    "delivery-review-notes", "delivery-reject", "delivery-accept",
     "completed-step", "completed-summary", "completed-evidence", "later-step",
     "later-step-title", "later-step-content", "step-chat", "step-back", "run-baseline",
+    "workflow-tool-events", "workflow-tool-events-status", "workflow-tool-event-list",
+    "recovery-source", "recovery-load", "recovery-source-events", "recovery-inspection",
+    "recovery-notes", "recovery-confirm", "recovery-save", "recovery-status",
     "run-sources", "run-target", "run-count", "run-history", "add-sources-form",
     "additional-kind", "additional-files", "additional-status", "chat-view",
     "project-chat-banner", "chat-project-name", "chat-step-name", "chat-back",
@@ -87,6 +135,7 @@ function harness(modelReplies, extraReplies = {}) {
     "rerun-start-phase", "rerun-source-changes", "rerun-expected", "rerun-current-state",
     "rerun-status", "rerun-cancel", "rerun-submit"];
   const elements = Object.fromEntries(ids.map(id => [id, new Element()]));
+  const dynamicElements = {};
   const calls = [];
   const timers = new Map();
   let timerIds = 0;
@@ -113,7 +162,20 @@ function harness(modelReplies, extraReplies = {}) {
   };
   let uuid = 0;
   const context = {
-    document: { getElementById: id => elements[id], createElement: () => new Element() },
+    document: {
+      getElementById: id => elements[id] || dynamicElements[id],
+      createElement: () => {
+        const element = new Element();
+        Object.defineProperty(element, "id", {
+          get() { return this._id || ""; },
+          set(value) {
+            this._id = value;
+            dynamicElements[value] = this;
+          }
+        });
+        return element;
+      }
+    },
     location: { hash: "#agent-token", pathname: "/simple/" },
     history: { replaceState() {} },
     crypto: { randomUUID: () =>
@@ -134,6 +196,7 @@ function harness(modelReplies, extraReplies = {}) {
     fetch: async (url, options) => {
       calls.push({ url, options });
       let reply = await extraReplies.__fetch?.(url, options, calls);
+      if (reply === undefined && /\/tool-events$/.test(url)) reply = { events: [] };
       if (reply === undefined) {
         const queue = replies[url];
         if (!queue?.length) throw new Error(`Unexpected request: ${url}`);
@@ -145,6 +208,7 @@ function harness(modelReplies, extraReplies = {}) {
   };
   vm.runInNewContext(fs.readFileSync(path.join(__dirname, "simple.js"), "utf8"), context);
   return { elements, calls, context, timers, windowHandlers, intervals,
+    dynamicElements,
     ready: new Promise(resolve => setImmediate(resolve)) };
 }
 
@@ -152,6 +216,412 @@ test("write and delete access is off until the user selects it", () => {
   const html = fs.readFileSync(path.join(__dirname, "simple.html"), "utf8");
   const [writes] = html.match(/<input[^>]*id="writes"[^>]*>/);
   assert.doesNotMatch(writes, /\schecked\b/);
+});
+
+test("run-bound modelM8 results render as text in the guided stage", async () => {
+  const { elements, context, ready } = harness([]);
+  await ready;
+  vm.runInNewContext(`
+    workflowToolEventsRunId = "run";
+    workflowToolEvents = [{
+      phase: "pilot",
+      tool: "apply_model_proposal",
+      outcome: "succeeded",
+      recordedAtMs: 1,
+      storageOrigin: "legacy",
+      requestedModelId: "11111111-1111-4111-8111-111111111111",
+      result: "<b>model-id</b>",
+      resultOmitted: null
+    }];
+    renderWorkflowToolEventsPanel(5, { id: "run" });
+  `, context);
+  assert.equal(elements["workflow-tool-events"].hidden, false);
+  assert.match(elements["workflow-tool-events-status"].textContent, /1 resultat för Pilot/);
+  const [details] = elements["workflow-tool-event-list"].children;
+  assert.match(details.children[0].textContent, /begärt modell-ID: 11111111/);
+  assert.match(details.children[0].textContent, /äldre logg, ursprung ej verifierat/);
+  assert.equal(details.children[1].textContent, "<b>model-id</b>");
+});
+
+test("tool events cannot leak between projects with the same run ID", async () => {
+  let resolveFirst;
+  const delayed = new Promise(resolve => { resolveFirst = resolve; });
+  const { elements, context, ready } = harness([], {
+    __fetch: async url => {
+      if (url === "/v1/projects/first/ims/runs/run/tool-events") return delayed;
+      if (url === "/v1/projects/second/ims/runs/run/tool-events") return {
+        events: [{ phase: "pilot", tool: "second_tool", outcome: "succeeded", result: "second", recordedAtMs: 1 }]
+      };
+      return undefined;
+    }
+  });
+  await ready;
+  vm.runInNewContext(`
+    activeRun = { id: "run", projectId: "first", phase: "pilot", status: "in_progress" };
+    void loadWorkflowToolEvents(activeRun);
+    activeRun = { id: "run", projectId: "second", phase: "pilot", status: "in_progress" };
+    void loadWorkflowToolEvents(activeRun);
+  `, context);
+  await settled();
+  resolveFirst({ events: [{ phase: "pilot", tool: "first_tool", outcome: "succeeded", result: "first", recordedAtMs: 1 }] });
+  await settled();
+  assert.match(elements["workflow-tool-event-list"].children[0].children[0].textContent, /second_tool/);
+});
+
+test("returning to a run reloads tool events discarded while away", async () => {
+  let resolveFirst;
+  const delayed = new Promise(resolve => { resolveFirst = resolve; });
+  let calls = 0;
+  const { context, ready } = harness([], {
+    __fetch: async url => {
+      if (url === "/v1/projects/project/ims/runs/run/tool-events") {
+        calls += 1;
+        return calls === 1 ? delayed : { events: [{ tool: "fresh", phase: "pilot" }] };
+      }
+      return undefined;
+    }
+  });
+  await ready;
+  vm.runInNewContext(`
+    activeRun = { id: "run", projectId: "project", phase: "pilot", status: "in_progress" };
+    void loadWorkflowToolEvents(activeRun);
+    activeRun = null;
+  `, context);
+  resolveFirst({ events: [{ tool: "stale", phase: "pilot" }] });
+  await settled();
+  vm.runInNewContext(`
+    activeRun = { id: "run", projectId: "project", phase: "pilot", status: "in_progress" };
+    void loadWorkflowToolEvents(activeRun);
+  `, context);
+  await settled();
+  assert.equal(calls, 2);
+  assert.equal(vm.runInNewContext("workflowToolEvents[0].tool", context), "fresh");
+});
+
+test("recovery requires reviewed source and explicit decision linked to inspection", async () => {
+  let stale = true;
+  const { elements, context, calls, ready } = harness([], {
+    __fetch: async (url, options) => {
+      if (url === "/v1/projects/project/ims/runs/old") {
+        return { id: "old", revision: 3, targetRepositoryId: "repo" };
+      }
+      if (url === "/v1/projects/project/ims/runs/old/tool-events") {
+        return { unresolvedWrites: true, writeSnapshot: "digest", events: [{ tool: "update_titles" }] };
+      }
+      if (url === "/v1/projects/project/ims/runs/current/recovery-decisions" && options.method === "POST") {
+        if (stale) return { status: 409, error: "stale" };
+        return { eventId: "decision" };
+      }
+      return undefined;
+    }
+  });
+  await ready;
+  vm.runInNewContext(`
+    activeRun = { id: "current", projectId: "project", revision: 7, phase: "g2",
+      status: "in_progress", targetRepositoryId: "repo" };
+    projectRuns = [
+      { id: "current", targetRepositoryId: "repo" },
+      { id: "old", targetRepositoryId: "repo", createdAtMs: 1 }
+    ];
+    workflowToolEventsRunId = "current";
+    workflowToolEventsProjectId = "project";
+    workflowToolEvents = [{ eventId: "inspection", tool: "get_repository", phase: "g2",
+      outcome: "succeeded", result: "repository", storageOrigin: "server", recordedAtMs: 1 }];
+    renderWorkflowToolEventsPanel(currentStageIndex(), activeRun);
+  `, context);
+  elements["recovery-source"].value = "old";
+  await elements["recovery-load"].emit("click");
+  assert.match(elements["recovery-source-events"].textContent, /update_titles/);
+  elements["recovery-inspection"].value = "inspection";
+  elements["recovery-notes"].value = "Jag har granskat ändringen.";
+  await elements["recovery-save"].emit("click");
+  assert.equal(calls.some(call => call.url.endsWith("/recovery-decisions")), false);
+  elements["recovery-confirm"].checked = true;
+  await elements["recovery-save"].emit("click");
+  assert.match(elements["recovery-status"].textContent, /kunde inte sparas/);
+  assert.equal(elements["recovery-confirm"].checked, false);
+  stale = false;
+  await elements["recovery-save"].emit("click");
+  assert.equal(calls.filter(item => item.url.endsWith("/recovery-decisions")).length, 1);
+  await elements["recovery-load"].emit("click");
+  elements["recovery-confirm"].checked = true;
+  await elements["recovery-save"].emit("click");
+  const call = calls.filter(item => item.url.endsWith("/recovery-decisions")).at(-1);
+  const body = JSON.parse(call.options.body);
+  assert.equal(body.expectedRevision, 7);
+  assert.equal(body.sourceRevision, 3);
+  assert.equal(body.sourceWriteSnapshot, "digest");
+  assert.equal(body.inspectionEventId, "inspection");
+  assert.equal(body.confirmed, true);
+  assert.match(elements["recovery-status"].textContent, /beslutet är sparat/);
+});
+
+test("recovery clears stale data on run changes and ignores delayed source responses", async () => {
+  let resolveSource;
+  const delayed = new Promise(resolve => { resolveSource = resolve; });
+  const { elements, context, ready } = harness([], {
+    __fetch: async url => {
+      if (url.endsWith("/runs/old")) return delayed;
+      if (url.endsWith("/runs/old/tool-events")) {
+        return { unresolvedWrites: true, writeSnapshot: "digest", events: [{ tool: "update_titles" }] };
+      }
+      return undefined;
+    }
+  });
+  await ready;
+  vm.runInNewContext(`
+    activeRun = { id: "current", projectId: "project", revision: 1, phase: "g2",
+      status: "in_progress", targetRepositoryId: "repo" };
+    projectRuns = [{ id: "old", targetRepositoryId: "repo" }];
+    workflowToolEventsRunId = "current";
+    workflowToolEventsProjectId = "project";
+    renderWorkflowToolEventsPanel(currentStageIndex(), activeRun);
+  `, context);
+  elements["recovery-source"].value = "old";
+  elements["recovery-notes"].value = "Tidigare anteckning";
+  elements["recovery-confirm"].checked = true;
+  const loading = elements["recovery-load"].emit("click");
+  vm.runInNewContext(`
+    activeRun = { id: "other", projectId: "project", revision: 1, phase: "g2",
+      status: "in_progress", targetRepositoryId: "repo" };
+    renderWorkflowToolEventsPanel(currentStageIndex(), activeRun);
+  `, context);
+  resolveSource({ id: "old", revision: 3, targetRepositoryId: "repo" });
+  await loading;
+  assert.equal(elements["recovery-source-events"].textContent, "");
+  assert.equal(elements["recovery-notes"].value, "");
+  assert.equal(elements["recovery-confirm"].checked, false);
+  assert.equal(elements["recovery-status"].textContent, "");
+});
+
+test("unfinished writes warn until a matching successful result is recorded", async () => {
+  const { elements, context, ready } = harness([]);
+  await ready;
+  vm.runInNewContext(`
+    workflowToolEventsRunId = "run";
+    workflowToolEvents = [{
+      phase: "g2", tool: "link_document", outcome: "unknown", recordedAtMs: 1,
+      storageOrigin: "server", operationId: "operation", approvalId: "approval",
+      eventKind: "started", result: "pending"
+    }];
+    renderWorkflowToolEventsPanel(5, { id: "run" });
+  `, context);
+  assert.match(elements["workflow-tool-events-status"].textContent, /okänt utfall/);
+  vm.runInNewContext(`
+    workflowToolEvents.push({
+      phase: "g2", tool: "link_document", outcome: "succeeded", recordedAtMs: 2,
+      storageOrigin: "legacy", operationId: "operation", approvalId: "approval",
+      eventKind: "finished", result: "done"
+    });
+    renderWorkflowToolEventsPanel(5, { id: "run" });
+  `, context);
+  assert.match(elements["workflow-tool-events-status"].textContent, /okänt utfall/);
+  vm.runInNewContext(`
+    workflowToolEvents[1].storageOrigin = "server";
+    renderWorkflowToolEventsPanel(5, { id: "run" });
+  `, context);
+  assert.doesNotMatch(elements["workflow-tool-events-status"].textContent, /okänt utfall/);
+});
+
+test("pilot shows created models separately from verified readbacks", async () => {
+  const { elements, context, ready } = harness([]);
+  await ready;
+  vm.runInNewContext(`
+    workflowToolEventsRunId = "run";
+    workflowToolEvents = [];
+    workflowWritesUnresolved = true;
+    workflowCreatedModels = [{
+      phase: "pilot", modelId: "11111111-1111-4111-8111-111111111111", verified: false
+    }];
+    renderWorkflowToolEventsPanel(5, { id: "run" });
+  `, context);
+  assert.match(elements["workflow-tool-events-status"].textContent, /skapad men ännu inte verifierad/);
+  assert.match(elements["workflow-tool-events-status"].textContent, /get_process_overview/);
+  vm.runInNewContext(`
+    workflowCreatedModels[0].verified = true;
+    workflowWritesUnresolved = false;
+    renderWorkflowToolEventsPanel(5, { id: "run" });
+  `, context);
+  assert.match(elements["workflow-tool-events-status"].textContent, /skapad och läst tillbaka/);
+  assert.doesNotMatch(elements["workflow-tool-events-status"].textContent, /ännu inte verifierad/);
+});
+
+test("pilot design uses the run's revision and reports read errors with retry", async () => {
+  const designUrl = "/v1/projects/project/artifacts/G1-DESIGN.md/revisions/approved-revision";
+  const { elements, context, calls, ready } = harness([], {
+    [designUrl]: [
+      { status: 404, error: "Revision saknas" },
+      { text: g1Design("project", "run", "Order", ["Order"], "<b>Processkort för piloten med granskade källor</b>") }
+    ]
+  });
+  await ready;
+  vm.runInNewContext(`
+    activeRun = {
+      id: "run", projectId: "project", phase: "pilot",
+      targetRepositoryId: "repo", pilotEvidence: { pilotArea: "Order" },
+      decisions: [{ gate: "g1", actor: "business_specialist", outcome: "accepted", artifactRevision: "approved-revision" }],
+      gateEvidence: [{ gate: "g1", artifactName: "G1-DESIGN.md", artifactRevision: "approved-revision" }]
+    };
+    void loadPilotDesign(activeRun);
+  `, context);
+  await settled();
+  assert.match(elements["pilot-design-status"].textContent, /Revision saknas/);
+  assert.equal(elements["pilot-design-retry"].hidden, false);
+  elements["pilot-design-retry"].emit("click");
+  await settled();
+  assert.equal(elements["pilot-design"].textContent, "<b>Processkort för piloten med granskade källor</b>");
+  assert.equal(elements["pilot-area"].value, "Order");
+  assert.match(elements["pilot-design-status"].textContent, /Godkänd G1-designrevision: approved-revision/);
+  assert.equal(elements["pilot-design-retry"].hidden, true);
+  assert.equal(calls.filter(call => call.url === designUrl).length, 2);
+});
+
+test("a delayed pilot design response cannot overwrite another run", async () => {
+  let resolveFirst;
+  const first = new Promise(resolve => { resolveFirst = resolve; });
+  const { elements, context, ready } = harness([], {
+    __fetch: async url => {
+      if (url.endsWith("/revisions/first")) return first;
+      if (url.endsWith("/revisions/second")) return { text: g1Design("project", "second-run", "Order", ["Order"], "Andra körningens design med granskade källor och processkort") };
+      return undefined;
+    }
+  });
+  await ready;
+  vm.runInNewContext(`
+    const makePilot = (id, revision) => ({
+      id, projectId: "project", phase: "pilot",
+      decisions: [{ gate: "g1", actor: "business_specialist", outcome: "accepted", artifactRevision: revision }],
+      gateEvidence: [{ gate: "g1", artifactName: "G1-DESIGN.md", artifactRevision: revision }]
+    });
+    activeRun = makePilot("first-run", "first");
+    void loadPilotDesign(activeRun);
+    pilotDesignLoadGeneration += 1;
+    activeRun = makePilot("second-run", "second");
+    void loadPilotDesign(activeRun);
+  `, context);
+  await settled();
+  resolveFirst({ text: g1Design("project", "first-run", "Order", ["Order"]) });
+  await settled();
+  assert.equal(elements["pilot-design"].textContent, "Andra körningens design med granskade källor och processkort");
+  assert.match(elements["pilot-design-status"].textContent, /second/);
+});
+
+test("pilot reads only the pinned handoff and retries a mismatched revision", async () => {
+  let mismatch = true;
+  const { elements, context, ready } = harness([], {
+    __fetch: async url => {
+      if (url.endsWith("/artifacts/HANDOFF-source.json/revisions/handoff-rev")) {
+        return { text: JSON.stringify({
+          version: 2, projectId: "project", runId: "source", targetRepositoryId: "repo",
+          g1DesignRevision: mismatch ? "wrong" : "design-rev",
+          handoffContract: "Objektet skickas från producent till konsument.", reviewed: true
+        }) };
+      }
+      return undefined;
+    }
+  });
+  await ready;
+  vm.runInNewContext(`
+    activeRun = { id: "fork", projectId: "project", phase: "pilot", status: "in_progress",
+      targetRepositoryId: "repo", inheritedRunIds: ["source"], gateEvidence: [
+        { gate: "g1", artifactName: "G1-DESIGN.md", artifactRevision: "design-rev" },
+        { gate: "handoff", artifactName: "HANDOFF-source.json", artifactRevision: "handoff-rev" }
+      ] };
+    void loadPilotHandoff(activeRun);
+  `, context);
+  await settled();
+  assert.match(elements["pilot-handoff-status"].textContent, /matchar inte/);
+  assert.equal(elements["pilot-handoff-retry"].hidden, false);
+  mismatch = false;
+  await elements["pilot-handoff-retry"].emit("click");
+  await settled();
+  assert.match(elements["pilot-handoff"].textContent, /producent till konsument/);
+  assert.match(elements["pilot-handoff-status"].textContent, /handoff-rev/);
+});
+
+test("pilot prompt marks a long handoff as truncated and does not claim other sources were read", async () => {
+  const { context, ready } = harness([]);
+  await ready;
+  const prompt = vm.runInNewContext(`
+    activeProject = { id: "project", definition: { name: "Projekt" } };
+    activeRun = { id: "run", projectId: "project", plan: { sourceId: "plan" },
+      sourceBaseline: [{ sourceId: "source" }], targetRepositoryId: "repo", gateEvidence: [
+        { gate: "handoff", artifactRevision: "rev" }
+      ] };
+    pilotHandoff = { handoffContract: "ö".repeat(2000) };
+    pilotHandoffKey = "project/run/rev";
+    stepPrompt(workflowStages.find(stage => stage.id === "pilot"));
+  `, context);
+  assert.match(prompt, /Avkortat/);
+  assert.match(prompt, /Anta inte att du har läst övriga källor/);
+  assert.ok(prompt.length < 8000);
+});
+
+test("expansion retries an unavailable approved design without using another run's scope", async () => {
+  let resolveFirst;
+  const first = new Promise(resolve => { resolveFirst = resolve; });
+  let secondFails = true;
+  const { elements, context, ready } = harness([], {
+    __fetch: async url => {
+      if (url.endsWith("/revisions/first")) return first;
+      if (url.endsWith("/revisions/second")) {
+        return secondFails ? { status: 503, error: "Design unavailable" }
+          : { text: g1Design("project", "second-run", "Support", ["Support", "Quality"]) };
+      }
+      return undefined;
+    }
+  });
+  await ready;
+  vm.runInNewContext(`
+    const makeExpansion = (id, revision) => ({
+      id, projectId: "project", phase: "expansion", status: "in_progress", generatedModels: [],
+      decisions: [{ gate: "g1", actor: "business_specialist", outcome: "accepted", artifactRevision: revision }],
+      gateEvidence: [{ gate: "g1", artifactName: "G1-DESIGN.md", artifactRevision: revision }]
+    });
+    activeRun = makeExpansion("first-run", "first");
+    void loadExpansionDesign(activeRun);
+    activeRun = makeExpansion("second-run", "second");
+    void loadExpansionDesign(activeRun);
+  `, context);
+  await settled();
+  resolveFirst({ text: g1Design("project", "first-run", "Order", ["Order"]) });
+  await settled();
+  assert.equal(elements["expansion-planned-areas"].value, "");
+  assert.match(elements["expansion-status"].textContent, /Design unavailable/);
+  assert.equal(elements["expansion-design-retry"].hidden, false);
+  secondFails = false;
+  await elements["expansion-design-retry"].emit("click");
+  await settled();
+  assert.equal(elements["expansion-planned-areas"].value, "Support\nQuality");
+});
+
+test("a project chat binds its run and phase and is reset at a new step", async () => {
+  const { elements, context, calls, ready } = harness([], {
+    "/v1/session/project": [{ sessionId: "session", projectId: "project" }]
+  });
+  await ready;
+  elements.repository.value = "repo";
+  elements.provider.value = "copilot-2c8-grounded";
+  elements.model.value = "fixture-model-id";
+  vm.runInNewContext(`
+    activeProject = { id: "project", definition: { name: "Projekt" } };
+    activeRun = { id: "run", phase: "g1", status: "in_progress", plan: { sourceId: "locked-plan" } };
+    sourceEntries = [
+      { sourceId: "new-plan", name: "new.md", kind: "plan" },
+      { sourceId: "locked-plan", name: "locked.md", kind: "plan" }
+    ];
+    projectRuns = [{ id: "run" }];
+  `, context);
+  assert.equal(await vm.runInNewContext("startChat()", context), true);
+  const binding = calls.find(call => call.url === "/v1/session/project");
+  assert.deepEqual(JSON.parse(binding.options.body), {
+    sessionId: "session", projectId: "project", runId: "run", phase: "g1"
+  });
+  vm.runInNewContext('activeRun.phase = "handoff"; focusedStage = 3;', context);
+  await elements["step-chat"].emit("click");
+  assert.equal(vm.runInNewContext("session", context), null);
+  assert.equal(elements["project-source"].value, "locked-plan");
+  assert.equal(elements["project-source"].children.some(option => option.value === "new-plan"), false);
 });
 
 test("the IMS journey records G0/G1 decisions and recovers from a stale revision", async () => {
@@ -170,13 +640,32 @@ test("the IMS journey records G0/G1 decisions and recovers from a stale revision
   let pilotRevisionCount = 0;
   let rejectNextPatch = true;
   const missing = () => ({ status: 404, error: "Artifact not found" });
-  const { elements, calls, ready } = harness([], {
+  const { elements, dynamicElements, calls, ready } = harness([], {
     "/simple/repositories": [
       { repositories: [{ id: "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee", name: "Kundservice IMS" }] },
       { repositories: [{ id: "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee", name: "Kundservice IMS" }] }
     ],
     __fetch: async (url, options) => {
       const method = options.method || "GET";
+      if (run && url === `/v1/projects/${projectId}/ims/runs/${run.id}/tool-events`) {
+        const reviews = ["33333333-3333-4333-8333-333333333333", "44444444-4444-4444-8444-444444444444",
+          "55555555-5555-4555-8555-555555555555"].map((id, index) => ({
+          eventId: `aaaaaaaa-0000-4000-8000-${String(index + 1).padStart(12, "0")}`,
+          phase: "pilot", tool: "review_process_model", requestedModelId: id,
+          storageOrigin: "server", outcome: "succeeded", result: "Reviewed"
+        }));
+        const breakdowns = reviews.slice(0, 2).map((review, index) => ({
+          ...review, eventId: `bbbbbbbb-0000-4000-8000-${String(index + 1).padStart(12, "0")}`,
+          tool: "get_breakdowns", outcome: index === 1 ? "failed" : "succeeded"
+        }));
+        const checks = ["verify_handoffs", "verify_document_links", "list_untranslated_symbols"].map((tool, index) => ({
+          eventId: `cccccccc-0000-4000-8000-${String(index + 1).padStart(12, "0")}`,
+          phase: "pilot", tool, requestedLanguageId: tool === "list_untranslated_symbols"
+            ? "11111111-1111-4111-8111-111111111111" : null,
+          checkScopeComplete: true, storageOrigin: "server", outcome: "succeeded", result: "Reviewed"
+        }));
+        return { events: [...reviews, ...breakdowns, ...checks], createdModels: [] };
+      }
       if (url === "/v1/projects" && method === "POST") {
         project = { version: 1, id: projectId, definition: JSON.parse(options.body) };
         return project;
@@ -256,6 +745,9 @@ test("the IMS journey records G0/G1 decisions and recovers from a stale revision
         };
         return designArtifact;
       }
+      if (url === `/v1/projects/${projectId}/artifacts/G1-DESIGN.md/revisions/${artifactRevision}`) {
+        return designArtifact || missing();
+      }
       if (url === `/v1/projects/${projectId}/artifacts/HANDOFF-${run?.id}.json`) {
         if (method === "GET") return handoffArtifact || missing();
         const update = JSON.parse(options.body);
@@ -264,6 +756,9 @@ test("the IMS journey records G0/G1 decisions and recovers from a stale revision
           revision: artifactRevision, text: update.text
         };
         return handoffArtifact;
+      }
+      if (url === `/v1/projects/${projectId}/artifacts/HANDOFF-${run?.id}.json/revisions/${artifactRevision}`) {
+        return handoffArtifact || missing();
       }
       if (url === `/v1/projects/${projectId}/artifacts/G2-REPOSITORY.json`) {
         if (method === "GET") return g2Artifact || missing();
@@ -387,10 +882,27 @@ test("the IMS journey records G0/G1 decisions and recovers from a stale revision
     call.url.endsWith("/artifacts/G1-DESIGN.md") && call.options.method === "PUT"), false);
   elements["g1-specialist-reviewed"].checked = true;
   await elements["g1-form"].emit("submit");
+  assert.match(elements["project-status"].textContent, /områdesnamn/);
+  elements["g1-pilot-area"].value = "Kundorder";
+  elements["g1-pilot-process"].value = "Hantera order";
+  elements["g1-planned-areas"].value = "Kundorder\nSupport";
+  await elements["g1-form"].emit("submit");
+  assert.match(elements["project-status"].textContent, /ofullständigt/);
+  elements["g1-process-register"].value = "Hantera order | unknown";
+  await elements["g1-form"].emit("submit");
+  assert.match(elements["project-status"].textContent, /ofullständigt/);
+  elements["g1-process-register"].value = `Hantera order | ${run.plan.sourceId}\nHANTERA ORDER | ${run.plan.sourceId}`;
+  await elements["g1-form"].emit("submit");
+  assert.match(elements["project-status"].textContent, /ofullständigt/);
+  elements["g1-process-register"].value = `Hantera order | ${run.plan.sourceId}`;
+  await elements["g1-form"].emit("submit");
   const patches = calls.filter(call =>
     call.url.endsWith(`/ims/runs/${run.id}`) && call.options.method === "PATCH");
   const handoff = JSON.parse(patches.at(-1).options.body);
   assert.equal(handoff.phase, "handoff");
+  assert.equal(handoff.decisions.at(-1).artifactRevision, designArtifact.revision);
+  assert.match(designArtifact.text, /"pilotProcess":"Hantera order"/);
+  assert.match(designArtifact.text, /"processRegister":/);
   assert.equal(handoff.gateEvidence[1].artifactName, "G1-DESIGN.md");
   assert.equal(handoff.decisions[1].actor, "business_specialist");
   assert.equal(elements["handoff-form"].hidden, false);
@@ -398,6 +910,7 @@ test("the IMS journey records G0/G1 decisions and recovers from a stale revision
   await settled();
   elements["handoff-contract"].value =
     "Kundorder produceras av sälj och används av planering; avvikelser går till kundservice.";
+  elements["handoff-contract-rows"].value = "Kundorder | Hantera order | Planera leverans";
   elements["handoff-contract-reviewed"].checked = true;
   elements["handoff-target-repository"].value = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
   elements["handoff-repository-confirmed"].checked = true;
@@ -414,6 +927,11 @@ test("the IMS journey records G0/G1 decisions and recovers from a stale revision
   assert.ok(handoffArtifact, elements["project-status"].textContent);
   assert.equal(JSON.parse(handoffArtifact.text).handoffContract,
     elements["handoff-contract"].value);
+  assert.equal(JSON.parse(handoffArtifact.text).g1DesignRevision, designArtifact.revision);
+  assert.deepEqual(JSON.parse(handoffArtifact.text).contractRows, [{ businessObject: "Kundorder",
+    producerProcess: "Hantera order", consumerProcess: "Planera leverans" }]);
+  assert.equal(JSON.parse(handoffArtifact.text).version, 3);
+  assert.equal(run.gateEvidence.at(-1).gate, "handoff");
   assert.equal(run.phase, "g2");
   assert.equal(run.targetRepositoryId, "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee");
   assert.equal(run.g2Setup.writeScopeRepositoryId, run.targetRepositoryId);
@@ -453,6 +971,10 @@ test("the IMS journey records G0/G1 decisions and recovers from a stale revision
   assert.equal(run.gateEvidence.at(-1).artifactRevision, g2Artifact.revision);
   assert.equal(elements["pilot-workflow"].hidden, false);
   assert.equal(elements["pilot-work-section"].hidden, false);
+  await settled();
+  assert.equal(elements["pilot-design"].textContent, "Processkort, katalog, källkarta, dokumentrötter och öppna frågor.");
+  assert.match(elements["pilot-target-summary"].textContent, new RegExp(run.targetRepositoryId));
+  assert.match(elements["pilot-saved-area"].textContent, /Pilotprocess: Hantera order/);
   assert.equal(elements["later-step"].hidden, true);
   await elements["step-chat"].emit("click");
   assert.match(elements.message.value, new RegExp(run.targetRepositoryId));
@@ -470,6 +992,7 @@ test("the IMS journey records G0/G1 decisions and recovers from a stale revision
   assert.equal(elements["run-target"].textContent,
     "Målrepository: eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee");
   await projectCard.children[4].emit("click");
+  await settled();
 
   elements["pilot-area"].value = "Kundorder";
   elements["pilot-detail-ids"].value =
@@ -488,7 +1011,24 @@ test("the IMS journey records G0/G1 decisions and recovers from a stale revision
     elements[id].checked = true;
   }
   elements["pilot-workflow"].emit("input");
-  assert.equal(elements["pilot-submit-review"].disabled, false);
+  assert.equal(elements["pilot-submit-review"].disabled, true);
+  for (const id of ["33333333-3333-4333-8333-333333333333", "44444444-4444-4444-8444-444444444444",
+    "55555555-5555-4555-8555-555555555555"]) {
+    dynamicElements[`pilot-review-${id}-passed`].checked = true;
+    dynamicElements[`pilot-review-${id}-result`].value = `Reviewed ${id}`;
+  }
+  for (const id of ["33333333-3333-4333-8333-333333333333", "44444444-4444-4444-8444-444444444444"]) {
+    dynamicElements[`pilot-breakdown-${id}-passed`].checked = id.startsWith("3333");
+    dynamicElements[`pilot-breakdown-${id}-result`].value = `Breakdown ${id}`;
+    if (id.startsWith("4444")) dynamicElements[`pilot-breakdown-${id}-exception`].value = "Manuell uppföljning krävs.";
+  }
+  for (const field of ["pilot-verify_handoffs", "pilot-verify_document_links",
+    "pilot-list_untranslated_symbols-11111111-1111-4111-8111-111111111111"]) {
+    dynamicElements[`${field}-passed`].checked = true;
+    dynamicElements[`${field}-result`].value = `Reviewed ${field}`;
+  }
+  elements["pilot-workflow"].emit("input");
+  assert.equal(elements["pilot-submit-review"].disabled, false, elements["pilot-status"].textContent);
   elements["pilot-overview-id"].value = "33333333-3333-4333-8333-333333333333";
   elements["pilot-workflow"].emit("input");
   assert.equal(elements["pilot-submit-review"].disabled, true);
@@ -496,6 +1036,7 @@ test("the IMS journey records G0/G1 decisions and recovers from a stale revision
   elements["pilot-workflow"].emit("input");
   assert.equal(elements["pilot-submit-review"].disabled, false);
   await elements["pilot-save"].emit("click");
+  assert.match(elements["pilot-saved-area"].textContent, /Kundorder/);
   assert.equal(run.status, "in_progress");
   assert.equal(run.pilotEvidence.detailModelIds.length, 2);
   assert.equal(run.gateEvidence.at(-1).artifactName, "PILOT-DELIVERY.json");
@@ -504,6 +1045,10 @@ test("the IMS journey records G0/G1 decisions and recovers from a stale revision
 
   await elements["pilot-submit-review"].emit("click");
   assert.equal(run.status, "waiting_for_user");
+  assert.equal(run.decisions.at(-1).actor, "consultant");
+  assert.equal(run.decisions.at(-1).artifactRevision, run.gateEvidence.at(-1).artifactRevision);
+  assert.equal(run.pilotEvidence.modelBreakdowns[1].check.exception, "Manuell uppföljning krävs.");
+  assert.match(elements["pilot-review-evidence"].textContent, /Manuell uppföljning krävs/);
   assert.equal(elements["pilot-review-section"].hidden, false);
   assert.equal(elements["pilot-work-section"].hidden, true);
   assert.equal(elements["step-chat"].hidden, true);
@@ -547,6 +1092,634 @@ test("the IMS journey records G0/G1 decisions and recovers from a stale revision
   await settled();
   assert.equal(elements["completed-step"].hidden, false);
   assert.match(elements["completed-evidence"].textContent, /PILOT-DELIVERY|pilotArea/);
+});
+
+test("Q4 and Q5 unsaved fields do not cross run or project boundaries", async () => {
+  const { elements, dynamicElements, context, ready } = harness([]);
+  await ready;
+  vm.runInNewContext(`
+    activeRun = { projectId: "project-a", id: "run", plan: { sourceId: "source-a" },
+      sourceBaseline: [], decisions: [], gateEvidence: [], g2Setup: { languageIds: [] } };
+    q4Evidence = null; q5Evidence = null; renderQ4Q5Evidence();
+  `, context);
+  dynamicElements["q4-get_navigation_tree-result"].value = "unsaved Q4";
+  elements["q4-section"].emit("input");
+  elements["q5-source-map"].value = "unsaved Q5";
+  dynamicElements["q5-link-source-a-note"].value = "unsaved source link";
+  elements["q5-section"].emit("input");
+  vm.runInNewContext(`
+    activeRun = { ...activeRun, projectId: "project-b" };
+    renderQ4Q5Evidence();
+  `, context);
+  assert.equal(dynamicElements["q4-get_navigation_tree-result"].value, "");
+  assert.equal(elements["q5-source-map"].value, "");
+  assert.equal(dynamicElements["q5-link-source-a-note"].value, "");
+});
+
+test("Q4 loads the approved register and uses exact titles in its prompt", async () => {
+  const { elements, context, ready } = harness([]);
+  await ready;
+  await vm.runInNewContext(`
+    activeProject = { definition: { name: "Test" } };
+    activeRun = { projectId: "project", id: "run", phase: "q4_q5",
+      plan: { sourceId: "source" }, sourceBaseline: [], targetRepositoryId: "repo",
+      g2Setup: { languageIds: [] }, inheritedRunIds: [],
+      gateEvidence: [{ gate: "g1", artifactName: "G1-DESIGN.md", artifactRevision: "revision" }],
+      decisions: [{ gate: "g1", actor: "business_specialist", outcome: "accepted", artifactRevision: "revision" }] };
+    readRunArtifact = async () => ({ text: '<!-- IMS-G1-SCOPE\\n' + JSON.stringify({
+      version: 2, projectId: "project", runId: "run", pilotArea: "Support",
+      pilotProcess: "Handle requests", plannedAreas: ["Support"],
+      processRegister: [{ title: "Handle requests", sourceId: "source" }]
+    }) + '\\n-->\\nA sufficiently long reviewed design narrative for this test.' });
+    loadQ4Register(activeRun);
+  `, context);
+  assert.match(elements["q4-process-register"].textContent, /Handle requests \| source/);
+  const prompt = vm.runInNewContext(`stepPrompt({id: "q4_q5", purpose: "", instructions: []})`, context);
+  assert.match(prompt, /expected=\[{"title":"Handle requests"}\]/);
+  vm.runInNewContext(`activeRun.gateEvidence[0].artifactRevision = "other"`, context);
+  const stalePrompt = vm.runInNewContext(`stepPrompt({id: "q4_q5", purpose: "", instructions: []})`, context);
+  assert.doesNotMatch(stalePrompt, /expected=\[{"title":"Handle requests"}\]/);
+});
+
+test("L0 shows missing, unexpected and incorrectly parented navigation models", async () => {
+  const { elements, context, ready } = harness([]);
+  await ready;
+  const root = "11111111-1111-4111-8111-111111111111";
+  const overview = "22222222-2222-4222-8222-222222222222";
+  const detail = "33333333-3333-4333-8333-333333333333";
+  const missing = "44444444-4444-4444-8444-444444444444";
+  const unexpected = "55555555-5555-4555-8555-555555555555";
+  elements["l0-model-id"].value = root;
+  vm.runInNewContext(`
+    activeRun = { id: "run", projectId: "project", pilotEvidence: null };
+    expansionEvidence = { areas: [{ name: "Support", disposition: "completed",
+      overviewModelId: "${overview}", detailModelIds: ["${detail}", "${missing}"] }] };
+    workflowToolEventsRunId = "run"; workflowToolEventsProjectId = "project";
+    workflowToolEventsError = "";
+    workflowToolEvents = [{ storageOrigin: "server", phase: "l0", tool: "get_navigation_tree",
+      requestedModelId: "${root}", outcome: "succeeded", eventId: "event",
+      result: JSON.stringify({ data: { roots: [{ modelId: "${root}", children: [
+        { modelId: "${overview}", children: [] }, { modelId: "${detail}", children: [] },
+        { modelId: "${unexpected}", children: [] }
+      ] }], missingUpwardLinks: [{ modelId: "${missing}" }] } }) }];
+    renderL0NavigationWarnings();
+  `, context);
+  const warnings = JSON.parse(elements["l0-navigation-warnings"].textContent);
+  assert.deepEqual(warnings.missingModels, [missing]);
+  assert.deepEqual(warnings.unexpectedModels, [unexpected]);
+  assert.equal(warnings.missingAreaLinks.length, 2);
+  assert.equal(warnings.missingUpwardLinks[0].modelId, missing);
+  elements["l0-model-id"].value = detail;
+  vm.runInNewContext("renderL0NavigationWarnings()", context);
+  assert.match(elements["l0-navigation-warnings"].textContent, /Ingen registrerad/);
+});
+
+test("a late workflow update cannot replace the selected run", async () => {
+  let release;
+  const delayed = new Promise(resolve => { release = resolve; });
+  const { context, ready } = harness([], {
+    __fetch: async (url, options) => {
+      if (url === "/v1/projects/project-a/ims/runs/run-a" && options.method === "PATCH") return delayed;
+    }
+  });
+  await ready;
+  vm.runInNewContext(`
+    activeProject = { id: "project-a" };
+    activeRun = { id: "run-a", projectId: "project-a", revision: 1 };
+  `, context);
+  const pending = vm.runInNewContext('patchWorkflowRun({}, () => false, "saved")', context);
+  await settled();
+  vm.runInNewContext(`
+    activeProject = { id: "project-b" };
+    activeRun = { id: "run-b", projectId: "project-b", revision: 1 };
+  `, context);
+  release({ id: "run-a", projectId: "project-a", revision: 2 });
+  assert.equal(await pending, false);
+  assert.equal(vm.runInNewContext("activeRun.id", context), "run-b");
+});
+
+test("a workflow artifact saved after switching runs is not attached to the new run", async () => {
+  let release;
+  const delayed = new Promise(resolve => { release = resolve; });
+  const { context, calls, ready } = harness([], {
+    __fetch: async (url, options) => {
+      if (url === "/v1/projects/project-a/artifacts/Q4-VALIDATION.json") {
+        return options.method === "PUT" ? delayed : { status: 404, error: "Not found" };
+      }
+    }
+  });
+  await ready;
+  vm.runInNewContext(`
+    activeProject = { id: "project-a" };
+    activeRun = { id: "run-a", projectId: "project-a", revision: 1 };
+  `, context);
+  const pending = vm.runInNewContext(
+    'saveWorkflowArtifactCheckpoint("q4", "Q4-VALIDATION.json", {})', context);
+  await settled();
+  vm.runInNewContext(`
+    activeProject = { id: "project-b" };
+    activeRun = { id: "run-b", projectId: "project-b", revision: 1 };
+  `, context);
+  release({ revision: "saved" });
+  await assert.rejects(pending, /Körningen ändrades/);
+  assert.equal(calls.some(call => call.options.method === "PATCH"), false);
+});
+
+test("a pilot artifact saved after switching runs is not attached to the new run", async () => {
+  let release;
+  const delayed = new Promise(resolve => { release = resolve; });
+  const { context, calls, ready } = harness([], {
+    __fetch: async (url, options) => {
+      if (url === "/v1/projects/project-a/artifacts/PILOT-DELIVERY.json") {
+        return options.method === "PUT" ? delayed : { status: 404, error: "Not found" };
+      }
+    }
+  });
+  await ready;
+  vm.runInNewContext(`
+    activeProject = { id: "project-a" };
+    activeRun = { id: "run-a", projectId: "project-a", revision: 1,
+      targetRepositoryId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" };
+  `, context);
+  const pending = vm.runInNewContext('savePilotState({}, "saved")', context);
+  await settled();
+  vm.runInNewContext(`
+    activeProject = { id: "project-b" };
+    activeRun = { id: "run-b", projectId: "project-b", revision: 1 };
+  `, context);
+  release({ revision: "saved" });
+  await assert.rejects(pending, /Körningen ändrades/);
+  assert.equal(calls.some(call => call.options.method === "PATCH"), false);
+});
+
+test("the guided Expansion-to-delivery flow persists decisions and supports correction", async () => {
+  const projectId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  const runId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+  const planId = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+  const sourceId = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+  const targetRepositoryId = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
+  const project = {
+    version: 1, id: projectId,
+    definition: { name: "Kundservice", description: "Order till leverans" }
+  };
+  const pilotEvidence = {
+    pilotArea: "Support",
+    detailModelIds: [
+      "11111111-1111-4111-8111-111111111111",
+      "22222222-2222-4222-8222-222222222222"
+    ],
+    overviewModelId: "33333333-3333-4333-8333-333333333333",
+    modelsReviewed: true, findingsResolved: true, breakdownsLinked: true,
+    translationsVerified: true, documentsVerified: true, handoffsVerified: true,
+    clientReviewed: true, sourceFidelityReviewed: true, reviewNotes: ""
+  };
+  pilotEvidence.modelReviews = [...pilotEvidence.detailModelIds, pilotEvidence.overviewModelId].map((modelId, index) => ({
+    modelId, check: { tool: "review_process_model", passed: true, result: "Reviewed",
+      exception: null, eventId: `aaaaaaaa-0000-4000-8000-${String(230 + index).padStart(12, "0")}` }
+  }));
+  const g2Setup = {
+    repositoryConfirmed: true, emptyRepositoryConfirmed: true,
+    languageIds: ["44444444-4444-4444-8444-444444444443", "44444444-4444-4444-8444-444444444444", "44444444-4444-4444-8444-444444444445"],
+    documentRootKey: "ims-docs", documentRootValue: "https://example.test/ims/",
+    smokeSymbolId: "55555555-5555-4555-8555-555555555555",
+    smokeLinkVerified: true, allLanguagesVerified: true, fixtureRemoved: true,
+    writeScopeLocked: true, writeScopeRepositoryId: targetRepositoryId
+  };
+  const translatedIds = g2Setup.languageIds.slice(1);
+  const primaryLanguageId = g2Setup.languageIds[0];
+  pilotEvidence.modelBreakdowns = pilotEvidence.detailModelIds.map((modelId, index) => ({
+    modelId, check: { tool: "get_breakdowns", passed: true, result: "Reviewed",
+      exception: null, eventId: `aaaaaaaa-0000-4000-8000-${String(240 + index).padStart(12, "0")}` }
+  }));
+  pilotEvidence.checks = ["verify_handoffs", "verify_document_links",
+    ...translatedIds.map(() => "list_untranslated_symbols")].map((tool, index) => ({
+    tool, passed: true, result: "Reviewed", exception: null,
+    eventId: `aaaaaaaa-0000-4000-8000-${String(250 + index).padStart(12, "0")}`,
+    ...(tool === "list_untranslated_symbols" ? { languageId: translatedIds[index - 2] } : {})
+  }));
+  const decision = (id, gate, actor) => ({
+    id, gate, actor, outcome: "accepted", decidedAtMs: 1
+  });
+  let run = {
+    version: 1, revision: 1, id: runId, projectId, createdAtMs: 1,
+    plan: { sourceId: planId, sha256: "a".repeat(64) },
+    sourceBaseline: [{ sourceId, sha256: "b".repeat(64) }],
+    baselineSha256: "c".repeat(64), targetRepositoryId,
+    phase: "expansion", status: "in_progress",
+    gateEvidence: [
+      { gate: "g0", artifactName: "STATE.md", artifactRevision: "66666666-6666-4666-8666-666666666666" },
+      { gate: "g1", artifactName: "G1-DESIGN.md", artifactRevision: "77777777-7777-4777-8777-777777777777" },
+      { gate: "g2", artifactName: "G2-REPOSITORY.json", artifactRevision: "88888888-8888-4888-8888-888888888888" },
+      { gate: "g3", artifactName: "PILOT-DELIVERY.json", artifactRevision: "99999999-9999-4999-8999-999999999999" }
+    ],
+    decisions: [
+      decision("aaaaaaaa-0000-4000-8000-000000000001", "g0", "consultant"),
+      { ...decision("aaaaaaaa-0000-4000-8000-000000000002", "g1", "business_specialist"),
+        artifactRevision: "77777777-7777-4777-8777-777777777777" },
+      decision("aaaaaaaa-0000-4000-8000-000000000003", "g2", "consultant"),
+      decision("aaaaaaaa-0000-4000-8000-000000000004", "g3", "business_specialist")
+    ],
+    g2Setup, pilotEvidence, generatedModels: []
+  };
+  const sourceIndex = {
+    version: 1, project_id: projectId, name: "IMS-SOURCE-INDEX.json",
+    revision: "bbbbbbbb-0000-4000-8000-000000000001",
+    text: JSON.stringify({ version: 1, entries: [
+      { sourceId: planId, name: "plan.md", kind: "plan", sha256: "a".repeat(64) },
+      { sourceId, name: "source.md", kind: "source", sha256: "b".repeat(64) }
+    ] })
+  };
+  const latestArtifacts = new Map();
+  const artifactRevisions = new Map();
+  artifactRevisions.set("G1-DESIGN.md", new Map([[
+    "77777777-7777-4777-8777-777777777777",
+    { text: g1Design(projectId, runId, "Support", ["Support", "Compliance"]) }
+  ]]));
+  artifactRevisions.set("PILOT-DELIVERY.json", new Map([[
+    "99999999-9999-4999-8999-999999999999",
+    { text: JSON.stringify({ version: 2, projectId, runId, targetRepositoryId, evidence: pilotEvidence }) }
+  ]]));
+  let revision = 1;
+  const missing = () => ({ status: 404, error: "Artifact not found" });
+  const recordedChecks = [
+    ["expansion", ["review_process_model", "verify_handoffs", "verify_document_links", "list_untranslated_symbols"]],
+    ["l0", ["review_process_model", "get_navigation_tree"]],
+    ["q4_q5", ["get_navigation_tree", "verify_process_coverage", "verify_handoffs",
+      "verify_document_links", "list_orphan_symbols", "list_untranslated_symbols"]]
+,
+    ["consolidation", ["verify_handoffs", "list_orphan_symbols", "list_untranslated_symbols",
+      "describe_role", "verify_document_links"]]
+  ].flatMap(([phase, tools], phaseIndex) => tools.map((tool, index) => ({
+    eventId: `aaaaaaaa-0000-4000-8000-${String(phaseIndex * 10 + index + 1).padStart(12, "0")}`,
+    phase, tool, outcome: "succeeded", result: `Actual ${tool}`, storageOrigin: "server",
+    checkScopeComplete: ["verify_document_links", "list_orphan_symbols", "list_untranslated_symbols"].includes(tool) ? true : null,
+    requestedLanguageId: tool === "list_untranslated_symbols" ? translatedIds[0] : null,
+    compareLanguageId: tool === "list_untranslated_symbols" ? primaryLanguageId : null,
+    reviewLayoutMode: phase === "l0" && tool === "review_process_model" ? "threeBand" : null,
+    requestedModelId: phase === "l0" && tool === "review_process_model" ? "77777777-7777-4777-8777-777777777777"
+      : ["get_breakdowns", "review_process_model"].includes(tool) ? "66666666-6666-4666-8666-666666666666"
+      : ["get_navigation_tree", "verify_process_coverage"].includes(tool)
+        ? "77777777-7777-4777-8777-777777777777" : null,
+    recordedAtMs: 1
+  })));
+  const createdModels = [...pilotEvidence.detailModelIds, pilotEvidence.overviewModelId].map((modelId, index) => {
+    const operationId = `aaaaaaaa-0000-4000-8000-${String(200 + index).padStart(12, "0")}`;
+    recordedChecks.push({
+      eventId: `aaaaaaaa-0000-4000-8000-${String(210 + index).padStart(12, "0")}`,
+      phase: "pilot", tool: "create_process_model", eventKind: "finished", operationId,
+      outcome: "succeeded", result: `Created ${modelId}`, storageOrigin: "server"
+    }, {
+      eventId: `aaaaaaaa-0000-4000-8000-${String(220 + index).padStart(12, "0")}`,
+      phase: "pilot", tool: "get_process_overview", verifiedCreationOperationId: operationId,
+      requestedModelId: modelId, outcome: "succeeded", result: `Read back ${modelId}`, storageOrigin: "server"
+    }, {
+      eventId: pilotEvidence.modelReviews[index].check.eventId, phase: "pilot",
+      tool: "review_process_model", requestedModelId: modelId,
+      outcome: "succeeded", result: `Pilot review ${modelId}`, storageOrigin: "server"
+    });
+    return { phase: "pilot", modelId, operationId, verified: true };
+  });
+  for (const [index, [phase, modelId]] of [
+    ["expansion", "66666666-6666-4666-8666-666666666666"],
+    ["expansion", "88888888-8888-4888-8888-888888888888"],
+    ["expansion", "99999999-9999-4999-8999-999999999999"],
+    ["l0", "77777777-7777-4777-8777-777777777777"]
+  ].entries()) {
+    const operationId = `aaaaaaaa-0000-4000-8000-${String(300 + index).padStart(12, "0")}`;
+    createdModels.push({ phase, modelId, operationId, verified: true });
+    recordedChecks.push({
+      eventId: `aaaaaaaa-0000-4000-8000-${String(310 + index).padStart(12, "0")}`,
+      phase, tool: "create_process_model", eventKind: "finished", operationId,
+      outcome: "succeeded", result: `Created ${modelId}`, storageOrigin: "server"
+    }, {
+      eventId: `aaaaaaaa-0000-4000-8000-${String(320 + index).padStart(12, "0")}`,
+      phase, tool: "get_process_overview", verifiedCreationOperationId: operationId,
+      requestedModelId: modelId, outcome: "succeeded", result: `Read back ${modelId}`, storageOrigin: "server"
+    });
+  }
+  for (const item of pilotEvidence.modelBreakdowns) {
+    recordedChecks.push({ eventId: item.check.eventId, phase: "pilot", tool: item.check.tool,
+      requestedModelId: item.modelId, outcome: "succeeded", result: `Breakdown ${item.modelId}`, storageOrigin: "server" });
+  }
+  for (const check of pilotEvidence.checks) {
+    recordedChecks.push({ eventId: check.eventId, phase: "pilot", tool: check.tool,
+      requestedLanguageId: check.languageId || null, compareLanguageId: check.languageId ? primaryLanguageId : null, outcome: "succeeded",
+      result: `Pilot ${check.tool}`, storageOrigin: "server" });
+  }
+  for (const [index, modelId] of ["66666666-6666-4666-8666-666666666666", "88888888-8888-4888-8888-888888888888"].entries()) {
+    recordedChecks.push({ eventId: `aaaaaaaa-0000-4000-8000-${String(400 + index).padStart(12, "0")}`,
+      phase: "expansion", tool: "get_breakdowns", requestedModelId: modelId, outcome: "succeeded",
+      result: `Expansion breakdown ${modelId}`, storageOrigin: "server" });
+  }
+  for (const phase of ["expansion", "q4_q5", "consolidation"]) {
+    recordedChecks.push({
+      eventId: { expansion: "aaaaaaaa-0000-4000-8000-000000000101", q4_q5: "aaaaaaaa-0000-4000-8000-000000000102",
+        consolidation: "aaaaaaaa-0000-4000-8000-000000000104" }[phase],
+      phase, tool: "list_untranslated_symbols", outcome: "succeeded", result: "Second language",
+      storageOrigin: "server", checkScopeComplete: true, requestedLanguageId: translatedIds[1], compareLanguageId: primaryLanguageId, recordedAtMs: 1
+    });
+  }
+  recordedChecks.push({
+    eventId: "aaaaaaaa-0000-4000-8000-000000000103",
+    phase: "expansion", tool: "list_untranslated_symbols", outcome: "succeeded",
+    result: "Older event without a language", storageOrigin: "server", checkScopeComplete: true,
+    recordedAtMs: 2
+  });
+  recordedChecks.push({
+    eventId: "aaaaaaaa-0000-4000-8000-000000000099",
+    phase: "expansion", tool: "review_process_model", outcome: "succeeded",
+    result: "Review of another model", storageOrigin: "server",
+    requestedModelId: pilotEvidence.detailModelIds[0], recordedAtMs: 2
+  });
+  for (const [index, modelId] of [
+    "88888888-8888-4888-8888-888888888888",
+    "99999999-9999-4999-8999-999999999999"
+  ].entries()) {
+    recordedChecks.push({
+      eventId: `aaaaaaaa-0000-4000-8000-${String(104 + index).padStart(12, "0")}`,
+      phase: "expansion", tool: "review_process_model", outcome: "succeeded",
+      result: `Review ${modelId}`, storageOrigin: "server", requestedModelId: modelId
+    });
+  }
+  recordedChecks.push({
+    eventId: "aaaaaaaa-0000-4000-8000-000000000100",
+    phase: "q4_q5", tool: "get_navigation_tree", outcome: "succeeded",
+    result: "Navigation from the wrong root", storageOrigin: "server",
+    requestedModelId: pilotEvidence.detailModelIds[0], recordedAtMs: 2
+  });
+  let failDeliveryEvents = true;
+  let failQ5Events = false;
+  const { elements, dynamicElements, context, calls, ready } = harness([], {
+    "/v1/project-pages?limit=100": [{ projects: [project], nextCursor: null }],
+    __fetch: async (url, options) => {
+      const method = options.method || "GET";
+      if (url === `/v1/projects/${projectId}/ims/runs/${runId}/tool-events`) {
+        if (run.phase === "q4_q5" && failQ5Events) {
+          return { status: 503, error: "Tool event storage unavailable" };
+        }
+        if (run.phase === "acceptance" && failDeliveryEvents) {
+          return { status: 503, error: "Tool event storage unavailable" };
+        }
+        return { events: recordedChecks, createdModels };
+      }
+      if (url === `/v1/projects/${projectId}/ims/runs?limit=100`) {
+        return { runs: [{
+          id: run.id, projectId, revision: run.revision, createdAtMs: run.createdAtMs,
+          phase: run.phase, status: run.status, baselineSha256: run.baselineSha256
+        }], nextCursor: null };
+      }
+      if (url === `/v1/projects/${projectId}/ims/runs/${runId}` && method === "GET") return run;
+      if (url === `/v1/projects/${projectId}/ims/runs/${runId}` && method === "PATCH") {
+        run = { ...run, ...JSON.parse(options.body), revision: run.revision + 1 };
+        return run;
+      }
+      if (url === `/v1/projects/${projectId}/sources?limit=100`) {
+        return { sources: [planId, sourceId], next_cursor: null };
+      }
+      if (url === `/v1/projects/${projectId}/artifacts/IMS-SOURCE-INDEX.json`) return sourceIndex;
+      const artifactRevision = url.match(
+        new RegExp(`/v1/projects/${projectId}/artifacts/([^/?]+)/revisions/([^/?]+)$`)
+      );
+      if (artifactRevision) {
+        return artifactRevisions.get(artifactRevision[1])?.get(decodeURIComponent(artifactRevision[2]))
+          || missing();
+      }
+      const artifact = url.match(new RegExp(`/v1/projects/${projectId}/artifacts/([^/?]+)$`));
+      if (artifact) {
+        const name = decodeURIComponent(artifact[1]);
+        if (method === "GET") return latestArtifacts.get(name) || missing();
+        if (method === "PUT") {
+          const saved = {
+            version: 2, project_id: projectId, name,
+            revision: `cccccccc-0000-4000-8000-${String(revision++).padStart(12, "0")}`,
+            text: JSON.parse(options.body).text
+          };
+          latestArtifacts.set(name, saved);
+          if (!artifactRevisions.has(name)) artifactRevisions.set(name, new Map());
+          artifactRevisions.get(name).set(saved.revision, saved);
+          return saved;
+        }
+      }
+      return undefined;
+    }
+  });
+  await ready;
+  await elements["project-nav"].children[0].emit("click");
+  assert.equal(elements["expansion-workflow"].hidden, false);
+
+  await settled();
+  assert.equal(elements["expansion-planned-areas"].value, "Support\nCompliance");
+  await elements["expansion-save-plan"].emit("click");
+  assert.deepEqual(JSON.parse(latestArtifacts.get("IMS-EXPANSION.json").text).plannedAreas,
+    ["Support", "Compliance"]);
+
+  elements["expansion-detail-ids"].value = "66666666-6666-4666-8666-666666666666\n88888888-8888-4888-8888-888888888888";
+  elements["expansion-overview-id"].value = "99999999-9999-4999-8999-999999999999";
+  elements["expansion-workflow"].emit("input");
+  for (const id of ["66666666-6666-4666-8666-666666666666", "88888888-8888-4888-8888-888888888888"]) {
+    dynamicElements[`expansion-model-review_process_model-${id}-passed`].checked = true;
+    dynamicElements[`expansion-model-review_process_model-${id}-result`].value = "Observed model review";
+    dynamicElements[`expansion-model-get_breakdowns-${id}-passed`].checked = true;
+    dynamicElements[`expansion-model-get_breakdowns-${id}-result`].value = "Observed breakdown";
+  }
+  for (const [tool] of [
+    ["verify_handoffs"],
+    ["verify_document_links"], ["list_untranslated_symbols"]
+  ]) {
+    for (const languageId of tool === "list_untranslated_symbols" ? translatedIds : [""]) {
+      const field = `expansion-${tool}${languageId ? `-${languageId}` : ""}`;
+      dynamicElements[`${field}-passed`].checked = true;
+      dynamicElements[`${field}-result`].value = `Observed ${tool} ${languageId}`;
+    }
+  }
+  elements["expansion-workflow"].emit("input");
+  await elements["expansion-save-area"].emit("click");
+  assert.match(elements["expansion-status"].textContent, /Registrera en modellgranskning/);
+  dynamicElements["expansion-model-review_process_model-99999999-9999-4999-8999-999999999999-passed"].checked = true;
+  dynamicElements["expansion-model-review_process_model-99999999-9999-4999-8999-999999999999-result"].value = "Observed overview review";
+  await elements["expansion-save-area"].emit("click");
+  assert.equal(expansionSavedAreaCount(latestArtifacts), 1);
+  assert.equal(JSON.parse(latestArtifacts.get("IMS-EXPANSION.json").text).areas[0].modelReviews[0].check.eventId,
+    recordedChecks[0].eventId);
+  assert.equal(JSON.parse(latestArtifacts.get("IMS-EXPANSION.json").text).areas[0].modelReviews.length, 3);
+  assert.deepEqual(JSON.parse(latestArtifacts.get("IMS-EXPANSION.json").text).areas[0].modelBreakdowns
+    .map(item => item.check.eventId), ["aaaaaaaa-0000-4000-8000-000000000400", "aaaaaaaa-0000-4000-8000-000000000401"]);
+  assert.equal(JSON.parse(latestArtifacts.get("IMS-EXPANSION.json").text).version, 3);
+  const translationChecks = JSON.parse(latestArtifacts.get("IMS-EXPANSION.json").text)
+    .areas[0].checks.filter(check => check.tool === "list_untranslated_symbols");
+  assert.deepEqual(translationChecks.map(check => check.languageId), translatedIds);
+  assert.deepEqual(translationChecks.map(check => check.eventId), [
+    recordedChecks.find(item => item.phase === "expansion" && item.requestedLanguageId === translatedIds[0]).eventId,
+    "aaaaaaaa-0000-4000-8000-000000000101"
+  ]);
+  assert.equal(elements["expansion-approve"].disabled, true);
+  assert.ok(run.generatedModels.some(model => model.modelId === pilotEvidence.detailModelIds[0]));
+  assert.ok(run.generatedModels.some(model => model.modelId === "66666666-6666-4666-8666-666666666666"));
+  await elements["project-nav"].children[0].emit("click");
+  assert.equal(elements["expansion-planned-areas"].value, "Support\nCompliance");
+  assert.equal(elements["expansion-detail-ids"].value,
+    "66666666-6666-4666-8666-666666666666\n88888888-8888-4888-8888-888888888888");
+  assert.equal(dynamicElements[`expansion-list_untranslated_symbols-${translatedIds[1]}-result`].value,
+    `Observed list_untranslated_symbols ${translatedIds[1]}`);
+
+  elements["expansion-area-select"].value = "Compliance";
+  elements["expansion-area-select"].emit("change");
+  elements["expansion-disposition"].value = "outOfScope";
+  elements["expansion-disposition"].emit("change");
+  elements["expansion-out-of-scope-reason"].value = "Ägs av ett separat kvalitetssystem.";
+  await elements["expansion-save-area"].emit("click");
+  elements["expansion-reviewed"].checked = true;
+  elements["expansion-workflow"].emit("input");
+  assert.equal(elements["expansion-approve"].disabled, false,
+    `${elements["expansion-status"].textContent} ${elements["expansion-review-summary"].textContent}`);
+  await elements["expansion-approve"].emit("click");
+  assert.equal(run.phase, "l0");
+  assert.equal(run.decisions.at(-1).gate, "expansion");
+  assert.equal(JSON.parse(latestArtifacts.get("IMS-EXPANSION.json").text).areas.length, 2);
+
+  elements["l0-model-id"].value = "77777777-7777-4777-8777-777777777777";
+  for (const [tool] of [["review_process_model"], ["get_navigation_tree"]]) {
+    dynamicElements[`l0-${tool}-passed`].checked = true;
+    dynamicElements[`l0-${tool}-result`].value = `Observed ${tool}`;
+  }
+  elements["l0-reviewed"].checked = true;
+  elements["l0-workflow"].emit("input");
+  await elements["l0-approve"].emit("click");
+  assert.equal(run.phase, "consolidation");
+  assert.equal(run.decisions.at(-1).gate, "l0");
+  await elements["project-nav"].children[0].emit("click");
+  elements["consolidation-process-models"].value = `Hantera ärende | ${pilotEvidence.detailModelIds[0]}`;
+  for (const [tool] of [["verify_handoffs"], ["list_orphan_symbols"], ["list_untranslated_symbols"],
+    ["describe_role"], ["verify_document_links"]]) {
+    for (const languageId of tool === "list_untranslated_symbols" ? translatedIds : [""]) {
+      const field = `consolidation-${tool}${languageId ? `-${languageId}` : ""}`;
+      dynamicElements[`${field}-passed`].checked = true;
+      dynamicElements[`${field}-result`].value = `Observed ${tool} ${languageId}`;
+    }
+  }
+  elements["consolidation-reviewed"].checked = true;
+  elements["consolidation-workflow"].emit("input");
+  await elements["consolidation-approve"].emit("click");
+  assert.equal(run.phase, "q4_q5", elements["consolidation-status"].textContent);
+  assert.equal(run.decisions.at(-1).gate, "consolidation");
+  assert.deepEqual(JSON.parse(latestArtifacts.get("CONSOLIDATION.json").text).processModels,
+    [{ processTitle: "Hantera ärende", modelId: pilotEvidence.detailModelIds[0] }]);
+  await elements["project-nav"].children[0].emit("click");
+
+  for (const [tool] of [
+    ["get_navigation_tree"], ["verify_process_coverage"], ["verify_handoffs"],
+    ["verify_document_links"], ["list_orphan_symbols"], ["list_untranslated_symbols"]
+  ]) {
+    for (const languageId of tool === "list_untranslated_symbols" ? translatedIds : [""]) {
+      const field = `q4-${tool}${languageId ? `-${languageId}` : ""}`;
+      dynamicElements[`${field}-passed`].checked = true;
+      dynamicElements[`${field}-result`].value = `Observed ${tool} ${languageId}`;
+    }
+  }
+  elements["q4-section"].emit("input");
+  vm.runInNewContext("renderQ4Q5Evidence()", context);
+  assert.equal(dynamicElements[`q4-list_untranslated_symbols-${translatedIds[1]}-result`].value,
+    `Observed list_untranslated_symbols ${translatedIds[1]}`);
+  elements["q4-reviewed"].checked = true;
+  elements["q4q5-workflow"].emit("input");
+  await elements["q4-approve"].emit("click");
+  assert.equal(run.decisions.at(-1).gate, "q4");
+  assert.equal(JSON.parse(latestArtifacts.get("Q4-VALIDATION.json").text).checks.length, 7);
+  assert.equal(JSON.parse(latestArtifacts.get("Q4-VALIDATION.json").text).checks[0].eventId,
+    recordedChecks.find(item => item.phase === "q4_q5" && item.tool === "get_navigation_tree").eventId);
+
+  elements["q5-source-map"].value = `Plan ${planId} maps to the IMS.`;
+  elements["q5-reviewed"].checked = true;
+  elements["q5-section"].emit("input");
+  vm.runInNewContext("renderQ4Q5Evidence()", context);
+  assert.equal(elements["q5-source-map"].value, `Plan ${planId} maps to the IMS.`);
+  assert.equal(elements["q5-reviewed"].checked, true);
+  elements["q5-reviewed"].emit("change");
+  await elements["q5-approve"].emit("click");
+  assert.match(elements["q5-status"].textContent, /varje baslinje-ID/);
+  assert.notEqual(run.decisions.at(-1).gate, "q5");
+  elements["q5-source-map"].value =
+    `Plan ${planId} maps to the IMS; source ${sourceId} supports the agreed process.`;
+  await elements["q5-approve"].emit("click");
+  assert.match(elements["q5-status"].textContent, /motivering/);
+  dynamicElements[`q5-link-${planId}-note`].value = "Plan supports the pilot model.";
+  dynamicElements[`q5-link-${planId}-models`].value = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  dynamicElements[`q5-link-${sourceId}-note`].value = "Reference material without a specific model.";
+  dynamicElements[`q5-link-${sourceId}-exception`].checked = true;
+  await elements["q5-approve"].emit("click");
+  assert.match(elements["q5-status"].textContent, /modell utanför/);
+  dynamicElements[`q5-link-${planId}-models`].value = pilotEvidence.detailModelIds[0];
+  failQ5Events = true;
+  await vm.runInNewContext("loadQ5ModelEvidence(activeRun)", context);
+  assert.match(elements["q5-model-evidence-status"].textContent, /kunde inte läsas/);
+  await elements["q5-approve"].emit("click");
+  assert.match(elements["q5-status"].textContent, /Läs in modellernas/);
+  failQ5Events = false;
+  await vm.runInNewContext("loadQ5ModelEvidence(activeRun)", context);
+  assert.match(elements["q5-model-evidence"].textContent, /Read back 77777777-7777-4777-8777-777777777777/,
+    elements["q5-model-evidence-status"].textContent);
+  await elements["q5-approve"].emit("click");
+  assert.deepEqual(JSON.parse(latestArtifacts.get("Q5-SOURCE-MAP.json").text).mappedSourceIds,
+    [planId, sourceId]);
+  assert.equal(JSON.parse(latestArtifacts.get("Q5-SOURCE-MAP.json").text).version, 2);
+  assert.equal(elements["q4q5-continue"].disabled, false);
+  await elements["q4q5-continue"].emit("click");
+  assert.equal(run.phase, "acceptance");
+  assert.match(elements["delivery-support-status"].textContent, /kunde inte läsas/);
+  assert.equal(elements["delivery-submit"].disabled, true);
+  failDeliveryEvents = false;
+  const missingReadbackIndex = recordedChecks.findIndex(item =>
+    item.tool === "get_process_overview" && item.requestedModelId === pilotEvidence.detailModelIds[0]);
+  const [missingReadback] = recordedChecks.splice(missingReadbackIndex, 1);
+  await elements["delivery-support-retry"].emit("click");
+  assert.match(elements["delivery-support-status"].textContent, /saknar skapande eller readback/);
+  assert.equal(elements["delivery-submit"].disabled, true);
+  recordedChecks.push(missingReadback);
+  await elements["delivery-support-retry"].emit("click");
+  assert.match(elements["delivery-support"].textContent, /toolResult/, elements["q4q5-review-summary"].textContent);
+  assert.match(elements["delivery-support"].textContent, /Actual verify_handoffs/);
+  assert.match(elements["delivery-support"].textContent, /Matcha dokumentrötterna/);
+  assert.match(elements["delivery-support"].textContent, /"openExceptions"/);
+  assert.match(elements["delivery-support"].textContent, /Second language/);
+  assert.match(elements["delivery-support"].textContent, /Read back 11111111-1111-4111-8111-111111111111/);
+  assert.match(elements["delivery-support"].textContent, /Plan supports the pilot model/);
+  assert.match(elements["delivery-support"].textContent, /Reference material without a specific model/);
+  assert.match(elements["delivery-support"].textContent, /Pilot review 11111111-1111-4111-8111-111111111111/);
+
+  elements["delivery-summary"].value = "IMS: Kundorder och handoffs är avstämda.";
+  elements["delivery-human-tasks"].value = "Verksamheten utser processägare.";
+  await elements["delivery-submit"].emit("click");
+  assert.equal(run.status, "waiting_for_user", `${elements["delivery-status"].textContent} / ${elements["q4q5-review-summary"].textContent}`);
+  assert.equal(JSON.parse(latestArtifacts.get("IMS-DELIVERY.json").text).evidence.length, 6);
+  await elements["project-nav"].children[0].emit("click");
+  assert.match(elements["delivery-support"].textContent, /Actual verify_handoffs/);
+  elements["delivery-business-reviewed"].checked = true;
+  elements["delivery-review-notes"].value = "Förtydliga ägarskapet för en handoff.";
+  elements["delivery-review-notes"].emit("input");
+  await elements["delivery-reject"].emit("click");
+  assert.equal(run.status, "needs_correction");
+  assert.equal(run.decisions.at(-1).outcome, "rejected");
+  assert.match(JSON.parse(latestArtifacts.get("IMS-DELIVERY.json").text).reviewNotes,
+    /Förtydliga ägarskapet/);
+
+  elements["delivery-summary"].value = "IMS: Kundorder och ägarskap är nu förtydligade.";
+  elements["delivery-human-tasks"].value = "Verksamheten följer upp processägaren.";
+  elements["delivery-corrections-confirmed"].checked = true;
+  elements["acceptance-workflow"].emit("input");
+  await elements["delivery-submit"].emit("click");
+  assert.equal(run.status, "waiting_for_user");
+  elements["delivery-business-reviewed"].checked = true;
+  elements["delivery-business-reviewed"].emit("change");
+  await elements["delivery-accept"].emit("click");
+  assert.equal(run.status, "complete");
+  assert.equal(run.decisions.at(-1).outcome, "accepted");
+  assert.equal(elements["acceptance-workflow"].hidden, true);
+  await settled();
+  assert.match(elements["completed-evidence"].textContent, /Kundorder och ägarskap/);
+
+  function expansionSavedAreaCount(artifacts) {
+    return JSON.parse(artifacts.get("IMS-EXPANSION.json").text).areas.length;
+  }
 });
 
 test("reruns load the full historical baseline and restrict changed plans to G0", async () => {

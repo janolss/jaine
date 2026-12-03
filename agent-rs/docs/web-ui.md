@@ -23,20 +23,32 @@ a chat application:
 - **IMS projects (`/simple/`):** the landing view lists projects separately
   from chats. Create/open a project without starting a chat; cards show the
   latest run's phase, state, next action, baseline digest, target repository
-  and start time. The workspace guides plan/source import, a G0 consultant
-  decision and a G1 business-specialist decision. G0/G1 evidence is stored as
-  revisioned project artifacts. G0 records an agreed target-repository name
-  separately in `STATE.md`; the repository ID and access are verified in G2.
-  Handoff records the contract before G2's scoped repository and smoke checks.
-  Pilot/G3 records model IDs, the overview-model rule, consultant attestations
-  for reviews, breakdowns, translations, documents and handoffs, and a
-  revisioned `PILOT-DELIVERY.json`. Submission pauses model writes until the
-  business specialist accepts or rejects. Rejection stores correction notes;
-  work resumes only after an explicit correction confirmation. Acceptance
-  advances to Expansion. These checklists are human attestations, not observed
-  2c8 results. A stale checkpoint response reloads the current run without
-  marking the gate approved. Expansion and later stages remain visible but are
-  not yet active in the web workflow.
+  and start time. The workspace guides plan/source import, G0/G1 decisions,
+  handoff, G2, pilot/G3 and the later delivery stages. G0 records an agreed
+  target-repository name separately in `STATE.md`; the repository ID and
+  access are verified in G2. Handoff records the contract before G2's scoped
+  repository and smoke checks. Pilot shows the run-linked G1 design revision,
+  the target repository and the saved pilot area; new G1 decisions are bound
+  to the reviewed design revision. Pilot/G3 records model IDs and consultant
+  attestations for reviews, breakdowns, translations, documents and handoffs.
+  Submission pauses model writes until the business specialist accepts or
+  rejects; rejection stores correction notes and requires an explicit resume.
+  Expansion records each planned area as completed or out of scope, with
+  model IDs and four observed checks for completed areas. L0 records its model
+  ID and breakdown/navigation results. Q4 captures six validation types, with
+  a separate translation check for each configured language, and
+  the backend denies model writes in Q4/Q5; Q5 requires a source map containing
+  every plan and source ID in the locked baseline. Each phase has a revisioned
+  artifact and explicit consultant decision. Server-captured model creation,
+  readback and phase-scoped check events support these gates, but not every
+  aspect of their scope or meaning is automatically verified. The final
+  `IMS-DELIVERY.json` references the gate revisions, and the delivery view shows
+  recorded check results, exceptions and Pilot creation/readback results from
+  the originating run. Missing results block the delivery preview and can be
+  retried. A business specialist can reject it
+  for correction and resubmission; model writes remain blocked in Acceptance. A
+  stale checkpoint response reloads the current run without marking the gate
+  approved.
 - **Project chat and history:** open the workspace's chat for the current step;
   the session is bound to the project and may include one selected source in a
   question. Run history is read-only. A new run can be forked from a selected

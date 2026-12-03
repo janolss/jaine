@@ -32,16 +32,20 @@ CALLS = ["lock_write_repository", WRITE_TOOL]
 # The packaged catalog tools that must ask the user. A new modelM8 tool has to be
 # added here or to READ_ONLY_TOOL_NAMES, so a lock update cannot skip the review.
 CONFIRMED_TOOLS = {
-    "accept_draft_model", "add_process_step", "apply_model_proposal", "confirm_translations",
+    "add_process_step", "apply_model_proposal", "check_relation_script", "confirm_translations",
     "create_breakdown", "create_canvas_edge", "create_description_type", "create_document_root",
-    "create_document_type", "create_layer", "create_model_version", "create_process_map",
-    "create_process_model", "create_repository", "delete_breakdown", "delete_canvas_edge",
-    "delete_canvas_vertex", "delete_layer", "delete_model", "delete_mt_document", "delete_symbol",
-    "execute_relation", "link_breakdown", "link_document", "lock_write_repository",
-    "move_canvas_vertices", "place_in_swimlane", "retarget_vertex_symbol", "reuse_symbol",
-    "set_activity_controls", "set_activity_performer", "set_activity_used_by", "set_step_io",
-    "unlink_document", "unlock_write_repository", "update_canvas_edges",
-    "update_model_description", "update_model_version", "update_swimlane_settings",
+    "create_document_type", "create_layer", "create_model_context", "create_model_version",
+    "create_process_map", "create_process_model", "create_relation", "create_repository",
+    "delete_breakdown", "delete_canvas_edge", "delete_canvas_vertex", "delete_description_type",
+    "delete_document_root", "delete_document_type", "delete_layer", "delete_matrix",
+    "delete_model", "delete_model_context", "delete_mt_document", "delete_relation",
+    "delete_symbol", "execute_relation", "link_breakdown", "link_document",
+    "lock_write_repository", "move_canvas_vertices", "place_in_swimlane",
+    "retarget_vertex_symbol", "reuse_symbol", "set_activity_controls", "set_activity_performer",
+    "set_activity_used_by", "set_step_io", "unlink_document", "unlock_write_repository",
+    "update_canvas_edges", "update_description_type", "update_document_root",
+    "update_document_type", "update_model_context", "update_model_description",
+    "update_model_version", "update_relation", "update_repository", "update_swimlane_settings",
     "update_symbol_description", "update_titles",
 }
 

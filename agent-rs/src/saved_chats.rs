@@ -34,6 +34,16 @@ pub(crate) struct SavedChat {
     /// Seconds since 1970.
     pub(crate) updated: u64,
     pub(crate) turns: Vec<ChatTurn>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) scope: Option<SavedChatScope>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct SavedChatScope {
+    pub(crate) project_id: Option<String>,
+    pub(crate) workflow_binding: Option<crate::sessions::WorkflowSessionBinding>,
+    pub(crate) model_writes_blocked: bool,
 }
 
 impl SavedChat {
@@ -53,6 +63,7 @@ impl SavedChat {
             title: String::new(),
             updated: now(),
             turns: Vec::new(),
+            scope: None,
         }
     }
 

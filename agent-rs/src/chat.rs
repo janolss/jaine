@@ -635,19 +635,27 @@ async fn confirm_tool_call(
     if tools::is_read_only_tool(name) {
         return Ok(None);
     }
-    let write_allowed = match crate::sessions::read_project(session_id) {
-        Ok(Some((_, Some(project_id)))) => project_data.as_ref().ok_or(()).and_then(|data| {
-            crate::ims_workflow::model_tool_allowed(
-                data,
-                &project_id,
-                &request.context.repository_id,
-                name,
-                args,
-            )
-            .map_err(|_| ())
-        }),
-        Ok(_) => Ok(true),
-        Err(_) => Err(()),
+    if !matches!(crate::sessions::model_writes_blocked(session_id), Ok(false)) {
+        return Err(json!({
+            "error": "Model writes are blocked because this saved chat's original project scope cannot be verified. Nothing was changed. Open a new workflow chat.",
+            "tool": name,
+        }).to_string());
+    }
+    let (write_allowed, project_scoped) = match crate::sessions::read_project(session_id) {
+        Ok(Some((_, Some(project_id)))) => (
+            project_data.as_ref().ok_or(String::new()).and_then(|data| {
+                crate::ims_workflow::model_tool_allowed(
+                    data,
+                    &project_id,
+                    &request.context.repository_id,
+                    name,
+                    args,
+                )
+            }),
+            true,
+        ),
+        Ok(_) => (Ok(true), false),
+        Err(_) => (Err(String::new()), false),
     };
     match write_allowed {
         Ok(true) => {}
@@ -657,9 +665,9 @@ async fn confirm_tool_call(
                 "tool": name,
             }).to_string());
         }
-        Err(()) => {
+        Err(reason) => {
             return Err(json!({
-                "error": "The IMS workflow state could not be verified. Nothing was changed; do not retry until the project state is available.",
+                "error": format!("The IMS workflow did not permit this call. Nothing was changed. {reason}").trim_end().to_owned(),
                 "tool": name,
             }).to_string());
         }
@@ -677,6 +685,7 @@ async fn confirm_tool_call(
                     name,
                     Value::Object(args.clone()),
                     model_title,
+                    !project_scoped,
                 )
                 .await;
             // Arguments are left out: they can hold model content.
@@ -706,7 +715,7 @@ async fn confirm_tool_call(
     .to_string())
 }
 
-async fn run_experimental_tool(
+pub(crate) async fn run_experimental_tool(
     config: &Config,
     name: &str,
     mut args: Map<String, Value>,
@@ -732,6 +741,36 @@ async fn run_experimental_tool(
         }
         args.insert("repositoryId".into(), json!(repository));
     }
+    let project_id = match crate::sessions::read_project(session_id) {
+        Ok(Some((_, Some(project_id)))) => Some(project_id),
+        Ok(_) => None,
+        Err(_) => return Err("Could not verify the project for modelM8 tool evidence".into()),
+    };
+    let workflow_binding = match (project_data, project_id.as_deref()) {
+        (Some(data), Some(project_id)) => {
+            crate::ims_workflow::workflow_call_binding(data, project_id)?
+        }
+        _ => None,
+    };
+    if let Some(binding) = workflow_binding.as_ref() {
+        let session_binding = crate::sessions::read_workflow_binding(session_id)?;
+        if !session_binding
+            .as_ref()
+            .is_some_and(|session| binding.matches_session(session, repository))
+        {
+            return Ok(json!({
+                "error": "This chat is not bound to the active IMS run, phase and repository. Open a new chat for the current workflow step.",
+                "tool": name,
+            }).to_string());
+        }
+    }
+    let event_context = match (project_data, project_id.as_deref()) {
+        (Some(data), Some(project_id)) => {
+            crate::ims_workflow::tool_event_context(data, project_id, repository)?
+        }
+        _ => None,
+    }
+    .map(|context| context.with_tool_arguments(name, &Value::Object(args.clone())));
     let approval =
         match confirm_tool_call(config, name, &args, request, session_id, project_data).await {
             Ok(approval) => approval,
@@ -747,6 +786,152 @@ async fn run_experimental_tool(
             json!({"error": "The answer was cancelled before the call.", "tool": name}).to_string(),
         );
     }
+    let _operation_lock = match (project_data, project_id.as_deref()) {
+        (Some(data), Some(project_id)) => {
+            match crate::ims_workflow::lock_workflow_operation(data.to_path_buf(), project_id).await
+            {
+                Ok(lock) => Some(lock),
+                Err(error) => {
+                    if let (Some(approval), Some(approver)) = (approval, &request.approver) {
+                        approver
+                            .record_outcome(approval, Outcome::NotExecuted)
+                            .await;
+                    }
+                    return Err(format!(
+                        "IMS operation lock unavailable; the call was not executed: {error}"
+                    ));
+                }
+            }
+        }
+        _ => None,
+    };
+    if let (Some(approval), Some(approver)) = (approval, &request.approver)
+        && approver.is_stopped()
+    {
+        approver
+            .record_outcome(approval, Outcome::NotExecuted)
+            .await;
+        return Ok(
+            json!({"error": "The answer was cancelled before the call.", "tool": name}).to_string(),
+        );
+    }
+    if let (Some(data), Some(project_id)) = (project_data, project_id.as_deref()) {
+        let binding = crate::ims_workflow::workflow_call_binding(data, project_id);
+        let same_project = matches!(
+            crate::sessions::read_project(session_id),
+            Ok(Some((_, Some(current)))) if current == project_id
+        );
+        let allowed = tools::is_read_only_tool(name)
+            || matches!(
+                crate::ims_workflow::model_tool_allowed(data, project_id, repository, name, &args),
+                Ok(true)
+            );
+        if !same_project
+            || !matches!(binding, Ok(current) if current == workflow_binding)
+            || !allowed
+        {
+            if let (Some(approval), Some(approver)) = (approval, &request.approver) {
+                approver
+                    .record_outcome(approval, Outcome::NotExecuted)
+                    .await;
+            }
+            return Ok(json!({
+                "error": "The IMS run or its permissions changed while the call was pending. Nothing was changed; reload the project before trying again.",
+                "tool": name,
+            }).to_string());
+        }
+    }
+    let write_operation = if !tools::is_read_only_tool(name) {
+        if let (Some(data), Some(context), Some(approval_id)) =
+            (project_data, event_context.as_ref(), approval)
+        {
+            match crate::ims_workflow::unresolved_model_writes(data, context) {
+                Ok(false) => {}
+                Ok(true) => {
+                    if let Some(approver) = &request.approver {
+                        approver
+                            .record_outcome(approval_id, Outcome::NotExecuted)
+                            .await;
+                    }
+                    return Ok(json!({
+                        "error": "A previous model write has an unknown outcome or a created model has not been verified by readback. No new write was executed. Read the model in the target repository; if the outcome is unknown, inspect it and start a separately reviewed recovery run. Do not repeat the earlier call automatically.",
+                        "tool": name,
+                    }).to_string());
+                }
+                Err(error) => {
+                    if let Some(approver) = &request.approver {
+                        approver
+                            .record_outcome(approval_id, Outcome::NotExecuted)
+                            .await;
+                    }
+                    return Err(format!(
+                        "Could not verify previous model writes; the call was not executed: {error}"
+                    ));
+                }
+            }
+            if context.needs_registered_write_scope(name) {
+                let live = call_discovered_modelm8_tool(config, "get_write_scope", json!({}))
+                    .await
+                    .ok()
+                    .and_then(|result| tool_text(&result).ok());
+                let registered = match live.as_deref() {
+                    Some(live) => {
+                        crate::ims_workflow::live_write_scope_registered(data, context, live)
+                    }
+                    None => Ok(false),
+                };
+                if !matches!(registered, Ok(true)) {
+                    if let Some(approver) = &request.approver {
+                        approver
+                            .record_outcome(approval_id, Outcome::NotExecuted)
+                            .await;
+                    }
+                    return Ok(json!({
+                        "error": "modelM8 does not show a registered direct-write process locked to the target repository; it may have restarted. No write was executed. Call lock_write_repository with only the target repositoryId if the scope is unlocked, then call get_write_scope so JAIne can record the process, and try again.",
+                        "tool": name,
+                    }).to_string());
+                }
+            }
+            if let Err(error) =
+                crate::ims_workflow::ensure_model_write_event_capacity(data, context)
+            {
+                if let Some(approver) = &request.approver {
+                    approver
+                        .record_outcome(approval_id, Outcome::NotExecuted)
+                        .await;
+                }
+                return Err(format!(
+                    "Could not reserve space for the write result; the call was not executed: {error}"
+                ));
+            }
+            let operation_id = Uuid::new_v4();
+            if let Err(error) = crate::ims_workflow::store_model_tool_event(
+                data.to_path_buf(),
+                context.clone().for_started_write(operation_id),
+                name,
+                crate::ims_workflow::ToolCallOutcome::Unknown,
+                Some(approval_id),
+                Some("The write may have started; its outcome has not yet been recorded.".into()),
+                None,
+            )
+            .await
+            {
+                if let Some(approver) = &request.approver {
+                    approver
+                        .record_outcome(approval_id, Outcome::NotExecuted)
+                        .await;
+                }
+                return Err(format!(
+                    "Could not record the write before execution; the call was not executed: {error}"
+                ));
+            }
+            Some(operation_id)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     if let Some(approver) = &request.approver {
         approver.running_tool(name);
     }
@@ -770,10 +955,91 @@ async fn run_experimental_tool(
             crate::changes::record(repository, name, &arguments);
         }
     }
-    match result {
-        Ok(result) => tool_text(&result),
-        Err(error) if error.interrupted() => Err(error.to_string()),
-        Err(error) => Ok(json!({"error": error.to_string(), "tool": name}).to_string()),
+    let (result_text, outcome, call_error) = match &result {
+        Ok(result) => match tool_text(result) {
+            Ok(text) => (text, crate::ims_workflow::ToolCallOutcome::Succeeded, None),
+            Err(error) => (
+                error.clone(),
+                crate::ims_workflow::ToolCallOutcome::Failed,
+                Some(error),
+            ),
+        },
+        Err(error) => {
+            let outcome = if error.stopped_before_execution() {
+                crate::ims_workflow::ToolCallOutcome::NotExecuted
+            } else if !tools::is_read_only_tool(name) && crate::changes::changes_models(name) {
+                crate::ims_workflow::ToolCallOutcome::Unknown
+            } else {
+                crate::ims_workflow::ToolCallOutcome::Failed
+            };
+            (
+                json!({"error": error.to_string(), "tool": name,
+                    "recovery": if outcome == crate::ims_workflow::ToolCallOutcome::Unknown {
+                        "The write outcome is unknown. Inspect the repository; do not repeat the call automatically."
+                    } else { "The call did not complete successfully." }
+                }).to_string(),
+                outcome,
+                error.interrupted().then(|| error.to_string()),
+            )
+        }
+    };
+    if let Some(context) = event_context {
+        let secret_key = config
+            .modelm8_process
+            .as_ref()
+            .and_then(|manager| manager.web_key());
+        let (stored_result, omitted) =
+            if contains_sensitive_value(&json!(result_text), config, secret_key.as_deref()) {
+                (None, Some("sensitive"))
+            } else if result_text.len() > 128 * 1024 {
+                (None, Some("too_large"))
+            } else {
+                (Some(result_text.clone()), None)
+            };
+        let Some(data) = project_data else {
+            return Err(
+                "The modelM8 call may have completed, but project storage is unavailable. \
+                 Do not repeat a write; verify the target repository first."
+                    .into(),
+            );
+        };
+        let context = if let Some(operation_id) = write_operation {
+            context.for_finished_write(operation_id)
+        } else if outcome == crate::ims_workflow::ToolCallOutcome::Succeeded
+            && let Some(result) = stored_result.as_deref()
+            && let Some(operation_id) = crate::ims_workflow::verified_creation_for_readback(
+                data, &context, name, &arguments, result,
+            )?
+        {
+            context.with_verified_creation(operation_id)
+        } else if let Some(snapshot) =
+            crate::ims_workflow::snapshot_for_check(data, &context, name)?
+        {
+            context.with_phase_write_snapshot(snapshot)
+        } else {
+            context
+        };
+        crate::ims_workflow::store_model_tool_event(
+            data.to_path_buf(),
+            context,
+            name,
+            outcome,
+            approval,
+            stored_result,
+            omitted,
+        )
+        .await
+        .map_err(|error| {
+            format!(
+                "The modelM8 call may have completed, but JAIne could not save its result: \
+                 {error}. Do not repeat a write; verify the target repository first."
+            )
+        })?;
+    }
+    if let Some(error) = call_error {
+        Err(error)
+    } else {
+        Ok(result_text)
     }
 }
 
@@ -1556,14 +1822,38 @@ async fn resolve_project_source(
     let Some(data) = data else {
         return Err(fail("Local project storage unavailable".into()));
     };
+    let binding = crate::sessions::read_workflow_binding(session_id).map_err(&fail)?;
+    let project_id = Uuid::parse_str(&source.project_id).expect("validated project UUID");
     match crate::projects::read_chat_source(
         data.to_path_buf(),
-        Uuid::parse_str(&source.project_id).expect("validated project UUID"),
+        project_id,
         Uuid::parse_str(&source.source_id).expect("validated source UUID"),
     )
     .await
     {
-        Ok(Some(content)) => Ok(Some((source.source_id.clone(), content))),
+        Ok(Some(content)) => {
+            if let Some(binding) = binding {
+                let data = data.to_path_buf();
+                let source_id = source.source_id.clone();
+                let check_content = content.clone();
+                let matches = tokio::task::spawn_blocking(move || {
+                    crate::ims_workflow::source_matches_workflow_baseline(
+                        &data,
+                        project_id,
+                        &binding,
+                        &source_id,
+                        &check_content,
+                    )
+                })
+                .await
+                .map_err(|_| fail("Workflow baseline storage unavailable".into()))?
+                .map_err(&fail)?;
+                if !matches {
+                    return Err(fail("__SESSION_CONFLICT__:Selected source does not match the run's locked baseline".into()));
+                }
+            }
+            Ok(Some((source.source_id.clone(), content)))
+        }
         Ok(None) => Err(fail(
             "__SOURCE_NOT_FOUND__:Selected local source was not found".into(),
         )),

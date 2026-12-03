@@ -1598,6 +1598,10 @@ async fn select_model(
 struct BindProjectRequest {
     session_id: String,
     project_id: String,
+    #[serde(default)]
+    run_id: Option<String>,
+    #[serde(default)]
+    phase: Option<String>,
 }
 
 async fn read_session_project(
@@ -1706,6 +1710,8 @@ async fn bind_session_project(
     };
     let session_id = request.session_id;
     let canonical_id = request.project_id;
+    let run_id = request.run_id;
+    let phase = request.phase;
     let outcome = tokio::task::spawn_blocking(move || {
         match projects::lookup(&data, project_id) {
             projects::ProjectLookup::Found => {}
@@ -1725,7 +1731,37 @@ async fn bind_session_project(
                 );
             }
         }
-        match sessions::bind_project(&session_id, generation, &canonical_id) {
+        let binding = if let (Some(run_id), Some(phase)) = (run_id.as_deref(), phase.as_deref()) {
+            if !uuid::Uuid::parse_str(run_id).is_ok_and(|id| id.to_string() == run_id) {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    json!({"error":"Invalid IMS run ID"}),
+                );
+            }
+            match ims_workflow::workflow_session_binding(&data, &canonical_id, run_id) {
+                Ok(Some(binding)) if binding.phase == phase => Some(binding),
+                Ok(_) => {
+                    return (
+                        StatusCode::CONFLICT,
+                        json!({"error":"IMS run or phase is not active"}),
+                    );
+                }
+                Err(_) => {
+                    return (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        json!({"error":"IMS run state unavailable"}),
+                    );
+                }
+            }
+        } else if run_id.is_some() || phase.is_some() {
+            return (
+                StatusCode::BAD_REQUEST,
+                json!({"error":"Run ID and phase must be provided together"}),
+            );
+        } else {
+            None
+        };
+        match sessions::bind_project_workflow(&session_id, generation, &canonical_id, binding) {
             Ok(sessions::BindProject::Bound) => (
                 StatusCode::OK,
                 json!({"sessionId":session_id,"projectId":canonical_id}),
@@ -1845,6 +1881,18 @@ fn router_with_project_data(
             get(ims_workflow::get_run)
                 .patch(ims_workflow::update_checkpoint)
                 .layer(DefaultBodyLimit::max(64 * 1024)),
+        )
+        .route(
+            "/v1/projects/{id}/ims/runs/{run_id}/tool-events",
+            get(ims_workflow::list_tool_events),
+        )
+        .route(
+            "/v1/projects/{id}/ims/runs/{run_id}/recovery-decisions",
+            post(ims_workflow::record_recovery_decision).layer(DefaultBodyLimit::max(32 * 1024)),
+        )
+        .route(
+            "/v1/projects/{id}/ims/runs/{run_id}/active-area",
+            post(ims_workflow::set_active_area).layer(DefaultBodyLimit::max(4 * 1024)),
         )
         .route("/v1/project-pages", get(projects::list_page))
         .route("/v1/projects/{id}", get(projects::get))

@@ -47,6 +47,9 @@ them.
 | `GET /v1/projects/{id}` | Read a project. |
 | `POST`, `GET /v1/projects/{id}/ims/runs` | Create an immutable IMS run baseline / list run summaries. |
 | `GET /v1/projects/{id}/ims/runs/{runId}` | Read an IMS run without opening a chat session. |
+| `GET /v1/projects/{id}/ims/runs/{runId}/tool-events` | Read run-bound tool events and write state. |
+| `POST /v1/projects/{id}/ims/runs/{runId}/recovery-decisions` | Record a human decision for an unresolved prior run. |
+| `POST /v1/projects/{id}/ims/runs/{runId}/active-area` | Record the Expansion area that following writes and checks belong to. |
 | `GET /v1/projects/{id}/sources` | List source IDs, paged. |
 | `GET`, `PUT /v1/projects/{id}/sources/{sourceId}` | Read / store a source. |
 | `GET /v1/projects/{id}/artifacts` | List all artifacts (unpaged). |
@@ -262,6 +265,28 @@ These GETs do not create or reopen chat sessions. Clients can page through
 summaries and sort them by `createdAtMs`; use the full-record endpoint before
 comparing a run or creating a fork.
 
+**`GET /v1/projects/{id}/ims/runs/{runId}/tool-events`** returns `events`,
+`unresolvedWrites`, `createdModels` and `writeSnapshot`. Events identify their
+`storageOrigin`; legacy logs are not authoritative evidence.
+
+**`POST /v1/projects/{id}/ims/runs/{runId}/active-area`** accepts `{"area": "..."}`
+for the latest run while it is in Expansion and in progress. The area must be
+in the approved G1 design, and no write may be unresolved. The server records a
+run-bound event; later Expansion writes and checks carry the area, and an area's
+evidence accepts only its own models and checks. Returns 201 with `eventId`.
+
+**`POST /v1/projects/{id}/ims/runs/{runId}/recovery-decisions`** accepts
+`expectedRevision`, `sourceRunId`, `sourceRevision`, `sourceWriteSnapshot`,
+`inspectionEventId`, `notes` and `confirmed: true`. The active run and source
+must belong to the same project and repository. The source must have unresolved
+writes and match the supplied revision and snapshot. The inspection must be a
+successful supported read in the active run; known created but unverified models
+also require matching `get_process_overview` reads in that run. A separate
+decision is required for each unresolved source run. This records a human
+assessment, not proof of the effect of an uncertain write, and never replays it.
+Later source revisions or writes invalidate the decision. Cross-project use of
+the same repository is not covered by this guard.
+
 **`PATCH /v1/projects/{id}/ims/runs/{runId}`** updates a persisted checkpoint
 with `expectedRevision`, `phase`, `status`, `targetRepositoryId`,
 `gateEvidence`, `decisions` and `generatedModels`; optional `g2Setup` and
@@ -274,8 +299,12 @@ reference names an existing artifact revision in the project.
 Phases can advance only in order:
 `g0 → g1 → handoff → g2 → pilot → expansion → l0 → q4_q5 → acceptance`.
 G0 → G1 requires `STATE.md` evidence and an accepted consultant decision;
-G1 → Handoff requires `G1-DESIGN.md` and an accepted business-specialist
-decision. Later transitions have their own evidence and actor checks. API
+G1 → Handoff requires a structured `G1-DESIGN.md` revision and an accepted
+business-specialist decision bound to that revision. Handoff → G2 requires a
+version 2 `HANDOFF-<runId>.json` revision in the `handoff` gate, bound to G1,
+the target repository and the language/root setup. See
+[ims-workflow-data-model.md](ims-workflow-data-model.md) for the formats and
+legacy migration. Later transitions have their own evidence and actor checks. API
 validation enforces the structured checkpoint; it does not prove that a
 human-attested result was actually observed in 2c8.
 

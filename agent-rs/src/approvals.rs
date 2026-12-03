@@ -465,7 +465,8 @@ impl Approver {
         tool: &str,
         arguments: Value,
     ) -> (Uuid, Decision) {
-        self.ask_about(repository_id, tool, arguments, None).await
+        self.ask_about(repository_id, tool, arguments, None, true)
+            .await
     }
 
     /// As [`Self::ask`], telling the user the title of the model the call is about.
@@ -475,6 +476,7 @@ impl Approver {
         tool: &str,
         arguments: Value,
         model_title: Option<String>,
+        allow_session: bool,
     ) -> (Uuid, Decision) {
         let id = Uuid::new_v4();
         let settled = {
@@ -493,7 +495,8 @@ impl Approver {
                 None
             }
         };
-        let covered = (settled.is_none() && tools::is_session_approvable_tool(tool))
+        let session_approvable = allow_session && tools::is_session_approvable_tool(tool);
+        let covered = (settled.is_none() && session_approvable)
             .then(|| self.grants.covers(&self.session_id, repository_id))
             .flatten()
             .filter(|_| !self.is_stopped() && self.commit_without_asking());
@@ -505,7 +508,7 @@ impl Approver {
             None if covered.is_some() => (Decision::Approved, false, Some("used")),
             None => {
                 let (decision, grant) = self
-                    .wait_for_answer(id, tool, arguments.clone(), model_title)
+                    .wait_for_answer(id, tool, arguments.clone(), model_title, session_approvable)
                     .await;
                 grant_from = grant;
                 let session = grant.map(|_| "granted");
@@ -609,6 +612,7 @@ impl Approver {
         tool: &str,
         arguments: Value,
         model_title: Option<String>,
+        session_approvable: bool,
     ) -> (Decision, Option<u64>) {
         let (answer, answered) = oneshot::channel();
         let asked_at = self.grants.asking(&self.session_id);
@@ -618,7 +622,7 @@ impl Approver {
                 tool: tool.to_string(),
                 arguments,
                 destructive: is_destructive(tool),
-                session_approvable: tools::is_session_approvable_tool(tool),
+                session_approvable,
                 expires_in_seconds: self.timeout.as_secs(),
                 model_title,
             },
@@ -1310,6 +1314,31 @@ mod tests {
         // The call refused earlier stays refused.
         assert_eq!(decisions[3], Decision::Denied);
         assert_eq!(decisions[2], Decision::Approved);
+    }
+
+    #[tokio::test]
+    async fn project_scoped_calls_require_individual_approval_despite_session_grant() {
+        let suspended = Suspended::default();
+        grant(suspended.grants());
+        let turn = suspended.start(
+            "session".into(),
+            LONG,
+            Journal::discard(),
+            |approver| async move {
+                approver
+                    .ask_about("repository", "create_process_model", json!({}), None, false)
+                    .await
+                    .1
+            },
+        );
+        let question = asked(suspended.advance(turn).await);
+        assert!(!question.session_approvable);
+        assert!(matches!(
+            suspended.answer(question.id, "session", Answer::Session),
+            Err(Rejected::OnlyOnce)
+        ));
+        let resumed = suspended.answer(question.id, "session", true).unwrap();
+        assert_eq!(done(suspended.advance(resumed).await), Decision::Approved);
     }
 
     #[tokio::test]

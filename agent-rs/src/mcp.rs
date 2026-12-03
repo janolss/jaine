@@ -199,8 +199,7 @@ fn apply_web_settings(process: &mut Command, base_url: &str, allow_writes: bool)
     process
         .env("TWO_C8_BASE_URL", base_url)
         .env("TWO_C8_ALLOW_WRITES", allow_writes.to_string())
-        .env("TWO_C8_ALLOW_DELETES", allow_writes.to_string())
-        .env("TWO_C8_WRITE_MODE", "direct");
+        .env("TWO_C8_ALLOW_DELETES", allow_writes.to_string());
 }
 
 const MAX_RESTART_ATTEMPTS: usize = 3;
@@ -858,7 +857,6 @@ fn prepare_modelm8_command(command: &Path) -> Result<Command, McpError> {
         "KNOWLEDGE_DIR",
         "TWO_C8_ALLOW_WRITES",
         "TWO_C8_ALLOW_DELETES",
-        "TWO_C8_WRITE_MODE",
         "TWO_C8_WRITE_REQUIRE_LOCK",
         "TWO_C8_WRITE_AUTO_LOCK_ON_CREATE",
         "TWO_C8_WRITE_UNLOCK_MODE",
@@ -2541,6 +2539,7 @@ mod tests {
         assert_eq!(env["TWO_C8_WRITE_DENY_REPOSITORY_NAMES"], "operator-choice");
         assert_eq!(env["TWO_C8_ALLOW_WRITES"], "false");
         assert_eq!(env["TWO_C8_ALLOW_DELETES"], "false");
+        assert!(!env.contains_key("TWO_C8_WRITE_MODE"));
     }
 
     #[test]

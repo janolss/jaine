@@ -10,6 +10,7 @@ let models = [];
 let providers = [];
 let providerGeneration = 0;
 let sessionProvider = null;
+let sessionWorkflowScope = null;
 let sessionGeneration = 0;
 let chatPending = false;
 let openDecision = null;
@@ -82,8 +83,13 @@ const workflowStages = [
   { id: "l0", phase: "l0", label: "L0", title: "Skapa helhet och navigering",
     owner: "JAIne bygger; du verifierar", writes: "Varje modelländring kräver separat godkännande",
     purpose: "Knyt ihop detaljmodellerna till en navigerbar ledningssystemöversikt med samma kanoniska objekt.",
-    instructions: ["Bygg eller komplettera L0.", "Verifiera breakdowns och navigationsträd.",
+    instructions: ["Bygg eller komplettera L0.", "Granska L0 med threeBand och verifiera navigationsträdet.",
       "Registrera observerade resultat och konsultens beslut."] },
+  { id: "consolidation", phase: "consolidation", label: "Konsolidering", title: "Konsolidera före slutkontrollen",
+    owner: "JAIne rättar; du granskar", writes: "Endast rättelser av symboler, översättningar, dokument och beskrivningar",
+    purpose: "Rätta dubbletter, alias, översättningar och dokumentlänkar och verifiera hela handoff-kontraktet innan de skrivskyddade slutkontrollerna.",
+    instructions: ["Kör verify_handoffs mot hela kontraktet och rätta avvikelser.", "Rätta dubbletter och föräldralösa symboler, översätt verksamhetsobjekt och roller och kontrollera dokumentlänkar.",
+      "Registrera faktiska resultat och konsultens beslut."] },
   { id: "q4_q5", phase: "q4_q5", label: "Q4/Q5", title: "Kontrollera helheten mot källorna",
     owner: "JAIne kontrollerar; du bedömer avvikelser", writes: "Kontroller utan reparationsskrivningar",
     purpose: "Verifiera täckning, navigation, handoffs, dokumentlänkar och att källkartan omfattar baslinjen.",
@@ -97,6 +103,35 @@ const workflowStages = [
 ];
 
 const workflowPhaseOrder = workflowStages.filter(stage => stage.phase).map(stage => stage.phase);
+const expansionChecks = [
+  ["verify_handoffs", "Verifiera handoffs"],
+  ["verify_document_links", "Verifiera dokumentlänkar"],
+  ["list_untranslated_symbols", "Kontrollera oöversatta symboler"],
+];
+const pilotChecks = [
+  ["verify_handoffs", "Verifiera handoffs"],
+  ["verify_document_links", "Verifiera dokumentlänkar"],
+  ["list_untranslated_symbols", "Kontrollera oöversatta symboler"],
+];
+const l0Checks = [
+  ["review_process_model", "Granska L0 (threeBand)"],
+  ["get_navigation_tree", "Verifiera navigationsträdet"],
+];
+const consolidationChecks = [
+  ["verify_handoffs", "Handoffs mot hela kontraktet"],
+  ["list_orphan_symbols", "Föräldralösa symboler och dubbletter"],
+  ["list_untranslated_symbols", "Oöversatta symboler, även verksamhetsobjekt och roller"],
+  ["describe_role", "Stickprov på en roll"],
+  ["verify_document_links", "Dokumentlänkar, hela repositoryt"],
+];
+const q4Checks = [
+  ["get_navigation_tree", "Navigationsträd"],
+  ["verify_process_coverage", "Processomfattning"],
+  ["verify_handoffs", "Handoffs"],
+  ["verify_document_links", "Dokumentlänkar"],
+  ["list_orphan_symbols", "Föräldralösa symboler"],
+  ["list_untranslated_symbols", "Oöversatta symboler"],
+];
 let projects = [];
 let projectRunSummaries = new Map();
 let activeProject = null;
@@ -111,22 +146,69 @@ let sourceIndexArtifact = null;
 let focusedStage = null;
 let selectedProjectSource = "";
 let activeView = "library";
-let g2ChatRepositoryLocked = false;
+let workflowChatRepositoryLocked = false;
 let workspaceReady = false;
 let workspaceError = "";
 let evidenceLoadGeneration = 0;
+let pilotDesignLoadGeneration = 0;
+let pilotHandoffLoadGeneration = 0;
 const uploadAttempts = new Map();
 let pendingProjectCreate = null;
 let pendingFork = null;
 let rerunSourceRun = null;
+let expansionEvidence = null;
+let l0Evidence = null;
+let consolidationEvidence = null;
+let q4Evidence = null;
+let q4FormDirty = false;
+let q4FormRunKey = "";
+let q4EditRevision = 0;
+let q5FormDirty = false;
+let q5EditRevision = 0;
+let q5ModelEvidenceKey = "";
+let q5ModelEvidenceGeneration = 0;
+let q5ModelEvidenceReady = false;
+let pilotReviewRunKey = "";
+let pilotReviewFields = [];
+let pilotReviewDrafts = new Map();
+let q5Evidence = null;
+let deliveryEvidence = null;
+let deliverySupport = null;
+let recoverySource = null;
+let recoveryPanelKey = "";
+let recoveryGeneration = 0;
+let expansionDesignKey = "";
+let expansionDesignScope = null;
+let expansionDesignLoading = false;
+let q4RegisterKey = "";
+let q4Register = null;
+let q4RegisterLoading = false;
+let q4RegisterGeneration = 0;
+let pilotDesignScope = null;
+let pilotDesignScopeKey = "";
+let pilotHandoff = null;
+let pilotHandoffKey = "";
+let selectedExpansionArea = "";
+let expansionAreaDirty = false;
+let expansionReviewKey = "";
+let expansionReviewIds = [];
+let expansionReviewDrafts = new Map();
+let workflowEvidenceError = "";
+let workflowToolEvents = [];
+let workflowCreatedModels = [];
+let workflowWritesUnresolved = false;
+let workflowToolEventsRunId = "";
+let workflowToolEventsProjectId;
+let workflowToolEventsError = "";
+let workflowToolEventsGeneration = 0;
 
 function showView(view) {
   activeView = view;
-  if (view !== "chat" && g2ChatRepositoryLocked) {
-    g2ChatRepositoryLocked = false;
+  if (view !== "chat" && workflowChatRepositoryLocked) {
+    workflowChatRepositoryLocked = false;
     $("repository").disabled = availableRepositories.length === 0;
   }
-  if (view === "chat" && g2ChatRepositoryLocked) $("repository").disabled = true;
+  if (view === "chat" && workflowChatRepositoryLocked) $("repository").disabled = true;
   $("project-library").hidden = view !== "library";
   $("project-workspace").hidden = view !== "workspace";
   $("chat-view").hidden = view !== "chat";
@@ -304,6 +386,15 @@ async function readArtifact(projectId, name) {
     if (error.status === 404) return null;
     throw error;
   }
+}
+
+async function readRunArtifact(run, gate, name) {
+  const evidence = run.gateEvidence.filter(item =>
+    item.gate === gate && item.artifactName === name).at(-1);
+  if (!evidence) return null;
+  return request(
+    `/v1/projects/${encodeURIComponent(run.projectId)}/artifacts/${encodeURIComponent(name)}/revisions/${encodeURIComponent(evidence.artifactRevision)}`
+  );
 }
 
 async function loadProjectSources(projectId) {
@@ -507,13 +598,15 @@ function renderRunHistory() {
 
 function renderProjectSources() {
   $("project-source").replaceChildren(new Option("Välj ingen källa för nästa fråga", ""));
-  for (const entry of sourceEntries) {
+  const allowedIds = activeRun ? new Set([activeRun.plan?.sourceId, ...(activeRun.sourceBaseline || []).map(item => item.sourceId)]) : null;
+  const entries = sourceEntries.filter(entry => !allowedIds || allowedIds.has(entry.sourceId));
+  for (const entry of entries) {
     $("project-source").add(new Option(`${entry.kind === "plan" ? "Plan" : "Underlag"} · ${entry.name}`, entry.sourceId));
   }
-  $("project-source").value = sourceEntries.some(entry => entry.sourceId === selectedProjectSource)
-    ? selectedProjectSource : (sourceEntries.find(entry => entry.kind === "plan")?.sourceId || "");
+  $("project-source").value = entries.some(entry => entry.sourceId === selectedProjectSource)
+    ? selectedProjectSource : (activeRun ? "" : entries.find(entry => entry.kind === "plan")?.sourceId || "");
   selectedProjectSource = $("project-source").value;
-  $("project-source").disabled = sourceEntries.length === 0;
+  $("project-source").disabled = entries.length === 0;
   $("project-source-pick").hidden = !activeProject;
 }
 
@@ -544,6 +637,8 @@ function renderStepper() {
 }
 
 function renderStepDetails(index, readOnly) {
+  pilotDesignLoadGeneration += 1;
+  pilotHandoffLoadGeneration += 1;
   const stage = workflowStages[index];
   $("step-kicker").textContent = `${String(index + 1).padStart(2, "0")} / ${workflowStages.length} · ${stage.label}`;
   $("step-title").textContent = stage.title;
@@ -562,14 +657,25 @@ function renderStepDetails(index, readOnly) {
   $("handoff-form").hidden = true;
   $("g2-form").hidden = true;
   $("pilot-workflow").hidden = true;
+  $("expansion-workflow").hidden = true;
+  $("l0-workflow").hidden = true;
+  $("consolidation-workflow").hidden = true;
+  $("q4q5-workflow").hidden = true;
+  $("acceptance-workflow").hidden = true;
   $("completed-step").hidden = true;
   $("later-step").hidden = true;
   const current = currentStageIndex();
   const selectedCurrent = index === current && !readOnly;
+  if ((!selectedCurrent || stage.id !== "q4_q5") && q5ModelEvidenceKey) {
+    q5ModelEvidenceKey = "";
+    q5ModelEvidenceReady = false;
+    q5ModelEvidenceGeneration += 1;
+  }
+  const guidedPhases = ["g2", "pilot", "expansion", "l0", "q4_q5", "acceptance"];
   $("step-chat").hidden = !activeRun || index === 0
-    || (stage.id === "g2" && (readOnly || activeRun.phase !== "g2"))
-    || (stage.id === "pilot" && (readOnly || activeRun.phase !== "pilot"
-      || activeRun.status !== "in_progress"));
+    || (guidedPhases.includes(stage.id) && (readOnly || activeRun.phase !== stage.phase
+      || (activeRun.status !== "in_progress"
+        && !(stage.id === "acceptance" && activeRun.status === "needs_correction"))));
   $("step-back").hidden = index === current;
   if (!workspaceReady) {
     $("later-step").hidden = false;
@@ -607,14 +713,195 @@ function renderStepDetails(index, readOnly) {
     $("pilot-review-section").hidden = activeRun.status !== "waiting_for_user";
     $("pilot-correction-section").hidden = activeRun.status !== "needs_correction";
     restorePilotEvidenceToForm(activeRun.pilotEvidence, activeRun.status);
+    void loadPilotDesign(activeRun);
+    void loadPilotHandoff(activeRun);
+  } else if (selectedCurrent && stage.id === "expansion") {
+    $("expansion-workflow").hidden = false;
+    const ref = activeRun.gateEvidence.filter(item => item.gate === "g1" && item.artifactName === "G1-DESIGN.md").at(-1);
+    if (expansionDesignKey !== `${activeRun.projectId}/${activeRun.id}/${ref?.artifactRevision || ""}`) {
+      expansionDesignScope = null;
+    }
+    renderExpansionEvidence();
+    void loadExpansionDesign(activeRun);
+  } else if (selectedCurrent && stage.id === "l0") {
+    $("l0-workflow").hidden = false;
+    renderL0Evidence();
+  } else if (selectedCurrent && stage.id === "consolidation") {
+    $("consolidation-workflow").hidden = false;
+    renderConsolidationEvidence();
+  } else if (selectedCurrent && stage.id === "q4_q5") {
+    $("q4q5-workflow").hidden = false;
+    renderQ4Q5Evidence();
+    void loadQ4Register(activeRun);
+  } else if (selectedCurrent && stage.id === "acceptance") {
+    $("acceptance-workflow").hidden = false;
+    renderDeliveryEvidence();
   } else {
     $("later-step").hidden = false;
+  }
+  if (workflowEvidenceError && selectedCurrent) {
+    const statusId = {
+      expansion: "expansion-status",
+      l0: "l0-status",
+      q4_q5: "q4-status",
+      acceptance: "delivery-status"
+    }[stage.id];
+    if (statusId) $(statusId).textContent = `Sparat underlag kunde inte läsas: ${workflowEvidenceError}`;
   }
   $("g0-submit").disabled = readOnly;
   $("g1-submit").disabled = readOnly;
   $("handoff-submit").disabled = readOnly;
   $("g2-save").disabled = readOnly;
   $("g2-approve").disabled = readOnly || !g2FormIsComplete();
+  updatePostWorkflowButtons();
+  renderWorkflowToolEventsPanel(index, activeRun);
+  if (activeRun && (workflowToolEventsRunId !== activeRun.id || workflowToolEventsProjectId !== activeRun.projectId)) {
+    void loadWorkflowToolEvents(activeRun);
+  }
+}
+
+function renderWorkflowToolEventsPanel(index, run) {
+  const stage = workflowStages[index];
+  const panel = $("workflow-tool-events");
+  const phases = ["g2", "pilot", "expansion", "l0", "q4_q5"];
+  const key = run ? `${run.projectId}/${run.id}` : "";
+  if (recoveryPanelKey !== key) {
+    recoveryPanelKey = key;
+    recoveryGeneration++;
+    recoverySource = null;
+    $("recovery-source").replaceChildren(new Option("Välj tidigare körning", ""));
+    $("recovery-inspection").replaceChildren(new Option("Välj läsning från denna körning", ""));
+    $("recovery-source-events").textContent = "";
+    $("recovery-status").textContent = "";
+    $("recovery-notes").value = "";
+    $("recovery-confirm").checked = false;
+  }
+  panel.hidden = !run || !phases.includes(stage?.phase);
+  if (panel.hidden) return;
+  const list = $("workflow-tool-event-list");
+  list.replaceChildren();
+  if (workflowToolEventsRunId !== run.id || workflowToolEventsProjectId !== run.projectId) {
+    $("workflow-tool-events-status").textContent = "Hämtar verktygsresultat …";
+    return;
+  }
+  if (workflowToolEventsError) {
+    $("workflow-tool-events-status").textContent =
+      `Verktygsresultat kunde inte hämtas: ${workflowToolEventsError}`;
+    return;
+  }
+  const events = workflowToolEvents
+    .filter(event => event.phase === stage.phase)
+    .slice(-50)
+    .reverse();
+  const started = workflowToolEvents.filter(event =>
+    event.storageOrigin === "server" && event.eventKind === "started" && event.operationId);
+  const unresolved = started.some(event => {
+    const finished = workflowToolEvents.find(item => item.storageOrigin === "server"
+      && item.eventKind === "finished" && item.operationId === event.operationId
+      && item.tool === event.tool && item.phase === event.phase && item.approvalId === event.approvalId);
+    return !finished || !["succeeded", "not_executed"].includes(finished.outcome);
+  });
+  $("workflow-tool-events-status").textContent = events.length
+    ? `${events.length} resultat för ${stage.label}${workflowToolEvents.filter(event => event.phase === stage.phase).length > events.length
+      ? " (visar de senaste 50)" : ""}.`
+    : `Inga modelM8-resultat sparade för ${stage.label} ännu.`;
+  if (unresolved) $("workflow-tool-events-status").textContent +=
+    " En modellskrivning har okänt utfall. Nya skrivningar och leverans är spärrade; kontrollera målrepositoryt och starta en separat granskad återställningskörning.";
+  for (const model of workflowCreatedModels.filter(item => item.phase === stage.phase)) {
+    $("workflow-tool-events-status").textContent += model.verified
+      ? ` Modell ${model.modelId} är skapad och läst tillbaka.`
+      : ` Modell ${model.modelId} är skapad men ännu inte verifierad. Läs tillbaka den med get_process_overview i målrepositoryt innan nästa skrivning.`;
+  }
+  if (workflowWritesUnresolved && !unresolved && !workflowCreatedModels.some(item => !item.verified)) {
+    $("workflow-tool-events-status").textContent +=
+      " En skrivning saknar verifierbart resultat. Kontrollera målrepositoryt innan du fortsätter.";
+  }
+  for (const event of events) {
+    const details = document.createElement("details");
+    const summary = document.createElement("summary");
+    const outcome = event.version === 6 ? "mänskligt återhämtningsbeslut" : event.eventKind === "started" ? "skrivning påbörjad" : ({
+      succeeded: "lyckades",
+      failed: "misslyckades",
+      unknown: "okänt utfall",
+      not_executed: "kördes inte"
+    }[event.outcome] || "okänt utfall");
+    summary.textContent = `${event.version === 6 ? "Återhämtning" : event.tool} · ${outcome} · ${formatTime(event.recordedAtMs)}`
+      + (event.eventId ? ` · händelse-ID: ${event.eventId}` : "")
+      + (event.requestedModelId ? ` · begärt modell-ID: ${event.requestedModelId}` : "")
+      + (event.checkScopeComplete === false ? " · filtrerad kontroll" : "")
+      + (event.storageOrigin === "legacy" ? " · äldre logg, ursprung ej verifierat" : "");
+    details.append(summary);
+    const result = document.createElement("pre");
+    result.textContent = event.result
+      ?? (event.resultOmitted === "sensitive"
+        ? "Resultatet utelämnades eftersom det innehöll skyddade uppgifter."
+        : "Resultatet var för stort för att sparas; endast anropsstatus registrerades.");
+    details.append(result);
+    list.append(details);
+  }
+  const sourceSelect = $("recovery-source");
+  const previousSource = sourceSelect.value;
+  sourceSelect.replaceChildren(new Option("Välj tidigare körning", ""));
+  for (const candidate of projectRuns.filter(item => item.id !== run.id
+      && item.targetRepositoryId === run.targetRepositoryId)) {
+    sourceSelect.add(new Option(`${formatTime(candidate.createdAtMs)} · ${candidate.id}`, candidate.id));
+  }
+  sourceSelect.value = previousSource;
+  const inspectionSelect = $("recovery-inspection");
+  const previousInspection = inspectionSelect.value;
+  inspectionSelect.replaceChildren(new Option("Välj läsning från denna körning", ""));
+  for (const event of workflowToolEvents.filter(item => item.storageOrigin === "server"
+      && item.outcome === "succeeded" && item.result != null
+      && ["get_repository", "find_models", "get_process_overview", "get_navigation_tree"].includes(item.tool))) {
+    inspectionSelect.add(new Option(`${event.tool} · ${event.eventId}`, event.eventId));
+  }
+  inspectionSelect.value = previousInspection;
+}
+
+async function loadWorkflowToolEvents(run, force = false) {
+  if (!run) return;
+  if (!force && workflowToolEventsRunId === run.id && workflowToolEventsProjectId === run.projectId) return;
+  const generation = ++workflowToolEventsGeneration;
+  workflowToolEventsRunId = run.id;
+  workflowToolEventsProjectId = run.projectId;
+  workflowToolEvents = [];
+  workflowCreatedModels = [];
+  workflowWritesUnresolved = false;
+  workflowToolEventsError = "";
+  renderWorkflowToolEventsPanel(focusedStage ?? currentStageIndex(), run);
+  const isCurrent = () => {
+    if (generation !== workflowToolEventsGeneration) return false;
+    if (activeRun?.id === run.id && activeRun.projectId === run.projectId) return true;
+    workflowToolEventsRunId = "";
+    workflowToolEventsProjectId = undefined;
+    return false;
+  };
+  try {
+    const data = await request(
+      `/v1/projects/${encodeURIComponent(run.projectId)}/ims/runs/${encodeURIComponent(run.id)}/tool-events`
+    );
+    if (!isCurrent()) return;
+    if (!Array.isArray(data.events)) throw new Error("Ogiltigt verktygsresultat från agenten.");
+    workflowToolEvents = data.events;
+    workflowCreatedModels = Array.isArray(data.createdModels) ? data.createdModels : [];
+    workflowWritesUnresolved = data.unresolvedWrites === true;
+    if (activeRun?.id === run.id) {
+      renderWorkflowToolEventsPanel(focusedStage ?? currentStageIndex(), run);
+      if (run.phase === "pilot") {
+        renderPilotReviewEvidence(activeRun.pilotEvidence);
+        updatePilotButtons();
+      }
+      if (run.phase === "l0") renderL0NavigationWarnings();
+      if (run.phase === "expansion") renderActiveArea();
+    }
+  } catch (error) {
+    if (!isCurrent()) return;
+    workflowToolEventsError = error.message;
+    if (activeRun?.id === run.id) {
+      renderWorkflowToolEventsPanel(focusedStage ?? currentStageIndex(), run);
+      if (run.phase === "l0") renderL0NavigationWarnings();
+    }
+  }
 }
 
 async function showEvidenceForStage(index, run) {
@@ -622,9 +909,10 @@ async function showEvidenceForStage(index, run) {
   $("completed-evidence").textContent = "Hämtar avstämt underlag …";
   if (index === 3) {
     try {
-      const artifact = await readArtifact(run.projectId, `HANDOFF-${run.id}.json`);
+      const ref = run.gateEvidence.filter(item => item.gate === "handoff").at(-1);
+      const artifact = ref ? await readRunArtifact(run, "handoff", ref.artifactName) : null;
       if (generation === evidenceLoadGeneration) {
-        $("completed-evidence").textContent = artifact?.text || "Inget handoff-underlag hittades.";
+        $("completed-evidence").textContent = artifact?.text || "Inget revisionsbundet handoff-underlag hittades.";
       }
     } catch (error) {
       if (generation === evidenceLoadGeneration) {
@@ -638,6 +926,30 @@ async function showEvidenceForStage(index, run) {
   if (index === 2) artifactName = "G1-DESIGN.md";
   if (index === 4) artifactName = "G2-REPOSITORY.json";
   if (index === 5) artifactName = "PILOT-DELIVERY.json";
+  if (index === 6) artifactName = "IMS-EXPANSION.json";
+  if (index === 7) artifactName = "L0-DELIVERY.json";
+  if (index === 8) artifactName = "CONSOLIDATION.json";
+  if (index === 10) artifactName = "IMS-DELIVERY.json";
+  if (index === 9) {
+    const q4 = run.gateEvidence.filter(item => item.gate === "q4").at(-1);
+    const q5 = run.gateEvidence.filter(item => item.gate === "q5").at(-1);
+    const refs = [q4, q5].filter(Boolean);
+    if (!refs.length) {
+      $("completed-evidence").textContent = "Ingen läsbar evidens är knuten till det här steget.";
+      return;
+    }
+    try {
+      const artifacts = await Promise.all(refs.map(evidence => request(
+        `/v1/projects/${encodeURIComponent(run.projectId)}/artifacts/${encodeURIComponent(evidence.artifactName)}/revisions/${encodeURIComponent(evidence.artifactRevision)}`
+      )));
+      if (generation === evidenceLoadGeneration) {
+        $("completed-evidence").textContent = artifacts.map(item => item.text).join("\n\n--- Q4 / Q5 ---\n\n");
+      }
+    } catch (error) {
+      if (generation === evidenceLoadGeneration) $("completed-evidence").textContent = `Kunde inte läsa avstämt underlag: ${error.message}`;
+    }
+    return;
+  }
   const evidence = artifactName && run.gateEvidence
     .filter(item => item.artifactName === artifactName)
     .at(-1);
@@ -691,6 +1003,25 @@ function splitG0State(text) {
 
 const workflowUuidPattern = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
 
+// Each secondary language is checked against the primary (the first); a
+// one-language repository checks its only language.
+function translationLanguageIds(setup) {
+  const ids = setup?.languageIds || [];
+  return ids.length > 1 ? ids.slice(1) : ids;
+}
+
+function translationCompareMatches(event, setup) {
+  const ids = setup?.languageIds || [];
+  return ids.length > 1 ? event.compareLanguageId === ids[0] : !event.compareLanguageId;
+}
+
+function translationInstruction(setup) {
+  const ids = setup?.languageIds || [];
+  return ids.length > 1
+    ? `separat för varje sekundärspråk (${ids.slice(1).join(", ")}) med compareLanguageId ${ids[0]} (primärspråket); kontrollera även BO- och rollsymboler`
+    : `för språket ${ids.join(", ")}`;
+}
+
 function parseLanguageIds(value) {
   const ids = value.split(/[\s,;]+/).filter(Boolean);
   if (!ids.length || ids.length > 16 || ids.some(id => !workflowUuidPattern.test(id))
@@ -736,9 +1067,21 @@ function readG2SetupFromForm(targetRepositoryId) {
   };
 }
 
+function parseContractRows(value) {
+  const rows = value.split(/\r?\n/).filter(line => line.trim()).map(line => {
+    const parts = line.split("|").map(part => part.trim());
+    if (parts.length !== 3 || parts.some(part => !part) || parts[1] === parts[2]) {
+      throw new Error("Ange varje kontraktsrad som objekt | producerande process | konsumerande process (olika processer).");
+    }
+    return { businessObject: parts[0], producerProcess: parts[1], consumerProcess: parts[2] };
+  });
+  if (!rows.length || rows.length > 256) throw new Error("Ange 1–256 kontraktsrader.");
+  return rows;
+}
+
 function restoreHandoffArtifact(text, run) {
   const artifact = JSON.parse(text);
-  if (artifact.version !== 1 || artifact.projectId !== run.projectId || artifact.runId !== run.id
+  if (![1, 2, 3].includes(artifact.version) || artifact.projectId !== run.projectId || artifact.runId !== run.id
       || !workflowUuidPattern.test(artifact.targetRepositoryId || "")
       || !artifact.setup || !Array.isArray(artifact.setup.languageIds)
       || artifact.setup.writeScopeRepositoryId !== artifact.targetRepositoryId) {
@@ -746,11 +1089,13 @@ function restoreHandoffArtifact(text, run) {
   }
   handoffRepositoryId = artifact.targetRepositoryId;
   $("handoff-contract").value = artifact.handoffContract || "";
+  $("handoff-contract-rows").value = (artifact.contractRows || [])
+    .map(row => `${row.businessObject} | ${row.producerProcess} | ${row.consumerProcess}`).join("\n");
   $("handoff-target-repository").value = handoffRepositoryId;
   $("handoff-language-ids").value = artifact.setup.languageIds.join("\n");
   $("handoff-root-key").value = artifact.setup.documentRootKey;
   $("handoff-root-value").value = artifact.setup.documentRootValue;
-  $("handoff-contract-reviewed").checked = true;
+  $("handoff-contract-reviewed").checked = artifact.version === 3 && artifact.reviewed === true;
   $("handoff-repository-confirmed").checked = artifact.setup.repositoryConfirmed;
   $("handoff-empty-confirmed").checked = artifact.setup.emptyRepositoryConfirmed;
 }
@@ -834,6 +1179,16 @@ function readPilotEvidenceFromForm() {
       || /[\u0000-\u001f\u007f-\u009f]/.test(pilotArea)) {
     throw new Error("Ange ett pilotområde på högst 160 UTF-8-byte utan kontrolltecken.");
   }
+  const designRef = activeRun?.gateEvidence?.filter(item =>
+    item.gate === "g1" && item.artifactName === "G1-DESIGN.md").at(-1);
+  if (!pilotDesignScope || pilotDesignScopeKey !== `${activeRun?.projectId}/${activeRun?.id}/${designRef?.artifactRevision || ""}`
+      || pilotArea !== pilotDesignScope.pilotArea) {
+    throw new Error("Läs den godkända G1-designen och använd dess pilotområde.");
+  }
+  const handoffRef = activeRun.gateEvidence.filter(item => item.gate === "handoff").at(-1);
+  if (!pilotHandoff || pilotHandoffKey !== `${activeRun.projectId}/${activeRun.id}/${handoffRef?.artifactRevision || ""}`) {
+    throw new Error("Läs det revisionsbundna handoff-kontraktet innan piloten fortsätter.");
+  }
   const detailModelIds = $("pilot-detail-ids").value.split(/[\s,;]+/).filter(Boolean);
   if (detailModelIds.length > 32
       || detailModelIds.some(id => !workflowUuidPattern.test(id))
@@ -849,10 +1204,22 @@ function readPilotEvidenceFromForm() {
   if (new TextEncoder().encode(reviewNotes).length > 16_384) {
     throw new Error("Beslutsnoteringarna överskrider gränsen på 16 KiB.");
   }
+  const modelReviews = ["waiting_for_user", "needs_correction"].includes(activeRun.status)
+    ? activeRun.pilotEvidence?.modelReviews || []
+    : readPilotModelChecks("review", "review_process_model", [...detailModelIds, ...(overviewValue ? [overviewValue] : [])]);
+  const modelBreakdowns = ["waiting_for_user", "needs_correction"].includes(activeRun.status)
+    ? activeRun.pilotEvidence?.modelBreakdowns || []
+    : readPilotModelChecks("breakdown", "get_breakdowns", detailModelIds);
+  const checks = ["waiting_for_user", "needs_correction"].includes(activeRun.status)
+    ? activeRun.pilotEvidence?.checks || []
+    : readPilotChecks();
   return {
     pilotArea,
     detailModelIds,
     overviewModelId: overviewValue || null,
+    ...(modelReviews.length ? { modelReviews } : {}),
+    ...(modelBreakdowns.length ? { modelBreakdowns } : {}),
+    ...(checks.length ? { checks } : {}),
     modelsReviewed: $("pilot-models-reviewed").checked,
     findingsResolved: $("pilot-findings-resolved").checked,
     breakdownsLinked: $("pilot-breakdowns-linked").checked,
@@ -869,6 +1236,9 @@ function pilotEvidenceReadyForReview(evidence) {
   return evidence.detailModelIds.length > 0
     && ((evidence.detailModelIds.length === 1 && evidence.overviewModelId === null)
       || (evidence.detailModelIds.length > 1 && evidence.overviewModelId !== null))
+    && (evidence.modelReviews || []).length === evidence.detailModelIds.length + (evidence.overviewModelId ? 1 : 0)
+    && (evidence.modelBreakdowns || []).length === evidence.detailModelIds.length
+    && (evidence.checks || []).length === 2 + translationLanguageIds(activeRun?.g2Setup).length
     && evidence.modelsReviewed && evidence.findingsResolved && evidence.breakdownsLinked
     && evidence.translationsVerified && evidence.documentsVerified && evidence.handoffsVerified;
 }
@@ -885,9 +1255,14 @@ function restorePilotEvidenceToForm(evidence, status) {
   $("pilot-target-summary").textContent = activeRun?.targetRepositoryId
     ? `Målrepository-ID: ${activeRun.targetRepositoryId}. Alla pilotändringar ska stanna inom detta scope.`
     : "Målrepository saknas. Läs om projektet innan du fortsätter.";
+  $("pilot-saved-area").textContent = current.pilotArea
+    ? `Sparat pilotområde: ${current.pilotArea}.`
+    : "Ingen pilotprocess eller något pilotområde har sparats ännu.";
   $("pilot-area").value = current.pilotArea || "";
   $("pilot-detail-ids").value = (current.detailModelIds || []).join("\n");
   $("pilot-overview-id").value = current.overviewModelId || "";
+  renderPilotModelReviews();
+  renderPilotChecks();
   $("pilot-models-reviewed").checked = current.modelsReviewed === true;
   $("pilot-findings-resolved").checked = current.findingsResolved === true;
   $("pilot-breakdowns-linked").checked = current.breakdownsLinked === true;
@@ -900,10 +1275,1224 @@ function restorePilotEvidenceToForm(evidence, status) {
   $("pilot-review-summary").textContent =
     `Pilot: ${current.pilotArea || "område saknas"} · ${(current.detailModelIds || []).length} detaljmodeller` +
     `${current.overviewModelId ? " och en översiktsmodell" : ""}.`;
-  $("pilot-review-evidence").textContent = evidence ? JSON.stringify(evidence, null, 2) : "";
+  renderPilotReviewEvidence(evidence);
   $("pilot-correction-notes").textContent = current.reviewNotes || "Verksamheten har begärt korrigering.";
   $("pilot-corrections-confirmed").checked = false;
   updatePilotButtons();
+}
+
+function renderPilotModelReviews() {
+  const key = `${activeRun.projectId}/${activeRun.id}`;
+  const details = [...new Set($("pilot-detail-ids").value.split(/[\s,;]+/)
+    .filter(id => workflowUuidPattern.test(id)))].slice(0, 32);
+  const ids = [...new Set([...details, $("pilot-overview-id").value.trim()]
+    .filter(id => workflowUuidPattern.test(id)))];
+  const fields = [...ids.map(id => ["review", id]), ...details.map(id => ["breakdown", id])];
+  if (key === pilotReviewRunKey && JSON.stringify(fields) === JSON.stringify(pilotReviewFields)) return;
+  if (key === pilotReviewRunKey) {
+    for (const [kind, id] of pilotReviewFields) {
+      const field = `pilot-${kind}-${id}`;
+      pilotReviewDrafts.set(field, {
+        passed: $(`${field}-passed`).checked,
+        result: $(`${field}-result`).value,
+        exception: $(`${field}-exception`).value
+      });
+    }
+  } else {
+    pilotReviewDrafts = new Map();
+  }
+  pilotReviewRunKey = key;
+  pilotReviewFields = fields;
+  const container = $("pilot-model-reviews");
+  container.replaceChildren();
+  for (const [kind, id] of fields) {
+    const field = `pilot-${kind}-${id}`;
+    const savedItems = kind === "review" ? activeRun.pilotEvidence?.modelReviews
+      : activeRun.pilotEvidence?.modelBreakdowns;
+    const saved = pilotReviewDrafts.get(field) || savedItems?.find(item => item.modelId === id)?.check || {};
+    const fieldset = document.createElement("fieldset");
+    const legend = document.createElement("legend");
+    legend.textContent = `${kind === "review" ? "Modellgranskning" : "Breakdown"} · ${id}`;
+    const label = document.createElement("label");
+    label.className = "review-check";
+    const passed = document.createElement("input");
+    passed.type = "checkbox";
+    passed.id = `${field}-passed`;
+    passed.checked = saved.passed === true;
+    const text = document.createElement("span");
+    text.textContent = "Kontrollen godkänd";
+    label.append(passed, text);
+    const resultLabel = document.createElement("label");
+    resultLabel.textContent = "Granskningsanteckning om resultatet";
+    resultLabel.setAttribute("for", `${field}-result`);
+    const result = document.createElement("textarea");
+    result.id = `${field}-result`;
+    result.value = saved.result || "";
+    const exceptionLabel = document.createElement("label");
+    exceptionLabel.textContent = "Undantag om kontrollen misslyckades";
+    exceptionLabel.setAttribute("for", `${field}-exception`);
+    const exception = document.createElement("textarea");
+    exception.id = `${field}-exception`;
+    exception.value = saved.exception || "";
+    fieldset.append(legend, label, resultLabel, result, exceptionLabel, exception);
+    container.append(fieldset);
+  }
+}
+
+function renderPilotChecks() {
+  const container = $("pilot-checks");
+  const previousKey = container.dataset.checkFieldsKey;
+  const checks = ensureLanguageCheckFields("pilot", pilotChecks, "pilot-checks");
+  if (container.dataset.checkFieldsKey !== previousKey) {
+    restoreToolChecks("pilot", checks, activeRun.pilotEvidence?.checks || []);
+  }
+}
+
+function pilotReviewResults(evidence) {
+  if (!evidence || workflowToolEventsRunId !== activeRun?.id
+      || workflowToolEventsProjectId !== activeRun?.projectId || workflowToolEventsError) return null;
+  const reviews = evidence.modelReviews || [];
+  if (reviews.length !== evidence.detailModelIds.length + (evidence.overviewModelId ? 1 : 0)) return null;
+  const breakdowns = evidence.modelBreakdowns || [];
+  const checks = evidence.checks || [];
+  if (breakdowns.length !== evidence.detailModelIds.length
+      || checks.length !== 2 + translationLanguageIds(activeRun.g2Setup).length) return null;
+  const resolve = (check, modelId = null) => {
+    const event = workflowToolEvents.find(item => item.storageOrigin === "server"
+      && item.phase === "pilot" && item.tool === check.tool
+      && (!modelId || item.requestedModelId === modelId)
+      && (check.tool !== "list_untranslated_symbols" || item.requestedLanguageId === check.languageId && translationCompareMatches(item, activeRun?.g2Setup))
+      && item.eventId === check.eventId
+      && item.result != null);
+    return event ? { ...check, toolOutcome: event.outcome, toolResult: event.result } : null;
+  };
+  const modelReviews = reviews.map(item => ({ modelId: item.modelId, check: resolve(item.check, item.modelId) }));
+  const modelBreakdowns = breakdowns.map(item => ({ modelId: item.modelId, check: resolve(item.check, item.modelId) }));
+  const resolvedChecks = checks.map(check => resolve(check));
+  return modelReviews.every(item => item.check) && modelBreakdowns.every(item => item.check)
+    && resolvedChecks.every(Boolean) ? { modelReviews, modelBreakdowns, checks: resolvedChecks } : null;
+}
+
+function renderPilotReviewEvidence(evidence) {
+  const results = pilotReviewResults(evidence);
+  $("pilot-review-evidence").textContent = evidence
+    ? JSON.stringify({ ...evidence, ...(results || { toolResults: "Verktygsresultaten kunde inte läsas." }) }, null, 2)
+    : "";
+}
+
+function readScopedWorkflowCheck(phase, field, tool, modelId = null, languageId = null) {
+  const passed = $(`${field}-passed`)?.checked === true;
+  const result = $(`${field}-result`)?.value.trim() || "";
+  const exception = $(`${field}-exception`)?.value.trim() || "";
+  if (!passed && !result && !exception) return [];
+  if (!result || utf8Length(result) > 8192 || utf8Length(exception) > 4096
+      || /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/.test(result + exception)
+      || (passed && exception) || (!passed && !exception)) {
+    throw new Error(`Ange resultat och, vid behov, ett motiverat undantag för ${tool}${modelId ? ` · ${modelId}` : ""}.`);
+  }
+  const event = workflowToolEventsRunId === activeRun.id
+    && workflowToolEventsProjectId === activeRun.projectId && !workflowToolEventsError
+    ? workflowToolEvents.filter(item => item.storageOrigin === "server" && item.phase === phase
+      && item.tool === tool && (!modelId || item.requestedModelId === modelId)
+      && (!languageId || (item.requestedLanguageId === languageId && translationCompareMatches(item, activeRun?.g2Setup)))
+      && !item.eventKind && item.result != null).at(-1)
+    : null;
+  if (!event || !["succeeded", "failed"].includes(event.outcome)
+      || (passed && event.outcome !== "succeeded")) {
+    throw new Error(`Kör ${tool}${modelId ? ` för modell ${modelId}` : ""} och granska resultatet.`);
+  }
+  if (passed && ["verify_document_links", "list_untranslated_symbols"].includes(tool)
+      && event.checkScopeComplete !== true) {
+    throw new Error(`${tool} måste köras utan avgränsande filter för att godkännas.`);
+  }
+  return [{ tool, passed, result, exception: exception || null, eventId: event.eventId,
+    ...(languageId ? { languageId } : {}) }];
+}
+
+function readPilotModelChecks(kind, tool, modelIds) {
+  return modelIds.flatMap(modelId => readScopedWorkflowCheck("pilot", `pilot-${kind}-${modelId}`, tool, modelId)
+    .map(check => ({ modelId, check })));
+}
+
+function readPilotChecks() {
+  return checksForLanguages(pilotChecks).flatMap(([tool, , languageId]) =>
+    readScopedWorkflowCheck("pilot", `pilot-${tool}${languageId ? `-${languageId}` : ""}`, tool, null, languageId));
+}
+
+async function loadPilotDesign(run) {
+  const generation = pilotDesignLoadGeneration;
+  const isCurrent = () => generation === pilotDesignLoadGeneration
+    && activeRun?.id === run.id && activeRun.projectId === run.projectId
+    && activeRun.phase === "pilot";
+  const evidence = run.gateEvidence.filter(item =>
+    item.gate === "g1" && item.artifactName === "G1-DESIGN.md").at(-1);
+  const key = `${run.projectId}/${run.id}/${evidence?.artifactRevision || ""}`;
+  if (pilotDesignScopeKey !== key) {
+    pilotDesignScope = null;
+    pilotDesignScopeKey = key;
+    $("pilot-area").value = "";
+  }
+  $("pilot-design").textContent = "";
+  $("pilot-design-retry").hidden = true;
+  if (!evidence) {
+    $("pilot-design-status").textContent = "Körningen saknar en G1-designrevision.";
+    return;
+  }
+  $("pilot-design-status").textContent = "Hämtar körningens G1-design …";
+  try {
+    const artifact = await readRunArtifact(run, "g1", "G1-DESIGN.md");
+    if (!isCurrent()) return;
+    if (!artifact || typeof artifact.text !== "string") {
+      throw new Error("Ogiltigt designunderlag från agenten.");
+    }
+    const decision = (run.decisions || []).filter(item => item.gate === "g1").at(-1);
+    const bound = decision?.actor === "business_specialist" && decision.outcome === "accepted"
+      && decision.artifactRevision === evidence.artifactRevision;
+    if (!bound) throw new Error("G1-beslutet är inte knutet till designrevisionen; ny G1-granskning krävs.");
+    const design = parseG1Design(artifact.text, run);
+    pilotDesignScope = design.scope;
+    $("pilot-area").value = design.scope.pilotArea;
+    $("pilot-saved-area").textContent =
+      `Godkänt pilotområde: ${design.scope.pilotArea}. Pilotprocess: ${design.scope.pilotProcess}.`;
+    $("pilot-design").textContent = design.narrative;
+    $("pilot-design-status").textContent = `Godkänd G1-designrevision: ${evidence.artifactRevision}.`;
+    updatePilotButtons();
+  } catch (error) {
+    if (!isCurrent()) return;
+    pilotDesignScope = null;
+    updatePilotButtons();
+    $("pilot-design-status").textContent = `Kunde inte läsa körningens G1-design: ${error.message}`;
+    $("pilot-design-retry").hidden = false;
+  }
+}
+
+function g1AreaList(value) {
+  const areas = value.split(/\r?\n/).map(area => area.trim()).filter(Boolean);
+  if (!areas.length || areas.length > 32
+      || areas.some(area => utf8Length(area) > 160 || /[\u0000-\u001f\u007f-\u009f]/.test(area))
+      || new Set(areas).size !== areas.length) {
+    throw new Error("Ange 1–32 unika områdesnamn på högst 160 UTF-8-byte utan kontrolltecken.");
+  }
+  return areas;
+}
+
+function g1ProcessRegister(value) {
+  return value.split(/\r?\n/).filter(line => line.trim()).map(line => {
+    const parts = line.split("|").map(part => part.trim());
+    if (parts.length !== 2) throw new Error("Ange varje process som titel | käll-UUID.");
+    return { title: parts[0], sourceId: parts[1] };
+  });
+}
+
+async function loadPilotHandoff(run) {
+  const generation = pilotHandoffLoadGeneration;
+  const isCurrent = () => generation === pilotHandoffLoadGeneration
+    && activeRun?.id === run.id && activeRun.projectId === run.projectId && activeRun.phase === "pilot";
+  const ref = run.gateEvidence.filter(item => item.gate === "handoff").at(-1);
+  const key = `${run.projectId}/${run.id}/${ref?.artifactRevision || ""}`;
+  if (pilotHandoffKey !== key) {
+    pilotHandoffKey = key;
+    pilotHandoff = null;
+  }
+  $("pilot-handoff").textContent = "";
+  $("pilot-handoff-retry").hidden = true;
+  $("pilot-handoff-status").textContent = "Hämtar granskat handoff-kontrakt …";
+  try {
+    if (!ref) throw new Error("Körningen saknar revisionsbundet handoff; starta om vid handoff.");
+    const saved = await readRunArtifact(run, "handoff", ref.artifactName);
+    if (!isCurrent()) return;
+    const artifact = JSON.parse(saved?.text || "");
+    const designRef = run.gateEvidence.filter(item => item.gate === "g1"
+      && item.artifactName === "G1-DESIGN.md").at(-1);
+    if (![2, 3].includes(artifact.version) || artifact.projectId !== run.projectId
+        || (artifact.runId !== run.id && !(run.inheritedRunIds || []).includes(artifact.runId))
+        || ref.artifactName !== `HANDOFF-${artifact.runId}.json`
+        || artifact.targetRepositoryId !== run.targetRepositoryId || artifact.reviewed !== true
+        || artifact.g1DesignRevision !== designRef?.artifactRevision
+        || typeof artifact.handoffContract !== "string" || utf8Length(artifact.handoffContract.trim()) < 20) {
+      throw new Error("Handoff-kontraktet matchar inte körningens godkända design och målrepository.");
+    }
+    pilotHandoff = artifact;
+    $("pilot-handoff").textContent = artifact.handoffContract;
+    $("pilot-handoff-status").textContent = `Granskat handoff, revision ${ref.artifactRevision}.`;
+    updatePilotButtons();
+  } catch (error) {
+    if (!isCurrent()) return;
+    pilotHandoff = null;
+    $("pilot-handoff-status").textContent = `Kunde inte läsa handoff: ${error.message}`;
+    $("pilot-handoff-retry").hidden = false;
+    updatePilotButtons();
+  }
+}
+
+$("pilot-handoff-retry").addEventListener("click", () => {
+  if (activeRun?.phase === "pilot") {
+    pilotHandoffLoadGeneration += 1;
+    void loadPilotHandoff(activeRun);
+  }
+});
+
+function parseG1Design(text, run) {
+  const prefix = "<!-- IMS-G1-SCOPE\n";
+  if (!text.startsWith(prefix)) throw new Error("G1 saknar strukturerat scope; starta en ny körning vid G1 och granska designen igen.");
+  const end = text.indexOf("\n-->\n", prefix.length);
+  if (end < 0) throw new Error("G1-designens scope är ogiltigt.");
+  const scope = JSON.parse(text.slice(prefix.length, end));
+  const narrative = text.slice(end + 5);
+  const areas = g1AreaList(Array.isArray(scope.plannedAreas) ? scope.plannedAreas.join("\n") : "");
+  const validName = value => typeof value === "string" && value.trim() === value && value.length > 0
+    && utf8Length(value) <= 160 && !/[\u0000-\u001f\u007f-\u009f]/.test(value);
+  const register = scope.processRegister;
+  const validRegister = scope.version === 1 ? register === undefined || (Array.isArray(register) && !register.length)
+    : scope.version === 2 && Array.isArray(register) && register.length > 0 && register.length <= 256
+      && register.every(item => item && validName(item.title) && typeof item.sourceId === "string"
+        && (!run || [run.plan, ...run.sourceBaseline].some(source => source.sourceId === item.sourceId)))
+      && new Set(register.map(item => item.title.toLowerCase())).size === register.length
+      && register.some(item => item.title === scope.pilotProcess);
+  if (!validRegister || !validName(scope.pilotArea) || !validName(scope.pilotProcess)
+      || !areas.includes(scope.pilotArea) || areas.length !== scope.plannedAreas.length
+      || areas.some((area, index) => area !== scope.plannedAreas[index])
+      || utf8Length(narrative.trim()) < 40
+      || (run && (scope.projectId !== run.projectId
+        || (scope.runId !== run.id && !(run.inheritedRunIds || []).includes(scope.runId))))) {
+    throw new Error("G1-designens scope hör inte till körningen eller är ofullständigt.");
+  }
+  return { scope, narrative };
+}
+
+async function loadQ4Register(run) {
+  const ref = run.gateEvidence.filter(item => item.gate === "g1" && item.artifactName === "G1-DESIGN.md").at(-1);
+  const key = `${run.projectId}/${run.id}/${ref?.artifactRevision || ""}`;
+  if (q4RegisterKey === key && (q4RegisterLoading || q4Register)) return;
+  q4RegisterKey = key;
+  q4Register = null;
+  q4RegisterLoading = true;
+  const generation = ++q4RegisterGeneration;
+  $("q4-process-register").textContent = "Hämtar processregistret …";
+  $("q4-process-register-retry").hidden = true;
+  const isCurrent = () => q4RegisterGeneration === generation && q4RegisterKey === key && activeRun?.id === run.id
+    && activeRun.projectId === run.projectId && activeRun.phase === "q4_q5";
+  try {
+    const decision = (run.decisions || []).filter(item => item.gate === "g1").at(-1);
+    if (!ref || decision?.actor !== "business_specialist" || decision.outcome !== "accepted"
+        || decision.artifactRevision !== ref.artifactRevision) {
+      throw new Error("G1-beslutet saknar en godkänd designrevision.");
+    }
+    const artifact = await readRunArtifact(run, "g1", "G1-DESIGN.md");
+    const { scope } = parseG1Design(artifact?.text || "", run);
+    if (scope.version !== 2) throw new Error("Äldre G1-design saknar processregister. Starta en ny körning från G1.");
+    if (!isCurrent()) return;
+    q4Register = scope.processRegister;
+    $("q4-process-register").textContent = q4Register.map(item => `${item.title} | ${item.sourceId}`).join("\n");
+  } catch (error) {
+    if (!isCurrent()) return;
+    $("q4-process-register").textContent = `Kunde inte läsa processregistret: ${error.message}`;
+    $("q4-process-register-retry").hidden = false;
+  } finally {
+    if (q4RegisterGeneration === generation) q4RegisterLoading = false;
+  }
+}
+
+$("q4-process-register-retry").addEventListener("click", () => {
+  q4RegisterKey = "";
+  if (activeRun?.phase === "q4_q5") void loadQ4Register(activeRun);
+});
+
+async function loadExpansionDesign(run) {
+  const ref = run.gateEvidence.filter(item => item.gate === "g1" && item.artifactName === "G1-DESIGN.md").at(-1);
+  const key = `${run.projectId}/${run.id}/${ref?.artifactRevision || ""}`;
+  if (expansionDesignKey === key && (expansionDesignLoading || expansionDesignScope)) return;
+  expansionDesignKey = key;
+  expansionDesignScope = null;
+  expansionDesignLoading = true;
+  $("expansion-design-retry").hidden = true;
+  try {
+    const decision = (run.decisions || []).filter(item => item.gate === "g1").at(-1);
+    if (!ref || decision?.actor !== "business_specialist" || decision.outcome !== "accepted"
+        || decision.artifactRevision !== ref.artifactRevision) {
+      throw new Error("G1-beslutet saknar en godkänd designrevision.");
+    }
+    const artifact = await readRunArtifact(run, "g1", "G1-DESIGN.md");
+    const design = parseG1Design(artifact?.text || "", run);
+    if (expansionDesignKey !== key || activeRun?.id !== run.id || activeRun.projectId !== run.projectId
+        || activeRun.phase !== "expansion") return;
+    if (expansionEvidence && JSON.stringify(expansionEvidence.plannedAreas) !== JSON.stringify(design.scope.plannedAreas)) {
+      throw new Error("Sparad områdesplan avviker från godkänd G1-design.");
+    }
+    expansionDesignScope = design.scope;
+    renderExpansionEvidence();
+    updatePostWorkflowButtons();
+  } catch (error) {
+    if (expansionDesignKey !== key || activeRun?.id !== run.id || activeRun.projectId !== run.projectId) return;
+    $("expansion-status").textContent = `G1-designen kunde inte läsas: ${error.message}`;
+    $("expansion-design-retry").hidden = false;
+  } finally {
+    if (expansionDesignKey === key) expansionDesignLoading = false;
+  }
+}
+
+$("expansion-design-retry").addEventListener("click", () => {
+  expansionDesignKey = "";
+  if (activeRun?.phase === "expansion") void loadExpansionDesign(activeRun);
+});
+
+$("pilot-design-retry").addEventListener("click", () => {
+  if (activeRun?.phase === "pilot") {
+    pilotDesignLoadGeneration += 1;
+    void loadPilotDesign(activeRun);
+  }
+});
+
+function renderToolCheckFields(prefix, checks, containerId) {
+  const container = $(containerId);
+  container.replaceChildren();
+  for (const [tool, labelText, languageId] of checks) {
+    const fieldId = `${prefix}-${tool}${languageId ? `-${languageId}` : ""}`;
+    const fieldset = document.createElement("fieldset");
+    const legend = document.createElement("legend");
+    legend.textContent = labelText;
+    const passedLabel = document.createElement("label");
+    passedLabel.className = "review-check";
+    const passed = document.createElement("input");
+    passed.type = "checkbox";
+    passed.id = `${fieldId}-passed`;
+    const passedText = document.createElement("span");
+    passedText.textContent = "Kontrollen godkänd";
+    passedLabel.append(passed, passedText);
+    const resultLabel = document.createElement("label");
+    resultLabel.textContent = "Granskningsanteckning om resultatet";
+    resultLabel.setAttribute("for", `${fieldId}-result`);
+    const result = document.createElement("textarea");
+    result.id = `${fieldId}-result`;
+    result.rows = 2;
+    const exceptionLabel = document.createElement("label");
+    exceptionLabel.textContent = "Undantag om kontrollen misslyckades";
+    exceptionLabel.setAttribute("for", `${fieldId}-exception`);
+    const exception = document.createElement("textarea");
+    exception.id = `${fieldId}-exception`;
+    exception.rows = 2;
+    fieldset.append(legend, passedLabel, resultLabel, result, exceptionLabel, exception);
+    container.append(fieldset);
+  }
+}
+
+renderToolCheckFields("l0", l0Checks, "l0-checks");
+
+function checksForLanguages(checks) {
+  return checks.flatMap(([tool, label]) => tool === "list_untranslated_symbols"
+    ? translationLanguageIds(activeRun?.g2Setup).map(id => [tool, `${label} · ${id}`, id])
+    : [[tool, label]]);
+}
+
+function ensureLanguageCheckFields(prefix, checks, containerId) {
+  const expanded = checksForLanguages(checks);
+  const key = `${activeRun?.projectId || ""}:${activeRun?.id || ""}:${JSON.stringify(expanded)}`;
+  const container = $(containerId);
+  if (container.dataset.checkFieldsKey !== key) {
+    renderToolCheckFields(prefix, expanded, containerId);
+    container.dataset.checkFieldsKey = key;
+  }
+  return expanded;
+}
+
+function utf8Length(text) {
+  return new TextEncoder().encode(text).length;
+}
+
+function parseModelIds(value, label) {
+  const ids = value.split(/[\s,;]+/).filter(Boolean);
+  if (!ids.length || ids.length > 32 || ids.some(id => !workflowUuidPattern.test(id))
+      || new Set(ids).size !== ids.length) {
+    throw new Error(`Ange 1–32 unika, kanoniska UUID:n för ${label}.`);
+  }
+  return ids;
+}
+
+function readToolChecksFromForm(prefix, checks, areaModelIds = []) {
+  return checks.map(([tool, , languageId]) => {
+    const fieldId = `${prefix}-${tool}${languageId ? `-${languageId}` : ""}`;
+    const passed = $(`${fieldId}-passed`).checked;
+    const result = $(`${fieldId}-result`).value.trim();
+    const exceptionText = $(`${fieldId}-exception`).value.trim();
+    if (!result || utf8Length(result) > 8192
+        || /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/.test(result)) {
+      throw new Error(`Ange ett faktiskt resultat på högst 8 KiB för ${tool}.`);
+    }
+    if (utf8Length(exceptionText) > 4096
+        || /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/.test(exceptionText)
+        || (!passed && !exceptionText)) {
+      throw new Error(`Dokumentera ett undantag på högst 4 KiB för ${tool} när kontrollen inte godkänns.`);
+    }
+    const phase = { expansion: "expansion", l0: "l0", consolidation: "consolidation", q4: "q4_q5" }[prefix];
+    const rootId = prefix === "l0" ? $("l0-model-id").value.trim() : l0Evidence?.modelId;
+    const detailIds = [
+      ...(activeRun?.pilotEvidence?.detailModelIds || []),
+      ...(expansionEvidence?.areas || []).flatMap(area => area.detailModelIds || [])
+    ];
+    const event = workflowToolEventsRunId === activeRun?.id
+      && workflowToolEventsProjectId === activeRun?.projectId && !workflowToolEventsError
+      ? workflowToolEvents.filter(item => item.storageOrigin === "server" && item.phase === phase
+        && item.tool === tool && !item.eventKind && item.result != null
+        && (tool !== "list_untranslated_symbols" || item.requestedLanguageId === languageId && translationCompareMatches(item, activeRun?.g2Setup))
+        && (tool !== "get_breakdowns" || detailIds.includes(item.requestedModelId))
+        && (tool !== "review_process_model" || areaModelIds.includes(item.requestedModelId))
+        && (prefix !== "l0" || tool !== "review_process_model" || item.reviewLayoutMode === "threeBand")
+        && (!(tool === "get_navigation_tree" || tool === "verify_process_coverage")
+          || item.requestedModelId === rootId)).at(-1)
+      : null;
+    if (!event || !["succeeded", "failed"].includes(event.outcome)
+        || (passed && event.outcome !== "succeeded")) {
+      throw new Error(`Kör ${tool} i arbetschatten och granska det sparade resultatet innan du fortsätter.`);
+    }
+    if (passed && ["verify_document_links", "list_orphan_symbols", "list_untranslated_symbols"].includes(tool)
+        && event.checkScopeComplete !== true) {
+      throw new Error(`${tool} måste köras utan avgränsande filter för att godkännas. Registrera annars ett undantag.`);
+    }
+    return { tool, passed, result, exception: exceptionText || null, eventId: event.eventId,
+      ...(languageId ? { languageId } : {}) };
+  });
+}
+
+function restoreToolChecks(prefix, checks, evidenceChecks = []) {
+  for (const [tool, , languageId] of checks) {
+    const fieldId = `${prefix}-${tool}${languageId ? `-${languageId}` : ""}`;
+    const current = evidenceChecks.find(item => item.tool === tool && (item.languageId || undefined) === languageId);
+    $(`${fieldId}-passed`).checked = current?.passed === true;
+    $(`${fieldId}-result`).value = current?.result || "";
+    $(`${fieldId}-exception`).value = current?.exception || "";
+  }
+}
+
+function latestDecision(run, gate) {
+  return run?.decisions.filter(item => item.gate === gate).at(-1) || null;
+}
+
+function targetRepositoryId() {
+  const id = activeRun?.targetRepositoryId;
+  if (!id || !workflowUuidPattern.test(id)) {
+    throw new Error("Körningen saknar ett giltigt målrepository. Läs om projektet innan du fortsätter.");
+  }
+  return id;
+}
+
+function appendGateEvidence(evidence, gate, artifactName, artifactRevision) {
+  if (evidence.some(item => item.gate === gate && item.artifactName === artifactName
+      && item.artifactRevision === artifactRevision)) return evidence;
+  return [...evidence, { gate, artifactName, artifactRevision }];
+}
+
+function mergeGeneratedModels(modelIds) {
+  const targetId = targetRepositoryId();
+  const refs = [...(activeRun.generatedModels || [])];
+  const seen = new Set(refs.map(item => `${item.repositoryId}:${item.modelId}`));
+  for (const modelId of modelIds) {
+    if (!workflowUuidPattern.test(modelId)) throw new Error("Ett modell-ID är inte ett kanoniskt UUID.");
+    const key = `${targetId}:${modelId}`;
+    if (seen.has(key)) continue;
+    refs.push({ repositoryId: targetId, modelId });
+    seen.add(key);
+  }
+  if (refs.length > 128) {
+    throw new Error("Körningen kan spåra högst 128 unika modell-ID:n. Dela upp arbetet i en ny körning.");
+  }
+  return refs;
+}
+
+function expansionModelIds(evidence) {
+  return evidence.areas.flatMap(area =>
+    area.disposition === "completed"
+      ? [...area.detailModelIds, ...(area.overviewModelId ? [area.overviewModelId] : [])]
+      : []);
+}
+
+function generatedModelIdsForRun(additional = []) {
+  const pilot = activeRun?.pilotEvidence;
+  return [
+    ...(pilot?.detailModelIds || []),
+    ...(pilot?.overviewModelId ? [pilot.overviewModelId] : []),
+    ...(expansionEvidence ? expansionModelIds(expansionEvidence) : []),
+    ...additional
+  ];
+}
+
+function readPlannedAreas() {
+  if (!expansionDesignScope) throw new Error("Läs först den godkända G1-designen.");
+  const areas = expansionDesignScope.plannedAreas;
+  const savedNames = expansionEvidence?.areas.map(area => area.name) || [];
+  if (savedNames.some(name => !areas.includes(name))) {
+    throw new Error("Ta inte bort ett område med sparad evidens från områdesplanen.");
+  }
+  return areas;
+}
+
+function readExpansionArea() {
+  const name = $("expansion-area-select").value;
+  const plannedAreas = readPlannedAreas();
+  if (!plannedAreas.includes(name)) throw new Error("Välj ett område från den sparade områdesplanen.");
+  const disposition = $("expansion-disposition").value;
+  if (disposition === "outOfScope") {
+    const reason = $("expansion-out-of-scope-reason").value.trim();
+    if (!reason || utf8Length(reason) > 4096) {
+      throw new Error("Beskriv varför området ligger utanför omfattning (högst 4 KiB).");
+    }
+    return { name, disposition, detailModelIds: [], overviewModelId: null, modelReviews: [], modelBreakdowns: [], checks: [], reason };
+  }
+  const detailModelIds = parseModelIds($("expansion-detail-ids").value, "detaljmodellerna");
+  const overviewModelId = $("expansion-overview-id").value.trim() || null;
+  if ((detailModelIds.length > 1 && !overviewModelId) || (detailModelIds.length === 1 && overviewModelId)) {
+    throw new Error("Ett område med flera detaljmodeller kräver en översiktsmodell; en ensam detaljmodell ska inte ha någon.");
+  }
+  if (overviewModelId && (!workflowUuidPattern.test(overviewModelId)
+      || detailModelIds.includes(overviewModelId))) {
+    throw new Error("Översiktsmodellens UUID måste vara kanoniskt och skilt från detaljmodellerna.");
+  }
+  return {
+    name,
+    disposition: "completed",
+    detailModelIds,
+    overviewModelId,
+    modelReviews: [...detailModelIds, ...(overviewModelId ? [overviewModelId] : [])].map(modelId => {
+      const [check] = readScopedWorkflowCheck("expansion",
+        `expansion-model-review_process_model-${modelId}`, "review_process_model", modelId);
+      if (!check) throw new Error(`Registrera en modellgranskning för ${modelId}.`);
+      return { modelId, check };
+    }),
+    modelBreakdowns: detailModelIds.map(modelId => {
+      const [check] = readScopedWorkflowCheck("expansion",
+        `expansion-model-get_breakdowns-${modelId}`, "get_breakdowns", modelId);
+      if (!check) throw new Error(`Registrera get_breakdowns för detaljmodellen ${modelId}.`);
+      return { modelId, check };
+    }),
+    checks: readToolChecksFromForm("expansion", checksForLanguages(expansionChecks), [...detailModelIds, overviewModelId].filter(Boolean)),
+    reason: ""
+  };
+}
+
+function expansionArtifact(plannedAreas, areas) {
+  return {
+    version: 3,
+    projectId: activeProject.id,
+    runId: activeRun.id,
+    targetRepositoryId: targetRepositoryId(),
+    plannedAreas,
+    areas
+  };
+}
+
+function expansionIsComplete(evidence) {
+  return evidence.plannedAreas.length > 0
+    && evidence.areas.length === evidence.plannedAreas.length
+    && evidence.plannedAreas.every(name => evidence.areas.some(area => area.name === name));
+}
+
+function renderExpansionModelReviews(area = null) {
+  const key = `${activeRun.projectId}/${activeRun.id}/${selectedExpansionArea}`;
+  const detailIds = [...new Set($("expansion-detail-ids").value.split(/[\s,;]+/)
+    .filter(id => workflowUuidPattern.test(id)))].slice(0, 32);
+  const overviewId = $("expansion-overview-id").value.trim();
+  const reviewIds = [...new Set([...detailIds, overviewId].filter(id => workflowUuidPattern.test(id)))];
+  const ids = [...reviewIds.map(id => ["review_process_model", id]),
+    ...detailIds.map(id => ["get_breakdowns", id])];
+  if (key === expansionReviewKey && JSON.stringify(ids) === JSON.stringify(expansionReviewIds)) return;
+  if (key === expansionReviewKey) {
+    for (const [tool, id] of expansionReviewIds) {
+      const field = `expansion-model-${tool}-${id}`;
+      expansionReviewDrafts.set(`${tool}/${id}`, {
+        passed: $(`${field}-passed`).checked,
+        result: $(`${field}-result`).value,
+        exception: $(`${field}-exception`).value
+      });
+    }
+  } else {
+    expansionReviewDrafts = new Map();
+  }
+  expansionReviewKey = key;
+  expansionReviewIds = ids;
+  renderToolCheckFields("expansion-model", ids.map(([tool, id]) => [tool,
+    `${tool === "get_breakdowns" ? "Breakdown" : "Modellgranskning"} · ${id}`, id]), "expansion-model-reviews");
+  const savedArea = area || expansionEvidence?.areas.find(item => item.name === selectedExpansionArea);
+  for (const [tool, id] of ids) {
+    const savedList = tool === "get_breakdowns" ? savedArea?.modelBreakdowns : savedArea?.modelReviews;
+    const saved = expansionReviewDrafts.get(`${tool}/${id}`)
+      || savedList?.find(item => item.modelId === id)?.check || {};
+    const field = `expansion-model-${tool}-${id}`;
+    $(`${field}-passed`).checked = saved.passed === true;
+    $(`${field}-result`).value = saved.result || "";
+    $(`${field}-exception`).value = saved.exception || "";
+  }
+}
+
+function restoreExpansionAreaForm(area) {
+  const current = area || {};
+  $("expansion-disposition").value = current.disposition === "outOfScope" ? "outOfScope" : "completed";
+  $("expansion-detail-ids").value = (current.detailModelIds || []).join("\n");
+  $("expansion-overview-id").value = current.overviewModelId || "";
+  expansionReviewKey = "";
+  renderExpansionModelReviews(area);
+  $("expansion-out-of-scope-reason").value = current.reason || "";
+  restoreToolChecks("expansion", checksForLanguages(expansionChecks), current.checks || []);
+  $("expansion-completed-fields").hidden = $("expansion-disposition").value !== "completed";
+  $("expansion-out-of-scope-fields").hidden = $("expansion-disposition").value !== "outOfScope";
+  expansionAreaDirty = false;
+  $("expansion-status").textContent = "";
+}
+
+function renderExpansionAreaSelector() {
+  const plannedAreas = expansionEvidence?.plannedAreas
+    || $("expansion-planned-areas").value.split(/\r?\n/).map(area => area.trim()).filter(Boolean);
+  const previous = selectedExpansionArea || $("expansion-area-select").value;
+  const select = $("expansion-area-select");
+  select.replaceChildren(new Option(plannedAreas.length ? "Välj område" : "Spara först områdesplanen", ""));
+  for (const name of plannedAreas) select.add(new Option(name, name));
+  selectedExpansionArea = plannedAreas.includes(previous) ? previous : (plannedAreas[0] || "");
+  select.value = selectedExpansionArea;
+  $("expansion-saved-summary").textContent = plannedAreas.length
+    ? `${expansionEvidence?.areas.length || 0} av ${plannedAreas.length} områden har sparad evidens.`
+    : "Planen sparas först; varje område dokumenteras därefter separat.";
+  $("expansion-review-summary").textContent = expansionEvidence
+    ? `Avstämda områden: ${expansionEvidence.areas.length} av ${expansionEvidence.plannedAreas.length}.`
+    : "Ingen områdesevidens är sparad ännu.";
+  const selected = expansionEvidence?.areas.find(area => area.name === selectedExpansionArea);
+  restoreExpansionAreaForm(selected);
+}
+
+function renderExpansionEvidence() {
+  ensureLanguageCheckFields("expansion", expansionChecks, "expansion-checks");
+  renderActiveArea();
+  $("expansion-planned-areas").value = (expansionDesignScope?.plannedAreas || []).join("\n");
+  if (!expansionAreaDirty) {
+    $("expansion-reviewed").checked = false;
+    renderExpansionAreaSelector();
+  }
+}
+
+function readL0Evidence() {
+  const modelId = $("l0-model-id").value.trim();
+  if (!workflowUuidPattern.test(modelId)) throw new Error("Ange L0-modellens kanoniska UUID.");
+  return {
+    version: 2,
+    projectId: activeProject.id,
+    runId: activeRun.id,
+    targetRepositoryId: targetRepositoryId(),
+    modelId,
+    review: readToolChecksFromForm("l0", [l0Checks[0]], [modelId])[0],
+    navigation: readToolChecksFromForm("l0", [l0Checks[1]])[0]
+  };
+}
+
+function renderL0Evidence() {
+  const current = l0Evidence || {};
+  $("l0-target-summary").textContent = `Målrepository-ID: ${activeRun.targetRepositoryId}.`;
+  $("l0-model-id").value = current.modelId || "";
+  restoreToolChecks("l0", l0Checks, [current.review, current.navigation].filter(Boolean));
+  renderL0NavigationWarnings();
+  $("l0-reviewed").checked = false;
+}
+
+function renderL0NavigationWarnings() {
+  const output = $("l0-navigation-warnings");
+  const root = $("l0-model-id").value.trim();
+  if (workflowToolEventsRunId !== activeRun?.id || workflowToolEventsProjectId !== activeRun?.projectId
+      || workflowToolEventsError) {
+    output.textContent = `Navigeringsresultat är inte tillgängligt${workflowToolEventsError ? `: ${workflowToolEventsError}` : "."}`;
+    return;
+  }
+  const event = workflowToolEvents.filter(item => item.storageOrigin === "server"
+    && item.phase === "l0" && item.tool === "get_navigation_tree"
+    && item.requestedModelId === root && !item.eventKind).at(-1);
+  if (!event || event.outcome !== "succeeded" || !event.result) {
+    output.textContent = event ? `Navigeringskontrollen misslyckades: ${event.result || event.outcome}`
+      : "Ingen registrerad navigeringskontroll för valt L0.";
+    return;
+  }
+  try {
+    const data = JSON.parse(event.result).data;
+    if (!Array.isArray(data?.roots) || !Array.isArray(data?.missingUpwardLinks)) {
+      throw new Error("Resultatet saknar navigering eller avvikelser.");
+    }
+    const models = new Set();
+    const edges = new Set();
+    const visit = node => {
+      if (!node || !workflowUuidPattern.test(node.modelId) || !Array.isArray(node.children)) {
+        throw new Error("Navigeringsträdet har ogiltigt format.");
+      }
+      models.add(node.modelId);
+      for (const child of node.children) {
+        edges.add(`${node.modelId}/${child.modelId}`);
+        visit(child);
+      }
+    };
+    for (const tree of data.roots) visit(tree);
+    const pilot = activeRun.pilotEvidence;
+    const expected = new Set([root, ...(pilot?.detailModelIds || []),
+      ...(pilot?.overviewModelId ? [pilot.overviewModelId] : []),
+      ...(expansionEvidence ? expansionModelIds(expansionEvidence) : [])]);
+    const missing = [...expected].filter(id => !models.has(id));
+    const unexpected = [...models].filter(id => !expected.has(id));
+    const areas = [
+      ...(pilot?.overviewModelId ? [{ name: pilot.pilotArea, overviewModelId: pilot.overviewModelId,
+        detailModelIds: pilot.detailModelIds }] : []),
+      ...(expansionEvidence?.areas || []).filter(area => area.disposition === "completed" && area.overviewModelId)
+    ];
+    const wrongParents = areas.flatMap(area => area.detailModelIds
+      .filter(id => !edges.has(`${area.overviewModelId}/${id}`))
+      .map(id => `${area.name}: ${id} saknas under ${area.overviewModelId}`));
+    output.textContent = JSON.stringify({
+      eventId: event.eventId, missingModels: missing, unexpectedModels: unexpected,
+      missingAreaLinks: wrongParents, missingUpwardLinks: data.missingUpwardLinks
+    }, null, 2);
+  } catch (error) {
+    output.textContent = `Navigeringsresultatet kunde inte granskas: ${error.message}`;
+  }
+}
+
+function readQ4Evidence() {
+  return {
+    version: 1,
+    projectId: activeProject.id,
+    runId: activeRun.id,
+    targetRepositoryId: targetRepositoryId(),
+    checks: readToolChecksFromForm("q4", checksForLanguages(q4Checks))
+  };
+}
+
+function baselineSourceIds() {
+  return [...new Set([activeRun.plan.sourceId, ...activeRun.sourceBaseline.map(item => item.sourceId)])];
+}
+
+function readQ5Evidence() {
+  const sourceMap = $("q5-source-map").value.trim();
+  const sourceIds = baselineSourceIds();
+  if (!sourceMap || utf8Length(sourceMap) > 512 * 1024
+      || sourceMap.includes("{{") || sourceMap.includes("}}") || sourceMap.includes("[TODO]")
+      || sourceIds.some(id => !sourceMap.includes(id))) {
+    throw new Error("Källkartan måste vara högst 512 KiB, sakna platshållare och innehålla varje baslinje-ID.");
+  }
+  const allowedModels = new Set([
+    ...(activeRun.pilotEvidence?.detailModelIds || []),
+    ...(activeRun.pilotEvidence?.overviewModelId ? [activeRun.pilotEvidence.overviewModelId] : []),
+    ...(expansionEvidence ? expansionModelIds(expansionEvidence) : []),
+    ...(l0Evidence?.modelId ? [l0Evidence.modelId] : [])
+  ]);
+  const sourceLinks = sourceIds.map(sourceId => {
+    const field = `q5-link-${sourceId}`;
+    const modelText = $(`${field}-models`).value.trim();
+    const note = $(`${field}-note`).value.trim();
+    const exception = $(`${field}-exception`).checked;
+    if (!note || utf8Length(note) > 4096 || note.includes("{{") || note.includes("}}")
+        || note.includes("[TODO]") || /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/.test(note)) {
+      throw new Error(`Ange en granskningsbar motivering för källa ${sourceId} (högst 4 KiB).`);
+    }
+    if (exception && modelText) throw new Error(`Undantaget för ${sourceId} får inte ange modell-ID:n.`);
+    const modelIds = exception ? [] : parseModelIds(modelText, `källa ${sourceId}`);
+    if (modelIds.some(id => !allowedModels.has(id))) {
+      throw new Error(`Källa ${sourceId} refererar till en modell utanför Pilot, Expansion och L0.`);
+    }
+    return { sourceId, modelIds, note, exception };
+  });
+  return {
+    version: 2,
+    projectId: activeProject.id,
+    runId: activeRun.id,
+    targetRepositoryId: targetRepositoryId(),
+    mappedSourceIds: sourceIds,
+    sourceMap,
+    sourceLinks
+  };
+}
+
+function renderQ5SourceLinks() {
+  const ids = baselineSourceIds();
+  const container = $("q5-source-links");
+  const key = `${activeRun.projectId}/${activeRun.id}/${JSON.stringify(ids)}`;
+  if (container.dataset.linksKey !== key) {
+    container.replaceChildren();
+    container.dataset.linksKey = key;
+    for (const id of ids) {
+      const field = `q5-link-${id}`;
+      const fieldset = document.createElement("fieldset");
+      const legend = document.createElement("legend");
+      legend.textContent = `${sourceName(id)} · ${id}`;
+      const modelsLabel = document.createElement("label");
+      modelsLabel.textContent = "Verifierade modell-UUID:n";
+      modelsLabel.setAttribute("for", `${field}-models`);
+      const models = document.createElement("textarea");
+      models.id = `${field}-models`;
+      models.rows = 2;
+      const noteLabel = document.createElement("label");
+      noteLabel.textContent = "Källstöd eller motivering till undantag";
+      noteLabel.setAttribute("for", `${field}-note`);
+      const note = document.createElement("textarea");
+      note.id = `${field}-note`;
+      note.rows = 2;
+      const exceptionLabel = document.createElement("label");
+      exceptionLabel.className = "review-check";
+      const exception = document.createElement("input");
+      exception.id = `${field}-exception`;
+      exception.type = "checkbox";
+      const text = document.createElement("span");
+      text.textContent = "Undantag: ingen modell mappas till källan";
+      exceptionLabel.append(exception, text);
+      fieldset.append(legend, modelsLabel, models, noteLabel, note, exceptionLabel);
+      container.append(fieldset);
+    }
+  }
+  if (!q5FormDirty) {
+    for (const id of ids) {
+      const saved = q5Evidence?.sourceLinks?.find(link => link.sourceId === id);
+      $(`q5-link-${id}-models`).value = (saved?.modelIds || []).join("\n");
+      $(`q5-link-${id}-note`).value = saved?.note || "";
+      $(`q5-link-${id}-exception`).checked = saved?.exception === true;
+    }
+  }
+}
+
+function recordedModel(list, modelId, phase) {
+  if (!Array.isArray(list?.createdModels) || !Array.isArray(list?.events)) {
+    throw new Error(`Modellskapande i ${phase} kunde inte läsas.`);
+  }
+  const creation = list.createdModels.find(item => item.phase === phase && item.modelId === modelId && item.verified === true);
+  const written = creation && list.events.find(item => item.storageOrigin === "server"
+    && item.phase === phase && item.eventKind === "finished" && item.operationId === creation.operationId
+    && item.outcome === "succeeded" && item.result != null);
+  const readback = creation && list.events.find(item => item.storageOrigin === "server"
+    && item.tool === "get_process_overview" && item.phase === phase
+    && item.verifiedCreationOperationId === creation.operationId && item.requestedModelId === modelId
+    && item.outcome === "succeeded" && item.result != null);
+  if (!written || !readback) return null;
+  return { modelId, phase, creationEventId: written.eventId, creationResult: written.result,
+    readbackEventId: readback.eventId, readbackResult: readback.result };
+}
+
+function q5ModelKey(run) {
+  return `${run.projectId}/${run.id}/${JSON.stringify(run.gateEvidence.filter(item =>
+    ["g3", "expansion", "l0"].includes(item.gate)))}`;
+}
+
+async function loadQ5ModelEvidence(run) {
+  const key = q5ModelKey(run);
+  const generation = ++q5ModelEvidenceGeneration;
+  q5ModelEvidenceKey = key;
+  q5ModelEvidenceReady = false;
+  $("q5-model-evidence").textContent = "";
+  $("q5-model-evidence-status").textContent = "Hämtar modellernas skapande och readback …";
+  try {
+    const [pilotArtifact, expansionArtifact, l0Artifact] = await Promise.all([
+      readRunArtifact(run, "g3", "PILOT-DELIVERY.json"),
+      readRunArtifact(run, "expansion", "IMS-EXPANSION.json"),
+      readRunArtifact(run, "l0", "L0-DELIVERY.json")
+    ]);
+    if (!pilotArtifact || !expansionArtifact || !l0Artifact) throw new Error("Modellernas grindunderlag saknas.");
+    const [pilot, expansion, l0] = [pilotArtifact, expansionArtifact, l0Artifact].map(item => JSON.parse(item.text));
+    for (const artifact of [pilot, expansion, l0]) {
+      if (artifact.projectId !== run.projectId
+          || (artifact.runId !== run.id && !(run.inheritedRunIds || []).includes(artifact.runId))
+          || artifact.targetRepositoryId !== run.targetRepositoryId) {
+        throw new Error("Modellunderlaget hör inte till körningen eller målrepositoryt.");
+      }
+    }
+    const runIds = [...new Set([pilot.runId, expansion.runId, l0.runId])];
+    const lists = await Promise.all(runIds.map(id =>
+      request(`/v1/projects/${encodeURIComponent(run.projectId)}/ims/runs/${encodeURIComponent(id)}/tool-events`)));
+    const eventList = id => lists[runIds.indexOf(id)];
+    const pilotIds = [...pilot.evidence.detailModelIds,
+      ...(pilot.evidence.overviewModelId ? [pilot.evidence.overviewModelId] : [])];
+    const models = [...new Set([...pilotIds, ...expansionModelIds(expansion), l0.modelId])].map(modelId => {
+      const record = (pilotIds.includes(modelId) && recordedModel(eventList(pilot.runId), modelId, "pilot"))
+        || recordedModel(eventList(expansion.runId), modelId, "expansion")
+        || recordedModel(eventList(l0.runId), modelId, "l0");
+      if (!record) throw new Error(`Modellen ${modelId} saknar skapande eller readback.`);
+      return record;
+    });
+    if (generation !== q5ModelEvidenceGeneration || activeRun?.id !== run.id
+        || activeRun.projectId !== run.projectId || activeRun.phase !== "q4_q5") return;
+    $("q5-model-evidence").textContent = JSON.stringify(models, null, 2);
+    $("q5-model-evidence-status").textContent = "Granska faktiska skapande- och readbackresultat. Källstödet kräver mänsklig bedömning.";
+    q5ModelEvidenceReady = true;
+  } catch (error) {
+    if (generation !== q5ModelEvidenceGeneration || activeRun?.id !== run.id
+        || activeRun.projectId !== run.projectId || activeRun.phase !== "q4_q5") return;
+    $("q5-model-evidence-status").textContent = `Modellernas readback kunde inte läsas: ${error.message}`;
+  }
+}
+
+function renderQ4Q5Evidence() {
+  const key = `${activeRun.projectId}/${activeRun.id}`;
+  if (q4FormRunKey !== key) {
+    q4FormRunKey = key;
+    q4FormDirty = false;
+    q5FormDirty = false;
+  }
+  const checks = ensureLanguageCheckFields("q4", q4Checks, "q4-checks");
+  if (!q4FormDirty) {
+    restoreToolChecks("q4", checks, q4Evidence?.checks || []);
+    $("q4-reviewed").checked = false;
+  }
+  $("q5-source-ids").replaceChildren();
+  for (const sourceId of baselineSourceIds()) {
+    const item = document.createElement("li");
+    item.textContent = `${sourceName(sourceId)} · ${sourceId}`;
+    $("q5-source-ids").append(item);
+  }
+  renderQ5SourceLinks();
+  const evidenceKey = q5ModelKey(activeRun);
+  if (q5ModelEvidenceKey !== evidenceKey) void loadQ5ModelEvidence(activeRun);
+  if (!q5FormDirty) {
+    $("q5-source-map").value = q5Evidence?.sourceMap || "";
+    $("q5-reviewed").checked = false;
+  }
+  $("q4q5-review-summary").textContent =
+    `Q4: ${latestDecision(activeRun, "q4")?.outcome === "accepted" ? "godkänd" : "inte godkänd"} · ` +
+    `Q5: ${latestDecision(activeRun, "q5")?.outcome === "accepted" ? "godkänd" : "inte godkänd"}.`;
+}
+
+function readDeliveryEvidence(reviewNotes = "") {
+  const summary = $("delivery-summary").value.trim();
+  const humanTasks = $("delivery-human-tasks").value.trim();
+  if (!summary || utf8Length(summary) > 16_384 || !humanTasks || utf8Length(humanTasks) > 16_384
+      || utf8Length(reviewNotes) > 16_384) {
+    throw new Error("Ange en sammanfattning och kvarvarande mänskliga uppgifter, vardera högst 16 KiB.");
+  }
+  const evidence = deliveryEvidenceRefs();
+  if (!deliverySupport || deliverySupport.runId !== activeRun.id
+      || JSON.stringify(deliverySupport.evidence) !== JSON.stringify(evidence)) {
+    throw new Error("Leveransens verifieringsunderlag kunde inte läsas. Öppna projektet igen och granska underlaget.");
+  }
+  return {
+    version: 2,
+    projectId: activeProject.id,
+    runId: activeRun.id,
+    targetRepositoryId: targetRepositoryId(),
+    summary,
+    humanTasks,
+    reviewNotes,
+    evidence
+  };
+}
+
+function deliveryEvidenceRefs() {
+  return ["g3", "expansion", "l0", "consolidation", "q4", "q5"].map(gate => {
+    const ref = activeRun.gateEvidence.filter(item => item.gate === gate).at(-1);
+    if (!ref) throw new Error(`Underlag för ${gate.toUpperCase()} saknas.`);
+    return ref;
+  });
+}
+
+async function loadDeliverySupport() {
+  const run = activeRun;
+  const evidence = deliveryEvidenceRefs();
+  const artifacts = await Promise.all(evidence.map(ref =>
+    readRunArtifact(run, ref.gate, ref.artifactName)));
+  if (artifacts.some(artifact => !artifact)) throw new Error("Leveransens grindunderlag saknas.");
+  const parsed = artifacts.map(artifact => JSON.parse(artifact.text));
+  for (const artifact of parsed) {
+    if (artifact.projectId !== run.projectId
+        || (artifact.runId !== run.id && !(run.inheritedRunIds || []).includes(artifact.runId))
+        || artifact.targetRepositoryId !== run.targetRepositoryId) {
+      throw new Error("Ett leveransunderlag hör inte till körningen eller målrepositoryt.");
+    }
+  }
+  const [pilot, expansion, l0, consolidation, q4, q5] = parsed;
+  const eventRuns = [...new Set([pilot.runId, expansion.runId, l0.runId, consolidation.runId, q4.runId])];
+  const eventLists = await Promise.all(eventRuns.map(id =>
+    request(`/v1/projects/${encodeURIComponent(run.projectId)}/ims/runs/${encodeURIComponent(id)}/tool-events`)));
+  const events = new Map(eventRuns.map((id, index) => [id, eventLists[index].events]));
+  const modelRecord = (modelId, runId, phase) =>
+    recordedModel(eventLists[eventRuns.indexOf(runId)], modelId, phase);
+  const pilotModelIds = [...pilot.evidence.detailModelIds,
+    ...(pilot.evidence.overviewModelId ? [pilot.evidence.overviewModelId] : [])];
+  const pilotModels = pilotModelIds.map(modelId => {
+    const record = modelRecord(modelId, pilot.runId, "pilot");
+    if (!record) throw new Error(`Pilotmodellen ${modelId} saknar skapande eller readback.`);
+    return record;
+  });
+  const sourceLinks = (q5.sourceLinks || []).map(link => ({
+    ...link, models: link.modelIds.map(modelId => {
+      const record = pilotModels.find(item => item.modelId === modelId)
+        || modelRecord(modelId, expansion.runId, "expansion")
+        || modelRecord(modelId, l0.runId, "l0");
+      if (!record) throw new Error(`Källmappningens modell ${modelId} saknar skapande eller readback.`);
+      return record;
+    })
+  }));
+  if (q5.version !== 2 || sourceLinks.length !== q5.mappedSourceIds.length) {
+    throw new Error("Q5 saknar strukturerad källspårbarhet. Uppdatera Q5 innan leverans.");
+  }
+  const checksFor = (runId, checks) => checks.map(check => {
+    const event = events.get(runId).find(item =>
+      item.eventId === check.eventId && item.tool === check.tool && item.storageOrigin === "server"
+      && (check.tool !== "list_untranslated_symbols" || item.requestedLanguageId === check.languageId && translationCompareMatches(item, activeRun?.g2Setup)));
+    if (!event || event.result == null) throw new Error(`Sparat resultat för ${check.tool} saknas.`);
+    return {
+      ...check, requestedModelId: event.requestedModelId || null,
+      checkScopeComplete: event.checkScopeComplete ?? null, recordedAtMs: event.recordedAtMs,
+      toolOutcome: event.outcome, toolResult: event.result
+    };
+  });
+  const areas = expansion.areas.map(area => ({
+    ...area, checks: checksFor(expansion.runId, area.checks),
+    modelReviews: (area.modelReviews || []).map(review => {
+      const [check] = checksFor(expansion.runId, [review.check]);
+      if (check.requestedModelId !== review.modelId) {
+        throw new Error(`Modellgranskningen hör inte till områdesmodellen ${review.modelId}.`);
+      }
+      return { modelId: review.modelId, check };
+    }),
+    modelBreakdowns: (area.modelBreakdowns || []).map(item => {
+      const [check] = checksFor(expansion.runId, [item.check]);
+      if (check.requestedModelId !== item.modelId) {
+        throw new Error(`Breakdown-kontrollen hör inte till områdesmodellen ${item.modelId}.`);
+      }
+      return { modelId: item.modelId, check };
+    })
+  }));
+  const pilotReviews = (pilot.evidence.modelReviews || []).map(review => {
+    const [check] = checksFor(pilot.runId, [review.check]);
+    if (check.requestedModelId !== review.modelId) {
+      throw new Error(`Modellgranskningen hör inte till pilotmodellen ${review.modelId}.`);
+    }
+    return { modelId: review.modelId, check };
+  });
+  if (pilotReviews.length !== pilotModelIds.length) {
+    throw new Error("Pilotens modellgranskningar saknas. Kör om piloten innan leverans.");
+  }
+  const pilotBreakdowns = (pilot.evidence.modelBreakdowns || []).map(item => {
+    const [check] = checksFor(pilot.runId, [item.check]);
+    if (check.requestedModelId !== item.modelId) {
+      throw new Error(`Breakdown-kontrollen hör inte till pilotmodellen ${item.modelId}.`);
+    }
+    return { modelId: item.modelId, check };
+  });
+  if (pilotBreakdowns.length !== pilot.evidence.detailModelIds.length
+      || (pilot.evidence.checks || []).length !== 2 + translationLanguageIds(run.g2Setup).length) {
+    throw new Error("Pilotens breakdown-, dokument-, handoff- eller språkkontroller saknas.");
+  }
+  const support = {
+    pilot: { evidence: pilot.evidence, models: pilotModels, reviews: pilotReviews,
+      breakdowns: pilotBreakdowns, checks: checksFor(pilot.runId, pilot.evidence.checks) },
+    expansion: { plannedAreas: expansion.plannedAreas, areas },
+    l0: { modelId: l0.modelId, checks: checksFor(l0.runId, [l0.review || l0.breakdowns, l0.navigation].filter(Boolean)) },
+    consolidation: { processModels: consolidation.processModels,
+      checks: checksFor(consolidation.runId, consolidation.checks) },
+    q4: checksFor(q4.runId, q4.checks),
+    q5: { mappedSourceIds: q5.mappedSourceIds, sourceMap: q5.sourceMap, sourceLinks }
+  };
+  const openExceptions = [];
+  const collect = (stage, checks) => {
+    for (const check of checks || []) {
+      if (check && !check.passed) openExceptions.push({ stage, tool: check.tool, languageId: check.languageId || null,
+        exception: check.exception });
+    }
+  };
+  collect("pilot", [...support.pilot.reviews.map(item => item.check), ...support.pilot.breakdowns.map(item => item.check),
+    ...support.pilot.checks]);
+  for (const area of support.expansion.areas) {
+    collect(`expansion:${area.name}`, [...(area.checks || []), ...(area.modelReviews || []).map(item => item.check),
+      ...(area.modelBreakdowns || []).map(item => item.check)]);
+  }
+  collect("l0", support.l0.checks);
+  collect("consolidation", support.consolidation.checks);
+  collect("q4", support.q4);
+  support.openExceptions = openExceptions;
+  support.manualTasksInModelingTool = [
+    "Matcha dokumentrötterna i 2c8 efter massländningen av dokument.",
+    "Granska leveransen i Modeling Tool: dokumentpanel, sekundärspråk och breakdown-klick.",
+    "Komplettera eventuella områdesöversikter som byggts manuellt och kontrollera dem i navigeringen."
+  ];
+  if (activeRun?.id !== run.id || activeRun.projectId !== run.projectId) return;
+  deliverySupport = { runId: run.id, evidence, support };
+}
+
+function renderDeliveryEvidence() {
+  const current = deliveryEvidence || {};
+  const correcting = activeRun.status === "needs_correction";
+  $("delivery-target-summary").textContent = `Målrepository-ID: ${activeRun.targetRepositoryId}. Modellskrivningar är spärrade i Acceptance.`;
+  $("delivery-support").textContent = deliverySupport ? JSON.stringify(deliverySupport.support, null, 2)
+    : "Leveransens grindunderlag är inte inläst.";
+  if (activeRun.status === "waiting_for_user" && deliveryEvidence?.version !== 2) {
+    $("delivery-support-status").textContent =
+      "Äldre leveransunderlag saknar revisionsbundna referenser. Avslå och skicka in på nytt efter granskning.";
+  }
+  $("delivery-correction-section").hidden = !correcting;
+  $("delivery-correction-notes").textContent = correcting
+    ? current.reviewNotes || "Verksamhetsspecialisten har begärt korrigering."
+    : "";
+  $("delivery-corrections-confirmed").checked = false;
+  $("delivery-work-section").hidden = activeRun.status === "waiting_for_user";
+  $("delivery-review-section").hidden = activeRun.status !== "waiting_for_user";
+  $("delivery-summary").value = current.summary || "";
+  $("delivery-human-tasks").value = current.humanTasks || "";
+  $("delivery-review-notes").value = "";
+  $("delivery-business-reviewed").checked = false;
+  $("delivery-review-evidence").textContent = activeRun.status === "waiting_for_user"
+    ? JSON.stringify(current, null, 2) : "";
+}
+
+function updatePostWorkflowButtons(showValidation = false) {
+  const writable = Boolean(activeRun && activeRun.id === projectRuns[0]?.id
+    && activeRun.status === "in_progress");
+  const expansionWritable = writable && activeRun.phase === "expansion";
+  let plannedAreas = [];
+  let expansionComplete = false;
+  try {
+    plannedAreas = readPlannedAreas();
+    expansionComplete = expansionEvidence
+      ? expansionIsComplete(expansionArtifact(plannedAreas, expansionEvidence.areas))
+      : false;
+    $("expansion-save-plan").disabled = !expansionWritable;
+    $("expansion-save-area").disabled = !expansionWritable;
+    $("expansion-approve").disabled = !expansionWritable || !expansionComplete
+      || !$("expansion-reviewed").checked;
+  } catch (error) {
+    $("expansion-save-plan").disabled = true;
+    $("expansion-save-area").disabled = true;
+    $("expansion-approve").disabled = true;
+    if (showValidation && activeRun?.phase === "expansion") $("expansion-status").textContent = error.message;
+  }
+  $("l0-save").disabled = !writable || activeRun.phase !== "l0";
+  let l0Complete = false;
+  try {
+    readL0Evidence();
+    l0Complete = $("l0-reviewed").checked;
+  } catch (error) {
+    if (showValidation && activeRun?.phase === "l0") $("l0-status").textContent = error.message;
+  }
+  $("l0-approve").disabled = !writable || activeRun.phase !== "l0" || !l0Complete;
+  $("consolidation-save").disabled = !writable || activeRun.phase !== "consolidation";
+  let consolidationComplete = false;
+  try {
+    if (activeRun.phase === "consolidation") readConsolidationEvidence();
+    consolidationComplete = $("consolidation-reviewed").checked;
+  } catch (error) {
+    if (showValidation && activeRun?.phase === "consolidation") $("consolidation-status").textContent = error.message;
+  }
+  $("consolidation-approve").disabled = !writable || activeRun.phase !== "consolidation" || !consolidationComplete;
+  const q4Accepted = latestDecision(activeRun, "q4")?.outcome === "accepted";
+  const q5Accepted = latestDecision(activeRun, "q5")?.outcome === "accepted";
+  $("q4-save").disabled = !writable || activeRun.phase !== "q4_q5" || q4Accepted;
+  $("q4-approve").disabled = !writable || activeRun.phase !== "q4_q5" || q4Accepted
+    || !$("q4-reviewed").checked;
+  $("q5-save").disabled = !writable || activeRun.phase !== "q4_q5" || q5Accepted;
+  $("q5-approve").disabled = !writable || activeRun.phase !== "q4_q5" || q5Accepted
+    || !$("q5-reviewed").checked;
+  $("q4q5-continue").disabled = !writable || activeRun.phase !== "q4_q5"
+    || !q4Accepted || !q5Accepted;
+  const deliveryWritable = Boolean(activeRun && activeRun.id === projectRuns[0]?.id
+    && activeRun.phase === "acceptance"
+    && ["in_progress", "needs_correction"].includes(activeRun.status));
+  const supportAvailable = Boolean(deliverySupport && activeRun
+    && deliverySupport.runId === activeRun.id
+    && JSON.stringify(deliverySupport.evidence) === JSON.stringify(
+      ["g3", "expansion", "l0", "consolidation", "q4", "q5"].map(gate =>
+        activeRun.gateEvidence.filter(item => item.gate === gate).at(-1))));
+  $("delivery-submit").disabled = !deliveryWritable
+    || !supportAvailable
+    || (activeRun?.status === "needs_correction" && !$("delivery-corrections-confirmed").checked);
+  const deliveryReview = activeRun?.phase === "acceptance" && activeRun.status === "waiting_for_user";
+  $("delivery-accept").disabled = !deliveryReview || !supportAvailable
+    || deliveryEvidence?.version !== 2 || !$("delivery-business-reviewed").checked;
+  $("delivery-reject").disabled = !deliveryReview || !supportAvailable || !$("delivery-business-reviewed").checked
+    || !$("delivery-review-notes").value.trim();
 }
 
 function updatePilotButtons(showValidation = false) {
@@ -924,7 +2513,7 @@ function updatePilotButtons(showValidation = false) {
   $("pilot-save").disabled = !writable;
   $("pilot-submit-review").disabled = !writable || !pilotEvidenceReadyForReview(evidence);
   $("pilot-accept").disabled = activeRun?.status !== "waiting_for_user"
-    || !pilotEvidenceComplete(evidence);
+    || !pilotEvidenceComplete(evidence) || !pilotReviewResults(evidence);
   $("pilot-reject").disabled = activeRun?.status !== "waiting_for_user"
     || !evidence.clientReviewed || !evidence.reviewNotes.trim();
   $("pilot-resume").disabled = activeRun?.status !== "needs_correction"
@@ -933,6 +2522,16 @@ function updatePilotButtons(showValidation = false) {
 
 async function restoreCurrentEvidence() {
   if (!activeRun) return;
+  expansionEvidence = null;
+  l0Evidence = null;
+  consolidationEvidence = null;
+  q4Evidence = null;
+  q5Evidence = null;
+  deliveryEvidence = null;
+  deliverySupport = null;
+  selectedExpansionArea = "";
+  expansionAreaDirty = false;
+  workflowEvidenceError = "";
   try {
     if (activeRun.phase === "g0") {
       const artifact = await readArtifact(activeProject.id, "STATE.md");
@@ -944,10 +2543,23 @@ async function restoreCurrentEvidence() {
       }
     } else if (activeRun.phase === "g1") {
       const artifact = await readArtifact(activeProject.id, "G1-DESIGN.md");
-      if (artifact) $("g1-design").value = artifact.text;
+      if (artifact) {
+        if (artifact.text.startsWith("<!-- IMS-G1-SCOPE\n")) {
+          const design = parseG1Design(artifact.text);
+          $("g1-design").value = design.narrative;
+          $("g1-pilot-area").value = design.scope.pilotArea;
+          $("g1-pilot-process").value = design.scope.pilotProcess;
+          $("g1-planned-areas").value = design.scope.plannedAreas.join("\n");
+          $("g1-process-register").value = (design.scope.processRegister || [])
+            .map(item => `${item.title} | ${item.sourceId}`).join("\n");
+        } else {
+          $("g1-design").value = artifact.text;
+        }
+      }
     } else if (activeRun.phase === "handoff") {
       handoffRepositoryId = "";
       $("handoff-contract").value = "";
+      $("handoff-contract-rows").value = "";
       $("handoff-target-repository").value = "";
       $("handoff-language-ids").value = "";
       $("handoff-root-key").value = "";
@@ -957,13 +2569,101 @@ async function restoreCurrentEvidence() {
       $("handoff-empty-confirmed").checked = false;
       const artifact = await readArtifact(activeProject.id, `HANDOFF-${activeRun.id}.json`);
       if (artifact) restoreHandoffArtifact(artifact.text, activeRun);
+    } else if (activeRun.phase === "expansion") {
+      const artifact = await readRunArtifact(activeRun, "expansion", "IMS-EXPANSION.json");
+      if (artifact) {
+        expansionEvidence = JSON.parse(artifact.text);
+        if (expansionEvidence.projectId !== activeRun.projectId
+            || expansionEvidence.runId !== activeRun.id
+            || expansionEvidence.targetRepositoryId !== activeRun.targetRepositoryId) {
+          throw new Error("Expansion-underlaget hör inte till den här körningen.");
+        }
+      }
+    } else if (activeRun.phase === "l0") {
+      const [artifact, expansionArtifact] = await Promise.all([
+        readRunArtifact(activeRun, "l0", "L0-DELIVERY.json"),
+        readRunArtifact(activeRun, "expansion", "IMS-EXPANSION.json")
+      ]);
+      if (expansionArtifact) {
+        expansionEvidence = JSON.parse(expansionArtifact.text);
+        if (expansionEvidence.projectId !== activeRun.projectId
+            || (expansionEvidence.runId !== activeRun.id && !(activeRun.inheritedRunIds || []).includes(expansionEvidence.runId))
+            || expansionEvidence.targetRepositoryId !== activeRun.targetRepositoryId) {
+          throw new Error("Expansion-underlaget hör inte till den här körningen.");
+        }
+      }
+      if (artifact) {
+        l0Evidence = JSON.parse(artifact.text);
+        if (l0Evidence.projectId !== activeRun.projectId || l0Evidence.runId !== activeRun.id
+            || l0Evidence.targetRepositoryId !== activeRun.targetRepositoryId) {
+          throw new Error("L0-underlaget hör inte till den här körningen.");
+        }
+      }
+    } else if (activeRun.phase === "consolidation") {
+      const [artifact, l0Artifact] = await Promise.all([
+        readRunArtifact(activeRun, "consolidation", "CONSOLIDATION.json"),
+        readRunArtifact(activeRun, "l0", "L0-DELIVERY.json")
+      ]);
+      if (l0Artifact) l0Evidence = JSON.parse(l0Artifact.text);
+      if (artifact) {
+        consolidationEvidence = JSON.parse(artifact.text);
+        if (consolidationEvidence.projectId !== activeRun.projectId || consolidationEvidence.runId !== activeRun.id
+            || consolidationEvidence.targetRepositoryId !== activeRun.targetRepositoryId) {
+          throw new Error("Konsolideringsunderlaget hör inte till den här körningen.");
+        }
+      }
+    } else if (activeRun.phase === "q4_q5") {
+      const [q4Artifact, q5Artifact, l0Artifact, expansionArtifact] = await Promise.all([
+        readRunArtifact(activeRun, "q4", "Q4-VALIDATION.json"),
+        readRunArtifact(activeRun, "q5", "Q5-SOURCE-MAP.json"),
+        readRunArtifact(activeRun, "l0", "L0-DELIVERY.json"),
+        readRunArtifact(activeRun, "expansion", "IMS-EXPANSION.json")
+      ]);
+      if (q4Artifact) q4Evidence = JSON.parse(q4Artifact.text);
+      if (q5Artifact) q5Evidence = JSON.parse(q5Artifact.text);
+      if (l0Artifact) {
+        l0Evidence = JSON.parse(l0Artifact.text);
+        if (l0Evidence.projectId !== activeRun.projectId
+            || (l0Evidence.runId !== activeRun.id && !(activeRun.inheritedRunIds || []).includes(l0Evidence.runId))
+            || l0Evidence.targetRepositoryId !== activeRun.targetRepositoryId) {
+          throw new Error("L0-underlaget hör inte till den här körningen.");
+        }
+        if (expansionArtifact) {
+          expansionEvidence = JSON.parse(expansionArtifact.text);
+          if (expansionEvidence.projectId !== activeRun.projectId
+              || (expansionEvidence.runId !== activeRun.id && !(activeRun.inheritedRunIds || []).includes(expansionEvidence.runId))
+              || expansionEvidence.targetRepositoryId !== activeRun.targetRepositoryId) {
+            throw new Error("Expansion-underlaget hör inte till den här körningen.");
+          }
+        }
+      }
+      for (const artifact of [q4Evidence, q5Evidence].filter(Boolean)) {
+        if (artifact.projectId !== activeRun.projectId || artifact.runId !== activeRun.id
+            || artifact.targetRepositoryId !== activeRun.targetRepositoryId) {
+          throw new Error("Q4/Q5-underlaget hör inte till den här körningen.");
+        }
+      }
+    } else if (activeRun.phase === "acceptance") {
+      const artifact = await readRunArtifact(activeRun, "delivery", "IMS-DELIVERY.json");
+      if (artifact) {
+        deliveryEvidence = JSON.parse(artifact.text);
+        if (deliveryEvidence.projectId !== activeRun.projectId
+            || deliveryEvidence.runId !== activeRun.id
+            || deliveryEvidence.targetRepositoryId !== activeRun.targetRepositoryId) {
+          throw new Error("Leveransunderlaget hör inte till den här körningen.");
+        }
+      }
+      await loadDeliverySupport();
     }
   } catch (error) {
+    workflowEvidenceError = error.message;
     $("project-status").textContent = `Kunde inte läsa sparat grindunderlag: ${error.message}`;
   }
 }
 
 async function openProject(project) {
+  pilotReviewRunKey = "";
+  $("pilot-checks").dataset.checkFieldsKey = "";
   const projectChanged = activeProject?.id !== project.id;
   if (projectChanged && session) resetSession();
   if (projectChanged) {
@@ -972,7 +2672,12 @@ async function openProject(project) {
     $("g0-target-repository").value = "";
     $("g0-target-repository-reviewed").checked = false;
     $("g1-design").value = "";
+    $("g1-pilot-area").value = "";
+    $("g1-pilot-process").value = "";
+    $("g1-planned-areas").value = "";
+    $("g1-process-register").value = "";
     $("handoff-contract").value = "";
+    $("handoff-contract-rows").value = "";
     $("handoff-target-repository").value = "";
     $("handoff-language-ids").value = "";
     $("handoff-root-key").value = "";
@@ -991,6 +2696,16 @@ async function openProject(project) {
   activeRun = null;
   projectRuns = [];
   sourceEntries = [];
+  expansionEvidence = null;
+  l0Evidence = null;
+  consolidationEvidence = null;
+  q4Evidence = null;
+  q5Evidence = null;
+  deliveryEvidence = null;
+  deliverySupport = null;
+  selectedExpansionArea = "";
+  expansionAreaDirty = false;
+  workflowEvidenceError = "";
   workspaceReady = false;
   workspaceError = "";
   showView("workspace");
@@ -1016,6 +2731,8 @@ async function openProject(project) {
 
 async function openRun(runId) {
   if (!activeProject) return;
+  pilotReviewRunKey = "";
+  $("pilot-checks").dataset.checkFieldsKey = "";
   $("project-status").textContent = "Hämtar körning …";
   try {
     activeRun = await request(
@@ -1194,7 +2911,8 @@ async function approveGate(gate, actor, artifactName, text, nextPhase) {
       evidence.push({ gate, artifactName, artifactRevision: artifact.revision });
     }
     const decision = {
-      id: randomId(), gate, actor, outcome: "accepted", decidedAtMs: Date.now()
+      id: randomId(), gate, actor, outcome: "accepted", decidedAtMs: Date.now(),
+      ...(gate === "g1" ? { artifactRevision: artifact.revision } : {})
     };
     const updated = await request(
       `/v1/projects/${encodeURIComponent(activeProject.id)}/ims/runs/${encodeURIComponent(activeRun.id)}`,
@@ -1277,12 +2995,19 @@ function workflowRunUpdate(phase, targetRepositoryId, g2Setup, gateEvidence, dec
 async function patchWorkflowRun(update, applied, savedMessage) {
   const projectId = activeProject.id;
   const runId = activeRun.id;
+  const revision = activeRun.revision;
+  const stillCurrent = () => activeProject?.id === projectId && activeRun?.id === runId
+    && activeRun.revision === revision;
   try {
-    activeRun = await request(
+    const updated = await request(
       `/v1/projects/${encodeURIComponent(projectId)}/ims/runs/${encodeURIComponent(runId)}`,
       { method: "PATCH", body: JSON.stringify(update) }
     );
-    projectRuns = await loadRuns(projectId);
+    if (!stillCurrent()) return false;
+    const runs = await loadRuns(projectId);
+    if (!stillCurrent()) return false;
+    activeRun = updated;
+    projectRuns = runs;
     projectRunSummaries.set(projectId, { run: projectRuns[0] || null });
     renderProjectLibrary();
     focusedStage = null;
@@ -1292,23 +3017,30 @@ async function patchWorkflowRun(update, applied, savedMessage) {
     return true;
   } catch (error) {
     const failure = error.message;
+    if (!stillCurrent()) return false;
     try {
-      activeRun = await request(
+      const current = await request(
         `/v1/projects/${encodeURIComponent(projectId)}/ims/runs/${encodeURIComponent(runId)}`
       );
+      if (!stillCurrent()) return false;
       let historyError = "";
       try {
-        projectRuns = await loadRuns(projectId);
+        const runs = await loadRuns(projectId);
+        if (!stillCurrent()) return false;
+        projectRuns = runs;
         projectRunSummaries.set(projectId, { run: projectRuns[0] || null });
         renderProjectLibrary();
       } catch (refreshError) {
+        if (!stillCurrent()) return false;
         historyError = refreshError.message;
       }
+      activeRun = current;
       renderProjectWorkspace();
       $("project-status").textContent = applied(activeRun)
         ? `Servern sparade ändringen, men svaret avbröts. Aktuellt läge har lästs om.${historyError ? ` Historiken kunde inte uppdateras: ${historyError}.` : ""}`
         : `Körningen uppdaterades inte: ${failure}. Läs om läget och försök igen.${historyError ? ` Historiken kunde inte uppdateras: ${historyError}.` : ""}`;
     } catch (refreshError) {
+      if (!stillCurrent()) return false;
       $("project-status").textContent =
         `Körningen kunde inte verifieras efter felet "${failure}": ${refreshError.message}. Läs om projektet innan du försöker igen.`;
     }
@@ -1326,9 +3058,13 @@ $("handoff-form").addEventListener("submit", async event => {
     if (handoffContract.length < 20) {
       throw new Error("Skriv ett granskningsbart handoff-kontrakt med kanoniska objekt och relationer.");
     }
+    if (utf8Length(handoffContract) > 16384 || /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/.test(handoffContract)) {
+      throw new Error("Handoff-kontraktet får vara högst 16 KiB och får inte innehålla kontrolltecken.");
+    }
     if (!$("handoff-contract-reviewed").checked) {
       throw new Error("Bekräfta först att handoff-kontraktet är avstämt med verksamheten.");
     }
+    const contractRows = parseContractRows($("handoff-contract-rows").value);
     const targetRepositoryId = $("handoff-target-repository").value;
     const selectedRepository = availableRepositories.find(repo => repo.id === targetRepositoryId);
     if (!selectedRepository) throw new Error("Välj ett målrepository från den hämtade 2c8-listan.");
@@ -1351,18 +3087,25 @@ $("handoff-form").addEventListener("submit", async event => {
       writeScopeLocked: false,
       writeScopeRepositoryId: targetRepositoryId
     };
+    const designRef = activeRun.gateEvidence.filter(item =>
+      item.gate === "g1" && item.artifactName === "G1-DESIGN.md").at(-1);
+    if (!designRef) throw new Error("Den godkända G1-designrevisionen saknas.");
     const artifact = {
-      version: 1,
+      version: 3,
       projectId: activeProject.id,
       runId: activeRun.id,
       targetRepositoryId,
+      g1DesignRevision: designRef.artifactRevision,
       handoffContract,
+      contractRows,
+      reviewed: true,
       setup
     };
     $("project-status").textContent = "Sparar handoff-underlag och låser målrepositoryt för G2 …";
-    await saveArtifact(activeProject.id, `HANDOFF-${activeRun.id}.json`, JSON.stringify(artifact, null, 2));
+    const name = `HANDOFF-${activeRun.id}.json`;
+    const saved = await saveArtifact(activeProject.id, name, JSON.stringify(artifact, null, 2));
     const updated = workflowRunUpdate("g2", targetRepositoryId, setup,
-      [...activeRun.gateEvidence], [...activeRun.decisions]);
+      appendGateEvidence([...activeRun.gateEvidence], "handoff", name, saved.revision), [...activeRun.decisions]);
     await patchWorkflowRun(updated,
       run => run.phase === "g2" && run.targetRepositoryId === targetRepositoryId
         && JSON.stringify(run.g2Setup) === JSON.stringify(setup),
@@ -1464,27 +3207,35 @@ $("g2-approve").addEventListener("click", async () => {
 });
 
 async function savePilotState(evidence, status, decision = null) {
+  const projectId = activeProject.id;
+  const runId = activeRun.id;
+  const revision = activeRun.revision;
   const targetRepositoryId = activeRun.targetRepositoryId;
   if (!targetRepositoryId || !workflowUuidPattern.test(targetRepositoryId)) {
     throw new Error("Körningen saknar ett giltigt målrepository. Läs om projektet.");
   }
   const artifact = {
-    version: 1,
-    projectId: activeProject.id,
-    runId: activeRun.id,
+    version: 2,
+    projectId,
+    runId,
     targetRepositoryId,
     evidence
   };
-  const saved = await saveArtifact(activeProject.id, "PILOT-DELIVERY.json",
+  const saved = await saveArtifact(projectId, "PILOT-DELIVERY.json",
     JSON.stringify(artifact, null, 2));
+  if (activeProject?.id !== projectId || activeRun?.id !== runId || activeRun.revision !== revision) {
+    throw new Error("Körningen ändrades medan underlaget sparades. Läs om läget innan du fortsätter.");
+  }
   const gateEvidence = [...activeRun.gateEvidence, {
     gate: "g3",
     artifactName: "PILOT-DELIVERY.json",
     artifactRevision: saved.revision
   }];
-  const decisions = decision
-    ? [...activeRun.decisions, decision]
-    : [...activeRun.decisions];
+  const consultantDecision = status === "submitted" ? {
+    id: randomId(), gate: "g3", actor: "consultant", outcome: "accepted",
+    decidedAtMs: Date.now(), artifactRevision: saved.revision
+  } : null;
+  const decisions = [...activeRun.decisions, ...[consultantDecision, decision].filter(Boolean)];
   return patchWorkflowRun({
     expectedRevision: activeRun.revision,
     phase: status === "accepted" ? "expansion" : "pilot",
@@ -1504,6 +3255,8 @@ async function savePilotState(evidence, status, decision = null) {
     }
     if (status === "submitted") {
       return run.phase === "pilot" && run.status === "waiting_for_user"
+        && run.decisions.some(item => item.gate === "g3" && item.actor === "consultant"
+          && item.outcome === "accepted" && item.artifactRevision === saved.revision)
         && run.pilotEvidence && JSON.stringify(run.pilotEvidence) === JSON.stringify(evidence);
     }
     if (status === "rejected") {
@@ -1519,9 +3272,698 @@ async function savePilotState(evidence, status, decision = null) {
         : "Pilotframsteg sparade.");
 }
 
+async function saveWorkflowArtifactCheckpoint(gate, artifactName, artifact, options = {}) {
+  const projectId = activeProject.id;
+  const runId = activeRun.id;
+  const revision = activeRun.revision;
+  const saved = await saveArtifact(projectId, artifactName, JSON.stringify(artifact, null, 2));
+  if (activeProject?.id !== projectId || activeRun?.id !== runId || activeRun.revision !== revision) {
+    throw new Error("Körningen ändrades medan underlaget sparades. Läs om läget innan du fortsätter.");
+  }
+  const gateEvidence = appendGateEvidence(
+    [...activeRun.gateEvidence], gate, artifactName, saved.revision
+  );
+  const update = workflowRunUpdate(
+    options.phase || activeRun.phase,
+    activeRun.targetRepositoryId,
+    activeRun.g2Setup,
+    gateEvidence,
+    options.decisions || [...activeRun.decisions]
+  );
+  update.status = options.status || "in_progress";
+  update.generatedModels = options.generatedModels || activeRun.generatedModels;
+  const applied = await patchWorkflowRun(
+    update,
+    options.applied || (run => run.phase === update.phase
+      && run.gateEvidence.some(item => item.gate === gate
+        && item.artifactName === artifactName && item.artifactRevision === saved.revision)),
+    options.message || `${artifactName} sparad.`
+  );
+  return { saved, applied };
+}
+
+function expansionAreaChanged() {
+  expansionAreaDirty = true;
+  $("expansion-status").textContent = "";
+  updatePostWorkflowButtons(true);
+}
+
+function activeExpansionArea() {
+  if (workflowToolEventsRunId !== activeRun?.id || workflowToolEventsProjectId !== activeRun?.projectId
+      || workflowToolEventsError) return null;
+  return workflowToolEvents.filter(item => item.tool === "__ims_active_area" && item.storageOrigin === "server")
+    .sort((left, right) => left.recordedAtMs - right.recordedAtMs).at(-1)?.area || null;
+}
+
+function renderActiveArea() {
+  const area = activeExpansionArea();
+  $("expansion-active-area").textContent = area
+    ? `Aktivt område för skrivningar: ${area}. Modeller och kontroller som chatten registrerar knyts till det.`
+    : "Inget aktivt område. Välj ett område och gör det aktivt innan chatten skriver modeller.";
+}
+
+$("expansion-activate-area").addEventListener("click", async () => {
+  const area = $("expansion-area-select").value;
+  if (!activeRun || activeRun.phase !== "expansion" || !area) return;
+  const run = activeRun;
+  $("expansion-activate-area").disabled = true;
+  try {
+    await request(`/v1/projects/${encodeURIComponent(run.projectId)}/ims/runs/${encodeURIComponent(run.id)}/active-area`,
+      { method: "POST", body: JSON.stringify({ area }) });
+    await loadWorkflowToolEvents(run, true);
+    $("expansion-status").textContent = `${area} är aktivt område. Starta en ny chatt för området.`;
+  } catch (error) {
+    $("expansion-status").textContent = `Området kunde inte göras aktivt: ${error.message}`;
+  } finally {
+    $("expansion-activate-area").disabled = false;
+    renderActiveArea();
+  }
+});
+
+function expansionSelectionChanged() {
+  if (expansionAreaDirty) {
+    $("expansion-area-select").value = selectedExpansionArea;
+    $("expansion-status").textContent = "Spara det aktuella området innan du väljer ett annat.";
+    return;
+  }
+  selectedExpansionArea = $("expansion-area-select").value;
+  restoreExpansionAreaForm(
+    expansionEvidence?.areas.find(area => area.name === selectedExpansionArea)
+  );
+  updatePostWorkflowButtons();
+}
+
+function updateExpansionDisposition() {
+  const outOfScope = $("expansion-disposition").value === "outOfScope";
+  $("expansion-completed-fields").hidden = outOfScope;
+  $("expansion-out-of-scope-fields").hidden = !outOfScope;
+  expansionAreaChanged();
+}
+
+async function saveExpansionProgress(areas, message) {
+  const plannedAreas = readPlannedAreas();
+  const artifact = expansionArtifact(plannedAreas, areas);
+  const savedModelIds = expansionModelIds(artifact);
+  const generatedModels = mergeGeneratedModels(generatedModelIdsForRun(savedModelIds));
+  expansionEvidence = artifact;
+  renderExpansionAreaSelector();
+  return saveWorkflowArtifactCheckpoint("expansion", "IMS-EXPANSION.json", artifact, {
+    generatedModels,
+    message,
+    applied: run => run.phase === "expansion" && run.status === "in_progress"
+      && run.gateEvidence.some(item => item.gate === "expansion"
+        && item.artifactName === "IMS-EXPANSION.json")
+  });
+}
+
+for (const event of ["input", "change"]) {
+  $("expansion-workflow").addEventListener(event, event => {
+    if (event.target?.id === "expansion-area-select") return;
+    if (event.target?.id === "expansion-planned-areas") {
+      updatePostWorkflowButtons(true);
+      return;
+    }
+    if (event.target?.id === "expansion-disposition") {
+      updateExpansionDisposition();
+      return;
+    }
+    if (event.target?.id === "expansion-reviewed") {
+      updatePostWorkflowButtons();
+      return;
+    }
+    renderExpansionModelReviews();
+    expansionAreaChanged();
+  });
+  $("consolidation-workflow").addEventListener(event, () => updatePostWorkflowButtons(true));
+  $("l0-workflow").addEventListener(event, () => {
+    $("l0-status").textContent = "";
+    renderL0NavigationWarnings();
+    updatePostWorkflowButtons(true);
+  });
+  $("q4q5-workflow").addEventListener(event, () => {
+    $("q4-status").textContent = "";
+    $("q5-status").textContent = "";
+    updatePostWorkflowButtons(true);
+  });
+  $("q4-section").addEventListener(event, () => {
+    q4FormDirty = true;
+    q4EditRevision += 1;
+  });
+  $("q5-section").addEventListener(event, () => {
+    q5FormDirty = true;
+    q5EditRevision += 1;
+  });
+  $("acceptance-workflow").addEventListener(event, () => {
+    $("delivery-status").textContent = "";
+    updatePostWorkflowButtons();
+  });
+}
+
+$("expansion-area-select").addEventListener("change", expansionSelectionChanged);
+$("expansion-disposition").addEventListener("change", updateExpansionDisposition);
+$("expansion-save-plan").addEventListener("click", async () => {
+  if (!activeRun || activeRun.phase !== "expansion") return;
+  $("expansion-save-plan").disabled = true;
+  $("expansion-status").textContent = "Sparar områdesplanen …";
+  try {
+    if (expansionAreaDirty) {
+      throw new Error("Spara det aktuella området innan du ändrar eller sparar områdesplanen.");
+    }
+    const saved = await saveExpansionProgress(expansionEvidence?.areas || [], "Områdesplan sparad.");
+    $("expansion-status").textContent = saved.applied
+      ? "Områdesplanen är sparad i den här körningen." : "";
+  } catch (error) {
+    $("expansion-status").textContent = `Områdesplanen kunde inte sparas: ${error.message}`;
+  } finally {
+    updatePostWorkflowButtons();
+  }
+});
+
+$("expansion-save-area").addEventListener("click", async () => {
+  if (!activeRun || activeRun.phase !== "expansion") return;
+  $("expansion-save-area").disabled = true;
+  $("expansion-status").textContent = "Sparar områdets evidens …";
+  try {
+    const area = readExpansionArea();
+    const areas = [...(expansionEvidence?.areas || []).filter(item => item.name !== area.name), area];
+    const plannedAreas = readPlannedAreas();
+    areas.sort((left, right) => plannedAreas.indexOf(left.name) - plannedAreas.indexOf(right.name));
+    const saved = await saveExpansionProgress(areas, `Området ${area.name} sparat.`);
+    expansionAreaDirty = false;
+    $("expansion-status").textContent = saved.applied
+      ? `Området ${area.name} är sparat. Fortsätt med nästa område.` : "";
+  } catch (error) {
+    $("expansion-status").textContent = `Området kunde inte sparas: ${error.message}`;
+  } finally {
+    updatePostWorkflowButtons();
+  }
+});
+
+$("expansion-approve").addEventListener("click", async () => {
+  if (!activeRun || activeRun.phase !== "expansion") return;
+  $("expansion-approve").disabled = true;
+  $("expansion-status").textContent = "Sparar full täckning och konsultens beslut …";
+  try {
+    const plannedAreas = readPlannedAreas();
+    const artifact = expansionArtifact(plannedAreas, expansionEvidence?.areas || []);
+    if (!expansionIsComplete(artifact) || !$("expansion-reviewed").checked) {
+      throw new Error("Spara och granska varje planerat område innan du godkänner Expansion.");
+    }
+    const decision = {
+      id: randomId(), gate: "expansion", actor: "consultant",
+      outcome: "accepted", decidedAtMs: Date.now()
+    };
+    const generatedModels = mergeGeneratedModels(generatedModelIdsForRun(expansionModelIds(artifact)));
+    expansionEvidence = artifact;
+    const saved = await saveWorkflowArtifactCheckpoint("expansion", "IMS-EXPANSION.json", artifact, {
+      phase: "l0",
+      decisions: [...activeRun.decisions, decision],
+      generatedModels,
+      message: "Expansion godkänd. Fortsätt med L0.",
+      applied: run => run.phase === "l0" && run.status === "in_progress"
+        && run.decisions.some(item => item.gate === "expansion"
+          && item.actor === "consultant" && item.outcome === "accepted")
+    });
+    $("expansion-status").textContent = saved.applied
+      ? "Expansion godkänd. Körningen fortsätter till L0." : "";
+  } catch (error) {
+    $("expansion-status").textContent = `Expansion kunde inte godkännas: ${error.message}`;
+  } finally {
+    updatePostWorkflowButtons();
+  }
+});
+
+function parseProcessModels(value) {
+  const items = value.split(/\r?\n/).filter(line => line.trim()).map(line => {
+    const parts = line.split("|").map(part => part.trim());
+    if (parts.length !== 2 || !parts[0] || !workflowUuidPattern.test(parts[1])) {
+      throw new Error("Ange varje process som registerprocess | modell-UUID.");
+    }
+    return { processTitle: parts[0], modelId: parts[1] };
+  });
+  if (!items.length || new Set(items.map(item => item.processTitle)).size !== items.length
+      || new Set(items.map(item => item.modelId)).size !== items.length) {
+    throw new Error("Ange minst en process; varje process och modell får förekomma en gång.");
+  }
+  return items;
+}
+
+function readConsolidationEvidence() {
+  return {
+    version: 1,
+    projectId: activeProject.id,
+    runId: activeRun.id,
+    targetRepositoryId: targetRepositoryId(),
+    processModels: parseProcessModels($("consolidation-process-models").value),
+    checks: readToolChecksFromForm("consolidation", checksForLanguages(consolidationChecks))
+  };
+}
+
+function renderConsolidationEvidence() {
+  const current = consolidationEvidence || {};
+  $("consolidation-target-summary").textContent = `Målrepository-ID: ${activeRun.targetRepositoryId}.`;
+  const checks = ensureLanguageCheckFields("consolidation", consolidationChecks, "consolidation-checks");
+  $("consolidation-process-models").value = (current.processModels || [])
+    .map(item => `${item.processTitle} | ${item.modelId}`).join("\n");
+  restoreToolChecks("consolidation", checks, current.checks || []);
+  $("consolidation-reviewed").checked = false;
+}
+
+$("consolidation-save").addEventListener("click", async () => {
+  if (!activeRun || activeRun.phase !== "consolidation") return;
+  $("consolidation-save").disabled = true;
+  $("consolidation-status").textContent = "Sparar konsolideringen …";
+  try {
+    const artifact = readConsolidationEvidence();
+    consolidationEvidence = artifact;
+    const saved = await saveWorkflowArtifactCheckpoint("consolidation", "CONSOLIDATION.json", artifact, {
+      message: "Konsolideringen sparad."
+    });
+    $("consolidation-status").textContent = saved.applied ? "Konsolideringen sparad." : "";
+  } catch (error) {
+    $("consolidation-status").textContent = `Konsolideringen kunde inte sparas: ${error.message}`;
+  } finally {
+    updatePostWorkflowButtons();
+  }
+});
+
+$("consolidation-approve").addEventListener("click", async () => {
+  if (!activeRun || activeRun.phase !== "consolidation") return;
+  $("consolidation-approve").disabled = true;
+  $("consolidation-status").textContent = "Sparar konsolideringen och konsultens beslut …";
+  try {
+    const artifact = readConsolidationEvidence();
+    if (!$("consolidation-reviewed").checked) {
+      throw new Error("Bekräfta att konsolideringen och kontrollresultaten är granskade.");
+    }
+    const decision = {
+      id: randomId(), gate: "consolidation", actor: "consultant",
+      outcome: "accepted", decidedAtMs: Date.now()
+    };
+    consolidationEvidence = artifact;
+    const saved = await saveWorkflowArtifactCheckpoint("consolidation", "CONSOLIDATION.json", artifact, {
+      phase: "q4_q5",
+      decisions: [...activeRun.decisions, decision],
+      message: "Konsolideringen godkänd. Fortsätt med Q4/Q5.",
+      applied: run => run.phase === "q4_q5" && run.status === "in_progress"
+        && run.decisions.some(item => item.gate === "consolidation"
+          && item.actor === "consultant" && item.outcome === "accepted")
+    });
+    $("consolidation-status").textContent = saved.applied
+      ? "Konsolideringen godkänd. Körningen fortsätter till Q4/Q5." : "";
+  } catch (error) {
+    $("consolidation-status").textContent = `Konsolideringen kunde inte godkännas: ${error.message}`;
+  } finally {
+    updatePostWorkflowButtons();
+  }
+});
+
+$("l0-save").addEventListener("click", async () => {
+  if (!activeRun || activeRun.phase !== "l0") return;
+  $("l0-save").disabled = true;
+  $("l0-status").textContent = "Sparar L0-kontroller …";
+  try {
+    const artifact = readL0Evidence();
+    const generatedModels = mergeGeneratedModels(generatedModelIdsForRun([artifact.modelId]));
+    l0Evidence = artifact;
+    const saved = await saveWorkflowArtifactCheckpoint("l0", "L0-DELIVERY.json", artifact, {
+      generatedModels,
+      message: "L0-kontroller sparade."
+    });
+    $("l0-status").textContent = saved.applied ? "L0-kontroller sparade." : "";
+  } catch (error) {
+    $("l0-status").textContent = `L0-kontroller kunde inte sparas: ${error.message}`;
+  } finally {
+    updatePostWorkflowButtons();
+  }
+});
+
+$("l0-approve").addEventListener("click", async () => {
+  if (!activeRun || activeRun.phase !== "l0") return;
+  $("l0-approve").disabled = true;
+  $("l0-status").textContent = "Sparar L0-evidens och konsultens beslut …";
+  try {
+    const artifact = readL0Evidence();
+    if (!$("l0-reviewed").checked) throw new Error("Bekräfta att L0 och båda kontrollresultaten är granskade.");
+    const decision = {
+      id: randomId(), gate: "l0", actor: "consultant",
+      outcome: "accepted", decidedAtMs: Date.now()
+    };
+    const generatedModels = mergeGeneratedModels(generatedModelIdsForRun([artifact.modelId]));
+    l0Evidence = artifact;
+    const saved = await saveWorkflowArtifactCheckpoint("l0", "L0-DELIVERY.json", artifact, {
+      phase: "consolidation",
+      decisions: [...activeRun.decisions, decision],
+      generatedModels,
+      message: "L0 godkänd. Fortsätt med konsolideringen.",
+      applied: run => run.phase === "consolidation" && run.status === "in_progress"
+        && run.decisions.some(item => item.gate === "l0"
+          && item.actor === "consultant" && item.outcome === "accepted")
+    });
+    $("l0-status").textContent = saved.applied
+      ? "L0 godkänd. Körningen fortsätter till konsolideringen." : "";
+  } catch (error) {
+    $("l0-status").textContent = `L0 kunde inte godkännas: ${error.message}`;
+  } finally {
+    updatePostWorkflowButtons();
+  }
+});
+
+async function saveQ4(approve) {
+  const artifact = readQ4Evidence();
+  if (approve && !$("q4-reviewed").checked) {
+    throw new Error("Bekräfta att Q4-resultaten och eventuella undantag är granskade.");
+  }
+  const decision = approve ? {
+    id: randomId(), gate: "q4", actor: "consultant",
+    outcome: "accepted", decidedAtMs: Date.now()
+  } : null;
+  q4Evidence = artifact;
+  return saveWorkflowArtifactCheckpoint("q4", "Q4-VALIDATION.json", artifact, {
+    decisions: decision ? [...activeRun.decisions, decision] : [...activeRun.decisions],
+    message: approve ? "Q4-kontrollen godkänd." : "Q4-resultat sparade."
+  });
+}
+
+$("q4-save").addEventListener("click", async () => {
+  if (!activeRun || activeRun.phase !== "q4_q5") return;
+  $("q4-save").disabled = true;
+  $("q4-status").textContent = "Sparar Q4-resultat …";
+  try {
+    const formKey = q4FormRunKey;
+    const editRevision = q4EditRevision;
+    const saved = await saveQ4(false);
+    if (saved.applied && formKey === q4FormRunKey && editRevision === q4EditRevision) q4FormDirty = false;
+    $("q4-status").textContent = saved.applied ? "Q4-resultat sparade." : "";
+  } catch (error) {
+    $("q4-status").textContent = `Q4-resultat kunde inte sparas: ${error.message}`;
+  } finally {
+    updatePostWorkflowButtons();
+  }
+});
+
+$("q4-approve").addEventListener("click", async () => {
+  if (!activeRun || activeRun.phase !== "q4_q5") return;
+  $("q4-approve").disabled = true;
+  $("q4-status").textContent = "Sparar Q4-resultat och konsultens beslut …";
+  try {
+    const formKey = q4FormRunKey;
+    const editRevision = q4EditRevision;
+    const saved = await saveQ4(true);
+    if (saved.applied && formKey === q4FormRunKey && editRevision === q4EditRevision) q4FormDirty = false;
+    $("q4-status").textContent = saved.applied ? "Q4 godkänd. Fortsätt med Q5." : "";
+  } catch (error) {
+    $("q4-status").textContent = `Q4 kunde inte godkännas: ${error.message}`;
+  } finally {
+    updatePostWorkflowButtons();
+  }
+});
+
+async function saveQ5(approve) {
+  const artifact = readQ5Evidence();
+  if (approve && (!q5ModelEvidenceReady || q5ModelEvidenceKey !== q5ModelKey(activeRun))) {
+    throw new Error("Läs in modellernas skapande och readback innan Q5 godkänns.");
+  }
+  if (approve && !$("q5-reviewed").checked) {
+    throw new Error("Bekräfta att samtliga baslinje-ID:n är mappade och granskade.");
+  }
+  const decision = approve ? {
+    id: randomId(), gate: "q5", actor: "consultant",
+    outcome: "accepted", decidedAtMs: Date.now()
+  } : null;
+  q5Evidence = artifact;
+  return saveWorkflowArtifactCheckpoint("q5", "Q5-SOURCE-MAP.json", artifact, {
+    decisions: decision ? [...activeRun.decisions, decision] : [...activeRun.decisions],
+    message: approve ? "Q5-källkartan godkänd." : "Q5-källkarta sparad."
+  });
+}
+
+$("q5-model-evidence-retry").addEventListener("click", () => {
+  if (activeRun?.phase === "q4_q5") void loadQ5ModelEvidence(activeRun);
+});
+
+$("q5-save").addEventListener("click", async () => {
+  if (!activeRun || activeRun.phase !== "q4_q5") return;
+  $("q5-save").disabled = true;
+  $("q5-status").textContent = "Sparar Q5-källkartan …";
+  try {
+    const formKey = q4FormRunKey;
+    const editRevision = q5EditRevision;
+    const saved = await saveQ5(false);
+    if (saved.applied && formKey === q4FormRunKey && editRevision === q5EditRevision) q5FormDirty = false;
+    $("q5-status").textContent = saved.applied ? "Q5-källkarta sparad." : "";
+  } catch (error) {
+    $("q5-status").textContent = `Q5-källkartan kunde inte sparas: ${error.message}`;
+  } finally {
+    updatePostWorkflowButtons();
+  }
+});
+
+$("q5-approve").addEventListener("click", async () => {
+  if (!activeRun || activeRun.phase !== "q4_q5") return;
+  $("q5-approve").disabled = true;
+  $("q5-status").textContent = "Sparar Q5-källkarta och konsultens beslut …";
+  try {
+    const formKey = q4FormRunKey;
+    const editRevision = q5EditRevision;
+    const saved = await saveQ5(true);
+    if (saved.applied && formKey === q4FormRunKey && editRevision === q5EditRevision) q5FormDirty = false;
+    $("q5-status").textContent = saved.applied ? "Q5 godkänd." : "";
+  } catch (error) {
+    $("q5-status").textContent = `Q5 kunde inte godkännas: ${error.message}`;
+  } finally {
+    updatePostWorkflowButtons();
+  }
+});
+
+$("q4q5-continue").addEventListener("click", async () => {
+  if (!activeRun || activeRun.phase !== "q4_q5") return;
+  $("q4q5-continue").disabled = true;
+  $("q4q5-review-summary").textContent = "Sparar grindövergången …";
+  try {
+    if (latestDecision(activeRun, "q4")?.outcome !== "accepted"
+        || latestDecision(activeRun, "q5")?.outcome !== "accepted") {
+      throw new Error("Godkänn både Q4 och Q5 innan du fortsätter.");
+    }
+    const update = workflowRunUpdate("acceptance", activeRun.targetRepositoryId,
+      activeRun.g2Setup, [...activeRun.gateEvidence], [...activeRun.decisions]);
+    const saved = await patchWorkflowRun(update,
+      run => run.phase === "acceptance" && run.status === "in_progress",
+      "Q4/Q5 godkända. Leveransgranskning är redo.");
+    if (saved) {
+      try {
+        await loadDeliverySupport();
+        $("delivery-support-status").textContent = "";
+      } catch (error) {
+        $("delivery-support-status").textContent = `Underlaget kunde inte läsas: ${error.message}`;
+      }
+      renderProjectWorkspace();
+    }
+    $("q4q5-review-summary").textContent = saved
+      ? "Q4 och Q5 är godkända. Körningen fortsätter till leveransgranskning." : "";
+  } catch (error) {
+    $("q4q5-review-summary").textContent = `Grindövergången kunde inte sparas: ${error.message}`;
+  } finally {
+    updatePostWorkflowButtons();
+  }
+});
+
+$("recovery-source").addEventListener("change", () => {
+  recoveryGeneration++;
+  recoverySource = null;
+  $("recovery-source-events").textContent = "";
+  $("recovery-status").textContent = "";
+  $("recovery-notes").value = "";
+  $("recovery-confirm").checked = false;
+});
+
+$("recovery-inspection").addEventListener("change", () => {
+  $("recovery-confirm").checked = false;
+});
+
+$("recovery-load").addEventListener("click", async () => {
+  const run = activeRun;
+  const sourceId = $("recovery-source").value;
+  const generation = ++recoveryGeneration;
+  recoverySource = null;
+  $("recovery-source-events").textContent = "";
+  $("recovery-confirm").checked = false;
+  if (!run || !sourceId) {
+    $("recovery-status").textContent = "Välj en tidigare körning.";
+    return;
+  }
+  try {
+    const base = `/v1/projects/${encodeURIComponent(run.projectId)}/ims/runs/${encodeURIComponent(sourceId)}`;
+    const [source, events] = await Promise.all([request(base), request(`${base}/tool-events`)]);
+    if (generation !== recoveryGeneration || activeRun?.id !== run.id
+        || activeRun?.projectId !== run.projectId || activeRun?.revision !== run.revision
+        || $("recovery-source").value !== sourceId) return;
+    if (source.targetRepositoryId !== run.targetRepositoryId || !events.unresolvedWrites) {
+      throw new Error("Körningen saknar ett oklart skrivutfall i samma målrepository.");
+    }
+    recoverySource = { runId: run.id, source, writeSnapshot: events.writeSnapshot };
+    $("recovery-source-events").textContent = JSON.stringify(events.events, null, 2);
+    $("recovery-status").textContent = "Granska de tidigare händelserna och aktuell läsning innan beslut.";
+  } catch (error) {
+    if (generation !== recoveryGeneration || activeRun?.id !== run.id
+        || activeRun?.projectId !== run.projectId) return;
+    $("recovery-status").textContent = `Tidigare händelser kunde inte läsas: ${error.message}`;
+  }
+});
+
+$("recovery-save").addEventListener("click", async () => {
+  const run = activeRun;
+  if (!run || recoverySource?.runId !== run.id
+      || recoverySource.source.id !== $("recovery-source").value
+      || !$("recovery-inspection").value || !$("recovery-notes").value.trim()
+      || !$("recovery-confirm").checked) {
+    $("recovery-status").textContent = "Läs händelserna, välj en aktuell läsning och bekräfta ett motiverat beslut.";
+    return;
+  }
+  const generation = recoveryGeneration;
+  $("recovery-save").disabled = true;
+  try {
+    await request(`/v1/projects/${encodeURIComponent(run.projectId)}/ims/runs/${encodeURIComponent(run.id)}/recovery-decisions`, {
+      method: "POST",
+      body: JSON.stringify({
+        expectedRevision: run.revision, sourceRunId: recoverySource.source.id,
+        sourceRevision: recoverySource.source.revision, sourceWriteSnapshot: recoverySource.writeSnapshot,
+        inspectionEventId: $("recovery-inspection").value, notes: $("recovery-notes").value.trim(),
+        confirmed: true
+      })
+    });
+    if (generation !== recoveryGeneration || activeRun?.id !== run.id
+        || activeRun?.projectId !== run.projectId) return;
+    recoverySource = null;
+    $("recovery-confirm").checked = false;
+    $("recovery-status").textContent = "Återhämtningsbeslutet är sparat. Inga anrop har upprepats.";
+    await loadWorkflowToolEvents(run, true);
+  } catch (error) {
+    if (generation !== recoveryGeneration || activeRun?.id !== run.id
+        || activeRun?.projectId !== run.projectId) return;
+    recoverySource = null;
+    $("recovery-confirm").checked = false;
+    $("recovery-status").textContent = `Beslutet kunde inte sparas: ${error.message}. Läs in händelserna igen.`;
+  } finally {
+    $("recovery-save").disabled = false;
+  }
+});
+
+$("delivery-support-retry").addEventListener("click", async () => {
+  if (activeRun?.phase !== "acceptance") return;
+  $("delivery-support-retry").disabled = true;
+  try {
+    await loadDeliverySupport();
+    $("delivery-support-status").textContent = "Underlaget är inläst.";
+    renderDeliveryEvidence();
+  } catch (error) {
+    deliverySupport = null;
+    $("delivery-support-status").textContent = `Underlaget kunde inte läsas: ${error.message}`;
+  } finally {
+    $("delivery-support-retry").disabled = false;
+    updatePostWorkflowButtons();
+  }
+});
+
+$("delivery-submit").addEventListener("click", async () => {
+  if (!activeRun || activeRun.phase !== "acceptance"
+      || !["in_progress", "needs_correction"].includes(activeRun.status)) return;
+  $("delivery-submit").disabled = true;
+  $("delivery-status").textContent = "Sparar leveransunderlaget och skickar till verksamheten …";
+  try {
+    if (activeRun.status === "needs_correction" && !$("delivery-corrections-confirmed").checked) {
+      throw new Error("Bekräfta att korrigeringarna i leveransunderlaget är genomförda.");
+    }
+    const artifact = readDeliveryEvidence();
+    deliveryEvidence = artifact;
+    const savedArtifact = await saveArtifact(activeProject.id, "IMS-DELIVERY.json",
+      JSON.stringify(artifact, null, 2));
+    const gateEvidence = appendGateEvidence(
+      [...activeRun.gateEvidence], "delivery", "IMS-DELIVERY.json", savedArtifact.revision
+    );
+    const update = workflowRunUpdate("acceptance", activeRun.targetRepositoryId,
+      activeRun.g2Setup, gateEvidence, [...activeRun.decisions]);
+    update.status = "waiting_for_user";
+    const saved = await patchWorkflowRun(update,
+      run => run.phase === "acceptance" && run.status === "waiting_for_user"
+        && run.gateEvidence.some(item => item.gate === "delivery"
+          && item.artifactName === "IMS-DELIVERY.json"
+          && item.artifactRevision === savedArtifact.revision),
+      "Leveransen skickad till verksamheten.");
+    $("delivery-status").textContent = saved ? "Leveransen är inskickad. Väntar på verksamhetens beslut." : "";
+  } catch (error) {
+    $("delivery-status").textContent = `Leveransen kunde inte skickas: ${error.message}`;
+  } finally {
+    updatePostWorkflowButtons();
+  }
+});
+
+$("delivery-accept").addEventListener("click", async () => {
+  if (!activeRun || activeRun.phase !== "acceptance" || activeRun.status !== "waiting_for_user") return;
+  $("delivery-accept").disabled = true;
+  $("delivery-status").textContent = "Sparar verksamhetens slutliga godkännande …";
+  try {
+    if (!$("delivery-business-reviewed").checked) {
+      throw new Error("Bekräfta att verksamhetsspecialisten har granskat leveransen.");
+    }
+    const decision = {
+      id: randomId(), gate: "delivery", actor: "business_specialist",
+      outcome: "accepted", decidedAtMs: Date.now()
+    };
+    const update = workflowRunUpdate("acceptance", activeRun.targetRepositoryId,
+      activeRun.g2Setup, [...activeRun.gateEvidence], [...activeRun.decisions, decision]);
+    update.status = "complete";
+    const saved = await patchWorkflowRun(update,
+      run => run.phase === "acceptance" && run.status === "complete"
+        && latestDecision(run, "delivery")?.outcome === "accepted",
+      "Leveransen godkänd. IMS-projektet är slutfört.");
+    $("delivery-status").textContent = saved ? "Leveransen är godkänd och IMS-projektet slutfört." : "";
+  } catch (error) {
+    $("delivery-status").textContent = `Leveransen kunde inte godkännas: ${error.message}`;
+  } finally {
+    updatePostWorkflowButtons();
+  }
+});
+
+$("delivery-reject").addEventListener("click", async () => {
+  if (!activeRun || activeRun.phase !== "acceptance" || activeRun.status !== "waiting_for_user") return;
+  $("delivery-reject").disabled = true;
+  $("delivery-status").textContent = "Sparar korrigeringsbegäran …";
+  try {
+    if (!$("delivery-business-reviewed").checked || !$("delivery-review-notes").value.trim()) {
+      throw new Error("Bekräfta verksamhetsgranskningen och skriv vad som behöver korrigeras.");
+    }
+    const artifact = readDeliveryEvidence($("delivery-review-notes").value.trim());
+    deliveryEvidence = artifact;
+    const savedArtifact = await saveArtifact(activeProject.id, "IMS-DELIVERY.json",
+      JSON.stringify(artifact, null, 2));
+    const gateEvidence = appendGateEvidence(
+      [...activeRun.gateEvidence], "delivery", "IMS-DELIVERY.json", savedArtifact.revision
+    );
+    const decision = {
+      id: randomId(), gate: "delivery", actor: "business_specialist",
+      outcome: "rejected", decidedAtMs: Date.now()
+    };
+    const update = workflowRunUpdate("acceptance", activeRun.targetRepositoryId,
+      activeRun.g2Setup, gateEvidence, [...activeRun.decisions, decision]);
+    update.status = "needs_correction";
+    const saved = await patchWorkflowRun(update,
+      run => run.phase === "acceptance" && run.status === "needs_correction"
+        && latestDecision(run, "delivery")?.outcome === "rejected",
+      "Avslag sparat. Uppdatera underlaget och skicka in på nytt.");
+    $("delivery-status").textContent = saved
+      ? "Avslag sparat. Modellskrivningar är spärrade tills nästa spårbara körning." : "";
+  } catch (error) {
+    $("delivery-status").textContent = `Avslaget kunde inte sparas: ${error.message}`;
+  } finally {
+    updatePostWorkflowButtons();
+  }
+});
+
 for (const event of ["input", "change"]) {
   $("pilot-workflow").addEventListener(event, () => {
     $("pilot-status").textContent = "";
+    renderPilotModelReviews();
     updatePilotButtons(true);
   });
 }
@@ -1569,6 +4011,9 @@ $("pilot-accept").addEventListener("click", async () => {
     const evidence = readPilotEvidenceFromForm();
     if (!pilotEvidenceComplete(evidence)) {
       throw new Error("Verksamhetsspecialistens beslut och källtrohetsgranskning måste vara bekräftade.");
+    }
+    if (!pilotReviewResults(evidence)) {
+      throw new Error("Pilotens modellgranskningsresultat kunde inte läsas. Läs om projektet innan du fortsätter.");
     }
     const decision = {
       id: randomId(), gate: "g3", actor: "business_specialist",
@@ -1675,7 +4120,20 @@ $("g1-form").addEventListener("submit", async event => {
     $("project-status").textContent = "Lägg in ett granskningsbart designunderlag i G1-DESIGN.md innan du godkänner.";
     return;
   }
-  await approveGate("g1", "business_specialist", "G1-DESIGN.md", text, "handoff");
+  try {
+    const scope = {
+      version: 2, projectId: activeRun.projectId, runId: activeRun.id,
+      pilotArea: $("g1-pilot-area").value.trim(),
+      pilotProcess: $("g1-pilot-process").value.trim(),
+      plannedAreas: g1AreaList($("g1-planned-areas").value),
+      processRegister: g1ProcessRegister($("g1-process-register").value)
+    };
+    const design = `<!-- IMS-G1-SCOPE\n${JSON.stringify(scope)}\n-->\n${text}`;
+    parseG1Design(design, activeRun);
+    await approveGate("g1", "business_specialist", "G1-DESIGN.md", design, "handoff");
+  } catch (error) {
+    $("project-status").textContent = `G1-designen kunde inte godkännas: ${error.message}`;
+  }
 });
 
 $("step-back").addEventListener("click", () => {
@@ -1686,42 +4144,101 @@ $("step-back").addEventListener("click", () => {
 function stepPrompt(stage) {
   const instructions = stage.instructions.map((instruction, index) => `${index + 1}. ${instruction}`).join("\n");
   const g1Output = stage.id === "g1"
-    ? "\n\nFör G1: lämna ett kopierbart designutkast med rubriker för processkort, CATALOG.md, SOURCE-MAP.md, föreslagna dokumentrötter och öppna frågor. Märk varje punkt som KÄLLSTÖD, FÖRSLAG eller BEHÖVER BEKRÄFTAS. Gissa inte saknade fakta; formulera frågor."
+    ? "\n\nFör G1: lämna ett kopierbart designutkast med rubriker för processkort, CATALOG.md, SOURCE-MAP.md, föreslagna dokumentrötter och öppna frågor. Föreslå också ett processregister med en rad per process i formen titel | käll-UUID från den låsta baslinjen, inklusive pilotprocessen. Påstå inte att registret är fullständigt om alla källor inte lästs; be om mänsklig granskning. Märk varje punkt som KÄLLSTÖD, FÖRSLAG eller BEHÖVER BEKRÄFTAS. Gissa inte saknade fakta; formulera frågor."
     : "";
   const g2Context = stage.id === "g2"
-    ? `\n\nG2-scope för den här körningen:\n- Målrepository-ID: ${activeRun.targetRepositoryId}\n- Språk-ID:n: ${(activeRun.g2Setup?.languageIds || []).join(", ")}\n- Dokumentrot: ${activeRun.g2Setup?.documentRootKey || ""} → ${activeRun.g2Setup?.documentRootValue || ""}\n- Smoke-symbol-ID (om användaren har skapat den): ${activeRun.g2Setup?.smokeSymbolId || "inte angivet"}\n- Tillåt endast lock_write_repository, create_document_root och link_document enligt G2-verktygspolicyn.\n- Skriv aldrig till ett annat repository. Skapa eller ta bort inte smoke-fixturen; användaren gör det manuellt.\n- Läs tillbaka varje ändring och be användaren bekräfta observerade resultat. Checklistor är mänskliga intyg, inte automatiska 2c8-kontroller.`
+    ? `\n\nG2-scope för den här körningen:\n- Målrepository-ID: ${activeRun.targetRepositoryId}\n- Språk-ID:n: ${(activeRun.g2Setup?.languageIds || []).join(", ")}\n- Dokumentrot: ${activeRun.g2Setup?.documentRootKey || ""} → ${activeRun.g2Setup?.documentRootValue || ""}\n- Smoke-symbol-ID (om användaren har skapat den): ${activeRun.g2Setup?.smokeSymbolId || "inte angivet"}\n- Tillåt endast lock_write_repository, create_document_root och link_document enligt G2-verktygspolicyn. Saknas dokument- eller beskrivningstyp (kontrollera med list_document_types och list_description_types) får create_document_type eller create_description_type användas med enbart repositoryId, title och languageId för primärspråket (första språket).\n- Kör verify_document_links utan languageId efter smoke-länken och efter G2:s sista skrivning.\n- Kör get_write_scope efter låsningen. G2 kan inte godkännas utan ett registrerat svar från modelM8 3.0 eller senare som visar direktskrivning, krav på lås och lås på målrepositoryt.\n- Skriv aldrig till ett annat repository. Skapa eller ta bort inte smoke-fixturen; användaren gör det manuellt.\n- Läs tillbaka varje ändring och be användaren bekräfta observerade resultat. Checklistor är mänskliga intyg, inte automatiska 2c8-kontroller.`
     : "";
+  const designRevision = (activeRun.gateEvidence || []).filter(item =>
+    item.gate === "g1" && item.artifactName === "G1-DESIGN.md").at(-1)?.artifactRevision || "";
+  const pilotScope = pilotDesignScopeKey === `${activeRun.projectId}/${activeRun.id}/${designRevision}`
+    ? pilotDesignScope : null;
+  const handoffRevision = (activeRun.gateEvidence || []).filter(item => item.gate === "handoff").at(-1)?.artifactRevision || "";
+  const handoff = pilotHandoffKey === `${activeRun.projectId}/${activeRun.id}/${handoffRevision}`
+    ? pilotHandoff : null;
+  const handoffCharacters = Array.from(handoff?.handoffContract || "");
+  const handoffExcerpt = handoffCharacters.slice(0, 1200).join("") +
+    (handoffCharacters.length > 1200 ? "\n[Avkortat: be användaren tillföra relevanta delar ur hela handoff-underlaget i Pilot-vyn.]" : "");
+  const baselineContext = `\n\nLåst plan: ${activeRun.plan.sourceId}; kompletterande baslinjekällor: ${(activeRun.sourceBaseline || []).length}. ` +
+    `Källorna visas i projektet och väljs en åt gången i chatten. ` +
+    `Endast den valda källan bifogas aktuellt meddelande och den kan vara avkortad. ` +
+    `Anta inte att du har läst övriga källor; be användaren välja relevanta underlag och redovisa saknat källstöd.`;
   const pilotContext = stage.id === "pilot"
     ? `\n\nPilotens målrepository-ID: ${activeRun.targetRepositoryId}\n` +
-      `Pilotområde i sparat underlag: ${activeRun.pilotEvidence?.pilotArea || "inte sparat"}\n` +
+      `Godkänt pilotområde: ${pilotScope?.pilotArea || "G1-designen är inte inläst"}\n` +
+      `Godkänd pilotprocess: ${pilotScope?.pilotProcess || "G1-designen är inte inläst"}\n` +
+      `Granskat handoff-kontrakt:\n${handoffExcerpt || "Handoff är inte inläst; stoppa och be användaren läsa in det."}\n` +
       `Detaljmodell-ID:n: ${(activeRun.pilotEvidence?.detailModelIds || []).join(", ") || "inte sparade"}\n` +
       `Översiktsmodell-ID: ${activeRun.pilotEvidence?.overviewModelId || "inte angivet"}\n` +
       `Håll alla ändringar inom målrepositoryt. Föreslå eller utför inga ändringar utan separat verktygsgodkännande. ` +
+      `Följ recept 9.1: detaljmodeller först (find_models med en sökning som ingår i titeln före varje ny modell, propose_model_from_text, apply_model_proposal, review_process_model, get_detail_process_scope, link_breakdown direkt och update_titles med verklig text på sekundärspråket i samma omgång). Skapa aldrig en modell vars titel redan finns; reparera den. Bygg pilotens översikt först när get_detail_process_scope finns för varje detaljmodell; den första områdesöversikten görs ofta manuellt. ` +
+      `Efter den sista pilotskrivningen: kör review_process_model för varje detaljmodell och eventuell översiktsmodell; översikten granskas med detailModelIds lika med pilotens detaljmodeller (och layoutMode "peerRows" när kartan har parallella rader). ` +
+      `Kör get_breakdowns för varje detaljmodell, verify_handoffs, verify_document_links och list_untranslated_symbols ${translationInstruction(activeRun.g2Setup)}. ` +
       `Påstå aldrig att en kontroll är godkänd utan att användaren verifierat resultatet i 2c8. ` +
       `Pilotens kontrollrutor är mänskliga intyg, inte automatiska mätningar. Vid verktygsfel: stoppa och rapportera felet. ` +
       `Gör bara säkra readbacks för att förstå felet; repetera inga mutationer förrän resultatet är avstämt.`
+    : "";
+  const expansionContext = stage.id === "expansion"
+    ? `\n\nExpansionens målrepository-ID: ${activeRun.targetRepositoryId}\n` +
+     `Områden från sparad expansionsplan: ${(expansionEvidence?.plannedAreas || []).join(", ") || "inte sparade"}\n` +
+     `Aktivt område för skrivningar: ${activeExpansionArea() || "inget – be användaren göra ett område aktivt innan du skriver"}\n` +
+     `Följ recept 9.1: kör find_models med en sökning som ingår i titeln före varje ny modell (skapa aldrig en modell med en titel som redan finns; reparera den), propose_model_from_text, apply_model_proposal, review_process_model, get_detail_process_scope, link_breakdown direkt och update_titles med verklig text på sekundärspråket. Bygg områdets översikt först när get_detail_process_scope finns för varje detaljmodell. Kör get_breakdowns för varje detaljmodell efter länkningen.\n` +
+     `Arbeta med ett område i taget. Använd review_process_model för varje detaljmodell och eventuell översiktsmodell i området (översikten med detailModelIds lika med områdets detaljmodeller), verify_handoffs och verify_document_links. ` +
+     `Kör list_untranslated_symbols utan objectType-filter ${translationInstruction(activeRun.g2Setup)}; ` +
+     `läs tillbaka varje resultat och be användaren registrera det. Hitta inte på resultat eller modell-ID:n.`
+    : "";
+  const l0Context = stage.id === "l0"
+    ? `\n\nL0:s målrepository-ID: ${activeRun.targetRepositoryId}\n` +
+     `Bygg L0 med create_process_map och layout.mode threeBand (coreDetailModelIds för den linjära kedjan, coreProcessIds för områdesöversikterna). Länka breakdown för varje chevron. Verifiera sedan med review_process_model för L0 med layoutMode "threeBand" och detailModelIds för modellerna på kärnkedjan, och med get_navigation_tree med rootModelId satt till L0-modellens ID. get_breakdowns(L0) är tomt eller 404 eftersom breakdowns ligger på detaljmodellerna; använd det inte som kontroll. Godkända three-band-fynd (process-missing-input-bo-approved) är förväntade. Samla faktiska resultat innan konsulten godkänner.`
+    : "";
+  const consolidationContext = stage.id === "consolidation"
+    ? `\n\nKonsolidering (mallens fas 6) i målrepository ${activeRun.targetRepositoryId}. Skapa inga nya modeller, kartor eller breakdown-länkar; tillåtna rättelser är retarget_vertex_symbol, reuse_symbol, update_titles, confirm_translations, link_document mot G2:s dokumentrot, update_symbol_description, update_model_description och lätta layouträttelser.\n` +
+     `Kör verify_handoffs med contract[] för varje rad i handoff-kontraktet (producentens och konsumentens detaljmodell), list_orphan_symbols, list_untranslated_symbols ${translationInstruction(activeRun.g2Setup)}, describe_role för minst en roll och verify_document_links utan languageId. ` +
+     `Kör kontrollerna efter den sista rättelsen. Rapportera avvikelser och be användaren registrera resultaten.`
+    : "";
+  const q4q5Context = stage.id === "q4_q5"
+    ? `\n\nQ4/Q5 körs mot målrepository ${activeRun.targetRepositoryId} och den låsta baslinjen.\n` +
+     `Q4: get_navigation_tree och verify_process_coverage med rootModelId ${l0Evidence?.modelId || "(ange det verifierade L0-ID:t)"}, samt verify_handoffs, verify_document_links och list_orphan_symbols. ` +
+     `Använd exakt expected=${q4Register && q4RegisterKey === `${activeRun.projectId}/${activeRun.id}/${activeRun.gateEvidence.filter(item => item.gate === "g1" && item.artifactName === "G1-DESIGN.md").at(-1)?.artifactRevision || ""}` ? JSON.stringify(q4Register.map(item => ({ title: item.title }))) : "(processregistret har inte kunnat läsas; läs det innan kontrollen körs)"} för verify_process_coverage. ` +
+     `Kör list_untranslated_symbols utan objectType-filter ${translationInstruction(activeRun.g2Setup)}.\n` +
+     `Q5: mappa plan- och käll-ID:n från baslinjen. Endast verifiering/readback; gör inga reparationsskrivningar eller modelländringar. ` +
+     `Rapportera avvikelser som de är och be användaren granska dem.`
+    : "";
+  const deliveryContext = stage.id === "acceptance"
+    ? `\n\nLeverans för målrepository ${activeRun.targetRepositoryId}. Sammanfatta avstämt arbete och kvarvarande mänskliga uppgifter. ` +
+     `Ta med de manuella uppgifterna i Modeling Tool: matcha dokumentrötterna efter massländningen, eventuell manuell områdesöversikt och verksamhetens granskning i 2c8 (dokumentpanel, sekundärspråk, breakdown-klick). Lista alla öppna undantag. ` +
+     `Modellskrivningar är spärrade i Acceptance; föreslå korrigering som ny spårbar körning, inte som en mutation här.`
     : "";
   return `Vi arbetar i IMS-projektet "${activeProject.definition.name}", steg ${stage.label}: ${stage.title}.\n\n` +
     `${stage.purpose}\n\nGör så här:\n${instructions}${g1Output}\n\n` +
     `Följ IMS-from-plan-arbetsgången. Hjälp mig med just det här steget, skilj tydligt på sådant du vet från källorna och sådant jag behöver bekräfta. ` +
     `Föreslå inga modellskrivningar när steget säger att de är spärrade. Avsluta med ett konkret utkast eller nästa fråga.` +
-    `${g2Context}${pilotContext}`;
+    `${baselineContext}${g2Context}${pilotContext}${expansionContext}${l0Context}${consolidationContext}${q4q5Context}${deliveryContext}`;
 }
 
 $("step-chat").addEventListener("click", async () => {
   if (!activeProject) return;
   const stage = workflowStages[focusedStage ?? currentStageIndex()];
   if (!stage || stage.id === "baseline") return;
-  if (stage.id === "g2") {
-    if (activeRun?.phase !== "g2" || activeRun.id !== projectRuns[0]?.id
-        || activeRun.status !== "in_progress") {
-      $("project-status").textContent = "G2-chatten är endast tillgänglig för den aktiva G2-körningen.";
-      return;
+  if (session && (!sessionWorkflowScope
+      || sessionWorkflowScope.projectId !== activeProject.id
+      || sessionWorkflowScope.runId !== activeRun?.id
+      || sessionWorkflowScope.phase !== stage.phase)) {
+    resetSession();
+  }
+  const repositoryScopedStages = ["g2", "pilot", "expansion", "l0", "q4_q5", "acceptance"];
+  if (repositoryScopedStages.includes(stage.id)) {
+    const activeStatus = stage.id === "acceptance"
+     ? ["in_progress", "needs_correction"].includes(activeRun?.status)
+     : activeRun?.status === "in_progress";
+    if (activeRun?.phase !== stage.phase || activeRun.id !== projectRuns[0]?.id || !activeStatus) {
+     $("project-status").textContent = `${stage.label}-chatten är endast tillgänglig för den aktiva, pågående körningen.`;
+     return;
     }
-    const targetRepositoryId = activeRun?.targetRepositoryId;
+    const targetRepositoryId = activeRun.targetRepositoryId;
     if (!targetRepositoryId) {
-      $("project-status").textContent = "G2 saknar målrepository. Läs om projektet innan du öppnar arbetschatten.";
-      return;
+     $("project-status").textContent = `${stage.label} saknar målrepository. Läs om projektet innan du öppnar arbetschatten.`;
+     return;
     }
     try {
       if (![...$("repository").children].some(option => option.value === targetRepositoryId)) {
@@ -1737,27 +4254,26 @@ $("step-chat").addEventListener("click", async () => {
         refreshChats();
       }
     } catch (error) {
-      $("project-status").textContent = `G2-chatten kunde inte låsas till målrepositoryt: ${error.message}`;
+      $("project-status").textContent = `${stage.label}-chatten kunde inte låsas till målrepositoryt: ${error.message}`;
       return;
     }
   }
-  if (stage.id === "pilot" && (activeRun?.phase !== "pilot"
-      || activeRun.id !== projectRuns[0]?.id || activeRun.status !== "in_progress")) {
-    $("project-status").textContent = "Pilotchatten är endast tillgänglig för den aktiva, pågående pilotkörningen.";
-    return;
-  }
-  selectedProjectSource = sourceEntries.find(entry => entry.kind === "plan")?.sourceId || "";
+  selectedProjectSource = activeRun?.plan?.sourceId || "";
   renderProjectSources();
   $("message").value = stepPrompt(stage);
-  g2ChatRepositoryLocked = stage.id === "g2";
+  workflowChatRepositoryLocked = repositoryScopedStages.includes(stage.id);
   showView("chat");
   $("message").focus();
 });
 
-$("chat-back").addEventListener("click", () => showView("workspace"));
+$("chat-back").addEventListener("click", () => {
+  showView("workspace");
+  if (activeRun) void loadWorkflowToolEvents(activeRun, true);
+});
 $("workspace-back").addEventListener("click", () => {
   if (activeView === "chat" && activeProject) {
     showView("workspace");
+    if (activeRun) void loadWorkflowToolEvents(activeRun, true);
   } else {
     showView("library");
   }
@@ -1833,8 +4349,9 @@ function allowedStartPhases(run, baselineSame) {
     ["pilot", [["g0", "consultant"], ["g1", "business_specialist"], ["g2", "consultant"]]],
     ["expansion", [["g0", "consultant"], ["g1", "business_specialist"], ["g2", "consultant"], ["g3", "business_specialist"]]],
     ["l0", [["g0", "consultant"], ["g1", "business_specialist"], ["g2", "consultant"], ["g3", "business_specialist"], ["expansion", "consultant"]]],
-    ["q4_q5", [["g0", "consultant"], ["g1", "business_specialist"], ["g2", "consultant"], ["g3", "business_specialist"], ["expansion", "consultant"], ["l0", "consultant"]]],
-    ["acceptance", [["g0", "consultant"], ["g1", "business_specialist"], ["g2", "consultant"], ["g3", "business_specialist"], ["expansion", "consultant"], ["l0", "consultant"], ["q4", "consultant"], ["q5", "consultant"]]]
+    ["consolidation", [["g0", "consultant"], ["g1", "business_specialist"], ["g2", "consultant"], ["g3", "business_specialist"], ["expansion", "consultant"], ["l0", "consultant"]]],
+    ["q4_q5", [["g0", "consultant"], ["g1", "business_specialist"], ["g2", "consultant"], ["g3", "business_specialist"], ["expansion", "consultant"], ["l0", "consultant"], ["consolidation", "consultant"]]],
+    ["acceptance", [["g0", "consultant"], ["g1", "business_specialist"], ["g2", "consultant"], ["g3", "business_specialist"], ["expansion", "consultant"], ["l0", "consultant"], ["consolidation", "consultant"], ["q4", "consultant"], ["q5", "consultant"]]]
   ];
   const rank = workflowPhaseOrder.indexOf(run.phase);
   for (const [phase, gates] of candidates) {
@@ -2067,6 +4584,7 @@ function resetSession() {
   chatPending = false;
   session = null;
   sessionProvider = null;
+  sessionWorkflowScope = null;
   repository = null;
   showSetup(null);
   $("conversation").replaceChildren();
@@ -2839,7 +5357,8 @@ async function openChat(chat) {
     }
     enterSession(result.sessionId, selectedRepository, result.provider, result.model,
       "Sparad chatt öppnad. JAIne ser de 16 senaste meddelandena." +
-      (result.saving ? "" : " Fortsättningen sparas inte."));
+      (result.saving ? "" : " Fortsättningen sparas inte.") +
+      (result.modelWritesBlocked ? " Modellskrivningar är spärrade eftersom chattens ursprungliga scope saknas. Öppna en ny chatt för ändringar." : ""));
     activeChat = result.chatId;
     for (const turn of result.turns) {
       showMessage(turn.role === "User" ? "Du" : "JAIne", turn.content);
@@ -2858,6 +5377,10 @@ async function startChat() {
     const selectedRepository = $("repository").value;
     const selectedProvider = $("provider").value;
     const selectedModel = $("model").value.trim();
+    const selectedProjectId = activeProject?.id || null;
+    const workflowScope = activeProject && activeRun
+      ? { projectId: activeProject.id, runId: activeRun.id, phase: activeRun.phase }
+      : null;
     const generation = providerGeneration;
     const previousSessionGeneration = sessionGeneration;
     const result = await request("/v1/sessions", { method: "POST", body: JSON.stringify({
@@ -2865,30 +5388,39 @@ async function startChat() {
       authMode: "server", provider: selectedProvider
     }) });
     if (generation !== providerGeneration || previousSessionGeneration !== sessionGeneration
-        || selectedRepository !== $("repository").value) {
-      throw new Error("Repo eller provider ändrades; starta sessionen igen.");
+        || selectedRepository !== $("repository").value
+        || (activeProject?.id || null) !== selectedProjectId) {
+      throw new Error("Projekt, repo eller provider ändrades; starta sessionen igen.");
     }
     if (typeof result.sessionId !== "string" || !result.sessionId ||
         result.provider !== selectedProvider || result.model !== selectedModel) {
       throw new Error("Ogiltigt sessionssvar från agenten.");
     }
-    if (activeProject) {
+    if (selectedProjectId) {
       if (selectedProvider === "copilot-chat-only") {
         throw new Error("Den här Copilot-varianten kan inte bindas till IMS-projekt. Välj Copilot 2c8 eller Ollama.");
       }
       await request("/v1/session/project", {
         method: "POST",
-        body: JSON.stringify({ sessionId: result.sessionId, projectId: activeProject.id })
+        body: JSON.stringify({
+          sessionId: result.sessionId,
+          projectId: selectedProjectId,
+          ...(workflowScope ? { runId: workflowScope.runId, phase: workflowScope.phase } : {})
+        })
       });
     }
     // Saved before the first question can be sent.
     const chatId = $("save-chats").checked ? await saveChat(result.sessionId) : null;
     if (generation !== providerGeneration || previousSessionGeneration !== sessionGeneration
-        || selectedRepository !== $("repository").value) {
-      throw new Error("Repo eller provider ändrades; starta sessionen igen.");
+        || selectedRepository !== $("repository").value
+        || (activeProject?.id || null) !== selectedProjectId
+        || (workflowScope && (activeProject?.id !== workflowScope.projectId
+          || activeRun?.id !== workflowScope.runId || activeRun?.phase !== workflowScope.phase))) {
+      throw new Error("Projekt, körning, repo eller provider ändrades; starta sessionen igen.");
     }
     enterSession(result.sessionId, selectedRepository, result.provider, selectedModel,
       `Chatt för ${$("repository").selectedOptions[0].textContent} är klar.`);
+    sessionWorkflowScope = workflowScope;
     activeChat = chatId;
     return true;
   } catch (error) {
