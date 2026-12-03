@@ -398,7 +398,7 @@ impl Store {
 mod tests {
     use super::*;
 
-    /// Runs `icacls` on a path. Used only by the Windows variants, which are unrun.
+    /// Runs `icacls` on a path. Used only by the Windows variants of the tests.
     #[cfg(windows)]
     fn icacls(path: &Path, args: &[&str]) {
         let status = std::process::Command::new("icacls")
@@ -407,6 +407,15 @@ mod tests {
             .status()
             .unwrap();
         assert!(status.success());
+    }
+
+    /// Calls `action` for the directory and for each file in it.
+    #[cfg(windows)]
+    fn for_each_entry(dir: &Path, action: impl Fn(&Path)) {
+        action(dir);
+        for entry in std::fs::read_dir(dir).unwrap() {
+            action(&entry.unwrap().path());
+        }
     }
 
     fn directory(name: &str) -> PathBuf {
@@ -607,9 +616,10 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
         }
-        // Unrun: denies deleting the directory's files, for the directory and its children.
+        // Denies deleting the directory's files. The files have their own protected ACLs, so each
+        // one gets the entry (deleting needs DELETE on the file or DELETE_CHILD on the directory).
         #[cfg(windows)]
-        icacls(&dir, &["/deny", "*S-1-1-0:(OI)(CI)(DE,DC)"]);
+        for_each_entry(&dir, |path| icacls(path, &["/deny", "*S-1-1-0:(DE,DC)"]));
         assert!(store.delete(&id).is_err());
         assert!(store.delete_all().is_err());
         #[cfg(unix)]
@@ -618,7 +628,7 @@ mod tests {
             std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         }
         #[cfg(windows)]
-        icacls(&dir, &["/remove:d", "*S-1-1-0"]);
+        for_each_entry(&dir, |path| icacls(path, &["/remove:d", "*S-1-1-0"]));
         record(&session, &user("två"));
         assert_eq!(store.read(&id).unwrap().turns.len(), 2);
 

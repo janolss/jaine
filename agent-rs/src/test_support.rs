@@ -75,6 +75,23 @@ pub(crate) fn make_world_readable(path: impl AsRef<Path>) {
     }
 }
 
+/// Makes the next writes below `dir` fail. On Unix the directory moves away; on Windows a
+/// directory with open files (the process keeps its lock file open) cannot be renamed, so the
+/// files become read-only, which makes replacing them fail.
+pub(crate) fn break_storage(dir: &Path) {
+    #[cfg(unix)]
+    std::fs::rename(dir, dir.with_file_name("moved")).unwrap();
+    #[cfg(not(unix))]
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_file() {
+            let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+            permissions.set_readonly(true);
+            std::fs::set_permissions(&path, permissions).unwrap();
+        }
+    }
+}
+
 /// Removes a file or a symbolic link; a link to a directory is removed like a directory on
 /// Windows.
 pub(crate) fn remove_link(path: impl AsRef<Path>) -> std::io::Result<()> {

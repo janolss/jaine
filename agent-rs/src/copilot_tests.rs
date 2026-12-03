@@ -10,9 +10,14 @@ mod host_loop_probe;
 
 fn fixture() -> Config {
     // The state directory must not have a world-writable parent such as /tmp.
-    let state = std::env::current_dir()
-        .unwrap()
-        .join(format!("copilot-fixture-{}", uuid::Uuid::new_v4()));
+    // On Windows the parents of the checkout can be writable for every user (on CI runners the
+    // build drive is), so the state goes below the user's own temporary directory instead.
+    let base = if cfg!(windows) {
+        std::env::temp_dir()
+    } else {
+        std::env::current_dir().unwrap()
+    };
+    let state = base.join(format!("copilot-fixture-{}", uuid::Uuid::new_v4()));
     crate::platform::private_fs::private_dir(&state).unwrap();
     Config {
         identity: uuid::Uuid::new_v4(),

@@ -1640,7 +1640,7 @@ mod persistence_tests {
                 assert_eq!(get_session_turns("legacy-turn").unwrap()[0].content, "old");
             }
             "binding-fault" => {
-                fs::rename(data.join("sessions"), data.join("moved")).unwrap();
+                crate::test_support::break_storage(&data.join("sessions"));
                 assert!(matches!(
                     bind_chat("new", "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"),
                     Err(ChatBindingError::Storage(_))
@@ -1722,7 +1722,7 @@ mod persistence_tests {
             "fault" => {
                 append_session_turn("project-fault", TurnRole::User, "synthetic").unwrap();
                 let generation = read_project("project-fault").unwrap().unwrap().0;
-                fs::rename(data.join("sessions"), data.join("moved")).unwrap();
+                crate::test_support::break_storage(&data.join("sessions"));
                 assert!(
                     bind_project(
                         "project-fault",

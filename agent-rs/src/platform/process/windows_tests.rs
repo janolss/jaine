@@ -163,15 +163,23 @@ async fn terminate_ends_the_child_and_its_grandchild() {
     stdin.write_all(b"go\n").await.unwrap();
     stdin.flush().await.unwrap();
     let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut seen = Vec::new();
     let leaf: u32 = loop {
-        let line = tokio::time::timeout(std::time::Duration::from_secs(30), lines.next_line())
+        let next = tokio::time::timeout(std::time::Duration::from_secs(30), lines.next_line())
             .await
-            .expect("the helper reports its child")
+            .unwrap_or_else(|_| {
+                panic!(
+                    "the helper reports its child; output so far: {seen:?}, exit: {:?}",
+                    child.try_wait()
+                )
+            });
+        let line = next
             .unwrap()
-            .expect("the helper does not end before it reports");
+            .unwrap_or_else(|| panic!("the helper ended before it reported: {seen:?}"));
         if let Some(pid) = line.strip_prefix("LEAF_PID=") {
             break pid.trim().parse().unwrap();
         }
+        seen.push(line);
     };
     assert!(is_alive(parent) && is_alive(leaf));
 

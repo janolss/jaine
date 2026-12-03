@@ -6832,11 +6832,7 @@ async fn selection_restart_child() {
             StatusCode::OK
         );
     } else if mode == "fault" {
-        std::fs::rename(
-            std::path::Path::new(&data).join("sessions"),
-            std::path::Path::new(&data).join("moved"),
-        )
-        .unwrap();
+        crate::test_support::break_storage(&std::path::Path::new(&data).join("sessions"));
         assert!(
             crate::sessions::set_model_selection(
                 session,
