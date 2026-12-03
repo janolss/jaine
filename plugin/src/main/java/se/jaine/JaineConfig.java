@@ -147,13 +147,16 @@ public final class JaineConfig {
       java.nio.file.attribute.UserPrincipal owner = view.getOwner();
       java.nio.file.attribute.UserPrincipal user = file.getFileSystem().getUserPrincipalLookupService()
           .lookupPrincipalByName(System.getProperty("user.name", ""));
-      if (!owner.equals(user)) return false;
+      // A file made by an administrator is owned by the Administrators group, not by the user.
+      boolean trustedOwner = owner.equals(user)
+          || TRUSTED_ACL_PRINCIPALS.contains(owner.getName().toLowerCase(java.util.Locale.ROOT));
+      if (!trustedOwner) return false;
       var rules = new java.util.ArrayList<AclRule>();
       for (var entry : view.getAcl()) {
         rules.add(new AclRule(entry.type() == java.nio.file.attribute.AclEntryType.ALLOW,
             entry.principal().getName()));
       }
-      return aclIsPrivate(owner.getName(), rules);
+      return aclIsPrivate(user.getName(), rules);
     } catch (IOException | RuntimeException ex) {
       return false;
     }
