@@ -512,6 +512,107 @@ async fn ims_run_identity_is_snapshot_bound_and_survives_restart() {
     assert_eq!(run["decisions"], json!([]));
     assert_eq!(run["generatedModels"], json!([]));
     assert_eq!(run["baselineSha256"].as_str().unwrap().len(), 64);
+    let workflow_session = crate::sessions::create_model_session(
+        REPO_ID,
+        crate::sessions::ModelSelection {
+            provider: "ollama".into(),
+            model: "fixture".into(),
+        },
+        None,
+    )
+    .unwrap();
+    let bind_url = format!("{}/v1/session/project", agent.url);
+    for (phase, expected) in [("pilot", StatusCode::CONFLICT), ("g0", StatusCode::OK)] {
+        assert_eq!(
+            client
+                .post(&bind_url)
+                .bearer_auth("test-token")
+                .json(&json!({
+                    "sessionId": workflow_session,
+                    "projectId": project_id,
+                    "runId": run_id.to_string(),
+                    "phase": phase,
+                }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            expected
+        );
+    }
+    let session_binding = crate::sessions::read_workflow_binding(&workflow_session)
+        .unwrap()
+        .unwrap();
+    let project_uuid = Uuid::parse_str(project_id).unwrap();
+    assert!(
+        crate::ims_workflow::source_matches_workflow_baseline(
+            &data,
+            project_uuid,
+            &session_binding,
+            &plan_id.to_string(),
+            "confirmed plan"
+        )
+        .unwrap()
+    );
+    assert!(
+        crate::ims_workflow::source_matches_workflow_baseline(
+            &data,
+            project_uuid,
+            &session_binding,
+            &source_id.to_string(),
+            "source snapshot"
+        )
+        .unwrap()
+    );
+    assert!(
+        !crate::ims_workflow::source_matches_workflow_baseline(
+            &data,
+            project_uuid,
+            &session_binding,
+            &source_id.to_string(),
+            "changed content"
+        )
+        .unwrap()
+    );
+    let extra_source = Uuid::new_v4().to_string();
+    assert_eq!(
+        client
+            .put(format!(
+                "{}/v1/projects/{project_id}/sources/{extra_source}",
+                agent.url
+            ))
+            .bearer_auth("test-token")
+            .body("outside baseline")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    let chat_agent = serve(crate::router_with_project_data(
+        test_config("http://127.0.0.1:1", 5000, true, 1),
+        Some(data.clone()),
+    ))
+    .await;
+    let outside_baseline = json!({
+        "message": "Read the selected source", "sessionId": workflow_session,
+        "context": {"repositoryId": REPO_ID, "modelId": "model-1"},
+        "projectSource": {"projectId": project_id, "sourceId": extra_source}
+    });
+    let (source_status, source_response) = send(&client, &chat_agent, outside_baseline).await;
+    assert_eq!(source_status, StatusCode::CONFLICT);
+    assert!(
+        source_response["error"]
+            .as_str()
+            .unwrap()
+            .contains("locked baseline")
+    );
+    assert!(
+        crate::ims_workflow::workflow_call_binding(&data, project_id)
+            .unwrap()
+            .unwrap()
+            .matches_session(&session_binding, REPO_ID)
+    );
     for (id, reference) in [
         (plan_id, &run["plan"]),
         (source_id, &run["sourceBaseline"][0]),
@@ -651,7 +752,14 @@ async fn ims_run_identity_is_snapshot_bound_and_survives_restart() {
             agent.url
         ))
         .bearer_auth("test-token")
-        .json(&json!({"revision":"new","text":"G1 process design"}))
+        .json(&json!({"revision":"new","text":format!(
+            "<!-- IMS-G1-SCOPE\n{}\n-->\n{}",
+            json!({"version": 2, "projectId": project_id, "runId": run_id.to_string(),
+                "pilotArea": "Support", "pilotProcess": "Handle requests", "plannedAreas": ["Support"],
+                "processRegister": [{"title": "Handle requests", "sourceId": plan_id.to_string()},
+                    {"title": "Resolve issue", "sourceId": plan_id.to_string()}]}),
+            "Reviewed process design, source map, documents, and open questions."
+        )}))
         .send()
         .await
         .unwrap()
@@ -680,9 +788,69 @@ async fn ims_run_identity_is_snapshot_bound_and_survives_restart() {
                 "actor": "business_specialist",
                 "outcome": "accepted",
                 "decidedAtMs": 2,
+                "artifactRevision": g1_artifact["revision"],
             }
         ],
     });
+    let legacy_design: Value = client
+        .put(format!(
+            "{}/v1/projects/{project_id}/artifacts/G1-DESIGN.md",
+            agent.url
+        ))
+        .bearer_auth("test-token")
+        .json(&json!({
+            "revision": g1_artifact["revision"], "text": "Legacy unstructured process design."
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let mut legacy_handoff = handoff.clone();
+    legacy_handoff["gateEvidence"][1]["artifactRevision"] = legacy_design["revision"].clone();
+    legacy_handoff["decisions"][1]["artifactRevision"] = legacy_design["revision"].clone();
+    assert_eq!(
+        client
+            .patch(&checkpoint_url)
+            .bearer_auth("test-token")
+            .json(&legacy_handoff)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CONFLICT,
+        "an unstructured design cannot authorize G1"
+    );
+    let legacy_structured: Value = client
+        .put(format!(
+            "{}/v1/projects/{project_id}/artifacts/G1-DESIGN.md",
+            agent.url
+        ))
+        .bearer_auth("test-token")
+        .json(&json!({"revision": legacy_design["revision"], "text": format!(
+            "<!-- IMS-G1-SCOPE\n{}\n-->\nReviewed process design, source map, documents, and open questions.",
+            json!({"version": 1, "projectId": project_id, "runId": run_id.to_string(),
+                "pilotArea": "Support", "pilotProcess": "Handle requests", "plannedAreas": ["Support"]})
+        )}))
+        .send().await.unwrap().json().await.unwrap();
+    legacy_handoff["gateEvidence"][1]["artifactRevision"] = legacy_structured["revision"].clone();
+    legacy_handoff["decisions"][1]["artifactRevision"] = legacy_structured["revision"].clone();
+    let legacy_response = client
+        .patch(&checkpoint_url)
+        .bearer_auth("test-token")
+        .json(&legacy_handoff)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(legacy_response.status(), StatusCode::CONFLICT);
+    assert!(
+        legacy_response
+            .text()
+            .await
+            .unwrap()
+            .contains("version 2 process register")
+    );
     let missing_g1_decision = json!({
         "expectedRevision": 2,
         "phase": "handoff",
@@ -748,11 +916,12 @@ async fn ims_run_identity_is_snapshot_bound_and_survives_restart() {
 
     let target_repository_id = Uuid::new_v4().to_string();
     let language_id = Uuid::new_v4().to_string();
+    let second_language_id = Uuid::new_v4().to_string();
     let smoke_symbol_id = Uuid::new_v4().to_string();
     let g2_setup = json!({
         "repositoryConfirmed": true,
         "emptyRepositoryConfirmed": true,
-        "languageIds": [language_id],
+        "languageIds": [PRIMARY_LANGUAGE, language_id, second_language_id],
         "documentRootKey": "jaine-g2",
         "documentRootValue": "https://example.test/docs/",
         "smokeSymbolId": smoke_symbol_id,
@@ -762,7 +931,7 @@ async fn ims_run_identity_is_snapshot_bound_and_survives_restart() {
         "writeScopeLocked": true,
         "writeScopeRepositoryId": target_repository_id,
     });
-    let start_g2 = json!({
+    let mut start_g2 = json!({
         "expectedRevision": 3,
         "phase": "g2",
         "status": "in_progress",
@@ -772,7 +941,7 @@ async fn ims_run_identity_is_snapshot_bound_and_survives_restart() {
         "g2Setup": {
             "repositoryConfirmed": true,
             "emptyRepositoryConfirmed": true,
-            "languageIds": [language_id],
+            "languageIds": [PRIMARY_LANGUAGE, language_id, second_language_id],
             "documentRootKey": "jaine-g2",
             "documentRootValue": "https://example.test/docs/",
             "smokeSymbolId": null,
@@ -792,6 +961,60 @@ async fn ims_run_identity_is_snapshot_bound_and_survives_restart() {
             .await
             .unwrap()
             .status(),
+        StatusCode::CONFLICT,
+        "G2 requires a pinned reviewed handoff"
+    );
+    let handoff_name = format!("HANDOFF-{run_id}.json");
+    let handoff_artifact: Value = client
+        .put(format!(
+            "{}/v1/projects/{project_id}/artifacts/{handoff_name}",
+            agent.url
+        ))
+        .bearer_auth("test-token")
+        .json(&json!({"revision": "new", "text": json!({
+            "version": 3, "projectId": project_id, "runId": run_id.to_string(),
+            "targetRepositoryId": target_repository_id, "g1DesignRevision": g1_artifact["revision"],
+            "handoffContract": "Reviewed shared business object producer and consumer.",
+            "contractRows": [{"businessObject": "Request", "producerProcess": "Handle requests",
+                "consumerProcess": "Resolve issue"}],
+            "reviewed": true, "setup": start_g2["g2Setup"],
+        }).to_string()}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    start_g2["gateEvidence"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "gate": "handoff", "artifactName": handoff_name,
+            "artifactRevision": handoff_artifact["revision"]
+        }));
+    let mut wrong_handoff_setup = start_g2.clone();
+    wrong_handoff_setup["g2Setup"]["documentRootKey"] = json!("other-root");
+    assert_eq!(
+        client
+            .patch(&checkpoint_url)
+            .bearer_auth("test-token")
+            .json(&wrong_handoff_setup)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CONFLICT,
+        "G2 setup must match its reviewed handoff"
+    );
+    assert_eq!(
+        client
+            .patch(&checkpoint_url)
+            .bearer_auth("test-token")
+            .json(&start_g2)
+            .send()
+            .await
+            .unwrap()
+            .status(),
         StatusCode::OK
     );
     let fake_g2_text = serde_json::to_string(&json!({
@@ -802,7 +1025,7 @@ async fn ims_run_identity_is_snapshot_bound_and_survives_restart() {
         "setup": {
             "repositoryConfirmed": true,
             "emptyRepositoryConfirmed": true,
-            "languageIds": [language_id],
+            "languageIds": [PRIMARY_LANGUAGE, language_id, second_language_id],
             "documentRootKey": "jaine-g2",
             "documentRootValue": "https://example.test/docs/",
             "smokeSymbolId": smoke_symbol_id,
@@ -840,6 +1063,7 @@ async fn ims_run_identity_is_snapshot_bound_and_survives_restart() {
         "gateEvidence": [
             handoff["gateEvidence"][0],
             handoff["gateEvidence"][1],
+            start_g2["gateEvidence"][2],
             fake_g2_evidence,
         ],
         "decisions": handoff["decisions"],
@@ -892,6 +1116,7 @@ async fn ims_run_identity_is_snapshot_bound_and_survives_restart() {
         "gateEvidence": [
             handoff["gateEvidence"][0],
             handoff["gateEvidence"][1],
+            start_g2["gateEvidence"][2],
             g2_evidence,
         ],
         "decisions": handoff["decisions"],
@@ -947,6 +1172,99 @@ async fn ims_run_identity_is_snapshot_bound_and_survives_restart() {
         ],
         "g2Setup": g2_setup,
     });
+    let unregistered = client
+        .patch(&checkpoint_url)
+        .bearer_auth("test-token")
+        .json(&pilot)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unregistered.status(), StatusCode::CONFLICT);
+    assert!(
+        unregistered
+            .text()
+            .await
+            .unwrap()
+            .contains("get_write_scope")
+    );
+    let g2_context =
+        crate::ims_workflow::tool_event_context(&data, project_id, &target_repository_id)
+            .unwrap()
+            .unwrap();
+    for (result, label) in [
+        (
+            write_scope_result(&target_repository_id, "2.0.5"),
+            "old modelM8",
+        ),
+        (
+            write_scope_result(&Uuid::new_v4().to_string(), "3.0.0"),
+            "other lock",
+        ),
+    ] {
+        crate::ims_workflow::store_model_tool_event(
+            data.clone(),
+            g2_context.clone(),
+            "get_write_scope",
+            crate::ims_workflow::ToolCallOutcome::Succeeded,
+            None,
+            Some(result),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            client
+                .patch(&checkpoint_url)
+                .bearer_auth("test-token")
+                .json(&pilot)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::CONFLICT,
+            "{label}"
+        );
+    }
+    crate::ims_workflow::store_model_tool_event(
+        data.clone(),
+        g2_context.clone(),
+        "get_write_scope",
+        crate::ims_workflow::ToolCallOutcome::Succeeded,
+        None,
+        Some(write_scope_result(&target_repository_id, "3.0.0")),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        client
+            .patch(&checkpoint_url)
+            .bearer_auth("test-token")
+            .json(&pilot)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CONFLICT,
+        "the G2 smoke link check is missing"
+    );
+    let smoke_snapshot =
+        crate::ims_workflow::snapshot_for_check(&data, &g2_context, "verify_document_links")
+            .unwrap()
+            .unwrap();
+    crate::ims_workflow::store_model_tool_event(
+        data.clone(),
+        g2_context
+            .with_tool_arguments("verify_document_links", &json!({}))
+            .with_phase_write_snapshot(smoke_snapshot),
+        "verify_document_links",
+        crate::ims_workflow::ToolCallOutcome::Succeeded,
+        None,
+        Some(json!({"data": {"allPass": true, "truncated": false}}).to_string()),
+        None,
+    )
+    .await
+    .unwrap();
     assert_eq!(
         client
             .patch(&checkpoint_url)
@@ -969,20 +1287,187 @@ async fn ims_run_identity_is_snapshot_bound_and_survives_restart() {
         .unwrap();
     assert_eq!(pilot_run["phase"], "pilot");
     assert_eq!(pilot_run["g2Setup"], g2_setup);
+    let event_context =
+        crate::ims_workflow::tool_event_context(&data, project_id, &target_repository_id)
+            .unwrap()
+            .unwrap();
+    crate::ims_workflow::store_model_tool_event(
+        data.clone(),
+        event_context,
+        "apply_model_proposal",
+        crate::ims_workflow::ToolCallOutcome::Succeeded,
+        Some(Uuid::new_v4()),
+        Some("Created model 11111111-1111-4111-8111-111111111111".into()),
+        None,
+    )
+    .await
+    .unwrap();
+    let tool_events: Value = client
+        .get(format!(
+            "{}/v1/projects/{project_id}/ims/runs/{run_id}/tool-events",
+            agent.url
+        ))
+        .bearer_auth("test-token")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let mut tool_events = tool_events;
+    tool_events["events"] = json!(
+        tool_events["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|event| event["phase"] != "g2")
+            .cloned()
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(tool_events["events"].as_array().unwrap().len(), 1);
+    assert_eq!(tool_events["events"][0]["tool"], "apply_model_proposal");
+    assert_eq!(tool_events["events"][0]["phase"], "pilot");
+    assert_eq!(tool_events["events"][0]["storageOrigin"], "server");
+    assert_eq!(
+        tool_events["events"][0]["repositoryId"],
+        target_repository_id
+    );
+    assert_eq!(
+        tool_events["events"][0]["result"],
+        "Created model 11111111-1111-4111-8111-111111111111"
+    );
+    let event_id = tool_events["events"][0]["eventId"].as_str().unwrap();
+    let event_name = format!(
+        "IMS-TOOL-{}-{}.json",
+        &run_id.simple().to_string()[..16],
+        event_id.replace('-', "")
+    );
+    let existing_event_url = format!(
+        "{}/v1/projects/{project_id}/artifacts/{event_name}",
+        agent.url
+    );
+    let response = client
+        .get(&existing_event_url)
+        .bearer_auth("test-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    for (url, revision) in [
+        (existing_event_url, Uuid::new_v4().to_string()),
+        (
+            format!(
+                "{}/v1/projects/{project_id}/artifacts/IMS-TOOL-forged.json",
+                agent.url
+            ),
+            "new".to_owned(),
+        ),
+    ] {
+        assert_eq!(
+            client
+                .put(url)
+                .bearer_auth("test-token")
+                .json(&json!({"revision": revision, "text": "forged"}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+    let readback_id = Uuid::new_v4().to_string();
+    let readback_context =
+        crate::ims_workflow::tool_event_context(&data, project_id, &target_repository_id)
+            .unwrap()
+            .unwrap()
+            .with_tool_arguments("get_process_overview", &json!({"modelId": readback_id}));
+    crate::ims_workflow::store_model_tool_event(
+        data.clone(),
+        readback_context,
+        "get_process_overview",
+        crate::ims_workflow::ToolCallOutcome::Succeeded,
+        None,
+        Some(json!({"data": {"uuid": readback_id}}).to_string()),
+        None,
+    )
+    .await
+    .unwrap();
+    let mut events_after: Value = client
+        .get(format!(
+            "{}/v1/projects/{project_id}/ims/runs/{run_id}/tool-events",
+            agent.url
+        ))
+        .bearer_auth("test-token")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let readback = events_after["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|event| event["tool"] == "get_process_overview")
+        .unwrap();
+    assert_eq!(readback["version"], 2);
+    assert_eq!(readback["requestedModelId"], readback_id);
+    assert_eq!(readback["storageOrigin"], "server");
+    assert_eq!(
+        events_after["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|event| event["tool"] == "apply_model_proposal")
+            .unwrap()["result"],
+        "Created model 11111111-1111-4111-8111-111111111111"
+    );
     assert!(
         crate::ims_workflow::model_tool_allowed(
             &data,
             project_id,
             &target_repository_id,
-            "create_process_model",
+            "update_titles",
             &serde_json::Map::new(),
         )
         .unwrap()
     );
-    let pilot_evidence = json!({
-        "pilotArea": "Core operations",
-        "detailModelIds": [Uuid::new_v4().to_string()],
+    let before_submit = crate::ims_workflow::workflow_call_binding(&data, project_id).unwrap();
+    assert!(
+        !before_submit
+            .as_ref()
+            .unwrap()
+            .matches_session(&session_binding, &target_repository_id),
+        "a chat bound at G0 cannot be reused for Pilot"
+    );
+    let pilot_model_uuid = Uuid::new_v4().to_string();
+    let pilot_model_id = pilot_model_uuid.as_str();
+    let mut pilot_evidence = json!({
+        "pilotArea": "Support",
+        "detailModelIds": [pilot_model_id],
         "overviewModelId": null,
+        "modelReviews": [{
+            "modelId": pilot_model_id,
+            "check": {"tool": "review_process_model", "passed": true, "result": "Reviewed",
+                "exception": null, "eventId": Uuid::new_v4().to_string()}
+        }],
+        "modelBreakdowns": [{
+            "modelId": pilot_model_id,
+            "check": {"tool": "get_breakdowns", "passed": true, "result": "Reviewed",
+                "exception": null, "eventId": Uuid::new_v4().to_string()}
+        }],
+        "checks": [
+            {"tool": "verify_handoffs", "passed": true, "result": "Reviewed",
+                "exception": null, "eventId": Uuid::new_v4().to_string()},
+            {"tool": "verify_document_links", "passed": true, "result": "Reviewed",
+                "exception": null, "eventId": Uuid::new_v4().to_string()},
+            {"tool": "list_untranslated_symbols", "languageId": language_id,
+                "passed": true, "result": "Reviewed", "exception": null,
+                "eventId": Uuid::new_v4().to_string()},
+            {"tool": "list_untranslated_symbols", "languageId": second_language_id,
+                "passed": true, "result": "Reviewed", "exception": null,
+                "eventId": Uuid::new_v4().to_string()}
+        ],
         "modelsReviewed": true,
         "findingsResolved": true,
         "breakdownsLinked": true,
@@ -993,9 +1478,21 @@ async fn ims_run_identity_is_snapshot_bound_and_survives_restart() {
         "sourceFidelityReviewed": true,
         "reviewNotes": "",
     });
+    let mut wrong_pilot_area = pilot_evidence.clone();
+    wrong_pilot_area["pilotArea"] = json!("Another area");
+    let rejected_area = client
+        .patch(&checkpoint_url)
+        .bearer_auth("test-token")
+        .json(&json!({
+            "expectedRevision": pilot_run["revision"], "phase": "pilot", "status": "in_progress",
+            "targetRepositoryId": target_repository_id, "gateEvidence": pilot_run["gateEvidence"],
+            "decisions": pilot_run["decisions"], "g2Setup": g2_setup, "pilotEvidence": wrong_pilot_area,
+        }))
+        .send().await.unwrap();
+    assert_eq!(rejected_area.status(), StatusCode::CONFLICT);
     let pilot_artifact_text = |project_id: &str, evidence: &Value| {
         serde_json::to_string(&json!({
-            "version": 1,
+            "version": 2,
             "projectId": project_id,
             "runId": run_id.to_string(),
             "targetRepositoryId": target_repository_id,
@@ -1072,7 +1569,7 @@ async fn ims_run_identity_is_snapshot_bound_and_survives_restart() {
     });
     let mut waiting_refs = pilot_run["gateEvidence"].as_array().unwrap().clone();
     waiting_refs.push(waiting_ref);
-    let submit_pilot = json!({
+    let mut submit_pilot = json!({
         "expectedRevision": pilot_run["revision"],
         "phase": "pilot",
         "status": "waiting_for_user",
@@ -1082,16 +1579,735 @@ async fn ims_run_identity_is_snapshot_bound_and_survives_restart() {
         "g2Setup": g2_setup,
         "pilotEvidence": pilot_evidence,
     });
-    let waiting_response = client
+    submit_pilot["decisions"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "id": Uuid::new_v4().to_string(), "gate": "g3", "actor": "consultant",
+            "outcome": "accepted", "decidedAtMs": 3,
+            "artifactRevision": waiting_artifact["revision"],
+        }));
+    let pending_context =
+        crate::ims_workflow::tool_event_context(&data, project_id, &target_repository_id)
+            .unwrap()
+            .unwrap();
+    let unverified = client
         .patch(&checkpoint_url)
         .bearer_auth("test-token")
         .json(&submit_pilot)
         .send()
         .await
         .unwrap();
+    assert_eq!(unverified.status(), StatusCode::CONFLICT);
+    assert!(unverified.text().await.unwrap().contains("Pilot model IDs"));
+    let operation_id = Uuid::new_v4();
+    let approval_id = Uuid::new_v4();
+    crate::ims_workflow::store_model_tool_event(
+        data.clone(),
+        pending_context.clone().for_started_write(operation_id),
+        "create_process_model",
+        crate::ims_workflow::ToolCallOutcome::Unknown,
+        Some(approval_id),
+        Some("pending".into()),
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(crate::ims_workflow::unresolved_model_writes(&data, &pending_context).unwrap());
+    let blocked = client
+        .patch(&checkpoint_url)
+        .bearer_auth("test-token")
+        .json(&submit_pilot)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(blocked.status(), StatusCode::CONFLICT);
+    assert!(
+        blocked.text().await.unwrap().contains("unknown outcome"),
+        "an unconfirmed model write must explain why submission is blocked"
+    );
+    crate::ims_workflow::store_model_tool_event(
+        data.clone(),
+        pending_context.clone().for_finished_write(operation_id),
+        "create_process_model",
+        crate::ims_workflow::ToolCallOutcome::Succeeded,
+        Some(approval_id),
+        Some("created".into()),
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(!crate::ims_workflow::unresolved_model_writes(&data, &pending_context).unwrap());
+    let not_executed = Uuid::new_v4();
+    for (context, outcome) in [
+        (
+            pending_context.clone().for_started_write(not_executed),
+            crate::ims_workflow::ToolCallOutcome::Unknown,
+        ),
+        (
+            pending_context.clone().for_finished_write(not_executed),
+            crate::ims_workflow::ToolCallOutcome::NotExecuted,
+        ),
+    ] {
+        crate::ims_workflow::store_model_tool_event(
+            data.clone(),
+            context,
+            "create_process_model",
+            outcome,
+            Some(approval_id),
+            Some("not executed".into()),
+            None,
+        )
+        .await
+        .unwrap();
+    }
+    assert!(!crate::ims_workflow::unresolved_model_writes(&data, &pending_context).unwrap());
+    let mcp_state: Shared = Arc::new(Mutex::new(MockState {
+        source_results: HashMap::from([
+            (
+                "get_write_scope".into(),
+                json!({"content": [{"type": "text", "text":
+                    write_scope_result(&target_repository_id, "3.0.0")}]}),
+            ),
+            (
+                "find_models".into(),
+                json!({"content": [{"type": "text", "text": "{\"models\": [], \"total\": 0}"}]}),
+            ),
+            (
+                "create_process_model".into(),
+                json!({"content": [{"type": "text", "text":
+                    json!({"writeMode": "direct", "data": {"uuid": pilot_model_id}}).to_string()
+                }]}),
+            ),
+            (
+                "get_process_overview".into(),
+                json!({"content": [{"type": "text", "text":
+                    json!({"data": {"uuid": pilot_model_id, "modelType": "process"}}).to_string()
+                }]}),
+            ),
+        ]),
+        ..MockState::default()
+    }));
+    let mock = serve(
+        Router::new()
+            .route("/mcp", post(mcp))
+            .with_state(mcp_state.clone()),
+    )
+    .await;
+    let pilot_session = crate::sessions::create_model_session(
+        &target_repository_id,
+        crate::sessions::ModelSelection {
+            provider: "ollama".into(),
+            model: "fixture".into(),
+        },
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        client
+            .post(&bind_url)
+            .bearer_auth("test-token")
+            .json(&json!({
+                "sessionId": pilot_session, "projectId": project_id,
+                "runId": run_id.to_string(), "phase": "pilot"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    let config = test_config(&mock.url, 5000, false, 1);
+    let create_args = json!({"title": "Pilot", "languageId": Uuid::new_v4().to_string()});
+    let find_pilot = |config: Config| {
+        synthetic_workflow_tool(
+            config,
+            data.clone(),
+            &pilot_session,
+            &target_repository_id,
+            "find_models",
+            json!({"query": "Pilot"}),
+            WorkflowApproval::NoPrompt,
+        )
+    };
+    let unchecked = synthetic_workflow_tool(
+        config.clone(),
+        data.clone(),
+        &pilot_session,
+        &target_repository_id,
+        "create_process_model",
+        create_args.clone(),
+        WorkflowApproval::NoPrompt,
+    )
+    .await;
+    assert!(unchecked.contains("call find_models"), "{unchecked}");
+    find_pilot(config.clone()).await;
+    let denied = synthetic_workflow_tool(
+        config.clone(),
+        data.clone(),
+        &pilot_session,
+        &target_repository_id,
+        "create_process_model",
+        create_args.clone(),
+        WorkflowApproval::Deny,
+    )
+    .await;
+    assert!(denied.contains("denied"));
+    assert_eq!(model_calls(&mcp_state), 0);
+    let timed_out = synthetic_workflow_tool(
+        config.clone(),
+        data.clone(),
+        &pilot_session,
+        &target_repository_id,
+        "create_process_model",
+        create_args.clone(),
+        WorkflowApproval::Timeout,
+    )
+    .await;
+    assert!(timed_out.contains("did not answer"));
+    assert_eq!(model_calls(&mcp_state), 0);
+    for tool in crate::ims_workflow::pilot_model_write_tools()
+        .filter(|tool| *tool != "create_process_model")
+    {
+        let denied = synthetic_workflow_tool(
+            config.clone(),
+            data.clone(),
+            &pilot_session,
+            &target_repository_id,
+            tool,
+            json!({"modelId": pilot_model_id}),
+            WorkflowApproval::Deny,
+        )
+        .await;
+        assert!(denied.contains("denied"), "{tool}: {denied}");
+        let timed_out = synthetic_workflow_tool(
+            config.clone(),
+            data.clone(),
+            &pilot_session,
+            &target_repository_id,
+            tool,
+            json!({"modelId": pilot_model_id}),
+            WorkflowApproval::Timeout,
+        )
+        .await;
+        assert!(timed_out.contains("did not answer"), "{tool}: {timed_out}");
+    }
+    assert_eq!(model_calls(&mcp_state), 0);
+    synthetic_workflow_tool(
+        config.clone(),
+        data.clone(),
+        &pilot_session,
+        &target_repository_id,
+        "create_process_model",
+        create_args.clone(),
+        WorkflowApproval::Approve,
+    )
+    .await;
+    assert_eq!(model_calls(&mcp_state), 1);
+    assert!(crate::ims_workflow::unresolved_model_writes(&data, &pending_context).unwrap());
+    find_pilot(config.clone()).await;
+    let blocked = synthetic_workflow_tool(
+        config.clone(),
+        data.clone(),
+        &pilot_session,
+        &target_repository_id,
+        "create_process_model",
+        create_args,
+        WorkflowApproval::Approve,
+    )
+    .await;
+    assert!(blocked.contains("has not been verified by readback"));
+    assert_eq!(model_calls(&mcp_state), 1);
+    let pending_results: Value = client
+        .get(format!(
+            "{}/v1/projects/{project_id}/ims/runs/{run_id}/tool-events",
+            agent.url
+        ))
+        .bearer_auth("test-token")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(pending_results["unresolvedWrites"], true);
+    assert_eq!(
+        pending_results["createdModels"][0]["modelId"],
+        pilot_model_id
+    );
+    assert_eq!(pending_results["createdModels"][0]["verified"], false);
+    let read_args = json!({"modelId": pilot_model_id});
+    let wrong_readback =
+        json!({"data": {"uuid": Uuid::new_v4().to_string(), "modelType": "process"}}).to_string();
+    assert!(
+        crate::ims_workflow::verified_creation_for_readback(
+            &data,
+            &pending_context,
+            "get_process_overview",
+            &read_args,
+            &wrong_readback,
+        )
+        .unwrap()
+        .is_none()
+    );
+    mcp_state.lock().unwrap().source_results.insert(
+        "get_process_overview".into(),
+        json!({"isError": true, "content": [{"type": "text", "text": "readback failed"}]}),
+    );
+    let failed_readback = synthetic_workflow_tool(
+        config.clone(),
+        data.clone(),
+        &pilot_session,
+        &target_repository_id,
+        "get_process_overview",
+        read_args.clone(),
+        WorkflowApproval::NoPrompt,
+    )
+    .await;
+    assert!(
+        failed_readback.contains("did not complete successfully"),
+        "{failed_readback}"
+    );
+    assert!(!failed_readback.contains("write outcome is unknown"));
+    assert!(crate::ims_workflow::unresolved_model_writes(&data, &pending_context).unwrap());
+    mcp_state.lock().unwrap().source_results.insert(
+        "get_process_overview".into(),
+        json!({"content": [{"type": "text", "text":
+            json!({"data": {"uuid": pilot_model_id, "modelType": "process"}}).to_string()
+        }]}),
+    );
+    let readback = json!({"data": {"uuid": pilot_model_id, "modelType": "process"}}).to_string();
+    let response = synthetic_workflow_tool(
+        config,
+        data.clone(),
+        &pilot_session,
+        &target_repository_id,
+        "get_process_overview",
+        read_args,
+        WorkflowApproval::NoPrompt,
+    )
+    .await;
+    assert_eq!(
+        serde_json::from_str::<Value>(&response).unwrap(),
+        serde_json::from_str::<Value>(&readback).unwrap()
+    );
+    assert_eq!(model_calls(&mcp_state), 3);
+    assert!(!crate::ims_workflow::unresolved_model_writes(&data, &pending_context).unwrap());
+    events_after = client
+        .get(format!(
+            "{}/v1/projects/{project_id}/ims/runs/{run_id}/tool-events",
+            agent.url
+        ))
+        .bearer_auth("test-token")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(events_after["unresolvedWrites"], false);
+    assert_eq!(events_after["createdModels"][0]["modelId"], pilot_model_id);
+    assert_eq!(events_after["createdModels"][0]["verified"], true);
+    assert!(
+        events_after["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| {
+                event["tool"] == "get_process_overview" && event["outcome"] == "failed"
+            })
+    );
+    {
+        let mut state = mcp_state.lock().unwrap();
+        state.source_results.insert(
+            "find_models".into(),
+            json!({"content": [{"type": "text", "text": "{\"models\": []}"}]}),
+        );
+        for tool in crate::ims_workflow::pilot_model_write_tools()
+            .filter(|tool| *tool != "create_process_model")
+        {
+            state.source_results.insert(
+                tool.into(),
+                json!({"content": [{"type": "text", "text": "{\"ok\": true}"}]}),
+            );
+        }
+    }
+    for tool in crate::ims_workflow::pilot_model_write_tools()
+        .filter(|tool| *tool != "create_process_model")
+    {
+        let result = synthetic_workflow_tool(
+            test_config(&mock.url, 5000, false, 1),
+            data.clone(),
+            &pilot_session,
+            &target_repository_id,
+            tool,
+            json!({"modelId": pilot_model_id}),
+            WorkflowApproval::Approve,
+        )
+        .await;
+        assert_eq!(
+            serde_json::from_str::<Value>(&result).unwrap(),
+            json!({"ok": true}),
+            "{tool}"
+        );
+        assert!(
+            mcp_state
+                .lock()
+                .unwrap()
+                .tools
+                .iter()
+                .any(|call| call["name"] == tool
+                    && call["arguments"]["repositoryId"] == target_repository_id),
+            "{tool}"
+        );
+        assert!(
+            !crate::ims_workflow::unresolved_model_writes(&data, &pending_context).unwrap(),
+            "{tool}"
+        );
+    }
+    let restarted = json!({"content": [{"type": "text", "text":
+        write_scope_result(&target_repository_id, "3.0.0")
+            .replace(WRITE_INSTANCE, "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d")}]});
+    mcp_state
+        .lock()
+        .unwrap()
+        .source_results
+        .insert("get_write_scope".into(), restarted);
+    let titles = |state: &Shared| {
+        state
+            .lock()
+            .unwrap()
+            .tools
+            .iter()
+            .filter(|call| call["name"] == "update_titles")
+            .count()
+    };
+    let before_restart = titles(&mcp_state);
+    let refused = synthetic_workflow_tool(
+        test_config(&mock.url, 5000, false, 1),
+        data.clone(),
+        &pilot_session,
+        &target_repository_id,
+        "update_titles",
+        json!({"modelId": pilot_model_id}),
+        WorkflowApproval::Approve,
+    )
+    .await;
+    assert!(refused.contains("may have restarted"), "{refused}");
+    assert_eq!(titles(&mcp_state), before_restart);
+    synthetic_workflow_tool(
+        test_config(&mock.url, 5000, false, 1),
+        data.clone(),
+        &pilot_session,
+        &target_repository_id,
+        "get_write_scope",
+        json!({}),
+        WorkflowApproval::NoPrompt,
+    )
+    .await;
+    let after_registration = synthetic_workflow_tool(
+        test_config(&mock.url, 5000, false, 1),
+        data.clone(),
+        &pilot_session,
+        &target_repository_id,
+        "update_titles",
+        json!({"modelId": pilot_model_id}),
+        WorkflowApproval::Approve,
+    )
+    .await;
+    assert_eq!(
+        serde_json::from_str::<Value>(&after_registration).unwrap(),
+        json!({"ok": true})
+    );
+    let probe_context =
+        crate::ims_workflow::tool_event_context(&data, project_id, &target_repository_id)
+            .unwrap()
+            .unwrap();
+    crate::ims_workflow::store_model_tool_event(
+        data.clone(),
+        probe_context
+            .clone()
+            .with_tool_arguments("find_models", &json!({"query": "Pilot"})),
+        "find_models",
+        crate::ims_workflow::ToolCallOutcome::Succeeded,
+        None,
+        Some(
+            json!({"models": [{"uuid": pilot_model_id, "title": "Other",
+            "titles": {"sv": {"title": "PILOT"}}}], "total": 1})
+            .to_string(),
+        ),
+        None,
+    )
+    .await
+    .unwrap();
+    let duplicate = crate::ims_workflow::model_tool_allowed(
+        &data,
+        project_id,
+        &target_repository_id,
+        "create_process_model",
+        json!({"title": "Pilot"}).as_object().unwrap(),
+    )
+    .unwrap_err();
+    assert!(duplicate.contains("already exists"), "{duplicate}");
+    let unscoped_overview = crate::ims_workflow::model_tool_allowed(
+        &data,
+        project_id,
+        &target_repository_id,
+        "create_process_map",
+        json!({"title": "Pilot overview", "detailModelIds": [Uuid::new_v4().to_string()]})
+            .as_object()
+            .unwrap(),
+    )
+    .unwrap_err();
+    assert!(
+        unscoped_overview.contains("get_detail_process_scope"),
+        "{unscoped_overview}"
+    );
+    let unrelated_query = crate::ims_workflow::model_tool_allowed(
+        &data,
+        project_id,
+        &target_repository_id,
+        "create_process_model",
+        json!({"title": "Handle requests"}).as_object().unwrap(),
+    )
+    .unwrap_err();
+    assert!(
+        unrelated_query.contains("call find_models"),
+        "{unrelated_query}"
+    );
+    let unreviewed = client
+        .patch(&checkpoint_url)
+        .bearer_auth("test-token")
+        .json(&submit_pilot)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unreviewed.status(), StatusCode::CONFLICT);
+    assert!(
+        unreviewed
+            .text()
+            .await
+            .unwrap()
+            .contains("recorded modelM8 result")
+    );
+    let tool = "review_process_model";
+    let snapshot = crate::ims_workflow::snapshot_for_check(&data, &pending_context, tool)
+        .unwrap()
+        .unwrap();
+    let mut breakdown_checks = vec![pilot_evidence["modelBreakdowns"][0]["check"].clone()];
+    record_fixture_checks(
+        &data,
+        project_id,
+        &target_repository_id,
+        &language_id,
+        &mut breakdown_checks,
+        (None, Some(pilot_model_id)),
+        &[],
+    )
+    .await;
+    pilot_evidence["modelBreakdowns"][0]["check"] = breakdown_checks.remove(0);
+    let mut pilot_checks = pilot_evidence["checks"].as_array().unwrap().clone();
+    record_fixture_checks(
+        &data,
+        project_id,
+        &target_repository_id,
+        &language_id,
+        &mut pilot_checks,
+        (None, None),
+        &[],
+    )
+    .await;
+    pilot_evidence["checks"] = json!(pilot_checks);
+    let failed_handoff = crate::ims_workflow::store_model_tool_event(
+        data.clone(),
+        pending_context
+            .clone()
+            .with_phase_write_snapshot(snapshot.clone()),
+        "verify_handoffs",
+        crate::ims_workflow::ToolCallOutcome::Failed,
+        None,
+        Some("Handoff inspection failed".into()),
+        None,
+    )
+    .await
+    .unwrap();
+    pilot_evidence["checks"][0]["eventId"] = json!(failed_handoff.to_string());
+    pilot_evidence["checks"][0]["passed"] = json!(false);
+    pilot_evidence["checks"][0]["exception"] = json!("Reviewed and accepted for manual follow-up");
+    let mut previous_revision = waiting_artifact["revision"].as_str().unwrap().to_owned();
+    for (model_id, result) in [
+        (
+            Uuid::new_v4().to_string(),
+            json!({"ok": true, "summary": {"ok": true, "errorCount": 0}, "findings": []}),
+        ),
+        (
+            pilot_model_id.to_owned(),
+            json!({"modelId": pilot_model_id, "ok": false,
+            "summary": {"ok": false, "errorCount": 1}, "findings": [{"severity": "error"}]}),
+        ),
+    ] {
+        let invalid_id = crate::ims_workflow::store_model_tool_event(
+            data.clone(),
+            pending_context
+                .clone()
+                .with_tool_arguments(tool, &json!({"modelId": model_id}))
+                .with_phase_write_snapshot(snapshot.clone()),
+            tool,
+            crate::ims_workflow::ToolCallOutcome::Succeeded,
+            None,
+            Some(result.to_string()),
+            None,
+        )
+        .await
+        .unwrap();
+        let mut invalid_evidence = pilot_evidence.clone();
+        invalid_evidence["modelReviews"][0]["check"]["eventId"] = json!(invalid_id.to_string());
+        let invalid_artifact = put_ims_artifact(
+            &client,
+            &agent.url,
+            project_id,
+            "PILOT-DELIVERY.json",
+            &previous_revision,
+            pilot_artifact_text(project_id, &invalid_evidence),
+        )
+        .await;
+        previous_revision = invalid_artifact["revision"].as_str().unwrap().to_owned();
+        let mut invalid_submission = submit_pilot.clone();
+        invalid_submission["pilotEvidence"] = invalid_evidence;
+        invalid_submission["gateEvidence"]
+            .as_array_mut()
+            .unwrap()
+            .last_mut()
+            .unwrap()["artifactRevision"] = json!(previous_revision);
+        invalid_submission["decisions"]
+            .as_array_mut()
+            .unwrap()
+            .last_mut()
+            .unwrap()["artifactRevision"] = json!(previous_revision);
+        assert_eq!(
+            client
+                .patch(&checkpoint_url)
+                .bearer_auth("test-token")
+                .json(&invalid_submission)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::CONFLICT,
+        );
+    }
+    let review_id = crate::ims_workflow::store_model_tool_event(
+        data.clone(),
+        pending_context
+            .clone()
+            .with_tool_arguments(tool, &json!({"modelId": pilot_model_id}))
+            .with_phase_write_snapshot(snapshot),
+        tool,
+        crate::ims_workflow::ToolCallOutcome::Succeeded,
+        None,
+        Some(
+            json!({"modelId": pilot_model_id, "ok": true,
+            "summary": {"ok": true, "errorCount": 0}, "findings": []})
+            .to_string(),
+        ),
+        None,
+    )
+    .await
+    .unwrap();
+    pilot_evidence["modelReviews"][0]["check"]["eventId"] = json!(review_id.to_string());
+    let mut missing_language = pilot_evidence.clone();
+    missing_language["checks"].as_array_mut().unwrap().pop();
+    let mut wrong_breakdown = pilot_evidence.clone();
+    wrong_breakdown["modelBreakdowns"][0]["check"]["eventId"] = json!(review_id.to_string());
+    let mut unapproved_exception = pilot_evidence.clone();
+    unapproved_exception["checks"][0]["exception"] = Value::Null;
+    for (invalid_evidence, expected_status) in [
+        (missing_language, StatusCode::CONFLICT),
+        (wrong_breakdown, StatusCode::CONFLICT),
+        (unapproved_exception, StatusCode::BAD_REQUEST),
+    ] {
+        let invalid_artifact = put_ims_artifact(
+            &client,
+            &agent.url,
+            project_id,
+            "PILOT-DELIVERY.json",
+            &previous_revision,
+            pilot_artifact_text(project_id, &invalid_evidence),
+        )
+        .await;
+        previous_revision = invalid_artifact["revision"].as_str().unwrap().to_owned();
+        let mut invalid_submission = submit_pilot.clone();
+        invalid_submission["pilotEvidence"] = invalid_evidence;
+        invalid_submission["gateEvidence"]
+            .as_array_mut()
+            .unwrap()
+            .last_mut()
+            .unwrap()["artifactRevision"] = json!(previous_revision);
+        assert_eq!(
+            client
+                .patch(&checkpoint_url)
+                .bearer_auth("test-token")
+                .json(&invalid_submission)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            expected_status,
+        );
+    }
+    let waiting_artifact = put_ims_artifact(
+        &client,
+        &agent.url,
+        project_id,
+        "PILOT-DELIVERY.json",
+        &previous_revision,
+        pilot_artifact_text(project_id, &pilot_evidence),
+    )
+    .await;
+    submit_pilot["pilotEvidence"] = pilot_evidence.clone();
+    submit_pilot["gateEvidence"]
+        .as_array_mut()
+        .unwrap()
+        .last_mut()
+        .unwrap()["artifactRevision"] = waiting_artifact["revision"].clone();
+    submit_pilot["decisions"]
+        .as_array_mut()
+        .unwrap()
+        .last_mut()
+        .unwrap()["artifactRevision"] = waiting_artifact["revision"].clone();
+    let held_operation = crate::ims_workflow::lock_workflow_operation(data.clone(), project_id)
+        .await
+        .unwrap();
+    let client_for_patch = client.clone();
+    let url_for_patch = checkpoint_url.clone();
+    let mut pending_patch = tokio::spawn(async move {
+        client_for_patch
+            .patch(url_for_patch)
+            .bearer_auth("test-token")
+            .json(&submit_pilot)
+            .send()
+            .await
+            .unwrap()
+    });
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(100), &mut pending_patch)
+            .await
+            .is_err(),
+        "a checkpoint must wait while a model operation is in flight"
+    );
+    assert_eq!(
+        before_submit,
+        crate::ims_workflow::workflow_call_binding(&data, project_id).unwrap()
+    );
+    drop(held_operation);
+    let waiting_response = pending_patch.await.unwrap();
     assert_eq!(waiting_response.status(), StatusCode::OK);
     let waiting_run: Value = waiting_response.json().await.unwrap();
     assert_eq!(waiting_run["status"], "waiting_for_user");
+    assert_ne!(
+        before_submit,
+        crate::ims_workflow::workflow_call_binding(&data, project_id).unwrap()
+    );
     assert!(
         !crate::ims_workflow::model_tool_allowed(
             &data,
@@ -1104,9 +2320,12 @@ async fn ims_run_identity_is_snapshot_bound_and_survives_restart() {
     );
 
     let rejected_evidence = json!({
-        "pilotArea": "Core operations",
+        "pilotArea": "Support",
         "detailModelIds": pilot_evidence["detailModelIds"],
         "overviewModelId": null,
+        "modelReviews": pilot_evidence["modelReviews"],
+        "modelBreakdowns": pilot_evidence["modelBreakdowns"],
+        "checks": pilot_evidence["checks"],
         "modelsReviewed": true,
         "findingsResolved": true,
         "breakdownsLinked": true,
@@ -1147,21 +2366,20 @@ async fn ims_run_identity_is_snapshot_bound_and_survives_restart() {
         "outcome": "rejected",
         "decidedAtMs": 4,
     });
-    let reject_pilot = json!({
+    let mut reject_pilot = json!({
         "expectedRevision": waiting_run["revision"],
         "phase": "pilot",
         "status": "needs_correction",
         "targetRepositoryId": target_repository_id,
         "gateEvidence": rejected_refs,
-        "decisions": [
-            waiting_run["decisions"][0],
-            waiting_run["decisions"][1],
-            waiting_run["decisions"][2],
-            rejected_decision,
-        ],
+        "decisions": waiting_run["decisions"],
         "g2Setup": g2_setup,
         "pilotEvidence": rejected_evidence,
     });
+    reject_pilot["decisions"]
+        .as_array_mut()
+        .unwrap()
+        .push(rejected_decision);
     let rejected_response = client
         .patch(&checkpoint_url)
         .bearer_auth("test-token")
@@ -1208,9 +2426,12 @@ async fn ims_run_identity_is_snapshot_bound_and_survives_restart() {
     assert_eq!(restored_correction["pilotEvidence"], rejected_evidence);
 
     let corrected_evidence = json!({
-        "pilotArea": "Core operations",
+        "pilotArea": "Support",
         "detailModelIds": pilot_evidence["detailModelIds"],
         "overviewModelId": null,
+        "modelReviews": pilot_evidence["modelReviews"],
+        "modelBreakdowns": pilot_evidence["modelBreakdowns"],
+        "checks": pilot_evidence["checks"],
         "modelsReviewed": true,
         "findingsResolved": true,
         "breakdownsLinked": true,
@@ -1273,16 +2494,19 @@ async fn ims_run_identity_is_snapshot_bound_and_survives_restart() {
             &data,
             project_id,
             &target_repository_id,
-            "create_process_model",
+            "update_titles",
             &serde_json::Map::new(),
         )
         .unwrap()
     );
 
     let reviewed_evidence = json!({
-        "pilotArea": "Core operations",
+        "pilotArea": "Support",
         "detailModelIds": pilot_evidence["detailModelIds"],
         "overviewModelId": null,
+        "modelReviews": pilot_evidence["modelReviews"],
+        "modelBreakdowns": pilot_evidence["modelBreakdowns"],
+        "checks": pilot_evidence["checks"],
         "modelsReviewed": true,
         "findingsResolved": true,
         "breakdownsLinked": true,
@@ -1316,7 +2540,7 @@ async fn ims_run_identity_is_snapshot_bound_and_survives_restart() {
     });
     let mut final_pilot_refs = resumed["gateEvidence"].as_array().unwrap().clone();
     final_pilot_refs.push(final_pilot_ref);
-    let submit_review = json!({
+    let mut submit_review = json!({
         "expectedRevision": resumed["revision"],
         "phase": "pilot",
         "status": "waiting_for_user",
@@ -1326,6 +2550,44 @@ async fn ims_run_identity_is_snapshot_bound_and_survives_restart() {
         "g2Setup": g2_setup,
         "pilotEvidence": reviewed_evidence,
     });
+    submit_review["decisions"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "id": Uuid::new_v4().to_string(), "gate": "g3", "actor": "consultant",
+            "outcome": "accepted", "decidedAtMs": 5,
+            "artifactRevision": final_pilot_artifact["revision"],
+        }));
+    let mut missing_consultant = submit_review.clone();
+    missing_consultant["decisions"] = resumed["decisions"].clone();
+    assert_eq!(
+        client
+            .patch(&checkpoint_url)
+            .bearer_auth("test-token")
+            .json(&missing_consultant)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CONFLICT
+    );
+    let mut stale_consultant = submit_review.clone();
+    stale_consultant["decisions"]
+        .as_array_mut()
+        .unwrap()
+        .last_mut()
+        .unwrap()["artifactRevision"] = json!(Uuid::new_v4().to_string());
+    assert_eq!(
+        client
+            .patch(&checkpoint_url)
+            .bearer_auth("test-token")
+            .json(&stale_consultant)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CONFLICT
+    );
     let review_waiting: Value = client
         .patch(&checkpoint_url)
         .bearer_auth("test-token")
@@ -1344,22 +2606,51 @@ async fn ims_run_identity_is_snapshot_bound_and_survives_restart() {
         "outcome": "accepted",
         "decidedAtMs": 5,
     });
-    let approve_pilot = json!({
+    let mut approve_pilot = json!({
         "expectedRevision": review_waiting["revision"],
         "phase": "expansion",
         "status": "in_progress",
         "targetRepositoryId": target_repository_id,
         "gateEvidence": review_waiting["gateEvidence"],
-        "decisions": [
-            review_waiting["decisions"][0],
-            review_waiting["decisions"][1],
-            review_waiting["decisions"][2],
-            review_waiting["decisions"][3],
-            accepted_decision,
-        ],
+        "decisions": review_waiting["decisions"],
         "g2Setup": g2_setup,
         "pilotEvidence": reviewed_evidence,
     });
+    approve_pilot["decisions"]
+        .as_array_mut()
+        .unwrap()
+        .push(accepted_decision);
+    let mut altered_review = reviewed_evidence.clone();
+    altered_review["modelReviews"][0]["check"]["result"] = json!("A changed consultant finding");
+    let altered_artifact = put_ims_artifact(
+        &client,
+        &agent.url,
+        project_id,
+        "PILOT-DELIVERY.json",
+        final_pilot_artifact["revision"].as_str().unwrap(),
+        pilot_artifact_text(project_id, &altered_review),
+    )
+    .await;
+    let mut altered_approval = approve_pilot.clone();
+    altered_approval["pilotEvidence"] = altered_review;
+    altered_approval["gateEvidence"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "gate": "g3", "artifactName": "PILOT-DELIVERY.json",
+            "artifactRevision": altered_artifact["revision"],
+        }));
+    assert_eq!(
+        client
+            .patch(&checkpoint_url)
+            .bearer_auth("test-token")
+            .json(&altered_approval)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CONFLICT
+    );
     let without_g3_approval = json!({
         "expectedRevision": review_waiting["revision"],
         "phase": "expansion",
@@ -1399,7 +2690,44 @@ async fn ims_run_identity_is_snapshot_bound_and_survives_restart() {
             &data,
             project_id,
             &target_repository_id,
-            "create_process_model",
+            "update_titles",
+            &serde_json::Map::new(),
+        )
+        .unwrap_err()
+        .contains("active Expansion area")
+    );
+    let area_url = format!(
+        "{}/v1/projects/{project_id}/ims/runs/{run_id}/active-area",
+        agent.url
+    );
+    assert_eq!(
+        client
+            .post(&area_url)
+            .bearer_auth("test-token")
+            .json(&json!({"area": "Unapproved area"}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        client
+            .post(&area_url)
+            .bearer_auth("test-token")
+            .json(&json!({"area": "Support"}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CREATED
+    );
+    assert!(
+        crate::ims_workflow::model_tool_allowed(
+            &data,
+            project_id,
+            &target_repository_id,
+            "update_titles",
             &serde_json::Map::new(),
         )
         .unwrap()
@@ -1427,8 +2755,17 @@ async fn ims_run_identity_is_snapshot_bound_and_survives_restart() {
     }
 
     let expansion_model_id = Uuid::new_v4().to_string();
-    let expansion_checks = [
+    record_fixture_creation(
+        &data,
+        project_id,
+        &target_repository_id,
+        "create_process_model",
+        &expansion_model_id,
+    )
+    .await;
+    let mut expansion_checks = [
         ("review_process_model", "Review passed"),
+        ("get_breakdowns", "Breakdown linked"),
         ("verify_handoffs", "Handoffs verified"),
         ("verify_document_links", "Document links verified"),
         ("list_untranslated_symbols", "No untranslated symbols"),
@@ -1438,8 +2775,23 @@ async fn ims_run_identity_is_snapshot_bound_and_survives_restart() {
         |(tool, result)| json!({"tool": tool, "passed": true, "result": result, "exception": null}),
     )
     .collect::<Vec<_>>();
-    let expansion_artifact = json!({
-        "version": 1,
+    let mut second_translation = expansion_checks[4].clone();
+    second_translation["languageId"] = json!(second_language_id);
+    expansion_checks.push(second_translation);
+    record_fixture_checks(
+        &data,
+        project_id,
+        &target_repository_id,
+        &language_id,
+        &mut expansion_checks,
+        (None, Some(&expansion_model_id)),
+        &[],
+    )
+    .await;
+    let mut expansion_review = vec![expansion_checks.remove(0)];
+    let mut expansion_breakdown = vec![expansion_checks.remove(0)];
+    let mut expansion_artifact = json!({
+        "version": 3,
         "projectId": project_id,
         "runId": run_id.to_string(),
         "targetRepositoryId": target_repository_id,
@@ -1449,25 +2801,52 @@ async fn ims_run_identity_is_snapshot_bound_and_survives_restart() {
             "disposition": "completed",
             "detailModelIds": [expansion_model_id],
             "overviewModelId": null,
+            "modelReviews": [{"modelId": expansion_model_id, "check": expansion_review[0]}],
+            "modelBreakdowns": [{"modelId": expansion_model_id, "check": expansion_breakdown[0]}],
             "checks": expansion_checks,
             "reason": "",
         }],
     });
-    let expansion_saved = put_ims_artifact(
+    let mut unverified_expansion = expansion_artifact.clone();
+    unverified_expansion["areas"][0]["detailModelIds"][0] = json!(Uuid::new_v4().to_string());
+    unverified_expansion["areas"][0]["modelReviews"][0]["modelId"] =
+        unverified_expansion["areas"][0]["detailModelIds"][0].clone();
+    unverified_expansion["areas"][0]["modelBreakdowns"][0]["modelId"] =
+        unverified_expansion["areas"][0]["detailModelIds"][0].clone();
+    let unverified_expansion_saved = put_ims_artifact(
         &client,
         &agent.url,
         project_id,
         "IMS-EXPANSION.json",
         "new",
-        expansion_artifact.to_string(),
+        unverified_expansion.to_string(),
     )
     .await;
     let mut expanded_refs = expanded["gateEvidence"].as_array().unwrap().clone();
     expanded_refs.push(json!({
         "gate": "expansion",
         "artifactName": "IMS-EXPANSION.json",
-        "artifactRevision": expansion_saved["revision"],
+        "artifactRevision": unverified_expansion_saved["revision"],
     }));
+    let mut wrong_plan = expansion_artifact.clone();
+    wrong_plan["plannedAreas"] = json!(["Support", "Unapproved area"]);
+    let wrong_plan_saved = put_ims_artifact(
+        &client,
+        &agent.url,
+        project_id,
+        "IMS-EXPANSION.json",
+        unverified_expansion_saved["revision"].as_str().unwrap(),
+        wrong_plan.to_string(),
+    )
+    .await;
+    let mut wrong_plan_refs = expanded_refs.clone();
+    wrong_plan_refs.last_mut().unwrap()["artifactRevision"] = wrong_plan_saved["revision"].clone();
+    let wrong_plan_response = client.patch(&checkpoint_url).bearer_auth("test-token").json(&json!({
+        "expectedRevision": expanded["revision"], "phase": "expansion", "status": "in_progress",
+        "targetRepositoryId": target_repository_id, "gateEvidence": wrong_plan_refs,
+        "decisions": expanded["decisions"], "g2Setup": g2_setup, "pilotEvidence": reviewed_evidence,
+    })).send().await.unwrap();
+    assert_eq!(wrong_plan_response.status(), StatusCode::CONFLICT);
     let expansion_decision = json!({
         "id": Uuid::new_v4().to_string(),
         "gate": "expansion",
@@ -1477,6 +2856,166 @@ async fn ims_run_identity_is_snapshot_bound_and_survives_restart() {
     });
     let mut expansion_decisions = expanded["decisions"].as_array().unwrap().clone();
     expansion_decisions.push(expansion_decision);
+    let unverified_expansion_update = client
+        .patch(&checkpoint_url)
+        .bearer_auth("test-token")
+        .json(&json!({
+            "expectedRevision": expanded["revision"],
+            "phase": "l0",
+            "status": "in_progress",
+            "targetRepositoryId": target_repository_id,
+            "gateEvidence": expanded_refs,
+            "decisions": expansion_decisions,
+            "g2Setup": g2_setup,
+            "pilotEvidence": reviewed_evidence,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unverified_expansion_update.status(), StatusCode::CONFLICT);
+    let unverified_text = unverified_expansion_update.text().await.unwrap();
+    assert!(
+        unverified_text.contains("matching creation and readback"),
+        "a manual expansion model ID cannot unlock L0: {unverified_text}"
+    );
+    let expansion_saved = put_ims_artifact(
+        &client,
+        &agent.url,
+        project_id,
+        "IMS-EXPANSION.json",
+        wrong_plan_saved["revision"].as_str().unwrap(),
+        expansion_artifact.to_string(),
+    )
+    .await;
+    expanded_refs.last_mut().unwrap()["artifactRevision"] = expansion_saved["revision"].clone();
+    record_fixture_creation(
+        &data,
+        project_id,
+        &target_repository_id,
+        "create_process_model",
+        &Uuid::new_v4().to_string(),
+    )
+    .await;
+    let stale_checks = client
+        .patch(&checkpoint_url)
+        .bearer_auth("test-token")
+        .json(&json!({
+            "expectedRevision": expanded["revision"],
+            "phase": "l0",
+            "status": "in_progress",
+            "targetRepositoryId": target_repository_id,
+            "gateEvidence": expanded_refs,
+            "decisions": expansion_decisions,
+            "g2Setup": g2_setup,
+            "pilotEvidence": reviewed_evidence,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stale_checks.status(), StatusCode::CONFLICT);
+    assert!(
+        stale_checks
+            .text()
+            .await
+            .unwrap()
+            .contains("recorded modelM8 result"),
+        "a later write in Expansion invalidates earlier checks"
+    );
+    record_fixture_checks(
+        &data,
+        project_id,
+        &target_repository_id,
+        &language_id,
+        &mut expansion_checks,
+        (None, Some(&expansion_model_id)),
+        &[],
+    )
+    .await;
+    record_fixture_checks(
+        &data,
+        project_id,
+        &target_repository_id,
+        &language_id,
+        &mut expansion_review,
+        (None, Some(&expansion_model_id)),
+        &[],
+    )
+    .await;
+    record_fixture_checks(
+        &data,
+        project_id,
+        &target_repository_id,
+        &language_id,
+        &mut expansion_breakdown,
+        (None, Some(&expansion_model_id)),
+        &[],
+    )
+    .await;
+    let mut wrong_area_review = expansion_review.clone();
+    record_fixture_checks(
+        &data,
+        project_id,
+        &target_repository_id,
+        &language_id,
+        &mut wrong_area_review,
+        (None, Some(&Uuid::new_v4().to_string())),
+        &[],
+    )
+    .await;
+    let mut wrong_area_expansion = expansion_artifact.clone();
+    wrong_area_expansion["areas"][0]["checks"] = json!(expansion_checks);
+    wrong_area_expansion["areas"][0]["modelReviews"][0]["check"] = expansion_review[0].clone();
+    wrong_area_expansion["areas"][0]["modelBreakdowns"][0]["check"] =
+        expansion_breakdown[0].clone();
+    wrong_area_expansion["areas"][0]["modelReviews"][0]["check"]["eventId"] =
+        wrong_area_review[0]["eventId"].clone();
+    let wrong_area_saved = put_ims_artifact(
+        &client,
+        &agent.url,
+        project_id,
+        "IMS-EXPANSION.json",
+        expansion_saved["revision"].as_str().unwrap(),
+        wrong_area_expansion.to_string(),
+    )
+    .await;
+    expanded_refs.last_mut().unwrap()["artifactRevision"] = wrong_area_saved["revision"].clone();
+    let wrong_area_update = client
+        .patch(&checkpoint_url)
+        .bearer_auth("test-token")
+        .json(&json!({
+            "expectedRevision": expanded["revision"],
+            "phase": "l0",
+            "status": "in_progress",
+            "targetRepositoryId": target_repository_id,
+            "gateEvidence": expanded_refs,
+            "decisions": expansion_decisions,
+            "g2Setup": g2_setup,
+            "pilotEvidence": reviewed_evidence,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong_area_update.status(), StatusCode::CONFLICT);
+    assert!(
+        wrong_area_update
+            .text()
+            .await
+            .unwrap()
+            .contains("required check")
+    );
+    expansion_artifact["areas"][0]["checks"] = json!(expansion_checks);
+    expansion_artifact["areas"][0]["modelBreakdowns"][0]["check"] = expansion_breakdown[0].clone();
+    expansion_artifact["areas"][0]["modelReviews"][0]["check"] = expansion_review[0].clone();
+    let refreshed_expansion = put_ims_artifact(
+        &client,
+        &agent.url,
+        project_id,
+        "IMS-EXPANSION.json",
+        wrong_area_saved["revision"].as_str().unwrap(),
+        expansion_artifact.to_string(),
+    )
+    .await;
+    expanded_refs.last_mut().unwrap()["artifactRevision"] = refreshed_expansion["revision"].clone();
     let enter_l0: Value = client
         .patch(&checkpoint_url)
         .bearer_auth("test-token")
@@ -1501,40 +3040,82 @@ async fn ims_run_identity_is_snapshot_bound_and_survives_restart() {
         .await
         .unwrap();
     assert_eq!(enter_l0["phase"], "l0");
+    let recovery_source_context =
+        crate::ims_workflow::tool_event_context(&data, project_id, &target_repository_id)
+            .unwrap()
+            .unwrap();
+    assert!(
+        crate::ims_workflow::model_tool_allowed(
+            &data,
+            project_id,
+            &target_repository_id,
+            "create_process_map",
+            json!({"modelId": Uuid::new_v4().to_string()})
+                .as_object()
+                .unwrap(),
+        )
+        .unwrap(),
+        "L0 may write a process map only after accepted expansion evidence in the target repository"
+    );
+    assert!(
+        !crate::ims_workflow::model_tool_allowed(
+            &data,
+            project_id,
+            &target_repository_id,
+            "create_process_model",
+            &serde_json::Map::new(),
+        )
+        .unwrap(),
+        "L0 does not allow detail-model creation"
+    );
     let l0_model_id = Uuid::new_v4().to_string();
+    record_fixture_creation(
+        &data,
+        project_id,
+        &target_repository_id,
+        "create_process_map",
+        &l0_model_id,
+    )
+    .await;
+    let mut l0_checks = vec![
+        json!({"tool": "review_process_model", "passed": true, "result": "L0 three-band review", "exception": null, "layoutMode": "threeBand"}),
+        json!({"tool": "get_navigation_tree", "passed": true, "result": "Navigation is coherent", "exception": null}),
+    ];
+    record_fixture_checks(
+        &data,
+        project_id,
+        &target_repository_id,
+        &language_id,
+        &mut l0_checks,
+        (Some(&l0_model_id), Some(&expansion_model_id)),
+        &[pilot_model_id, &expansion_model_id],
+    )
+    .await;
     let l0_artifact = json!({
-        "version": 1,
+        "version": 2,
         "projectId": project_id,
         "runId": run_id.to_string(),
         "targetRepositoryId": target_repository_id,
         "modelId": l0_model_id,
-        "breakdowns": {
-            "tool": "get_breakdowns",
-            "passed": true,
-            "result": "All approved details are covered",
-            "exception": null,
-        },
-        "navigation": {
-            "tool": "get_navigation_tree",
-            "passed": true,
-            "result": "Navigation is coherent",
-            "exception": null,
-        },
+        "review": l0_checks[0],
+        "navigation": l0_checks[1],
     });
-    let l0_saved = put_ims_artifact(
+    let mut unverified_l0 = l0_artifact.clone();
+    unverified_l0["modelId"] = json!(Uuid::new_v4().to_string());
+    let unverified_l0_saved = put_ims_artifact(
         &client,
         &agent.url,
         project_id,
         "L0-DELIVERY.json",
         "new",
-        l0_artifact.to_string(),
+        unverified_l0.to_string(),
     )
     .await;
     let mut l0_refs = enter_l0["gateEvidence"].as_array().unwrap().clone();
     l0_refs.push(json!({
         "gate": "l0",
         "artifactName": "L0-DELIVERY.json",
-        "artifactRevision": l0_saved["revision"],
+        "artifactRevision": unverified_l0_saved["revision"],
     }));
     let l0_decision = json!({
         "id": Uuid::new_v4().to_string(),
@@ -1549,12 +3130,188 @@ async fn ims_run_identity_is_snapshot_bound_and_survives_restart() {
         {"repositoryId": target_repository_id, "modelId": expansion_model_id},
         {"repositoryId": target_repository_id, "modelId": l0_model_id},
     ]);
-    let enter_q4: Value = client
+    let unverified_l0_update = client
         .patch(&checkpoint_url)
         .bearer_auth("test-token")
         .json(&json!({
             "expectedRevision": enter_l0["revision"],
-            "phase": "q4_q5",
+            "phase": "consolidation",
+            "status": "in_progress",
+            "targetRepositoryId": target_repository_id,
+            "gateEvidence": l0_refs,
+            "decisions": l0_decisions,
+            "g2Setup": g2_setup,
+            "pilotEvidence": reviewed_evidence,
+            "generatedModels": l0_generated_models,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unverified_l0_update.status(), StatusCode::CONFLICT);
+    assert!(
+        unverified_l0_update
+            .text()
+            .await
+            .unwrap()
+            .contains("matching creation and readback")
+    );
+    let mut missing_root_checks = vec![l0_checks[1].clone()];
+    record_fixture_checks(
+        &data,
+        project_id,
+        &target_repository_id,
+        &language_id,
+        &mut missing_root_checks,
+        (None, None),
+        &[pilot_model_id, &expansion_model_id],
+    )
+    .await;
+    let mut missing_root_l0 = l0_artifact.clone();
+    missing_root_l0["navigation"]["eventId"] = missing_root_checks[0]["eventId"].clone();
+    let missing_root_saved = put_ims_artifact(
+        &client,
+        &agent.url,
+        project_id,
+        "L0-DELIVERY.json",
+        unverified_l0_saved["revision"].as_str().unwrap(),
+        missing_root_l0.to_string(),
+    )
+    .await;
+    l0_refs.last_mut().unwrap()["artifactRevision"] = missing_root_saved["revision"].clone();
+    let missing_root_update = client
+        .patch(&checkpoint_url)
+        .bearer_auth("test-token")
+        .json(&json!({
+            "expectedRevision": enter_l0["revision"],
+            "phase": "consolidation",
+            "status": "in_progress",
+            "targetRepositoryId": target_repository_id,
+            "gateEvidence": l0_refs,
+            "decisions": l0_decisions,
+            "g2Setup": g2_setup,
+            "pilotEvidence": reviewed_evidence,
+            "generatedModels": l0_generated_models,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_root_update.status(), StatusCode::CONFLICT);
+    assert!(
+        missing_root_update
+            .text()
+            .await
+            .unwrap()
+            .contains("required check")
+    );
+    let mut incomplete_navigation = vec![l0_checks[1].clone()];
+    record_fixture_checks(
+        &data,
+        project_id,
+        &target_repository_id,
+        &language_id,
+        &mut incomplete_navigation,
+        (Some(&l0_model_id), None),
+        &[pilot_model_id],
+    )
+    .await;
+    let mut missing_model_l0 = l0_artifact.clone();
+    missing_model_l0["navigation"]["eventId"] = incomplete_navigation[0]["eventId"].clone();
+    let missing_model_saved = put_ims_artifact(
+        &client,
+        &agent.url,
+        project_id,
+        "L0-DELIVERY.json",
+        missing_root_saved["revision"].as_str().unwrap(),
+        missing_model_l0.to_string(),
+    )
+    .await;
+    l0_refs.last_mut().unwrap()["artifactRevision"] = missing_model_saved["revision"].clone();
+    let missing_model_update = client
+        .patch(&checkpoint_url)
+        .bearer_auth("test-token")
+        .json(&json!({
+            "expectedRevision": enter_l0["revision"], "phase": "consolidation", "status": "in_progress",
+            "targetRepositoryId": target_repository_id, "gateEvidence": l0_refs,
+            "decisions": l0_decisions, "g2Setup": g2_setup, "pilotEvidence": reviewed_evidence,
+            "generatedModels": l0_generated_models,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        missing_model_update.status(),
+        StatusCode::CONFLICT,
+        "navigation must include every recorded model below L0"
+    );
+    let mut linear_review = vec![json!({"tool": "review_process_model", "passed": true,
+        "result": "Linear review", "exception": null, "layoutMode": "linear"})];
+    record_fixture_checks(
+        &data,
+        project_id,
+        &target_repository_id,
+        &language_id,
+        &mut linear_review,
+        (Some(&l0_model_id), None),
+        &[pilot_model_id, &expansion_model_id],
+    )
+    .await;
+    let mut legacy_l0 = l0_artifact.clone();
+    legacy_l0["version"] = json!(1);
+    legacy_l0.as_object_mut().unwrap().remove("review");
+    legacy_l0["breakdowns"] = json!({"tool": "get_breakdowns", "passed": true,
+        "result": "Legacy L0 breakdowns", "exception": null,
+        "eventId": Uuid::new_v4().to_string()});
+    let mut linear_l0 = l0_artifact.clone();
+    linear_l0["review"] = linear_review[0].clone();
+    let mut previous_revision = missing_model_saved["revision"].as_str().unwrap().to_owned();
+    for (label, artifact) in [
+        ("an L0 review must use the threeBand layout", linear_l0),
+        (
+            "version 1 L0 evidence with get_breakdowns cannot pass",
+            legacy_l0,
+        ),
+    ] {
+        let saved = put_ims_artifact(
+            &client,
+            &agent.url,
+            project_id,
+            "L0-DELIVERY.json",
+            &previous_revision,
+            artifact.to_string(),
+        )
+        .await;
+        previous_revision = saved["revision"].as_str().unwrap().to_owned();
+        l0_refs.last_mut().unwrap()["artifactRevision"] = saved["revision"].clone();
+        let response = client
+            .patch(&checkpoint_url)
+            .bearer_auth("test-token")
+            .json(&json!({
+                "expectedRevision": enter_l0["revision"], "phase": "consolidation", "status": "in_progress",
+                "targetRepositoryId": target_repository_id, "gateEvidence": l0_refs,
+                "decisions": l0_decisions, "g2Setup": g2_setup, "pilotEvidence": reviewed_evidence,
+                "generatedModels": l0_generated_models,
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT, "{label}");
+    }
+    let l0_saved = put_ims_artifact(
+        &client,
+        &agent.url,
+        project_id,
+        "L0-DELIVERY.json",
+        &previous_revision,
+        l0_artifact.to_string(),
+    )
+    .await;
+    l0_refs.last_mut().unwrap()["artifactRevision"] = l0_saved["revision"].clone();
+    let enter_consolidation: Value = client
+        .patch(&checkpoint_url)
+        .bearer_auth("test-token")
+        .json(&json!({
+            "expectedRevision": enter_l0["revision"],
+            "phase": "consolidation",
             "status": "in_progress",
             "targetRepositoryId": target_repository_id,
             "gateEvidence": l0_refs,
@@ -1569,10 +3326,159 @@ async fn ims_run_identity_is_snapshot_bound_and_survives_restart() {
         .json()
         .await
         .unwrap();
+    assert_eq!(enter_consolidation["phase"], "consolidation");
+    for (tool, allowed) in [
+        ("update_titles", true),
+        ("confirm_translations", true),
+        ("create_process_model", false),
+        ("create_process_map", false),
+        ("link_breakdown", false),
+        ("delete_model", false),
+    ] {
+        assert_eq!(
+            crate::ims_workflow::model_tool_allowed(
+                &data,
+                project_id,
+                &target_repository_id,
+                tool,
+                &serde_json::Map::new(),
+            )
+            .unwrap(),
+            allowed,
+            "{tool} in consolidation"
+        );
+    }
+    assert!(
+        !crate::ims_workflow::model_tool_allowed(
+            &data,
+            project_id,
+            &target_repository_id,
+            "link_document",
+            json!({"documentRootKey": "other-root"})
+                .as_object()
+                .unwrap(),
+        )
+        .unwrap(),
+        "consolidation links documents only to the G2 root"
+    );
+    let mut consolidation_checks = [
+        "verify_handoffs",
+        "list_orphan_symbols",
+        "list_untranslated_symbols",
+        "describe_role",
+        "verify_document_links",
+    ]
+    .into_iter()
+    .map(|tool| {
+        json!({"tool": tool, "passed": true, "result": format!("Consolidated {tool}"), "exception": null})
+    })
+    .collect::<Vec<_>>();
+    let mut second_consolidated = consolidation_checks[2].clone();
+    second_consolidated["languageId"] = json!(second_language_id);
+    consolidation_checks.push(second_consolidated);
+    record_fixture_checks(
+        &data,
+        project_id,
+        &target_repository_id,
+        &language_id,
+        &mut consolidation_checks,
+        (None, None),
+        &[pilot_model_id, &expansion_model_id],
+    )
+    .await;
+    let consolidation_artifact = json!({
+        "version": 1, "projectId": project_id, "runId": run_id.to_string(),
+        "targetRepositoryId": target_repository_id,
+        "processModels": [
+            {"processTitle": "Handle requests", "modelId": pilot_model_id},
+            {"processTitle": "Resolve issue", "modelId": expansion_model_id},
+        ],
+        "checks": consolidation_checks,
+    });
+    let mut consolidation_decisions = enter_consolidation["decisions"].as_array().unwrap().clone();
+    consolidation_decisions.push(json!({
+        "id": Uuid::new_v4().to_string(), "gate": "consolidation", "actor": "consultant",
+        "outcome": "accepted", "decidedAtMs": 8,
+    }));
+    let mut swapped = consolidation_artifact.clone();
+    swapped["processModels"][0]["modelId"] = json!(expansion_model_id);
+    swapped["processModels"][1]["modelId"] = json!(pilot_model_id);
+    let mut previous_consolidation = "new".to_owned();
+    let mut consolidation_refs = enter_consolidation["gateEvidence"]
+        .as_array()
+        .unwrap()
+        .clone();
+    consolidation_refs.push(
+        json!({"gate": "consolidation", "artifactName": "CONSOLIDATION.json",
+        "artifactRevision": Uuid::new_v4().to_string()}),
+    );
+    for (label, artifact, accepted) in [
+        (
+            "each handoff row must be verified from the producer to the consumer model",
+            swapped,
+            false,
+        ),
+        (
+            "complete consolidation evidence",
+            consolidation_artifact,
+            true,
+        ),
+    ] {
+        let saved = put_ims_artifact(
+            &client,
+            &agent.url,
+            project_id,
+            "CONSOLIDATION.json",
+            &previous_consolidation,
+            artifact.to_string(),
+        )
+        .await;
+        previous_consolidation = saved["revision"].as_str().unwrap().to_owned();
+        consolidation_refs.last_mut().unwrap()["artifactRevision"] = saved["revision"].clone();
+        let response = client
+            .patch(&checkpoint_url)
+            .bearer_auth("test-token")
+            .json(&json!({
+                "expectedRevision": enter_consolidation["revision"], "phase": "q4_q5",
+                "status": "in_progress", "targetRepositoryId": target_repository_id,
+                "gateEvidence": consolidation_refs, "decisions": consolidation_decisions,
+                "g2Setup": g2_setup, "pilotEvidence": reviewed_evidence,
+                "generatedModels": l0_generated_models,
+            }))
+            .send()
+            .await
+            .unwrap();
+        let expected = if accepted {
+            StatusCode::OK
+        } else {
+            StatusCode::CONFLICT
+        };
+        assert_eq!(response.status(), expected, "{label}");
+    }
+    let enter_q4: Value = client
+        .get(&checkpoint_url)
+        .bearer_auth("test-token")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
     assert_eq!(enter_q4["phase"], "q4_q5");
     assert_eq!(enter_q4["generatedModels"].as_array().unwrap().len(), 2);
+    assert!(
+        !crate::ims_workflow::model_tool_allowed(
+            &data,
+            project_id,
+            &target_repository_id,
+            "create_process_model",
+            &serde_json::Map::new(),
+        )
+        .unwrap(),
+        "Q4/Q5 must reject model writes even when the chat requests one"
+    );
 
-    let q4_checks = [
+    let mut q4_checks = [
         ("get_navigation_tree", "Navigation checked"),
         ("verify_process_coverage", "Process coverage complete"),
         ("verify_handoffs", "Handoffs verified"),
@@ -1585,6 +3491,19 @@ async fn ims_run_identity_is_snapshot_bound_and_survives_restart() {
         |(tool, result)| json!({"tool": tool, "passed": true, "result": result, "exception": null}),
     )
     .collect::<Vec<_>>();
+    let mut second_translation = q4_checks[5].clone();
+    second_translation["languageId"] = json!(second_language_id);
+    q4_checks.push(second_translation);
+    record_fixture_checks(
+        &data,
+        project_id,
+        &target_repository_id,
+        &language_id,
+        &mut q4_checks,
+        (Some(&l0_model_id), None),
+        &[pilot_model_id, &expansion_model_id],
+    )
+    .await;
     let invalid_q4 = json!({
         "version": 1,
         "projectId": project_id,
@@ -1629,12 +3548,241 @@ async fn ims_run_identity_is_snapshot_bound_and_survives_restart() {
         StatusCode::CONFLICT,
         "Q4 evidence must include every required observed check"
     );
+    let mut other_language_check = vec![q4_checks[5].clone()];
+    other_language_check[0]["languageId"] = json!(Uuid::new_v4().to_string());
+    record_fixture_checks(
+        &data,
+        project_id,
+        &target_repository_id,
+        &Uuid::new_v4().to_string(),
+        &mut other_language_check,
+        (None, None),
+        &[],
+    )
+    .await;
+    let mut wrong_event = q4_checks.clone();
+    wrong_event[5]["eventId"] = other_language_check[0]["eventId"].clone();
+    let mut legacy_check = q4_checks.clone();
+    legacy_check[5]
+        .as_object_mut()
+        .unwrap()
+        .remove("languageId");
+    let mut duplicate_check = q4_checks.clone();
+    duplicate_check.push(q4_checks[5].clone());
+    let mut missing_language = q4_checks.clone();
+    missing_language.pop();
+    let mut invalid_revision = invalid_q4_saved["revision"].as_str().unwrap().to_owned();
+    for (label, checks) in [
+        ("wrong language event", wrong_event),
+        ("legacy language check", legacy_check),
+        ("duplicate language check", duplicate_check),
+        ("missing configured language", missing_language),
+    ] {
+        let saved = put_ims_artifact(
+            &client,
+            &agent.url,
+            project_id,
+            "Q4-VALIDATION.json",
+            &invalid_revision,
+            json!({
+                "version": 1, "projectId": project_id, "runId": run_id.to_string(),
+                "targetRepositoryId": target_repository_id, "checks": checks,
+            })
+            .to_string(),
+        )
+        .await;
+        invalid_revision = saved["revision"].as_str().unwrap().to_owned();
+        let mut refs = enter_q4["gateEvidence"].as_array().unwrap().clone();
+        refs.push(json!({"gate": "q4", "artifactName": "Q4-VALIDATION.json", "artifactRevision": invalid_revision}));
+        let response = client
+            .patch(&checkpoint_url)
+            .bearer_auth("test-token")
+            .json(&json!({
+                "expectedRevision": enter_q4["revision"], "phase": "q4_q5", "status": "in_progress",
+                "targetRepositoryId": target_repository_id, "gateEvidence": refs,
+                "decisions": enter_q4["decisions"], "g2Setup": g2_setup,
+                "pilotEvidence": reviewed_evidence, "generatedModels": l0_generated_models,
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT, "{label}");
+    }
+    let mut unlinked_q4_checks = q4_checks.clone();
+    let mut wrong_root = vec![q4_checks[0].clone()];
+    record_fixture_checks(
+        &data,
+        project_id,
+        &target_repository_id,
+        &language_id,
+        &mut wrong_root,
+        (Some(&Uuid::new_v4().to_string()), None),
+        &[pilot_model_id, &expansion_model_id],
+    )
+    .await;
+    unlinked_q4_checks[0]["eventId"] = wrong_root[0]["eventId"].clone();
+    let unlinked_q4_saved = put_ims_artifact(
+        &client,
+        &agent.url,
+        project_id,
+        "Q4-VALIDATION.json",
+        &invalid_revision,
+        json!({
+            "version": 1,
+            "projectId": project_id,
+            "runId": run_id.to_string(),
+            "targetRepositoryId": target_repository_id,
+            "checks": unlinked_q4_checks,
+        })
+        .to_string(),
+    )
+    .await;
+    let mut unlinked_q4_refs = enter_q4["gateEvidence"].as_array().unwrap().clone();
+    unlinked_q4_refs.push(json!({
+        "gate": "q4",
+        "artifactName": "Q4-VALIDATION.json",
+        "artifactRevision": unlinked_q4_saved["revision"],
+    }));
+    let unlinked_q4_update = client
+        .patch(&checkpoint_url)
+        .bearer_auth("test-token")
+        .json(&json!({
+            "expectedRevision": enter_q4["revision"],
+            "phase": "q4_q5",
+            "status": "in_progress",
+            "targetRepositoryId": target_repository_id,
+            "gateEvidence": unlinked_q4_refs,
+            "decisions": enter_q4["decisions"],
+            "g2Setup": g2_setup,
+            "pilotEvidence": reviewed_evidence,
+            "generatedModels": l0_generated_models,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unlinked_q4_update.status(), StatusCode::CONFLICT);
+    assert!(
+        unlinked_q4_update
+            .text()
+            .await
+            .unwrap()
+            .contains("recorded modelM8 result"),
+        "a real check against the wrong navigation root must not satisfy the gate"
+    );
+    let context = crate::ims_workflow::tool_event_context(&data, project_id, &target_repository_id)
+        .unwrap()
+        .unwrap();
+    let tool = "verify_process_coverage";
+    let snapshot = crate::ims_workflow::snapshot_for_check(&data, &context, tool)
+        .unwrap()
+        .unwrap();
+    let failed_coverage = crate::ims_workflow::store_model_tool_event(
+        data.clone(),
+        context
+            .with_tool_arguments(tool, &json!({"rootModelId": l0_model_id}))
+            .with_phase_write_snapshot(snapshot),
+        tool,
+        crate::ims_workflow::ToolCallOutcome::Succeeded,
+        None,
+        Some(json!({"data": {"total": 1, "allPass": false}}).to_string()),
+        None,
+    )
+    .await
+    .unwrap();
+    let mut failing_q4_checks = q4_checks.clone();
+    failing_q4_checks[1]["eventId"] = json!(failed_coverage.to_string());
+    let failing_q4_saved = put_ims_artifact(
+        &client,
+        &agent.url,
+        project_id,
+        "Q4-VALIDATION.json",
+        unlinked_q4_saved["revision"].as_str().unwrap(),
+        json!({
+            "version": 1, "projectId": project_id, "runId": run_id.to_string(),
+            "targetRepositoryId": target_repository_id, "checks": failing_q4_checks,
+        })
+        .to_string(),
+    )
+    .await;
+    unlinked_q4_refs.last_mut().unwrap()["artifactRevision"] = failing_q4_saved["revision"].clone();
+    let failing_q4_update = client
+        .patch(&checkpoint_url)
+        .bearer_auth("test-token")
+        .json(&json!({
+            "expectedRevision": enter_q4["revision"],
+            "phase": "q4_q5", "status": "in_progress",
+            "targetRepositoryId": target_repository_id, "gateEvidence": unlinked_q4_refs,
+            "decisions": enter_q4["decisions"], "g2Setup": g2_setup,
+            "pilotEvidence": reviewed_evidence, "generatedModels": l0_generated_models,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(failing_q4_update.status(), StatusCode::CONFLICT);
+    assert!(
+        failing_q4_update
+            .text()
+            .await
+            .unwrap()
+            .contains("failing or incomplete findings")
+    );
+    let context = crate::ims_workflow::tool_event_context(&data, project_id, &target_repository_id)
+        .unwrap()
+        .unwrap();
+    let tool = "list_orphan_symbols";
+    let snapshot = crate::ims_workflow::snapshot_for_check(&data, &context, tool)
+        .unwrap()
+        .unwrap();
+    let filtered_orphans = crate::ims_workflow::store_model_tool_event(
+        data.clone(),
+        context
+            .with_tool_arguments(tool, &json!({"titlePrefix": "ZZ_"}))
+            .with_phase_write_snapshot(snapshot),
+        tool,
+        crate::ims_workflow::ToolCallOutcome::Succeeded,
+        None,
+        Some(json!({"data": {"orphanCount": 0, "truncated": false}}).to_string()),
+        None,
+    )
+    .await
+    .unwrap();
+    let mut filtered_q4_checks = q4_checks.clone();
+    filtered_q4_checks[4]["eventId"] = json!(filtered_orphans.to_string());
+    let filtered_q4_saved = put_ims_artifact(
+        &client,
+        &agent.url,
+        project_id,
+        "Q4-VALIDATION.json",
+        failing_q4_saved["revision"].as_str().unwrap(),
+        json!({
+            "version": 1, "projectId": project_id, "runId": run_id.to_string(),
+            "targetRepositoryId": target_repository_id, "checks": filtered_q4_checks,
+        })
+        .to_string(),
+    )
+    .await;
+    unlinked_q4_refs.last_mut().unwrap()["artifactRevision"] =
+        filtered_q4_saved["revision"].clone();
+    let filtered_q4_update = client
+        .patch(&checkpoint_url)
+        .bearer_auth("test-token")
+        .json(&json!({
+            "expectedRevision": enter_q4["revision"],
+            "phase": "q4_q5", "status": "in_progress",
+            "targetRepositoryId": target_repository_id, "gateEvidence": unlinked_q4_refs,
+            "decisions": enter_q4["decisions"], "g2Setup": g2_setup,
+            "pilotEvidence": reviewed_evidence, "generatedModels": l0_generated_models,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(filtered_q4_update.status(), StatusCode::CONFLICT);
     let q4_saved = put_ims_artifact(
         &client,
         &agent.url,
         project_id,
         "Q4-VALIDATION.json",
-        invalid_q4_saved["revision"].as_str().unwrap(),
+        filtered_q4_saved["revision"].as_str().unwrap(),
         json!({
             "version": 1,
             "projectId": project_id,
@@ -1649,19 +3797,23 @@ async fn ims_run_identity_is_snapshot_bound_and_survives_restart() {
         "{} is the confirmed plan snapshot; {} is the confirmed supporting source snapshot.",
         plan_id, source_id
     );
-    let q5_saved = put_ims_artifact(
+    let bad_q5_saved = put_ims_artifact(
         &client,
         &agent.url,
         project_id,
         "Q5-SOURCE-MAP.json",
         "new",
         json!({
-            "version": 1,
+            "version": 2,
             "projectId": project_id,
             "runId": run_id.to_string(),
             "targetRepositoryId": target_repository_id,
             "mappedSourceIds": [plan_id.to_string(), source_id.to_string()],
             "sourceMap": source_map,
+            "sourceLinks": [
+                {"sourceId": plan_id.to_string(), "modelIds": [pilot_model_id], "note": "The plan supports the pilot.", "exception": false},
+                {"sourceId": source_id.to_string(), "modelIds": [Uuid::new_v4().to_string()], "note": "The source supports the area.", "exception": false}
+            ],
         })
         .to_string(),
     )
@@ -1675,8 +3827,42 @@ async fn ims_run_identity_is_snapshot_bound_and_survives_restart() {
     q4q5_refs.push(json!({
         "gate": "q5",
         "artifactName": "Q5-SOURCE-MAP.json",
-        "artifactRevision": q5_saved["revision"],
+        "artifactRevision": bad_q5_saved["revision"],
     }));
+    let bad_q5_update = client
+        .patch(&checkpoint_url)
+        .bearer_auth("test-token")
+        .json(&json!({
+            "expectedRevision": enter_q4["revision"],
+            "phase": "q4_q5", "status": "in_progress",
+            "targetRepositoryId": target_repository_id, "gateEvidence": q4q5_refs,
+            "decisions": enter_q4["decisions"], "g2Setup": g2_setup,
+            "pilotEvidence": reviewed_evidence, "generatedModels": l0_generated_models,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_q5_update.status(), StatusCode::CONFLICT);
+    let q5_saved = put_ims_artifact(
+        &client,
+        &agent.url,
+        project_id,
+        "Q5-SOURCE-MAP.json",
+        bad_q5_saved["revision"].as_str().unwrap(),
+        json!({
+            "version": 2, "projectId": project_id, "runId": run_id.to_string(),
+            "targetRepositoryId": target_repository_id,
+            "mappedSourceIds": [plan_id.to_string(), source_id.to_string()],
+            "sourceMap": source_map,
+            "sourceLinks": [
+                {"sourceId": plan_id.to_string(), "modelIds": [pilot_model_id, l0_model_id], "note": "The plan supports the pilot and root.", "exception": false},
+                {"sourceId": source_id.to_string(), "modelIds": [expansion_model_id], "note": "The source supports the area.", "exception": false}
+            ],
+        })
+        .to_string(),
+    )
+    .await;
+    q4q5_refs.last_mut().unwrap()["artifactRevision"] = q5_saved["revision"].clone();
     let q4_decision = json!({
         "id": Uuid::new_v4().to_string(),
         "gate": "q4",
@@ -1725,30 +3911,70 @@ async fn ims_run_identity_is_snapshot_bound_and_survives_restart() {
         )
         .unwrap()
     );
+    let delivery_evidence = ["g3", "expansion", "l0", "consolidation", "q4", "q5"]
+        .iter()
+        .map(|gate| {
+            enter_acceptance["gateEvidence"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .rev()
+                .find(|reference| reference["gate"] == *gate)
+                .unwrap()
+                .clone()
+        })
+        .collect::<Vec<_>>();
     let delivery_artifact = json!({
-        "version": 1,
+        "version": 2,
         "projectId": project_id,
         "runId": run_id.to_string(),
         "targetRepositoryId": target_repository_id,
         "summary": "Delivery reviewed against the agreed workflow.",
         "humanTasks": "The business specialist confirms remaining operational ownership.",
         "reviewNotes": "",
+        "evidence": delivery_evidence,
     });
-    let delivery_saved = put_ims_artifact(
+    let mut missing_delivery_evidence = delivery_artifact.clone();
+    missing_delivery_evidence["evidence"] = json!([]);
+    let missing_delivery_saved = put_ims_artifact(
         &client,
         &agent.url,
         project_id,
         "IMS-DELIVERY.json",
         "new",
-        delivery_artifact.to_string(),
+        missing_delivery_evidence.to_string(),
     )
     .await;
     let mut delivery_refs = enter_acceptance["gateEvidence"].as_array().unwrap().clone();
     delivery_refs.push(json!({
         "gate": "delivery",
         "artifactName": "IMS-DELIVERY.json",
-        "artifactRevision": delivery_saved["revision"],
+        "artifactRevision": missing_delivery_saved["revision"],
     }));
+    let invalid_delivery = client
+        .patch(&checkpoint_url)
+        .bearer_auth("test-token")
+        .json(&json!({
+            "expectedRevision": enter_acceptance["revision"], "phase": "acceptance",
+            "status": "waiting_for_user", "targetRepositoryId": target_repository_id,
+            "gateEvidence": delivery_refs, "decisions": enter_acceptance["decisions"],
+            "g2Setup": g2_setup, "pilotEvidence": reviewed_evidence,
+            "generatedModels": l0_generated_models,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(invalid_delivery.status(), StatusCode::CONFLICT);
+    let delivery_saved = put_ims_artifact(
+        &client,
+        &agent.url,
+        project_id,
+        "IMS-DELIVERY.json",
+        missing_delivery_saved["revision"].as_str().unwrap(),
+        delivery_artifact.to_string(),
+    )
+    .await;
+    delivery_refs.last_mut().unwrap()["artifactRevision"] = delivery_saved["revision"].clone();
     let waiting_delivery: Value = client
         .patch(&checkpoint_url)
         .bearer_auth("test-token")
@@ -1844,8 +4070,33 @@ async fn ims_run_identity_is_snapshot_bound_and_survives_restart() {
         StatusCode::NOT_FOUND
     );
 
+    events_after = client
+        .get(format!(
+            "{}/v1/projects/{project_id}/ims/runs/{run_id}/tool-events",
+            agent.url
+        ))
+        .bearer_auth("test-token")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
     drop(agent);
     let restarted = serve(make_router()).await;
+    let restored_events: Value = client
+        .get(format!(
+            "{}/v1/projects/{project_id}/ims/runs/{run_id}/tool-events",
+            restarted.url
+        ))
+        .bearer_auth("test-token")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(restored_events, events_after);
     let restored: Value = client
         .get(format!(
             "{}/v1/projects/{project_id}/ims/runs/{run_id}",
@@ -1896,19 +4147,316 @@ async fn ims_run_identity_is_snapshot_bound_and_survives_restart() {
         .collect::<std::collections::BTreeSet<_>>();
     assert_eq!(
         inherited_gates,
-        ["g0", "g1", "g2", "g3"].into_iter().collect(),
+        ["g0", "g1", "handoff", "g2", "g3"].into_iter().collect(),
         "only prior gates required by the selected start phase are carried forward"
+    );
+    assert_eq!(
+        client
+            .post(format!("{rerun_url}/{rerun_id}/active-area"))
+            .bearer_auth("test-token")
+            .json(&json!({"area": "Support"}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CREATED
     );
     assert!(
         crate::ims_workflow::model_tool_allowed(
             &data,
             project_id,
             &target_repository_id,
-            "create_process_model",
+            "update_titles",
             &serde_json::Map::new(),
         )
         .unwrap(),
         "forked evidence remains pinned to immutable revisions from the source run"
+    );
+    let pending_context = recovery_source_context;
+    let prior_operation = Uuid::new_v4();
+    let prior_approval = Some(Uuid::new_v4());
+    crate::ims_workflow::store_model_tool_event(
+        data.clone(),
+        pending_context.clone().for_started_write(prior_operation),
+        "update_titles",
+        crate::ims_workflow::ToolCallOutcome::Unknown,
+        prior_approval,
+        Some("Unresolved earlier write".into()),
+        None,
+    )
+    .await
+    .unwrap();
+    let denied = crate::ims_workflow::model_tool_allowed(
+        &data,
+        project_id,
+        &target_repository_id,
+        "create_process_model",
+        &serde_json::Map::new(),
+    )
+    .unwrap_err();
+    assert!(denied.contains("earlier run has an unresolved write"));
+    let blocked_fork = client
+        .patch(format!("{rerun_url}/{rerun_id}"))
+        .bearer_auth("test-token")
+        .json(&json!({
+            "expectedRevision": forked["revision"], "phase": "expansion",
+            "status": "waiting_for_user", "targetRepositoryId": target_repository_id,
+            "gateEvidence": forked["gateEvidence"], "decisions": forked["decisions"],
+            "g2Setup": forked["g2Setup"], "pilotEvidence": forked["pilotEvidence"],
+            "generatedModels": forked["generatedModels"],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(blocked_fork.status(), StatusCode::CONFLICT);
+    assert!(
+        blocked_fork
+            .text()
+            .await
+            .unwrap()
+            .contains("unknown outcome")
+    );
+    let awaiting_model = Uuid::new_v4().to_string();
+    let creation_op = Uuid::new_v4();
+    let creation_context = pending_context
+        .clone()
+        .with_tool_arguments("create_process_model", &json!({}));
+    crate::ims_workflow::store_model_tool_event(
+        data.clone(),
+        creation_context.clone().for_started_write(creation_op),
+        "create_process_model",
+        crate::ims_workflow::ToolCallOutcome::Unknown,
+        prior_approval,
+        Some("started".into()),
+        None,
+    )
+    .await
+    .unwrap();
+    crate::ims_workflow::store_model_tool_event(
+        data.clone(),
+        creation_context.for_finished_write(creation_op),
+        "create_process_model",
+        crate::ims_workflow::ToolCallOutcome::Succeeded,
+        prior_approval,
+        Some(json!({"writeMode": "direct", "data": {"uuid": awaiting_model}}).to_string()),
+        None,
+    )
+    .await
+    .unwrap();
+    let fork_context =
+        crate::ims_workflow::tool_event_context(&data, project_id, &target_repository_id)
+            .unwrap()
+            .unwrap();
+    let inspection_id = crate::ims_workflow::store_model_tool_event(
+        data.clone(),
+        fork_context.clone(),
+        "get_repository",
+        crate::ims_workflow::ToolCallOutcome::Succeeded,
+        None,
+        Some(json!({"data": {"uuid": target_repository_id}}).to_string()),
+        None,
+    )
+    .await
+    .unwrap();
+    let source_events: Value = client
+        .get(format!("{rerun_url}/{run_id}/tool-events"))
+        .bearer_auth("test-token")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let mut recovery = json!({
+        "expectedRevision": forked["revision"], "sourceRunId": run_id.to_string(),
+        "sourceRevision": completed["revision"], "sourceWriteSnapshot": source_events["writeSnapshot"],
+        "inspectionEventId": inspection_id.to_string(), "notes": "Inspected the repository and assessed the uncertain update.",
+        "confirmed": true,
+    });
+    let recovery_url = format!("{rerun_url}/{rerun_id}/recovery-decisions");
+    let mut stale_recovery = recovery.clone();
+    stale_recovery["sourceRevision"] = json!(0);
+    assert_eq!(
+        client
+            .post(&recovery_url)
+            .bearer_auth("test-token")
+            .json(&stale_recovery)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CONFLICT
+    );
+    recovery["inspectionEventId"] = json!(Uuid::new_v4().to_string());
+    assert_eq!(
+        client
+            .post(&recovery_url)
+            .bearer_auth("test-token")
+            .json(&recovery)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CONFLICT
+    );
+    recovery["inspectionEventId"] = json!(inspection_id.to_string());
+    let missing_readback = client
+        .post(&recovery_url)
+        .bearer_auth("test-token")
+        .json(&recovery)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_readback.status(), StatusCode::CONFLICT);
+    assert!(
+        missing_readback
+            .text()
+            .await
+            .unwrap()
+            .contains("must be read back")
+    );
+    let readback_args = json!({"modelId": awaiting_model});
+    let readback = json!({"data": {"uuid": awaiting_model, "modelType": "process"}}).to_string();
+    crate::ims_workflow::store_model_tool_event(
+        data.clone(),
+        fork_context.with_tool_arguments("get_process_overview", &readback_args),
+        "get_process_overview",
+        crate::ims_workflow::ToolCallOutcome::Succeeded,
+        None,
+        Some(readback.clone()),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        client
+            .post(&recovery_url)
+            .bearer_auth("test-token")
+            .json(&recovery)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CREATED
+    );
+    let another_instance = serve(make_router()).await;
+    let persisted: Value = client
+        .get(format!(
+            "{}/v1/projects/{project_id}/ims/runs/{rerun_id}/tool-events",
+            another_instance.url
+        ))
+        .bearer_auth("test-token")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let decision = persisted["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|event| event["tool"] == "__ims_recovery_decision")
+        .unwrap();
+    let decision: Value = serde_json::from_str(decision["result"].as_str().unwrap()).unwrap();
+    assert_eq!(decision["decisionRunRevision"], forked["revision"]);
+    assert_eq!(
+        decision["sourceWriteSnapshot"],
+        source_events["writeSnapshot"]
+    );
+    drop(another_instance);
+    assert!(
+        crate::ims_workflow::model_tool_allowed(
+            &data,
+            project_id,
+            &target_repository_id,
+            "update_titles",
+            &serde_json::Map::new(),
+        )
+        .unwrap()
+    );
+    let additional_operation = Uuid::new_v4();
+    crate::ims_workflow::store_model_tool_event(
+        data.clone(),
+        pending_context
+            .clone()
+            .for_started_write(additional_operation),
+        "update_titles",
+        crate::ims_workflow::ToolCallOutcome::Unknown,
+        prior_approval,
+        Some("Another uncertain operation".into()),
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(
+        crate::ims_workflow::model_tool_allowed(
+            &data,
+            project_id,
+            &target_repository_id,
+            "update_titles",
+            &serde_json::Map::new(),
+        )
+        .is_err(),
+        "new write events invalidate the recovery decision"
+    );
+    crate::ims_workflow::store_model_tool_event(
+        data.clone(),
+        pending_context
+            .clone()
+            .for_finished_write(additional_operation),
+        "update_titles",
+        crate::ims_workflow::ToolCallOutcome::NotExecuted,
+        prior_approval,
+        Some("Not executed".into()),
+        None,
+    )
+    .await
+    .unwrap();
+    crate::ims_workflow::store_model_tool_event(
+        data.clone(),
+        pending_context.clone().for_finished_write(prior_operation),
+        "update_titles",
+        crate::ims_workflow::ToolCallOutcome::NotExecuted,
+        prior_approval,
+        Some("Not executed".into()),
+        None,
+    )
+    .await
+    .unwrap();
+    let verified = crate::ims_workflow::verified_creation_for_readback(
+        &data,
+        &pending_context,
+        "get_process_overview",
+        &readback_args,
+        &readback,
+    )
+    .unwrap()
+    .unwrap();
+    crate::ims_workflow::store_model_tool_event(
+        data.clone(),
+        pending_context
+            .clone()
+            .with_tool_arguments("get_process_overview", &readback_args)
+            .with_verified_creation(verified),
+        "get_process_overview",
+        crate::ims_workflow::ToolCallOutcome::Succeeded,
+        None,
+        Some(readback),
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(
+        crate::ims_workflow::model_tool_allowed(
+            &data,
+            project_id,
+            &target_repository_id,
+            "update_titles",
+            &serde_json::Map::new(),
+        )
+        .unwrap(),
+        "a confirmed unexecuted prior operation does not block the new run"
     );
 
     let changed_baseline = client
@@ -2303,6 +4851,286 @@ async fn stop_modelm8_rejects_http_and_default_token() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+}
+
+const WRITE_INSTANCE: &str = "7f0c1e2a-5b3d-4c8e-9a1f-2d6b8e4c0a11";
+const PRIMARY_LANGUAGE: &str = "0b1c2d3e-4f50-4a61-8b72-9c8d7e6f5a4b";
+
+/// modelM8 calls other than the write-scope check JAIne makes before each write.
+fn model_calls(state: &Shared) -> usize {
+    state
+        .lock()
+        .unwrap()
+        .tools
+        .iter()
+        .filter(|call| {
+            !matches!(
+                call["name"].as_str(),
+                Some("get_write_scope" | "find_models")
+            )
+        })
+        .count()
+}
+
+fn write_scope_result(repository_id: &str, version: &str) -> String {
+    json!({
+        "locked": true, "repositoryId": repository_id,
+        "config": {"writeMode": "direct", "writeModeSource": "env", "allowWrites": true,
+            "allowDeletes": true, "allowRepositoryDelete": false,
+            "requireLockBeforeWrite": true, "unlockMode": "confirm"},
+        "instance": {"instanceId": WRITE_INSTANCE, "startedAt": "2026-12-03T20:15:02.123Z",
+            "modelm8Version": version}
+    })
+    .to_string()
+}
+
+async fn record_fixture_creation(
+    data: &std::path::Path,
+    project_id: &str,
+    repository_id: &str,
+    tool: &str,
+    model_id: &str,
+) {
+    let context = crate::ims_workflow::tool_event_context(data, project_id, repository_id)
+        .unwrap()
+        .unwrap();
+    let creation = context.clone().with_tool_arguments(tool, &json!({}));
+    let operation = uuid::Uuid::new_v4();
+    let approval = Some(uuid::Uuid::new_v4());
+    crate::ims_workflow::store_model_tool_event(
+        data.to_path_buf(),
+        creation.clone().for_started_write(operation),
+        tool,
+        crate::ims_workflow::ToolCallOutcome::Unknown,
+        approval,
+        Some("started".into()),
+        None,
+    )
+    .await
+    .unwrap();
+    let result = if tool == "create_process_model" {
+        json!({"writeMode": "direct", "data": {"uuid": model_id}})
+    } else {
+        json!({"data": {"modelId": model_id}})
+    };
+    crate::ims_workflow::store_model_tool_event(
+        data.to_path_buf(),
+        creation.for_finished_write(operation),
+        tool,
+        crate::ims_workflow::ToolCallOutcome::Succeeded,
+        approval,
+        Some(result.to_string()),
+        None,
+    )
+    .await
+    .unwrap();
+    let args = json!({"modelId": model_id});
+    let readback = json!({"data": {"uuid": model_id, "modelType": "process"}}).to_string();
+    let verified = crate::ims_workflow::verified_creation_for_readback(
+        data,
+        &context,
+        "get_process_overview",
+        &args,
+        &readback,
+    )
+    .unwrap()
+    .unwrap();
+    crate::ims_workflow::store_model_tool_event(
+        data.to_path_buf(),
+        context
+            .with_tool_arguments("get_process_overview", &args)
+            .with_verified_creation(verified),
+        "get_process_overview",
+        crate::ims_workflow::ToolCallOutcome::Succeeded,
+        None,
+        Some(readback),
+        None,
+    )
+    .await
+    .unwrap();
+}
+
+async fn record_fixture_checks(
+    data: &std::path::Path,
+    project_id: &str,
+    repository_id: &str,
+    language_id: &str,
+    checks: &mut [Value],
+    (root_model_id, detail_model_id): (Option<&str>, Option<&str>),
+    navigation_models: &[&str],
+) {
+    let context = crate::ims_workflow::tool_event_context(data, project_id, repository_id)
+        .unwrap()
+        .unwrap();
+    for check in checks {
+        let l0_review = check.as_object_mut().unwrap().remove("layoutMode");
+        let tool = check["tool"].as_str().unwrap().to_owned();
+        let tool = tool.as_str();
+        let snapshot = crate::ims_workflow::snapshot_for_check(data, &context, tool)
+            .unwrap()
+            .unwrap();
+        let requested_language = check["languageId"].as_str().unwrap_or(language_id);
+        let reviewed_model = if l0_review.is_some() {
+            root_model_id
+        } else {
+            detail_model_id
+        };
+        let args = match tool {
+            "review_process_model" if l0_review.is_some() => json!({"modelId": root_model_id,
+                "detailModelIds": navigation_models, "layoutMode": l0_review}),
+            "get_breakdowns" | "review_process_model" => json!({"modelId": detail_model_id}),
+            "get_navigation_tree" | "verify_process_coverage" => {
+                json!({"rootModelId": root_model_id})
+            }
+            "list_untranslated_symbols" => {
+                json!({"languageId": requested_language, "compareLanguageId": PRIMARY_LANGUAGE})
+            }
+            _ => json!({}),
+        };
+        let result = match tool {
+            "get_breakdowns" => json!({
+                "breakdowns": [{"symbol": {"uuid": uuid::Uuid::new_v4().to_string()}}]
+            })
+            .to_string(),
+            "review_process_model" => json!({
+                "modelId": reviewed_model, "ok": true,
+                "summary": {"ok": true, "errorCount": 0}, "findings": []
+            })
+            .to_string(),
+            "get_navigation_tree" => json!({"data": {
+                "roots": [{
+                    "modelId": root_model_id,
+                    "children": navigation_models.iter().map(|id| json!({"modelId": id, "children": []})).collect::<Vec<_>>()
+                }],
+                "missingUpwardLinks": []
+            }})
+            .to_string(),
+            "verify_process_coverage" => json!({"data": {
+                "total": 2, "passCount": 2, "allPass": true,
+                "rows": (["Handle requests", "Resolve issue"].iter().map(|title| json!({"expected": {"title": title}, "pass": true, "covered": true, "reachableFromRoot": true,
+                    "matches": [{"modelId": navigation_models.first().copied().or(root_model_id)}]})).collect::<Vec<_>>())
+            }}).to_string(),
+            "verify_handoffs" => {
+                let mut results = vec![json!({"pass": true})];
+                if let [producer, consumer, ..] = navigation_models {
+                    results.push(json!({"fromModelId": producer, "toModelId": consumer,
+                        "title": "Request", "pass": true}));
+                }
+                json!({"data": {"total": results.len(), "allPass": true, "results": results}})
+                    .to_string()
+            }
+            "verify_document_links" => {
+                json!({"data": {"allPass": true, "truncated": false}}).to_string()
+            }
+            "list_orphan_symbols" => {
+                json!({"data": {"orphanCount": 0, "truncated": false}}).to_string()
+            }
+            "list_untranslated_symbols" => {
+                json!({"data": {"total": 0, "languageId": args["languageId"]}}).to_string()
+            }
+            _ => check["result"].as_str().unwrap().to_owned(),
+        };
+        let id = crate::ims_workflow::store_model_tool_event(
+            data.to_path_buf(),
+            context
+                .clone()
+                .with_tool_arguments(tool, &args)
+                .with_phase_write_snapshot(snapshot),
+            tool,
+            crate::ims_workflow::ToolCallOutcome::Succeeded,
+            None,
+            Some(result),
+            None,
+        )
+        .await
+        .unwrap();
+        let requested_language =
+            (tool == "list_untranslated_symbols").then(|| requested_language.to_owned());
+        check["eventId"] = json!(id.to_string());
+        if let Some(requested_language) = requested_language {
+            check["languageId"] = json!(requested_language);
+        }
+    }
+}
+
+enum WorkflowApproval {
+    NoPrompt,
+    Approve,
+    Deny,
+    Timeout,
+}
+
+async fn synthetic_workflow_tool(
+    config: Config,
+    data: std::path::PathBuf,
+    session_id: &str,
+    repository_id: &str,
+    tool: &str,
+    args: Value,
+    approve: WorkflowApproval,
+) -> String {
+    let session_id = session_id.to_owned();
+    let repository_id = repository_id.to_owned();
+    let tool = tool.to_owned();
+    let suspended = crate::approvals::Suspended::default();
+    let turn = suspended.start(
+        session_id.clone(),
+        if matches!(approve, WorkflowApproval::Timeout) {
+            std::time::Duration::from_millis(25)
+        } else {
+            std::time::Duration::from_secs(10)
+        },
+        crate::journal::Journal::discard(),
+        {
+            let session_id = session_id.clone();
+            move |approver| async move {
+                let mut request: crate::chat::ChatRequest = serde_json::from_value(json!({
+                    "message": "synthetic test",
+                    "context": {"repositoryId": repository_id}
+                }))
+                .unwrap();
+                request.approver = Some(approver);
+                let schemas = json!([{"function": {"name": tool,
+                    "parameters": {"properties": {"repositoryId": {}}}}}]);
+                crate::chat::run_experimental_tool(
+                    &config,
+                    &tool,
+                    args.as_object().unwrap().clone(),
+                    &schemas,
+                    &request,
+                    &session_id,
+                    Some(&data),
+                )
+                .await
+            }
+        },
+    );
+    let step = suspended.advance(turn).await;
+    let step = match step {
+        crate::approvals::Step::Ask { call, .. } => {
+            if matches!(approve, WorkflowApproval::Timeout) {
+                tokio::time::sleep(std::time::Duration::from_millis(75)).await;
+            }
+            let answer = match approve {
+                WorkflowApproval::Approve | WorkflowApproval::Timeout => true,
+                WorkflowApproval::Deny => false,
+                WorkflowApproval::NoPrompt => panic!("unexpected approval question"),
+            };
+            let turn = suspended.answer(call.id, &session_id, answer).unwrap();
+            suspended.advance(turn).await
+        }
+        done => {
+            assert!(
+                matches!(approve, WorkflowApproval::NoPrompt),
+                "expected an approval question"
+            );
+            done
+        }
+    };
+    match step {
+        crate::approvals::Step::Done { result, .. } => result.unwrap().unwrap(),
+        crate::approvals::Step::Ask { .. } => panic!("unexpected second approval question"),
+    }
 }
 
 #[derive(Default)]

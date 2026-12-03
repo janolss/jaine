@@ -657,8 +657,20 @@ async fn track_chat(
             json!({"error":"Sessionen finns inte"}),
         );
     };
-    let chat =
+    let Some((project_id, workflow_binding, model_writes_blocked)) =
+        sessions::freeze_project_binding(&request.session_id)
+            .ok()
+            .flatten()
+    else {
+        return unavailable("Chattens projektkoppling kunde inte verifieras");
+    };
+    let mut chat =
         saved_chats::SavedChat::new(repository, backend, selection.provider, selection.model);
+    chat.scope = Some(saved_chats::SavedChatScope {
+        project_id,
+        workflow_binding,
+        model_writes_blocked,
+    });
     let earlier = || {
         sessions::read_session_turns(&request.session_id)
             .ok()
@@ -746,6 +758,41 @@ async fn open_chat(
         let _ = sessions::clear_session(&session);
         return reply(StatusCode::NOT_FOUND, json!({"error":"Chatten finns inte"}));
     };
+    if let Some(scope) = &saved.scope {
+        if let Some(project_id) = &scope.project_id {
+            let Ok(Some((generation, _))) = sessions::read_project(&session) else {
+                let _ = sessions::clear_session(&session);
+                return unavailable("Chattens projektkoppling kunde inte återställas");
+            };
+            if !matches!(
+                sessions::bind_project_workflow(
+                    &session,
+                    generation,
+                    project_id,
+                    scope.workflow_binding.clone(),
+                ),
+                Ok(sessions::BindProject::Bound)
+            ) {
+                let _ = sessions::clear_session(&session);
+                return unavailable("Chattens projektkoppling kunde inte återställas");
+            }
+        } else if scope.workflow_binding.is_some() {
+            let _ = sessions::clear_session(&session);
+            return unavailable("Chattens projektkoppling är ogiltig");
+        }
+    }
+    let writes_blocked = saved
+        .scope
+        .as_ref()
+        .is_none_or(|scope| scope.model_writes_blocked);
+    if writes_blocked && sessions::block_model_writes(&session).is_err() {
+        let _ = sessions::clear_session(&session);
+        return unavailable("Chattens skrivskydd kunde inte återställas");
+    }
+    if !matches!(sessions::freeze_project_binding(&session), Ok(Some(_))) {
+        let _ = sessions::clear_session(&session);
+        return unavailable("Chattens projektkoppling kunde inte låsas");
+    }
     // The model sees as much of the chat as it would have within one session.
     if sessions::seed_session_turns(&session, &saved.turns).is_err() {
         return unavailable("Chatten kunde inte öppnas");
@@ -754,7 +801,7 @@ async fn open_chat(
         StatusCode::CREATED,
         json!({"sessionId":session,"provider":selection.provider,"model":selection.model,
             "repositoryId":saved.repository_id,"chatId":saved.id,"saving":store.enabled(),
-            "turns":saved.turns}),
+            "turns":saved.turns,"modelWritesBlocked":writes_blocked}),
     )
 }
 
@@ -1435,6 +1482,7 @@ mod tests {
         .await;
         let opened = body(open(id.clone(), "local-model").await, StatusCode::CREATED).await;
         assert_eq!(opened["saving"], true);
+        assert_eq!(opened["modelWritesBlocked"], false);
         assert_eq!(opened["repositoryId"], repository);
         assert_eq!(opened["turns"][0]["content"], "Visa roller");
         // The key never reached the file.
@@ -1464,6 +1512,101 @@ mod tests {
         let listed = list().await;
         assert_eq!(listed["chats"].as_array().unwrap().len(), 1);
         assert_eq!(listed["chats"][0]["turns"], 4);
+
+        let project_session = sessions::create_model_session(
+            repository,
+            sessions::ModelSelection {
+                provider: "ollama".into(),
+                model: "local-model".into(),
+            },
+            None,
+        )
+        .unwrap();
+        let project_id = uuid::Uuid::new_v4().to_string();
+        let workflow = sessions::WorkflowSessionBinding {
+            run_id: uuid::Uuid::new_v4().to_string(),
+            phase: "pilot".into(),
+        };
+        let generation = sessions::read_project(&project_session).unwrap().unwrap().0;
+        assert_eq!(
+            sessions::bind_project_workflow(
+                &project_session,
+                generation,
+                &project_id,
+                Some(workflow.clone())
+            )
+            .unwrap(),
+            sessions::BindProject::Bound
+        );
+        sessions::append_session_turn(&project_session, sessions::TurnRole::User, "Pilot").unwrap();
+        let saved_project = body(
+            track(headers.clone(), &project_session).await,
+            StatusCode::OK,
+        )
+        .await;
+        let project_chat = saved_project["chatId"].as_str().unwrap();
+        let reopened = body(
+            open(project_chat.into(), "local-model").await,
+            StatusCode::CREATED,
+        )
+        .await;
+        let reopened_session = reopened["sessionId"].as_str().unwrap();
+        assert_eq!(
+            sessions::read_project(reopened_session).unwrap().unwrap().1,
+            Some(project_id.clone())
+        );
+        assert_eq!(
+            sessions::read_workflow_binding(reopened_session).unwrap(),
+            Some(workflow)
+        );
+        assert_eq!(reopened["modelWritesBlocked"], false);
+
+        let legacy_session = sessions::create_model_session(
+            repository,
+            sessions::ModelSelection {
+                provider: "ollama".into(),
+                model: "local-model".into(),
+            },
+            None,
+        )
+        .unwrap();
+        let (store, backend) = chats_for(&state).unwrap();
+        let legacy = saved_chats::SavedChat::new(
+            repository.into(),
+            backend,
+            "ollama".into(),
+            "local-model".into(),
+        );
+        let legacy_id = store
+            .track(
+                &legacy_session,
+                legacy,
+                || {
+                    vec![sessions::ChatTurn {
+                        role: sessions::TurnRole::User,
+                        content: "Äldre chatt".into(),
+                    }]
+                },
+                Box::new(|_| false),
+            )
+            .unwrap();
+        let old_opened = body(open(legacy_id, "local-model").await, StatusCode::CREATED).await;
+        let old_session = old_opened["sessionId"].as_str().unwrap();
+        assert_eq!(old_opened["modelWritesBlocked"], true);
+        assert!(sessions::model_writes_blocked(old_session).unwrap());
+        let old_generation = sessions::read_project(old_session).unwrap().unwrap().0;
+        assert_eq!(
+            sessions::bind_project(old_session, old_generation, &project_id).unwrap(),
+            sessions::BindProject::Conflict
+        );
+        for id in [
+            &project_session,
+            reopened_session,
+            &legacy_session,
+            old_session,
+        ] {
+            sessions::clear_session(id).unwrap();
+        }
 
         for response in [
             saving(HeaderMap::new(), true).await,

@@ -117,6 +117,15 @@
             <form id="g1-form" class="step-form" hidden>
               <label for="g1-design">G1-designunderlag</label>
               <textarea id="g1-design" rows="12" placeholder="Klistra in eller skriv granskad design: processkort, katalog, källkarta, föreslagna dokumentrötter och öppna frågor."></textarea>
+              <label for="g1-pilot-area">Pilotområde</label>
+              <input id="g1-pilot-area" type="text" maxlength="160">
+              <label for="g1-pilot-process">Pilotprocess</label>
+              <input id="g1-pilot-process" type="text" maxlength="160">
+              <label for="g1-planned-areas">Planerade områden <span>1–32, ett per rad, inklusive pilotområdet</span></label>
+              <textarea id="g1-planned-areas" rows="4"></textarea>
+              <label for="g1-process-register">Granskat processregister <span>En process per rad: titel | käll-UUID</span></label>
+              <textarea id="g1-process-register" rows="5" placeholder="Hantera ärende | 00000000-0000-4000-8000-000000000000"></textarea>
+              <p class="hint">Ta med samtliga processer, inklusive pilotprocessen. Varje käll-UUID måste finnas i körningens låsta baslinje; kontrollera själv att registret är fullständigt och källtroget.</p>
               <p class="hint">Öppna arbetschatten för ett källbundet utkast. Kopiera in det som är granskat här och rätta allt som är osäkert innan beslutet.</p>
               <label class="review-check"><input id="g1-specialist-reviewed" type="checkbox">
                 Jag är verksamhetsspecialist och godkänner designen för handoff.</label>
@@ -129,7 +138,9 @@
                 <h3>1. Stäm av handoff-kontraktet</h3>
                 <p>Samla de kanoniska verksamhetsobjekten och vem som producerar eller använder dem. Utgå från G1 och rätta oklarheter tillsammans innan målrepositoryt byggs.</p>
                 <label for="handoff-contract">Avstämt kontrakt <span>Obligatoriskt</span></label>
-                <textarea id="handoff-contract" rows="5" required placeholder="Objekt, kanoniska namn och relationer mellan producent och användare."></textarea>
+                <textarea id="handoff-contract" rows="5" maxlength="16384" required placeholder="Objekt, kanoniska namn och relationer mellan producent och användare."></textarea>
+                <label for="handoff-contract-rows">Kontraktsrader <span>En per gemensamt verksamhetsobjekt: objekt | producerande process | konsumerande process (processtitlar från G1-registret)</span></label>
+                <textarea id="handoff-contract-rows" rows="5" placeholder="Beställning | Ta emot order | Planera leverans"></textarea>
                 <label class="review-check"><input id="handoff-contract-reviewed" type="checkbox">
                   Jag har stämt av kontraktet och olösta frågor med verksamheten.</label>
               </section>
@@ -146,7 +157,7 @@
                   Jag har verifierat att det här är målrepositoryt som verksamheten har stämt av.</label>
                 <label class="review-check"><input id="handoff-empty-confirmed" type="checkbox">
                   Jag har kontrollerat i 2c8 att repositoryt saknar modeller.</label>
-                <label for="handoff-language-ids">Språk-ID:n <span>1–16, ett per rad</span></label>
+                <label for="handoff-language-ids">Språk-ID:n <span>1–16, ett per rad; första raden är primärspråket</span></label>
                 <textarea id="handoff-language-ids" rows="3" required placeholder="Kopiera språkens UUID:n från 2c8."></textarea>
                 <label for="handoff-root-key">Nyckel för dokumentrot</label>
                 <input id="handoff-root-key" type="text" maxlength="64" required placeholder="Till exempel: ims-docs">
@@ -161,12 +172,13 @@
               <section class="guided-section">
                 <h3>1. Bekräfta scope och dokumentrot</h3>
                 <p id="g2-target-summary" class="hint"></p>
-                <label for="g2-language-ids">Språk-ID:n <span>1–16, ett per rad</span></label>
-                <textarea id="g2-language-ids" rows="3" required></textarea>
+                <p class="hint">Språk och dokumentrot är bundna till det granskade handoff-underlaget. För ändringar, starta en ny körning vid handoff.</p>
+                <label for="g2-language-ids">Språk-ID:n <span>1–16, ett per rad; första raden är primärspråket</span></label>
+                <textarea id="g2-language-ids" rows="3" readonly required></textarea>
                 <label for="g2-root-key">Nyckel för dokumentrot</label>
-                <input id="g2-root-key" type="text" maxlength="64" required>
+                <input id="g2-root-key" type="text" maxlength="64" readonly required>
                 <label for="g2-root-value">Dokumentrotens URL</label>
-                <input id="g2-root-value" type="text" maxlength="2048" required>
+                <input id="g2-root-value" type="text" maxlength="2048" readonly required>
                 <label class="review-check"><input id="g2-repository-confirmed" type="checkbox">
                   Repository och åtkomst verifierade i 2c8.</label>
                 <label class="review-check"><input id="g2-empty-confirmed" type="checkbox">
@@ -195,6 +207,24 @@
             </form>
 
             <section id="pilot-workflow" class="step-form guided-form" hidden>
+              <section class="guided-section">
+                <h3>Pilotens underlag</h3>
+                <p id="pilot-target-summary" class="hint"></p>
+                <p id="pilot-saved-area" class="hint"></p>
+                <p>Granska den godkända G1-designen och stäm av pilotprocessen mot underlaget.</p>
+                <p id="pilot-design-status" role="status"></p>
+                <details>
+                  <summary>Visa körningens G1-design</summary>
+                  <pre id="pilot-design"></pre>
+                </details>
+                <button id="pilot-design-retry" type="button" class="quiet" hidden>Försök läsa G1-underlaget igen</button>
+                <p id="pilot-handoff-status" role="status"></p>
+                <details>
+                  <summary>Visa granskat handoff-kontrakt</summary>
+                  <pre id="pilot-handoff"></pre>
+                </details>
+                <button id="pilot-handoff-retry" type="button" class="quiet" hidden>Försök läsa handoff igen</button>
+              </section>
               <section id="pilot-correction-section" class="guided-section" hidden>
                 <h3>Piloten behöver korrigeras</h3>
                 <p id="pilot-correction-notes"></p>
@@ -205,14 +235,17 @@
               </section>
               <section id="pilot-work-section" class="guided-section">
                 <h3>1. Avgränsa och dokumentera piloten</h3>
-                <p id="pilot-target-summary" class="hint"></p>
                 <label for="pilot-area">Pilotområde <span>högst 160 UTF-8-byte</span></label>
-                <input id="pilot-area" type="text" maxlength="160" placeholder="En avgränsad process eller ett verksamhetsområde">
+                <input id="pilot-area" type="text" maxlength="160" readonly>
                 <label for="pilot-detail-ids">UUID:n för detaljmodeller <span>1–32, ett per rad</span></label>
-                <textarea id="pilot-detail-ids" rows="4" placeholder="Kopiera modell-ID:n från 2c8."></textarea>
+                <textarea id="pilot-detail-ids" rows="4" placeholder="Ange verifierade modell-ID:n från verktygsresultaten."></textarea>
                 <label for="pilot-overview-id">UUID för översiktsmodell <span>Krävs när det finns flera detaljmodeller</span></label>
-                <input id="pilot-overview-id" type="text" autocomplete="off" placeholder="Kopiera modell-ID från 2c8">
-                <p class="hint">Arbetschatten kan hjälpa till att bygga piloten i valt målrepository. Granska alla ändringar och verktygsresultat i 2c8; markeringarna nedan är dina intyg.</p>
+                <input id="pilot-overview-id" type="text" autocomplete="off" placeholder="Ange verifierat modell-ID från verktygsresultaten">
+                <p class="hint">Skapa modellerna med arbetschatten och läs tillbaka varje modell med get_process_overview i målrepositoryt. Endast modell-ID:n med registrerad skapning och readback i den här körningen godtas. Granska ändringarna i 2c8; markeringarna nedan är dina intyg.</p>
+                <p class="hint">Kör review_process_model för varje detalj- och översiktsmodell efter den senaste pilotskrivningen. Granska de sparade verktygsresultaten och registrera resultat eller motiverade undantag nedan.</p>
+                <div id="pilot-model-reviews"></div>
+                <p class="hint">Kontrollera även breakdown för varje detaljmodell, handoffs, dokumentlänkar och varje G2-språk. Kör kontrollerna efter den sista pilotskrivningen.</p>
+                <div id="pilot-checks"></div>
                 <label class="review-check"><input id="pilot-models-reviewed" type="checkbox">
                   Jag har granskat pilotens modeller och deras omfattning.</label>
                 <label class="review-check"><input id="pilot-findings-resolved" type="checkbox">
@@ -227,7 +260,7 @@
                   Jag har verifierat handoffs mellan processerna.</label>
                 <div class="guided-actions">
                   <button id="pilot-save" type="button" class="quiet">Spara pilotframsteg</button>
-                  <button id="pilot-submit-review" type="button" class="primary">Skicka till verksamhetsgranskning</button>
+                  <button id="pilot-submit-review" type="button" class="primary">Attestera som konsult och skicka till verksamheten</button>
                 </div>
               </section>
               <section id="pilot-review-section" class="guided-section" hidden>
@@ -247,6 +280,208 @@
               </section>
               <p id="pilot-status" role="status"></p>
               <p class="hint">Resultat samlas inte in automatiskt från 2c8. Efter inskickning pausas modellskrivningar tills verksamhetsspecialisten godkänner eller konsulten uttryckligen återupptar en avslagen pilot.</p>
+            </section>
+
+            <section id="expansion-workflow" class="step-form guided-form" hidden>
+              <section class="guided-section">
+                <h3>1. Stäm av områdena från G1</h3>
+                <p>Områdena hämtas från den godkända G1-designrevisionen. Varje område måste registreras som genomfört eller uttryckligen utanför omfattning.</p>
+                <label for="expansion-planned-areas">Planerade områden <span>1–32, ett per rad</span></label>
+                <textarea id="expansion-planned-areas" rows="4" readonly></textarea>
+                <button id="expansion-design-retry" type="button" class="quiet" hidden>Försök läsa G1 igen</button>
+                <button id="expansion-save-plan" type="button" class="quiet">Spara områdesplan</button>
+                <p id="expansion-saved-summary" class="hint"></p>
+              </section>
+              <section class="guided-section">
+                <h3>2. Dokumentera ett område i taget</h3>
+                <p>Registrera modellernas UUID:n och faktiska kontrollresultat från 2c8. Spara området innan du väljer ett annat.</p>
+                <label for="expansion-area-select">Område</label>
+                <select id="expansion-area-select"><option value="">Spara först områdesplanen</option></select>
+                <button id="expansion-activate-area" type="button">Gör till aktivt område för skrivningar</button>
+                <p id="expansion-active-area" class="hint"></p>
+                <label for="expansion-disposition">Utfall</label>
+                <select id="expansion-disposition">
+                  <option value="completed">Genomfört</option>
+                  <option value="outOfScope">Utanför omfattning</option>
+                </select>
+                <div id="expansion-completed-fields">
+                  <label for="expansion-detail-ids">UUID:n för detaljmodeller <span>1–32, ett per rad</span></label>
+                  <textarea id="expansion-detail-ids" rows="4" placeholder="Ange verifierade modell-ID:n från verktygsresultaten."></textarea>
+                  <label for="expansion-overview-id">UUID för översiktsmodell <span>Krävs när området har flera detaljmodeller</span></label>
+                  <input id="expansion-overview-id" type="text" autocomplete="off" placeholder="Ange verifierat modell-ID från verktygsresultaten">
+                  <p class="hint">Kör review_process_model för varje detalj- och översiktsmodell efter den senaste Expansion-skrivningen.</p>
+                  <div id="expansion-model-reviews" class="observation-list"></div>
+                  <p class="hint">Kör list_untranslated_symbols utan objekttypsfilter för varje G2-språk. Ange ett undantag om en kontroll inte kan godkännas, även för primärspråket.</p>
+                  <div id="expansion-checks" class="observation-list"></div>
+                </div>
+                <div id="expansion-out-of-scope-fields" hidden>
+                  <label for="expansion-out-of-scope-reason">Varför området ligger utanför omfattning</label>
+                  <textarea id="expansion-out-of-scope-reason" rows="3" maxlength="4096"></textarea>
+                </div>
+                <button id="expansion-save-area" type="button" class="quiet">Spara område</button>
+                <p id="expansion-status" role="status"></p>
+              </section>
+              <section class="guided-section">
+                <h3>3. Granska täckningen och fortsätt till L0</h3>
+                <p id="expansion-review-summary"></p>
+                <label class="review-check"><input id="expansion-reviewed" type="checkbox">
+                  Jag har granskat varje område, dess modell-ID:n och kontrollresultat.</label>
+                <button id="expansion-approve" type="button" class="primary">Godkänn Expansion och fortsätt till L0</button>
+              </section>
+              <p class="hint">Kör kontrollerna i arbetschatten. Granskningsanteckningen binds till det senaste sparade verktygsresultatet i fasen; kontrollera att anropets omfattning är rätt. En ofullständig områdeslista kan sparas, men kan inte godkännas.</p>
+            </section>
+
+            <section id="l0-workflow" class="step-form guided-form" hidden>
+              <section class="guided-section">
+                <h3>1. Bygg och verifiera L0</h3>
+                <p id="l0-target-summary" class="hint"></p>
+                <label for="l0-model-id">UUID för L0-modellen</label>
+                <input id="l0-model-id" type="text" autocomplete="off" placeholder="Ange verifierat modell-ID från verktygsresultaten">
+                <div id="l0-checks" class="observation-list"></div>
+                <p class="hint">Avvikelser i senast registrerade navigering för valt L0:</p>
+                <pre id="l0-navigation-warnings"></pre>
+              </section>
+              <section class="guided-section">
+                <h3>2. Avstäm konsultens kontroll</h3>
+                <label class="review-check"><input id="l0-reviewed" type="checkbox">
+                  Jag har granskat L0 och de faktiska resultaten från båda kontrollerna.</label>
+                <div class="guided-actions">
+                  <button id="l0-save" type="button" class="quiet">Spara L0-kontroller</button>
+                  <button id="l0-approve" type="button" class="primary">Godkänn L0 och fortsätt till konsolidering</button>
+                </div>
+                <p id="l0-status" role="status"></p>
+              </section>
+              <p class="hint">Resultaten är mänskligt registrerade observationer, inte en automatisk avläsning av 2c8.</p>
+            </section>
+            <section id="consolidation-workflow" class="step-form guided-form" hidden>
+              <section class="guided-section">
+                <h3>1. Konsolidera före slutkontrollen</h3>
+                <p id="consolidation-target-summary" class="hint"></p>
+                <p class="hint">Rätta dubbletter, alias, översättningar av verksamhetsobjekt och roller, dokumentlänkar och beskrivningar. Nya modeller, kartor och länkar mellan modeller skapas inte här.</p>
+                <label for="consolidation-process-models">Detaljmodell per process i handoff-kontraktet <span>En per rad: registerprocess | modell-UUID</span></label>
+                <textarea id="consolidation-process-models" rows="4" placeholder="Hantera ärende | 00000000-0000-4000-8000-000000000000"></textarea>
+                <div id="consolidation-checks" class="observation-list"></div>
+              </section>
+              <section class="guided-section">
+                <h3>2. Avstäm konsultens kontroll</h3>
+                <label class="review-check"><input id="consolidation-reviewed" type="checkbox">
+                  Jag har granskat konsolideringen och de faktiska kontrollresultaten.</label>
+                <div class="guided-actions">
+                  <button id="consolidation-save" type="button" class="quiet">Spara konsolideringen</button>
+                  <button id="consolidation-approve" type="button" class="primary">Godkänn konsolideringen och fortsätt till Q4/Q5</button>
+                </div>
+                <p id="consolidation-status" role="status"></p>
+              </section>
+            </section>
+
+            <section id="q4q5-workflow" class="step-form guided-form" hidden>
+              <section id="q4-section" class="guided-section">
+                <h3>1. Kör Q4 utan reparationsskrivningar</h3>
+                <p class="hint">Granskat processregister från G1 (använd varje titel som exakt <code>title</code> i verify_process_coverage):</p>
+                <pre id="q4-process-register"></pre>
+                <button id="q4-process-register-retry" type="button">Läs processregistret igen</button>
+                <p>Verifiera varje kontroll i 2c8. Om något fallerar, registrera resultatet och undantaget; gör inga modellreparationer i detta steg.</p>
+                <p class="hint">Kör list_untranslated_symbols utan objekttypsfilter för varje G2-språk, inklusive primärspråket, eller dokumentera ett undantag för den misslyckade kontrollen.</p>
+                <div id="q4-checks" class="observation-list"></div>
+                <label class="review-check"><input id="q4-reviewed" type="checkbox">
+                  Jag har granskat Q4-resultaten och eventuella undantag.</label>
+                <div class="guided-actions">
+                  <button id="q4-save" type="button" class="quiet">Spara Q4-resultat</button>
+                  <button id="q4-approve" type="button" class="primary">Godkänn Q4-kontrollen</button>
+                </div>
+                <p id="q4-status" role="status"></p>
+              </section>
+              <section id="q5-section" class="guided-section">
+                <h3>2. Stäm av Q5-källkartan</h3>
+                <p>Beskriv hur varje källa i den låsta baslinjen stöds av IMS:et. Alla UUID:n måste förekomma ordagrant i kartan.</p>
+                <ul id="q5-source-ids" class="source-list"></ul>
+                <p class="hint">Ange verifierade modell-ID:n och förklara källstödet för varje källa. Om en källa inte mappas till någon modell ska du markera och motivera ett undantag.</p>
+                <p id="q5-model-evidence-status" role="status"></p>
+                <button id="q5-model-evidence-retry" type="button">Läs modellernas readback igen</button>
+                <pre id="q5-model-evidence"></pre>
+                <div id="q5-source-links"></div>
+                <label for="q5-source-map">Källkarta <span>Högst 512 KiB; inga mallplatshållare</span></label>
+                <textarea id="q5-source-map" rows="8" placeholder="Beskriv spårbarheten för varje källa och behåll dess UUID."></textarea>
+                <label class="review-check"><input id="q5-reviewed" type="checkbox">
+                  Jag har granskat att samtliga plan- och käll-ID:n är mappade.</label>
+                <div class="guided-actions">
+                  <button id="q5-save" type="button" class="quiet">Spara Q5-källkarta</button>
+                  <button id="q5-approve" type="button" class="primary">Godkänn Q5-källkarta</button>
+                </div>
+                <p id="q5-status" role="status"></p>
+              </section>
+              <section class="guided-section">
+                <h3>3. Granska båda grindarna</h3>
+                <p id="q4q5-review-summary"></p>
+                <button id="q4q5-continue" type="button" class="primary">Fortsätt till leveransgranskning</button>
+              </section>
+              <p class="hint">Q4 och Q5 är separata evidensrevisioner och konsultbeslut. Eventuella reparationer hör till ett senare, uttryckligen godkänt steg.</p>
+            </section>
+
+            <section id="acceptance-workflow" class="step-form guided-form" hidden>
+              <section class="guided-section">
+                <h3>Revisionsbundet leveransunderlag</h3>
+                <p>Underlaget hämtas från körningens grindar och sparade verktygshändelser. Granska även eventuella undantag.</p>
+                <pre id="delivery-support"></pre>
+                <button id="delivery-support-retry" type="button" class="quiet">Läs in underlaget igen</button>
+                <p id="delivery-support-status" role="status"></p>
+              </section>
+              <section id="delivery-correction-section" class="guided-section" hidden>
+                <h3>Leveransen behöver korrigeras</h3>
+                <p id="delivery-correction-notes"></p>
+                <p>Granska begäran och uppdatera leveransunderlaget. Om själva modellen behöver ändras krävs en ny spårbar körning; modellskrivningar är spärrade här.</p>
+                <label class="review-check"><input id="delivery-corrections-confirmed" type="checkbox">
+                  Jag har gjort de begärda korrigeringarna i leveransunderlaget.</label>
+              </section>
+              <section id="delivery-work-section" class="guided-section">
+                <h3>1. Sammanställ leveransen</h3>
+                <p id="delivery-target-summary" class="hint"></p>
+                <label for="delivery-summary">Sammanfattning av det avstämda IMS:et</label>
+                <textarea id="delivery-summary" rows="4" maxlength="16384"></textarea>
+                <label for="delivery-human-tasks">Kvarvarande mänskliga uppgifter och ansvar</label>
+                <textarea id="delivery-human-tasks" rows="4" maxlength="16384"></textarea>
+                <div class="guided-actions">
+                  <button id="delivery-submit" type="button" class="primary">Skicka leverans till verksamheten</button>
+                </div>
+                <p id="delivery-status" role="status"></p>
+              </section>
+              <section id="delivery-review-section" class="guided-section" hidden>
+                <h3>2. Verksamhetens slutliga beslut</h3>
+                <p>Verksamhetsspecialisten granskar och accepterar leveransen i 2c8 Modeling Tool: öppna modellerna, kontrollera dokumentpanelen, sekundärspråket och att breakdown-klick leder rätt. JAIne registrerar beslutet men ersätter inte den granskningen. Godkännande avslutar körningen; avslag kräver en tydlig korrigeringsbegäran.</p>
+                <pre id="delivery-review-evidence"></pre>
+                <label class="review-check"><input id="delivery-business-reviewed" type="checkbox">
+                  Verksamhetsspecialisten har granskat leveransen i 2c8 Modeling Tool (dokumentpanel, sekundärspråk, breakdown-klick) och fattat beslut.</label>
+                <label for="delivery-review-notes">Korrigeringsbegäran <span>Obligatorisk vid avslag</span></label>
+                <textarea id="delivery-review-notes" rows="4" maxlength="16384"></textarea>
+                <div class="guided-actions">
+                  <button id="delivery-reject" type="button" class="deny">Avslå och begära korrigering</button>
+                  <button id="delivery-accept" type="button" class="primary">Godkänn och slutför IMS-projektet</button>
+                </div>
+              </section>
+              <p class="hint">Efter inskickning är arbetschatten read-only för modelländringar. Avslag bevaras i körningens beslutshistorik och kan resubmittas efter korrigering.</p>
+            </section>
+
+            <section id="workflow-tool-events" class="guided-section workflow-tool-events" hidden>
+              <h3>Faktiska modelM8-resultat</h3>
+              <p class="hint">Verktygsresultaten sparas på servern för den här körningen och målrepositoryt.</p>
+              <p id="workflow-tool-events-status" role="status"></p>
+              <div id="workflow-tool-event-list" class="observation-list"></div>
+              <details>
+                <summary>Återhämtning efter oklart skrivutfall i en tidigare körning</summary>
+                <p>Ingen tidigare skrivning upprepas. Inspektera först målrepositoryt i arbetschatten och välj en lyckad läsning nedan. Läs också tillbaka varje känd skapad men ännu inte verifierad modell med get_process_overview. En läsning bevisar inte i sig vad den oklara skrivningen gjorde; du ansvarar för att granska hela effekten innan beslut. Varje tidigare körning med oklart utfall behöver ett eget beslut.</p>
+                <label for="recovery-source">Tidigare körning</label>
+                <select id="recovery-source"></select>
+                <button id="recovery-load" type="button" class="quiet">Läs tidigare händelser</button>
+                <pre id="recovery-source-events"></pre>
+                <label for="recovery-inspection">Aktuell lyckad läsning</label>
+                <select id="recovery-inspection"></select>
+                <label for="recovery-notes">Observerat utfall och skäl för återupptagning</label>
+                <textarea id="recovery-notes" rows="4" maxlength="16384"></textarea>
+                <label class="review-check"><input id="recovery-confirm" type="checkbox">
+                  Jag har granskat det oklara utfallet i målrepositoryt och beslutar att arbetet får fortsätta utan automatisk upprepning.</label>
+                <button id="recovery-save" type="button" class="quiet">Registrera återhämtningsbeslut</button>
+                <p id="recovery-status" role="status"></p>
+              </details>
             </section>
 
             <div id="completed-step" class="completed-step" hidden>

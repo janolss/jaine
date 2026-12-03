@@ -198,6 +198,11 @@ button.deny:not(:disabled) { background: var(--quiet); color: #fff; }
 .guided-section > p { margin: 0; color: var(--muted); font-size: 13px; line-height: 1.45; }
 .guided-section pre { max-height: 300px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere;
   padding: 10px; border-radius: 4px; background: var(--soft); }
+.observation-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr)); gap: 10px; }
+.observation-list fieldset { min-width: 0; padding: 12px; border: 1px solid var(--line); border-radius: 6px; }
+.observation-list legend { padding: 0 5px; font-size: 13px; font-weight: 650; }
+.observation-list textarea { min-height: 64px; }
+.observation-list .review-check { margin-top: 0; }
 .guided-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .step-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 18px; }
 .completed-step, .later-step { padding: 16px; margin-top: 18px; border-left: 3px solid var(--accent); background: var(--soft); }

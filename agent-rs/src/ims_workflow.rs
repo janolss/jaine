@@ -15,6 +15,26 @@ use crate::{AppState, auth_ok, projects};
 const MAX_SOURCE_REFS: usize = 64;
 const MAX_RUN_PAGE: usize = 100;
 
+pub(crate) async fn lock_workflow_operation(
+    data: std::path::PathBuf,
+    project_id: &str,
+) -> Result<crate::platform::private_fs::FileLock, String> {
+    let project_id = canonical_uuid(project_id).ok_or("invalid IMS project ID")?;
+    tokio::task::spawn_blocking(move || {
+        use crate::platform::private_fs::{
+            LockMode, create_parents, lock_exclusive, open_private, private_dir,
+        };
+        create_parents(data.parent().ok_or("invalid project storage path")?)?;
+        private_dir(&data)?;
+        let dir = data.join("ims-operation-locks");
+        private_dir(&dir)?;
+        let file = open_private(&dir.join(format!("{project_id}.lock")), true)?;
+        lock_exclusive(file, LockMode::Wait)
+    })
+    .await
+    .map_err(|_| "IMS operation lock unavailable".to_string())?
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 enum WorkflowPhase {
@@ -25,6 +45,7 @@ enum WorkflowPhase {
     Pilot,
     Expansion,
     L0,
+    Consolidation,
     #[serde(rename = "q4_q5")]
     Q4Q5,
     Acceptance,
@@ -39,8 +60,9 @@ fn phase_rank(phase: &WorkflowPhase) -> u8 {
         WorkflowPhase::Pilot => 4,
         WorkflowPhase::Expansion => 5,
         WorkflowPhase::L0 => 6,
-        WorkflowPhase::Q4Q5 => 7,
-        WorkflowPhase::Acceptance => 8,
+        WorkflowPhase::Consolidation => 7,
+        WorkflowPhase::Q4Q5 => 8,
+        WorkflowPhase::Acceptance => 9,
     }
 }
 
@@ -52,6 +74,7 @@ fn gates_before_phase(phase: &WorkflowPhase) -> Vec<WorkflowGate> {
         WorkflowGate::G3,
         WorkflowGate::Expansion,
         WorkflowGate::L0,
+        WorkflowGate::Consolidation,
         WorkflowGate::Q4,
         WorkflowGate::Q5,
     ];
@@ -62,8 +85,9 @@ fn gates_before_phase(phase: &WorkflowPhase) -> Vec<WorkflowGate> {
         WorkflowPhase::Pilot => 3,
         WorkflowPhase::Expansion => 4,
         WorkflowPhase::L0 => 5,
-        WorkflowPhase::Q4Q5 => 6,
-        WorkflowPhase::Acceptance => 8,
+        WorkflowPhase::Consolidation => 6,
+        WorkflowPhase::Q4Q5 => 7,
+        WorkflowPhase::Acceptance => 9,
     };
     gates[..required].to_vec()
 }
@@ -86,15 +110,1634 @@ enum WorkflowStatus {
     Complete,
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ToolCallOutcome {
+    Succeeded,
+    Failed,
+    Unknown,
+    NotExecuted,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum ToolEventKind {
+    Started,
+    Finished,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub(crate) struct ModelToolEvent {
+    version: u8,
+    event_id: String,
+    project_id: String,
+    run_id: String,
+    repository_id: String,
+    phase: WorkflowPhase,
+    tool: String,
+    outcome: ToolCallOutcome,
+    recorded_at_ms: u64,
+    approval_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    requested_model_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    requested_language_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    compare_language_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    review_detail_model_ids: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    review_layout_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    find_query: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    area: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    operation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    event_kind: Option<ToolEventKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    creation_attempt: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    verified_creation_operation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    phase_write_snapshot: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    check_scope_complete: Option<bool>,
+    result: Option<String>,
+    result_omitted: Option<String>,
+}
+
+impl ModelToolEvent {
+    fn valid(&self) -> bool {
+        matches!(self.version, 1..=7)
+            && canonical_uuid(&self.event_id).is_some()
+            && canonical_uuid(&self.project_id).is_some()
+            && canonical_uuid(&self.run_id).is_some()
+            && canonical_uuid(&self.repository_id).is_some()
+            && matches!(
+                self.phase,
+                WorkflowPhase::G2
+                    | WorkflowPhase::Pilot
+                    | WorkflowPhase::Expansion
+                    | WorkflowPhase::L0
+                    | WorkflowPhase::Consolidation
+                    | WorkflowPhase::Q4Q5
+            )
+            && !self.tool.is_empty()
+            && self.tool.len() <= 128
+            && !self.tool.chars().any(char::is_control)
+            && self.recorded_at_ms > 0
+            && self
+                .approval_id
+                .as_deref()
+                .is_none_or(|id| canonical_uuid(id).is_some())
+            && self.requested_model_id.as_deref().is_none_or(|id| {
+                self.version >= 2
+                    && tool_model_id_field(&self.tool).is_some()
+                    && canonical_uuid(id).is_some()
+            })
+            && self.requested_language_id.as_deref().is_none_or(|id| {
+                self.version == 5
+                    && self.tool == "list_untranslated_symbols"
+                    && canonical_uuid(id).is_some()
+            })
+            && self.compare_language_id.as_deref().is_none_or(|id| {
+                self.version == 5
+                    && self.tool == "list_untranslated_symbols"
+                    && canonical_uuid(id).is_some()
+                    && self.requested_language_id.as_deref() != Some(id)
+            })
+            && self.review_detail_model_ids.as_ref().is_none_or(|ids| {
+                self.version == 5
+                    && self.tool == "review_process_model"
+                    && !ids.is_empty()
+                    && ids.len() <= 64
+                    && ids.iter().all(|id| canonical_uuid(id).is_some())
+            })
+            && self.find_query.as_deref().is_none_or(|query| {
+                self.version >= 2
+                    && self.tool == "find_models"
+                    && !query.is_empty()
+                    && query.len() <= 160
+                    && !query.chars().any(char::is_control)
+            })
+            && self.review_layout_mode.as_deref().is_none_or(|mode| {
+                self.version == 5
+                    && self.tool == "review_process_model"
+                    && matches!(
+                        mode,
+                        "linear" | "parallelTracks" | "peerRows" | "threeBand" | "auto"
+                    )
+            })
+            && match (&self.operation_id, &self.event_kind) {
+                (None, None) => self.version <= 2 || self.version >= 4,
+                (Some(id), Some(kind)) => {
+                    (self.version == 3 || self.version == 4)
+                        && canonical_uuid(id).is_some()
+                        && self.approval_id.is_some()
+                        && (kind != &ToolEventKind::Started
+                            || self.outcome == ToolCallOutcome::Unknown)
+                }
+                _ => false,
+            }
+            && self.creation_attempt.is_none_or(|creation| {
+                self.version == 4
+                    && creation
+                    && self.operation_id.is_some()
+                    && matches!(
+                        self.tool.as_str(),
+                        "create_process_model" | "apply_model_proposal" | "create_process_map"
+                    )
+            })
+            && self
+                .verified_creation_operation_id
+                .as_deref()
+                .is_none_or(|id| {
+                    self.version == 4
+                        && self.operation_id.is_none()
+                        && self.tool == "get_process_overview"
+                        && self.outcome == ToolCallOutcome::Succeeded
+                        && self.requested_model_id.is_some()
+                        && canonical_uuid(id).is_some()
+                })
+            && (self.version != 4
+                || self.creation_attempt.is_some()
+                || self.verified_creation_operation_id.is_some())
+            && match self.phase_write_snapshot.as_deref() {
+                Some(hash) => {
+                    self.version == 5
+                        && self.operation_id.is_none()
+                        && check_tool(&self.tool)
+                        && hash.len() == 64
+                        && hash
+                            .bytes()
+                            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+                }
+                None => self.version != 5,
+            }
+            && self.check_scope_complete.is_none_or(|_| {
+                self.version == 5
+                    && matches!(
+                        self.tool.as_str(),
+                        "verify_document_links"
+                            | "list_orphan_symbols"
+                            | "list_untranslated_symbols"
+                    )
+            })
+            && (self.version != 6
+                || (self.tool == "__ims_recovery_decision"
+                    && self.outcome == ToolCallOutcome::Succeeded
+                    && self.operation_id.is_none()
+                    && self.result.is_some()))
+            && (self.version != 7
+                || (self.tool == ACTIVE_AREA_EVENT
+                    && self.phase == WorkflowPhase::Expansion
+                    && self.outcome == ToolCallOutcome::Succeeded
+                    && self.operation_id.is_none()
+                    && self.area.is_some()
+                    && self.result == self.area))
+            && (self.tool != ACTIVE_AREA_EVENT || self.version == 7)
+            && self.area.as_deref().is_none_or(|area| {
+                self.phase == WorkflowPhase::Expansion
+                    && !area.trim().is_empty()
+                    && area.len() <= 160
+                    && !area.chars().any(char::is_control)
+            })
+            && self
+                .result
+                .as_ref()
+                .is_none_or(|text| text.len() <= 128 * 1024)
+            && self
+                .result_omitted
+                .as_deref()
+                .is_none_or(|reason| matches!(reason, "sensitive" | "too_large"))
+            && self.result.is_some() != self.result_omitted.is_some()
+    }
+
+    fn valid_for(&self, project_id: Uuid, run: &RunRecord) -> bool {
+        self.valid()
+            && self.project_id == project_id.to_string()
+            && self.run_id == run.id
+            && self.repository_id == run.target_repository_id.as_deref().unwrap_or_default()
+            && phase_rank(&self.phase) <= phase_rank(&run.phase)
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct ToolEventContext {
+    project_id: Uuid,
+    run_id: Uuid,
+    repository_id: String,
+    phase: WorkflowPhase,
+    requested_model_id: Option<String>,
+    requested_language_id: Option<String>,
+    compare_language_id: Option<String>,
+    review_detail_model_ids: Option<Vec<String>>,
+    review_layout_mode: Option<String>,
+    find_query: Option<String>,
+    area: Option<String>,
+    operation_id: Option<Uuid>,
+    event_kind: Option<ToolEventKind>,
+    creation_attempt: bool,
+    verified_creation_operation_id: Option<Uuid>,
+    phase_write_snapshot: Option<String>,
+    check_scope_complete: Option<bool>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct WorkflowCallBinding {
+    run_id: String,
+    revision: u64,
+    phase: WorkflowPhase,
+    status: WorkflowStatus,
+    target_repository_id: Option<String>,
+}
+
+impl WorkflowCallBinding {
+    fn session_binding(&self) -> crate::sessions::WorkflowSessionBinding {
+        let phase = match self.phase {
+            WorkflowPhase::G0 => "g0",
+            WorkflowPhase::G1 => "g1",
+            WorkflowPhase::Handoff => "handoff",
+            WorkflowPhase::G2 => "g2",
+            WorkflowPhase::Pilot => "pilot",
+            WorkflowPhase::Expansion => "expansion",
+            WorkflowPhase::L0 => "l0",
+            WorkflowPhase::Consolidation => "consolidation",
+            WorkflowPhase::Q4Q5 => "q4_q5",
+            WorkflowPhase::Acceptance => "acceptance",
+        };
+        crate::sessions::WorkflowSessionBinding {
+            run_id: self.run_id.clone(),
+            phase: phase.into(),
+        }
+    }
+
+    pub(crate) fn matches_session(
+        &self,
+        binding: &crate::sessions::WorkflowSessionBinding,
+        repository_id: &str,
+    ) -> bool {
+        self.session_binding() == *binding
+            && (self.status == WorkflowStatus::InProgress
+                || (self.phase == WorkflowPhase::Acceptance
+                    && self.status == WorkflowStatus::NeedsCorrection))
+            && (phase_rank(&self.phase) < phase_rank(&WorkflowPhase::G2)
+                || self.target_repository_id.as_deref() == Some(repository_id))
+    }
+}
+
+pub(crate) fn workflow_call_binding(
+    data: &std::path::Path,
+    project_id: &str,
+) -> Result<Option<WorkflowCallBinding>, String> {
+    let project_id = canonical_uuid(project_id).ok_or("invalid IMS project ID")?;
+    project_error(projects::lookup(data, project_id)).map_err(|_| "IMS project unavailable")?;
+    Ok(disk::latest(data, project_id)
+        .map_err(|_| "IMS run state unavailable")?
+        .map(|run| WorkflowCallBinding {
+            run_id: run.id,
+            revision: run.revision,
+            phase: run.phase,
+            status: run.status,
+            target_repository_id: run.target_repository_id,
+        }))
+}
+
+pub(crate) fn workflow_session_binding(
+    data: &std::path::Path,
+    project_id: &str,
+    run_id: &str,
+) -> Result<Option<crate::sessions::WorkflowSessionBinding>, String> {
+    if canonical_uuid(run_id).is_none() {
+        return Err("invalid IMS run ID".into());
+    }
+    Ok(workflow_call_binding(data, project_id)?
+        .filter(|binding| binding.run_id == run_id)
+        .map(|binding| binding.session_binding()))
+}
+
+pub(crate) fn source_matches_workflow_baseline(
+    data: &std::path::Path,
+    project_id: Uuid,
+    binding: &crate::sessions::WorkflowSessionBinding,
+    source_id: &str,
+    content: &str,
+) -> Result<bool, String> {
+    let Some(run_id) = canonical_uuid(&binding.run_id) else {
+        return Ok(false);
+    };
+    let Some(run) = disk::get(data, project_id, run_id)
+        .map_err(|_| "Workflow baseline storage unavailable".to_string())?
+    else {
+        return Ok(false);
+    };
+    let digest = projects::source_digest(content);
+    Ok(std::iter::once(&run.plan)
+        .chain(run.source_baseline.iter())
+        .any(|source| source.source_id == source_id && source.sha256 == digest))
+}
+
+fn tool_model_id_field(tool: &str) -> Option<&'static str> {
+    match tool {
+        "get_process_overview"
+        | "describe_process"
+        | "describe_process_map"
+        | "review_process_model"
+        | "get_detail_process_scope"
+        | "get_breakdowns" => Some("modelId"),
+        "get_navigation_tree" | "verify_process_coverage" => Some("rootModelId"),
+        _ => None,
+    }
+}
+
+fn check_tool(tool: &str) -> bool {
+    matches!(
+        tool,
+        "review_process_model"
+            | "describe_role"
+            | "verify_handoffs"
+            | "verify_document_links"
+            | "list_untranslated_symbols"
+            | "get_breakdowns"
+            | "get_navigation_tree"
+            | "verify_process_coverage"
+            | "list_orphan_symbols"
+    )
+}
+
+impl ToolEventContext {
+    pub(crate) fn with_tool_arguments(mut self, tool: &str, arguments: &serde_json::Value) -> Self {
+        self.requested_model_id = tool_model_id_field(tool)
+            .and_then(|field| arguments.get(field))
+            .and_then(serde_json::Value::as_str)
+            .filter(|id| canonical_uuid(id).is_some())
+            .map(str::to_owned);
+        self.requested_language_id = (tool == "list_untranslated_symbols")
+            .then(|| {
+                arguments
+                    .get("languageId")
+                    .and_then(serde_json::Value::as_str)
+            })
+            .flatten()
+            .filter(|id| canonical_uuid(id).is_some())
+            .map(str::to_owned);
+        self.compare_language_id = (tool == "list_untranslated_symbols")
+            .then(|| {
+                arguments
+                    .get("compareLanguageId")
+                    .and_then(serde_json::Value::as_str)
+            })
+            .flatten()
+            .filter(|id| canonical_uuid(id).is_some())
+            .map(str::to_owned);
+        let absent = |key| arguments.get(key).is_none_or(serde_json::Value::is_null);
+        if tool == "find_models" {
+            self.find_query = arguments
+                .get("query")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|query| !query.is_empty() && query.len() <= 160)
+                .map(str::to_owned);
+        }
+        if tool == "review_process_model" {
+            self.review_detail_model_ids = arguments
+                .get("detailModelIds")
+                .and_then(serde_json::Value::as_array)
+                .and_then(|ids| {
+                    let mut ids = ids
+                        .iter()
+                        .map(|id| {
+                            id.as_str()
+                                .and_then(canonical_uuid)
+                                .map(|id| id.to_string())
+                        })
+                        .collect::<Option<Vec<_>>>()?;
+                    ids.sort_unstable();
+                    ids.dedup();
+                    (!ids.is_empty() && ids.len() <= 64).then_some(ids)
+                });
+            self.review_layout_mode = arguments
+                .get("layoutMode")
+                .and_then(serde_json::Value::as_str)
+                .filter(|mode| {
+                    matches!(
+                        *mode,
+                        "linear" | "parallelTracks" | "peerRows" | "threeBand" | "auto"
+                    )
+                })
+                .map(str::to_owned);
+        }
+        self.check_scope_complete = match tool {
+            "verify_document_links" => Some(
+                absent("languageId")
+                    && absent("documentIds")
+                    && arguments
+                        .get("requireRootsIfDocuments")
+                        .and_then(serde_json::Value::as_bool)
+                        != Some(false),
+            ),
+            "list_orphan_symbols" => Some(
+                absent("titlePrefix")
+                    && absent("objectType")
+                    && arguments
+                        .get("includeUsedOnCanvas")
+                        .and_then(serde_json::Value::as_bool)
+                        != Some(true),
+            ),
+            "list_untranslated_symbols" => Some(absent("objectType")),
+            _ => None,
+        };
+        self.creation_attempt = tool == "create_process_model"
+            || (matches!(tool, "apply_model_proposal" | "create_process_map")
+                && !arguments.get("modelId").is_some_and(|id| !id.is_null()));
+        self
+    }
+
+    pub(crate) fn with_verified_creation(mut self, operation_id: Uuid) -> Self {
+        self.verified_creation_operation_id = Some(operation_id);
+        self
+    }
+
+    pub(crate) fn with_phase_write_snapshot(mut self, snapshot: String) -> Self {
+        self.phase_write_snapshot = Some(snapshot);
+        self
+    }
+
+    /// Model writes in these phases must come from a registered modelM8 process.
+    pub(crate) fn needs_registered_write_scope(&self, tool: &str) -> bool {
+        tool != "lock_write_repository"
+            && matches!(
+                self.phase,
+                WorkflowPhase::Pilot
+                    | WorkflowPhase::Expansion
+                    | WorkflowPhase::L0
+                    | WorkflowPhase::Consolidation
+            )
+    }
+
+    pub(crate) fn for_started_write(mut self, operation_id: Uuid) -> Self {
+        self.operation_id = Some(operation_id);
+        self.event_kind = Some(ToolEventKind::Started);
+        self
+    }
+
+    pub(crate) fn for_finished_write(mut self, operation_id: Uuid) -> Self {
+        self.operation_id = Some(operation_id);
+        self.event_kind = Some(ToolEventKind::Finished);
+        self
+    }
+}
+
+/// The server event that records which Expansion area the following writes belong to.
+const ACTIVE_AREA_EVENT: &str = "__ims_active_area";
+
+/// The area named by the latest active-area event of an Expansion run.
+fn active_area(events: &[ModelToolEvent]) -> Option<String> {
+    events
+        .iter()
+        .filter(|event| event.tool == ACTIVE_AREA_EVENT && event.version == 7)
+        .max_by_key(|event| event.recorded_at_ms)
+        .and_then(|event| event.area.clone())
+}
+
+pub(crate) fn tool_event_context(
+    data: &std::path::Path,
+    project_id: &str,
+    repository_id: &str,
+) -> Result<Option<ToolEventContext>, String> {
+    let project_id = canonical_uuid(project_id).ok_or("invalid IMS project ID")?;
+    if canonical_uuid(repository_id).is_none() {
+        return Err("invalid repository ID".into());
+    }
+    project_error(projects::lookup(data, project_id)).map_err(|_| "IMS project unavailable")?;
+    let latest = disk::latest(data, project_id).map_err(|_| "IMS run state unavailable")?;
+    let Some(run) = latest.filter(|run| {
+        run.status == WorkflowStatus::InProgress
+            && run.target_repository_id.as_deref() == Some(repository_id)
+            && matches!(
+                run.phase,
+                WorkflowPhase::G2
+                    | WorkflowPhase::Pilot
+                    | WorkflowPhase::Expansion
+                    | WorkflowPhase::L0
+                    | WorkflowPhase::Consolidation
+                    | WorkflowPhase::Q4Q5
+            )
+    }) else {
+        return Ok(None);
+    };
+    let mut context = ToolEventContext {
+        project_id,
+        run_id: canonical_uuid(&run.id).ok_or("invalid IMS run ID")?,
+        repository_id: repository_id.to_owned(),
+        phase: run.phase,
+        requested_model_id: None,
+        requested_language_id: None,
+        compare_language_id: None,
+        review_detail_model_ids: None,
+        review_layout_mode: None,
+        find_query: None,
+        area: None,
+        operation_id: None,
+        event_kind: None,
+        creation_attempt: false,
+        verified_creation_operation_id: None,
+        phase_write_snapshot: None,
+        check_scope_complete: None,
+    };
+    if context.phase == WorkflowPhase::Expansion {
+        let texts = projects::list_run_tool_event_texts(data, project_id, context.run_id)?;
+        context.area = active_area(&server_tool_events(texts, &context)?);
+    }
+    Ok(Some(context))
+}
+
+pub(crate) async fn store_model_tool_event(
+    data: std::path::PathBuf,
+    context: ToolEventContext,
+    tool: &str,
+    outcome: ToolCallOutcome,
+    approval_id: Option<Uuid>,
+    result: Option<String>,
+    result_omitted: Option<&str>,
+) -> Result<Uuid, String> {
+    let recorded_at_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_| "system clock is before Unix epoch")?
+        .as_millis()
+        .try_into()
+        .map_err(|_| "tool event timestamp overflow")?;
+    let event = ModelToolEvent {
+        version: if context.phase_write_snapshot.is_some() {
+            5
+        } else if context.creation_attempt || context.verified_creation_operation_id.is_some() {
+            4
+        } else if context.operation_id.is_some() {
+            3
+        } else {
+            2
+        },
+        event_id: Uuid::new_v4().to_string(),
+        project_id: context.project_id.to_string(),
+        run_id: context.run_id.to_string(),
+        repository_id: context.repository_id,
+        phase: context.phase,
+        tool: tool.to_owned(),
+        outcome,
+        recorded_at_ms,
+        approval_id: approval_id.map(|id| id.to_string()),
+        requested_model_id: context.requested_model_id,
+        requested_language_id: context.requested_language_id,
+        compare_language_id: context.compare_language_id,
+        review_detail_model_ids: context.review_detail_model_ids,
+        review_layout_mode: context.review_layout_mode,
+        find_query: context.find_query,
+        area: context.area,
+        operation_id: context.operation_id.map(|id| id.to_string()),
+        event_kind: context.event_kind,
+        creation_attempt: context.creation_attempt.then_some(true),
+        verified_creation_operation_id: context
+            .verified_creation_operation_id
+            .map(|id| id.to_string()),
+        phase_write_snapshot: context.phase_write_snapshot,
+        check_scope_complete: context.check_scope_complete,
+        result,
+        result_omitted: result_omitted.map(str::to_owned),
+    };
+    if !event.valid() {
+        return Err("Model tool event did not pass validation".into());
+    }
+    let text = serde_json::to_string(&event).map_err(|_| "Could not serialize model tool event")?;
+    let event_id = Uuid::parse_str(&event.event_id).map_err(|_| "invalid event ID")?;
+    projects::store_run_tool_event(data, context.project_id, context.run_id, event_id, text)
+        .await?;
+    Ok(event_id)
+}
+
+pub(crate) fn unresolved_model_writes(
+    data: &std::path::Path,
+    context: &ToolEventContext,
+) -> Result<bool, String> {
+    let texts = projects::list_run_tool_event_texts(data, context.project_id, context.run_id)?;
+    unresolved_model_write_events(texts, context)
+}
+
+fn unresolved_model_write_events(
+    texts: Vec<(bool, String)>,
+    context: &ToolEventContext,
+) -> Result<bool, String> {
+    let events = server_tool_events(texts, context)?;
+    Ok(model_write_state(&events)?.0)
+}
+
+fn server_tool_events(
+    texts: Vec<(bool, String)>,
+    context: &ToolEventContext,
+) -> Result<Vec<ModelToolEvent>, String> {
+    let mut events = Vec::new();
+    for (server_recorded, text) in texts {
+        if !server_recorded {
+            continue;
+        }
+        let event: ModelToolEvent =
+            serde_json::from_str(&text).map_err(|_| "invalid server tool event")?;
+        if !event.valid()
+            || event.project_id != context.project_id.to_string()
+            || event.run_id != context.run_id.to_string()
+            || event.repository_id != context.repository_id
+        {
+            return Err("server tool event identity mismatch".into());
+        }
+        events.push(event);
+    }
+    Ok(events)
+}
+
+fn phase_write_snapshot(events: &[ModelToolEvent], phase: &WorkflowPhase) -> String {
+    let mut ids = events
+        .iter()
+        .filter(|event| &event.phase == phase && event.operation_id.is_some())
+        .map(|event| event.event_id.as_str())
+        .collect::<Vec<_>>();
+    ids.sort_unstable();
+    let mut digest = Sha256::new();
+    for id in ids {
+        digest.update(id.as_bytes());
+    }
+    digest
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn write_snapshot(events: &[ModelToolEvent]) -> String {
+    let mut ids = events
+        .iter()
+        .filter(|event| event.operation_id.is_some())
+        .map(|event| event.event_id.as_str())
+        .collect::<Vec<_>>();
+    ids.sort_unstable();
+    let mut digest = Sha256::new();
+    for id in ids {
+        digest.update(id.as_bytes());
+    }
+    digest
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct RecoveryDecision {
+    decision_run_revision: u64,
+    source_run_id: String,
+    source_revision: u64,
+    source_write_snapshot: String,
+    inspection_event_id: String,
+    notes: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct RecoveryRequest {
+    expected_revision: u64,
+    source_run_id: String,
+    source_revision: u64,
+    source_write_snapshot: String,
+    inspection_event_id: String,
+    notes: String,
+    confirmed: bool,
+}
+
+pub(crate) fn snapshot_for_check(
+    data: &std::path::Path,
+    context: &ToolEventContext,
+    tool: &str,
+) -> Result<Option<String>, String> {
+    if !check_tool(tool) {
+        return Ok(None);
+    }
+    let texts = projects::list_run_tool_event_texts(data, context.project_id, context.run_id)?;
+    let events = server_tool_events(texts, context)?;
+    model_write_state(&events)?;
+    Ok(Some(phase_write_snapshot(&events, &context.phase)))
+}
+
+/// The instance ID of a modelM8 3.0 or later `get_write_scope` answer that shows
+/// direct writes, a required lock and a lock on `repository_id`.
+pub(crate) fn write_scope_instance(result: &str, repository_id: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(result).ok()?;
+    let scope = if value.get("config").is_some() {
+        &value
+    } else {
+        &value["data"]
+    };
+    let major = scope["instance"]["modelm8Version"]
+        .as_str()?
+        .split('.')
+        .next()?
+        .parse::<u64>()
+        .ok()?;
+    (scope["config"]["writeMode"].as_str() == Some("direct")
+        && scope["config"]["allowWrites"].as_bool() == Some(true)
+        && scope["config"]["requireLockBeforeWrite"].as_bool() == Some(true)
+        && scope["locked"].as_bool() == Some(true)
+        && scope["repositoryId"].as_str() == Some(repository_id)
+        && major >= 3)
+        .then(|| scope["instance"]["instanceId"].as_str())
+        .flatten()
+        .and_then(canonical_uuid)
+        .map(|id| id.to_string())
+}
+
+fn registered_write_instances(
+    events: &[ModelToolEvent],
+    repository_id: &str,
+    phase: Option<&WorkflowPhase>,
+) -> BTreeSet<String> {
+    events
+        .iter()
+        .filter(|event| {
+            event.tool == "get_write_scope"
+                && event.outcome == ToolCallOutcome::Succeeded
+                && event.operation_id.is_none()
+                && phase.is_none_or(|phase| &event.phase == phase)
+        })
+        .filter_map(|event| write_scope_instance(event.result.as_deref()?, repository_id))
+        .collect()
+}
+
+/// Whether the live `get_write_scope` answer belongs to a modelM8 process that this
+/// run registered, so a restart with other settings cannot write unnoticed.
+pub(crate) fn live_write_scope_registered(
+    data: &std::path::Path,
+    context: &ToolEventContext,
+    live_result: &str,
+) -> Result<bool, String> {
+    let Some(instance) = write_scope_instance(live_result, &context.repository_id) else {
+        return Ok(false);
+    };
+    let texts = projects::list_run_tool_event_texts(data, context.project_id, context.run_id)?;
+    let events = server_tool_events(texts, context)?;
+    Ok(registered_write_instances(&events, &context.repository_id, None).contains(&instance))
+}
+
+fn g2_write_scope_registered(
+    data: &std::path::Path,
+    project_id: Uuid,
+    run: &RunRecord,
+    repository_id: &str,
+) -> Result<bool, String> {
+    let context = ToolEventContext {
+        project_id,
+        run_id: canonical_uuid(&run.id).ok_or("invalid IMS run ID")?,
+        repository_id: repository_id.to_owned(),
+        phase: WorkflowPhase::G2,
+        requested_model_id: None,
+        requested_language_id: None,
+        compare_language_id: None,
+        review_detail_model_ids: None,
+        review_layout_mode: None,
+        find_query: None,
+        area: None,
+        operation_id: None,
+        event_kind: None,
+        creation_attempt: false,
+        verified_creation_operation_id: None,
+        phase_write_snapshot: None,
+        check_scope_complete: None,
+    };
+    let texts = projects::list_run_tool_event_texts(data, project_id, context.run_id)?;
+    let events = server_tool_events(texts, &context)?;
+    let snapshot = phase_write_snapshot(&events, &WorkflowPhase::G2);
+    let smoke_verified = events.iter().any(|event| {
+        event.tool == "verify_document_links"
+            && event.phase == WorkflowPhase::G2
+            && event.outcome == ToolCallOutcome::Succeeded
+            && event.check_scope_complete == Some(true)
+            && event.phase_write_snapshot.as_deref() == Some(snapshot.as_str())
+            && check_result_passes(event)
+    });
+    Ok(smoke_verified
+        && !registered_write_instances(&events, repository_id, Some(&WorkflowPhase::G2)).is_empty())
+}
+
+fn created_model_id(event: &ModelToolEvent) -> Option<String> {
+    let result: serde_json::Value = serde_json::from_str(event.result.as_deref()?).ok()?;
+    let id = match event.tool.as_str() {
+        "create_process_model" => {
+            if result["writeMode"].as_str() != Some("direct") {
+                return None;
+            }
+            let direct = result["data"]["uuid"].as_str();
+            let nested = result["data"]["model"]["uuid"].as_str();
+            if direct.is_some() && nested.is_some() && direct != nested {
+                return None;
+            }
+            direct.or(nested)?
+        }
+        "apply_model_proposal" | "create_process_map" => result["data"]["modelId"].as_str()?,
+        _ => return None,
+    };
+    canonical_uuid(id).map(|id| id.to_string())
+}
+
+fn overview_confirms_model(result: &str, model_id: &str) -> bool {
+    let Ok(result) = serde_json::from_str::<serde_json::Value>(result) else {
+        return false;
+    };
+    result["data"]["uuid"].as_str() == Some(model_id)
+        && result["data"]["modelType"]
+            .as_str()
+            .is_some_and(|model_type| {
+                matches!(
+                    model_type.to_ascii_lowercase().as_str(),
+                    "process" | "process_model" | "swimlane" | "swimlane_model"
+                )
+            })
+}
+
+struct CreatedModel {
+    operation_id: Uuid,
+    model_id: String,
+    phase: WorkflowPhase,
+    area: Option<String>,
+    tool: String,
+    verified: bool,
+}
+
+fn model_write_state(events: &[ModelToolEvent]) -> Result<(bool, Vec<CreatedModel>), String> {
+    let mut operations = std::collections::BTreeMap::new();
+    for event in events {
+        if let (Some(id), Some(kind)) = (&event.operation_id, &event.event_kind) {
+            let entry = operations.entry(id).or_insert_with(|| (None, None));
+            let slot = match kind {
+                ToolEventKind::Started => &mut entry.0,
+                ToolEventKind::Finished => &mut entry.1,
+            };
+            if slot.replace(event).is_some() {
+                return Err("duplicate tool operation event".into());
+            }
+        }
+    }
+    let mut unresolved = false;
+    let mut created = Vec::new();
+    for (id, (started, finished)) in operations {
+        let Some(started) = started else {
+            return Err("tool operation has no start event".into());
+        };
+        let Some(finished) = finished else {
+            unresolved = true;
+            continue;
+        };
+        if (
+            started.tool.as_str(),
+            &started.phase,
+            &started.approval_id,
+            started.creation_attempt,
+        ) != (
+            finished.tool.as_str(),
+            &finished.phase,
+            &finished.approval_id,
+            finished.creation_attempt,
+        ) {
+            return Err("tool operation result does not match its start".into());
+        }
+        if !matches!(
+            finished.outcome,
+            ToolCallOutcome::Succeeded | ToolCallOutcome::NotExecuted
+        ) {
+            unresolved = true;
+        } else if started.creation_attempt == Some(true)
+            && finished.outcome == ToolCallOutcome::Succeeded
+        {
+            let Some(model_id) = created_model_id(finished) else {
+                unresolved = true;
+                continue;
+            };
+            let verified = events.iter().any(|event| {
+                event.verified_creation_operation_id.as_ref() == Some(id)
+                    && event.phase == started.phase
+                    && event.requested_model_id.as_deref() == Some(model_id.as_str())
+                    && event
+                        .result
+                        .as_deref()
+                        .is_some_and(|result| overview_confirms_model(result, &model_id))
+            });
+            if created
+                .iter()
+                .any(|previous: &CreatedModel| previous.model_id == model_id)
+            {
+                return Err("multiple creation operations returned the same model ID".into());
+            }
+            unresolved |= !verified;
+            created.push(CreatedModel {
+                operation_id: canonical_uuid(id).ok_or("invalid operation ID")?,
+                model_id,
+                phase: started.phase.clone(),
+                area: started.area.clone(),
+                tool: started.tool.clone(),
+                verified,
+            });
+        }
+    }
+    Ok((unresolved, created))
+}
+
+pub(crate) fn verified_creation_for_readback(
+    data: &std::path::Path,
+    context: &ToolEventContext,
+    tool: &str,
+    arguments: &serde_json::Value,
+    result: &str,
+) -> Result<Option<Uuid>, String> {
+    if tool != "get_process_overview" {
+        return Ok(None);
+    }
+    let Some(model_id) = arguments
+        .get("modelId")
+        .and_then(serde_json::Value::as_str)
+        .filter(|id| canonical_uuid(id).is_some())
+    else {
+        return Ok(None);
+    };
+    if !overview_confirms_model(result, model_id) {
+        return Ok(None);
+    }
+    let texts = projects::list_run_tool_event_texts(data, context.project_id, context.run_id)?;
+    let events = server_tool_events(texts, context)?;
+    let (_, created) = model_write_state(&events)?;
+    let mut matches = created
+        .into_iter()
+        .filter(|item| item.model_id == model_id && !item.verified && item.phase == context.phase);
+    let Some(item) = matches.next() else {
+        return Ok(None);
+    };
+    if matches.next().is_some() {
+        return Err("multiple creation operations returned the same model ID".into());
+    }
+    Ok(Some(item.operation_id))
+}
+
+fn pilot_models_verified(
+    data: &std::path::Path,
+    project_id: Uuid,
+    run_id: Uuid,
+    repository_id: &str,
+    evidence: &PilotEvidence,
+) -> Result<bool, String> {
+    let created = recorded_created_models(data, project_id, run_id, repository_id)?;
+    Ok(evidence
+        .detail_model_ids
+        .iter()
+        .chain(evidence.overview_model_id.iter())
+        .all(|model_id| {
+            created.iter().any(|item| {
+                item.phase == WorkflowPhase::Pilot && item.verified && &item.model_id == model_id
+            })
+        }))
+}
+
+fn recorded_created_models(
+    data: &std::path::Path,
+    project_id: Uuid,
+    run_id: Uuid,
+    repository_id: &str,
+) -> Result<Vec<CreatedModel>, String> {
+    let context = ToolEventContext {
+        project_id,
+        run_id,
+        repository_id: repository_id.to_owned(),
+        phase: WorkflowPhase::Pilot,
+        requested_model_id: None,
+        requested_language_id: None,
+        compare_language_id: None,
+        review_detail_model_ids: None,
+        review_layout_mode: None,
+        find_query: None,
+        area: None,
+        operation_id: None,
+        event_kind: None,
+        creation_attempt: false,
+        verified_creation_operation_id: None,
+        phase_write_snapshot: None,
+        check_scope_complete: None,
+    };
+    let texts = projects::list_run_tool_event_texts(data, project_id, run_id)?;
+    let events = server_tool_events(texts, &context)?;
+    let (_, created) = model_write_state(&events)?;
+    Ok(created)
+}
+
+struct CheckScopes<'a> {
+    requested_models: &'a [(&'a str, Vec<&'a str>)],
+    navigation_models: &'a [&'a str],
+    navigation_edges: &'a [(&'a str, &'a str)],
+    coverage_register: &'a [G1Process],
+    compare_language: Option<&'a str>,
+    overview_reviews: &'a [(&'a str, Vec<&'a str>, Option<&'a str>)],
+    area: Option<&'a str>,
+    handoff_rows: &'a [(String, &'a str, &'a str)],
+    allow_unresolved: bool,
+}
+
+fn recorded_tool_checks_match<'a>(
+    data: &std::path::Path,
+    project_id: Uuid,
+    run_id: Uuid,
+    repository_id: &str,
+    phase: WorkflowPhase,
+    checks: impl IntoIterator<Item = &'a ToolCheckEvidence>,
+    scopes: CheckScopes<'_>,
+) -> Result<bool, String> {
+    let context = ToolEventContext {
+        project_id,
+        run_id,
+        repository_id: repository_id.to_owned(),
+        phase: phase.clone(),
+        requested_model_id: None,
+        requested_language_id: None,
+        compare_language_id: None,
+        review_detail_model_ids: None,
+        review_layout_mode: None,
+        find_query: None,
+        area: None,
+        operation_id: None,
+        event_kind: None,
+        creation_attempt: false,
+        verified_creation_operation_id: None,
+        phase_write_snapshot: None,
+        check_scope_complete: None,
+    };
+    let texts = projects::list_run_tool_event_texts(data, project_id, run_id)?;
+    let events = server_tool_events(texts, &context)?;
+    if model_write_state(&events)?.0 && !scopes.allow_unresolved {
+        return Ok(false);
+    }
+    let snapshot = phase_write_snapshot(&events, &phase);
+    Ok(checks.into_iter().all(|check| {
+        check.event_id.as_ref().is_some_and(|id| {
+            events.iter().any(|event| {
+                &event.event_id == id
+                    && event.phase == phase
+                    && event.tool == check.tool
+                    && (check.tool != "list_untranslated_symbols"
+                        || event.requested_language_id == check.language_id)
+                    && (check.tool != "list_untranslated_symbols"
+                        || event.compare_language_id.as_deref() == scopes.compare_language)
+                    && (check.tool != "review_process_model"
+                        || review_arguments_match(event, scopes.overview_reviews))
+                    && scopes
+                        .area
+                        .is_none_or(|area| event.area.as_deref() == Some(area))
+                    && (!check.passed
+                        || event.tool != "verify_handoffs"
+                        || handoffs_cover_contract(event, scopes.handoff_rows))
+                    && event.operation_id.is_none()
+                    && event.result.is_some()
+                    && event.phase_write_snapshot.as_deref() == Some(snapshot.as_str())
+                    && scopes
+                        .requested_models
+                        .iter()
+                        .find(|(tool, _)| *tool == check.tool)
+                        .is_none_or(|(_, models)| {
+                            event
+                                .requested_model_id
+                                .as_deref()
+                                .is_some_and(|id| models.contains(&id))
+                        })
+                    && (event.outcome == ToolCallOutcome::Succeeded
+                        || (!check.passed && event.outcome == ToolCallOutcome::Failed))
+                    && (!check.passed || check_result_passes(event))
+                    && (!check.passed
+                        || event.tool != "get_navigation_tree"
+                        || navigation_covers_models(
+                            event,
+                            scopes.navigation_models,
+                            scopes.navigation_edges,
+                        ))
+                    && (!check.passed
+                        || event.tool != "verify_process_coverage"
+                        || coverage_matches_register(event, scopes.coverage_register))
+            })
+        })
+    }))
+}
+
+/// An overview or L0 review must name its detail models, and L0 its band layout;
+/// a review without them does not check the map's scope. An overview names all
+/// of its area's details. L0 (`threeBand`) names the models on its core spine,
+/// which must be a non-empty subset of the registered models.
+fn review_arguments_match(
+    event: &ModelToolEvent,
+    overviews: &[(&str, Vec<&str>, Option<&str>)],
+) -> bool {
+    let Some((_, details, layout)) = overviews
+        .iter()
+        .find(|(model, _, _)| event.requested_model_id.as_deref() == Some(*model))
+    else {
+        return true;
+    };
+    let expected = details.iter().copied().collect::<BTreeSet<_>>();
+    let observed = event
+        .review_detail_model_ids
+        .iter()
+        .flatten()
+        .map(String::as_str)
+        .collect::<BTreeSet<_>>();
+    let scope_matches = if *layout == Some("threeBand") {
+        !observed.is_empty() && observed.is_subset(&expected)
+    } else {
+        observed == expected
+    };
+    !expected.is_empty()
+        && scope_matches
+        && layout.is_none_or(|layout| event.review_layout_mode.as_deref() == Some(layout))
+}
+
+/// A passing `verify_handoffs` result must contain a passing row for each contract
+/// row: the business object from the producer's to the consumer's detail model.
+fn handoffs_cover_contract(event: &ModelToolEvent, rows: &[(String, &str, &str)]) -> bool {
+    if rows.is_empty() {
+        return true;
+    }
+    let Some(results) = event
+        .result
+        .as_deref()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok())
+        .and_then(|result| result["data"]["results"].as_array().cloned())
+    else {
+        return false;
+    };
+    rows.iter().all(|(business_object, producer, consumer)| {
+        results.iter().any(|row| {
+            row["pass"].as_bool() == Some(true)
+                && row["fromModelId"].as_str() == Some(*producer)
+                && row["toModelId"].as_str() == Some(*consumer)
+                && row["title"]
+                    .as_str()
+                    .is_some_and(|title| title.trim().to_lowercase() == *business_object)
+        })
+    })
+}
+
+#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct ProcessModel {
+    process_title: String,
+    model_id: String,
+}
+
+/// Template phase 6, after L0 and before the read-only Q4/Q5.
+#[derive(Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct ConsolidationEvidenceArtifact {
+    version: u8,
+    project_id: String,
+    run_id: String,
+    target_repository_id: String,
+    /// Which detail model realises each G1 register process named in the handoff contract.
+    process_models: Vec<ProcessModel>,
+    checks: Vec<ToolCheckEvidence>,
+}
+
+impl ConsolidationEvidenceArtifact {
+    fn valid(&self) -> bool {
+        self.version == 1
+            && !self.process_models.is_empty()
+            && self.process_models.len() <= 256
+            && self
+                .process_models
+                .iter()
+                .all(|item| canonical_uuid(&item.model_id).is_some())
+            && self
+                .process_models
+                .iter()
+                .map(|item| &item.process_title)
+                .collect::<BTreeSet<_>>()
+                .len()
+                == self.process_models.len()
+            && self
+                .process_models
+                .iter()
+                .map(|item| &item.model_id)
+                .collect::<BTreeSet<_>>()
+                .len()
+                == self.process_models.len()
+            && check_set_valid(
+                &self.checks,
+                &[
+                    "verify_handoffs",
+                    "list_orphan_symbols",
+                    "list_untranslated_symbols",
+                    "describe_role",
+                    "verify_document_links",
+                ],
+            )
+            && self.checks.iter().all(|check| check.event_id.is_some())
+    }
+
+    /// The contract rows with the business object lowercased and both processes
+    /// replaced by their mapped detail models, or `None` if a process is unmapped.
+    fn contract_models<'a>(
+        &'a self,
+        handoff: &HandoffArtifact,
+    ) -> Option<Vec<(String, &'a str, &'a str)>> {
+        let model = |title: &str| {
+            self.process_models
+                .iter()
+                .find(|item| item.process_title == title)
+                .map(|item| item.model_id.as_str())
+        };
+        handoff
+            .contract_rows
+            .iter()
+            .map(|row| {
+                Some((
+                    row.business_object.trim().to_lowercase(),
+                    model(&row.producer_process)?,
+                    model(&row.consumer_process)?,
+                ))
+            })
+            .collect()
+    }
+}
+
+fn pilot_checks_verified(
+    data: &std::path::Path,
+    project_id: Uuid,
+    run_id: Uuid,
+    repository_id: &str,
+    evidence: &PilotEvidence,
+    setup: &G2Setup,
+) -> Result<bool, String> {
+    if !evidence.ready_for_review()
+        || !translation_languages_complete(&evidence.checks, &setup.language_ids)
+    {
+        return Ok(false);
+    }
+    let pilot_overview = evidence
+        .overview_model_id
+        .as_deref()
+        .map(|overview| {
+            (
+                overview,
+                evidence
+                    .detail_model_ids
+                    .iter()
+                    .map(String::as_str)
+                    .collect(),
+                None,
+            )
+        })
+        .into_iter()
+        .collect::<Vec<_>>();
+    for review in &evidence.model_reviews {
+        if !recorded_tool_checks_match(
+            data,
+            project_id,
+            run_id,
+            repository_id,
+            WorkflowPhase::Pilot,
+            [&review.check],
+            CheckScopes {
+                requested_models: &[("review_process_model", vec![&review.model_id])],
+                navigation_models: &[],
+                navigation_edges: &[],
+                coverage_register: &[],
+                compare_language: None,
+                overview_reviews: &pilot_overview,
+                area: None,
+                handoff_rows: &[],
+                allow_unresolved: true,
+            },
+        )? {
+            return Ok(false);
+        }
+    }
+    for item in &evidence.model_breakdowns {
+        if !recorded_tool_checks_match(
+            data,
+            project_id,
+            run_id,
+            repository_id,
+            WorkflowPhase::Pilot,
+            [&item.check],
+            CheckScopes {
+                requested_models: &[("get_breakdowns", vec![&item.model_id])],
+                navigation_models: &[],
+                navigation_edges: &[],
+                coverage_register: &[],
+                compare_language: None,
+                overview_reviews: &[],
+                area: None,
+                handoff_rows: &[],
+                allow_unresolved: true,
+            },
+        )? {
+            return Ok(false);
+        }
+    }
+    recorded_tool_checks_match(
+        data,
+        project_id,
+        run_id,
+        repository_id,
+        WorkflowPhase::Pilot,
+        &evidence.checks,
+        CheckScopes {
+            requested_models: &[],
+            navigation_models: &[],
+            navigation_edges: &[],
+            coverage_register: &[],
+            compare_language: translation_compare_language(&setup.language_ids),
+            overview_reviews: &[],
+            area: None,
+            handoff_rows: &[],
+            allow_unresolved: true,
+        },
+    )
+}
+
+fn expansion_reviews_verified(
+    data: &std::path::Path,
+    project_id: Uuid,
+    run_id: Uuid,
+    repository_id: &str,
+    artifact: &ExpansionEvidenceArtifact,
+) -> Result<bool, String> {
+    let area_overviews = artifact
+        .areas
+        .iter()
+        .filter_map(|area| {
+            Some((
+                area.overview_model_id.as_deref()?,
+                area.detail_model_ids.iter().map(String::as_str).collect(),
+                None,
+            ))
+        })
+        .collect::<Vec<_>>();
+    for (area, review) in artifact
+        .areas
+        .iter()
+        .flat_map(|area| area.model_reviews.iter().map(move |review| (area, review)))
+    {
+        if !recorded_tool_checks_match(
+            data,
+            project_id,
+            run_id,
+            repository_id,
+            WorkflowPhase::Expansion,
+            [&review.check],
+            CheckScopes {
+                requested_models: &[("review_process_model", vec![&review.model_id])],
+                navigation_models: &[],
+                navigation_edges: &[],
+                coverage_register: &[],
+                compare_language: None,
+                overview_reviews: &area_overviews,
+                area: Some(&area.name),
+                handoff_rows: &[],
+                allow_unresolved: false,
+            },
+        )? {
+            return Ok(false);
+        }
+    }
+    for (area, item) in artifact
+        .areas
+        .iter()
+        .flat_map(|area| area.model_breakdowns.iter().map(move |item| (area, item)))
+    {
+        if !recorded_tool_checks_match(
+            data,
+            project_id,
+            run_id,
+            repository_id,
+            WorkflowPhase::Expansion,
+            [&item.check],
+            CheckScopes {
+                requested_models: &[("get_breakdowns", vec![&item.model_id])],
+                navigation_models: &[],
+                navigation_edges: &[],
+                coverage_register: &[],
+                compare_language: None,
+                overview_reviews: &[],
+                area: Some(&area.name),
+                handoff_rows: &[],
+                allow_unresolved: false,
+            },
+        )? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn coverage_matches_register(event: &ModelToolEvent, register: &[G1Process]) -> bool {
+    let Some(rows) = event
+        .result
+        .as_deref()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok())
+        .and_then(|result| result["data"]["rows"].as_array().cloned())
+    else {
+        return false;
+    };
+    if register.is_empty() || rows.len() != register.len() {
+        return false;
+    }
+    let expected = register
+        .iter()
+        .map(|process| process.title.as_str())
+        .collect::<BTreeSet<_>>();
+    let actual = rows
+        .iter()
+        .filter_map(|row| {
+            let object = row["expected"].as_object()?;
+            (object.len() == 1)
+                .then(|| object.get("title")?.as_str())
+                .flatten()
+        })
+        .collect::<BTreeSet<_>>();
+    actual.len() == rows.len() && actual == expected
+}
+
+fn navigation_covers_models(
+    event: &ModelToolEvent,
+    expected: &[&str],
+    expected_edges: &[(&str, &str)],
+) -> bool {
+    fn collect<'a>(
+        node: &'a serde_json::Value,
+        models: &mut BTreeSet<&'a str>,
+        edges: &mut BTreeSet<(&'a str, &'a str)>,
+    ) -> bool {
+        let Some(model_id) = node["modelId"]
+            .as_str()
+            .filter(|id| canonical_uuid(id).is_some())
+        else {
+            return false;
+        };
+        let Some(children) = node["children"].as_array() else {
+            return false;
+        };
+        models.insert(model_id);
+        children.iter().all(|child| {
+            if let Some(child_id) = child["modelId"].as_str() {
+                edges.insert((model_id, child_id));
+            }
+            collect(child, models, edges)
+        })
+    }
+
+    let Some(result) = event
+        .result
+        .as_deref()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok())
+    else {
+        return false;
+    };
+    let Some(roots) = result["data"]["roots"].as_array() else {
+        return false;
+    };
+    let mut models = BTreeSet::new();
+    let mut edges = BTreeSet::new();
+    roots.len() == 1
+        && roots[0]["modelId"].as_str() == event.requested_model_id.as_deref()
+        && collect(&roots[0], &mut models, &mut edges)
+        && expected.iter().all(|model| models.contains(model))
+        && expected_edges.iter().all(|edge| edges.contains(edge))
+}
+
+fn check_result_passes(event: &ModelToolEvent) -> bool {
+    if matches!(
+        event.tool.as_str(),
+        "verify_document_links" | "list_orphan_symbols" | "list_untranslated_symbols"
+    ) && event.check_scope_complete != Some(true)
+    {
+        return false;
+    }
+    let Some(result) = event
+        .result
+        .as_deref()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok())
+    else {
+        return !matches!(
+            event.tool.as_str(),
+            "review_process_model"
+                | "get_breakdowns"
+                | "get_navigation_tree"
+                | "verify_process_coverage"
+                | "verify_handoffs"
+                | "verify_document_links"
+                | "list_orphan_symbols"
+                | "list_untranslated_symbols"
+        );
+    };
+    let data = &result["data"];
+    match event.tool.as_str() {
+        "get_breakdowns" => result["breakdowns"].as_array().is_some_and(|links| {
+            !links.is_empty()
+                && links.iter().any(|link| {
+                    link["symbol"]
+                        .as_str()
+                        .or_else(|| link["symbol"]["uuid"].as_str())
+                        .is_some_and(|id| canonical_uuid(id).is_some())
+                })
+        }),
+        "review_process_model" => {
+            result["modelId"].as_str() == event.requested_model_id.as_deref()
+                && event.requested_model_id.is_some()
+                && result["ok"].as_bool() == Some(true)
+                && result["summary"]["ok"].as_bool() == Some(true)
+                && result["summary"]["errorCount"].as_u64() == Some(0)
+                && result["findings"].as_array().is_some_and(|findings| {
+                    findings.iter().all(|finding| {
+                        matches!(finding["severity"].as_str(), Some("warning" | "info"))
+                    })
+                })
+        }
+        "get_navigation_tree" => {
+            data["missingUpwardLinks"]
+                .as_array()
+                .is_some_and(Vec::is_empty)
+                && data["roots"].as_array().is_some_and(|roots| {
+                    roots
+                        .iter()
+                        .any(|root| root["modelId"].as_str() == event.requested_model_id.as_deref())
+                })
+        }
+        "verify_process_coverage" => {
+            data["allPass"].as_bool() == Some(true)
+                && data["rows"].as_array().is_some_and(|rows| {
+                    !rows.is_empty()
+                        && data["total"].as_u64() == Some(rows.len() as u64)
+                        && data["passCount"].as_u64() == Some(rows.len() as u64)
+                        && rows.iter().all(|row| {
+                            row["pass"].as_bool() == Some(true)
+                                && row["covered"].as_bool() == Some(true)
+                                && row["reachableFromRoot"].as_bool() == Some(true)
+                                && row["matches"].as_array().is_some_and(|matches| {
+                                    !matches.is_empty()
+                                        && matches.iter().all(|item| {
+                                            item["modelId"]
+                                                .as_str()
+                                                .is_some_and(|id| canonical_uuid(id).is_some())
+                                        })
+                                })
+                        })
+                })
+        }
+        "verify_handoffs" => {
+            data["allPass"].as_bool() == Some(true)
+                && data["results"].as_array().is_some_and(|rows| {
+                    !rows.is_empty()
+                        && data["total"].as_u64() == Some(rows.len() as u64)
+                        && rows.iter().all(|row| {
+                            row["pass"].as_bool() == Some(true) && row.get("ioCheckError").is_none()
+                        })
+                })
+        }
+        "verify_document_links" => {
+            data["allPass"].as_bool() == Some(true) && data["truncated"].as_bool() == Some(false)
+        }
+        "list_orphan_symbols" => {
+            data["orphanCount"].as_u64() == Some(0) && data["truncated"].as_bool() == Some(false)
+        }
+        "list_untranslated_symbols" => {
+            data["total"].as_u64() == Some(0)
+                && data["languageId"]
+                    .as_str()
+                    .is_some_and(|id| event.requested_language_id.as_deref() == Some(id))
+        }
+        _ => true,
+    }
+}
+
+pub(crate) fn ensure_model_write_event_capacity(
+    data: &std::path::Path,
+    context: &ToolEventContext,
+) -> Result<(), String> {
+    projects::ensure_tool_write_event_capacity(data, context.project_id, context.run_id)
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case")]
 enum WorkflowGate {
     G0,
     G1,
+    Handoff,
     G2,
     G3,
     Expansion,
     L0,
+    Consolidation,
     Q4,
     Q5,
     Delivery,
@@ -104,34 +1747,14 @@ fn gate_allowed_in_phase(gate: &WorkflowGate, phase: &WorkflowPhase) -> bool {
     match gate {
         WorkflowGate::G0 => true,
         WorkflowGate::G1 => !matches!(phase, WorkflowPhase::G0),
-        WorkflowGate::G2 => matches!(
-            phase,
-            WorkflowPhase::G2
-                | WorkflowPhase::Pilot
-                | WorkflowPhase::Expansion
-                | WorkflowPhase::L0
-                | WorkflowPhase::Q4Q5
-                | WorkflowPhase::Acceptance
-        ),
-        WorkflowGate::G3 => matches!(
-            phase,
-            WorkflowPhase::Pilot
-                | WorkflowPhase::Expansion
-                | WorkflowPhase::L0
-                | WorkflowPhase::Q4Q5
-                | WorkflowPhase::Acceptance
-        ),
-        WorkflowGate::Expansion => matches!(
-            phase,
-            WorkflowPhase::Expansion
-                | WorkflowPhase::L0
-                | WorkflowPhase::Q4Q5
-                | WorkflowPhase::Acceptance
-        ),
-        WorkflowGate::L0 => matches!(
-            phase,
-            WorkflowPhase::L0 | WorkflowPhase::Q4Q5 | WorkflowPhase::Acceptance
-        ),
+        WorkflowGate::Handoff => phase_rank(phase) >= phase_rank(&WorkflowPhase::G2),
+        WorkflowGate::G2 => phase_rank(phase) >= phase_rank(&WorkflowPhase::G2),
+        WorkflowGate::G3 => phase_rank(phase) >= phase_rank(&WorkflowPhase::Pilot),
+        WorkflowGate::Expansion => phase_rank(phase) >= phase_rank(&WorkflowPhase::Expansion),
+        WorkflowGate::L0 => phase_rank(phase) >= phase_rank(&WorkflowPhase::L0),
+        WorkflowGate::Consolidation => {
+            phase_rank(phase) >= phase_rank(&WorkflowPhase::Consolidation)
+        }
         WorkflowGate::Q4 | WorkflowGate::Q5 => {
             matches!(phase, WorkflowPhase::Q4Q5 | WorkflowPhase::Acceptance)
         }
@@ -169,6 +1792,8 @@ struct GateDecision {
     actor: DecisionActor,
     outcome: DecisionOutcome,
     decided_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    artifact_revision: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -211,12 +1836,196 @@ struct G2EvidenceArtifact {
     setup: G2Setup,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct HandoffArtifact {
+    version: u8,
+    project_id: String,
+    run_id: String,
+    target_repository_id: String,
+    g1_design_revision: String,
+    handoff_contract: String,
+    /// Version 3: one row per shared business object, naming G1 register processes.
+    #[serde(default)]
+    contract_rows: Vec<HandoffRow>,
+    reviewed: bool,
+    setup: G2Setup,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct HandoffRow {
+    business_object: String,
+    producer_process: String,
+    consumer_process: String,
+}
+
+impl HandoffArtifact {
+    /// Version 3 rows must name distinct register processes and be unique.
+    fn rows_match_register(&self, register: &[G1Process]) -> bool {
+        let titles = register
+            .iter()
+            .map(|process| process.title.as_str())
+            .collect::<BTreeSet<_>>();
+        let valid_name = |name: &str| {
+            !name.trim().is_empty()
+                && name.trim() == name
+                && name.len() <= 160
+                && !name.chars().any(char::is_control)
+        };
+        self.version == 3
+            && !self.contract_rows.is_empty()
+            && self.contract_rows.len() <= 256
+            && self.contract_rows.iter().all(|row| {
+                valid_name(&row.business_object)
+                    && titles.contains(row.producer_process.as_str())
+                    && titles.contains(row.consumer_process.as_str())
+                    && row.producer_process != row.consumer_process
+            })
+            && self
+                .contract_rows
+                .iter()
+                .map(|row| {
+                    (
+                        row.business_object.to_lowercase(),
+                        &row.producer_process,
+                        &row.consumer_process,
+                    )
+                })
+                .collect::<BTreeSet<_>>()
+                .len()
+                == self.contract_rows.len()
+    }
+}
+
+impl HandoffArtifact {
+    fn valid_for(
+        &self,
+        project_id: Uuid,
+        run: &RunRecord,
+        evidence: &[GateEvidenceRef],
+        target: Option<&str>,
+        setup: Option<&G2Setup>,
+    ) -> bool {
+        let g1_revision = evidence
+            .iter()
+            .rev()
+            .find(|item| item.gate == WorkflowGate::G1 && item.artifact_name == "G1-DESIGN.md")
+            .map(|item| item.artifact_revision.as_str());
+        let setup_matches = setup.is_some_and(|setup| {
+            setup.language_ids == self.setup.language_ids
+                && setup.document_root_key == self.setup.document_root_key
+                && setup.document_root_value == self.setup.document_root_value
+        });
+        ((self.version == 2 && self.contract_rows.is_empty())
+            || (self.version == 3 && !self.contract_rows.is_empty()))
+            && self.project_id == project_id.to_string()
+            && artifact_run_matches(run, &self.run_id)
+            && self.target_repository_id == target.unwrap_or_default()
+            && g1_revision == Some(self.g1_design_revision.as_str())
+            && self.reviewed
+            && self.handoff_contract.trim().len() >= 20
+            && self.handoff_contract.len() <= 16_384
+            && !self
+                .handoff_contract
+                .chars()
+                .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+            && self.setup.valid()
+            && self.setup.repository_confirmed
+            && self.setup.empty_repository_confirmed
+            && self.setup.write_scope_repository_id.as_deref()
+                == Some(self.target_repository_id.as_str())
+            && setup_matches
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct G1Scope {
+    version: u8,
+    project_id: String,
+    run_id: String,
+    pilot_area: String,
+    pilot_process: String,
+    planned_areas: Vec<String>,
+    #[serde(default)]
+    process_register: Vec<G1Process>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct G1Process {
+    title: String,
+    source_id: String,
+}
+
+impl G1Scope {
+    fn valid_for(&self, project_id: Uuid, run: &RunRecord) -> bool {
+        let valid_name = |name: &str| {
+            !name.trim().is_empty()
+                && name.trim() == name
+                && name.len() <= 160
+                && !name.chars().any(char::is_control)
+        };
+        let valid_register = match self.version {
+            1 => self.process_register.is_empty(),
+            2 => {
+                !self.process_register.is_empty()
+                    && self.process_register.len() <= 256
+                    && self.process_register.iter().all(|process| {
+                        valid_name(&process.title)
+                            && std::iter::once(&run.plan)
+                                .chain(run.source_baseline.iter())
+                                .any(|source| source.source_id == process.source_id)
+                    })
+                    && self
+                        .process_register
+                        .iter()
+                        .map(|process| process.title.to_lowercase())
+                        .collect::<BTreeSet<_>>()
+                        .len()
+                        == self.process_register.len()
+                    && self
+                        .process_register
+                        .iter()
+                        .any(|process| process.title == self.pilot_process)
+            }
+            _ => false,
+        };
+        valid_register
+            && self.project_id == project_id.to_string()
+            && artifact_run_matches(run, &self.run_id)
+            && valid_name(&self.pilot_area)
+            && valid_name(&self.pilot_process)
+            && !self.planned_areas.is_empty()
+            && self.planned_areas.len() <= 32
+            && self.planned_areas.iter().all(|area| valid_name(area))
+            && self.planned_areas.iter().collect::<BTreeSet<_>>().len() == self.planned_areas.len()
+            && self.planned_areas.contains(&self.pilot_area)
+    }
+}
+
+fn g1_scope_from_design(text: &str) -> Option<G1Scope> {
+    let rest = text.strip_prefix("<!-- IMS-G1-SCOPE\n")?;
+    let (scope, narrative) = rest.split_once("\n-->\n")?;
+    if narrative.trim().len() < 40 {
+        return None;
+    }
+    serde_json::from_str(scope).ok()
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct PilotEvidence {
     pilot_area: String,
     detail_model_ids: Vec<String>,
     overview_model_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    model_reviews: Vec<PilotModelReview>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    model_breakdowns: Vec<PilotModelReview>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    checks: Vec<ToolCheckEvidence>,
     models_reviewed: bool,
     findings_resolved: bool,
     breakdowns_linked: bool,
@@ -226,6 +2035,17 @@ struct PilotEvidence {
     client_reviewed: bool,
     source_fidelity_reviewed: bool,
     review_notes: String,
+}
+
+fn same_pilot_review_basis(left: &PilotEvidence, right: &PilotEvidence) -> bool {
+    let mut left = left.clone();
+    let mut right = right.clone();
+    for evidence in [&mut left, &mut right] {
+        evidence.client_reviewed = false;
+        evidence.source_fidelity_reviewed = false;
+        evidence.review_notes.clear();
+    }
+    left == right
 }
 
 #[derive(Debug, Deserialize, PartialEq, Eq)]
@@ -238,18 +2058,40 @@ struct PilotEvidenceArtifact {
     evidence: PilotEvidence,
 }
 
-#[derive(Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct PilotModelReview {
+    model_id: String,
+    check: ToolCheckEvidence,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct ToolCheckEvidence {
     tool: String,
     passed: bool,
     result: String,
     exception: Option<String>,
+    #[serde(default)]
+    event_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    language_id: Option<String>,
 }
 
 impl ToolCheckEvidence {
     fn valid(&self, allowed_tools: &[&str]) -> bool {
         allowed_tools.contains(&self.tool.as_str())
+            && if self.tool == "list_untranslated_symbols" {
+                self.language_id
+                    .as_deref()
+                    .is_some_and(|id| canonical_uuid(id).is_some())
+            } else {
+                self.language_id.is_none()
+            }
+            && self
+                .event_id
+                .as_deref()
+                .is_none_or(|id| canonical_uuid(id).is_some())
             && !self.result.trim().is_empty()
             && self.result.len() <= 8192
             && !self
@@ -272,6 +2114,100 @@ impl ToolCheckEvidence {
     }
 }
 
+fn check_set_valid(checks: &[ToolCheckEvidence], required: &[&str]) -> bool {
+    checks.len() >= required.len()
+        && checks.len() <= required.len() + 15
+        && checks.iter().all(|check| check.valid(required))
+        && checks
+            .iter()
+            .map(|check| (check.tool.as_str(), check.language_id.as_deref()))
+            .collect::<BTreeSet<_>>()
+            .len()
+            == checks.len()
+        && required
+            .iter()
+            .all(|tool| checks.iter().any(|check| check.tool == *tool))
+}
+
+/// The languages whose translation is checked: each secondary language against the
+/// primary (the first G2 language), or the only language of a one-language repository.
+fn translation_languages(languages: &[String]) -> &[String] {
+    if languages.len() > 1 {
+        &languages[1..]
+    } else {
+        languages
+    }
+}
+
+/// The `compareLanguageId` a translation check must use.
+fn translation_compare_language(languages: &[String]) -> Option<&str> {
+    (languages.len() > 1).then(|| languages[0].as_str())
+}
+
+fn translation_languages_complete(checks: &[ToolCheckEvidence], languages: &[String]) -> bool {
+    let languages = translation_languages(languages);
+    let observed = checks
+        .iter()
+        .filter(|check| check.tool == "list_untranslated_symbols")
+        .filter_map(|check| check.language_id.as_deref())
+        .collect::<BTreeSet<_>>();
+    !languages.is_empty()
+        && observed
+            == languages
+                .iter()
+                .map(String::as_str)
+                .collect::<BTreeSet<_>>()
+}
+
+fn navigation_model_ids<'a>(
+    expansion: &'a ExpansionEvidenceArtifact,
+    pilot: Option<&'a PilotEvidence>,
+) -> Vec<&'a str> {
+    let mut ids = expansion
+        .areas
+        .iter()
+        .flat_map(|area| {
+            area.detail_model_ids
+                .iter()
+                .map(String::as_str)
+                .chain(area.overview_model_id.as_deref())
+        })
+        .collect::<Vec<_>>();
+    if let Some(pilot) = pilot {
+        ids.extend(pilot.detail_model_ids.iter().map(String::as_str));
+        ids.extend(pilot.overview_model_id.as_deref());
+    }
+    ids
+}
+
+fn navigation_area_edges<'a>(
+    expansion: &'a ExpansionEvidenceArtifact,
+    pilot: Option<&'a PilotEvidence>,
+) -> Vec<(&'a str, &'a str)> {
+    let mut edges = expansion
+        .areas
+        .iter()
+        .flat_map(|area| {
+            area.overview_model_id.iter().flat_map(|overview| {
+                area.detail_model_ids
+                    .iter()
+                    .map(move |detail| (overview.as_str(), detail.as_str()))
+            })
+        })
+        .collect::<Vec<_>>();
+    if let Some(pilot) = pilot
+        && let Some(overview) = pilot.overview_model_id.as_deref()
+    {
+        edges.extend(
+            pilot
+                .detail_model_ids
+                .iter()
+                .map(|detail| (overview, detail.as_str())),
+        );
+    }
+    edges
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 enum AreaDisposition {
@@ -286,6 +2222,10 @@ struct ExpansionAreaEvidence {
     disposition: AreaDisposition,
     detail_model_ids: Vec<String>,
     overview_model_id: Option<String>,
+    #[serde(default)]
+    model_reviews: Vec<PilotModelReview>,
+    #[serde(default)]
+    model_breakdowns: Vec<PilotModelReview>,
     checks: Vec<ToolCheckEvidence>,
     reason: String,
 }
@@ -313,37 +2253,53 @@ impl ExpansionAreaEvidence {
                             || (self.detail_model_ids.len() > 1
                                 && self.overview_model_id.is_some()))
                         && self.reason.trim().is_empty()
-                        && self.checks.len() == 4
+                        && self.model_reviews.len()
+                            == self.detail_model_ids.len()
+                                + usize::from(self.overview_model_id.is_some())
+                        && self.model_reviews.iter().all(|review| {
+                            (self.detail_model_ids.contains(&review.model_id)
+                                || self.overview_model_id.as_ref() == Some(&review.model_id))
+                                && review.check.valid(&["review_process_model"])
+                                && review.check.event_id.is_some()
+                        })
                         && self
-                            .checks
+                            .model_reviews
                             .iter()
-                            .map(|check| check.tool.as_str())
+                            .map(|review| &review.model_id)
                             .collect::<BTreeSet<_>>()
                             .len()
-                            == 4
-                        && self.checks.iter().all(|check| {
-                            check.valid(&[
-                                "review_process_model",
+                            == self.model_reviews.len()
+                        && self.model_breakdowns.len() == self.detail_model_ids.len()
+                        && self.model_breakdowns.iter().all(|item| {
+                            self.detail_model_ids.contains(&item.model_id)
+                                && item.check.tool == "get_breakdowns"
+                                && item.check.valid(&["get_breakdowns"])
+                                && item.check.event_id.is_some()
+                        })
+                        && self
+                            .model_breakdowns
+                            .iter()
+                            .map(|item| &item.model_id)
+                            .collect::<BTreeSet<_>>()
+                            .len()
+                            == self.model_breakdowns.len()
+                        && check_set_valid(
+                            &self.checks,
+                            &[
                                 "verify_handoffs",
                                 "verify_document_links",
                                 "list_untranslated_symbols",
-                            ])
-                        })
-                        && [
-                            "review_process_model",
-                            "verify_handoffs",
-                            "verify_document_links",
-                            "list_untranslated_symbols",
-                        ]
-                        .iter()
-                        .all(|tool| self.checks.iter().any(|check| check.tool == *tool))
+                            ],
+                        )
                 }
                 AreaDisposition::OutOfScope => {
                     !self.reason.trim().is_empty()
                         && self.reason.len() <= 4096
                         && self.detail_model_ids.is_empty()
                         && self.overview_model_id.is_none()
+                        && self.model_reviews.is_empty()
                         && self.checks.is_empty()
+                        && self.model_breakdowns.is_empty()
                 }
             }
     }
@@ -388,6 +2344,37 @@ impl ExpansionEvidenceArtifact {
     }
 }
 
+fn expansion_models_verified(
+    data: &std::path::Path,
+    project_id: Uuid,
+    run: &RunRecord,
+    artifact: &ExpansionEvidenceArtifact,
+) -> Result<bool, String> {
+    let source_run_id = canonical_uuid(&artifact.run_id).ok_or("invalid expansion run ID")?;
+    let created = recorded_created_models(
+        data,
+        project_id,
+        source_run_id,
+        &artifact.target_repository_id,
+    )?;
+    Ok(artifact.areas.iter().all(|area| {
+        area.detail_model_ids
+            .iter()
+            .chain(area.overview_model_id.iter())
+            .all(|id| {
+                created.iter().any(|item| {
+                    item.phase == WorkflowPhase::Expansion
+                        && item.verified
+                        && &item.model_id == id
+                        && item.area.as_deref() == Some(area.name.as_str())
+                }) || run.pilot_evidence.as_ref().is_some_and(|pilot| {
+                    pilot.detail_model_ids.contains(id)
+                        || pilot.overview_model_id.as_ref() == Some(id)
+                })
+            })
+    }))
+}
+
 #[derive(Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct L0EvidenceArtifact {
@@ -396,15 +2383,36 @@ struct L0EvidenceArtifact {
     run_id: String,
     target_repository_id: String,
     model_id: String,
-    breakdowns: ToolCheckEvidence,
+    /// Version 1 only. Breakdowns live on the detail models, so `get_breakdowns(L0)`
+    /// proves nothing about L0; version 2 reviews L0 instead.
+    #[serde(default)]
+    breakdowns: Option<ToolCheckEvidence>,
+    #[serde(default)]
+    review: Option<ToolCheckEvidence>,
     navigation: ToolCheckEvidence,
 }
 
 impl L0EvidenceArtifact {
     fn valid(&self) -> bool {
-        canonical_uuid(&self.model_id).is_some()
-            && self.breakdowns.tool == "get_breakdowns"
-            && self.breakdowns.valid(&["get_breakdowns"])
+        let shape = match self.version {
+            1 => {
+                self.review.is_none()
+                    && self.breakdowns.as_ref().is_some_and(|check| {
+                        check.tool == "get_breakdowns" && check.valid(&["get_breakdowns"])
+                    })
+            }
+            2 => {
+                self.breakdowns.is_none()
+                    && self.review.as_ref().is_some_and(|check| {
+                        check.tool == "review_process_model"
+                            && check.valid(&["review_process_model"])
+                            && check.event_id.is_some()
+                    })
+            }
+            _ => false,
+        };
+        shape
+            && canonical_uuid(&self.model_id).is_some()
             && self.navigation.tool == "get_navigation_tree"
             && self.navigation.valid(&["get_navigation_tree"])
     }
@@ -430,18 +2438,7 @@ impl Q4EvidenceArtifact {
             "list_orphan_symbols",
             "list_untranslated_symbols",
         ];
-        self.checks.len() == required.len()
-            && self
-                .checks
-                .iter()
-                .map(|check| check.tool.as_str())
-                .collect::<BTreeSet<_>>()
-                .len()
-                == required.len()
-            && required
-                .iter()
-                .all(|tool| self.checks.iter().any(|check| check.tool == *tool))
-            && self.checks.iter().all(|check| check.valid(&required))
+        check_set_valid(&self.checks, &required)
     }
 }
 
@@ -454,10 +2451,21 @@ struct Q5EvidenceArtifact {
     target_repository_id: String,
     mapped_source_ids: Vec<String>,
     source_map: String,
+    #[serde(default)]
+    source_links: Vec<Q5SourceLink>,
+}
+
+#[derive(Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Q5SourceLink {
+    source_id: String,
+    model_ids: Vec<String>,
+    note: String,
+    exception: bool,
 }
 
 impl Q5EvidenceArtifact {
-    fn valid_for(&self, run: &RunRecord) -> bool {
+    fn valid_for(&self, run: &RunRecord, model_ids: &[&str]) -> bool {
         let expected = std::iter::once(&run.plan)
             .chain(run.source_baseline.iter())
             .map(|source| source.source_id.as_str())
@@ -481,6 +2489,35 @@ impl Q5EvidenceArtifact {
             && expected
                 .iter()
                 .all(|source_id| self.source_map.contains(source_id))
+            && self.source_links.len() == expected.len()
+            && self
+                .source_links
+                .iter()
+                .map(|link| link.source_id.as_str())
+                .collect::<BTreeSet<_>>()
+                == expected
+            && self.source_links.iter().all(|link| {
+                !link.note.trim().is_empty()
+                    && link.note.len() <= 4096
+                    && !link.note.contains("{{")
+                    && !link.note.contains("}}")
+                    && !link.note.contains("[TODO]")
+                    && !link
+                        .note
+                        .chars()
+                        .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+                    && link.model_ids.len() <= 32
+                    && link.model_ids.iter().collect::<BTreeSet<_>>().len() == link.model_ids.len()
+                    && link
+                        .model_ids
+                        .iter()
+                        .all(|id| model_ids.contains(&id.as_str()))
+                    && if link.exception {
+                        link.model_ids.is_empty()
+                    } else {
+                        !link.model_ids.is_empty()
+                    }
+            })
     }
 }
 
@@ -494,15 +2531,39 @@ struct DeliveryEvidenceArtifact {
     summary: String,
     human_tasks: String,
     review_notes: String,
+    #[serde(default)]
+    evidence: Vec<GateEvidenceRef>,
 }
 
 impl DeliveryEvidenceArtifact {
-    fn valid(&self) -> bool {
+    fn valid(&self, references: &[GateEvidenceRef]) -> bool {
+        let gates = [
+            WorkflowGate::G3,
+            WorkflowGate::Expansion,
+            WorkflowGate::L0,
+            WorkflowGate::Consolidation,
+            WorkflowGate::Q4,
+            WorkflowGate::Q5,
+        ];
         !self.summary.trim().is_empty()
             && self.summary.len() <= 16_384
             && !self.human_tasks.trim().is_empty()
             && self.human_tasks.len() <= 16_384
             && self.review_notes.len() <= 16_384
+            && self.evidence.len() == gates.len()
+            && gates.iter().all(|gate| {
+                let expected = references
+                    .iter()
+                    .rev()
+                    .find(|reference| reference.gate == *gate);
+                expected.is_some_and(|expected| {
+                    self.evidence
+                        .iter()
+                        .filter(|item| *item == expected)
+                        .count()
+                        == 1
+                })
+            })
     }
 }
 
@@ -521,6 +2582,39 @@ impl PilotEvidence {
             && self.overview_model_id.as_deref().is_none_or(|id| {
                 canonical_uuid(id).is_some() && !self.detail_model_ids.contains(&id.to_string())
             })
+            && self.model_reviews.len() <= 33
+            && self.model_reviews.iter().all(|review| {
+                (self.detail_model_ids.contains(&review.model_id)
+                    || self.overview_model_id.as_ref() == Some(&review.model_id))
+                    && review.check.valid(&["review_process_model"])
+            })
+            && self
+                .model_reviews
+                .iter()
+                .map(|review| &review.model_id)
+                .collect::<BTreeSet<_>>()
+                .len()
+                == self.model_reviews.len()
+            && self.model_breakdowns.len() <= 32
+            && self.model_breakdowns.iter().all(|item| {
+                self.detail_model_ids.contains(&item.model_id)
+                    && item.check.valid(&["get_breakdowns"])
+            })
+            && self
+                .model_breakdowns
+                .iter()
+                .map(|item| &item.model_id)
+                .collect::<BTreeSet<_>>()
+                .len()
+                == self.model_breakdowns.len()
+            && self.checks.len() <= 18
+            && self.checks.iter().all(|check| {
+                check.valid(&[
+                    "verify_handoffs",
+                    "verify_document_links",
+                    "list_untranslated_symbols",
+                ])
+            })
             && self.review_notes.len() <= 16_384
     }
 
@@ -529,6 +2623,26 @@ impl PilotEvidence {
             && !self.detail_model_ids.is_empty()
             && ((self.detail_model_ids.len() == 1 && self.overview_model_id.is_none())
                 || (self.detail_model_ids.len() > 1 && self.overview_model_id.is_some()))
+            && self.model_reviews.len()
+                == self.detail_model_ids.len() + usize::from(self.overview_model_id.is_some())
+            && self
+                .model_reviews
+                .iter()
+                .all(|review| review.check.event_id.is_some())
+            && self.model_breakdowns.len() == self.detail_model_ids.len()
+            && self
+                .model_breakdowns
+                .iter()
+                .all(|item| item.check.event_id.is_some())
+            && check_set_valid(
+                &self.checks,
+                &[
+                    "verify_handoffs",
+                    "verify_document_links",
+                    "list_untranslated_symbols",
+                ],
+            )
+            && self.checks.iter().all(|check| check.event_id.is_some())
             && self.models_reviewed
             && self.findings_resolved
             && self.breakdowns_linked
@@ -737,9 +2851,11 @@ impl RunRecord {
                                     decision.actor == DecisionActor::BusinessSpecialist
                                 }
                                 WorkflowGate::G0
+                                | WorkflowGate::Handoff
                                 | WorkflowGate::G2
                                 | WorkflowGate::Expansion
                                 | WorkflowGate::L0
+                                | WorkflowGate::Consolidation
                                 | WorkflowGate::Q4
                                 | WorkflowGate::Q5 => decision.actor == DecisionActor::Consultant,
                                 WorkflowGate::Delivery => {
@@ -748,6 +2864,8 @@ impl RunRecord {
                             }
                     });
                 if !accepted
+                    || (*gate == WorkflowGate::G1
+                        && !g1_decision_matches_evidence(&self.decisions, &self.gate_evidence))
                     || !self
                         .gate_evidence
                         .iter()
@@ -762,7 +2880,11 @@ impl RunRecord {
             run.gate_evidence = self
                 .gate_evidence
                 .iter()
-                .filter(|evidence| required_gates.contains(&evidence.gate))
+                .filter(|evidence| {
+                    required_gates.contains(&evidence.gate)
+                        || (evidence.gate == WorkflowGate::Handoff
+                            && phase_rank(&start_phase) >= phase_rank(&WorkflowPhase::G2))
+                })
                 .cloned()
                 .collect();
             run.decisions = self
@@ -820,7 +2942,17 @@ impl RunRecord {
                 .len()
                 == self.decisions.len()
             && self.decisions.iter().all(|decision| {
-                canonical_uuid(&decision.id).is_some() && decision.decided_at_ms > 0
+                canonical_uuid(&decision.id).is_some()
+                    && decision.decided_at_ms > 0
+                    && decision
+                        .artifact_revision
+                        .as_deref()
+                        .is_none_or(|revision| {
+                            (decision.gate == WorkflowGate::G1
+                                || (decision.gate == WorkflowGate::G3
+                                    && decision.actor == DecisionActor::Consultant))
+                                && canonical_uuid(revision).is_some()
+                        })
             })
             && self
                 .gate_evidence
@@ -838,6 +2970,7 @@ impl RunRecord {
                         | WorkflowPhase::Pilot
                         | WorkflowPhase::Expansion
                         | WorkflowPhase::L0
+                        | WorkflowPhase::Consolidation
                         | WorkflowPhase::Q4Q5
                         | WorkflowPhase::Acceptance
                 ))
@@ -848,6 +2981,7 @@ impl RunRecord {
                     WorkflowPhase::Pilot
                         | WorkflowPhase::Expansion
                         | WorkflowPhase::L0
+                        | WorkflowPhase::Consolidation
                         | WorkflowPhase::Q4Q5
                         | WorkflowPhase::Acceptance
                 ))
@@ -1045,6 +3179,15 @@ impl CheckpointUpdate {
             && self.decisions.iter().all(|decision| {
                 canonical_uuid(&decision.id).is_some()
                     && decision.decided_at_ms > 0
+                    && decision
+                        .artifact_revision
+                        .as_deref()
+                        .is_none_or(|revision| {
+                            (decision.gate == WorkflowGate::G1
+                                || (decision.gate == WorkflowGate::G3
+                                    && decision.actor == DecisionActor::Consultant))
+                                && canonical_uuid(revision).is_some()
+                        })
                     && gate_allowed_in_phase(&decision.gate, &self.phase)
             })
             && self
@@ -1062,6 +3205,7 @@ impl CheckpointUpdate {
                         | WorkflowPhase::Pilot
                         | WorkflowPhase::Expansion
                         | WorkflowPhase::L0
+                        | WorkflowPhase::Consolidation
                         | WorkflowPhase::Q4Q5
                         | WorkflowPhase::Acceptance
                 ))
@@ -1071,6 +3215,7 @@ impl CheckpointUpdate {
                     WorkflowPhase::Pilot
                         | WorkflowPhase::Expansion
                         | WorkflowPhase::L0
+                        | WorkflowPhase::Consolidation
                         | WorkflowPhase::Q4Q5
                         | WorkflowPhase::Acceptance
                 ))
@@ -1105,6 +3250,7 @@ impl CheckpointUpdate {
                     | WorkflowPhase::Pilot
                     | WorkflowPhase::Expansion
                     | WorkflowPhase::L0
+                    | WorkflowPhase::Consolidation
                     | WorkflowPhase::Q4Q5
                     | WorkflowPhase::Acceptance
             )
@@ -1136,10 +3282,16 @@ impl RunRecord {
                     | (WorkflowPhase::G2, WorkflowPhase::Pilot)
                     | (WorkflowPhase::Pilot, WorkflowPhase::Expansion)
                     | (WorkflowPhase::Expansion, WorkflowPhase::L0)
-                    | (WorkflowPhase::L0, WorkflowPhase::Q4Q5)
+                    | (WorkflowPhase::L0, WorkflowPhase::Consolidation)
+                    | (WorkflowPhase::Consolidation, WorkflowPhase::Q4Q5)
                     | (WorkflowPhase::Q4Q5, WorkflowPhase::Acceptance)
             );
         if !allowed_phase {
+            return Err(RunError::Conflict);
+        }
+        if phase_rank(&update.phase) >= phase_rank(&WorkflowPhase::Handoff)
+            && !g1_decision_matches_evidence(&update.decisions, &update.gate_evidence)
+        {
             return Err(RunError::Conflict);
         }
 
@@ -1216,25 +3368,34 @@ impl RunRecord {
         }
 
         if self.phase == WorkflowPhase::Pilot && update.phase == WorkflowPhase::Pilot {
-            let added_g3_decision =
-                update
-                    .decisions
-                    .get(self.decisions.len()..)
-                    .and_then(|decisions| {
-                        decisions
-                            .iter()
-                            .rev()
-                            .find(|decision| decision.gate == WorkflowGate::G3)
-                    });
+            let added_g3 = update.decisions[self.decisions.len()..]
+                .iter()
+                .filter(|decision| decision.gate == WorkflowGate::G3)
+                .collect::<Vec<_>>();
+            if added_g3.len() > 1 {
+                return Err(RunError::Conflict);
+            }
+            let added_g3_decision = added_g3.first().copied();
+            let latest_g3_revision = update
+                .gate_evidence
+                .iter()
+                .rev()
+                .find(|evidence| {
+                    evidence.gate == WorkflowGate::G3
+                        && evidence.artifact_name == "PILOT-DELIVERY.json"
+                })
+                .map(|evidence| evidence.artifact_revision.as_str());
             if update.status == WorkflowStatus::WaitingForUser
                 && (self.status != WorkflowStatus::InProgress
                     || !update
                         .pilot_evidence
                         .as_ref()
                         .is_some_and(PilotEvidence::ready_for_review)
-                    || !update.gate_evidence.iter().any(|evidence| {
-                        evidence.gate == WorkflowGate::G3
-                            && evidence.artifact_name == "PILOT-DELIVERY.json"
+                    || !added_g3_decision.is_some_and(|decision| {
+                        decision.actor == DecisionActor::Consultant
+                            && decision.outcome == DecisionOutcome::Accepted
+                            && decision.artifact_revision.as_deref() == latest_g3_revision
+                            && latest_g3_revision.is_some()
                     }))
             {
                 return Err(RunError::Conflict);
@@ -1251,14 +3412,22 @@ impl RunRecord {
                 let Some(evidence) = update.pilot_evidence.as_ref() else {
                     return Err(RunError::Conflict);
                 };
-                if decision.actor != DecisionActor::BusinessSpecialist
-                    || decision.outcome != DecisionOutcome::Rejected
-                    || self.status != WorkflowStatus::WaitingForUser
-                    || update.status != WorkflowStatus::NeedsCorrection
-                    || !evidence.valid()
-                    || !evidence.client_reviewed
-                    || evidence.review_notes.trim().is_empty()
-                {
+                let submission = decision.actor == DecisionActor::Consultant
+                    && decision.outcome == DecisionOutcome::Accepted
+                    && self.status == WorkflowStatus::InProgress
+                    && update.status == WorkflowStatus::WaitingForUser;
+                let rejection = decision.actor == DecisionActor::BusinessSpecialist
+                    && decision.outcome == DecisionOutcome::Rejected
+                    && self.status == WorkflowStatus::WaitingForUser
+                    && update.status == WorkflowStatus::NeedsCorrection
+                    && evidence.valid()
+                    && evidence.client_reviewed
+                    && !evidence.review_notes.trim().is_empty()
+                    && self
+                        .pilot_evidence
+                        .as_ref()
+                        .is_some_and(|old| same_pilot_review_basis(old, evidence));
+                if !submission && !rejection {
                     return Err(RunError::Conflict);
                 }
             }
@@ -1276,6 +3445,30 @@ impl RunRecord {
             if !has_evidence
                 || !accepted
                 || self.status != WorkflowStatus::WaitingForUser
+                || !self
+                    .decisions
+                    .iter()
+                    .rev()
+                    .find(|decision| {
+                        decision.gate == WorkflowGate::G3
+                            && decision.actor == DecisionActor::Consultant
+                    })
+                    .is_some_and(|decision| {
+                        decision.outcome == DecisionOutcome::Accepted
+                            && decision.artifact_revision.as_deref()
+                                == self
+                                    .gate_evidence
+                                    .iter()
+                                    .rev()
+                                    .find(|evidence| evidence.gate == WorkflowGate::G3)
+                                    .map(|evidence| evidence.artifact_revision.as_str())
+                            && decision.artifact_revision.is_some()
+                    })
+                || !self
+                    .pilot_evidence
+                    .as_ref()
+                    .zip(update.pilot_evidence.as_ref())
+                    .is_some_and(|(old, new)| same_pilot_review_basis(old, new))
                 || update.status != WorkflowStatus::InProgress
                 || !update
                     .pilot_evidence
@@ -1302,12 +3495,27 @@ impl RunRecord {
             }
         }
 
-        if self.phase == WorkflowPhase::L0 && update.phase == WorkflowPhase::Q4Q5 {
+        if self.phase == WorkflowPhase::L0 && update.phase == WorkflowPhase::Consolidation {
             let has_evidence = update.gate_evidence.iter().any(|evidence| {
                 evidence.gate == WorkflowGate::L0 && evidence.artifact_name == "L0-DELIVERY.json"
             });
             let accepted =
                 latest_decision(&update.decisions, WorkflowGate::L0).is_some_and(|decision| {
+                    decision.actor == DecisionActor::Consultant
+                        && decision.outcome == DecisionOutcome::Accepted
+                });
+            if !has_evidence || !accepted || update.status != WorkflowStatus::InProgress {
+                return Err(RunError::Conflict);
+            }
+        }
+
+        if self.phase == WorkflowPhase::Consolidation && update.phase == WorkflowPhase::Q4Q5 {
+            let has_evidence = update.gate_evidence.iter().any(|evidence| {
+                evidence.gate == WorkflowGate::Consolidation
+                    && evidence.artifact_name == "CONSOLIDATION.json"
+            });
+            let accepted = latest_decision(&update.decisions, WorkflowGate::Consolidation)
+                .is_some_and(|decision| {
                     decision.actor == DecisionActor::Consultant
                         && decision.outcome == DecisionOutcome::Accepted
                 });
@@ -1436,8 +3644,75 @@ fn latest_decision(decisions: &[GateDecision], gate: WorkflowGate) -> Option<&Ga
         .find(|decision| decision.gate == gate)
 }
 
+fn g1_decision_matches_evidence(decisions: &[GateDecision], evidence: &[GateEvidenceRef]) -> bool {
+    let decision = latest_decision(decisions, WorkflowGate::G1);
+    let revision = evidence
+        .iter()
+        .rev()
+        .find(|item| item.gate == WorkflowGate::G1 && item.artifact_name == "G1-DESIGN.md")
+        .map(|item| item.artifact_revision.as_str());
+    decision.is_some_and(|decision| {
+        decision.actor == DecisionActor::BusinessSpecialist
+            && decision.outcome == DecisionOutcome::Accepted
+            && revision.is_some()
+            && decision.artifact_revision.as_deref() == revision
+    })
+}
+
 fn artifact_run_matches(run: &RunRecord, artifact_run_id: &str) -> bool {
     artifact_run_id == run.id || run.inherited_run_ids.iter().any(|id| id == artifact_run_id)
+}
+
+fn read_g1_scope(
+    data: &std::path::Path,
+    project_id: Uuid,
+    run: &RunRecord,
+    evidence: &[GateEvidenceRef],
+) -> Result<G1Scope, RunError> {
+    let reference = evidence
+        .iter()
+        .rev()
+        .find(|item| item.gate == WorkflowGate::G1 && item.artifact_name == "G1-DESIGN.md")
+        .ok_or(RunError::Conflict)?;
+    let text = projects::artifact_revision_text(
+        data,
+        project_id,
+        &reference.artifact_name,
+        &reference.artifact_revision,
+    )
+    .map_err(|_| RunError::Storage)?
+    .ok_or(RunError::Conflict)?;
+    let scope = g1_scope_from_design(&text).ok_or(RunError::InvalidG1Design)?;
+    if !scope.valid_for(project_id, run) {
+        return Err(RunError::InvalidG1Design);
+    }
+    Ok(scope)
+}
+
+fn read_handoff(
+    data: &std::path::Path,
+    project_id: Uuid,
+    evidence: &[GateEvidenceRef],
+) -> Result<HandoffArtifact, RunError> {
+    let reference = evidence
+        .iter()
+        .rev()
+        .find(|item| item.gate == WorkflowGate::Handoff)
+        .ok_or(RunError::InvalidHandoff)?;
+    let text = projects::artifact_revision_text(
+        data,
+        project_id,
+        &reference.artifact_name,
+        &reference.artifact_revision,
+    )
+    .map_err(|_| RunError::Storage)?
+    .ok_or(RunError::InvalidHandoff)?;
+    let artifact =
+        serde_json::from_str::<HandoffArtifact>(&text).map_err(|_| RunError::InvalidHandoff)?;
+    if reference.artifact_name != format!("HANDOFF-{}.json", artifact.run_id) {
+        return Err(RunError::InvalidHandoff);
+    }
+    Ok(artifact)
 }
 
 fn read_gate_artifact<T: for<'de> Deserialize<'de>>(
@@ -1481,6 +3756,14 @@ enum RunError {
     RunNotFound,
     SourceNotFound,
     Conflict,
+    InvalidG1Design,
+    LegacyG1Register,
+    InvalidHandoff,
+    UnresolvedWrite,
+    UnverifiedPilot,
+    UnverifiedChecks,
+    UnverifiedModels,
+    UnverifiedWriteScope,
     Limit,
     Corrupt,
     Storage,
@@ -1528,6 +3811,38 @@ fn run_error(error: RunError) -> Response {
             StatusCode::CONFLICT,
             json!({"error": "Run ID already exists with a different baseline"}),
         ),
+        RunError::InvalidG1Design => response(
+            StatusCode::CONFLICT,
+            json!({"error": "A structured G1 design with pilot and planned areas is required. Restart at G1 and approve the design."}),
+        ),
+        RunError::LegacyG1Register => response(
+            StatusCode::CONFLICT,
+            json!({"error": "A G1 version 2 process register is required. Start a new run at G1 and review the register."}),
+        ),
+        RunError::InvalidHandoff => response(
+            StatusCode::CONFLICT,
+            json!({"error": "A reviewed handoff bound to this G1 revision, repository and G2 setup is required. Restart at Handoff to revise it."}),
+        ),
+        RunError::UnresolvedWrite => response(
+            StatusCode::CONFLICT,
+            json!({"error": "A model write has an unknown outcome or a created model awaits readback. Inspect the target repository before continuing."}),
+        ),
+        RunError::UnverifiedPilot => response(
+            StatusCode::CONFLICT,
+            json!({"error": "Pilot model IDs must come from successful creation and matching modelM8 readback in this run and repository."}),
+        ),
+        RunError::UnverifiedChecks => response(
+            StatusCode::CONFLICT,
+            json!({"error": "A required check has no matching recorded modelM8 result, has failing or incomplete findings without an exception, or became stale after a later write in this phase."}),
+        ),
+        RunError::UnverifiedModels => response(
+            StatusCode::CONFLICT,
+            json!({"error": "A model in the evidence lacks a matching creation and readback in the required phase."}),
+        ),
+        RunError::UnverifiedWriteScope => response(
+            StatusCode::CONFLICT,
+            json!({"error": "G2 needs, after its last write, a recorded unfiltered verify_document_links result that passes, and a recorded get_write_scope result from modelM8 3.0 or later showing direct writes, a required lock and a lock on the target repository."}),
+        ),
         RunError::Limit => response(
             StatusCode::CONFLICT,
             json!({"error": "Project run limit reached"}),
@@ -1567,6 +3882,11 @@ pub async fn create_run(
             StatusCode::SERVICE_UNAVAILABLE,
             json!({"error": "Project storage unavailable"}),
         );
+    };
+    let _operation_lock = match lock_workflow_operation(data.clone(), &project_id.to_string()).await
+    {
+        Ok(lock) => lock,
+        Err(_) => return run_error(RunError::Storage),
     };
     let outcome = tokio::task::spawn_blocking(move || {
         project_error(projects::lookup(&data, project_id))?;
@@ -1722,6 +4042,411 @@ pub async fn get_run(
     }
 }
 
+pub async fn list_tool_events(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    ApiPath((project_id, run_id)): ApiPath<(String, String)>,
+) -> Response {
+    if !authorized(&headers, &state) {
+        return response(StatusCode::UNAUTHORIZED, json!({"error": "Unauthorized"}));
+    }
+    let (Some(project_id), Some(run_id)) = (canonical_uuid(&project_id), canonical_uuid(&run_id))
+    else {
+        return response(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "Invalid project or run ID"}),
+        );
+    };
+    let Some(data) = state.project_data.clone() else {
+        return response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error": "Project storage unavailable"}),
+        );
+    };
+    let outcome = tokio::task::spawn_blocking(move || {
+        project_error(projects::lookup(&data, project_id))?;
+        let run = disk::get(&data, project_id, run_id)?.ok_or(RunError::RunNotFound)?;
+        let texts = projects::list_run_tool_event_texts(&data, project_id, run_id)
+            .map_err(|_| RunError::Storage)?;
+        let mut events = texts
+            .into_iter()
+            .map(|(server_recorded, text)| {
+                let event: ModelToolEvent =
+                    serde_json::from_str(&text).map_err(|_| RunError::Corrupt)?;
+                if !event.valid_for(project_id, &run) {
+                    return Err(RunError::Corrupt);
+                }
+                Ok((server_recorded, event))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let server_events = events
+            .iter()
+            .filter(|(server_recorded, _)| *server_recorded)
+            .map(|(_, event)| event.clone())
+            .collect::<Vec<_>>();
+        let (unresolved, created) =
+            model_write_state(&server_events).map_err(|_| RunError::Corrupt)?;
+        let created_models = created
+            .into_iter()
+            .map(|model| {
+                json!({
+                    "modelId": model.model_id,
+                    "phase": model.phase,
+                    "verified": model.verified,
+                    "operationId": model.operation_id.to_string()
+                })
+            })
+            .collect::<Vec<_>>();
+        events.sort_by_key(|(_, event)| event.recorded_at_ms);
+        let events = events
+            .into_iter()
+            .map(|(server_recorded, event)| {
+                let mut value = serde_json::to_value(event).map_err(|_| RunError::Storage)?;
+                value["storageOrigin"] = json!(if server_recorded { "server" } else { "legacy" });
+                Ok(value)
+            })
+            .collect::<Result<Vec<_>, RunError>>()?;
+        Ok(json!({
+            "events": events,
+            "unresolvedWrites": unresolved,
+            "createdModels": created_models,
+            "writeSnapshot": write_snapshot(&server_events)
+        }))
+    })
+    .await;
+    match outcome {
+        Ok(Ok(result)) => response(StatusCode::OK, result),
+        Ok(Err(error)) => run_error(error),
+        Err(_) => run_error(RunError::Storage),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct ActiveAreaRequest {
+    area: String,
+}
+
+/// Records the Expansion area that the following writes and checks belong to.
+pub async fn set_active_area(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    ApiPath((project_id, run_id)): ApiPath<(String, String)>,
+    body: Bytes,
+) -> Response {
+    if !authorized(&headers, &state) {
+        return response(StatusCode::UNAUTHORIZED, json!({"error": "Unauthorized"}));
+    }
+    let (Some(project_id), Some(run_id)) = (canonical_uuid(&project_id), canonical_uuid(&run_id))
+    else {
+        return response(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "Invalid project or run ID"}),
+        );
+    };
+    let Ok(body) = serde_json::from_slice::<ActiveAreaRequest>(&body) else {
+        return response(StatusCode::BAD_REQUEST, json!({"error": "Invalid area"}));
+    };
+    let Some(data) = state.project_data.clone() else {
+        return run_error(RunError::Storage);
+    };
+    let _operation_lock = match lock_workflow_operation(data.clone(), &project_id.to_string()).await
+    {
+        Ok(lock) => lock,
+        Err(_) => return run_error(RunError::Storage),
+    };
+    let run = match disk::latest(&data, project_id) {
+        Ok(Some(run))
+            if run.id == run_id.to_string()
+                && run.phase == WorkflowPhase::Expansion
+                && run.status == WorkflowStatus::InProgress =>
+        {
+            run
+        }
+        Ok(_) => return run_error(RunError::Conflict),
+        Err(error) => return run_error(error),
+    };
+    let Ok(scope) = read_g1_scope(&data, project_id, &run, &run.gate_evidence) else {
+        return run_error(RunError::InvalidG1Design);
+    };
+    if !scope.planned_areas.contains(&body.area) {
+        return response(
+            StatusCode::CONFLICT,
+            json!({"error": "The area is not in the approved G1 design"}),
+        );
+    }
+    let Some(context) = (match tool_event_context(
+        &data,
+        &project_id.to_string(),
+        run.target_repository_id.as_deref().unwrap_or_default(),
+    ) {
+        Ok(context) => context,
+        Err(_) => return run_error(RunError::Storage),
+    }) else {
+        return run_error(RunError::Conflict);
+    };
+    match unresolved_model_writes(&data, &context) {
+        Ok(false) => {}
+        Ok(true) => return run_error(RunError::UnresolvedWrite),
+        Err(_) => return run_error(RunError::Storage),
+    }
+    let recorded_at_ms = match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        Ok(time) => match u64::try_from(time.as_millis()) {
+            Ok(value) if value > 0 => value,
+            _ => return run_error(RunError::Storage),
+        },
+        Err(_) => return run_error(RunError::Storage),
+    };
+    let event_id = Uuid::new_v4();
+    let event = ModelToolEvent {
+        version: 7,
+        event_id: event_id.to_string(),
+        project_id: project_id.to_string(),
+        run_id: run_id.to_string(),
+        repository_id: context.repository_id.clone(),
+        phase: WorkflowPhase::Expansion,
+        tool: ACTIVE_AREA_EVENT.into(),
+        outcome: ToolCallOutcome::Succeeded,
+        recorded_at_ms,
+        approval_id: None,
+        requested_model_id: None,
+        requested_language_id: None,
+        compare_language_id: None,
+        review_detail_model_ids: None,
+        review_layout_mode: None,
+        find_query: None,
+        area: Some(body.area.clone()),
+        operation_id: None,
+        event_kind: None,
+        creation_attempt: None,
+        verified_creation_operation_id: None,
+        phase_write_snapshot: None,
+        check_scope_complete: None,
+        result: Some(body.area),
+        result_omitted: None,
+    };
+    if !event.valid() {
+        return run_error(RunError::Conflict);
+    }
+    let Ok(text) = serde_json::to_string(&event) else {
+        return run_error(RunError::Storage);
+    };
+    match projects::store_run_tool_event(data, project_id, run_id, event_id, text).await {
+        Ok(()) => response(
+            StatusCode::CREATED,
+            json!({"eventId": event_id.to_string(), "area": event.area}),
+        ),
+        Err(_) => run_error(RunError::Storage),
+    }
+}
+
+pub async fn record_recovery_decision(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    ApiPath((project_id, run_id)): ApiPath<(String, String)>,
+    body: Bytes,
+) -> Response {
+    if !authorized(&headers, &state) {
+        return response(StatusCode::UNAUTHORIZED, json!({"error": "Unauthorized"}));
+    }
+    let (Some(project_id), Some(run_id)) = (canonical_uuid(&project_id), canonical_uuid(&run_id))
+    else {
+        return response(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "Invalid project or run ID"}),
+        );
+    };
+    let Ok(body) = serde_json::from_slice::<RecoveryRequest>(&body) else {
+        return response(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "Invalid recovery decision"}),
+        );
+    };
+    if !body.confirmed
+        || body.notes.trim().is_empty()
+        || body.notes.len() > 16_384
+        || body
+            .notes
+            .chars()
+            .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+        || canonical_uuid(&body.source_run_id).is_none()
+        || canonical_uuid(&body.inspection_event_id).is_none()
+    {
+        return response(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "Invalid recovery decision"}),
+        );
+    }
+    let Some(data) = state.project_data.clone() else {
+        return run_error(RunError::Storage);
+    };
+    let _operation_lock = match lock_workflow_operation(data.clone(), &project_id.to_string()).await
+    {
+        Ok(lock) => lock,
+        Err(_) => return run_error(RunError::Storage),
+    };
+    let current = match disk::latest(&data, project_id) {
+        Ok(Some(run))
+            if run.id == run_id.to_string()
+                && run.revision == body.expected_revision
+                && run.status == WorkflowStatus::InProgress =>
+        {
+            run
+        }
+        Ok(_) => return run_error(RunError::Conflict),
+        Err(error) => return run_error(error),
+    };
+    let Some(repository_id) = current.target_repository_id.as_ref() else {
+        return run_error(RunError::Conflict);
+    };
+    let source_id = canonical_uuid(&body.source_run_id).expect("validated source run");
+    let source = match disk::get(&data, project_id, source_id) {
+        Ok(Some(run))
+            if run.id != current.id
+                && run.revision == body.source_revision
+                && run.target_repository_id.as_ref() == Some(repository_id) =>
+        {
+            run
+        }
+        Ok(_) => return run_error(RunError::Conflict),
+        Err(error) => return run_error(error),
+    };
+    let context = |run: &RunRecord| ToolEventContext {
+        project_id,
+        run_id: canonical_uuid(&run.id).expect("validated run"),
+        repository_id: repository_id.clone(),
+        phase: run.phase.clone(),
+        requested_model_id: None,
+        requested_language_id: None,
+        compare_language_id: None,
+        review_detail_model_ids: None,
+        review_layout_mode: None,
+        find_query: None,
+        area: None,
+        operation_id: None,
+        event_kind: None,
+        creation_attempt: false,
+        verified_creation_operation_id: None,
+        phase_write_snapshot: None,
+        check_scope_complete: None,
+    };
+    let load = |run: &RunRecord| -> Result<Vec<ModelToolEvent>, String> {
+        server_tool_events(
+            projects::list_run_tool_event_texts(
+                &data,
+                project_id,
+                canonical_uuid(&run.id).ok_or("invalid run")?,
+            )?,
+            &context(run),
+        )
+    };
+    let source_events = match load(&source) {
+        Ok(events) => events,
+        Err(_) => return run_error(RunError::Storage),
+    };
+    let (unresolved, created) = match model_write_state(&source_events) {
+        Ok(state) => state,
+        Err(_) => return run_error(RunError::Corrupt),
+    };
+    if !unresolved || write_snapshot(&source_events) != body.source_write_snapshot {
+        return run_error(RunError::Conflict);
+    }
+    let current_events = match load(&current) {
+        Ok(events) => events,
+        Err(_) => return run_error(RunError::Storage),
+    };
+    if !current_events.iter().any(|event| {
+        event.event_id == body.inspection_event_id
+            && event.outcome == ToolCallOutcome::Succeeded
+            && event.result.is_some()
+            && matches!(
+                event.tool.as_str(),
+                "get_repository" | "find_models" | "get_process_overview" | "get_navigation_tree"
+            )
+    }) {
+        return response(
+            StatusCode::CONFLICT,
+            json!({"error": "A successful repository inspection event in this run is required"}),
+        );
+    }
+    if created.iter().filter(|model| !model.verified).any(|model| {
+        !current_events.iter().any(|event| {
+            event.tool == "get_process_overview"
+                && event.outcome == ToolCallOutcome::Succeeded
+                && event.requested_model_id.as_deref() == Some(model.model_id.as_str())
+                && event
+                    .result
+                    .as_deref()
+                    .is_some_and(|result| overview_confirms_model(result, &model.model_id))
+        })
+    }) {
+        return response(
+            StatusCode::CONFLICT,
+            json!({"error": "Every known created model must be read back in this repository before recovery"}),
+        );
+    }
+    let decision = RecoveryDecision {
+        decision_run_revision: current.revision,
+        source_run_id: body.source_run_id,
+        source_revision: body.source_revision,
+        source_write_snapshot: body.source_write_snapshot,
+        inspection_event_id: body.inspection_event_id,
+        notes: body.notes,
+    };
+    let recorded_at_ms = match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        Ok(time) => match u64::try_from(time.as_millis()) {
+            Ok(value) if value > 0 => value,
+            _ => return run_error(RunError::Storage),
+        },
+        Err(_) => return run_error(RunError::Storage),
+    };
+    let event_id = Uuid::new_v4();
+    let event = ModelToolEvent {
+        version: 6,
+        event_id: event_id.to_string(),
+        project_id: project_id.to_string(),
+        run_id: run_id.to_string(),
+        repository_id: repository_id.clone(),
+        phase: current.phase,
+        tool: "__ims_recovery_decision".into(),
+        outcome: ToolCallOutcome::Succeeded,
+        recorded_at_ms,
+        approval_id: None,
+        requested_model_id: None,
+        requested_language_id: None,
+        compare_language_id: None,
+        review_detail_model_ids: None,
+        review_layout_mode: None,
+        find_query: None,
+        area: None,
+        operation_id: None,
+        event_kind: None,
+        creation_attempt: None,
+        verified_creation_operation_id: None,
+        phase_write_snapshot: None,
+        check_scope_complete: None,
+        result: Some(match serde_json::to_string(&decision) {
+            Ok(value) => value,
+            Err(_) => return run_error(RunError::Storage),
+        }),
+        result_omitted: None,
+    };
+    if !event.valid() {
+        return run_error(RunError::Conflict);
+    }
+    let text = match serde_json::to_string(&event) {
+        Ok(value) => value,
+        Err(_) => return run_error(RunError::Storage),
+    };
+    match projects::store_run_tool_event(data, project_id, run_id, event_id, text).await {
+        Ok(()) => response(
+            StatusCode::CREATED,
+            json!({"eventId": event_id.to_string()}),
+        ),
+        Err(_) => run_error(RunError::Storage),
+    }
+}
+
 pub async fn update_checkpoint(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -1753,9 +4478,61 @@ pub async fn update_checkpoint(
             json!({"error": "Project storage unavailable"}),
         );
     };
+    let _operation_lock = match lock_workflow_operation(data.clone(), &project_id.to_string()).await
+    {
+        Ok(lock) => lock,
+        Err(_) => return run_error(RunError::Storage),
+    };
     let outcome = tokio::task::spawn_blocking(move || {
         project_error(projects::lookup(&data, project_id))?;
         let current = disk::get(&data, project_id, run_id)?.ok_or(RunError::RunNotFound)?;
+        if (phase_rank(&update.phase) > phase_rank(&current.phase)
+            || matches!(
+                update.status,
+                WorkflowStatus::WaitingForUser | WorkflowStatus::Complete
+            ))
+            && let Some(repository_id) = current.target_repository_id.as_ref()
+        {
+            let context = ToolEventContext {
+                project_id,
+                run_id,
+                repository_id: repository_id.clone(),
+                phase: current.phase.clone(),
+                requested_model_id: None,
+                requested_language_id: None,
+                compare_language_id: None,
+                review_detail_model_ids: None,
+                review_layout_mode: None,
+                find_query: None,
+                area: None,
+                operation_id: None,
+                event_kind: None,
+                creation_attempt: false,
+                verified_creation_operation_id: None,
+                phase_write_snapshot: None,
+                check_scope_complete: None,
+            };
+            if unresolved_model_writes(&data, &context).map_err(|_| RunError::Storage)? {
+                return Err(RunError::UnresolvedWrite);
+            }
+            if phase_rank(&update.phase) > phase_rank(&WorkflowPhase::G2)
+                && prior_unresolved_writes(&data, project_id, &current, repository_id)
+                    .map_err(|_| RunError::Storage)?
+            {
+                return Err(RunError::UnresolvedWrite);
+            }
+        }
+        if phase_rank(&current.phase) >= phase_rank(&WorkflowPhase::Expansion)
+            && (phase_rank(&update.phase) > phase_rank(&current.phase)
+                || matches!(
+                    update.status,
+                    WorkflowStatus::WaitingForUser | WorkflowStatus::Complete
+                ))
+            && !pilot_artifact_matches(&data, project_id, &current)
+                .map_err(|_| RunError::Storage)?
+        {
+            return Err(RunError::UnverifiedPilot);
+        }
         for evidence in &update.gate_evidence {
             if !projects::artifact_revision_exists(
                 &data,
@@ -1766,6 +4543,46 @@ pub async fn update_checkpoint(
             .map_err(|_| RunError::Storage)?
             {
                 return Err(RunError::Conflict);
+            }
+        }
+        let g1_scope = if phase_rank(&update.phase) >= phase_rank(&WorkflowPhase::Handoff) {
+            let scope = read_g1_scope(&data, project_id, &current, &update.gate_evidence)?;
+            if current.phase == WorkflowPhase::G1
+                && update.phase == WorkflowPhase::Handoff
+                && scope.version != 2
+            {
+                return Err(RunError::LegacyG1Register);
+            }
+            if update
+                .pilot_evidence
+                .as_ref()
+                .or(current.pilot_evidence.as_ref())
+                .is_some_and(|pilot| pilot.pilot_area != scope.pilot_area)
+            {
+                return Err(RunError::Conflict);
+            }
+            Some(scope)
+        } else {
+            None
+        };
+        if phase_rank(&update.phase) >= phase_rank(&WorkflowPhase::G2) {
+            let handoff = read_handoff(&data, project_id, &update.gate_evidence)?;
+            if !handoff.valid_for(
+                project_id,
+                &current,
+                &update.gate_evidence,
+                update.target_repository_id.as_deref(),
+                update.g2_setup.as_ref().or(current.g2_setup.as_ref()),
+            ) {
+                return Err(RunError::InvalidHandoff);
+            }
+            if current.phase == WorkflowPhase::Handoff
+                && update.phase == WorkflowPhase::G2
+                && !g1_scope
+                    .as_ref()
+                    .is_some_and(|scope| handoff.rows_match_register(&scope.process_register))
+            {
+                return Err(RunError::InvalidHandoff);
             }
         }
         if let Some(evidence) = update
@@ -1799,6 +4616,18 @@ pub async fn update_checkpoint(
             {
                 return Err(RunError::Conflict);
             }
+            if current.phase == WorkflowPhase::G2
+                && update.phase == WorkflowPhase::Pilot
+                && !g2_write_scope_registered(
+                    &data,
+                    project_id,
+                    &current,
+                    &artifact.target_repository_id,
+                )
+                .map_err(|_| RunError::Storage)?
+            {
+                return Err(RunError::UnverifiedWriteScope);
+            }
         }
         if let Some(evidence) = update
             .gate_evidence
@@ -1824,7 +4653,7 @@ pub async fn update_checkpoint(
             let Some(pilot_evidence) = update.pilot_evidence.as_ref() else {
                 return Err(RunError::Conflict);
             };
-            if artifact.version != 1
+            if artifact.version != 2
                 || artifact.project_id != project_id.to_string()
                 || !artifact_run_matches(&current, &artifact.run_id)
                 || artifact.target_repository_id
@@ -1832,6 +4661,39 @@ pub async fn update_checkpoint(
                 || &artifact.evidence != pilot_evidence
             {
                 return Err(RunError::Conflict);
+            }
+            if current.phase == WorkflowPhase::Pilot
+                && (update.status == WorkflowStatus::WaitingForUser
+                    || update.phase == WorkflowPhase::Expansion)
+                && !pilot_models_verified(
+                    &data,
+                    project_id,
+                    run_id,
+                    &artifact.target_repository_id,
+                    pilot_evidence,
+                )
+                .map_err(|_| RunError::Storage)?
+            {
+                return Err(RunError::UnverifiedPilot);
+            }
+            if current.phase == WorkflowPhase::Pilot
+                && (update.status == WorkflowStatus::WaitingForUser
+                    || update.phase == WorkflowPhase::Expansion)
+                && !pilot_checks_verified(
+                    &data,
+                    project_id,
+                    run_id,
+                    &artifact.target_repository_id,
+                    pilot_evidence,
+                    update
+                        .g2_setup
+                        .as_ref()
+                        .or(current.g2_setup.as_ref())
+                        .ok_or(RunError::Conflict)?,
+                )
+                .map_err(|_| RunError::Storage)?
+            {
+                return Err(RunError::UnverifiedChecks);
             }
         }
         let target_repository_id = update.target_repository_id.as_deref().unwrap_or_default();
@@ -1841,14 +4703,83 @@ pub async fn update_checkpoint(
             &update.gate_evidence,
             WorkflowGate::Expansion,
             "IMS-EXPANSION.json",
-        )? && (artifact.version != 1
-            || artifact.project_id != project_id.to_string()
-            || !artifact_run_matches(&current, &artifact.run_id)
-            || artifact.target_repository_id != target_repository_id
-            || !artifact.valid()
-            || (update.phase == WorkflowPhase::L0 && !artifact.complete()))
-        {
-            return Err(RunError::Conflict);
+        )? {
+            if artifact.version != 3
+                || artifact.project_id != project_id.to_string()
+                || !artifact_run_matches(&current, &artifact.run_id)
+                || artifact.target_repository_id != target_repository_id
+                || !artifact.valid()
+                || g1_scope
+                    .as_ref()
+                    .is_none_or(|scope| artifact.planned_areas != scope.planned_areas)
+                || update
+                    .g2_setup
+                    .as_ref()
+                    .or(current.g2_setup.as_ref())
+                    .is_none_or(|setup| {
+                        artifact.areas.iter().any(|area| {
+                            area.disposition == AreaDisposition::Completed
+                                && !translation_languages_complete(
+                                    &area.checks,
+                                    &setup.language_ids,
+                                )
+                        })
+                    })
+                || (phase_rank(&update.phase) >= phase_rank(&WorkflowPhase::L0)
+                    && !artifact.complete())
+            {
+                return Err(RunError::Conflict);
+            }
+            if phase_rank(&update.phase) >= phase_rank(&WorkflowPhase::L0)
+                && !expansion_models_verified(&data, project_id, &current, &artifact)
+                    .map_err(|_| RunError::Storage)?
+            {
+                return Err(RunError::UnverifiedModels);
+            }
+            if phase_rank(&update.phase) >= phase_rank(&WorkflowPhase::L0) {
+                if !expansion_reviews_verified(
+                    &data,
+                    project_id,
+                    canonical_uuid(&artifact.run_id).ok_or(RunError::Conflict)?,
+                    target_repository_id,
+                    &artifact,
+                )
+                .map_err(|_| RunError::Storage)?
+                {
+                    return Err(RunError::UnverifiedChecks);
+                }
+                for area in &artifact.areas {
+                    if !recorded_tool_checks_match(
+                        &data,
+                        project_id,
+                        canonical_uuid(&artifact.run_id).ok_or(RunError::Conflict)?,
+                        target_repository_id,
+                        WorkflowPhase::Expansion,
+                        &area.checks,
+                        CheckScopes {
+                            requested_models: &[],
+                            navigation_models: &[],
+                            navigation_edges: &[],
+                            coverage_register: &[],
+                            compare_language: update
+                                .g2_setup
+                                .as_ref()
+                                .or(current.g2_setup.as_ref())
+                                .and_then(|setup| {
+                                    translation_compare_language(&setup.language_ids)
+                                }),
+                            overview_reviews: &[],
+                            area: Some(&area.name),
+                            handoff_rows: &[],
+                            allow_unresolved: false,
+                        },
+                    )
+                    .map_err(|_| RunError::Storage)?
+                    {
+                        return Err(RunError::UnverifiedChecks);
+                    }
+                }
+            }
         }
         if let Some(artifact) = read_gate_artifact::<L0EvidenceArtifact>(
             &data,
@@ -1856,27 +4787,285 @@ pub async fn update_checkpoint(
             &update.gate_evidence,
             WorkflowGate::L0,
             "L0-DELIVERY.json",
-        )? && (artifact.version != 1
-            || artifact.project_id != project_id.to_string()
-            || !artifact_run_matches(&current, &artifact.run_id)
-            || artifact.target_repository_id != target_repository_id
-            || !artifact.valid())
-        {
-            return Err(RunError::Conflict);
+        )? {
+            if artifact.version != 2
+                || artifact.project_id != project_id.to_string()
+                || !artifact_run_matches(&current, &artifact.run_id)
+                || artifact.target_repository_id != target_repository_id
+                || !artifact.valid()
+            {
+                return Err(RunError::Conflict);
+            }
+            let created = recorded_created_models(
+                &data,
+                project_id,
+                canonical_uuid(&artifact.run_id).ok_or(RunError::Conflict)?,
+                target_repository_id,
+            )
+            .map_err(|_| RunError::Storage)?;
+            if !created.iter().any(|item| {
+                item.phase == WorkflowPhase::L0
+                    && item.tool == "create_process_map"
+                    && item.verified
+                    && item.model_id == artifact.model_id
+            }) {
+                return Err(RunError::UnverifiedModels);
+            }
+            let expansion = read_gate_artifact::<ExpansionEvidenceArtifact>(
+                &data,
+                project_id,
+                &update.gate_evidence,
+                WorkflowGate::Expansion,
+                "IMS-EXPANSION.json",
+            )?
+            .ok_or(RunError::Conflict)?;
+            let navigation_models = navigation_model_ids(
+                &expansion,
+                update
+                    .pilot_evidence
+                    .as_ref()
+                    .or(current.pilot_evidence.as_ref()),
+            );
+            let review = artifact.review.as_ref().ok_or(RunError::Conflict)?;
+            if !recorded_tool_checks_match(
+                &data,
+                project_id,
+                canonical_uuid(&artifact.run_id).ok_or(RunError::Conflict)?,
+                target_repository_id,
+                WorkflowPhase::L0,
+                [review, &artifact.navigation],
+                CheckScopes {
+                    requested_models: &[
+                        ("review_process_model", vec![artifact.model_id.as_str()]),
+                        ("get_navigation_tree", vec![artifact.model_id.as_str()]),
+                    ],
+                    navigation_models: &navigation_models,
+                    navigation_edges: &navigation_area_edges(
+                        &expansion,
+                        update
+                            .pilot_evidence
+                            .as_ref()
+                            .or(current.pilot_evidence.as_ref()),
+                    ),
+                    coverage_register: &[],
+                    compare_language: None,
+                    overview_reviews: &[(
+                        artifact.model_id.as_str(),
+                        navigation_models.clone(),
+                        Some("threeBand"),
+                    )],
+                    area: None,
+                    handoff_rows: &[],
+                    allow_unresolved: false,
+                },
+            )
+            .map_err(|_| RunError::Storage)?
+            {
+                return Err(RunError::UnverifiedChecks);
+            }
         }
+        let consolidation = read_gate_artifact::<ConsolidationEvidenceArtifact>(
+            &data,
+            project_id,
+            &update.gate_evidence,
+            WorkflowGate::Consolidation,
+            "CONSOLIDATION.json",
+        )?;
+        let mut contract_rows = Vec::new();
+        if let Some(artifact) = consolidation.as_ref() {
+            let setup = update
+                .g2_setup
+                .as_ref()
+                .or(current.g2_setup.as_ref())
+                .ok_or(RunError::Conflict)?;
+            let scope = g1_scope.as_ref().ok_or(RunError::Conflict)?;
+            if artifact.project_id != project_id.to_string()
+                || !artifact_run_matches(&current, &artifact.run_id)
+                || artifact.target_repository_id != target_repository_id
+                || !artifact.valid()
+                || !translation_languages_complete(&artifact.checks, &setup.language_ids)
+                || !artifact.process_models.iter().all(|item| {
+                    scope
+                        .process_register
+                        .iter()
+                        .any(|process| process.title == item.process_title)
+                })
+            {
+                return Err(RunError::Conflict);
+            }
+            let handoff = read_handoff(&data, project_id, &update.gate_evidence)?;
+            if !handoff.rows_match_register(&scope.process_register) {
+                return Err(RunError::InvalidHandoff);
+            }
+            contract_rows = artifact
+                .contract_models(&handoff)
+                .ok_or(RunError::Conflict)?
+                .into_iter()
+                .map(|(business_object, producer, consumer)| {
+                    (business_object, producer.to_owned(), consumer.to_owned())
+                })
+                .collect();
+            let expansion = read_gate_artifact::<ExpansionEvidenceArtifact>(
+                &data,
+                project_id,
+                &update.gate_evidence,
+                WorkflowGate::Expansion,
+                "IMS-EXPANSION.json",
+            )?
+            .ok_or(RunError::Conflict)?;
+            let pilot = update
+                .pilot_evidence
+                .as_ref()
+                .or(current.pilot_evidence.as_ref());
+            let details = expansion
+                .areas
+                .iter()
+                .flat_map(|area| area.detail_model_ids.iter())
+                .chain(
+                    pilot
+                        .into_iter()
+                        .flat_map(|pilot| pilot.detail_model_ids.iter()),
+                )
+                .map(String::as_str)
+                .collect::<BTreeSet<_>>();
+            if !artifact
+                .process_models
+                .iter()
+                .all(|item| details.contains(item.model_id.as_str()))
+            {
+                return Err(RunError::UnverifiedModels);
+            }
+            let rows = contract_rows
+                .iter()
+                .map(|(business_object, producer, consumer)| {
+                    (
+                        business_object.clone(),
+                        producer.as_str(),
+                        consumer.as_str(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            if !recorded_tool_checks_match(
+                &data,
+                project_id,
+                canonical_uuid(&artifact.run_id).ok_or(RunError::Conflict)?,
+                target_repository_id,
+                WorkflowPhase::Consolidation,
+                &artifact.checks,
+                CheckScopes {
+                    requested_models: &[],
+                    navigation_models: &[],
+                    navigation_edges: &[],
+                    coverage_register: &[],
+                    compare_language: translation_compare_language(&setup.language_ids),
+                    overview_reviews: &[],
+                    area: None,
+                    handoff_rows: &rows,
+                    allow_unresolved: false,
+                },
+            )
+            .map_err(|_| RunError::Storage)?
+            {
+                return Err(RunError::UnverifiedChecks);
+            }
+        }
+        let contract_refs = contract_rows
+            .iter()
+            .map(|(business_object, producer, consumer)| {
+                (
+                    business_object.clone(),
+                    producer.as_str(),
+                    consumer.as_str(),
+                )
+            })
+            .collect::<Vec<_>>();
         if let Some(artifact) = read_gate_artifact::<Q4EvidenceArtifact>(
             &data,
             project_id,
             &update.gate_evidence,
             WorkflowGate::Q4,
             "Q4-VALIDATION.json",
-        )? && (artifact.version != 1
-            || artifact.project_id != project_id.to_string()
-            || !artifact_run_matches(&current, &artifact.run_id)
-            || artifact.target_repository_id != target_repository_id
-            || !artifact.valid())
-        {
-            return Err(RunError::Conflict);
+        )? {
+            if consolidation.is_none() {
+                return Err(RunError::Conflict);
+            }
+            let scope = g1_scope
+                .as_ref()
+                .filter(|scope| scope.version == 2)
+                .ok_or(RunError::LegacyG1Register)?;
+            if artifact.version != 1
+                || artifact.project_id != project_id.to_string()
+                || !artifact_run_matches(&current, &artifact.run_id)
+                || artifact.target_repository_id != target_repository_id
+                || !artifact.valid()
+                || update
+                    .g2_setup
+                    .as_ref()
+                    .or(current.g2_setup.as_ref())
+                    .is_none_or(|setup| {
+                        !translation_languages_complete(&artifact.checks, &setup.language_ids)
+                    })
+            {
+                return Err(RunError::Conflict);
+            }
+            let l0 = read_gate_artifact::<L0EvidenceArtifact>(
+                &data,
+                project_id,
+                &update.gate_evidence,
+                WorkflowGate::L0,
+                "L0-DELIVERY.json",
+            )?
+            .ok_or(RunError::Conflict)?;
+            let expansion = read_gate_artifact::<ExpansionEvidenceArtifact>(
+                &data,
+                project_id,
+                &update.gate_evidence,
+                WorkflowGate::Expansion,
+                "IMS-EXPANSION.json",
+            )?
+            .ok_or(RunError::Conflict)?;
+            if !recorded_tool_checks_match(
+                &data,
+                project_id,
+                canonical_uuid(&artifact.run_id).ok_or(RunError::Conflict)?,
+                target_repository_id,
+                WorkflowPhase::Q4Q5,
+                &artifact.checks,
+                CheckScopes {
+                    requested_models: &[
+                        ("get_navigation_tree", vec![l0.model_id.as_str()]),
+                        ("verify_process_coverage", vec![l0.model_id.as_str()]),
+                    ],
+                    navigation_models: &navigation_model_ids(
+                        &expansion,
+                        update
+                            .pilot_evidence
+                            .as_ref()
+                            .or(current.pilot_evidence.as_ref()),
+                    ),
+                    navigation_edges: &navigation_area_edges(
+                        &expansion,
+                        update
+                            .pilot_evidence
+                            .as_ref()
+                            .or(current.pilot_evidence.as_ref()),
+                    ),
+                    coverage_register: &scope.process_register,
+                    compare_language: update
+                        .g2_setup
+                        .as_ref()
+                        .or(current.g2_setup.as_ref())
+                        .and_then(|setup| translation_compare_language(&setup.language_ids)),
+                    overview_reviews: &[],
+                    area: None,
+                    handoff_rows: &contract_refs,
+                    allow_unresolved: false,
+                },
+            )
+            .map_err(|_| RunError::Storage)?
+            {
+                return Err(RunError::UnverifiedChecks);
+            }
         }
         if let Some(artifact) = read_gate_artifact::<Q5EvidenceArtifact>(
             &data,
@@ -1884,13 +5073,39 @@ pub async fn update_checkpoint(
             &update.gate_evidence,
             WorkflowGate::Q5,
             "Q5-SOURCE-MAP.json",
-        )? && (artifact.version != 1
-            || artifact.project_id != project_id.to_string()
-            || !artifact_run_matches(&current, &artifact.run_id)
-            || artifact.target_repository_id != target_repository_id
-            || !artifact.valid_for(&current))
-        {
-            return Err(RunError::Conflict);
+        )? {
+            let expansion = read_gate_artifact::<ExpansionEvidenceArtifact>(
+                &data,
+                project_id,
+                &update.gate_evidence,
+                WorkflowGate::Expansion,
+                "IMS-EXPANSION.json",
+            )?
+            .ok_or(RunError::Conflict)?;
+            let l0 = read_gate_artifact::<L0EvidenceArtifact>(
+                &data,
+                project_id,
+                &update.gate_evidence,
+                WorkflowGate::L0,
+                "L0-DELIVERY.json",
+            )?
+            .ok_or(RunError::Conflict)?;
+            let mut model_ids = navigation_model_ids(
+                &expansion,
+                update
+                    .pilot_evidence
+                    .as_ref()
+                    .or(current.pilot_evidence.as_ref()),
+            );
+            model_ids.push(&l0.model_id);
+            if artifact.version != 2
+                || artifact.project_id != project_id.to_string()
+                || !artifact_run_matches(&current, &artifact.run_id)
+                || artifact.target_repository_id != target_repository_id
+                || !artifact.valid_for(&current, &model_ids)
+            {
+                return Err(RunError::Conflict);
+            }
         }
         if let Some(artifact) = read_gate_artifact::<DeliveryEvidenceArtifact>(
             &data,
@@ -1898,11 +5113,11 @@ pub async fn update_checkpoint(
             &update.gate_evidence,
             WorkflowGate::Delivery,
             "IMS-DELIVERY.json",
-        )? && (artifact.version != 1
+        )? && (artifact.version != 2
             || artifact.project_id != project_id.to_string()
             || !artifact_run_matches(&current, &artifact.run_id)
             || artifact.target_repository_id != target_repository_id
-            || !artifact.valid())
+            || !artifact.valid(&update.gate_evidence))
         {
             return Err(RunError::Conflict);
         }
@@ -1922,6 +5137,123 @@ pub async fn update_checkpoint(
     }
 }
 
+/// Recipe 9.1/9.2 before a model is created: no model may already have the title
+/// (a `find_models` after the latest write, whose query is part of the title, must
+/// show none), and a new overview map needs `get_detail_process_scope` for each of
+/// its detail models.
+fn creation_precondition(
+    data: &std::path::Path,
+    project_id: Uuid,
+    run: &RunRecord,
+    repository_id: &str,
+    name: &str,
+    args: &serde_json::Map<String, serde_json::Value>,
+) -> Result<(), String> {
+    let creating = name == "create_process_model"
+        || (matches!(name, "apply_model_proposal" | "create_process_map")
+            && args.get("modelId").is_none_or(serde_json::Value::is_null));
+    if !creating {
+        return Ok(());
+    }
+    let title = args
+        .get("title")
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| args.get("proposal")?.get("title")?.as_str())
+        .map(str::trim)
+        .filter(|title| !title.is_empty())
+        .ok_or("A new model needs a title, so JAIne can check that no model already has it.")?;
+    let context = ToolEventContext {
+        project_id,
+        run_id: canonical_uuid(&run.id).ok_or("invalid IMS run ID")?,
+        repository_id: repository_id.to_owned(),
+        phase: run.phase.clone(),
+        requested_model_id: None,
+        requested_language_id: None,
+        compare_language_id: None,
+        review_detail_model_ids: None,
+        review_layout_mode: None,
+        find_query: None,
+        area: None,
+        operation_id: None,
+        event_kind: None,
+        creation_attempt: false,
+        verified_creation_operation_id: None,
+        phase_write_snapshot: None,
+        check_scope_complete: None,
+    };
+    let texts = projects::list_run_tool_event_texts(data, project_id, context.run_id)?;
+    let events = server_tool_events(texts, &context)?;
+    let last_write = events
+        .iter()
+        .filter(|event| event.operation_id.is_some())
+        .map(|event| event.recorded_at_ms)
+        .max()
+        .unwrap_or(0);
+    let wanted = title.to_lowercase();
+    let models = events
+        .iter()
+        .rfind(|event| {
+            event.tool == "find_models"
+                && event.outcome == ToolCallOutcome::Succeeded
+                && event.recorded_at_ms >= last_write
+                && event
+                    .find_query
+                    .as_deref()
+                    .is_some_and(|query| wanted.contains(&query.to_lowercase()))
+        })
+        .and_then(|event| serde_json::from_str::<serde_json::Value>(event.result.as_deref()?).ok())
+        .and_then(|result| {
+            result
+                .get("models")
+                .or_else(|| result.get("data")?.get("models"))?
+                .as_array()
+                .cloned()
+        })
+        .ok_or_else(|| {
+            format!(
+                "Before creating \"{title}\", call find_models with a query that is part of the title, after the latest write, so an existing model is repaired instead of duplicated."
+            )
+        })?;
+    let same_title = |value: &serde_json::Value| {
+        value
+            .as_str()
+            .or_else(|| value.get("title")?.as_str())
+            .is_some_and(|other| other.trim().to_lowercase() == wanted)
+    };
+    if models.iter().any(|model| {
+        same_title(&model["title"])
+            || model["titles"]
+                .as_object()
+                .is_some_and(|titles| titles.values().any(same_title))
+    }) {
+        return Err(format!(
+            "A model titled \"{title}\" already exists. Repair it instead of creating another one."
+        ));
+    }
+    if name == "create_process_map" {
+        let details = args
+            .get("detailModelIds")
+            .or_else(|| args.get("layout")?.get("coreDetailModelIds"))
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(serde_json::Value::as_str)
+            .collect::<Vec<_>>();
+        if let Some(missing) = details.iter().find(|id| {
+            !events.iter().any(|event| {
+                event.tool == "get_detail_process_scope"
+                    && event.outcome == ToolCallOutcome::Succeeded
+                    && event.requested_model_id.as_deref() == Some(**id)
+            })
+        }) {
+            return Err(format!(
+                "Read get_detail_process_scope for detail model {missing} before building an overview from it."
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn model_tool_allowed(
     data: &std::path::Path,
     project_id: &str,
@@ -1935,35 +5267,186 @@ pub(crate) fn model_tool_allowed(
     }
     project_error(projects::lookup(data, project_id)).map_err(|_| "IMS project unavailable")?;
     let latest = disk::latest(data, project_id).map_err(|_| "IMS run state unavailable")?;
+    if let Some(run) = &latest
+        && prior_unresolved_writes(data, project_id, run, repository_id)?
+    {
+        return Err(
+            "An earlier run has an unresolved write in this repository. Do not retry; inspect the repository and record a recovery decision before continuing."
+                .into(),
+        );
+    }
     if run_allows_model_writes(latest.as_ref(), repository_id) {
         let run = latest.as_ref().ok_or("IMS run state unavailable")?;
+        let relock = name == "lock_write_repository";
+        if relock
+            && !(args.len() == 1
+                && args.get("repositoryId").and_then(serde_json::Value::as_str)
+                    == Some(repository_id))
+        {
+            return Ok(false);
+        }
+        if !relock && !stage_model_tool_allowed(&run.phase, name) {
+            return Ok(false);
+        }
+        let scope = read_g1_scope(data, project_id, run, &run.gate_evidence).map_err(
+            |_| "A structured, approved G1 design is required; restart at G1 and review it",
+        )?;
+        if run.phase == WorkflowPhase::Expansion
+            && !relock
+            && !tool_event_context(data, &project_id.to_string(), repository_id)?
+                .and_then(|context| context.area)
+                .is_some_and(|area| scope.planned_areas.contains(&area))
+        {
+            return Err(
+                "Choose the active Expansion area in the workspace before writing; every Expansion write is recorded for that area."
+                    .into(),
+            );
+        }
+        if !current_handoff_matches(data, project_id, run)? {
+            return Err(
+                "The handoff does not match the approved design, repository or G2 setup".into(),
+            );
+        }
+        if run
+            .pilot_evidence
+            .as_ref()
+            .is_some_and(|pilot| pilot.pilot_area != scope.pilot_area)
+        {
+            return Err("The pilot area does not match the approved G1 design".into());
+        }
         let stage_evidence_matches = match run.phase {
             WorkflowPhase::Pilot | WorkflowPhase::Expansion => true,
             WorkflowPhase::L0 => expansion_artifact_matches(data, project_id, run)?,
-            WorkflowPhase::Q4Q5 => {
+            WorkflowPhase::Consolidation => {
                 expansion_artifact_matches(data, project_id, run)?
-                    && l0_artifact_matches(data, project_id, run)?
-                    && optional_q4_artifact_matches(data, project_id, run)?
-                    && optional_q5_artifact_matches(data, project_id, run)?
+                    && run.gate_evidence.iter().any(|evidence| {
+                        evidence.gate == WorkflowGate::L0
+                            && evidence.artifact_name == "L0-DELIVERY.json"
+                    })
+                    && (name != "link_document"
+                        || args
+                            .get("documentRootKey")
+                            .and_then(serde_json::Value::as_str)
+                            == run
+                                .g2_setup
+                                .as_ref()
+                                .map(|setup| setup.document_root_key.as_str()))
             }
             _ => false,
         };
-        return Ok(g2_artifact_matches(data, project_id, run)?
+        let allowed = g2_artifact_matches(data, project_id, run)?
             && (run.phase == WorkflowPhase::Pilot
                 || pilot_artifact_matches(data, project_id, run)?)
-            && stage_evidence_matches);
+            && stage_evidence_matches;
+        if allowed {
+            creation_precondition(data, project_id, run, repository_id, name, args)?;
+        }
+        return Ok(allowed);
     }
-    Ok(g2_tool_allowed(latest.as_ref(), repository_id, name, args))
+    if g2_tool_allowed(latest.as_ref(), repository_id, name, args) {
+        let run = latest.as_ref().ok_or("IMS run state unavailable")?;
+        read_g1_scope(data, project_id, run, &run.gate_evidence).map_err(
+            |_| "A structured, approved G1 design is required; restart at G1 and review it",
+        )?;
+        if !current_handoff_matches(data, project_id, run)? {
+            return Err(
+                "The handoff does not match the approved design, repository or G2 setup".into(),
+            );
+        }
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn current_handoff_matches(
+    data: &std::path::Path,
+    project_id: Uuid,
+    run: &RunRecord,
+) -> Result<bool, String> {
+    let handoff = read_handoff(data, project_id, &run.gate_evidence)
+        .map_err(|_| "A reviewed, run-bound handoff is required")?;
+    Ok(handoff.valid_for(
+        project_id,
+        run,
+        &run.gate_evidence,
+        run.target_repository_id.as_deref(),
+        run.g2_setup.as_ref(),
+    ))
+}
+
+fn prior_unresolved_writes(
+    data: &std::path::Path,
+    project_id: Uuid,
+    current: &RunRecord,
+    repository_id: &str,
+) -> Result<bool, String> {
+    let mut cursor = None;
+    let mut unresolved = Vec::new();
+    let mut decisions = Vec::new();
+    loop {
+        let page = disk::list(data, project_id, cursor.as_deref(), MAX_RUN_PAGE)
+            .map_err(|_| "IMS run history unavailable")?;
+        for summary in page.runs {
+            if summary.target_repository_id.as_deref() != Some(repository_id) {
+                continue;
+            }
+            let context = ToolEventContext {
+                project_id,
+                run_id: canonical_uuid(&summary.id).ok_or("invalid IMS run ID")?,
+                repository_id: repository_id.to_owned(),
+                phase: summary.phase,
+                requested_model_id: None,
+                requested_language_id: None,
+                compare_language_id: None,
+                review_detail_model_ids: None,
+                review_layout_mode: None,
+                find_query: None,
+                area: None,
+                operation_id: None,
+                event_kind: None,
+                creation_attempt: false,
+                verified_creation_operation_id: None,
+                phase_write_snapshot: None,
+                check_scope_complete: None,
+            };
+            let events = server_tool_events(
+                projects::list_run_tool_event_texts(data, project_id, context.run_id)?,
+                &context,
+            )?;
+            if summary.id != current.id && model_write_state(&events)?.0 {
+                unresolved.push((
+                    summary.id.clone(),
+                    summary.revision,
+                    write_snapshot(&events),
+                ));
+            }
+            for event in events.iter().filter(|event| event.version == 6) {
+                let decision = serde_json::from_str::<RecoveryDecision>(
+                    event.result.as_deref().ok_or("recovery decision missing")?,
+                )
+                .map_err(|_| "invalid recovery decision")?;
+                decisions.push(decision);
+            }
+        }
+        match page.next_cursor {
+            Some(next) => cursor = Some(next),
+            None => break,
+        }
+    }
+    Ok(unresolved.iter().any(|(id, revision, snapshot)| {
+        !decisions.iter().any(|decision| {
+            decision.source_run_id == *id
+                && decision.source_revision == *revision
+                && decision.source_write_snapshot == *snapshot
+        })
+    }))
 }
 
 fn run_allows_model_writes(run: Option<&RunRecord>, repository_id: &str) -> bool {
     run.is_some_and(|run| {
         run.target_repository_id.as_deref() == Some(repository_id)
             && run.status == WorkflowStatus::InProgress
-            && latest_decision(&run.decisions, WorkflowGate::G1).is_some_and(|decision| {
-                decision.actor == DecisionActor::BusinessSpecialist
-                    && decision.outcome == DecisionOutcome::Accepted
-            })
+            && g1_decision_matches_evidence(&run.decisions, &run.gate_evidence)
             && latest_decision(&run.decisions, WorkflowGate::G2).is_some_and(|decision| {
                 decision.actor == DecisionActor::Consultant
                     && decision.outcome == DecisionOutcome::Accepted
@@ -1992,9 +5475,78 @@ fn run_allows_model_writes(run: Option<&RunRecord>, repository_id: &str) -> bool
                 WorkflowPhase::Pilot
                     | WorkflowPhase::Expansion
                     | WorkflowPhase::L0
-                    | WorkflowPhase::Q4Q5
+                    | WorkflowPhase::Consolidation
             )
     })
+}
+
+const DETAIL_MODEL_WRITE_TOOLS: &[&str] = &[
+    "add_process_step",
+    "apply_model_proposal",
+    "confirm_translations",
+    "create_process_model",
+    "link_breakdown",
+    "link_document",
+    "reuse_symbol",
+    "set_activity_controls",
+    "set_activity_performer",
+    "set_activity_used_by",
+    "set_step_io",
+    "update_model_description",
+    "update_symbol_description",
+    "update_titles",
+];
+
+const PROCESS_MAP_WRITE_TOOLS: &[&str] = &[
+    "create_canvas_edge",
+    "create_process_map",
+    "move_canvas_vertices",
+    "place_in_swimlane",
+    "retarget_vertex_symbol",
+    "update_canvas_edges",
+    "update_swimlane_settings",
+];
+
+#[cfg(test)]
+pub(crate) fn pilot_model_write_tools() -> impl Iterator<Item = &'static str> {
+    DETAIL_MODEL_WRITE_TOOLS
+        .iter()
+        .chain(PROCESS_MAP_WRITE_TOOLS)
+        .copied()
+}
+
+fn stage_model_tool_allowed(phase: &WorkflowPhase, name: &str) -> bool {
+    match phase {
+        WorkflowPhase::Pilot | WorkflowPhase::Expansion => {
+            DETAIL_MODEL_WRITE_TOOLS.contains(&name) || PROCESS_MAP_WRITE_TOOLS.contains(&name)
+        }
+        WorkflowPhase::L0 => {
+            matches!(
+                name,
+                "create_process_map"
+                    | "link_breakdown"
+                    | "reuse_symbol"
+                    | "update_model_description"
+                    | "update_symbol_description"
+                    | "update_titles"
+            ) || PROCESS_MAP_WRITE_TOOLS.contains(&name)
+        }
+        // Template phase 6: fix symbols, translations, documents and descriptions;
+        // no new models, maps or links between models.
+        WorkflowPhase::Consolidation => matches!(
+            name,
+            "retarget_vertex_symbol"
+                | "reuse_symbol"
+                | "update_titles"
+                | "confirm_translations"
+                | "link_document"
+                | "update_symbol_description"
+                | "update_model_description"
+                | "move_canvas_vertices"
+                | "update_canvas_edges"
+        ),
+        _ => false,
+    }
 }
 
 fn expansion_artifact_matches(
@@ -2013,80 +5565,57 @@ fn expansion_artifact_matches(
     else {
         return Ok(false);
     };
-    Ok(artifact.version == 1
+    let scope = read_g1_scope(data, project_id, run, &run.gate_evidence)
+        .map_err(|_| "G1 design scope unavailable")?;
+    let matches = artifact.version == 3
         && artifact.project_id == run.project_id
         && artifact_run_matches(run, &artifact.run_id)
         && artifact.target_repository_id == run.target_repository_id.as_deref().unwrap_or_default()
-        && artifact.valid())
-}
-
-fn l0_artifact_matches(
-    data: &std::path::Path,
-    project_id: Uuid,
-    run: &RunRecord,
-) -> Result<bool, String> {
-    let Some(artifact) = read_gate_artifact::<L0EvidenceArtifact>(
-        data,
-        project_id,
-        &run.gate_evidence,
-        WorkflowGate::L0,
-        "L0-DELIVERY.json",
-    )
-    .map_err(|_| "L0 evidence unavailable")?
-    else {
+        && artifact.complete()
+        && artifact.planned_areas == scope.planned_areas
+        && run.g2_setup.as_ref().is_some_and(|setup| {
+            artifact.areas.iter().all(|area| {
+                area.disposition != AreaDisposition::Completed
+                    || translation_languages_complete(&area.checks, &setup.language_ids)
+            })
+        });
+    if !matches {
         return Ok(false);
-    };
-    Ok(artifact.version == 1
-        && artifact.project_id == run.project_id
-        && artifact_run_matches(run, &artifact.run_id)
-        && artifact.target_repository_id == run.target_repository_id.as_deref().unwrap_or_default()
-        && artifact.valid())
-}
-
-fn optional_q4_artifact_matches(
-    data: &std::path::Path,
-    project_id: Uuid,
-    run: &RunRecord,
-) -> Result<bool, String> {
-    let Some(artifact) = read_gate_artifact::<Q4EvidenceArtifact>(
+    }
+    let source_run_id = canonical_uuid(&artifact.run_id).ok_or("invalid expansion run ID")?;
+    for area in &artifact.areas {
+        if !recorded_tool_checks_match(
+            data,
+            project_id,
+            source_run_id,
+            &artifact.target_repository_id,
+            WorkflowPhase::Expansion,
+            &area.checks,
+            CheckScopes {
+                requested_models: &[],
+                navigation_models: &[],
+                navigation_edges: &[],
+                coverage_register: &[],
+                compare_language: run
+                    .g2_setup
+                    .as_ref()
+                    .and_then(|setup| translation_compare_language(&setup.language_ids)),
+                overview_reviews: &[],
+                area: Some(&area.name),
+                handoff_rows: &[],
+                allow_unresolved: false,
+            },
+        )? {
+            return Ok(false);
+        }
+    }
+    Ok(expansion_reviews_verified(
         data,
         project_id,
-        &run.gate_evidence,
-        WorkflowGate::Q4,
-        "Q4-VALIDATION.json",
-    )
-    .map_err(|_| "Q4 evidence unavailable")?
-    else {
-        return Ok(true);
-    };
-    Ok(artifact.version == 1
-        && artifact.project_id == run.project_id
-        && artifact_run_matches(run, &artifact.run_id)
-        && artifact.target_repository_id == run.target_repository_id.as_deref().unwrap_or_default()
-        && artifact.valid())
-}
-
-fn optional_q5_artifact_matches(
-    data: &std::path::Path,
-    project_id: Uuid,
-    run: &RunRecord,
-) -> Result<bool, String> {
-    let Some(artifact) = read_gate_artifact::<Q5EvidenceArtifact>(
-        data,
-        project_id,
-        &run.gate_evidence,
-        WorkflowGate::Q5,
-        "Q5-SOURCE-MAP.json",
-    )
-    .map_err(|_| "Q5 evidence unavailable")?
-    else {
-        return Ok(true);
-    };
-    Ok(artifact.version == 1
-        && artifact.project_id == run.project_id
-        && artifact_run_matches(run, &artifact.run_id)
-        && artifact.target_repository_id == run.target_repository_id.as_deref().unwrap_or_default()
-        && artifact.valid_for(run))
+        source_run_id,
+        &artifact.target_repository_id,
+        &artifact,
+    )? && expansion_models_verified(data, project_id, run, &artifact)?)
 }
 
 fn g2_artifact_matches(
@@ -2152,11 +5681,76 @@ fn pilot_artifact_matches(
     let Ok(artifact) = serde_json::from_str::<PilotEvidenceArtifact>(&text) else {
         return Ok(false);
     };
-    Ok(artifact.version == 1
+    let matches = artifact.version == 2
         && artifact.project_id == run.project_id
         && artifact_run_matches(run, &artifact.run_id)
         && artifact.target_repository_id == run.target_repository_id.as_deref().unwrap_or_default()
-        && run.pilot_evidence.as_ref() == Some(&artifact.evidence))
+        && run.pilot_evidence.as_ref() == Some(&artifact.evidence);
+    if !matches {
+        return Ok(false);
+    }
+    let Some(business_index) = run.decisions.iter().rposition(|decision| {
+        decision.gate == WorkflowGate::G3
+            && decision.actor == DecisionActor::BusinessSpecialist
+            && decision.outcome == DecisionOutcome::Accepted
+    }) else {
+        return Ok(false);
+    };
+    let Some(consultant) = run.decisions[..business_index]
+        .iter()
+        .rev()
+        .find(|decision| {
+            decision.gate == WorkflowGate::G3 && decision.actor == DecisionActor::Consultant
+        })
+    else {
+        return Ok(false);
+    };
+    let Some(revision) = consultant.artifact_revision.as_deref() else {
+        return Ok(false);
+    };
+    if consultant.outcome != DecisionOutcome::Accepted
+        || !run.gate_evidence.iter().any(|evidence| {
+            evidence.gate == WorkflowGate::G3
+                && evidence.artifact_name == "PILOT-DELIVERY.json"
+                && evidence.artifact_revision == revision
+        })
+    {
+        return Ok(false);
+    }
+    let Some(consultant_text) =
+        projects::artifact_revision_text(data, project_id, "PILOT-DELIVERY.json", revision)?
+    else {
+        return Ok(false);
+    };
+    let Ok(reviewed) = serde_json::from_str::<PilotEvidenceArtifact>(&consultant_text) else {
+        return Ok(false);
+    };
+    if reviewed.version != 2
+        || reviewed.project_id != artifact.project_id
+        || reviewed.run_id != artifact.run_id
+        || reviewed.target_repository_id != artifact.target_repository_id
+        || !same_pilot_review_basis(&reviewed.evidence, &artifact.evidence)
+    {
+        return Ok(false);
+    }
+    let source_run_id = canonical_uuid(&artifact.run_id).ok_or("invalid pilot evidence run ID")?;
+    let Some(setup) = run.g2_setup.as_ref() else {
+        return Ok(false);
+    };
+    Ok(pilot_models_verified(
+        data,
+        project_id,
+        source_run_id,
+        &artifact.target_repository_id,
+        &artifact.evidence,
+    )? && pilot_checks_verified(
+        data,
+        project_id,
+        source_run_id,
+        &artifact.target_repository_id,
+        &artifact.evidence,
+        setup,
+    )?)
 }
 
 fn g2_tool_allowed(
@@ -2169,6 +5763,7 @@ fn g2_tool_allowed(
         run.target_repository_id.as_deref() == Some(repository_id)
             && run.status == WorkflowStatus::InProgress
             && run.phase == WorkflowPhase::G2
+            && g1_decision_matches_evidence(&run.decisions, &run.gate_evidence)
     }) else {
         return false;
     };
@@ -2200,6 +5795,21 @@ fn g2_tool_allowed(
         }
         "lock_write_repository" => {
             repo_matches && scope_matches && exact_keys(&["repositoryId"], &[])
+        }
+        "create_document_type" | "create_description_type" => {
+            let title = args.get("title").and_then(serde_json::Value::as_str);
+            repo_matches
+                && setup.write_scope_locked
+                && scope_matches
+                && exact_keys(&["repositoryId", "languageId", "title"], &[])
+                && args.get("languageId").and_then(serde_json::Value::as_str)
+                    == setup.language_ids.first().map(String::as_str)
+                && title.is_some_and(|title| {
+                    !title.trim().is_empty()
+                        && title.trim() == title
+                        && title.len() <= 160
+                        && !title.chars().any(char::is_control)
+                })
         }
         "link_document" => {
             let expected_path = format!("jaine-g2-smoke-{}.md", run.id);
@@ -2559,6 +6169,185 @@ mod disk {
         use super::*;
         use std::{fs, path::PathBuf};
 
+        #[test]
+        fn g1_register_requires_baseline_sources_unique_titles_and_pilot() {
+            let run = run(WorkflowPhase::G1, WorkflowStatus::InProgress, false);
+            let project_id = Uuid::parse_str(&run.project_id).unwrap();
+            let design = |register: serde_json::Value| {
+                format!(
+                    "<!-- IMS-G1-SCOPE\n{}\n-->\nA sufficiently long reviewed design narrative for this test.",
+                    json!({"version": 2, "projectId": run.project_id, "runId": run.id,
+                        "pilotArea": "Support", "pilotProcess": "Handle requests",
+                        "plannedAreas": ["Support"], "processRegister": register})
+                )
+            };
+            let entry = json!({"title": "Handle requests", "sourceId": run.plan.source_id});
+            for (register, expected) in [
+                (json!([entry]), true),
+                (json!([]), false),
+                (
+                    json!([{"title":"Handle requests","sourceId":Uuid::new_v4().to_string()}]),
+                    false,
+                ),
+                (
+                    json!([{"title":"Other","sourceId":run.plan.source_id}]),
+                    false,
+                ),
+                (
+                    json!([entry, {"title":"HANDLE REQUESTS","sourceId":run.plan.source_id}]),
+                    false,
+                ),
+            ] {
+                assert_eq!(
+                    g1_scope_from_design(&design(register))
+                        .unwrap()
+                        .valid_for(project_id, &run),
+                    expected
+                );
+            }
+        }
+
+        #[test]
+        fn handoff_contract_rows_name_register_processes_and_need_verified_coverage() {
+            let register = ["Handle requests", "Resolve issue"]
+                .into_iter()
+                .map(|title| G1Process {
+                    title: title.into(),
+                    source_id: Uuid::new_v4().to_string(),
+                })
+                .collect::<Vec<_>>();
+            let handoff = |rows: serde_json::Value| -> HandoffArtifact {
+                serde_json::from_value(json!({
+                    "version": 3, "projectId": Uuid::new_v4().to_string(),
+                    "runId": Uuid::new_v4().to_string(),
+                    "targetRepositoryId": Uuid::new_v4().to_string(),
+                    "g1DesignRevision": Uuid::new_v4().to_string(),
+                    "handoffContract": "Reviewed contract for the shared objects.",
+                    "contractRows": rows, "reviewed": true,
+                    "setup": {"repositoryConfirmed": true, "emptyRepositoryConfirmed": true,
+                        "languageIds": [Uuid::new_v4().to_string()], "documentRootKey": "docs",
+                        "documentRootValue": "https://example.test/", "smokeSymbolId": null,
+                        "smokeLinkVerified": false, "allLanguagesVerified": false,
+                        "fixtureRemoved": false, "writeScopeLocked": false,
+                        "writeScopeRepositoryId": null},
+                }))
+                .unwrap()
+            };
+            let row = |object: &str, producer: &str, consumer: &str| {
+                json!({"businessObject": object, "producerProcess": producer,
+                    "consumerProcess": consumer})
+            };
+            let valid = handoff(json!([row("Request", "Handle requests", "Resolve issue")]));
+            assert!(valid.rows_match_register(&register));
+            for rows in [
+                json!([]),
+                json!([row("Request", "Handle requests", "Unknown")]),
+                json!([row("Request", "Handle requests", "Handle requests")]),
+                json!([
+                    row("Request", "Handle requests", "Resolve issue"),
+                    row("REQUEST", "Handle requests", "Resolve issue")
+                ]),
+            ] {
+                assert!(!handoff(rows).rows_match_register(&register));
+            }
+
+            let (producer, consumer) = (Uuid::new_v4().to_string(), Uuid::new_v4().to_string());
+            let rows = vec![("request".to_owned(), producer.as_str(), consumer.as_str())];
+            let mut event: ModelToolEvent = serde_json::from_value(json!({
+                "version": 2, "eventId": Uuid::new_v4().to_string(),
+                "projectId": Uuid::new_v4().to_string(), "runId": Uuid::new_v4().to_string(),
+                "repositoryId": Uuid::new_v4().to_string(), "phase": "consolidation",
+                "tool": "verify_handoffs", "outcome": "succeeded", "recordedAtMs": 1,
+                "approvalId": null, "result": null, "resultOmitted": null
+            }))
+            .unwrap();
+            for (results, expected) in [
+                (
+                    json!([{"fromModelId": producer, "toModelId": consumer, "title": "Request", "pass": true}]),
+                    true,
+                ),
+                (
+                    json!([{"fromModelId": consumer, "toModelId": producer, "title": "Request", "pass": true}]),
+                    false,
+                ),
+                (
+                    json!([{"fromModelId": producer, "toModelId": consumer, "title": "Order", "pass": true}]),
+                    false,
+                ),
+                (
+                    json!([{"fromModelId": producer, "toModelId": consumer, "title": "Request", "pass": false}]),
+                    false,
+                ),
+            ] {
+                event.result = Some(json!({"data": {"results": results}}).to_string());
+                assert_eq!(handoffs_cover_contract(&event, &rows), expected);
+            }
+        }
+
+        #[test]
+        fn coverage_requires_exact_register_titles_without_weak_selectors() {
+            let register = ["Handle requests", "Resolve issue"]
+                .into_iter()
+                .map(|title| G1Process {
+                    title: title.into(),
+                    source_id: Uuid::new_v4().to_string(),
+                })
+                .collect::<Vec<_>>();
+            let mut event = ModelToolEvent {
+                version: 1,
+                event_id: Uuid::new_v4().to_string(),
+                project_id: Uuid::new_v4().to_string(),
+                run_id: Uuid::new_v4().to_string(),
+                repository_id: Uuid::new_v4().to_string(),
+                phase: WorkflowPhase::Q4Q5,
+                tool: "verify_process_coverage".into(),
+                outcome: ToolCallOutcome::Succeeded,
+                recorded_at_ms: 1,
+                approval_id: None,
+                requested_model_id: None,
+                requested_language_id: None,
+                compare_language_id: None,
+                review_detail_model_ids: None,
+                review_layout_mode: None,
+                find_query: None,
+                area: None,
+                operation_id: None,
+                event_kind: None,
+                creation_attempt: None,
+                verified_creation_operation_id: None,
+                phase_write_snapshot: None,
+                check_scope_complete: None,
+                result: None,
+                result_omitted: None,
+            };
+            for (rows, expected) in [
+                (
+                    json!([{"expected":{"title":"Handle requests"}},{"expected":{"title":"Resolve issue"}}]),
+                    true,
+                ),
+                (json!([{"expected":{"title":"Handle requests"}}]), false),
+                (
+                    json!([{"expected":{"title":"Handle requests"}},{"expected":{"title":"Other"}}]),
+                    false,
+                ),
+                (
+                    json!([{"expected":{"title":"Handle requests"}},{"expected":{"title":"Handle requests"}}]),
+                    false,
+                ),
+                (
+                    json!([{"expected":{"title":"Handle requests"}},{"expected":{"titleContains":"Resolve issue"}}]),
+                    false,
+                ),
+                (
+                    json!([{"expected":{"title":"Handle requests"}},{"expected":{"title":"Resolve issue","code":"X"}}]),
+                    false,
+                ),
+            ] {
+                event.result = Some(json!({"data":{"rows":rows}}).to_string());
+                assert_eq!(coverage_matches_register(&event, &register), expected);
+            }
+        }
+
         fn run(phase: WorkflowPhase, status: WorkflowStatus, approved: bool) -> RunRecord {
             let project_id = Uuid::new_v4();
             let past_g2 = matches!(
@@ -2566,6 +6355,7 @@ mod disk {
                 WorkflowPhase::Pilot
                     | WorkflowPhase::Expansion
                     | WorkflowPhase::L0
+                    | WorkflowPhase::Consolidation
                     | WorkflowPhase::Q4Q5
                     | WorkflowPhase::Acceptance
             );
@@ -2583,12 +6373,19 @@ mod disk {
             run.phase = phase;
             run.status = status;
             if approved {
+                let revision = Uuid::new_v4().to_string();
                 run.decisions.push(GateDecision {
                     id: Uuid::new_v4().to_string(),
                     gate: WorkflowGate::G1,
                     actor: DecisionActor::BusinessSpecialist,
                     outcome: DecisionOutcome::Accepted,
                     decided_at_ms: 1,
+                    artifact_revision: Some(revision.clone()),
+                });
+                run.gate_evidence.push(GateEvidenceRef {
+                    gate: WorkflowGate::G1,
+                    artifact_name: "G1-DESIGN.md".into(),
+                    artifact_revision: revision,
                 });
             }
             if approved && past_g2 {
@@ -2599,6 +6396,7 @@ mod disk {
                     actor: DecisionActor::Consultant,
                     outcome: DecisionOutcome::Accepted,
                     decided_at_ms: 2,
+                    artifact_revision: None,
                 });
                 run.gate_evidence.push(GateEvidenceRef {
                     gate: WorkflowGate::G2,
@@ -2669,6 +6467,7 @@ mod disk {
                 actor: DecisionActor::Consultant,
                 outcome: DecisionOutcome::Rejected,
                 decided_at_ms: 3,
+                artifact_revision: None,
             });
             assert!(!run_allows_model_writes(Some(&revoked_g2), repository));
 
@@ -2683,6 +6482,7 @@ mod disk {
                 actor: DecisionActor::BusinessSpecialist,
                 outcome: DecisionOutcome::Accepted,
                 decided_at_ms: 3,
+                artifact_revision: None,
             });
             expansion.gate_evidence.push(GateEvidenceRef {
                 gate: WorkflowGate::G3,
@@ -2693,6 +6493,44 @@ mod disk {
                 pilot_area: "Core operations".into(),
                 detail_model_ids: vec!["bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb".into()],
                 overview_model_id: None,
+                model_reviews: vec![PilotModelReview {
+                    model_id: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb".into(),
+                    check: ToolCheckEvidence {
+                        tool: "review_process_model".into(),
+                        passed: true,
+                        result: "Reviewed".into(),
+                        exception: None,
+                        event_id: Some(Uuid::new_v4().to_string()),
+                        language_id: None,
+                    },
+                }],
+                model_breakdowns: vec![PilotModelReview {
+                    model_id: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb".into(),
+                    check: ToolCheckEvidence {
+                        tool: "get_breakdowns".into(),
+                        passed: true,
+                        result: "Reviewed".into(),
+                        exception: None,
+                        event_id: Some(Uuid::new_v4().to_string()),
+                        language_id: None,
+                    },
+                }],
+                checks: [
+                    "verify_handoffs",
+                    "verify_document_links",
+                    "list_untranslated_symbols",
+                ]
+                .into_iter()
+                .map(|tool| ToolCheckEvidence {
+                    tool: tool.into(),
+                    passed: true,
+                    result: "Reviewed".into(),
+                    exception: None,
+                    event_id: Some(Uuid::new_v4().to_string()),
+                    language_id: (tool == "list_untranslated_symbols")
+                        .then(|| Uuid::new_v4().to_string()),
+                })
+                .collect(),
                 models_reviewed: true,
                 findings_resolved: true,
                 breakdowns_linked: true,
@@ -2704,6 +6542,729 @@ mod disk {
                 review_notes: String::new(),
             });
             assert!(run_allows_model_writes(Some(&expansion), repository));
+        }
+
+        #[test]
+        fn model_write_allowlists_are_stage_specific_and_fail_closed() {
+            let allowed = super::super::stage_model_tool_allowed;
+            assert!(allowed(&WorkflowPhase::Pilot, "create_process_model"));
+            assert!(allowed(&WorkflowPhase::Pilot, "apply_model_proposal"));
+            assert!(allowed(&WorkflowPhase::Expansion, "link_breakdown"));
+            assert!(allowed(&WorkflowPhase::Expansion, "confirm_translations"));
+            assert!(allowed(&WorkflowPhase::L0, "create_process_map"));
+            assert!(allowed(&WorkflowPhase::L0, "update_canvas_edges"));
+            assert!(!allowed(&WorkflowPhase::L0, "create_process_model"));
+
+            for tool in [
+                "delete_model",
+                "delete_symbol",
+                "delete_breakdown",
+                "delete_canvas_edge",
+                "delete_canvas_vertex",
+                "delete_layer",
+                "delete_mt_document",
+                "create_repository",
+                "accept_draft_model",
+                "create_document_root",
+                "create_document_type",
+                "create_description_type",
+                "create_layer",
+                "create_model_version",
+                "update_model_version",
+                "lock_write_repository",
+                "unlock_write_repository",
+                "execute_relation",
+            ] {
+                for phase in [
+                    WorkflowPhase::Pilot,
+                    WorkflowPhase::Expansion,
+                    WorkflowPhase::L0,
+                ] {
+                    assert!(
+                        !allowed(&phase, tool),
+                        "{tool} must not be allowed in {phase:?}"
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn model_tool_events_reject_mismatched_identity_and_ambiguous_results() {
+            let repository_id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+            let mut run = run(WorkflowPhase::Pilot, WorkflowStatus::InProgress, true);
+            run.target_repository_id = Some(repository_id.into());
+            let project_id = Uuid::parse_str(&run.project_id).unwrap();
+            let event = || ModelToolEvent {
+                version: 1,
+                event_id: Uuid::new_v4().to_string(),
+                project_id: project_id.to_string(),
+                run_id: run.id.clone(),
+                repository_id: repository_id.into(),
+                phase: WorkflowPhase::Pilot,
+                tool: "apply_model_proposal".into(),
+                outcome: ToolCallOutcome::Succeeded,
+                recorded_at_ms: 1,
+                approval_id: None,
+                requested_model_id: None,
+                requested_language_id: None,
+                compare_language_id: None,
+                review_detail_model_ids: None,
+                review_layout_mode: None,
+                find_query: None,
+                area: None,
+                operation_id: None,
+                event_kind: None,
+                creation_attempt: None,
+                verified_creation_operation_id: None,
+                phase_write_snapshot: None,
+                check_scope_complete: None,
+                result: Some("created model".into()),
+                result_omitted: None,
+            };
+
+            assert!(event().valid_for(project_id, &run));
+
+            let mut wrong_repository = event();
+            wrong_repository.repository_id = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb".into();
+            assert!(!wrong_repository.valid_for(project_id, &run));
+
+            let mut wrong_run = event();
+            wrong_run.run_id = Uuid::new_v4().to_string();
+            assert!(!wrong_run.valid_for(project_id, &run));
+
+            let mut ambiguous_result = event();
+            ambiguous_result.result_omitted = Some("sensitive".into());
+            assert!(!ambiguous_result.valid());
+
+            let mut oversized_result = event();
+            oversized_result.result = Some("x".repeat(128 * 1024 + 1));
+            assert!(!oversized_result.valid());
+
+            let mut readback = event();
+            readback.version = 2;
+            readback.tool = "get_process_overview".into();
+            readback.requested_model_id = Some(Uuid::new_v4().to_string());
+            assert!(readback.valid());
+            readback.version = 1;
+            assert!(!readback.valid());
+            readback.version = 2;
+            readback.tool = "apply_model_proposal".into();
+            assert!(!readback.valid());
+            readback.tool = "get_process_overview".into();
+            readback.requested_model_id = Some("invalid".into());
+            assert!(!readback.valid());
+
+            let legacy = serde_json::to_string(&event()).unwrap();
+            assert!(
+                serde_json::from_str::<ModelToolEvent>(&legacy)
+                    .unwrap()
+                    .valid()
+            );
+            let context = ToolEventContext {
+                project_id,
+                run_id: Uuid::parse_str(&run.id).unwrap(),
+                repository_id: repository_id.into(),
+                phase: WorkflowPhase::Pilot,
+                requested_model_id: None,
+                requested_language_id: None,
+                compare_language_id: None,
+                review_detail_model_ids: None,
+                review_layout_mode: None,
+                find_query: None,
+                area: None,
+                operation_id: None,
+                event_kind: None,
+                creation_attempt: false,
+                verified_creation_operation_id: None,
+                phase_write_snapshot: None,
+                check_scope_complete: None,
+            };
+            let model_id = Uuid::new_v4().to_string();
+            let args = serde_json::json!({"modelId": model_id});
+            assert_eq!(
+                context
+                    .clone()
+                    .with_tool_arguments("describe_process", &args)
+                    .requested_model_id,
+                Some(model_id)
+            );
+            assert!(
+                context
+                    .clone()
+                    .with_tool_arguments("apply_model_proposal", &args)
+                    .requested_model_id
+                    .is_none()
+            );
+            assert!(
+                context
+                    .with_tool_arguments(
+                        "describe_process",
+                        &serde_json::json!({"modelId": "invalid"})
+                    )
+                    .requested_model_id
+                    .is_none()
+            );
+        }
+
+        #[test]
+        fn repository_wide_checks_reject_filtered_calls() {
+            let context = ToolEventContext {
+                project_id: Uuid::new_v4(),
+                run_id: Uuid::new_v4(),
+                repository_id: Uuid::new_v4().to_string(),
+                phase: WorkflowPhase::Q4Q5,
+                requested_model_id: None,
+                requested_language_id: None,
+                compare_language_id: None,
+                review_detail_model_ids: None,
+                review_layout_mode: None,
+                find_query: None,
+                area: None,
+                operation_id: None,
+                event_kind: None,
+                creation_attempt: false,
+                verified_creation_operation_id: None,
+                phase_write_snapshot: None,
+                check_scope_complete: None,
+            };
+            for (tool, filtered) in [
+                (
+                    "verify_document_links",
+                    json!({"languageId": Uuid::new_v4().to_string()}),
+                ),
+                ("verify_document_links", json!({"documentIds": ["one"]})),
+                (
+                    "verify_document_links",
+                    json!({"requireRootsIfDocuments": false}),
+                ),
+                ("list_orphan_symbols", json!({"titlePrefix": "ZZ_"})),
+                ("list_orphan_symbols", json!({"objectType": "activity"})),
+                ("list_orphan_symbols", json!({"includeUsedOnCanvas": true})),
+                (
+                    "list_untranslated_symbols",
+                    json!({"objectType": "activity"}),
+                ),
+            ] {
+                assert_eq!(
+                    context
+                        .clone()
+                        .with_tool_arguments(tool, &filtered)
+                        .check_scope_complete,
+                    Some(false)
+                );
+                assert_eq!(
+                    context
+                        .clone()
+                        .with_tool_arguments(tool, &json!({}))
+                        .check_scope_complete,
+                    Some(true)
+                );
+            }
+        }
+
+        #[test]
+        fn translation_checks_require_exact_distinct_language_coverage() {
+            let first = Uuid::new_v4().to_string();
+            let second = Uuid::new_v4().to_string();
+            let third = Uuid::new_v4().to_string();
+            let check = |language: &str, passed: bool| -> ToolCheckEvidence {
+                serde_json::from_value(json!({
+                    "tool": "list_untranslated_symbols",
+                    "languageId": language,
+                    "eventId": Uuid::new_v4().to_string(),
+                    "passed": passed,
+                    "result": "Reviewed",
+                    "exception": if passed { None } else { Some("Documented exception") },
+                }))
+                .unwrap()
+            };
+            let required = ["list_untranslated_symbols"];
+            let languages = vec![Uuid::new_v4().to_string(), first.clone(), second.clone()];
+            let checks = vec![check(&first, true), check(&second, false)];
+            assert!(check_set_valid(&checks, &required));
+            assert!(translation_languages_complete(&checks, &languages));
+            assert!(!translation_languages_complete(&checks[..1], &languages));
+            assert!(!check_set_valid(
+                &[check(&first, true), check(&first, false)],
+                &required
+            ));
+            assert!(!translation_languages_complete(
+                &[check(&first, true), check(&third, true)],
+                &languages
+            ));
+            let mut legacy = check(&first, true);
+            legacy.language_id = None;
+            assert!(!check_set_valid(&[legacy], &required));
+            let mut no_exception = check(&second, false);
+            no_exception.exception = None;
+            assert!(!check_set_valid(&[no_exception], &required));
+        }
+
+        #[test]
+        fn q5_requires_unique_baseline_links_and_verified_models_or_exceptions() {
+            let run = run(WorkflowPhase::Q4Q5, WorkflowStatus::InProgress, true);
+            let source = run.plan.source_id.clone();
+            let model = Uuid::new_v4().to_string();
+            let mut artifact = Q5EvidenceArtifact {
+                version: 2,
+                project_id: run.project_id.clone(),
+                run_id: run.id.clone(),
+                target_repository_id: run.target_repository_id.clone().unwrap(),
+                mapped_source_ids: vec![source.clone()],
+                source_map: format!("Plan {source}"),
+                source_links: vec![Q5SourceLink {
+                    source_id: source,
+                    model_ids: vec![model.clone()],
+                    note: "Plan supports this model".into(),
+                    exception: false,
+                }],
+            };
+            assert!(artifact.valid_for(&run, &[&model]));
+            assert!(!artifact.valid_for(&run, &[]));
+            artifact.source_links[0].model_ids.push(model.clone());
+            assert!(!artifact.valid_for(&run, &[&model]));
+            artifact.source_links[0].model_ids.clear();
+            assert!(!artifact.valid_for(&run, &[&model]));
+            artifact.source_links[0].exception = true;
+            assert!(artifact.valid_for(&run, &[&model]));
+            artifact.source_links[0].note = "[TODO]".into();
+            assert!(!artifact.valid_for(&run, &[&model]));
+            artifact.source_links[0].note = "Not mapped".into();
+            artifact.source_links[0].source_id = Uuid::new_v4().to_string();
+            assert!(!artifact.valid_for(&run, &[&model]));
+        }
+
+        #[test]
+        fn expansion_requires_one_review_for_each_model() {
+            let first = Uuid::new_v4().to_string();
+            let second = Uuid::new_v4().to_string();
+            let overview = Uuid::new_v4().to_string();
+            let check = |tool: &str| {
+                json!({
+                    "tool": tool, "passed": true, "result": "Reviewed", "exception": null,
+                    "eventId": Uuid::new_v4().to_string(),
+                    "languageId": if tool == "list_untranslated_symbols" {
+                        Some(Uuid::new_v4().to_string())
+                    } else { None },
+                })
+            };
+            let mut value = json!({
+                "name": "Support", "disposition": "completed", "reason": "",
+                "detailModelIds": [first, second], "overviewModelId": overview,
+                "modelReviews": [
+                    {"modelId": first, "check": check("review_process_model")},
+                    {"modelId": second, "check": check("review_process_model")},
+                    {"modelId": overview, "check": check("review_process_model")},
+                ],
+                "modelBreakdowns": [
+                    {"modelId": first, "check": check("get_breakdowns")},
+                    {"modelId": second, "check": check("get_breakdowns")},
+                ],
+                "checks": [check("verify_handoffs"), check("verify_document_links"),
+                    check("list_untranslated_symbols")],
+            });
+            let valid = |value: &serde_json::Value| {
+                serde_json::from_value::<ExpansionAreaEvidence>(value.clone())
+                    .unwrap()
+                    .valid()
+            };
+            assert!(valid(&value));
+            let artifact = ExpansionEvidenceArtifact {
+                version: 2,
+                project_id: Uuid::new_v4().to_string(),
+                run_id: Uuid::new_v4().to_string(),
+                target_repository_id: Uuid::new_v4().to_string(),
+                planned_areas: vec!["Support".into()],
+                areas: vec![serde_json::from_value(value.clone()).unwrap()],
+            };
+            assert_eq!(
+                navigation_area_edges(&artifact, None),
+                vec![
+                    (overview.as_str(), first.as_str()),
+                    (overview.as_str(), second.as_str())
+                ]
+            );
+            value["modelReviews"].as_array_mut().unwrap().pop();
+            assert!(!valid(&value));
+            value["modelReviews"].as_array_mut().unwrap().push(json!({
+                "modelId": first, "check": check("review_process_model")
+            }));
+            assert!(!valid(&value));
+            value["modelReviews"].as_array_mut().unwrap().pop();
+            value["modelReviews"].as_array_mut().unwrap().push(json!({
+                "modelId": overview, "check": check("review_process_model")
+            }));
+            assert!(valid(&value));
+            value["modelBreakdowns"].as_array_mut().unwrap().pop();
+            assert!(!valid(&value), "each detail model needs a breakdown check");
+        }
+
+        #[test]
+        fn passing_checks_require_successful_findings_not_just_successful_calls() {
+            let root = Uuid::new_v4().to_string();
+            let mut event: ModelToolEvent = serde_json::from_value(json!({
+                "version": 2, "eventId": Uuid::new_v4().to_string(), "projectId": Uuid::new_v4().to_string(),
+                "runId": Uuid::new_v4().to_string(), "repositoryId": Uuid::new_v4().to_string(), "phase": "q4_q5",
+                "tool": "get_navigation_tree", "outcome": "succeeded", "recordedAtMs": 1,
+                "approvalId": null, "requestedModelId": root, "result": null, "resultOmitted": null
+            }))
+            .unwrap();
+            event.result = Some(
+                json!({"data": {
+                    "roots": [{"modelId": root, "children": []}], "missingUpwardLinks": []
+                }})
+                .to_string(),
+            );
+            assert!(check_result_passes(&event));
+            let detail = Uuid::new_v4().to_string();
+            assert!(!navigation_covers_models(&event, &[&detail], &[]));
+            event.result = Some(
+                json!({"data": {
+                    "roots": [{"modelId": root, "children": [{"modelId": detail, "children": []}]}],
+                    "missingUpwardLinks": []
+                }})
+                .to_string(),
+            );
+            assert!(navigation_covers_models(
+                &event,
+                &[&detail],
+                &[(&root, &detail)]
+            ));
+            assert!(!navigation_covers_models(
+                &event,
+                &[&detail],
+                &[(&detail, &root)]
+            ));
+            event.result = Some(json!({"data": {
+                "roots": [{"modelId": root}], "missingUpwardLinks": [{"modelId": Uuid::new_v4().to_string()}]
+            }}).to_string());
+            assert!(!check_result_passes(&event));
+            event.tool = "verify_handoffs".into();
+            event.result = Some(
+                json!({"data": {
+                    "allPass": true, "results": [{"pass": true, "ioCheckError": "read failed"}]
+                }})
+                .to_string(),
+            );
+            assert!(!check_result_passes(&event));
+            event.result =
+                Some(json!({"data": {"allPass": true, "total": 0, "results": []}}).to_string());
+            assert!(!check_result_passes(&event));
+            event.result = Some(
+                json!({"data": {"allPass": true, "total": 1, "results": [{"pass": false}]}})
+                    .to_string(),
+            );
+            assert!(!check_result_passes(&event));
+            event.result = Some(
+                json!({"data": {"allPass": true, "total": 1, "results": [{"pass": true}]}})
+                    .to_string(),
+            );
+            assert!(check_result_passes(&event));
+            event.tool = "verify_document_links".into();
+            event.result =
+                Some(json!({"data": {"allPass": false, "truncated": false}}).to_string());
+            assert!(!check_result_passes(&event));
+            event.tool = "verify_process_coverage".into();
+            event.result = Some(json!({"data": {"allPass": true, "total": 0}}).to_string());
+            assert!(!check_result_passes(&event));
+            let coverage = |reachable: bool, model_id: &str| {
+                json!({"data": {
+                    "allPass": true, "total": 1, "passCount": 1,
+                    "rows": [{"pass": true, "covered": true, "reachableFromRoot": reachable,
+                        "matches": [{"modelId": model_id}]}]
+                }})
+                .to_string()
+            };
+            event.result = Some(coverage(true, &root));
+            assert!(check_result_passes(&event));
+            event.result = Some(coverage(false, &root));
+            assert!(!check_result_passes(&event));
+            event.result = Some(coverage(true, "invalid"));
+            assert!(!check_result_passes(&event));
+            event.result = Some("invalid JSON".into());
+            assert!(!check_result_passes(&event));
+
+            event.tool = "get_breakdowns".into();
+            event.result = Some(json!({"breakdowns": []}).to_string());
+            assert!(!check_result_passes(&event));
+            event.result = Some(json!({"breakdowns": [{"symbol": "invalid"}]}).to_string());
+            assert!(!check_result_passes(&event));
+            event.result = Some(
+                json!({"breakdowns": [{"symbol": {"uuid": Uuid::new_v4().to_string()}}]})
+                    .to_string(),
+            );
+            assert!(check_result_passes(&event));
+            event.result = Some("invalid JSON".into());
+            assert!(!check_result_passes(&event));
+            event.tool = "list_untranslated_symbols".into();
+            let language = Uuid::new_v4().to_string();
+            event.requested_language_id = Some(language.clone());
+            event.result = Some(json!({"data": {"total": 0, "languageId": language}}).to_string());
+            event.check_scope_complete = Some(false);
+            assert!(!check_result_passes(&event));
+            event.check_scope_complete = None;
+            assert!(!check_result_passes(&event));
+            event.check_scope_complete = Some(true);
+            assert!(check_result_passes(&event));
+            event.requested_language_id = Some(Uuid::new_v4().to_string());
+            assert!(!check_result_passes(&event));
+            event.result = Some(json!({"data": {"total": 0}}).to_string());
+            assert!(!check_result_passes(&event));
+
+            event.tool = "review_process_model".into();
+            event.requested_model_id = Some(root.clone());
+            event.result = Some(
+                json!({
+                    "modelId": root, "ok": true, "summary": {"ok": true, "errorCount": 0},
+                    "findings": [{"severity": "warning"}]
+                })
+                .to_string(),
+            );
+            assert!(check_result_passes(&event));
+            event.result = Some(
+                json!({
+                    "modelId": root, "ok": true, "summary": {"ok": true, "errorCount": 0},
+                    "findings": [{"severity": "error"}]
+                })
+                .to_string(),
+            );
+            assert!(!check_result_passes(&event));
+            event.result = Some(
+                json!({
+                    "modelId": Uuid::new_v4().to_string(), "ok": true,
+                    "summary": {"ok": true, "errorCount": 0}, "findings": []
+                })
+                .to_string(),
+            );
+            assert!(!check_result_passes(&event));
+            event.result = Some("invalid JSON".into());
+            assert!(!check_result_passes(&event));
+        }
+
+        #[test]
+        fn incomplete_or_mismatched_write_events_fail_closed() {
+            let project_id = Uuid::new_v4();
+            let run_id = Uuid::new_v4();
+            let context = ToolEventContext {
+                project_id,
+                run_id,
+                repository_id: Uuid::new_v4().to_string(),
+                phase: WorkflowPhase::Pilot,
+                requested_model_id: None,
+                requested_language_id: None,
+                compare_language_id: None,
+                review_detail_model_ids: None,
+                review_layout_mode: None,
+                find_query: None,
+                area: None,
+                operation_id: None,
+                event_kind: None,
+                creation_attempt: false,
+                verified_creation_operation_id: None,
+                phase_write_snapshot: None,
+                check_scope_complete: None,
+            };
+            let start = ModelToolEvent {
+                version: 3,
+                event_id: Uuid::new_v4().to_string(),
+                project_id: project_id.to_string(),
+                run_id: run_id.to_string(),
+                repository_id: context.repository_id.clone(),
+                phase: WorkflowPhase::Pilot,
+                tool: "apply_model_proposal".into(),
+                outcome: ToolCallOutcome::Unknown,
+                recorded_at_ms: 1,
+                approval_id: Some(Uuid::new_v4().to_string()),
+                requested_model_id: None,
+                requested_language_id: None,
+                compare_language_id: None,
+                review_detail_model_ids: None,
+                review_layout_mode: None,
+                find_query: None,
+                area: None,
+                operation_id: Some(Uuid::new_v4().to_string()),
+                event_kind: Some(ToolEventKind::Started),
+                creation_attempt: None,
+                verified_creation_operation_id: None,
+                phase_write_snapshot: None,
+                check_scope_complete: None,
+                result: Some("started".into()),
+                result_omitted: None,
+            };
+            let record =
+                |server, event: &ModelToolEvent| (server, serde_json::to_string(event).unwrap());
+            let mut end = start.clone();
+            end.event_id = Uuid::new_v4().to_string();
+            end.event_kind = Some(ToolEventKind::Finished);
+            assert!(unresolved_model_write_events(vec![record(true, &start)], &context).unwrap());
+            assert!(
+                unresolved_model_write_events(
+                    vec![record(true, &start), record(false, &end)],
+                    &context
+                )
+                .unwrap()
+            );
+            for outcome in [ToolCallOutcome::Unknown, ToolCallOutcome::Failed] {
+                end.outcome = outcome;
+                assert!(
+                    unresolved_model_write_events(
+                        vec![record(true, &start), record(true, &end)],
+                        &context
+                    )
+                    .unwrap()
+                );
+            }
+            for outcome in [ToolCallOutcome::Succeeded, ToolCallOutcome::NotExecuted] {
+                end.outcome = outcome;
+                assert!(
+                    !unresolved_model_write_events(
+                        vec![record(true, &start), record(true, &end)],
+                        &context
+                    )
+                    .unwrap()
+                );
+            }
+            end.tool = "create_process_model".into();
+            assert!(
+                unresolved_model_write_events(
+                    vec![record(true, &start), record(true, &end)],
+                    &context
+                )
+                .is_err()
+            );
+            assert!(unresolved_model_write_events(vec![record(true, &end)], &context).is_err());
+            assert!(
+                unresolved_model_write_events(
+                    vec![record(true, &start), record(true, &start)],
+                    &context
+                )
+                .is_err()
+            );
+        }
+
+        #[test]
+        fn creation_requires_returned_id_and_matching_later_readback() {
+            let project_id = Uuid::new_v4();
+            let run_id = Uuid::new_v4();
+            let repository_id = Uuid::new_v4().to_string();
+            let operation_id = Uuid::new_v4().to_string();
+            let model_id = Uuid::new_v4().to_string();
+            let context = ToolEventContext {
+                project_id,
+                run_id,
+                repository_id: repository_id.clone(),
+                phase: WorkflowPhase::Pilot,
+                requested_model_id: None,
+                requested_language_id: None,
+                compare_language_id: None,
+                review_detail_model_ids: None,
+                review_layout_mode: None,
+                find_query: None,
+                area: None,
+                operation_id: None,
+                event_kind: None,
+                creation_attempt: false,
+                verified_creation_operation_id: None,
+                phase_write_snapshot: None,
+                check_scope_complete: None,
+            };
+            assert!(
+                context
+                    .clone()
+                    .with_tool_arguments("apply_model_proposal", &json!({}))
+                    .creation_attempt
+            );
+            assert!(
+                !context
+                    .with_tool_arguments("apply_model_proposal", &json!({"modelId": model_id}))
+                    .creation_attempt
+            );
+            let start = ModelToolEvent {
+                version: 4,
+                event_id: Uuid::new_v4().to_string(),
+                project_id: project_id.to_string(),
+                run_id: run_id.to_string(),
+                repository_id,
+                phase: WorkflowPhase::Pilot,
+                tool: "create_process_model".into(),
+                outcome: ToolCallOutcome::Unknown,
+                recorded_at_ms: 1,
+                approval_id: Some(Uuid::new_v4().to_string()),
+                requested_model_id: None,
+                requested_language_id: None,
+                compare_language_id: None,
+                review_detail_model_ids: None,
+                review_layout_mode: None,
+                find_query: None,
+                area: None,
+                operation_id: Some(operation_id.clone()),
+                event_kind: Some(ToolEventKind::Started),
+                creation_attempt: Some(true),
+                verified_creation_operation_id: None,
+                phase_write_snapshot: None,
+                check_scope_complete: None,
+                result: Some("started".into()),
+                result_omitted: None,
+            };
+            let mut end = start.clone();
+            end.event_kind = Some(ToolEventKind::Finished);
+            end.outcome = ToolCallOutcome::Succeeded;
+            end.result = Some(
+                json!({
+                    "writeMode": "direct", "data": {"model": {"uuid": model_id}}
+                })
+                .to_string(),
+            );
+            assert_eq!(created_model_id(&end).as_deref(), Some(model_id.as_str()));
+            let mut events = vec![start.clone(), end.clone()];
+            assert!(model_write_state(&events).unwrap().0);
+            end.result = Some(
+                json!({
+                    "writeMode": "direct",
+                    "data": {"uuid": model_id, "model": {"uuid": Uuid::new_v4().to_string()}}
+                })
+                .to_string(),
+            );
+            assert!(created_model_id(&end).is_none());
+            end.result = Some(json!({"data": {"uuid": model_id}}).to_string());
+            assert!(created_model_id(&end).is_none());
+            end.result =
+                Some(json!({"writeMode": "draft", "data": {"uuid": model_id}}).to_string());
+            assert!(created_model_id(&end).is_none());
+            assert!(
+                model_write_state(&[start.clone(), end.clone()]).unwrap().0,
+                "a draft-mode creation is unresolved, never a created model"
+            );
+            end.tool = "apply_model_proposal".into();
+            end.result = Some(json!({"data": {"modelId": model_id}}).to_string());
+            assert_eq!(created_model_id(&end).as_deref(), Some(model_id.as_str()));
+
+            let mut readback = start.clone();
+            readback.event_id = Uuid::new_v4().to_string();
+            readback.tool = "get_process_overview".into();
+            readback.outcome = ToolCallOutcome::Succeeded;
+            readback.approval_id = None;
+            readback.operation_id = None;
+            readback.event_kind = None;
+            readback.creation_attempt = None;
+            readback.verified_creation_operation_id = Some(operation_id);
+            readback.requested_model_id = Some(model_id.clone());
+            readback.result = Some(
+                json!({"data": {
+                    "uuid": model_id, "modelType": "general"
+                }})
+                .to_string(),
+            );
+            events.push(readback.clone());
+            assert!(model_write_state(&events).unwrap().0);
+            readback.result = Some(
+                json!({"data": {
+                    "uuid": model_id, "modelType": "PROCESS_MODEL"
+                }})
+                .to_string(),
+            );
+            events[2] = readback;
+            assert!(!model_write_state(&events).unwrap().0);
         }
 
         #[test]
@@ -2766,6 +7327,39 @@ mod disk {
                 repository,
                 "create_process_model",
                 link.as_object().unwrap()
+            ));
+            let document_type = serde_json::json!({"repositoryId": repository,
+                "languageId": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", "title": "Rutin"});
+            for tool in ["create_document_type", "create_description_type"] {
+                assert!(g2_tool_allowed(
+                    Some(&run),
+                    repository,
+                    tool,
+                    document_type.as_object().unwrap()
+                ));
+                let mut with_body = document_type.clone();
+                with_body["body"] = serde_json::json!({"titles": {}});
+                assert!(!g2_tool_allowed(
+                    Some(&run),
+                    repository,
+                    tool,
+                    with_body.as_object().unwrap()
+                ));
+                let mut other_language = document_type.clone();
+                other_language["languageId"] =
+                    serde_json::json!("dddddddd-dddd-4ddd-8ddd-dddddddddddd");
+                assert!(!g2_tool_allowed(
+                    Some(&run),
+                    repository,
+                    tool,
+                    other_language.as_object().unwrap()
+                ));
+            }
+            assert!(!g2_tool_allowed(
+                Some(&run),
+                repository,
+                "create_repository",
+                document_type.as_object().unwrap()
             ));
 
             let mut wrong_symbol = link.clone();
@@ -2837,6 +7431,7 @@ mod disk {
                 actor: DecisionActor::Consultant,
                 outcome: DecisionOutcome::Accepted,
                 decided_at_ms: 1,
+                artifact_revision: None,
             };
             let g0 = CheckpointUpdate {
                 expected_revision: 1,
@@ -2878,10 +7473,11 @@ mod disk {
                 Err(RunError::Conflict)
             ));
 
+            let g1_revision = Uuid::new_v4().to_string();
             incomplete.gate_evidence.push(GateEvidenceRef {
                 gate: WorkflowGate::G1,
                 artifact_name: "G1-DESIGN.md".into(),
-                artifact_revision: Uuid::new_v4().to_string(),
+                artifact_revision: g1_revision.clone(),
             });
             incomplete.decisions.push(GateDecision {
                 id: Uuid::new_v4().to_string(),
@@ -2889,7 +7485,23 @@ mod disk {
                 actor: DecisionActor::BusinessSpecialist,
                 outcome: DecisionOutcome::Accepted,
                 decided_at_ms: 2,
+                artifact_revision: None,
             });
+            assert!(matches!(
+                update(&data, project_id, run_id, incomplete.clone()),
+                Err(RunError::Conflict)
+            ));
+            incomplete.decisions.last_mut().unwrap().artifact_revision = Some(g1_revision);
+            let mut changed_design = incomplete.clone();
+            changed_design.gate_evidence.push(GateEvidenceRef {
+                gate: WorkflowGate::G1,
+                artifact_name: "G1-DESIGN.md".into(),
+                artifact_revision: Uuid::new_v4().to_string(),
+            });
+            assert!(matches!(
+                update(&data, project_id, run_id, changed_design),
+                Err(RunError::Conflict)
+            ));
             let handoff = update(&data, project_id, run_id, incomplete).unwrap();
             assert_eq!(handoff.phase, WorkflowPhase::Handoff);
             assert_eq!(handoff.revision, 3);

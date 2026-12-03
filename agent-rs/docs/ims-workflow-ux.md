@@ -1,9 +1,9 @@
 # IMS workflow in `/simple`: UX journey and information architecture
 
 Status: UX-01 is the design deliverable. `/simple` now has a project library,
-a guided baseline/G0/G1 workspace, project-bound step chat, run history and a
-baseline-aware fork dialog. Handoff and later stages remain visible as
-inactive steps; they are not yet user-guided in the web UI.
+a guided baseline-to-delivery workspace, project-bound step chat, run history
+and a baseline-aware fork dialog. UX-08 adds guided Expansion, L0, Q4/Q5 and
+delivery acceptance; UX-09 still covers history comparison and safe reruns.
 
 ## Goal
 
@@ -86,13 +86,22 @@ operator-style web view is not part of this user journey.
 |---|---|---|---|
 | **G0 — Prepare** | Establish scope from the filled plan, source folder, target-repository name, languages and confirmed parameters. | Consultant prepares the extract and work files, reads methodology, checks available repositories, and proposes/confirms parameters with the business. The agent can guide this checklist but must not claim consultant-owned evidence is complete. | Persist parameters, extract status, methodology/readiness and repository-inventory evidence in project state. **No model writes.** Proceed to analysis/design only when G0 evidence is complete. |
 | **Analysis and design / G1** | Understand process register, roles, governing documents, shared objects and document bases. | Agent drafts process cards, catalog, source-map skeleton and proposed document roots. Business specialist reviews the design, resolves questions and requests corrections or approves it. | Persist design artifacts and G1 decision/evidence. **No model writes.** On approval, establish handoff contracts; on rejection, revise design. |
-| **Handoff contract** | Define canonical business-object names and producer/consumer relationships before text-to-model work. | Agent prepares the contract and records canonical symbol IDs once the repository exists; user reviews naming and unresolved relationships. | Persist the contract in catalog/state. **No model writes.** Continue to target-repository setup only when required handoffs are defined; otherwise return to design questions. |
+| **Handoff contract** | Define canonical business-object names and producer/consumer relationships before text-to-model work. | Agent prepares the contract and records canonical symbol IDs once the repository exists; user reviews naming and unresolved relationships. | Persist a reviewed contract revision bound to G1, the target and G2 language/root setup. **No model writes.** The server checks the revision and identity, not the completeness of its human-authored relationships. |
 | **G2 — Target repository** | Select or create the confirmed target repository before G2. Confirm languages, any required types, document roots, an empty model inventory and locked write scope. | In a project-bound chat, the agent can read back repository/language/root/scope data and is narrowly allowed to lock the exact target, create the configured root, and link one run-specific smoke document to a user-created disposable symbol. Every write still needs approval. The user creates and removes that symbol and removes the smoke link/document in Modeling Tool. Repository creation and any missing document/description types remain user-managed prerequisites. The user also matches document roots in the 2c8 UI because the API does not bind them automatically. | Persist repository ID, language IDs, root key, smoke-link result, all-language `verify_document_links` result and locked scope in `G2-REPOSITORY.json`. The API validates checkpoint/artifact identity and shape; checkboxes are explicit consultant attestations, not captured tool output. Pilot becomes available only after evidence and consultant approval. |
-| **Pilot / G3** | Validate one pilot area before committing to expansion. Inputs are accepted design, handoff contract and passed G2 evidence. | Project workspace prepares a step-by-step prompt: detail models first; review/fix, breakdown, actual translations, document links and handoffs; then an area overview from detail scopes. Every write still needs explicit tool approval. | Persist `PILOT-DELIVERY.json`, model UUIDs, review-check attestations and decision. Submission pauses writes for business-specialist review in Modeling Tool; rejection requires an explicit correction resume, and acceptance is required before expansion. Checklist values are consultant attestations, not captured tool results. |
-| **Area expansion** | Apply the accepted design to remaining agreed areas, normally core → support → management → optional areas. | Agent creates each area's process card, details and map, then performs Q1–Q3 and records untranslated-symbol and handoff checks. Business specialist reviews exceptions and risk-based source fidelity. | Persist each area's outputs and checks. Continue to L0 when planned areas are complete or explicitly scoped out. |
-| **L0 and navigation** | Make the model set navigable as one management system, using the same canonical business-object UUIDs as the detail models. | Agent builds/completes the three-band L0, links breakdowns and checks the navigation tree; user reviews client-specific behavior. | Persist L0 and navigation evidence. Continue to consolidation only after required links and navigation are verified. |
-| **Consolidation / Q4–Q5** | Prove whole-repository navigation, process coverage, handoffs, document links, translations, orphan handling and source-map completeness. | Agent runs `get_navigation_tree`, `verify_process_coverage`, `verify_handoffs`, `verify_document_links`, `list_orphan_symbols` and `list_untranslated_symbols`; user resolves or accepts documented exceptions. | Persist each tool result, exceptions, completed SOURCE-MAP and final report. Q4 checks must pass (or have an approved logged exception) and Q5 SOURCE-MAP must be complete; otherwise delivery acceptance remains unavailable. |
-| **Delivery acceptance** | Confirm the complete deliverable and remaining human-only work. | Consultant matches document roots in 2c8 UI; business specialist accepts the visual IMS. Agent presents the evidence-backed report. | Persist acceptance and final project state. The process source does not specify a final-rejection loop; define this recovery path before implementation rather than assume it. |
+| **Pilot / G3** | Validate one pilot area before committing to expansion. Inputs are accepted design, handoff contract and passed G2 evidence. | Project workspace prepares a step-by-step prompt: detail models first; review/fix, breakdown, actual translations, document links and handoffs; then an area overview from detail scopes. Every write still needs explicit tool approval. | Persist version 2 `PILOT-DELIVERY.json`, model UUIDs, recorded model reviews, per-detail breakdown checks, handoff, document and per-language checks, exceptions and decision. Submission pauses writes for business-specialist review in Modeling Tool; rejection requires an explicit correction resume, and acceptance is required before expansion. Content and completeness still require human review. |
+| **Area expansion** | Apply the accepted design to the planned areas from G1. | The user records one area at a time as completed or out of scope. The area list is read from the approved G1 revision, not independently entered. Completed areas include detail/overview model IDs, an observed `review_process_model` result for each model, and `verify_handoffs`, `verify_document_links` and `list_untranslated_symbols` for each G2 language. | Persist the full planned-area list and each area's latest version 2 evidence revision. Expansion cannot advance until every planned area is recorded and the consultant explicitly approves. |
+| **L0 and navigation** | Make the model set navigable as one management system, using the same canonical business-object UUIDs as the detail models. | Agent builds/completes L0 (three-band); user records the L0 model UUID and observed `review_process_model` (layout `threeBand`) and `get_navigation_tree` results. `get_breakdowns(L0)` is not used: breakdowns live on the detail models. | Persist version 2 `L0-DELIVERY.json`; the consultant explicitly approves before consolidation. |
+| **Consolidation** | Template phase 6: verify the whole handoff contract and fix duplicates, aliases, translations of business objects and roles, document links and descriptions before the read-only checks. | Agent makes the allowed fixes; user maps each contract process to its detail model and records `verify_handoffs`, `list_orphan_symbols`, translation checks per secondary language, a `describe_role` spot check and `verify_document_links`. | Persist `CONSOLIDATION.json`; the consultant explicitly approves before Q4/Q5. |
+| **Q4–Q5** | Prove whole-repository navigation, process coverage, handoffs, document links, translation and orphan handling, plus source-map completeness. | Q4 records `get_navigation_tree`, `verify_process_coverage`, `verify_handoffs`, `verify_document_links`, `list_orphan_symbols` and one `list_untranslated_symbols` result per secondary G2 language compared with the primary. The server denies mutating modelM8 calls in Q4/Q5; the chat instructions also require verification without repair writes. Q5 maps every plan/source UUID in the locked baseline. | Persist separate Q4 and Q5 artifact revisions and consultant decisions. Failed checks require documented exceptions; a complete Q5 map must contain every baseline UUID and no known placeholders. |
+
+G1 approval includes a reviewed process register entered as `title | source UUID`
+per line; UUIDs must belong to the locked baseline and the pilot process must
+be included. Q4 displays that pinned register and instructs the chat to run
+coverage with an exact `title` selector for every entry. The register is a
+human assertion, not an automatic check of source completeness. Existing
+version 1 designs remain readable but require a new G1 run with a version 2
+register before Q4.
+| **Delivery acceptance** | Confirm the complete deliverable and remaining human-only work. | The agent presents the evidence-backed report. The business specialist accepts or rejects with correction notes. | Persist `IMS-DELIVERY.json` and the final decision. Rejection remains in Acceptance and permits a corrected delivery report to be resubmitted; model writes stay blocked, so model changes require a separate new run. |
 
 The UI should label actions by responsible party: **JAIne can do this**,
 **You need to review this**, or **Requires Modeling Tool**. It must not imply
@@ -129,17 +138,23 @@ See the current persisted identity and baseline contract in the
 The `/simple` project library creates, lists and opens persistent projects
 without creating a chat session. Project cards show the latest run's phase,
 status, next action, baseline digest, target repository and start time. The
-workspace guides plan/source import, a locked run baseline, the consultant's
-G0 checklist and the business specialist's G1 design decision. Gate evidence
-is stored as revisioned artifacts and the API validates phase transitions.
-Step chat is bound to the active project and can include one selected source.
+workspace guides the user from a locked plan/source baseline through G0/G1,
+handoff, G2, pilot/G3, Expansion, L0, Q4/Q5 and delivery acceptance. Each
+checkpoint is stored as a revisioned artifact and the API validates phase
+transitions. Step chat is bound to the active project and initially selects
+the run's locked plan, not another project plan. It can include one selected
+source per message, bounded to 16 KiB. A run-bound session permits only sources
+whose IDs and content digests match its baseline; a free project chat may use
+other project sources. The prompt does not claim that unselected or truncated sources were
+read. Long Pilot handoff contracts are excerpted with an explicit warning;
+the user must supply relevant omitted details. Model-work stages lock chat to
+the run's target repository.
 Plan import blocks remaining `{{UPPERCASE_PLACEHOLDERS}}` from the linked
-modelM8 template. The G1 step chat is prefilled with the design deliverables
-and asks the model to separate source evidence, proposals and questions. G0
-captures an agreed target-repository name separately in `STATE.md`, or records
-that it is not decided; the repository ID and access are verified in G2. A
-stale checkpoint response reloads the current run and explicitly leaves the
-gate unapproved; reopening G0 restores its structured repository entry.
+modelM8 template. G0 captures an agreed target-repository name separately in
+`STATE.md`, or records that it is not decided; the repository ID and access
+are verified in G2. A stale checkpoint response reloads the current run and
+explicitly leaves the gate unapproved; reopening a stage restores its latest
+run-bound artifact revision.
 
 Run history is paged and can be reopened read-only. The fork dialog loads the
 selected run record, compares plan/source IDs by baseline, requires the
@@ -148,13 +163,48 @@ baseline is unchanged and required prior decisions are accepted. A changed
 baseline is restricted to G0. No previous tool calls are replayed. It does not
 perform a 2c8 readback; the current-state field is a user-provided observation.
 
-The web UI currently implements only the baseline, G0 and G1 user-guided
-stages. G1 design content is supplied/reviewed in the workspace; automatic
-generation of process cards, catalog, source map or document roots is not
-implemented. The user reviews and copies the project chat's draft into
-`G1-DESIGN.md`. Handoff and later stages show their purpose and write policy
-but do not expose active forms or model-writing actions. These limits must
-remain explicit until their milestones are implemented and verified.
+The web UI implements the post-pilot workflow as an evidence and decision
+recorder. Expansion reads the planned areas from the accepted G1 revision and
+requires the user to record model IDs, per-model reviews and the other per-area checks. L0, Q4 and Q5 similarly
+require explicit user-entered review notes. Q4/Q5 are enforced as read-only by the
+backend policy, in addition to the chat prompt forbidding repair writes.
+Unsaved Q4 and Q5 fields survive workspace re-rendering but are not carried
+into another project's or run's Q4/Q5 form; save them before switching context.
+Q5 displays recorded creation and readback results for the Pilot, Expansion and
+L0 models. For each baseline source the consultant records model IDs and the
+source rationale, or explicitly marks and explains an unmapped exception.
+The interface requires the model results to load before Q5 approval and offers
+a retry on failure. The delivery view shows each source link with the recorded
+model results. The source-to-model relationship still requires human review;
+readback establishes identity and existence, not source fidelity or freshness.
+Actual tool outcomes from Pilot, Expansion, L0 and Q4/Q5 are persisted in
+server-managed run-bound events and shown in the workspace. G3 uses model
+creation/readback events, and Expansion, L0 and Q4 reference check events.
+The L0 view lists missing and unexpected model IDs, missing area-overview
+relationships and `missingUpwardLinks` from the last recorded navigation result
+for the selected root. These observations are a snapshot, not live monitoring.
+Submitting the Pilot records a consultant attestation tied to the submitted
+revision; the business-specialist decision follows separately and cannot
+change its review basis. The actor labels do not establish authenticated roles.
+These checks do not prove complete coverage, current external state or all
+result semantics; consultants must inspect the recorded results.
+Pilot and Expansion now allow only named detail-model and process-map
+generation/link/update tools; L0 allows only named process-map and link/update
+tools; Consolidation allows only symbol, translation, document and description
+fixes. Destructive, repository/configuration, version-management and
+write-scope tools are denied in those phases, except re-locking the write scope
+to the target repository after a modelM8 restart. The chat binds any
+`repositoryId` argument to the session repository. JAIne requires modelM8 3.0
+or later, which always writes directly to the locked target repository; 2c8
+Lite drafts are not part of the IMS flow, and `accept_draft_model` no longer
+exists. G2 records `get_write_scope`, and every later write checks that the
+same registered modelM8 process still writes directly to the target.
+Delivery rejection can correct and resubmit the delivery report, but
+Acceptance blocks model writes; a model correction must start in a separate
+run. Generated model references are accumulated from the pilot, Expansion and
+L0 IDs. G1 design content is still supplied/reviewed in the workspace; the
+user reviews and copies the project chat's draft into `G1-DESIGN.md` and
+explicitly supplies its pilot process, pilot area and planned areas.
 
 The agent still relies on user-managed repository/type preparation and
 Modeling Tool tasks documented above. Sources are plain UTF-8 text only;
