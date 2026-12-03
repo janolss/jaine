@@ -144,11 +144,7 @@ final class PluginConfigTest {
       var users = file.getFileSystem().getUserPrincipalLookupService().lookupPrincipalByName("BUILTIN\\Users");
       var entry = java.nio.file.attribute.AclEntry.newBuilder()
           .setType(java.nio.file.attribute.AclEntryType.ALLOW).setPrincipal(me)
-          .setPermissions(java.nio.file.attribute.AclEntryPermission.READ_DATA,
-              java.nio.file.attribute.AclEntryPermission.WRITE_DATA,
-              java.nio.file.attribute.AclEntryPermission.READ_ATTRIBUTES,
-              java.nio.file.attribute.AclEntryPermission.READ_ACL,
-              java.nio.file.attribute.AclEntryPermission.SYNCHRONIZE).build();
+          .setPermissions(java.util.EnumSet.allOf(java.nio.file.attribute.AclEntryPermission.class)).build();
       view.setAcl(List.of(entry));
       assertNotNull(JaineConfig.announcedAgent(), "only the owner may read: " + diagnose(file));
 
