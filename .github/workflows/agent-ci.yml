@@ -62,17 +62,26 @@ jobs:
           EF_JAR="$EF_JAR" plugin/scripts/build.sh
           cp plugin/target/jaine-*.jar "$RUNNER_TEMP/jaine-plugin.jar"
 
+      # A new JAIne version or platform can only be bundled once modelM8 has released a package
+      # for it; until then the distribution steps are skipped with a warning.
+      - name: Check that modelM8 has a package for this version
+        id: m8
+        run: python3 scripts/modelm8_covers_version.py
+
       - name: Build agent distribution
+        if: steps.m8.outputs.covered == 'true'
         run: python3 scripts/build_distribution.py "$RUNNER_TEMP/jaine-macos-arm64" --plugin-jar "$RUNNER_TEMP/jaine-plugin.jar" --archive "$RUNNER_TEMP/jaine-macos-arm64.tar.gz"
         env:
           RUSTUP_TOOLCHAIN: "1.98.1"
 
       - name: Test packaged modelM8 with mock backend
+        if: steps.m8.outputs.covered == 'true'
         run: cargo +1.98.1 test --locked packaged_modelm8_stdio_with_mock_backend -- --ignored
         env:
           JAINE_TEST_MODELM8_COMMAND: ${{ runner.temp }}/jaine-macos-arm64/modelm8/bin/modelm8
 
       - name: Test unpacked distribution
+        if: steps.m8.outputs.covered == 'true'
         run: |
           cd "$RUNNER_TEMP"
           shasum -a 256 -c jaine-macos-arm64.tar.gz.sha256
@@ -89,6 +98,7 @@ jobs:
           python3 scripts/verify_modelm8_pair.py "$RUNNER_TEMP/pair-test"
 
       - name: Upload tested distribution
+        if: steps.m8.outputs.covered == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: jaine-macos-arm64
