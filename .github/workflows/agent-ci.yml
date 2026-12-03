@@ -34,6 +34,9 @@ jobs:
       - name: Test release downloader
         run: python3 -m unittest discover -s scripts -p 'test_*.py'
 
+      - name: Check that OS details stay in the platform layer
+        run: python3 scripts/check_platform_boundary.py
+
       - name: Test and lint agent
         run: |
           cargo +1.98.1 test --locked
@@ -59,21 +62,32 @@ jobs:
           EF_JAR="$EF_JAR" plugin/scripts/build.sh
           cp plugin/target/jaine-*.jar "$RUNNER_TEMP/jaine-plugin.jar"
 
+      # A new JAIne version or platform can only be bundled once modelM8 has released a package
+      # for it; until then the distribution steps are skipped with a warning.
+      - name: Check that modelM8 has a package for this version
+        id: m8
+        run: python3 scripts/modelm8_covers_version.py
+
       - name: Build agent distribution
-        run: python3 scripts/build_distribution.py "$RUNNER_TEMP/jaine-macos-arm64" --plugin-jar "$RUNNER_TEMP/jaine-plugin.jar"
+        if: steps.m8.outputs.covered == 'true'
+        run: python3 scripts/build_distribution.py "$RUNNER_TEMP/jaine-macos-arm64" --plugin-jar "$RUNNER_TEMP/jaine-plugin.jar" --archive "$RUNNER_TEMP/jaine-macos-arm64.tar.gz"
         env:
           RUSTUP_TOOLCHAIN: "1.98.1"
 
       - name: Test packaged modelM8 with mock backend
+        if: steps.m8.outputs.covered == 'true'
         run: cargo +1.98.1 test --locked packaged_modelm8_stdio_with_mock_backend -- --ignored
         env:
           JAINE_TEST_MODELM8_COMMAND: ${{ runner.temp }}/jaine-macos-arm64/modelm8/bin/modelm8
 
-      - name: Archive and test distribution
+      - name: Test unpacked distribution
+        if: steps.m8.outputs.covered == 'true'
         run: |
-          tar -czf "$RUNNER_TEMP/jaine-macos-arm64.tar.gz" -C "$RUNNER_TEMP" jaine-macos-arm64
+          cd "$RUNNER_TEMP"
+          shasum -a 256 -c jaine-macos-arm64.tar.gz.sha256
           mkdir "$RUNNER_TEMP/distribution-test"
           tar -xzf "$RUNNER_TEMP/jaine-macos-arm64.tar.gz" -C "$RUNNER_TEMP/distribution-test"
+          cd "$GITHUB_WORKSPACE/agent-rs"
           python3 scripts/verify_distribution.py "$RUNNER_TEMP/distribution-test/jaine-macos-arm64"
           python3 scripts/verify_grounded_review.py "$RUNNER_TEMP/distribution-test/jaine-macos-arm64"
           python3 scripts/verify_web_writes.py "$RUNNER_TEMP/distribution-test/jaine-macos-arm64"
@@ -82,11 +96,9 @@ jobs:
           cp "$RUNNER_TEMP/distribution-test/jaine-macos-arm64/bin/jaine-agent" "$RUNNER_TEMP/pair-test/bin/"
           cp -R "$RUNNER_TEMP/distribution-test/jaine-macos-arm64/modelm8" "$RUNNER_TEMP/pair-test/"
           python3 scripts/verify_modelm8_pair.py "$RUNNER_TEMP/pair-test"
-          cd "$RUNNER_TEMP"
-          shasum -a 256 jaine-macos-arm64.tar.gz > jaine-macos-arm64.tar.gz.sha256
-          shasum -a 256 -c jaine-macos-arm64.tar.gz.sha256
 
       - name: Upload tested distribution
+        if: steps.m8.outputs.covered == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: jaine-macos-arm64

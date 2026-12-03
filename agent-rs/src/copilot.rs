@@ -19,6 +19,10 @@ use tokio::process::Command;
 
 use crate::{
     config::ConfigError,
+    platform::{
+        process::{EnvProfile, ProcessTree, apply_base_env, create_private_runtime_dir},
+        trust::{private_directory, verified_cli},
+    },
     sessions::{self, ChatLease, TurnRole},
 };
 
@@ -108,7 +112,7 @@ pub fn config_from_env() -> Result<Option<Config>, ConfigError> {
                 .parent()
                 .and_then(std::path::Path::parent)
                 .ok_or_else(|| invalid("JAINE_COPILOT_CLI"))?;
-            root.join("copilot/bin/copilot")
+            crate::platform::layout::copilot_cli(root)
         }
     };
     let state = PathBuf::from(required("JAINE_COPILOT_STATE")?);
@@ -164,133 +168,6 @@ pub fn config_from_env() -> Result<Option<Config>, ConfigError> {
     }))
 }
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-fn verified_cli(path: &std::path::Path) -> bool {
-    use sha2::{Digest, Sha256};
-    use std::io::Read;
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-    let Some(parent) = path.parent() else {
-        return false;
-    };
-    if !trusted_directory(parent, false) {
-        return false;
-    }
-    let Ok(mut file) = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-    else {
-        return false;
-    };
-    let Ok(metadata) = file.metadata() else {
-        return false;
-    };
-    if !metadata.is_file()
-        || metadata.nlink() != 1
-        || ![0, unsafe { libc::geteuid() }].contains(&metadata.uid())
-        || metadata.mode() & 0o022 != 0
-        || !crate::session_disk::no_acl_grants(&file)
-    {
-        return false;
-    }
-    let mut hash = Sha256::new();
-    let mut buffer = [0; 65536];
-    loop {
-        let Ok(n) = file.read(&mut buffer) else {
-            return false;
-        };
-        if n == 0 {
-            break;
-        }
-        hash.update(&buffer[..n]);
-    }
-    hash.finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>()
-        == "154302a5260fa6970b9ff5e887bf3fbc37b42363ac2ba8a9b8ecd99ed261a13a"
-}
-
-#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-fn verified_cli(_: &std::path::Path) -> bool {
-    false
-}
-
-#[cfg(unix)]
-fn private_directory(path: &std::path::Path) -> bool {
-    trusted_directory(path, true)
-}
-
-#[cfg(unix)]
-fn trusted_directory(path: &std::path::Path, private_leaf: bool) -> bool {
-    use std::{
-        ffi::CString,
-        os::{
-            fd::{AsRawFd, FromRawFd},
-            unix::{
-                ffi::OsStrExt,
-                fs::{MetadataExt, OpenOptionsExt},
-            },
-        },
-    };
-    if !path.is_absolute() {
-        return false;
-    }
-    let Ok(mut dir) = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
-        .open("/")
-    else {
-        return false;
-    };
-    let check = |file: &std::fs::File| {
-        file.metadata().is_ok_and(|m| {
-            m.is_dir()
-                && [0, unsafe { libc::geteuid() }].contains(&m.uid())
-                && m.mode() & 0o022 == 0
-                && crate::session_disk::no_acl_grants(file)
-        })
-    };
-    if !check(&dir) {
-        return false;
-    }
-    for component in path.components() {
-        match component {
-            std::path::Component::RootDir => {}
-            std::path::Component::Normal(name) => {
-                let Ok(name) = CString::new(name.as_bytes()) else {
-                    return false;
-                };
-                let fd = unsafe {
-                    libc::openat(
-                        dir.as_raw_fd(),
-                        name.as_ptr(),
-                        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_CLOEXEC,
-                    )
-                };
-                if fd < 0 {
-                    return false;
-                }
-                dir = unsafe { std::fs::File::from_raw_fd(fd) };
-                if !check(&dir) {
-                    return false;
-                }
-            }
-            _ => return false,
-        }
-    }
-    !private_leaf
-        || dir
-            .metadata()
-            .is_ok_and(|m| crate::session_disk::private(&m, true))
-            && crate::session_disk::no_extended_acl(&dir)
-}
-
-#[cfg(not(unix))]
-fn private_directory(_: &std::path::Path) -> bool {
-    false
-}
-
 impl Config {
     pub(crate) fn for_web(cli: PathBuf, state: PathBuf, home: PathBuf) -> Result<Self, String> {
         if !verified_cli(&cli) {
@@ -341,22 +218,21 @@ impl Config {
         }
         // No runtime started before or during a login may serve a later request.
         self.stop_runtimes().await;
-        let status = tokio::time::timeout(
-            Duration::from_secs(300),
-            Command::new(&self.cli)
-                .args(["login", "--web-flow"])
-                .env_clear()
-                .env("HOME", home)
-                .env("COPILOT_HOME", &self.state)
-                .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
-                .env("COPILOT_TELEMETRY_DISABLED", "true")
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .kill_on_drop(true)
-                .status(),
-        )
-        .await;
+        let mut login = Command::new(&self.cli);
+        login.args(["login", "--web-flow"]);
+        apply_base_env(
+            &mut login,
+            EnvProfile::CopilotLogin {
+                home,
+                state: &self.state,
+            },
+        );
+        login
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        let status = tokio::time::timeout(Duration::from_secs(300), login.status()).await;
         // Whatever the outcome, the login may have changed the stored credential.
         self.stop_runtimes().await;
         let status = status
@@ -411,30 +287,28 @@ impl Config {
             return Err("Copilot CLI eller dess privata katalog är inte tillgänglig".into());
         }
         let dir = self.state.join(uuid::Uuid::new_v4().to_string());
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            std::fs::DirBuilder::new()
-                .mode(0o700)
-                .create(&dir)
-                .map_err(|error| error.to_string())?;
-        }
+        create_private_runtime_dir(&dir).map_err(|error| error.to_string())?;
         let mut cleanup = RuntimeDirectory {
             path: dir.clone(),
             armed: true,
         };
         let mut command = Command::new(&self.cli);
+        command.args(RUNTIME_ARGS).current_dir(&dir);
+        let interactive = if self.token.is_none() {
+            self.interactive_home
+                .as_deref()
+                .map(|home| (home, self.state.as_path()))
+        } else {
+            None
+        };
+        apply_base_env(
+            &mut command,
+            EnvProfile::CopilotRuntime {
+                dir: &dir,
+                interactive,
+            },
+        );
         command
-            .args(RUNTIME_ARGS)
-            .current_dir(&dir)
-            .env_clear()
-            .env("HOME", &dir)
-            .env("COPILOT_HOME", &dir)
-            .env("XDG_CONFIG_HOME", dir.join("config"))
-            .env("XDG_CACHE_HOME", dir.join("cache"))
-            .env("TMPDIR", &dir)
-            .env("PATH", "/usr/bin:/bin")
-            .env("COPILOT_TELEMETRY_DISABLED", "true")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -444,18 +318,14 @@ impl Config {
                 .arg("--no-auto-login")
                 .args(["--auth-token-env", "COPILOT_SDK_AUTH_TOKEN"])
                 .env("COPILOT_SDK_AUTH_TOKEN", token);
-        } else if let Some(home) = &self.interactive_home {
-            command.env("HOME", home).env("COPILOT_HOME", &self.state);
         }
-        #[cfg(unix)]
-        command.process_group(0);
+        ProcessTree::prepare(&mut command);
         let mut child = command.spawn().map_err(|error| error.to_string())?;
-        #[cfg(unix)]
-        let mut group = RuntimeGroup {
-            pid: child.id().and_then(|pid| libc::pid_t::try_from(pid).ok()),
+        let mut group = RuntimeGroup::new(
+            ProcessTree::attach(&child).unwrap_or_else(|_| ProcessTree::empty()),
             #[cfg(test)]
-            observer: None,
-        };
+            None,
+        );
         let result = if let (Some(stdout), Some(stdin)) = (child.stdout.take(), child.stdin.take())
         {
             tokio::time::timeout(Duration::from_secs(30), async {
@@ -511,10 +381,7 @@ impl Config {
         } else {
             Err("Copilot kunde inte starta".into())
         };
-        #[cfg(unix)]
         let group_result = group.terminate();
-        #[cfg(not(unix))]
-        let group_result: Result<(), ()> = Ok(());
         if reap_runtime(&mut child).await.is_err() || group_result.is_err() {
             return Err("Kunde inte avsluta kontrollen av Copilot-inloggningen".into());
         }
@@ -1315,6 +1182,23 @@ impl crate::provider::LlmProvider for ToolLoopPlanner {
     }
 }
 
+/// Removes a runtime directory. Windows cannot delete files that a process still has open, and
+/// a process that was just ended needs a moment to let go of them, so a failure is retried for
+/// a short while.
+fn remove_runtime_directory(path: &std::path::Path) -> std::io::Result<()> {
+    let mut attempts = 0;
+    loop {
+        match std::fs::remove_dir_all(path) {
+            Err(error) if cfg!(windows) && path.exists() && attempts < 40 => {
+                attempts += 1;
+                tracing::debug!(%error, "Retrying the runtime directory removal");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            result => return result,
+        }
+    }
+}
+
 struct RuntimeDirectory {
     path: PathBuf,
     armed: bool,
@@ -1323,55 +1207,48 @@ struct RuntimeDirectory {
 impl RuntimeDirectory {
     fn cleanup(&mut self) -> Result<(), String> {
         self.armed = false;
-        std::fs::remove_dir_all(&self.path).map_err(|_| "Copilot runtime cleanup failed".into())
+        remove_runtime_directory(&self.path).map_err(|_| "Copilot runtime cleanup failed".into())
     }
 }
 
 impl Drop for RuntimeDirectory {
     fn drop(&mut self) {
-        if self.armed && std::fs::remove_dir_all(&self.path).is_err() {
+        if self.armed && remove_runtime_directory(&self.path).is_err() {
             tracing::warn!("Copilot runtime cleanup failed");
         }
     }
 }
 
-#[cfg(unix)]
+/// The process tree of a runtime. It is ended before the process is reaped, and only once.
 struct RuntimeGroup {
-    pid: Option<libc::pid_t>,
+    tree: ProcessTree,
     #[cfg(test)]
     observer: Option<std::sync::Arc<TestObserver>>,
 }
 
-#[cfg(unix)]
 impl RuntimeGroup {
+    fn new(tree: ProcessTree, #[cfg(test)] observer: Option<std::sync::Arc<TestObserver>>) -> Self {
+        Self {
+            tree,
+            #[cfg(test)]
+            observer,
+        }
+    }
+
     fn terminate(&mut self) -> Result<(), ()> {
         // Never signal the same numeric process group again after an awaited reap.
-        let Some(pid) = self.pid.take() else {
-            return Ok(());
-        };
         #[cfg(test)]
         if let Some(observer) = &self.observer {
-            if !observer.claim_group_signal() {
+            if self.tree.pid().is_none() || !observer.claim_group_signal() {
+                self.tree = ProcessTree::empty();
                 return Ok(());
             }
             observer.record_group_signal();
         }
-        // macOS answers EPERM when only exited, unreaped processes remain.
-        if unsafe { libc::kill(-pid, libc::SIGKILL) } == 0
-            || matches!(
-                std::io::Error::last_os_error().raw_os_error(),
-                Some(code) if code == libc::ESRCH
-                    || (cfg!(target_os = "macos") && code == libc::EPERM)
-            )
-        {
-            Ok(())
-        } else {
-            Err(())
-        }
+        self.tree.terminate()
     }
 }
 
-#[cfg(unix)]
 impl Drop for RuntimeGroup {
     fn drop(&mut self) {
         if self.terminate().is_err() {
@@ -1392,7 +1269,6 @@ async fn reap_runtime(child: &mut tokio::process::Child) -> Result<(), ()> {
 /// group, the child and last the directory they used.
 struct Runtime {
     client: Client,
-    #[cfg(unix)]
     group: RuntimeGroup,
     child: tokio::process::Child,
     directory: RuntimeDirectory,
@@ -1402,10 +1278,7 @@ impl Runtime {
     /// Stops the process group, waits for the process and removes its directory.
     /// The group is signalled before the process is reaped, never after.
     async fn close(mut self) -> Result<(), String> {
-        #[cfg(unix)]
         let group_result = self.group.terminate();
-        #[cfg(not(unix))]
-        let group_result: Result<(), ()> = Ok(());
         if reap_runtime(&mut self.child).await.is_err() || group_result.is_err() {
             return Err("Copilot runtime cleanup failed".into());
         }
@@ -1767,14 +1640,7 @@ async fn start_runtime(
         return Err("Copilot runtime unavailable".into());
     }
     let dir = config.state.join(uuid::Uuid::new_v4().to_string());
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        std::fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&dir)
-            .map_err(|_| "Copilot runtime unavailable")?;
-    }
+    create_private_runtime_dir(&dir).map_err(|_| "Copilot runtime unavailable")?;
     // Declared before the process, so it is removed after the process is gone.
     let directory = RuntimeDirectory {
         path: dir.clone(),
@@ -1783,59 +1649,49 @@ async fn start_runtime(
     if !private_directory(&dir) {
         return Err("Copilot runtime unavailable".into());
     }
-    #[cfg(not(unix))]
-    return Err("Copilot runtime unavailable".into());
     timing.mark("verified");
     let dir = directory.path.clone();
     let dir = dir.as_path();
     let mut command = Command::new(&config.cli);
-    command
-        .args(RUNTIME_ARGS)
-        .current_dir(dir)
-        .env_clear()
-        .env("HOME", dir)
-        .env("COPILOT_HOME", dir)
-        .env("XDG_CONFIG_HOME", dir.join("config"))
-        .env("XDG_CACHE_HOME", dir.join("cache"))
-        .env("TMPDIR", dir)
-        .env("TMP", dir)
-        .env("TEMP", dir)
-        .env("PATH", "/usr/bin:/bin")
-        .env("COPILOT_TELEMETRY_DISABLED", "true")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
+    command.args(RUNTIME_ARGS).current_dir(dir);
     #[cfg(test)]
     let authenticate = config.provider_url.is_none();
     #[cfg(not(test))]
     let authenticate = true;
+    let interactive = if authenticate && config.token.is_none() {
+        config
+            .interactive_home
+            .as_deref()
+            .map(|home| (home, config.state.as_path()))
+    } else {
+        None
+    };
+    apply_base_env(
+        &mut command,
+        EnvProfile::CopilotRuntime { dir, interactive },
+    );
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
     if authenticate {
         if let Some(token) = config.token.as_deref() {
             command
                 .arg("--no-auto-login")
                 .args(["--auth-token-env", "COPILOT_SDK_AUTH_TOKEN"])
                 .env("COPILOT_SDK_AUTH_TOKEN", token);
-        } else if let Some(home) = &config.interactive_home {
-            command.env("HOME", home).env("COPILOT_HOME", &config.state);
-        } else {
+        } else if interactive.is_none() {
             return Err("Copilot runtime unavailable".into());
         }
     }
-    #[cfg(unix)]
-    command.process_group(0);
+    ProcessTree::prepare(&mut command);
     let mut child = command.spawn().map_err(|_| "Copilot runtime unavailable")?;
-    #[cfg(unix)]
-    let mut group = RuntimeGroup {
-        pid: Some(
-            child
-                .id()
-                .and_then(|pid| libc::pid_t::try_from(pid).ok())
-                .ok_or("Copilot runtime unavailable")?,
-        ),
+    let mut group = RuntimeGroup::new(
+        ProcessTree::attach(&child).map_err(|_| "Copilot runtime unavailable")?,
         #[cfg(test)]
-        observer: config.observer.clone(),
-    };
+        config.observer.clone(),
+    );
     #[cfg(test)]
     if let Some(observer) = &config.observer
         && let Some(pid) = child.id()
@@ -1843,10 +1699,7 @@ async fn start_runtime(
         observer.pid.store(pid, std::sync::atomic::Ordering::SeqCst);
     }
     let (Some(stdout), Some(stdin)) = (child.stdout.take(), child.stdin.take()) else {
-        #[cfg(unix)]
         let group_result = group.terminate();
-        #[cfg(not(unix))]
-        let group_result: Result<(), ()> = Ok(());
         if reap_runtime(&mut child).await.is_err() || group_result.is_err() {
             return Err("Copilot runtime cleanup failed".into());
         }
@@ -1864,7 +1717,6 @@ async fn start_runtime(
             timing.mark("connected");
             return Ok(Runtime {
                 client,
-                #[cfg(unix)]
                 group,
                 child,
                 directory,
@@ -1873,10 +1725,7 @@ async fn start_runtime(
         Ok(Err(())) => "Copilot chat failed",
         Err(_) => "Copilot chat timed out",
     };
-    #[cfg(unix)]
     let group_result = group.terminate();
-    #[cfg(not(unix))]
-    let group_result: Result<(), ()> = Ok(());
     let mut directory = directory;
     if reap_runtime(&mut child).await.is_err() || group_result.is_err() {
         return Err("Copilot runtime cleanup failed".into());
@@ -2041,6 +1890,6 @@ async fn ask(
     Ok((reply, session))
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 #[path = "copilot_tests.rs"]
 mod tests;

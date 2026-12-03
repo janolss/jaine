@@ -97,6 +97,12 @@ pub(crate) fn lookup(data: &std::path::Path, id: Uuid) -> ProjectLookup {
     }
 }
 
+/// Whether this platform can make project creation idempotent (it needs the private
+/// project storage, which every supported OS has).
+pub(crate) fn idempotency_supported() -> bool {
+    true
+}
+
 const MAX_ARTIFACT_TEXT: usize = 512 * 1024;
 pub(crate) const MAX_ARTIFACT_BODY_BYTES: usize = MAX_ARTIFACT_TEXT * 6 + 1024;
 const MAX_ARTIFACT_RECORD: usize = MAX_ARTIFACT_TEXT * 6 + 4096;
@@ -925,41 +931,37 @@ pub async fn list_page(
     }
 }
 
-#[cfg(unix)]
 mod disk {
     use super::*;
-    use crate::session_disk::{
-        create_parents, no_extended_acl, open_private, private, private_dir,
+    use crate::platform::private_fs::{
+        FileLock, LockMode, create_new_private, create_parents, existing_private_dir,
+        file_identity, is_private_file, link_count, lock_exclusive, open_private, private_dir,
+        rename_replace, sync_dir,
     };
-    use std::fs::{self, File, OpenOptions};
+    use std::fs::{self, File};
     use std::io::{Read, Write};
-    use std::os::fd::AsRawFd;
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     use std::path::{Path, PathBuf};
 
     const MAX_FILE: u64 = 64 * 1024;
 
     struct Store {
         dir: PathBuf,
-        _lock: File,
+        _lock: FileLock,
     }
 
-    fn recovery_file(path: &Path) -> Result<(File, fs::Metadata), ()> {
-        let file = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(path)
-            .map_err(|_| ())?;
-        let metadata = file.metadata().map_err(|_| ())?;
-        if !metadata.is_file()
-            || metadata.uid() != unsafe { libc::geteuid() }
-            || metadata.mode() & 0o077 != 0
-            || !(1..=2).contains(&metadata.nlink())
-            || !no_extended_acl(&file)
-        {
+    /// Opens a project file for recovery. A link count of 1 or 2 is expected because publication
+    /// hard-links the temporary file; a file with one link must be private. The caller checks
+    /// the privacy of a two-link file after the extra link is gone.
+    fn recovery_file(path: &Path) -> Result<(File, u64), ()> {
+        if !fs::symlink_metadata(path).map_err(|_| ())?.is_file() {
             return Err(());
         }
-        Ok((file, metadata))
+        let file = File::open(path).map_err(|_| ())?;
+        let links = link_count(&file).map_err(|_| ())?;
+        if !(1..=2).contains(&links) || (links == 1 && !is_private_file(&file)) {
+            return Err(());
+        }
+        Ok((file, links))
     }
 
     fn recover(dir: &Path) -> Result<(), ()> {
@@ -973,8 +975,9 @@ mod disk {
             if !Uuid::parse_str(raw_id).is_ok_and(|id| id.to_string() == raw_id) {
                 continue;
             }
-            let (mut file, metadata) = recovery_file(&entry.path())?;
-            if metadata.nlink() == 2 {
+            let (mut file, links) = recovery_file(&entry.path())?;
+            let mut published = None;
+            if links == 2 {
                 let mut bytes = Vec::new();
                 Read::by_ref(&mut file)
                     .take(MAX_FILE + 1)
@@ -988,28 +991,93 @@ mod disk {
                 if id.to_string() != project.id || !project.valid(id) {
                     return Err(());
                 }
-                let (_, target) = recovery_file(&dir.join(format!("{id}.json")))?;
-                if target.nlink() != 2
-                    || target.dev() != metadata.dev()
-                    || target.ino() != metadata.ino()
+                let target_path = dir.join(format!("{id}.json"));
+                let (target, target_links) = recovery_file(&target_path)?;
+                if target_links != 2
+                    || file_identity(&target).map_err(|_| ())?
+                        != file_identity(&file).map_err(|_| ())?
                 {
                     return Err(());
                 }
+                published = Some(target_path);
             }
+            drop(file);
             fs::remove_file(entry.path()).map_err(|_| ())?;
-            File::open(dir)
-                .and_then(|dir| dir.sync_all())
-                .map_err(|_| ())?;
+            if let Some(target) = published {
+                // Now that the file has one link again the full privacy check applies.
+                open_private(&target, false).map_err(|_| ())?;
+            }
+            sync_dir(dir).map_err(|_| ())?;
         }
-        File::open(dir)
-            .and_then(|dir| dir.sync_all())
-            .map_err(|_| ())
+        sync_dir(dir).map_err(|_| ())
     }
 
-    #[cfg(all(test, unix))]
+    #[cfg(test)]
+    #[allow(clippy::items_after_test_module)]
     mod tests {
         use super::*;
         use std::{fs, path::PathBuf, process::Command};
+
+        /// Creates something that links out of the private directory: a symbolic link on
+        /// Unix, a directory junction on Windows (`mklink /J`; unrun, see the report).
+        fn link_outside(root: &Path, outside: &Path, link: &Path) {
+            #[cfg(unix)]
+            {
+                let _ = root;
+                std::os::unix::fs::symlink(outside, link).unwrap();
+            }
+            #[cfg(windows)]
+            {
+                let _ = outside;
+                let dir = root.join("outside-dir");
+                fs::create_dir_all(&dir).unwrap();
+                let status = Command::new("cmd")
+                    .args(["/C", "mklink", "/J"])
+                    .arg(link)
+                    .arg(&dir)
+                    .status()
+                    .unwrap();
+                assert!(status.success());
+            }
+        }
+
+        fn remove_link(link: &Path) {
+            #[cfg(unix)]
+            fs::remove_file(link).unwrap();
+            #[cfg(windows)]
+            fs::remove_dir(link).unwrap();
+        }
+
+        /// Gives other users read access (mode 0o644 on Unix; `icacls` on Windows, unrun).
+        fn widen_access(path: &Path) {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(path, fs::Permissions::from_mode(0o644)).unwrap();
+            }
+            #[cfg(windows)]
+            {
+                let status = Command::new("icacls")
+                    .arg(path)
+                    .args(["/grant", "*S-1-1-0:(R)"])
+                    .status()
+                    .unwrap();
+                assert!(status.success());
+            }
+        }
+
+        /// Something that exists and is not a regular file (a symbolic link or junction here).
+        fn is_link(path: &Path) -> bool {
+            fs::symlink_metadata(path).is_ok_and(|m| !m.is_file())
+        }
+
+        fn links(path: &Path) -> u64 {
+            link_count(&File::open(path).unwrap()).unwrap()
+        }
+
+        fn identity(path: &Path) -> (u64, u64) {
+            file_identity(&File::open(path).unwrap()).unwrap()
+        }
 
         #[test]
         fn child() {
@@ -1669,8 +1737,6 @@ mod disk {
 
         #[test]
         fn unreachable_records_never_become_history_and_unsafe_files_are_not_followed() {
-            use std::os::unix::fs::{PermissionsExt, symlink};
-
             let (root, data, id, first) = fixture();
             let hdir = history_dir(&data, id, "state", false).unwrap();
             let mut hidden = first.clone();
@@ -1711,7 +1777,7 @@ mod disk {
             let outside = root.join("outside");
             fs::write(&outside, b"sentinel").unwrap();
             fs::remove_file(&previous_path).unwrap();
-            symlink(&outside, &previous_path).unwrap();
+            link_outside(&root, &outside, &previous_path);
             assert!(matches!(
                 disk::artifact_get(&data, id, "state"),
                 Err(ArtifactError::Storage)
@@ -1729,15 +1795,10 @@ mod disk {
                 Err(ArtifactError::Storage)
             ));
             assert_eq!(fs::read(&outside).unwrap(), b"sentinel");
-            assert!(
-                fs::symlink_metadata(&previous_path)
-                    .unwrap()
-                    .file_type()
-                    .is_symlink()
-            );
-            fs::remove_file(&previous_path).unwrap();
+            assert!(is_link(&previous_path));
+            remove_link(&previous_path);
             fs::write(&previous_path, original).unwrap();
-            fs::set_permissions(&previous_path, fs::Permissions::from_mode(0o644)).unwrap();
+            widen_access(&previous_path);
             assert!(matches!(
                 disk::artifact_history(&data, id, "state", None, 10),
                 Err(ArtifactError::Storage)
@@ -1839,7 +1900,6 @@ mod disk {
 
         #[test]
         fn interrupted_create_recovers_both_link_states_after_process_exit() {
-            use std::os::unix::fs::MetadataExt;
             let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
                 .join("target")
                 .join(format!("project-crash-{}", Uuid::new_v4()));
@@ -1876,7 +1936,7 @@ mod disk {
                 .into_iter()
                 .find(|p| p.extension().is_some_and(|x| x == "new"))
                 .unwrap();
-            assert_eq!(fs::metadata(&temp).unwrap().nlink(), 1);
+            assert_eq!(links(&temp), 1);
             let baseline_id = Uuid::parse_str(&baseline.id).unwrap();
             let listed = disk::list(&data).unwrap();
             assert_eq!(listed.len(), 1);
@@ -1897,13 +1957,8 @@ mod disk {
                         && p.file_stem().unwrap() != baseline.id.as_str()
                 })
                 .unwrap();
-            let temp_meta = fs::metadata(temp).unwrap();
-            let target_meta = fs::metadata(target).unwrap();
-            assert_eq!(temp_meta.nlink(), 2);
-            assert_eq!(
-                (temp_meta.dev(), temp_meta.ino()),
-                (target_meta.dev(), target_meta.ino())
-            );
+            assert_eq!(links(temp), 2);
+            assert_eq!(identity(temp), identity(target));
             let id = target.file_stem().unwrap().to_str().unwrap();
             let listed = disk::list(&data).unwrap();
             assert_eq!(listed.len(), 2);
@@ -1917,7 +1972,7 @@ mod disk {
                 .unwrap();
             assert!(restarted.status.success(), "{restarted:?}");
             assert!(!temp.exists());
-            assert_eq!(fs::metadata(target).unwrap().nlink(), 1);
+            assert_eq!(links(target), 1);
             assert_eq!(disk::get(&data, baseline_id).unwrap().unwrap(), baseline);
             fs::remove_dir_all(root).unwrap();
         }
@@ -2014,7 +2069,6 @@ mod disk {
 
         #[test]
         fn unsafe_stale_entries_are_never_removed_or_followed() {
-            use std::os::unix::fs::{PermissionsExt, symlink};
             let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
                 .join("target")
                 .join(format!("project-unsafe-{}", Uuid::new_v4()));
@@ -2035,20 +2089,19 @@ mod disk {
                 .join(format!(".{}.new", Uuid::new_v4()));
             let outside = root.join("outside");
             fs::write(&outside, b"sentinel").unwrap();
-            symlink(&outside, &tmp).unwrap();
+            link_outside(&root, &outside, &tmp);
             assert!(disk::get(&data, id).is_err());
             assert!(disk::list(&data).is_err());
-            assert!(fs::symlink_metadata(&tmp).unwrap().file_type().is_symlink());
+            assert!(is_link(&tmp));
             assert_eq!(fs::read(&outside).unwrap(), b"sentinel");
-            fs::remove_file(&tmp).unwrap();
+            remove_link(&tmp);
 
             fs::write(&tmp, b"stale").unwrap();
-            fs::set_permissions(&tmp, fs::Permissions::from_mode(0o644)).unwrap();
+            widen_access(&tmp);
             assert!(disk::get(&data, id).is_err());
             assert_eq!(fs::read(&tmp).unwrap(), b"stale");
             fs::remove_file(&tmp).unwrap();
 
-            fs::set_permissions(&outside, fs::Permissions::from_mode(0o600)).unwrap();
             fs::hard_link(&outside, &tmp).unwrap();
             assert!(disk::get(&data, id).is_err());
             assert!(tmp.exists());
@@ -2066,20 +2119,15 @@ mod disk {
             fs::write(&outside, serde_json::to_vec(&forged).unwrap()).unwrap();
             fs::hard_link(&outside, &tmp).unwrap();
             let target = data.join("projects").join(format!("{forged_id}.json"));
-            symlink(&outside, &target).unwrap();
+            link_outside(&root, &outside, &target);
             assert!(disk::get(&data, id).is_err());
             assert!(tmp.exists());
-            assert!(
-                fs::symlink_metadata(&target)
-                    .unwrap()
-                    .file_type()
-                    .is_symlink()
-            );
+            assert!(is_link(&target));
             assert_eq!(
                 fs::read(&outside).unwrap(),
                 serde_json::to_vec(&forged).unwrap()
             );
-            fs::remove_file(&target).unwrap();
+            remove_link(&target);
             fs::remove_file(&tmp).unwrap();
             assert_eq!(disk::get(&data, id).unwrap().unwrap(), project);
             fs::remove_dir_all(root).unwrap();
@@ -2093,14 +2141,7 @@ mod disk {
             let dir = data.join("projects");
             private_dir(&dir).map_err(|_| ())?;
             let lock = open_private(&dir.join("lock"), true).map_err(|_| ())?;
-            loop {
-                if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } == 0 {
-                    break;
-                }
-                if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
-                    return Err(());
-                }
-            }
+            let lock = lock_exclusive(lock, LockMode::Wait).map_err(|_| ())?;
             recover(&dir)?;
             Ok(Self { dir, _lock: lock })
         }
@@ -2144,17 +2185,8 @@ mod disk {
         }
         let tmp = store.dir.join(format!(".{}.new", Uuid::new_v4()));
         let target = store.dir.join(format!("{id}.json"));
-        (|| {
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .custom_flags(libc::O_NOFOLLOW)
-                .open(&tmp)
-                .map_err(|_| ())?;
-            if !private(&file.metadata().map_err(|_| ())?, false) || !no_extended_acl(&file) {
-                return Err(());
-            }
+        (|| -> Result<Project, ()> {
+            let mut file = create_new_private(&tmp).map_err(|_| ())?;
             file.write_all(&bytes)
                 .and_then(|_| file.sync_all())
                 .map_err(|_| ())?;
@@ -2167,9 +2199,7 @@ mod disk {
             fs::remove_file(&tmp).map_err(|_| ())?;
             #[cfg(test)]
             crash_at("after_unlink");
-            File::open(&store.dir)
-                .and_then(|dir| dir.sync_all())
-                .map_err(|_| ())?;
+            sync_dir(&store.dir).map_err(|_| ())?;
             #[cfg(test)]
             crash_at("after_sync");
             Ok(project.project())
@@ -2180,7 +2210,7 @@ mod disk {
     #[cfg(test)]
     fn crash_at(stage: &str) {
         if std::env::var("JAINE_PROJECT_TEST_CRASH").as_deref() == Ok(stage) {
-            unsafe { libc::_exit(79) }
+            std::process::exit(79)
         }
     }
 
@@ -2238,9 +2268,7 @@ mod disk {
             data,
             root.as_path(),
         ] {
-            File::open(parent)
-                .and_then(|f| f.sync_all())
-                .map_err(|_| ArtifactError::Storage)?;
+            sync_dir(parent).map_err(|_| ArtifactError::Storage)?;
         }
         // Only our reserved temporary names are removed, after checking ownership, type,
         // link count and ACL. A partial write is never interpreted as an artifact.
@@ -2256,14 +2284,10 @@ mod disk {
                 }
                 open_private(&entry.path(), false).map_err(|_| ArtifactError::Storage)?;
                 fs::remove_file(entry.path()).map_err(|_| ArtifactError::Storage)?;
-                File::open(&dir)
-                    .and_then(|f| f.sync_all())
-                    .map_err(|_| ArtifactError::Storage)?;
+                sync_dir(&dir).map_err(|_| ArtifactError::Storage)?;
             }
         }
-        File::open(&dir)
-            .and_then(|f| f.sync_all())
-            .map_err(|_| ArtifactError::Storage)?;
+        sync_dir(&dir).map_err(|_| ArtifactError::Storage)?;
         Ok(dir)
     }
 
@@ -2298,9 +2322,7 @@ mod disk {
             if std::env::var("JAINE_SOURCE_TEST_FAIL_SYNC").as_deref() == Ok(_stage) {
                 return Err(ArtifactError::Storage);
             }
-            File::open(parent)
-                .and_then(|f| f.sync_all())
-                .map_err(|_| ArtifactError::Storage)?;
+            sync_dir(parent).map_err(|_| ArtifactError::Storage)?;
         }
         for entry in fs::read_dir(&dir).map_err(|_| ArtifactError::Storage)? {
             let entry = entry.map_err(|_| ArtifactError::Storage)?;
@@ -2323,9 +2345,7 @@ mod disk {
                 return Err(ArtifactError::Corrupt);
             }
         }
-        File::open(&dir)
-            .and_then(|f| f.sync_all())
-            .map_err(|_| ArtifactError::Storage)?;
+        sync_dir(&dir).map_err(|_| ArtifactError::Storage)?;
         Ok(dir)
     }
 
@@ -2338,7 +2358,7 @@ mod disk {
         if metadata.is_file() {
             let file = open_private(path, false).map_err(|_| ArtifactError::Storage)?;
             let metadata = file.metadata().map_err(|_| ArtifactError::Storage)?;
-            if !private(&metadata, false) || !no_extended_acl(&file) {
+            if !is_private_file(&file) {
                 return Err(ArtifactError::Storage);
             }
             return Ok(metadata.len());
@@ -2346,16 +2366,7 @@ mod disk {
         if !metadata.is_dir() {
             return Err(ArtifactError::Storage);
         }
-        let directory = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
-            .open(path)
-            .map_err(|_| ArtifactError::Storage)?;
-        if !private(
-            &directory.metadata().map_err(|_| ArtifactError::Storage)?,
-            true,
-        ) || !no_extended_acl(&directory)
-        {
+        if !existing_private_dir(path).map_err(|_| ArtifactError::Storage)? {
             return Err(ArtifactError::Storage);
         }
         fs::read_dir(path)
@@ -2416,26 +2427,7 @@ mod disk {
     }
 
     fn existing_source_dir(path: &Path) -> Result<bool, ArtifactError> {
-        match fs::symlink_metadata(path) {
-            Ok(metadata) if metadata.is_dir() => {}
-            Ok(_) => return Err(ArtifactError::Storage),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-            Err(_) => return Err(ArtifactError::Storage),
-        }
-        let file = match OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
-            .open(path)
-        {
-            Ok(file) => file,
-            Err(_) => return Err(ArtifactError::Storage),
-        };
-        if !private(&file.metadata().map_err(|_| ArtifactError::Storage)?, true)
-            || !no_extended_acl(&file)
-        {
-            return Err(ArtifactError::Storage);
-        }
-        Ok(true)
+        existing_private_dir(path).map_err(|_| ArtifactError::Storage)
     }
 
     pub(super) fn source_page(
@@ -2529,18 +2521,7 @@ mod disk {
         }
         ensure_workspace_capacity(data, id, bytes.len(), 0)?;
         let tmp = dir.join(format!(".{}.new", Uuid::new_v4()));
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&tmp)
-            .map_err(|_| ArtifactError::Storage)?;
-        if !private(&file.metadata().map_err(|_| ArtifactError::Storage)?, false)
-            || !no_extended_acl(&file)
-        {
-            return Err(ArtifactError::Storage);
-        }
+        let mut file = create_new_private(&tmp).map_err(|_| ArtifactError::Storage)?;
         #[cfg(test)]
         source_crash("after_create");
         file.write_all(&bytes).map_err(|_| ArtifactError::Storage)?;
@@ -2553,7 +2534,7 @@ mod disk {
         file.sync_all().map_err(|_| ArtifactError::Storage)?;
         #[cfg(test)]
         source_crash("before_rename");
-        fs::rename(&tmp, dir.join(format!("{source_id}.json")))
+        rename_replace(&tmp, &dir.join(format!("{source_id}.json")))
             .map_err(|_| ArtifactError::Storage)?;
         #[cfg(test)]
         source_crash("after_rename");
@@ -2561,9 +2542,7 @@ mod disk {
         if std::env::var("JAINE_SOURCE_TEST_FAIL_SYNC").as_deref() == Ok("directory") {
             return Err(ArtifactError::Storage);
         }
-        File::open(&dir)
-            .and_then(|f| f.sync_all())
-            .map_err(|_| ArtifactError::Storage)?;
+        sync_dir(&dir).map_err(|_| ArtifactError::Storage)?;
         #[cfg(test)]
         source_crash("after_sync");
         Ok(Some(source))
@@ -2572,7 +2551,7 @@ mod disk {
     #[cfg(test)]
     fn source_crash(stage: &str) {
         if std::env::var("JAINE_SOURCE_TEST_CRASH").as_deref() == Ok(stage) {
-            unsafe { libc::_exit(79) }
+            std::process::exit(79)
         }
     }
 
@@ -2661,8 +2640,7 @@ mod disk {
                 }
             }
             private_dir(path).map_err(|_| ArtifactError::Storage)?;
-            File::open(path.parent().ok_or(ArtifactError::Storage)?)
-                .and_then(|f| f.sync_all())
+            sync_dir(path.parent().ok_or(ArtifactError::Storage)?)
                 .map_err(|_| ArtifactError::Storage)?;
         }
         Ok(dir)
@@ -2977,18 +2955,7 @@ mod disk {
         bytes: &[u8],
     ) -> Result<(), ArtifactError> {
         let path = dir.join(format!("{}.json", record.record_id));
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(path)
-            .map_err(|_| ArtifactError::Storage)?;
-        if !private(&file.metadata().map_err(|_| ArtifactError::Storage)?, false)
-            || !no_extended_acl(&file)
-        {
-            return Err(ArtifactError::Storage);
-        }
+        let mut file = create_new_private(&path).map_err(|_| ArtifactError::Storage)?;
         #[cfg(test)]
         artifact_crash("after_record_create");
         file.write_all(bytes).map_err(|_| ArtifactError::Storage)?;
@@ -3001,9 +2968,7 @@ mod disk {
         file.sync_all().map_err(|_| ArtifactError::Storage)?;
         #[cfg(test)]
         artifact_crash("after_record_sync");
-        File::open(dir)
-            .and_then(|f| f.sync_all())
-            .map_err(|_| ArtifactError::Storage)?;
+        sync_dir(dir).map_err(|_| ArtifactError::Storage)?;
         #[cfg(test)]
         artifact_crash("after_record_dir_sync");
         Ok(())
@@ -3019,7 +2984,7 @@ mod disk {
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(1);
             if count == target {
-                unsafe { libc::_exit(79) }
+                std::process::exit(79)
             }
         }
     }
@@ -3089,33 +3054,20 @@ mod disk {
             write_record(&history_dir, record, bytes)?;
         }
         let tmp = dir.join(format!(".{}.new", Uuid::new_v4()));
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&tmp)
-            .map_err(|_| ArtifactError::Storage)?;
-        if !private(&file.metadata().map_err(|_| ArtifactError::Storage)?, false)
-            || !no_extended_acl(&file)
-        {
-            return Err(ArtifactError::Storage);
-        }
+        let mut file = create_new_private(&tmp).map_err(|_| ArtifactError::Storage)?;
         file.write_all(&head_bytes)
             .and_then(|_| file.sync_all())
             .map_err(|_| ArtifactError::Storage)?;
         #[cfg(test)]
         artifact_crash("before_rename");
-        fs::rename(&tmp, artifact_file(&dir, name)).map_err(|_| ArtifactError::Storage)?;
+        rename_replace(&tmp, &artifact_file(&dir, name)).map_err(|_| ArtifactError::Storage)?;
         #[cfg(test)]
         artifact_crash("after_rename");
         #[cfg(test)]
         if std::env::var("JAINE_ARTIFACT_TEST_FAIL_SYNC").as_deref() == Ok("head") {
             return Err(ArtifactError::Storage);
         }
-        File::open(&dir)
-            .and_then(|f| f.sync_all())
-            .map_err(|_| ArtifactError::Storage)?;
+        sync_dir(&dir).map_err(|_| ArtifactError::Storage)?;
         #[cfg(test)]
         artifact_crash("after_sync");
         Ok(Some(artifact))
@@ -3197,89 +3149,5 @@ mod disk {
             projects.push(read_project(&entry.path(), id)?);
         }
         Ok(projects)
-    }
-}
-
-#[cfg(not(unix))]
-mod disk {
-    use super::*;
-    use std::path::Path;
-    pub(super) fn source_page(
-        _: &Path,
-        _: Uuid,
-        _: Option<&str>,
-        _: usize,
-    ) -> Result<SourcePage, ArtifactError> {
-        Err(ArtifactError::Storage)
-    }
-    pub(super) fn source_get(_: &Path, _: Uuid, _: Uuid) -> Result<Option<Source>, ArtifactError> {
-        Err(ArtifactError::Storage)
-    }
-    pub(super) fn source_put(
-        _: &Path,
-        _: Uuid,
-        _: Uuid,
-        _: String,
-    ) -> Result<Option<Source>, ArtifactError> {
-        Err(ArtifactError::Storage)
-    }
-    pub(super) fn create(
-        _: &Path,
-        _: Definition,
-        _: Option<String>,
-    ) -> Result<Project, CreateError> {
-        Err(CreateError::Storage)
-    }
-    pub(super) fn get(_: &Path, _: Uuid) -> Result<Option<Project>, GetError> {
-        Err(GetError::Storage)
-    }
-    pub(super) fn list(_: &Path) -> Result<Vec<Project>, GetError> {
-        Err(GetError::Storage)
-    }
-    pub(super) fn list_page(_: &Path, _: Option<&str>, _: usize) -> Result<ProjectPage, GetError> {
-        Err(GetError::Storage)
-    }
-    pub(super) fn artifact_get(
-        _: &Path,
-        _: Uuid,
-        _: &str,
-    ) -> Result<Option<Artifact>, ArtifactError> {
-        Err(ArtifactError::Storage)
-    }
-    pub(super) fn artifact_list(_: &Path, _: Uuid) -> Result<Vec<ArtifactSummary>, ArtifactError> {
-        Err(ArtifactError::Storage)
-    }
-    pub(super) fn artifact_page(
-        _: &Path,
-        _: Uuid,
-        _: Option<&str>,
-        _: usize,
-    ) -> Result<ArtifactListPage, ArtifactError> {
-        Err(ArtifactError::Storage)
-    }
-    pub(super) fn artifact_history(
-        _: &Path,
-        _: Uuid,
-        _: &str,
-        _: Option<&str>,
-        _: usize,
-    ) -> Result<Option<HistoryPage>, ArtifactError> {
-        Err(ArtifactError::Storage)
-    }
-    pub(super) fn artifact_revision(
-        _: &Path,
-        _: Uuid,
-        _: &str,
-        _: &str,
-    ) -> Result<Option<Artifact>, ArtifactError> {
-        Err(ArtifactError::Storage)
-    }
-    pub(super) fn artifact_put(
-        _: &Path,
-        _: Uuid,
-        _: &str,
-        _: ArtifactUpdate,
-    ) -> Result<Option<Artifact>, ArtifactError> {
-        Err(ArtifactError::Storage)
     }
 }

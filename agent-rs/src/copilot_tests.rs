@@ -1,5 +1,5 @@
 use super::*;
-use std::os::unix::fs::DirBuilderExt;
+use crate::platform::process::is_alive;
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 #[path = "../tests/fixtures/copilot_byok_inherited.rs"]
@@ -10,18 +10,18 @@ mod host_loop_probe;
 
 fn fixture() -> Config {
     // The state directory must not have a world-writable parent such as /tmp.
-    let state = std::env::current_dir()
-        .unwrap()
-        .join(format!("copilot-fixture-{}", uuid::Uuid::new_v4()));
-    std::fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&state)
-        .unwrap();
+    // On Windows the parents of the checkout can be writable for every user (on CI runners the
+    // build drive is), so the state goes below the user's own temporary directory instead.
+    let base = if cfg!(windows) {
+        std::env::temp_dir()
+    } else {
+        std::env::current_dir().unwrap()
+    };
+    let state = base.join(format!("copilot-fixture-{}", uuid::Uuid::new_v4()));
+    crate::platform::private_fs::private_dir(&state).unwrap();
     Config {
         identity: uuid::Uuid::new_v4(),
-        cli: std::env::current_dir()
-            .unwrap()
-            .join("tests/fixtures/copilot-runtime.py"),
+        cli: crate::test_support::example("mock-copilot"),
         state,
         model: "synthetic-model".into(),
         system: None,
@@ -92,21 +92,10 @@ fn web_mode_explains_where_to_install_when_the_cli_is_untrusted() {
 
 #[tokio::test]
 async fn web_login_uses_isolated_state_and_propagates_failure() {
-    use std::os::unix::fs::PermissionsExt;
     let mut copilot = fixture();
-    let cli = copilot.state.join("login-fixture");
     let receipt = copilot.state.join("login-receipt");
     let home = copilot.state.join("test-home");
     std::fs::create_dir(&home).unwrap();
-    let runtime = std::env::current_dir()
-        .unwrap()
-        .join("tests/fixtures/copilot-runtime.py");
-    std::fs::write(&cli, format!(
-        "#!/bin/sh\nif [ \"$1\" = login ]; then printf '%s\\n%s\\n%s\\n%s\\n' \"$1\" \"$2\" \"$HOME\" \"$COPILOT_HOME\" > \"$COPILOT_HOME/login-receipt\"; exit 0; fi\nexec /usr/bin/python3 '{}'\n",
-        runtime.display()
-    )).unwrap();
-    std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
-    copilot.cli = cli.clone();
     copilot.interactive_home = Some(home.clone());
     copilot.token = None;
     copilot.browser_login().await.unwrap();
@@ -122,7 +111,7 @@ async fn web_login_uses_isolated_state_and_propagates_failure() {
         serde_json::from_slice(&std::fs::read(copilot.state.join("receipt.json")).unwrap())
             .unwrap();
     assert_eq!(verification[0]["fixture_user_home"], true);
-    std::fs::write(&cli, "#!/bin/sh\nexit 1\n").unwrap();
+    std::fs::write(copilot.state.join("login-failure"), "").unwrap();
     assert!(copilot.browser_login().await.is_err());
     std::fs::remove_dir_all(copilot.state).unwrap();
 }
@@ -741,9 +730,12 @@ async fn browser_pat_is_bound_to_session_and_local_origin() {
     std::fs::remove_dir_all(copilot.state).unwrap();
 }
 
+// Mode bits and symbolic links are Unix concepts; the Windows rules are tested with the
+// private file system layer.
+#[cfg(unix)]
 #[test]
 fn private_state_rejects_wide_permissions_and_symlinks() {
-    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
     let config = fixture();
     assert!(private_directory(&config.state));
     std::fs::set_permissions(&config.state, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -775,10 +767,7 @@ fn private_state_rejects_wide_permissions_and_symlinks() {
 fn private_state_rejects_acl_grants_and_allows_ancestor_denials() {
     let config = fixture();
     let child = config.state.join("private");
-    std::fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&child)
-        .unwrap();
+    crate::platform::private_fs::private_dir(&child).unwrap();
     let chmod = |args: &[&str], path: &std::path::Path| {
         assert!(
             std::process::Command::new("/bin/chmod")
@@ -879,9 +868,9 @@ async fn timeout_kills_runtime_and_cleans_private_state() {
     );
     let receipt: serde_json::Value =
         serde_json::from_slice(&std::fs::read(config.state.join("receipt.json")).unwrap()).unwrap();
-    let pid = receipt[0]["pid"].as_i64().unwrap() as libc::pid_t;
+    let pid = receipt[0]["pid"].as_u64().unwrap() as u32;
     assert!(receipt.to_string().contains("session.sendAndWait"));
-    assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+    assert!(!is_alive(pid));
     assert_eq!(std::fs::read_dir(&config.state).unwrap().count(), 1);
     std::fs::remove_dir_all(config.state).unwrap();
 }
@@ -898,18 +887,29 @@ impl Drop for CleanupFixture {
         let mut failed = false;
         let pid = self.observer.pid.load(std::sync::atomic::Ordering::SeqCst);
         if pid > 0 && self.observer.claim_group_signal() {
-            if let Ok(pid) = libc::pid_t::try_from(pid) {
-                self.observer.record_group_signal();
-                if unsafe { libc::kill(-pid, libc::SIGKILL) } != 0
-                    && std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+            self.observer.record_group_signal();
+            // The runtime and the helper it started.
+            let helper = std::fs::read(self.state.join("receipt.json"))
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+                .and_then(|receipt| {
+                    receipt.as_array().and_then(|entries| {
+                        entries
+                            .iter()
+                            .find_map(|entry| entry["helper_pid"].as_u64())
+                    })
+                });
+            for pid in std::iter::once(u64::from(pid)).chain(helper) {
+                if let Ok(pid) = u32::try_from(pid)
+                    && is_alive(pid)
+                    && !crate::platform::process::kill_process(pid)
+                    && is_alive(pid)
                 {
                     failed = true;
                 }
-            } else {
-                failed = true;
             }
         }
-        if std::fs::remove_dir_all(&self.state).is_err() {
+        if super::remove_runtime_directory(&self.state).is_err() {
             failed = true;
         }
         if failed {
@@ -948,19 +948,18 @@ async fn runtime_worker_abort_and_normal_completion_clean_group_and_state() {
                             .find_map(|entry| entry["helper_pid"].as_i64())
                     })
                 {
-                    break libc::pid_t::try_from(pid).unwrap();
+                    break u32::try_from(pid).unwrap();
                 }
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }
         })
         .await
         .expect("synthetic runtime did not start its helper");
-        let pid = libc::pid_t::try_from(cleanup.observer.pid.load(Ordering::SeqCst)).unwrap();
+        let pid = cleanup.observer.pid.load(Ordering::SeqCst);
         assert!(pid > 0 && helper_pid > 0);
 
         if abort {
-            assert_eq!(unsafe { libc::getpgid(pid) }, pid);
-            assert_eq!(unsafe { libc::getpgid(helper_pid) }, pid);
+            assert!(is_alive(pid) && is_alive(helper_pid));
             let dirs: Vec<_> = std::fs::read_dir(&state)
                 .unwrap()
                 .filter_map(Result::ok)
@@ -982,9 +981,7 @@ async fn runtime_worker_abort_and_normal_completion_clean_group_and_state() {
 
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
-                if unsafe { libc::kill(-pid, 0) } == -1
-                    && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
-                {
+                if !is_alive(pid) && !is_alive(helper_pid) {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(25)).await;
@@ -992,11 +989,6 @@ async fn runtime_worker_abort_and_normal_completion_clean_group_and_state() {
         })
         .await
         .expect("synthetic process group did not exit");
-        assert_eq!(unsafe { libc::kill(helper_pid, 0) }, -1);
-        assert_eq!(
-            std::io::Error::last_os_error().raw_os_error(),
-            Some(libc::ESRCH)
-        );
         assert_eq!(std::fs::read_dir(&state).unwrap().count(), 1);
         assert!(state.join("receipt.json").is_file());
         let observer = cleanup.observer.clone();
@@ -1056,9 +1048,8 @@ async fn panicking_fixture_and_cancelled_worker_signal_group_only_once() {
     })
     .await
     .expect("synthetic runtime did not start its helper");
-    let pid = libc::pid_t::try_from(observer.pid.load(Ordering::SeqCst)).unwrap();
-    assert!(pid > 0);
-    assert_eq!(unsafe { libc::getpgid(pid) }, pid);
+    let pid = observer.pid.load(Ordering::SeqCst);
+    assert!(pid > 0 && is_alive(pid));
 
     let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
         let _cleanup = cleanup;
@@ -1075,9 +1066,7 @@ async fn panicking_fixture_and_cancelled_worker_signal_group_only_once() {
     assert_eq!(observer.group_signals.load(Ordering::SeqCst), 1);
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
-            if unsafe { libc::kill(-pid, 0) } == -1
-                && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
-            {
+            if !is_alive(pid) {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
@@ -1619,6 +1608,7 @@ async fn real_runtime_pat_offline_fails_safely() {
         extract::State,
         http::{HeaderMap, HeaderValue, StatusCode},
     };
+    use std::os::unix::fs::DirBuilderExt;
     use std::sync::{Arc, atomic::Ordering};
 
     let cwd = std::env::current_dir().unwrap().canonicalize().unwrap();
@@ -1742,18 +1732,9 @@ async fn real_runtime_pat_offline_fails_safely() {
     assert_eq!(result["reply"], "");
     assert_eq!(result["toolsUsed"], serde_json::json!([]));
     assert!(observer.session_create_failed.load(Ordering::SeqCst));
-    let pid = observer.pid.load(Ordering::SeqCst) as libc::pid_t;
+    let pid = observer.pid.load(Ordering::SeqCst);
     assert!(pid > 0);
-    assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
-    assert_eq!(
-        std::io::Error::last_os_error().raw_os_error(),
-        Some(libc::ESRCH)
-    );
-    assert_eq!(unsafe { libc::kill(-pid, 0) }, -1);
-    assert_eq!(
-        std::io::Error::last_os_error().raw_os_error(),
-        Some(libc::ESRCH)
-    );
+    assert!(!is_alive(pid));
     assert_eq!(std::fs::read_dir(&state_dir).unwrap().count(), 0);
     assert!(sessions::get_session_turns(id).unwrap().is_empty());
     sessions::clear_session(id).unwrap();
@@ -1763,7 +1744,7 @@ async fn real_runtime_pat_offline_fails_safely() {
 #[tokio::test]
 #[ignore = "requires verified CLI in runtime-test-scratch/copilot/bin/copilot and macOS sandbox-exec"]
 async fn real_runtime_uses_local_model_without_tools_or_cross_session_history() {
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
@@ -2361,7 +2342,7 @@ fn reusing(mut config: Config) -> Config {
 }
 
 /// What the synthetic runtime that answered last has received.
-fn last_receipt(config: &Config) -> (libc::pid_t, usize) {
+fn last_receipt(config: &Config) -> (u32, usize) {
     let receipt: serde_json::Value =
         serde_json::from_slice(&std::fs::read(config.state.join("receipt.json")).unwrap()).unwrap();
     let requests = receipt.as_array().unwrap();
@@ -2370,7 +2351,7 @@ fn last_receipt(config: &Config) -> (libc::pid_t, usize) {
         .filter(|request| request["method"] == "session.create")
         .count();
     (
-        libc::pid_t::try_from(receipt[0]["pid"].as_i64().unwrap()).unwrap(),
+        u32::try_from(receipt[0]["pid"].as_u64().unwrap()).unwrap(),
         sessions,
     )
 }
@@ -2384,9 +2365,9 @@ fn runtime_directories(config: &Config) -> usize {
 }
 
 /// Waits for a stopped process to be gone, including its reaping.
-async fn gone(pid: libc::pid_t) {
+async fn gone(pid: u32) {
     tokio::time::timeout(Duration::from_secs(10), async {
-        while unsafe { libc::kill(pid, 0) } == 0 {
+        while is_alive(pid) {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
@@ -2403,18 +2384,18 @@ async fn a_chat_session_keeps_one_runtime_until_it_ends() {
     // The same process answers the next question, in a session of its own.
     run(&config, "second", vec![]).await.unwrap();
     assert_eq!(last_receipt(&config), (pid, 2));
-    assert_eq!(unsafe { libc::kill(pid, 0) }, 0);
+    assert!(is_alive(pid));
 
     let owner = config.owner.clone().unwrap();
     config.end_session(&owner).await;
     // Ending waits for the process, and its directory is already gone.
-    assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+    assert!(!is_alive(pid));
     assert_eq!(runtime_directories(&config), 0);
     run(&config, "third", vec![]).await.unwrap();
     let (next, sessions) = last_receipt(&config);
     assert!(next != pid && sessions == 1);
     config.shut_down().await;
-    assert_eq!(unsafe { libc::kill(next, 0) }, -1);
+    assert!(!is_alive(next));
     // After shutting down nothing is kept.
     run(&config, "fourth", vec![]).await.unwrap();
     assert_eq!(runtime_directories(&config), 0);
@@ -2462,7 +2443,7 @@ async fn a_failed_or_dead_runtime_is_replaced() {
     run(&config, "question", vec![]).await.unwrap();
     let (pid, _) = last_receipt(&config);
     // A runtime that has exited while waiting is not used again.
-    assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+    assert!(crate::platform::process::kill_process(pid));
     tokio::time::sleep(Duration::from_millis(200)).await;
     run(&config, "question", vec![]).await.unwrap();
     let (next, sessions) = last_receipt(&config);

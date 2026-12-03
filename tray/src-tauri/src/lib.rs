@@ -1,8 +1,12 @@
 mod agent_api;
+mod os;
 mod plugin;
 mod runtime;
 mod status;
 mod supervisor;
+mod tray_settings;
+mod update_check;
+mod update_logic;
 
 use agent_api::{Endpoint, Saved, Settings};
 use serde::Serialize;
@@ -17,6 +21,7 @@ use tauri::{AppHandle, Manager, RunEvent, WindowEvent};
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
 use tauri_plugin_notification::NotificationExt;
 use tauri_plugin_opener::OpenerExt;
+use tray_settings::TraySettings;
 
 const POLL: Duration = Duration::from_secs(3);
 const COPILOT: &str = "copilot-2c8-grounded";
@@ -30,6 +35,7 @@ struct View {
     problem: Option<String>,
     settings: Option<Settings>,
     notify: bool,
+    check_updates: bool,
     autostart: bool,
 }
 
@@ -39,7 +45,7 @@ struct App {
     /// A restart is under way; the agent being gone is then not a failure.
     restarting: Mutex<()>,
     root: Mutex<Option<PathBuf>>,
-    notify: Mutex<bool>,
+    settings: Mutex<TraySettings>,
     /// Why the agent could not be started, until it has been.
     start_error: Mutex<Option<String>>,
 }
@@ -50,56 +56,41 @@ fn data_dir(app: &AppHandle) -> PathBuf {
         .unwrap_or_else(|_| PathBuf::from("."))
 }
 
-fn notify_enabled(app: &AppHandle) -> bool {
-    std::fs::read(data_dir(app).join("tray.json"))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-        .is_none_or(|value| value["notify"] != false)
+/// The agent's folder: the distribution inside the app, and on macOS a private copy of
+/// it (see `runtime`).
+fn resolve_agent_root(app: &AppHandle) -> Result<PathBuf, String> {
+    let override_root = std::env::var_os("JAINE_AGENT_ROOT").map(PathBuf::from);
+    let bundled = app
+        .path()
+        .resource_dir()
+        .map_err(|error| error.to_string())?
+        .join("jaine");
+    #[cfg(target_os = "macos")]
+    {
+        let home = app.path().home_dir().map_err(|error| error.to_string())?;
+        runtime::agent_root(
+            override_root,
+            &bundled,
+            &os::runtime_parent(&home),
+            &app.package_info().version.to_string(),
+            runtime::ditto,
+        )
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        runtime::direct_root(override_root, &bundled)
+    }
 }
 
-fn save_notify(app: &AppHandle, enabled: bool) -> Result<(), String> {
-    let dir = data_dir(app);
-    std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
-    std::fs::write(
-        dir.join("tray.json"),
-        serde_json::json!({"notify": enabled}).to_string(),
-    )
-    .map_err(|error| error.to_string())
-}
-
-/// Finds (and on first use copies) the agent, then starts it.
+/// Finds (and on macOS, first use, copies) the agent, then starts it.
 fn start_agent(app: &AppHandle, state: &App) -> Result<(), String> {
     let root = {
         let mut cached = state.root.lock().unwrap();
         if cached.is_none() {
-            let bundled = app
-                .path()
-                .resource_dir()
-                .map_err(|error| error.to_string())?
-                .join("jaine");
-            let runtime = app
-                .path()
-                .home_dir()
-                .map_err(|error| error.to_string())?
-                .join("Library/Application Support/JAIne/runtime");
-            *cached = Some(runtime::agent_root(
-                std::env::var_os("JAINE_AGENT_ROOT").map(PathBuf::from),
-                &bundled,
-                &runtime,
-                &app.package_info().version.to_string(),
-                runtime::ditto,
-            )?);
+            *cached = Some(resolve_agent_root(app)?);
         }
         cached.clone().unwrap()
     };
-    // An agent that an earlier run of the app left behind would make the new one refuse.
-    if let Ok(home) = app.path().home_dir() {
-        supervisor::stop_orphan(
-            &home.join("Library/Application Support/JAIne/Data"),
-            &root.join("bin/jaine-agent"),
-            Duration::from_secs(10),
-        );
-    }
     state.agent.start(&root)
 }
 
@@ -114,7 +105,7 @@ fn start_and_note(app: &AppHandle, state: &App) {
 
 fn restart_agent(app: &AppHandle, state: &App) -> Result<(), String> {
     let _restarting = state.restarting.lock().unwrap();
-    state.agent.stop(Duration::from_secs(10));
+    state.agent.stop(Duration::from_secs(10))?;
     let result = start_agent(app, state);
     *state.start_error.lock().unwrap() = result.clone().err();
     result
@@ -144,7 +135,10 @@ fn observe(state: &App) -> (Phase, Option<String>, Option<Settings>) {
 fn refresh(app: &AppHandle, state: &App, status_item: &MenuItem<tauri::Wry>) {
     let _guard = state.restarting.lock().unwrap();
     let (phase, problem, settings) = observe(state);
-    let notify = *state.notify.lock().unwrap();
+    let TraySettings {
+        notify,
+        check_updates,
+    } = *state.settings.lock().unwrap();
     let view_problem = problem.clone();
     let previous = {
         let mut view = state.view.lock().unwrap();
@@ -155,6 +149,7 @@ fn refresh(app: &AppHandle, state: &App, status_item: &MenuItem<tauri::Wry>) {
             problem,
             settings,
             notify,
+            check_updates,
             autostart: app.autolaunch().is_enabled().unwrap_or(false),
         };
         previous
@@ -175,7 +170,7 @@ fn find_plugin_files(app: &AppHandle) -> Option<(PathBuf, PathBuf)> {
     let root = std::env::var_os("JAINE_AGENT_ROOT")
         .map(PathBuf::from)
         .or_else(|| app.path().resource_dir().ok().map(|dir| dir.join("jaine")))?;
-    let ext = plugin::find_ext_dir(&app.path().home_dir().ok()?.join(".2conciliate"))?;
+    let ext = plugin::find_ext_dir(&os::conciliate_dir(&app.path().home_dir().ok()?))?;
     Some((plugin::find_jar(&root)?, ext))
 }
 
@@ -253,6 +248,7 @@ fn set_options(
     state: tauri::State<'_, Arc<App>>,
     notify: bool,
     autostart: bool,
+    check_updates: bool,
 ) -> Result<(), String> {
     // A debug build must not register itself as a login item.
     if autostart && !cfg!(debug_assertions) {
@@ -264,8 +260,12 @@ fn set_options(
             .disable()
             .map_err(|error| error.to_string())?;
     }
-    save_notify(&app, notify)?;
-    *state.notify.lock().unwrap() = notify;
+    let settings = TraySettings {
+        notify,
+        check_updates,
+    };
+    tray_settings::save(&data_dir(&app), &settings)?;
+    *state.settings.lock().unwrap() = settings;
     Ok(())
 }
 
@@ -284,6 +284,7 @@ pub fn run() {
         }))
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_autostart::init(
             MacosLauncher::LaunchAgent,
             None,
@@ -305,11 +306,12 @@ pub fn run() {
                     problem: None,
                     settings: None,
                     notify: true,
+                    check_updates: true,
                     autostart: false,
                 }),
                 restarting: Mutex::new(()),
                 root: Mutex::new(None),
-                notify: Mutex::new(notify_enabled(&handle)),
+                settings: Mutex::new(tray_settings::load(&data_dir(&handle))),
                 start_error: Mutex::new(None),
             });
             app.manage(state.clone());
@@ -339,10 +341,20 @@ pub fn run() {
                 ],
             )?;
             let menu_state = state.clone();
-            TrayIconBuilder::with_id("jaine")
-                .icon_templated(tauri::image::Image::from_bytes(include_bytes!(
-                    "../icons/tray.png"
-                ))?)
+            app.manage(update_check::UpdateState::new(menu.clone()));
+            let builder = TrayIconBuilder::with_id("jaine");
+            // macOS: a black template image that the menu bar tints. Windows has no such
+            // thing, and a black icon would vanish on a dark taskbar, so the colour icon
+            // of the app is used.
+            #[cfg(target_os = "macos")]
+            let builder = builder.icon_templated(tauri::image::Image::from_bytes(
+                include_bytes!("../icons/tray.png"),
+            )?);
+            #[cfg(not(target_os = "macos"))]
+            let builder = builder.icon(tauri::image::Image::from_bytes(include_bytes!(
+                "../icons/32x32.png"
+            ))?);
+            builder
                 .tooltip("JAIne")
                 .menu(&menu)
                 .on_menu_event(move |app, event| match event.id().as_ref() {
@@ -369,6 +381,21 @@ pub fn run() {
                             });
                         }
                     }
+                    update_check::ITEM_ID => {
+                        let (app, state) = (app.clone(), menu_state.clone());
+                        std::thread::spawn(move || {
+                            // Held while the agent is stopped and the update installed, so
+                            // that the status poll does not report the stop as a failure.
+                            let _restarting = state.restarting.lock().unwrap();
+                            update_check::activate(
+                                &app,
+                                || state.agent.stop(Duration::from_secs(10)),
+                                || {
+                                    let _ = start_agent(&app, &state);
+                                },
+                            );
+                        });
+                    }
                     "quit" => app.exit(0),
                     _ => {}
                 })
@@ -384,18 +411,27 @@ pub fn run() {
                 });
             }
 
-            // Ctrl-C, `kill` and a closed terminal end the agent too.
-            let mut signals = signal_hook::iterator::Signals::new([
-                signal_hook::consts::SIGINT,
-                signal_hook::consts::SIGTERM,
-                signal_hook::consts::SIGHUP,
-            ])?;
-            let (signal_state, signal_handle) = (state.clone(), handle.clone());
-            std::thread::spawn(move || {
-                if signals.forever().next().is_some() {
-                    signal_state.agent.stop(Duration::from_secs(10));
-                    signal_handle.exit(0);
-                }
+            // Ctrl-C, `kill` and a closed terminal end the agent too. Windows has no
+            // signals to catch; there the agent ends itself when the tray is gone.
+            #[cfg(unix)]
+            {
+                let mut signals = signal_hook::iterator::Signals::new([
+                    signal_hook::consts::SIGINT,
+                    signal_hook::consts::SIGTERM,
+                    signal_hook::consts::SIGHUP,
+                ])?;
+                let (signal_state, signal_handle) = (state.clone(), handle.clone());
+                std::thread::spawn(move || {
+                    if signals.forever().next().is_some() {
+                        let _ = signal_state.agent.stop(Duration::from_secs(10));
+                        signal_handle.exit(0);
+                    }
+                });
+            }
+
+            let update_state = state.clone();
+            update_check::spawn_checks(handle.clone(), move || {
+                update_state.settings.lock().unwrap().check_updates
             });
 
             std::thread::spawn(move || {
@@ -413,7 +449,7 @@ pub fn run() {
         if let RunEvent::Exit = event
             && let Some(state) = app.try_state::<Arc<App>>()
         {
-            state.agent.stop(Duration::from_secs(10));
+            let _ = state.agent.stop(Duration::from_secs(10));
         }
     });
 }

@@ -1527,7 +1527,6 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn decisions_and_outcomes_are_written_down() {
         let root = std::env::temp_dir()

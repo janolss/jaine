@@ -1,0 +1,167 @@
+name: Rust agent Windows checks
+
+on:
+  workflow_call:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  windows-x64:
+    runs-on: windows-2025
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: agent-rs
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install Rust
+        run: rustup toolchain install 1.98.1 --profile minimal --component clippy,rustfmt
+
+      # aws-lc-sys (through reqwest and rustls) assembles with NASM. If the job also passes
+      # without this step, remove it.
+      - name: Install NASM
+        shell: pwsh
+        run: |
+          choco install nasm -y --no-progress
+          "C:\Program Files\NASM" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+
+      - name: Install Node.js for web tests
+        uses: actions/setup-node@v4
+        with:
+          node-version: "26"
+
+      - name: Test web client
+        run: node --test web/simple.test.cjs
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Test scripts
+        run: python -m unittest discover -s scripts -p "test_*.py"
+
+      - name: Check that OS details stay in the platform layer
+        run: python scripts/check_platform_boundary.py
+
+      - name: Check formatting
+        run: cargo +1.98.1 fmt --check
+
+      - name: Build agent
+        run: cargo +1.98.1 build --locked
+
+      - name: Lint agent
+        run: cargo +1.98.1 clippy --locked --all-targets -- -D warnings
+
+      # Tests that cannot pass on Windows yet are marked `#[cfg_attr(windows, ignore = "W-..")]`
+      # by the track that owns them.
+      # The Windows trust checks walk every parent directory; this shows what they see.
+      - name: Show the permissions of the workspace directories
+        shell: pwsh
+        run: |
+          whoami /user
+          $path = (Get-Location).Path
+          while ($path) {
+            icacls $path | Select-Object -First 12
+            $parent = Split-Path $path -Parent
+            if ($parent -eq $path -or -not $parent) { break }
+            $path = $parent
+          }
+
+      - name: Test agent
+        run: cargo +1.98.1 test --locked --no-fail-fast
+
+      - name: Install pywinpty for the interactive setup test
+        run: python -m pip install pywinpty
+
+      - name: Test interactive setup
+        run: python scripts/integration_setup.py
+
+      - name: Set up Java for the plugin
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      # The Extension Framework comes from the open dependency folder of
+      # extension.2c8.com, checked against a pinned SHA-256.
+      - name: Build the Modeling Tool plugin
+        working-directory: .
+        shell: pwsh
+        run: |
+          $ef = plugin/scripts/fetch-ef.ps1 "$env:RUNNER_TEMP\extension-framework"
+          plugin/scripts/build.ps1 -EfJar $ef
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $jar = Get-ChildItem plugin/target -Filter 'jaine-*.jar' | Select-Object -First 1
+          Copy-Item $jar.FullName "$env:RUNNER_TEMP\jaine-plugin.jar"
+
+      # A new JAIne version or platform can only be bundled once modelM8 has released a package
+      # for it; until then the distribution steps are skipped with a warning.
+      - name: Check that modelM8 has a package for this version
+        id: m8
+        shell: pwsh
+        run: python scripts/modelm8_covers_version.py
+
+      - name: Build agent distribution
+        if: steps.m8.outputs.covered == 'true'
+        shell: pwsh
+        run: >
+          python scripts/build_distribution.py "$env:RUNNER_TEMP\jaine-windows-x64"
+          --plugin-jar "$env:RUNNER_TEMP\jaine-plugin.jar"
+          --archive "$env:RUNNER_TEMP\jaine-windows-x64.zip"
+        env:
+          RUSTUP_TOOLCHAIN: "1.98.1"
+
+      - name: Test packaged modelM8 with mock backend
+        if: steps.m8.outputs.covered == 'true'
+        run: cargo +1.98.1 test --locked packaged_modelm8_stdio_with_mock_backend -- --ignored
+        env:
+          JAINE_TEST_MODELM8_COMMAND: ${{ runner.temp }}\jaine-windows-x64\modelm8\bin\modelm8.cmd
+
+      - name: Unpack and test distribution
+        if: steps.m8.outputs.covered == 'true'
+        shell: pwsh
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP 'jaine-windows-x64.zip'
+          $expected = (Get-Content "$zip.sha256" -Raw).Split(' ')[0].Trim().ToLowerInvariant()
+          if ((Get-FileHash -Algorithm SHA256 $zip).Hash.ToLowerInvariant() -ne $expected) {
+            throw 'The archive does not match its .sha256 file'
+          }
+          $test = Join-Path $env:RUNNER_TEMP 'distribution-test'
+          New-Item -ItemType Directory $test | Out-Null
+          Expand-Archive -LiteralPath $zip -DestinationPath $test
+          $dist = Join-Path $test 'jaine-windows-x64'
+          python scripts/verify_distribution.py $dist
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/verify_grounded_review.py $dist
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/verify_web_writes.py $dist
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # modelM8's CI runs this check with nothing but the agent and its package.
+          $pair = Join-Path $env:RUNNER_TEMP 'pair-test'
+          New-Item -ItemType Directory "$pair\bin" | Out-Null
+          Copy-Item "$dist\bin\jaine-agent.exe" "$pair\bin\"
+          Copy-Item -Recurse "$dist\modelm8" "$pair\modelm8"
+          python scripts/verify_modelm8_pair.py $pair
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload tested distribution
+        if: steps.m8.outputs.covered == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: jaine-windows-x64
+          path: |
+            ${{ runner.temp }}\jaine-windows-x64.zip
+            ${{ runner.temp }}\jaine-windows-x64.zip.sha256
+          if-no-files-found: error
+
+      - name: List tests that are still ignored for Windows
+        shell: bash
+        run: grep -rn 'ignore = "W-' src tests || true

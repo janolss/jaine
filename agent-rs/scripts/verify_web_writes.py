@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check controlled writes through `jaine-agent web` in a built macOS distribution.
+"""Check controlled writes through `jaine-agent web` in a built macOS or Windows distribution.
 
 The packaged modelM8 talks to a synthetic 2c8 backend and a scripted Ollama double
 proposes the tool calls, so the test never reaches a real service.
@@ -16,6 +16,7 @@ import time
 import urllib.error
 import urllib.request
 
+import proc
 from verify_distribution import web_agent
 
 
@@ -186,7 +187,8 @@ def revoke_session_approval(base, token, session_id):
 def read_journal(path):
     if not path.is_file():
         return []
-    if path.stat().st_mode & 0o777 != 0o600:
+    # Windows has no permission bits; the private directory is the protection there.
+    if not proc.WINDOWS and path.stat().st_mode & 0o777 != 0o600:
         raise RuntimeError("The approval journal must be private")
     text = path.read_text("utf-8")
     if KEY in text or PAYLOAD["text"] in text:
@@ -210,7 +212,7 @@ def run_scenario(agent, directory, allow_writes, deny_repository=False, answers=
         if deny_repository:
             env["TWO_C8_WRITE_DENY_REPOSITORY_IDS"] = REPOSITORY
         with web_agent(agent, directory, env) as (base, token, home):
-            journal = home / "Library/Application Support/JAIne/Data/approvals.jsonl"
+            journal = proc.data_dir(home) / "approvals.jsonl"
             if block_journal:
                 journal.mkdir()
             status, started = request_json(base, token, "/simple/connect", {
@@ -256,10 +258,10 @@ def run_scenario(agent, directory, allow_writes, deny_repository=False, answers=
 
 def verify(distribution):
     # modelM8 gets only this path, so its start proves the bundled runtime is used.
-    if shutil.which("node", path="/usr/bin:/bin"):
+    if shutil.which("node", path=proc.base_env(Path.cwd())["PATH"]):
         raise RuntimeError("Node.js on the system path hides a missing bundled runtime")
     distribution = Path(distribution).resolve(strict=True)
-    agent = distribution / "bin" / "jaine-agent"
+    agent = proc.agent_path(distribution)
 
     services, status, reply = run_scenario(agent, distribution.parent, allow_writes=False)
     if WRITE_TOOL in services.offered_tools or services.writes or not reply.get("error"):

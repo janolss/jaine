@@ -2247,19 +2247,16 @@ fn g2_tool_allowed(
     }
 }
 
-#[cfg(unix)]
 mod disk {
     use super::*;
-    use crate::session_disk::{
-        create_parents, no_extended_acl, open_private, private, private_dir,
+    use crate::platform::private_fs::{
+        FileLock, LockMode, create_new_private, create_parents, existing_private_dir,
+        file_identity, is_private_file, link_count, lock_exclusive, open_private, private_dir,
+        rename_replace, sync_dir,
     };
     use std::{
-        fs::{self, File, OpenOptions},
+        fs::{self, File},
         io::{Read, Write},
-        os::{
-            fd::AsRawFd,
-            unix::fs::{MetadataExt, OpenOptionsExt},
-        },
         path::{Path, PathBuf},
     };
 
@@ -2268,7 +2265,7 @@ mod disk {
 
     struct Store {
         dir: PathBuf,
-        _lock: File,
+        _lock: FileLock,
     }
 
     impl Store {
@@ -2289,14 +2286,7 @@ mod disk {
                 }
             }
             let lock = open_private(&dir.join("lock"), create).map_err(|_| RunError::Storage)?;
-            loop {
-                if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } == 0 {
-                    break;
-                }
-                if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
-                    return Err(RunError::Storage);
-                }
-            }
+            let lock = lock_exclusive(lock, LockMode::Wait).map_err(|_| RunError::Storage)?;
             let store = Self { dir, _lock: lock };
             store.recover(project_id)?;
             Ok(Some(store))
@@ -2324,57 +2314,39 @@ mod disk {
                     return Err(RunError::Corrupt);
                 }
             }
-            File::open(&self.dir)
-                .and_then(|dir| dir.sync_all())
-                .map_err(|_| RunError::Storage)
+            sync_dir(&self.dir).map_err(|_| RunError::Storage)
         }
     }
 
     fn checked_private_dir(path: &Path) -> Result<bool, RunError> {
-        let metadata = match fs::symlink_metadata(path) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-            Err(_) => return Err(RunError::Storage),
-        };
-        if !private(&metadata, true) {
-            return Err(RunError::Storage);
-        }
-        let dir = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
-            .open(path)
-            .map_err(|_| RunError::Storage)?;
-        if !no_extended_acl(&dir) {
-            return Err(RunError::Storage);
-        }
-        Ok(true)
+        existing_private_dir(path).map_err(|_| RunError::Storage)
     }
 
-    fn recover_temporary(path: &Path, target: &Path) -> Result<(), RunError> {
-        let mut file = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(path)
-            .map_err(|_| RunError::Storage)?;
-        let metadata = file.metadata().map_err(|_| RunError::Storage)?;
-        if !metadata.is_file()
-            || metadata.uid() != unsafe { libc::geteuid() }
-            || metadata.mode() & 0o077 != 0
-            || !(1..=2).contains(&metadata.nlink())
-            || !no_extended_acl(&file)
+    /// Opens a run file for recovery. A link count of 1 or 2 is expected because publication
+    /// hard-links the temporary file; a file with one link must be private. The caller checks
+    /// the privacy of a two-link file after the extra link is gone.
+    fn recovery_file(path: &Path) -> Result<(File, u64), RunError> {
+        if !fs::symlink_metadata(path)
+            .map_err(|_| RunError::Storage)?
+            .is_file()
         {
             return Err(RunError::Storage);
         }
-        if metadata.nlink() == 2 {
-            let target_file = OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-                .open(target)
-                .map_err(|_| RunError::Storage)?;
-            let target_metadata = target_file.metadata().map_err(|_| RunError::Storage)?;
-            if target_metadata.nlink() != 2
-                || target_metadata.dev() != metadata.dev()
-                || target_metadata.ino() != metadata.ino()
+        let file = File::open(path).map_err(|_| RunError::Storage)?;
+        let links = link_count(&file).map_err(|_| RunError::Storage)?;
+        if !(1..=2).contains(&links) || (links == 1 && !is_private_file(&file)) {
+            return Err(RunError::Storage);
+        }
+        Ok((file, links))
+    }
+
+    fn recover_temporary(path: &Path, target: &Path) -> Result<(), RunError> {
+        let (mut file, links) = recovery_file(path)?;
+        if links == 2 {
+            let (target_file, target_links) = recovery_file(target)?;
+            if target_links != 2
+                || file_identity(&target_file).map_err(|_| RunError::Storage)?
+                    != file_identity(&file).map_err(|_| RunError::Storage)?
             {
                 return Err(RunError::Storage);
             }
@@ -2388,10 +2360,13 @@ mod disk {
             }
             serde_json::from_slice::<RunRecord>(&bytes).map_err(|_| RunError::Corrupt)?;
         }
+        drop(file);
         fs::remove_file(path).map_err(|_| RunError::Storage)?;
-        File::open(path.parent().ok_or(RunError::Storage)?)
-            .and_then(|dir| dir.sync_all())
-            .map_err(|_| RunError::Storage)
+        if links == 2 {
+            // Now that the file has one link again the full privacy check applies.
+            open_private(target, false).map_err(|_| RunError::Storage)?;
+        }
+        sync_dir(path.parent().ok_or(RunError::Storage)?).map_err(|_| RunError::Storage)
     }
 
     fn read_run(dir: &Path, project_id: Uuid, run_id: Uuid) -> Result<Option<RunRecord>, RunError> {
@@ -2454,26 +2429,13 @@ mod disk {
         let run_id = Uuid::parse_str(&run.id).map_err(|_| RunError::Storage)?;
         let temporary = store.dir.join(format!(".{run_id}.new"));
         let target = store.dir.join(format!("{run_id}.json"));
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&temporary)
-            .map_err(|_| RunError::Storage)?;
-        if !private(&file.metadata().map_err(|_| RunError::Storage)?, false)
-            || !no_extended_acl(&file)
-        {
-            return Err(RunError::Storage);
-        }
+        let mut file = create_new_private(&temporary).map_err(|_| RunError::Storage)?;
         file.write_all(&bytes)
             .and_then(|_| file.sync_all())
             .map_err(|_| RunError::Storage)?;
         fs::hard_link(&temporary, &target).map_err(|_| RunError::Storage)?;
         fs::remove_file(&temporary).map_err(|_| RunError::Storage)?;
-        File::open(&store.dir)
-            .and_then(|dir| dir.sync_all())
-            .map_err(|_| RunError::Storage)?;
+        sync_dir(&store.dir).map_err(|_| RunError::Storage)?;
         Ok((run, true))
     }
 
@@ -2494,25 +2456,12 @@ mod disk {
         }
         let temporary = store.dir.join(format!(".{run_id}.new"));
         let target = store.dir.join(format!("{run_id}.json"));
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&temporary)
-            .map_err(|_| RunError::Storage)?;
-        if !private(&file.metadata().map_err(|_| RunError::Storage)?, false)
-            || !no_extended_acl(&file)
-        {
-            return Err(RunError::Storage);
-        }
+        let mut file = create_new_private(&temporary).map_err(|_| RunError::Storage)?;
         file.write_all(&bytes)
             .and_then(|_| file.sync_all())
             .map_err(|_| RunError::Storage)?;
-        fs::rename(&temporary, &target).map_err(|_| RunError::Storage)?;
-        File::open(&store.dir)
-            .and_then(|dir| dir.sync_all())
-            .map_err(|_| RunError::Storage)?;
+        rename_replace(&temporary, &target).map_err(|_| RunError::Storage)?;
+        sync_dir(&store.dir).map_err(|_| RunError::Storage)?;
         Ok(updated)
     }
 
@@ -2987,36 +2936,5 @@ mod disk {
             assert_eq!(latest(&data, project_id).unwrap(), Some(newer));
             fs::remove_dir_all(root).unwrap();
         }
-    }
-}
-
-#[cfg(not(unix))]
-mod disk {
-    use super::*;
-    use std::path::Path;
-
-    pub(super) fn create(_: &Path, _: Uuid, _: RunRecord) -> Result<(RunRecord, bool), RunError> {
-        Err(RunError::Storage)
-    }
-
-    pub(super) fn list(_: &Path, _: Uuid, _: Option<&str>, _: usize) -> Result<RunPage, RunError> {
-        Err(RunError::Storage)
-    }
-
-    pub(super) fn get(_: &Path, _: Uuid, _: Uuid) -> Result<Option<RunRecord>, RunError> {
-        Err(RunError::Storage)
-    }
-
-    pub(super) fn update(
-        _: &Path,
-        _: Uuid,
-        _: Uuid,
-        _: CheckpointUpdate,
-    ) -> Result<RunRecord, RunError> {
-        Err(RunError::Storage)
-    }
-
-    pub(super) fn latest(_: &Path, _: Uuid) -> Result<Option<RunRecord>, RunError> {
-        Err(RunError::Storage)
     }
 }

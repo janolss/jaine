@@ -16,10 +16,9 @@ use crate::provider::{self, LlmProvider, Message};
 
 const REPO_ID: &str = "12345678-1234-1234-1234-123456789abc";
 
-#[cfg(unix)]
 #[tokio::test]
 async fn source_pages_are_bounded_isolated_and_fail_closed() {
-    use std::os::unix::fs::{PermissionsExt, symlink};
+    use crate::test_support::{make_private, make_world_readable, symlink};
     use std::{fs, path::PathBuf};
     use uuid::Uuid;
 
@@ -277,7 +276,7 @@ async fn source_pages_are_bounded_isolated_and_fail_closed() {
         StatusCode::SERVICE_UNAVAILABLE
     );
     fs::write(&path, &original).unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    make_world_readable(&path);
     assert_eq!(
         client
             .get(&pages)
@@ -288,7 +287,7 @@ async fn source_pages_are_bounded_isolated_and_fail_closed() {
             .status(),
         StatusCode::SERVICE_UNAVAILABLE
     );
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    make_private(&path);
     fs::remove_file(&path).unwrap();
     let outside = root.join("outside");
     fs::write(&outside, b"sentinel").unwrap();
@@ -306,10 +305,10 @@ async fn source_pages_are_bounded_isolated_and_fail_closed() {
     assert_eq!(fs::read(&outside).unwrap(), b"sentinel");
     fs::remove_file(&path).unwrap();
     fs::write(&path, &original).unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    make_private(&path);
     let stale = dir.join(format!(".{}.new", Uuid::new_v4()));
     fs::write(&stale, b"partial").unwrap();
-    fs::set_permissions(&stale, fs::Permissions::from_mode(0o600)).unwrap();
+    make_private(&stale);
     assert_eq!(
         client
             .get(&pages)
@@ -366,7 +365,7 @@ async fn source_pages_are_bounded_isolated_and_fail_closed() {
             .status(),
         StatusCode::SERVICE_UNAVAILABLE
     );
-    fs::remove_file(&source_root).unwrap();
+    crate::test_support::remove_link(&source_root).unwrap();
     symlink(data.join("nonexistent"), &source_root).unwrap();
     assert_eq!(
         client
@@ -378,7 +377,7 @@ async fn source_pages_are_bounded_isolated_and_fail_closed() {
             .status(),
         StatusCode::SERVICE_UNAVAILABLE
     );
-    fs::remove_file(&source_root).unwrap();
+    crate::test_support::remove_link(&source_root).unwrap();
     fs::rename(&moved_root, &source_root).unwrap();
     drop(agent);
     let restarted = serve(make_router()).await;
@@ -401,7 +400,7 @@ async fn source_pages_are_bounded_isolated_and_fail_closed() {
         item["source_id"] = json!(source(n));
         let file = dir.join(format!("{}.json", source(n)));
         fs::write(&file, serde_json::to_vec(&item).unwrap()).unwrap();
-        fs::set_permissions(file, fs::Permissions::from_mode(0o600)).unwrap();
+        make_private(file);
     }
     let default_page: Value = client
         .get(&restarted_pages)
@@ -441,7 +440,6 @@ async fn source_pages_are_bounded_isolated_and_fail_closed() {
     fs::remove_dir_all(root).unwrap();
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn ims_run_identity_is_snapshot_bound_and_survives_restart() {
     use std::{fs, path::PathBuf};
@@ -1960,10 +1958,9 @@ async fn ims_run_identity_is_snapshot_bound_and_survives_restart() {
     fs::remove_dir_all(root).unwrap();
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn source_snapshots_are_private_bounded_immutable_and_persistent() {
-    use std::os::unix::fs::symlink;
+    use crate::test_support::symlink;
     use std::{fs, path::PathBuf};
     use uuid::Uuid;
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -2276,7 +2273,7 @@ async fn capabilities_are_authenticated_and_not_cached() {
     assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
     assert_eq!(
         response.json::<Value>().await.unwrap(),
-        json!({"version": 1, "projectCreation": {"idempotencyKey": cfg!(unix)}, "selectedProjectSourceChat": true, "modelm8": {"webKeyStart": false},
+        json!({"version": 1, "projectCreation": {"idempotencyKey": crate::projects::idempotency_supported()}, "selectedProjectSourceChat": true, "modelm8": {"webKeyStart": false},
             "providers": {"copilotChatOnly": {"experimental": true, "enabled": false, "serverTokenConfigured": null, "verification": "not_checked"}}})
     );
 }
@@ -2884,7 +2881,6 @@ async fn browser_origins_require_explicit_cors_configuration() {
     }
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn project_api_child() {
     let Some(data) = std::env::var_os("JAINE_PROJECT_API_CHILD_DATA") else {
@@ -2917,7 +2913,6 @@ async fn project_api_child() {
     .unwrap();
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn project_api_survives_process_restart() {
     use std::io::{BufRead, BufReader};
@@ -3205,7 +3200,6 @@ async fn project_api_survives_process_restart() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn session_project_api_validates_and_binds_without_network() {
     use std::fs;
@@ -3409,11 +3403,10 @@ async fn session_project_api_validates_and_binds_without_network() {
     fs::remove_dir_all(root).unwrap();
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn artifact_api_is_isolated_bounded_and_fail_closed() {
+    use crate::test_support::{make_private, make_world_readable, symlink};
     use std::fs;
-    use std::os::unix::fs::{PermissionsExt, symlink};
     use std::path::PathBuf;
     use uuid::Uuid;
 
@@ -3908,7 +3901,7 @@ async fn artifact_api_is_isolated_bounded_and_fail_closed() {
 
     let path = data.join("workspace").join(&ids[0]).join("7374617465.json");
     let original = fs::read(&path).unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    make_world_readable(&path);
     assert_eq!(
         client
             .get(&url)
@@ -3930,7 +3923,7 @@ async fn artifact_api_is_isolated_bounded_and_fail_closed() {
             .status(),
         StatusCode::SERVICE_UNAVAILABLE
     );
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    make_private(&path);
     fs::write(&path, b"corrupt").unwrap();
     assert_eq!(
         client
@@ -3962,7 +3955,7 @@ async fn artifact_api_is_isolated_bounded_and_fail_closed() {
     );
     assert_eq!(fs::read(&outside).unwrap(), b"sentinel");
     fs::remove_file(&path).unwrap();
-    fs::set_permissions(&outside, fs::Permissions::from_mode(0o600)).unwrap();
+    make_private(&outside);
     fs::hard_link(&outside, &path).unwrap();
     assert_eq!(
         client
@@ -3999,7 +3992,7 @@ async fn artifact_api_is_isolated_bounded_and_fail_closed() {
     assert_eq!(fs::read(&outside).unwrap(), b"sentinel");
     fs::remove_file(&stale).unwrap();
     fs::write(&stale, b"partial").unwrap();
-    fs::set_permissions(&stale, fs::Permissions::from_mode(0o600)).unwrap();
+    make_private(&stale);
     assert_eq!(
         client
             .get(&url)
@@ -4030,11 +4023,10 @@ async fn artifact_api_is_isolated_bounded_and_fail_closed() {
     fs::remove_dir_all(root).unwrap();
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn artifact_pages_cross_old_client_limit() {
+    use crate::test_support::make_private;
     use std::fs;
-    use std::os::unix::fs::PermissionsExt;
     use uuid::Uuid;
 
     let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -4083,7 +4075,7 @@ async fn artifact_pages_cross_old_client_limit() {
         fs::write(&path, serde_json::to_vec(&json!({
             "version":1,"project_id":id,"name":name,"revision":Uuid::new_v4().to_string(),"text":""
         })).unwrap()).unwrap();
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+        make_private(path);
     }
     let mut after = None;
     let mut count = 0;
@@ -4114,11 +4106,10 @@ async fn artifact_pages_cross_old_client_limit() {
     fs::remove_dir_all(root).unwrap();
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn artifact_list_is_private_consistent_and_fail_closed() {
+    use crate::test_support::{make_private, make_world_readable, symlink};
     use std::fs;
-    use std::os::unix::fs::{PermissionsExt, symlink};
     use std::path::PathBuf;
     use uuid::Uuid;
 
@@ -4467,7 +4458,7 @@ async fn artifact_list_is_private_consistent_and_fail_closed() {
     ] {
         let bad = dir.join(filename);
         fs::write(&bad, b"private").unwrap();
-        fs::set_permissions(&bad, fs::Permissions::from_mode(0o600)).unwrap();
+        make_private(&bad);
         assert_eq!(
             client
                 .get(&list)
@@ -4481,7 +4472,7 @@ async fn artifact_list_is_private_consistent_and_fail_closed() {
         );
         fs::remove_file(bad).unwrap();
     }
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    make_world_readable(&path);
     assert_eq!(
         client
             .get(&list)
@@ -4492,7 +4483,7 @@ async fn artifact_list_is_private_consistent_and_fail_closed() {
             .status(),
         StatusCode::SERVICE_UNAVAILABLE
     );
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    make_private(&path);
     fs::remove_file(&path).unwrap();
     let outside = root.join("outside");
     fs::write(&outside, b"sentinel").unwrap();
@@ -4509,7 +4500,7 @@ async fn artifact_list_is_private_consistent_and_fail_closed() {
     );
     assert_eq!(fs::read(&outside).unwrap(), b"sentinel");
     fs::remove_file(&path).unwrap();
-    fs::set_permissions(&outside, fs::Permissions::from_mode(0o600)).unwrap();
+    make_private(&outside);
     fs::hard_link(&outside, &path).unwrap();
     assert_eq!(
         client
@@ -4523,10 +4514,10 @@ async fn artifact_list_is_private_consistent_and_fail_closed() {
     );
     fs::remove_file(&path).unwrap();
     fs::write(&path, &original).unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    make_private(&path);
     let stale = dir.join(format!(".{}.new", Uuid::new_v4()));
     fs::write(&stale, b"partial").unwrap();
-    fs::set_permissions(&stale, fs::Permissions::from_mode(0o600)).unwrap();
+    make_private(&stale);
     assert_eq!(
         client
             .get(&list)
@@ -4575,7 +4566,6 @@ async fn artifact_list_is_private_consistent_and_fail_closed() {
     fs::remove_dir_all(root).unwrap();
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn project_idempotency_api_is_concurrent_private_and_fail_closed() {
     use std::{path::PathBuf, time::Duration};
@@ -4749,7 +4739,6 @@ async fn project_idempotency_api_is_concurrent_private_and_fail_closed() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn project_api_serializes_parallel_creates_and_gets() {
     use std::{collections::HashSet, path::PathBuf, time::Duration};
@@ -4850,10 +4839,9 @@ async fn project_api_serializes_parallel_creates_and_gets() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn project_pages_are_bounded_authenticated_and_validate_cursors() {
-    use std::os::unix::fs::PermissionsExt;
+    use crate::test_support::make_private;
     use std::{fs, path::PathBuf};
     use uuid::Uuid;
 
@@ -4992,7 +4980,7 @@ async fn project_pages_are_bounded_authenticated_and_validate_cursors() {
             "definition": {"name": "Synthetic", "description": ""}
         });
         fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        make_private(&path);
     }
     let first: Value = client
         .get(format!("{pages}?limit=100"))
@@ -5021,12 +5009,12 @@ async fn project_pages_are_bounded_authenticated_and_validate_cursors() {
     fs::remove_dir_all(root).unwrap();
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn projects_are_authenticated_persistent_isolated_and_fail_closed() {
+    use crate::test_support::{
+        assert_private_dir, assert_private_file, make_world_readable, symlink,
+    };
     use std::fs;
-    use std::os::fd::AsRawFd;
-    use std::os::unix::fs::{PermissionsExt, symlink};
 
     use std::path::PathBuf;
     use uuid::Uuid;
@@ -5134,19 +5122,9 @@ async fn projects_are_authenticated_persistent_isolated_and_fail_closed() {
         escaped
     );
     assert!(!root.join("outside").exists());
-    assert_eq!(
-        fs::metadata(data.join("projects"))
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777,
-        0o700
-    );
+    assert_private_dir(data.join("projects"));
     let path = data.join("projects").join(format!("{}.json", ids[0]));
-    assert_eq!(
-        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-        0o600
-    );
+    assert_private_file(&path);
     drop(agent);
     let agent = serve(crate::router_with_project_data(config, Some(data.clone()))).await;
     let projects = format!("{}/v1/projects", agent.url);
@@ -5197,10 +5175,11 @@ async fn projects_are_authenticated_persistent_isolated_and_fail_closed() {
         .write(true)
         .open(data.join("projects/lock"))
         .unwrap();
-    assert_eq!(
-        unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
-        0
-    );
+    let lock = crate::platform::private_fs::lock_exclusive(
+        lock,
+        crate::platform::private_fs::LockMode::TryOnce,
+    )
+    .unwrap();
     let request = list();
     let waiting = tokio::spawn(async move { request.send().await.unwrap() });
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
@@ -5262,8 +5241,8 @@ async fn projects_are_authenticated_persistent_isolated_and_fail_closed() {
         get(ids[0].clone()).send().await.unwrap().status(),
         StatusCode::SERVICE_UNAVAILABLE
     );
-    fs::remove_file(root.join("extra-link")).unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    crate::test_support::remove_link(root.join("extra-link")).unwrap();
+    make_world_readable(&path);
     assert_eq!(
         list().send().await.unwrap().status(),
         StatusCode::SERVICE_UNAVAILABLE
@@ -5294,7 +5273,7 @@ async fn projects_are_authenticated_persistent_isolated_and_fail_closed() {
         response.json::<Value>().await.unwrap(),
         json!({"error":"Project storage failed"})
     );
-    fs::remove_file(data.join("projects")).unwrap();
+    crate::test_support::remove_link(data.join("projects")).unwrap();
     fs::write(data.join("projects"), b"not a directory").unwrap();
     assert_eq!(
         client
@@ -5311,12 +5290,11 @@ async fn projects_are_authenticated_persistent_isolated_and_fail_closed() {
     fs::remove_dir_all(root).unwrap();
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn project_list_rejects_unexpected_and_unsafe_entries_without_network_access() {
-    use std::ffi::{CString, OsString};
+    use crate::test_support::{is_illegal_name, make_fifo, non_text_file_name};
+    use std::ffi::OsString;
     use std::fs;
-    use std::os::unix::ffi::OsStringExt;
     use std::path::PathBuf;
     use uuid::Uuid;
 
@@ -5358,12 +5336,14 @@ async fn project_list_rejects_unexpected_and_unsafe_entries_without_network_acce
             "{}.json",
             Uuid::new_v4().to_string().to_uppercase()
         )),
-        OsString::from_vec(vec![0xff, b'.', b'j', b's', b'o', b'n']),
-    ] {
+    ]
+    .into_iter()
+    .chain(non_text_file_name())
+    {
         let path = dir.join(name);
         if let Err(error) = fs::write(&path, b"private sentinel") {
             assert!(path.file_name().unwrap().to_str().is_none());
-            assert_eq!(error.raw_os_error(), Some(libc::EILSEQ));
+            assert!(is_illegal_name(&error));
             continue;
         }
         let response = request().send().await.unwrap();
@@ -5376,18 +5356,18 @@ async fn project_list_rejects_unexpected_and_unsafe_entries_without_network_acce
         fs::remove_file(path).unwrap();
     }
     let path = dir.join(format!("{}.json", Uuid::new_v4()));
-    let path_c = CString::new(path.to_str().unwrap()).unwrap();
-    assert_eq!(unsafe { libc::mkfifo(path_c.as_ptr(), 0o600) }, 0);
-    let response = tokio::time::timeout(std::time::Duration::from_secs(5), request().send())
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(
-        response.json::<Value>().await.unwrap(),
-        json!({"error":"Project storage failed"})
-    );
-    fs::remove_file(path).unwrap();
+    if make_fifo(&path) {
+        let response = tokio::time::timeout(std::time::Duration::from_secs(5), request().send())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            response.json::<Value>().await.unwrap(),
+            json!({"error":"Project storage failed"})
+        );
+        fs::remove_file(path).unwrap();
+    }
     assert_eq!(
         request()
             .send()
@@ -5426,27 +5406,6 @@ async fn project_list_unavailable_storage_fails_closed() {
     assert_eq!(
         response.json::<Value>().await.unwrap(),
         json!({"error":"Project storage unavailable"})
-    );
-}
-
-#[cfg(not(unix))]
-#[tokio::test]
-async fn project_list_unsupported_platform_fails_closed() {
-    let agent = serve(crate::router_with_project_data(
-        test_config("http://127.0.0.1:1", 5000, false, 1),
-        Some("unused".into()),
-    ))
-    .await;
-    let response = reqwest::Client::new()
-        .get(format!("{}/v1/projects", agent.url))
-        .bearer_auth("test-token")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(
-        response.json::<Value>().await.unwrap(),
-        json!({"error":"Project storage failed"})
     );
 }
 
@@ -6251,7 +6210,6 @@ async fn repository_session_discovery_is_bounded_and_read_only() {
     }
 }
 
-#[cfg(unix)]
 fn extended_history_test_child(test_name: &str) -> bool {
     const DATA: &str = "JAINE_EXTENDED_HISTORY_TEST_DATA";
     if let Some(data) = std::env::var_os(DATA) {
@@ -6277,7 +6235,6 @@ fn extended_history_test_child(test_name: &str) -> bool {
     false
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn repository_history_requires_proven_binding_and_preserves_old_api() {
     if !extended_history_test_child(
@@ -6834,7 +6791,6 @@ async fn selection_reports_ollama_unavailable_without_changing_choice() {
     crate::sessions::clear_session(id).unwrap();
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn selection_restart_child() {
     let Some(data) = std::env::var_os("JAINE_SELECTION_TEST_DATA") else {
@@ -6876,11 +6832,7 @@ async fn selection_restart_child() {
             StatusCode::OK
         );
     } else if mode == "fault" {
-        std::fs::rename(
-            std::path::Path::new(&data).join("sessions"),
-            std::path::Path::new(&data).join("moved"),
-        )
-        .unwrap();
+        crate::test_support::break_storage(&std::path::Path::new(&data).join("sessions"));
         assert!(
             crate::sessions::set_model_selection(
                 session,
@@ -6964,7 +6916,6 @@ async fn selection_restart_child() {
     }
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn selected_model_and_history_survive_process_restart() {
     let state = Arc::new(Mutex::new(MockState {
@@ -9231,7 +9182,6 @@ async fn source_role_process_keeps_role_while_user_disambiguates() {
     crate::sessions::clear_session(session).unwrap();
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn full_history_rejects_chat_before_external_calls() {
     if !extended_history_test_child(

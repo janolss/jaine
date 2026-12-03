@@ -13,6 +13,7 @@ mod journal;
 mod mcp;
 mod ollama;
 mod paths;
+mod platform;
 mod projects;
 mod provider;
 mod saved_chats;
@@ -26,6 +27,8 @@ mod warmup;
 
 #[cfg(test)]
 mod integration_tests;
+#[cfg(test)]
+mod test_support;
 mod timing;
 
 use crate::provider::LlmProvider;
@@ -168,7 +171,7 @@ async fn capabilities_handler(State(state): State<Arc<AppState>>, headers: Heade
         [(header::CACHE_CONTROL, "no-store")],
         Json(json!({
             "version": 1,
-            "projectCreation": { "idempotencyKey": cfg!(unix) },
+            "projectCreation": { "idempotencyKey": projects::idempotency_supported() },
             "selectedProjectSourceChat": true,
             "modelm8": { "webKeyStart": state.config.modelm8_process.as_ref().is_some_and(|process| process.awaits_web_key()) },
             "providers": {
@@ -1878,16 +1881,40 @@ fn router_with_project_data(
         .layer(axum::middleware::from_fn(session_project_no_store))
 }
 
+/// `web`, optionally followed by `--no-browser` and `--stop-on-stdin-close` (each at most once, in
+/// any order). Returns what was given, or `None` if the arguments are not a web start.
+fn web_flags(args: &[std::ffi::OsString]) -> Option<(bool, bool)> {
+    if args.first()? != "web" || args.len() > 3 {
+        return None;
+    }
+    let (mut no_browser, mut stop_on_stdin_close) = (false, false);
+    for flag in &args[1..] {
+        let seen = if flag == "--no-browser" {
+            &mut no_browser
+        } else if flag == "--stop-on-stdin-close" {
+            &mut stop_on_stdin_close
+        } else {
+            return None;
+        };
+        if std::mem::replace(seen, true) {
+            return None;
+        }
+    }
+    Some((no_browser, stop_on_stdin_close))
+}
+
 #[tokio::main]
 async fn main() {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     // `--no-browser` lets a supervising app start the web agent without a browser tab.
-    let simple = !args.is_empty()
-        && args[0] == "web"
-        && args.len() <= 2
-        && args.get(1).is_none_or(|flag| flag == "--no-browser");
-    let open_browser = !args.iter().any(|arg| arg == "--no-browser")
+    // `--stop-on-stdin-close` makes the agent end when its standard input is closed, which is
+    // how a supervising app without a console stops it, and how it ends if that app is killed.
+    let web = web_flags(&args);
+    let simple = web.is_some();
+    let (no_browser_flag, stop_on_stdin_close) = web.unwrap_or_default();
+    let open_browser = !no_browser_flag
         && std::env::var_os("JAINE_NO_BROWSER").is_none_or(|value| value.is_empty());
+    platform::process::init();
     if !args.is_empty() && !simple {
         match args.as_slice() {
             [arg] if arg == "setup" => {
@@ -1913,12 +1940,12 @@ async fn main() {
             }
             [arg] if arg == "--help" || arg == "-h" => {
                 println!(
-                    "Usage: jaine-agent [web [--no-browser]|setup|doctor [--ollama|--modelm8]]\n\nWithout arguments, start the agent. Doctor is offline unless a diagnostic option is specified."
+                    "Usage: jaine-agent [web [--no-browser] [--stop-on-stdin-close]|setup|doctor [--ollama|--modelm8]]\n\nWithout arguments, start the agent. Doctor is offline unless a diagnostic option is specified."
                 );
             }
             _ => {
                 eprintln!(
-                    "Usage: jaine-agent [web [--no-browser]|setup|doctor [--ollama|--modelm8]]"
+                    "Usage: jaine-agent [web [--no-browser] [--stop-on-stdin-close]|setup|doctor [--ollama|--modelm8]]"
                 );
                 std::process::exit(2);
             }
@@ -2060,7 +2087,7 @@ async fn main() {
     if simple {
         let url = format!("http://{bound_addr}/simple/#{}", config.agent_token);
         println!("Öppna JAIne: {url}");
-        if open_browser && let Err(error) = std::process::Command::new("open").arg(&url).spawn() {
+        if open_browser && let Err(error) = platform::shell::open_browser(&url) {
             eprintln!("Kunde inte öppna webbläsaren: {error}. Använd länken ovan.");
         }
     } else {
@@ -2074,7 +2101,7 @@ async fn main() {
     let copilot = config.copilot.clone();
     let result = axum::serve(listener, app)
         .with_graceful_shutdown(async move {
-            shutdown_signal(simple).await;
+            platform::shell::shutdown_signal(simple, stop_on_stdin_close).await;
             // Idle runtimes stop at once, not after the running requests.
             if let Some(copilot) = copilot {
                 copilot.shut_down().await;
@@ -2093,34 +2120,4 @@ async fn main() {
         tracing::error!("{error}");
     }
     result.expect("serve");
-}
-
-/// Web mode runs in a terminal window, so closing it must also stop cleanly.
-/// Other modes keep the default hangup handling, for example under `nohup`.
-async fn shutdown_signal(stop_on_hangup: bool) {
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{SignalKind, signal};
-
-        let mut terminate = signal(SignalKind::terminate()).expect("install SIGTERM handler");
-        let mut hangup =
-            stop_on_hangup.then(|| signal(SignalKind::hangup()).expect("install SIGHUP handler"));
-        tokio::select! {
-            result = tokio::signal::ctrl_c() => result.expect("install Ctrl-C handler"),
-            _ = terminate.recv() => {}
-            _ = async {
-                match &mut hangup {
-                    Some(hangup) => { hangup.recv().await; }
-                    None => std::future::pending().await,
-                }
-            } => {}
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = stop_on_hangup;
-        tokio::signal::ctrl_c()
-            .await
-            .expect("install Ctrl-C handler");
-    }
 }

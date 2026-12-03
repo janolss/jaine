@@ -63,14 +63,11 @@ fn validate_manifest(
     arch: &str,
     agent_version: &str,
 ) -> Result<(), CompatibilityError> {
-    let target = match (os, arch) {
-        ("macos", "aarch64") => "macos-arm64",
-        ("linux", "x86_64") => "linux-x64",
-        _ => {
-            return Err(CompatibilityError::Incompatible(
-                "the bundled modelM8 package requires macOS ARM64 or Linux x86_64".into(),
-            ));
-        }
+    let Some(target) = crate::platform::layout::target_for(os, arch) else {
+        return Err(CompatibilityError::Incompatible(format!(
+            "the bundled modelM8 package supports only these targets: {}",
+            crate::platform::layout::supported_targets()
+        )));
     };
     if manifest.name != "modelM8"
         || manifest.target != target
@@ -202,8 +199,10 @@ mod tests {
     impl Fixture {
         fn new() -> Self {
             let root = std::env::temp_dir().join(format!("jaine-compat-{}", uuid::Uuid::new_v4()));
-            let executable = root.join("bin/jaine-agent");
-            let command = root.join("modelm8/bin/modelm8");
+            let executable = root
+                .join("bin")
+                .join(crate::platform::layout::agent_binary_name());
+            let command = crate::platform::layout::modelm8_launcher(&root);
             fs::create_dir_all(executable.parent().unwrap()).unwrap();
             fs::create_dir_all(command.parent().unwrap()).unwrap();
             fs::write(&executable, "").unwrap();
@@ -216,17 +215,17 @@ mod tests {
         }
 
         fn manifest(&self, value: &Value) {
-            fs::write(self.root.join("modelm8/manifest.json"), value.to_string()).unwrap();
+            fs::write(
+                self.root.join("modelm8").join("manifest.json"),
+                value.to_string(),
+            )
+            .unwrap();
         }
 
         fn valid_manifest() -> Value {
             json!({
                 "name": "modelM8",
-                "target": if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
-                    "linux-x64"
-                } else {
-                    "macos-arm64"
-                },
+                "target": crate::platform::layout::host_target().unwrap_or("macos-arm64"),
                 "mcp": {"transports": ["stdio", "http"]},
                 "compatibility": {
                     "jaine": format!("={}", env!("CARGO_PKG_VERSION")),
@@ -245,6 +244,9 @@ mod tests {
     #[test]
     #[cfg(any(
         all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "macos", target_arch = "x86_64"),
+        all(target_os = "windows", target_arch = "x86_64"),
+        all(target_os = "windows", target_arch = "aarch64"),
         all(target_os = "linux", target_arch = "x86_64")
     ))]
     fn bundled_manifest_accepts_tested_version() {
@@ -256,41 +258,50 @@ mod tests {
     #[test]
     #[cfg(not(any(
         all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "macos", target_arch = "x86_64"),
+        all(target_os = "windows", target_arch = "x86_64"),
+        all(target_os = "windows", target_arch = "aarch64"),
         all(target_os = "linux", target_arch = "x86_64")
     )))]
     fn bundled_manifest_rejects_unsupported_host() {
         let fixture = Fixture::new();
         fixture.manifest(&Fixture::valid_manifest());
         let error = validate_bundled(&fixture.command, &fixture.executable).unwrap_err();
-        assert!(error.to_string().contains("requires macOS ARM64"));
+        assert!(error.to_string().contains("supports only these targets"));
     }
 
     #[test]
     fn manifest_platforms_are_exact_and_host_specific() {
+        use crate::platform::layout::TARGETS;
         let mut value = Fixture::valid_manifest();
-        for (os, arch, target) in [
-            ("macos", "aarch64", "macos-arm64"),
-            ("linux", "x86_64", "linux-x64"),
-        ] {
+        for (os, arch, target) in TARGETS {
             value["target"] = json!(target);
             let manifest: Manifest = serde_json::from_value(value.clone()).unwrap();
             validate_manifest(&manifest, os, arch, env!("CARGO_PKG_VERSION")).unwrap();
-            for (other_os, other_arch) in [
-                ("macos", "x86_64"),
+            let unsupported = [
                 ("linux", "aarch64"),
                 ("linux", "x86"),
-                ("windows", "x86_64"),
-                (
-                    if os == "linux" { "macos" } else { "linux" },
-                    if os == "linux" { "aarch64" } else { "x86_64" },
-                ),
-            ] {
+                ("windows", "x86"),
+                ("freebsd", "x86_64"),
+            ];
+            let others = TARGETS
+                .iter()
+                .filter(|other| other.2 != target)
+                .map(|other| (other.0, other.1))
+                .chain(unsupported);
+            for (other_os, other_arch) in others {
                 assert!(
                     validate_manifest(&manifest, other_os, other_arch, env!("CARGO_PKG_VERSION"))
-                        .is_err()
+                        .is_err(),
+                    "{target} accepted on {other_os} {other_arch}"
                 );
             }
         }
+        let manifest: Manifest = serde_json::from_value(value).unwrap();
+        let error = validate_manifest(&manifest, "windows", "x86", env!("CARGO_PKG_VERSION"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("windows-x64") && error.contains("macos-arm64"));
     }
 
     #[test]

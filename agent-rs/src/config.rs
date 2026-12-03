@@ -5,7 +5,12 @@ use std::sync::{Arc, OnceLock};
 use thiserror::Error;
 
 const DEFAULT_OLLAMA_TIMEOUT_MS: u64 = 120_000;
-const DEFAULT_OLLAMA_MODEL: &str = "gemma4:12b-mlx";
+/// The MLX build of the model; only published for Apple silicon.
+const MLX_OLLAMA_MODEL: &str = "gemma4:12b-mlx";
+/// UNVERIFIED: a conservative non-MLX tag for every other host (Windows, Intel Macs). It could
+/// not be checked against ollama.com from the build sandbox; a human must confirm that the
+/// tag exists before a release (or pick another one here and in `.env.example`).
+const PORTABLE_OLLAMA_MODEL: &str = "gemma3:12b";
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -252,9 +257,9 @@ fn web_copilot_state(data: &Path) -> Result<PathBuf, String> {
     let state = data.join("copilot-web");
     data.parent()
         .ok_or_else(|| "invalid data directory".to_string())
-        .and_then(crate::session_disk::create_parents)
-        .and_then(|()| crate::session_disk::private_dir(data))
-        .and_then(|()| crate::session_disk::private_dir(&state))
+        .and_then(crate::platform::private_fs::create_parents)
+        .and_then(|()| crate::platform::private_fs::private_dir(data))
+        .and_then(|()| crate::platform::private_fs::private_dir(&state))
         .map_err(|error| {
             format!(
                 "Kunde inte förbereda Copilot-katalogen {}: {error}",
@@ -264,8 +269,18 @@ fn web_copilot_state(data: &Path) -> Result<PathBuf, String> {
     Ok(state)
 }
 
+/// The Ollama model used when `OLLAMA_MODEL` is not set, for the given OS and architecture.
+pub(crate) fn default_ollama_model(os: &str, arch: &str) -> &'static str {
+    if os == "macos" && arch == "aarch64" {
+        MLX_OLLAMA_MODEL
+    } else {
+        PORTABLE_OLLAMA_MODEL
+    }
+}
+
 fn ollama_model() -> String {
-    env::var("OLLAMA_MODEL").unwrap_or_else(|_| DEFAULT_OLLAMA_MODEL.to_string())
+    env::var("OLLAMA_MODEL")
+        .unwrap_or_else(|_| default_ollama_model(env::consts::OS, env::consts::ARCH).to_string())
 }
 
 fn ollama_base_url(default: &str) -> String {
@@ -275,19 +290,48 @@ fn ollama_base_url(default: &str) -> String {
         .to_string()
 }
 
+/// The hint shown when the bundled Copilot CLI cannot be verified.
+fn copilot_location_hint() -> &'static str {
+    if cfg!(windows) {
+        "Lägg JAIne-mappen där bara du kan skriva, till exempel i %LOCALAPPDATA%\\Programs."
+    } else {
+        "Lägg JAIne-mappen där bara du kan skriva, till exempel i ~/Applications \
+         (inte /Applications eller /tmp)."
+    }
+}
+
+/// Web mode starts without Copilot when its CLI cannot be verified; Copilot is then left out
+/// of the providers instead of stopping the whole agent.
+fn web_copilot(cli: PathBuf, state: PathBuf, home: PathBuf) -> Option<crate::copilot::Config> {
+    if !crate::platform::trust::verified_cli(&cli) {
+        eprintln!(
+            "jaine-agent: Varning: Medföljande Copilot CLI kunde inte verifieras: {}. {} \
+             Copilot är inte tillgänglig.",
+            cli.display(),
+            copilot_location_hint()
+        );
+        return None;
+    }
+    match crate::copilot::Config::for_web(cli, state, home) {
+        Ok(copilot) => Some(copilot),
+        Err(error) => {
+            eprintln!("jaine-agent: Varning: {error} Copilot är inte tillgänglig.");
+            None
+        }
+    }
+}
+
 pub(crate) fn simple_web() -> Result<Config, String> {
     let executable = env::current_exe().map_err(|error| error.to_string())?;
     let root =
         crate::paths::distribution_root(&executable).ok_or("Kunde inte hitta JAIne-paketet")?;
-    let home = PathBuf::from(env::var_os("HOME").ok_or("Hemkatalogen saknas")?);
-    if !home.is_absolute() {
-        return Err("Hemkatalogen måste vara en absolut sökväg".into());
-    }
+    let home = crate::platform::layout::home_dir()
+        .ok_or("Hemkatalogen saknas eller är inte en absolut sökväg")?;
     let data = crate::paths::user_directories()
         .data
         .ok_or("OS-datakatalogen saknas")?;
     let state = web_copilot_state(&data)?;
-    let copilot = crate::copilot::Config::for_web(root.join("copilot/bin/copilot"), state, home)?;
+    let copilot = web_copilot(crate::platform::layout::copilot_cli(&root), state, home);
     Ok(Config {
         port: 0,
         agent_token: format!("{}{}", uuid::Uuid::new_v4(), uuid::Uuid::new_v4()),
@@ -304,7 +348,7 @@ pub(crate) fn simple_web() -> Result<Config, String> {
         use_llm: true,
         max_tool_rounds: 12,
         source_grounded: true,
-        copilot: Some(copilot),
+        copilot,
     })
 }
 
@@ -387,29 +431,67 @@ mod tests {
     use super::*;
     use std::process::Command;
 
-    #[cfg(unix)]
+    /// Windows needs `SystemRoot` in a cleared environment for a process to start at all.
+    fn system_env() -> Vec<(&'static str, std::ffi::OsString)> {
+        if cfg!(windows) {
+            env::var_os("SystemRoot")
+                .map(|root| vec![("SystemRoot", root)])
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        }
+    }
+
+    #[test]
+    fn default_ollama_model_is_mlx_only_on_apple_silicon() {
+        assert_eq!(default_ollama_model("macos", "aarch64"), "gemma4:12b-mlx");
+        for (os, arch) in [
+            ("macos", "x86_64"),
+            ("windows", "x86_64"),
+            ("windows", "aarch64"),
+            ("linux", "x86_64"),
+        ] {
+            assert!(
+                !default_ollama_model(os, arch).contains("mlx"),
+                "{os} {arch}"
+            );
+        }
+    }
+
+    #[test]
+    fn copilot_is_left_out_when_the_cli_cannot_be_verified() {
+        let missing = env::temp_dir().join(format!("jaine-no-cli-{}", uuid::Uuid::new_v4()));
+        let home = env::temp_dir().canonicalize().unwrap();
+        assert!(web_copilot(missing.join("copilot"), missing.join("state"), home).is_none());
+    }
+
     #[test]
     fn web_copilot_state_is_private_and_reused() {
-        use std::os::unix::fs::PermissionsExt;
+        use crate::platform::private_fs::existing_private_dir;
 
         let root = env::temp_dir()
             .canonicalize()
             .unwrap()
             .join(format!("jaine-web-state-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&root).unwrap();
-        let data = root.join("JAIne/Data");
+        let data = root.join("JAIne").join("Data");
         let state = web_copilot_state(&data).unwrap();
         assert_eq!(state, data.join("copilot-web"));
-        let mode = std::fs::metadata(&state).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o700);
+        assert!(existing_private_dir(&state).unwrap());
         std::fs::write(state.join("config.json"), "saved").unwrap();
         assert_eq!(web_copilot_state(&data).unwrap(), state);
         assert_eq!(
             std::fs::read_to_string(state.join("config.json")).unwrap(),
             "saved"
         );
-        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(web_copilot_state(&data).is_err());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&state).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700);
+            std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(web_copilot_state(&data).is_err());
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -529,6 +611,7 @@ mod tests {
                     "config::tests::cors_origin_is_loaded_from_environment",
                 ])
                 .env_clear()
+                .envs(system_env())
                 .env(CHILD, case);
             if let Some(origin) = origin {
                 child.env("JAINE_CORS_ORIGIN", origin);
@@ -565,6 +648,7 @@ mod tests {
                     "config::tests::extended_history_requires_explicit_persistent_opt_in",
                 ])
                 .env_clear()
+                .envs(system_env())
                 .env(CHILD, case);
             if let Some(value) = history {
                 child.env("JAINE_EXTENDED_SESSION_HISTORY", value);
@@ -578,30 +662,28 @@ mod tests {
 
     #[test]
     fn dotenv_search_order_and_development_fallback() {
+        let work = Path::new("work");
+        let source = Path::new("source");
+        let config = Path::new("user").join("config");
         let paths = dotenv_paths(
-            Path::new("/work"),
-            Path::new("/source/target/agent"),
-            Path::new("/source"),
-            Some(Path::new("/user/config")),
+            work,
+            &source.join("target").join("agent"),
+            source,
+            Some(&config),
         );
         assert_eq!(
             paths,
             [
-                "/work/.env",
-                "/source/target/.env",
-                "/source/.env",
-                "/user/config/.env"
+                work.join(".env"),
+                source.join("target").join(".env"),
+                source.join(".env"),
+                config.join(".env"),
             ]
-            .map(PathBuf::from)
         );
+        let installed = Path::new("installed").join("bin");
         assert_eq!(
-            dotenv_paths(
-                Path::new("/work"),
-                Path::new("/installed/bin/agent"),
-                Path::new("/source"),
-                None,
-            ),
-            ["/work/.env", "/installed/bin/.env"].map(PathBuf::from)
+            dotenv_paths(work, &installed.join("agent"), source, None),
+            [work.join(".env"), installed.join(".env")]
         );
     }
 
@@ -668,6 +750,7 @@ mod tests {
                 ])
                 .current_dir(&work)
                 .env_clear()
+                .envs(system_env())
                 .env(CHILD, case)
                 .env("HOME", &home)
                 .env("APPDATA", &appdata)
@@ -709,6 +792,7 @@ mod tests {
             let status = Command::new(env::current_exe().unwrap())
                 .args(["--exact", "config::tests::defaults_when_env_absent"])
                 .env_clear()
+                .envs(system_env())
                 .env(CHILD, "1")
                 .status()
                 .unwrap();
@@ -722,7 +806,10 @@ mod tests {
         assert!(cfg.modelm8_command.is_none());
         assert_eq!(cfg.mcp_timeout_ms, 60_000);
         assert_eq!(cfg.ollama_base_url, "http://localhost:11434");
-        assert_eq!(cfg.ollama_model, "gemma4:12b-mlx");
+        assert_eq!(
+            cfg.ollama_model,
+            default_ollama_model(env::consts::OS, env::consts::ARCH)
+        );
         assert_eq!(cfg.ollama_timeout_ms, 120_000);
         assert!(cfg.use_llm);
         assert_eq!(cfg.max_tool_rounds, 6);
@@ -754,6 +841,7 @@ mod tests {
                     "config::tests::stdio_configuration_requires_absolute_command",
                 ])
                 .env_clear()
+                .envs(system_env())
                 .env(CHILD, case)
                 .env("MODELM8_TRANSPORT", transport);
             if let Some(command) = command {
@@ -771,6 +859,7 @@ mod tests {
                     "config::tests::stdio_configuration_requires_absolute_command"
                 ])
                 .env_clear()
+                .envs(system_env())
                 .env(CHILD, "valid")
                 .env("MODELM8_TRANSPORT", "stdio")
                 .env("MODELM8_COMMAND", env::current_exe().unwrap())
@@ -782,25 +871,25 @@ mod tests {
 
     #[test]
     fn bundled_launcher_is_resolved_relative_to_the_relocated_agent() {
+        use crate::platform::layout::{agent_binary_name, modelm8_launcher};
         let root = env::temp_dir().join(format!("jaine-bundle-config-{}", uuid::Uuid::new_v4()));
         let original = root.join("original");
         let relocated = root.join("relocated");
-        let executable = original.join("bin/jaine-agent");
-        let launcher = original.join("modelm8/bin/modelm8");
+        let executable = original.join("bin").join(agent_binary_name());
+        let launcher = modelm8_launcher(&original);
         std::fs::create_dir_all(executable.parent().unwrap()).unwrap();
         std::fs::create_dir_all(launcher.parent().unwrap()).unwrap();
         std::fs::write(&launcher, "").unwrap();
         assert_eq!(bundled_command(&executable).unwrap(), launcher);
         std::fs::rename(&original, &relocated).unwrap();
-        assert_eq!(
-            bundled_command(&relocated.join("bin/jaine-agent")).unwrap(),
-            relocated.join("modelm8/bin/modelm8")
-        );
-        std::fs::remove_file(relocated.join("modelm8/bin/modelm8")).unwrap();
-        let error = bundled_command(&relocated.join("bin/jaine-agent")).unwrap_err();
+        let moved = relocated.join("bin").join(agent_binary_name());
+        let moved_launcher = modelm8_launcher(&relocated);
+        assert_eq!(bundled_command(&moved).unwrap(), moved_launcher);
+        std::fs::remove_file(&moved_launcher).unwrap();
+        let error = bundled_command(&moved).unwrap_err();
         assert!(matches!(error, ConfigError::BundledLauncher { .. }));
-        std::fs::create_dir(relocated.join("modelm8/bin/modelm8")).unwrap();
-        let error = bundled_command(&relocated.join("bin/jaine-agent")).unwrap_err();
+        std::fs::create_dir(&moved_launcher).unwrap();
+        let error = bundled_command(&moved).unwrap_err();
         assert!(matches!(error, ConfigError::BundledNotFile(_)));
         std::fs::remove_dir_all(root).unwrap();
     }

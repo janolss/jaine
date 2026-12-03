@@ -73,12 +73,12 @@ fn inspect_config_file(report: &Report, executable: &Path) {
                 if metadata.file_type().is_symlink() {
                     report.warn("selected .env is a symlink; ensure its target is trusted");
                 }
-                #[cfg(unix)]
-                if let Ok(target) = std::fs::metadata(&path) {
-                    use std::os::unix::fs::PermissionsExt;
-                    if target.permissions().mode() & 0o077 != 0 {
-                        report.warn("selected .env is accessible to group or others; restrict its permissions");
-                    }
+                if let Ok(file) = std::fs::File::open(&path)
+                    && !crate::platform::private_fs::is_private_file(&file)
+                {
+                    report.warn(
+                        "selected .env is accessible to group or others; restrict its permissions",
+                    );
                 }
                 return;
             }
@@ -234,7 +234,7 @@ pub async fn run(check_ollama: bool, check_modelm8: bool) -> bool {
                 });
             if let Some(root) = is_bundled {
                 report.check(
-                    executable_file(&root.join("modelm8/runtime/node")),
+                    executable_file(&crate::platform::layout::modelm8_node(&root)),
                     "bundled Node runtime is a regular executable file",
                     "bundled Node runtime is missing, not a regular file or not executable",
                 );

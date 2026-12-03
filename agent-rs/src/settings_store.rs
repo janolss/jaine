@@ -164,37 +164,29 @@ pub(crate) fn remove_agent_file(dir: &Path, token: &str) {
 pub(crate) fn running_agent(dir: &Path) -> Option<String> {
     let bytes = read_private(&dir.join(AGENT_FILE), MAX_BYTES)?;
     let value = serde_json::from_slice::<serde_json::Value>(&bytes).ok()?;
-    let pid = i32::try_from(value["pid"].as_i64()?).ok()?;
+    let pid = u32::try_from(value["pid"].as_u64()?).ok()?;
     let base_url = value["baseUrl"].as_str()?;
     let address = base_url
         .strip_prefix("http://")?
         .parse::<std::net::SocketAddr>()
         .ok()?;
-    if pid == i32::try_from(std::process::id()).ok()? || !address.ip().is_loopback() {
+    if pid == std::process::id() || !address.ip().is_loopback() {
         return None;
     }
-    #[cfg(unix)]
-    let alive = {
-        // SAFETY: signal 0 only checks that the process exists.
-        let found = unsafe { libc::kill(pid, 0) } == 0;
-        found || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
-    };
-    #[cfg(not(unix))]
-    let alive = true;
+    let alive = crate::platform::process::is_alive(pid);
     (alive
         && std::net::TcpStream::connect_timeout(&address, std::time::Duration::from_millis(500))
             .is_ok())
     .then(|| base_url.to_string())
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
     fn temp() -> PathBuf {
-        use std::os::unix::fs::DirBuilderExt;
         let dir = std::env::temp_dir().join(format!("jaine-settings-{}", uuid::Uuid::new_v4()));
-        std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        crate::platform::private_fs::private_dir(&dir).unwrap();
         dir
     }
 
@@ -222,15 +214,14 @@ mod tests {
 
     #[test]
     fn the_files_are_private() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = temp();
         save(&dir, &sample()).unwrap();
         for name in [SETTINGS_FILE, KEY_FILE] {
-            let mode = std::fs::metadata(dir.join(name))
-                .unwrap()
-                .permissions()
-                .mode();
-            assert_eq!(mode & 0o077, 0, "{name}");
+            let file = std::fs::File::open(dir.join(name)).unwrap();
+            assert!(
+                crate::platform::private_fs::is_private_file(&file),
+                "{name}"
+            );
         }
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -268,28 +259,46 @@ mod tests {
         // Our own process is never "another" agent.
         write_agent_file(&dir, &url, "tok").unwrap();
         assert_eq!(running_agent(&dir), None);
-        // A live parent process (the test runner) with an open port counts.
+        // A live other process with an open port counts.
+        let mut other = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "settings_store::tests::lingering_process"])
+            .env("JAINE_TEST_LINGERING", "1")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
         let mut value: serde_json::Value =
             serde_json::from_slice(&std::fs::read(dir.join(AGENT_FILE)).unwrap()).unwrap();
-        value["pid"] = serde_json::json!(std::os::unix::process::parent_id());
+        value["pid"] = serde_json::json!(other.id());
         replace_private(&dir.join(AGENT_FILE), &serde_json::to_vec(&value).unwrap()).unwrap();
         assert_eq!(running_agent(&dir), Some(url));
         // A closed port means a stale file.
         drop(listener);
         assert_eq!(running_agent(&dir), None);
+        drop(other.stdin.take());
+        other.wait().unwrap();
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The child of the test above: lives until its standard input is closed.
+    #[test]
+    fn lingering_process() {
+        if std::env::var_os("JAINE_TEST_LINGERING").is_none() {
+            return;
+        }
+        let mut sink = Vec::new();
+        let _ = std::io::Read::read_to_end(&mut std::io::stdin(), &mut sink);
     }
 
     #[test]
     fn the_agent_file_is_private_and_removed_again() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = temp();
         write_agent_file(&dir, "http://127.0.0.1:1234", "tok").unwrap();
         let path = dir.join(AGENT_FILE);
-        assert_eq!(
-            std::fs::metadata(&path).unwrap().permissions().mode() & 0o077,
-            0
-        );
+        assert!(crate::platform::private_fs::is_private_file(
+            &std::fs::File::open(&path).unwrap()
+        ));
         let value: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(value["baseUrl"], "http://127.0.0.1:1234");

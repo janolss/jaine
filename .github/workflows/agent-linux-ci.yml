@@ -38,21 +38,35 @@ jobs:
         run: |
           python3 -m unittest discover -s scripts -p 'test_fetch_modelm8.py'
           python3 -m unittest discover -s scripts -p 'test_build_distribution.py'
+          python3 -m unittest discover -s scripts -p 'test_proc.py'
+          python3 -m unittest discover -s scripts -p 'test_verify_distribution.py'
+          python3 -m unittest discover -s scripts -p 'test_check_platform_boundary.py'
+          python3 -m unittest discover -s scripts -p 'test_modelm8_covers_version.py'
+          python3 scripts/check_platform_boundary.py
 
       - name: Lint agent
         run: cargo +1.98.1 clippy --locked --all-targets -- -D warnings
 
+      # A new JAIne version or platform can only be bundled once modelM8 has released a package
+      # for it; until then the distribution steps are skipped with a warning.
+      - name: Check that modelM8 has a package for this version
+        id: m8
+        run: python3 scripts/modelm8_covers_version.py
+
       - name: Build Linux agent distribution
+        if: steps.m8.outputs.covered == 'true'
         run: python3 scripts/build_distribution.py "$RUNNER_TEMP/jaine-linux-x64"
         env:
           RUSTUP_TOOLCHAIN: "1.98.1"
 
       - name: Test packaged modelM8 with mock backend
+        if: steps.m8.outputs.covered == 'true'
         run: cargo +1.98.1 test --locked packaged_modelm8_stdio_with_mock_backend -- --ignored
         env:
           JAINE_TEST_MODELM8_COMMAND: ${{ runner.temp }}/jaine-linux-x64/modelm8/bin/modelm8
 
       - name: Archive and test Linux distribution
+        if: steps.m8.outputs.covered == 'true'
         run: |
           tar -czf "$RUNNER_TEMP/jaine-linux-x64.tar.gz" -C "$RUNNER_TEMP" jaine-linux-x64
           mkdir "$RUNNER_TEMP/linux-distribution-test"
@@ -64,6 +78,7 @@ jobs:
           sha256sum -c jaine-linux-x64.tar.gz.sha256
 
       - name: Upload tested Linux CI distribution
+        if: steps.m8.outputs.covered == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: jaine-linux-x64-ci

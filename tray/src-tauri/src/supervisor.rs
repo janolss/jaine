@@ -1,17 +1,29 @@
 //! Starts, watches and stops `jaine-agent web` as a child process.
+//!
+//! The agent is started with `--stop-on-stdin-close` and a piped stdin. Closing the pipe
+//! is the polite request to stop (the agent stops modelM8 and Copilot and removes
+//! `agent.json`), on both macOS and Windows. It also is what happens when the tray dies
+//! without a chance to clean up: the operating system closes the pipe, and the agent ends
+//! itself. So no signals and no search for left-over agents are needed.
 
 use crate::agent_api::Endpoint;
+use crate::os;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+/// The arguments the agent is started with.
+pub const AGENT_ARGS: [&str; 3] = ["web", "--no-browser", "--stop-on-stdin-close"];
+
 #[derive(Default)]
 struct Shared {
     endpoint: Option<Endpoint>,
     /// The last lines the agent printed on stderr, for the error message.
     errors: Vec<String>,
+    /// The agent's stderr has been read to its end.
+    stderr_done: bool,
 }
 
 #[derive(Default)]
@@ -21,18 +33,27 @@ pub struct Supervisor {
 }
 
 impl Supervisor {
-    /// Starts the agent from `root/bin/jaine-agent`. Does nothing if it runs.
+    /// Starts the agent from `root/bin/jaine-agent[.exe]`. Does nothing if it runs.
     pub fn start(&self, root: &Path) -> Result<(), String> {
         let mut child = self.child.lock().unwrap();
         if child.is_some() && self.exit_reason_locked(&mut child).is_none() {
             return Ok(());
         }
         *self.shared.lock().unwrap() = Shared::default();
-        let mut started = Command::new(root.join("bin/jaine-agent"))
-            .args(["web", "--no-browser"])
-            .stdin(Stdio::null())
+        let mut command = Command::new(os::agent_exe(root));
+        command
+            .args(AGENT_ARGS)
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            // No console window from a GUI app.
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            command.creation_flags(CREATE_NO_WINDOW);
+        }
+        let mut started = command
             .spawn()
             .map_err(|error| format!("Agenten kunde inte startas: {error}"))?;
         let stdout = started.stdout.take().expect("piped");
@@ -53,6 +74,7 @@ impl Supervisor {
                 let extra = shared.errors.len().saturating_sub(10);
                 shared.errors.drain(..extra);
             }
+            shared.lock().unwrap().stderr_done = true;
         });
         *child = Some(started);
         Ok(())
@@ -77,6 +99,11 @@ impl Supervisor {
             return Some("Agenten är inte startad".into());
         };
         let status = process.try_wait().ok().flatten()?;
+        // Its last words may still be on their way through the pipe.
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while !self.shared.lock().unwrap().stderr_done && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         let last = self.shared.lock().unwrap().errors.last().cloned();
         *child = None;
         Some(match last {
@@ -85,14 +112,14 @@ impl Supervisor {
         })
     }
 
-    /// Asks the agent to shut down (it stops modelM8 and Copilot and removes
-    /// `agent.json`), and ends it if it has not done so after `wait`.
-    pub fn stop(&self, wait: Duration) {
+    /// Asks the agent to shut down by closing its stdin, waits up to `wait` for it to end,
+    /// and kills it if it has not. `Ok` means that the process is gone (it has been waited
+    /// for); `Err` that it could not be ended, in which case it may still be running.
+    pub fn stop(&self, wait: Duration) -> Result<(), String> {
         let Some(mut process) = self.child.lock().unwrap().take() else {
-            return;
+            return Ok(());
         };
-        // SAFETY: SIGTERM to a child process this struct started.
-        unsafe { libc::kill(process.id() as i32, libc::SIGTERM) };
+        drop(process.stdin.take());
         let deadline = Instant::now() + wait;
         while Instant::now() < deadline {
             if process.try_wait().ok().flatten().is_some() {
@@ -101,70 +128,54 @@ impl Supervisor {
             std::thread::sleep(Duration::from_millis(50));
         }
         if process.try_wait().ok().flatten().is_none() {
-            let _ = process.kill();
+            if let Err(error) = process.kill() {
+                // Put it back, so that it is still watched and can be stopped again.
+                *self.child.lock().unwrap() = Some(process);
+                return Err(format!("Agenten gick inte att stoppa: {error}"));
+            }
+            process
+                .wait()
+                .map_err(|error| format!("Agenten gick inte att stoppa: {error}"))?;
         }
-        let _ = process.wait();
         self.shared.lock().unwrap().endpoint = None;
+        Ok(())
     }
-}
-
-/// Ends an agent that a killed or crashed tray left running, so that the new one
-/// can start (a second web agent is refused while `agent.json` points to a live
-/// one). Only an agent started from `agent` is ended; another JAIne, such as one
-/// started in a terminal from elsewhere, is left alone and its start refused as
-/// before. True if one was ended.
-pub fn stop_orphan(data_dir: &Path, agent: &Path, wait: Duration) -> bool {
-    let Some(pid) = std::fs::read(data_dir.join("agent.json"))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-        .and_then(|value| value["pid"].as_i64())
-        .and_then(|pid| i32::try_from(pid).ok())
-        .filter(|pid| *pid > 1)
-    else {
-        return false;
-    };
-    // SAFETY: signal 0 only checks that the process exists.
-    let alive = |pid: i32| unsafe { libc::kill(pid, 0) } == 0;
-    if !alive(pid) || !runs(pid, agent) {
-        return false;
-    }
-    // SAFETY: SIGTERM to the process that agent.json names, which is checked above.
-    unsafe { libc::kill(pid, libc::SIGTERM) };
-    let deadline = Instant::now() + wait;
-    while alive(pid) && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    if alive(pid) {
-        // SAFETY: as above.
-        unsafe { libc::kill(pid, libc::SIGKILL) };
-    }
-    true
-}
-
-/// Whether the process was started from this program file. A script shows up
-/// through its interpreter, so the whole command line is looked at.
-fn runs(pid: i32, agent: &Path) -> bool {
-    let Ok(output) = Command::new("/bin/ps")
-        .args(["-o", "command=", "-p", &pid.to_string()])
-        .output()
-    else {
-        return false;
-    };
-    let command = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    let path = agent.to_string_lossy();
-    command.starts_with(path.as_ref()) || command.contains(&format!(" {path}"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
 
-    fn fake_agent(dir: &Path, script: &str) {
-        std::fs::create_dir_all(dir.join("bin")).unwrap();
-        let path = dir.join("bin/jaine-agent");
-        std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    /// The program built from `examples/fake-agent.rs`, which `cargo test` builds before
+    /// it runs the tests. It is found in the `examples` folder next to the test program's
+    /// `deps` folder; the folders above the test program are searched, because where
+    /// exactly cargo runs it from differs between versions.
+    fn fake_agent_program() -> std::path::PathBuf {
+        let name = format!("fake-agent{}", std::env::consts::EXE_SUFFIX);
+        let exe = std::env::current_exe().unwrap();
+        exe.ancestors()
+            .map(|dir| dir.join("examples").join(&name))
+            .find(|candidate| candidate.is_file())
+            .unwrap_or_else(|| panic!("examples/{name} is not built (looked above {exe:?})"))
+    }
+
+    /// Writing a program file while another thread starts a program makes the start fail
+    /// on Linux with "Text file busy" (the child inherits the open file for a moment), so
+    /// the copying and the starting of the tests do not overlap.
+    static SPAWNING: Mutex<()> = Mutex::new(());
+
+    fn start(supervisor: &Supervisor, dir: &Path) -> Result<(), String> {
+        let _guard = SPAWNING.lock().unwrap_or_else(|e| e.into_inner());
+        supervisor.start(dir)
+    }
+
+    /// A distribution folder whose agent is the fake one, behaving as `mode`.
+    fn distribution(dir: &Path, mode: &str) {
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let _guard = SPAWNING.lock().unwrap_or_else(|e| e.into_inner());
+        std::fs::copy(fake_agent_program(), os::agent_exe(dir)).unwrap();
+        std::fs::write(bin.join("mode"), mode).unwrap();
     }
 
     fn wait_for<T>(what: &str, mut check: impl FnMut() -> Option<T>) -> T {
@@ -179,31 +190,32 @@ mod tests {
     }
 
     #[test]
-    fn the_address_is_learned_from_the_start_line_and_the_agent_stops_on_request() {
+    fn the_address_is_learned_from_the_start_line_and_closing_stdin_stops_the_agent() {
         let dir = tempfile::tempdir().unwrap();
-        fake_agent(
-            dir.path(),
-            r#"[ "$1 $2" = "web --no-browser" ] || exit 3
-echo "Öppna JAIne: http://127.0.0.1:4321/simple/#tok"
-trap 'exit 0' TERM
-while true; do sleep 0.05; done"#,
-        );
+        distribution(dir.path(), "run");
         let supervisor = Supervisor::default();
-        supervisor.start(dir.path()).unwrap();
+        start(&supervisor, dir.path()).unwrap();
         let endpoint = wait_for("the address", || supervisor.endpoint());
         assert_eq!(endpoint.base_url, "http://127.0.0.1:4321");
         assert_eq!(supervisor.exit_reason(), None);
-        supervisor.stop(Duration::from_secs(5));
+        // Starting again while it runs does nothing.
+        start(&supervisor, dir.path()).unwrap();
+        let started = Instant::now();
+        assert_eq!(supervisor.stop(Duration::from_secs(5)), Ok(()));
+        // It ended by itself, not by being killed after the wait.
+        assert!(started.elapsed() < Duration::from_secs(4));
         assert!(supervisor.endpoint().is_none());
         assert!(supervisor.exit_reason().is_some());
+        // Stopping what is not running is fine.
+        assert_eq!(supervisor.stop(Duration::from_secs(1)), Ok(()));
     }
 
     #[test]
     fn a_crash_is_reported_with_the_last_error_line() {
         let dir = tempfile::tempdir().unwrap();
-        fake_agent(dir.path(), "echo 'boom: no modelM8' >&2\nexit 1");
+        distribution(dir.path(), "crash");
         let supervisor = Supervisor::default();
-        supervisor.start(dir.path()).unwrap();
+        start(&supervisor, dir.path()).unwrap();
         let reason = wait_for("the exit", || {
             supervisor
                 .exit_reason()
@@ -211,72 +223,27 @@ while true; do sleep 0.05; done"#,
         });
         assert!(reason.contains("boom: no modelM8"));
         // It can be started again afterwards.
-        supervisor.start(dir.path()).unwrap();
-        supervisor.stop(Duration::from_secs(1));
+        start(&supervisor, dir.path()).unwrap();
+        supervisor.stop(Duration::from_secs(1)).unwrap();
     }
 
     #[test]
-    fn an_agent_that_ignores_the_request_is_ended() {
+    fn an_agent_that_ignores_the_request_is_killed() {
         let dir = tempfile::tempdir().unwrap();
-        fake_agent(dir.path(), "trap '' TERM\nwhile true; do sleep 0.05; done");
+        distribution(dir.path(), "ignore-stdin");
         let supervisor = Supervisor::default();
-        supervisor.start(dir.path()).unwrap();
+        start(&supervisor, dir.path()).unwrap();
+        wait_for("the address", || supervisor.endpoint());
         let started = Instant::now();
-        supervisor.stop(Duration::from_millis(300));
+        assert_eq!(supervisor.stop(Duration::from_millis(300)), Ok(()));
+        assert!(started.elapsed() >= Duration::from_millis(300));
         assert!(started.elapsed() < Duration::from_secs(5));
         assert!(supervisor.exit_reason().is_some());
-    }
-
-    fn write_agent_file(data: &Path, pid: u32) {
-        std::fs::write(
-            data.join("agent.json"),
-            format!(r#"{{"baseUrl":"http://127.0.0.1:1","token":"t","pid":{pid}}}"#),
-        )
-        .unwrap();
-    }
-
-    /// Reaps the child when it ends, as its real parent (the old tray) is gone.
-    fn reaped(mut child: std::process::Child) -> std::thread::JoinHandle<()> {
-        std::thread::spawn(move || {
-            let _ = child.wait();
-        })
-    }
-
-    #[test]
-    fn an_agent_left_by_an_earlier_tray_is_ended_but_another_one_is_not() {
-        let dir = tempfile::tempdir().unwrap();
-        let data = dir.path().join("data");
-        std::fs::create_dir(&data).unwrap();
-        let root = dir.path().join("with space/root");
-        fake_agent(&root, "trap 'exit 0' TERM\nwhile true; do sleep 0.05; done");
-        let agent = root.join("bin/jaine-agent");
-        // No file, or a stale one, means nothing to end.
-        assert!(!stop_orphan(&data, &agent, Duration::from_secs(1)));
-        write_agent_file(&data, 999_999);
-        assert!(!stop_orphan(&data, &agent, Duration::from_secs(1)));
-
-        let ours = Command::new(&agent).spawn().unwrap();
-        let pid = ours.id();
-        let reaper = reaped(ours);
-        write_agent_file(&data, pid);
-        assert!(stop_orphan(&data, &agent, Duration::from_secs(5)));
-        reaper.join().unwrap();
-        assert_eq!(unsafe { libc::kill(pid as i32, 0) }, -1);
-
-        // A process that is not this agent is left alone.
-        let other = Command::new("sleep").arg("30").spawn().unwrap();
-        let other_pid = other.id();
-        write_agent_file(&data, other_pid);
-        assert!(!stop_orphan(&data, &agent, Duration::from_secs(1)));
-        assert_eq!(unsafe { libc::kill(other_pid as i32, 0) }, 0);
-        let mut other = other;
-        other.kill().unwrap();
-        other.wait().unwrap();
     }
 
     #[test]
     fn a_missing_binary_is_an_error() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(Supervisor::default().start(dir.path()).is_err());
+        assert!(start(&Supervisor::default(), dir.path()).is_err());
     }
 }

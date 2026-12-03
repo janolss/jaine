@@ -1067,7 +1067,6 @@ mod tests {
     use super::*;
     use axum::routing::post;
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn the_last_provider_and_repository_are_kept_between_starts() {
         let data = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1146,10 +1145,8 @@ mod tests {
         std::fs::remove_dir_all(data).unwrap();
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn model_choice_is_kept_per_provider_between_starts() {
-        use std::os::unix::fs::PermissionsExt;
         let data = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("target")
             .join(format!("model-choice-{}", uuid::Uuid::new_v4()));
@@ -1203,10 +1200,9 @@ mod tests {
                 StatusCode::OK
             );
         }
-        assert_eq!(
-            std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
+        assert!(crate::platform::private_fs::is_private_file(
+            &std::fs::File::open(&file).unwrap()
+        ));
         // A new start reads what the earlier one saved.
         let state = start(Some(file.clone()));
         assert_eq!(
@@ -1263,7 +1259,21 @@ mod tests {
         assert_eq!(chosen(state, headers.clone(), "ollama").await, "third");
 
         // A file others can read is not trusted, and is replaced by a private one.
-        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        // Unrun: gives "Everyone" read access.
+        #[cfg(windows)]
+        assert!(
+            std::process::Command::new("icacls")
+                .arg(&file)
+                .args(["/grant", "*S-1-1-0:(R)"])
+                .status()
+                .unwrap()
+                .success()
+        );
         let state = start(Some(file.clone()));
         assert_eq!(
             chosen(state.clone(), headers.clone(), "ollama").await,
@@ -1274,10 +1284,9 @@ mod tests {
             StatusCode::OK
         );
         assert_eq!(chosen(state, headers.clone(), "ollama").await, "fourth");
-        assert_eq!(
-            std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
+        assert!(crate::platform::private_fs::is_private_file(
+            &std::fs::File::open(&file).unwrap()
+        ));
         // A save that fails leaves no temporary file behind.
         let blocked = data.join("blocked");
         std::fs::create_dir_all(blocked.join("child")).unwrap();
@@ -1316,10 +1325,8 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn a_saved_chat_is_listed_continued_and_deleted() {
-        use std::os::unix::fs::PermissionsExt;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let ollama = Router::new().route(
@@ -1330,8 +1337,7 @@ mod tests {
         let data = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("target")
             .join(format!("saved-chat-web-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&data).unwrap();
-        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o700)).unwrap();
+        crate::platform::private_fs::private_dir(&data).unwrap();
         let manager = Arc::new(mcp::StdioManager::pending_web_key());
         let mut config = test_config(String::new());
         config.ollama_base_url = format!("http://{address}");
@@ -1636,12 +1642,10 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn the_saved_key_is_never_used_for_another_address() {
-        use std::os::unix::fs::DirBuilderExt;
         let dir = std::env::temp_dir().join(format!("jaine-keep-{}", uuid::Uuid::new_v4()));
-        std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        crate::platform::private_fs::private_dir(&dir).unwrap();
         settings_store::save(
             &dir,
             &settings_store::Saved {

@@ -60,19 +60,19 @@ impl Journal {
     }
 }
 
-#[cfg(unix)]
 fn write_line(data: &Path, path: &Path, line: &[u8]) -> Result<(), String> {
+    use crate::platform::private_fs::{
+        LockMode, create_parents, lock_exclusive, open_private_append, private_dir, sync_dir,
+    };
     use std::io::{Read, Seek, SeekFrom, Write};
-    use std::os::fd::AsRawFd;
 
     let parent = data.parent().ok_or("invalid user data directory")?;
-    crate::session_disk::create_parents(parent)?;
-    crate::session_disk::private_dir(data)?;
-    let mut file = crate::session_disk::open_private_append(path)?;
+    create_parents(parent)?;
+    private_dir(data)?;
+    let file = open_private_append(path)?;
     // Held until the file is closed, so several agents can share the journal.
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
-        return Err("cannot lock the file".into());
-    }
+    let lock = lock_exclusive(file, LockMode::Wait)?;
+    let mut file = lock.file();
     let length = file
         .metadata()
         .map_err(|_| "cannot inspect the file")?
@@ -94,11 +94,7 @@ fn write_line(data: &Path, path: &Path, line: &[u8]) -> Result<(), String> {
         .and_then(|()| file.sync_data())
         .and_then(|()| {
             // A new file also needs its directory entry on disk.
-            if length == 0 {
-                std::fs::File::open(data)?.sync_all()
-            } else {
-                Ok(())
-            }
+            if length == 0 { sync_dir(data) } else { Ok(()) }
         });
     if written.is_err() {
         // An entry that may not last must not stay and claim an approval.
@@ -106,11 +102,6 @@ fn write_line(data: &Path, path: &Path, line: &[u8]) -> Result<(), String> {
         return Err("cannot write the file".into());
     }
     Ok(())
-}
-
-#[cfg(not(unix))]
-fn write_line(_: &Path, _: &Path, _: &[u8]) -> Result<(), String> {
-    Err("not supported on this platform".into())
 }
 
 /// SHA-256 of the arguments as compact JSON with every object's keys sorted, so
@@ -183,11 +174,10 @@ fn collect_targets(value: &Value, found: &mut BTreeMap<String, BTreeSet<String>>
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
-    use std::os::unix::fs::PermissionsExt;
 
     struct Directory(PathBuf);
 
@@ -220,10 +210,17 @@ mod tests {
         journal.append(entry("first")).await.unwrap();
         journal.append(entry("second")).await.unwrap();
         let file = data.join(FILE_NAME);
-        assert_eq!(
-            std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        assert!(crate::platform::private_fs::is_private_file(
+            &std::fs::File::open(&file).unwrap()
+        ));
         let lines: Vec<Value> = std::fs::read_to_string(&file)
             .unwrap()
             .lines()
@@ -265,14 +262,34 @@ mod tests {
         let journal = Journal::in_directory(Some(data.clone()));
         journal.append(entry("x")).await.unwrap();
         let file = data.join(FILE_NAME);
-        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            // Unrun: grants "Everyone" read access, which a private file must not have.
+            let status = std::process::Command::new("icacls")
+                .arg(&file)
+                .args(["/grant", "*S-1-1-0:(R)"])
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
         let error = journal.append(entry("x")).await.unwrap_err();
         assert!(error.contains(FILE_NAME), "{error}");
         std::fs::remove_file(&file).unwrap();
         let elsewhere = root.0.join("elsewhere");
         std::fs::write(&elsewhere, "").unwrap();
-        std::os::unix::fs::symlink(&elsewhere, &file).unwrap();
-        assert!(journal.append(entry("x")).await.is_err());
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&elsewhere, &file).is_ok();
+        // Unrun: creating symbolic links on Windows needs a privilege that may be missing.
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file(&elsewhere, &file).is_ok();
+        if linked {
+            assert!(journal.append(entry("x")).await.is_err());
+        }
         assert_eq!(std::fs::read_to_string(elsewhere).unwrap(), "");
     }
 

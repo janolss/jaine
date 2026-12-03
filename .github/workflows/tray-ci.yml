@@ -3,18 +3,22 @@ name: Tray app checks
 on:
   push:
     branches: [main]
-    paths: ["tray/**", ".github/workflows/tray-ci.yml"]
+    paths: ["tray/**", "agent-rs/Cargo.toml", ".github/workflows/tray-ci.yml"]
   pull_request:
     branches: [main]
-    paths: ["tray/**", ".github/workflows/tray-ci.yml"]
+    paths: ["tray/**", "agent-rs/Cargo.toml", ".github/workflows/tray-ci.yml"]
 
 permissions:
   contents: read
 
 jobs:
-  macos:
-    runs-on: macos-15
-    timeout-minutes: 30
+  checks:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     defaults:
       run:
         working-directory: tray
@@ -27,3 +31,92 @@ jobs:
       - run: npm ci
       - run: npm run lint
       - run: npm test
+      # The tray, the app configuration and the agent have one version (plan T15).
+      - name: Versions agree
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json, re, sys
+          agent = re.search(r'^version = "([^"]+)"', open("../agent-rs/Cargo.toml").read(), re.M).group(1)
+          tray = re.search(r'^version = "([^"]+)"', open("src-tauri/Cargo.toml").read(), re.M).group(1)
+          lock = re.search(r'name = "jaine-tray"\nversion = "([^"]+)"', open("src-tauri/Cargo.lock").read()).group(1)
+          found = {
+              "agent-rs/Cargo.toml": agent,
+              "tray/src-tauri/Cargo.toml": tray,
+              "tray/src-tauri/Cargo.lock": lock,
+              "tray/package.json": json.load(open("package.json"))["version"],
+              "tray/src-tauri/tauri.conf.json": json.load(open("src-tauri/tauri.conf.json"))["version"],
+          }
+          print(found)
+          if len(set(found.values())) != 1:
+              sys.exit("the versions differ")
+          PY
+      # Release builds must carry the real updater key. The release workflow runs the same
+      # script before it builds the installers.
+      - name: Updater key is not the placeholder (tags only)
+        if: github.ref_type == 'tag'
+        run: python3 scripts/check_updater_key.py
+
+  # A bundle with a synthetic agent distribution (the agent is built and tested by the agent
+  # workflows): shows that the bundle configuration works and how big the packages become.
+  bundle-macos:
+    runs-on: macos-15
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: tray
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "26"
+      - run: rustup toolchain install 1.100.0 --profile minimal
+      - run: npm ci
+      - name: Synthetic distribution
+        run: |
+          mkdir -p dist/jaine/bin dist/jaine/plugin
+          printf '#!/bin/sh\nexit 0\n' > dist/jaine/bin/jaine-agent
+          chmod +x dist/jaine/bin/jaine-agent
+          echo placeholder > dist/jaine/README.md
+      - run: npm run tauri -- build --bundles app,dmg
+      - name: The app bundle is validly (ad hoc) signed
+        run: |
+          app=src-tauri/target/release/bundle/macos/JAIne.app
+          codesign --verify --deep --strict --verbose=2 "$app"
+          test -x "$app/Contents/Resources/jaine/bin/jaine-agent"
+      - name: Sizes
+        run: |
+          app=src-tauri/target/release/bundle/macos/JAIne.app
+          tar -czf JAIne.app.tar.gz -C "$(dirname "$app")" JAIne.app
+          ls -l JAIne.app.tar.gz src-tauri/target/release/bundle/dmg/*.dmg
+          echo "app.tar.gz bytes (synthetic agent, so only the app itself): $(stat -f %z JAIne.app.tar.gz)" >> "$GITHUB_STEP_SUMMARY"
+
+  bundle-windows:
+    runs-on: windows-2025
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: tray
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "26"
+      - run: rustup toolchain install 1.100.0 --profile minimal
+      - run: npm ci
+      - name: Synthetic distribution
+        run: |
+          mkdir -p dist/jaine/bin dist/jaine/plugin
+          echo placeholder > dist/jaine/bin/jaine-agent.exe
+          echo placeholder > dist/jaine/README.md
+      - run: npm run tauri -- build --bundles nsis
+      - name: Size of the installer
+        run: |
+          ls -l src-tauri/target/release/bundle/nsis/*.exe
+          echo "installer bytes (synthetic agent, so only the app itself): $(stat -c %s src-tauri/target/release/bundle/nsis/*-setup.exe)" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: jaine-tray-windows-installer
+          path: tray/src-tauri/target/release/bundle/nsis/*-setup.exe
+          retention-days: 7

@@ -170,8 +170,9 @@ are denied once the run reaches Acceptance.
 
 Runs are stored below `ims-workflows/<project UUID>/` in JAIne's private local
 data directory. Records are limited to 64 source references, 64 KiB each and
-1,000 runs per project. The run store is currently Unix-only, like the existing
-project/source/artifact stores. Run metadata has its own bounds and does not
+1,000 runs per project. The run store uses the same private storage as the
+project/source/artifact stores, on macOS and Windows
+([storage](storage.md#private-storage-on-each-system)). Run metadata has its own bounds and does not
 count toward the project workspace quota.
 
 The project workspace accepts immutable UTF-8 source snapshots up to 4 MiB and

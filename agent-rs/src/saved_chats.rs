@@ -394,17 +394,35 @@ impl Store {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
+
+    /// Runs `icacls` on a path. Used only by the Windows variants of the tests.
+    #[cfg(windows)]
+    fn icacls(path: &Path, args: &[&str]) {
+        let status = std::process::Command::new("icacls")
+            .arg(path)
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
+    /// Calls `action` for the directory and for each file in it.
+    #[cfg(windows)]
+    fn for_each_entry(dir: &Path, action: impl Fn(&Path)) {
+        action(dir);
+        for entry in std::fs::read_dir(dir).unwrap() {
+            action(&entry.unwrap().path());
+        }
+    }
 
     fn directory(name: &str) -> PathBuf {
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("target")
             .join(format!("saved-chats-{name}-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&path).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        crate::platform::private_fs::private_dir(&path).unwrap();
         path
     }
 
@@ -465,10 +483,17 @@ mod tests {
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].title, "Visa roller");
         let file = data.join("web-chats").join(format!("{id}.json"));
-        assert_eq!(
-            std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        assert!(crate::platform::private_fs::is_private_file(
+            &std::fs::File::open(&file).unwrap()
+        ));
 
         store.set_enabled(false).unwrap();
         record(&session, &user("under tiden"));
@@ -570,6 +595,11 @@ mod tests {
 
     #[test]
     fn a_removed_chat_stays_removed_and_a_failed_removal_keeps_saving() {
+        // A read-only directory does not stop root, so the failure cannot be provoked.
+        #[cfg(unix)]
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
         let data = directory("removed");
         let store = Store::new(&data);
         store.set_enabled(true).unwrap();
@@ -581,10 +611,24 @@ mod tests {
             .unwrap();
         let dir = data.join("web-chats");
 
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        }
+        // Denies deleting the directory's files. The files have their own protected ACLs, so each
+        // one gets the entry (deleting needs DELETE on the file or DELETE_CHILD on the directory).
+        #[cfg(windows)]
+        for_each_entry(&dir, |path| icacls(path, &["/deny", "*S-1-1-0:(DE,DC)"]));
         assert!(store.delete(&id).is_err());
         assert!(store.delete_all().is_err());
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        #[cfg(windows)]
+        for_each_entry(&dir, |path| icacls(path, &["/remove:d", "*S-1-1-0"]));
         record(&session, &user("två"));
         assert_eq!(store.read(&id).unwrap().turns.len(), 2);
 
@@ -654,7 +698,14 @@ mod tests {
         let path = |n: usize| dir.join(format!("{}.json", listed[n].id));
         std::fs::write(path(0), "{damaged").unwrap();
         std::fs::rename(path(1), dir.join(format!("{}.json", uuid::Uuid::new_v4()))).unwrap();
-        std::fs::set_permissions(path(2), std::fs::Permissions::from_mode(0o644)).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path(2), std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        // Unrun: gives "Everyone" read access.
+        #[cfg(windows)]
+        icacls(&path(2), &["/grant", "*S-1-1-0:(R)"]);
         assert_eq!(store.list("r", "b").len(), MAX_CHATS - 3);
         store.delete_all().unwrap();
         assert!(files(&dir).is_empty());

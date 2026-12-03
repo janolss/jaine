@@ -16,7 +16,13 @@ use rmcp::{
 use serde::Deserialize;
 use tokio::process::Command;
 
-use crate::config::Config;
+use crate::{
+    config::Config,
+    platform::{
+        layout::modelm8_launch,
+        process::{EnvProfile, ProcessTree, apply_base_env},
+    },
+};
 
 const URI: &str = "modelm8://diagnostics/capabilities";
 const MAX_DECLARATION_BYTES: usize = 16 * 1024;
@@ -199,22 +205,25 @@ async fn http(url: &str) -> Result<String, Error> {
 }
 
 async fn stdio(command: &Path, timeout: Duration) -> Result<String, Error> {
-    let mut process = Command::new(command);
+    let launch = modelm8_launch(command, crate::mcp::bundled_root(command).as_deref())
+        .map_err(|_| Error::Start)?;
+    let mut process = Command::new(&launch.program);
+    process.args(&launch.args);
+    apply_base_env(&mut process, EnvProfile::Diagnostics);
+    process.envs(launch.env.iter().map(|(name, value)| (name, value)));
+    ProcessTree::prepare(&mut process);
     process
-        .env_clear()
-        .env("PATH", "/usr/bin:/bin")
-        .env("NODE_ENV", "production")
-        .env("MODELM8_ENV", "production")
         .env("TWO_C8_BASE_URL", "http://127.0.0.1:1")
         .env("TWO_C8_API_KEY", "jaine-doctor-placeholder")
         .env("TWO_C8_ALLOW_WRITES", "false")
         .env("TWO_C8_ALLOW_DELETES", "false")
-        .current_dir(command.parent().ok_or(Error::Start)?)
+        .current_dir(&launch.cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true);
     let mut child = process.spawn().map_err(|_| Error::Start)?;
+    let mut tree = ProcessTree::attach(&child).unwrap_or_else(|_| ProcessTree::empty());
     let stdout = child.stdout.take().ok_or(Error::Start)?;
     let stdin = child.stdin.take().ok_or(Error::Start)?;
     let operation = async {
@@ -232,6 +241,7 @@ async fn stdio(command: &Path, timeout: Duration) -> Result<String, Error> {
         .await
         .map_err(|_| Error::Timeout)
         .and_then(|result| result);
+    let _ = tree.terminate();
     if child.try_wait().map_err(|_| Error::Cleanup)?.is_none() {
         child.kill().await.map_err(|_| Error::Cleanup)?;
     }

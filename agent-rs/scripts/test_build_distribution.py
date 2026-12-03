@@ -12,6 +12,19 @@ import zipfile
 import build_distribution
 import fetch_modelm8
 
+WINDOWS_START_LINES = [
+    "@echo off",
+    'cd /d "%~dp0"',
+    '"bin\\jaine-agent.exe" web',
+    "set status=%errorlevel%",
+    'if not "%status%"=="0" (',
+    "  echo.",
+    "  echo JAIne kunde inte starta ^(felkod %status%^). Se README.md, avsnittet Felsökning.",
+    "  pause",
+    ")",
+    "exit /b %status%",
+]
+
 
 class BuildDistributionTests(unittest.TestCase):
     def plugin_jar(self, path, extra=None, config=None, omit=None, manifest=None, service=None):
@@ -51,7 +64,7 @@ class BuildDistributionTests(unittest.TestCase):
             def fake_fetch(_lock, path):
                 path.mkdir()
 
-            def fake_copilot(path):
+            def fake_copilot(path, target="macos-arm64"):
                 (path / "bin").mkdir(parents=True)
                 (path / "bin/copilot").write_bytes(b"synthetic cli")
                 (path / "LICENSE.md").write_bytes(b"synthetic license")
@@ -207,6 +220,139 @@ class BuildDistributionTests(unittest.TestCase):
                     mock.patch("fetch_modelm8.urllib.request.urlopen") as download, \
                     mock.patch("build_distribution.subprocess.run") as run:
                 with self.assertRaisesRegex(ValueError, "No verified.*linux-x64"):
+                    build_distribution.build(root / "new")
+                download.assert_not_called()
+                run.assert_not_called()
+            self.assertEqual(list(root.iterdir()), [lock])
+
+    def windows_package(self, root):
+        agent = root / "agent"
+        binary = agent / "target/x86_64-pc-windows-msvc/release/jaine-agent.exe"
+        binary.parent.mkdir(parents=True)
+        binary.write_bytes(b"synthetic agent")
+        (agent / ".env.example").write_text("EXAMPLE=1\n")
+        (agent / "DISTRIBUTION.md").write_text("test\n")
+        source = agent / "packaging/windows" / "Starta JAIne.cmd"
+        source.parent.mkdir(parents=True)
+        source.write_bytes((build_distribution.AGENT_DIR / "packaging/windows/Starta JAIne.cmd").read_bytes())
+        lock = root / "lock.json"
+        lock.write_text("{}")
+
+        def fake_modelm8(_lock, path):
+            (path / "bin").mkdir(parents=True)
+            (path / "bin/modelm8.exe").write_bytes(b"synthetic modelm8")
+
+        def fake_copilot(path, target):
+            self.assertEqual(target, "windows-x64")
+            (path / "bin").mkdir(parents=True)
+            (path / "bin/copilot.exe").write_bytes(b"synthetic cli")
+            (path / "LICENSE.md").write_bytes(b"synthetic license")
+
+        return agent, lock, fake_modelm8, fake_copilot
+
+    def build_windows(self, root, name, **kwargs):
+        agent, lock, fake_modelm8, fake_copilot = self.windows_package(root) \
+            if not (root / "agent").exists() else self._windows
+        self._windows = (agent, lock, fake_modelm8, fake_copilot)
+        with mock.patch("build_distribution.platform.system", return_value="Windows"), \
+                mock.patch("build_distribution.platform.machine", return_value="AMD64"), \
+                mock.patch("build_distribution.AGENT_DIR", agent), \
+                mock.patch("build_distribution.fetch_modelm8.LOCK_PATH", lock), \
+                mock.patch("build_distribution.fetch_modelm8.load_lock", return_value={}), \
+                mock.patch("build_distribution.fetch_modelm8.fetch", side_effect=fake_modelm8), \
+                mock.patch("build_distribution.fetch_copilot.fetch", side_effect=fake_copilot), \
+                mock.patch("build_distribution.subprocess.run") as run:
+            result = build_distribution.build(root / name, **kwargs)
+            self.assertIn("x86_64-pc-windows-msvc", run.call_args.args[0])
+        return result
+
+    def test_windows_build_has_exe_names_and_cmd_start_file(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            destination = self.build_windows(root, "distribution")
+            self.assertEqual((destination / "bin/jaine-agent.exe").read_bytes(), b"synthetic agent")
+            self.assertFalse((destination / "bin/jaine-agent").exists())
+            self.assertTrue((destination / "copilot/bin/copilot.exe").is_file())
+            self.assertTrue((destination / "modelm8/bin/modelm8.exe").is_file())
+            start = (destination / "Starta JAIne.cmd").read_bytes()
+            self.assertFalse((destination / build_distribution.START_FILE).exists())
+            self.assertEqual(build_distribution.start_file_for("windows-x64"), "Starta JAIne.cmd")
+            self.assertEqual(build_distribution.start_file_for("macos-arm64"), build_distribution.START_FILE)
+            self.assertIsNone(build_distribution.start_file_for("linux-x64"))
+            self.assertEqual(start, b"\r\n".join(
+                line.encode("utf-8") for line in WINDOWS_START_LINES) + b"\r\n")
+
+    def test_windows_start_file_in_repository_is_crlf(self):
+        data = (build_distribution.AGENT_DIR / "packaging/windows/Starta JAIne.cmd").read_bytes()
+        self.assertEqual(data.count(b"\n"), data.count(b"\r\n"))
+        self.assertEqual(data.decode("utf-8"), "\r\n".join(WINDOWS_START_LINES) + "\r\n")
+
+    def test_windows_zip_archive_is_deterministic(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            first = root / "one.zip"
+            second = root / "two.zip"
+            (root / "a").mkdir()
+            (root / "b").mkdir()
+            self.build_windows(root, "a/dist", archive=first)
+            os.utime(root / "agent/.env.example", (1, 1))
+            self.build_windows(root, "b/dist", archive=second)
+            self.assertEqual(first.read_bytes(), second.read_bytes())
+            digest = hashlib.sha256(first.read_bytes()).hexdigest()
+            self.assertEqual((root / "one.zip.sha256").read_text(), digest + "  one.zip\n")
+            with zipfile.ZipFile(first) as archive:
+                names = archive.namelist()
+                self.assertEqual(names, sorted(names, key=lambda n: n.rstrip("/")))
+                self.assertEqual(names[0], "dist/")
+                self.assertIn("dist/bin/jaine-agent.exe", names)
+                self.assertTrue(all(i.date_time == (2000, 1, 1, 0, 0, 0) for i in archive.infolist()))
+                self.assertIsNone(archive.testzip())
+
+    @unittest.skipIf(os.name == "nt", "execute bits do not exist on Windows")
+    def test_tar_archive_is_deterministic_and_keeps_exec_bit(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = root / "dist"
+            (source / "bin").mkdir(parents=True)
+            (source / "bin/tool").write_bytes(b"x")
+            (source / "bin/tool").chmod(0o755)
+            (source / "readme").write_bytes(b"y")
+            (source / "readme").chmod(0o600)
+            first = build_distribution.make_archive(source, root / "a.tar.gz")
+            os.utime(source / "readme", (5, 5))
+            second = build_distribution.make_archive(source, root / "b.tar.gz")
+            self.assertEqual(first.read_bytes(), second.read_bytes())
+            with tarfile.open(first) as tar:
+                members = {m.name: m for m in tar.getmembers()}
+            self.assertEqual(list(members), ["dist", "dist/bin", "dist/bin/tool", "dist/readme"])
+            self.assertEqual(members["dist/bin/tool"].mode, 0o755)
+            self.assertEqual(members["dist/readme"].mode, 0o644)
+            self.assertTrue(all(m.uid == 0 and m.gid == 0 and m.mtime == 946684800
+                                for m in members.values()))
+            self.assertTrue((root / "a.tar.gz.sha256").read_text().endswith("  a.tar.gz\n"))
+
+    def test_windows_path_length_is_checked(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            build_distribution.check_path_lengths(self.build_windows(root, "ok"))
+            too_long = root / "long"
+            (too_long / ("a" * 100) / ("b" * 100)).mkdir(parents=True)
+            with self.assertRaisesRegex(ValueError, "longer than 200"):
+                build_distribution.check_path_lengths(too_long)
+
+    def test_windows_build_fails_closed_without_a_release(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            lock_data = json.loads(fetch_modelm8.LOCK_PATH.read_text())
+            lock_data["platforms"]["windows-x64"] = None
+            lock = root / "lock.json"
+            lock.write_text(json.dumps(lock_data))
+            with mock.patch("build_distribution.platform.system", return_value="Windows"), \
+                    mock.patch("build_distribution.platform.machine", return_value="AMD64"), \
+                    mock.patch("build_distribution.fetch_modelm8.LOCK_PATH", lock), \
+                    mock.patch("fetch_modelm8.urllib.request.urlopen") as download, \
+                    mock.patch("build_distribution.subprocess.run") as run:
+                with self.assertRaisesRegex(ValueError, "No verified.*windows-x64"):
                     build_distribution.build(root / "new")
                 download.assert_not_called()
                 run.assert_not_called()

@@ -3,15 +3,15 @@
 
 import json
 from pathlib import Path
-import signal
 import socket
-import subprocess
 import tempfile
 import threading
 import time
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import proc
 
 
 REPOSITORY = "11111111-1111-4111-8111-111111111111"
@@ -114,8 +114,8 @@ def request(url, body=None):
 
 def verify(distribution):
     distribution = Path(distribution).resolve(strict=True)
-    agent = distribution / "bin" / "jaine-agent"
-    modelm8 = distribution / "modelm8" / "bin" / "modelm8"
+    agent = proc.agent_path(distribution)
+    modelm8 = proc.modelm8_path(distribution)
     fixture = ThreadingHTTPServer(("127.0.0.1", 0), Fixture)
     fixture.requests, fixture.planner_requests, fixture.unexpected = [], [], []
     fixture.canvas_count, fixture.fail_canvas = 0, None
@@ -127,8 +127,7 @@ def verify(distribution):
             port = sock.getsockname()[1]
         base = "http://127.0.0.1:{}".format(port)
         fixture_url = "http://127.0.0.1:{}".format(fixture.server_port)
-        env = {
-            "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
+        extra = {
             "PORT": str(port), "AGENT_TOKEN": TOKEN,
             "MODELM8_TRANSPORT": "bundled", "MODELM8_TIMEOUT_MS": "10000",
             "TWO_C8_BASE_URL": fixture_url, "TWO_C8_API_KEY": KEY,
@@ -139,10 +138,8 @@ def verify(distribution):
         }
         with tempfile.TemporaryDirectory(prefix="jaine-review-test-") as cwd, \
                 tempfile.TemporaryFile(mode="w+") as log:
-            env["HOME"] = cwd
-            env["XDG_CONFIG_HOME"] = cwd
-            env["XDG_DATA_HOME"] = cwd
-            process = subprocess.Popen([str(agent)], cwd=cwd, env=env, stdout=log, stderr=log)
+            env = proc.base_env(cwd, extra)
+            process = proc.start([agent], cwd=cwd, env=env, stdout=log, stderr=log)
             try:
                 deadline = time.monotonic() + 30
                 while True:
@@ -198,8 +195,7 @@ def verify(distribution):
                     method == "GET" and path in allowed and key == KEY
                     for method, path, key in backend_requests
                 ), backend_requests
-                process.send_signal(signal.SIGTERM)
-                assert process.wait(timeout=10) == 0
+                assert proc.stop(process) == 0
                 log.seek(0)
                 logs = log.read()
                 provider_requests = json.dumps(fixture.planner_requests)
@@ -211,13 +207,7 @@ def verify(distribution):
                 print(log.read()[-12000:])
                 raise
             finally:
-                if process.poll() is None:
-                    process.terminate()
-                    try:
-                        process.wait(timeout=10)
-                    except subprocess.TimeoutExpired:
-                        process.kill()
-                        process.wait()
+                proc.terminate_or_kill(process)
     finally:
         fixture.shutdown()
         thread.join()

@@ -19,10 +19,11 @@ since its `.env` wins.
 `jaine-agent setup` creates a configuration interactively: choose the bundled
 modelM8 or an existing HTTP server, enter the 2c8 backend URL and API key for
 the bundled mode (the key is not echoed), and an Ollama model. It generates a
-new agent token and writes `.env` to the user configuration directory with mode
-`0600` (directories `0700`). It never overwrites an existing file, does not test
-connections, warns if a file with higher priority exists, and is not supported on
-Windows yet. Copy the generated `AGENT_TOKEN` to the plugin's configuration.
+new agent token and writes `.env` to the user configuration directory as a
+[private file](storage.md#private-storage-on-each-system) (macOS mode `0600` in a
+`0700` directory; Windows a protected DACL). It works on macOS and Windows. It
+never overwrites an existing file, does not test connections and warns if a file
+with higher priority exists. Copy the generated `AGENT_TOKEN` to the plugin's configuration.
 
 ## Environment variables
 
@@ -41,7 +42,7 @@ Windows yet. Copy the generated `AGENT_TOKEN` to the plugin's configuration.
 |---|---|---|
 | `USE_LLM` | `true` | `false`, `0` or `no` turns off all model calls (rule-based mode; only repository lists). |
 | `OLLAMA_BASE_URL` | `http://localhost:11434` | Ollama server. |
-| `OLLAMA_MODEL` | `gemma4:12b-mlx` | Default model for new sessions. |
+| `OLLAMA_MODEL` | `gemma4:12b-mlx` on macOS arm64, `gemma3:12b` elsewhere (the MLX build only exists on Apple silicon) | Default model for new sessions. |
 | `OLLAMA_TIMEOUT_MS` | `120000` | Timeout per Ollama request, including loading the model. |
 | `MAX_TOOL_ROUNDS` | `6` | Tool rounds per turn in the tool loop (12 in web mode; doubled for Copilot). |
 | `SOURCE_GROUNDED` | `true` | `false` uses the generic tool loop instead of the source-grounded mode. See [chat](chat.md#the-three-answering-paths). |
@@ -62,7 +63,7 @@ Windows yet. Copy the generated `AGENT_TOKEN` to the plugin's configuration.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `JAINE_PERSIST_SESSIONS` | `false` | Save sessions to disk (Unix only). See [storage](storage.md#sessions). |
+| `JAINE_PERSIST_SESSIONS` | `false` | Save sessions to disk. See [storage](storage.md#sessions). |
 | `JAINE_EXTENDED_SESSION_HISTORY` | `false` | Keep up to 256 messages per session instead of 16. Requires persistent sessions. |
 
 Both accept only `true` or `false`.
@@ -75,8 +76,8 @@ All Copilot settings are off by default and only apply outside `jaine-agent web`
 |---|---|
 | `JAINE_COPILOT_CHAT` | `true` enables the Copilot providers. |
 | `JAINE_COPILOT_2C8` | `true` additionally enables the experimental Copilot 2c8 provider. |
-| `JAINE_COPILOT_CLI` | Absolute path to the trusted Copilot CLI 1.0.117. Defaults to the distribution's `copilot/bin/copilot`. Only the macOS arm64 binary with SHA-256 `154302a5260fa6970b9ff5e887bf3fbc37b42363ac2ba8a9b8ecd99ed261a13a` is accepted; it is checked at start and before every use. |
-| `JAINE_COPILOT_STATE` | Absolute path to an existing private directory: owned by the agent user, mode at most `0700`, no extended ACL, no symlinks in the path, parents owned by root or the agent user without group/world write. |
+| `JAINE_COPILOT_CLI` | Absolute path to the trusted Copilot CLI 1.0.117. Defaults to the distribution's `copilot/bin/copilot` (`copilot\bin\copilot.exe` on Windows). Only the one pinned build for the platform is accepted, by SHA-256 of the program file: macOS arm64 `154302a5260fa6970b9ff5e887bf3fbc37b42363ac2ba8a9b8ecd99ed261a13a`, Windows x64 `2cb31175c781ab41a46ae6916c7332d9f05dca3fe298aaa29c8b71b7e11b9734`. It is checked at start and before every use, and a platform without a pinned hash never accepts a CLI. The folder it is in must also be one that others cannot write to. |
+| `JAINE_COPILOT_STATE` | Absolute path to an existing private directory (see [private storage](storage.md#private-storage-on-each-system)): macOS owned by the agent user, mode at most `0700`, no extended ACL, no symlinks in the path, parents owned by root or the agent user without group/world write; Windows owned by the agent user with a DACL that allows only the user, `SYSTEM` and `Administrators`, and no symbolic link or junction in the path. |
 | `JAINE_COPILOT_MODEL` | Default model name the account may use. |
 | `JAINE_COPILOT_TOKEN` | GitHub token with Copilot access for the *server token* option. Can be left out if every user enters their own PAT. Set it in the process environment, not in source. |
 | `JAINE_COPILOT_TIMEOUT_MS` | 1000–300000, default 120000. |
@@ -102,10 +103,22 @@ fine-grained PAT with the *Copilot Requests* permission.
   missing launcher or incompatible manifest stops the start. The bundled modelM8
   does not read a `.env` itself.
 
-The modelM8 process gets a restricted environment: `PATH=/usr/bin:/bin`,
-`NODE_ENV=production`, and from the agent's environment only `TWO_C8_BASE_URL`,
-`TWO_C8_API_KEY`, `KNOWLEDGE_DIR` and modelM8's `TWO_C8_ALLOW_*` and
-`TWO_C8_WRITE_*` settings. Its stderr is discarded.
+The modelM8 process gets a restricted environment. On macOS that is
+`PATH=/usr/bin:/bin` and `NODE_ENV=production`; on Windows `NODE_ENV=production`
+and only the system variables Node and Winsock need (`SystemRoot`, `windir`,
+`SystemDrive`, `ComSpec`, `PATHEXT`, `NUMBER_OF_PROCESSORS`,
+`PROCESSOR_ARCHITECTURE`, and a `PATH` of the Windows system folders). From the
+agent's environment only `TWO_C8_BASE_URL`, `TWO_C8_API_KEY`, `KNOWLEDGE_DIR` and
+modelM8's `TWO_C8_ALLOW_*` and `TWO_C8_WRITE_*` settings are passed on. Its stderr
+is discarded.
+
+The bundled modelM8 is started without a shell: on Unix its `modelm8/bin/modelm8`
+script, on Windows the bundled `modelm8\runtime\node.exe` with
+`modelm8\app\dist\index.js` (unless the package's `manifest.json` declares a
+`launch` command, which must stay inside the modelM8 folder). A `MODELM8_COMMAND`
+for the `stdio` transport may be an `.exe`; a `.cmd` or `.bat` file is started
+without arguments. On Windows each modelM8 process runs in its own job object, so
+that stopping it ends its child processes too.
 
 If the process or connection dies, the agent tries to restart it at most three
 times with 1, 2 and 4 seconds' delay. After 60 seconds of stable operation a new
@@ -142,8 +155,9 @@ locally managed modelM8 for all sessions; reconnecting needs an agent restart.
 
 `jaine-agent web` ignores `.env` and builds its configuration itself:
 
-- random port and token; the link printed in the terminal (and opened with
-  `open` on macOS) is `http://127.0.0.1:<port>/simple/#<token>`;
+- random port and token; the link printed in the terminal (and opened in the
+  default browser, with `open` on macOS and `ShellExecute` on Windows) is
+  `http://127.0.0.1:<port>/simple/#<token>`;
 - bundled modelM8, started with the [saved 2c8 settings](storage.md#2c8-settings)
   if there are any, otherwise when the user connects in the web UI's settings;
 - Ollama at `http://127.0.0.1:11434` unless `OLLAMA_BASE_URL` is set, model from
@@ -158,6 +172,24 @@ locally managed modelM8 for all sessions; reconnecting needs an agent restart.
 It needs the distribution layout (bundled modelM8 and Copilot CLI next to
 `bin/`).
 
+Two options are for programs that supervise the agent, such as the
+[tray app](../../tray/README.md):
+
+- `jaine-agent web --no-browser`, or the environment variable
+  `JAINE_NO_BROWSER=1` (any non-empty value), does not open the browser. The
+  link is still printed.
+- `jaine-agent web --stop-on-stdin-close` ends the agent cleanly (removing
+  `agent.json` and stopping modelM8 and Copilot) when its standard input reaches
+  end of file. A supervising app that has no console (the tray app on Windows)
+  stops the agent by closing its stdin, and if that app dies the operating system
+  closes the pipe and the agent ends itself instead of being left behind.
+
+Each flag may be given at most once, in either order.
+
+The agent also stops on Ctrl+C. On macOS it stops on `SIGTERM` and, in web mode,
+`SIGHUP`, so closing the terminal window stops it. On Windows it stops on Ctrl+C,
+Ctrl+Break, closing the console window, logging off and shutting down.
+
 ## Directories
 
 Configuration and user data are kept apart from the installation.
@@ -165,10 +197,14 @@ Configuration and user data are kept apart from the installation.
 | OS | Configuration | Data |
 |---|---|---|
 | macOS | `~/Library/Application Support/JAIne/Config/.env` | `~/Library/Application Support/JAIne/Data/` |
-| Linux | `${XDG_CONFIG_HOME:-~/.config}/jaine/.env` | `${XDG_DATA_HOME:-~/.local/share}/jaine/` |
-| Windows | `%APPDATA%\JAIne\.env` | `%LOCALAPPDATA%\JAIne\` |
+| Windows | `%APPDATA%\JAIne\.env` | `%LOCALAPPDATA%\JAIne\Data\` |
+| Linux (CI only) | `${XDG_CONFIG_HOME:-~/.config}/jaine/.env` | `${XDG_DATA_HOME:-~/.local/share}/jaine/` |
 
-Only absolute paths are used; relative or empty XDG values are ignored. Without
+On Windows the configuration is under `%APPDATA%` (roaming) and the data under
+`%LOCALAPPDATA%` (machine-local), in a `Data` subfolder so that it does not mix
+with the files of the tray app's installer, which uses `%LOCALAPPDATA%\JAIne`.
+
+Only absolute paths are used; relative or empty XDG values (and relative `HOME`, `APPDATA` or `LOCALAPPDATA`) are ignored. Without
 an opt-in that needs it, the agent creates no user directories at start. See
 [storage](storage.md) for what is kept in the data directory.
 

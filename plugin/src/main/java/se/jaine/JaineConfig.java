@@ -82,7 +82,7 @@ public final class JaineConfig {
     if (os.contains("mac")) data = Path.of(home, "Library", "Application Support", "JAIne", "Data");
     else if (os.contains("win")) {
       String local = System.getenv("LOCALAPPDATA");
-      data = Path.of(local != null && !local.isBlank() ? local : home + "\\AppData\\Local", "JAIne");
+      data = Path.of(local != null && !local.isBlank() ? local : home + "\\AppData\\Local", "JAIne", "Data");
     } else {
       String xdg = System.getenv("XDG_DATA_HOME");
       // A relative value is ignored, as the agent does.
@@ -104,7 +104,8 @@ public final class JaineConfig {
         if (permissions.stream().anyMatch(p -> p != PosixFilePermission.OWNER_READ
             && p != PosixFilePermission.OWNER_WRITE)) return null;
       } catch (UnsupportedOperationException ignored) {
-        // No POSIX permissions here; the file is then in the user's own directory.
+        // No POSIX view (Windows): check owner and ACL instead.
+        if (!aclFileIsPrivate(file)) return null;
       }
       Object value = JSON.readValue(Files.readAllBytes(file), Object.class);
       if (!(value instanceof Map<?, ?> map) || !(map.get("baseUrl") instanceof String baseUrl)
@@ -113,6 +114,51 @@ public final class JaineConfig {
       return validated(baseUrl, token);
     } catch (IOException | RuntimeException ex) {
       return null;
+    }
+  }
+
+  /** One allow or deny entry of an ACL, reduced to what the privacy decision needs. */
+  record AclRule(boolean allow, String principal) {}
+
+  private static final java.util.Set<String> TRUSTED_ACL_PRINCIPALS =
+      java.util.Set.of("nt authority\\system", "builtin\\administrators");
+
+  /**
+   * Pure decision: the file is private if no allow entry names a principal other than the owner,
+   * SYSTEM and Administrators. Names are compared case-insensitively; a null owner is never private.
+   */
+  static boolean aclIsPrivate(String ownerName, java.util.List<AclRule> entries) {
+    if (ownerName == null || entries == null) return false;
+    String owner = ownerName.toLowerCase(java.util.Locale.ROOT);
+    for (AclRule rule : entries) {
+      if (!rule.allow()) continue;
+      String who = rule.principal() == null ? "" : rule.principal().toLowerCase(java.util.Locale.ROOT);
+      if (!who.equals(owner) && !TRUSTED_ACL_PRINCIPALS.contains(who)) return false;
+    }
+    return true;
+  }
+
+  /** Windows check: owned by the current user and not allowed to anyone else (see aclIsPrivate). */
+  private static boolean aclFileIsPrivate(Path file) {
+    try {
+      var view = Files.getFileAttributeView(file, java.nio.file.attribute.AclFileAttributeView.class,
+          java.nio.file.LinkOption.NOFOLLOW_LINKS);
+      if (view == null) return true; // neither POSIX nor ACL: nothing to check
+      java.nio.file.attribute.UserPrincipal owner = view.getOwner();
+      java.nio.file.attribute.UserPrincipal user = file.getFileSystem().getUserPrincipalLookupService()
+          .lookupPrincipalByName(System.getProperty("user.name", ""));
+      // A file made by an administrator is owned by the Administrators group, not by the user.
+      boolean trustedOwner = owner.equals(user)
+          || TRUSTED_ACL_PRINCIPALS.contains(owner.getName().toLowerCase(java.util.Locale.ROOT));
+      if (!trustedOwner) return false;
+      var rules = new java.util.ArrayList<AclRule>();
+      for (var entry : view.getAcl()) {
+        rules.add(new AclRule(entry.type() == java.nio.file.attribute.AclEntryType.ALLOW,
+            entry.principal().getName()));
+      }
+      return aclIsPrivate(user.getName(), rules);
+    } catch (IOException | RuntimeException ex) {
+      return false;
     }
   }
 
