@@ -909,7 +909,7 @@ impl Drop for CleanupFixture {
                 }
             }
         }
-        if std::fs::remove_dir_all(&self.state).is_err() {
+        if super::remove_runtime_directory(&self.state).is_err() {
             failed = true;
         }
         if failed {
