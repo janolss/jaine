@@ -67,6 +67,14 @@ function harness(modelReplies, extraReplies = {}) {
     "g2-repository-confirmed", "g2-empty-confirmed", "g2-scope-locked", "g2-smoke-symbol",
     "g2-smoke-link-verified", "g2-languages-verified", "g2-fixture-removed", "g2-status",
     "g2-save", "g2-approve",
+    "pilot-workflow", "pilot-work-section", "pilot-target-summary", "pilot-area",
+    "pilot-detail-ids", "pilot-overview-id", "pilot-models-reviewed", "pilot-findings-resolved",
+    "pilot-breakdowns-linked", "pilot-translations-verified", "pilot-documents-verified",
+    "pilot-handoffs-verified", "pilot-save", "pilot-submit-review", "pilot-review-section",
+    "pilot-review-summary", "pilot-review-evidence", "pilot-client-reviewed",
+    "pilot-source-fidelity-reviewed", "pilot-review-notes", "pilot-reject", "pilot-accept",
+    "pilot-correction-section", "pilot-correction-notes", "pilot-corrections-confirmed",
+    "pilot-resume", "pilot-status",
     "completed-step", "completed-summary", "completed-evidence", "later-step",
     "later-step-title", "later-step-content", "step-chat", "step-back", "run-baseline",
     "run-sources", "run-target", "run-count", "run-history", "add-sources-form",
@@ -158,6 +166,8 @@ test("the IMS journey records G0/G1 decisions and recovers from a stale revision
   let handoffArtifact = null;
   let g2Artifact = null;
   let g2RevisionCount = 0;
+  let pilotArtifact = null;
+  let pilotRevisionCount = 0;
   let rejectNextPatch = true;
   const missing = () => ({ status: 404, error: "Artifact not found" });
   const { elements, calls, ready } = harness([], {
@@ -268,11 +278,29 @@ test("the IMS journey records G0/G1 decisions and recovers from a stale revision
         };
         return g2Artifact;
       }
+      if (url === `/v1/projects/${projectId}/artifacts/PILOT-DELIVERY.json`) {
+        if (method === "GET") return pilotArtifact || missing();
+        const update = JSON.parse(options.body);
+        pilotRevisionCount += 1;
+        pilotArtifact = {
+          version: 2, project_id: projectId, name: "PILOT-DELIVERY.json",
+          revision: `11111111-1111-4111-8111-${String(pilotRevisionCount).padStart(12, "0")}`,
+          text: update.text
+        };
+        return pilotArtifact;
+      }
       const g2RevisionMatch = url.match(
         new RegExp(`/v1/projects/${projectId}/artifacts/G2-REPOSITORY.json/revisions/([^/?]+)$`)
       );
       if (g2RevisionMatch) {
         return g2Artifact?.revision === decodeURIComponent(g2RevisionMatch[1]) ? g2Artifact : missing();
+      }
+      const pilotRevisionMatch = url.match(
+        new RegExp(`/v1/projects/${projectId}/artifacts/PILOT-DELIVERY.json/revisions/([^/?]+)$`)
+      );
+      if (pilotRevisionMatch) {
+        return pilotArtifact?.revision === decodeURIComponent(pilotRevisionMatch[1])
+          ? pilotArtifact : missing();
       }
       return undefined;
     }
@@ -423,7 +451,14 @@ test("the IMS journey records G0/G1 decisions and recovers from a stale revision
   assert.equal(run.decisions.at(-1).gate, "g2");
   assert.equal(run.decisions.at(-1).actor, "consultant");
   assert.equal(run.gateEvidence.at(-1).artifactRevision, g2Artifact.revision);
-  assert.equal(elements["later-step"].hidden, false);
+  assert.equal(elements["pilot-workflow"].hidden, false);
+  assert.equal(elements["pilot-work-section"].hidden, false);
+  assert.equal(elements["later-step"].hidden, true);
+  await elements["step-chat"].emit("click");
+  assert.match(elements.message.value, new RegExp(run.targetRepositoryId));
+  assert.match(elements.message.value, /mänskliga intyg/);
+  assert.match(elements.message.value, /stoppa och rapportera felet/);
+  await elements["chat-back"].emit("click");
 
   elements["workspace-back"].emit("click");
   await settled();
@@ -434,6 +469,84 @@ test("the IMS journey records G0/G1 decisions and recovers from a stale revision
   assert.match(projectCard.children[2].textContent, /Granska pilotresultatet/);
   assert.equal(elements["run-target"].textContent,
     "Målrepository: eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee");
+  await projectCard.children[4].emit("click");
+
+  elements["pilot-area"].value = "Kundorder";
+  elements["pilot-detail-ids"].value =
+    "33333333-3333-4333-8333-333333333333\n44444444-4444-4444-8444-444444444444";
+  elements["pilot-area"].value = "Kund\u0085order";
+  elements["pilot-workflow"].emit("input");
+  assert.equal(elements["pilot-save"].disabled, true);
+  assert.match(elements["pilot-status"].textContent, /kontrolltecken/);
+  elements["pilot-area"].value = "Kundorder";
+  elements["pilot-workflow"].emit("input");
+  assert.equal(elements["pilot-submit-review"].disabled, true);
+  elements["pilot-overview-id"].value = "55555555-5555-4555-8555-555555555555";
+  for (const id of ["pilot-models-reviewed", "pilot-findings-resolved",
+    "pilot-breakdowns-linked", "pilot-translations-verified", "pilot-documents-verified",
+    "pilot-handoffs-verified"]) {
+    elements[id].checked = true;
+  }
+  elements["pilot-workflow"].emit("input");
+  assert.equal(elements["pilot-submit-review"].disabled, false);
+  elements["pilot-overview-id"].value = "33333333-3333-4333-8333-333333333333";
+  elements["pilot-workflow"].emit("input");
+  assert.equal(elements["pilot-submit-review"].disabled, true);
+  elements["pilot-overview-id"].value = "55555555-5555-4555-8555-555555555555";
+  elements["pilot-workflow"].emit("input");
+  assert.equal(elements["pilot-submit-review"].disabled, false);
+  await elements["pilot-save"].emit("click");
+  assert.equal(run.status, "in_progress");
+  assert.equal(run.pilotEvidence.detailModelIds.length, 2);
+  assert.equal(run.gateEvidence.at(-1).artifactName, "PILOT-DELIVERY.json");
+  assert.equal(JSON.parse(pilotArtifact.text).evidence.overviewModelId,
+    "55555555-5555-4555-8555-555555555555");
+
+  await elements["pilot-submit-review"].emit("click");
+  assert.equal(run.status, "waiting_for_user");
+  assert.equal(elements["pilot-review-section"].hidden, false);
+  assert.equal(elements["pilot-work-section"].hidden, true);
+  assert.equal(elements["step-chat"].hidden, true);
+  assert.equal(elements["pilot-reject"].disabled, true);
+  elements["pilot-client-reviewed"].checked = true;
+  elements["pilot-workflow"].emit("input");
+  assert.equal(elements["pilot-reject"].disabled, true);
+  elements["pilot-review-notes"].value = "Uppdatera handoff till kundservice.";
+  elements["pilot-workflow"].emit("input");
+  assert.equal(elements["pilot-reject"].disabled, false);
+  await elements["pilot-reject"].emit("click");
+  assert.equal(run.status, "needs_correction");
+  assert.equal(run.decisions.at(-1).outcome, "rejected");
+  assert.equal(elements["pilot-correction-section"].hidden, false);
+  assert.equal(elements["pilot-work-section"].hidden, false);
+  assert.equal(elements["step-chat"].hidden, true);
+  assert.match(elements["pilot-correction-notes"].textContent, /Uppdatera handoff/);
+  assert.equal(elements["pilot-resume"].disabled, true);
+  elements["pilot-corrections-confirmed"].checked = true;
+  elements["pilot-workflow"].emit("change");
+  assert.equal(elements["pilot-resume"].disabled, false);
+  await elements["pilot-resume"].emit("click");
+  assert.equal(run.status, "in_progress");
+  assert.equal(run.pilotEvidence.clientReviewed, false);
+  assert.equal(run.pilotEvidence.reviewNotes, "");
+  assert.equal(elements["pilot-correction-section"].hidden, true);
+  assert.equal(elements["step-chat"].hidden, false);
+
+  await elements["pilot-submit-review"].emit("click");
+  assert.equal(run.status, "waiting_for_user");
+  elements["pilot-client-reviewed"].checked = true;
+  elements["pilot-source-fidelity-reviewed"].checked = true;
+  elements["pilot-review-notes"].value = "Källtrohet och avvikelser granskade.";
+  elements["pilot-workflow"].emit("input");
+  assert.equal(elements["pilot-accept"].disabled, false);
+  await elements["pilot-accept"].emit("click");
+  assert.equal(run.phase, "expansion");
+  assert.equal(run.status, "in_progress");
+  assert.equal(run.decisions.at(-1).outcome, "accepted");
+  elements["workflow-stepper"].children[5].emit("click");
+  await settled();
+  assert.equal(elements["completed-step"].hidden, false);
+  assert.match(elements["completed-evidence"].textContent, /PILOT-DELIVERY|pilotArea/);
 });
 
 test("reruns load the full historical baseline and restrict changed plans to G0", async () => {

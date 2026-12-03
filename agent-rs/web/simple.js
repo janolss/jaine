@@ -561,12 +561,15 @@ function renderStepDetails(index, readOnly) {
   $("g1-form").hidden = true;
   $("handoff-form").hidden = true;
   $("g2-form").hidden = true;
+  $("pilot-workflow").hidden = true;
   $("completed-step").hidden = true;
   $("later-step").hidden = true;
   const current = currentStageIndex();
   const selectedCurrent = index === current && !readOnly;
   $("step-chat").hidden = !activeRun || index === 0
-    || (stage.id === "g2" && (readOnly || activeRun.phase !== "g2"));
+    || (stage.id === "g2" && (readOnly || activeRun.phase !== "g2"))
+    || (stage.id === "pilot" && (readOnly || activeRun.phase !== "pilot"
+      || activeRun.status !== "in_progress"));
   $("step-back").hidden = index === current;
   if (!workspaceReady) {
     $("later-step").hidden = false;
@@ -597,6 +600,13 @@ function renderStepDetails(index, readOnly) {
   } else if (selectedCurrent && stage.id === "g2") {
     $("g2-form").hidden = false;
     restoreG2SetupToForm(activeRun.g2Setup);
+  } else if (selectedCurrent && stage.id === "pilot") {
+    $("pilot-workflow").hidden = false;
+    $("pilot-work-section").hidden =
+      !["in_progress", "needs_correction"].includes(activeRun.status);
+    $("pilot-review-section").hidden = activeRun.status !== "waiting_for_user";
+    $("pilot-correction-section").hidden = activeRun.status !== "needs_correction";
+    restorePilotEvidenceToForm(activeRun.pilotEvidence, activeRun.status);
   } else {
     $("later-step").hidden = false;
   }
@@ -627,6 +637,7 @@ async function showEvidenceForStage(index, run) {
   if (index === 1) artifactName = "STATE.md";
   if (index === 2) artifactName = "G1-DESIGN.md";
   if (index === 4) artifactName = "G2-REPOSITORY.json";
+  if (index === 5) artifactName = "PILOT-DELIVERY.json";
   const evidence = artifactName && run.gateEvidence
     .filter(item => item.artifactName === artifactName)
     .at(-1);
@@ -815,6 +826,109 @@ function updateG2ApprovalButton() {
   const readOnly = Boolean(activeRun && (activeRun.id !== projectRuns[0]?.id
     || ["blocked", "complete"].includes(activeRun.status)));
   $("g2-approve").disabled = readOnly || !g2FormIsComplete();
+}
+
+function readPilotEvidenceFromForm() {
+  const pilotArea = $("pilot-area").value.trim();
+  if (!pilotArea || new TextEncoder().encode(pilotArea).length > 160
+      || /[\u0000-\u001f\u007f-\u009f]/.test(pilotArea)) {
+    throw new Error("Ange ett pilotområde på högst 160 UTF-8-byte utan kontrolltecken.");
+  }
+  const detailModelIds = $("pilot-detail-ids").value.split(/[\s,;]+/).filter(Boolean);
+  if (detailModelIds.length > 32
+      || detailModelIds.some(id => !workflowUuidPattern.test(id))
+      || new Set(detailModelIds).size !== detailModelIds.length) {
+    throw new Error("Ange högst 32 unika, kanoniska UUID:n för detaljmodellerna.");
+  }
+  const overviewValue = $("pilot-overview-id").value.trim();
+  if (overviewValue && (!workflowUuidPattern.test(overviewValue)
+      || detailModelIds.includes(overviewValue))) {
+    throw new Error("Översiktsmodellens UUID måste vara kanoniskt och skilt från detaljmodellerna.");
+  }
+  const reviewNotes = $("pilot-review-notes").value.trim();
+  if (new TextEncoder().encode(reviewNotes).length > 16_384) {
+    throw new Error("Beslutsnoteringarna överskrider gränsen på 16 KiB.");
+  }
+  return {
+    pilotArea,
+    detailModelIds,
+    overviewModelId: overviewValue || null,
+    modelsReviewed: $("pilot-models-reviewed").checked,
+    findingsResolved: $("pilot-findings-resolved").checked,
+    breakdownsLinked: $("pilot-breakdowns-linked").checked,
+    translationsVerified: $("pilot-translations-verified").checked,
+    documentsVerified: $("pilot-documents-verified").checked,
+    handoffsVerified: $("pilot-handoffs-verified").checked,
+    clientReviewed: $("pilot-client-reviewed").checked,
+    sourceFidelityReviewed: $("pilot-source-fidelity-reviewed").checked,
+    reviewNotes
+  };
+}
+
+function pilotEvidenceReadyForReview(evidence) {
+  return evidence.detailModelIds.length > 0
+    && ((evidence.detailModelIds.length === 1 && evidence.overviewModelId === null)
+      || (evidence.detailModelIds.length > 1 && evidence.overviewModelId !== null))
+    && evidence.modelsReviewed && evidence.findingsResolved && evidence.breakdownsLinked
+    && evidence.translationsVerified && evidence.documentsVerified && evidence.handoffsVerified;
+}
+
+function pilotEvidenceComplete(evidence) {
+  return pilotEvidenceReadyForReview(evidence)
+    && evidence.clientReviewed && evidence.sourceFidelityReviewed;
+}
+
+function restorePilotEvidenceToForm(evidence, status) {
+  const current = evidence || {};
+  const rejected = activeRun?.decisions.filter(item => item.gate === "g3").at(-1)?.outcome === "rejected";
+  const resumed = status === "in_progress" && rejected;
+  $("pilot-target-summary").textContent = activeRun?.targetRepositoryId
+    ? `Målrepository-ID: ${activeRun.targetRepositoryId}. Alla pilotändringar ska stanna inom detta scope.`
+    : "Målrepository saknas. Läs om projektet innan du fortsätter.";
+  $("pilot-area").value = current.pilotArea || "";
+  $("pilot-detail-ids").value = (current.detailModelIds || []).join("\n");
+  $("pilot-overview-id").value = current.overviewModelId || "";
+  $("pilot-models-reviewed").checked = current.modelsReviewed === true;
+  $("pilot-findings-resolved").checked = current.findingsResolved === true;
+  $("pilot-breakdowns-linked").checked = current.breakdownsLinked === true;
+  $("pilot-translations-verified").checked = current.translationsVerified === true;
+  $("pilot-documents-verified").checked = current.documentsVerified === true;
+  $("pilot-handoffs-verified").checked = current.handoffsVerified === true;
+  $("pilot-client-reviewed").checked = !resumed && current.clientReviewed === true;
+  $("pilot-source-fidelity-reviewed").checked = !resumed && current.sourceFidelityReviewed === true;
+  $("pilot-review-notes").value = resumed ? "" : current.reviewNotes || "";
+  $("pilot-review-summary").textContent =
+    `Pilot: ${current.pilotArea || "område saknas"} · ${(current.detailModelIds || []).length} detaljmodeller` +
+    `${current.overviewModelId ? " och en översiktsmodell" : ""}.`;
+  $("pilot-review-evidence").textContent = evidence ? JSON.stringify(evidence, null, 2) : "";
+  $("pilot-correction-notes").textContent = current.reviewNotes || "Verksamheten har begärt korrigering.";
+  $("pilot-corrections-confirmed").checked = false;
+  updatePilotButtons();
+}
+
+function updatePilotButtons(showValidation = false) {
+  const writable = Boolean(activeRun?.phase === "pilot" && activeRun.status === "in_progress"
+    && activeRun.id === projectRuns[0]?.id);
+  let evidence;
+  try {
+    evidence = readPilotEvidenceFromForm();
+  } catch (error) {
+    if (showValidation) $("pilot-status").textContent = error.message;
+    $("pilot-save").disabled = true;
+    $("pilot-submit-review").disabled = true;
+    $("pilot-accept").disabled = true;
+    $("pilot-reject").disabled = true;
+    $("pilot-resume").disabled = true;
+    return;
+  }
+  $("pilot-save").disabled = !writable;
+  $("pilot-submit-review").disabled = !writable || !pilotEvidenceReadyForReview(evidence);
+  $("pilot-accept").disabled = activeRun?.status !== "waiting_for_user"
+    || !pilotEvidenceComplete(evidence);
+  $("pilot-reject").disabled = activeRun?.status !== "waiting_for_user"
+    || !evidence.clientReviewed || !evidence.reviewNotes.trim();
+  $("pilot-resume").disabled = activeRun?.status !== "needs_correction"
+    || !pilotEvidenceReadyForReview(evidence) || !$("pilot-corrections-confirmed").checked;
 }
 
 async function restoreCurrentEvidence() {
@@ -1349,6 +1463,175 @@ $("g2-approve").addEventListener("click", async () => {
   }
 });
 
+async function savePilotState(evidence, status, decision = null) {
+  const targetRepositoryId = activeRun.targetRepositoryId;
+  if (!targetRepositoryId || !workflowUuidPattern.test(targetRepositoryId)) {
+    throw new Error("Körningen saknar ett giltigt målrepository. Läs om projektet.");
+  }
+  const artifact = {
+    version: 1,
+    projectId: activeProject.id,
+    runId: activeRun.id,
+    targetRepositoryId,
+    evidence
+  };
+  const saved = await saveArtifact(activeProject.id, "PILOT-DELIVERY.json",
+    JSON.stringify(artifact, null, 2));
+  const gateEvidence = [...activeRun.gateEvidence, {
+    gate: "g3",
+    artifactName: "PILOT-DELIVERY.json",
+    artifactRevision: saved.revision
+  }];
+  const decisions = decision
+    ? [...activeRun.decisions, decision]
+    : [...activeRun.decisions];
+  return patchWorkflowRun({
+    expectedRevision: activeRun.revision,
+    phase: status === "accepted" ? "expansion" : "pilot",
+    status: status === "submitted" ? "waiting_for_user"
+      : status === "rejected" ? "needs_correction" : "in_progress",
+    targetRepositoryId,
+    gateEvidence,
+    decisions,
+    g2Setup: activeRun.g2Setup,
+    pilotEvidence: evidence,
+    generatedModels: activeRun.generatedModels
+  }, run => {
+    if (status === "accepted") {
+      return run.phase === "expansion" && run.status === "in_progress"
+        && run.decisions.some(item => item.gate === "g3"
+          && item.actor === "business_specialist" && item.outcome === "accepted");
+    }
+    if (status === "submitted") {
+      return run.phase === "pilot" && run.status === "waiting_for_user"
+        && run.pilotEvidence && JSON.stringify(run.pilotEvidence) === JSON.stringify(evidence);
+    }
+    if (status === "rejected") {
+      return run.phase === "pilot" && run.status === "needs_correction"
+        && run.decisions.some(item => item.gate === "g3"
+          && item.actor === "business_specialist" && item.outcome === "rejected");
+    }
+    return run.phase === "pilot" && run.status === "in_progress"
+      && run.pilotEvidence && JSON.stringify(run.pilotEvidence) === JSON.stringify(evidence);
+  }, status === "accepted" ? "Piloten godkänd. Körningen fortsätter till expansion."
+    : status === "submitted" ? "Piloten skickad till verksamheten. Modellskrivningar är pausade."
+      : status === "rejected" ? "Avslaget är sparat. Pilotens modellskrivningar är pausade."
+        : "Pilotframsteg sparade.");
+}
+
+for (const event of ["input", "change"]) {
+  $("pilot-workflow").addEventListener(event, () => {
+    $("pilot-status").textContent = "";
+    updatePilotButtons(true);
+  });
+}
+
+$("pilot-save").addEventListener("click", async () => {
+  if (!activeProject || !activeRun || activeRun.phase !== "pilot") return;
+  $("pilot-save").disabled = true;
+  $("pilot-status").textContent = "Sparar pilotframsteg …";
+  try {
+    const evidence = readPilotEvidenceFromForm();
+    const saved = await savePilotState(evidence, "saved");
+    $("pilot-status").textContent = saved ? "Pilotframsteg sparade." : "";
+  } catch (error) {
+    $("pilot-status").textContent = `Pilotframsteg kunde inte sparas: ${error.message}`;
+  } finally {
+    updatePilotButtons();
+  }
+});
+
+$("pilot-submit-review").addEventListener("click", async () => {
+  if (!activeProject || !activeRun || activeRun.phase !== "pilot"
+      || activeRun.status !== "in_progress") return;
+  $("pilot-submit-review").disabled = true;
+  $("pilot-status").textContent = "Sparar pilotunderlag och skickar det till granskning …";
+  try {
+    const evidence = readPilotEvidenceFromForm();
+    if (!pilotEvidenceReadyForReview(evidence)) {
+      throw new Error("Fyll i pilotens modell-ID:n och bekräfta alla kontroller innan inskickning.");
+    }
+    const saved = await savePilotState(evidence, "submitted");
+    if (saved) $("pilot-status").textContent = "Skickad till verksamheten. Modellskrivningar är pausade.";
+  } catch (error) {
+    $("pilot-status").textContent = `Piloten kunde inte skickas till granskning: ${error.message}`;
+  } finally {
+    updatePilotButtons();
+  }
+});
+
+$("pilot-accept").addEventListener("click", async () => {
+  if (!activeProject || !activeRun || activeRun.phase !== "pilot"
+      || activeRun.status !== "waiting_for_user") return;
+  $("pilot-accept").disabled = true;
+  $("pilot-status").textContent = "Sparar verksamhetens godkännande …";
+  try {
+    const evidence = readPilotEvidenceFromForm();
+    if (!pilotEvidenceComplete(evidence)) {
+      throw new Error("Verksamhetsspecialistens beslut och källtrohetsgranskning måste vara bekräftade.");
+    }
+    const decision = {
+      id: randomId(), gate: "g3", actor: "business_specialist",
+      outcome: "accepted", decidedAtMs: Date.now()
+    };
+    const saved = await savePilotState(evidence, "accepted", decision);
+    if (saved) $("pilot-status").textContent = "Piloten godkänd. Körningen fortsätter till expansion.";
+  } catch (error) {
+    $("pilot-status").textContent = `Piloten kunde inte godkännas: ${error.message}`;
+  } finally {
+    updatePilotButtons();
+  }
+});
+
+$("pilot-reject").addEventListener("click", async () => {
+  if (!activeProject || !activeRun || activeRun.phase !== "pilot"
+      || activeRun.status !== "waiting_for_user") return;
+  $("pilot-reject").disabled = true;
+  $("pilot-status").textContent = "Sparar verksamhetens avslag …";
+  try {
+    const evidence = readPilotEvidenceFromForm();
+    if (!evidence.clientReviewed || !evidence.reviewNotes.trim()) {
+      throw new Error("Bekräfta verksamhetsgranskningen och skriv vad som ska korrigeras.");
+    }
+    const decision = {
+      id: randomId(), gate: "g3", actor: "business_specialist",
+      outcome: "rejected", decidedAtMs: Date.now()
+    };
+    const saved = await savePilotState(evidence, "rejected", decision);
+    if (saved) $("pilot-status").textContent = "Avslag sparat. Modellskrivningar är pausade.";
+  } catch (error) {
+    $("pilot-status").textContent = `Avslaget kunde inte sparas: ${error.message}`;
+  } finally {
+    updatePilotButtons();
+  }
+});
+
+$("pilot-resume").addEventListener("click", async () => {
+  if (!activeProject || !activeRun || activeRun.phase !== "pilot"
+      || activeRun.status !== "needs_correction") return;
+  if (!$("pilot-corrections-confirmed").checked) {
+    $("pilot-status").textContent = "Bekräfta först att korrigeringarna är genomförda och verifierade i 2c8.";
+    return;
+  }
+  $("pilot-resume").disabled = true;
+  $("pilot-status").textContent = "Sparar korrigerat underlag och återupptar piloten …";
+  try {
+    const evidence = readPilotEvidenceFromForm();
+    if (!pilotEvidenceReadyForReview(evidence)) {
+      throw new Error("Gör korrigeringarna och bekräfta pilotens kontroller innan du återupptar.");
+    }
+    evidence.clientReviewed = false;
+    evidence.sourceFidelityReviewed = false;
+    evidence.reviewNotes = "";
+    const saved = await savePilotState(evidence, "resumed");
+    $("pilot-status").textContent = saved ? "Piloten återupptagen. Modelländringar kräver fortfarande godkännande." : "";
+  } catch (error) {
+    $("pilot-status").textContent = `Piloten kunde inte återupptas: ${error.message}`;
+  } finally {
+    updatePilotButtons();
+  }
+});
+
 $("g0-form").addEventListener("submit", async event => {
   event.preventDefault();
   if (!$("g0-plan-reviewed").checked) {
@@ -1408,10 +1691,21 @@ function stepPrompt(stage) {
   const g2Context = stage.id === "g2"
     ? `\n\nG2-scope för den här körningen:\n- Målrepository-ID: ${activeRun.targetRepositoryId}\n- Språk-ID:n: ${(activeRun.g2Setup?.languageIds || []).join(", ")}\n- Dokumentrot: ${activeRun.g2Setup?.documentRootKey || ""} → ${activeRun.g2Setup?.documentRootValue || ""}\n- Smoke-symbol-ID (om användaren har skapat den): ${activeRun.g2Setup?.smokeSymbolId || "inte angivet"}\n- Tillåt endast lock_write_repository, create_document_root och link_document enligt G2-verktygspolicyn.\n- Skriv aldrig till ett annat repository. Skapa eller ta bort inte smoke-fixturen; användaren gör det manuellt.\n- Läs tillbaka varje ändring och be användaren bekräfta observerade resultat. Checklistor är mänskliga intyg, inte automatiska 2c8-kontroller.`
     : "";
+  const pilotContext = stage.id === "pilot"
+    ? `\n\nPilotens målrepository-ID: ${activeRun.targetRepositoryId}\n` +
+      `Pilotområde i sparat underlag: ${activeRun.pilotEvidence?.pilotArea || "inte sparat"}\n` +
+      `Detaljmodell-ID:n: ${(activeRun.pilotEvidence?.detailModelIds || []).join(", ") || "inte sparade"}\n` +
+      `Översiktsmodell-ID: ${activeRun.pilotEvidence?.overviewModelId || "inte angivet"}\n` +
+      `Håll alla ändringar inom målrepositoryt. Föreslå eller utför inga ändringar utan separat verktygsgodkännande. ` +
+      `Påstå aldrig att en kontroll är godkänd utan att användaren verifierat resultatet i 2c8. ` +
+      `Pilotens kontrollrutor är mänskliga intyg, inte automatiska mätningar. Vid verktygsfel: stoppa och rapportera felet. ` +
+      `Gör bara säkra readbacks för att förstå felet; repetera inga mutationer förrän resultatet är avstämt.`
+    : "";
   return `Vi arbetar i IMS-projektet "${activeProject.definition.name}", steg ${stage.label}: ${stage.title}.\n\n` +
     `${stage.purpose}\n\nGör så här:\n${instructions}${g1Output}\n\n` +
     `Följ IMS-from-plan-arbetsgången. Hjälp mig med just det här steget, skilj tydligt på sådant du vet från källorna och sådant jag behöver bekräfta. ` +
-    `Föreslå inga modellskrivningar när steget säger att de är spärrade. Avsluta med ett konkret utkast eller nästa fråga.${g2Context}`;
+    `Föreslå inga modellskrivningar när steget säger att de är spärrade. Avsluta med ett konkret utkast eller nästa fråga.` +
+    `${g2Context}${pilotContext}`;
 }
 
 $("step-chat").addEventListener("click", async () => {
@@ -1446,6 +1740,11 @@ $("step-chat").addEventListener("click", async () => {
       $("project-status").textContent = `G2-chatten kunde inte låsas till målrepositoryt: ${error.message}`;
       return;
     }
+  }
+  if (stage.id === "pilot" && (activeRun?.phase !== "pilot"
+      || activeRun.id !== projectRuns[0]?.id || activeRun.status !== "in_progress")) {
+    $("project-status").textContent = "Pilotchatten är endast tillgänglig för den aktiva, pågående pilotkörningen.";
+    return;
   }
   selectedProjectSource = sourceEntries.find(entry => entry.kind === "plan")?.sourceId || "";
   renderProjectSources();

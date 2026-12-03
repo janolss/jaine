@@ -194,6 +194,61 @@
               <p class="hint">Godkännandet är konsultens intyg, inte en automatisk 2c8-verifiering. Varje modelländring kräver fortfarande separat verktygsgodkännande.</p>
             </form>
 
+            <section id="pilot-workflow" class="step-form guided-form" hidden>
+              <section id="pilot-correction-section" class="guided-section" hidden>
+                <h3>Piloten behöver korrigeras</h3>
+                <p id="pilot-correction-notes"></p>
+                <p>Modelländringar är pausade. Läs beslutet, gör korrigeringarna i 2c8 och verifiera dem innan du återupptar arbetet.</p>
+                <label class="review-check"><input id="pilot-corrections-confirmed" type="checkbox">
+                  Jag har genomfört och verifierat de begärda korrigeringarna i 2c8.</label>
+                <button id="pilot-resume" type="button" class="primary">Återuppta pilotkorrigering</button>
+              </section>
+              <section id="pilot-work-section" class="guided-section">
+                <h3>1. Avgränsa och dokumentera piloten</h3>
+                <p id="pilot-target-summary" class="hint"></p>
+                <label for="pilot-area">Pilotområde <span>högst 160 UTF-8-byte</span></label>
+                <input id="pilot-area" type="text" maxlength="160" placeholder="En avgränsad process eller ett verksamhetsområde">
+                <label for="pilot-detail-ids">UUID:n för detaljmodeller <span>1–32, ett per rad</span></label>
+                <textarea id="pilot-detail-ids" rows="4" placeholder="Kopiera modell-ID:n från 2c8."></textarea>
+                <label for="pilot-overview-id">UUID för översiktsmodell <span>Krävs när det finns flera detaljmodeller</span></label>
+                <input id="pilot-overview-id" type="text" autocomplete="off" placeholder="Kopiera modell-ID från 2c8">
+                <p class="hint">Arbetschatten kan hjälpa till att bygga piloten i valt målrepository. Granska alla ändringar och verktygsresultat i 2c8; markeringarna nedan är dina intyg.</p>
+                <label class="review-check"><input id="pilot-models-reviewed" type="checkbox">
+                  Jag har granskat pilotens modeller och deras omfattning.</label>
+                <label class="review-check"><input id="pilot-findings-resolved" type="checkbox">
+                  Jag har bedömt och löst eller dokumenterat granskningsfynd.</label>
+                <label class="review-check"><input id="pilot-breakdowns-linked" type="checkbox">
+                  Jag har verifierat breakdowns och relationer.</label>
+                <label class="review-check"><input id="pilot-translations-verified" type="checkbox">
+                  Jag har verifierat översättningarna.</label>
+                <label class="review-check"><input id="pilot-documents-verified" type="checkbox">
+                  Jag har verifierat dokumentlänkarna.</label>
+                <label class="review-check"><input id="pilot-handoffs-verified" type="checkbox">
+                  Jag har verifierat handoffs mellan processerna.</label>
+                <div class="guided-actions">
+                  <button id="pilot-save" type="button" class="quiet">Spara pilotframsteg</button>
+                  <button id="pilot-submit-review" type="button" class="primary">Skicka till verksamhetsgranskning</button>
+                </div>
+              </section>
+              <section id="pilot-review-section" class="guided-section" hidden>
+                <h3>2. Verksamhetens beslut</h3>
+                <p id="pilot-review-summary" class="hint"></p>
+                <pre id="pilot-review-evidence"></pre>
+                <label class="review-check"><input id="pilot-client-reviewed" type="checkbox">
+                  Verksamhetsspecialisten har granskat och fattat beslut om piloten.</label>
+                <label class="review-check"><input id="pilot-source-fidelity-reviewed" type="checkbox">
+                  Källtrohet och avvikelser är granskade.</label>
+                <label for="pilot-review-notes">Beslutsnoteringar <span>Obligatoriskt vid avslag</span></label>
+                <textarea id="pilot-review-notes" rows="4" maxlength="16384" placeholder="Vid avslag: beskriv vad som behöver korrigeras."></textarea>
+                <div class="guided-actions">
+                  <button id="pilot-reject" type="button" class="deny">Avslå och begära korrigering</button>
+                  <button id="pilot-accept" type="button" class="primary">Godkänn pilot och fortsätt</button>
+                </div>
+              </section>
+              <p id="pilot-status" role="status"></p>
+              <p class="hint">Resultat samlas inte in automatiskt från 2c8. Efter inskickning pausas modellskrivningar tills verksamhetsspecialisten godkänner eller konsulten uttryckligen återupptar en avslagen pilot.</p>
+            </section>
+
             <div id="completed-step" class="completed-step" hidden>
               <h3>Steget är avstämt</h3>
               <p id="completed-summary"></p>
