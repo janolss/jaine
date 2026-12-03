@@ -239,9 +239,10 @@ class FetchModelM8Tests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "platforms"):
             fetch_modelm8.load_lock(path)
 
-    def test_current_lock_has_no_windows_entry(self):
-        with self.assertRaisesRegex(ValueError, "No verified.*windows-x64"):
-            fetch_modelm8.load_lock(fetch_modelm8.LOCK_PATH, "windows-x64")
+    def test_current_lock_pins_a_windows_package(self):
+        lock = fetch_modelm8.load_lock(fetch_modelm8.LOCK_PATH, "windows-x64")
+        self.assertEqual(lock["target"], "windows-x64")
+        self.assertTrue(lock["asset"].endswith("-windows-x64.zip"))
 
     def test_windows_package_requires_cmd_and_node_exe(self):
         self.lock = self.windows_lock()
