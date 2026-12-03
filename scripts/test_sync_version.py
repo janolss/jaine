@@ -59,7 +59,7 @@ class SyncVersionTests(unittest.TestCase):
         before = {f: (self.root / f).read_text(encoding="utf-8") for f in FILES}
         code, _, _ = self.run_main()
         self.assertEqual(code, 0)
-        old = "0.5.0"
+        old = "0.6.0"
         for relative, _ in sync_version.TARGETS:
             after = (self.root / relative).read_text(encoding="utf-8")
             self.assertNotEqual(after, before[relative])
@@ -73,13 +73,13 @@ class SyncVersionTests(unittest.TestCase):
         self.run_main()
         lock = (self.root / "tray/src-tauri/Cargo.lock").read_text(encoding="utf-8")
         original = (REPO / "tray/src-tauri/Cargo.lock").read_text(encoding="utf-8")
-        self.assertEqual(lock.replace('name = "jaine-tray"\nversion = "1.2.3"', 'name = "jaine-tray"\nversion = "0.5.0"'), original)
+        self.assertEqual(lock.replace('name = "jaine-tray"\nversion = "1.2.3"', 'name = "jaine-tray"\nversion = "0.6.0"'), original)
         toml = (self.root / "tray/src-tauri/Cargo.toml").read_text(encoding="utf-8")
         self.assertIn('tauri-build = { version = "2"', toml)
         self.assertIn('rust-version = "1.100.0"', toml)
 
     def test_single_file_difference_is_reported(self):
-        self.replace("tray/package.json", '"version": "0.5.0"', '"version": "0.5.1"')
+        self.replace("tray/package.json", '"version": "0.6.0"', '"version": "0.6.1"')
         code, _, err = self.run_main("--check")
         self.assertEqual(code, 1)
         self.assertIn("tray/package.json", err)
