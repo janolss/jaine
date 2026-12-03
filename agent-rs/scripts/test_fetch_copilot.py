@@ -4,6 +4,7 @@ import io
 from pathlib import Path
 import tarfile
 import tempfile
+import os
 import unittest
 from unittest import mock
 import zipfile
@@ -52,7 +53,8 @@ class FetchCopilotTests(unittest.TestCase):
             destination = Path(temp) / "copilot"
             fetch_copilot.fetch(destination)
             self.assertEqual((destination / "bin/copilot").read_bytes(), b"synthetic executable")
-            self.assertEqual((destination / "bin/copilot").stat().st_mode & 0o777, 0o755)
+            if os.name != "nt":
+                self.assertEqual((destination / "bin/copilot").stat().st_mode & 0o777, 0o755)
             self.assertEqual((destination / "LICENSE.md").read_bytes(), fetch_copilot.LICENSE.read_bytes())
 
     def test_a_zip_target_publishes_copilot_exe(self):

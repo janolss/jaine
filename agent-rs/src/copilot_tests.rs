@@ -1603,6 +1603,7 @@ async fn real_runtime_pat_offline_fails_safely() {
         extract::State,
         http::{HeaderMap, HeaderValue, StatusCode},
     };
+    use std::os::unix::fs::DirBuilderExt;
     use std::sync::{Arc, atomic::Ordering};
 
     let cwd = std::env::current_dir().unwrap().canonicalize().unwrap();
@@ -1738,7 +1739,7 @@ async fn real_runtime_pat_offline_fails_safely() {
 #[tokio::test]
 #[ignore = "requires verified CLI in runtime-test-scratch/copilot/bin/copilot and macOS sandbox-exec"]
 async fn real_runtime_uses_local_model_without_tools_or_cross_session_history() {
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 

@@ -280,7 +280,7 @@ def build(destination, plugin_jar=None, archive=None):
             plugin_dir.mkdir()
             (plugin_dir / "jaine.jar").write_bytes(plugin_data)
             (plugin_dir / "jaine.jar.sha256").write_text(
-                "{}  jaine.jar\n".format(hashlib.sha256(plugin_data).hexdigest()), encoding="ascii"
+                "{}  jaine.jar\n".format(hashlib.sha256(plugin_data).hexdigest()), encoding="ascii", newline="\n"
             )
         if model_target == "windows-x64":
             check_path_lengths(distribution)

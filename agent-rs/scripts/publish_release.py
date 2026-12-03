@@ -160,7 +160,7 @@ def publish(repo, tag, directory, pub_date, gh=run_gh):
 
         def add(asset):
             checksum = Path(str(asset) + ".sha256")
-            checksum.write_text("{}  {}\n".format(sha256(asset), asset.name), encoding="utf-8")
+            checksum.write_text("{}  {}\n".format(sha256(asset), asset.name), encoding="utf-8", newline="\n")
             files.extend([(asset, sha256(asset)), (checksum, sha256(checksum))])
 
         for source, digest, release_name in sources:

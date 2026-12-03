@@ -308,6 +308,7 @@ class BuildDistributionTests(unittest.TestCase):
                 self.assertTrue(all(i.date_time == (2000, 1, 1, 0, 0, 0) for i in archive.infolist()))
                 self.assertIsNone(archive.testzip())
 
+    @unittest.skipIf(os.name == "nt", "execute bits do not exist on Windows")
     def test_tar_archive_is_deterministic_and_keeps_exec_bit(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

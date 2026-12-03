@@ -5,6 +5,7 @@ import argparse
 import hashlib
 import json
 import os
+import posixpath
 from pathlib import Path
 import re
 import stat
@@ -152,6 +153,7 @@ class _Unpacker:
         self.root = root
         self.seen = set()
         self.total = 0
+        self.links = []
 
     def add(self, name, is_dir, executable, size, opener):
         parts = _member_parts(name)
@@ -180,6 +182,30 @@ class _Unpacker:
         os.chmod(str(target), 0o755 if executable else 0o644)
 
 
+    def add_symlink(self, name, linkname):
+        """Remember a relative link that stays inside the package (npm's `.bin` entries).
+
+        Links are created last, so no later member can be written through one.
+        """
+        parts = _member_parts(name)
+        key = tuple(part.casefold() for part in parts)
+        if key in self.seen:
+            raise ValueError("Duplicate path in modelM8 archive: {!r}".format(name))
+        self.seen.add(key)
+        if (os.name == "nt" or not linkname or "\0" in linkname or "\\" in linkname
+                or linkname.startswith("/") or len(linkname) > 1024):
+            raise ValueError("Unsafe link in modelM8 archive: {!r}".format(name))
+        resolved = posixpath.normpath(posixpath.join(posixpath.dirname(name), linkname))
+        if resolved.split("/")[0] != PACKAGE_DIR or resolved == PACKAGE_DIR or ".." in resolved.split("/"):
+            raise ValueError("Unsafe link in modelM8 archive: {!r}".format(name))
+        self.links.append((self.root.joinpath(*parts), linkname))
+
+    def finish(self):
+        for target, linkname in self.links:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            os.symlink(linkname, str(target))
+
+
 def extract_archive(archive, unpacked):
     """Unpack a `.tar.gz` or `.zip` with only regular files and directories below `modelm8/`."""
     unpacker = _Unpacker(unpacked)
@@ -197,10 +223,14 @@ def extract_archive(archive, unpacked):
     else:
         with tarfile.open(archive, mode="r:gz") as bundle:
             for member in bundle:
+                if member.issym():
+                    unpacker.add_symlink(member.name, member.linkname)
+                    continue
                 if not (member.isreg() or member.isdir()):
                     raise ValueError("Unsafe member type in modelM8 archive: {!r}".format(member.name))
                 unpacker.add(member.name, member.isdir(), bool(member.mode & 0o111),
                              member.size, lambda member=member: bundle.extractfile(member))
+    unpacker.finish()
 
 
 def launcher_path(package, target):

@@ -79,7 +79,7 @@ class PublishReleaseTests(unittest.TestCase):
             (self.directory / name).write_bytes(data)
         for name in ("jaine-macos-arm64.tar.gz", "jaine-windows-x64.zip"):
             (self.directory / (name + ".sha256")).write_text(
-                "{}  {}\n".format(digest_of(self.contents[name]), name), encoding="utf-8"
+                "{}  {}\n".format(digest_of(self.contents[name]), name), encoding="utf-8", newline="\n"
             )
         (self.directory / "JAIne.app.tar.gz.sig").write_text("APPSIG\n", encoding="utf-8")
         (self.directory / "JAIne-setup.exe.sig").write_text("EXESIG\n", encoding="utf-8")

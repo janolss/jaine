@@ -1,6 +1,7 @@
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import tarfile
 import tempfile
@@ -251,6 +252,7 @@ class FetchModelM8Tests(unittest.TestCase):
                 self.fetch_archive(self.zip_archive(members))
             self.assertFalse(self.destination.exists())
 
+    @unittest.skipIf(os.name == "nt", "execute bits do not exist on Windows")
     def test_posix_launcher_must_be_executable(self):
         manifest = json.dumps(self.manifest()).encode()
         data = self.tar_archive([("modelm8/bin/modelm8", b"x"), ("modelm8/manifest.json", manifest)])
@@ -303,6 +305,21 @@ class FetchModelM8Tests(unittest.TestCase):
             with self.subTest(label), self.assertRaisesRegex(ValueError, "archive"):
                 self.fetch_archive(self.tar_archive(members, extra=extra))
             self.assertFalse(self.destination.exists())
+
+    @unittest.skipIf(os.name == "nt", "symbolic links in packages are POSIX only")
+    def test_relative_links_inside_the_package_are_kept(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            unpacker = fetch_modelm8._Unpacker(root)
+            unpacker.add("modelm8/app/node_modules/dotenv/bin/dotenv.js", False, True, 1, lambda: io.BytesIO(b"x"))
+            unpacker.add_symlink("modelm8/app/node_modules/.bin/dotenv", "../dotenv/bin/dotenv.js")
+            unpacker.finish()
+            link = root / "modelm8/app/node_modules/.bin/dotenv"
+            self.assertTrue(link.is_symlink())
+            self.assertEqual(link.read_bytes(), b"x")
+            for name, target in (("modelm8/a/l", "../../x"), ("modelm8/a/m", "/etc/passwd"), ("modelm8/a/n", "..")):
+                with self.subTest(target), self.assertRaisesRegex(ValueError, "Unsafe link"):
+                    fetch_modelm8._Unpacker(root).add_symlink(name, target)
 
     def test_size_limit_is_enforced(self):
         manifest = json.dumps(self.manifest()).encode()
