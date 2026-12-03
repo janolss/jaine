@@ -365,7 +365,7 @@ async fn source_pages_are_bounded_isolated_and_fail_closed() {
             .status(),
         StatusCode::SERVICE_UNAVAILABLE
     );
-    fs::remove_file(&source_root).unwrap();
+    crate::test_support::remove_link(&source_root).unwrap();
     symlink(data.join("nonexistent"), &source_root).unwrap();
     assert_eq!(
         client
@@ -377,7 +377,7 @@ async fn source_pages_are_bounded_isolated_and_fail_closed() {
             .status(),
         StatusCode::SERVICE_UNAVAILABLE
     );
-    fs::remove_file(&source_root).unwrap();
+    crate::test_support::remove_link(&source_root).unwrap();
     fs::rename(&moved_root, &source_root).unwrap();
     drop(agent);
     let restarted = serve(make_router()).await;
@@ -5241,7 +5241,7 @@ async fn projects_are_authenticated_persistent_isolated_and_fail_closed() {
         get(ids[0].clone()).send().await.unwrap().status(),
         StatusCode::SERVICE_UNAVAILABLE
     );
-    fs::remove_file(root.join("extra-link")).unwrap();
+    crate::test_support::remove_link(root.join("extra-link")).unwrap();
     make_world_readable(&path);
     assert_eq!(
         list().send().await.unwrap().status(),
@@ -5273,7 +5273,7 @@ async fn projects_are_authenticated_persistent_isolated_and_fail_closed() {
         response.json::<Value>().await.unwrap(),
         json!({"error":"Project storage failed"})
     );
-    fs::remove_file(data.join("projects")).unwrap();
+    crate::test_support::remove_link(data.join("projects")).unwrap();
     fs::write(data.join("projects"), b"not a directory").unwrap();
     assert_eq!(
         client

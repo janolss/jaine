@@ -71,6 +71,7 @@ impl Fixture {
             .args(["web", "--no-browser", "--stop-on-stdin-close"])
             .current_dir(&self.root)
             .env_clear()
+            .envs(system_env())
             .env("HOME", &home)
             .env("USERPROFILE", &home)
             .env("XDG_DATA_HOME", self.root.join("xdg-data"))
@@ -88,6 +89,15 @@ impl Drop for Fixture {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.root);
     }
+}
+
+/// `env_clear()` also removes `SystemRoot`, without which Windows programs cannot even open a
+/// network socket (WSAEPROVIDERFAILEDINIT); keep it and nothing else.
+fn system_env() -> Vec<(&'static str, String)> {
+    ["SystemRoot"]
+        .into_iter()
+        .filter_map(|name| std::env::var(name).ok().map(|value| (name, value)))
+        .collect()
 }
 
 fn find_agent_file(dir: &Path) -> Option<PathBuf> {

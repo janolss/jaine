@@ -1337,12 +1337,6 @@ mod tests {
         let data = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("target")
             .join(format!("saved-chat-web-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&data).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o700)).unwrap();
-        }
         crate::platform::private_fs::private_dir(&data).unwrap();
         let manager = Arc::new(mcp::StdioManager::pending_web_key());
         let mut config = test_config(String::new());

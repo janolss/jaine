@@ -6,6 +6,15 @@ use std::process::{Command, Output};
 use std::time::{Duration, Instant};
 
 /// A test double built by `cargo test` (see `tests/support`), next to `target/<profile>/deps`.
+/// `env_clear()` also removes `SystemRoot`, without which Windows programs cannot even open a
+/// network socket (WSAEPROVIDERFAILEDINIT); keep it and nothing else.
+fn system_env() -> Vec<(&'static str, String)> {
+    ["SystemRoot"]
+        .into_iter()
+        .filter_map(|name| std::env::var(name).ok().map(|value| (name, value)))
+        .collect()
+}
+
 fn example(name: &str) -> PathBuf {
     let exe = std::env::current_exe().unwrap();
     let mut path = exe
@@ -96,6 +105,7 @@ impl Fixture {
             .args(args)
             .current_dir(self.root.join("work"))
             .env_clear()
+            .envs(system_env())
             .env("HOME", self.root.join("home"))
             .env("USERPROFILE", self.root.join("home"))
             .env("AGENT_TOKEN", "test-token");
@@ -247,6 +257,7 @@ async fn web_key_agent_waits_for_explicit_request_without_logging_key() {
         Command::new(&fixture.agent)
             .current_dir(fixture.root.join("work"))
             .env_clear()
+            .envs(system_env())
             .env("HOME", fixture.root.join("home"))
             .env("PORT", "0")
             .env("AGENT_TOKEN", "test-token")
@@ -328,6 +339,7 @@ fn startup_log_omits_ollama_url() {
     let mut child = Command::new(&fixture.agent)
         .current_dir(fixture.root.join("work"))
         .env_clear()
+            .envs(system_env())
         .env("HOME", fixture.root.join("home"))
         .env("PORT", "0")
         .env("AGENT_TOKEN", "test-token")
@@ -831,6 +843,7 @@ fn non_unicode_persistent_session_flag_is_rejected_without_printing_it() {
         .arg("doctor")
         .current_dir(fixture.root.join("work"))
         .env_clear()
+        .envs(system_env())
         .env("HOME", fixture.root.join("home"))
         .env("AGENT_TOKEN", "test-token")
         .env(
@@ -851,6 +864,7 @@ fn cli_rejects_doctor_arguments_without_starting_the_server() {
     let output = Command::new(&fixture.agent)
         .args(["doctor", "unexpected"])
         .env_clear()
+        .envs(system_env())
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(2));
@@ -1069,6 +1083,7 @@ async fn modelm8_http_declaration_handles_legacy_invalid_errors_and_timeout() {
             .args(["doctor", "--modelm8"])
             .current_dir(fixture.root.join("work"))
             .env_clear()
+            .envs(system_env())
             .env("HOME", fixture.root.join("home"))
             .env("AGENT_TOKEN", "synthetic-agent-secret")
             .env("USE_LLM", "false")
@@ -1168,6 +1183,7 @@ async fn modelm8_http_offline_and_redirect_do_not_contact_destination() {
             .args(args)
             .current_dir(fixture.root.join("work"))
             .env_clear()
+            .envs(system_env())
             .env("HOME", fixture.root.join("home"))
             .env("AGENT_TOKEN", "test-token")
             .env("USE_LLM", "false")

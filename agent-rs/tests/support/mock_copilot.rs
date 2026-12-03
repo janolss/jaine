@@ -259,6 +259,19 @@ fn models() -> Value {
     ]})
 }
 
+/// Whether two paths name the same directory, whatever links or `\\?\` prefixes they use
+/// (macOS temporary directories live behind a symbolic link).
+fn same_directory(a: &str, b: &str) -> bool {
+    let plain = |path: &str| {
+        let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| PathBuf::from(path));
+        canonical
+            .to_string_lossy()
+            .trim_start_matches(r"\\?\")
+            .to_owned()
+    };
+    plain(a) == plain(b)
+}
+
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("--sleep") {
@@ -301,7 +314,7 @@ fn main() {
             == Some(&*Path::new(copilot_home.as_deref().unwrap_or("")).join("test-home").to_string_lossy()),
         "fixture_runtime_home": home.is_some()
             && home == copilot_home
-            && home.as_deref() == Some(cwd_text.as_str()),
+            && home.as_deref().is_some_and(|home| same_directory(home, &cwd_text)),
         "fixture_pat_a": token.as_deref() == Some("fixture-pat-a"),
         "fixture_pat_b": token.as_deref() == Some("fixture-pat-b"),
     })];

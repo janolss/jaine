@@ -2192,9 +2192,7 @@ mod persistence_tests {
                 0o600
             );
         }
-        assert!(crate::platform::private_fs::is_private_dir(
-            &fs::File::open(&data).unwrap()
-        ));
+        assert!(crate::platform::private_fs::existing_private_dir(&data).unwrap());
         assert!(crate::platform::private_fs::is_private_file(
             &fs::File::open(data.join("sessions.json")).unwrap()
         ));

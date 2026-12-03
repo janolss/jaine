@@ -152,7 +152,7 @@ async fn terminate_ends_the_child_and_its_grandchild() {
         .env(MODE, "parent")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(Stdio::inherit());
     ProcessTree::prepare(&mut command);
     let mut child = command.spawn().unwrap();
     let mut tree = ProcessTree::attach(&child).unwrap();

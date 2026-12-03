@@ -62,6 +62,19 @@ jobs:
 
       # Tests that cannot pass on Windows yet are marked `#[cfg_attr(windows, ignore = "W-..")]`
       # by the track that owns them.
+      # The Windows trust checks walk every parent directory; this shows what they see.
+      - name: Show the permissions of the workspace directories
+        shell: pwsh
+        run: |
+          whoami /user
+          $path = (Get-Location).Path
+          while ($path) {
+            icacls $path | Select-Object -First 12
+            $parent = Split-Path $path -Parent
+            if ($parent -eq $path -or -not $parent) { break }
+            $path = $parent
+          }
+
       - name: Test agent
         run: cargo +1.98.1 test --locked --no-fail-fast
 

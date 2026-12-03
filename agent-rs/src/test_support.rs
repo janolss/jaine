@@ -75,6 +75,13 @@ pub(crate) fn make_world_readable(path: impl AsRef<Path>) {
     }
 }
 
+/// Removes a file or a symbolic link; a link to a directory is removed like a directory on
+/// Windows.
+pub(crate) fn remove_link(path: impl AsRef<Path>) -> std::io::Result<()> {
+    let path = path.as_ref();
+    std::fs::remove_file(path).or_else(|error| std::fs::remove_dir(path).map_err(|_| error))
+}
+
 /// A symbolic link at `link` that points to `target` (a file or a directory).
 pub(crate) fn symlink(target: impl AsRef<Path>, link: impl AsRef<Path>) -> std::io::Result<()> {
     let (target, link) = (target.as_ref(), link.as_ref());
