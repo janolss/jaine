@@ -27,9 +27,16 @@ a chat application:
   decision and a G1 business-specialist decision. G0/G1 evidence is stored as
   revisioned project artifacts. G0 records an agreed target-repository name
   separately in `STATE.md`; the repository ID and access are verified in G2.
-  A stale checkpoint response reloads the current run without marking the gate
-  approved. Handoff and later stages are visible but not yet active in the web
-  workflow.
+  Handoff records the contract before G2's scoped repository and smoke checks.
+  Pilot/G3 records model IDs, the overview-model rule, consultant attestations
+  for reviews, breakdowns, translations, documents and handoffs, and a
+  revisioned `PILOT-DELIVERY.json`. Submission pauses model writes until the
+  business specialist accepts or rejects. Rejection stores correction notes;
+  work resumes only after an explicit correction confirmation. Acceptance
+  advances to Expansion. These checklists are human attestations, not observed
+  2c8 results. A stale checkpoint response reloads the current run without
+  marking the gate approved. Expansion and later stages remain visible but are
+  not yet active in the web workflow.
 - **Project chat and history:** open the workspace's chat for the current step;
   the session is bound to the project and may include one selected source in a
   question. Run history is read-only. A new run can be forked from a selected

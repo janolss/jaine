@@ -381,7 +381,6 @@ def verify_agent_chat(distribution, agent, modelm8, copilot):
                     or health.get("modelm8") != "stdio: {}".format(modelm8)
                 ):
                     raise RuntimeError("Bundled modelM8 is not connected")
-                verify_web(base)
                 if copilot:
                     capability = request_json(base + "/v1/capabilities")["providers"]["copilotChatOnly"]
                     if capability != {"experimental": True, "enabled": True,

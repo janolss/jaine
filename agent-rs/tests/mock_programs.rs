@@ -20,6 +20,38 @@ fn example(name: &str) -> PathBuf {
 }
 
 /// Copies the example into a fresh directory, as the real tests do.
+/// A binary that was just copied can fail to start with "text file busy" (ETXTBSY) when another
+/// test thread forks while the copy's write handle is still open; starting it again works.
+trait Retry {
+    fn spawn_retry(&mut self) -> std::io::Result<Child>;
+    fn output_retry(&mut self) -> std::io::Result<std::process::Output>;
+    fn status_retry(&mut self) -> std::io::Result<std::process::ExitStatus>;
+}
+
+fn busy_retry<T>(mut start: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    for _ in 0..100 {
+        match start() {
+            Err(error) if error.raw_os_error() == Some(26) => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            other => return other,
+        }
+    }
+    start()
+}
+
+impl Retry for Command {
+    fn spawn_retry(&mut self) -> std::io::Result<Child> {
+        busy_retry(|| self.spawn())
+    }
+    fn output_retry(&mut self) -> std::io::Result<std::process::Output> {
+        busy_retry(|| self.output())
+    }
+    fn status_retry(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        busy_retry(|| self.status())
+    }
+}
+
 fn fresh_copy(name: &str) -> (PathBuf, PathBuf) {
     let dir = std::env::temp_dir().join(format!("jaine-mock-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -43,7 +75,7 @@ impl Mcp {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
-            .spawn()
+            .spawn_retry()
             .unwrap();
         let stdin = child.stdin.take().unwrap();
         let stdout = BufReader::new(child.stdout.take().unwrap());
@@ -126,7 +158,7 @@ fn mock_mcp_speaks_the_protocol_and_records_control_files() {
 fn mock_mcp_failure_modes_follow_the_control_files() {
     let (dir, binary) = fresh_copy("mock-mcp");
     std::fs::write(dir.join("fail-start"), "").unwrap();
-    let status = Command::new(&binary).env_clear().status().unwrap();
+    let status = Command::new(&binary).env_clear().status_retry().unwrap();
     assert_eq!(status.code(), Some(1));
     std::fs::remove_file(dir.join("fail-start")).unwrap();
 
@@ -197,7 +229,7 @@ fn mock_copilot_round_trip_writes_the_receipt() {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .spawn()
+        .spawn_retry()
         .unwrap();
     let stdin = child.stdin.take().unwrap();
     let stdout = BufReader::new(child.stdout.take().unwrap());
@@ -283,7 +315,7 @@ fn mock_copilot_login_and_sleep_modes() {
         .env_clear()
         .args(["login", "--web-flow"])
         .stdin(Stdio::null())
-        .output()
+        .output_retry()
         .unwrap();
     assert!(status.status.success());
     assert!(status.stdout.is_empty());
@@ -291,7 +323,7 @@ fn mock_copilot_login_and_sleep_modes() {
     let status = Command::new(&binary)
         .env_clear()
         .args(["--sleep", "1"])
-        .status()
+        .status_retry()
         .unwrap();
     assert!(status.success());
     assert!(started.elapsed() >= std::time::Duration::from_millis(900));
