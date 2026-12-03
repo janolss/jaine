@@ -102,6 +102,14 @@ final class PluginConfigTest {
     }
   }
 
+  private static String diagnose(java.nio.file.Path file) {
+    try {
+      return "size=" + java.nio.file.Files.size(file) + " regular=" + java.nio.file.Files.isRegularFile(file,
+          java.nio.file.LinkOption.NOFOLLOW_LINKS) + " bytes=" + java.nio.file.Files.readAllBytes(file).length
+          + " owner=" + java.nio.file.Files.getOwner(file);
+    } catch (Exception ex) { return ex.toString(); }
+  }
+
   private static JaineConfig.AclRule allow(String who) { return new JaineConfig.AclRule(true, who); }
 
   @Test
@@ -142,7 +150,7 @@ final class PluginConfigTest {
               java.nio.file.attribute.AclEntryPermission.READ_ACL,
               java.nio.file.attribute.AclEntryPermission.SYNCHRONIZE).build();
       view.setAcl(List.of(entry));
-      assertNotNull(JaineConfig.announcedAgent(), "only the owner may read");
+      assertNotNull(JaineConfig.announcedAgent(), "only the owner may read: " + diagnose(file));
 
       view.setAcl(List.of(entry, java.nio.file.attribute.AclEntry.newBuilder(entry).setPrincipal(users).build()));
       assertNull(JaineConfig.announcedAgent(), "another principal may read");
