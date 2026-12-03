@@ -141,7 +141,8 @@ final class PluginConfigTest {
               java.nio.file.attribute.AclEntryPermission.READ_ATTRIBUTES,
               java.nio.file.attribute.AclEntryPermission.READ_ACL).build();
       view.setAcl(List.of(entry));
-      assertNotNull(JaineConfig.announcedAgent(), "only the owner may read");
+      assertNotNull(JaineConfig.announcedAgent(), "only the owner may read: owner=" + java.nio.file.Files.getOwner(file)
+          + " user=" + me + " acl=" + view.getAcl());
 
       view.setAcl(List.of(entry, java.nio.file.attribute.AclEntry.newBuilder(entry).setPrincipal(users).build()));
       assertNull(JaineConfig.announcedAgent(), "another principal may read");
