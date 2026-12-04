@@ -1899,7 +1899,7 @@ fn router_with_project_data(
             post(ims_workflow::set_active_area).layer(DefaultBodyLimit::max(4 * 1024)),
         )
         .route("/v1/project-pages", get(projects::list_page))
-        .route("/v1/projects/{id}", get(projects::get))
+        .route("/v1/projects/{id}", get(projects::get).delete(projects::delete))
         .route("/v1/projects/{id}/artifacts", get(projects::list_artifacts))
         .route(
             "/v1/projects/{id}/artifact-pages",

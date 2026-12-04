@@ -255,6 +255,45 @@ function projectButton(project, className = "") {
   return button;
 }
 
+// Two clicks delete: the first arms the button, the second (within a minute) confirms.
+function armedDelete(button, label, action) {
+  let timer = null;
+  const rest = button.textContent;
+  button.addEventListener("click", async () => {
+    if (!timer) {
+      button.textContent = label;
+      timer = setTimeout(() => { timer = null; button.textContent = rest; }, 60000);
+      return;
+    }
+    clearTimeout(timer);
+    timer = null;
+    button.textContent = rest;
+    button.disabled = true;
+    try { await action(); } finally { button.disabled = false; }
+  });
+}
+
+async function deleteProject(project) {
+  const status = activeProject?.id === project.id ? $("project-status") : $("project-list-status");
+  status.textContent = `Raderar ${project.definition.name} …`;
+  try {
+    await request(`/v1/projects/${encodeURIComponent(project.id)}`, { method: "DELETE" });
+    if (activeProject?.id === project.id) {
+      if (session) resetSession();
+      resetProjectForms();
+      activeProject = null;
+      activeRun = null;
+      projectRuns = [];
+      sourceEntries = [];
+      showView("library");
+    }
+    await refreshProjects();
+    $("project-list-status").textContent = `Projektet "${project.definition.name}" är raderat.`;
+  } catch (error) {
+    status.textContent = `Projektet kunde inte raderas: ${error.message}`;
+  }
+}
+
 function renderProjectLibrary() {
   $("project-nav").replaceChildren();
   $("project-cards").replaceChildren();
@@ -303,7 +342,12 @@ function renderProjectLibrary() {
     }
     const open = projectButton(project, "quiet");
     open.textContent = "Öppna projekt";
-    card.append(heading, description, nextAction, meta, open);
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.className = "quiet danger";
+    remove.textContent = "Radera";
+    armedDelete(remove, `Klicka igen för att radera "${project.definition.name}" för gott`, () => deleteProject(project));
+    card.append(heading, description, nextAction, meta, open, remove);
     $("project-cards").append(card);
   }
   $("project-empty").hidden = projects.length > 0;
@@ -4710,6 +4754,9 @@ $("chat-back").addEventListener("click", () => {
   showView("workspace");
   if (activeRun) void loadWorkflowToolEvents(activeRun, true);
 });
+armedDelete($("project-delete"), "Klicka igen för att radera projektet för gott",
+  () => activeProject ? deleteProject(activeProject) : Promise.resolve());
+
 $("workspace-back").addEventListener("click", () => {
   if (activeView === "chat" && activeProject) {
     showView("workspace");

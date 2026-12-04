@@ -66,6 +66,18 @@ fn jobs() -> &'static Mutex<HashMap<(Uuid, Uuid), Arc<Job>>> {
     JOBS.get_or_init(Default::default)
 }
 
+/// True while any analysis job of the project is running or stopping.
+pub(crate) fn project_has_active_job(project_id: Uuid) -> bool {
+    jobs().lock().unwrap_or_else(|e| e.into_inner()).iter().any(|((project, _), job)| {
+        *project == project_id
+            && job
+                .status
+                .lock()
+                .map(|status| matches!(status.state, "running" | "stopping"))
+                .unwrap_or(false)
+    })
+}
+
 fn reply(status: StatusCode, value: Value) -> Response {
     (status, [(header::CACHE_CONTROL, "no-store")], Json(value)).into_response()
 }

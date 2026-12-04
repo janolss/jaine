@@ -13549,3 +13549,67 @@ async fn the_g2_smoke_endpoint_demands_auth_and_a_run_that_is_ready_for_it() {
         .unwrap();
     assert!(bad.status().is_client_error());
 }
+
+#[tokio::test]
+async fn a_project_can_be_deleted_with_everything_stored_for_it() {
+    use std::path::PathBuf;
+    use uuid::Uuid;
+
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join(format!("project-delete-{}", Uuid::new_v4()));
+    let data = root.join("Data");
+    let agent = serve(crate::router_with_project_data(
+        test_config("http://127.0.0.1:1", 5000, false, 1),
+        Some(data.clone()),
+    ))
+    .await;
+    let client = reqwest::Client::new();
+    let mut ids = Vec::new();
+    for name in ["keep", "drop"] {
+        let project: Value = client
+            .post(format!("{}/v1/projects", agent.url))
+            .bearer_auth("test-token")
+            .json(&json!({"name": name}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let id = project["id"].as_str().unwrap().to_owned();
+        let put = client
+            .put(format!("{}/v1/projects/{id}/artifacts/NOTE.md", agent.url))
+            .bearer_auth("test-token")
+            .json(&json!({"revision": "new", "text": "hej"}))
+            .send()
+            .await
+            .unwrap();
+        assert!(put.status().is_success(), "{}", put.status());
+        ids.push(id);
+    }
+    let url = |id: &str| format!("{}/v1/projects/{id}", agent.url);
+    assert_eq!(
+        client.delete(url(&ids[1])).send().await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let gone = client.delete(url(&ids[1])).bearer_auth("test-token").send().await.unwrap();
+    assert_eq!(gone.status(), StatusCode::OK);
+    for status_url in [url(&ids[1]), format!("{}/artifacts/NOTE.md", url(&ids[1]))] {
+        let resp = client.get(status_url).bearer_auth("test-token").send().await.unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    }
+    assert!(!data.join("workspace").join(&ids[1]).exists());
+    let again = client.delete(url(&ids[1])).bearer_auth("test-token").send().await.unwrap();
+    assert_eq!(again.status(), StatusCode::NOT_FOUND);
+    // The other project is untouched.
+    let kept = client.get(url(&ids[0])).bearer_auth("test-token").send().await.unwrap();
+    assert_eq!(kept.status(), StatusCode::OK);
+    let note = client
+        .get(format!("{}/artifacts/NOTE.md", url(&ids[0])))
+        .bearer_auth("test-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(note.status(), StatusCode::OK);
+}

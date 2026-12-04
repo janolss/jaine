@@ -87,7 +87,7 @@ function harness(modelReplies, extraReplies = {}) {
     "g2-form", "g2-target-summary", "g2-language-ids", "g2-root-key", "g2-root-value",
     "g2-repository-confirmed", "g2-empty-confirmed", "g2-scope-locked", "g2-smoke-symbol",
     "g2-smoke-link-verified", "g2-smoke-create", "g2-smoke-cleanup", "g2-smoke-status", "g2-languages-verified", "g2-fixture-removed", "g2-status",
-    "g2-save", "g2-approve",
+    "g2-save", "g2-approve", "project-delete",
     "pilot-workflow", "pilot-work-section", "pilot-target-summary", "pilot-saved-area",
     "pilot-design-status", "pilot-design", "pilot-design-retry", "pilot-handoff-status", "pilot-handoff",
     "pilot-handoff-retry", "pilot-area",
@@ -3173,4 +3173,23 @@ test("opening another project clears every workflow field and status of the prev
   assert.equal(elements["g2-fixture-removed"].checked, false);
   assert.equal(elements["g1-auto-status"].textContent, "");
   assert.equal(elements["folder-path"].value, "");
+});
+
+test("a project is deleted only after a second click and the library is refreshed", async () => {
+  const { elements, context, calls, ready } = harness([], {
+    __fetch: async (url, options) => {
+      if (url === "/v1/projects/p" && options?.method === "DELETE") return { deleted: true };
+      return undefined;
+    }
+  });
+  await ready;
+  vm.runInNewContext(`activeProject = { id: "p", definition: { name: "P" } };`, context);
+  await elements["project-delete"].emit("click");
+  assert.equal(calls.some(call => call.options?.method === "DELETE"), false);
+  assert.match(elements["project-delete"].textContent, /Klicka igen/);
+  await elements["project-delete"].emit("click");
+  const del = calls.find(call => call.options?.method === "DELETE");
+  assert.equal(del.url, "/v1/projects/p");
+  assert.equal(vm.runInNewContext("activeProject", context), null);
+  assert.equal(elements["project-library"].hidden, false);
 });

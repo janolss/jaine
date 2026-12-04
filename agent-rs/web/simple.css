@@ -269,3 +269,6 @@ dialog button { margin-top: 12px; margin-right: 8px; }
   .project-chat-banner button { align-self: flex-start; }
 }
 @media (prefers-reduced-motion: reduce) { .sidebar { transition: none; } }
+
+button.danger { color: #b3261e; border-color: #b3261e; }
+button.danger:hover:not(:disabled) { background: rgba(179, 38, 30, 0.08); }

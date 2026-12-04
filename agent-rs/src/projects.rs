@@ -949,6 +949,53 @@ pub async fn create(
     }
 }
 
+/// `DELETE /v1/projects/{id}`: removes a project with its sources, artifacts, runs and history.
+pub async fn delete(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    ApiPath(id): ApiPath<String>,
+) -> Response {
+    if !authorized(&headers, &state) {
+        return response(StatusCode::UNAUTHORIZED, json!({"error": "Unauthorized"}));
+    }
+    let id = match Uuid::parse_str(&id) {
+        Ok(parsed) if parsed.to_string() == id => parsed,
+        _ => return response(StatusCode::BAD_REQUEST, json!({"error": "Invalid project ID"})),
+    };
+    let Some(data) = state.project_data.clone() else {
+        return response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error": "Project storage unavailable"}),
+        );
+    };
+    if crate::analysis_job::project_has_active_job(id) {
+        return response(
+            StatusCode::CONFLICT,
+            json!({"error": "Analysen pågår. Stoppa den innan projektet tas bort."}),
+        );
+    }
+    // Serialises with workflow writes so no run is mid-update while the files disappear.
+    let Ok(_lock) = crate::ims_workflow::lock_workflow_operation(data.clone(), &id.to_string()).await
+    else {
+        return response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error": "Project storage unavailable"}),
+        );
+    };
+    match tokio::task::spawn_blocking(move || disk::delete(&data, id)).await {
+        Ok(Ok(true)) => response(StatusCode::OK, json!({"deleted": true})),
+        Ok(Ok(false)) => response(StatusCode::NOT_FOUND, json!({"error": "Project not found"})),
+        Ok(Err(GetError::Corrupt)) => response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error": "Project data is corrupt"}),
+        ),
+        _ => response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error": "Project storage unavailable"}),
+        ),
+    }
+}
+
 pub async fn get(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -2402,6 +2449,35 @@ mod disk {
             Ok(_) => {}
         }
         read_project(&path, id).map(|p| Some(p.project()))
+    }
+
+    /// Removes a project and everything stored for it. The project file goes first, so a
+    /// crash part-way leaves only unreachable orphan directories, never a half-visible project.
+    pub(super) fn delete(data: &Path, id: Uuid) -> Result<bool, GetError> {
+        let store = Store::open(data).map_err(|_| GetError::Storage)?;
+        let path = store.dir.join(format!("{id}.json"));
+        match fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(_) => return Err(GetError::Storage),
+            Ok(_) => {}
+        }
+        read_project(&path, id)?;
+        fs::remove_file(&path).map_err(|_| GetError::Storage)?;
+        sync_dir(&store.dir).map_err(|_| GetError::Storage)?;
+        for root in ["workspace-sources", "workspace", "workspace-history", "workspace-tool-events"] {
+            let dir = data.join(root).join(id.to_string());
+            match fs::symlink_metadata(&dir) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => return Err(GetError::Storage),
+                // A link is never followed: removing it only drops the link itself.
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    fs::remove_file(&dir).map_err(|_| GetError::Storage)?;
+                }
+                Ok(_) => fs::remove_dir_all(&dir).map_err(|_| GetError::Storage)?,
+            }
+        }
+        let _ = fs::remove_file(data.join("ims-operation-locks").join(format!("{id}.lock")));
+        Ok(true)
     }
 
     fn read_project(path: &Path, id: Uuid) -> Result<StoredProject, GetError> {
