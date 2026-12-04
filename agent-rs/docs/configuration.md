@@ -43,7 +43,7 @@ with higher priority exists. Copy the generated `AGENT_TOKEN` to the plugin's co
 | `USE_LLM` | `true` | `false`, `0` or `no` turns off all model calls (rule-based mode; only repository lists). |
 | `OLLAMA_BASE_URL` | `http://localhost:11434` | Ollama server. |
 | `OLLAMA_MODEL` | `gemma4:12b-mlx` on macOS arm64, `gemma3:12b` elsewhere (the MLX build only exists on Apple silicon) | Default model for new sessions. |
-| `OLLAMA_TIMEOUT_MS` | `120000` | Timeout per Ollama request, including loading the model. |
+| `OLLAMA_TIMEOUT_MS` | `900000` | Timeout per Ollama request, including loading the model. Long on purpose: local models are slow and G1 analysis is a batch job. |
 | `MAX_TOOL_ROUNDS` | `6` | Tool rounds per turn in the tool loop (12 in web mode; doubled for Copilot). |
 | `SOURCE_GROUNDED` | `true` | `false` uses the generic tool loop instead of the source-grounded mode. See [chat](chat.md#the-three-answering-paths). |
 
