@@ -2543,6 +2543,7 @@ async function restoreCurrentEvidence() {
       }
     } else if (activeRun.phase === "g1") {
       $("g1-auto-setup").textContent = g1AutoSetupText();
+      void g1AutoWatch();
       const artifact = await readArtifact(activeProject.id, "G1-DESIGN.md");
       const draft = artifact ? null : await readArtifact(activeProject.id, `G1-DRAFT-${activeRun.id}.json`);
       if (draft) {
@@ -4207,83 +4208,13 @@ $("g0-form").addEventListener("submit", async event => {
 });
 
 // ---------------------------------------------------------------------------
-// G1 autopilot: JAIne reads every proposed process document and writes its card.
-// Reads only; each document gets its own project-bound G1 chat session, so no
-// model writes are possible and a failed document cannot contaminate the next.
+// G1 analysis: the agent reads every proposed process document and writes a card per
+// process. It runs on the server (it survives a closed page); this page only starts it,
+// stops it and shows how far it has come.
 // ---------------------------------------------------------------------------
-const g1AutoChunkSize = 5000;
-const g1AutoMaxChunks = 4;
-const g1CardInstruction =
-  "Skriv nu processkortet för detta dokument på svenska, exakt i detta format och utan inledning:\n" +
-  "Syfte: <en mening>\n" +
-  "Steg:\n1. <aktivitet i infinitiv + substantiv> — <roll>\n(alla steg i dokumentets ordning)\n" +
-  "Roller: <roll> = ansvarig/utförare/informeras (en per rad)\n" +
-  "Affärsobjekt in: <objekt>; <objekt>\nAffärsobjekt ut: <objekt>; <objekt>\n" +
-  "Vägval: <beslut → utfall> (om det finns)\n" +
-  "Stödjande dokument: <mallar/blanketter som nämns>\n" +
-  "Överlämning: <affärsobjekt> | <producerande process> | <konsumerande process> (en rad per överlämning, annars ingen)\n" +
-  "Öppna frågor: <det som dokumentet inte besvarar>\n" +
-  "Märk osäkra punkter med BEHÖVER BEKRÄFTAS. Hitta inte på något som inte står i texten.";
-
-let g1Auto = null;
+let g1Watching = "";
 
 function g1CardsName(runId) { return `G1-CARDS-${runId}.json`; }
-
-function g1DocumentText(bundleText, rel) {
-  const marker = `===== FIL: ${rel} =====\n`;
-  const start = bundleText.indexOf(marker);
-  if (start < 0) return "";
-  const from = start + marker.length;
-  const end = bundleText.indexOf("\n\n===== FIL: ", from);
-  return end < 0 ? bundleText.slice(from) : bundleText.slice(from, end);
-}
-
-function g1Chunks(text) {
-  const chunks = [];
-  let rest = text.trim();
-  while (rest && chunks.length < g1AutoMaxChunks) {
-    if (rest.length <= g1AutoChunkSize) { chunks.push(rest); rest = ""; break; }
-    let cut = rest.lastIndexOf("\n", g1AutoChunkSize);
-    if (cut < g1AutoChunkSize / 2) cut = g1AutoChunkSize;
-    chunks.push(rest.slice(0, cut));
-    rest = rest.slice(cut).trim();
-  }
-  return { chunks, truncated: rest.length > 0 };
-}
-
-async function g1AnalyzeDocument(entry, text, setup) {
-  const created = await request("/v1/sessions", { method: "POST", body: JSON.stringify({
-    repositoryId: setup.repositoryId, model: setup.model, authMode: "server", provider: setup.provider
-  }) });
-  await request("/v1/session/project", { method: "POST", body: JSON.stringify({
-    sessionId: created.sessionId, projectId: setup.projectId, runId: setup.runId, phase: "g1"
-  }) });
-  const send = async message => {
-    let result = await request("/v1/chat", { method: "POST", body: JSON.stringify({
-      sessionId: created.sessionId, message, context: { repositoryId: setup.repositoryId },
-      expectedProvider: setup.provider, interactiveApproval: true, ...reasoningChoice()
-    }) });
-    // Analysis never needs a tool that asks for permission: refuse and let the model continue.
-    for (let guard = 0; result.approval && guard < 5; guard++) {
-      result = await request(`/v1/approvals/${encodeURIComponent(result.approval.id)}`, {
-        method: "POST", body: JSON.stringify({ sessionId: created.sessionId, approve: false })
-      });
-    }
-    if (result.error) throw new Error(result.error);
-    return result.reply || "";
-  };
-  const { chunks, truncated } = g1Chunks(text);
-  if (!chunks.length) throw new Error("Dokumentet saknar läsbar text.");
-  const header = `Dokument: ${entry.title} (${entry.file})`;
-  for (let index = 0; index < chunks.length - 1; index++) {
-    await send(`${header} — del ${index + 1} av ${chunks.length}.\n\n${chunks[index]}\n\nSvara endast med OK.`);
-  }
-  const last = chunks.length - 1;
-  const note = truncated ? "\nDokumentet är avkortat efter den här delen; nämn det under Öppna frågor." : "";
-  const reply = await send(
-    `${header} — del ${last + 1} av ${chunks.length}.\n\n${chunks[last]}\n\n${g1CardInstruction}${note}`);
-  return reply.trim();
-}
 
 function g1ComposeDesign(draft, cards) {
   const done = draft.processRegister.filter(entry => cards[entry.title]?.status === "done");
@@ -4324,71 +4255,94 @@ function g1AutoSetupText() {
     : "Ingen provider eller modell är vald än. Välj dem i chatten (Ny chatt) först.";
 }
 
-async function g1AutoRun() {
-  if (g1Auto || !activeProject || !activeRun || activeRun.phase !== "g1") return;
+function g1AutoPath(run) {
+  return `/v1/projects/${encodeURIComponent(run.projectId)}/ims/runs/${encodeURIComponent(run.id)}/analysis`;
+}
+
+function g1AutoStatusText(status) {
+  const progress = `${status.done} av ${status.total} processkort klara${status.failed ? `, ${status.failed} misslyckade` : ""}`;
+  if (status.state === "running") return `Analyserar på servern: ${progress}${status.current ? ` — nu: ${status.current}` : ""}. Du kan lämna sidan.`;
+  if (status.state === "stopping") return `Stoppar efter pågående dokument. ${progress}.`;
+  if (status.state === "finished") return `Klart: ${progress}. Granska designunderlaget innan du godkänner G1.`;
+  if (status.state === "stopped") return `Stoppad: ${progress}. Starta igen för att fortsätta.`;
+  if (status.state === "failed") return `Analysen avbröts: ${status.message || "okänt fel"}. ${progress}.`;
+  return status.total ? `${progress}.` : "";
+}
+
+async function g1ShowCards(run) {
+  const [draft, cards] = await Promise.all([
+    readArtifact(run.projectId, `G1-DRAFT-${run.id}.json`),
+    readArtifact(run.projectId, g1CardsName(run.id))
+  ]);
+  if (draft && cards && activeRun?.id === run.id) {
+    $("g1-design").value = g1ComposeDesign(JSON.parse(draft.text), JSON.parse(cards.text));
+  }
+}
+
+// Follows the server job while this run is open in G1; one watcher per run.
+async function g1AutoWatch() {
+  const run = activeRun;
+  if (!run || run.phase !== "g1") return;
+  const key = `${run.projectId}/${run.id}`;
+  if (g1Watching === key) return;
+  g1Watching = key;
+  let shown = "";
+  try {
+    for (;;) {
+      if (activeRun?.id !== run.id || activeRun.phase !== "g1") return;
+      const status = await request(g1AutoPath(run));
+      const active = status.state === "running" || status.state === "stopping";
+      $("g1-auto-status").textContent = g1AutoStatusText(status);
+      $("g1-auto-start").disabled = active;
+      $("g1-auto-stop").hidden = !active;
+      const signature = `${status.done}/${status.failed}/${status.state}`;
+      if (signature !== shown && (status.done || status.failed)) {
+        shown = signature;
+        await g1ShowCards(run);
+      }
+      if (!active) return;
+      await new Promise(resolve => setTimeout(resolve, 3000));
+    }
+  } catch (error) {
+    $("g1-auto-status").textContent = `Kunde inte läsa analysens status: ${error.message}`;
+  } finally {
+    if (g1Watching === key) g1Watching = "";
+  }
+}
+
+async function g1AutoStart() {
+  if (!activeProject || !activeRun || activeRun.phase !== "g1") return;
   const status = $("g1-auto-status");
   const setup = {
-    repositoryId: $("repository").value, provider: $("provider").value,
-    model: $("model").value.trim(), projectId: activeProject.id, runId: activeRun.id
+    repositoryId: $("repository").value, provider: $("provider").value, model: $("model").value.trim()
   };
+  $("g1-auto-setup").textContent = g1AutoSetupText();
   if (!setup.repositoryId || !setup.model) {
     status.textContent = "Välj repository och modell i inställningarna först.";
     return;
   }
-  if (setup.provider === "copilot-chat-only") {
-    status.textContent = "Välj Copilot 2c8 eller Ollama; den här varianten kan inte bindas till projekt.";
-    return;
-  }
-  $("g1-auto-setup").textContent = g1AutoSetupText();
-  const auto = g1Auto = { stopped: false, runId: activeRun.id };
   $("g1-auto-start").disabled = true;
-  $("g1-auto-stop").hidden = false;
   try {
-    const draftArtifact = await readArtifact(setup.projectId, `G1-DRAFT-${setup.runId}.json`);
-    if (!draftArtifact) throw new Error("Det finns inget mappbaserat utkast att analysera. Starta körningen från en mapp.");
-    const draft = JSON.parse(draftArtifact.text);
-    const saved = await readArtifact(setup.projectId, g1CardsName(setup.runId));
-    const cards = saved ? JSON.parse(saved.text) : {};
-    const sourceCache = new Map();
-    let consecutiveErrors = 0;
-    const todo = draft.processRegister.filter(entry => cards[entry.title]?.status !== "done");
-    for (let index = 0; index < todo.length && !auto.stopped; index++) {
-      const entry = todo[index];
-      status.textContent = `Analyserar ${draft.processRegister.length - todo.length + index + 1} av ${draft.processRegister.length}: ${entry.title}`;
-      try {
-        if (!sourceCache.has(entry.sourceId)) {
-          sourceCache.set(entry.sourceId,
-            (await request(`/v1/projects/${encodeURIComponent(setup.projectId)}/sources/${encodeURIComponent(entry.sourceId)}`)).text);
-        }
-        const text = g1DocumentText(sourceCache.get(entry.sourceId), entry.file);
-        cards[entry.title] = { status: "done", text: await g1AnalyzeDocument(entry, text, setup) };
-        consecutiveErrors = 0;
-      } catch (error) {
-        cards[entry.title] = { status: "error", text: error.message };
-        consecutiveErrors += 1;
-      }
-      if (activeRun?.id !== auto.runId || activeRun.phase !== "g1") return;
-      await saveArtifact(setup.projectId, g1CardsName(setup.runId), JSON.stringify(cards));
-      $("g1-design").value = g1ComposeDesign(draft, cards);
-      if (consecutiveErrors >= 3) {
-        throw new Error(`Stoppade efter tre fel i rad: ${cards[entry.title].text}`);
-      }
-    }
-    const done = Object.values(cards).filter(card => card.status === "done").length;
-    status.textContent = auto.stopped
-      ? `Stoppad. ${done} av ${draft.processRegister.length} processkort klara; fortsätt genom att starta igen.`
-      : `Klart: ${done} av ${draft.processRegister.length} processkort. Granska designunderlaget innan du godkänner G1.`;
+    await request(g1AutoPath(activeRun), { method: "POST", body: JSON.stringify({ ...setup, ...reasoningChoice() }) });
+    await g1AutoWatch();
   } catch (error) {
-    status.textContent = `Analysen avbröts: ${error.message}`;
-  } finally {
-    if (g1Auto === auto) g1Auto = null;
+    status.textContent = `Analysen kunde inte startas: ${error.message}`;
     $("g1-auto-start").disabled = false;
-    $("g1-auto-stop").hidden = true;
   }
 }
 
-$("g1-auto-start").addEventListener("click", g1AutoRun);
-$("g1-auto-stop").addEventListener("click", () => { if (g1Auto) g1Auto.stopped = true; });
+$("g1-auto-start").addEventListener("click", g1AutoStart);
+$("g1-auto-stop").addEventListener("click", async () => {
+  if (!activeRun) return;
+  $("g1-auto-stop").disabled = true;
+  try {
+    await request(`${g1AutoPath(activeRun)}/stop`, { method: "POST", body: "{}" });
+  } catch (error) {
+    $("g1-auto-status").textContent = error.message;
+  } finally {
+    $("g1-auto-stop").disabled = false;
+  }
+});
 
 $("g1-form").addEventListener("submit", async event => {
   event.preventDefault();

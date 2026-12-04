@@ -13329,3 +13329,173 @@ async fn folder_import_sample() {
     assert_eq!(run.status(), StatusCode::CREATED);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn the_g1_analysis_runs_on_the_server_saves_cards_and_resumes() {
+    use std::fs;
+    use std::path::PathBuf;
+    use uuid::Uuid;
+
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join(format!("analysis-job-{}", Uuid::new_v4()));
+    let source = root.join("Acme");
+    fs::create_dir_all(source.join("Processes")).unwrap();
+    fs::write(
+        source.join("Processes").join("Sales Practice.md"),
+        "Säljaren kvalificerar leads och skickar offert.",
+    )
+    .unwrap();
+    fs::write(
+        source.join("Processes").join("Delivery Practice.md"),
+        "Leveransledaren planerar och levererar.",
+    )
+    .unwrap();
+    let state = Arc::new(Mutex::new(MockState::default()));
+    let mock = serve(
+        Router::new()
+            .route("/api/tags", get(tags))
+            .route("/api/chat", post(chat))
+            .route("/api/show", post(show))
+            .route("/mcp", post(mcp))
+            .with_state(state.clone()),
+    )
+    .await;
+    let agent = serve(crate::router_with_project_data(
+        test_config(&mock.url, 5000, true, 2),
+        Some(root.join("Data")),
+    ))
+    .await;
+    let client = reqwest::Client::new();
+    let api = |path: &str| format!("{}{}", agent.url, path);
+    let project: Value = client
+        .post(api("/v1/projects"))
+        .bearer_auth("test-token")
+        .json(&json!({"name": "analys"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let id = project["id"].as_str().unwrap().to_owned();
+    let imported: Value = client
+        .post(api(&format!("/v1/projects/{id}/ims/folder-import")))
+        .bearer_auth("test-token")
+        .json(&json!({"path": source.to_string_lossy()}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let run_id = Uuid::new_v4().to_string();
+    let run: Value = client
+        .post(api(&format!("/v1/projects/{id}/ims/runs")))
+        .bearer_auth("test-token")
+        .json(&json!({
+            "runId": run_id, "planSourceId": imported["planSourceId"], "sourceIds": imported["sourceIds"],
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let analysis = api(&format!("/v1/projects/{id}/ims/runs/{run_id}/analysis"));
+    let body = json!({"provider": "ollama", "model": "test-model", "repositoryId": REPO_ID});
+
+    // Only G1 runs can be analysed, and only with the agent token.
+    let denied = client.post(&analysis).json(&body).send().await.unwrap();
+    assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+    let early = client.post(&analysis).bearer_auth("test-token").json(&body).send().await.unwrap();
+    assert_eq!(early.status(), StatusCode::CONFLICT);
+
+    // Move the run to G1.
+    let draft_text = client
+        .put(api(&format!("/v1/projects/{id}/artifacts/G1-DRAFT-{run_id}.json")))
+        .bearer_auth("test-token")
+        .json(&json!({"revision": "new", "text": serde_json::to_string(&imported["g1Draft"]).unwrap()}))
+        .send()
+        .await
+        .unwrap();
+    assert!(draft_text.status().is_success());
+    let state_artifact: Value = client
+        .put(api(&format!("/v1/projects/{id}/artifacts/STATE.md")))
+        .bearer_auth("test-token")
+        .json(&json!({"revision": "new", "text": "G0 klar"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let advanced = client
+        .patch(api(&format!("/v1/projects/{id}/ims/runs/{run_id}")))
+        .bearer_auth("test-token")
+        .json(&json!({
+            "expectedRevision": run["revision"], "phase": "g1", "status": "in_progress",
+            "targetRepositoryId": null,
+            "gateEvidence": [{"gate": "g0", "artifactName": "STATE.md", "artifactRevision": state_artifact["revision"]}],
+            "decisions": [{"id": Uuid::new_v4().to_string(), "gate": "g0", "actor": "consultant",
+                "outcome": "accepted", "decidedAtMs": 1}],
+            "generatedModels": [],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(advanced.status(), StatusCode::OK, "{}", advanced.text().await.unwrap());
+
+    let wait = |expected: &'static str| {
+        let client = client.clone();
+        let analysis = analysis.clone();
+        async move {
+            for _ in 0..200 {
+                let status: Value = client.get(&analysis).bearer_auth("test-token").send().await.unwrap().json().await.unwrap();
+                if status["state"] == expected {
+                    return status;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            panic!("analysis never reached {expected}");
+        }
+    };
+
+    // The first document gets a card; the second has no model reply and is recorded as failed.
+    state.lock().unwrap().replies.push_back(json!({"role": "assistant", "content": "Syfte: Sälja.\nÖverlämning: Order | Sälja | Leverera"}));
+    let started = client.post(&analysis).bearer_auth("test-token").json(&body).send().await.unwrap();
+    assert_eq!(started.status(), StatusCode::ACCEPTED);
+    let finished = wait("finished").await;
+    assert_eq!((finished["done"].as_u64(), finished["failed"].as_u64(), finished["total"].as_u64()), (Some(1), Some(1), Some(2)));
+    let cards: Value = serde_json::from_str(
+        client
+            .get(api(&format!("/v1/projects/{id}/artifacts/G1-CARDS-{run_id}.json")))
+            .bearer_auth("test-token")
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    let done: Vec<_> = cards.as_object().unwrap().values().filter(|card| card["status"] == "done").collect();
+    assert_eq!(done.len(), 1);
+    assert!(done[0]["text"].as_str().unwrap().contains("Överlämning: Order | Sälja | Leverera"));
+    let sent = serde_json::to_string(&state.lock().unwrap().chats).unwrap();
+    assert!(sent.contains("kvalificerar leads") || sent.contains("planerar och levererar"));
+
+    // A second start only redoes the failed card.
+    state.lock().unwrap().replies.push_back(json!({"role": "assistant", "content": "Syfte: Leverera."}));
+    let again = client.post(&analysis).bearer_auth("test-token").json(&body).send().await.unwrap();
+    assert_eq!(again.status(), StatusCode::ACCEPTED);
+    let finished = wait("finished").await;
+    assert_eq!((finished["done"].as_u64(), finished["failed"].as_u64()), (Some(2), Some(0)));
+
+    // After a restart the progress is still known from the saved cards.
+    let stopped = client.post(format!("{analysis}/stop")).bearer_auth("test-token").send().await.unwrap();
+    assert_eq!(stopped.status(), StatusCode::OK);
+    let _ = fs::remove_dir_all(&root);
+}

@@ -8,6 +8,7 @@ mod copilot;
 mod doctor;
 mod doctor_modelm8;
 mod grounded;
+mod analysis_job;
 mod folder_extract;
 mod folder_import;
 mod ims_workflow;
@@ -1918,6 +1919,16 @@ fn router_with_project_data(
             get(projects::get_artifact_revision),
         )
         .route("/v1/system/pick-folder", post(folder_import::pick_folder))
+        .route(
+            "/v1/projects/{id}/ims/runs/{run_id}/analysis",
+            post(analysis_job::start)
+                .get(analysis_job::status)
+                .layer(DefaultBodyLimit::max(4 * 1024)),
+        )
+        .route(
+            "/v1/projects/{id}/ims/runs/{run_id}/analysis/stop",
+            post(analysis_job::stop),
+        )
         .route(
             "/v1/projects/{id}/ims/folder-import",
             post(folder_import::folder_import).layer(DefaultBodyLimit::max(8 * 1024)),

@@ -45,6 +45,7 @@ them.
 | `POST`, `GET /v1/projects` | Create / list all projects. |
 | `GET /v1/project-pages` | List projects, paged. |
 | `GET /v1/projects/{id}` | Read a project. |
+| `POST`, `GET /v1/projects/{id}/ims/runs/{runId}/analysis`, `POST …/analysis/stop` | Start, follow and stop the server-side G1 analysis. Body `{provider, model, repositoryId, reasoningEffort?}`. Runs one project-bound G1 session per proposed process document with `authMode: server`, no approvals and no 2c8 writes, and saves cards in the `G1-CARDS-<runId>.json` artifact. Status: `idle`/`running`/`stopping`/`finished`/`stopped`/`failed` with `done`, `failed`, `total`, `current`. Survives a closed page, not an agent restart; a second start only redoes missing or failed cards. |
 | `POST /v1/projects/{id}/ims/folder-import` | Body `{"path": "/absolute/folder"}`. Reads every document in a local folder, stores extracted text as baseline sources (inventory + up to 60 bundles) and a generated plan, and returns `planSourceId`, `sourceIds`, derived `parameters`, `unread` files and a `g1Draft`. Start the run with the returned IDs. |
 | `POST`, `GET /v1/projects/{id}/ims/runs` | Create an immutable IMS run baseline / list run summaries. |
 | `GET /v1/projects/{id}/ims/runs/{runId}` | Read an IMS run without opening a chat session. |

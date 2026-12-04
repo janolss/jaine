@@ -1,0 +1,553 @@
+//! Server-side G1 analysis: reads every proposed process document and writes a process
+//! card per process, without a browser being open.
+//!
+//! The job drives the agent's own handlers exactly as the browser does (a session per
+//! document, bound to the project, run and the G1 phase), so the provider login, the
+//! phase tool policy and the project binding all stay in force. Nothing is written to
+//! 2c8, and a chat turn that asks for approval is never started (`interactiveApproval`
+//! is off). Only server-held logins work: a credential supplied by the browser is not
+//! kept, so it cannot be used after the page is gone.
+
+use axum::{
+    body::Bytes,
+    extract::{Path as ApiPath, State},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
+    response::{IntoResponse, Json, Response},
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+use uuid::Uuid;
+
+use crate::{AppState, auth_ok, ims_workflow, projects};
+
+const CHUNK_CHARS: usize = 5000;
+const MAX_CHUNKS: usize = 4;
+const MAX_CONSECUTIVE_ERRORS: usize = 3;
+
+const CARD_INSTRUCTION: &str = "Skriv nu processkortet för detta dokument på svenska, exakt i detta format och utan inledning:\n\
+Syfte: <en mening>\n\
+Steg:\n1. <aktivitet i infinitiv + substantiv> — <roll>\n(alla steg i dokumentets ordning)\n\
+Roller: <roll> = ansvarig/utförare/informeras (en per rad)\n\
+Affärsobjekt in: <objekt>; <objekt>\nAffärsobjekt ut: <objekt>; <objekt>\n\
+Vägval: <beslut → utfall> (om det finns)\n\
+Stödjande dokument: <mallar/blanketter som nämns>\n\
+Överlämning: <affärsobjekt> | <producerande process> | <konsumerande process> (en rad per överlämning, annars ingen)\n\
+Öppna frågor: <det som dokumentet inte besvarar>\n\
+Märk osäkra punkter med BEHÖVER BEKRÄFTAS. Hitta inte på något som inte står i texten.";
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct JobStatus {
+    /// `idle` | `running` | `stopping` | `finished` | `stopped` | `failed`
+    state: &'static str,
+    done: usize,
+    failed: usize,
+    total: usize,
+    current: Option<String>,
+    message: Option<String>,
+    provider: Option<String>,
+    model: Option<String>,
+}
+
+struct Job {
+    stop: AtomicBool,
+    status: Mutex<JobStatus>,
+}
+
+fn jobs() -> &'static Mutex<HashMap<(Uuid, Uuid), Arc<Job>>> {
+    static JOBS: OnceLock<Mutex<HashMap<(Uuid, Uuid), Arc<Job>>>> = OnceLock::new();
+    JOBS.get_or_init(Default::default)
+}
+
+fn reply(status: StatusCode, value: Value) -> Response {
+    (status, [(header::CACHE_CONTROL, "no-store")], Json(value)).into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct StartRequest {
+    provider: String,
+    model: String,
+    repository_id: String,
+    #[serde(default)]
+    reasoning_effort: Option<String>,
+}
+
+fn canonical(value: &str) -> Option<Uuid> {
+    Uuid::parse_str(value).ok().filter(|id| id.to_string() == value)
+}
+
+fn cards_name(run_id: Uuid) -> String {
+    format!("G1-CARDS-{run_id}.json")
+}
+
+fn draft_name(run_id: Uuid) -> String {
+    format!("G1-DRAFT-{run_id}.json")
+}
+
+async fn progress_from_artifacts(
+    state: &AppState,
+    project_id: Uuid,
+    run_id: Uuid,
+) -> (usize, usize, usize) {
+    let Some(data) = state.project_data.clone() else { return (0, 0, 0) };
+    let total = projects::read_artifact_text(data.clone(), project_id, draft_name(run_id))
+        .await
+        .ok()
+        .flatten()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .and_then(|draft| draft["processRegister"].as_array().map(Vec::len))
+        .unwrap_or(0);
+    let cards = projects::read_artifact_text(data, project_id, cards_name(run_id))
+        .await
+        .ok()
+        .flatten()
+        .and_then(|text| serde_json::from_str::<Map<String, Value>>(&text).ok())
+        .unwrap_or_default();
+    let count = |status: &str| cards.values().filter(|card| card["status"] == status).count();
+    (count("done"), count("error"), total)
+}
+
+fn authorize(headers: &HeaderMap, state: &AppState) -> bool {
+    auth_ok(
+        headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()),
+        &state.config.agent_token,
+    )
+}
+
+fn ids(project: &str, run: &str) -> Option<(Uuid, Uuid)> {
+    Some((canonical(project)?, canonical(run)?))
+}
+
+pub async fn status(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    ApiPath((project, run)): ApiPath<(String, String)>,
+) -> Response {
+    if !authorize(&headers, &state) {
+        return reply(StatusCode::UNAUTHORIZED, json!({"error": "Unauthorized"}));
+    }
+    let Some((project_id, run_id)) = ids(&project, &run) else {
+        return reply(StatusCode::BAD_REQUEST, json!({"error": "Invalid ID"}));
+    };
+    let live = jobs().lock().ok().and_then(|jobs| jobs.get(&(project_id, run_id)).cloned());
+    if let Some(job) = live {
+        let status = job.status.lock().map(|s| s.clone()).ok();
+        if let Some(status) = status {
+            return reply(StatusCode::OK, json!(status));
+        }
+    }
+    let (done, failed, total) = progress_from_artifacts(&state, project_id, run_id).await;
+    reply(
+        StatusCode::OK,
+        json!(JobStatus {
+            state: "idle",
+            done,
+            failed,
+            total,
+            current: None,
+            message: None,
+            provider: None,
+            model: None
+        }),
+    )
+}
+
+pub async fn stop(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    ApiPath((project, run)): ApiPath<(String, String)>,
+) -> Response {
+    if !authorize(&headers, &state) {
+        return reply(StatusCode::UNAUTHORIZED, json!({"error": "Unauthorized"}));
+    }
+    let Some((project_id, run_id)) = ids(&project, &run) else {
+        return reply(StatusCode::BAD_REQUEST, json!({"error": "Invalid ID"}));
+    };
+    let live = jobs().lock().ok().and_then(|jobs| jobs.get(&(project_id, run_id)).cloned());
+    match live {
+        Some(job) if job.status.lock().is_ok_and(|s| s.state == "running") => {
+            job.stop.store(true, Ordering::SeqCst);
+            if let Ok(mut status) = job.status.lock() {
+                status.state = "stopping";
+            }
+            reply(StatusCode::ACCEPTED, json!({"state": "stopping"}))
+        }
+        _ => reply(StatusCode::OK, json!({"state": "idle"})),
+    }
+}
+
+pub async fn start(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    ApiPath((project, run)): ApiPath<(String, String)>,
+    body: Bytes,
+) -> Response {
+    if !authorize(&headers, &state) {
+        return reply(StatusCode::UNAUTHORIZED, json!({"error": "Unauthorized"}));
+    }
+    let Some((project_id, run_id)) = ids(&project, &run) else {
+        return reply(StatusCode::BAD_REQUEST, json!({"error": "Invalid ID"}));
+    };
+    let Ok(request) = serde_json::from_slice::<StartRequest>(&body) else {
+        return reply(StatusCode::BAD_REQUEST, json!({"error": "Ange provider, modell och repository"}));
+    };
+    if canonical(&request.repository_id).is_none() {
+        return reply(StatusCode::BAD_REQUEST, json!({"error": "Ogiltigt repository"}));
+    }
+    if request.provider == "copilot-chat-only" {
+        return reply(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "Välj Copilot 2c8 eller Ollama; den här varianten kan inte bindas till projekt"}),
+        );
+    }
+    let Some(data) = state.project_data.clone() else {
+        return reply(StatusCode::SERVICE_UNAVAILABLE, json!({"error": "Project storage unavailable"}));
+    };
+    match ims_workflow::run_is_in_g1(&data, project_id, run_id) {
+        Some(true) => {}
+        Some(false) => {
+            return reply(StatusCode::CONFLICT, json!({"error": "Körningen är inte i G1"}));
+        }
+        None => return reply(StatusCode::NOT_FOUND, json!({"error": "Körningen finns inte"})),
+    }
+    let Some(draft) = projects::read_artifact_text(data.clone(), project_id, draft_name(run_id))
+        .await
+        .ok()
+        .flatten()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+    else {
+        return reply(
+            StatusCode::CONFLICT,
+            json!({"error": "Det finns inget mappbaserat utkast att analysera. Starta körningen från en mapp."}),
+        );
+    };
+    let (_, _, total) = progress_from_artifacts(&state, project_id, run_id).await;
+    let job = Arc::new(Job {
+        stop: AtomicBool::new(false),
+        status: Mutex::new(JobStatus {
+            state: "running",
+            done: 0,
+            failed: 0,
+            total,
+            current: None,
+            message: None,
+            provider: Some(request.provider.clone()),
+            model: Some(request.model.clone()),
+        }),
+    });
+    {
+        let Ok(mut registry) = jobs().lock() else {
+            return reply(StatusCode::INTERNAL_SERVER_ERROR, json!({"error": "Jobbregistret är otillgängligt"}));
+        };
+        let busy = registry
+            .get(&(project_id, run_id))
+            .is_some_and(|existing| existing.status.lock().is_ok_and(|s| matches!(s.state, "running" | "stopping")));
+        if busy {
+            return reply(StatusCode::CONFLICT, json!({"error": "Analysen pågår redan"}));
+        }
+        registry.insert((project_id, run_id), job.clone());
+    }
+    let initial = job.status.lock().map(|s| s.clone()).ok();
+    tokio::spawn(run_job(state.clone(), job, project_id, run_id, request, draft));
+    reply(StatusCode::ACCEPTED, json!(initial))
+}
+
+fn set_status(job: &Job, update: impl FnOnce(&mut JobStatus)) {
+    if let Ok(mut status) = job.status.lock() {
+        update(&mut status);
+    }
+}
+
+async fn run_job(
+    state: Arc<AppState>,
+    job: Arc<Job>,
+    project_id: Uuid,
+    run_id: Uuid,
+    request: StartRequest,
+    draft: Value,
+) {
+    let outcome = run_loop(&state, &job, project_id, run_id, &request, &draft).await;
+    set_status(&job, |status| {
+        status.current = None;
+        match &outcome {
+            Ok(()) if job.stop.load(Ordering::SeqCst) => status.state = "stopped",
+            Ok(()) => status.state = "finished",
+            Err(message) => {
+                status.state = "failed";
+                status.message = Some(message.clone());
+            }
+        }
+    });
+}
+
+async fn run_loop(
+    state: &Arc<AppState>,
+    job: &Job,
+    project_id: Uuid,
+    run_id: Uuid,
+    request: &StartRequest,
+    draft: &Value,
+) -> Result<(), String> {
+    let data = state.project_data.clone().ok_or("Projektlagringen är inte tillgänglig")?;
+    let entries = draft["processRegister"].as_array().ok_or("Utkastet saknar processregister")?;
+    let mut cards: Map<String, Value> =
+        projects::read_artifact_text(data.clone(), project_id, cards_name(run_id))
+            .await?
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default();
+    let mut sources: HashMap<String, String> = HashMap::new();
+    let mut consecutive_errors = 0;
+    let count = |cards: &Map<String, Value>, status: &str| {
+        cards.values().filter(|card| card["status"] == status).count()
+    };
+    set_status(job, |status| {
+        status.total = entries.len();
+        status.done = count(&cards, "done");
+        status.failed = count(&cards, "error");
+    });
+    for entry in entries {
+        if job.stop.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        let title = entry["title"].as_str().unwrap_or_default().to_owned();
+        if cards.get(&title).is_some_and(|card| card["status"] == "done") {
+            continue;
+        }
+        set_status(job, |status| status.current = Some(title.clone()));
+        let result = analyse_entry(state, &data, project_id, run_id, request, entry, &mut sources).await;
+        match result {
+            Ok(card) => {
+                cards.insert(title.clone(), json!({"status": "done", "text": card}));
+                consecutive_errors = 0;
+            }
+            Err(message) => {
+                cards.insert(title.clone(), json!({"status": "error", "text": message}));
+                consecutive_errors += 1;
+            }
+        }
+        projects::write_artifact_text(
+            data.clone(),
+            project_id,
+            cards_name(run_id),
+            Value::Object(cards.clone()).to_string(),
+        )
+        .await?;
+        set_status(job, |status| {
+            status.done = count(&cards, "done");
+            status.failed = count(&cards, "error");
+        });
+        if consecutive_errors >= MAX_CONSECUTIVE_ERRORS {
+            let last = cards[&title]["text"].as_str().unwrap_or_default().to_owned();
+            return Err(format!("Stoppade efter tre fel i rad: {last}"));
+        }
+    }
+    Ok(())
+}
+
+async fn analyse_entry(
+    state: &Arc<AppState>,
+    data: &std::path::Path,
+    project_id: Uuid,
+    run_id: Uuid,
+    request: &StartRequest,
+    entry: &Value,
+    sources: &mut HashMap<String, String>,
+) -> Result<String, String> {
+    let source_id = entry["sourceId"].as_str().unwrap_or_default().to_owned();
+    let file = entry["file"].as_str().unwrap_or_default();
+    let title = entry["title"].as_str().unwrap_or_default();
+    if !sources.contains_key(&source_id) {
+        let uuid = canonical(&source_id).ok_or("Ogiltig källa i utkastet")?;
+        let text = projects::read_chat_source(data.to_path_buf(), project_id, uuid)
+            .await?
+            .ok_or("Källan finns inte")?;
+        sources.insert(source_id.clone(), text);
+    }
+    let text = document_text(&sources[&source_id], file);
+    let (chunks, truncated) = chunks(&text);
+    if chunks.is_empty() {
+        return Err("Dokumentet saknar läsbar text.".into());
+    }
+    let session = open_session(state, project_id, run_id, request).await?;
+    let header = format!("Dokument: {title} ({file})");
+    let last = chunks.len() - 1;
+    for (index, chunk) in chunks.iter().enumerate() {
+        let message = if index < last {
+            format!(
+                "{header} — del {} av {}.\n\n{chunk}\n\nSvara endast med OK.",
+                index + 1,
+                chunks.len()
+            )
+        } else {
+            let note = if truncated {
+                "\nDokumentet är avkortat efter den här delen; nämn det under Öppna frågor."
+            } else {
+                ""
+            };
+            format!(
+                "{header} — del {} av {}.\n\n{chunk}\n\n{CARD_INSTRUCTION}{note}",
+                index + 1,
+                chunks.len()
+            )
+        };
+        let reply = chat_turn(state, &session, request, message).await?;
+        if index == last {
+            return Ok(reply.trim().to_owned());
+        }
+    }
+    Err("Dokumentet saknar läsbar text.".into())
+}
+
+fn document_text(bundle: &str, rel: &str) -> String {
+    let marker = format!("===== FIL: {rel} =====\n");
+    let Some(start) = bundle.find(&marker) else { return String::new() };
+    let from = start + marker.len();
+    let rest = &bundle[from..];
+    let end = rest.find("\n\n===== FIL: ").unwrap_or(rest.len());
+    rest[..end].to_owned()
+}
+
+fn chunks(text: &str) -> (Vec<String>, bool) {
+    let mut out = Vec::new();
+    let mut rest: &str = text.trim();
+    while !rest.is_empty() && out.len() < MAX_CHUNKS {
+        let chars: Vec<(usize, char)> = rest.char_indices().collect();
+        if chars.len() <= CHUNK_CHARS {
+            out.push(rest.to_owned());
+            rest = "";
+            break;
+        }
+        let limit = chars[CHUNK_CHARS].0;
+        let cut = rest[..limit]
+            .rfind('\n')
+            .filter(|at| *at > limit / 2)
+            .unwrap_or(limit);
+        out.push(rest[..cut].to_owned());
+        rest = rest[cut..].trim();
+    }
+    (out, !rest.is_empty())
+}
+
+fn internal_headers(state: &AppState) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    if let Ok(value) = HeaderValue::from_str(&format!("Bearer {}", state.config.agent_token)) {
+        headers.insert(header::AUTHORIZATION, value);
+    }
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    headers
+}
+
+async fn read_json(response: Response) -> (StatusCode, Value) {
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), 4 * 1024 * 1024)
+        .await
+        .unwrap_or_default();
+    (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+}
+
+fn error_text(value: &Value, fallback: &str) -> String {
+    value["error"].as_str().unwrap_or(fallback).to_owned()
+}
+
+async fn open_session(
+    state: &Arc<AppState>,
+    project_id: Uuid,
+    run_id: Uuid,
+    request: &StartRequest,
+) -> Result<String, String> {
+    let body = json!({
+        "repositoryId": request.repository_id,
+        "provider": request.provider,
+        "model": request.model,
+        "authMode": "server",
+    });
+    let response = crate::create_provider_session(
+        State(state.clone()),
+        internal_headers(state),
+        Bytes::from(body.to_string()),
+    )
+    .await;
+    let (status, value) = read_json(response).await;
+    let session_id = match value["sessionId"].as_str() {
+        Some(id) if status.is_success() => id.to_owned(),
+        _ => return Err(format!("Sessionen kunde inte startas: {}", error_text(&value, "okänt fel"))),
+    };
+    let bind = json!({
+        "sessionId": session_id,
+        "projectId": project_id.to_string(),
+        "runId": run_id.to_string(),
+        "phase": "g1",
+    });
+    let mut bind_request = axum::extract::Request::new(axum::body::Body::from(bind.to_string()));
+    *bind_request.headers_mut() = internal_headers(state);
+    let (status, value) = read_json(crate::bind_session_project(State(state.clone()), bind_request).await).await;
+    if !status.is_success() {
+        return Err(format!("Sessionen kunde inte bindas till körningen: {}", error_text(&value, "okänt fel")));
+    }
+    Ok(session_id)
+}
+
+async fn chat_turn(
+    state: &Arc<AppState>,
+    session_id: &str,
+    request: &StartRequest,
+    message: String,
+) -> Result<String, String> {
+    let mut body = json!({
+        "sessionId": session_id,
+        "message": message,
+        "context": {"repositoryId": request.repository_id},
+        "expectedProvider": request.provider,
+        "interactiveApproval": false,
+    });
+    if let Some(effort) = &request.reasoning_effort {
+        body["reasoningEffort"] = json!(effort);
+    }
+    let response = crate::chat_handler(
+        State(state.clone()),
+        internal_headers(state),
+        Bytes::from(body.to_string()),
+    )
+    .await;
+    let (status, value) = read_json(response).await;
+    if let Some(error) = value["error"].as_str().filter(|e| !e.is_empty()) {
+        return Err(error.to_owned());
+    }
+    if !status.is_success() {
+        return Err(format!("Chatten svarade {status}"));
+    }
+    Ok(value["reply"].as_str().unwrap_or_default().to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_document_is_cut_out_of_its_bundle() {
+        let bundle = "\n\n===== FIL: A/one.docx =====\nFörsta\nraden\n\n===== FIL: A/two.docx =====\nAndra";
+        assert_eq!(document_text(bundle, "A/one.docx"), "Första\nraden");
+        assert_eq!(document_text(bundle, "A/two.docx"), "Andra");
+        assert_eq!(document_text(bundle, "A/missing.docx"), "");
+    }
+
+    #[test]
+    fn long_documents_are_split_on_lines_and_flagged_when_cut() {
+        let text = "rad åäö\n".repeat(3000);
+        let (parts, truncated) = chunks(&text);
+        assert_eq!(parts.len(), MAX_CHUNKS);
+        assert!(truncated);
+        assert!(parts.iter().all(|part| part.chars().count() <= CHUNK_CHARS));
+        let (parts, truncated) = chunks("kort");
+        assert_eq!((parts.len(), truncated), (1, false));
+        assert_eq!(chunks("   ").0.len(), 0);
+    }
+}

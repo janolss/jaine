@@ -836,6 +836,51 @@ pub(crate) fn store_generated_source(
     }
 }
 
+/// Reads the current text of a project artifact for server-side jobs.
+pub(crate) async fn read_artifact_text(
+    data: std::path::PathBuf,
+    project_id: Uuid,
+    name: String,
+) -> Result<Option<String>, String> {
+    if !valid_artifact_name(&name) {
+        return Err("Ogiltigt artefaktnamn".into());
+    }
+    match tokio::task::spawn_blocking(move || disk::artifact_get(&data, project_id, &name)).await {
+        Ok(Ok(artifact)) => Ok(artifact.map(|artifact| artifact.text)),
+        Ok(Err(ArtifactError::ProjectNotFound)) => Ok(None),
+        _ => Err("Projektlagringen är inte tillgänglig".into()),
+    }
+}
+
+/// Writes a new revision of a project artifact for server-side jobs.
+pub(crate) async fn write_artifact_text(
+    data: std::path::PathBuf,
+    project_id: Uuid,
+    name: String,
+    text: String,
+) -> Result<(), String> {
+    if !valid_artifact_name(&name) || name.starts_with("IMS-TOOL-") || text.len() > MAX_ARTIFACT_TEXT {
+        return Err("Ogiltig artefakt".into());
+    }
+    tokio::task::spawn_blocking(move || {
+        for _ in 0..2 {
+            let revision = match disk::artifact_get(&data, project_id, &name) {
+                Ok(Some(current)) => current.revision,
+                Ok(None) => "new".to_owned(),
+                Err(_) => return Err("Projektlagringen är inte tillgänglig".to_owned()),
+            };
+            match disk::artifact_put(&data, project_id, &name, ArtifactUpdate { revision, text: text.clone() }) {
+                Ok(_) => return Ok(()),
+                Err(ArtifactError::Conflict) => continue,
+                Err(_) => return Err("Artefakten kunde inte sparas".to_owned()),
+            }
+        }
+        Err("Artefakten ändrades samtidigt".to_owned())
+    })
+    .await
+    .unwrap_or(Err("Sparandet avbröts".to_owned()))
+}
+
 fn response(status: StatusCode, value: serde_json::Value) -> Response {
     (status, [(header::CACHE_CONTROL, "no-store")], Json(value)).into_response()
 }

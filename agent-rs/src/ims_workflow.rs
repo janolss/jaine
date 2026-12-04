@@ -15,6 +15,14 @@ use crate::{AppState, auth_ok, projects};
 const MAX_SOURCE_REFS: usize = 64;
 const MAX_RUN_PAGE: usize = 100;
 
+/// Whether the run exists and is in the G1 phase. `None` if the run is unknown.
+pub(crate) fn run_is_in_g1(data: &std::path::Path, project_id: Uuid, run_id: Uuid) -> Option<bool> {
+    match disk::get(data, project_id, run_id) {
+        Ok(Some(run)) => Some(run.phase == WorkflowPhase::G1),
+        _ => None,
+    }
+}
+
 pub(crate) async fn lock_workflow_operation(
     data: std::path::PathBuf,
     project_id: &str,

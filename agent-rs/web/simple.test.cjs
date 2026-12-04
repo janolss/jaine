@@ -2932,7 +2932,7 @@ test("a saved chat opens from a click on its row but not from its buttons", asyn
   assert.equal(calls.filter(call => call.url.endsWith("/open")).length, 1);
 });
 
-test("the G1 autopilot reads each process document in parts and saves a card per process", async () => {
+test("the G1 analysis is started on the server, followed while it runs and shown from saved cards", async () => {
   const draft = {
     design: "# Utkast\n\n## Processkort (FÖRSLAG)\n\nplatshållare\n\n## CATALOG.md (skelett)\n\nkatalog",
     pilotArea: "Sales", pilotProcess: "Sales Practice", plannedAreas: ["Sales"],
@@ -2941,30 +2941,28 @@ test("the G1 autopilot reads each process document in parts and saves a card per
       { title: "Broken", sourceId: "src-1", file: "Processes/Broken.docx" }
     ]
   };
-  const long = "Steg ett.\n".repeat(900);
-  const bundle = `\n\n===== FIL: Processes/Sales Practice.docx =====\n${long}\n\n===== FIL: Processes/Broken.docx =====\nKort text`;
-  const messages = [];
-  let sessions = 0;
-  let cards = null;
-  const card = "Syfte: Sälja.\nSteg:\n1. Kvalificera lead — Säljare\nÖverlämning: Order | Sälja | Leverera\nÖverlämning: Order | Sälja | Leverera";
+  const card = "Syfte: Sälja.\nÖverlämning: Order | Sälja | Leverera\nÖverlämning: Order | Sälja | Leverera";
+  let cards = { status: 404, error: "missing" };
+  const statuses = [
+    { state: "running", done: 0, failed: 0, total: 2, current: "Sales Practice" },
+    { state: "running", done: 1, failed: 0, total: 2, current: "Broken" },
+    { state: "finished", done: 1, failed: 1, total: 2 }
+  ];
   const { elements, context, calls, ready } = harness([], {
     __fetch: async (url, options) => {
       const method = options?.method || "GET";
       if (url.endsWith("/artifacts/G1-DRAFT-run.json")) return { revision: "r", text: JSON.stringify(draft) };
-      if (url.endsWith("/artifacts/G1-CARDS-run.json")) {
-        if (method === "PUT") { cards = { revision: "c1", text: JSON.parse(options.body).text }; return cards; }
-        return cards || { status: 404, error: "missing" };
-      }
-      if (url.endsWith("/sources/src-1")) return { text: bundle };
-      if (url === "/v1/sessions") return { sessionId: `s${++sessions}`, provider: "ollama", model: "m" };
-      if (url === "/v1/session/project") return {};
-      if (url === "/v1/chat") {
-        const body = JSON.parse(options.body);
-        messages.push(body);
-        if (body.message.includes("Kort text") && body.message.includes("Syfte:")) {
-          return { error: "modellen svarade inte" };
+      if (url.endsWith("/artifacts/G1-CARDS-run.json")) return cards;
+      if (url.endsWith("/ims/runs/run/analysis") && method === "POST") return { state: "running", done: 0, failed: 0, total: 2 };
+      if (url.endsWith("/ims/runs/run/analysis")) {
+        const next = statuses.length > 1 ? statuses.shift() : statuses[0];
+        if (next.done === 1) {
+          cards = { revision: "c", text: JSON.stringify({
+            "Sales Practice": { status: "done", text: card },
+            Broken: { status: "error", text: "modellen svarade inte" }
+          }) };
         }
-        return { reply: body.message.includes("Syfte:") ? card : "OK" };
+        return next;
       }
       return undefined;
     }
@@ -2977,23 +2975,44 @@ test("the G1 autopilot reads each process document in parts and saves a card per
     activeProject = { id: "p", definition: { name: "P" } };
     activeRun = { id: "run", projectId: "p", phase: "g1", status: "in_progress", plan: { sourceId: "x" } };
   `, context);
-  await vm.runInNewContext("g1AutoRun()", context);
-  const sessionBinding = calls.filter(call => call.url === "/v1/session/project")
-    .map(call => JSON.parse(call.options.body));
-  assert.equal(sessionBinding.length, 2);
-  assert.ok(sessionBinding.every(body => body.phase === "g1" && body.runId === "run"));
-  assert.ok(messages.every(body => body.message.length <= 8000));
-  assert.ok(messages.filter(body => body.message.includes("del 1 av 2")).length >= 1);
-  const saved = JSON.parse(cards.text);
-  assert.equal(saved["Sales Practice"].status, "done");
-  assert.equal(saved.Broken.status, "error");
+  await vm.runInNewContext("g1AutoStart()", context);
+  const start = calls.find(call => call.url.endsWith("/ims/runs/run/analysis") && call.options?.method === "POST");
+  assert.deepEqual(JSON.parse(start.options.body), {
+    repositoryId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", provider: "ollama", model: "m"
+  });
+  // No browser-side chat sessions: the work is done by the agent.
+  assert.equal(calls.some(call => call.url === "/v1/sessions" || call.url === "/v1/chat"), false);
   const design = elements["g1-design"].value;
   assert.match(design, /### Sales Practice/);
   assert.match(design, /Kunde inte analyseras/);
   assert.match(design, /## CATALOG\.md/);
   assert.doesNotMatch(design, /platshållare/);
-  assert.equal(JSON.stringify(vm.runInNewContext("g1HandoffRows", context)(saved)), JSON.stringify(["Order | Sälja | Leverera"]));
-  assert.match(elements["g1-auto-status"].textContent, /1 av 2 processkort/);
+  assert.match(elements["g1-auto-status"].textContent, /Klart: 1 av 2 processkort klara, 1 misslyckade/);
+  assert.equal(elements["g1-auto-start"].disabled, false);
+  assert.equal(elements["g1-auto-stop"].hidden, true);
+  const rows = vm.runInNewContext("g1HandoffRows", context)(JSON.parse(cards.text));
+  assert.equal(JSON.stringify(rows), JSON.stringify(["Order | Sälja | Leverera"]));
+});
+
+test("the G1 analysis refuses to start without a model and reports a refusal from the agent", async () => {
+  const { elements, context, calls, ready } = harness([], {
+    __fetch: async (url, options) => (
+      url.endsWith("/analysis") && options?.method === "POST"
+        ? { status: 409, error: "Analysen pågår redan" } : undefined)
+  });
+  await ready;
+  vm.runInNewContext(`
+    activeProject = { id: "p", definition: { name: "P" } };
+    activeRun = { id: "run", projectId: "p", phase: "g1", status: "in_progress", plan: { sourceId: "x" } };
+  `, context);
+  await vm.runInNewContext("g1AutoStart()", context);
+  assert.match(elements["g1-auto-status"].textContent, /Välj repository och modell/);
+  assert.equal(calls.some(call => call.url.endsWith("/analysis")), false);
+  elements.repository.value = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  elements.model.value = "m";
+  await vm.runInNewContext("g1AutoStart()", context);
+  assert.match(elements["g1-auto-status"].textContent, /Analysen pågår redan/);
+  assert.equal(elements["g1-auto-start"].disabled, false);
 });
 
 test("the folder browser fills the path from the agent's native dialog and handles a cancel", async () => {
