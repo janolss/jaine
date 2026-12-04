@@ -11,6 +11,7 @@ mod grounded;
 mod analysis_job;
 mod folder_extract;
 mod g2_smoke;
+mod pilot_build;
 mod folder_import;
 mod ims_workflow;
 mod journal;

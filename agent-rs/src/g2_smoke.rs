@@ -678,6 +678,32 @@ pub async fn check(
 }
 
 #[cfg(test)]
+pub(crate) mod bridge {
+    use super::*;
+    /// Runs the real chain against a running modelM8 through a node bridge. Needs
+    /// `JAINE_LIVE_BRIDGE` (script path) and `JAINE_LIVE_REPOSITORY`/`JAINE_LIVE_LANGUAGE`; ignored by default.
+    pub(crate) struct Bridge {
+        pub(crate) io: tokio::sync::Mutex<(tokio::process::ChildStdin, tokio::io::BufReader<tokio::process::ChildStdout>)>,
+    }
+
+    impl ModelTools for Bridge {
+        async fn call(&self, name: &str, args: Value) -> Result<Value, String> {
+            use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+            let mut io = self.io.lock().await;
+            io.0.write_all(format!("{}\n", json!({"name": name, "args": args})).as_bytes()).await.map_err(|e| e.to_string())?;
+            let mut line = String::new();
+            io.1.read_line(&mut line).await.map_err(|e| e.to_string())?;
+            let reply: Value = serde_json::from_str(&line).map_err(|e| format!("{e}: {line}"))?;
+            if let Some(error) = reply["error"].as_str() {
+                return Err(error.to_owned());
+            }
+            Ok(reply["result"].clone())
+        }
+    }
+
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::Mutex;
@@ -854,27 +880,6 @@ mod tests {
         assert_eq!(saved_after.lock().unwrap().last().unwrap()["status"], "removed");
     }
 
-    /// Runs the real chain against a running modelM8 through a node bridge. Needs
-    /// `JAINE_LIVE_BRIDGE` (script path) and `JAINE_LIVE_REPOSITORY`/`JAINE_LIVE_LANGUAGE`; ignored by default.
-    struct Bridge {
-        io: tokio::sync::Mutex<(tokio::process::ChildStdin, tokio::io::BufReader<tokio::process::ChildStdout>)>,
-    }
-
-    impl ModelTools for Bridge {
-        async fn call(&self, name: &str, args: Value) -> Result<Value, String> {
-            use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
-            let mut io = self.io.lock().await;
-            io.0.write_all(format!("{}\n", json!({"name": name, "args": args})).as_bytes()).await.map_err(|e| e.to_string())?;
-            let mut line = String::new();
-            io.1.read_line(&mut line).await.map_err(|e| e.to_string())?;
-            let reply: Value = serde_json::from_str(&line).map_err(|e| format!("{e}: {line}"))?;
-            if let Some(error) = reply["error"].as_str() {
-                return Err(error.to_owned());
-            }
-            Ok(reply["result"].clone())
-        }
-    }
-
     #[tokio::test]
     #[ignore]
     async fn live_chain_against_a_real_modelm8() {
@@ -888,7 +893,7 @@ mod tests {
             .stdout(std::process::Stdio::piped())
             .spawn()
             .unwrap();
-        let bridge = Bridge {
+        let bridge = bridge::Bridge {
             io: tokio::sync::Mutex::new((child.stdin.take().unwrap(), tokio::io::BufReader::new(child.stdout.take().unwrap()))),
         };
         let fixture = Fixture {
