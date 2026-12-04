@@ -357,7 +357,7 @@ def verify_agent_chat(distribution, agent, modelm8, copilot):
             env = proc.base_env(cwd, extra)
             if copilot:
                 state = Path(cwd) / "copilot-state"
-                state.mkdir(mode=0o700)
+                proc.private_directory(state)
                 env.update({
                     "JAINE_COPILOT_CHAT": "true",
                     "JAINE_COPILOT_STATE": str(state),
