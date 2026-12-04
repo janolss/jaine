@@ -78,8 +78,8 @@ pub(crate) fn latest() -> u64 {
     changes().log.lock().expect("change log poisoned").last
 }
 
-fn after(since: u64) -> (u64, Vec<Change>) {
-    let log = changes().log.lock().expect("change log poisoned");
+fn after(shared: &Changes, since: u64) -> (u64, Vec<Change>) {
+    let log = shared.log.lock().expect("change log poisoned");
     (
         log.last,
         log.changes
@@ -94,16 +94,19 @@ fn after(since: u64) -> (u64, Vec<Change>) {
 /// Returns the number of the latest change too, so that a client that has
 /// seen nothing can start from there.
 pub(crate) async fn wait_after(since: u64, wait: Duration) -> (u64, Vec<Change>) {
-    let shared = changes();
+    wait_in(changes(), since, wait).await
+}
+
+async fn wait_in(shared: &Changes, since: u64, wait: Duration) -> (u64, Vec<Change>) {
     // Registered before looking, so that a change in between is not missed.
     let mut notified = std::pin::pin!(shared.news.notified());
     notified.as_mut().enable();
-    let found = after(since);
+    let found = after(shared, since);
     if !found.1.is_empty() || wait.is_zero() {
         return found;
     }
     let _ = tokio::time::timeout(wait, notified).await;
-    after(since)
+    after(shared, since)
 }
 
 #[cfg(test)]
@@ -134,7 +137,7 @@ mod tests {
         );
         assert!(!serde_json::to_string(&changes).unwrap().contains("secret"));
         let (_, none) = wait_after(last, Duration::ZERO).await;
-        assert!(none.is_empty());
+        assert!(none.iter().all(|c| c.repository_id != "repo-1"));
     }
 
     #[test]
@@ -151,8 +154,14 @@ mod tests {
 
     #[tokio::test]
     async fn waiting_ends_without_news() {
-        let (last, changes) = wait_after(latest(), Duration::from_millis(30)).await;
+        // A log of its own: the shared one also takes the changes of every other test that
+        // runs at the same time.
+        let own = Changes {
+            log: Mutex::default(),
+            news: Notify::new(),
+        };
+        let (last, changes) = wait_in(&own, 0, Duration::from_millis(30)).await;
         assert!(changes.is_empty());
-        assert_eq!(last, latest());
+        assert_eq!(last, 0);
     }
 }
