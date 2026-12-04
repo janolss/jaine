@@ -379,7 +379,7 @@ pub async fn smoke(
     match outcome {
         Ok(mut value) => {
             if request.action == "create" && value["linkVerified"] == true {
-                let notes = record_evidence(&tools, &data, project_id, run_id, &fixture.repository_id).await;
+                let notes = record_evidence(&tools, &data, project_id, &fixture.repository_id).await;
                 if let Some(steps) = value["steps"].as_array_mut() {
                     steps.extend(notes.into_iter().map(Value::String));
                 }
@@ -396,7 +396,6 @@ async fn record_evidence<T: ModelTools>(
     tools: &T,
     data: &std::path::Path,
     project_id: Uuid,
-    run_id: Uuid,
     repository: &str,
 ) -> Vec<String> {
     let project = project_id.to_string();
