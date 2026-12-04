@@ -117,7 +117,7 @@ def verify_missing_bundled_launcher(agent):
 
 def verify_doctor_modelm8(agent, directory, version):
     """The bundled modelM8 must satisfy the agent's own diagnostic check."""
-    with tempfile.TemporaryDirectory(prefix=".jaine-doctor-test-", dir=directory) as cwd:
+    with proc.scratch_directory(prefix=".jaine-doctor-test-", dir=directory) as cwd:
         result = subprocess.run(
             [str(agent), "doctor", "--modelm8"],
             cwd=cwd,
@@ -205,7 +205,7 @@ def wait_for_web(process, log_path):
 @contextlib.contextmanager
 def web_agent(agent, directory, extra_env=None):
     """Run `jaine-agent web` in an empty home; yield its address, token and home."""
-    with tempfile.TemporaryDirectory(prefix=".jaine-web-test-", dir=directory) as temp:
+    with proc.scratch_directory(prefix=".jaine-web-test-", dir=directory) as temp:
         home = Path(temp)
         env = web_environment(home, extra_env)
         log_path = home / "agent.log"
@@ -217,7 +217,7 @@ def web_agent(agent, directory, extra_env=None):
             if proc.stop(process) != 0:
                 raise RuntimeError("Web mode did not shut down cleanly")
         except Exception:
-            print(log_path.read_text(encoding="utf-8", errors="replace"))
+            print_log(log_path)
             raise
         finally:
             proc.kill_tree(process)
@@ -230,7 +230,7 @@ def process_group_alive(group):
 def verify_start_file(distribution, target="macos-arm64"):
     """The double-click file starts web mode, and closing its terminal stops it."""
     start_file = distribution / start_file_for(target)
-    with tempfile.TemporaryDirectory(prefix=".jaine-start-test-", dir=distribution.parent) as temp:
+    with proc.scratch_directory(prefix=".jaine-start-test-", dir=distribution.parent) as temp:
         home = Path(temp)
         env = web_environment(home)
         log_path = home / "agent.log"
@@ -257,7 +257,7 @@ def verify_start_file(distribution, target="macos-arm64"):
                         raise RuntimeError("Web mode survived its closed terminal")
                     time.sleep(0.1)
         except Exception:
-            print(log_path.read_text(encoding="utf-8", errors="replace"))
+            print_log(log_path)
             raise
         finally:
             if proc.WINDOWS or process_group_alive(process.pid):
@@ -265,21 +265,34 @@ def verify_start_file(distribution, target="macos-arm64"):
             process.wait()
 
 
+def print_log(path):
+    """Print an agent log; the console's code page cannot always show what the agent logged."""
+    text = Path(path).read_text(encoding="utf-8", errors="replace")
+    print(text.encode("ascii", "backslashreplace").decode("ascii"))
+
+
 def close_console_and_wait(process, distribution):
-    """Windows: close the start file's console window, then expect every program of the package
-    (the agent and modelM8's Node.js) to be gone."""
+    """Windows: stop the start file's console with Ctrl+Break, then expect every program of the
+    package (the agent and modelM8's Node.js) to be gone.
+
+    Closing the console window is the case that matters to a user, but it cannot be done on a
+    CI runner (see `proc.send_ctrl_break`); the agent handles both by the same code. Check the
+    window itself by hand on a Windows desktop before a release."""
     running = proc.processes_under(distribution)
     if not running:
         raise RuntimeError("No program of the package is running in the console")
-    # Without /F, taskkill asks the window to close (WM_CLOSE): the agent gets CTRL_CLOSE_EVENT.
-    subprocess.run(["taskkill", "/PID", str(process.pid)], capture_output=True, check=False)
+    closed = proc.send_ctrl_break(process.pid)
     deadline = time.monotonic() + 20
     while True:
         remaining = [pid for pid in proc.processes_under(distribution) if proc.pid_alive(pid)]
         if process.poll() is not None and not remaining:
             return
         if time.monotonic() >= deadline:
-            raise RuntimeError("Web mode survived its closed console: {}".format(remaining))
+            raise RuntimeError("Web mode survived Ctrl+Break: {} ({}); the start file {}; "
+                               "still running: {}".format(remaining, closed,
+                                                          "has ended" if process.poll() is not None
+                                                          else "is still running",
+                                                          proc.describe_processes(remaining)))
         time.sleep(0.2)
 
 
@@ -352,12 +365,12 @@ def verify_agent_chat(distribution, agent, modelm8, copilot):
             "USE_LLM": "false",
             "SOURCE_GROUNDED": "false",
         }
-        with tempfile.TemporaryDirectory(prefix=".jaine-dist-test-", dir=distribution.parent) as cwd, \
+        with proc.scratch_directory(prefix=".jaine-dist-test-", dir=distribution.parent) as cwd, \
                 tempfile.TemporaryFile(mode="w+") as log:
             env = proc.base_env(cwd, extra)
             if copilot:
                 state = Path(cwd) / "copilot-state"
-                state.mkdir(mode=0o700)
+                proc.private_directory(state)
                 env.update({
                     "JAINE_COPILOT_CHAT": "true",
                     "JAINE_COPILOT_STATE": str(state),

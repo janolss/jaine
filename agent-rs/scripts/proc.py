@@ -11,6 +11,8 @@ import platform
 import shutil
 import signal
 import subprocess
+import tempfile
+import uuid
 
 import platforms
 
@@ -47,6 +49,90 @@ def data_dir(home):
     if platform.system() == "Darwin":
         return home / "Library" / "Application Support" / "JAIne" / "Data"
     return home / "jaine"
+
+
+def private_directory(path):
+    """Create `path` as a directory only its owner can use, as the agent requires of its state.
+
+    On POSIX `mkdir(mode=0o700)` does that. On Windows the directory inherits the
+    parent's ACL, and a process with an elevated token creates it owned by the Administrators
+    group, while the agent wants the user itself as owner, so the owner is set to the current
+    user's SID.
+    """
+    path = Path(path)
+    if not WINDOWS:
+        path.mkdir(mode=0o700)
+        return path
+    # No mode: Python's own 0o700 ACL on Windows holds an OWNER RIGHTS entry, which the agent's
+    # checks do not accept. The directory inherits from its parent instead, which the caller has
+    # made trustworthy.
+    path.mkdir()
+    if WINDOWS:
+        user = subprocess.run(["whoami", "/user", "/fo", "csv", "/nh"], check=True,
+                              capture_output=True, text=True).stdout
+        sid = user.strip().split(",")[-1].strip('"')
+        subprocess.run(["icacls", str(path), "/setowner", "*" + sid], check=True,
+                       capture_output=True, text=True)
+    return path
+
+
+@contextlib.contextmanager
+def scratch_directory(prefix, dir=None):
+    """A temporary directory the agent's trust checks can accept when `dir` is trustworthy.
+
+    On POSIX this is `tempfile.TemporaryDirectory`. On Windows that function gives the directory
+    an ACL with an OWNER RIGHTS entry, which the agent refuses (and as a parent, it breaks the
+    chain of every directory below it), so the directory is created plainly and inherits.
+    """
+    if not WINDOWS:
+        with tempfile.TemporaryDirectory(prefix=prefix, dir=dir) as path:
+            yield path
+        return
+    path = Path(dir if dir is not None else tempfile.gettempdir()) / (prefix + uuid.uuid4().hex[:8])
+    path.mkdir()
+    try:
+        yield str(path)
+    finally:
+        shutil.rmtree(path, ignore_errors=True)
+
+
+# Run in a child process: it detaches from its own console, attaches to the target's console and
+# sends Ctrl+Break to every program on it. The child ignores the event itself, and stays attached
+# for a moment so that the event has been delivered before it detaches.
+_SEND_CTRL_BREAK = """
+import ctypes, sys, time
+kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+handler_type = ctypes.WINFUNCTYPE(ctypes.c_int, ctypes.c_uint)
+handler = handler_type(lambda event: 1)
+kernel32.FreeConsole()
+if not kernel32.AttachConsole(int(sys.argv[1])):
+    sys.exit("AttachConsole failed: error {}".format(ctypes.get_last_error()))
+kernel32.SetConsoleCtrlHandler(handler, 1)
+sent = kernel32.GenerateConsoleCtrlEvent(1, 0)
+error = ctypes.get_last_error()
+time.sleep(1)
+kernel32.FreeConsole()
+if not sent:
+    sys.exit("GenerateConsoleCtrlEvent failed: error {}".format(error))
+print("Ctrl+Break sent")
+"""
+
+
+def send_ctrl_break(pid):
+    """Windows: send Ctrl+Break to the programs on the console of the process `pid`.
+
+    A hosted CI runner has no desktop whose window close reaches a console program (`taskkill`
+    without /F is refused for a console program, and WM_CLOSE posted to the console window has
+    no effect), so the check of a closed console cannot be made there. The agent stops on Ctrl+Break
+    and on a closed console by the same code path, which is what this exercises.
+    """
+    import sys
+    result = subprocess.run([sys.executable, "-c", _SEND_CTRL_BREAK, str(pid)],
+                            capture_output=True, text=True, timeout=30, check=False)
+    output = (result.stdout + result.stderr).strip()
+    if result.returncode != 0:
+        raise RuntimeError("Could not send Ctrl+Break: {}".format(output))
+    return output
 
 
 def base_env(home, extra=None, path=None):
@@ -201,6 +287,20 @@ def group_alive(group):
         # macOS answers so while the group's last processes are exiting.
         return True
     return True
+
+
+def describe_processes(pids):
+    """Windows: name, parent and command line of each of `pids`, for a failure message."""
+    if not pids:
+        return "none"
+    ids = ",".join(str(int(pid)) for pid in pids)
+    script = ("Get-CimInstance Win32_Process | Where-Object {{ @({}) -contains $_.ProcessId }} | "
+              "ForEach-Object {{ '{{0}} parent={{1}} {{2}}' -f $_.ProcessId, $_.ParentProcessId, "
+              "$_.CommandLine }}").format(ids)
+    powershell = shutil.which("powershell") or "powershell"
+    result = subprocess.run([powershell, "-NoProfile", "-NonInteractive", "-Command", script],
+                            capture_output=True, text=True, timeout=60, check=False)
+    return (result.stdout.strip() or "unknown").replace("\r", "")
 
 
 def processes_under(directory):

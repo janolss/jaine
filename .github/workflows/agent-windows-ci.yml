@@ -134,23 +134,39 @@ jobs:
           if ((Get-FileHash -Algorithm SHA256 $zip).Hash.ToLowerInvariant() -ne $expected) {
             throw 'The archive does not match its .sha256 file'
           }
-          $test = Join-Path $env:RUNNER_TEMP 'distribution-test'
-          New-Item -ItemType Directory $test | Out-Null
+          # The agent's Windows trust checks look at the owner and the ACL of every directory from
+          # the drive root down to the Copilot CLI. The hosted runner's D: drive is owned by
+          # NETWORK SERVICE, and directories under D:\a grant BUILTIN\Users the right to add
+          # files and pass it on, so nothing there can be trusted. The test directories are
+          # therefore created on C: with inheritance removed, granting only the current user,
+          # Administrators and SYSTEM.
+          function New-TrustedDirectory($path) {
+            New-Item -ItemType Directory $path | Out-Null
+            $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+            icacls $path /inheritance:r /grant:r "*${me}:(OI)(CI)F" '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F' | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "icacls failed for $path" }
+          }
+          $test = 'C:\jaine-distribution-test'
+          New-TrustedDirectory $test
           Expand-Archive -LiteralPath $zip -DestinationPath $test
           $dist = Join-Path $test 'jaine-windows-x64'
+          # Every check runs even if one fails, so that one run shows all that is wrong.
+          $failed = @()
           python scripts/verify_distribution.py $dist
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($LASTEXITCODE -ne 0) { $failed += 'verify_distribution' }
           python scripts/verify_grounded_review.py $dist
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($LASTEXITCODE -ne 0) { $failed += 'verify_grounded_review' }
           python scripts/verify_web_writes.py $dist
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($LASTEXITCODE -ne 0) { $failed += 'verify_web_writes' }
           # modelM8's CI runs this check with nothing but the agent and its package.
-          $pair = Join-Path $env:RUNNER_TEMP 'pair-test'
+          $pair = 'C:\jaine-pair-test'
+          New-TrustedDirectory $pair
           New-Item -ItemType Directory "$pair\bin" | Out-Null
           Copy-Item "$dist\bin\jaine-agent.exe" "$pair\bin\"
           Copy-Item -Recurse "$dist\modelm8" "$pair\modelm8"
           python scripts/verify_modelm8_pair.py $pair
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($LASTEXITCODE -ne 0) { $failed += 'verify_modelm8_pair' }
+          if ($failed.Count -gt 0) { throw "Failed: $($failed -join ', ')" }
 
       - name: Upload tested distribution
         if: steps.m8.outputs.covered == 'true'
