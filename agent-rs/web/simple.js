@@ -1139,6 +1139,7 @@ async function handoffAutofill() {
   const run = activeRun;
   if (!run || run.phase !== "handoff") return;
   const notes = [];
+  $("handoff-create-repository").hidden = true;
   try {
     const [draftArtifact, cardsArtifact] = await Promise.all([
       readArtifact(run.projectId, `G1-DRAFT-${run.id}.json`),
@@ -1163,7 +1164,13 @@ async function handoffAutofill() {
           handoffRepositoryId = found.id;
           notes.push(`Repot "${found.name}" valdes automatiskt.`);
         } else {
-          notes.push(`Repot "${setup.repositoryName}" finns inte i 2c8 än. Skapa det i Modeling Tool och välj sedan "Försök hämta målrepositoryn igen".`);
+          notes.push(`Repot "${setup.repositoryName}" finns inte i 2c8 än.`);
+          const create = $("handoff-create-repository");
+          create.hidden = false;
+          create.textContent = `Skapa repot "${setup.repositoryName}" i 2c8 nu`;
+          create.dataset.name = setup.repositoryName;
+          create.dataset.primary = setup.primaryLocale;
+          create.dataset.secondary = setup.secondaryLocale;
         }
       }
     }
@@ -3139,6 +3146,34 @@ $("handoff-target-repository").addEventListener("change", () => {
   // A different repository has different languages.
   $("handoff-language-ids").value = "";
   void handoffAutofill();
+});
+
+$("handoff-create-repository").addEventListener("click", async () => {
+  const button = $("handoff-create-repository");
+  button.disabled = true;
+  $("handoff-autofill-status").textContent = `Skapar "${button.dataset.name}" i 2c8 …`;
+  try {
+    const created = await request("/simple/create-repository", {
+      method: "POST",
+      body: JSON.stringify({
+        name: button.dataset.name, primaryLocale: button.dataset.primary,
+        ...(button.dataset.secondary ? { secondaryLocale: button.dataset.secondary } : {})
+      })
+    });
+    button.hidden = true;
+    handoffRepositoryId = created.id;
+    await ensureG2Repositories();
+    if (!$("handoff-target-repository").value) $("handoff-target-repository").value = created.id;
+    handoffRepositoryId = $("handoff-target-repository").value;
+    $("handoff-language-ids").value = "";
+    await handoffAutofill();
+    $("handoff-autofill-status").textContent =
+      `${created.created ? "Repot skapades" : "Repot fanns redan"} i 2c8. ` + $("handoff-autofill-status").textContent;
+  } catch (error) {
+    $("handoff-autofill-status").textContent = `Repot kunde inte skapas: ${error.message}`;
+  } finally {
+    button.disabled = false;
+  }
 });
 
 $("handoff-retry-repositories").addEventListener("click", () => {

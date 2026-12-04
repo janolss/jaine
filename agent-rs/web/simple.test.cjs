@@ -81,7 +81,7 @@ function harness(modelReplies, extraReplies = {}) {
     "g1-form", "g1-design", "g1-pilot-area", "g1-pilot-process", "g1-planned-areas", "g1-process-register", "g1-auto-start", "g1-auto-stop", "g1-auto-status", "g1-auto-setup", "g1-specialist-reviewed", "g1-submit",
     "q4-process-register", "q4-process-register-retry",
     "handoff-form", "handoff-contract", "handoff-contract-rows", "handoff-contract-reviewed",
-    "handoff-target-repository", "handoff-repository-status", "handoff-autofill-status", "handoff-retry-repositories",
+    "handoff-target-repository", "handoff-repository-status", "handoff-autofill-status", "handoff-create-repository", "handoff-retry-repositories",
     "handoff-repository-confirmed", "handoff-empty-confirmed", "handoff-language-ids",
     "handoff-root-key", "handoff-root-value", "handoff-submit",
     "g2-form", "g2-target-summary", "g2-language-ids", "g2-root-key", "g2-root-value",
@@ -3075,4 +3075,46 @@ test("the handoff step fills repository, languages, document root and contract w
   assert.equal(elements["handoff-empty-confirmed"].checked, false);
   const setupCall = calls.find(call => call.url.startsWith("/simple/repository-setup"));
   assert.match(setupCall.url, /primary=sv_SE&secondary=en_GB/);
+});
+
+test("a missing target repository can be created from the handoff step and is then filled in", async () => {
+  const draft = { setup: {
+    repositoryName: "Acme IMS", primaryLocale: "sv_SE", secondaryLocale: "en_GB",
+    documentRootKey: "acme-docs", documentRootValue: "file:///Users/x/Acme/"
+  } };
+  const created = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+  const { elements, context, calls, ready } = harness([], {
+    "/simple/repositories": [
+      { repositories: [{ id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", name: "Annat" }] },
+      { repositories: [{ id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", name: "Annat" }, { id: created, name: "Acme IMS" }] }
+    ],
+    __fetch: async (url, options) => {
+      if (url.endsWith("/artifacts/G1-DRAFT-run.json")) return { revision: "r", text: JSON.stringify(draft) };
+      if (url.endsWith("/artifacts/G1-CARDS-run.json")) return { status: 404, error: "missing" };
+      if (url === "/simple/create-repository") return { id: created, name: "Acme IMS", created: true };
+      if (url.startsWith("/simple/repository-setup")) {
+        return { languages: [{ id: "11111111-1111-4111-8111-111111111111", label: "Svenska" }],
+          primaryAndSecondaryMatched: true, models: 0 };
+      }
+      return undefined;
+    }
+  });
+  await ready;
+  vm.runInNewContext(`
+    activeProject = { id: "p", definition: { name: "P" } };
+    activeRun = { id: "run", projectId: "p", phase: "handoff", status: "in_progress", plan: { sourceId: "x" } };
+  `, context);
+  await vm.runInNewContext("ensureG2Repositories()", context);
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(elements["handoff-create-repository"].hidden, false);
+  assert.match(elements["handoff-create-repository"].textContent, /Skapa repot "Acme IMS"/);
+  assert.equal(elements["handoff-target-repository"].value, "");
+  await elements["handoff-create-repository"].emit("click");
+  const create = calls.find(call => call.url === "/simple/create-repository");
+  assert.deepEqual(JSON.parse(create.options.body), { name: "Acme IMS", primaryLocale: "sv_SE", secondaryLocale: "en_GB" });
+  assert.equal(elements["handoff-target-repository"].value, created);
+  assert.equal(elements["handoff-create-repository"].hidden, true);
+  assert.equal(elements["handoff-language-ids"].value, "11111111-1111-4111-8111-111111111111");
+  assert.match(elements["handoff-autofill-status"].textContent, /Repot skapades/);
 });
