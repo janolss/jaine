@@ -164,6 +164,10 @@ function harness(modelReplies, extraReplies = {}) {
   const context = {
     document: {
       getElementById: id => elements[id] || dynamicElements[id],
+      querySelectorAll: () => Object.entries(elements).map(([id, element]) => {
+        if (!element.id) element.id = id;
+        return element;
+      }),
       createElement: () => {
         const element = new Element();
         Object.defineProperty(element, "id", {
@@ -865,6 +869,8 @@ test("the IMS journey records G0/G1 decisions and recovers from a stale revision
   assert.equal(elements["g0-state"].value, "Omfattning och mål är bekräftade av konsulten.");
   assert.equal(elements["g0-target-repository"].value, "Kundservice IMS");
   assert.equal(elements["g0-target-repository-reviewed"].checked, true);
+  assert.equal(elements["g0-plan-reviewed"].checked, false);
+  elements["g0-plan-reviewed"].checked = true;
   await elements["g0-form"].emit("submit");
   const patch = calls.find(call =>
     call.url.endsWith(`/ims/runs/${run.id}`) && call.options.method === "PATCH");
@@ -3146,4 +3152,25 @@ test("the G2 smoke fixture is refused until the repository is confirmed and clea
   await elements["g2-smoke-cleanup"].emit("click");
   assert.equal(elements["g2-fixture-removed"].checked, true);
   assert.equal(JSON.parse(calls.filter(c => c.url.endsWith("/g2-smoke")).pop().options.body).action, "cleanup");
+});
+
+test("opening another project clears every workflow field and status of the previous one", async () => {
+  const { elements, context, ready } = harness([], {
+    "/v1/projects/b/ims/runs": [{ runs: [] }]
+  });
+  await ready;
+  vm.runInNewContext(`activeProject = { id: "a", definition: { name: "A" } };`, context);
+  elements["g1-design"].value = "A:s underlag";
+  elements["pilot-review-notes"].value = "A:s anteckning";
+  elements["expansion-reviewed"].checked = true;
+  elements["g2-fixture-removed"].checked = true;
+  elements["g1-auto-status"].textContent = "12 av 20 processkort klara";
+  elements["folder-path"].value = "/Users/x/A";
+  await vm.runInNewContext(`openProject({ id: "b", definition: { name: "B" } })`, context);
+  assert.equal(elements["g1-design"].value, "");
+  assert.equal(elements["pilot-review-notes"].value, "");
+  assert.equal(elements["expansion-reviewed"].checked, false);
+  assert.equal(elements["g2-fixture-removed"].checked, false);
+  assert.equal(elements["g1-auto-status"].textContent, "");
+  assert.equal(elements["folder-path"].value, "");
 });

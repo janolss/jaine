@@ -2758,6 +2758,47 @@ async function restoreCurrentEvidence() {
   }
 }
 
+// Everything typed or ticked in the workflow steps belongs to one project/run.
+// Clear it all when the open project or run changes, so nothing leaks across.
+const projectFormPrefixes = [
+  "folder-", "plan-", "g0-", "g1-", "g2-", "handoff-", "pilot-", "expansion-", "l0-",
+  "consolidation-", "q4-", "q5-", "delivery-", "recovery-", "additional-"
+];
+const projectStatusIds = ["g1-auto-status", "g1-auto-setup", "handoff-autofill-status", "handoff-repository-status",
+  "g2-status", "g2-smoke-status", "project-status"];
+
+function resetProjectForms() {
+  for (const el of document.querySelectorAll("input, textarea, select")) {
+    if (!el.id || !projectFormPrefixes.some(prefix => el.id.startsWith(prefix))) continue;
+    if (typeof el.checked === "boolean") el.checked = false;
+    if (el.type !== "checkbox" && el.type !== "radio" && el.tagName !== "SELECT") el.value = "";
+  }
+  for (const id of projectStatusIds) {
+    const el = document.getElementById(id);
+    if (el) el.textContent = "";
+  }
+  g1Watching = "";
+  handoffRepositoryId = "";
+  pilotDesignScope = null;
+  pilotDesignScopeKey = "";
+  pilotHandoff = null;
+  pilotHandoffKey = "";
+  expansionDesignKey = "";
+  expansionDesignScope = null;
+  expansionDesignLoading = false;
+  expansionReviewKey = "";
+  expansionReviewIds = [];
+  workflowToolEvents = [];
+  workflowCreatedModels = [];
+  workflowWritesUnresolved = false;
+  workflowToolEventsRunId = "";
+  workflowToolEventsError = "";
+  recoverySource = null;
+  recoveryPanelKey = "";
+  sourceIndexArtifact = null;
+  selectedProjectSource = "";
+}
+
 async function openProject(project) {
   pilotReviewRunKey = "";
   $("pilot-checks").dataset.checkFieldsKey = "";
@@ -2765,6 +2806,7 @@ async function openProject(project) {
   if (projectChanged && session) resetSession();
   if (projectChanged) {
     g2RepositoryLoadGeneration += 1;
+    resetProjectForms();
     $("g0-state").value = "";
     $("g0-target-repository").value = "";
     $("g0-target-repository-reviewed").checked = false;
@@ -2830,6 +2872,7 @@ async function openRun(runId) {
   if (!activeProject) return;
   pilotReviewRunKey = "";
   $("pilot-checks").dataset.checkFieldsKey = "";
+  if (activeRun?.id !== runId) resetProjectForms();
   $("project-status").textContent = "Hämtar körning …";
   try {
     activeRun = await request(
