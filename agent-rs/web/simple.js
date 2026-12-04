@@ -1103,7 +1103,7 @@ function readG2SetupFromForm(targetRepositoryId) {
   );
   const smokeSymbolId = $("g2-smoke-symbol").value.trim();
   if (smokeSymbolId && !workflowUuidPattern.test(smokeSymbolId)) {
-    throw new Error("Testsymbolens ID är inte ett giltigt ID.");
+    throw new Error("Smoketest-symbolens ID är inte ett giltigt ID.");
   }
   return {
     repositoryConfirmed: $("g2-repository-confirmed").checked,
@@ -3750,16 +3750,16 @@ $("g2-smoke-create").addEventListener("click", async () => {
     return;
   }
   $("g2-smoke-create").disabled = true;
-  status.textContent = "Sparar G2 och skapar testsymbolen i 2c8 …";
+  status.textContent = "Sparar G2 och kör smoketestet i 2c8 …";
   try {
     if (!(await saveG2Progress())) throw new Error("G2-framstegen kunde inte sparas först.");
     const created = await request(g2SmokePath(), { method: "POST", body: JSON.stringify({ action: "create" }) });
     $("g2-smoke-symbol").value = created.symbolId;
     updateG2ApprovalButton();
     await saveG2Progress();
-    status.textContent = `${created.steps.join(" ")} Rensa bort testunderlaget när du är klar.`;
+    status.textContent = `${created.steps.join(" ")} Rensa bort smoketestet när du är klar.`;
   } catch (error) {
-    status.textContent = `Testsymbolen kunde inte skapas: ${error.message}`;
+    status.textContent = `Smoketestet kunde inte köras: ${error.message}`;
   } finally {
     $("g2-smoke-create").disabled = false;
   }
@@ -3769,7 +3769,7 @@ $("g2-smoke-cleanup").addEventListener("click", async () => {
   if (!activeProject || !activeRun || activeRun.phase !== "g2") return;
   const status = $("g2-smoke-status");
   $("g2-smoke-cleanup").disabled = true;
-  status.textContent = "Rensar bort testsymbolen i 2c8 …";
+  status.textContent = "Rensar bort smoketestet i 2c8 …";
   try {
     const cleaned = await request(g2SmokePath(), { method: "POST", body: JSON.stringify({ action: "cleanup" }) });
     if (cleaned.status === "removed") {
@@ -3780,7 +3780,7 @@ $("g2-smoke-cleanup").addEventListener("click", async () => {
       status.textContent = `Rensningen blev inte komplett. Kvar: ${cleaned.leftovers.join(", ")}. Ta bort resten i Modeling Tool.`;
     }
   } catch (error) {
-    status.textContent = `Testsymbolen kunde inte rensas bort: ${error.message}`;
+    status.textContent = `Smoketestet kunde inte rensas bort: ${error.message}`;
   } finally {
     $("g2-smoke-cleanup").disabled = false;
   }
@@ -4911,7 +4911,7 @@ function stepPrompt(stage) {
     ? "\n\nFör G1: lämna ett kopierbart designutkast med rubriker för processkort, CATALOG.md, SOURCE-MAP.md, föreslagna dokumentrötter och öppna frågor. Föreslå också ett processregister med en rad per process i formen titel | käll-UUID från den låsta baslinjen, inklusive pilotprocessen. Påstå inte att registret är fullständigt om alla källor inte lästs; be om mänsklig granskning. Märk varje punkt som KÄLLSTÖD, FÖRSLAG eller BEHÖVER BEKRÄFTAS. Gissa inte saknade fakta; formulera frågor."
     : "";
   const g2Context = stage.id === "g2"
-    ? `\n\nG2-scope för den här körningen:\n- Målrepository-ID: ${activeRun.targetRepositoryId}\n- Språk-ID:n: ${(activeRun.g2Setup?.languageIds || []).join(", ")}\n- Dokumentrot: ${activeRun.g2Setup?.documentRootKey || ""} → ${activeRun.g2Setup?.documentRootValue || ""}\n- Smoke-symbol-ID (om användaren har skapat den): ${activeRun.g2Setup?.smokeSymbolId || "inte angivet"}\n- Tillåt endast lock_write_repository, create_document_root och link_document enligt G2-verktygspolicyn. Saknas dokument- eller beskrivningstyp (kontrollera med list_document_types och list_description_types) får create_document_type eller create_description_type användas med enbart repositoryId, title och languageId för primärspråket (första språket).\n- Kör verify_document_links utan languageId efter smoke-länken och efter G2:s sista skrivning.\n- Kör get_write_scope efter låsningen. G2 kan inte godkännas utan ett registrerat svar från modelM8 3.0 eller senare som visar direktskrivning, krav på lås och lås på målrepositoryt.\n- Skriv aldrig till ett annat repository. Skapa eller ta bort inte testunderlaget; användaren gör det manuellt.\n- Läs tillbaka varje ändring och be användaren bekräfta observerade resultat. Checklistor är mänskliga intyg, inte automatiska 2c8-kontroller.`
+    ? `\n\nG2-scope för den här körningen:\n- Målrepository-ID: ${activeRun.targetRepositoryId}\n- Språk-ID:n: ${(activeRun.g2Setup?.languageIds || []).join(", ")}\n- Dokumentrot: ${activeRun.g2Setup?.documentRootKey || ""} → ${activeRun.g2Setup?.documentRootValue || ""}\n- Smoke-symbol-ID (om användaren har skapat den): ${activeRun.g2Setup?.smokeSymbolId || "inte angivet"}\n- Tillåt endast lock_write_repository, create_document_root och link_document enligt G2-verktygspolicyn. Saknas dokument- eller beskrivningstyp (kontrollera med list_document_types och list_description_types) får create_document_type eller create_description_type användas med enbart repositoryId, title och languageId för primärspråket (första språket).\n- Kör verify_document_links utan languageId efter smoke-länken och efter G2:s sista skrivning.\n- Kör get_write_scope efter låsningen. G2 kan inte godkännas utan ett registrerat svar från modelM8 3.0 eller senare som visar direktskrivning, krav på lås och lås på målrepositoryt.\n- Skriv aldrig till ett annat repository. Skapa eller ta bort inte smoketestet; användaren gör det manuellt.\n- Läs tillbaka varje ändring och be användaren bekräfta observerade resultat. Checklistor är mänskliga intyg, inte automatiska 2c8-kontroller.`
     : "";
   const designRevision = (activeRun.gateEvidence || []).filter(item =>
     item.gate === "g1" && item.artifactName === "G1-DESIGN.md").at(-1)?.artifactRevision || "";

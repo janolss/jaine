@@ -170,7 +170,7 @@ pub(crate) async fn create<T: ModelTools, S: FnMut(Value) -> F, F: Future<Output
         .ok_or("Modellen skapades men dess ID kunde inte läsas.")?;
     record["modelId"] = json!(model_id);
     save(record.clone()).await?;
-    steps.push("Testmodellen skapades.".into());
+    steps.push("Smoketest-modellen skapades.".into());
 
     let step = tools
         .call(
@@ -185,7 +185,7 @@ pub(crate) async fn create<T: ModelTools, S: FnMut(Value) -> F, F: Future<Output
     record["symbolId"] = json!(symbol_id);
     record["status"] = json!("created");
     save(record.clone()).await?;
-    steps.push("Testsymbolen skapades.".into());
+    steps.push("Smoketest-symbolen skapades.".into());
 
     link_and_verify(tools, fixture, &symbol_id, &mut record, &mut save, &mut steps).await?;
     Ok(json!({
@@ -217,10 +217,10 @@ async fn link_and_verify<T: ModelTools, S: FnMut(Value) -> F, F: Future<Output =
             }),
         )
         .await
-        .map_err(|e| format!("Testdokumentet kunde inte skapas och länkas till symbolen: {e}"))?;
+        .map_err(|e| format!("Smoketest-dokumentet kunde inte skapas och länkas till symbolen: {e}"))?;
     record["documentLinked"] = json!(true);
     save(record.clone()).await?;
-    steps.push(format!("Testdokumentet {file_name} skapades och länkades till symbolen."));
+    steps.push(format!("Smoketest-dokumentet {file_name} skapades och länkades till symbolen."));
 
     let verified = tools
         .call("verify_document_links", json!({"repositoryId": fixture.repository_id}))
@@ -246,7 +246,7 @@ pub(crate) async fn cleanup<T: ModelTools, S: FnMut(Value) -> F, F: Future<Outpu
     let repository = &fixture.repository_id;
     let title = &fixture.title;
     if recorded["title"] != *title || recorded["repositoryId"] != *repository {
-        return Err("Testunderlaget hör inte till den här körningen och det här repositoryt.".into());
+        return Err("Smoketestet hör inte till den här körningen och det här repositoryt.".into());
     }
     let model_id = recorded["modelId"].as_str().map(str::to_owned);
     let symbol_id = recorded["symbolId"].as_str().map(str::to_owned);
@@ -258,7 +258,7 @@ pub(crate) async fn cleanup<T: ModelTools, S: FnMut(Value) -> F, F: Future<Outpu
         None => false,
     };
     if model_id.is_some() && !model_present {
-        steps.push("Testmodellen fanns redan inte kvar.".into());
+        steps.push("Smoketest-modellen fanns redan inte kvar.".into());
     }
 
     if let Some(symbol) = &symbol_id {
@@ -274,18 +274,18 @@ pub(crate) async fn cleanup<T: ModelTools, S: FnMut(Value) -> F, F: Future<Outpu
                 .call("unlink_document", json!({"repositoryId": repository, "symbolId": symbol, "documentIds": ids}))
                 .await;
             tools.call("delete_mt_document", json!({"repositoryId": repository, "documentIds": ids})).await?;
-            steps.push(format!("{} testdokument togs bort.", ids.len()));
+            steps.push(format!("{} smoketest-dokument togs bort.", ids.len()));
         }
     }
     if model_present && let Some(model) = &model_id {
         tools.call("delete_model", json!({"repositoryId": repository, "modelId": model})).await?;
-        steps.push("Testmodellen togs bort.".into());
+        steps.push("Smoketest-modellen togs bort.".into());
     }
     if let Some(symbol) = &symbol_id {
         let found = tools.call("search_symbols", json!({"repositoryId": repository, "query": title})).await?;
         if mentions(&found, symbol) {
             tools.call("delete_symbol", json!({"repositoryId": repository, "symbolId": symbol})).await?;
-            steps.push("Testsymbolen togs bort.".into());
+            steps.push("Smoketest-symbolen togs bort.".into());
         }
     }
 
@@ -390,18 +390,18 @@ pub async fn smoke(
                     _ => Ok(json!({
                         "status": "created", "modelId": record["modelId"], "symbolId": record["symbolId"],
                         "documentLinked": record["documentLinked"], "linkVerified": record["linkVerified"],
-                        "steps": ["Testunderlaget finns redan och är länkat."],
+                        "steps": ["Smoketestet finns redan och är länkat."],
                     })),
                 }
             }
             Some(record) if record["status"] != "removed" => Err(
-                "En tidigare testunderlag är inte rensad. Rensa den först.".to_owned(),
+                "Ett tidigare smoketest är inte rensat. Rensa det först.".to_owned(),
             ),
             _ => create(&tools, &fixture, save).await,
         },
         "cleanup" => match &existing {
             Some(record) => cleanup(&tools, &fixture, record, save).await,
-            None => Err("Det finns ingen testunderlag att rensa.".to_owned()),
+            None => Err("Det finns inget smoketest att rensa.".to_owned()),
         },
         _ => return reply(StatusCode::BAD_REQUEST, json!({"error": "Okänd åtgärd"})),
     };
