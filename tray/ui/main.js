@@ -56,6 +56,7 @@ $("two-c8").addEventListener("submit", (event) => {
   });
 });
 $("copilot-login").addEventListener("click", () => run($("copilot-login"), () => invoke("copilot_login").catch((e) => say(e))));
+$("open-log").addEventListener("click", () => run($("open-log"), () => invoke("open_log").catch((e) => say(e))));
 $("restart").addEventListener("click", () => run($("restart"), () => invoke("restart").catch((e) => say(e))));
 for (const id of ["autostart", "notify", "check-updates", "debug-log"]) {
   $(id).addEventListener("change", () =>

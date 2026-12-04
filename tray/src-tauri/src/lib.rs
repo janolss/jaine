@@ -280,6 +280,20 @@ fn set_options(
     Ok(())
 }
 
+/// Opens the debug log in the program the system uses for text files.
+#[tauri::command]
+async fn open_log(app: AppHandle, state: tauri::State<'_, Arc<App>>) -> Result<(), String> {
+    let state = state.inner().clone();
+    let path = tauri::async_runtime::spawn_blocking(move || endpoint(&state)?.debug_log_path())
+        .await
+        .map_err(|error| error.to_string())??
+        .ok_or("Det finns ingen loggfil än. Slå på debugloggning först.")?;
+    if !std::path::Path::new(&path).is_file() {
+        return Err("Loggfilen finns inte än. Den skapas när agenten har gjort något med debugloggningen på.".into());
+    }
+    app.opener().open_path(path, None::<&str>).map_err(|error| error.to_string())
+}
+
 #[tauri::command]
 async fn restart(app: AppHandle, state: tauri::State<'_, Arc<App>>) -> Result<(), String> {
     let state = state.inner().clone();
@@ -305,6 +319,7 @@ pub fn run() {
             save_2c8,
             copilot_login,
             set_options,
+            open_log,
             restart
         ])
         .setup(|app| {
