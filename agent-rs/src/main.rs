@@ -8,6 +8,7 @@ mod copilot;
 mod doctor;
 mod doctor_modelm8;
 mod grounded;
+mod folder_extract;
 mod ims_workflow;
 mod journal;
 mod mcp;

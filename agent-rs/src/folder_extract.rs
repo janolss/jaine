@@ -1,0 +1,736 @@
+//! Turns a folder of mixed documents (pdf, docx, xlsx, pptx, md, txt, csv, ...) into
+//! plain text, an inventory and a draft IMS plan. Pure functions, no HTTP.
+//!
+//! The draft plan follows modelM8's `Create-2c8-IMS-Plan-Template.md`: the user supplies
+//! only the folder, and the agent derives the placeholders from what it finds.
+
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::Read,
+    path::{Path, PathBuf},
+};
+
+/// Text kept per file; longer files are truncated and flagged in the inventory.
+pub(crate) const MAX_FILE_CHARS: usize = 60_000;
+/// Files larger than this are not opened (listed as skipped).
+const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_FILES: usize = 5_000;
+const MAX_XLSX_ROWS: usize = 400;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum FileStatus {
+    Extracted,
+    Truncated,
+    Empty,
+    Failed(String),
+    Skipped(String),
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct FileEntry {
+    /// Path relative to the folder root, `/`-separated.
+    pub rel: String,
+    pub ext: String,
+    pub bytes: u64,
+    pub status: FileStatus,
+    pub text: String,
+    /// Area = first folder level, skipping a lone wrapper folder such as `Dokumentbibliotek/`.
+    pub area: String,
+}
+
+impl FileEntry {
+    pub(crate) fn top_folder(&self) -> &str {
+        &self.area
+    }
+}
+
+fn assign_areas(files: &mut [FileEntry]) {
+    let tops: std::collections::BTreeSet<&str> =
+        files.iter().filter_map(|f| f.rel.split_once('/').map(|(top, _)| top)).collect();
+    let in_folders = files.iter().filter(|f| f.rel.contains('/')).count();
+    // One folder holding nearly everything is a wrapper: group by the level below it.
+    let wrapper = (tops.len() == 1 && in_folders * 10 >= files.len() * 8)
+        .then(|| tops.iter().next().map(|top| (*top).to_owned()))
+        .flatten();
+    for file in files.iter_mut() {
+        let parts: Vec<&str> = file.rel.split('/').collect();
+        let skip = usize::from(wrapper.as_deref() == parts.first().copied() && wrapper.is_some());
+        file.area = if parts.len() > skip + 1 { parts[skip].to_owned() } else { "(rot)".to_owned() };
+    }
+}
+
+fn ignored_name(name: &str) -> bool {
+    name.starts_with('.') || name.starts_with("~$") || name == "_2c8-work" || name == "Thumbs.db"
+}
+
+pub(crate) fn scan(root: &Path) -> Result<Vec<FileEntry>, String> {
+    if !root.is_dir() {
+        return Err("Sökvägen är inte en mapp".into());
+    }
+    let mut paths = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(read) = fs::read_dir(&dir) else { continue };
+        for entry in read.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if ignored_name(&name) {
+                continue;
+            }
+            let Ok(kind) = entry.file_type() else { continue };
+            if kind.is_symlink() {
+                continue;
+            }
+            if kind.is_dir() {
+                stack.push(entry.path());
+            } else if kind.is_file() {
+                paths.push(entry.path());
+            }
+        }
+        if paths.len() > MAX_FILES {
+            return Err(format!("Mappen innehåller fler än {MAX_FILES} filer"));
+        }
+    }
+    paths.sort();
+    let mut files: Vec<FileEntry> = paths
+        .into_iter()
+        .filter(|path| {
+            // Run scaffolding that sits next to the sources is not source material.
+            let rel = path.strip_prefix(root).unwrap_or(path);
+            let first = rel.components().next().map(|c| c.as_os_str().to_string_lossy().into_owned());
+            let top_level_file = rel.components().count() == 1;
+            !(first.as_deref() == Some("templates")
+                || (top_level_file && matches!(first.as_deref(), Some("Create-2c8-IMS.md" | "README.md"))))
+        })
+        .map(|path| read_entry(root, &path))
+        .collect();
+    assign_areas(&mut files);
+    Ok(files)
+}
+
+fn read_entry(root: &Path, path: &Path) -> FileEntry {
+    let rel = path
+        .strip_prefix(root)
+        .unwrap_or(path)
+        .components()
+        .map(|part| part.as_os_str().to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join("/");
+    let ext = path
+        .extension()
+        .map(|ext| ext.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    let bytes = fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
+    let mut entry = FileEntry { rel, ext, bytes, status: FileStatus::Empty, text: String::new(), area: String::new() };
+    if bytes > MAX_FILE_BYTES {
+        entry.status = FileStatus::Skipped("filen är för stor".into());
+        return entry;
+    }
+    let path = path.to_path_buf();
+    let ext = entry.ext.clone();
+    // Parsers of untrusted documents must never take the agent down.
+    let result = std::panic::catch_unwind(move || extract(&path, &ext));
+    match result {
+        Ok(Ok(Some(text))) => {
+            let (text, truncated) = truncate(normalize(&text));
+            entry.status = if text.trim().is_empty() {
+                FileStatus::Empty
+            } else if truncated {
+                FileStatus::Truncated
+            } else {
+                FileStatus::Extracted
+            };
+            entry.text = text;
+        }
+        Ok(Ok(None)) => entry.status = FileStatus::Skipped("filtypen stöds inte".into()),
+        Ok(Err(error)) => entry.status = FileStatus::Failed(error),
+        Err(_) => entry.status = FileStatus::Failed("tolkaren avbröts".into()),
+    }
+    entry
+}
+
+fn truncate(text: String) -> (String, bool) {
+    if text.chars().count() <= MAX_FILE_CHARS {
+        return (text, false);
+    }
+    (text.chars().take(MAX_FILE_CHARS).collect(), true)
+}
+
+fn normalize(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut blank = 0;
+    for line in text.lines() {
+        let line = line.trim_end();
+        if line.trim().is_empty() {
+            blank += 1;
+            if blank > 1 {
+                continue;
+            }
+        } else {
+            blank = 0;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
+/// `Ok(None)` means the file type is not supported.
+fn extract(path: &Path, ext: &str) -> Result<Option<String>, String> {
+    let text = match ext {
+        "md" | "txt" | "csv" | "tsv" | "json" | "yaml" | "yml" | "xml" | "html" | "htm" | "log" => {
+            let bytes = fs::read(path).map_err(|error| error.to_string())?;
+            String::from_utf8_lossy(&bytes).into_owned()
+        }
+        "docx" | "dotx" | "docm" => ooxml_text(path, |name| name == "word/document.xml", "w:p", "w:t")?,
+        "pptx" | "potx" | "pptm" => ooxml_text(
+            path,
+            |name| name.starts_with("ppt/slides/slide") && name.ends_with(".xml"),
+            "a:p",
+            "a:t",
+        )?,
+        "xlsx" | "xltx" | "xlsm" => xlsx_text(path)?,
+        "pdf" => pdf_text(path)?,
+        "zip" => zip_listing(path)?,
+        _ => return Ok(None),
+    };
+    Ok(Some(text))
+}
+
+fn ooxml_text(
+    path: &Path,
+    wanted: impl Fn(&str) -> bool,
+    paragraph: &str,
+    run: &str,
+) -> Result<String, String> {
+    let file = fs::File::open(path).map_err(|error| error.to_string())?;
+    let mut archive = zip::ZipArchive::new(file).map_err(|error| error.to_string())?;
+    let mut names: Vec<String> = (0..archive.len())
+        .filter_map(|index| archive.name_for_index(index).and_then(|name| name.ok()).map(|name| name.into_owned()))
+        .filter(|name| wanted(name))
+        .collect();
+    // slide2 before slide10
+    names.sort_by_key(|name| {
+        let digits: String = name.chars().filter(char::is_ascii_digit).collect();
+        (digits.parse::<u32>().unwrap_or(0), name.clone())
+    });
+    let mut out = String::new();
+    for (index, name) in names.iter().enumerate() {
+        let mut xml = String::new();
+        archive
+            .by_name(name)
+            .map_err(|error| error.to_string())?
+            .take(32 * 1024 * 1024)
+            .read_to_string(&mut xml)
+            .map_err(|error| error.to_string())?;
+        if names.len() > 1 {
+            out.push_str(&format!("\n[Bild {}]\n", index + 1));
+        }
+        xml_paragraphs(&xml, paragraph, run, &mut out);
+    }
+    Ok(out)
+}
+
+fn xml_paragraphs(xml: &str, paragraph: &str, run: &str, out: &mut String) {
+    use quick_xml::{Reader, events::Event};
+    let mut reader = Reader::from_str(xml);
+    let mut in_text = false;
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(tag)) => {
+                if tag.name().as_ref() == run {
+                    in_text = true;
+                }
+            }
+            Ok(Event::End(tag)) => {
+                let name = tag.name();
+                if name.as_ref() == run {
+                    in_text = false;
+                } else if name.as_ref() == paragraph {
+                    out.push('\n');
+                }
+            }
+            Ok(Event::Empty(tag)) => {
+                if tag.name().as_ref() == "w:tab" {
+                    out.push(' ');
+                }
+            }
+            Ok(Event::Text(text)) if in_text => {
+                out.push_str(&text);
+            }
+            Ok(Event::GeneralRef(reference)) if in_text => {
+                let name = reference.xml10_content();
+                out.push_str(match name.as_ref() {
+                    "amp" => "&",
+                    "lt" => "<",
+                    "gt" => ">",
+                    "quot" => "\"",
+                    "apos" => "'",
+                    _ => "",
+                });
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+    }
+}
+
+fn xlsx_text(path: &Path) -> Result<String, String> {
+    use calamine::{Data, Reader, open_workbook_auto};
+    let mut workbook = open_workbook_auto(path).map_err(|error| error.to_string())?;
+    let mut out = String::new();
+    for name in workbook.sheet_names() {
+        let Ok(range) = workbook.worksheet_range(&name) else { continue };
+        out.push_str(&format!("\n## Blad: {name}\n"));
+        for row in range.rows().take(MAX_XLSX_ROWS) {
+            let cells: Vec<String> = row
+                .iter()
+                .map(|cell| match cell {
+                    Data::Empty => String::new(),
+                    other => other.to_string().replace('\n', " "),
+                })
+                .collect();
+            if cells.iter().any(|cell| !cell.trim().is_empty()) {
+                out.push_str(&cells.join(" | "));
+                out.push('\n');
+            }
+        }
+        if range.height() > MAX_XLSX_ROWS {
+            out.push_str(&format!("[… {} rader till]\n", range.height() - MAX_XLSX_ROWS));
+        }
+    }
+    Ok(out)
+}
+
+fn pdf_text(path: &Path) -> Result<String, String> {
+    let document = lopdf::Document::load(path).map_err(|error| error.to_string())?;
+    let pages: Vec<u32> = document.get_pages().keys().copied().collect();
+    let mut out = String::new();
+    for page in pages {
+        if let Ok(text) = document.extract_text(&[page]) {
+            out.push_str(&text);
+            out.push('\n');
+        }
+        if out.chars().count() > MAX_FILE_CHARS * 2 {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+fn zip_listing(path: &Path) -> Result<String, String> {
+    let file = fs::File::open(path).map_err(|error| error.to_string())?;
+    let archive = zip::ZipArchive::new(file).map_err(|error| error.to_string())?;
+    let names: Vec<String> = (0..archive.len().min(200))
+        .filter_map(|index| archive.name_for_index(index).and_then(|name| name.ok()).map(|name| name.into_owned()))
+        .collect();
+    Ok(format!("Zip-arkiv, innehåll:\n{}", names.join("\n")))
+}
+
+// ---------------------------------------------------------------------------
+// Corpus bundling
+// ---------------------------------------------------------------------------
+
+pub(crate) struct Bundle {
+    pub name: String,
+    pub text: String,
+}
+
+/// Groups extracted files into at most `max_bundles` text sources of at most `max_bytes`
+/// each. Files from different top-level folders are kept in separate bundles.
+pub(crate) fn bundle(files: &[FileEntry], max_bundles: usize, max_bytes: usize) -> Vec<Bundle> {
+    let mut limit = (max_bytes / 4).max(64 * 1024);
+    loop {
+        let bundles = bundle_with_limit(files, limit);
+        if bundles.len() <= max_bundles || limit >= max_bytes {
+            return bundles;
+        }
+        limit = (limit * 2).min(max_bytes);
+    }
+}
+
+fn bundle_with_limit(files: &[FileEntry], limit: usize) -> Vec<Bundle> {
+    let mut bundles: Vec<Bundle> = Vec::new();
+    let mut counters: BTreeMap<String, usize> = BTreeMap::new();
+    let mut current: Option<(String, String)> = None;
+    let flush = |current: &mut Option<(String, String)>,
+                 bundles: &mut Vec<Bundle>,
+                 counters: &mut BTreeMap<String, usize>| {
+        if let Some((top, text)) = current.take() {
+            let n = counters.entry(top.clone()).or_insert(0);
+            *n += 1;
+            bundles.push(Bundle { name: format!("Underlag {top} ({n})"), text });
+        }
+    };
+    for file in files.iter().filter(|file| !file.text.trim().is_empty()) {
+        let section = format!("\n\n===== FIL: {} =====\n{}", file.rel, file.text);
+        let top = file.top_folder().to_owned();
+        let switch = current
+            .as_ref()
+            .is_some_and(|(cur, text)| *cur != top || text.len() + section.len() > limit);
+        if switch {
+            flush(&mut current, &mut bundles, &mut counters);
+        }
+        let entry = current.get_or_insert_with(|| (top.clone(), String::new()));
+        // A single file larger than the limit gets a bundle of its own.
+        entry.1.push_str(&section);
+    }
+    flush(&mut current, &mut bundles, &mut counters);
+    bundles
+}
+
+// ---------------------------------------------------------------------------
+// Inventory and plan draft
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+pub(crate) struct PlanParameters {
+    pub org_name: String,
+    pub repo_name: String,
+    pub source_dir: String,
+    pub process_register: String,
+    pub governance_doc: String,
+    pub primary_locale: String,
+    pub secondary_locale: String,
+    pub pilot_area: String,
+    pub standards: String,
+    pub file_count: usize,
+    pub extracted: usize,
+    pub notes: Vec<String>,
+}
+
+fn org_from_folder(root: &Path) -> String {
+    let raw = root.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+    let mut name = raw.replace('_', " ");
+    for _ in 0..3 {
+        let lower = name.to_lowercase();
+        let cut = ["-loop", " loop"]
+            .iter()
+            .find_map(|marker| lower.rfind(marker))
+            .filter(|at| lower[*at + 5..].chars().all(|c| c.is_ascii_digit() || c == '-'));
+        if let Some(at) = cut {
+            name.truncate(at);
+        }
+        for suffix in ["-IMS", " IMS", "-ims", " ims", " Dokumentbibliotek", " dokument"] {
+            if let Some(stripped) = name.strip_suffix(suffix) {
+                name = stripped.to_owned();
+            }
+        }
+    }
+    let name = name.trim().to_owned();
+    if name.is_empty() { raw } else { name }
+}
+
+fn locale_scores(text: &str) -> (usize, usize) {
+    const SV: [&str; 14] = [
+        "och", "att", "det", "som", "är", "för", "med", "av", "på", "inte", "ska", "den", "till", "ett",
+    ];
+    const EN: [&str; 14] = [
+        "the", "and", "of", "to", "is", "for", "with", "that", "shall", "this", "are", "be", "in", "by",
+    ];
+    let (mut sv, mut en) = (0, 0);
+    for word in text.split(|c: char| !c.is_alphabetic()).filter(|w| w.len() <= 5) {
+        let lower = word.to_lowercase();
+        if SV.contains(&lower.as_str()) {
+            sv += 1;
+        }
+        if EN.contains(&lower.as_str()) {
+            en += 1;
+        }
+    }
+    (sv, en)
+}
+
+fn find_by_name<'a>(files: &'a [FileEntry], patterns: &[&str], exts: &[&str]) -> Option<&'a FileEntry> {
+    files.iter().find(|file| {
+        let name = file.rel.rsplit('/').next().unwrap_or(&file.rel).to_lowercase().replace(['_', '-'], " ");
+        exts.contains(&file.ext.as_str()) && patterns.iter().any(|pattern| name.contains(pattern))
+    })
+}
+
+fn detect_standards(files: &[FileEntry]) -> String {
+    const KNOWN: [(&str, &str); 9] = [
+        ("9001", "ISO 9001"),
+        ("14001", "ISO 14001"),
+        ("27001", "ISO 27001"),
+        ("45001", "ISO 45001"),
+        ("20000", "ISO 20000"),
+        ("22301", "ISO 22301"),
+        ("13485", "ISO 13485"),
+        ("50001", "ISO 50001"),
+        ("37001", "ISO 37001"),
+    ];
+    let mut found = Vec::new();
+    for (digits, label) in KNOWN {
+        let hits: usize = files
+            .iter()
+            .map(|file| {
+                file.text.matches(digits).count().min(5) + file.rel.matches(digits).count() * 3
+            })
+            .sum();
+        if hits >= 3 {
+            found.push((hits, label));
+        }
+    }
+    found.sort_by(|a, b| b.cmp(a));
+    found.into_iter().map(|(_, label)| label).collect::<Vec<_>>().join(", ")
+}
+
+fn pick_pilot_area(files: &[FileEntry]) -> (String, String) {
+    for file in files {
+        let name = file.rel.rsplit('/').next().unwrap_or("").to_lowercase();
+        if file.rel.to_lowercase().contains("practice")
+            && ["sales", "sälj", "försälj"].iter().any(|key| name.contains(key))
+        {
+            let title = name.split(" practice").next().unwrap_or(&name);
+            let title = title.trim_end_matches(".docx").to_owned();
+            let capital = title.chars().next().map(|c| c.to_uppercase().collect::<String>()).unwrap_or_default()
+                + title.chars().skip(1).collect::<String>().as_str();
+            return (capital, "namnet på en practice för sälj; kärnflöde med tydlig överlämning".into());
+        }
+    }
+    let mut sizes: BTreeMap<&str, usize> = BTreeMap::new();
+    for file in files {
+        *sizes.entry(file.top_folder()).or_default() += file.text.len();
+    }
+    let core = sizes.keys().find(|top| {
+        let lower = top.to_lowercase();
+        ["leverera", "deliver", "kärn", "core", "sälj", "sales"].iter().any(|key| lower.contains(key))
+    });
+    let chosen = core.copied().or_else(|| sizes.iter().max_by_key(|(_, size)| **size).map(|(top, _)| *top));
+    (
+        chosen.unwrap_or("(avgör vid G0)").to_owned(),
+        "mapp som verkar höra till kärnverksamheten, annars den mest omfattande".into(),
+    )
+}
+
+pub(crate) fn derive_parameters(root: &Path, files: &[FileEntry]) -> PlanParameters {
+    let mut notes = Vec::new();
+    let org_name = org_from_folder(root);
+    let usable: Vec<&FileEntry> = files.iter().filter(|file| !file.text.is_empty()).collect();
+
+    let register = find_by_name(files, &["process register", "processregister", "processregister"], &["xlsx", "csv", "docx"]);
+    let process_register = match register {
+        Some(file) => format!("`{}`", file.rel),
+        None => {
+            notes.push("Inget processregister hittades; processlistan härleds ur mappstruktur och dokumenttitlar.".into());
+            "Mappstruktur + dokumenttitlar (inget processregister funnet)".into()
+        }
+    };
+    let governance = find_by_name(files, &["governance", "oversight", "dokumenthantering", "styrning av", "management system manual"], &["pdf", "docx"]);
+    let governance_doc = match governance {
+        Some(file) => format!("`{}`", file.rel),
+        None => {
+            notes.push("Inget uppenbart styrdokument funnet; bekräfta vilket dokument som styr ledningssystemet.".into());
+            "(ej funnet — bekräfta vid G0)".into()
+        }
+    };
+
+    let (mut sv, mut en) = (0, 0);
+    for file in usable.iter().take(400) {
+        let sample: String = file.text.chars().take(6_000).collect();
+        let (s, e) = locale_scores(&sample);
+        sv += s;
+        en += e;
+    }
+    let (primary, secondary) = if sv > en {
+        ("sv_SE / Svenska", "en_GB / English")
+    } else {
+        ("en_GB / English", "sv_SE / Svenska")
+    };
+    if sv > 0 && en > 0 && sv.min(en) * 3 > sv.max(en) {
+        notes.push(format!("Blandat språk i källorna (sv {sv}, en {en} ordträffar); primärspråk satt till det vanligaste."));
+    }
+
+    let standards = detect_standards(files);
+    let standards = if standards.is_empty() {
+        notes.push("Ingen standard kunde utläsas ur underlaget.".into());
+        "(ingen identifierad — bekräfta vid G0)".into()
+    } else {
+        standards
+    };
+    let (pilot, why) = pick_pilot_area(files);
+    notes.push(format!("Pilotområde föreslaget: {pilot} ({why})."));
+
+    let abs = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let failed = files.iter().filter(|f| matches!(f.status, FileStatus::Failed(_))).count();
+    if failed > 0 {
+        notes.push(format!("{failed} filer kunde inte läsas (se inventeringen)."));
+    }
+    PlanParameters {
+        repo_name: format!("{org_name} IMS"),
+        org_name,
+        source_dir: format!("{}/", abs.display()),
+        process_register,
+        governance_doc,
+        primary_locale: primary.into(),
+        secondary_locale: secondary.into(),
+        pilot_area: pilot,
+        standards,
+        file_count: files.len(),
+        extracted: usable.len(),
+        notes,
+    }
+}
+
+fn status_label(status: &FileStatus) -> String {
+    match status {
+        FileStatus::Extracted => "läst".into(),
+        FileStatus::Truncated => "läst (förkortad)".into(),
+        FileStatus::Empty => "ingen text".into(),
+        FileStatus::Failed(reason) => format!("misslyckades: {reason}"),
+        FileStatus::Skipped(reason) => format!("hoppad: {reason}"),
+    }
+}
+
+pub(crate) fn inventory_markdown(root_name: &str, files: &[FileEntry]) -> String {
+    let mut out = format!("# Inventering — {root_name}\n\n| Fil | Typ | Storlek | Status |\n|---|---|---|---|\n");
+    for file in files {
+        out.push_str(&format!(
+            "| {} | {} | {} KB | {} |\n",
+            file.rel.replace('|', "\\|"),
+            file.ext,
+            file.bytes.div_ceil(1024),
+            status_label(&file.status)
+        ));
+    }
+    out
+}
+
+/// A complete, placeholder-free plan in the shape of modelM8's plan template.
+pub(crate) fn plan_markdown(p: &PlanParameters, files: &[FileEntry]) -> String {
+    let mut folders: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
+    for file in files {
+        let entry = folders.entry(file.top_folder()).or_default();
+        entry.0 += 1;
+        if !file.text.is_empty() {
+            entry.1 += 1;
+        }
+    }
+    let areas: String = folders
+        .iter()
+        .map(|(name, (all, read))| format!("| {name} | {all} | {read} |\n"))
+        .collect();
+    let notes: String = p.notes.iter().map(|note| format!("- {note}\n")).collect();
+    let work_dir = format!("{}_2c8-work/", p.source_dir);
+    format!(
+        "# Create-2c8-IMS — {org}s visuella ledningssystem i 2c8\n\n\
+> **Genererad av JAIne** ur den uppladdade mappen. Parametrarna nedan är agentens förslag och ska bekräftas vid G0.\n\
+> **Läsare:** AI-agent med modelM8 MCP, filsystem och shell. modelM8 är verktyget; modeller och repon finns i 2c8.\n\
+> **Arbetsflöde:** modelM8:s IMS-from-plan (G0–G3, pilot, expansion, L0, konsolidering, Q4/Q5).\n\n\
+## 0. Parametrar\n\n\
+| Nyckel | Värde |\n|---|---|\n\
+| ORG_NAME | {org} |\n\
+| REPO_NAME | {repo} |\n\
+| SOURCE_DIR | {src} |\n\
+| WORK_DIR | {work} |\n\
+| PROCESS_REGISTER | {reg} |\n\
+| GOVERNANCE_DOC | {gov} |\n\
+| PRIMARY_LOCALE | {pl} |\n\
+| SECONDARY_LOCALE | {sl} |\n\
+| PILOT_AREA | {pilot} |\n\
+| DOC_BASE_URL | (tom) — dokumentrot = `file://` till SOURCE_DIR |\n\
+| STANDARDS | {std} |\n\
+| STOP_AFTER_PILOT | Ja |\n\
+| MCP_DEBUG | Nej |\n\n\
+## 1. Uppdrag\n\n\
+Omvandla {org}s dokumentbaserade ledningssystem ({std}) till ett visuellt ledningssystem i 2c8 Modeling Tool: L0 huvudprocesskarta, L1 översikt per område, L2 detaljprocesser (aktiviteter, RACI, affärsobjekt in/ut, IT, stegspecifika dokument), L3 vid behov.\n\n\
+**Klart när:** målrepot `{repo}` har en modell per process, alla nås från L0 via nedbrytningar, `review_process_model`, `verify_handoffs`, `verify_process_coverage` och `verify_document_links` är godkända, sekundärspråket är översatt och källa ↔ modell är spårbar. Inget påhittat utan `ANTAGANDE` i GAPS.\n\n\
+## 2. Regler\n\n\
+- Skriv endast till målrepot `{repo}` (write scope låst). Anropa 2c8 endast via modelM8.\n\
+- Översätt sekundärspråket i samma batch som primärspråket.\n\
+- Practices utan rad i processregistret modelleras och loggas i GAPS.\n\n\
+## 3. Underlag ({count} filer, {read} lästa)\n\n\
+| Mapp | Filer | Lästa |\n|---|---|---|\n{areas}\n\
+Full filförteckning: källan *Inventering*. Texten finns som källor *Underlag …* i baslinjen.\n\n\
+## 4. Agentens antaganden och öppna frågor\n\n{notes}",
+        org = p.org_name,
+        repo = p.repo_name,
+        src = p.source_dir,
+        work = work_dir,
+        reg = p.process_register,
+        gov = p.governance_doc,
+        pl = p.primary_locale,
+        sl = p.secondary_locale,
+        pilot = p.pilot_area,
+        std = p.standards,
+        count = p.file_count,
+        read = p.extracted,
+        areas = areas,
+        notes = notes,
+    )
+}
+
+pub(crate) fn resolve_folder(path: &str) -> Result<PathBuf, String> {
+    let trimmed = path.trim().trim_matches('"').trim_matches('\'');
+    let expanded = match trimmed.strip_prefix("~/") {
+        Some(rest) => std::env::var_os("HOME")
+            .map(|home| PathBuf::from(home).join(rest))
+            .ok_or("HOME saknas")?,
+        None => PathBuf::from(trimmed),
+    };
+    if !expanded.is_absolute() {
+        return Err("Ange en absolut sökväg till mappen".into());
+    }
+    expanded.canonicalize().map_err(|_| "Mappen finns inte".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn org_name_strips_run_suffixes() {
+        assert_eq!(org_from_folder(Path::new("/x/TechSeed-IMS-loop4")), "TechSeed");
+        assert_eq!(org_from_folder(Path::new("/x/Inera-loop4")), "Inera");
+        assert_eq!(org_from_folder(Path::new("/x/Acme")), "Acme");
+    }
+
+    #[test]
+    fn language_detection_separates_swedish_and_english() {
+        let (sv, en) = locale_scores("Det är viktigt att vi ska arbeta med det som är rätt för alla");
+        assert!(sv > en);
+        let (sv, en) = locale_scores("The process shall be followed and this is the rule for all of us");
+        assert!(en > sv);
+    }
+
+    #[test]
+    fn bundling_respects_top_folder_and_limits() {
+        let file = |rel: &str, len: usize| FileEntry {
+            rel: rel.into(),
+            ext: "txt".into(),
+            bytes: 1,
+            status: FileStatus::Extracted,
+            text: "x".repeat(len),
+            area: rel.split('/').next().unwrap().into(),
+        };
+        let files = vec![file("A/1.txt", 100), file("A/2.txt", 100), file("B/1.txt", 100)];
+        let bundles = bundle(&files, 10, 1 << 20);
+        assert_eq!(bundles.len(), 2);
+        assert!(bundles[0].name.contains('A') && bundles[1].name.contains('B'));
+    }
+
+    #[test]
+    fn plan_has_no_placeholders() {
+        let files = vec![];
+        let params = derive_parameters(Path::new("/tmp"), &files);
+        let plan = plan_markdown(&params, &files);
+        assert!(!plan.contains("{{"));
+    }
+
+    /// Run with `IMS_SAMPLE_DIR=/path cargo test sample_folder -- --nocapture`.
+    #[test]
+    fn sample_folder() {
+        let Some(dir) = std::env::var_os("IMS_SAMPLE_DIR") else { return };
+        let root = PathBuf::from(dir);
+        let files = scan(&root).unwrap();
+        let params = derive_parameters(&root, &files);
+        println!("{}", plan_markdown(&params, &files));
+        let failed: Vec<_> = files.iter().filter(|f| !matches!(f.status, FileStatus::Extracted | FileStatus::Truncated)).collect();
+        for f in failed {
+            println!("NOT READ: {} -> {}", f.rel, status_label(&f.status));
+        }
+        let bundles = bundle(&files, 60, 3 << 20);
+        println!("bundles: {} sizes {:?}", bundles.len(), bundles.iter().map(|b| b.text.len()).collect::<Vec<_>>());
+    }
+}
