@@ -377,9 +377,76 @@ pub async fn smoke(
         _ => return reply(StatusCode::BAD_REQUEST, json!({"error": "Okänd åtgärd"})),
     };
     match outcome {
-        Ok(value) => reply(StatusCode::OK, value),
+        Ok(mut value) => {
+            if request.action == "create" && value["linkVerified"] == true {
+                let notes = record_evidence(&tools, &data, project_id, run_id, &fixture.repository_id).await;
+                if let Some(steps) = value["steps"].as_array_mut() {
+                    steps.extend(notes.into_iter().map(Value::String));
+                }
+            }
+            reply(StatusCode::OK, value)
+        }
         Err(message) => reply(StatusCode::BAD_GATEWAY, json!({"error": message})),
     }
+}
+
+/// Leaves the same server-side records a chat call would: `get_write_scope` and an unfiltered
+/// `verify_document_links`, so the G2 gate can be approved without a chat.
+async fn record_evidence<T: ModelTools>(
+    tools: &T,
+    data: &std::path::Path,
+    project_id: Uuid,
+    run_id: Uuid,
+    repository: &str,
+) -> Vec<String> {
+    let project = project_id.to_string();
+    let mut notes = Vec::new();
+    
+    for (tool, args) in [
+        ("get_write_scope", json!({})),
+        ("verify_document_links", json!({"repositoryId": repository})),
+    ] {
+        let value = match tools.call(tool, args).await {
+            Ok(value) => value,
+            Err(error) => {
+                notes.push(format!("{tool} kunde inte köras för G2-underlaget: {error}"));
+                return notes;
+            }
+        };
+        let text = match &value {
+            Value::String(text) => text.clone(),
+            other => other.to_string(),
+        };
+        if tool == "get_write_scope" && ims_workflow::write_scope_instance(&text, repository).is_none() {
+            notes.push("modelM8 visar inte direkt skrivläge med lås på målrepositoryt (version 3 eller senare); G2-underlaget sparades inte.".into());
+            return notes;
+        }
+        let context = match ims_workflow::tool_event_context(data, &project, repository) {
+            Ok(Some(context)) => context,
+            _ => {
+                notes.push("Körningen är inte i G2 för det här repositoryt; G2-underlaget sparades inte.".into());
+                return notes;
+            }
+        };
+        let context = match ims_workflow::snapshot_for_check(data, &context, tool) {
+            Ok(Some(snapshot)) => context.with_phase_write_snapshot(snapshot),
+            Ok(None) => context,
+            Err(error) => {
+                notes.push(format!("G2-underlaget kunde inte sparas: {error}"));
+                return notes;
+            }
+        };
+        if let Err(error) = ims_workflow::store_model_tool_event(
+            data.to_path_buf(), context, tool, ims_workflow::ToolCallOutcome::Succeeded, None, Some(text), None,
+        )
+        .await
+        {
+            notes.push(format!("G2-underlaget kunde inte sparas: {error}"));
+            return notes;
+        }
+    }
+    notes.push("Skrivscope och dokumentverifiering sparades i körningen som G2-underlag.".into());
+    notes
 }
 
 
