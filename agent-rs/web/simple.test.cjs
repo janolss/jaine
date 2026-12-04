@@ -133,7 +133,8 @@ function harness(modelReplies, extraReplies = {}) {
     "project-create-cancel", "project-create-submit", "rerun-dialog", "rerun-form",
     "rerun-source-run", "rerun-plan-source", "rerun-source-list", "rerun-diff",
     "rerun-start-phase", "rerun-source-changes", "rerun-expected", "rerun-current-state",
-    "rerun-status", "rerun-cancel", "rerun-submit"];
+    "rerun-status", "rerun-cancel", "rerun-submit",
+    "debug-log-state", "debug-log-open", "debug-log-clear", "debug-log-text"];
   const elements = Object.fromEntries(ids.map(id => [id, new Element()]));
   const dynamicElements = {};
   const calls = [];

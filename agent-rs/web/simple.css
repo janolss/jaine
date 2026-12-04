@@ -316,3 +316,6 @@ p.check-status { white-space: pre-line; font-weight: 600; }
 .app-feedback.working { background: #dbe8fb; border-color: #8aa9db; color: #14284b; }
 .app-feedback.error { background: #fbdcd8; border-color: #d98a82; color: #4a1410; }
 @media (forced-colors: active) { .app-feedback { border: 2px solid CanvasText; } }
+
+.debug-log { max-height: 50vh; overflow: auto; font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere;
+  background: var(--soft); padding: 8px; border-radius: 4px; }

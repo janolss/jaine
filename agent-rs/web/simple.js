@@ -6508,6 +6508,31 @@ function setupFeedback() {
 }
 setupFeedback();
 
+async function loadDebugLog() {
+  const state = $("debug-log-state");
+  try {
+    const log = await request("/v1/debug-log?bytes=200000");
+    state.textContent = log.enabled
+      ? `Debugloggning är på. Filen: ${log.path || "okänd"}.`
+      : "Debugloggning är av. Slå på den i tray-appens inställningar och försök igen.";
+    $("debug-log-text").hidden = false;
+    $("debug-log-clear").hidden = !log.enabled;
+    $("debug-log-text").textContent = log.text || "(Loggen är tom.)";
+    $("debug-log-text").scrollTop = $("debug-log-text").scrollHeight;
+  } catch (error) {
+    state.textContent = `Debugloggen kunde inte läsas: ${error.message}`;
+  }
+}
+$("debug-log-open").addEventListener("click", loadDebugLog);
+$("debug-log-clear").addEventListener("click", async () => {
+  try {
+    await request("/v1/debug-log", { method: "DELETE" });
+    await loadDebugLog();
+  } catch (error) {
+    $("debug-log-state").textContent = `Loggen kunde inte rensas: ${error.message}`;
+  }
+});
+
 showView("library");
 if (!token) {
   $("login").disabled = true;

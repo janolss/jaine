@@ -405,13 +405,26 @@ impl OllamaClient {
     }
 
     async fn open_chat(&self, request: &Value) -> Result<reqwest::Response, OllamaError> {
+        let started = std::time::Instant::now();
+        crate::debuglog::log(
+            "ollama.request",
+            json!({"method": "POST", "url": format!("{}/api/chat", self.base_url), "body": request}),
+        );
         let response = self
             .client
             .post(format!("{}/api/chat", self.base_url))
             .json(request)
             .send()
-            .await?;
+            .await
+            .map_err(|error| {
+                crate::debuglog::log("ollama.error", json!({"url": "/api/chat", "error": error.to_string(), "ms": started.elapsed().as_millis() as u64}));
+                error
+            })?;
         let status = response.status();
+        crate::debuglog::log(
+            "ollama.response",
+            json!({"url": "/api/chat", "status": status.as_u16(), "ms": started.elapsed().as_millis() as u64}),
+        );
         if !status.is_success() {
             return Err(OllamaError::Response {
                 endpoint: "/api/chat",

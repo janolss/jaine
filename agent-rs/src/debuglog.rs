@@ -1,0 +1,270 @@
+//! Debug log: one JSON line per call, so a problem can be traced afterwards.
+//!
+//! Off unless the agent was started with `JAINE_DEBUG_LOG=1` (the tray sets it from its
+//! settings). When on, `debug.log` in the data folder records what is called, where it goes and
+//! with which data: calls to modelM8 with arguments and result, requests to Ollama, and requests
+//! to the agent itself. Keys and tokens never reach the file; the content of documents and
+//! models does, which is why it is off by default.
+
+use serde_json::{Map, Value, json};
+use std::{
+    io::Write,
+    path::{Path, PathBuf},
+    sync::{Mutex, OnceLock},
+};
+
+const FILE: &str = "debug.log";
+const MAX_BYTES: u64 = 20 * 1024 * 1024;
+const MAX_STRING: usize = 20_000;
+
+static ACTIVE: OnceLock<LogState> = OnceLock::new();
+
+struct LogState {
+    path: Option<PathBuf>,
+    enabled: bool,
+    secrets: Mutex<Vec<String>>,
+    write: Mutex<()>,
+}
+
+pub(crate) fn enabled() -> bool {
+    ACTIVE.get().is_some_and(|active| active.enabled)
+}
+
+/// Sets up logging. A second call is ignored.
+pub(crate) fn start(data: Option<&Path>) -> bool {
+    let enabled = std::env::var("JAINE_DEBUG_LOG").is_ok_and(|value| matches!(value.as_str(), "1" | "true"));
+    let _ = ACTIVE.set(LogState {
+        path: data.map(|dir| dir.join(FILE)),
+        enabled,
+        secrets: Mutex::new(Vec::new()),
+        write: Mutex::new(()),
+    });
+    if enabled {
+        log("agent.start", json!({"version": env!("CARGO_PKG_VERSION")}));
+    }
+    enabled
+}
+
+/// A value that must never be written, such as the agent token.
+pub(crate) fn hide(secret: &str) {
+    if secret.len() >= 8
+        && let Some(active) = ACTIVE.get()
+        && let Ok(mut secrets) = active.secrets.lock()
+        && !secrets.iter().any(|known| known == secret)
+    {
+        secrets.push(secret.to_owned());
+    }
+}
+
+pub(crate) fn path() -> Option<PathBuf> {
+    ACTIVE.get().and_then(|active| active.path.clone())
+}
+
+fn secret_key(key: &str) -> bool {
+    let lower = key.to_lowercase();
+    ["apikey", "api_key", "api-key", "authorization", "token", "password", "secret", "credential"]
+        .iter()
+        .any(|word| lower.contains(word))
+}
+
+fn clean(value: &Value, secrets: &[String]) -> Value {
+    match value {
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(key, inner)| {
+                    let inner = if secret_key(key) && inner.is_string() { json!("***") } else { clean(inner, secrets) };
+                    (key.clone(), inner)
+                })
+                .collect::<Map<_, _>>(),
+        ),
+        Value::Array(items) => Value::Array(items.iter().map(|item| clean(item, secrets)).collect()),
+        Value::String(text) => {
+            let mut text = text.clone();
+            for secret in secrets {
+                text = text.replace(secret.as_str(), "***");
+            }
+            if let Some(at) = text.find("Bearer ") {
+                let start = at + "Bearer ".len();
+                let end = text[start..].find(char::is_whitespace).map_or(text.len(), |n| start + n);
+                text.replace_range(at..end, "Bearer ***");
+            }
+            Value::String(if text.chars().count() > MAX_STRING {
+                let kept: String = text.chars().take(MAX_STRING).collect();
+                format!("{kept}…[+{} tecken]", text.chars().count() - MAX_STRING)
+            } else {
+                text
+            })
+        }
+        other => other.clone(),
+    }
+}
+
+/// Writes one line. Does nothing when logging is off. Never fails the caller.
+pub(crate) fn log(kind: &str, fields: Value) {
+    let Some(active) = ACTIVE.get().filter(|active| active.enabled) else { return };
+    let Some(path) = &active.path else { return };
+    let secrets = active.secrets.lock().map(|s| s.clone()).unwrap_or_default();
+    let mut entry = Map::new();
+    let millis = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    entry.insert("time".into(), json!(timestamp(millis)));
+    entry.insert("source".into(), json!("agent"));
+    entry.insert("kind".into(), json!(kind));
+    if let Value::Object(map) = clean(&fields, &secrets) {
+        entry.extend(map);
+    }
+    let mut line = Value::Object(entry).to_string();
+    line.push('\n');
+    let _guard = active.write.lock();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if std::fs::metadata(path).is_ok_and(|meta| meta.len() > MAX_BYTES) {
+        let _ = std::fs::rename(path, path.with_extension("log.1"));
+    }
+    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+        }
+        let _ = file.write_all(line.as_bytes());
+    }
+}
+
+/// UTC time as `YYYY-MM-DDTHH:MM:SS.mmmZ`.
+fn timestamp(millis: u128) -> String {
+    let secs = (millis / 1000) as i64;
+    let (days, rest) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+    // Civil-from-days (Howard Hinnant).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { year + 1 } else { year };
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{:03}Z",
+        rest / 3600,
+        rest % 3600 / 60,
+        rest % 60,
+        millis % 1000
+    )
+}
+
+/// The last `max_bytes` of the log, from a whole line.
+pub(crate) fn tail(max_bytes: u64) -> String {
+    let Some(path) = path() else { return String::new() };
+    let Ok(mut file) = std::fs::File::open(&path) else { return String::new() };
+    use std::io::{Read, Seek, SeekFrom};
+    let length = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let start = length.saturating_sub(max_bytes);
+    let _ = file.seek(SeekFrom::Start(start));
+    let mut bytes = Vec::new();
+    let _ = file.read_to_end(&mut bytes);
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    if start > 0 {
+        text.split_once('\n').map(|(_, rest)| rest.to_owned()).unwrap_or_default()
+    } else {
+        text
+    }
+}
+
+pub(crate) fn clear() -> bool {
+    path().is_some_and(|path| std::fs::write(path, b"").is_ok())
+}
+
+use axum::{
+    extract::{Request, State},
+    http::{HeaderMap, StatusCode, header},
+    middleware::Next,
+    response::{IntoResponse, Json, Response},
+};
+use std::sync::Arc;
+
+/// Logs every request to the agent: method, path, status and time. Bodies are not logged here;
+/// what leaves the agent (modelM8, Ollama) is logged where it is sent.
+pub(crate) async fn requests(request: Request, next: Next) -> Response {
+    if !enabled() {
+        return next.run(request).await;
+    }
+    let method = request.method().to_string();
+    let path = request.uri().path().to_owned();
+    let length = request
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok().map(str::to_owned));
+    let started = std::time::Instant::now();
+    let response = next.run(request).await;
+    if !path.starts_with("/v1/debug-log") {
+        log(
+            "agent.request",
+            json!({"method": method, "path": path, "bodyBytes": length,
+                "status": response.status().as_u16(), "ms": started.elapsed().as_millis() as u64}),
+        );
+    }
+    response
+}
+
+/// `GET /v1/debug-log?bytes=N`: whether logging is on, where the file is and its end.
+pub(crate) async fn get_log(
+    State(state): State<Arc<crate::AppState>>,
+    headers: HeaderMap,
+    axum::extract::Query(query): axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    if !crate::analysis_job::authorize(&headers, &state) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "Unauthorized"}))).into_response();
+    }
+    let bytes = query.get("bytes").and_then(|v| v.parse::<u64>().ok()).unwrap_or(200_000).clamp(1_000, 2_000_000);
+    let text = tail(bytes);
+    (
+        StatusCode::OK,
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(json!({
+            "enabled": enabled(),
+            "path": path().map(|p| p.display().to_string()),
+            "text": text,
+        })),
+    )
+        .into_response()
+}
+
+pub(crate) async fn delete_log(State(state): State<Arc<crate::AppState>>, headers: HeaderMap) -> Response {
+    if !crate::analysis_job::authorize(&headers, &state) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "Unauthorized"}))).into_response();
+    }
+    let cleared = clear();
+    (StatusCode::OK, Json(json!({"cleared": cleared}))).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn secrets_and_long_values_are_cleaned() {
+        let value = json!({
+            "apiKey": "abc", "args": {"authorization": "Bearer xyz", "text": "token=hemligt-123456 här", "n": 1},
+            "long": "å".repeat(MAX_STRING + 5), "header": "Authorization: Bearer abc.def ok",
+        });
+        let cleaned = clean(&value, &["hemligt-123456".to_owned()]);
+        assert_eq!(cleaned["apiKey"], "***");
+        assert_eq!(cleaned["args"]["authorization"], "***");
+        assert_eq!(cleaned["args"]["text"], "token=*** här");
+        assert_eq!(cleaned["args"]["n"], 1);
+        assert!(cleaned["long"].as_str().unwrap().ends_with("[+5 tecken]"));
+        assert_eq!(cleaned["header"], "Authorization: Bearer *** ok");
+    }
+
+    #[test]
+    fn timestamps_are_utc() {
+        assert_eq!(timestamp(0), "1970-01-01T00:00:00.000Z");
+        assert_eq!(timestamp(1_700_000_000_123), "2023-11-14T22:13:20.123Z");
+    }
+}

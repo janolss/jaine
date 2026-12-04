@@ -11,6 +11,9 @@ pub struct TraySettings {
     /// Look for new versions. This is the only traffic of the tray app itself that leaves
     /// the computer.
     pub check_updates: bool,
+    /// The agent writes a debug log of its calls: where they go and with what data.
+    /// Off by default; the log can hold the content of models and documents.
+    pub debug_log: bool,
 }
 
 impl Default for TraySettings {
@@ -18,6 +21,7 @@ impl Default for TraySettings {
         Self {
             notify: true,
             check_updates: true,
+            debug_log: false,
         }
     }
 }
@@ -52,7 +56,8 @@ mod tests {
             load(dir.path()),
             TraySettings {
                 notify: false,
-                check_updates: true
+                check_updates: true,
+                debug_log: false
             }
         );
         std::fs::write(dir.path().join(FILE), "not json").unwrap();
@@ -65,6 +70,7 @@ mod tests {
         let settings = TraySettings {
             notify: true,
             check_updates: false,
+            debug_log: true,
         };
         save(&dir.path().join("new"), &settings).unwrap();
         assert_eq!(load(&dir.path().join("new")), settings);

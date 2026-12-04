@@ -21,6 +21,7 @@ function show(view) {
     $("autostart").checked = view.autostart;
     $("notify").checked = view.notify;
     $("check-updates").checked = view.checkUpdates;
+    $("debug-log").checked = view.debugLog;
   }
   $("key-hint").textContent = two.hasKey
     ? "En nyckel är sparad. Lämna tomt för att behålla den."
@@ -56,9 +57,9 @@ $("two-c8").addEventListener("submit", (event) => {
 });
 $("copilot-login").addEventListener("click", () => run($("copilot-login"), () => invoke("copilot_login").catch((e) => say(e))));
 $("restart").addEventListener("click", () => run($("restart"), () => invoke("restart").catch((e) => say(e))));
-for (const id of ["autostart", "notify", "check-updates"]) {
+for (const id of ["autostart", "notify", "check-updates", "debug-log"]) {
   $(id).addEventListener("change", () =>
-    invoke("set_options", { notify: $("notify").checked, autostart: $("autostart").checked, checkUpdates: $("check-updates").checked })
+    invoke("set_options", { notify: $("notify").checked, autostart: $("autostart").checked, checkUpdates: $("check-updates").checked, debugLog: $("debug-log").checked })
       .catch((error) => { $(id).checked = !$(id).checked; say(error); }));
 }
 refresh();

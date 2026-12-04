@@ -5,6 +5,7 @@ mod chat;
 mod compatibility;
 mod config;
 mod copilot;
+mod debuglog;
 mod doctor;
 mod doctor_modelm8;
 mod grounded;
@@ -1844,6 +1845,7 @@ fn router_with_project_data(
     Router::new()
         .route("/health", get(health))
         .route("/v1/capabilities", get(capabilities_handler))
+        .route("/v1/debug-log", get(debuglog::get_log).delete(debuglog::delete_log))
         .route("/v1/modelm8/stop", post(stop_modelm8))
         .route("/v1/modelm8/api-key", post(start_modelm8_with_key))
         .route("/v1/providers", get(providers_handler))
@@ -1960,6 +1962,7 @@ fn router_with_project_data(
         .layer(DefaultBodyLimit::max(32 * 1024))
         .layer(cors)
         .layer(axum::middleware::from_fn(session_project_no_store))
+        .layer(axum::middleware::from_fn(debuglog::requests))
 }
 
 /// `web`, optionally followed by `--no-browser` and `--stop-on-stdin-close` (each at most once, in
@@ -2051,6 +2054,13 @@ async fn main() {
             std::process::exit(1);
         })
     };
+
+    if debuglog::start(paths::user_directories().data.as_deref()) {
+        debuglog::hide(&config.agent_token);
+        if let Ok(key) = std::env::var("TWO_C8_API_KEY") {
+            debuglog::hide(&key);
+        }
+    }
 
     match if simple {
         Ok(false)

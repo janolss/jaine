@@ -34,7 +34,7 @@ pub struct Supervisor {
 
 impl Supervisor {
     /// Starts the agent from `root/bin/jaine-agent[.exe]`. Does nothing if it runs.
-    pub fn start(&self, root: &Path) -> Result<(), String> {
+    pub fn start(&self, root: &Path, debug_log: bool) -> Result<(), String> {
         let mut child = self.child.lock().unwrap();
         if child.is_some() && self.exit_reason_locked(&mut child).is_none() {
             return Ok(());
@@ -46,6 +46,11 @@ impl Supervisor {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        if debug_log {
+            command.env("JAINE_DEBUG_LOG", "1");
+        } else {
+            command.env_remove("JAINE_DEBUG_LOG");
+        }
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -166,7 +171,7 @@ mod tests {
 
     fn start(supervisor: &Supervisor, dir: &Path) -> Result<(), String> {
         let _guard = SPAWNING.lock().unwrap_or_else(|e| e.into_inner());
-        supervisor.start(dir)
+        supervisor.start(dir, false)
     }
 
     /// A distribution folder whose agent is the fake one, behaving as `mode`.

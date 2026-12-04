@@ -714,6 +714,14 @@
       <button id="delete-chats" type="button" class="deny">Ta bort alla sparade chattar</button>
     </section>
     <section>
+      <h3>Felsökning</h3>
+      <p class="hint">Debugloggen visar varje anrop: vart det gick och med vilken data. Den slås på i tray-appens inställningar (Debugloggning) och är avstängd som standard.</p>
+      <p id="debug-log-state" class="hint"></p>
+      <button id="debug-log-open" type="button" class="quiet">Visa debugloggen</button>
+      <button id="debug-log-clear" type="button" class="quiet" hidden>Rensa loggen</button>
+      <pre id="debug-log-text" class="debug-log" tabindex="0" hidden></pre>
+    </section>
+    <section>
       <h3>Plugin</h3>
       <p class="hint">Pluginet i Modeling Tool hittar agenten själv och använder samma inställningar. Om du måste ange dem för hand kan du kopiera dem här.</p>
       <button id="copy-address" type="button" class="quiet">Kopiera agentens adress</button>

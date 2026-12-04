@@ -223,6 +223,12 @@ impl StdioConnection {
         if let Some((base_url, allow_writes)) = &spec.web_settings {
             apply_web_settings(&mut process, base_url, *allow_writes);
         }
+        if crate::debuglog::enabled()
+            && let Some(path) = crate::debuglog::path()
+        {
+            // modelM8 adds the 2c8 requests it makes to the same file.
+            process.env("MODELM8_DEBUG_LOG", path);
+        }
         ProcessTree::prepare(&mut process);
         process
             .stdin(Stdio::piped())
@@ -929,6 +935,40 @@ async fn call_modelm8_tool_inner(
     args: Value,
     discovered: bool,
 ) -> Result<McpTextResult, McpError> {
+    if !crate::debuglog::enabled() {
+        return call_modelm8_tool_unlogged(config, name, args, discovered).await;
+    }
+    let target = config
+        .modelm8_command
+        .as_ref()
+        .map(|command| format!("stdio: {}", command.display()))
+        .unwrap_or_else(|| config.modelm8_url.clone());
+    crate::debuglog::log(
+        "modelm8.call",
+        serde_json::json!({"tool": name, "discovered": discovered, "target": target, "args": args}),
+    );
+    let started = std::time::Instant::now();
+    let result = call_modelm8_tool_unlogged(config, name, args, discovered).await;
+    let ms = started.elapsed().as_millis() as u64;
+    match &result {
+        Ok(reply) => crate::debuglog::log(
+            "modelm8.result",
+            serde_json::json!({"tool": name, "ms": ms, "text": reply.text, "structured": reply.structured}),
+        ),
+        Err(error) => crate::debuglog::log(
+            "modelm8.error",
+            serde_json::json!({"tool": name, "ms": ms, "error": error.to_string()}),
+        ),
+    }
+    result
+}
+
+async fn call_modelm8_tool_unlogged(
+    config: &Config,
+    name: &str,
+    args: Value,
+    discovered: bool,
+) -> Result<McpTextResult, McpError> {
     let safe_name = trusted_tool_name(name);
     let arguments = args
         .as_object()
@@ -942,6 +982,11 @@ async fn call_modelm8_tool_inner(
             } else {
                 manager.call_tool(name, arguments).await
             }
+            .map_err(|error| {
+                // The message shown to the user leaves out details; the debug log keeps them.
+                crate::debuglog::log("modelm8.error.raw", serde_json::json!({"tool": name, "error": format!("{error:?}")}));
+                error
+            })
             .map_err(|error| match error {
                 McpError::Transport { server, .. } => McpError::Transport {
                     server,

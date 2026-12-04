@@ -36,6 +36,7 @@ struct View {
     settings: Option<Settings>,
     notify: bool,
     check_updates: bool,
+    debug_log: bool,
     autostart: bool,
 }
 
@@ -91,7 +92,8 @@ fn start_agent(app: &AppHandle, state: &App) -> Result<(), String> {
         }
         cached.clone().unwrap()
     };
-    state.agent.start(&root)
+    let debug_log = state.settings.lock().unwrap().debug_log;
+    state.agent.start(&root, debug_log)
 }
 
 /// Starts the agent and remembers why it could not be started.
@@ -138,6 +140,7 @@ fn refresh(app: &AppHandle, state: &App, status_item: &MenuItem<tauri::Wry>) {
     let TraySettings {
         notify,
         check_updates,
+        debug_log,
     } = *state.settings.lock().unwrap();
     let view_problem = problem.clone();
     let previous = {
@@ -150,6 +153,7 @@ fn refresh(app: &AppHandle, state: &App, status_item: &MenuItem<tauri::Wry>) {
             settings,
             notify,
             check_updates,
+            debug_log,
             autostart: app.autolaunch().is_enabled().unwrap_or(false),
         };
         previous
@@ -249,6 +253,7 @@ fn set_options(
     notify: bool,
     autostart: bool,
     check_updates: bool,
+    debug_log: bool,
 ) -> Result<(), String> {
     // A debug build must not register itself as a login item.
     if autostart && !cfg!(debug_assertions) {
@@ -263,9 +268,15 @@ fn set_options(
     let settings = TraySettings {
         notify,
         check_updates,
+        debug_log,
     };
     tray_settings::save(&data_dir(&app), &settings)?;
+    let changed = state.settings.lock().unwrap().debug_log != debug_log;
     *state.settings.lock().unwrap() = settings;
+    if changed {
+        // The agent reads the option when it starts.
+        restart_agent(&app, &state)?;
+    }
     Ok(())
 }
 
@@ -307,6 +318,7 @@ pub fn run() {
                     settings: None,
                     notify: true,
                     check_updates: true,
+                    debug_log: false,
                     autostart: false,
                 }),
                 restarting: Mutex::new(()),
