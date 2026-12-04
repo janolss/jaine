@@ -3277,3 +3277,30 @@ test("deliverables text is read into rows, checked against the process register 
   assert.equal(elements["handoff-contract-problems"].textContent, "");
   assert.equal(elements["handoff-summary"].children[0].children.length, 3); // header + two processes
 });
+
+test("the repository name agreed in G0 wins over the name derived from the folder", async () => {
+  const draft = { setup: { repositoryName: "TechSeed IMS", primaryLocale: "en_GB", secondaryLocale: "sv_SE",
+    documentRootKey: "k", documentRootValue: "file:///x/" } };
+  const state = "Omfattning.\n\n## Målrepository (G0)\n- Avstämt namn: loop5_TechSeed IMS\n- Repository-ID och åtkomst verifieras i G2.\n";
+  const { elements, context, ready } = harness([], {
+    "/simple/repositories": [{ repositories: [{ id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", name: "TechSeed IMS" }] }],
+    __fetch: async url => {
+      if (url.endsWith("/artifacts/G1-DRAFT-run.json")) return { revision: "r", text: JSON.stringify(draft) };
+      if (url.endsWith("/artifacts/G1-CARDS-run.json")) return { status: 404, error: "missing" };
+      if (url.includes("/artifacts/STATE.md/revisions/")) return { revision: "s", text: state };
+      if (url.includes("/artifacts/G1-DESIGN.md/revisions/")) return { status: 404, error: "missing" };
+      return undefined;
+    }
+  });
+  await ready;
+  vm.runInNewContext(`
+    activeProject = { id: "p", definition: { name: "TechSeed" } };
+    activeRun = { id: "run", projectId: "p", phase: "handoff", status: "in_progress", plan: { sourceId: "x" },
+      sourceBaseline: [], gateEvidence: [{ gate: "g0", artifactName: "STATE.md", artifactRevision: "s" }] };
+  `, context);
+  await vm.runInNewContext("ensureG2Repositories()", context);
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(elements["handoff-target-repository"].value, "__new__");
+  assert.equal(elements["handoff-new-repository-name"].value, "loop5_TechSeed IMS");
+});

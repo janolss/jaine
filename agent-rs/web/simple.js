@@ -1406,7 +1406,14 @@ async function handoffAutofill() {
     ]);
     if (activeRun?.id !== run.id) return;
     const draft = draftArtifact ? JSON.parse(draftArtifact.text) : null;
-    const setup = suggestedRepositorySetup(draft?.setup);
+    const setup = { ...suggestedRepositorySetup(draft?.setup) };
+    // The name agreed with the business in G0 beats anything JAIne derived from the folder.
+    try {
+      const state = await readRunArtifact(run, "g0", "STATE.md");
+      const agreed = state ? splitG0State(state.text).targetRepository.trim() : "";
+      if (agreed) setup.repositoryName = agreed;
+    } catch { /* the folder-derived suggestion stays */ }
+    if (activeRun?.id !== run.id) return;
     if (!$("handoff-primary-locale").value) $("handoff-primary-locale").value = setup.primaryLocale;
     if (!$("handoff-secondary-locale").value && setup.secondaryLocale) $("handoff-secondary-locale").value = setup.secondaryLocale;
     handoffRegisterTitles = await loadHandoffRegister(run);
