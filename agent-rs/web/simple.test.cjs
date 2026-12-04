@@ -86,7 +86,7 @@ function harness(modelReplies, extraReplies = {}) {
     "handoff-root-key", "handoff-root-value", "handoff-submit",
     "g2-form", "g2-target-summary", "g2-language-ids", "g2-root-key", "g2-root-value",
     "g2-repository-confirmed", "g2-empty-confirmed", "g2-scope-locked", "g2-smoke-symbol",
-    "g2-smoke-link-verified", "g2-languages-verified", "g2-fixture-removed", "g2-status",
+    "g2-smoke-link-verified", "g2-smoke-create", "g2-smoke-cleanup", "g2-smoke-status", "g2-languages-verified", "g2-fixture-removed", "g2-status",
     "g2-save", "g2-approve",
     "pilot-workflow", "pilot-work-section", "pilot-target-summary", "pilot-saved-area",
     "pilot-design-status", "pilot-design", "pilot-design-retry", "pilot-handoff-status", "pilot-handoff",
@@ -3117,4 +3117,33 @@ test("a missing target repository can be created from the handoff step and is th
   assert.equal(elements["handoff-create-repository"].hidden, true);
   assert.equal(elements["handoff-language-ids"].value, "11111111-1111-4111-8111-111111111111");
   assert.match(elements["handoff-autofill-status"].textContent, /Repot skapades/);
+});
+
+test("the G2 smoke fixture is refused until the repository is confirmed and cleanup ticks the removal box only when 2c8 reads back clean", async () => {
+  const smoke = { calls: 0, status: "removed" };
+  const { elements, context, calls, ready } = harness([], {
+    __fetch: async (url, options) => {
+      if (url.endsWith("/g2-smoke")) {
+        smoke.calls += 1;
+        return { status: smoke.status, steps: ["Rensade."], leftovers: ["symbol"] };
+      }
+      return undefined;
+    }
+  });
+  await ready;
+  vm.runInNewContext(`
+    activeProject = { id: "p", definition: { name: "P" } };
+    activeRun = { id: "run", projectId: "p", phase: "g2", status: "in_progress" };
+  `, context);
+  await elements["g2-smoke-create"].emit("click");
+  assert.equal(smoke.calls, 0);
+  assert.match(elements["g2-smoke-status"].textContent, /Bekräfta först/);
+  smoke.status = "cleanup_incomplete";
+  await elements["g2-smoke-cleanup"].emit("click");
+  assert.equal(elements["g2-fixture-removed"].checked, false);
+  assert.match(elements["g2-smoke-status"].textContent, /Kvar: symbol/);
+  smoke.status = "removed";
+  await elements["g2-smoke-cleanup"].emit("click");
+  assert.equal(elements["g2-fixture-removed"].checked, true);
+  assert.equal(JSON.parse(calls.filter(c => c.url.endsWith("/g2-smoke")).pop().options.body).action, "cleanup");
 });

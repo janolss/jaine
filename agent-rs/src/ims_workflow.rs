@@ -23,6 +23,41 @@ pub(crate) fn run_is_in_g1(data: &std::path::Path, project_id: Uuid, run_id: Uui
     }
 }
 
+pub(crate) struct G2SmokeContext {
+    pub repository_id: String,
+    pub language_id: String,
+    pub root_key: String,
+    pub root_value: String,
+}
+
+/// What the smoke fixture needs from a run: it must be in G2 with a confirmed, empty
+/// target repository, and the fixture is created in the primary language.
+pub(crate) fn g2_smoke_context(
+    data: &std::path::Path,
+    project_id: Uuid,
+    run_id: Uuid,
+) -> Result<G2SmokeContext, String> {
+    let run = disk::get(data, project_id, run_id)
+        .map_err(|_| "Körningen kunde inte läsas")?
+        .ok_or("Körningen finns inte")?;
+    if run.phase != WorkflowPhase::G2 || run.status != WorkflowStatus::InProgress {
+        return Err("Smoke-fixturen kan bara hanteras medan körningen är i G2".into());
+    }
+    let repository_id = run.target_repository_id.clone().ok_or("Körningen saknar målrepository")?;
+    let setup = run.g2_setup.as_ref().ok_or("G2-underlaget är inte sparat")?;
+    if !setup.valid() || !setup.repository_confirmed || !setup.empty_repository_confirmed {
+        return Err(
+            "Bekräfta att repositoryt är rätt och tomt och spara G2-framsteg innan fixturen skapas".into(),
+        );
+    }
+    Ok(G2SmokeContext {
+        repository_id,
+        language_id: setup.language_ids.first().cloned().ok_or("Körningen saknar språk")?,
+        root_key: setup.document_root_key.clone(),
+        root_value: setup.document_root_value.clone(),
+    })
+}
+
 pub(crate) async fn lock_workflow_operation(
     data: std::path::PathBuf,
     project_id: &str,

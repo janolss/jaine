@@ -207,7 +207,12 @@
               </section>
               <section class="guided-section">
                 <h3>2. Verifiera smoke-länken</h3>
-                <p>Skapa en tillfällig symbol manuellt i Modeling Tool. JAIne får bara länka den run-specifika smoke-filen; ta bort symbol, länk och dokument manuellt efter kontroll.</p>
+                <p>JAIne skapar en tillfällig modell och symbol i målrepositoryt (kräver att du bekräftat repository och tomt inventarium ovan), länkar den run-specifika smoke-filen via arbetschatten och rensar allt efteråt. Skrivning och radering måste vara påslaget.</p>
+                <div class="guided-actions">
+                  <button id="g2-smoke-create" type="button" class="quiet">Låt JAIne skapa smoke-symbolen</button>
+                  <button id="g2-smoke-cleanup" type="button" class="quiet">Rensa smoke-fixturen</button>
+                </div>
+                <p id="g2-smoke-status" class="hint" role="status"></p>
                 <label for="g2-smoke-symbol">UUID för den tillfälliga smoke-symbolen</label>
                 <input id="g2-smoke-symbol" type="text" autocomplete="off" placeholder="00000000-0000-4000-8000-000000000000">
                 <label class="review-check"><input id="g2-smoke-link-verified" type="checkbox">

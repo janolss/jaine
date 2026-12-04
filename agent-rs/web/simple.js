@@ -3325,7 +3325,11 @@ $("handoff-form").addEventListener("submit", async event => {
 
 $("g2-form").addEventListener("submit", async event => {
   event.preventDefault();
-  if (!activeProject || !activeRun || activeRun.phase !== "g2") return;
+  await saveG2Progress();
+});
+
+async function saveG2Progress() {
+  if (!activeProject || !activeRun || activeRun.phase !== "g2") return false;
   const button = $("g2-save");
   button.disabled = true;
   $("g2-status").textContent = "Sparar G2-framsteg …";
@@ -3358,10 +3362,60 @@ $("g2-form").addEventListener("submit", async event => {
           && item.artifactName === "G2-REPOSITORY.json" && item.artifactRevision === saved.revision),
       "G2-framsteg sparade.");
     $("g2-status").textContent = applied ? "G2-framsteg sparade." : "";
+    return Boolean(applied);
   } catch (error) {
     $("g2-status").textContent = `G2-framsteg kunde inte sparas: ${error.message}`;
+    return false;
   } finally {
     button.disabled = false;
+  }
+}
+
+function g2SmokePath() {
+  return `/v1/projects/${encodeURIComponent(activeRun.projectId)}/ims/runs/${encodeURIComponent(activeRun.id)}/g2-smoke`;
+}
+
+$("g2-smoke-create").addEventListener("click", async () => {
+  if (!activeProject || !activeRun || activeRun.phase !== "g2") return;
+  const status = $("g2-smoke-status");
+  if (!$("g2-repository-confirmed").checked || !$("g2-empty-confirmed").checked) {
+    status.textContent = "Bekräfta först att repositoryt är rätt och att modellinventariet är tomt.";
+    return;
+  }
+  $("g2-smoke-create").disabled = true;
+  status.textContent = "Sparar G2-framsteg och skapar smoke-fixturen i 2c8 …";
+  try {
+    if (!(await saveG2Progress())) throw new Error("G2-framstegen kunde inte sparas först.");
+    const created = await request(g2SmokePath(), { method: "POST", body: JSON.stringify({ action: "create" }) });
+    $("g2-smoke-symbol").value = created.symbolId;
+    updateG2ApprovalButton();
+    await saveG2Progress();
+    status.textContent = `${created.steps.join(" ")} Be nu arbetschatten länka smoke-dokumentet och köra verify_document_links för alla språk. Rensa fixturen när det är gjort.`;
+  } catch (error) {
+    status.textContent = `Smoke-fixturen kunde inte skapas: ${error.message}`;
+  } finally {
+    $("g2-smoke-create").disabled = false;
+  }
+});
+
+$("g2-smoke-cleanup").addEventListener("click", async () => {
+  if (!activeProject || !activeRun || activeRun.phase !== "g2") return;
+  const status = $("g2-smoke-status");
+  $("g2-smoke-cleanup").disabled = true;
+  status.textContent = "Rensar smoke-fixturen i 2c8 …";
+  try {
+    const cleaned = await request(g2SmokePath(), { method: "POST", body: JSON.stringify({ action: "cleanup" }) });
+    if (cleaned.status === "removed") {
+      $("g2-fixture-removed").checked = true;
+      updateG2ApprovalButton();
+      status.textContent = `${cleaned.steps.join(" ")} JAIne läste tillbaka repositoryt: inget finns kvar under smoke-titeln.`;
+    } else {
+      status.textContent = `Rensningen blev inte komplett. Kvar: ${cleaned.leftovers.join(", ")}. Ta bort resten i Modeling Tool.`;
+    }
+  } catch (error) {
+    status.textContent = `Smoke-fixturen kunde inte rensas: ${error.message}`;
+  } finally {
+    $("g2-smoke-cleanup").disabled = false;
   }
 });
 

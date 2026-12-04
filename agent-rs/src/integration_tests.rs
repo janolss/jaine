@@ -13499,3 +13499,53 @@ async fn the_g1_analysis_runs_on_the_server_saves_cards_and_resumes() {
     assert_eq!(stopped.status(), StatusCode::OK);
     let _ = fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn the_g2_smoke_endpoint_demands_auth_and_a_run_that_is_ready_for_it() {
+    use std::path::PathBuf;
+    use uuid::Uuid;
+
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join(format!("g2-smoke-{}", Uuid::new_v4()));
+    let agent = serve(crate::router_with_project_data(
+        test_config("http://127.0.0.1:1", 5000, true, 1),
+        Some(root.join("Data")),
+    ))
+    .await;
+    let client = reqwest::Client::new();
+    let url = format!(
+        "{}/v1/projects/{}/ims/runs/{}/g2-smoke",
+        agent.url,
+        Uuid::new_v4(),
+        Uuid::new_v4()
+    );
+    let anonymous = client
+        .post(&url)
+        .json(&json!({"action": "create"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+    let unknown = client
+        .post(&url)
+        .bearer_auth("test-token")
+        .json(&json!({"action": "create"}))
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        [StatusCode::FORBIDDEN, StatusCode::NOT_FOUND, StatusCode::CONFLICT]
+            .contains(&unknown.status()),
+        "unexpected {}",
+        unknown.status()
+    );
+    let bad = client
+        .post(&url)
+        .bearer_auth("test-token")
+        .json(&json!({"action": "explode"}))
+        .send()
+        .await
+        .unwrap();
+    assert!(bad.status().is_client_error());
+}

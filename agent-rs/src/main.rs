@@ -10,6 +10,7 @@ mod doctor_modelm8;
 mod grounded;
 mod analysis_job;
 mod folder_extract;
+mod g2_smoke;
 mod folder_import;
 mod ims_workflow;
 mod journal;
@@ -1919,6 +1920,10 @@ fn router_with_project_data(
             get(projects::get_artifact_revision),
         )
         .route("/v1/system/pick-folder", post(folder_import::pick_folder))
+        .route(
+            "/v1/projects/{id}/ims/runs/{run_id}/g2-smoke",
+            post(g2_smoke::smoke).layer(DefaultBodyLimit::max(1024)),
+        )
         .route(
             "/v1/projects/{id}/ims/runs/{run_id}/analysis",
             post(analysis_job::start)

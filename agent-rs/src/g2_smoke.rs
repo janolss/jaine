@@ -1,0 +1,541 @@
+//! G2 smoke fixture: creates the throwaway model and symbol that the G2 smoke link needs,
+//! and removes them again afterwards.
+//!
+//! modelM8 has no tool for a free-standing symbol, so the fixture is a model with one
+//! step, both titled `JAIne G2 Smoke <run id>`. Everything the module writes is recorded
+//! in the `G2-SMOKE-<run id>.json` artifact, and only IDs found there are ever deleted,
+//! after the model and symbol have been read back by that exact title. The linking and
+//! the `verify_document_links` check stay with the G2 chat, whose recorded tool events
+//! are the gate's evidence; this module records none.
+
+use axum::{
+    extract::{Path as ApiPath, State},
+    http::{HeaderMap, StatusCode, header},
+    response::{IntoResponse, Json, Response},
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{future::Future, sync::Arc};
+use uuid::Uuid;
+
+use crate::{AppState, auth_ok, ims_workflow, mcp, projects};
+
+pub(crate) trait ModelTools {
+    fn call(&self, name: &str, args: Value) -> impl Future<Output = Result<Value, String>> + Send;
+}
+
+struct Live<'a>(&'a AppState);
+
+impl ModelTools for Live<'_> {
+    async fn call(&self, name: &str, args: Value) -> Result<Value, String> {
+        let result = mcp::call_modelm8_tool(&self.0.config, name, args)
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(result
+            .structured
+            .or_else(|| serde_json::from_str(&result.text).ok())
+            .unwrap_or(Value::String(result.text)))
+    }
+}
+
+pub(crate) struct Fixture {
+    pub repository_id: String,
+    pub language_id: String,
+    pub root_key: String,
+    pub root_value: String,
+    pub title: String,
+}
+
+fn uuid_at(value: &Value, keys: &[&str]) -> Option<String> {
+    let mut current = value;
+    for key in keys {
+        current = current.get(*key)?;
+    }
+    let id = Uuid::parse_str(current.as_str()?).ok()?;
+    Some(id.to_string())
+}
+
+/// Every UUID found under an `id`, `uuid` or `documentId` key, at any depth.
+fn ids_in(value: &Value, out: &mut Vec<String>) {
+    match value {
+        Value::Object(map) => {
+            for (key, inner) in map {
+                if matches!(key.as_str(), "id" | "uuid" | "documentId")
+                    && let Some(id) = inner.as_str().and_then(|id| Uuid::parse_str(id).ok())
+                    && !out.contains(&id.to_string())
+                {
+                    out.push(id.to_string());
+                }
+                ids_in(inner, out);
+            }
+        }
+        Value::Array(rows) => rows.iter().for_each(|row| ids_in(row, out)),
+        Value::String(text) => {
+            if let Ok(parsed) = serde_json::from_str::<Value>(text) {
+                ids_in(&parsed, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn mentions(value: &Value, id: &str) -> bool {
+    let mut ids = Vec::new();
+    ids_in(value, &mut ids);
+    ids.iter().any(|found| found == id)
+}
+
+fn locked_repository(value: &Value) -> Option<String> {
+    match value {
+        Value::Object(map) => {
+            if map.get("locked").and_then(Value::as_bool) == Some(true)
+                && let Some(id) = map.get("repositoryId").and_then(Value::as_str)
+            {
+                return Some(id.to_owned());
+            }
+            map.values().find_map(locked_repository)
+        }
+        Value::String(text) => serde_json::from_str::<Value>(text).ok().and_then(|v| locked_repository(&v)),
+        _ => None,
+    }
+}
+
+fn already_exists(error: &str) -> bool {
+    let lower = error.to_lowercase();
+    ["already", "exists", "duplicate", "conflict", "409"].iter().any(|word| lower.contains(word))
+}
+
+/// Locks the write scope to the target repository if it is not locked, refuses if another
+/// repository is locked, and makes sure the document root exists.
+async fn prepare<T: ModelTools>(tools: &T, fixture: &Fixture, steps: &mut Vec<String>) -> Result<(), String> {
+    let scope = tools.call("get_write_scope", json!({})).await?;
+    match locked_repository(&scope) {
+        Some(id) if id == fixture.repository_id => steps.push("Skrivscopet var redan låst till målrepositoryt.".into()),
+        Some(other) => {
+            return Err(format!("Skrivscopet är låst till ett annat repository ({other}); inget skapades."));
+        }
+        None => {
+            tools
+                .call("lock_write_repository", json!({"repositoryId": fixture.repository_id}))
+                .await?;
+            let scope = tools.call("get_write_scope", json!({})).await?;
+            if locked_repository(&scope).as_deref() != Some(fixture.repository_id.as_str()) {
+                return Err("Skrivscopet kunde inte låsas till målrepositoryt.".into());
+            }
+            steps.push("Skrivscopet låstes till målrepositoryt.".into());
+        }
+    }
+    match tools
+        .call(
+            "create_document_root",
+            json!({"repositoryId": fixture.repository_id, "key": fixture.root_key, "value": fixture.root_value}),
+        )
+        .await
+    {
+        Ok(_) => steps.push(format!("Dokumentroten {} skapades.", fixture.root_key)),
+        Err(error) if already_exists(&error) => {
+            steps.push(format!("Dokumentroten {} fanns redan.", fixture.root_key));
+        }
+        Err(error) => return Err(format!("Dokumentroten kunde inte skapas: {error}")),
+    }
+    Ok(())
+}
+
+/// The artifact records what exists, so a half-finished create can still be cleaned up.
+pub(crate) async fn create<T: ModelTools, S: FnMut(Value) -> F, F: Future<Output = Result<(), String>>>(
+    tools: &T,
+    fixture: &Fixture,
+    mut save: S,
+) -> Result<Value, String> {
+    let mut steps = Vec::new();
+    prepare(tools, fixture, &mut steps).await?;
+    let mut record = json!({
+        "title": fixture.title, "repositoryId": fixture.repository_id,
+        "modelId": null, "symbolId": null, "status": "creating",
+    });
+    save(record.clone()).await?;
+
+    let model = tools
+        .call(
+            "create_process_model",
+            json!({"repositoryId": fixture.repository_id, "title": fixture.title, "languageId": fixture.language_id}),
+        )
+        .await?;
+    let model_id = uuid_at(&model, &["data", "uuid"])
+        .or_else(|| uuid_at(&model, &["data", "model", "uuid"]))
+        .ok_or("Modellen skapades men dess ID kunde inte läsas.")?;
+    record["modelId"] = json!(model_id);
+    save(record.clone()).await?;
+    steps.push("Smoke-modellen skapades.".into());
+
+    let step = tools
+        .call(
+            "add_process_step",
+            json!({
+                "repositoryId": fixture.repository_id, "modelId": model_id, "title": fixture.title,
+                "languageId": fixture.language_id, "forceCreate": true,
+            }),
+        )
+        .await?;
+    let symbol_id = uuid_at(&step, &["data", "symbolId"]).ok_or("Symbolen skapades men dess ID kunde inte läsas.")?;
+    record["symbolId"] = json!(symbol_id);
+    record["status"] = json!("created");
+    save(record.clone()).await?;
+    steps.push("Smoke-symbolen skapades.".into());
+    Ok(json!({"status": "created", "modelId": model_id, "symbolId": symbol_id, "steps": steps}))
+}
+
+pub(crate) async fn cleanup<T: ModelTools, S: FnMut(Value) -> F, F: Future<Output = Result<(), String>>>(
+    tools: &T,
+    fixture: &Fixture,
+    recorded: &Value,
+    mut save: S,
+) -> Result<Value, String> {
+    let repository = &fixture.repository_id;
+    let title = &fixture.title;
+    if recorded["title"] != *title || recorded["repositoryId"] != *repository {
+        return Err("Smoke-underlaget hör inte till den här körningen och det här repositoryt.".into());
+    }
+    let model_id = recorded["modelId"].as_str().map(str::to_owned);
+    let symbol_id = recorded["symbolId"].as_str().map(str::to_owned);
+    let mut steps: Vec<String> = Vec::new();
+
+    // Only things that read back under the fixture's own title are ever deleted.
+    let model_present = match &model_id {
+        Some(model) => mentions(&tools.call("find_models", json!({"repositoryId": repository, "query": title})).await?, model),
+        None => false,
+    };
+    if model_id.is_some() && !model_present {
+        steps.push("Smoke-modellen fanns redan inte kvar.".into());
+    }
+
+    if let Some(symbol) = &symbol_id {
+        let docs = tools.call("get_object_documents", json!({"repositoryId": repository, "symbolId": symbol})).await;
+        let mut ids = Vec::new();
+        if let Ok(docs) = &docs {
+            ids_in(docs, &mut ids);
+        }
+        ids.retain(|id| Some(id) != model_id.as_ref() && id != symbol);
+        if !ids.is_empty() {
+            // Best effort: the delete below is what counts.
+            let _ = tools
+                .call("unlink_document", json!({"repositoryId": repository, "symbolId": symbol, "documentIds": ids}))
+                .await;
+            tools.call("delete_mt_document", json!({"repositoryId": repository, "documentIds": ids})).await?;
+            steps.push(format!("{} smoke-dokument togs bort.", ids.len()));
+        }
+    }
+    if model_present && let Some(model) = &model_id {
+        tools.call("delete_model", json!({"repositoryId": repository, "modelId": model})).await?;
+        steps.push("Smoke-modellen togs bort.".into());
+    }
+    if let Some(symbol) = &symbol_id {
+        let found = tools.call("search_symbols", json!({"repositoryId": repository, "query": title})).await?;
+        if mentions(&found, symbol) {
+            tools.call("delete_symbol", json!({"repositoryId": repository, "symbolId": symbol})).await?;
+            steps.push("Smoke-symbolen togs bort.".into());
+        }
+    }
+
+    // Read back: nothing under the fixture's title may remain.
+    let mut leftovers = Vec::new();
+    if let Some(model) = &model_id
+        && mentions(&tools.call("find_models", json!({"repositoryId": repository, "query": title})).await?, model)
+    {
+        leftovers.push("modellen");
+    }
+    if let Some(symbol) = &symbol_id
+        && mentions(&tools.call("search_symbols", json!({"repositoryId": repository, "query": title})).await?, symbol)
+    {
+        leftovers.push("symbolen");
+    }
+    let removed = leftovers.is_empty();
+    let mut record = recorded.clone();
+    record["status"] = json!(if removed { "removed" } else { "cleanup_incomplete" });
+    save(record).await?;
+    Ok(json!({"status": if removed { "removed" } else { "cleanup_incomplete" }, "leftovers": leftovers, "steps": steps}))
+}
+
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Action {
+    action: String,
+}
+
+fn reply(status: StatusCode, value: Value) -> Response {
+    (status, [(header::CACHE_CONTROL, "no-store")], Json(value)).into_response()
+}
+
+fn artifact_name(run_id: Uuid) -> String {
+    format!("G2-SMOKE-{run_id}.json")
+}
+
+pub async fn smoke(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    ApiPath((project, run)): ApiPath<(String, String)>,
+    Json(request): Json<Action>,
+) -> Response {
+    if !auth_ok(
+        headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()),
+        &state.config.agent_token,
+    ) {
+        return reply(StatusCode::UNAUTHORIZED, json!({"error": "Unauthorized"}));
+    }
+    let canonical = |value: &str| Uuid::parse_str(value).ok().filter(|id| id.to_string() == value);
+    let (Some(project_id), Some(run_id)) = (canonical(&project), canonical(&run)) else {
+        return reply(StatusCode::BAD_REQUEST, json!({"error": "Invalid ID"}));
+    };
+    let Some(data) = state.project_data.clone() else {
+        return reply(StatusCode::SERVICE_UNAVAILABLE, json!({"error": "Project storage unavailable"}));
+    };
+    if state.config.modelm8_process.as_ref().and_then(|manager| manager.web_test_writes()) != Some(true) {
+        return reply(
+            StatusCode::FORBIDDEN,
+            json!({"error": "Skrivning och radering mot 2c8 är avstängda. Slå på skrivning i inställningarna och anslut igen."}),
+        );
+    }
+    let context = match ims_workflow::g2_smoke_context(&data, project_id, run_id) {
+        Ok(context) => context,
+        Err(message) => return reply(StatusCode::CONFLICT, json!({"error": message})),
+    };
+    let fixture = Fixture {
+        repository_id: context.repository_id,
+        language_id: context.language_id,
+        root_key: context.root_key,
+        root_value: context.root_value,
+        title: format!("JAIne G2 Smoke {run_id}"),
+    };
+    let name = artifact_name(run_id);
+    let existing = projects::read_artifact_text(data.clone(), project_id, name.clone())
+        .await
+        .ok()
+        .flatten()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok());
+    let save = |record: Value| {
+        let (data, name) = (data.clone(), name.clone());
+        async move { projects::write_artifact_text(data, project_id, name, record.to_string()).await }
+    };
+    let tools = Live(&state);
+    let outcome = match request.action.as_str() {
+        "create" => match &existing {
+            Some(record) if record["status"] == "created" => Ok(json!({
+                "status": "created", "modelId": record["modelId"], "symbolId": record["symbolId"],
+                "steps": ["Smoke-fixturen finns redan."],
+            })),
+            Some(record) if record["status"] != "removed" => Err(
+                "En tidigare smoke-fixtur är inte rensad. Rensa den först.".to_owned(),
+            ),
+            _ => create(&tools, &fixture, save).await,
+        },
+        "cleanup" => match &existing {
+            Some(record) => cleanup(&tools, &fixture, record, save).await,
+            None => Err("Det finns ingen smoke-fixtur att rensa.".to_owned()),
+        },
+        _ => return reply(StatusCode::BAD_REQUEST, json!({"error": "Okänd åtgärd"})),
+    };
+    match outcome {
+        Ok(value) => reply(StatusCode::OK, value),
+        Err(message) => reply(StatusCode::BAD_GATEWAY, json!({"error": message})),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    const REPO: &str = "11111111-1111-4111-8111-111111111111";
+    const LANG: &str = "22222222-2222-4222-8222-222222222222";
+
+    /// A small in-memory 2c8: models, symbols, documents, scope and roots.
+    #[derive(Default)]
+    struct Fake {
+        state: Mutex<FakeState>,
+    }
+
+    #[derive(Default)]
+    struct FakeState {
+        locked: Option<String>,
+        roots: Vec<String>,
+        models: Vec<(String, String)>,
+        symbols: Vec<(String, String)>,
+        documents: Vec<(String, String)>, // (doc id, symbol id)
+        calls: Vec<String>,
+        counter: u32,
+        fail_on: Option<&'static str>,
+        keep_symbol_on_delete: bool,
+    }
+
+    fn next_id(state: &mut FakeState) -> String {
+        state.counter += 1;
+        format!("{:08x}-0000-4000-8000-000000000000", state.counter)
+    }
+
+    impl ModelTools for Fake {
+        async fn call(&self, name: &str, args: Value) -> Result<Value, String> {
+            let mut s = self.state.lock().unwrap();
+            s.calls.push(name.to_owned());
+            if s.fail_on == Some(name) {
+                return Err(format!("{name} failed"));
+            }
+            let text = |key: &str| args[key].as_str().unwrap_or_default().to_owned();
+            Ok(match name {
+                "get_write_scope" => json!({"locked": s.locked.is_some(), "repositoryId": s.locked}),
+                "lock_write_repository" => {
+                    s.locked = Some(text("repositoryId"));
+                    json!({"ok": true})
+                }
+                "create_document_root" => {
+                    if s.roots.contains(&text("key")) {
+                        return Err("Document root already exists".into());
+                    }
+                    s.roots.push(text("key"));
+                    json!({"ok": true})
+                }
+                "create_process_model" => {
+                    let id = next_id(&mut s);
+                    s.models.push((id.clone(), text("title")));
+                    json!({"writeMode": "direct", "data": {"uuid": id}})
+                }
+                "add_process_step" => {
+                    let id = next_id(&mut s);
+                    s.symbols.push((id.clone(), text("title")));
+                    json!({"data": {"symbolId": id, "vertex": {"uuid": "ffffffff-0000-4000-8000-000000000000"}}})
+                }
+                "find_models" => {
+                    let query = text("query");
+                    json!({"models": s.models.iter().filter(|m| m.1.contains(&query)).map(|m| json!({"uuid": m.0, "title": m.1})).collect::<Vec<_>>()})
+                }
+                "search_symbols" => {
+                    let query = text("query");
+                    json!({"total": 1, "symbols": s.symbols.iter().filter(|m| m.1.contains(&query)).map(|m| json!({"uuid": m.0, "title": m.1})).collect::<Vec<_>>()})
+                }
+                "get_object_documents" => {
+                    let symbol = text("symbolId");
+                    json!({"data": s.documents.iter().filter(|d| d.1 == symbol).map(|d| json!({"id": d.0, "source": "mt.documents"})).collect::<Vec<_>>()})
+                }
+                "unlink_document" => json!({"ok": true}),
+                "delete_mt_document" => {
+                    let ids: Vec<String> = args["documentIds"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_owned()).collect();
+                    s.documents.retain(|d| !ids.contains(&d.0));
+                    json!({"ok": true})
+                }
+                "delete_model" => {
+                    let id = text("modelId");
+                    s.models.retain(|m| m.0 != id);
+                    json!({"ok": true})
+                }
+                "delete_symbol" => {
+                    if !s.keep_symbol_on_delete {
+                        let id = text("symbolId");
+                        s.symbols.retain(|m| m.0 != id);
+                    }
+                    json!({"ok": true})
+                }
+                other => panic!("unexpected tool {other}"),
+            })
+        }
+    }
+
+    fn fixture() -> Fixture {
+        Fixture {
+            repository_id: REPO.into(),
+            language_id: LANG.into(),
+            root_key: "acme-docs".into(),
+            root_value: "file:///x/".into(),
+            title: "JAIne G2 Smoke run".into(),
+        }
+    }
+
+    fn recorder() -> (Arc<Mutex<Vec<Value>>>, impl FnMut(Value) -> std::future::Ready<Result<(), String>>) {
+        let saved = Arc::new(Mutex::new(Vec::new()));
+        let sink = saved.clone();
+        (saved, move |record| {
+            sink.lock().unwrap().push(record);
+            std::future::ready(Ok(()))
+        })
+    }
+
+    #[tokio::test]
+    async fn the_chain_locks_scope_makes_the_fixture_and_removes_it_again() {
+        let fake = Fake::default();
+        let (saved, save) = recorder();
+        let created = create(&fake, &fixture(), save).await.unwrap();
+        assert_eq!(created["status"], "created");
+        {
+            let s = fake.state.lock().unwrap();
+            assert_eq!(s.locked.as_deref(), Some(REPO));
+            assert_eq!(s.roots, ["acme-docs"]);
+            assert_eq!((s.models.len(), s.symbols.len()), (1, 1));
+        }
+        // The G2 chat links the smoke document to the symbol.
+        let symbol = created["symbolId"].as_str().unwrap().to_owned();
+        fake.state.lock().unwrap().documents.push(("dddddddd-0000-4000-8000-000000000000".into(), symbol));
+        let recorded = saved.lock().unwrap().last().unwrap().clone();
+        assert_eq!(recorded["status"], "created");
+        let (saved_after, save_after) = recorder();
+        let cleaned = cleanup(&fake, &fixture(), &recorded, save_after).await.unwrap();
+        assert_eq!(cleaned["status"], "removed", "{cleaned}");
+        let s = fake.state.lock().unwrap();
+        assert!(s.models.is_empty() && s.symbols.is_empty() && s.documents.is_empty());
+        assert_eq!(saved_after.lock().unwrap().last().unwrap()["status"], "removed");
+    }
+
+    #[tokio::test]
+    async fn another_locked_repository_stops_the_chain_before_anything_is_written() {
+        let fake = Fake::default();
+        fake.state.lock().unwrap().locked = Some("99999999-9999-4999-8999-999999999999".into());
+        let (_, save) = recorder();
+        let error = create(&fake, &fixture(), save).await.unwrap_err();
+        assert!(error.contains("annat repository"));
+        let s = fake.state.lock().unwrap();
+        assert!(!s.calls.iter().any(|call| call.starts_with("create_") || call == "lock_write_repository"));
+    }
+
+    #[tokio::test]
+    async fn a_failed_step_leaves_a_record_that_cleanup_can_use() {
+        let fake = Fake::default();
+        fake.state.lock().unwrap().fail_on = Some("add_process_step");
+        let (saved, save) = recorder();
+        assert!(create(&fake, &fixture(), save).await.is_err());
+        let recorded = saved.lock().unwrap().last().unwrap().clone();
+        assert!(recorded["modelId"].is_string() && recorded["symbolId"].is_null());
+        fake.state.lock().unwrap().fail_on = None;
+        let (_, save_after) = recorder();
+        let cleaned = cleanup(&fake, &fixture(), &recorded, save_after).await.unwrap();
+        assert_eq!(cleaned["status"], "removed");
+        assert!(fake.state.lock().unwrap().models.is_empty());
+    }
+
+    #[tokio::test]
+    async fn cleanup_only_deletes_what_reads_back_under_the_fixture_title_and_reports_leftovers() {
+        let fake = Fake::default();
+        let (saved, save) = recorder();
+        create(&fake, &fixture(), save).await.unwrap();
+        let mut recorded = saved.lock().unwrap().last().unwrap().clone();
+        // A foreign model with a different title must never be touched.
+        fake.state.lock().unwrap().models.push(("eeeeeeee-0000-4000-8000-000000000000".into(), "Kundens modell".into()));
+        let (_, save_after) = recorder();
+        let mut wrong_run = recorded.clone();
+        wrong_run["title"] = json!("annan titel");
+        assert!(cleanup(&fake, &fixture(), &wrong_run, recorder().1).await.is_err());
+        fake.state.lock().unwrap().keep_symbol_on_delete = true;
+        let cleaned = cleanup(&fake, &fixture(), &recorded, save_after).await.unwrap();
+        assert_eq!(cleaned["status"], "cleanup_incomplete");
+        assert_eq!(cleaned["leftovers"], json!(["symbolen"]));
+        let s = fake.state.lock().unwrap();
+        assert!(s.models.iter().any(|m| m.1 == "Kundens modell"));
+        recorded["status"] = json!("removed");
+    }
+
+    #[test]
+    fn scope_and_id_parsing_tolerate_nested_and_stringified_replies() {
+        assert_eq!(locked_repository(&json!({"writeScope": {"locked": true, "repositoryId": REPO}})).as_deref(), Some(REPO));
+        assert!(locked_repository(&json!({"locked": false, "repositoryId": REPO})).is_none());
+        assert_eq!(uuid_at(&json!({"data": {"model": {"uuid": REPO}}}), &["data", "model", "uuid"]).as_deref(), Some(REPO));
+        assert!(already_exists("HTTP 409 Conflict") && !already_exists("boom"));
+    }
+}
