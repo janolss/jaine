@@ -148,7 +148,18 @@ jobs:
           New-TrustedDirectory $test
           Expand-Archive -LiteralPath $zip -DestinationPath $test
           $dist = Join-Path $test 'jaine-windows-x64'
-          icacls "$dist\copilot\bin"
+          # Show what the trust checks see on every level down to the CLI: owner and ACL.
+          $level = "$dist\copilot\bin"
+          while ($level) {
+            "--- $level (owner: $((Get-Acl $level).Owner))"
+            icacls $level | Select-Object -First 14
+            $parent = Split-Path $level -Parent
+            if ($parent -eq $level -or -not $parent) { break }
+            $level = $parent
+          }
+          $cli = "$dist\copilot\bin\copilot.exe"
+          "--- $cli (owner: $((Get-Acl $cli).Owner), links: $((fsutil hardlink list $cli | Measure-Object).Count))"
+          (Get-FileHash -Algorithm SHA256 $cli).Hash.ToLowerInvariant()
           python scripts/verify_distribution.py $dist
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python scripts/verify_grounded_review.py $dist
