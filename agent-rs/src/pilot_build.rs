@@ -67,14 +67,20 @@ pub(crate) fn parse_card(text: &str) -> Card {
 
 /// The prefixed text modelM8 turns into a model: input, then every activity with its result.
 /// The last activity delivers the card's output; earlier activities deliver a named result.
-pub(crate) fn prefixed_text(card: &Card) -> Option<String> {
+pub(crate) fn prefixed_text(card: &Card, handoff_in: Option<&str>, handoff_out: Option<&str>) -> Option<String> {
     let first = card.steps.first()?;
-    let input = card.inputs.first().cloned().unwrap_or_else(|| format!("Underlag till {}", first.to_lowercase()));
+    let input = handoff_in
+        .map(str::to_owned)
+        .or_else(|| card.inputs.first().cloned())
+        .unwrap_or_else(|| format!("Underlag till {}", first.to_lowercase()));
     let mut lines = vec![format!("Business object: {input}")];
     for (index, step) in card.steps.iter().enumerate() {
         lines.push(format!("Activity: {step}"));
         let result = if index + 1 == card.steps.len() {
-            card.outputs.first().cloned().unwrap_or_else(|| format!("Resultat av {}", step.to_lowercase()))
+            handoff_out
+                .map(str::to_owned)
+                .or_else(|| card.outputs.first().cloned())
+                .unwrap_or_else(|| format!("Resultat av {}", step.to_lowercase()))
         } else {
             format!("Resultat av {}", step.to_lowercase())
         };
@@ -88,8 +94,11 @@ pub(crate) struct PilotInput {
     pub language_id: String,
     pub language_ids: Vec<String>,
     pub overview_title: String,
-    /// Process title and card text, in the order they are built.
+    /// Process title and card text, in the order they are built (producers first).
     pub cards: Vec<(String, String)>,
+    /// Handovers `(business object, producer process, consumer process)`: the producer ends in
+    /// the object and the consumer starts with the very same symbol.
+    pub handoffs: Vec<(String, String, String)>,
 }
 
 #[derive(Debug, Default)]
@@ -113,9 +122,13 @@ fn id_at(value: &Value, keys: &[&[&str]]) -> Option<String> {
 
 pub(crate) async fn build<T: ModelTools>(tools: &T, input: &PilotInput) -> Result<PilotBuilt, String> {
     let mut built = PilotBuilt::default();
+    let mut shared: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     for (title, text) in &input.cards {
         let card = parse_card(text);
-        let Some(prefixed) = prefixed_text(&card) else {
+        let key = |s: &str| s.trim().to_lowercase();
+        let handoff_in = input.handoffs.iter().find(|h| key(&h.2) == key(title)).map(|h| h.0.as_str());
+        let handoff_out = input.handoffs.iter().find(|h| key(&h.1) == key(title)).map(|h| h.0.as_str());
+        let Some(prefixed) = prefixed_text(&card, handoff_in, handoff_out) else {
             built.skipped.push(format!("{title}: kortet saknar steg."));
             continue;
         };
@@ -125,13 +138,22 @@ pub(crate) async fn build<T: ModelTools>(tools: &T, input: &PilotInput) -> Resul
             .map_err(|e| format!("{title}: modellförslaget misslyckades: {e}"))?;
         proposal["title"] = json!(title);
         proposal["processTitle"] = json!(title);
+        let hints: serde_json::Map<String, Value> = shared.iter().map(|(t, id)| (t.clone(), json!(id))).collect();
         let applied = tools
             .call(
                 "apply_model_proposal",
-                json!({"repositoryId": input.repository_id, "languageId": input.language_id, "proposal": proposal}),
+                json!({"repositoryId": input.repository_id, "languageId": input.language_id,
+                    "proposal": proposal, "reuseHints": hints}),
             )
             .await
             .map_err(|e| format!("{title}: modellen kunde inte skapas: {e}"))?;
+        for placed in applied["data"]["placed"].as_array().into_iter().flatten() {
+            if let (Some(t), Some(id)) = (placed["title"].as_str(), placed["symbolId"].as_str()) {
+                if input.handoffs.iter().any(|h| key(&h.0) == key(t)) {
+                    shared.entry(t.to_owned()).or_insert_with(|| id.to_owned());
+                }
+            }
+        }
         let model_id = id_at(&applied, &[&["data", "modelId"], &["data", "uuid"]])
             .ok_or_else(|| format!("{title}: modellen skapades men dess ID kunde inte läsas."))?;
         // Read back: the model must exist and have content before it counts.
@@ -191,11 +213,11 @@ mod tests {
         assert_eq!(card.inputs, ["Godkänd tidrapport"]);
         assert_eq!(card.outputs, ["Utfärdad faktura", "Kopia"]);
         assert_eq!(
-            prefixed_text(&card).unwrap(),
+            prefixed_text(&card, None, None).unwrap(),
             "Business object: Godkänd tidrapport\nActivity: Förbereda fakturaunderlag\nOutput: Resultat av förbereda fakturaunderlag\n\
              Activity: Utfärda kundfaktura\nOutput: Utfärdad faktura"
         );
-        assert!(prefixed_text(&parse_card("Syfte: inget")).is_none());
+        assert!(prefixed_text(&parse_card("Syfte: inget"), None, None).is_none());
     }
 
     /// Needs a running modelM8 through the node bridge and an empty, locked-for-writing repository.
@@ -215,6 +237,7 @@ mod tests {
         let input = PilotInput {
             repository_id: repository, language_id: language.clone(), language_ids: vec![language],
             overview_title: "Pilot – Ekonomi".into(),
+            handoffs: vec![("Utfärdad faktura".into(), "Fakturera tid".into(), "Betala leverantör".into())],
             cards: vec![
                 ("Fakturera tid".into(), "Steg:\n1. Förbereda fakturaunderlag — Ekonomi\n2. Utfärda kundfaktura — Ekonomi\nAffärsobjekt in: Godkänd tidrapport\nAffärsobjekt ut: Utfärdad faktura".into()),
                 ("Betala leverantör".into(), "Steg:\n1. Attestera faktura — Chef\n2. Betala faktura — Ekonomi\nAffärsobjekt in: Leverantörsfaktura\nAffärsobjekt ut: Betald faktura".into()),
@@ -225,5 +248,11 @@ mod tests {
         let built = built.unwrap();
         assert_eq!(built.detail_model_ids.len(), 2);
         assert!(built.overview_model_id.is_some());
+        let verified = bridge
+            .call("verify_handoffs", json!({"repositoryId": input.repository_id, "autoDiscover": {"modelIds": built.detail_model_ids}}))
+            .await
+            .unwrap();
+        println!("VERIFY {verified}");
+        assert_eq!(verified["data"]["allPass"], true, "{verified}");
     }
 }
