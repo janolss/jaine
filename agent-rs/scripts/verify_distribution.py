@@ -272,19 +272,23 @@ def print_log(path):
 
 
 def close_console_and_wait(process, distribution):
-    """Windows: close the start file's console window, then expect every program of the package
-    (the agent and modelM8's Node.js) to be gone."""
+    """Windows: stop the start file's console with Ctrl+Break, then expect every program of the
+    package (the agent and modelM8's Node.js) to be gone.
+
+    Closing the console window is the case that matters to a user, but it cannot be done on a
+    CI runner (see `proc.send_ctrl_break`); the agent handles both by the same code. Check the
+    window itself by hand on a Windows desktop before a release."""
     running = proc.processes_under(distribution)
     if not running:
         raise RuntimeError("No program of the package is running in the console")
-    closed = proc.close_console_window(process.pid)
+    closed = proc.send_ctrl_break(process.pid)
     deadline = time.monotonic() + 20
     while True:
         remaining = [pid for pid in proc.processes_under(distribution) if proc.pid_alive(pid)]
         if process.poll() is not None and not remaining:
             return
         if time.monotonic() >= deadline:
-            raise RuntimeError("Web mode survived its closed console: {} ({}); the start file {}; "
+            raise RuntimeError("Web mode survived Ctrl+Break: {} ({}); the start file {}; "
                                "still running: {}".format(remaining, closed,
                                                           "has ended" if process.poll() is not None
                                                           else "is still running",
