@@ -30,6 +30,8 @@ use axum::http::StatusCode;
 struct Request {
     provider: String,
     model: String,
+    #[serde(default)]
+    reasoning_effort: Option<String>,
 }
 
 /// Calls modelM8 through the run-bound, recorded path, approving what the policy permits.
@@ -204,13 +206,60 @@ pub async fn run(
         Ok(inputs) => inputs,
         Err(message) => return reply(StatusCode::CONFLICT, json!({"error": message})),
     };
-    match build_and_check(&state, &data, project_id, run_id, &request, inputs).await {
-        Ok(report) => {
-            // Kept with the project so the result is still there after a reload.
-            let _ = projects::write_artifact_text(data.clone(), project_id, format!("PILOT-AUTO-{run_id}.json"), report.to_string()).await;
-            reply(StatusCode::OK, report)
+    {
+        let mut jobs = jobs().lock().unwrap_or_else(|e| e.into_inner());
+        if jobs.get(&(project_id, run_id)).is_some_and(|job| job["state"] == "running") {
+            return reply(StatusCode::CONFLICT, json!({"error": "Piloten byggs redan"}));
         }
-        Err(message) => reply(StatusCode::BAD_GATEWAY, json!({"error": message})),
+        jobs.insert((project_id, run_id), json!({"state": "running", "message": "Startar …"}));
+    }
+    // The build outlives the request: it takes minutes, and a closed tab must not stop it.
+    tokio::spawn(async move {
+        let outcome = build_and_check(&state, &data, project_id, run_id, &request, inputs).await;
+        let finished = match outcome {
+            Ok(report) => {
+                // Kept with the project so the result is still there after a reload.
+                let _ = projects::write_artifact_text(data.clone(), project_id, format!("PILOT-AUTO-{run_id}.json"), report.to_string()).await;
+                json!({"state": "finished", "result": report})
+            }
+            Err(message) => json!({"state": "failed", "error": message}),
+        };
+        jobs().lock().unwrap_or_else(|e| e.into_inner()).insert((project_id, run_id), finished);
+    });
+    reply(StatusCode::ACCEPTED, json!({"state": "running", "message": "Startar …"}))
+}
+
+/// `GET .../pilot-run`: how the build is going, and its result when it is done.
+pub async fn status(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    ApiPath((project, run)): ApiPath<(String, String)>,
+) -> Response {
+    if !authorize(&headers, &state) {
+        return reply(StatusCode::UNAUTHORIZED, json!({"error": "Unauthorized"}));
+    }
+    let Some((project_id, run_id)) = ids(&project, &run) else {
+        return reply(StatusCode::BAD_REQUEST, json!({"error": "Invalid ID"}));
+    };
+    let job = jobs().lock().unwrap_or_else(|e| e.into_inner()).get(&(project_id, run_id)).cloned();
+    reply(StatusCode::OK, job.unwrap_or_else(|| json!({"state": "idle"})))
+}
+
+type Jobs = std::sync::Mutex<std::collections::HashMap<(Uuid, Uuid), Value>>;
+
+fn jobs() -> &'static Jobs {
+    static JOBS: std::sync::OnceLock<Jobs> = std::sync::OnceLock::new();
+    JOBS.get_or_init(Default::default)
+}
+
+/// What the build is doing now, for the person watching.
+fn progress(project_id: Uuid, run_id: Uuid, message: impl Into<String>) {
+    let message = message.into();
+    crate::debuglog::log("pilot.progress", json!({"message": message}));
+    if let Some(job) = jobs().lock().unwrap_or_else(|e| e.into_inner()).get_mut(&(project_id, run_id)) {
+        if job["state"] == "running" {
+            job["message"] = json!(message);
+        }
     }
 }
 
@@ -262,10 +311,10 @@ async fn build_and_check(
     .await?
     .and_then(|text| serde_json::from_str(&text).ok())
     .unwrap_or_default();
-    let card_text = |title: &str| {
-        cards.iter().find(|(key, card)| key.trim().eq_ignore_ascii_case(title.trim()) && card["status"] == "done")
-            .and_then(|(_, card)| card["text"].as_str().map(str::to_owned))
-    };
+    let draft: Value = projects::read_artifact_text(data.to_path_buf(), project_id, crate::analysis_job::draft_name(run_id))
+        .await?
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or(Value::Null);
     // The pilot process and the processes it hands over to or receives from, producers first.
     let mut titles: Vec<String> = vec![inputs.pilot_process.clone()];
     for (_, producer, consumer) in &inputs.handoffs {
@@ -275,31 +324,6 @@ async fn build_and_check(
         if consumer.eq_ignore_ascii_case(&inputs.pilot_process) && !titles.contains(producer) {
             titles.insert(0, producer.clone());
         }
-    }
-    let mut chosen = Vec::new();
-    let mut missing = Vec::new();
-    for title in &titles {
-        match card_text(title) {
-            Some(text) => chosen.push((title.clone(), text)),
-            None => missing.push(title.clone()),
-        }
-    }
-    if chosen.len() < 2 {
-        return Err(format!(
-            "Piloten behöver minst två processer med en överlämning mellan sig, och ett färdigt processkort för varje. Saknas: {}.",
-            if missing.is_empty() { inputs.pilot_process.clone() } else { missing.join(", ") }
-        ));
-    }
-    let handoffs: Vec<_> = inputs
-        .handoffs
-        .iter()
-        .filter(|(_, p, c)| {
-            chosen.iter().any(|(t, _)| t.eq_ignore_ascii_case(p)) && chosen.iter().any(|(t, _)| t.eq_ignore_ascii_case(c))
-        })
-        .cloned()
-        .collect();
-    if handoffs.is_empty() {
-        return Err("Det finns ingen överlämning mellan pilotens processer i den granskade överlämningen.".into());
     }
     let session_id = open_session(state, project_id, run_id, request, &inputs.repository_id).await?;
     let tools = Recorded {
@@ -319,18 +343,84 @@ async fn build_and_check(
             .map_err(|e| format!("Skrivlåset kunde inte sättas på målrepositoryt: {e}"))?;
         tools.call("get_write_scope", json!({})).await.map_err(|e| format!("Skrivscopet kunde inte läsas: {e}"))?;
     }
-    let built = pilot_build::build(
+    let names = tools.call("list_languages", json!({"repositoryId": inputs.repository_id})).await.unwrap_or(Value::Null);
+    let ask = crate::process_design::Ask {
+        state, provider: &request.provider, model: &request.model, repository_id: &inputs.repository_id,
+        effort: request.reasoning_effort.as_deref(),
+    };
+    // JAIne designs the detail processes from the sources, following the method.
+    let mut designs: Vec<crate::process_design::Design> = Vec::new();
+    let mut design_files: Vec<String> = Vec::new();
+    let mut missing = Vec::new();
+    for title in &titles {
+        progress(project_id, run_id, format!("Läser {title} och utformar processerna …"));
+        let entry = draft["processRegister"]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|row| row["title"].as_str().is_some_and(|t| t.trim().eq_ignore_ascii_case(title.trim()))));
+        let (Some(entry), Some(source_id)) = (entry, entry.and_then(|e| e["sourceId"].as_str())) else {
+            missing.push(title.clone());
+            continue;
+        };
+        let file = entry["file"].as_str().unwrap_or_default().to_owned();
+        let Some(uuid) = crate::analysis_job::canonical(source_id) else {
+            missing.push(title.clone());
+            continue;
+        };
+        let bundle = projects::read_chat_source(data.to_path_buf(), project_id, uuid).await?.unwrap_or_default();
+        let text = crate::analysis_job::document_text(&bundle, &file);
+        if text.trim().is_empty() {
+            missing.push(title.clone());
+            continue;
+        }
+        let card = cards.iter()
+            .find(|(key, card)| key.trim().eq_ignore_ascii_case(title.trim()) && card["status"] == "done")
+            .and_then(|(_, card)| card["text"].as_str());
+        let made = crate::process_design::design(
+            &tools,
+            &ask,
+            &mut crate::process_design::DesignArgs {
+                entry_title: title,
+                file: &file,
+                source_text: &text,
+                card_hint: card,
+                language_name: &language_name(&names, &language_id),
+                hands_over: inputs.handoffs.iter().filter(|h| h.1.eq_ignore_ascii_case(title)).map(|h| h.0.clone()).collect(),
+                receives: inputs.handoffs.iter().filter(|h| h.2.eq_ignore_ascii_case(title)).map(|h| h.0.clone()).collect(),
+                only_handover: !title.eq_ignore_ascii_case(&inputs.pilot_process),
+                guidance: String::new(),
+            },
+        )
+        .await?;
+        for design in made {
+            design_files.push(file.clone());
+            designs.push(design);
+        }
+    }
+    if designs.len() < 2 {
+        return Err(format!(
+            "Piloten behöver minst två detaljprocesser med en överlämning mellan sig. Dokumenttext saknas för: {}.",
+            if missing.is_empty() { "ingen (dokumentet gav för få processer)".to_owned() } else { missing.join(", ") }
+        ));
+    }
+    progress(project_id, run_id, "Bygger modellerna i 2c8 …");
+    let handoffs: Vec<_> = inputs.handoffs.clone();
+    let mut built = pilot_build::build(
         &tools,
         &pilot_build::PilotInput {
             repository_id: inputs.repository_id.clone(),
             language_id,
             language_ids: inputs.language_ids.clone(),
             overview_title: format!("Pilot – {}", inputs.pilot_area),
-            cards: chosen,
+            designs: designs.clone(),
             handoffs,
         },
     )
     .await?;
+    progress(project_id, run_id, "Länkar källdokumenten …");
+    link_sources(&tools, &inputs, &mut built, &design_files).await;
+    progress(project_id, run_id, "Översätter titlarna …");
+    translate_titles(&ask, &tools, &inputs.repository_id, &inputs.language_ids, &names, &mut built.steps).await?;
+    progress(project_id, run_id, "Kör kontrollerna …");
     let repo = json!({"repositoryId": inputs.repository_id});
     let with = |extra: Value| {
         let mut base = repo.clone();
@@ -401,6 +491,151 @@ async fn build_and_check(
         "allPassed": all_passed,
         "problems": problems,
         "steps": built.steps,
-        "skipped": built.skipped,
+        "designs": designs.iter().map(|d| json!({"title": d.title, "purpose": d.purpose, "source": d.source, "notes": d.notes})).collect::<Vec<_>>(),
     }))
+}
+
+
+fn language_name(names: &Value, id: &str) -> String {
+    names["data"]["languages"]
+        .as_array()
+        .or_else(|| names["languages"].as_array())
+        .into_iter()
+        .flatten()
+        .find(|l| l["uuid"].as_str() == Some(id) || l["id"].as_str() == Some(id))
+        .and_then(|l| l["title"].as_str().or_else(|| l["name"].as_str()).or_else(|| l["code"].as_str()))
+        .unwrap_or("språket")
+        .to_owned()
+}
+
+/// Links each detail process to the document it was designed from, on the process symbol.
+async fn link_sources(tools: &Recorded<'_>, inputs: &ims_workflow::PilotRunInputs, built: &mut pilot_build::PilotBuilt, files: &[String]) {
+    let mut linked = std::collections::BTreeSet::new();
+    for ((model_id, title), file) in built.model_titles.clone().iter().zip(files) {
+        if file.is_empty() {
+            continue;
+        }
+        let described = tools
+            .call("describe_process", json!({"repositoryId": inputs.repository_id, "modelId": model_id}))
+            .await
+            .unwrap_or(Value::Null);
+        let body = if described["data"].is_object() { &described["data"] } else { &described };
+        let symbol = body["steps"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|s| s["objectType"] == "PROCESS")
+            .and_then(|s| s["symbolId"].as_str());
+        let Some(symbol) = symbol else {
+            built.steps.push(format!("{title}: processymbolen hittades inte, källdokumentet länkades inte."));
+            continue;
+        };
+        let name = file.rsplit('/').next().unwrap_or(file).to_owned();
+        let titles: serde_json::Map<String, Value> =
+            inputs.language_ids.iter().map(|id| (id.clone(), json!(name))).collect();
+        let result = tools
+            .call(
+                "link_document",
+                json!({
+                    "repositoryId": inputs.repository_id, "symbolId": symbol,
+                    "documentRootKey": inputs.document_root_key, "relativePath": file,
+                    "title": name, "languageId": inputs.language_ids.first(), "titles": titles, "type": "file",
+                }),
+            )
+            .await;
+        match result {
+            Ok(_) => {
+                linked.insert(file.clone());
+                built.steps.push(format!("{title}: källdokumentet {name} länkades till processen."));
+            }
+            Err(error) => built.steps.push(format!("{title}: källdokumentet kunde inte länkas: {error}")),
+        }
+    }
+}
+
+/// Asks the model for plain translations of titles, one numbered line per title.
+async fn translate_batch(ask: &crate::process_design::Ask<'_>, language: &str, titles: &[String]) -> Result<Vec<String>, String> {
+    let list: String = titles.iter().enumerate().map(|(i, t)| format!("{}. {t}\n", i + 1)).collect();
+    let message = format!(
+        "Översätt varje titel nedan till {language}. Titlarna är namn på processer, aktiviteter och affärsobjekt i en \
+         verksamhetsmodell: behåll innebörden, korta och sakliga, ingen förklaring. Anropa inga verktyg. \
+         Svara med exakt {} rader i samma ordning, formen `nummer. översättning`, och inget annat.\n\n{list}",
+        titles.len()
+    );
+    let reply = ask.ask(message).await.map_err(|e| format!("Översättningen misslyckades: {e}"))?;
+    parse_numbered(&reply, titles.len())
+}
+
+pub(crate) fn parse_numbered(reply: &str, count: usize) -> Result<Vec<String>, String> {
+    let mut out = vec![String::new(); count];
+    for line in reply.lines() {
+        let line = line.trim();
+        let digits: String = line.chars().take_while(char::is_ascii_digit).collect();
+        let rest = line[digits.len()..].trim_start_matches(['.', ')', ':']).trim();
+        if let Ok(n) = digits.parse::<usize>()
+            && (1..=count).contains(&n)
+            && !rest.is_empty()
+        {
+            out[n - 1] = rest.trim_matches('`').to_owned();
+        }
+    }
+    if out.iter().any(String::is_empty) {
+        return Err("Översättningen gav inte en rad per titel.".into());
+    }
+    Ok(out)
+}
+
+/// Gives every untranslated title a real translation, so the translation check passes honestly.
+async fn translate_titles(
+    ask: &crate::process_design::Ask<'_>,
+    tools: &Recorded<'_>,
+    repository_id: &str,
+    languages: &[String],
+    names: &Value,
+    steps: &mut Vec<String>,
+) -> Result<(), String> {
+    let Some(primary) = languages.first() else { return Ok(()) };
+    for language in languages.iter().skip(1) {
+        let mut done = 0usize;
+        for _ in 0..12 {
+            let listed = tools
+                .call(
+                    "list_untranslated_symbols",
+                    json!({"repositoryId": repository_id, "languageId": language, "compareLanguageId": primary}),
+                )
+                .await?;
+            let rows: Vec<(String, String)> = listed["data"]["symbols"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|row| {
+                    let id = row["uuid"].as_str()?;
+                    let title = row["titles"][primary.as_str()]["title"].as_str().or_else(|| row["title"].as_str())?;
+                    Some((id.to_owned(), title.to_owned()))
+                })
+                .collect();
+            if rows.is_empty() {
+                break;
+            }
+            for chunk in rows.chunks(40) {
+                let titles: Vec<String> = chunk.iter().map(|(_, t)| t.clone()).collect();
+                let translated = translate_batch(ask, &language_name(names, language), &titles).await?;
+                let items: Vec<Value> = chunk
+                    .iter()
+                    .zip(translated)
+                    .map(|((id, _), title)| json!({"symbolId": id, "title": title}))
+                    .collect();
+                tools
+                    .call("update_titles", json!({"repositoryId": repository_id, "languageId": language, "items": items}))
+                    .await?;
+                done += chunk.len();
+            }
+        }
+        // Names that stay the same in every language (systems, products) are confirmed, not translated.
+        tools.call("confirm_translations", json!({"repositoryId": repository_id, "languageId": language})).await?;
+        if done > 0 {
+            steps.push(format!("{done} titlar översattes till {}.", language_name(names, language)));
+        }
+    }
+    Ok(())
 }

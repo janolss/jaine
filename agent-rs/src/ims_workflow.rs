@@ -80,6 +80,7 @@ pub(crate) struct PilotRunInputs {
     pub language_ids: Vec<String>,
     pub pilot_process: String,
     pub pilot_area: String,
+    pub document_root_key: String,
     /// `(business object, producer process, consumer process)` from the reviewed handoff.
     pub handoffs: Vec<(String, String, String)>,
 }
@@ -108,6 +109,7 @@ pub(crate) fn pilot_inputs(
         language_ids: setup.language_ids.clone(),
         pilot_process: scope.pilot_process.clone(),
         pilot_area: scope.pilot_area.clone(),
+        document_root_key: setup.document_root_key.clone(),
         handoffs: handoff
             .contract_rows
             .iter()

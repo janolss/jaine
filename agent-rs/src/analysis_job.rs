@@ -92,7 +92,7 @@ struct StartRequest {
     reasoning_effort: Option<String>,
 }
 
-fn canonical(value: &str) -> Option<Uuid> {
+pub(crate) fn canonical(value: &str) -> Option<Uuid> {
     Uuid::parse_str(value).ok().filter(|id| id.to_string() == value)
 }
 
@@ -100,7 +100,7 @@ fn cards_name(run_id: Uuid) -> String {
     format!("G1-CARDS-{run_id}.json")
 }
 
-fn draft_name(run_id: Uuid) -> String {
+pub(crate) fn draft_name(run_id: Uuid) -> String {
     format!("G1-DRAFT-{run_id}.json")
 }
 
@@ -418,7 +418,7 @@ async fn analyse_entry(
     Err("Dokumentet saknar läsbar text.".into())
 }
 
-fn document_text(bundle: &str, rel: &str) -> String {
+pub(crate) fn document_text(bundle: &str, rel: &str) -> String {
     let marker = format!("===== FIL: {rel} =====\n");
     let Some(start) = bundle.find(&marker) else { return String::new() };
     let from = start + marker.len();

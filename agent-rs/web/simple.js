@@ -627,7 +627,7 @@ function renderRunSources(run) {
     $("run-sources").append(item);
   }
   $("run-target").textContent = run.targetRepositoryId
-    ? `Målrepository: ${run.targetRepositoryId}` : "Målrepository väljs och bekräftas i G2.";
+    ? `Målrepository: ${targetRepositoryName()}` : "Målrepository väljs och bekräftas i G2.";
 }
 
 function renderRunHistory() {
@@ -1294,7 +1294,7 @@ $("g2-check-run").addEventListener("click", () => runG2Check({ force: true }));
 function restoreG2SetupToForm(setup) {
   const current = setup || {};
   $("g2-target-summary").textContent = activeRun?.targetRepositoryId
-    ? `Målrepository-ID: ${activeRun.targetRepositoryId}. Alla skrivningar i G2 måste stanna inom det här repositoryt.`
+    ? `Målrepository: ${targetRepositoryName()}. Alla skrivningar i G2 måste stanna inom det här repositoryt.`
     : "Målrepository saknas. Öppna projektstatus igen innan du fortsätter.";
   $("g2-language-ids").value = (current.languageIds || []).join("\n");
   $("g2-root-key").value = current.documentRootKey || "";
@@ -1670,7 +1670,7 @@ function restorePilotEvidenceToForm(evidence, status) {
   const rejected = activeRun?.decisions.filter(item => item.gate === "g3").at(-1)?.outcome === "rejected";
   const resumed = status === "in_progress" && rejected;
   $("pilot-target-summary").textContent = activeRun?.targetRepositoryId
-    ? `Målrepository-ID: ${activeRun.targetRepositoryId}. Alla ändringar i piloten ska stanna inom det här repositoryt.`
+    ? `Målrepository: ${targetRepositoryName()}. Alla ändringar i piloten ska stanna inom det här repositoryt.`
     : "Målrepository saknas. Läs om projektet innan du fortsätter.";
   $("pilot-saved-area").textContent = current.pilotArea
     ? `Sparat pilotområde: ${current.pilotArea}.`
@@ -2399,7 +2399,7 @@ function readL0Evidence() {
 
 function renderL0Evidence() {
   const current = l0Evidence || {};
-  $("l0-target-summary").textContent = `Målrepository-ID: ${activeRun.targetRepositoryId}.`;
+  $("l0-target-summary").textContent = `Målrepository: ${targetRepositoryName()}.`;
   $("l0-model-id").value = current.modelId || "";
   restoreToolChecks("l0", l0Checks, [current.review, current.navigation].filter(Boolean));
   renderL0NavigationWarnings();
@@ -2823,7 +2823,7 @@ async function loadDeliverySupport() {
 function renderDeliveryEvidence() {
   const current = deliveryEvidence || {};
   const correcting = activeRun.status === "needs_correction";
-  $("delivery-target-summary").textContent = `Målrepository-ID: ${activeRun.targetRepositoryId}. Modellskrivningar är spärrade i Acceptance.`;
+  $("delivery-target-summary").textContent = `Målrepository: ${targetRepositoryName()}. Modellskrivningar är spärrade i Acceptance.`;
   $("delivery-support").textContent = deliverySupport ? JSON.stringify(deliverySupport.support, null, 2)
     : "Leveransens grindunderlag är inte inläst.";
   if (activeRun.status === "waiting_for_user" && deliveryEvidence?.version !== 2) {
@@ -4176,7 +4176,7 @@ function readConsolidationEvidence() {
 
 function renderConsolidationEvidence() {
   const current = consolidationEvidence || {};
-  $("consolidation-target-summary").textContent = `Målrepository-ID: ${activeRun.targetRepositoryId}.`;
+  $("consolidation-target-summary").textContent = `Målrepository: ${targetRepositoryName()}.`;
   const checks = ensureLanguageCheckFields("consolidation", consolidationChecks, "consolidation-checks");
   $("consolidation-process-models").value = (current.processModels || [])
     .map(item => `${item.processTitle} | ${item.modelId}`).join("\n");
@@ -4637,6 +4637,12 @@ const PILOT_CHECK_LABELS = {
   list_untranslated_symbols: "Översättningar"
 };
 
+function targetRepositoryName() {
+  const id = activeRun?.targetRepositoryId;
+  const option = id ? [...$("repository").children].find(item => item.value === id) : null;
+  return (option?.textContent || activeRun?.g2Setup?.repositoryName || "").trim() || "det valda repositoryt";
+}
+
 function renderPilotAuto() {
   const auto = currentPilotAuto();
   const result = $("pilot-auto-result");
@@ -4688,18 +4694,37 @@ async function loadPilotAuto(run) {
   } catch {
     // No saved result means the pilot has not been built yet.
   }
+  if (!pilotAutoResults.has(key) && activeRun?.id === run.id) {
+    try {
+      const job = await request(pilotUrl(run));
+      if (job.state === "running") void watchPilot(run);
+      if (job.state === "failed" && activeRun?.id === run.id) {
+        $("pilot-status").textContent = `Senaste bygget av piloten misslyckades: ${job.error}`;
+      }
+    } catch {
+      // Not running.
+    }
+  }
 }
 
-$("pilot-run").addEventListener("click", async () => {
-  if (!activeProject || !activeRun || activeRun.phase !== "pilot" || activeRun.status !== "in_progress") return;
-  const run = activeRun;
+function pilotUrl(run) {
+  return `/v1/projects/${encodeURIComponent(run.projectId)}/ims/runs/${encodeURIComponent(run.id)}/pilot-run`;
+}
+
+// Follows a build that runs in the agent until it is done. Closing the page does not stop it.
+async function watchPilot(run) {
   $("pilot-run").disabled = true;
-  $("pilot-status").textContent = "JAIne bygger och kontrollerar piloten. Det kan ta några minuter …";
   try {
-    const auto = await request(
-      `/v1/projects/${encodeURIComponent(run.projectId)}/ims/runs/${encodeURIComponent(run.id)}/pilot-run`,
-      { method: "POST", body: JSON.stringify({ provider: $("provider").value, model: $("model").value.trim() }) }
-    );
+    let auto = null;
+    for (;;) {
+      const job = await request(pilotUrl(run));
+      if (job.state === "finished") { auto = job.result; break; }
+      if (job.state === "failed") throw new Error(job.error);
+      if (job.state === "idle") return;
+      if (activeRun?.id !== run.id) return;
+      $("pilot-status").textContent = `JAIne bygger piloten: ${job.message || "arbetar"}`;
+      await new Promise((resolve) => setTimeout(resolve, 3000));
+    }
     pilotAutoResults.set(`${run.projectId}/${run.id}`, auto);
     $("pilot-status").textContent = auto.allPassed
       ? "Piloten är byggd och alla kontroller är godkända. Granska resultatet och godkänn."
@@ -4711,6 +4736,21 @@ $("pilot-run").addEventListener("click", async () => {
   } finally {
     $("pilot-run").disabled = false;
   }
+}
+
+$("pilot-run").addEventListener("click", async () => {
+  if (!activeProject || !activeRun || activeRun.phase !== "pilot" || activeRun.status !== "in_progress") return;
+  const run = activeRun;
+  $("pilot-run").disabled = true;
+  $("pilot-status").textContent = "JAIne startar bygget av piloten …";
+  try {
+    await request(pilotUrl(run), { method: "POST", body: JSON.stringify({ provider: $("provider").value, model: $("model").value.trim(), ...reasoningChoice() }) });
+  } catch (error) {
+    $("pilot-status").textContent = `Piloten kunde inte startas: ${error.message}`;
+    $("pilot-run").disabled = false;
+    return;
+  }
+  await watchPilot(run);
 });
 
 async function submitPilotAuto() {
@@ -4892,7 +4932,7 @@ $("g0-form").addEventListener("submit", async event => {
     return;
   }
   const repositoryEvidence = targetRepository
-    ? `- Avstämt namn: ${targetRepository}\n- Repository-ID och åtkomst verifieras i G2.`
+    ? `- Avstämt namn: ${targetRepository}\n- Åtkomst verifieras i G2.`
     : "- Status: Inte fastställt; målrepository väljs och verifieras i G2.";
   await approveGate(
     "g0", "consultant", "STATE.md",
@@ -5553,7 +5593,9 @@ function showReasoning(model) {
       ? `Modellens standard (${reasoningLabel(standard)})` : "Modellens standard", ""),
     ...reasoningLevels.map(level => new Option(reasoningLabel(level), level)));
   const chosen = chosenReasoning.get(sessionModel);
-  select.value = reasoningLevels.includes(chosen) ? chosen : "";
+  // Steerable models start on "low": long jobs such as document analysis and the pilot take far too
+  // long on a model's own default. The person can still pick another level.
+  select.value = reasoningLevels.includes(chosen) ? chosen : (reasoningLevels.includes("low") ? "low" : "");
   $("reasoning-container").hidden = !reasoningLevels.length;
 }
 
@@ -6584,8 +6626,10 @@ async function loadSettings() {
   }
 }
 
-// One place for feedback: every status line that says what just happened is shown in the bar at
-// the bottom of the window. Persistent check results and anything inside a dialog stay where they are.
+// Feedback has two places. Work in progress ("…") is shown inline where the status line sits, with a
+// spinner, and goes away when the work ends. A notice (toast) is only for something that has just
+// finished: green when it worked, red when it failed. Opening a page or loading a list is not an
+// event, so it gives no notice. Persistent check results and anything inside a dialog stay where they are.
 function setupFeedback() {
   if (typeof MutationObserver !== "function") return;
   const bar = $("app-feedback");
@@ -6594,6 +6638,14 @@ function setupFeedback() {
   let source = null;
   let timer = null;
   let paused = false;
+  let lastAction = 0;
+  for (const type of ["click", "submit", "change"]) {
+    document.addEventListener(type, () => (lastAction = Date.now()), true);
+  }
+  // Status lines that only describe what is on the screen never give a notice.
+  const quiet = new Set(["project-list-status", "saved-status", "project-status", "session-status"]);
+  // Status lines for background jobs: they finish long after the click that started them.
+  const jobs = new Set(["pilot-status", "g1-auto-status"]);
   const isError = (message) => /kunde inte|misslyck|uppdaterades inte|nekade|nekad|avstängd|fel:|fel\b/i.test(message);
   // Says where the message comes from: the nearest heading above the status line.
   const contextOf = (element) => {
@@ -6616,22 +6668,26 @@ function setupFeedback() {
   };
   const show = (element) => {
     const message = element.textContent.trim();
-    if (message) {
-      source = element;
-      const where = element.getAttribute("data-context") || contextOf(element);
-      label.textContent = where;
-      label.hidden = !where;
-      text.textContent = message;
-      const error = isError(message);
-      const working = !error && /…$/.test(message);
-      bar.classList.toggle("error", error);
-      bar.classList.toggle("working", working);
-      bar.hidden = false;
-      // Messages close by themselves; hovering or focusing the bar keeps it open.
-      schedule(error ? 10000 : working ? 30000 : 6000);
-    } else if (source === element) {
-      hide();
+    const working = /…$/.test(message);
+    element.classList.toggle("inline-working", working && !isError(message));
+    if (!message || working) {
+      if (source === element) hide();
+      return;
     }
+    if (quiet.has(element.id)) return;
+    const error = isError(message);
+    const fresh = Date.now() - lastAction < 120000 || jobs.has(element.id);
+    if (!error && !fresh) return;
+    source = element;
+    const where = element.getAttribute("data-context") || contextOf(element);
+    label.textContent = where;
+    label.hidden = !where;
+    text.textContent = message;
+    bar.classList.toggle("error", error);
+    bar.classList.remove("working");
+    bar.hidden = false;
+    // Notices close by themselves; hovering or focusing the bar keeps it open.
+    schedule(error ? 10000 : 6000);
   };
   document.querySelectorAll('[role="status"]').forEach((element) => {
     // Status that belongs to a control (provider and login state) stays beside it.

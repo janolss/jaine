@@ -303,6 +303,13 @@ p.check-status { white-space: pre-line; font-weight: 600; }
 
 /* All feedback about what just happened shows in one place: this bar at the bottom of the window. */
 [data-feedback] { display: none; }
+[data-feedback].inline-working { display: block; margin: 8px 0; padding: 8px 10px; border-radius: 6px;
+  background: #dbe8fb; color: #14284b; font-weight: 600; }
+[data-feedback].inline-working::before { content: ""; display: inline-block; width: 12px; height: 12px;
+  margin-right: 8px; vertical-align: -2px; border: 2px solid currentColor; border-right-color: transparent;
+  border-radius: 50%; animation: feedback-spin .8s linear infinite; }
+@keyframes feedback-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { [data-feedback].inline-working::before { animation: none; } }
 .app-feedback { position: fixed; left: 50%; bottom: 16px; transform: translateX(-50%); z-index: 20;
   display: flex; align-items: flex-start; gap: 8px; max-width: min(720px, calc(100vw - 32px));
   max-height: 40vh; overflow: auto; padding: 10px 12px; border: 1px solid #7fb98a; border-radius: 8px;

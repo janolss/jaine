@@ -644,10 +644,11 @@ pub(crate) fn plan_markdown(p: &PlanParameters, files: &[FileEntry]) -> String {
 ## 1. Uppdrag\n\n\
 Omvandla {org}s dokumentbaserade ledningssystem ({std}) till ett visuellt ledningssystem i 2c8 Modeling Tool: L0 huvudprocesskarta, L1 översikt per område, L2 detaljprocesser (aktiviteter, RACI, affärsobjekt in/ut, IT, stegspecifika dokument), L3 vid behov.\n\n\
 **Klart när:** målrepot `{repo}` har en modell per process, alla nås från L0 via nedbrytningar, `review_process_model`, `verify_handoffs`, `verify_process_coverage` och `verify_document_links` är godkända, sekundärspråket är översatt och källa ↔ modell är spårbar. Inget påhittat utan `ANTAGANDE` i GAPS.\n\n\
-## 2. Regler\n\n\
+## 2. Regler för det här projektet\n\n\
 - Skriv endast till målrepot `{repo}` (write scope låst). Anropa 2c8 endast via modelM8.\n\
 - Översätt sekundärspråket i samma batch som primärspråket.\n\
 - Practices utan rad i processregistret modelleras och loggas i GAPS.\n\n\
+{method}\n\
 ## 3. Underlag ({count} filer, {read} lästa)\n\n\
 | Mapp | Filer | Lästa |\n|---|---|---|\n{areas}\n\
 Full filförteckning: källan *Inventering*. Texten finns som källor *Underlag …* i baslinjen.\n\n\
@@ -666,6 +667,7 @@ Full filförteckning: källan *Inventering*. Texten finns som källor *Underlag 
         read = p.extracted,
         areas = areas,
         notes = notes,
+        method = crate::method::METHOD,
     )
 }
 

@@ -12,7 +12,9 @@ mod grounded;
 mod analysis_job;
 mod folder_extract;
 mod g2_smoke;
+mod method;
 mod pilot_build;
+mod process_design;
 mod pilot_job;
 mod folder_import;
 mod ims_workflow;
@@ -1926,7 +1928,7 @@ fn router_with_project_data(
         .route("/v1/system/pick-folder", post(folder_import::pick_folder))
         .route(
             "/v1/projects/{id}/ims/runs/{run_id}/pilot-run",
-            post(pilot_job::run).layer(DefaultBodyLimit::max(4096)),
+            post(pilot_job::run).layer(DefaultBodyLimit::max(4096)).get(pilot_job::status),
         )
         .route(
             "/v1/projects/{id}/ims/runs/{run_id}/g2-check",

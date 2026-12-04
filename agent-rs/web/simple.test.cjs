@@ -865,7 +865,7 @@ test("the IMS journey records G0/G1 decisions and recovers from a stale revision
   elements["g0-target-repository-reviewed"].checked = true;
   await elements["g0-form"].emit("submit");
   assert.match(stateArtifact.text, /Avstämt namn: Kundservice IMS/);
-  assert.match(stateArtifact.text, /Repository-ID och åtkomst verifieras i G2/);
+  assert.match(stateArtifact.text, /Åtkomst verifieras i G2/);
   assert.equal(run.phase, "g0");
   assert.match(elements["project-status"].textContent, /grinden är inte markerad som godkänd/);
   await elements["workspace-back"].emit("click");
@@ -983,7 +983,8 @@ test("the IMS journey records G0/G1 decisions and recovers from a stale revision
   assert.equal(elements["pilot-work-section"].hidden, false);
   await settled();
   assert.equal(elements["pilot-design"].textContent, "Processkort, katalog, källkarta, dokumentrötter och öppna frågor.");
-  assert.match(elements["pilot-target-summary"].textContent, new RegExp(run.targetRepositoryId));
+  assert.match(elements["pilot-target-summary"].textContent, /Kundservice IMS/);
+  assert.doesNotMatch(elements["pilot-target-summary"].textContent, new RegExp(run.targetRepositoryId));
   assert.match(elements["pilot-saved-area"].textContent, /Pilotprocess: Hantera order/);
   assert.equal(elements["later-step"].hidden, true);
   await elements["step-chat"].emit("click");
@@ -1000,7 +1001,7 @@ test("the IMS journey records G0/G1 decisions and recovers from a stale revision
   assert.equal(cardStatus, "Pilot · Pågår");
   assert.match(projectCard.children[2].textContent, /Granska pilotresultatet/);
   assert.equal(elements["run-target"].textContent,
-    "Målrepository: eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee");
+    "Målrepository: Kundservice IMS");
   await projectCard.children[4].emit("click");
   await settled();
 
@@ -2736,12 +2737,13 @@ test("a reasoning level is offered only for a model that lists levels", async ()
     const sent = () => JSON.parse(calls.filter(call => call.url === "/v1/chat").at(-1).options.body);
     elements.message.value = "Ett";
     await elements["chat-form"].emit("submit");
-    assert.equal("reasoningEffort" in sent(), false);
+    // A model that can be steered starts on "low"; one that cannot gets no level.
+    assert.equal(sent().reasoningEffort, offered ? "low" : undefined);
     assert.equal(calls.some(call => call.url === "/v1/chat/warmup"), false);
-    elements.reasoning.value = "low";
+    elements.reasoning.value = "";
     elements.message.value = "Två";
     await elements["chat-form"].emit("submit");
-    assert.equal(sent().reasoningEffort, offered ? "low" : undefined);
+    assert.equal("reasoningEffort" in sent(), false);
   }
 });
 
