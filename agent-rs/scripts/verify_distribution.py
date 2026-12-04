@@ -217,7 +217,7 @@ def web_agent(agent, directory, extra_env=None):
             if proc.stop(process) != 0:
                 raise RuntimeError("Web mode did not shut down cleanly")
         except Exception:
-            print(log_path.read_text(encoding="utf-8", errors="replace"))
+            print_log(log_path)
             raise
         finally:
             proc.kill_tree(process)
@@ -257,12 +257,18 @@ def verify_start_file(distribution, target="macos-arm64"):
                         raise RuntimeError("Web mode survived its closed terminal")
                     time.sleep(0.1)
         except Exception:
-            print(log_path.read_text(encoding="utf-8", errors="replace"))
+            print_log(log_path)
             raise
         finally:
             if proc.WINDOWS or process_group_alive(process.pid):
                 proc.kill_tree(process)
             process.wait()
+
+
+def print_log(path):
+    """Print an agent log; the console's code page cannot always show what the agent logged."""
+    text = Path(path).read_text(encoding="utf-8", errors="replace")
+    print(text.encode("ascii", "backslashreplace").decode("ascii"))
 
 
 def close_console_and_wait(process, distribution):
@@ -272,14 +278,16 @@ def close_console_and_wait(process, distribution):
     if not running:
         raise RuntimeError("No program of the package is running in the console")
     # Without /F, taskkill asks the window to close (WM_CLOSE): the agent gets CTRL_CLOSE_EVENT.
-    subprocess.run(["taskkill", "/PID", str(process.pid)], capture_output=True, check=False)
+    closed = subprocess.run(["taskkill", "/PID", str(process.pid)], capture_output=True, text=True,
+                            check=False)
     deadline = time.monotonic() + 20
     while True:
         remaining = [pid for pid in proc.processes_under(distribution) if proc.pid_alive(pid)]
         if process.poll() is not None and not remaining:
             return
         if time.monotonic() >= deadline:
-            raise RuntimeError("Web mode survived its closed console: {}".format(remaining))
+            raise RuntimeError("Web mode survived its closed console: {} (taskkill {}: {} {})".format(
+                remaining, closed.returncode, closed.stdout.strip(), closed.stderr.strip()))
         time.sleep(0.2)
 
 
