@@ -81,7 +81,7 @@ function harness(modelReplies, extraReplies = {}) {
     "g1-form", "g1-design", "g1-pilot-area", "g1-pilot-process", "g1-planned-areas", "g1-process-register", "g1-auto-start", "g1-auto-stop", "g1-auto-status", "g1-auto-setup", "g1-specialist-reviewed", "g1-submit",
     "q4-process-register", "q4-process-register-retry",
     "handoff-form", "handoff-contract", "handoff-contract-rows", "handoff-contract-reviewed",
-    "handoff-target-repository", "handoff-repository-status", "handoff-retry-repositories",
+    "handoff-target-repository", "handoff-repository-status", "handoff-autofill-status", "handoff-retry-repositories",
     "handoff-repository-confirmed", "handoff-empty-confirmed", "handoff-language-ids",
     "handoff-root-key", "handoff-root-value", "handoff-submit",
     "g2-form", "g2-target-summary", "g2-language-ids", "g2-root-key", "g2-root-value",
@@ -183,6 +183,7 @@ function harness(modelReplies, extraReplies = {}) {
     TextEncoder,
     TextDecoder,
     Intl,
+    URLSearchParams,
     Option: class { constructor(text, value) { this.textContent = text; this.value = value; } },
     // Waits resolve at once; the confirmation expiry only fires when a test calls it.
     setTimeout: (callback, delay) => {
@@ -3030,4 +3031,48 @@ test("the folder browser fills the path from the agent's native dialog and handl
   await elements["folder-browse"].emit("click");
   assert.match(elements["plan-import-status"].textContent, /kunde inte öppnas/);
   assert.equal(elements["folder-browse"].disabled, false);
+});
+
+test("the handoff step fills repository, languages, document root and contract without typing", async () => {
+  const draft = { setup: {
+    repositoryName: "Acme IMS", primaryLocale: "sv_SE", secondaryLocale: "en_GB",
+    documentRootKey: "acme-docs", documentRootValue: "file:///Users/x/Acme/"
+  } };
+  const cards = { "Sales Practice": { status: "done", text: "Överlämning: Order | Sälja | Leverera" } };
+  const repo = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+  const { elements, context, calls, ready } = harness([], {
+    "/simple/repositories": [{ repositories: [{ id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", name: "Annat" }, { id: repo, name: "Acme IMS" }] }],
+    __fetch: async url => {
+      if (url.endsWith("/artifacts/G1-DRAFT-run.json")) return { revision: "r", text: JSON.stringify(draft) };
+      if (url.endsWith("/artifacts/G1-CARDS-run.json")) return { revision: "c", text: JSON.stringify(cards) };
+      if (url.startsWith("/simple/repository-setup")) {
+        return { languages: [{ id: "11111111-1111-4111-8111-111111111111", label: "Svenska" },
+          { id: "22222222-2222-4222-8222-222222222222", label: "English" }],
+        primaryAndSecondaryMatched: true, models: 0 };
+      }
+      return undefined;
+    }
+  });
+  await ready;
+  vm.runInNewContext(`
+    activeProject = { id: "p", definition: { name: "P" } };
+    activeRun = { id: "run", projectId: "p", phase: "handoff", status: "in_progress", plan: { sourceId: "x" } };
+  `, context);
+  await vm.runInNewContext("ensureG2Repositories()", context);
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(elements["handoff-target-repository"].value, repo);
+  assert.equal(elements["handoff-language-ids"].value,
+    "11111111-1111-4111-8111-111111111111\n22222222-2222-4222-8222-222222222222");
+  assert.equal(elements["handoff-root-key"].value, "acme-docs");
+  assert.equal(elements["handoff-root-value"].value, "file:///Users/x/Acme/");
+  assert.equal(elements["handoff-contract-rows"].value, "Order | Sälja | Leverera");
+  assert.match(elements["handoff-contract"].value, /- Order: Sälja → Leverera/);
+  assert.match(elements["handoff-autofill-status"].textContent, /valdes automatiskt/);
+  assert.match(elements["handoff-autofill-status"].textContent, /inga modeller/);
+  // The confirmations stay with the person.
+  assert.equal(elements["handoff-repository-confirmed"].checked, false);
+  assert.equal(elements["handoff-empty-confirmed"].checked, false);
+  const setupCall = calls.find(call => call.url.startsWith("/simple/repository-setup"));
+  assert.match(setupCall.url, /primary=sv_SE&secondary=en_GB/);
 });

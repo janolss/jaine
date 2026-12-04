@@ -249,6 +249,7 @@ pub(crate) fn router(config: config::Config, data: Option<PathBuf>) -> Router {
         )
         .route("/simple/connect", post(connect))
         .route("/simple/repositories", get(repositories))
+        .route("/simple/repository-setup", get(repository_setup))
         .route("/v1/repositories", get(repositories))
         // The saved chats are reached under both prefixes, so that the plugin,
         // which only knows /v1, and the web view share them.
@@ -1109,9 +1110,163 @@ async fn repositories(State(state): State<Arc<SimpleState>>, headers: HeaderMap)
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct SetupQuery {
+    repository_id: String,
+    #[serde(default)]
+    primary: Option<String>,
+    #[serde(default)]
+    secondary: Option<String>,
+}
+
+/// The first array found in a tool result, whatever the tool names it.
+fn first_array(value: &Value) -> Option<Vec<Value>> {
+    match value {
+        Value::Array(rows) => Some(rows.clone()),
+        Value::String(text) => serde_json::from_str::<Value>(text).ok().and_then(|v| first_array(&v)),
+        Value::Object(map) => ["data", "languages", "models", "items", "results", "content"]
+            .iter()
+            .find_map(|key| map.get(*key).and_then(first_array)),
+        _ => None,
+    }
+}
+
+fn language_text(row: &Value) -> String {
+    let mut parts = Vec::new();
+    if let Some(map) = row.as_object() {
+        for value in map.values() {
+            if let Some(text) = value.as_str() {
+                parts.push(text.to_lowercase().replace('-', "_"));
+            }
+        }
+    }
+    parts.join(" ")
+}
+
+fn language_matches(row: &Value, code: &str) -> bool {
+    let code = code.to_lowercase().replace('-', "_");
+    let text = language_text(row);
+    let names: &[&str] = match code.split('_').next().unwrap_or("") {
+        "sv" => &["svenska", "swedish"],
+        "en" => &["english", "engelska"],
+        "nb" | "no" => &["norsk", "norwegian"],
+        "da" => &["dansk", "danish"],
+        "fi" => &["suomi", "finnish", "finska"],
+        "de" => &["deutsch", "german", "tyska"],
+        _ => &[],
+    };
+    text.split_whitespace().any(|part| part == code)
+        || (!code.is_empty() && text.contains(&code))
+        || names.iter().any(|name| text.contains(name))
+}
+
+fn row_id(row: &Value) -> Option<String> {
+    let id = row.get("uuid").or_else(|| row.get("id"))?.as_str()?;
+    Some(uuid::Uuid::parse_str(id).ok()?.to_string())
+}
+
+fn row_label(row: &Value) -> String {
+    ["name", "title", "locale", "code"]
+        .iter()
+        .find_map(|key| row.get(*key).and_then(Value::as_str))
+        .unwrap_or("")
+        .to_owned()
+}
+
+/// What the handoff step needs to know about the chosen repository, read from 2c8:
+/// its languages (the plan's primary language first) and whether it holds models.
+async fn repository_setup(
+    State(state): State<Arc<SimpleState>>,
+    headers: HeaderMap,
+    Query(query): Query<SetupQuery>,
+) -> Response {
+    if !authorized(&headers, &state) {
+        return reply(StatusCode::UNAUTHORIZED, json!({"error":"Obehörig"}));
+    }
+    let Ok(repository) = uuid::Uuid::parse_str(&query.repository_id) else {
+        return reply(StatusCode::BAD_REQUEST, json!({"error":"Ogiltigt repository"}));
+    };
+    let repository = repository.to_string();
+    let languages = match mcp::call_modelm8_tool(
+        &state.config,
+        "list_languages",
+        json!({"repositoryId": repository}),
+    )
+    .await
+    {
+        Ok(result) => result
+            .structured
+            .as_ref()
+            .and_then(first_array)
+            .or_else(|| first_array(&Value::String(result.text)))
+            .unwrap_or_default(),
+        Err(error) => {
+            return reply(
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({"error": format!("Kunde inte läsa språk från 2c8: {error}")}),
+            );
+        }
+    };
+    let rows: Vec<(String, String, Value)> = languages
+        .into_iter()
+        .filter_map(|row| Some((row_id(&row)?, row_label(&row), row)))
+        .collect();
+    let mut ordered: Vec<&(String, String, Value)> = Vec::new();
+    let mut matched = true;
+    for code in [query.primary.as_deref(), query.secondary.as_deref()].into_iter().flatten() {
+        match rows.iter().find(|row| !ordered.iter().any(|o| o.0 == row.0) && language_matches(&row.2, code)) {
+            Some(row) => ordered.push(row),
+            None => matched = false,
+        }
+    }
+    if ordered.is_empty() {
+        ordered = rows.iter().collect();
+    }
+    // First page of models: enough to say whether the repository is empty.
+    let models = match mcp::call_modelm8_tool(
+        &state.config,
+        "find_models",
+        json!({"repositoryId": repository, "maxResults": "1"}),
+    )
+    .await
+    {
+        Ok(result) => result
+            .structured
+            .as_ref()
+            .and_then(first_array)
+            .or_else(|| first_array(&Value::String(result.text)))
+            .map(|rows| rows.len()),
+        Err(_) => None,
+    };
+    reply(
+        StatusCode::OK,
+        json!({
+            "languages": ordered.iter().map(|row| json!({"id": row.0, "label": row.1})).collect::<Vec<_>>(),
+            "allLanguages": rows.iter().map(|row| json!({"id": row.0, "label": row.1})).collect::<Vec<_>>(),
+            "primaryAndSecondaryMatched": matched && !ordered.is_empty(),
+            "models": models,
+        }),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn languages_are_matched_by_code_or_name_and_models_found_in_any_array() {
+        let swedish = json!({"uuid": "11111111-1111-4111-8111-111111111111", "name": "Svenska", "locale": "sv-SE"});
+        let english = json!({"uuid": "22222222-2222-4222-8222-222222222222", "name": "English"});
+        assert!(language_matches(&swedish, "sv_SE"));
+        assert!(language_matches(&english, "en_GB"));
+        assert!(!language_matches(&english, "sv_SE"));
+        assert_eq!(row_id(&swedish).as_deref(), Some("11111111-1111-4111-8111-111111111111"));
+        assert_eq!(row_label(&english), "English");
+        assert_eq!(first_array(&json!({"models": [1, 2]})).map(|rows| rows.len()), Some(2));
+        assert_eq!(first_array(&json!("{\"data\": []}")).map(|rows| rows.len()), Some(0));
+        assert!(first_array(&json!({"total": 0})).is_none());
+    }
     use axum::routing::post;
 
     #[tokio::test]

@@ -1119,6 +1119,75 @@ function restoreG2SetupToForm(setup) {
   updateG2ApprovalButton();
 }
 
+// ---------------------------------------------------------------------------
+// Handoff autofill: everything that can be known is filled in from the imported folder,
+// the saved G1 cards and what 2c8 itself reports. Only empty fields are filled, so
+// nothing a person has typed is overwritten, and the confirmation boxes stay theirs.
+// ---------------------------------------------------------------------------
+function handoffContractText(rows) {
+  const objects = new Map();
+  for (const row of rows) {
+    const [object, producer, consumer] = row.split("|").map(part => part.trim());
+    if (!objects.has(object)) objects.set(object, []);
+    objects.get(object).push(`${producer} → ${consumer}`);
+  }
+  return "Kanoniska affärsobjekt och överlämningar (JAIne-förslag ur G1-korten, ska avstämmas):\n" +
+    [...objects].map(([object, flows]) => `- ${object}: ${flows.join("; ")}`).join("\n");
+}
+
+async function handoffAutofill() {
+  const run = activeRun;
+  if (!run || run.phase !== "handoff") return;
+  const notes = [];
+  try {
+    const [draftArtifact, cardsArtifact] = await Promise.all([
+      readArtifact(run.projectId, `G1-DRAFT-${run.id}.json`),
+      readArtifact(run.projectId, g1CardsName(run.id))
+    ]);
+    if (activeRun?.id !== run.id) return;
+    const draft = draftArtifact ? JSON.parse(draftArtifact.text) : null;
+    const setup = draft?.setup;
+    if (cardsArtifact) {
+      const rows = g1HandoffRows(JSON.parse(cardsArtifact.text));
+      if (rows.length && !$("handoff-contract-rows").value.trim()) $("handoff-contract-rows").value = rows.join("\n");
+      if (rows.length && !$("handoff-contract").value.trim()) $("handoff-contract").value = handoffContractText(rows);
+    }
+    if (setup) {
+      if (!$("handoff-root-key").value) $("handoff-root-key").value = setup.documentRootKey;
+      if (!$("handoff-root-value").value) $("handoff-root-value").value = setup.documentRootValue;
+      if (!$("handoff-target-repository").value && availableRepositories.length) {
+        const wanted = setup.repositoryName.trim().toLowerCase();
+        const found = availableRepositories.find(repo => repo.name.trim().toLowerCase() === wanted);
+        if (found) {
+          $("handoff-target-repository").value = found.id;
+          handoffRepositoryId = found.id;
+          notes.push(`Repot "${found.name}" valdes automatiskt.`);
+        } else {
+          notes.push(`Repot "${setup.repositoryName}" finns inte i 2c8 än. Skapa det i Modeling Tool och välj sedan "Försök hämta målrepositoryn igen".`);
+        }
+      }
+    }
+    const repositoryId = $("handoff-target-repository").value;
+    if (repositoryId) {
+      const query = new URLSearchParams({ repositoryId });
+      if (setup) { query.set("primary", setup.primaryLocale); query.set("secondary", setup.secondaryLocale); }
+      const read = await request(`/simple/repository-setup?${query}`);
+      if (activeRun?.id !== run.id) return;
+      if (read.languages.length && !$("handoff-language-ids").value.trim()) {
+        $("handoff-language-ids").value = read.languages.map(language => language.id).join("\n");
+      }
+      notes.push(`Språk från 2c8: ${read.languages.map(language => language.label || language.id).join(", ") || "inga"}` +
+        `${read.primaryAndSecondaryMatched || !setup ? "" : " (planens språk hittades inte alla; kontrollera ordningen, första raden är primärspråk)"}.`);
+      notes.push(read.models === null ? "Antalet modeller i repot kunde inte läsas."
+        : read.models === 0 ? "JAIne läste repot: det innehåller inga modeller."
+          : "JAIne läste repot: det innehåller redan modeller, så det är inte tomt.");
+    }
+  } catch (error) {
+    notes.push(`Automatisk ifyllnad avbröts: ${error.message}`);
+  }
+  if (activeRun?.id === run.id) $("handoff-autofill-status").textContent = notes.join(" ");
+}
+
 async function ensureG2Repositories() {
   const select = $("handoff-target-repository");
   const status = $("handoff-repository-status");
@@ -1141,8 +1210,9 @@ async function ensureG2Repositories() {
     const chosen = availableRepositories.some(repo => repo.id === selected) ? selected : "";
     select.value = chosen;
     handoffRepositoryId = chosen;
-    status.textContent = `${availableRepositories.length} repositoryn hämtade. Välj det avstämda målrepositoryt.`;
+    status.textContent = `${availableRepositories.length} repositoryn hämtade.`;
     select.disabled = false;
+    void handoffAutofill();
   } catch (error) {
     if (generation !== g2RepositoryLoadGeneration) return;
     availableRepositories = [];
@@ -3066,6 +3136,9 @@ async function approveGate(gate, actor, artifactName, text, nextPhase) {
 
 $("handoff-target-repository").addEventListener("change", () => {
   handoffRepositoryId = $("handoff-target-repository").value;
+  // A different repository has different languages.
+  $("handoff-language-ids").value = "";
+  void handoffAutofill();
 });
 
 $("handoff-retry-repositories").addEventListener("click", () => {

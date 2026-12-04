@@ -676,11 +676,43 @@ Full filförteckning: källan *Inventering*. Texten finns som källor *Underlag 
 #[derive(Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct G1Draft {
+    /// Facts the handoff and G2 steps need, derived from the folder so nobody retypes them.
+    pub setup: DraftSetup,
     pub design: String,
     pub pilot_area: String,
     pub pilot_process: String,
     pub planned_areas: Vec<String>,
     pub process_register: Vec<RegisterEntry>,
+}
+
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct DraftSetup {
+    pub repository_name: String,
+    /// Language codes such as `sv_SE`, primary first.
+    pub primary_locale: String,
+    pub secondary_locale: String,
+    pub document_root_key: String,
+    pub document_root_value: String,
+}
+
+fn locale_code(label: &str) -> String {
+    label.split('/').next().unwrap_or(label).trim().to_owned()
+}
+
+fn document_root_key(org: &str) -> String {
+    let slug: String = org
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
+        .collect();
+    let slug = slug.split('-').filter(|part| !part.is_empty()).collect::<Vec<_>>().join("-");
+    let key = if slug.is_empty() { "ims".to_owned() } else { slug };
+    format!("{}-docs", key.chars().take(50).collect::<String>())
+}
+
+fn document_root_value(source_dir: &str) -> String {
+    let path = source_dir.replace('\\', "/");
+    if path.starts_with('/') { format!("file://{path}") } else { format!("file:///{path}") }
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -830,6 +862,13 @@ Allt nedan är härlett ur mappstruktur och filnamn och är märkt FÖRSLAG till
     );
 
     G1Draft {
+        setup: DraftSetup {
+            repository_name: p.repo_name.clone(),
+            primary_locale: locale_code(&p.primary_locale),
+            secondary_locale: locale_code(&p.secondary_locale),
+            document_root_key: document_root_key(&p.org_name),
+            document_root_value: document_root_value(&p.source_dir),
+        },
         design,
         pilot_area: p.pilot_area.clone(),
         pilot_process,
@@ -885,6 +924,15 @@ mod tests {
         let bundles = bundle(&files, 10, 1 << 20);
         assert_eq!(bundles.len(), 2);
         assert!(bundles[0].name.contains('A') && bundles[1].name.contains('B'));
+    }
+
+    #[test]
+    fn handoff_setup_is_derived_from_the_folder() {
+        assert_eq!(document_root_key("Tech Seed AB"), "tech-seed-ab-docs");
+        assert_eq!(document_root_key("Åäö"), "ims-docs");
+        assert_eq!(document_root_value("/Users/x/Acme/"), "file:///Users/x/Acme/");
+        assert_eq!(document_root_value("C:\\Docs\\Acme\\"), "file:///C:/Docs/Acme/");
+        assert_eq!(locale_code("sv_SE / Svenska"), "sv_SE");
     }
 
     #[test]
