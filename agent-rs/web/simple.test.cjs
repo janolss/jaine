@@ -81,7 +81,7 @@ function harness(modelReplies, extraReplies = {}) {
     "g1-form", "g1-design", "g1-pilot-area", "g1-pilot-process", "g1-planned-areas", "g1-process-register", "g1-auto-start", "g1-auto-stop", "g1-auto-status", "g1-auto-setup", "g1-specialist-reviewed", "g1-submit",
     "q4-process-register", "q4-process-register-retry",
     "handoff-form", "handoff-contract", "handoff-contract-problems", "handoff-summary", "handoff-contract-reviewed",
-    "handoff-target-repository", "handoff-repository-status", "handoff-autofill-status", "handoff-create-repository", "handoff-create-box", "handoff-new-repository-name", "handoff-primary-locale", "handoff-secondary-locale", "handoff-root-details", "handoff-suggestion-note", "handoff-languages-summary", "handoff-retry-repositories",
+    "handoff-target-repository", "handoff-repository-status", "handoff-autofill-status", "handoff-confirmations", "handoff-create-box", "handoff-new-repository-name", "handoff-primary-locale", "handoff-secondary-locale", "handoff-root-details", "handoff-suggestion-note", "handoff-languages-summary", "handoff-retry-repositories",
     "handoff-repository-confirmed", "handoff-empty-confirmed", "handoff-language-ids",
     "handoff-root-key", "handoff-root-value", "handoff-submit",
     "g2-form", "g2-target-summary", "g2-language-ids", "g2-root-key", "g2-root-value",
@@ -3130,12 +3130,16 @@ test("a missing target repository can be created from the handoff step and is th
   assert.equal(elements["handoff-new-repository-name"].value, "Acme IMS");
   assert.equal(elements["handoff-primary-locale"].value, "sv_SE");
   assert.equal(elements["handoff-secondary-locale"].value, "en_GB");
-  assert.equal(elements["handoff-target-repository"].value, "");
-  await elements["handoff-create-repository"].emit("click");
+  // No match: "create new" is chosen for the person, who is only asked for the name.
+  assert.equal(elements["handoff-target-repository"].value, "__new__");
+  assert.equal(elements["handoff-confirmations"].hidden, true);
+  await vm.runInNewContext("createHandoffRepository()", context);
   const create = calls.find(call => call.url === "/simple/create-repository");
   assert.deepEqual(JSON.parse(create.options.body), { name: "Acme IMS", primaryLocale: "sv_SE", secondaryLocale: "en_GB" });
   assert.equal(elements["handoff-target-repository"].value, created);
   assert.equal(elements["handoff-create-box"].hidden, true);
+  assert.equal(elements["handoff-repository-confirmed"].checked, true);
+  assert.equal(elements["handoff-empty-confirmed"].checked, true);
   assert.equal(elements["handoff-language-ids"].value, "11111111-1111-4111-8111-111111111111");
   assert.match(elements["handoff-autofill-status"].textContent, /Repositoryt skapades/);
 });
@@ -3244,9 +3248,10 @@ test("the handoff step suggests a repository from the project name when 2c8 has 
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(elements["handoff-create-box"].hidden, false);
   assert.equal(elements["handoff-new-repository-name"].value, "Kundservice IMS");
+  assert.equal(elements["handoff-target-repository"].value, "__new__");
   elements["handoff-primary-locale"].value = "en_GB";
   elements["handoff-secondary-locale"].value = "";
-  await elements["handoff-create-repository"].emit("click");
+  await vm.runInNewContext("createHandoffRepository()", context);
   const body = JSON.parse(calls.find(call => call.url === "/simple/create-repository").options.body);
   assert.deepEqual(body, { name: "Kundservice IMS", primaryLocale: "en_GB" });
   assert.equal(elements["handoff-target-repository"].value, created);
