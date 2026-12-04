@@ -816,6 +816,26 @@ pub async fn put_artifact(
     )
 }
 
+/// Stores a source the agent produced itself (e.g. extracted folder text) and returns its
+/// SHA-256. Same idempotence rules as `put_source`.
+pub(crate) fn store_generated_source(
+    data: &std::path::Path,
+    project_id: Uuid,
+    source_id: Uuid,
+    text: String,
+) -> Result<String, &'static str> {
+    if text.len() > MAX_SOURCE_BYTES {
+        return Err("Källan är för stor");
+    }
+    match disk::source_put(data, project_id, source_id, text) {
+        Ok(Some(source)) => Ok(source.sha256),
+        Ok(None) | Err(ArtifactError::ProjectNotFound) => Err("Projektet finns inte"),
+        Err(ArtifactError::Quota) => Err("Projektets lagringsutrymme är fullt"),
+        Err(ArtifactError::Conflict) => Err("Källan finns redan med annat innehåll"),
+        Err(_) => Err("Lagringen misslyckades"),
+    }
+}
+
 fn response(status: StatusCode, value: serde_json::Value) -> Response {
     (status, [(header::CACHE_CONTROL, "no-store")], Json(value)).into_response()
 }

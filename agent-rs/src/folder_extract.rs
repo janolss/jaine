@@ -383,7 +383,8 @@ fn bundle_with_limit(files: &[FileEntry], limit: usize) -> Vec<Bundle> {
 // Inventory and plan draft
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct PlanParameters {
     pub org_name: String,
     pub repo_name: String,
@@ -571,6 +572,10 @@ pub(crate) fn derive_parameters(root: &Path, files: &[FileEntry]) -> PlanParamet
         extracted: usable.len(),
         notes,
     }
+}
+
+pub(crate) fn status_text(status: &FileStatus) -> String {
+    status_label(status)
 }
 
 fn status_label(status: &FileStatus) -> String {

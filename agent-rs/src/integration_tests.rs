@@ -13163,3 +13163,93 @@ async fn the_progress_shows_the_answer_while_it_is_written() {
     assert_eq!(requests.lock().unwrap()[0]["stream"], true);
     crate::sessions::clear_session(session).unwrap();
 }
+
+#[tokio::test]
+async fn folder_import_builds_plan_sources_and_a_run_from_a_bare_folder() {
+    use std::fs;
+    use std::path::PathBuf;
+    use uuid::Uuid;
+
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join(format!("folder-import-{}", Uuid::new_v4()));
+    let source = root.join("Acme-IMS-loop1");
+    fs::create_dir_all(source.join("Processes")).unwrap();
+    fs::create_dir_all(source.join("Policies")).unwrap();
+    fs::write(
+        source.join("Processes").join("Sales Practice.md"),
+        "The sales process shall be followed and the owner is the sales manager.",
+    )
+    .unwrap();
+    fs::write(
+        source.join("Policies").join("Quality Policy.txt"),
+        "This policy supports ISO 9001 and ISO 9001 certification for ISO 9001 audits.",
+    )
+    .unwrap();
+    fs::write(source.join("broken.pdf"), b"not a pdf").unwrap();
+    let agent = serve(crate::router_with_project_data(
+        test_config("http://127.0.0.1:1", 5000, false, 1),
+        Some(root.join("Data")),
+    ))
+    .await;
+    let client = reqwest::Client::new();
+    let project: Value = client
+        .post(format!("{}/v1/projects", agent.url))
+        .bearer_auth("test-token")
+        .json(&json!({"name": "folder"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let id = project["id"].as_str().unwrap().to_owned();
+    let url = format!("{}/v1/projects/{id}/ims/folder-import", agent.url);
+
+    let denied = client.post(&url).json(&json!({"path": source})).send().await.unwrap();
+    assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+    for bad in [json!({"path": "relative/dir"}), json!({"path": root.join("missing")}), json!({})] {
+        let response = client.post(&url).bearer_auth("test-token").json(&bad).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    let response = client
+        .post(&url)
+        .bearer_auth("test-token")
+        .json(&json!({"path": source}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let imported: Value = response.json().await.unwrap();
+    assert_eq!(imported["parameters"]["orgName"], "Acme");
+    assert_eq!(imported["parameters"]["pilotArea"], "Sales");
+    assert_eq!(imported["parameters"]["standards"], "ISO 9001");
+    assert_eq!(imported["unread"][0]["file"], "broken.pdf");
+
+    let plan_id = imported["planSourceId"].as_str().unwrap();
+    let plan: Value = client
+        .get(format!("{}/v1/projects/{id}/sources/{plan_id}", agent.url))
+        .bearer_auth("test-token")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!plan["text"].as_str().unwrap().contains("{{"));
+
+    let run = client
+        .post(format!("{}/v1/projects/{id}/ims/runs", agent.url))
+        .bearer_auth("test-token")
+        .json(&json!({
+            "runId": Uuid::new_v4().to_string(),
+            "planSourceId": plan_id,
+            "sourceIds": imported["sourceIds"],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(run.status(), StatusCode::CREATED);
+    let _ = fs::remove_dir_all(&root);
+}
