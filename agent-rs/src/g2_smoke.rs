@@ -187,6 +187,22 @@ pub(crate) async fn create<T: ModelTools, S: FnMut(Value) -> F, F: Future<Output
     save(record.clone()).await?;
     steps.push("Smoke-symbolen skapades.".into());
 
+    link_and_verify(tools, fixture, &symbol_id, &mut record, &mut save, &mut steps).await?;
+    Ok(json!({
+        "status": "created", "modelId": model_id, "symbolId": symbol_id,
+        "documentLinked": true, "linkVerified": record["linkVerified"], "steps": steps,
+    }))
+}
+
+/// Creates the test document, links it to the symbol and verifies the links for every language.
+async fn link_and_verify<T: ModelTools, S: FnMut(Value) -> F, F: Future<Output = Result<(), String>>>(
+    tools: &T,
+    fixture: &Fixture,
+    symbol_id: &str,
+    record: &mut Value,
+    save: &mut S,
+    steps: &mut Vec<String>,
+) -> Result<(), String> {
     let titles: serde_json::Map<String, Value> =
         fixture.language_ids.iter().map(|id| (id.clone(), json!(fixture.title))).collect();
     let file_name = format!("{}.md", fixture.title.to_lowercase().replace(' ', "-"));
@@ -218,10 +234,7 @@ pub(crate) async fn create<T: ModelTools, S: FnMut(Value) -> F, F: Future<Output
     } else {
         format!("verify_document_links godkände inte länken: {verified}")
     });
-    Ok(json!({
-        "status": "created", "modelId": model_id, "symbolId": symbol_id,
-        "documentLinked": true, "linkVerified": passed, "steps": steps,
-    }))
+    Ok(())
 }
 
 pub(crate) async fn cleanup<T: ModelTools, S: FnMut(Value) -> F, F: Future<Output = Result<(), String>>>(
@@ -361,10 +374,26 @@ pub async fn smoke(
     let tools = Live(&state);
     let outcome = match request.action.as_str() {
         "create" => match &existing {
-            Some(record) if record["status"] == "created" => Ok(json!({
-                "status": "created", "modelId": record["modelId"], "symbolId": record["symbolId"],
-                "steps": ["Smoke-fixturen finns redan."],
-            })),
+            Some(record) if record["status"] == "created" => {
+                let mut record = record.clone();
+                let mut steps = vec!["Modellen och symbolen från tidigare försök finns kvar och används.".to_owned()];
+                match record["symbolId"].as_str().map(str::to_owned) {
+                    Some(symbol) if record["documentLinked"] != true => {
+                        let mut save = save;
+                        link_and_verify(&tools, &fixture, &symbol, &mut record, &mut save, &mut steps)
+                            .await
+                            .map(|()| json!({
+                                "status": "created", "modelId": record["modelId"], "symbolId": symbol,
+                                "documentLinked": true, "linkVerified": record["linkVerified"], "steps": steps,
+                            }))
+                    }
+                    _ => Ok(json!({
+                        "status": "created", "modelId": record["modelId"], "symbolId": record["symbolId"],
+                        "documentLinked": record["documentLinked"], "linkVerified": record["linkVerified"],
+                        "steps": ["Testunderlaget finns redan och är länkat."],
+                    })),
+                }
+            }
             Some(record) if record["status"] != "removed" => Err(
                 "En tidigare smoke-fixtur är inte rensad. Rensa den först.".to_owned(),
             ),
