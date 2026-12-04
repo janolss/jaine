@@ -32,7 +32,8 @@ TARGETS = [
 
 
 def read(root, relative):
-    return (Path(root) / relative).read_text(encoding="utf-8", newline="")
+    with (Path(root) / relative).open("r", encoding="utf-8", newline="") as file:
+        return file.read()
 
 
 def find(text, pattern, relative):
