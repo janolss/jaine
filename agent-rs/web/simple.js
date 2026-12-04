@@ -2553,6 +2553,8 @@ async function restoreCurrentEvidence() {
         $("g1-planned-areas").value = proposal.plannedAreas.join("\n");
         $("g1-process-register").value = proposal.processRegister
           .map(entry => `${entry.title} | ${entry.sourceId}`).join("\n");
+        const savedCards = await readArtifact(activeProject.id, g1CardsName(activeRun.id));
+        if (savedCards) $("g1-design").value = g1ComposeDesign(proposal, JSON.parse(savedCards.text));
       }
       if (artifact) {
         if (artifact.text.startsWith("<!-- IMS-G1-SCOPE\n")) {
@@ -2580,6 +2582,11 @@ async function restoreCurrentEvidence() {
       $("handoff-empty-confirmed").checked = false;
       const artifact = await readArtifact(activeProject.id, `HANDOFF-${activeRun.id}.json`);
       if (artifact) restoreHandoffArtifact(artifact.text, activeRun);
+      else {
+        const savedCards = await readArtifact(activeProject.id, g1CardsName(activeRun.id));
+        const rows = savedCards ? g1HandoffRows(JSON.parse(savedCards.text)) : [];
+        if (rows.length) $("handoff-contract-rows").value = rows.join("\n");
+      }
     } else if (activeRun.phase === "expansion") {
       const artifact = await readRunArtifact(activeRun, "expansion", "IMS-EXPANSION.json");
       if (artifact) {
@@ -4183,6 +4190,181 @@ $("g0-form").addEventListener("submit", async event => {
     `${text}${g0TargetRepositoryHeading}${repositoryEvidence}`, "g1"
   );
 });
+
+// ---------------------------------------------------------------------------
+// G1 autopilot: JAIne reads every proposed process document and writes its card.
+// Reads only; each document gets its own project-bound G1 chat session, so no
+// model writes are possible and a failed document cannot contaminate the next.
+// ---------------------------------------------------------------------------
+const g1AutoChunkSize = 5000;
+const g1AutoMaxChunks = 4;
+const g1CardInstruction =
+  "Skriv nu processkortet för detta dokument på svenska, exakt i detta format och utan inledning:\n" +
+  "Syfte: <en mening>\n" +
+  "Steg:\n1. <aktivitet i infinitiv + substantiv> — <roll>\n(alla steg i dokumentets ordning)\n" +
+  "Roller: <roll> = ansvarig/utförare/informeras (en per rad)\n" +
+  "Affärsobjekt in: <objekt>; <objekt>\nAffärsobjekt ut: <objekt>; <objekt>\n" +
+  "Vägval: <beslut → utfall> (om det finns)\n" +
+  "Stödjande dokument: <mallar/blanketter som nämns>\n" +
+  "Överlämning: <affärsobjekt> | <producerande process> | <konsumerande process> (en rad per överlämning, annars ingen)\n" +
+  "Öppna frågor: <det som dokumentet inte besvarar>\n" +
+  "Märk osäkra punkter med BEHÖVER BEKRÄFTAS. Hitta inte på något som inte står i texten.";
+
+let g1Auto = null;
+
+function g1CardsName(runId) { return `G1-CARDS-${runId}.json`; }
+
+function g1DocumentText(bundleText, rel) {
+  const marker = `===== FIL: ${rel} =====\n`;
+  const start = bundleText.indexOf(marker);
+  if (start < 0) return "";
+  const from = start + marker.length;
+  const end = bundleText.indexOf("\n\n===== FIL: ", from);
+  return end < 0 ? bundleText.slice(from) : bundleText.slice(from, end);
+}
+
+function g1Chunks(text) {
+  const chunks = [];
+  let rest = text.trim();
+  while (rest && chunks.length < g1AutoMaxChunks) {
+    if (rest.length <= g1AutoChunkSize) { chunks.push(rest); rest = ""; break; }
+    let cut = rest.lastIndexOf("\n", g1AutoChunkSize);
+    if (cut < g1AutoChunkSize / 2) cut = g1AutoChunkSize;
+    chunks.push(rest.slice(0, cut));
+    rest = rest.slice(cut).trim();
+  }
+  return { chunks, truncated: rest.length > 0 };
+}
+
+async function g1AnalyzeDocument(entry, text, setup) {
+  const created = await request("/v1/sessions", { method: "POST", body: JSON.stringify({
+    repositoryId: setup.repositoryId, model: setup.model, authMode: "server", provider: setup.provider
+  }) });
+  await request("/v1/session/project", { method: "POST", body: JSON.stringify({
+    sessionId: created.sessionId, projectId: setup.projectId, runId: setup.runId, phase: "g1"
+  }) });
+  const send = async message => {
+    let result = await request("/v1/chat", { method: "POST", body: JSON.stringify({
+      sessionId: created.sessionId, message, context: { repositoryId: setup.repositoryId },
+      expectedProvider: setup.provider, interactiveApproval: true, ...reasoningChoice()
+    }) });
+    // Analysis never needs a tool that asks for permission: refuse and let the model continue.
+    for (let guard = 0; result.approval && guard < 5; guard++) {
+      result = await request(`/v1/approvals/${encodeURIComponent(result.approval.id)}`, {
+        method: "POST", body: JSON.stringify({ sessionId: created.sessionId, approve: false })
+      });
+    }
+    if (result.error) throw new Error(result.error);
+    return result.reply || "";
+  };
+  const { chunks, truncated } = g1Chunks(text);
+  if (!chunks.length) throw new Error("Dokumentet saknar läsbar text.");
+  const header = `Dokument: ${entry.title} (${entry.file})`;
+  for (let index = 0; index < chunks.length - 1; index++) {
+    await send(`${header} — del ${index + 1} av ${chunks.length}.\n\n${chunks[index]}\n\nSvara endast med OK.`);
+  }
+  const last = chunks.length - 1;
+  const note = truncated ? "\nDokumentet är avkortat efter den här delen; nämn det under Öppna frågor." : "";
+  const reply = await send(
+    `${header} — del ${last + 1} av ${chunks.length}.\n\n${chunks[last]}\n\n${g1CardInstruction}${note}`);
+  return reply.trim();
+}
+
+function g1ComposeDesign(draft, cards) {
+  const done = draft.processRegister.filter(entry => cards[entry.title]?.status === "done");
+  const failed = draft.processRegister.filter(entry => cards[entry.title]?.status === "error");
+  let section = "## Processkort (JAIne-analys, EJ GRANSKAD)\n\n";
+  for (const entry of done) section += `### ${entry.title}\nKälla: ${entry.file}\n\n${cards[entry.title].text}\n\n`;
+  if (failed.length) {
+    section += "### Kunde inte analyseras\n" +
+      failed.map(entry => `- ${entry.title}: ${cards[entry.title].text}`).join("\n") + "\n\n";
+  }
+  const pending = draft.processRegister.length - done.length - failed.length;
+  if (pending) section += `_${pending} processer är inte analyserade ännu._\n\n`;
+  const start = draft.design.indexOf("## Processkort");
+  const end = draft.design.indexOf("## CATALOG.md");
+  if (start < 0 || end < start) return `${draft.design}\n\n${section}`;
+  return draft.design.slice(0, start) + section + draft.design.slice(end);
+}
+
+function g1HandoffRows(cards) {
+  const rows = new Set();
+  for (const card of Object.values(cards)) {
+    if (card.status !== "done") continue;
+    for (const line of card.text.split(/\r?\n/)) {
+      const match = line.match(/^\s*(?:[-*]\s*)?Överlämning:\s*(.+)$/i);
+      if (!match) continue;
+      const parts = match[1].split("|").map(part => part.trim());
+      if (parts.length === 3 && parts.every(Boolean)) rows.add(parts.join(" | "));
+    }
+  }
+  return [...rows];
+}
+
+async function g1AutoRun() {
+  if (g1Auto || !activeProject || !activeRun || activeRun.phase !== "g1") return;
+  const status = $("g1-auto-status");
+  const setup = {
+    repositoryId: $("repository").value, provider: $("provider").value,
+    model: $("model").value.trim(), projectId: activeProject.id, runId: activeRun.id
+  };
+  if (!setup.repositoryId || !setup.model) {
+    status.textContent = "Välj repository och modell i inställningarna först.";
+    return;
+  }
+  if (setup.provider === "copilot-chat-only") {
+    status.textContent = "Välj Copilot 2c8 eller Ollama; den här varianten kan inte bindas till projekt.";
+    return;
+  }
+  const auto = g1Auto = { stopped: false, runId: activeRun.id };
+  $("g1-auto-start").disabled = true;
+  $("g1-auto-stop").hidden = false;
+  try {
+    const draftArtifact = await readArtifact(setup.projectId, `G1-DRAFT-${setup.runId}.json`);
+    if (!draftArtifact) throw new Error("Det finns inget mappbaserat utkast att analysera. Starta körningen från en mapp.");
+    const draft = JSON.parse(draftArtifact.text);
+    const saved = await readArtifact(setup.projectId, g1CardsName(setup.runId));
+    const cards = saved ? JSON.parse(saved.text) : {};
+    const sourceCache = new Map();
+    let consecutiveErrors = 0;
+    const todo = draft.processRegister.filter(entry => cards[entry.title]?.status !== "done");
+    for (let index = 0; index < todo.length && !auto.stopped; index++) {
+      const entry = todo[index];
+      status.textContent = `Analyserar ${draft.processRegister.length - todo.length + index + 1} av ${draft.processRegister.length}: ${entry.title}`;
+      try {
+        if (!sourceCache.has(entry.sourceId)) {
+          sourceCache.set(entry.sourceId,
+            (await request(`/v1/projects/${encodeURIComponent(setup.projectId)}/sources/${encodeURIComponent(entry.sourceId)}`)).text);
+        }
+        const text = g1DocumentText(sourceCache.get(entry.sourceId), entry.file);
+        cards[entry.title] = { status: "done", text: await g1AnalyzeDocument(entry, text, setup) };
+        consecutiveErrors = 0;
+      } catch (error) {
+        cards[entry.title] = { status: "error", text: error.message };
+        consecutiveErrors += 1;
+      }
+      if (activeRun?.id !== auto.runId || activeRun.phase !== "g1") return;
+      await saveArtifact(setup.projectId, g1CardsName(setup.runId), JSON.stringify(cards));
+      $("g1-design").value = g1ComposeDesign(draft, cards);
+      if (consecutiveErrors >= 3) {
+        throw new Error(`Stoppade efter tre fel i rad: ${cards[entry.title].text}`);
+      }
+    }
+    const done = Object.values(cards).filter(card => card.status === "done").length;
+    status.textContent = auto.stopped
+      ? `Stoppad. ${done} av ${draft.processRegister.length} processkort klara; fortsätt genom att starta igen.`
+      : `Klart: ${done} av ${draft.processRegister.length} processkort. Granska designunderlaget innan du godkänner G1.`;
+  } catch (error) {
+    status.textContent = `Analysen avbröts: ${error.message}`;
+  } finally {
+    if (g1Auto === auto) g1Auto = null;
+    $("g1-auto-start").disabled = false;
+    $("g1-auto-stop").hidden = true;
+  }
+}
+
+$("g1-auto-start").addEventListener("click", g1AutoRun);
+$("g1-auto-stop").addEventListener("click", () => { if (g1Auto) g1Auto.stopped = true; });
 
 $("g1-form").addEventListener("submit", async event => {
   event.preventDefault();

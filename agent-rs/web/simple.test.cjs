@@ -78,7 +78,7 @@ function harness(modelReplies, extraReplies = {}) {
     "step-instructions", "plan-import-form", "folder-path", "plan-file", "plan-support-files",
     "plan-import-status", "plan-import-submit", "g0-form", "g0-plan-reviewed", "g0-state",
     "g0-target-repository", "g0-target-repository-reviewed", "g0-submit",
-    "g1-form", "g1-design", "g1-pilot-area", "g1-pilot-process", "g1-planned-areas", "g1-process-register", "g1-specialist-reviewed", "g1-submit",
+    "g1-form", "g1-design", "g1-pilot-area", "g1-pilot-process", "g1-planned-areas", "g1-process-register", "g1-auto-start", "g1-auto-stop", "g1-auto-status", "g1-specialist-reviewed", "g1-submit",
     "q4-process-register", "q4-process-register-retry",
     "handoff-form", "handoff-contract", "handoff-contract-rows", "handoff-contract-reviewed",
     "handoff-target-repository", "handoff-repository-status", "handoff-retry-repositories",
@@ -2930,4 +2930,68 @@ test("a saved chat opens from a click on its row but not from its buttons", asyn
   assert.equal(calls.some(call => call.url.endsWith("/open")), false);
   await card.handlers.click({ target: { tagName: "STRONG" } });
   assert.equal(calls.filter(call => call.url.endsWith("/open")).length, 1);
+});
+
+test("the G1 autopilot reads each process document in parts and saves a card per process", async () => {
+  const draft = {
+    design: "# Utkast\n\n## Processkort (FÖRSLAG)\n\nplatshållare\n\n## CATALOG.md (skelett)\n\nkatalog",
+    pilotArea: "Sales", pilotProcess: "Sales Practice", plannedAreas: ["Sales"],
+    processRegister: [
+      { title: "Sales Practice", sourceId: "src-1", file: "Processes/Sales Practice.docx" },
+      { title: "Broken", sourceId: "src-1", file: "Processes/Broken.docx" }
+    ]
+  };
+  const long = "Steg ett.\n".repeat(900);
+  const bundle = `\n\n===== FIL: Processes/Sales Practice.docx =====\n${long}\n\n===== FIL: Processes/Broken.docx =====\nKort text`;
+  const messages = [];
+  let sessions = 0;
+  let cards = null;
+  const card = "Syfte: Sälja.\nSteg:\n1. Kvalificera lead — Säljare\nÖverlämning: Order | Sälja | Leverera\nÖverlämning: Order | Sälja | Leverera";
+  const { elements, context, calls, ready } = harness([], {
+    __fetch: async (url, options) => {
+      const method = options?.method || "GET";
+      if (url.endsWith("/artifacts/G1-DRAFT-run.json")) return { revision: "r", text: JSON.stringify(draft) };
+      if (url.endsWith("/artifacts/G1-CARDS-run.json")) {
+        if (method === "PUT") { cards = { revision: "c1", text: JSON.parse(options.body).text }; return cards; }
+        return cards || { status: 404, error: "missing" };
+      }
+      if (url.endsWith("/sources/src-1")) return { text: bundle };
+      if (url === "/v1/sessions") return { sessionId: `s${++sessions}`, provider: "ollama", model: "m" };
+      if (url === "/v1/session/project") return {};
+      if (url === "/v1/chat") {
+        const body = JSON.parse(options.body);
+        messages.push(body);
+        if (body.message.includes("Kort text") && body.message.includes("Syfte:")) {
+          return { error: "modellen svarade inte" };
+        }
+        return { reply: body.message.includes("Syfte:") ? card : "OK" };
+      }
+      return undefined;
+    }
+  });
+  await ready;
+  elements.repository.value = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  elements.provider.value = "ollama";
+  elements.model.value = "m";
+  vm.runInNewContext(`
+    activeProject = { id: "p", definition: { name: "P" } };
+    activeRun = { id: "run", projectId: "p", phase: "g1", status: "in_progress", plan: { sourceId: "x" } };
+  `, context);
+  await vm.runInNewContext("g1AutoRun()", context);
+  const sessionBinding = calls.filter(call => call.url === "/v1/session/project")
+    .map(call => JSON.parse(call.options.body));
+  assert.equal(sessionBinding.length, 2);
+  assert.ok(sessionBinding.every(body => body.phase === "g1" && body.runId === "run"));
+  assert.ok(messages.every(body => body.message.length <= 8000));
+  assert.ok(messages.filter(body => body.message.includes("del 1 av 2")).length >= 1);
+  const saved = JSON.parse(cards.text);
+  assert.equal(saved["Sales Practice"].status, "done");
+  assert.equal(saved.Broken.status, "error");
+  const design = elements["g1-design"].value;
+  assert.match(design, /### Sales Practice/);
+  assert.match(design, /Kunde inte analyseras/);
+  assert.match(design, /## CATALOG\.md/);
+  assert.doesNotMatch(design, /platshållare/);
+  assert.equal(JSON.stringify(vm.runInNewContext("g1HandoffRows", context)(saved)), JSON.stringify(["Order | Sälja | Leverera"]));
+  assert.match(elements["g1-auto-status"].textContent, /1 av 2 processkort/);
 });

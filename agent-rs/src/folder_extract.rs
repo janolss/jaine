@@ -688,6 +688,8 @@ pub(crate) struct G1Draft {
 pub(crate) struct RegisterEntry {
     pub title: String,
     pub source_id: String,
+    /// Relative path of the document, so the analysis can find its text in the bundle.
+    pub file: String,
 }
 
 fn process_title(rel: &str) -> String {
@@ -762,7 +764,7 @@ pub(crate) fn g1_draft(
             pilot_process = title.clone();
         }
         entries_by_area.entry(file.area.clone()).or_default().push(title.clone());
-        register.push(RegisterEntry { title, source_id: source_id.clone() });
+        register.push(RegisterEntry { title, source_id: source_id.clone(), file: file.rel.clone() });
     }
     if pilot_process.is_empty() {
         if let Some(first) = register.first() {

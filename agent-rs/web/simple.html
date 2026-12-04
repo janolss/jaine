@@ -122,6 +122,12 @@
             </form>
 
             <form id="g1-form" class="step-form" hidden>
+              <div class="auto-analysis">
+                <button id="g1-auto-start" type="button">Låt JAIne analysera alla processer</button>
+                <button id="g1-auto-stop" type="button" hidden>Stoppa</button>
+                <p id="g1-auto-status" role="status"></p>
+                <p class="hint">JAIne läser varje processdokument och skriver processkort med steg, roller, affärsobjekt och överlämningar. Inget skrivs till 2c8. Du granskar resultatet nedan innan du godkänner G1. Kräver en startad modell och ett valt repository i inställningarna.</p>
+              </div>
               <label for="g1-design">G1-designunderlag</label>
               <textarea id="g1-design" rows="12" placeholder="Klistra in eller skriv granskad design: processkort, katalog, källkarta, föreslagna dokumentrötter och öppna frågor."></textarea>
               <label for="g1-pilot-area">Pilotområde</label>
