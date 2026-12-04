@@ -49,6 +49,24 @@ def data_dir(home):
     return home / "jaine"
 
 
+def private_directory(path):
+    """Create `path` as a directory only its owner can use, as the agent requires of its state.
+
+    On POSIX `mkdir(mode=0o700)` does that. On Windows the mode is ignored and a process with an
+    elevated token creates the directory owned by the Administrators group, while the agent wants
+    the user itself as owner, so the owner is set to the current user's SID.
+    """
+    path = Path(path)
+    path.mkdir(mode=0o700)
+    if WINDOWS:
+        user = subprocess.run(["whoami", "/user", "/fo", "csv", "/nh"], check=True,
+                              capture_output=True, text=True).stdout
+        sid = user.strip().split(",")[-1].strip('"')
+        subprocess.run(["icacls", str(path), "/setowner", "*" + sid], check=True,
+                       capture_output=True, text=True)
+    return path
+
+
 def base_env(home, extra=None, path=None):
     """A minimal environment for the agent with every user directory inside `home`.
 
