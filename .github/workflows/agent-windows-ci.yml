@@ -162,6 +162,7 @@ jobs:
           $cli = "$dist\copilot\bin\copilot.exe"
           "--- $cli (owner: $((Get-Acl $cli).Owner), links: $((fsutil hardlink list $cli | Measure-Object).Count))"
           (Get-FileHash -Algorithm SHA256 $cli).Hash.ToLowerInvariant()
+          $env:JAINE_SHOW_ACLS = '1'
           python scripts/verify_distribution.py $dist
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python scripts/verify_grounded_review.py $dist
