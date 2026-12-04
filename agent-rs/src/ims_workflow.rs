@@ -75,6 +75,69 @@ pub(crate) fn g2_smoke_context(
     })
 }
 
+pub(crate) struct PilotRunInputs {
+    pub repository_id: String,
+    pub language_ids: Vec<String>,
+    pub pilot_process: String,
+    pub pilot_area: String,
+    /// `(business object, producer process, consumer process)` from the reviewed handoff.
+    pub handoffs: Vec<(String, String, String)>,
+}
+
+/// What JAIne needs to build the pilot itself: a run in the pilot phase with a reviewed
+/// handoff and an approved G1 design.
+pub(crate) fn pilot_inputs(
+    data: &std::path::Path,
+    project_id: Uuid,
+    run_id: Uuid,
+) -> Result<PilotRunInputs, String> {
+    let run = disk::get(data, project_id, run_id)
+        .map_err(|_| "Körningen kunde inte läsas")?
+        .ok_or("Körningen finns inte")?;
+    if run.phase != WorkflowPhase::Pilot || run.status != WorkflowStatus::InProgress {
+        return Err("Piloten kan bara byggas medan körningen är i pilotsteget".into());
+    }
+    let repository_id = run.target_repository_id.clone().ok_or("Körningen saknar målrepository")?;
+    let setup = run.g2_setup.as_ref().ok_or("G2-underlaget är inte sparat")?;
+    let scope = read_g1_scope(data, project_id, &run, &run.gate_evidence)
+        .map_err(|_| "Den godkända G1-designen kunde inte läsas")?;
+    let handoff = read_handoff(data, project_id, &run.gate_evidence)
+        .map_err(|_| "Överlämningen kunde inte läsas")?;
+    Ok(PilotRunInputs {
+        repository_id,
+        language_ids: setup.language_ids.clone(),
+        pilot_process: scope.pilot_process.clone(),
+        pilot_area: scope.pilot_area.clone(),
+        handoffs: handoff
+            .contract_rows
+            .iter()
+            .map(|row| (row.business_object.clone(), row.producer_process.clone(), row.consumer_process.clone()))
+            .collect(),
+    })
+}
+
+/// The newest recorded tool event of a run: its id, tool and result text.
+pub(crate) fn newest_tool_event(
+    data: &std::path::Path,
+    project_id: Uuid,
+    run_id: Uuid,
+) -> Option<(String, String, Option<String>)> {
+    let texts = projects::list_run_tool_event_texts(data, project_id, run_id).ok()?;
+    texts
+        .into_iter()
+        .filter_map(|(_, text)| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .filter_map(|event| {
+            Some((
+                event["recordedAtMs"].as_u64()?,
+                event["eventId"].as_str()?.to_owned(),
+                event["tool"].as_str()?.to_owned(),
+                event["result"].as_str().map(str::to_owned),
+            ))
+        })
+        .max_by_key(|event| event.0)
+        .map(|(_, id, tool, result)| (id, tool, result))
+}
+
 pub(crate) async fn lock_workflow_operation(
     data: std::path::PathBuf,
     project_id: &str,

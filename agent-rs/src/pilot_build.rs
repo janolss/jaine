@@ -21,6 +21,36 @@ fn clean(item: &str) -> String {
     item.trim().trim_matches(|c| c == '*' || c == '`' || c == '.' || c == ';').trim().to_owned()
 }
 
+/// A step in a source document can be a whole sentence. A model title is a short infinitive
+/// phrase: drop parentheses, stop at the first comma and keep it under 70 characters.
+fn short_title(text: &str) -> String {
+    let mut plain = String::new();
+    let mut depth = 0;
+    for c in text.chars() {
+        match c {
+            '(' => depth += 1,
+            ')' if depth > 0 => depth -= 1,
+            _ if depth == 0 => plain.push(c),
+            _ => {}
+        }
+    }
+    let first = plain.split(',').next().unwrap_or(&plain).split_whitespace().collect::<Vec<_>>().join(" ");
+    if first.chars().count() <= 70 {
+        return first;
+    }
+    let mut out = String::new();
+    for word in first.split(' ') {
+        if out.chars().count() + word.chars().count() + 1 > 70 {
+            break;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    out
+}
+
 fn list(rest: &str) -> Vec<String> {
     rest.split(';')
         .map(clean)
@@ -53,7 +83,7 @@ pub(crate) fn parse_card(text: &str) -> Card {
             let numbered = line.trim_start_matches(|c: char| c.is_ascii_digit()).trim_start_matches(['.', ')']).trim();
             if numbered.len() != line.len() && !numbered.is_empty() {
                 let title = numbered.split(['—', '–']).next().unwrap_or(numbered);
-                let title = clean(title);
+                let title = short_title(&clean(title));
                 if !title.is_empty() {
                     card.steps.push(title);
                 }
@@ -186,7 +216,15 @@ pub(crate) async fn build<T: ModelTools>(tools: &T, input: &PilotInput) -> Resul
         };
         let overview = id_at(&map, &[&["data", "modelId"], &["data", "uuid"]])
             .ok_or("Översikten skapades men dess ID kunde inte läsas.")?;
-        built.steps.push(format!("Översikten \"{}\" skapades.", input.overview_title));
+        // The workflow counts a created model only after it has been read back.
+        let back = tools
+            .call("get_process_overview", json!({"repositoryId": input.repository_id, "modelId": overview}))
+            .await
+            .map_err(|e| format!("Översikten kunde inte läsas tillbaka: {e}"))?;
+        if back["data"]["vertexCount"].as_u64().unwrap_or(0) == 0 {
+            return Err("Översikten blev tom i 2c8.".into());
+        }
+        built.steps.push(format!("Översikten \"{}\" skapades och lästes tillbaka.", input.overview_title));
         built.overview_model_id = Some(overview);
     }
     for language in &input.language_ids {
@@ -202,6 +240,15 @@ pub(crate) async fn build<T: ModelTools>(tools: &T, input: &PilotInput) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_steps_become_short_titles() {
+        assert_eq!(
+            short_title("Följa upp leveransen regelbundet (fortsatt alignment, transparens), frågor, risker"),
+            "Följa upp leveransen regelbundet"
+        );
+        assert!(short_title(&"ord ".repeat(60)).chars().count() <= 70);
+    }
 
     #[test]
     fn a_card_becomes_prefixed_text_with_input_activities_and_output() {

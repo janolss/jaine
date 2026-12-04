@@ -78,7 +78,7 @@ pub(crate) fn project_has_active_job(project_id: Uuid) -> bool {
     })
 }
 
-fn reply(status: StatusCode, value: Value) -> Response {
+pub(crate) fn reply(status: StatusCode, value: Value) -> Response {
     (status, [(header::CACHE_CONTROL, "no-store")], Json(value)).into_response()
 }
 
@@ -127,14 +127,14 @@ async fn progress_from_artifacts(
     (count("done"), count("error"), total)
 }
 
-fn authorize(headers: &HeaderMap, state: &AppState) -> bool {
+pub(crate) fn authorize(headers: &HeaderMap, state: &AppState) -> bool {
     auth_ok(
         headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()),
         &state.config.agent_token,
     )
 }
 
-fn ids(project: &str, run: &str) -> Option<(Uuid, Uuid)> {
+pub(crate) fn ids(project: &str, run: &str) -> Option<(Uuid, Uuid)> {
     Some((canonical(project)?, canonical(run)?))
 }
 
@@ -448,7 +448,7 @@ fn chunks(text: &str) -> (Vec<String>, bool) {
     (out, !rest.is_empty())
 }
 
-fn internal_headers(state: &AppState) -> HeaderMap {
+pub(crate) fn internal_headers(state: &AppState) -> HeaderMap {
     let mut headers = HeaderMap::new();
     if let Ok(value) = HeaderValue::from_str(&format!("Bearer {}", state.config.agent_token)) {
         headers.insert(header::AUTHORIZATION, value);
@@ -457,7 +457,7 @@ fn internal_headers(state: &AppState) -> HeaderMap {
     headers
 }
 
-async fn read_json(response: Response) -> (StatusCode, Value) {
+pub(crate) async fn read_json(response: Response) -> (StatusCode, Value) {
     let status = response.status();
     let bytes = axum::body::to_bytes(response.into_body(), 4 * 1024 * 1024)
         .await
@@ -465,7 +465,7 @@ async fn read_json(response: Response) -> (StatusCode, Value) {
     (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
 }
 
-fn error_text(value: &Value, fallback: &str) -> String {
+pub(crate) fn error_text(value: &Value, fallback: &str) -> String {
     value["error"].as_str().unwrap_or(fallback).to_owned()
 }
 

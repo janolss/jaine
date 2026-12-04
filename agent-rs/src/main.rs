@@ -12,6 +12,7 @@ mod analysis_job;
 mod folder_extract;
 mod g2_smoke;
 mod pilot_build;
+mod pilot_job;
 mod folder_import;
 mod ims_workflow;
 mod journal;
@@ -1921,6 +1922,10 @@ fn router_with_project_data(
             get(projects::get_artifact_revision),
         )
         .route("/v1/system/pick-folder", post(folder_import::pick_folder))
+        .route(
+            "/v1/projects/{id}/ims/runs/{run_id}/pilot-run",
+            post(pilot_job::run).layer(DefaultBodyLimit::max(4096)),
+        )
         .route(
             "/v1/projects/{id}/ims/runs/{run_id}/g2-check",
             post(g2_smoke::check),
