@@ -1334,25 +1334,45 @@ function handoffLocales() {
 }
 
 // The person chooses languages by name. The IDs 2c8 needs are looked up here, never typed.
-async function resolveHandoffLanguages(run) {
+// An existing repository already has its languages: they decide the choice shown.
+const localeByLanguageName = [
+  [/svensk|swedish/i, "sv_SE"], [/engel|english/i, "en_GB"], [/norsk|norwegian/i, "nb_NO"],
+  [/dansk|danish/i, "da_DK"], [/suomi|finsk|finnish/i, "fi_FI"], [/deutsch|tysk|german/i, "de_DE"],
+  [/fran[cç]|french|fransk/i, "fr_FR"], [/espa[nñ]|spanish|spansk/i, "es_ES"]
+];
+
+function localeOfLanguage(language) {
+  const text = `${language.label || ""}`;
+  return localeByLanguageName.find(([pattern]) => pattern.test(text))?.[1] || "";
+}
+
+async function resolveHandoffLanguages(run, { fromRepository = false } = {}) {
   const repositoryId = $("handoff-target-repository").value;
   const notes = [];
   $("handoff-language-ids").value = "";
   $("handoff-languages-summary").textContent = "";
   if (!repositoryId) return notes;
-  const { primary, secondary } = handoffLocales();
-  const query = new URLSearchParams({ repositoryId });
-  if (primary) query.set("primary", primary);
-  if (secondary) query.set("secondary", secondary);
-  const read = await request(`/simple/repository-setup?${query}`);
+  const read = await request(`/simple/repository-setup?${new URLSearchParams({ repositoryId })}`);
   if (activeRun?.id !== run.id) return notes;
-  if (read.languages.length && read.primaryAndSecondaryMatched) {
-    $("handoff-language-ids").value = read.languages.map(language => language.id).join("\n");
+  const all = read.allLanguages || read.languages || [];
+  if (fromRepository && all.length) {
+    const main = all.find(language => language.default) || all[0];
+    const others = all.filter(language => language !== main);
+    $("handoff-primary-locale").value = localeOfLanguage(main) || $("handoff-primary-locale").value;
+    $("handoff-secondary-locale").value = others.length ? localeOfLanguage(others[0]) : "";
+  }
+  const { primary, secondary } = handoffLocales();
+  const pick = locale => all.find(language => locale && localeOfLanguage(language) === locale);
+  const chosen = [pick(primary), secondary ? pick(secondary) : null].filter(Boolean);
+  const missing = [primary, secondary].filter(locale => locale && !pick(locale));
+  if (chosen.length && !missing.length) {
+    $("handoff-language-ids").value = chosen.map(language => language.id).join("\n");
     $("handoff-languages-summary").textContent =
-      `Modellerna skapas på ${read.languages.map(language => language.label || "").filter(Boolean).join(" och ") || "de valda språken"}. Det första är standardspråk.`;
+      `Modellerna skapas på ${chosen.map(language => language.label).join(" och ")}. Det första är standardspråk.`
+      + (fromRepository ? " Språken kommer från repositoryt." : "");
   } else {
-    notes.push(read.found
-      ? "Repositoryt har inte alla språk du valde. Välj språk som finns i repositoryt, eller skapa ett nytt repository."
+    notes.push(all.length
+      ? `Repositoryt har inte språket ${missing.join(" och ")}. Välj språk som finns i repositoryt, eller skapa ett nytt repository.`
       : "Repositoryt har inga språk. Skapa ett nytt repository med språken du vill ha.");
   }
   notes.push(read.models === null ? "Antalet modeller i repositoryt kunde inte läsas."
@@ -1409,7 +1429,7 @@ async function handoffAutofill() {
         if (!$("handoff-new-repository-name").value) $("handoff-new-repository-name").value = setup.repositoryName;
       }
     }
-    notes.push(...await resolveHandoffLanguages(run));
+    notes.push(...await resolveHandoffLanguages(run, { fromRepository: true }));
   } catch (error) {
     notes.push(`JAIne kunde inte läsa språken från 2c8 (${error.message}). Försök igen, eller kontrollera anslutningen i inställningarna.`);
   }

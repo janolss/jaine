@@ -128,7 +128,10 @@ async fn prepare<T: ModelTools>(tools: &T, fixture: &Fixture, steps: &mut Vec<St
     match tools
         .call(
             "create_document_root",
-            json!({"repositoryId": fixture.repository_id, "key": fixture.root_key, "value": fixture.root_value}),
+            json!({
+                "repositoryId": fixture.repository_id, "key": fixture.root_key, "value": fixture.root_value,
+                "title": fixture.root_key, "languageId": fixture.language_id,
+            }),
         )
         .await
     {

@@ -3091,7 +3091,9 @@ test("the handoff step fills repository, languages, document root and contract w
   assert.equal(elements["handoff-repository-confirmed"].checked, false);
   assert.equal(elements["handoff-empty-confirmed"].checked, false);
   const setupCall = calls.find(call => call.url.startsWith("/simple/repository-setup"));
-  assert.match(setupCall.url, /primary=sv_SE&secondary=en_GB/);
+  assert.match(setupCall.url, /repositoryId=bbbbbbbb/);
+  assert.equal(elements["handoff-primary-locale"].value, "sv_SE");
+  assert.equal(elements["handoff-secondary-locale"].value, "en_GB");
 });
 
 test("a missing target repository can be created from the handoff step and is then filled in", async () => {
