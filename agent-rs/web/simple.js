@@ -46,91 +46,91 @@ async function request(path, options = {}) {
 
 const workflowStages = [
   { id: "baseline", label: "Plan", title: "Lägg grunden för projektet",
-    owner: "Du väljer och bekräftar underlaget", writes: "Ingen 2c8-skrivning",
-    purpose: "En körning börjar alltid från en låst plan- och källbaslinje. Äldre underlag ändras aldrig.",
-    instructions: ["Ange mappen med ert ledningssystem – blandade filer går bra.", "JAIne läser dokumenten, föreslår plan, omfattning och pilotområde och sparar allt oföränderligt.",
-      "Körningen startar i G0 med förslaget förifyllt för dig att bekräfta."] },
+    owner: "Du väljer och bekräftar underlaget", writes: "Inget skrivs till 2c8",
+    purpose: "Varje körning utgår från en låst plan och låsta källor. Äldre underlag ändras aldrig.",
+    instructions: ["Välj mappen med era dokument. Blandade filtyper går bra.", "JAIne läser dokumenten, föreslår plan, omfattning och pilotområde och sparar allt så att det inte kan ändras.",
+      "Körningen startar i G0 med förslaget ifyllt. Du bekräftar det."] },
   { id: "g0", phase: "g0", label: "G0", title: "Förbered uppdraget",
-    owner: "Du – konsult", writes: "Ingen modellskrivning",
-    purpose: "Säkerställ att planen är komplett, avgränsningen är tydlig och verksamheten har bekräftat förutsättningarna.",
-    instructions: ["Läs planen och underlagen i baslinjen.", "Bekräfta mål, omfattning, språk och kända förutsättningar.",
-      "Spara STATE.md och godkänn G0 först när du själv har stämt av innehållet."] },
-  { id: "g1", phase: "g1", label: "G1", title: "Utforma innan något byggs",
-    owner: "Du – verksamhetsspecialist", writes: "Ingen modellskrivning",
-    purpose: "Skapa och granska processdesign, katalog, källkarta, dokumentrötter och öppna frågor innan handoff.",
-    instructions: ["Be arbetschatten analysera vald plan eller ett underlag i taget.", "Samla förslag till processkort, katalog och källkarta i designunderlaget.",
-      "Granska helheten och godkänn G1 uttryckligen. Avslag betyder korrigering, inte godkännande."] },
-  { id: "handoff", phase: "handoff", label: "Handoff", title: "Stäm av handoff-kontraktet",
-    owner: "Du och JAIne", writes: "Ingen modellskrivning",
-    purpose: "Enas om kanoniska verksamhetsobjekt och vem som producerar eller använder dem innan målrepositoryt byggs.",
-    instructions: ["Gå igenom gemensamma begrepp och olösta relationer.", "Bekräfta kontraktet innan målrepository och scope låses."] },
+    owner: "Du – konsult", writes: "Inga ändringar i modeller",
+    purpose: "Kontrollera att planen är komplett, att avgränsningen är tydlig och att verksamheten har bekräftat förutsättningarna.",
+    instructions: ["Läs planen och underlagen i utgångspunkten.", "Bekräfta mål, omfattning, språk och kända förutsättningar.",
+      "Spara STATE.md. Godkänn G0 först när du själv har gått igenom innehållet."] },
+  { id: "g1", phase: "g1", label: "G1", title: "Planera innan något byggs",
+    owner: "Du – verksamhetsspecialist", writes: "Inga ändringar i modeller",
+    purpose: "Ta fram och granska processdesign, katalog, källkarta, dokumentrötter och öppna frågor innan överlämningen.",
+    instructions: ["Låt JAIne analysera alla processer, eller be arbetschatten analysera ett underlag i taget.", "Samla processkort, katalog och källkarta i designunderlaget.",
+      "Granska helheten och godkänn G1. Om du avslår ska designen rättas, inte godkännas."] },
+  { id: "handoff", phase: "handoff", label: "Överlämning", title: "Stäm av överlämningskontraktet",
+    owner: "Du och JAIne", writes: "Inga ändringar i modeller",
+    purpose: "Bli överens om verksamhetsobjekten och om vem som skapar och använder dem innan målrepositoryt byggs.",
+    instructions: ["Gå igenom gemensamma begrepp och oklara samband.", "Bekräfta kontraktet innan målrepositoryt och skrivbehörigheten låses."] },
   { id: "g2", phase: "g2", label: "G2", title: "Förbered målrepositoryt",
-    owner: "Du – konsult", writes: "Endast uttryckligen godkända G2-smoke-skrivningar",
-    purpose: "Verifiera repository, språk, dokumentrot, tomt modellinventarium och låst skrivscope.",
-    instructions: ["Förbered repository och eventuella saknade typer i Modeling Tool.", "Utför smoke-testet och verifiera resultatet i 2c8.",
-      "Ta bort testfixturen manuellt och godkänn G2 först när scope är bekräftat."] },
-  { id: "pilot", phase: "pilot", label: "Pilot", title: "Validera en pilot",
-    owner: "JAIne bygger; du granskar; verksamhetsspecialisten beslutar",
-    writes: "Varje modelländring kräver separat godkännande",
-    purpose: "Prova designen på en avgränsad process innan den utökas till resten av IMS.",
-    instructions: ["Bygg pilotens detaljmodeller och översikt.", "Kontrollera länkar, översättningar, breakdowns och handoffs.",
-      "Skicka till verksamhetsgranskning. Avslag pausar arbetet tills du uttryckligen återupptar korrigering."] },
-  { id: "expansion", phase: "expansion", label: "Expansion", title: "Bygg överenskomna områden",
-    owner: "JAIne bygger; du följer upp", writes: "Varje modelländring kräver separat godkännande",
-    purpose: "Utöka den godkända piloten område för område och behåll spårbar täckning.",
-    instructions: ["Bearbeta varje planerat område.", "Registrera genomförd eller uttryckligen utanför omfattning.",
-      "Gå vidare till L0 först när alla områden är avstämda."] },
+    owner: "Du – konsult", writes: "Bara testskrivningar som du har godkänt",
+    purpose: "Kontrollera repository, språk och dokumentrot, att repositoryt är tomt och att skrivbehörigheten är låst.",
+    instructions: ["Förbered repositoryt, och skapa de typer som saknas i Modeling Tool.", "Gör testet av dokumentlänken och kontrollera resultatet i 2c8.",
+      "Ta bort testobjekten. Godkänn G2 först när skrivbehörigheten är bekräftad."] },
+  { id: "pilot", phase: "pilot", label: "Pilot", title: "Prova med en pilot",
+    owner: "JAIne bygger, du granskar, verksamhetsspecialisten beslutar",
+    writes: "Du godkänner varje ändring i en modell",
+    purpose: "Prova designen på en avgränsad process innan resten av IMS:et byggs.",
+    instructions: ["Bygg pilotens detaljmodeller och översikt.", "Kontrollera länkar, översättningar, nedbrytningar och överlämningar.",
+      "Skicka till verksamheten för granskning. Vid avslag pausas arbetet tills du väljer att fortsätta med rättningen."] },
+  { id: "expansion", phase: "expansion", label: "Expansion", title: "Bygg resten av områdena",
+    owner: "JAIne bygger, du följer upp", writes: "Du godkänner varje ändring i en modell",
+    purpose: "Bygg ut den godkända piloten område för område, så att allt går att följa.",
+    instructions: ["Arbeta igenom varje planerat område.", "Registrera varje område som genomfört eller som utanför omfattning.",
+      "Gå vidare till L0 när alla områden är avstämda."] },
   { id: "l0", phase: "l0", label: "L0", title: "Skapa helhet och navigering",
-    owner: "JAIne bygger; du verifierar", writes: "Varje modelländring kräver separat godkännande",
-    purpose: "Knyt ihop detaljmodellerna till en navigerbar ledningssystemöversikt med samma kanoniska objekt.",
-    instructions: ["Bygg eller komplettera L0.", "Granska L0 med threeBand och verifiera navigationsträdet.",
-      "Registrera observerade resultat och konsultens beslut."] },
-  { id: "consolidation", phase: "consolidation", label: "Konsolidering", title: "Konsolidera före slutkontrollen",
-    owner: "JAIne rättar; du granskar", writes: "Endast rättelser av symboler, översättningar, dokument och beskrivningar",
-    purpose: "Rätta dubbletter, alias, översättningar och dokumentlänkar och verifiera hela handoff-kontraktet innan de skrivskyddade slutkontrollerna.",
-    instructions: ["Kör verify_handoffs mot hela kontraktet och rätta avvikelser.", "Rätta dubbletter och föräldralösa symboler, översätt verksamhetsobjekt och roller och kontrollera dokumentlänkar.",
-      "Registrera faktiska resultat och konsultens beslut."] },
+    owner: "JAIne bygger, du kontrollerar", writes: "Du godkänner varje ändring i en modell",
+    purpose: "Knyt ihop detaljmodellerna till en översikt av ledningssystemet som går att navigera i, med samma verksamhetsobjekt överallt.",
+    instructions: ["Bygg eller komplettera L0.", "Granska L0 med threeBand och kontrollera navigationsträdet.",
+      "Fyll i vad du observerade och ta ditt beslut."] },
+  { id: "consolidation", phase: "consolidation", label: "Konsolidering", title: "Städa upp före slutkontrollen",
+    owner: "JAIne rättar, du granskar", writes: "Bara rättningar av symboler, översättningar, dokument och beskrivningar",
+    purpose: "Rätta dubbletter, alias, översättningar och dokumentlänkar, och kontrollera hela överlämningskontraktet innan slutkontrollerna, som inte skriver något.",
+    instructions: ["Kör verify_handoffs mot hela kontraktet och rätta avvikelserna.", "Rätta dubbletter och symboler utan förälder, översätt verksamhetsobjekt och roller och kontrollera dokumentlänkar.",
+      "Fyll i de faktiska resultaten och ta ditt beslut."] },
   { id: "q4_q5", phase: "q4_q5", label: "Q4/Q5", title: "Kontrollera helheten mot källorna",
-    owner: "JAIne kontrollerar; du bedömer avvikelser", writes: "Kontroller utan reparationsskrivningar",
-    purpose: "Verifiera täckning, navigation, handoffs, dokumentlänkar och att källkartan omfattar baslinjen.",
-    instructions: ["Kör Q4-kontrollerna utan att reparera modellen.", "Färdigställ Q5 SOURCE-MAP mot den låsta baslinjen.",
-      "Granska avvikelser; lösningar kräver ett separat godkänt arbetssteg."] },
-  { id: "acceptance", phase: "acceptance", label: "Leverans", title: "Lämna över ett avstämt IMS",
-    owner: "Du – konsult och verksamhetsspecialist", writes: "Modellskrivningar spärras efter leverans",
-    purpose: "Samla bevis, kvarvarande mänskliga uppgifter och verksamhetens slutliga beslut.",
-    instructions: ["Verifiera att leveransunderlaget är komplett.", "Låt verksamhetsspecialisten acceptera eller begära korrigering.",
-      "Den gamla körningen bevaras; korrigeringar fortsätter i en ny, spårbar körning."] },
+    owner: "JAIne kontrollerar, du bedömer avvikelser", writes: "Kontroller utan reparationer",
+    purpose: "Kontrollera täckning, navigation, överlämningar och dokumentlänkar, och att källkartan omfattar alla källor.",
+    instructions: ["Kör Q4-kontrollerna utan att reparera modellen.", "Gör färdigt källkartan för Q5 mot de låsta källorna.",
+      "Granska avvikelserna. Rättningar görs i ett separat steg som du godkänner."] },
+  { id: "acceptance", phase: "acceptance", label: "Leverans", title: "Lämna över ett godkänt IMS",
+    owner: "Du – konsult och verksamhetsspecialist", writes: "Det går inte att skriva till modeller efter leveransen",
+    purpose: "Samla underlag, de uppgifter som människor har kvar och verksamhetens slutliga beslut.",
+    instructions: ["Kontrollera att leveransunderlaget är komplett.", "Låt verksamhetsspecialisten godkänna, eller be om rättning.",
+      "Den gamla körningen finns kvar. Rättningar görs i en ny körning som går att följa."] },
 ];
 
 const workflowPhaseOrder = workflowStages.filter(stage => stage.phase).map(stage => stage.phase);
 const expansionChecks = [
-  ["verify_handoffs", "Verifiera handoffs"],
-  ["verify_document_links", "Verifiera dokumentlänkar"],
-  ["list_untranslated_symbols", "Kontrollera oöversatta symboler"],
+  ["verify_handoffs", "Kontrollera överlämningar"],
+  ["verify_document_links", "Kontrollera dokumentlänkar"],
+  ["list_untranslated_symbols", "Kontrollera symboler som saknar översättning"],
 ];
 const pilotChecks = [
-  ["verify_handoffs", "Verifiera handoffs"],
-  ["verify_document_links", "Verifiera dokumentlänkar"],
-  ["list_untranslated_symbols", "Kontrollera oöversatta symboler"],
+  ["verify_handoffs", "Kontrollera överlämningar"],
+  ["verify_document_links", "Kontrollera dokumentlänkar"],
+  ["list_untranslated_symbols", "Kontrollera symboler som saknar översättning"],
 ];
 const l0Checks = [
   ["review_process_model", "Granska L0 (threeBand)"],
-  ["get_navigation_tree", "Verifiera navigationsträdet"],
+  ["get_navigation_tree", "Kontrollera navigationsträdet"],
 ];
 const consolidationChecks = [
-  ["verify_handoffs", "Handoffs mot hela kontraktet"],
-  ["list_orphan_symbols", "Föräldralösa symboler och dubbletter"],
-  ["list_untranslated_symbols", "Oöversatta symboler, även verksamhetsobjekt och roller"],
+  ["verify_handoffs", "Överlämningar mot hela kontraktet"],
+  ["list_orphan_symbols", "Symboler utan förälder, och dubbletter"],
+  ["list_untranslated_symbols", "Symboler som saknar översättning, även verksamhetsobjekt och roller"],
   ["describe_role", "Stickprov på en roll"],
   ["verify_document_links", "Dokumentlänkar, hela repositoryt"],
 ];
 const q4Checks = [
   ["get_navigation_tree", "Navigationsträd"],
   ["verify_process_coverage", "Processomfattning"],
-  ["verify_handoffs", "Handoffs"],
+  ["verify_handoffs", "Överlämningar"],
   ["verify_document_links", "Dokumentlänkar"],
-  ["list_orphan_symbols", "Föräldralösa symboler"],
-  ["list_untranslated_symbols", "Oöversatta symboler"],
+  ["list_orphan_symbols", "Symboler utan förälder"],
+  ["list_untranslated_symbols", "Symboler som saknar översättning"],
 ];
 let projects = [];
 let projectRunSummaries = new Map();
@@ -209,6 +209,8 @@ function showView(view) {
     $("repository").disabled = availableRepositories.length === 0;
   }
   if (view === "chat" && workflowChatRepositoryLocked) $("repository").disabled = true;
+  const previousView = showView.last;
+  showView.last = view;
   $("project-library").hidden = view !== "library";
   $("project-workspace").hidden = view !== "workspace";
   $("chat-view").hidden = view !== "chat";
@@ -224,10 +226,17 @@ function showView(view) {
     const stage = workflowStages[focusedStage ?? currentStageIndex()];
     $("chat-step-name").textContent = stage ? ` · ${stage.label}: ${stage.title}` : "";
   }
+  // Tell screen readers and keyboard users that the page changed: new title, focus on the heading.
+  const where = view === "library" ? "Alla projekt" : view === "workspace" ? activeProject?.definition.name || "Projekt" : "Chatt";
+  document.title = `${where} – JAIne`;
+  if (previousView && previousView !== view) {
+    const heading = view === "library" ? $("library-title") : view === "workspace" ? $("project-title") : $("main");
+    heading?.focus?.();
+  }
 }
 
 function randomId() {
-  if (!globalThis.crypto?.randomUUID) throw new Error("Webbläsaren kan inte skapa säkra projekt-ID:n.");
+  if (!globalThis.crypto?.randomUUID) throw new Error("Webbläsaren kan inte skapa säkra projekt-ID.");
   return globalThis.crypto.randomUUID();
 }
 
@@ -336,7 +345,7 @@ function renderProjectLibrary() {
       chip.dataset.state = summary.run.status === "complete" ? "done" : "active";
       const baseline = document.createElement("small");
       const target = summary.run.targetRepositoryId || "inte valt";
-      baseline.textContent = `Baslinje ${summary.run.baselineSha256.slice(0, 12)}… · målrepo ${target} · startad ${formatTime(summary.run.createdAtMs)}`;
+      baseline.textContent = `Utgångspunkt ${summary.run.baselineSha256.slice(0, 12)}… · målrepository ${target} · startad ${formatTime(summary.run.createdAtMs)}`;
       meta.append(chip, baseline);
       nextAction.textContent = `Nästa: ${projectNextAction(summary.run)}`;
     }
@@ -452,7 +461,7 @@ async function loadProjectSources(projectId) {
         typeof entry.sourceId === "string" && typeof entry.name === "string" &&
         ["plan", "source"].includes(entry.kind));
     } catch {
-      throw new Error("Projektets källregister är oläsligt. Underlagen är kvar; bevara körningens baslinje och kontakta support.");
+      throw new Error("Det går inte att läsa projektets källregister. Underlagen finns kvar. Behåll körningens utgångspunkt och kontakta support.");
     }
   }
   const ids = [];
@@ -614,7 +623,7 @@ function renderRunSources(run) {
   }
   if (!run.sourceBaseline.length) {
     const item = document.createElement("li");
-    item.textContent = "Inga kompletterande underlag i baslinjen.";
+    item.textContent = "Inga fler underlag i utgångspunkten.";
     $("run-sources").append(item);
   }
   $("run-target").textContent = run.targetRepositoryId
@@ -734,7 +743,7 @@ function renderStepDetails(index, readOnly) {
   if (index < current || (index === current && readOnly)) {
     $("completed-step").hidden = false;
     $("completed-summary").textContent = index === 0
-      ? `Baslinjen skapades ${formatTime(activeRun.createdAtMs)}. Den här körningen är skrivskyddad.`
+      ? `Utgångspunkten skapades ${formatTime(activeRun.createdAtMs)}. Den här körningen kan bara läsas.`
       : `${stage.label} godkändes i körning ${activeRun.id.slice(0, 8)}.`;
     showEvidenceForStage(index, activeRun);
   } else if (selectedCurrent && index === 0) {
@@ -1070,7 +1079,7 @@ function parseLanguageIds(value) {
   const ids = value.split(/[\s,;]+/).filter(Boolean);
   if (!ids.length || ids.length > 16 || ids.some(id => !workflowUuidPattern.test(id))
       || new Set(ids).size !== ids.length) {
-    throw new Error("Ange 1–16 unika, kanoniska språk-UUID:n, ett per rad.");
+    throw new Error("Ange 1–16 olika språk-ID, ett per rad.");
   }
   return ids;
 }
@@ -1094,7 +1103,7 @@ function readG2SetupFromForm(targetRepositoryId) {
   );
   const smokeSymbolId = $("g2-smoke-symbol").value.trim();
   if (smokeSymbolId && !workflowUuidPattern.test(smokeSymbolId)) {
-    throw new Error("Smoke-symbolens ID måste vara ett kanoniskt UUID.");
+    throw new Error("Testsymbolens ID är inte ett giltigt ID.");
   }
   return {
     repositoryConfirmed: $("g2-repository-confirmed").checked,
@@ -1147,7 +1156,7 @@ function restoreHandoffArtifact(text, run) {
 function restoreG2SetupToForm(setup) {
   const current = setup || {};
   $("g2-target-summary").textContent = activeRun?.targetRepositoryId
-    ? `Målrepository-ID: ${activeRun.targetRepositoryId}. Alla G2-skrivningar måste stanna inom detta scope.`
+    ? `Målrepository-ID: ${activeRun.targetRepositoryId}. Alla skrivningar i G2 måste stanna inom det här repositoryt.`
     : "Målrepository saknas. Öppna projektstatus igen innan du fortsätter.";
   $("g2-language-ids").value = (current.languageIds || []).join("\n");
   $("g2-root-key").value = current.documentRootKey || "";
@@ -1314,12 +1323,12 @@ function readPilotEvidenceFromForm() {
   if (detailModelIds.length > 32
       || detailModelIds.some(id => !workflowUuidPattern.test(id))
       || new Set(detailModelIds).size !== detailModelIds.length) {
-    throw new Error("Ange högst 32 unika, kanoniska UUID:n för detaljmodellerna.");
+    throw new Error("Ange högst 32 olika ID för detaljmodellerna.");
   }
   const overviewValue = $("pilot-overview-id").value.trim();
   if (overviewValue && (!workflowUuidPattern.test(overviewValue)
       || detailModelIds.includes(overviewValue))) {
-    throw new Error("Översiktsmodellens UUID måste vara kanoniskt och skilt från detaljmodellerna.");
+    throw new Error("Översiktsmodellens ID måste vara giltigt och får inte vara samma som något detaljmodell-ID.");
   }
   const reviewNotes = $("pilot-review-notes").value.trim();
   if (new TextEncoder().encode(reviewNotes).length > 16_384) {
@@ -1374,7 +1383,7 @@ function restorePilotEvidenceToForm(evidence, status) {
   const rejected = activeRun?.decisions.filter(item => item.gate === "g3").at(-1)?.outcome === "rejected";
   const resumed = status === "in_progress" && rejected;
   $("pilot-target-summary").textContent = activeRun?.targetRepositoryId
-    ? `Målrepository-ID: ${activeRun.targetRepositoryId}. Alla pilotändringar ska stanna inom detta scope.`
+    ? `Målrepository-ID: ${activeRun.targetRepositoryId}. Alla ändringar i piloten ska stanna inom det här repositoryt.`
     : "Målrepository saknas. Läs om projektet innan du fortsätter.";
   $("pilot-saved-area").textContent = current.pilotArea
     ? `Sparat pilotområde: ${current.pilotArea}.`
@@ -1600,7 +1609,7 @@ function g1AreaList(value) {
 function g1ProcessRegister(value) {
   return value.split(/\r?\n/).filter(line => line.trim()).map(line => {
     const parts = line.split("|").map(part => part.trim());
-    if (parts.length !== 2) throw new Error("Ange varje process som titel | käll-UUID.");
+    if (parts.length !== 2) throw new Error("Ange varje process som titel | käll-ID.");
     return { title: parts[0], sourceId: parts[1] };
   });
 }
@@ -1824,7 +1833,7 @@ function parseModelIds(value, label) {
   const ids = value.split(/[\s,;]+/).filter(Boolean);
   if (!ids.length || ids.length > 32 || ids.some(id => !workflowUuidPattern.test(id))
       || new Set(ids).size !== ids.length) {
-    throw new Error(`Ange 1–32 unika, kanoniska UUID:n för ${label}.`);
+    throw new Error(`Ange 1–32 olika ID för ${label}.`);
   }
   return ids;
 }
@@ -1907,7 +1916,7 @@ function mergeGeneratedModels(modelIds) {
   const refs = [...(activeRun.generatedModels || [])];
   const seen = new Set(refs.map(item => `${item.repositoryId}:${item.modelId}`));
   for (const modelId of modelIds) {
-    if (!workflowUuidPattern.test(modelId)) throw new Error("Ett modell-ID är inte ett kanoniskt UUID.");
+    if (!workflowUuidPattern.test(modelId)) throw new Error("Ett modell-ID är inte giltigt.");
     const key = `${targetId}:${modelId}`;
     if (seen.has(key)) continue;
     refs.push({ repositoryId: targetId, modelId });
@@ -1965,7 +1974,7 @@ function readExpansionArea() {
   }
   if (overviewModelId && (!workflowUuidPattern.test(overviewModelId)
       || detailModelIds.includes(overviewModelId))) {
-    throw new Error("Översiktsmodellens UUID måste vara kanoniskt och skilt från detaljmodellerna.");
+    throw new Error("Översiktsmodellens ID måste vara giltigt och får inte vara samma som något detaljmodell-ID.");
   }
   return {
     name,
@@ -2089,7 +2098,7 @@ function renderExpansionEvidence() {
 
 function readL0Evidence() {
   const modelId = $("l0-model-id").value.trim();
-  if (!workflowUuidPattern.test(modelId)) throw new Error("Ange L0-modellens kanoniska UUID.");
+  if (!workflowUuidPattern.test(modelId)) throw new Error("Ange ett giltigt ID för L0-modellen.");
   return {
     version: 2,
     projectId: activeProject.id,
@@ -2187,7 +2196,7 @@ function readQ5Evidence() {
   if (!sourceMap || utf8Length(sourceMap) > 512 * 1024
       || sourceMap.includes("{{") || sourceMap.includes("}}") || sourceMap.includes("[TODO]")
       || sourceIds.some(id => !sourceMap.includes(id))) {
-    throw new Error("Källkartan måste vara högst 512 KiB, sakna platshållare och innehålla varje baslinje-ID.");
+    throw new Error("Källkartan får vara högst 512 KiB, får inte ha kvar platshållare och måste innehålla varje ID från utgångspunkten.");
   }
   const allowedModels = new Set([
     ...(activeRun.pilotEvidence?.detailModelIds || []),
@@ -2235,7 +2244,7 @@ function renderQ5SourceLinks() {
       const legend = document.createElement("legend");
       legend.textContent = `${sourceName(id)} · ${id}`;
       const modelsLabel = document.createElement("label");
-      modelsLabel.textContent = "Verifierade modell-UUID:n";
+      modelsLabel.textContent = "Kontrollerade modell-ID";
       modelsLabel.setAttribute("for", `${field}-models`);
       const models = document.createElement("textarea");
       models.id = `${field}-models`;
@@ -2296,7 +2305,7 @@ async function loadQ5ModelEvidence(run) {
   q5ModelEvidenceKey = key;
   q5ModelEvidenceReady = false;
   $("q5-model-evidence").textContent = "";
-  $("q5-model-evidence-status").textContent = "Hämtar modellernas skapande och readback …";
+  $("q5-model-evidence-status").textContent = "Hämtar när modellerna skapades och lästes tillbaka …";
   try {
     const [pilotArtifact, expansionArtifact, l0Artifact] = await Promise.all([
       readRunArtifact(run, "g3", "PILOT-DELIVERY.json"),
@@ -2322,18 +2331,18 @@ async function loadQ5ModelEvidence(run) {
       const record = (pilotIds.includes(modelId) && recordedModel(eventList(pilot.runId), modelId, "pilot"))
         || recordedModel(eventList(expansion.runId), modelId, "expansion")
         || recordedModel(eventList(l0.runId), modelId, "l0");
-      if (!record) throw new Error(`Modellen ${modelId} saknar skapande eller readback.`);
+      if (!record) throw new Error(`Modellen ${modelId} har inte skapats och lästs tillbaka.`);
       return record;
     });
     if (generation !== q5ModelEvidenceGeneration || activeRun?.id !== run.id
         || activeRun.projectId !== run.projectId || activeRun.phase !== "q4_q5") return;
     $("q5-model-evidence").textContent = JSON.stringify(models, null, 2);
-    $("q5-model-evidence-status").textContent = "Granska faktiska skapande- och readbackresultat. Källstödet kräver mänsklig bedömning.";
+    $("q5-model-evidence-status").textContent = "Granska resultaten från skapandet och återläsningen. Om källorna stöds måste du bedöma själv.";
     q5ModelEvidenceReady = true;
   } catch (error) {
     if (generation !== q5ModelEvidenceGeneration || activeRun?.id !== run.id
         || activeRun.projectId !== run.projectId || activeRun.phase !== "q4_q5") return;
-    $("q5-model-evidence-status").textContent = `Modellernas readback kunde inte läsas: ${error.message}`;
+    $("q5-model-evidence-status").textContent = `Modellernas återläsning kunde inte läsas: ${error.message}`;
   }
 }
 
@@ -2424,7 +2433,7 @@ async function loadDeliverySupport() {
     ...(pilot.evidence.overviewModelId ? [pilot.evidence.overviewModelId] : [])];
   const pilotModels = pilotModelIds.map(modelId => {
     const record = modelRecord(modelId, pilot.runId, "pilot");
-    if (!record) throw new Error(`Pilotmodellen ${modelId} saknar skapande eller readback.`);
+    if (!record) throw new Error(`Pilotmodellen ${modelId} har inte skapats och lästs tillbaka.`);
     return record;
   });
   const sourceLinks = (q5.sourceLinks || []).map(link => ({
@@ -2432,7 +2441,7 @@ async function loadDeliverySupport() {
       const record = pilotModels.find(item => item.modelId === modelId)
         || modelRecord(modelId, expansion.runId, "expansion")
         || modelRecord(modelId, l0.runId, "l0");
-      if (!record) throw new Error(`Källmappningens modell ${modelId} saknar skapande eller readback.`);
+      if (!record) throw new Error(`Modellen ${modelId} i källkartan har inte skapats och lästs tillbaka.`);
       return record;
     })
   }));
@@ -3084,7 +3093,7 @@ $("plan-import-form").addEventListener("submit", async event => {
     const placeholders = unresolvedPlanPlaceholders(attempt.documents[0].text);
     if (placeholders.length) {
       $("plan-import-status").textContent =
-        `Fyll i eller ta bort återstående mallplatshållare innan baslinjen låses: ${placeholders.map(name => `{{${name}}}`).join(", ")}.`;
+        `Fyll i eller ta bort platshållarna från mallen innan utgångspunkten låses: ${placeholders.map(name => `{{${name}}}`).join(", ")}.`;
       return;
     }
     for (const document of attempt.documents) {
@@ -3125,7 +3134,7 @@ $("plan-import-form").addEventListener("submit", async event => {
     renderProjectWorkspace();
   } catch (error) {
     $("plan-import-status").textContent =
-      `Baslinjen kunde inte slutföras: ${error.message}. Underlag som redan sparats behålls; försök igen med samma filer.`;
+      `Utgångspunkten kunde inte sparas: ${error.message}. Underlag som redan sparats behålls; försök igen med samma filer.`;
   } finally {
     $("plan-import-submit").disabled = false;
   }
@@ -3145,7 +3154,7 @@ $("add-sources-form").addEventListener("submit", async event => {
     await uploadProjectFiles(activeProject.id, files, kind, `additional:${activeProject.id}`);
     $("additional-files").value = "";
     await loadProjectSources(activeProject.id);
-    $("additional-status").textContent = "Underlag sparat. Det ingår först i en ny körningsbaslinje.";
+    $("additional-status").textContent = "Underlaget är sparat. Det ingår först i nästa nya körning.";
     renderProjectWorkspace();
   } catch (error) {
     $("additional-status").textContent = `Underlaget kunde inte sparas: ${error.message}`;
@@ -3362,7 +3371,7 @@ $("handoff-form").addEventListener("submit", async event => {
     const selectedRepository = availableRepositories.find(repo => repo.id === targetRepositoryId);
     if (!selectedRepository) throw new Error("Välj ett målrepository från den hämtade 2c8-listan.");
     if (!$("handoff-repository-confirmed").checked || !$("handoff-empty-confirmed").checked) {
-      throw new Error("Bekräfta både målrepositoryt och att dess modellinventarium är tomt.");
+      throw new Error("Bekräfta både målrepositoryt och att det inte har några modeller.");
     }
     const { documentRootKey, documentRootValue } = validateDocumentRoot(
       $("handoff-root-key").value, $("handoff-root-value").value
@@ -3402,7 +3411,7 @@ $("handoff-form").addEventListener("submit", async event => {
     await patchWorkflowRun(updated,
       run => run.phase === "g2" && run.targetRepositoryId === targetRepositoryId
         && JSON.stringify(run.g2Setup) === JSON.stringify(setup),
-      "Handoff sparat. G2 är redo för den avgränsade smoke-kontrollen.");
+      "Överlämningen är sparad. G2 är redo för testet av dokumentlänken.");
   } catch (error) {
     $("project-status").textContent = `Handoff kunde inte sparas: ${error.message}`;
   } finally {
@@ -3466,20 +3475,20 @@ $("g2-smoke-create").addEventListener("click", async () => {
   if (!activeProject || !activeRun || activeRun.phase !== "g2") return;
   const status = $("g2-smoke-status");
   if (!$("g2-repository-confirmed").checked || !$("g2-empty-confirmed").checked) {
-    status.textContent = "Bekräfta först att repositoryt är rätt och att modellinventariet är tomt.";
+    status.textContent = "Bekräfta först att repositoryt är rätt och att det inte har några modeller.";
     return;
   }
   $("g2-smoke-create").disabled = true;
-  status.textContent = "Sparar G2-framsteg och skapar smoke-fixturen i 2c8 …";
+  status.textContent = "Sparar G2 och skapar testsymbolen i 2c8 …";
   try {
     if (!(await saveG2Progress())) throw new Error("G2-framstegen kunde inte sparas först.");
     const created = await request(g2SmokePath(), { method: "POST", body: JSON.stringify({ action: "create" }) });
     $("g2-smoke-symbol").value = created.symbolId;
     updateG2ApprovalButton();
     await saveG2Progress();
-    status.textContent = `${created.steps.join(" ")} Be nu arbetschatten länka smoke-dokumentet och köra verify_document_links för alla språk. Rensa fixturen när det är gjort.`;
+    status.textContent = `${created.steps.join(" ")} Be nu arbetschatten länka testdokumentet och köra verify_document_links för alla språk. Rensa bort testsymbolen när det är klart.`;
   } catch (error) {
-    status.textContent = `Smoke-fixturen kunde inte skapas: ${error.message}`;
+    status.textContent = `Testsymbolen kunde inte skapas: ${error.message}`;
   } finally {
     $("g2-smoke-create").disabled = false;
   }
@@ -3489,18 +3498,18 @@ $("g2-smoke-cleanup").addEventListener("click", async () => {
   if (!activeProject || !activeRun || activeRun.phase !== "g2") return;
   const status = $("g2-smoke-status");
   $("g2-smoke-cleanup").disabled = true;
-  status.textContent = "Rensar smoke-fixturen i 2c8 …";
+  status.textContent = "Rensar bort testsymbolen i 2c8 …";
   try {
     const cleaned = await request(g2SmokePath(), { method: "POST", body: JSON.stringify({ action: "cleanup" }) });
     if (cleaned.status === "removed") {
       $("g2-fixture-removed").checked = true;
       updateG2ApprovalButton();
-      status.textContent = `${cleaned.steps.join(" ")} JAIne läste tillbaka repositoryt: inget finns kvar under smoke-titeln.`;
+      status.textContent = `${cleaned.steps.join(" ")} JAIne läste in repositoryt igen. Inget finns kvar med testets titel.`;
     } else {
       status.textContent = `Rensningen blev inte komplett. Kvar: ${cleaned.leftovers.join(", ")}. Ta bort resten i Modeling Tool.`;
     }
   } catch (error) {
-    status.textContent = `Smoke-fixturen kunde inte rensas: ${error.message}`;
+    status.textContent = `Testsymbolen kunde inte rensas bort: ${error.message}`;
   } finally {
     $("g2-smoke-cleanup").disabled = false;
   }

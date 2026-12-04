@@ -33,6 +33,11 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
   outline: 2px solid var(--accent); outline-offset: 2px; }
 [role=status] { color: var(--muted); font-size: 14px; }
 .hint { color: var(--muted); font-size: 13px; }
+.skip-link { position: absolute; left: 8px; top: -60px; z-index: 20; padding: 10px 14px; border-radius: 4px;
+  background: var(--accent); color: var(--accent-text); text-decoration: none; font-weight: 600; }
+.skip-link:focus { top: 8px; }
+main:focus { outline: none; }
+h1[tabindex="-1"]:focus { outline: none; }
 .visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
 
 .app { display: grid; grid-template-columns: 290px 1fr; height: 100dvh; }
@@ -52,7 +57,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 .saved-chat.active { background: var(--soft); border-color: var(--line); }
 .saved-chat strong { grid-column: 1 / -1; font-size: 14px; }
 .saved-chat small { grid-column: 1 / -1; color: var(--muted); font-size: 12px; }
-.saved-chat button { margin: 4px 0 0; padding: 3px 8px; font-size: 12px; }
+.saved-chat button { margin: 4px 0 0; padding: 4px 10px; font-size: 13px; min-height: 28px; }
 .saved-chat button:first-of-type { grid-column: 2; }
 .profile { display: flex; align-items: flex-end; justify-content: flex-end; gap: 8px;
   border-top: 1px solid var(--line); padding-top: 10px; }
@@ -80,7 +85,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 .choice[aria-checked=true] { border-color: var(--accent); }
 .choice[aria-checked=true]::after { content: "✓"; color: var(--accent); }
 .login-row { display: flex; gap: 10px; align-items: center; justify-content: center; margin-top: 12px; }
-.login-row button { padding: 4px 12px; font-size: 13px; }
+.login-row button { padding: 6px 12px; font-size: 14px; min-height: 28px; }
 #conversation { display: grid; gap: 12px; max-width: 860px; margin: 0 auto; }
 .message { white-space: pre-wrap; overflow-wrap: anywhere; padding: 12px 15px; border-radius: 6px;
   background: var(--soft); }
@@ -121,7 +126,7 @@ button.deny:not(:disabled) { background: var(--quiet); color: #fff; }
   gap: 24px; max-width: 1160px; margin: 0 auto; }
 .library-heading h1 { max-width: 700px; font-size: clamp(26px, 4vw, 38px); line-height: 1.12; margin: 6px 0 10px; }
 .library-heading p:not(.eyebrow) { max-width: 660px; color: var(--muted); }
-.eyebrow { color: var(--accent); font-size: 11px; font-weight: 750; letter-spacing: .1em; margin: 0; }
+.eyebrow { color: var(--accent); font-size: 12px; font-weight: 750; letter-spacing: .1em; margin: 0; }
 .library-heading > button { flex: 0 0 auto; margin-top: 20px; }
 .journey-preview { display: grid; grid-template-columns: repeat(3, 1fr); gap: 0; max-width: 1160px;
   margin: 28px auto 34px; border: 1px solid var(--line); border-radius: 9px; background: var(--panel); }
@@ -144,7 +149,7 @@ button.deny:not(:disabled) { background: var(--quiet); color: #fff; }
 .project-card p { color: var(--muted); font-size: 13px; }
 .project-card .project-card-meta { display: flex; flex-direction: column; gap: 6px;
   align-items: flex-start; margin: 10px 0; }
-.project-card-meta small { color: var(--muted); font-size: 11px; overflow-wrap: anywhere; }
+.project-card-meta small { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
 .project-card-next { font-size: 13px; font-weight: 650; }
 .project-card button { align-self: flex-start; }
 .empty-projects { max-width: 660px; margin: 32px auto; padding: 28px; text-align: center;
@@ -172,7 +177,7 @@ button.deny:not(:disabled) { background: var(--quiet); color: #fff; }
   border: 1px solid var(--line); background: var(--panel); color: var(--muted); font-size: 12px; font-weight: 700; }
 .workflow-step[aria-current=step] .step-number { background: var(--accent); border-color: var(--accent); color: var(--accent-text); }
 .workflow-step[data-complete=true] .step-number { border-color: #31805b; color: #26734e; }
-.workflow-step-label { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; }
+.workflow-step-label { max-width: 100%; overflow-wrap: anywhere; text-align: center; font-size: 12px; }
 .workflow-columns { display: grid; grid-template-columns: minmax(0, 1.8fr) minmax(230px, .8fr);
   gap: 16px; max-width: 1160px; margin: 0 auto; align-items: start; }
 .step-card, .rail-card { border: 1px solid var(--line); border-radius: 9px; background: var(--panel); }
@@ -268,7 +273,16 @@ dialog button { margin-top: 12px; margin-right: 8px; }
   .project-chat-banner { align-items: flex-start; flex-direction: column; padding: 10px 14px; }
   .project-chat-banner button { align-self: flex-start; }
 }
-@media (prefers-reduced-motion: reduce) { .sidebar { transition: none; } }
+@media (prefers-reduced-motion: reduce) { * { transition: none !important; animation: none !important; scroll-behavior: auto !important; } }
 
-button.danger { color: #b3261e; border-color: #b3261e; }
-button.danger:hover:not(:disabled) { background: rgba(179, 38, 30, 0.08); }
+button.danger { color: #a3201a; border-color: #a3201a; }
+button.danger:hover:not(:disabled) { background: rgba(163, 32, 26, 0.08); }
+@media (prefers-color-scheme: dark) {
+  button.danger { color: #ff9a92; border-color: #ff9a92; }
+  button.danger:hover:not(:disabled) { background: rgba(255, 154, 146, 0.12); }
+}
+/* Windows high contrast: keep borders and focus rings visible. */
+@media (forced-colors: active) {
+  button, input, select, textarea { border: 1px solid ButtonText; }
+  .status-chip, .choice { border: 1px solid CanvasText; }
+}

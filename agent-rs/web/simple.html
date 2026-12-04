@@ -8,8 +8,9 @@
   <script src="/simple/app.js" defer></script>
 </head>
 <body>
+  <a class="skip-link" href="#main">Hoppa till innehållet</a>
   <div class="app">
-    <aside id="sidebar" class="sidebar" aria-label="Chattar och profil">
+    <aside id="sidebar" class="sidebar" aria-label="Projekt, chattar och inställningar">
       <div class="brand">JAIne</div>
       <button id="project-new" type="button" class="primary">+ Nytt IMS-projekt</button>
       <h2 class="side-title">Projekt</h2>
@@ -18,13 +19,13 @@
       <h2 class="side-title">Sparade chattar</h2>
       <p id="saved-status" role="status"></p>
       <div id="saved-chats"></div>
-      <p class="side-hint">Chattarna visas för valt repo på den anslutna 2c8-adressen. Slå på sparande i inställningarna.</p>
+      <p class="side-hint">Chattarna visas för valt repository på den anslutna 2c8-adressen. Slå på sparande i inställningarna.</p>
       <footer class="profile">
         <button id="settings-open" type="button" class="icon" aria-label="Inställningar" title="Inställningar">⚙</button>
       </footer>
     </aside>
 
-    <main class="main">
+    <main id="main" class="main" tabindex="-1">
       <header class="topbar">
         <button id="sidebar-toggle" type="button" class="icon" aria-label="Visa eller dölj chattar">☰</button>
         <button id="workspace-back" type="button" class="quiet" hidden>← Alla projekt</button>
@@ -40,27 +41,27 @@
         <div class="library-heading">
           <div>
             <p class="eyebrow">IMS FRÅN PLAN</p>
-            <h1 id="library-title">Ett projekt i taget. Hela vägen till ett avstämt IMS.</h1>
-            <p>Plan, underlag, beslut och körningar hålls ihop här. Du bestämmer när varje grind är godkänd.</p>
+            <h1 id="library-title" tabindex="-1">Bygg ett IMS från er egen dokumentation</h1>
+            <p>Här samlas plan, underlag, beslut och körningar. Arbetet delas upp i kontrollpunkter (G0, G1 och så vidare). Du godkänner varje kontrollpunkt själv.</p>
           </div>
           <button id="library-new" type="button" class="primary">Skapa projekt</button>
         </div>
         <div class="journey-preview" aria-label="Arbetsgång">
           <div><span>01</span><strong>Förbered</strong><small>Plan och underlag</small></div>
-          <div><span>02</span><strong>Utforma</strong><small>G0 och G1, inga modellskrivningar</small></div>
+          <div><span>02</span><strong>Utforma</strong><small>G0 och G1, inget skrivs till 2c8</small></div>
           <div><span>03</span><strong>Bygg och granska</strong><small>G2 till leverans</small></div>
         </div>
         <div class="library-list-heading">
           <div>
             <h2>Dina projekt</h2>
-            <p class="hint">Öppna ett projekt för att se var arbetet senast stannade.</p>
+            <p class="hint">Öppna ett projekt för att se hur långt du kom.</p>
           </div>
           <p id="project-list-status" role="status"></p>
         </div>
         <div id="project-cards" class="project-cards"></div>
         <div id="project-empty" class="empty-projects" hidden>
           <h2>Inga IMS-projekt ännu</h2>
-          <p>Skapa ett projekt. Börja med den ifyllda planen; JAIne sparar den som en oföränderlig baslinje innan ni går vidare.</p>
+          <p>Skapa ett projekt och välj mappen med era dokument. JAIne sparar dem som en låst utgångspunkt (baslinje) innan arbetet börjar.</p>
           <button id="empty-new" type="button" class="primary">Skapa ditt första projekt</button>
         </div>
       </section>
@@ -69,13 +70,13 @@
         <header class="project-heading">
           <div>
             <p class="eyebrow">IMS-PROJEKT</p>
-            <h1 id="project-title"></h1>
+            <h1 id="project-title" tabindex="-1"></h1>
             <p id="project-description" class="hint"></p>
           </div>
           <div class="project-heading-actions">
             <span id="run-status" class="status-chip"></span>
             <button id="project-delete" type="button" class="quiet danger">Radera projekt</button>
-            <button id="rerun-open" type="button" class="quiet" hidden>Ny körning från baslinje</button>
+            <button id="rerun-open" type="button" class="quiet" hidden>Ny körning från låst utgångspunkt</button>
           </div>
         </header>
 
@@ -93,19 +94,19 @@
             <ol id="step-instructions" class="step-instructions"></ol>
 
             <form id="plan-import-form" class="step-form" hidden>
-              <label for="folder-path">Mapp med ert ledningssystem <span>Räcker</span></label>
+              <label for="folder-path">Mapp med era dokument <span>Det räcker med en mapp</span></label>
               <div class="folder-pick">
                 <input id="folder-path" type="text" autocomplete="off" spellcheck="false" readonly
-                  placeholder="Ingen mapp vald (pdf, Word, Excel, PowerPoint, md, txt, csv)">
+                  placeholder="Ingen mapp vald. Du kan använda pdf, Word, Excel, PowerPoint, md, txt och csv.">
                 <button id="folder-browse" type="button">Bläddra …</button>
               </div>
-              <p class="hint">JAIne läser alla dokument i mappen, tar fram ett förslag på plan, omfattning och pilotområde och startar G0. Du bekräftar förslaget i nästa steg.</p>
+              <p class="hint">JAIne läser alla dokument i mappen och föreslår plan, omfattning och pilotområde. Sedan startar G0. Du bekräftar förslaget i nästa steg.</p>
               <details class="own-plan">
-                <summary>Jag har redan en ifylld plan</summary>
-                <label for="plan-file">Ifylld IMS-plan</label>
+                <summary>Jag har redan en färdig plan</summary>
+                <label for="plan-file">Färdig IMS-plan</label>
                 <input id="plan-file" type="file" accept=".txt,.md,text/plain,text/markdown">
-                <p class="hint">Endast UTF-8-text, högst 4 MiB. Planen sparas som en oföränderlig källversion.</p>
-                <label for="plan-support-files">Kompletterande underlag <span>Valfritt</span></label>
+                <p class="hint">Bara textfiler (UTF-8), högst 4 MiB. Planen sparas och kan inte ändras efteråt.</p>
+                <label for="plan-support-files">Fler underlag <span>Valfritt</span></label>
                 <input id="plan-support-files" type="file" accept=".txt,.md,text/plain,text/markdown" multiple>
               </details>
               <p id="plan-import-status" role="status"></p>
@@ -114,15 +115,15 @@
 
             <form id="g0-form" class="step-form" hidden>
               <label class="review-check"><input id="g0-plan-reviewed" type="checkbox">
-                Jag har läst planen och bekräftar att den är ifylld och redo för analys.</label>
-              <label for="g0-state">Vad är uppdragets omfattning, mål och bekräftade förutsättningar?</label>
-              <textarea id="g0-state" rows="8" placeholder="Skriv det ni faktiskt har stämt av. Ta med mål, avgränsningar och språk."></textarea>
-              <label for="g0-target-repository">Överenskommet namn på målrepository <span>Valfritt</span></label>
-              <input id="g0-target-repository" type="text" autocomplete="off" placeholder="Lämna tomt om det väljs i G2">
+                Jag har läst planen. Den är komplett och redo att analyseras.</label>
+              <label for="g0-state">Vad omfattar uppdraget, vilka är målen och vad är avstämt?</label>
+              <textarea id="g0-state" rows="8" placeholder="Skriv det ni har stämt av. Ta med mål, avgränsningar och språk."></textarea>
+              <label for="g0-target-repository">Namn på målrepositoryt <span>Valfritt</span></label>
+              <input id="g0-target-repository" type="text" autocomplete="off" placeholder="Lämna tomt om du väljer det i G2">
               <label class="review-check"><input id="g0-target-repository-reviewed" type="checkbox">
-                Namnet är avstämt med verksamheten. Repository-ID och åtkomst verifieras i G2.</label>
-              <p class="hint">Detta blir projektets versionshanterade <code>STATE.md</code>. Inga ändringar görs i 2c8 i G0.</p>
-              <button id="g0-submit" type="submit" class="primary">Spara G0-underlag och godkänn förberedelsen</button>
+                Namnet är avstämt med verksamheten. ID och åtkomst kontrolleras i G2.</label>
+              <p class="hint">Texten sparas i filen <code>STATE.md</code> med versionshistorik. G0 ändrar inget i 2c8.</p>
+              <button id="g0-submit" type="submit" class="primary">Spara och godkänn G0</button>
             </form>
 
             <form id="g1-form" class="step-form" hidden>
@@ -131,68 +132,68 @@
                 <button id="g1-auto-stop" type="button" hidden>Stoppa</button>
                 <p id="g1-auto-setup" class="hint"></p>
                 <p id="g1-auto-status" role="status"></p>
-                <p class="hint">JAIne läser varje processdokument och skriver processkort med steg, roller, affärsobjekt och överlämningar. Inget skrivs till 2c8. Analysen körs i agenten och fortsätter även om du lämnar sidan; klara kort sparas löpande. Du granskar resultatet nedan innan du godkänner G1. Kräver en vald modell och ett valt repository, och en inloggning som agenten själv håller (inte en nyckel som bara finns i webbläsaren).</p>
+                <p class="hint">JAIne läser varje processdokument och skriver ett processkort med steg, roller, affärsobjekt och överlämningar. Inget skrivs till 2c8. Analysen körs i agenten och fortsätter även om du lämnar sidan. Klara kort sparas hela tiden. Du granskar resultatet nedan innan du godkänner G1. Du måste ha valt modell och repository. Inloggningen måste ligga hos agenten, inte bara i webbläsaren.</p>
               </div>
-              <label for="g1-design">G1-designunderlag</label>
-              <textarea id="g1-design" rows="12" placeholder="Klistra in eller skriv granskad design: processkort, katalog, källkarta, föreslagna dokumentrötter och öppna frågor."></textarea>
+              <label for="g1-design">Designunderlag för G1</label>
+              <textarea id="g1-design" rows="12" placeholder="Klistra in eller skriv den granskade designen: processkort, katalog, källkarta, dokumentrötter och öppna frågor."></textarea>
               <label for="g1-pilot-area">Pilotområde</label>
               <input id="g1-pilot-area" type="text" maxlength="160">
               <label for="g1-pilot-process">Pilotprocess</label>
               <input id="g1-pilot-process" type="text" maxlength="160">
-              <label for="g1-planned-areas">Planerade områden <span>1–32, ett per rad, inklusive pilotområdet</span></label>
+              <label for="g1-planned-areas">Planerade områden <span>1–32 st, ett per rad, med pilotområdet</span></label>
               <textarea id="g1-planned-areas" rows="4"></textarea>
-              <label for="g1-process-register">Granskat processregister <span>En process per rad: titel | käll-UUID</span></label>
+              <label for="g1-process-register">Granskat processregister <span>En process per rad: titel | käll-ID</span></label>
               <textarea id="g1-process-register" rows="5" placeholder="Hantera ärende | 00000000-0000-4000-8000-000000000000"></textarea>
-              <p class="hint">Ta med samtliga processer, inklusive pilotprocessen. Varje käll-UUID måste finnas i körningens låsta baslinje; kontrollera själv att registret är fullständigt och källtroget.</p>
-              <p class="hint">Öppna arbetschatten för ett källbundet utkast. Kopiera in det som är granskat här och rätta allt som är osäkert innan beslutet.</p>
+              <p class="hint">Ta med alla processer, även pilotprocessen. Varje käll-ID måste finnas i körningens låsta utgångspunkt. Kontrollera själv att registret är komplett och stämmer med källorna.</p>
+              <p class="hint">Du kan få ett utkast i arbetschatten. Kopiera in det du har granskat och rätta det som är osäkert innan du godkänner.</p>
               <label class="review-check"><input id="g1-specialist-reviewed" type="checkbox">
-                Jag är verksamhetsspecialist och godkänner designen för handoff.</label>
-              <p class="hint">Godkännandet är ett mänskligt beslut. G1 har fortfarande ingen modellskrivning.</p>
-              <button id="g1-submit" type="submit" class="primary">Spara design och godkänn G1</button>
+                Jag är verksamhetsspecialist och godkänner designen inför överlämningen.</label>
+              <p class="hint">Du fattar beslutet själv. G1 skriver fortfarande inget till 2c8.</p>
+              <button id="g1-submit" type="submit" class="primary">Spara och godkänn G1</button>
             </form>
 
             <form id="handoff-form" class="step-form guided-form" hidden>
               <section class="guided-section">
-                <h3>1. Stäm av handoff-kontraktet</h3>
-                <p>Samla de kanoniska verksamhetsobjekten och vem som producerar eller använder dem. Utgå från G1 och rätta oklarheter tillsammans innan målrepositoryt byggs.</p>
-                <label for="handoff-contract">Avstämt kontrakt <span>Obligatoriskt</span></label>
-                <textarea id="handoff-contract" rows="5" maxlength="16384" required placeholder="Objekt, kanoniska namn och relationer mellan producent och användare."></textarea>
-                <label for="handoff-contract-rows">Kontraktsrader <span>En per gemensamt verksamhetsobjekt: objekt | producerande process | konsumerande process (processtitlar från G1-registret)</span></label>
+                <h3>1. Stäm av överlämningskontraktet</h3>
+                <p>Lista verksamhetsobjekten och vem som skapar och använder dem. Utgå från G1. Reda ut oklarheter tillsammans innan målrepositoryt byggs.</p>
+                <label for="handoff-contract">Avstämt kontrakt <span>Krävs</span></label>
+                <textarea id="handoff-contract" rows="5" maxlength="16384" required placeholder="Objekt, fastställda namn och vem som skapar och använder dem."></textarea>
+                <label for="handoff-contract-rows">Kontraktsrader <span>En rad per gemensamt objekt: objekt | process som skapar det | process som använder det. Använd processtitlarna från G1-registret.</span></label>
                 <textarea id="handoff-contract-rows" rows="5" placeholder="Beställning | Ta emot order | Planera leverans"></textarea>
                 <label class="review-check"><input id="handoff-contract-reviewed" type="checkbox">
-                  Jag har stämt av kontraktet och olösta frågor med verksamheten.</label>
+                  Jag har stämt av kontraktet och de öppna frågorna med verksamheten.</label>
               </section>
               <section class="guided-section">
                 <h3>2. Förbered G2 i 2c8</h3>
-                <p>JAIne fyller i repository, språk och dokumentrot själv så långt det går och läser repositoryt i 2c8. Skapa repositoryt och saknade typer i Modeling Tool om det inte finns än.</p>
+                <p>JAIne fyller i repository, språk och dokumentrot så långt det går och läser repositoryt i 2c8. Om repositoryt inte finns än kan du skapa det här eller i Modeling Tool.</p>
                 <label for="handoff-target-repository">Målrepository i 2c8</label>
                 <select id="handoff-target-repository" required>
                   <option value="">Hämtar repositoryn …</option>
                 </select>
                 <p id="handoff-repository-status" class="hint" role="status"></p>
                 <p id="handoff-autofill-status" class="hint" role="status"></p>
-                <button id="handoff-retry-repositories" type="button" class="quiet" hidden>Försök hämta målrepositoryn igen</button>
+                <button id="handoff-retry-repositories" type="button" class="quiet" hidden>Hämta repositoryn igen</button>
                 <button id="handoff-create-repository" type="button" hidden></button>
                 <label class="review-check"><input id="handoff-repository-confirmed" type="checkbox">
-                  Jag har verifierat att det här är målrepositoryt som verksamheten har stämt av.</label>
+                  Det här är målrepositoryt som verksamheten har godkänt.</label>
                 <label class="review-check"><input id="handoff-empty-confirmed" type="checkbox">
-                  Jag har kontrollerat i 2c8 att repositoryt saknar modeller.</label>
-                <label for="handoff-language-ids">Språk-ID:n <span>1–16, ett per rad; första raden är primärspråket</span></label>
-                <textarea id="handoff-language-ids" rows="3" required placeholder="Kopiera språkens UUID:n från 2c8."></textarea>
+                  Jag har kontrollerat i 2c8 att repositoryt inte har några modeller.</label>
+                <label for="handoff-language-ids">Språk-ID <span>1–16 st, ett per rad. Första raden är huvudspråket.</span></label>
+                <textarea id="handoff-language-ids" rows="3" required placeholder="Kopiera språkens ID från 2c8."></textarea>
                 <label for="handoff-root-key">Nyckel för dokumentrot</label>
                 <input id="handoff-root-key" type="text" maxlength="64" required placeholder="Till exempel: ims-docs">
-                <label for="handoff-root-value">Dokumentrotens URL</label>
+                <label for="handoff-root-value">Dokumentrotens adress (URL)</label>
                 <input id="handoff-root-value" type="text" maxlength="2048" required placeholder="https://… eller file:///…">
               </section>
-              <p class="hint">Inga 2c8-ändringar görs när du sparar detta steg. G2-verktygen aktiveras först när repository och tomt inventarium är bekräftade.</p>
-              <button id="handoff-submit" type="submit" class="primary">Spara handoff och börja G2</button>
+              <p class="hint">Det här steget ändrar inget i 2c8. G2-verktygen aktiveras när du har bekräftat repositoryt och att det är tomt.</p>
+              <button id="handoff-submit" type="submit" class="primary">Spara överlämningen och börja G2</button>
             </form>
 
             <form id="g2-form" class="step-form guided-form" hidden>
               <section class="guided-section">
-                <h3>1. Bekräfta scope och dokumentrot</h3>
+                <h3>1. Bekräfta skrivbehörighet och dokumentrot</h3>
                 <p id="g2-target-summary" class="hint"></p>
-                <p class="hint">Språk och dokumentrot är bundna till det granskade handoff-underlaget. För ändringar, starta en ny körning vid handoff.</p>
+                <p class="hint">Språk och dokumentrot kommer från det granskade överlämningsunderlaget. Vill du ändra dem, starta en ny körning vid överlämningen.</p>
                 <label for="g2-language-ids">Språk-ID:n <span>1–16, ett per rad; första raden är primärspråket</span></label>
                 <textarea id="g2-language-ids" rows="3" readonly required></textarea>
                 <label for="g2-root-key">Nyckel för dokumentrot</label>
@@ -200,35 +201,35 @@
                 <label for="g2-root-value">Dokumentrotens URL</label>
                 <input id="g2-root-value" type="text" maxlength="2048" readonly required>
                 <label class="review-check"><input id="g2-repository-confirmed" type="checkbox">
-                  Repository och åtkomst verifierade i 2c8.</label>
+                  Repository och åtkomst är kontrollerade i 2c8.</label>
                 <label class="review-check"><input id="g2-empty-confirmed" type="checkbox">
-                  Modellinventariet är tomt.</label>
+                  Repositoryt har inga modeller.</label>
                 <label class="review-check"><input id="g2-scope-locked" type="checkbox">
-                  Jag har läst tillbaka att skrivscope är låst till målrepositoryt.</label>
+                  Jag har kontrollerat att skrivbehörigheten är låst till målrepositoryt.</label>
               </section>
               <section class="guided-section">
-                <h3>2. Verifiera smoke-länken</h3>
-                <p>JAIne skapar en tillfällig modell och symbol i målrepositoryt (kräver att du bekräftat repository och tomt inventarium ovan), länkar den run-specifika smoke-filen via arbetschatten och rensar allt efteråt. Skrivning och radering måste vara påslaget.</p>
+                <h3>2. Testa dokumentlänken</h3>
+                <p>JAIne skapar en tillfällig modell och symbol i målrepositoryt. Du måste först ha bekräftat repositoryt och att det är tomt. Sedan länkar arbetschatten en testfil till symbolen, och du rensar bort allt efteråt. Skrivning och radering måste vara påslagna i inställningarna.</p>
                 <div class="guided-actions">
-                  <button id="g2-smoke-create" type="button" class="quiet">Låt JAIne skapa smoke-symbolen</button>
-                  <button id="g2-smoke-cleanup" type="button" class="quiet">Rensa smoke-fixturen</button>
+                  <button id="g2-smoke-create" type="button" class="quiet">Skapa testsymbol</button>
+                  <button id="g2-smoke-cleanup" type="button" class="quiet">Rensa bort testsymbolen</button>
                 </div>
                 <p id="g2-smoke-status" class="hint" role="status"></p>
-                <label for="g2-smoke-symbol">UUID för den tillfälliga smoke-symbolen</label>
+                <label for="g2-smoke-symbol">ID för den tillfälliga testsymbolen</label>
                 <input id="g2-smoke-symbol" type="text" autocomplete="off" placeholder="00000000-0000-4000-8000-000000000000">
                 <label class="review-check"><input id="g2-smoke-link-verified" type="checkbox">
-                  Jag har verifierat att smoke-länken pekar på rätt symbol och dokument.</label>
+                  Jag har kontrollerat att testlänken pekar på rätt symbol och dokument.</label>
                 <label class="review-check"><input id="g2-languages-verified" type="checkbox">
-                  Jag har verifierat dokumentlänkar för samtliga språk.</label>
+                  Jag har kontrollerat dokumentlänkarna för alla språk.</label>
                 <label class="review-check"><input id="g2-fixture-removed" type="checkbox">
-                  Jag har manuellt tagit bort smoke-symbolen, länken och dokumentet.</label>
+                  Testsymbolen, länken och dokumentet är borttagna.</label>
               </section>
               <p id="g2-status" role="status"></p>
               <div class="guided-actions">
-                <button id="g2-save" type="submit" class="quiet">Spara G2-framsteg</button>
-                <button id="g2-approve" type="button" class="primary">Godkänn G2 och fortsätt till Pilot</button>
+                <button id="g2-save" type="submit" class="quiet">Spara G2 och fortsätt senare</button>
+                <button id="g2-approve" type="button" class="primary">Godkänn G2 och gå vidare till piloten</button>
               </div>
-              <p class="hint">Godkännandet är konsultens intyg, inte en automatisk 2c8-verifiering. Varje modelländring kräver fortfarande separat verktygsgodkännande.</p>
+              <p class="hint">Godkännandet är ditt eget intyg. JAIne kontrollerar det inte automatiskt i 2c8. Varje ändring av en modell måste fortfarande godkännas för sig.</p>
             </form>
 
             <section id="pilot-workflow" class="step-form guided-form" hidden>
@@ -242,50 +243,50 @@
                   <summary>Visa körningens G1-design</summary>
                   <pre id="pilot-design"></pre>
                 </details>
-                <button id="pilot-design-retry" type="button" class="quiet" hidden>Försök läsa G1-underlaget igen</button>
+                <button id="pilot-design-retry" type="button" class="quiet" hidden>Läs G1-underlaget igen</button>
                 <p id="pilot-handoff-status" role="status"></p>
                 <details>
-                  <summary>Visa granskat handoff-kontrakt</summary>
+                  <summary>Visa granskat överlämningskontrakt</summary>
                   <pre id="pilot-handoff"></pre>
                 </details>
-                <button id="pilot-handoff-retry" type="button" class="quiet" hidden>Försök läsa handoff igen</button>
+                <button id="pilot-handoff-retry" type="button" class="quiet" hidden>Läs överlämningen igen</button>
               </section>
               <section id="pilot-correction-section" class="guided-section" hidden>
                 <h3>Piloten behöver korrigeras</h3>
                 <p id="pilot-correction-notes"></p>
-                <p>Modelländringar är pausade. Läs beslutet, gör korrigeringarna i 2c8 och verifiera dem innan du återupptar arbetet.</p>
+                <p>Ändringar i modeller är pausade. Läs beslutet, gör rättningarna i 2c8 och kontrollera dem innan du fortsätter.</p>
                 <label class="review-check"><input id="pilot-corrections-confirmed" type="checkbox">
-                  Jag har genomfört och verifierat de begärda korrigeringarna i 2c8.</label>
-                <button id="pilot-resume" type="button" class="primary">Återuppta pilotkorrigering</button>
+                  Jag har gjort och kontrollerat de begärda rättningarna i 2c8.</label>
+                <button id="pilot-resume" type="button" class="primary">Fortsätt med piloträttningen</button>
               </section>
               <section id="pilot-work-section" class="guided-section">
                 <h3>1. Avgränsa och dokumentera piloten</h3>
-                <label for="pilot-area">Pilotområde <span>högst 160 UTF-8-byte</span></label>
+                <label for="pilot-area">Pilotområde <span>högst 160 byte</span></label>
                 <input id="pilot-area" type="text" maxlength="160" readonly>
-                <label for="pilot-detail-ids">UUID:n för detaljmodeller <span>1–32, ett per rad</span></label>
-                <textarea id="pilot-detail-ids" rows="4" placeholder="Ange verifierade modell-ID:n från verktygsresultaten."></textarea>
-                <label for="pilot-overview-id">UUID för översiktsmodell <span>Krävs när det finns flera detaljmodeller</span></label>
-                <input id="pilot-overview-id" type="text" autocomplete="off" placeholder="Ange verifierat modell-ID från verktygsresultaten">
-                <p class="hint">Skapa modellerna med arbetschatten och läs tillbaka varje modell med get_process_overview i målrepositoryt. Endast modell-ID:n med registrerad skapning och readback i den här körningen godtas. Granska ändringarna i 2c8; markeringarna nedan är dina intyg.</p>
-                <p class="hint">Kör review_process_model för varje detalj- och översiktsmodell efter den senaste pilotskrivningen. Granska de sparade verktygsresultaten och registrera resultat eller motiverade undantag nedan.</p>
+                <label for="pilot-detail-ids">ID för detaljmodeller <span>1–32 st, ett per rad</span></label>
+                <textarea id="pilot-detail-ids" rows="4" placeholder="Ange modell-ID som du har kontrollerat i verktygsresultaten."></textarea>
+                <label for="pilot-overview-id">ID för översiktsmodell <span>Krävs om det finns flera detaljmodeller</span></label>
+                <input id="pilot-overview-id" type="text" autocomplete="off" placeholder="Ange modell-ID som du har kontrollerat i verktygsresultaten">
+                <p class="hint">Skapa modellerna i arbetschatten och läs sedan tillbaka varje modell med get_process_overview i målrepositoryt. Bara modell-ID som har skapats och lästs tillbaka i den här körningen godtas. Granska ändringarna i 2c8. Rutorna nedan är dina egna intyg.</p>
+                <p class="hint">Kör review_process_model för varje detalj- och översiktsmodell efter den senaste skrivningen i piloten. Granska de sparade verktygsresultaten och fyll i resultat eller skäl för undantag nedan.</p>
                 <div id="pilot-model-reviews"></div>
-                <p class="hint">Kontrollera även breakdown för varje detaljmodell, handoffs, dokumentlänkar och varje G2-språk. Kör kontrollerna efter den sista pilotskrivningen.</p>
+                <p class="hint">Kontrollera också nedbrytningen (breakdown) av varje detaljmodell, överlämningar, dokumentlänkar och varje språk från G2. Kör kontrollerna efter den senaste skrivningen i piloten.</p>
                 <div id="pilot-checks"></div>
                 <label class="review-check"><input id="pilot-models-reviewed" type="checkbox">
                   Jag har granskat pilotens modeller och deras omfattning.</label>
                 <label class="review-check"><input id="pilot-findings-resolved" type="checkbox">
-                  Jag har bedömt och löst eller dokumenterat granskningsfynd.</label>
+                  Jag har bedömt granskningsfynden och löst eller dokumenterat dem.</label>
                 <label class="review-check"><input id="pilot-breakdowns-linked" type="checkbox">
-                  Jag har verifierat breakdowns och relationer.</label>
+                  Jag har kontrollerat nedbrytningar och samband.</label>
                 <label class="review-check"><input id="pilot-translations-verified" type="checkbox">
-                  Jag har verifierat översättningarna.</label>
+                  Jag har kontrollerat översättningarna.</label>
                 <label class="review-check"><input id="pilot-documents-verified" type="checkbox">
-                  Jag har verifierat dokumentlänkarna.</label>
+                  Jag har kontrollerat dokumentlänkarna.</label>
                 <label class="review-check"><input id="pilot-handoffs-verified" type="checkbox">
-                  Jag har verifierat handoffs mellan processerna.</label>
+                  Jag har kontrollerat överlämningarna mellan processerna.</label>
                 <div class="guided-actions">
-                  <button id="pilot-save" type="button" class="quiet">Spara pilotframsteg</button>
-                  <button id="pilot-submit-review" type="button" class="primary">Attestera som konsult och skicka till verksamheten</button>
+                  <button id="pilot-save" type="button" class="quiet">Spara piloten och fortsätt senare</button>
+                  <button id="pilot-submit-review" type="button" class="primary">Intyga som konsult och skicka till verksamheten</button>
                 </div>
               </section>
               <section id="pilot-review-section" class="guided-section" hidden>
@@ -293,36 +294,36 @@
                 <p id="pilot-review-summary" class="hint"></p>
                 <pre id="pilot-review-evidence"></pre>
                 <label class="review-check"><input id="pilot-client-reviewed" type="checkbox">
-                  Verksamhetsspecialisten har granskat och fattat beslut om piloten.</label>
+                  Verksamhetsspecialisten har granskat piloten och tagit beslut.</label>
                 <label class="review-check"><input id="pilot-source-fidelity-reviewed" type="checkbox">
-                  Källtrohet och avvikelser är granskade.</label>
-                <label for="pilot-review-notes">Beslutsnoteringar <span>Obligatoriskt vid avslag</span></label>
-                <textarea id="pilot-review-notes" rows="4" maxlength="16384" placeholder="Vid avslag: beskriv vad som behöver korrigeras."></textarea>
+                  Jag har granskat att piloten följer källorna, och eventuella avvikelser.</label>
+                <label for="pilot-review-notes">Anteckningar om beslutet <span>Krävs vid avslag</span></label>
+                <textarea id="pilot-review-notes" rows="4" maxlength="16384" placeholder="Vid avslag: beskriv vad som behöver rättas."></textarea>
                 <div class="guided-actions">
-                  <button id="pilot-reject" type="button" class="deny">Avslå och begära korrigering</button>
-                  <button id="pilot-accept" type="button" class="primary">Godkänn pilot och fortsätt</button>
+                  <button id="pilot-reject" type="button" class="deny">Avslå och be om rättning</button>
+                  <button id="pilot-accept" type="button" class="primary">Godkänn piloten och gå vidare</button>
                 </div>
               </section>
               <p id="pilot-status" role="status"></p>
-              <p class="hint">Resultat samlas inte in automatiskt från 2c8. Efter inskickning pausas modellskrivningar tills verksamhetsspecialisten godkänner eller konsulten uttryckligen återupptar en avslagen pilot.</p>
+              <p class="hint">JAIne hämtar inte resultaten från 2c8 automatiskt. Efter att du har skickat in piloten pausas skrivningar till modeller. De fortsätter när verksamhetsspecialisten godkänner, eller när du själv väljer att fortsätta efter ett avslag.</p>
             </section>
 
             <section id="expansion-workflow" class="step-form guided-form" hidden>
               <section class="guided-section">
                 <h3>1. Stäm av områdena från G1</h3>
-                <p>Områdena hämtas från den godkända G1-designrevisionen. Varje område måste registreras som genomfört eller uttryckligen utanför omfattning.</p>
+                <p>Områdena kommer från den godkända G1-designen. Varje område ska registreras som genomfört eller som utanför omfattning.</p>
                 <label for="expansion-planned-areas">Planerade områden <span>1–32, ett per rad</span></label>
                 <textarea id="expansion-planned-areas" rows="4" readonly></textarea>
-                <button id="expansion-design-retry" type="button" class="quiet" hidden>Försök läsa G1 igen</button>
+                <button id="expansion-design-retry" type="button" class="quiet" hidden>Läs G1 igen</button>
                 <button id="expansion-save-plan" type="button" class="quiet">Spara områdesplan</button>
                 <p id="expansion-saved-summary" class="hint"></p>
               </section>
               <section class="guided-section">
                 <h3>2. Dokumentera ett område i taget</h3>
-                <p>Registrera modellernas UUID:n och faktiska kontrollresultat från 2c8. Spara området innan du väljer ett annat.</p>
+                <p>Fyll i modellernas ID och de faktiska kontrollresultaten från 2c8. Spara området innan du väljer ett annat.</p>
                 <label for="expansion-area-select">Område</label>
                 <select id="expansion-area-select"><option value="">Spara först områdesplanen</option></select>
-                <button id="expansion-activate-area" type="button">Gör till aktivt område för skrivningar</button>
+                <button id="expansion-activate-area" type="button">Gör till aktivt område</button>
                 <p id="expansion-active-area" class="hint"></p>
                 <label for="expansion-disposition">Utfall</label>
                 <select id="expansion-disposition">
@@ -330,13 +331,13 @@
                   <option value="outOfScope">Utanför omfattning</option>
                 </select>
                 <div id="expansion-completed-fields">
-                  <label for="expansion-detail-ids">UUID:n för detaljmodeller <span>1–32, ett per rad</span></label>
-                  <textarea id="expansion-detail-ids" rows="4" placeholder="Ange verifierade modell-ID:n från verktygsresultaten."></textarea>
-                  <label for="expansion-overview-id">UUID för översiktsmodell <span>Krävs när området har flera detaljmodeller</span></label>
-                  <input id="expansion-overview-id" type="text" autocomplete="off" placeholder="Ange verifierat modell-ID från verktygsresultaten">
-                  <p class="hint">Kör review_process_model för varje detalj- och översiktsmodell efter den senaste Expansion-skrivningen.</p>
+                  <label for="expansion-detail-ids">ID för detaljmodeller <span>1–32 st, ett per rad</span></label>
+                  <textarea id="expansion-detail-ids" rows="4" placeholder="Ange modell-ID som du har kontrollerat i verktygsresultaten."></textarea>
+                  <label for="expansion-overview-id">ID för översiktsmodell <span>Krävs om området har flera detaljmodeller</span></label>
+                  <input id="expansion-overview-id" type="text" autocomplete="off" placeholder="Ange modell-ID som du har kontrollerat i verktygsresultaten">
+                  <p class="hint">Kör review_process_model för varje detalj- och översiktsmodell efter den senaste skrivningen i expansionen.</p>
                   <div id="expansion-model-reviews" class="observation-list"></div>
-                  <p class="hint">Kör list_untranslated_symbols utan objekttypsfilter för varje G2-språk. Ange ett undantag om en kontroll inte kan godkännas, även för primärspråket.</p>
+                  <p class="hint">Kör list_untranslated_symbols utan filter på objekttyp för varje G2-språk, även huvudspråket. Ange ett undantag om en kontroll inte kan godkännas.</p>
                   <div id="expansion-checks" class="observation-list"></div>
                 </div>
                 <div id="expansion-out-of-scope-fields" hidden>
@@ -347,53 +348,53 @@
                 <p id="expansion-status" role="status"></p>
               </section>
               <section class="guided-section">
-                <h3>3. Granska täckningen och fortsätt till L0</h3>
+                <h3>3. Granska täckningen och gå vidare till L0</h3>
                 <p id="expansion-review-summary"></p>
                 <label class="review-check"><input id="expansion-reviewed" type="checkbox">
-                  Jag har granskat varje område, dess modell-ID:n och kontrollresultat.</label>
-                <button id="expansion-approve" type="button" class="primary">Godkänn Expansion och fortsätt till L0</button>
+                  Jag har granskat varje område, dess modell-ID och kontrollresultat.</label>
+                <button id="expansion-approve" type="button" class="primary">Godkänn expansionen och gå vidare till L0</button>
               </section>
-              <p class="hint">Kör kontrollerna i arbetschatten. Granskningsanteckningen binds till det senaste sparade verktygsresultatet i fasen; kontrollera att anropets omfattning är rätt. En ofullständig områdeslista kan sparas, men kan inte godkännas.</p>
+              <p class="hint">Kör kontrollerna i arbetschatten. Anteckningen kopplas till det senaste sparade verktygsresultatet i fasen, så kontrollera att anropet gällde rätt omfattning. Du kan spara en ofullständig områdeslista men inte godkänna den.</p>
             </section>
 
             <section id="l0-workflow" class="step-form guided-form" hidden>
               <section class="guided-section">
                 <h3>1. Bygg och verifiera L0</h3>
                 <p id="l0-target-summary" class="hint"></p>
-                <label for="l0-model-id">UUID för L0-modellen</label>
-                <input id="l0-model-id" type="text" autocomplete="off" placeholder="Ange verifierat modell-ID från verktygsresultaten">
+                <label for="l0-model-id">ID för L0-modellen</label>
+                <input id="l0-model-id" type="text" autocomplete="off" placeholder="Ange modell-ID som du har kontrollerat i verktygsresultaten">
                 <div id="l0-checks" class="observation-list"></div>
-                <p class="hint">Avvikelser i senast registrerade navigering för valt L0:</p>
+                <p class="hint">Avvikelser i den senast registrerade navigeringen för valt L0:</p>
                 <pre id="l0-navigation-warnings"></pre>
               </section>
               <section class="guided-section">
-                <h3>2. Avstäm konsultens kontroll</h3>
+                <h3>2. Intyga din kontroll</h3>
                 <label class="review-check"><input id="l0-reviewed" type="checkbox">
                   Jag har granskat L0 och de faktiska resultaten från båda kontrollerna.</label>
                 <div class="guided-actions">
                   <button id="l0-save" type="button" class="quiet">Spara L0-kontroller</button>
-                  <button id="l0-approve" type="button" class="primary">Godkänn L0 och fortsätt till konsolidering</button>
+                  <button id="l0-approve" type="button" class="primary">Godkänn L0 och gå vidare till konsolidering</button>
                 </div>
                 <p id="l0-status" role="status"></p>
               </section>
-              <p class="hint">Resultaten är mänskligt registrerade observationer, inte en automatisk avläsning av 2c8.</p>
+              <p class="hint">Resultaten är det du själv har observerat. JAIne läser dem inte automatiskt från 2c8.</p>
             </section>
             <section id="consolidation-workflow" class="step-form guided-form" hidden>
               <section class="guided-section">
                 <h3>1. Konsolidera före slutkontrollen</h3>
                 <p id="consolidation-target-summary" class="hint"></p>
-                <p class="hint">Rätta dubbletter, alias, översättningar av verksamhetsobjekt och roller, dokumentlänkar och beskrivningar. Nya modeller, kartor och länkar mellan modeller skapas inte här.</p>
-                <label for="consolidation-process-models">Detaljmodell per process i handoff-kontraktet <span>En per rad: registerprocess | modell-UUID</span></label>
+                <p class="hint">Rätta dubbletter, alias, översättningar av verksamhetsobjekt och roller, dokumentlänkar och beskrivningar. Du skapar inga nya modeller, kartor eller länkar mellan modeller här.</p>
+                <label for="consolidation-process-models">Detaljmodell för varje process i överlämningskontraktet <span>En rad per process: process i registret | modell-ID</span></label>
                 <textarea id="consolidation-process-models" rows="4" placeholder="Hantera ärende | 00000000-0000-4000-8000-000000000000"></textarea>
                 <div id="consolidation-checks" class="observation-list"></div>
               </section>
               <section class="guided-section">
-                <h3>2. Avstäm konsultens kontroll</h3>
+                <h3>2. Intyga din kontroll</h3>
                 <label class="review-check"><input id="consolidation-reviewed" type="checkbox">
                   Jag har granskat konsolideringen och de faktiska kontrollresultaten.</label>
                 <div class="guided-actions">
                   <button id="consolidation-save" type="button" class="quiet">Spara konsolideringen</button>
-                  <button id="consolidation-approve" type="button" class="primary">Godkänn konsolideringen och fortsätt till Q4/Q5</button>
+                  <button id="consolidation-approve" type="button" class="primary">Godkänn konsolideringen och gå vidare till Q4/Q5</button>
                 </div>
                 <p id="consolidation-status" role="status"></p>
               </section>
@@ -401,12 +402,12 @@
 
             <section id="q4q5-workflow" class="step-form guided-form" hidden>
               <section id="q4-section" class="guided-section">
-                <h3>1. Kör Q4 utan reparationsskrivningar</h3>
-                <p class="hint">Granskat processregister från G1 (använd varje titel som exakt <code>title</code> i verify_process_coverage):</p>
+                <h3>1. Kör Q4 utan att reparera något</h3>
+                <p class="hint">Granskat processregister från G1. Använd varje titel exakt som den står, som <code>title</code> i verify_process_coverage:</p>
                 <pre id="q4-process-register"></pre>
                 <button id="q4-process-register-retry" type="button">Läs processregistret igen</button>
-                <p>Verifiera varje kontroll i 2c8. Om något fallerar, registrera resultatet och undantaget; gör inga modellreparationer i detta steg.</p>
-                <p class="hint">Kör list_untranslated_symbols utan objekttypsfilter för varje G2-språk, inklusive primärspråket, eller dokumentera ett undantag för den misslyckade kontrollen.</p>
+                <p>Kontrollera varje punkt i 2c8. Om något misslyckas, fyll i resultatet och skälet till undantaget. Reparera inga modeller i det här steget.</p>
+                <p class="hint">Kör list_untranslated_symbols utan filter på objekttyp för varje G2-språk, även huvudspråket. Annars dokumenterar du ett undantag för den kontroll som misslyckades.</p>
                 <div id="q4-checks" class="observation-list"></div>
                 <label class="review-check"><input id="q4-reviewed" type="checkbox">
                   Jag har granskat Q4-resultaten och eventuella undantag.</label>
@@ -417,53 +418,53 @@
                 <p id="q4-status" role="status"></p>
               </section>
               <section id="q5-section" class="guided-section">
-                <h3>2. Stäm av Q5-källkartan</h3>
-                <p>Beskriv hur varje källa i den låsta baslinjen stöds av IMS:et. Alla UUID:n måste förekomma ordagrant i kartan.</p>
+                <h3>2. Stäm av källkartan för Q5</h3>
+                <p>Beskriv hur IMS:et stödjer varje källa i den låsta utgångspunkten. Alla källors ID ska stå exakt som de är i kartan.</p>
                 <ul id="q5-source-ids" class="source-list"></ul>
-                <p class="hint">Ange verifierade modell-ID:n och förklara källstödet för varje källa. Om en källa inte mappas till någon modell ska du markera och motivera ett undantag.</p>
+                <p class="hint">Ange modell-ID som du har kontrollerat och förklara hur varje källa stöds. Om en källa inte hör till någon modell, markera det och skriv varför.</p>
                 <p id="q5-model-evidence-status" role="status"></p>
-                <button id="q5-model-evidence-retry" type="button">Läs modellernas readback igen</button>
+                <button id="q5-model-evidence-retry" type="button">Läs modellernas återläsning igen</button>
                 <pre id="q5-model-evidence"></pre>
                 <div id="q5-source-links"></div>
-                <label for="q5-source-map">Källkarta <span>Högst 512 KiB; inga mallplatshållare</span></label>
-                <textarea id="q5-source-map" rows="8" placeholder="Beskriv spårbarheten för varje källa och behåll dess UUID."></textarea>
+                <label for="q5-source-map">Källkarta <span>Högst 512 KiB. Inga platshållare från mallen.</span></label>
+                <textarea id="q5-source-map" rows="8" placeholder="Beskriv hur varje källa kan följas, och behåll dess ID."></textarea>
                 <label class="review-check"><input id="q5-reviewed" type="checkbox">
-                  Jag har granskat att samtliga plan- och käll-ID:n är mappade.</label>
+                  Jag har kontrollerat att alla plan- och käll-ID finns med i kartan.</label>
                 <div class="guided-actions">
-                  <button id="q5-save" type="button" class="quiet">Spara Q5-källkarta</button>
-                  <button id="q5-approve" type="button" class="primary">Godkänn Q5-källkarta</button>
+                  <button id="q5-save" type="button" class="quiet">Spara källkartan</button>
+                  <button id="q5-approve" type="button" class="primary">Godkänn källkartan</button>
                 </div>
                 <p id="q5-status" role="status"></p>
               </section>
               <section class="guided-section">
-                <h3>3. Granska båda grindarna</h3>
+                <h3>3. Granska både Q4 och Q5</h3>
                 <p id="q4q5-review-summary"></p>
-                <button id="q4q5-continue" type="button" class="primary">Fortsätt till leveransgranskning</button>
+                <button id="q4q5-continue" type="button" class="primary">Gå vidare till leveransgranskningen</button>
               </section>
-              <p class="hint">Q4 och Q5 är separata evidensrevisioner och konsultbeslut. Eventuella reparationer hör till ett senare, uttryckligen godkänt steg.</p>
+              <p class="hint">Q4 och Q5 är två separata underlag, och du beslutar om var och en. Reparationer görs i ett senare steg som du godkänner särskilt.</p>
             </section>
 
             <section id="acceptance-workflow" class="step-form guided-form" hidden>
               <section class="guided-section">
-                <h3>Revisionsbundet leveransunderlag</h3>
-                <p>Underlaget hämtas från körningens grindar och sparade verktygshändelser. Granska även eventuella undantag.</p>
+                <h3>Underlag för leveransen</h3>
+                <p>Underlaget hämtas från körningens kontrollpunkter och sparade verktygsresultat. Granska också eventuella undantag.</p>
                 <pre id="delivery-support"></pre>
                 <button id="delivery-support-retry" type="button" class="quiet">Läs in underlaget igen</button>
                 <p id="delivery-support-status" role="status"></p>
               </section>
               <section id="delivery-correction-section" class="guided-section" hidden>
-                <h3>Leveransen behöver korrigeras</h3>
+                <h3>Leveransen behöver rättas</h3>
                 <p id="delivery-correction-notes"></p>
-                <p>Granska begäran och uppdatera leveransunderlaget. Om själva modellen behöver ändras krävs en ny spårbar körning; modellskrivningar är spärrade här.</p>
+                <p>Läs begäran och uppdatera leveransunderlaget. Behöver själva modellen ändras måste du starta en ny körning. Det går inte att skriva till modeller här.</p>
                 <label class="review-check"><input id="delivery-corrections-confirmed" type="checkbox">
-                  Jag har gjort de begärda korrigeringarna i leveransunderlaget.</label>
+                  Jag har gjort de begärda rättningarna i leveransunderlaget.</label>
               </section>
               <section id="delivery-work-section" class="guided-section">
                 <h3>1. Sammanställ leveransen</h3>
                 <p id="delivery-target-summary" class="hint"></p>
                 <label for="delivery-summary">Sammanfattning av det avstämda IMS:et</label>
                 <textarea id="delivery-summary" rows="4" maxlength="16384"></textarea>
-                <label for="delivery-human-tasks">Kvarvarande mänskliga uppgifter och ansvar</label>
+                <label for="delivery-human-tasks">Uppgifter och ansvar som människor har kvar</label>
                 <textarea id="delivery-human-tasks" rows="4" maxlength="16384"></textarea>
                 <div class="guided-actions">
                   <button id="delivery-submit" type="button" class="primary">Skicka leverans till verksamheten</button>
@@ -472,56 +473,56 @@
               </section>
               <section id="delivery-review-section" class="guided-section" hidden>
                 <h3>2. Verksamhetens slutliga beslut</h3>
-                <p>Verksamhetsspecialisten granskar och accepterar leveransen i 2c8 Modeling Tool: öppna modellerna, kontrollera dokumentpanelen, sekundärspråket och att breakdown-klick leder rätt. JAIne registrerar beslutet men ersätter inte den granskningen. Godkännande avslutar körningen; avslag kräver en tydlig korrigeringsbegäran.</p>
+                <p>Verksamhetsspecialisten granskar och godkänner leveransen i 2c8 Modeling Tool. Öppna modellerna och kontrollera dokumentpanelen, andra språket och att klick på nedbrytningar leder rätt. JAIne sparar beslutet men ersätter inte granskningen. Godkänner du avslutas körningen. Avslår du måste du skriva vad som ska rättas.</p>
                 <pre id="delivery-review-evidence"></pre>
                 <label class="review-check"><input id="delivery-business-reviewed" type="checkbox">
-                  Verksamhetsspecialisten har granskat leveransen i 2c8 Modeling Tool (dokumentpanel, sekundärspråk, breakdown-klick) och fattat beslut.</label>
-                <label for="delivery-review-notes">Korrigeringsbegäran <span>Obligatorisk vid avslag</span></label>
+                  Verksamhetsspecialisten har granskat leveransen i 2c8 Modeling Tool (dokumentpanel, andra språket, klick på nedbrytningar) och tagit beslut.</label>
+                <label for="delivery-review-notes">Vad ska rättas? <span>Krävs vid avslag</span></label>
                 <textarea id="delivery-review-notes" rows="4" maxlength="16384"></textarea>
                 <div class="guided-actions">
-                  <button id="delivery-reject" type="button" class="deny">Avslå och begära korrigering</button>
-                  <button id="delivery-accept" type="button" class="primary">Godkänn och slutför IMS-projektet</button>
+                  <button id="delivery-reject" type="button" class="deny">Avslå och be om rättning</button>
+                  <button id="delivery-accept" type="button" class="primary">Godkänn och avsluta IMS-projektet</button>
                 </div>
               </section>
-              <p class="hint">Efter inskickning är arbetschatten read-only för modelländringar. Avslag bevaras i körningens beslutshistorik och kan resubmittas efter korrigering.</p>
+              <p class="hint">När leveransen är inskickad kan du inte ändra modeller i arbetschatten. Ett avslag sparas i körningens beslutshistorik, och du kan skicka in leveransen igen efter rättning.</p>
             </section>
 
             <section id="workflow-tool-events" class="guided-section workflow-tool-events" hidden>
-              <h3>Faktiska modelM8-resultat</h3>
-              <p class="hint">Verktygsresultaten sparas på servern för den här körningen och målrepositoryt.</p>
+              <h3>Verkliga resultat från modelM8</h3>
+              <p class="hint">Verktygsresultaten sparas på servern för den här körningen och det här målrepositoryt.</p>
               <p id="workflow-tool-events-status" role="status"></p>
               <div id="workflow-tool-event-list" class="observation-list"></div>
               <details>
-                <summary>Återhämtning efter oklart skrivutfall i en tidigare körning</summary>
-                <p>Ingen tidigare skrivning upprepas. Inspektera först målrepositoryt i arbetschatten och välj en lyckad läsning nedan. Läs också tillbaka varje känd skapad men ännu inte verifierad modell med get_process_overview. En läsning bevisar inte i sig vad den oklara skrivningen gjorde; du ansvarar för att granska hela effekten innan beslut. Varje tidigare körning med oklart utfall behöver ett eget beslut.</p>
+                <summary>Fortsätta efter en skrivning med oklart resultat i en tidigare körning</summary>
+                <p>JAIne upprepar ingen tidigare skrivning. Titta först i målrepositoryt i arbetschatten och välj en lyckad läsning nedan. Läs också tillbaka varje modell som skapats men inte kontrollerats, med get_process_overview. En läsning visar inte vad den oklara skrivningen gjorde. Du ansvarar för att granska hela effekten innan du beslutar. Varje tidigare körning med oklart resultat behöver ett eget beslut.</p>
                 <label for="recovery-source">Tidigare körning</label>
                 <select id="recovery-source"></select>
                 <button id="recovery-load" type="button" class="quiet">Läs tidigare händelser</button>
                 <pre id="recovery-source-events"></pre>
-                <label for="recovery-inspection">Aktuell lyckad läsning</label>
+                <label for="recovery-inspection">Lyckad läsning just nu</label>
                 <select id="recovery-inspection"></select>
-                <label for="recovery-notes">Observerat utfall och skäl för återupptagning</label>
+                <label for="recovery-notes">Vad du ser och varför arbetet kan fortsätta</label>
                 <textarea id="recovery-notes" rows="4" maxlength="16384"></textarea>
                 <label class="review-check"><input id="recovery-confirm" type="checkbox">
-                  Jag har granskat det oklara utfallet i målrepositoryt och beslutar att arbetet får fortsätta utan automatisk upprepning.</label>
-                <button id="recovery-save" type="button" class="quiet">Registrera återhämtningsbeslut</button>
+                  Jag har granskat det oklara resultatet i målrepositoryt. Arbetet får fortsätta, och skrivningen upprepas inte automatiskt.</label>
+                <button id="recovery-save" type="button" class="quiet">Spara beslutet</button>
                 <p id="recovery-status" role="status"></p>
               </details>
             </section>
 
             <div id="completed-step" class="completed-step" hidden>
-              <h3>Steget är avstämt</h3>
+              <h3>Steget är klart</h3>
               <p id="completed-summary"></p>
               <pre id="completed-evidence"></pre>
             </div>
 
             <div id="later-step" class="later-step" hidden>
-              <h3 id="later-step-title">Nästa del av arbetsgången</h3>
-              <p id="later-step-content">Här fortsätter arbetet i samma projekt och körning. Detaljflödet för denna grind är ännu inte aktiverat i webbgränssnittet; inga steg markeras automatiskt som klara.</p>
+              <h3 id="later-step-title">Nästa del av arbetet</h3>
+              <p id="later-step-content">Här fortsätter arbetet i samma projekt och körning. Den här delen finns inte i webbgränssnittet än. Inga steg markeras som klara av sig själva.</p>
             </div>
 
             <div class="step-actions">
-              <button id="step-chat" type="button" class="quiet">Öppna arbetschatt för det här steget</button>
+              <button id="step-chat" type="button" class="quiet">Öppna arbetschatten för det här steget</button>
               <button id="step-back" type="button" class="quiet" hidden>← Tillbaka till aktuellt steg</button>
             </div>
           </article>
@@ -542,7 +543,7 @@
             </section>
             <form id="add-sources-form" class="rail-card add-sources" hidden>
               <h3>Lägg till projektunderlag</h3>
-              <p class="hint">Nya dokument ändrar inte den aktiva körningens baslinje. Ta med dem i en ny körning när du är redo.</p>
+              <p class="hint">Nya dokument ändrar inte den pågående körningens utgångspunkt. Ta med dem i en ny körning när du är redo.</p>
               <label for="additional-kind">Typ av dokument</label>
               <select id="additional-kind">
                 <option value="source">Kompletterande underlag</option>
@@ -568,18 +569,18 @@
         <!-- Shown until a chat has started: the provider is chosen here. -->
         <div id="setup-notes" class="empty-state">
           <h1>Vad vill du göra?</h1>
-          <div id="provider-choices" class="choices" role="radiogroup" aria-label="Provider"></div>
-          <select id="provider" class="visually-hidden" aria-hidden="true" tabindex="-1" disabled><option value="">Hämtar providers …</option></select>
+          <div id="provider-choices" class="choices" role="radiogroup" aria-label="Leverantör"></div>
+          <select id="provider" class="visually-hidden" aria-hidden="true" tabindex="-1" disabled><option value="">Hämtar leverantörer …</option></select>
           <div class="login-row">
             <button id="login" type="button" class="quiet" disabled>Logga in</button>
             <span id="login-status" role="status"></span>
           </div>
-          <p id="connect-hint" class="hint">Anslut till 2c8 i inställningarna (⚙) för att välja repo.</p>
-          <p class="hint">Frågor och verktygsresultat skickas till den valda modellen och kan lämna datorn, exempelvis med GitHub Copilot.</p>
+          <p id="connect-hint" class="hint">Anslut till 2c8 i inställningarna (kugghjulet) för att välja repository.</p>
+          <p class="hint">Dina frågor och verktygsresultat skickas till den valda modellen. De kan lämna din dator, till exempel om du använder GitHub Copilot.</p>
           <p id="models-status" role="status"></p>
-          <button id="retry-models" type="button" class="quiet" hidden>Försök hämta modeller igen</button>
+          <button id="retry-models" type="button" class="quiet" hidden>Hämta modeller igen</button>
           <details id="model-details-container" hidden>
-            <summary>Modelldata från providern</summary>
+            <summary>Modelldata från leverantören</summary>
             <pre id="model-details"></pre>
           </details>
         </div>
@@ -587,8 +588,8 @@
         <!-- Outside the live region, so a screen reader is not read every change. -->
         <div id="chat-draft" class="message draft" hidden></div>
         <div id="session-approval" class="message approval" role="status" hidden>
-          <span>Alla ändringar godkänns automatiskt i den här sessionen.</span>
-          <button id="revoke-approval" type="button">Fråga om varje ändring igen</button>
+          <span>Alla ändringar godkänns automatiskt i den här chatten.</span>
+          <button id="revoke-approval" type="button">Fråga mig om varje ändring igen</button>
         </div>
       </section>
 
@@ -597,7 +598,7 @@
         <p id="chat-progress"></p>
         <div class="composer-row">
           <label for="message" class="visually-hidden">Meddelande</label>
-          <textarea id="message" rows="6" placeholder="Vad vill du göra i repot?" disabled></textarea>
+          <textarea id="message" rows="6" placeholder="Vad vill du göra i repositoryt?" disabled></textarea>
           <button id="send" class="primary" disabled>Skicka</button>
           <button id="stop" type="button" class="deny" hidden>Avbryt svaret</button>
         </div>
@@ -605,12 +606,12 @@
         <div id="setup" class="composer-bar">
           <div class="pick-group">
             <div class="pick">
-              <label for="repository" class="visually-hidden">2c8-repo</label>
+              <label for="repository" class="visually-hidden">Repository i 2c8</label>
               <select id="repository" disabled><option>Anslut till 2c8 först</option></select>
             </div>
             <div class="pick">
               <label for="model" class="visually-hidden">Modell</label>
-              <select id="model" disabled><option value="">Välj provider för att hämta modeller</option></select>
+              <select id="model" disabled><option value="">Välj leverantör för att hämta modeller</option></select>
             </div>
             <div id="reasoning-container" class="pick" hidden>
               <label for="reasoning" class="visually-hidden">Resonemangsnivå</label>
@@ -630,7 +631,7 @@
 
   <dialog id="project-create" aria-labelledby="project-create-title">
     <h2 id="project-create-title">Skapa IMS-projekt</h2>
-    <p class="hint">Projektet håller ihop planversioner, underlag, beslut och separata körningar.</p>
+    <p class="hint">Projektet samlar planer, underlag, beslut och körningar.</p>
     <form id="project-create-form">
       <label for="project-name">Projektnamn</label>
       <input id="project-name" maxlength="256" required placeholder="Till exempel: Kundserviceprocesser">
@@ -646,17 +647,17 @@
 
   <dialog id="rerun-dialog" aria-labelledby="rerun-title">
     <h2 id="rerun-title">Starta en ny körning</h2>
-    <p class="hint">En ny körning ändrar inte den gamla. Inga tidigare 2c8-verktygsanrop spelas upp igen.</p>
+    <p class="hint">En ny körning ändrar inte den gamla. Tidigare anrop till 2c8 körs inte om.</p>
     <form id="rerun-form">
-      <label for="rerun-source-run">Utgå från avstämd körning</label>
+      <label for="rerun-source-run">Utgå från en avslutad körning</label>
       <select id="rerun-source-run"></select>
       <label for="rerun-plan-source">Planversion</label>
       <select id="rerun-plan-source"></select>
       <fieldset id="rerun-source-list">
-        <legend>Underlag i den nya baslinjen</legend>
+        <legend>Underlag i den nya utgångspunkten</legend>
       </fieldset>
       <div id="rerun-diff" class="baseline-diff" aria-live="polite"></div>
-      <label for="rerun-start-phase">Börja från fas</label>
+      <label for="rerun-start-phase">Börja i fasen</label>
       <select id="rerun-start-phase"></select>
       <label for="rerun-source-changes">Vad har ändrats i plan eller underlag?</label>
       <textarea id="rerun-source-changes" rows="3" required></textarea>
@@ -667,7 +668,7 @@
       <p id="rerun-status" role="status"></p>
       <div class="dialog-actions">
         <button id="rerun-cancel" type="button">Avbryt</button>
-        <button id="rerun-submit" type="submit" class="primary">Skapa separat körning</button>
+        <button id="rerun-submit" type="submit" class="primary">Skapa körning</button>
       </div>
     </form>
   </dialog>
@@ -676,13 +677,13 @@
     <h2 id="settings-title">Inställningar</h2>
     <section>
       <h3>2c8-anslutning</h3>
-      <p class="hint">Adress och nyckel sparas krypterat på den här datorn och används nästa gång JAIne startar.</p>
+      <p class="hint">Adress och nyckel sparas krypterat på den här datorn. De används nästa gång JAIne startar.</p>
       <label for="base-url">Adress till 2c8-backend</label>
       <input id="base-url" type="url" placeholder="https://.../mt-backend">
       <label for="api-key">2c8 API-nyckel</label>
-      <input id="api-key" type="password" autocomplete="off" placeholder="Lämna tomt för att behålla den sparade (samma adress)">
-      <label class="checkbox"><input id="writes" type="checkbox"> Tillåt ändring och radering i testmiljön (du bekräftar varje anrop)</label>
-      <button id="connect" type="button" class="primary">Anslut och hämta repon</button>
+      <input id="api-key" type="password" autocomplete="off" placeholder="Lämna tomt för att behålla den sparade nyckeln (samma adress)">
+      <label class="checkbox"><input id="writes" type="checkbox"> Tillåt ändring och radering i testmiljön (du godkänner varje anrop)</label>
+      <button id="connect" type="button" class="primary">Anslut och hämta repositoryn</button>
       <button id="save-settings" type="button" hidden>Spara för nästa start</button>
       <button id="forget-settings" type="button" class="deny">Glöm sparade inställningar</button>
       <p id="connect-status" role="status"></p>
@@ -690,12 +691,12 @@
     <section>
       <h3>Sparade chattar</h3>
       <label class="checkbox"><input id="save-chats" type="checkbox" disabled> Spara chattar på den här datorn</label>
-      <p class="hint">Frågor och svar sparas i klartext, med de uppgifter från 2c8 som står i dem, och högst 50 chattar.</p>
+      <p class="hint">Frågor och svar sparas som vanlig text, med de uppgifter från 2c8 som finns i dem. Högst 50 chattar sparas.</p>
       <button id="delete-chats" type="button" class="deny">Ta bort alla sparade chattar</button>
     </section>
     <section>
       <h3>Plugin</h3>
-      <p class="hint">Pluginet i Modeling Tool hittar agenten själv och använder samma inställningar. Behöver du ange dem för hand kan du kopiera dem här.</p>
+      <p class="hint">Pluginet i Modeling Tool hittar agenten själv och använder samma inställningar. Om du måste ange dem för hand kan du kopiera dem här.</p>
       <button id="copy-address" type="button" class="quiet">Kopiera agentens adress</button>
       <button id="copy-token" type="button" class="quiet">Kopiera agenttoken</button>
       <p id="copy-status" role="status"></p>

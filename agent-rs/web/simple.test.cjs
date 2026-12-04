@@ -928,7 +928,7 @@ test("the IMS journey records G0/G1 decisions and recovers from a stale revision
     "11111111-1111-4111-8111-111111111111\n11111111-1111-4111-8111-111111111111";
   await elements["handoff-form"].emit("submit");
   assert.equal(handoffArtifact, null);
-  assert.match(elements["project-status"].textContent, /unika/);
+  assert.match(elements["project-status"].textContent, /olika språk-ID/);
   elements["handoff-language-ids"].value = "11111111-1111-4111-8111-111111111111";
   await elements["handoff-form"].emit("submit");
   assert.ok(handoffArtifact, elements["project-status"].textContent);
@@ -1643,7 +1643,7 @@ test("the guided Expansion-to-delivery flow persists decisions and supports corr
   assert.equal(elements["q5-reviewed"].checked, true);
   elements["q5-reviewed"].emit("change");
   await elements["q5-approve"].emit("click");
-  assert.match(elements["q5-status"].textContent, /varje baslinje-ID/);
+  assert.match(elements["q5-status"].textContent, /varje ID från utgångspunkten/);
   assert.notEqual(run.decisions.at(-1).gate, "q5");
   elements["q5-source-map"].value =
     `Plan ${planId} maps to the IMS; source ${sourceId} supports the agreed process.`;
@@ -1679,7 +1679,7 @@ test("the guided Expansion-to-delivery flow persists decisions and supports corr
     item.tool === "get_process_overview" && item.requestedModelId === pilotEvidence.detailModelIds[0]);
   const [missingReadback] = recordedChecks.splice(missingReadbackIndex, 1);
   await elements["delivery-support-retry"].emit("click");
-  assert.match(elements["delivery-support-status"].textContent, /saknar skapande eller readback/);
+  assert.match(elements["delivery-support-status"].textContent, /har inte skapats och lästs tillbaka/);
   assert.equal(elements["delivery-submit"].disabled, true);
   recordedChecks.push(missingReadback);
   await elements["delivery-support-retry"].emit("click");
