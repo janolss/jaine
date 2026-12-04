@@ -6442,19 +6442,48 @@ async function loadSettings() {
 function setupFeedback() {
   if (typeof MutationObserver !== "function") return;
   const bar = $("app-feedback");
+  const label = $("app-feedback-context");
   const text = $("app-feedback-text");
   let source = null;
+  let timer = null;
+  let paused = false;
   const isError = (message) => /kunde inte|misslyck|uppdaterades inte|nekade|nekad|avstängd|fel:|fel\b/i.test(message);
+  // Says where the message comes from: the nearest heading above the status line.
+  const contextOf = (element) => {
+    for (let node = element.parentElement; node; node = node.parentElement) {
+      const heading = node.querySelector(":scope > h1, :scope > h2, :scope > h3, :scope > legend, :scope > summary");
+      if (heading && heading.textContent.trim()) {
+        return heading.textContent.trim().replace(/^\d+\s*\/\s*\d+\s*·\s*/, "").replace(/^\d+\.\s*/, "").slice(0, 60);
+      }
+    }
+    return "";
+  };
+  const hide = () => {
+    bar.hidden = true;
+    source = null;
+    clearTimeout(timer);
+  };
+  const schedule = (milliseconds) => {
+    clearTimeout(timer);
+    timer = setTimeout(() => (paused ? schedule(2000) : hide()), milliseconds);
+  };
   const show = (element) => {
     const message = element.textContent.trim();
     if (message) {
       source = element;
+      const where = element.getAttribute("data-context") || contextOf(element);
+      label.textContent = where;
+      label.hidden = !where;
       text.textContent = message;
-      bar.classList.toggle("error", isError(message));
+      const error = isError(message);
+      const working = !error && /…$/.test(message);
+      bar.classList.toggle("error", error);
+      bar.classList.toggle("working", working);
       bar.hidden = false;
+      // Messages close by themselves; hovering or focusing the bar keeps it open.
+      schedule(error ? 10000 : working ? 30000 : 6000);
     } else if (source === element) {
-      source = null;
-      bar.hidden = true;
+      hide();
     }
   };
   document.querySelectorAll('[role="status"]').forEach((element) => {
@@ -6463,7 +6492,6 @@ function setupFeedback() {
     if (element === text || stays || element.classList.contains("check-status") || element.closest("dialog")) return;
     element.removeAttribute("role");
     element.setAttribute("data-feedback", "");
-    if (element.textContent.trim()) show(element);
   });
   new MutationObserver((records) => {
     for (const record of records) {
@@ -6472,10 +6500,11 @@ function setupFeedback() {
       if (owner) show(owner);
     }
   }).observe(document.body, { childList: true, characterData: true, subtree: true });
-  $("app-feedback-close").addEventListener("click", () => {
-    bar.hidden = true;
-    source = null;
-  });
+  for (const [start, end] of [["mouseenter", "mouseleave"], ["focusin", "focusout"]]) {
+    bar.addEventListener(start, () => (paused = true));
+    bar.addEventListener(end, () => (paused = false));
+  }
+  $("app-feedback-close").addEventListener("click", hide);
 }
 setupFeedback();
 

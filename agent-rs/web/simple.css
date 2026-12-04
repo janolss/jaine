@@ -305,11 +305,14 @@ p.check-status { white-space: pre-line; font-weight: 600; }
 [data-feedback] { display: none; }
 .app-feedback { position: fixed; left: 50%; bottom: 16px; transform: translateX(-50%); z-index: 20;
   display: flex; align-items: flex-start; gap: 8px; max-width: min(720px, calc(100vw - 32px));
-  max-height: 40vh; overflow: auto; padding: 10px 12px; border: 1px solid var(--line);
-  border-left: 5px solid var(--accent); border-radius: 6px; background: var(--panel); color: var(--text);
-  box-shadow: 0 4px 18px rgba(0, 0, 0, .25); }
-.app-feedback[hidden] { display: none; }
-.app-feedback p { margin: 4px 0; overflow-wrap: anywhere; }
-.app-feedback.error { border-left-color: #c0392b; background: var(--warn); }
-.app-feedback.error p::before { content: "Problem: "; font-weight: 600; }
+  max-height: 40vh; overflow: auto; padding: 10px 12px; border: 1px solid #7fb98a; border-radius: 8px;
+  background: #d9f2de; color: #12301a; box-shadow: 0 4px 18px rgba(0, 0, 0, .25); }
+.app-feedback[hidden], .app-feedback [hidden] { display: none; }
+.app-feedback-body { flex: 1; }
+.app-feedback strong { display: block; font-size: 12px; text-transform: uppercase; letter-spacing: .04em; }
+.app-feedback p, .app-feedback strong { color: inherit; opacity: 1; }
+.app-feedback p { margin: 2px 0; overflow-wrap: anywhere; }
+.app-feedback button { color: inherit; background: transparent; }
+.app-feedback.working { background: #dbe8fb; border-color: #8aa9db; color: #14284b; }
+.app-feedback.error { background: #fbdcd8; border-color: #d98a82; color: #4a1410; }
 @media (forced-colors: active) { .app-feedback { border: 2px solid CanvasText; } }
