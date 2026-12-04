@@ -103,39 +103,42 @@ def scratch_directory(prefix, dir=None):
         shutil.rmtree(path, ignore_errors=True)
 
 
-# Run in a child process: it detaches from its own console, attaches to the target's console,
-# reads that console's window and posts WM_CLOSE to it, as the window's close button does.
-_CLOSE_CONSOLE = """
-import ctypes, sys
+# Run in a child process: it detaches from its own console, attaches to the target's console and
+# sends Ctrl+Break to every program on it. The child ignores the event itself, and stays attached
+# for a moment so that the event has been delivered before it detaches.
+_SEND_CTRL_BREAK = """
+import ctypes, sys, time
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-user32 = ctypes.WinDLL("user32", use_last_error=True)
-kernel32.GetConsoleWindow.restype = ctypes.c_void_p
-user32.PostMessageW.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t, ctypes.c_ssize_t]
+handler_type = ctypes.WINFUNCTYPE(ctypes.c_int, ctypes.c_uint)
+handler = handler_type(lambda event: 1)
 kernel32.FreeConsole()
 if not kernel32.AttachConsole(int(sys.argv[1])):
     sys.exit("AttachConsole failed: error {}".format(ctypes.get_last_error()))
-window = kernel32.GetConsoleWindow()
+kernel32.SetConsoleCtrlHandler(handler, 1)
+sent = kernel32.GenerateConsoleCtrlEvent(1, 0)
+error = ctypes.get_last_error()
+time.sleep(1)
 kernel32.FreeConsole()
-if not window:
-    sys.exit("The console has no window")
-if not user32.PostMessageW(window, 0x0010, 0, 0):
-    sys.exit("PostMessage failed: error {}".format(ctypes.get_last_error()))
-print("WM_CLOSE posted to window", window)
+if not sent:
+    sys.exit("GenerateConsoleCtrlEvent failed: error {}".format(error))
+print("Ctrl+Break sent")
 """
 
 
-def close_console_window(pid):
-    """Windows: close the console window of the process `pid`, as clicking its close button does.
+def send_ctrl_break(pid):
+    """Windows: send Ctrl+Break to the programs on the console of the process `pid`.
 
-    The agent then gets CTRL_CLOSE_EVENT. `taskkill` without /F cannot do this: it answers that
-    a console program can only be terminated forcefully. Returns what the helper printed.
+    A hosted CI runner has no desktop whose window close reaches a console program (`taskkill`
+    without /F is refused for a console program, and WM_CLOSE posted to the console window has
+    no effect), so the check of a closed console cannot be made there. The agent stops on Ctrl+Break
+    and on a closed console by the same code path, which is what this exercises.
     """
     import sys
-    result = subprocess.run([sys.executable, "-c", _CLOSE_CONSOLE, str(pid)],
+    result = subprocess.run([sys.executable, "-c", _SEND_CTRL_BREAK, str(pid)],
                             capture_output=True, text=True, timeout=30, check=False)
     output = (result.stdout + result.stderr).strip()
     if result.returncode != 0:
-        raise RuntimeError("Could not close the console window: {}".format(output))
+        raise RuntimeError("Could not send Ctrl+Break: {}".format(output))
     return output
 
 
