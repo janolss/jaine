@@ -1248,23 +1248,24 @@ async fn ims_run_identity_is_snapshot_bound_and_survives_restart() {
         StatusCode::CONFLICT,
         "the G2 smoke link check is missing"
     );
-    let smoke_snapshot =
-        crate::ims_workflow::snapshot_for_check(&data, &g2_context, "verify_document_links")
-            .unwrap()
-            .unwrap();
-    crate::ims_workflow::store_model_tool_event(
-        data.clone(),
-        g2_context
-            .with_tool_arguments("verify_document_links", &json!({}))
-            .with_phase_write_snapshot(smoke_snapshot),
-        "verify_document_links",
-        crate::ims_workflow::ToolCallOutcome::Succeeded,
-        None,
-        Some(json!({"data": {"allPass": true, "truncated": false}}).to_string()),
-        None,
+    struct RealShapes(String);
+    impl crate::g2_smoke::ModelTools for RealShapes {
+        async fn call(&self, name: &str, _args: Value) -> Result<Value, String> {
+            Ok(match name {
+                "get_write_scope" => serde_json::from_str(&write_scope_result(&self.0, "3.0.0")).unwrap(),
+                _ => json!({"data": {"documentCount": 1, "findings": [], "brokenCount": 0, "allPass": true, "truncated": false}}),
+            })
+        }
+    }
+    let notes = crate::g2_smoke::record_evidence(
+        &RealShapes(target_repository_id.clone()),
+        &data,
+        Uuid::parse_str(project_id).unwrap(),
+        &target_repository_id,
     )
-    .await
-    .unwrap();
+    .await;
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(notes[0].contains("sparades"), "{notes:?}");
     assert_eq!(
         client
             .patch(&checkpoint_url)

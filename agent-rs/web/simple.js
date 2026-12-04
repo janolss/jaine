@@ -1120,6 +1120,20 @@ function readG2SetupFromForm(targetRepositoryId) {
   };
 }
 
+const G2_CHECKBOXES = [
+  "g2-repository-confirmed", "g2-empty-confirmed", "g2-smoke-link-verified",
+  "g2-languages-verified", "g2-fixture-removed", "g2-scope-locked"
+];
+
+function keepG2Inputs() {
+  const boxes = G2_CHECKBOXES.map((id) => [id, $(id) && $(id).checked]);
+  const symbol = $("g2-smoke-symbol") ? $("g2-smoke-symbol").value : "";
+  return () => {
+    for (const [id, checked] of boxes) if ($(id) && checked) $(id).checked = true;
+    if ($("g2-smoke-symbol") && symbol && !$("g2-smoke-symbol").value) $("g2-smoke-symbol").value = symbol;
+  };
+}
+
 // The deliverables text is the only thing a person edits. Format, one block per handover:
 //   Process: Sälja -> Leverera
 //   Leverabler: Handoverdokument, Leveransavtal
@@ -3602,7 +3616,10 @@ async function patchWorkflowRun(update, applied, savedMessage) {
         historyError = refreshError.message;
       }
       activeRun = current;
+      // A refused save must not wipe what the person has ticked in G2.
+      const kept = applied(current) ? null : keepG2Inputs();
       renderProjectWorkspace();
+      if (kept) kept();
       $("project-status").textContent = applied(activeRun)
         ? `Servern sparade ändringen, men svaret avbröts. Aktuellt läge har lästs om.${historyError ? ` Historiken kunde inte uppdateras: ${historyError}.` : ""}`
         : `Körningen uppdaterades inte: ${failure}. Läs om läget och försök igen.${historyError ? ` Historiken kunde inte uppdateras: ${historyError}.` : ""}`;
@@ -6419,6 +6436,46 @@ async function loadSettings() {
     // The settings only help; connecting works without them.
   }
 }
+
+// One place for feedback: every status line that says what just happened is shown in the bar at
+// the bottom of the window. Persistent check results and anything inside a dialog stay where they are.
+function setupFeedback() {
+  if (typeof MutationObserver !== "function") return;
+  const bar = $("app-feedback");
+  const text = $("app-feedback-text");
+  let source = null;
+  const isError = (message) => /kunde inte|misslyck|uppdaterades inte|nekade|nekad|avstängd|fel:|fel\b/i.test(message);
+  const show = (element) => {
+    const message = element.textContent.trim();
+    if (message) {
+      source = element;
+      text.textContent = message;
+      bar.classList.toggle("error", isError(message));
+      bar.hidden = false;
+    } else if (source === element) {
+      source = null;
+      bar.hidden = true;
+    }
+  };
+  document.querySelectorAll('[role="status"]').forEach((element) => {
+    if (element === text || element.classList.contains("check-status") || element.closest("dialog")) return;
+    element.removeAttribute("role");
+    element.setAttribute("data-feedback", "");
+    if (element.textContent.trim()) show(element);
+  });
+  new MutationObserver((records) => {
+    for (const record of records) {
+      const element = record.target.nodeType === 3 ? record.target.parentElement : record.target;
+      const owner = element && element.closest("[data-feedback]");
+      if (owner) show(owner);
+    }
+  }).observe(document.body, { childList: true, characterData: true, subtree: true });
+  $("app-feedback-close").addEventListener("click", () => {
+    bar.hidden = true;
+    source = null;
+  });
+}
+setupFeedback();
 
 showView("library");
 if (!token) {

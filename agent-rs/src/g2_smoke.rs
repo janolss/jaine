@@ -126,6 +126,20 @@ async fn prepare<T: ModelTools>(tools: &T, fixture: &Fixture, steps: &mut Vec<St
             steps.push("Skrivscopet låstes till målrepositoryt.".into());
         }
     }
+    let root_exists = tools
+        .call("list_document_roots", json!({"repositoryId": fixture.repository_id}))
+        .await
+        .ok()
+        .and_then(|reply| {
+            reply["roots"].as_array().or_else(|| reply["data"]["roots"].as_array()).map(|roots| {
+                roots.iter().any(|root| root["key"] == fixture.root_key.as_str())
+            })
+        })
+        .unwrap_or(false);
+    if root_exists {
+        steps.push(format!("Dokumentroten {} finns redan.", fixture.root_key));
+        return Ok(());
+    }
     match tools
         .call(
             "create_document_root",
@@ -433,7 +447,7 @@ pub async fn smoke(
 
 /// Leaves the same server-side records a chat call would: `get_write_scope` and an unfiltered
 /// `verify_document_links`, so the G2 gate can be approved without a chat.
-async fn record_evidence<T: ModelTools>(
+pub(crate) async fn record_evidence<T: ModelTools>(
     tools: &T,
     data: &std::path::Path,
     project_id: Uuid,
@@ -446,7 +460,7 @@ async fn record_evidence<T: ModelTools>(
         ("get_write_scope", json!({})),
         ("verify_document_links", json!({"repositoryId": repository})),
     ] {
-        let value = match tools.call(tool, args).await {
+        let value = match tools.call(tool, args.clone()).await {
             Ok(value) => value,
             Err(error) => {
                 notes.push(format!("{tool} kunde inte köras för G2-underlaget: {error}"));
@@ -462,7 +476,7 @@ async fn record_evidence<T: ModelTools>(
             return notes;
         }
         let context = match ims_workflow::tool_event_context(data, &project, repository) {
-            Ok(Some(context)) => context,
+            Ok(Some(context)) => context.with_tool_arguments(tool, &args),
             _ => {
                 notes.push("Körningen är inte i G2 för det här repositoryt; G2-underlaget sparades inte.".into());
                 return notes;
@@ -709,6 +723,7 @@ mod tests {
                     s.locked = Some(text("repositoryId"));
                     json!({"ok": true})
                 }
+                "list_document_roots" => json!({"roots": s.roots.iter().map(|k| json!({"key": k})).collect::<Vec<_>>()}),
                 "create_document_root" => {
                     if s.roots.contains(&text("key")) {
                         return Err("Document root already exists".into());
