@@ -284,7 +284,11 @@ def close_console_and_wait(process, distribution):
         if process.poll() is not None and not remaining:
             return
         if time.monotonic() >= deadline:
-            raise RuntimeError("Web mode survived its closed console: {} ({})".format(remaining, closed))
+            raise RuntimeError("Web mode survived its closed console: {} ({}); the start file {}; "
+                               "still running: {}".format(remaining, closed,
+                                                          "has ended" if process.poll() is not None
+                                                          else "is still running",
+                                                          proc.describe_processes(remaining)))
         time.sleep(0.2)
 
 

@@ -293,6 +293,20 @@ def group_alive(group):
     return True
 
 
+def describe_processes(pids):
+    """Windows: name, parent and command line of each of `pids`, for a failure message."""
+    if not pids:
+        return "none"
+    ids = ",".join(str(int(pid)) for pid in pids)
+    script = ("Get-CimInstance Win32_Process | Where-Object {{ @({}) -contains $_.ProcessId }} | "
+              "ForEach-Object {{ '{{0}} parent={{1}} {{2}}' -f $_.ProcessId, $_.ParentProcessId, "
+              "$_.CommandLine }}").format(ids)
+    powershell = shutil.which("powershell") or "powershell"
+    result = subprocess.run([powershell, "-NoProfile", "-NonInteractive", "-Command", script],
+                            capture_output=True, text=True, timeout=60, check=False)
+    return (result.stdout.strip() or "unknown").replace("\r", "")
+
+
 def processes_under(directory):
     """Ids of running programs whose executable lies below `directory` (Windows only)."""
     directory = str(Path(directory).resolve()).replace("'", "''")
