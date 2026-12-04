@@ -87,7 +87,7 @@ function harness(modelReplies, extraReplies = {}) {
     "g2-form", "g2-target-summary", "g2-language-ids", "g2-root-key", "g2-root-value",
     "g2-repository-confirmed", "g2-empty-confirmed", "g2-scope-locked", "g2-smoke-symbol",
     "g2-smoke-link-verified", "g2-smoke-create", "g2-smoke-cleanup", "g2-smoke-status", "g2-languages-verified", "g2-fixture-removed", "g2-status",
-    "g2-save", "g2-approve", "project-delete",
+    "g2-save", "g2-approve", "project-delete", "g2-check-status", "g2-check-run", "g2-check-boxes",
     "pilot-workflow", "pilot-work-section", "pilot-target-summary", "pilot-saved-area",
     "pilot-design-status", "pilot-design", "pilot-design-retry", "pilot-handoff-status", "pilot-handoff",
     "pilot-handoff-retry", "pilot-area",

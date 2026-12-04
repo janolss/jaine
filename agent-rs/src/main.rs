@@ -1921,6 +1921,10 @@ fn router_with_project_data(
         )
         .route("/v1/system/pick-folder", post(folder_import::pick_folder))
         .route(
+            "/v1/projects/{id}/ims/runs/{run_id}/g2-check",
+            post(g2_smoke::check),
+        )
+        .route(
             "/v1/projects/{id}/ims/runs/{run_id}/g2-smoke",
             post(g2_smoke::smoke).layer(DefaultBodyLimit::max(1024)),
         )

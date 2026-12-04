@@ -206,7 +206,7 @@
 
             <form id="g2-form" class="step-form guided-form" hidden>
               <section class="guided-section">
-                <h3>1. Bekräfta skrivbehörighet och dokumentrot</h3>
+                <h3>1. Kontrollera målrepositoryt</h3>
                 <p id="g2-target-summary" class="hint"></p>
                 <p class="hint">Språk och dokumentrot kommer från det granskade överlämningsunderlaget. Vill du ändra dem, starta en ny körning vid överlämningen.</p>
                 <details>
@@ -218,12 +218,13 @@
                   <label for="g2-root-value">Dokumentrotens URL</label>
                   <input id="g2-root-value" type="text" maxlength="2048" readonly required>
                 </details>
-                <label class="review-check"><input id="g2-repository-confirmed" type="checkbox">
-                  Repository och åtkomst är kontrollerade i 2c8.</label>
-                <label class="review-check"><input id="g2-empty-confirmed" type="checkbox">
-                  Repositoryt har inga modeller.</label>
-                <label class="review-check"><input id="g2-scope-locked" type="checkbox">
-                  Jag har kontrollerat att skrivbehörigheten är låst till målrepositoryt.</label>
+                <p id="g2-check-status" class="check-status" role="status">JAIne kontrollerar målrepositoryt …</p>
+                <button id="g2-check-run" type="button" class="quiet">Kontrollera igen</button>
+                <div id="g2-check-boxes" hidden>
+                  <input id="g2-repository-confirmed" type="checkbox" tabindex="-1">
+                  <input id="g2-empty-confirmed" type="checkbox" tabindex="-1">
+                  <input id="g2-scope-locked" type="checkbox" tabindex="-1">
+                </div>
               </section>
               <section class="guided-section">
                 <h3>2. Testa dokumentlänken</h3>

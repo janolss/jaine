@@ -299,3 +299,4 @@ textarea { resize: vertical; }
   border-bottom: 1px solid var(--line); white-space: pre-line; overflow-wrap: anywhere; }
 .summary-table thead th, .summary-table tr:first-child th { color: var(--muted); font-size: 12px; }
 #handoff-contract { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; line-height: 1.5; }
+p.check-status { white-space: pre-line; font-weight: 600; }

@@ -41,6 +41,7 @@ impl ModelTools for Live<'_> {
 pub(crate) struct Fixture {
     pub repository_id: String,
     pub language_id: String,
+    pub language_ids: Vec<String>,
     pub root_key: String,
     pub root_value: String,
     pub title: String,
@@ -185,7 +186,42 @@ pub(crate) async fn create<T: ModelTools, S: FnMut(Value) -> F, F: Future<Output
     record["status"] = json!("created");
     save(record.clone()).await?;
     steps.push("Smoke-symbolen skapades.".into());
-    Ok(json!({"status": "created", "modelId": model_id, "symbolId": symbol_id, "steps": steps}))
+
+    let titles: serde_json::Map<String, Value> =
+        fixture.language_ids.iter().map(|id| (id.clone(), json!(fixture.title))).collect();
+    let file_name = format!("{}.md", fixture.title.to_lowercase().replace(' ', "-"));
+    tools
+        .call(
+            "link_document",
+            json!({
+                "repositoryId": fixture.repository_id, "symbolId": symbol_id,
+                "documentRootKey": fixture.root_key, "relativePath": file_name,
+                "title": fixture.title, "languageId": fixture.language_id,
+                "titles": titles, "type": "file",
+            }),
+        )
+        .await
+        .map_err(|e| format!("Testdokumentet kunde inte skapas och länkas till symbolen: {e}"))?;
+    record["documentLinked"] = json!(true);
+    save(record.clone()).await?;
+    steps.push(format!("Testdokumentet {file_name} skapades och länkades till symbolen."));
+
+    let verified = tools
+        .call("verify_document_links", json!({"repositoryId": fixture.repository_id}))
+        .await
+        .map_err(|e| format!("Dokumentlänken skapades men kunde inte kontrolleras: {e}"))?;
+    let passed = verified["allPass"].as_bool().or_else(|| verified["data"]["allPass"].as_bool()) == Some(true);
+    record["linkVerified"] = json!(passed);
+    save(record.clone()).await?;
+    steps.push(if passed {
+        "verify_document_links godkände länken för alla språk.".to_owned()
+    } else {
+        format!("verify_document_links godkände inte länken: {verified}")
+    });
+    Ok(json!({
+        "status": "created", "modelId": model_id, "symbolId": symbol_id,
+        "documentLinked": true, "linkVerified": passed, "steps": steps,
+    }))
 }
 
 pub(crate) async fn cleanup<T: ModelTools, S: FnMut(Value) -> F, F: Future<Output = Result<(), String>>>(
@@ -307,6 +343,7 @@ pub async fn smoke(
     let fixture = Fixture {
         repository_id: context.repository_id,
         language_id: context.language_id,
+        language_ids: context.language_ids,
         root_key: context.root_key,
         root_value: context.root_value,
         title: format!("JAIne G2 Smoke {run_id}"),
@@ -343,6 +380,180 @@ pub async fn smoke(
         Ok(value) => reply(StatusCode::OK, value),
         Err(message) => reply(StatusCode::BAD_GATEWAY, json!({"error": message})),
     }
+}
+
+
+// ---------------------------------------------------------------------------------------------
+// Automatic G2 check: JAIne verifies the target repository itself instead of asking the person.
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Debug, Default)]
+pub struct Verification {
+    pub repository_exists: bool,
+    pub empty: bool,
+    pub scope_locked: bool,
+    pub scope: Option<Value>,
+    pub steps: Vec<String>,
+    pub problems: Vec<String>,
+}
+
+fn models_in(value: &Value) -> Option<usize> {
+    match value {
+        Value::Object(map) => {
+            for key in ["models", "items", "data"] {
+                if let Some(inner) = map.get(key) {
+                    if let Some(rows) = inner.as_array() {
+                        return Some(rows.len());
+                    }
+                    if let Some(count) = models_in(inner) {
+                        return Some(count);
+                    }
+                }
+            }
+            map.get("total").and_then(Value::as_u64).map(|total| total as usize)
+        }
+        Value::Array(rows) => Some(rows.len()),
+        Value::String(text) => serde_json::from_str::<Value>(text).ok().and_then(|v| models_in(&v)),
+        _ => None,
+    }
+}
+
+fn denied(scope: &Value, repository: &str) -> bool {
+    let scope = scope.get("data").unwrap_or(scope);
+    scope["denyRepositoryIds"]
+        .as_array()
+        .is_some_and(|ids| ids.iter().any(|id| id.as_str() == Some(repository)))
+}
+
+/// Reads the write scope, locks it to the target if it is free, and looks for models.
+pub async fn verify_target<T: ModelTools>(tools: &T, repository: &str) -> Verification {
+    let mut out = Verification::default();
+    match tools.call("find_models", json!({"repositoryId": repository, "maxResults": "1"})).await {
+        Ok(found) => {
+            out.repository_exists = true;
+            match models_in(&found) {
+                Some(0) => {
+                    out.empty = true;
+                    out.steps.push("Repositoryt finns och har inga modeller.".into());
+                }
+                Some(_) => out.problems.push(
+                    "Repositoryt har redan modeller. G2 kräver ett tomt repository. Välj ett annat, eller skapa ett nytt vid överlämningen.".into(),
+                ),
+                None => out.problems.push("JAIne kunde inte läsa hur många modeller repositoryt har.".into()),
+            }
+        }
+        Err(error) => out.problems.push(format!("JAIne kunde inte läsa repositoryt i 2c8: {error}")),
+    }
+    let mut scope = match tools.call("get_write_scope", json!({})).await {
+        Ok(scope) => scope,
+        Err(error) => {
+            out.problems.push(format!("JAIne kunde inte läsa skrivlåset: {error}"));
+            return out;
+        }
+    };
+    if denied(&scope, repository) {
+        out.problems.push(
+            "Skrivning till det här repositoryt är spärrad av den som driver modelM8. Välj ett annat repository.".into(),
+        );
+        return out;
+    }
+    match locked_repository(&scope) {
+        Some(id) if id == repository => out.steps.push("Skrivlåset ligger på målrepositoryt.".into()),
+        Some(other) => {
+            out.problems.push(format!(
+                "Skrivlåset ligger på ett annat repository ({other}). JAIne kan inte flytta det. Starta om JAIne så nollställs låset, och tryck sedan på Kontrollera igen."
+            ));
+            return out;
+        }
+        None => {
+            if let Err(error) = tools.call("lock_write_repository", json!({"repositoryId": repository})).await {
+                out.problems.push(format!(
+                    "JAIne kunde inte låsa skrivbehörigheten till målrepositoryt ({error}). Kontrollera att skrivning är påslagen i inställningarna och att repositoryt inte är spärrat."
+                ));
+                return out;
+            }
+            scope = match tools.call("get_write_scope", json!({})).await {
+                Ok(scope) => scope,
+                Err(error) => {
+                    out.problems.push(format!("JAIne kunde inte läsa skrivlåset efter låsningen: {error}"));
+                    return out;
+                }
+            };
+            if locked_repository(&scope).as_deref() != Some(repository) {
+                out.problems.push("Skrivlåset kunde inte sättas på målrepositoryt. Starta om JAIne och försök igen.".into());
+                return out;
+            }
+            out.steps.push("JAIne låste skrivbehörigheten till målrepositoryt.".into());
+        }
+    }
+    out.scope_locked = true;
+    out.scope = Some(scope);
+    out
+}
+
+pub async fn check(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    ApiPath((project, run)): ApiPath<(String, String)>,
+) -> Response {
+    if !auth_ok(
+        headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()),
+        &state.config.agent_token,
+    ) {
+        return reply(StatusCode::UNAUTHORIZED, json!({"error": "Unauthorized"}));
+    }
+    let canonical = |value: &str| Uuid::parse_str(value).ok().filter(|id| id.to_string() == value);
+    let (Some(project_id), Some(run_id)) = (canonical(&project), canonical(&run)) else {
+        return reply(StatusCode::BAD_REQUEST, json!({"error": "Invalid ID"}));
+    };
+    let Some(data) = state.project_data.clone() else {
+        return reply(StatusCode::SERVICE_UNAVAILABLE, json!({"error": "Project storage unavailable"}));
+    };
+    let repository = match ims_workflow::g2_target_repository(&data, project_id, run_id) {
+        Ok(repository) => repository,
+        Err(message) => return reply(StatusCode::CONFLICT, json!({"error": message})),
+    };
+    let respond = |v: &Verification, extra: Vec<String>| {
+        let mut problems = v.problems.clone();
+        problems.extend(extra);
+        reply(
+            StatusCode::OK,
+            json!({
+                "repositoryConfirmed": v.repository_exists,
+                "emptyRepositoryConfirmed": v.repository_exists && v.empty,
+                "writeScopeLocked": v.scope_locked && problems.is_empty(),
+                "steps": v.steps,
+                "problems": problems,
+            }),
+        )
+    };
+    if state.config.modelm8_process.as_ref().and_then(|manager| manager.web_test_writes()) != Some(true) {
+        let v = Verification::default();
+        return respond(&v, vec![
+            "Skrivning mot 2c8 är avstängd. Slå på \"Tillåt ändring och radering\" i inställningarna, anslut igen och tryck på Kontrollera igen.".into(),
+        ]);
+    }
+    let tools = Live(&state);
+    let verification = verify_target(&tools, &repository).await;
+    let mut extra = Vec::new();
+    if let Some(scope) = &verification.scope {
+        let text = scope.to_string();
+        if ims_workflow::write_scope_instance(&text, &repository).is_none() {
+            extra.push(
+                "modelM8 visar inte direkt skrivläge med krav på lås på målrepositoryt, eller är äldre än version 3. Uppdatera modelM8 och kontrollera att skrivlås krävs.".to_owned(),
+            );
+        } else if let Ok(Some(context)) = ims_workflow::tool_event_context(&data, &project, &repository) {
+            // The same record a chat call to get_write_scope leaves, so G2 can be approved.
+            if let Err(error) = ims_workflow::store_model_tool_event(
+                data.clone(), context, "get_write_scope", ims_workflow::ToolCallOutcome::Succeeded, None, Some(text), None,
+            )
+            .await
+            {
+                extra.push(format!("Kontrollen kunde inte sparas i körningen: {error}"));
+            }
+        }
+    }
+    respond(&verification, extra)
 }
 
 #[cfg(test)]
@@ -420,6 +631,12 @@ mod tests {
                     let symbol = text("symbolId");
                     json!({"data": s.documents.iter().filter(|d| d.1 == symbol).map(|d| json!({"id": d.0, "source": "mt.documents"})).collect::<Vec<_>>()})
                 }
+                "link_document" => {
+                    let id = format!("dddddddd-0000-4000-8000-{:012}", s.documents.len() + 1);
+                    s.documents.push((id, text("symbolId")));
+                    json!({"ok": true})
+                }
+                "verify_document_links" => json!({"allPass": true}),
                 "unlink_document" => json!({"ok": true}),
                 "delete_mt_document" => {
                     let ids: Vec<String> = args["documentIds"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_owned()).collect();
@@ -447,6 +664,7 @@ mod tests {
         Fixture {
             repository_id: REPO.into(),
             language_id: LANG.into(),
+            language_ids: vec![LANG.into()],
             root_key: "acme-docs".into(),
             root_value: "file:///x/".into(),
             title: "JAIne G2 Smoke run".into(),
@@ -463,6 +681,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_g2_check_locks_a_free_scope_and_explains_what_it_cannot_fix() {
+        let fake = Fake::default();
+        let ok = verify_target(&fake, REPO).await;
+        assert!(ok.repository_exists && ok.empty && ok.scope_locked, "{:?}", ok.problems);
+        assert!(ok.problems.is_empty());
+        assert_eq!(fake.state.lock().unwrap().locked.as_deref(), Some(REPO));
+
+        let other = Fake::default();
+        other.state.lock().unwrap().locked = Some("99999999-0000-4000-8000-000000000000".into());
+        let blocked = verify_target(&other, REPO).await;
+        assert!(!blocked.scope_locked);
+        assert!(blocked.problems.iter().any(|p| p.contains("annat repository") && p.contains("Starta om")));
+        assert_eq!(other.state.lock().unwrap().locked.as_deref(), Some("99999999-0000-4000-8000-000000000000"));
+
+        let busy = Fake::default();
+        busy.state.lock().unwrap().models.push(("m".into(), "Befintlig".into()));
+        let not_empty = verify_target(&busy, REPO).await;
+        assert!(!not_empty.empty);
+        assert!(not_empty.problems.iter().any(|p| p.contains("redan modeller")));
+    }
+
+    #[tokio::test]
     async fn the_chain_locks_scope_makes_the_fixture_and_removes_it_again() {
         let fake = Fake::default();
         let (saved, save) = recorder();
@@ -474,9 +714,9 @@ mod tests {
             assert_eq!(s.roots, ["acme-docs"]);
             assert_eq!((s.models.len(), s.symbols.len()), (1, 1));
         }
-        // The G2 chat links the smoke document to the symbol.
-        let symbol = created["symbolId"].as_str().unwrap().to_owned();
-        fake.state.lock().unwrap().documents.push(("dddddddd-0000-4000-8000-000000000000".into(), symbol));
+        assert_eq!(created["documentLinked"], true);
+        assert_eq!(created["linkVerified"], true);
+        assert_eq!(fake.state.lock().unwrap().documents.len(), 1);
         let recorded = saved.lock().unwrap().last().unwrap().clone();
         assert_eq!(recorded["status"], "created");
         let (saved_after, save_after) = recorder();

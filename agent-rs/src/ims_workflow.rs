@@ -26,8 +26,24 @@ pub(crate) fn run_is_in_g1(data: &std::path::Path, project_id: Uuid, run_id: Uui
 pub(crate) struct G2SmokeContext {
     pub repository_id: String,
     pub language_id: String,
+    pub language_ids: Vec<String>,
     pub root_key: String,
     pub root_value: String,
+}
+
+/// The target repository of a run that is in G2, for the automatic G2 check.
+pub(crate) fn g2_target_repository(
+    data: &std::path::Path,
+    project_id: Uuid,
+    run_id: Uuid,
+) -> Result<String, String> {
+    let run = disk::get(data, project_id, run_id)
+        .map_err(|_| "Körningen kunde inte läsas")?
+        .ok_or("Körningen finns inte")?;
+    if run.phase != WorkflowPhase::G2 || run.status != WorkflowStatus::InProgress {
+        return Err("Kontrollen kan bara köras medan körningen är i G2".into());
+    }
+    run.target_repository_id.ok_or_else(|| "Körningen saknar målrepository".into())
 }
 
 /// What the smoke fixture needs from a run: it must be in G2 with a confirmed, empty
@@ -53,6 +69,7 @@ pub(crate) fn g2_smoke_context(
     Ok(G2SmokeContext {
         repository_id,
         language_id: setup.language_ids.first().cloned().ok_or("Körningen saknar språk")?,
+        language_ids: setup.language_ids.clone(),
         root_key: setup.document_root_key.clone(),
         root_value: setup.document_root_value.clone(),
     })

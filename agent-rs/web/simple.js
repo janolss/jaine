@@ -1238,6 +1238,43 @@ function restoreHandoffArtifact(text, run) {
   $("handoff-empty-confirmed").checked = artifact.setup.emptyRepositoryConfirmed;
 }
 
+// JAIne checks the target itself: that it exists and is empty, and that the write lock sits on it.
+let g2CheckedRun = "";
+
+async function runG2Check({ force = false } = {}) {
+  const run = activeRun;
+  if (!run || run.phase !== "g2" || (!force && g2CheckedRun === `${run.projectId}/${run.id}`)) return;
+  g2CheckedRun = `${run.projectId}/${run.id}`;
+  const status = $("g2-check-status");
+  $("g2-check-run").disabled = true;
+  status.textContent = "JAIne kontrollerar målrepositoryt och skrivlåset i 2c8 …";
+  try {
+    const result = await request(
+      `/v1/projects/${encodeURIComponent(run.projectId)}/ims/runs/${encodeURIComponent(run.id)}/g2-check`,
+      { method: "POST", body: "{}" });
+    if (activeRun?.id !== run.id) return;
+    $("g2-repository-confirmed").checked = result.repositoryConfirmed === true;
+    $("g2-empty-confirmed").checked = result.emptyRepositoryConfirmed === true;
+    $("g2-scope-locked").checked = result.writeScopeLocked === true;
+    const lines = [
+      `${result.repositoryConfirmed ? "✓" : "✗"} Repositoryt finns i 2c8`,
+      `${result.emptyRepositoryConfirmed ? "✓" : "✗"} Repositoryt är tomt`,
+      `${result.writeScopeLocked ? "✓" : "✗"} Skrivlåset ligger på repositoryt`
+    ];
+    status.textContent = lines.join("  ·  ") + (result.problems.length
+      ? `\nDet här behöver du göra: ${result.problems.join(" ")}` : "");
+    updateG2ApprovalButton();
+    if (result.writeScopeLocked) await saveG2Progress();
+  } catch (error) {
+    g2CheckedRun = "";
+    status.textContent = `Kontrollen kunde inte köras: ${error.message}`;
+  } finally {
+    $("g2-check-run").disabled = false;
+  }
+}
+
+$("g2-check-run").addEventListener("click", () => runG2Check({ force: true }));
+
 function restoreG2SetupToForm(setup) {
   const current = setup || {};
   $("g2-target-summary").textContent = activeRun?.targetRepositoryId
@@ -1255,6 +1292,7 @@ function restoreG2SetupToForm(setup) {
   $("g2-languages-verified").checked = current.allLanguagesVerified === true;
   $("g2-fixture-removed").checked = current.fixtureRemoved === true;
   updateG2ApprovalButton();
+  void runG2Check();
 }
 
 // ---------------------------------------------------------------------------
@@ -3040,7 +3078,7 @@ const projectFormPrefixes = [
   "folder-", "plan-", "g0-", "g1-", "g2-", "handoff-", "pilot-", "expansion-", "l0-",
   "consolidation-", "q4-", "q5-", "delivery-", "recovery-", "additional-"
 ];
-const projectStatusIds = ["handoff-suggestion-note", "handoff-contract-problems", "handoff-languages-summary", "g1-auto-status", "g1-auto-setup", "handoff-autofill-status", "handoff-repository-status",
+const projectStatusIds = ["g2-check-status", "handoff-suggestion-note", "handoff-contract-problems", "handoff-languages-summary", "g1-auto-status", "g1-auto-setup", "handoff-autofill-status", "handoff-repository-status",
   "g2-status", "g2-smoke-status", "project-status"];
 
 function resetProjectForms() {
@@ -3054,6 +3092,7 @@ function resetProjectForms() {
     if (el) el.textContent = "";
   }
   g1Watching = "";
+  g2CheckedRun = "";
   for (const id of ["handoff-primary-locale", "handoff-secondary-locale"]) document.getElementById(id).value = "";
   handoffRepositoryId = "";
   handoffRegisterTitles = null;
@@ -3718,7 +3757,7 @@ $("g2-smoke-create").addEventListener("click", async () => {
     $("g2-smoke-symbol").value = created.symbolId;
     updateG2ApprovalButton();
     await saveG2Progress();
-    status.textContent = `${created.steps.join(" ")} Be nu arbetschatten länka testdokumentet och köra verify_document_links för alla språk. Rensa bort testsymbolen när det är klart.`;
+    status.textContent = `${created.steps.join(" ")} Rensa bort testunderlaget när du är klar.`;
   } catch (error) {
     status.textContent = `Testsymbolen kunde inte skapas: ${error.message}`;
   } finally {
