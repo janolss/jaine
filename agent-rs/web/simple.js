@@ -2542,6 +2542,7 @@ async function restoreCurrentEvidence() {
         $("g0-target-repository-reviewed").checked = state.reviewed;
       }
     } else if (activeRun.phase === "g1") {
+      $("g1-auto-setup").textContent = g1AutoSetupText();
       const artifact = await readArtifact(activeProject.id, "G1-DESIGN.md");
       const draft = artifact ? null : await readArtifact(activeProject.id, `G1-DRAFT-${activeRun.id}.json`);
       if (draft) {
@@ -4315,6 +4316,14 @@ function g1HandoffRows(cards) {
   return [...rows];
 }
 
+function g1AutoSetupText() {
+  const label = select => select.selectedOptions?.[0]?.textContent || select.value || "";
+  const provider = label($("provider")), model = $("model").value.trim(), repository = label($("repository"));
+  return model && provider
+    ? `Analysen använder ${provider} · ${model} · repo ${repository || "inget valt"}. Byt i chatten (Ny chatt) om det är fel.`
+    : "Ingen provider eller modell är vald än. Välj dem i chatten (Ny chatt) först.";
+}
+
 async function g1AutoRun() {
   if (g1Auto || !activeProject || !activeRun || activeRun.phase !== "g1") return;
   const status = $("g1-auto-status");
@@ -4330,6 +4339,7 @@ async function g1AutoRun() {
     status.textContent = "Välj Copilot 2c8 eller Ollama; den här varianten kan inte bindas till projekt.";
     return;
   }
+  $("g1-auto-setup").textContent = g1AutoSetupText();
   const auto = g1Auto = { stopped: false, runId: activeRun.id };
   $("g1-auto-start").disabled = true;
   $("g1-auto-stop").hidden = false;

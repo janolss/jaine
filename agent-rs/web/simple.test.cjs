@@ -78,7 +78,7 @@ function harness(modelReplies, extraReplies = {}) {
     "step-instructions", "plan-import-form", "folder-path", "folder-browse", "plan-file", "plan-support-files",
     "plan-import-status", "plan-import-submit", "g0-form", "g0-plan-reviewed", "g0-state",
     "g0-target-repository", "g0-target-repository-reviewed", "g0-submit",
-    "g1-form", "g1-design", "g1-pilot-area", "g1-pilot-process", "g1-planned-areas", "g1-process-register", "g1-auto-start", "g1-auto-stop", "g1-auto-status", "g1-specialist-reviewed", "g1-submit",
+    "g1-form", "g1-design", "g1-pilot-area", "g1-pilot-process", "g1-planned-areas", "g1-process-register", "g1-auto-start", "g1-auto-stop", "g1-auto-status", "g1-auto-setup", "g1-specialist-reviewed", "g1-submit",
     "q4-process-register", "q4-process-register-retry",
     "handoff-form", "handoff-contract", "handoff-contract-rows", "handoff-contract-reviewed",
     "handoff-target-repository", "handoff-repository-status", "handoff-retry-repositories",
