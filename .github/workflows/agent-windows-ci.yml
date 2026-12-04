@@ -163,12 +163,14 @@ jobs:
           "--- $cli (owner: $((Get-Acl $cli).Owner), links: $((fsutil hardlink list $cli | Measure-Object).Count))"
           (Get-FileHash -Algorithm SHA256 $cli).Hash.ToLowerInvariant()
           $env:JAINE_SHOW_ACLS = '1'
+          # Every check runs even if one fails, so that one run shows all that is wrong.
+          $failed = @()
           python scripts/verify_distribution.py $dist
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($LASTEXITCODE -ne 0) { $failed += 'verify_distribution' }
           python scripts/verify_grounded_review.py $dist
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($LASTEXITCODE -ne 0) { $failed += 'verify_grounded_review' }
           python scripts/verify_web_writes.py $dist
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($LASTEXITCODE -ne 0) { $failed += 'verify_web_writes' }
           # modelM8's CI runs this check with nothing but the agent and its package.
           $pair = 'C:\jaine-pair-test'
           New-TrustedDirectory $pair
@@ -176,7 +178,8 @@ jobs:
           Copy-Item "$dist\bin\jaine-agent.exe" "$pair\bin\"
           Copy-Item -Recurse "$dist\modelm8" "$pair\modelm8"
           python scripts/verify_modelm8_pair.py $pair
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($LASTEXITCODE -ne 0) { $failed += 'verify_modelm8_pair' }
+          if ($failed.Count -gt 0) { throw "Failed: $($failed -join ', ')" }
 
       - name: Upload tested distribution
         if: steps.m8.outputs.covered == 'true'
