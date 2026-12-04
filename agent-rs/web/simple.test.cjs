@@ -75,7 +75,7 @@ function harness(modelReplies, extraReplies = {}) {
     "empty-new", "project-workspace", "workspace-back", "page-title", "project-status",
     "project-title", "project-description", "run-status", "rerun-open", "workflow-stepper",
     "step-kicker", "step-title", "step-purpose", "step-owner", "step-write-policy",
-    "step-instructions", "plan-import-form", "plan-file", "plan-support-files",
+    "step-instructions", "plan-import-form", "folder-path", "plan-file", "plan-support-files",
     "plan-import-status", "plan-import-submit", "g0-form", "g0-plan-reviewed", "g0-state",
     "g0-target-repository", "g0-target-repository-reviewed", "g0-submit",
     "g1-form", "g1-design", "g1-pilot-area", "g1-pilot-process", "g1-planned-areas", "g1-process-register", "g1-specialist-reviewed", "g1-submit",

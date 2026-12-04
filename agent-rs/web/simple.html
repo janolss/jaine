@@ -92,13 +92,20 @@
             <ol id="step-instructions" class="step-instructions"></ol>
 
             <form id="plan-import-form" class="step-form" hidden>
-              <label for="plan-file">Ifylld IMS-plan <span>Obligatorisk</span></label>
-              <input id="plan-file" type="file" accept=".txt,.md,text/plain,text/markdown">
-              <p class="hint">Endast UTF-8-text, högst 4 MiB. Planen sparas som en oföränderlig källversion.</p>
-              <label for="plan-support-files">Kompletterande underlag <span>Valfritt</span></label>
-              <input id="plan-support-files" type="file" accept=".txt,.md,text/plain,text/markdown" multiple>
+              <label for="folder-path">Mapp med ert ledningssystem <span>Räcker</span></label>
+              <input id="folder-path" type="text" autocomplete="off" spellcheck="false"
+                placeholder="/Users/…/MittForetag (pdf, Word, Excel, PowerPoint, md, txt, csv)">
+              <p class="hint">JAIne läser alla dokument i mappen, tar fram ett förslag på plan, omfattning och pilotområde och startar G0. Du bekräftar förslaget i nästa steg.</p>
+              <details class="own-plan">
+                <summary>Jag har redan en ifylld plan</summary>
+                <label for="plan-file">Ifylld IMS-plan</label>
+                <input id="plan-file" type="file" accept=".txt,.md,text/plain,text/markdown">
+                <p class="hint">Endast UTF-8-text, högst 4 MiB. Planen sparas som en oföränderlig källversion.</p>
+                <label for="plan-support-files">Kompletterande underlag <span>Valfritt</span></label>
+                <input id="plan-support-files" type="file" accept=".txt,.md,text/plain,text/markdown" multiple>
+              </details>
               <p id="plan-import-status" role="status"></p>
-              <button id="plan-import-submit" type="submit" class="primary">Spara baslinje och starta G0</button>
+              <button id="plan-import-submit" type="submit" class="primary">Läs mappen och starta G0</button>
             </form>
 
             <form id="g0-form" class="step-form" hidden>

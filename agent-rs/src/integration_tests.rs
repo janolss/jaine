@@ -13253,3 +13253,59 @@ async fn folder_import_builds_plan_sources_and_a_run_from_a_bare_folder() {
     assert_eq!(run.status(), StatusCode::CREATED);
     let _ = fs::remove_dir_all(&root);
 }
+
+/// `IMS_SAMPLE_DIR=/path/to/folder cargo test folder_import_sample -- --nocapture`
+#[tokio::test]
+async fn folder_import_sample() {
+    use uuid::Uuid;
+    let Some(sample) = std::env::var_os("IMS_SAMPLE_DIR") else {
+        return;
+    };
+    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join(format!("folder-sample-{}", Uuid::new_v4()));
+    let agent = serve(crate::router_with_project_data(
+        test_config("http://127.0.0.1:1", 5000, false, 1),
+        Some(root.join("Data")),
+    ))
+    .await;
+    let client = reqwest::Client::new();
+    let project: Value = client
+        .post(format!("{}/v1/projects", agent.url))
+        .bearer_auth("test-token")
+        .json(&json!({"name": "sample"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let id = project["id"].as_str().unwrap();
+    let started = std::time::Instant::now();
+    let response = client
+        .post(format!("{}/v1/projects/{id}/ims/folder-import", agent.url))
+        .bearer_auth("test-token")
+        .json(&json!({"path": sample.to_string_lossy()}))
+        .send()
+        .await
+        .unwrap();
+    let status = response.status();
+    let imported: Value = response.json().await.unwrap();
+    println!("import {status} in {:?}", started.elapsed());
+    assert_eq!(status, StatusCode::CREATED, "{imported}");
+    println!("sources: {}", imported["sources"].as_array().unwrap().len());
+    println!("unread: {}", imported["unread"]);
+    let run = client
+        .post(format!("{}/v1/projects/{id}/ims/runs", agent.url))
+        .bearer_auth("test-token")
+        .json(&json!({
+            "runId": Uuid::new_v4().to_string(),
+            "planSourceId": imported["planSourceId"],
+            "sourceIds": imported["sourceIds"],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(run.status(), StatusCode::CREATED);
+    let _ = std::fs::remove_dir_all(&root);
+}

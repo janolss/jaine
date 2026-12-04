@@ -48,8 +48,8 @@ const workflowStages = [
   { id: "baseline", label: "Plan", title: "Lägg grunden för projektet",
     owner: "Du väljer och bekräftar underlaget", writes: "Ingen 2c8-skrivning",
     purpose: "En körning börjar alltid från en låst plan- och källbaslinje. Äldre underlag ändras aldrig.",
-    instructions: ["Välj den ifyllda IMS-planen.", "Lägg till underlag som ska ingå i samma baslinje.",
-      "JAIne sparar dokumenten oföränderliga och skapar en ny körning från G0."] },
+    instructions: ["Ange mappen med ert ledningssystem – blandade filer går bra.", "JAIne läser dokumenten, föreslår plan, omfattning och pilotområde och sparar allt oföränderligt.",
+      "Körningen startar i G0 med förslaget förifyllt för dig att bekräfta."] },
   { id: "g0", phase: "g0", label: "G0", title: "Förbered uppdraget",
     owner: "Du – konsult", writes: "Ingen modellskrivning",
     purpose: "Säkerställ att planen är komplett, avgränsningen är tydlig och verksamheten har bekräftat förutsättningarna.",
@@ -2792,12 +2792,75 @@ $("project-create-form").addEventListener("submit", async event => {
 
 $("project-create").addEventListener("cancel", () => { pendingProjectCreate = null; });
 
+function g0DraftFromParameters(p, unread) {
+  const lines = [
+    `Uppdrag: visuellt ledningssystem för ${p.orgName} (${p.standards}).`,
+    `Underlag: ${p.fileCount} filer i mappen, ${p.extracted} lästa.`,
+    `Språk: primärt ${p.primaryLocale}, sekundärt ${p.secondaryLocale}.`,
+    `Processregister: ${p.processRegister}`,
+    `Styrdokument: ${p.governanceDoc}`,
+    `Pilotområde (förslag): ${p.pilotArea}. Skrivning sker först efter pilotgranskning.`,
+    "",
+    "Agentens antaganden – stäm av med verksamheten:",
+    ...p.notes.map(note => `- ${note}`)
+  ];
+  if (unread.length) lines.push("", `Filer som inte kunde läsas (${unread.length}): ${unread.slice(0, 8).map(u => u.file).join(", ")}${unread.length > 8 ? " …" : ""}`);
+  return lines.join("\n");
+}
+
+async function importFromFolder(folderPath) {
+  $("plan-import-submit").disabled = true;
+  $("plan-import-status").textContent = "Läser alla dokument i mappen … det kan ta en stund för stora mappar.";
+  try {
+    const imported = await request(
+      `/v1/projects/${encodeURIComponent(activeProject.id)}/ims/folder-import`,
+      { method: "POST", body: JSON.stringify({ path: folderPath }) }
+    );
+    const now = Date.now();
+    await saveSourceIndex(activeProject.id, imported.sources.map(source => ({
+      sourceId: source.sourceId, name: source.name, kind: source.kind,
+      sha256: source.sha256, size: source.size, importedAtMs: now
+    })));
+    const result = await request(`/v1/projects/${encodeURIComponent(activeProject.id)}/ims/runs`, {
+      method: "POST",
+      body: JSON.stringify({
+        runId: randomId(),
+        planSourceId: imported.planSourceId,
+        sourceIds: imported.sourceIds
+      })
+    });
+    $("folder-path").value = "";
+    await refreshProjects();
+    [projectRuns] = await Promise.all([
+      loadRuns(activeProject.id), loadProjectSources(activeProject.id)
+    ]);
+    activeRun = result;
+    focusedStage = null;
+    await restoreCurrentEvidence();
+    if (!$("g0-state").value) {
+      $("g0-state").value = g0DraftFromParameters(imported.parameters, imported.unread);
+      $("g0-target-repository").value = `${imported.parameters.orgName} IMS`;
+    }
+    $("project-status").textContent = "";
+    renderProjectWorkspace();
+  } catch (error) {
+    $("plan-import-status").textContent = `Mappen kunde inte läsas: ${error.message}`;
+  } finally {
+    $("plan-import-submit").disabled = false;
+  }
+}
+
 $("plan-import-form").addEventListener("submit", async event => {
   event.preventDefault();
   if (!activeProject) return;
+  const folderPath = $("folder-path").value.trim();
+  if (folderPath) {
+    await importFromFolder(folderPath);
+    return;
+  }
   const planFile = $("plan-file").files?.[0];
   if (!planFile) {
-    $("plan-import-status").textContent = "Välj en ifylld plan innan du startar G0.";
+    $("plan-import-status").textContent = "Ange en mapp, eller välj en ifylld plan, innan du startar G0.";
     return;
   }
   const supportFiles = [...($("plan-support-files").files || [])];
