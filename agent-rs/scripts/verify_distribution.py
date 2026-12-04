@@ -277,17 +277,14 @@ def close_console_and_wait(process, distribution):
     running = proc.processes_under(distribution)
     if not running:
         raise RuntimeError("No program of the package is running in the console")
-    # Without /F, taskkill asks the window to close (WM_CLOSE): the agent gets CTRL_CLOSE_EVENT.
-    closed = subprocess.run(["taskkill", "/PID", str(process.pid)], capture_output=True, text=True,
-                            check=False)
+    closed = proc.close_console_window(process.pid)
     deadline = time.monotonic() + 20
     while True:
         remaining = [pid for pid in proc.processes_under(distribution) if proc.pid_alive(pid)]
         if process.poll() is not None and not remaining:
             return
         if time.monotonic() >= deadline:
-            raise RuntimeError("Web mode survived its closed console: {} (taskkill {}: {} {})".format(
-                remaining, closed.returncode, closed.stdout.strip(), closed.stderr.strip()))
+            raise RuntimeError("Web mode survived its closed console: {} ({})".format(remaining, closed))
         time.sleep(0.2)
 
 

@@ -103,6 +103,42 @@ def scratch_directory(prefix, dir=None):
         shutil.rmtree(path, ignore_errors=True)
 
 
+# Run in a child process: it detaches from its own console, attaches to the target's console,
+# reads that console's window and posts WM_CLOSE to it, as the window's close button does.
+_CLOSE_CONSOLE = """
+import ctypes, sys
+kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+user32 = ctypes.WinDLL("user32", use_last_error=True)
+kernel32.GetConsoleWindow.restype = ctypes.c_void_p
+user32.PostMessageW.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t, ctypes.c_ssize_t]
+kernel32.FreeConsole()
+if not kernel32.AttachConsole(int(sys.argv[1])):
+    sys.exit("AttachConsole failed: error {}".format(ctypes.get_last_error()))
+window = kernel32.GetConsoleWindow()
+kernel32.FreeConsole()
+if not window:
+    sys.exit("The console has no window")
+if not user32.PostMessageW(window, 0x0010, 0, 0):
+    sys.exit("PostMessage failed: error {}".format(ctypes.get_last_error()))
+print("WM_CLOSE posted to window", window)
+"""
+
+
+def close_console_window(pid):
+    """Windows: close the console window of the process `pid`, as clicking its close button does.
+
+    The agent then gets CTRL_CLOSE_EVENT. `taskkill` without /F cannot do this: it answers that
+    a console program can only be terminated forcefully. Returns what the helper printed.
+    """
+    import sys
+    result = subprocess.run([sys.executable, "-c", _CLOSE_CONSOLE, str(pid)],
+                            capture_output=True, text=True, timeout=30, check=False)
+    output = (result.stdout + result.stderr).strip()
+    if result.returncode != 0:
+        raise RuntimeError("Could not close the console window: {}".format(output))
+    return output
+
+
 def base_env(home, extra=None, path=None):
     """A minimal environment for the agent with every user directory inside `home`.
 
