@@ -117,7 +117,7 @@ def verify_missing_bundled_launcher(agent):
 
 def verify_doctor_modelm8(agent, directory, version):
     """The bundled modelM8 must satisfy the agent's own diagnostic check."""
-    with tempfile.TemporaryDirectory(prefix=".jaine-doctor-test-", dir=directory) as cwd:
+    with proc.scratch_directory(prefix=".jaine-doctor-test-", dir=directory) as cwd:
         result = subprocess.run(
             [str(agent), "doctor", "--modelm8"],
             cwd=cwd,
@@ -205,7 +205,7 @@ def wait_for_web(process, log_path):
 @contextlib.contextmanager
 def web_agent(agent, directory, extra_env=None):
     """Run `jaine-agent web` in an empty home; yield its address, token and home."""
-    with tempfile.TemporaryDirectory(prefix=".jaine-web-test-", dir=directory) as temp:
+    with proc.scratch_directory(prefix=".jaine-web-test-", dir=directory) as temp:
         home = Path(temp)
         env = web_environment(home, extra_env)
         log_path = home / "agent.log"
@@ -230,7 +230,7 @@ def process_group_alive(group):
 def verify_start_file(distribution, target="macos-arm64"):
     """The double-click file starts web mode, and closing its terminal stops it."""
     start_file = distribution / start_file_for(target)
-    with tempfile.TemporaryDirectory(prefix=".jaine-start-test-", dir=distribution.parent) as temp:
+    with proc.scratch_directory(prefix=".jaine-start-test-", dir=distribution.parent) as temp:
         home = Path(temp)
         env = web_environment(home)
         log_path = home / "agent.log"
@@ -352,7 +352,7 @@ def verify_agent_chat(distribution, agent, modelm8, copilot):
             "USE_LLM": "false",
             "SOURCE_GROUNDED": "false",
         }
-        with tempfile.TemporaryDirectory(prefix=".jaine-dist-test-", dir=distribution.parent) as cwd, \
+        with proc.scratch_directory(prefix=".jaine-dist-test-", dir=distribution.parent) as cwd, \
                 tempfile.TemporaryFile(mode="w+") as log:
             env = proc.base_env(cwd, extra)
             if copilot:
