@@ -2543,6 +2543,17 @@ async function restoreCurrentEvidence() {
       }
     } else if (activeRun.phase === "g1") {
       const artifact = await readArtifact(activeProject.id, "G1-DESIGN.md");
+      const draft = artifact ? null : await readArtifact(activeProject.id, `G1-DRAFT-${activeRun.id}.json`);
+      if (draft) {
+        // Generated from the imported folder; the specialist reviews and corrects it.
+        const proposal = JSON.parse(draft.text);
+        $("g1-design").value = proposal.design;
+        $("g1-pilot-area").value = proposal.pilotArea;
+        $("g1-pilot-process").value = proposal.pilotProcess;
+        $("g1-planned-areas").value = proposal.plannedAreas.join("\n");
+        $("g1-process-register").value = proposal.processRegister
+          .map(entry => `${entry.title} | ${entry.sourceId}`).join("\n");
+      }
       if (artifact) {
         if (artifact.text.startsWith("<!-- IMS-G1-SCOPE\n")) {
           const design = parseG1Design(artifact.text);
@@ -2836,6 +2847,7 @@ async function importFromFolder(folderPath) {
     ]);
     activeRun = result;
     focusedStage = null;
+    await saveArtifact(activeProject.id, `G1-DRAFT-${result.id}.json`, JSON.stringify(imported.g1Draft));
     await restoreCurrentEvidence();
     if (!$("g0-state").value) {
       $("g0-state").value = g0DraftFromParameters(imported.parameters, imported.unread);

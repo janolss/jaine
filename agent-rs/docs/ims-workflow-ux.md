@@ -214,8 +214,12 @@ details remain in [storage.md](storage.md).
 
 ## Open decisions for later milestones
 
-- How users provide a document folder and how DOCX/PDF/XLSX extraction is
-  performed, including unsupported or failed files.
+- ~~How users provide a document folder and how DOCX/PDF/XLSX extraction is
+  performed~~ — decided: the user names a local folder in `/simple`; the agent
+  extracts pdf, docx/dotx, xlsx/xltx, pptx, md, txt, csv and zip listings itself
+  (`POST /v1/projects/{id}/ims/folder-import`), drafts the plan, G0 state and G1
+  design/process register, and starts the run. Unreadable files are listed, not
+  fatal. Still open: scanned PDFs (no OCR) and legacy `.doc`/`.xls`/`.ppt`.
 - Whether a project can have multiple active runs or only one active run in
   the initial version.
 - The exact baseline/version model for source files, generated work files and

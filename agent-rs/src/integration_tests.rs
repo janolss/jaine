@@ -13295,6 +13295,24 @@ async fn folder_import_sample() {
     assert_eq!(status, StatusCode::CREATED, "{imported}");
     println!("sources: {}", imported["sources"].as_array().unwrap().len());
     println!("unread: {}", imported["unread"]);
+    let draft = &imported["g1Draft"];
+    println!("pilot: {} / {}", draft["pilotArea"], draft["pilotProcess"]);
+    println!("areas: {}", draft["plannedAreas"]);
+    let register = draft["processRegister"].as_array().unwrap();
+    println!("register: {} entries", register.len());
+    let titles: std::collections::BTreeSet<String> =
+        register.iter().map(|e| e["title"].as_str().unwrap().to_lowercase()).collect();
+    assert_eq!(titles.len(), register.len(), "register titles must be unique");
+    assert!(register.iter().any(|e| e["title"] == draft["pilotProcess"]), "pilot process in register");
+    assert!(draft["plannedAreas"].as_array().unwrap().contains(&draft["pilotArea"]));
+    assert!(register.iter().all(|e| {
+        let t = e["title"].as_str().unwrap();
+        t.trim() == t && !t.is_empty() && t.len() <= 160
+            && imported["sourceIds"].as_array().unwrap().contains(&e["sourceId"])
+    }));
+    for entry in register.iter().take(40) {
+        println!("  {}", entry["title"]);
+    }
     let run = client
         .post(format!("{}/v1/projects/{id}/ims/runs", agent.url))
         .bearer_auth("test-token")

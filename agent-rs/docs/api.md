@@ -45,6 +45,7 @@ them.
 | `POST`, `GET /v1/projects` | Create / list all projects. |
 | `GET /v1/project-pages` | List projects, paged. |
 | `GET /v1/projects/{id}` | Read a project. |
+| `POST /v1/projects/{id}/ims/folder-import` | Body `{"path": "/absolute/folder"}`. Reads every document in a local folder, stores extracted text as baseline sources (inventory + up to 60 bundles) and a generated plan, and returns `planSourceId`, `sourceIds`, derived `parameters`, `unread` files and a `g1Draft`. Start the run with the returned IDs. |
 | `POST`, `GET /v1/projects/{id}/ims/runs` | Create an immutable IMS run baseline / list run summaries. |
 | `GET /v1/projects/{id}/ims/runs/{runId}` | Read an IMS run without opening a chat session. |
 | `GET /v1/projects/{id}/ims/runs/{runId}/tool-events` | Read run-bound tool events and write state. |

@@ -334,6 +334,8 @@ fn zip_listing(path: &Path) -> Result<String, String> {
 pub(crate) struct Bundle {
     pub name: String,
     pub text: String,
+    /// Relative paths of the files whose text is in this bundle.
+    pub files: Vec<String>,
 }
 
 /// Groups extracted files into at most `max_bundles` text sources of at most `max_bytes`
@@ -352,14 +354,14 @@ pub(crate) fn bundle(files: &[FileEntry], max_bundles: usize, max_bytes: usize) 
 fn bundle_with_limit(files: &[FileEntry], limit: usize) -> Vec<Bundle> {
     let mut bundles: Vec<Bundle> = Vec::new();
     let mut counters: BTreeMap<String, usize> = BTreeMap::new();
-    let mut current: Option<(String, String)> = None;
-    let flush = |current: &mut Option<(String, String)>,
+    let mut current: Option<(String, String, Vec<String>)> = None;
+    let flush = |current: &mut Option<(String, String, Vec<String>)>,
                  bundles: &mut Vec<Bundle>,
                  counters: &mut BTreeMap<String, usize>| {
-        if let Some((top, text)) = current.take() {
+        if let Some((top, text, files)) = current.take() {
             let n = counters.entry(top.clone()).or_insert(0);
             *n += 1;
-            bundles.push(Bundle { name: format!("Underlag {top} ({n})"), text });
+            bundles.push(Bundle { name: format!("Underlag {top} ({n})"), text, files });
         }
     };
     for file in files.iter().filter(|file| !file.text.trim().is_empty()) {
@@ -367,13 +369,14 @@ fn bundle_with_limit(files: &[FileEntry], limit: usize) -> Vec<Bundle> {
         let top = file.top_folder().to_owned();
         let switch = current
             .as_ref()
-            .is_some_and(|(cur, text)| *cur != top || text.len() + section.len() > limit);
+            .is_some_and(|(cur, text, _)| *cur != top || text.len() + section.len() > limit);
         if switch {
             flush(&mut current, &mut bundles, &mut counters);
         }
-        let entry = current.get_or_insert_with(|| (top.clone(), String::new()));
+        let entry = current.get_or_insert_with(|| (top.clone(), String::new(), Vec::new()));
         // A single file larger than the limit gets a bundle of its own.
         entry.1.push_str(&section);
+        entry.2.push(file.rel.clone());
     }
     flush(&mut current, &mut bundles, &mut counters);
     bundles
@@ -664,6 +667,173 @@ Full filförteckning: källan *Inventering*. Texten finns som källor *Underlag 
         areas = areas,
         notes = notes,
     )
+}
+
+// ---------------------------------------------------------------------------
+// G1 draft: process register, planned areas and design text, all marked as proposals
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct G1Draft {
+    pub design: String,
+    pub pilot_area: String,
+    pub pilot_process: String,
+    pub planned_areas: Vec<String>,
+    pub process_register: Vec<RegisterEntry>,
+}
+
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RegisterEntry {
+    pub title: String,
+    pub source_id: String,
+}
+
+fn process_title(rel: &str) -> String {
+    let name = rel.rsplit('/').next().unwrap_or(rel);
+    let stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
+    let stem = stem.trim_end_matches(".docx").trim_end_matches(".pdf");
+    // drop trailing version/date tokens such as "v2.0 2025-11-13" or "ver 1.1 20250227"
+    let words: Vec<&str> = stem.split_whitespace().collect();
+    let cut = words
+        .iter()
+        .position(|w| {
+            let lw = w.to_lowercase();
+            let has_digit = w.chars().any(|c| c.is_ascii_digit());
+            ((lw.starts_with('v') || lw == "ver" || lw == "veer" || lw == "version") && (has_digit || lw == "ver" || lw == "version"))
+                || (has_digit && w.chars().filter(|c| c.is_ascii_digit()).count() >= 4)
+        })
+        .unwrap_or(words.len());
+    let mut kept: Vec<&str> = words[..cut].to_vec();
+    while let Some(last) = kept.last() {
+        let numeric = last.chars().all(|c| c.is_ascii_digit() || c == '.');
+        let open_paren = last.starts_with('(') && !last.ends_with(')');
+        if numeric || open_paren || matches!(*last, "-" | "–" | "—") || last.eq_ignore_ascii_case("veer") {
+            kept.pop();
+        } else {
+            break;
+        }
+    }
+    let title = kept.join(" ").replace('|', "/");
+    if title.trim().is_empty() { stem.replace('|', "/") } else { title }
+}
+
+fn is_process_document(rel: &str) -> bool {
+    let name = rel.rsplit('/').next().unwrap_or(rel).to_lowercase();
+    let wanted = ["practice", "anvisning", "instruktion", "rutin", "procedure", "process", "riktlinje", "directive", "direktiv", "standard"];
+    let unwanted = ["mall ", "template", "bilaga", "register", "record", "log", "minutes", "plan.", "draft", "old", "archive", "formulär", "form."];
+    wanted.iter().any(|key| name.contains(key)) && !unwanted.iter().any(|key| name.contains(key) || rel.to_lowercase().contains(&format!("/{key}")))
+}
+
+/// `source_of` maps a relative file path to the baseline source holding its text.
+pub(crate) fn g1_draft(
+    p: &PlanParameters,
+    files: &[FileEntry],
+    source_of: &BTreeMap<String, String>,
+) -> G1Draft {
+    let mut areas: Vec<String> = Vec::new();
+    for file in files {
+        if file.area != "(rot)" && !areas.contains(&file.area) {
+            areas.push(file.area.clone());
+        }
+    }
+    areas.sort_by_key(|area| (area != &p.pilot_area, area.clone()));
+    if !areas.contains(&p.pilot_area) {
+        // The pilot can be a process family inside an area (e.g. Sales); it still has to be planned.
+        areas.insert(0, p.pilot_area.clone());
+    }
+    areas.truncate(32);
+
+    let mut register: Vec<RegisterEntry> = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut entries_by_area: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let pilot_key = p.pilot_area.to_lowercase();
+    let mut pilot_process = String::new();
+    for file in files.iter().filter(|f| is_process_document(&f.rel)) {
+        let Some(source_id) = source_of.get(&file.rel) else { continue };
+        let title = process_title(&file.rel);
+        if register.len() >= 256 || !seen.insert(title.to_lowercase()) {
+            continue;
+        }
+        if pilot_process.is_empty()
+            && (file.area == p.pilot_area || title.to_lowercase().contains(&pilot_key))
+        {
+            pilot_process = title.clone();
+        }
+        entries_by_area.entry(file.area.clone()).or_default().push(title.clone());
+        register.push(RegisterEntry { title, source_id: source_id.clone() });
+    }
+    if pilot_process.is_empty() {
+        if let Some(first) = register.first() {
+            pilot_process = first.title.clone();
+        }
+    }
+
+    let mut design = String::from(
+        "# G1-designunderlag — FÖRSLAG genererat av JAIne
+
+Allt nedan är härlett ur mappstruktur och filnamn och är märkt FÖRSLAG tills en verksamhetsspecialist har granskat det. Innehållet i dokumenten har ännu inte tolkats till steg, roller eller flöden.
+
+## Processkort (FÖRSLAG)
+
+",
+    );
+    for (area, titles) in &entries_by_area {
+        design.push_str(&format!("### {area}
+"));
+        for title in titles {
+            design.push_str(&format!("- {title} — FÖRSLAG, steg/RACI/handoffs BEHÖVER BEKRÄFTAS
+"));
+        }
+        design.push_str("\n");
+    }
+    design.push_str("## CATALOG.md (skelett)
+
+| Område | Dokument | Föreslagen process |
+|---|---|---|
+");
+    for area in &areas {
+        let docs = files.iter().filter(|f| &f.area == area).count();
+        let procs = entries_by_area.get(area).map_or(0, Vec::len);
+        design.push_str(&format!("| {area} | {docs} | {procs} |
+"));
+    }
+    design.push_str("
+## SOURCE-MAP.md (skelett)
+
+| Källfil | Status |
+|---|---|
+");
+    for file in files.iter().filter(|f| source_of.contains_key(&f.rel)).take(300) {
+        design.push_str(&format!("| {} | extracted |
+", file.rel.replace('|', "/")));
+    }
+    design.push_str(&format!(
+        "
+## Föreslagen dokumentrot
+
+`file://{}` (DOC_BASE_URL tom).
+
+## Öppna frågor (BEHÖVER BEKRÄFTAS)
+
+",
+        p.source_dir
+    ));
+    for note in &p.notes {
+        design.push_str(&format!("- {note}\n"));
+    }
+    design.push_str(
+        "- Är processlistan komplett och rätt avgränsad? Dokument som inte är processer kan ha tagits med, och processer kan saknas.\n",
+    );
+
+    G1Draft {
+        design,
+        pilot_area: p.pilot_area.clone(),
+        pilot_process,
+        planned_areas: areas,
+        process_register: register,
+    }
 }
 
 pub(crate) fn resolve_folder(path: &str) -> Result<PathBuf, String> {

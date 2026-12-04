@@ -95,9 +95,15 @@ fn import(
         fe::inventory_markdown(&root_name, &files),
     )?];
     let bundles = fe::bundle(&files, MAX_BUNDLES, MAX_BUNDLE_BYTES);
+    let mut source_of = std::collections::BTreeMap::new();
     for bundle in bundles {
-        source_ids.push(store(format!("{}.md", bundle.name), "source", bundle.text)?);
+        let id = store(format!("{}.md", bundle.name), "source", bundle.text)?;
+        for file in bundle.files {
+            source_of.insert(file, id.to_string());
+        }
+        source_ids.push(id);
     }
+    let g1_draft = fe::g1_draft(&parameters, &files, &source_of);
     let unread: Vec<_> = files
         .iter()
         .filter(|file| file.text.trim().is_empty())
@@ -109,5 +115,6 @@ fn import(
         "sources": stored,
         "parameters": parameters,
         "unread": unread,
+        "g1Draft": g1_draft,
     }))
 }
