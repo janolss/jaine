@@ -766,6 +766,8 @@ function renderStepDetails(index, readOnly) {
     $("pilot-review-section").hidden = activeRun.status !== "waiting_for_user";
     $("pilot-correction-section").hidden = activeRun.status !== "needs_correction";
     restorePilotEvidenceToForm(activeRun.pilotEvidence, activeRun.status);
+    renderPilotAuto();
+    void loadPilotAuto(activeRun);
     void loadPilotDesign(activeRun);
     void loadPilotHandoff(activeRun);
   } else if (selectedCurrent && stage.id === "expansion") {
@@ -1595,6 +1597,11 @@ function readPilotEvidenceFromForm() {
   if (!pilotHandoff || pilotHandoffKey !== `${activeRun.projectId}/${activeRun.id}/${handoffRef?.artifactRevision || ""}`) {
     throw new Error("Läs det revisionsbundna handoff-kontraktet innan piloten fortsätter.");
   }
+  const autoNow = currentPilotAuto();
+  if (autoNow && activeRun.status === "in_progress") {
+    $("pilot-detail-ids").value = autoNow.detailModelIds.join("\n");
+    $("pilot-overview-id").value = autoNow.overviewModelId || "";
+  }
   const detailModelIds = $("pilot-detail-ids").value.split(/[\s,;]+/).filter(Boolean);
   if (detailModelIds.length > 32
       || detailModelIds.some(id => !workflowUuidPattern.test(id))
@@ -1610,13 +1617,17 @@ function readPilotEvidenceFromForm() {
   if (new TextEncoder().encode(reviewNotes).length > 16_384) {
     throw new Error("Beslutsnoteringarna överskrider gränsen på 16 KiB.");
   }
-  const modelReviews = ["waiting_for_user", "needs_correction"].includes(activeRun.status)
+  const auto = currentPilotAuto();
+  const modelReviews = auto ? auto.modelReviews
+    : ["waiting_for_user", "needs_correction"].includes(activeRun.status)
     ? activeRun.pilotEvidence?.modelReviews || []
     : readPilotModelChecks("review", "review_process_model", [...detailModelIds, ...(overviewValue ? [overviewValue] : [])]);
-  const modelBreakdowns = ["waiting_for_user", "needs_correction"].includes(activeRun.status)
+  const modelBreakdowns = auto ? auto.modelBreakdowns
+    : ["waiting_for_user", "needs_correction"].includes(activeRun.status)
     ? activeRun.pilotEvidence?.modelBreakdowns || []
     : readPilotModelChecks("breakdown", "get_breakdowns", detailModelIds);
-  const checks = ["waiting_for_user", "needs_correction"].includes(activeRun.status)
+  const checks = auto ? auto.checks
+    : ["waiting_for_user", "needs_correction"].includes(activeRun.status)
     ? activeRun.pilotEvidence?.checks || []
     : readPilotChecks();
   return {
@@ -4611,6 +4622,142 @@ for (const event of ["input", "change"]) {
     updatePilotButtons(true);
   });
 }
+
+// The pilot is built and checked by JAIne. The result is kept per run; the person only approves it.
+const pilotAutoResults = new Map();
+
+function currentPilotAuto() {
+  if (!activeRun) return null;
+  return pilotAutoResults.get(`${activeRun.projectId}/${activeRun.id}`) || null;
+}
+
+const PILOT_CHECK_LABELS = {
+  verify_handoffs: "Överlämningar mellan processerna",
+  verify_document_links: "Dokumentlänkar",
+  list_untranslated_symbols: "Översättningar"
+};
+
+function renderPilotAuto() {
+  const auto = currentPilotAuto();
+  const result = $("pilot-auto-result");
+  result.hidden = !auto;
+  const waiting = activeRun?.status === "waiting_for_user";
+  const writable = activeRun?.phase === "pilot" && activeRun.status === "in_progress";
+  $("pilot-run").hidden = Boolean(auto) || !writable;
+  if (!auto) {
+    $("pilot-approve").disabled = !waiting;
+    return;
+  }
+  $("pilot-auto-steps").replaceChildren(...[...(auto.steps || []), ...(auto.skipped || [])].map(text => {
+    const item = document.createElement("li");
+    item.textContent = text;
+    return item;
+  }));
+  const rows = [
+    ...auto.modelReviews.map((item, index) => [`Granskning av modell ${index + 1}`, item.check.passed]),
+    ...auto.modelBreakdowns.map((item, index) => [`Nedbrytning av modell ${index + 1}`, item.check.passed]),
+    ...auto.checks.map(item => [PILOT_CHECK_LABELS[item.tool] || item.tool, item.passed])
+  ];
+  $("pilot-auto-checks").replaceChildren(...rows.map(([label, passed]) => {
+    const row = document.createElement("tr");
+    for (const text of [label, passed ? "Godkänd" : "Inte godkänd"]) {
+      const cell = document.createElement("td");
+      cell.textContent = text;
+      row.append(cell);
+    }
+    return row;
+  }));
+  $("pilot-auto-problems").replaceChildren(...(auto.problems || []).map(text => {
+    const item = document.createElement("li");
+    item.textContent = text;
+    return item;
+  }));
+  $("pilot-approve").disabled = !(waiting || (writable && auto.allPassed));
+}
+
+async function loadPilotAuto(run) {
+  const key = `${run.projectId}/${run.id}`;
+  if (pilotAutoResults.has(key) || run.phase !== "pilot") return;
+  try {
+    const artifact = await readArtifact(run.projectId, `PILOT-AUTO-${run.id}.json`);
+    if (artifact && typeof artifact.text === "string" && activeRun?.id === run.id) {
+      pilotAutoResults.set(key, JSON.parse(artifact.text));
+      renderPilotAuto();
+      updatePilotButtons();
+    }
+  } catch {
+    // No saved result means the pilot has not been built yet.
+  }
+}
+
+$("pilot-run").addEventListener("click", async () => {
+  if (!activeProject || !activeRun || activeRun.phase !== "pilot" || activeRun.status !== "in_progress") return;
+  const run = activeRun;
+  $("pilot-run").disabled = true;
+  $("pilot-status").textContent = "JAIne bygger och kontrollerar piloten. Det kan ta några minuter …";
+  try {
+    const auto = await request(
+      `/v1/projects/${encodeURIComponent(run.projectId)}/ims/runs/${encodeURIComponent(run.id)}/pilot-run`,
+      { method: "POST", body: JSON.stringify({ provider: $("provider").value, model: $("model").value.trim() }) }
+    );
+    pilotAutoResults.set(`${run.projectId}/${run.id}`, auto);
+    $("pilot-status").textContent = auto.allPassed
+      ? "Piloten är byggd och alla kontroller är godkända. Granska resultatet och godkänn."
+      : "Piloten byggdes, men några kontroller blev inte godkända. Se resultatet nedan.";
+    renderPilotAuto();
+    updatePilotButtons();
+  } catch (error) {
+    $("pilot-status").textContent = `Piloten kunde inte byggas: ${error.message}`;
+  } finally {
+    $("pilot-run").disabled = false;
+  }
+});
+
+async function submitPilotAuto() {
+  for (const id of ["pilot-models-reviewed", "pilot-findings-resolved", "pilot-breakdowns-linked",
+    "pilot-translations-verified", "pilot-documents-verified", "pilot-handoffs-verified"]) {
+    $(id).checked = true;
+  }
+  const evidence = readPilotEvidenceFromForm();
+  if (!pilotEvidenceReadyForReview(evidence)) {
+    throw new Error("Underlaget från bygget är inte komplett.");
+  }
+  return savePilotState(evidence, "submitted");
+}
+
+$("pilot-approve").addEventListener("click", async () => {
+  if (!activeProject || !activeRun || activeRun.phase !== "pilot") return;
+  $("pilot-approve").disabled = true;
+  $("pilot-status").textContent = "Sparar godkännandet …";
+  try {
+    if (activeRun.status === "in_progress") await submitPilotAuto();
+    $("pilot-client-reviewed").checked = true;
+    $("pilot-source-fidelity-reviewed").checked = true;
+    updatePilotButtons();
+    $("pilot-accept").click();
+  } catch (error) {
+    $("pilot-status").textContent = `Piloten kunde inte godkännas: ${error.message}`;
+    renderPilotAuto();
+  }
+});
+
+$("pilot-reject-auto").addEventListener("click", async () => {
+  if (!activeProject || !activeRun || activeRun.phase !== "pilot") return;
+  const notes = $("pilot-reject-notes").value.trim();
+  if (!notes) {
+    $("pilot-status").textContent = "Skriv vad som behöver rättas innan du avslår piloten.";
+    return;
+  }
+  try {
+    if (activeRun.status === "in_progress") await submitPilotAuto();
+    $("pilot-client-reviewed").checked = true;
+    $("pilot-review-notes").value = notes;
+    updatePilotButtons();
+    $("pilot-reject").click();
+  } catch (error) {
+    $("pilot-status").textContent = `Piloten kunde inte avslås: ${error.message}`;
+  }
+});
 
 $("pilot-save").addEventListener("click", async () => {
   if (!activeProject || !activeRun || activeRun.phase !== "pilot") return;

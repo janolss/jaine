@@ -205,7 +205,11 @@ pub async fn run(
         Err(message) => return reply(StatusCode::CONFLICT, json!({"error": message})),
     };
     match build_and_check(&state, &data, project_id, run_id, &request, inputs).await {
-        Ok(report) => reply(StatusCode::OK, report),
+        Ok(report) => {
+            // Kept with the project so the result is still there after a reload.
+            let _ = projects::write_artifact_text(data.clone(), project_id, format!("PILOT-AUTO-{run_id}.json"), report.to_string()).await;
+            reply(StatusCode::OK, report)
+        }
         Err(message) => reply(StatusCode::BAD_GATEWAY, json!({"error": message})),
     }
 }
