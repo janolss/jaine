@@ -11,6 +11,8 @@ import platform
 import shutil
 import signal
 import subprocess
+import tempfile
+import uuid
 
 import platforms
 
@@ -52,12 +54,19 @@ def data_dir(home):
 def private_directory(path):
     """Create `path` as a directory only its owner can use, as the agent requires of its state.
 
-    On POSIX `mkdir(mode=0o700)` does that. On Windows the mode is ignored and a process with an
-    elevated token creates the directory owned by the Administrators group, while the agent wants
-    the user itself as owner, so the owner is set to the current user's SID.
+    On POSIX `mkdir(mode=0o700)` does that. On Windows the directory inherits the
+    parent's ACL, and a process with an elevated token creates it owned by the Administrators
+    group, while the agent wants the user itself as owner, so the owner is set to the current
+    user's SID.
     """
     path = Path(path)
-    path.mkdir(mode=0o700)
+    if not WINDOWS:
+        path.mkdir(mode=0o700)
+        return path
+    # No mode: Python's own 0o700 ACL on Windows holds an OWNER RIGHTS entry, which the agent's
+    # checks do not accept. The directory inherits from its parent instead, which the caller has
+    # made trustworthy.
+    path.mkdir()
     if WINDOWS:
         user = subprocess.run(["whoami", "/user", "/fo", "csv", "/nh"], check=True,
                               capture_output=True, text=True).stdout
@@ -72,6 +81,26 @@ def private_directory(path):
                 acl = subprocess.run(["icacls", str(level)], capture_output=True, text=True).stdout
                 print("--- {} (owner: {}; whoami: {})\n{}".format(level, owner, user.strip(), acl), flush=True)
     return path
+
+
+@contextlib.contextmanager
+def scratch_directory(prefix, dir=None):
+    """A temporary directory the agent's trust checks can accept when `dir` is trustworthy.
+
+    On POSIX this is `tempfile.TemporaryDirectory`. On Windows that function gives the directory
+    an ACL with an OWNER RIGHTS entry, which the agent refuses (and as a parent, it breaks the
+    chain of every directory below it), so the directory is created plainly and inherits.
+    """
+    if not WINDOWS:
+        with tempfile.TemporaryDirectory(prefix=prefix, dir=dir) as path:
+            yield path
+        return
+    path = Path(dir if dir is not None else tempfile.gettempdir()) / (prefix + uuid.uuid4().hex[:8])
+    path.mkdir()
+    try:
+        yield str(path)
+    finally:
+        shutil.rmtree(path, ignore_errors=True)
 
 
 def base_env(home, extra=None, path=None):
