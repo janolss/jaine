@@ -377,6 +377,17 @@ pub async fn smoke(
             Some(record) if record["status"] == "created" => {
                 let mut record = record.clone();
                 let mut steps = vec!["Modellen och symbolen från tidigare försök finns kvar och används.".to_owned()];
+                let symbol_exists = match record["symbolId"].as_str() {
+                    Some(symbol) => tools
+                        .call("get_object_documents", json!({"repositoryId": fixture.repository_id, "symbolId": symbol}))
+                        .await
+                        .is_ok_and(|reply| reply["data"]["symbolId"].as_str() == Some(symbol)),
+                    None => false,
+                };
+                if !symbol_exists {
+                    // The recorded symbol is gone from 2c8 (removed by hand): start over.
+                    create(&tools, &fixture, save).await
+                } else {
                 match record["symbolId"].as_str().map(str::to_owned) {
                     Some(symbol) if record["documentLinked"] != true => {
                         let mut save = save;
@@ -392,6 +403,7 @@ pub async fn smoke(
                         "documentLinked": record["documentLinked"], "linkVerified": record["linkVerified"],
                         "steps": ["Smoketestet finns redan och är länkat."],
                     })),
+                }
                 }
             }
             Some(record) if record["status"] != "removed" => Err(
@@ -724,7 +736,12 @@ mod tests {
                 }
                 "get_object_documents" => {
                     let symbol = text("symbolId");
-                    json!({"data": s.documents.iter().filter(|d| d.1 == symbol).map(|d| json!({"id": d.0, "source": "mt.documents"})).collect::<Vec<_>>()})
+                    let docs = s.documents.iter().filter(|d| d.1 == symbol).map(|d| json!({"id": d.0, "source": "mt.documents"})).collect::<Vec<_>>();
+                    if s.symbols.iter().any(|m| m.0 == symbol) {
+                        json!({"data": {"symbolId": symbol, "title": "x", "documents": docs}})
+                    } else {
+                        json!({"data": {"documents": []}})
+                    }
                 }
                 "link_document" => {
                     let id = format!("dddddddd-0000-4000-8000-{:012}", s.documents.len() + 1);
@@ -820,6 +837,63 @@ mod tests {
         let s = fake.state.lock().unwrap();
         assert!(s.models.is_empty() && s.symbols.is_empty() && s.documents.is_empty());
         assert_eq!(saved_after.lock().unwrap().last().unwrap()["status"], "removed");
+    }
+
+    /// Runs the real chain against a running modelM8 through a node bridge. Needs
+    /// `JAINE_LIVE_BRIDGE` (script path) and `JAINE_LIVE_REPOSITORY`/`JAINE_LIVE_LANGUAGE`; ignored by default.
+    struct Bridge {
+        io: tokio::sync::Mutex<(tokio::process::ChildStdin, tokio::io::BufReader<tokio::process::ChildStdout>)>,
+    }
+
+    impl ModelTools for Bridge {
+        async fn call(&self, name: &str, args: Value) -> Result<Value, String> {
+            use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+            let mut io = self.io.lock().await;
+            io.0.write_all(format!("{}\n", json!({"name": name, "args": args})).as_bytes()).await.map_err(|e| e.to_string())?;
+            let mut line = String::new();
+            io.1.read_line(&mut line).await.map_err(|e| e.to_string())?;
+            let reply: Value = serde_json::from_str(&line).map_err(|e| format!("{e}: {line}"))?;
+            if let Some(error) = reply["error"].as_str() {
+                return Err(error.to_owned());
+            }
+            Ok(reply["result"].clone())
+        }
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn live_chain_against_a_real_modelm8() {
+        use tokio::process::Command;
+        let script = std::env::var("JAINE_LIVE_BRIDGE").expect("JAINE_LIVE_BRIDGE");
+        let repository = std::env::var("JAINE_LIVE_REPOSITORY").expect("JAINE_LIVE_REPOSITORY");
+        let language = std::env::var("JAINE_LIVE_LANGUAGE").expect("JAINE_LIVE_LANGUAGE");
+        let mut child = Command::new("node")
+            .arg(script)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let bridge = Bridge {
+            io: tokio::sync::Mutex::new((child.stdin.take().unwrap(), tokio::io::BufReader::new(child.stdout.take().unwrap()))),
+        };
+        let fixture = Fixture {
+            repository_id: repository,
+            language_id: language.clone(),
+            language_ids: vec![language],
+            root_key: "live-docs".into(),
+            root_value: "file:///tmp/live/".into(),
+            title: "JAIne G2 Smoke live".into(),
+        };
+        let (saved, save) = recorder();
+        let created = create(&bridge, &fixture, save).await;
+        println!("CREATE {created:#?}");
+        let created = created.unwrap();
+        assert_eq!(created["linkVerified"], true);
+        let recorded = saved.lock().unwrap().last().unwrap().clone();
+        let (_, save_after) = recorder();
+        let cleaned = cleanup(&bridge, &fixture, &recorded, save_after).await;
+        println!("CLEANUP {cleaned:#?}");
+        assert_eq!(cleaned.unwrap()["status"], "removed");
     }
 
     #[tokio::test]
