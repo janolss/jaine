@@ -60,10 +60,10 @@ const workflowStages = [
     purpose: "Ta fram och granska processdesign, katalog, källkarta, dokumentrötter och öppna frågor innan överlämningen.",
     instructions: ["Låt JAIne analysera alla processer, eller be arbetschatten analysera ett underlag i taget.", "Samla processkort, katalog och källkarta i designunderlaget.",
       "Granska helheten och godkänn G1. Om du avslår ska designen rättas, inte godkännas."] },
-  { id: "handoff", phase: "handoff", label: "Överlämning", title: "Stäm av överlämningskontraktet",
+  { id: "handoff", phase: "handoff", label: "Överlämning", title: "Stäm av leverablerna mellan processerna",
     owner: "Du och JAIne", writes: "Inga ändringar i modeller",
-    purpose: "Bli överens om verksamhetsobjekten och om vem som skapar och använder dem innan målrepositoryt byggs.",
-    instructions: ["Gå igenom gemensamma begrepp och oklara samband.", "Bekräfta kontraktet innan målrepositoryt och skrivbehörigheten låses."] },
+    purpose: "Bli överens om vad varje process lämnar över till nästa (leverabler) innan målrepositoryt byggs.",
+    instructions: ["Gå igenom vad varje process lämnar över till nästa, och reda ut det som är oklart.", "Bekräfta leverablerna innan målrepositoryt och skrivbehörigheten låses."] },
   { id: "g2", phase: "g2", label: "G2", title: "Förbered målrepositoryt",
     owner: "Du – konsult", writes: "Bara testskrivningar som du har godkänt",
     purpose: "Kontrollera repository, språk och dokumentrot, att repositoryt är tomt och att skrivbehörigheten är låst.",
@@ -87,7 +87,7 @@ const workflowStages = [
       "Fyll i vad du observerade och ta ditt beslut."] },
   { id: "consolidation", phase: "consolidation", label: "Konsolidering", title: "Städa upp före slutkontrollen",
     owner: "JAIne rättar, du granskar", writes: "Bara rättningar av symboler, översättningar, dokument och beskrivningar",
-    purpose: "Rätta dubbletter, alias, översättningar och dokumentlänkar, och kontrollera hela överlämningskontraktet innan slutkontrollerna, som inte skriver något.",
+    purpose: "Rätta dubbletter, alias, översättningar och dokumentlänkar, och kontrollera alla leverabler mellan processerna innan slutkontrollerna, som inte skriver något.",
     instructions: ["Kör verify_handoffs mot hela kontraktet och rätta avvikelserna.", "Rätta dubbletter och symboler utan förälder, översätt verksamhetsobjekt och roller och kontrollera dokumentlänkar.",
       "Fyll i de faktiska resultaten och ta ditt beslut."] },
   { id: "q4_q5", phase: "q4_q5", label: "Q4/Q5", title: "Kontrollera helheten mot källorna",
@@ -1120,16 +1120,100 @@ function readG2SetupFromForm(targetRepositoryId) {
   };
 }
 
-function parseContractRows(value) {
-  const rows = value.split(/\r?\n/).filter(line => line.trim()).map(line => {
-    const parts = line.split("|").map(part => part.trim());
-    if (parts.length !== 3 || parts.some(part => !part) || parts[1] === parts[2]) {
-      throw new Error("Ange varje kontraktsrad som objekt | producerande process | konsumerande process (olika processer).");
+// The deliverables text is the only thing a person edits. Format, one block per handover:
+//   Process: Sälja -> Leverera
+//   Leverabler: Handoverdokument, Leveransavtal
+let handoffRegisterTitles = null;
+
+function parseDeliverables(text, registerTitles) {
+  const rows = [];
+  const problems = [];
+  const canonical = new Map((registerTitles || []).map(title => [title.toLowerCase(), title]));
+  const blocks = text.split(/\r?\n\s*\r?\n/).map(block => block.trim()).filter(Boolean);
+  blocks.forEach((block, index) => {
+    const lines = block.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+    const head = lines[0]?.match(/^Process:\s*(.+?)\s*(?:->|→|=>)\s*(.+)$/i);
+    const deliverables = lines.find(line => /^Leverabler?:/i.test(line))?.replace(/^Leverabler?:\s*/i, "");
+    const label = `Block ${index + 1}`;
+    if (!head) { problems.push(`${label}: raden ska se ut så här: Process: Från -> Till`); return; }
+    const resolve = name => canonical.size ? canonical.get(name.toLowerCase()) : name;
+    const from = resolve(head[1].trim()), to = resolve(head[2].trim());
+    for (const [given, found] of [[head[1].trim(), from], [head[2].trim(), to]]) {
+      if (!found) problems.push(`${label}: "${given}" finns inte i processregistret.`);
     }
-    return { businessObject: parts[0], producerProcess: parts[1], consumerProcess: parts[2] };
+    const items = (deliverables || "").split(/[,;]/).map(item => item.trim()).filter(Boolean);
+    if (!items.length) problems.push(`${label}: skriv minst en leverabel efter "Leverabler:".`);
+    if (from && to && from === to) problems.push(`${label}: en process kan inte lämna över till sig själv.`);
+    if (from && to && from !== to) {
+      for (const item of items) {
+        if (utf8Length(item) > 160) { problems.push(`${label}: "${item.slice(0, 30)}…" är för långt.`); continue; }
+        rows.push({ businessObject: item, producerProcess: from, consumerProcess: to });
+      }
+    }
   });
-  if (!rows.length || rows.length > 256) throw new Error("Ange 1–256 kontraktsrader.");
-  return rows;
+  if (!blocks.length) problems.push("Skriv minst en överlämning mellan två processer.");
+  const seen = new Set();
+  const unique = rows.filter(row => {
+    const key = `${row.businessObject.toLowerCase()}|${row.producerProcess}|${row.consumerProcess}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+  return { rows: unique, problems };
+}
+
+function deliverablesText(rows) {
+  const groups = new Map();
+  for (const row of rows) {
+    const key = `${row.producerProcess} -> ${row.consumerProcess}`;
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(row.businessObject);
+  }
+  return [...groups].map(([key, items]) => `Process: ${key}\nLeverabler: ${items.join(", ")}`).join("\n\n");
+}
+
+// Per process: what it receives (input) and what it hands over (output).
+function renderHandoffSummary() {
+  const box = $("handoff-summary");
+  box.replaceChildren();
+  const { rows, problems } = parseDeliverables($("handoff-contract").value, handoffRegisterTitles);
+  $("handoff-contract-problems").textContent = problems.length
+    ? `Behöver rättas: ${problems.join(" ")}` : "";
+  const processes = new Map();
+  const entry = name => {
+    if (!processes.has(name)) processes.set(name, { inputs: new Map(), outputs: new Map() });
+    return processes.get(name);
+  };
+  for (const row of rows) {
+    const out = entry(row.producerProcess).outputs;
+    out.set(row.consumerProcess, [...(out.get(row.consumerProcess) || []), row.businessObject]);
+    const inn = entry(row.consumerProcess).inputs;
+    inn.set(row.producerProcess, [...(inn.get(row.producerProcess) || []), row.businessObject]);
+  }
+  if (!processes.size) return;
+  const table = document.createElement("table");
+  table.className = "summary-table";
+  const head = document.createElement("tr");
+  for (const title of ["Process", "Input: tar emot", "Output: lämnar över"]) {
+    const cell = document.createElement("th");
+    cell.textContent = title;
+    head.append(cell);
+  }
+  table.append(head);
+  for (const [name, data] of [...processes].sort((left, right) => left[0].localeCompare(right[0]))) {
+    const row = document.createElement("tr");
+    const cells = [name,
+      data.inputs.size ? [...data.inputs].map(([other, items]) => `${items.join(", ")} – från ${other}`).join("\n") : "–",
+      data.outputs.size ? [...data.outputs].map(([other, items]) => `${items.join(", ")} – till ${other}`).join("\n") : "–"];
+    cells.forEach((text, index) => {
+      const cell = document.createElement(index === 0 ? "th" : "td");
+      if (index === 0) cell.scope = "row";
+      cell.textContent = text;
+      row.append(cell);
+    });
+    table.append(row);
+  }
+  box.append(table);
 }
 
 function restoreHandoffArtifact(text, run) {
@@ -1138,12 +1222,13 @@ function restoreHandoffArtifact(text, run) {
       || !workflowUuidPattern.test(artifact.targetRepositoryId || "")
       || !artifact.setup || !Array.isArray(artifact.setup.languageIds)
       || artifact.setup.writeScopeRepositoryId !== artifact.targetRepositoryId) {
-    throw new Error("Handoff-underlaget hör inte till den här körningen.");
+    throw new Error("Leveransunderlaget hör inte till den här körningen.");
   }
   handoffRepositoryId = artifact.targetRepositoryId;
-  $("handoff-contract").value = artifact.handoffContract || "";
-  $("handoff-contract-rows").value = (artifact.contractRows || [])
-    .map(row => `${row.businessObject} | ${row.producerProcess} | ${row.consumerProcess}`).join("\n");
+  // Older runs saved prose; show the structured rows in the new format instead.
+  $("handoff-contract").value = /^Process:/m.test(artifact.handoffContract || "")
+    ? artifact.handoffContract : deliverablesText(artifact.contractRows || []);
+  renderHandoffSummary();
   $("handoff-target-repository").value = handoffRepositoryId;
   $("handoff-language-ids").value = artifact.setup.languageIds.join("\n");
   $("handoff-root-key").value = artifact.setup.documentRootKey;
@@ -1177,15 +1262,49 @@ function restoreG2SetupToForm(setup) {
 // the saved G1 cards and what 2c8 itself reports. Only empty fields are filled, so
 // nothing a person has typed is overwritten, and the confirmation boxes stay theirs.
 // ---------------------------------------------------------------------------
-function handoffContractText(rows) {
-  const objects = new Map();
-  for (const row of rows) {
-    const [object, producer, consumer] = row.split("|").map(part => part.trim());
-    if (!objects.has(object)) objects.set(object, []);
-    objects.get(object).push(`${producer} → ${consumer}`);
+// Turns "Order | Sälja (not a title) | Leverera — BEHÖVER BEKRÄFTAS" style card lines into
+// rows whose processes are real register titles. What cannot be matched is listed for a person.
+function cleanProcessName(text) {
+  return text.replace(/\s+[—–-]\s+BEHÖVER BEKRÄFTAS.*$/i, "").replace(/\s*\(.*$/, "").replace(/\s*BEHÖVER BEKRÄFTAS.*$/i, "").trim();
+}
+
+function matchProcessTitle(name, titles) {
+  const wanted = cleanProcessName(name).toLowerCase();
+  if (!wanted) return null;
+  const exact = titles.find(title => title.toLowerCase() === wanted);
+  if (exact) return exact;
+  const strip = value => value.toLowerCase().replace(/\s+(practice|process|directive|policy)$/, "");
+  const loose = titles.filter(title => strip(title) === strip(wanted));
+  if (loose.length === 1) return loose[0];
+  const starts = titles.filter(title => title.toLowerCase().startsWith(wanted) || wanted.startsWith(strip(title)));
+  return starts.length === 1 ? starts[0] : null;
+}
+
+function suggestDeliverables(cardRows, titles) {
+  const rows = [];
+  const unresolved = [];
+  for (const line of cardRows) {
+    const [object, producer, consumer] = line.split("|").map(part => part.trim());
+    const from = matchProcessTitle(producer, titles), to = matchProcessTitle(consumer, titles);
+    const objectName = cleanProcessName(object);
+    if (!from || !to || from === to || !objectName || /^BEHÖVER BEKRÄFTAS/i.test(object)) {
+      unresolved.push(`${cleanProcessName(producer) || "?"} → ${cleanProcessName(consumer) || "?"}`
+        + (objectName && !/^BEHÖVER/i.test(object) ? ` (${objectName})` : " (leverabeln är inte namngiven)"));
+      continue;
+    }
+    rows.push({ businessObject: objectName, producerProcess: from, consumerProcess: to });
   }
-  return "Kanoniska affärsobjekt och överlämningar (JAIne-förslag ur G1-korten, ska avstämmas):\n" +
-    [...objects].map(([object, flows]) => `- ${object}: ${flows.join("; ")}`).join("\n");
+  return { text: deliverablesText(rows), unresolved: [...new Set(unresolved)] };
+}
+
+async function loadHandoffRegister(run) {
+  try {
+    const artifact = await readRunArtifact(run, "g1", "G1-DESIGN.md");
+    const { scope } = parseG1Design(artifact?.text || "", run);
+    return Array.isArray(scope.processRegister) ? scope.processRegister.map(item => item.title) : null;
+  } catch {
+    return null;
+  }
 }
 
 // Plans and drafts without a saved setup still get a suggestion from the project name.
@@ -1210,10 +1329,20 @@ async function handoffAutofill() {
     if (activeRun?.id !== run.id) return;
     const draft = draftArtifact ? JSON.parse(draftArtifact.text) : null;
     const setup = suggestedRepositorySetup(draft?.setup);
-    if (cardsArtifact) {
-      const rows = g1HandoffRows(JSON.parse(cardsArtifact.text));
-      if (rows.length && !$("handoff-contract-rows").value.trim()) $("handoff-contract-rows").value = rows.join("\n");
-      if (rows.length && !$("handoff-contract").value.trim()) $("handoff-contract").value = handoffContractText(rows);
+    handoffRegisterTitles = await loadHandoffRegister(run);
+    if (activeRun?.id !== run.id) return;
+    renderHandoffSummary();
+    if (cardsArtifact && !$("handoff-contract").value.trim()) {
+      const cardRows = g1HandoffRows(JSON.parse(cardsArtifact.text));
+      // Without a readable register, nothing can be matched, so nothing is guessed.
+      const suggestion = handoffRegisterTitles
+        ? suggestDeliverables(cardRows, handoffRegisterTitles)
+        : { text: "", unresolved: cardRows.map(row => row.replaceAll("|", "→")) };
+      $("handoff-contract").value = suggestion.text;
+      if (suggestion.unresolved.length) {
+        notes.push(`JAIne kunde inte koppla ${suggestion.unresolved.length} överlämningar till processer i registret: ${suggestion.unresolved.join("; ")}. Lägg till dem själv om de stämmer.`);
+      }
+      renderHandoffSummary();
     }
     if (draft?.setup) {
       if (!$("handoff-root-key").value) $("handoff-root-key").value = setup.documentRootKey || "";
@@ -2724,7 +2853,7 @@ async function restoreCurrentEvidence() {
     } else if (activeRun.phase === "handoff") {
       handoffRepositoryId = "";
       $("handoff-contract").value = "";
-      $("handoff-contract-rows").value = "";
+      $("handoff-summary").replaceChildren();
       $("handoff-target-repository").value = "";
       $("handoff-language-ids").value = "";
       $("handoff-root-key").value = "";
@@ -2735,9 +2864,8 @@ async function restoreCurrentEvidence() {
       const artifact = await readArtifact(activeProject.id, `HANDOFF-${activeRun.id}.json`);
       if (artifact) restoreHandoffArtifact(artifact.text, activeRun);
       else {
-        const savedCards = await readArtifact(activeProject.id, g1CardsName(activeRun.id));
-        const rows = savedCards ? g1HandoffRows(JSON.parse(savedCards.text)) : [];
-        if (rows.length) $("handoff-contract-rows").value = rows.join("\n");
+        // The suggestion is made by handoffAutofill, once the repositories have loaded.
+        handoffRegisterTitles = null;
       }
     } else if (activeRun.phase === "expansion") {
       const artifact = await readRunArtifact(activeRun, "expansion", "IMS-EXPANSION.json");
@@ -2852,6 +2980,7 @@ function resetProjectForms() {
   }
   g1Watching = "";
   handoffRepositoryId = "";
+  handoffRegisterTitles = null;
   pilotDesignScope = null;
   pilotDesignScopeKey = "";
   pilotHandoff = null;
@@ -2889,7 +3018,8 @@ async function openProject(project) {
     $("g1-planned-areas").value = "";
     $("g1-process-register").value = "";
     $("handoff-contract").value = "";
-    $("handoff-contract-rows").value = "";
+    $("handoff-summary").replaceChildren();
+    handoffRegisterTitles = null;
     $("handoff-target-repository").value = "";
     $("handoff-language-ids").value = "";
     $("handoff-root-key").value = "";
@@ -3257,6 +3387,8 @@ async function approveGate(gate, actor, artifactName, text, nextPhase) {
   }
 }
 
+$("handoff-contract").addEventListener("input", renderHandoffSummary);
+
 $("handoff-target-repository").addEventListener("change", () => {
   handoffRepositoryId = $("handoff-target-repository").value;
   // A different repository has different languages.
@@ -3388,15 +3520,17 @@ $("handoff-form").addEventListener("submit", async event => {
   try {
     const handoffContract = $("handoff-contract").value.trim();
     if (handoffContract.length < 20) {
-      throw new Error("Skriv ett granskningsbart handoff-kontrakt med kanoniska objekt och relationer.");
+      throw new Error("Skriv minst en överlämning mellan två processer.");
     }
     if (utf8Length(handoffContract) > 16384 || /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/.test(handoffContract)) {
-      throw new Error("Handoff-kontraktet får vara högst 16 KiB och får inte innehålla kontrolltecken.");
+      throw new Error("Texten får vara högst 16 KiB och får inte innehålla kontrolltecken.");
     }
+    const parsed = parseDeliverables(handoffContract, handoffRegisterTitles);
+    if (parsed.problems.length) throw new Error(parsed.problems.join(" "));
     if (!$("handoff-contract-reviewed").checked) {
-      throw new Error("Bekräfta först att handoff-kontraktet är avstämt med verksamheten.");
+      throw new Error("Bekräfta först att leverablerna är avstämda med verksamheten.");
     }
-    const contractRows = parseContractRows($("handoff-contract-rows").value);
+    const contractRows = parsed.rows;
     const targetRepositoryId = $("handoff-target-repository").value;
     const selectedRepository = availableRepositories.find(repo => repo.id === targetRepositoryId);
     if (!selectedRepository) throw new Error("Välj ett målrepository från den hämtade 2c8-listan.");
@@ -3443,7 +3577,7 @@ $("handoff-form").addEventListener("submit", async event => {
         && JSON.stringify(run.g2Setup) === JSON.stringify(setup),
       "Överlämningen är sparad. G2 är redo för testet av dokumentlänken.");
   } catch (error) {
-    $("project-status").textContent = `Handoff kunde inte sparas: ${error.message}`;
+    $("project-status").textContent = `Överlämningen kunde inte sparas: ${error.message}`;
   } finally {
     button.disabled = false;
   }

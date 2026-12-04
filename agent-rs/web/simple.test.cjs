@@ -80,7 +80,7 @@ function harness(modelReplies, extraReplies = {}) {
     "g0-target-repository", "g0-target-repository-reviewed", "g0-submit",
     "g1-form", "g1-design", "g1-pilot-area", "g1-pilot-process", "g1-planned-areas", "g1-process-register", "g1-auto-start", "g1-auto-stop", "g1-auto-status", "g1-auto-setup", "g1-specialist-reviewed", "g1-submit",
     "q4-process-register", "q4-process-register-retry",
-    "handoff-form", "handoff-contract", "handoff-contract-rows", "handoff-contract-reviewed",
+    "handoff-form", "handoff-contract", "handoff-contract-problems", "handoff-summary", "handoff-contract-reviewed",
     "handoff-target-repository", "handoff-repository-status", "handoff-autofill-status", "handoff-create-repository", "handoff-create-box", "handoff-new-repository-name", "handoff-new-repository-locales", "handoff-language-details", "handoff-languages-summary", "handoff-retry-repositories",
     "handoff-repository-confirmed", "handoff-empty-confirmed", "handoff-language-ids",
     "handoff-root-key", "handoff-root-value", "handoff-submit",
@@ -916,8 +916,7 @@ test("the IMS journey records G0/G1 decisions and recovers from a stale revision
 
   await settled();
   elements["handoff-contract"].value =
-    "Kundorder produceras av sälj och används av planering; avvikelser går till kundservice.";
-  elements["handoff-contract-rows"].value = "Kundorder | Hantera order | Planera leverans";
+    "Process: Hantera order -> Planera leverans\nLeverabler: Kundorder";
   elements["handoff-contract-reviewed"].checked = true;
   elements["handoff-target-repository"].value = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
   elements["handoff-repository-confirmed"].checked = true;
@@ -3044,13 +3043,21 @@ test("the handoff step fills repository, languages, document root and contract w
     repositoryName: "Acme IMS", primaryLocale: "sv_SE", secondaryLocale: "en_GB",
     documentRootKey: "acme-docs", documentRootValue: "file:///Users/x/Acme/"
   } };
-  const cards = { "Sales Practice": { status: "done", text: "Överlämning: Order | Sälja | Leverera" } };
+  const cards = {
+    "Sales Practice": { status: "done", text: "Överlämning: Order | Sälja | Leverera\nÖverlämning: Handoverdokument | Sälja (Managed Services) | Leverera — BEHÖVER BEKRÄFTAS\nÖverlämning: Rapport | Audit | Management review" }
+  };
+  const scope = { version: 2, projectId: "p", runId: "run", pilotArea: "Sälja", pilotProcess: "Sälja",
+    plannedAreas: ["Sälja"], processRegister: [
+      { title: "Sälja", sourceId: "00000000-0000-4000-8000-000000000001" },
+      { title: "Leverera", sourceId: "00000000-0000-4000-8000-000000000001" }] };
+  const design = `<!-- IMS-G1-SCOPE\n${JSON.stringify(scope)}\n-->\nDen granskade designen beskriver säljprocessen och leveransen.`;
   const repo = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
   const { elements, context, calls, ready } = harness([], {
     "/simple/repositories": [{ repositories: [{ id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", name: "Annat" }, { id: repo, name: "Acme IMS" }] }],
     __fetch: async url => {
       if (url.endsWith("/artifacts/G1-DRAFT-run.json")) return { revision: "r", text: JSON.stringify(draft) };
       if (url.endsWith("/artifacts/G1-CARDS-run.json")) return { revision: "c", text: JSON.stringify(cards) };
+      if (url.includes("/artifacts/G1-DESIGN.md/revisions/")) return { revision: "d", text: design };
       if (url.startsWith("/simple/repository-setup")) {
         return { languages: [{ id: "11111111-1111-4111-8111-111111111111", label: "Svenska" },
           { id: "22222222-2222-4222-8222-222222222222", label: "English" }],
@@ -3062,7 +3069,9 @@ test("the handoff step fills repository, languages, document root and contract w
   await ready;
   vm.runInNewContext(`
     activeProject = { id: "p", definition: { name: "P" } };
-    activeRun = { id: "run", projectId: "p", phase: "handoff", status: "in_progress", plan: { sourceId: "x" } };
+    activeRun = { id: "run", projectId: "p", phase: "handoff", status: "in_progress",
+      plan: { sourceId: "00000000-0000-4000-8000-000000000001" }, sourceBaseline: [],
+      gateEvidence: [{ gate: "g1", artifactName: "G1-DESIGN.md", artifactRevision: "d" }] };
   `, context);
   await vm.runInNewContext("ensureG2Repositories()", context);
   await new Promise(resolve => setImmediate(resolve));
@@ -3072,8 +3081,9 @@ test("the handoff step fills repository, languages, document root and contract w
     "11111111-1111-4111-8111-111111111111\n22222222-2222-4222-8222-222222222222");
   assert.equal(elements["handoff-root-key"].value, "acme-docs");
   assert.equal(elements["handoff-root-value"].value, "file:///Users/x/Acme/");
-  assert.equal(elements["handoff-contract-rows"].value, "Order | Sälja | Leverera");
-  assert.match(elements["handoff-contract"].value, /- Order: Sälja → Leverera/);
+  assert.equal(elements["handoff-contract"].value, "Process: Sälja -> Leverera\nLeverabler: Order, Handoverdokument");
+  assert.match(elements["handoff-autofill-status"].textContent, /Audit → Management review/);
+  assert.equal(elements["handoff-summary"].children.length, 1);
   assert.match(elements["handoff-autofill-status"].textContent, /valdes automatiskt/);
   assert.match(elements["handoff-autofill-status"].textContent, /inga modeller/);
   // The confirmations stay with the person.
@@ -3238,4 +3248,23 @@ test("the handoff step suggests a repository from the project name when 2c8 has 
   assert.equal(elements["handoff-language-ids"].value, "11111111-1111-4111-8111-111111111111");
   assert.equal(elements["handoff-language-details"].open, false);
   assert.match(elements["handoff-languages-summary"].textContent, /Svenska/);
+});
+
+test("deliverables text is read into rows, checked against the process register and summarised per process", async () => {
+  const { context, elements, ready } = harness();
+  await ready;
+  const parse = vm.runInNewContext("parseDeliverables", context);
+  const ok = parse("Process: sälja -> Leverera\nLeverabler: Handoverdokument, Leveransavtal\n\nProcess: Leverera → Fakturera\nLeverabler: Order",
+    ["Sälja", "Leverera", "Fakturera"]);
+  assert.equal(JSON.stringify(ok.problems), "[]");
+  assert.equal(JSON.stringify(ok.rows.map(row => [row.businessObject, row.producerProcess, row.consumerProcess])),
+    JSON.stringify([["Handoverdokument", "Sälja", "Leverera"], ["Leveransavtal", "Sälja", "Leverera"], ["Order", "Leverera", "Fakturera"]]));
+  const bad = parse("Process: Sälja -> Okänd\nLeverabler: X\n\nBara text", ["Sälja"]);
+  assert.match(bad.problems.join(" "), /"Okänd" finns inte i processregistret/);
+  assert.match(bad.problems.join(" "), /Block 2/);
+  vm.runInNewContext(`handoffRegisterTitles = ["Sälja", "Leverera"];`, context);
+  elements["handoff-contract"].value = "Process: Sälja -> Leverera\nLeverabler: Avtal";
+  vm.runInNewContext("renderHandoffSummary()", context);
+  assert.equal(elements["handoff-contract-problems"].textContent, "");
+  assert.equal(elements["handoff-summary"].children[0].children.length, 3); // header + two processes
 });

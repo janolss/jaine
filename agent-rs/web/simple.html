@@ -154,14 +154,15 @@
 
             <form id="handoff-form" class="step-form guided-form" hidden>
               <section class="guided-section">
-                <h3>1. Stäm av överlämningskontraktet</h3>
-                <p>Lista verksamhetsobjekten och vem som skapar och använder dem. Utgå från G1. Reda ut oklarheter tillsammans innan målrepositoryt byggs.</p>
-                <label for="handoff-contract">Avstämt kontrakt <span>Krävs</span></label>
-                <textarea id="handoff-contract" rows="5" maxlength="16384" required placeholder="Objekt, fastställda namn och vem som skapar och använder dem."></textarea>
-                <label for="handoff-contract-rows">Kontraktsrader <span>En rad per gemensamt objekt: objekt | process som skapar det | process som använder det. Använd processtitlarna från G1-registret.</span></label>
-                <textarea id="handoff-contract-rows" rows="5" placeholder="Beställning | Ta emot order | Planera leverans"></textarea>
+                <h3>1. Stäm av leverablerna mellan processerna</h3>
+                <p>En leverabel är något som en process lämnar över till en annan, till exempel ett dokument, ett beslut eller ett ärende. JAIne har gjort ett förslag utifrån processkorten. Läs det, rätta det tillsammans med verksamheten och godkänn när det stämmer. Texten är redigerbar och sparas först när du trycker på knappen längst ned.</p>
+                <label for="handoff-contract">Leverabler mellan processer <span>Ett block per överlämning, med en tom rad emellan. Använd processernas namn exakt som i processregistret.</span></label>
+                <textarea id="handoff-contract" rows="14" maxlength="16384" required placeholder="Process: Sälja -> Leverera&#10;Leverabler: Handoverdokument, Leveransavtal&#10;&#10;Process: Hantera incidenter -> Problemhantering&#10;Leverabler: Problemärende, Stängd incident"></textarea>
+                <p id="handoff-contract-problems" class="hint" role="status"></p>
+                <h4 class="summary-heading">Så här ser det ut per process</h4>
+                <div id="handoff-summary" class="handoff-summary"></div>
                 <label class="review-check"><input id="handoff-contract-reviewed" type="checkbox">
-                  Jag har stämt av kontraktet och de öppna frågorna med verksamheten.</label>
+                  Jag har stämt av leverablerna med verksamheten.</label>
               </section>
               <section class="guided-section">
                 <h3>2. Förbered G2 i 2c8</h3>
@@ -256,7 +257,7 @@
                 <button id="pilot-design-retry" type="button" class="quiet" hidden>Läs G1-underlaget igen</button>
                 <p id="pilot-handoff-status" role="status"></p>
                 <details>
-                  <summary>Visa granskat överlämningskontrakt</summary>
+                  <summary>Visa granskade leverabler mellan processer</summary>
                   <pre id="pilot-handoff"></pre>
                 </details>
                 <button id="pilot-handoff-retry" type="button" class="quiet" hidden>Läs överlämningen igen</button>
@@ -394,7 +395,7 @@
                 <h3>1. Konsolidera före slutkontrollen</h3>
                 <p id="consolidation-target-summary" class="hint"></p>
                 <p class="hint">Rätta dubbletter, alias, översättningar av verksamhetsobjekt och roller, dokumentlänkar och beskrivningar. Du skapar inga nya modeller, kartor eller länkar mellan modeller här.</p>
-                <label for="consolidation-process-models">Detaljmodell för varje process i överlämningskontraktet <span>En rad per process: process i registret | modell-ID</span></label>
+                <label for="consolidation-process-models">Detaljmodell för varje process med leverabler <span>En rad per process: process i registret | modell-ID</span></label>
                 <textarea id="consolidation-process-models" rows="4" placeholder="Hantera ärende | 00000000-0000-4000-8000-000000000000"></textarea>
                 <div id="consolidation-checks" class="observation-list"></div>
               </section>

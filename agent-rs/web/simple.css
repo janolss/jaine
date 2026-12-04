@@ -291,3 +291,11 @@ button.danger:hover:not(:disabled) { background: rgba(163, 32, 26, 0.08); }
 /* Fields may grow taller, never wider than the layout. */
 textarea { resize: vertical; }
 .main, .step-card, .step-form, .guided-section, .workflow-columns > * { min-width: 0; }
+
+.summary-heading { margin: 14px 0 6px; font-size: 14px; }
+.handoff-summary { overflow-x: auto; }
+.summary-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+.summary-table th, .summary-table td { text-align: left; vertical-align: top; padding: 8px 10px;
+  border-bottom: 1px solid var(--line); white-space: pre-line; overflow-wrap: anywhere; }
+.summary-table thead th, .summary-table tr:first-child th { color: var(--muted); font-size: 12px; }
+#handoff-contract { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; line-height: 1.5; }
