@@ -73,13 +73,6 @@ def private_directory(path):
         sid = user.strip().split(",")[-1].strip('"')
         subprocess.run(["icacls", str(path), "/setowner", "*" + sid], check=True,
                        capture_output=True, text=True)
-        if os.environ.get("JAINE_SHOW_ACLS"):
-            for level in (path, path.parent):
-                owner = subprocess.run(
-                    ["powershell", "-NoProfile", "-Command", "(Get-Acl -LiteralPath '{}').Owner".format(level)],
-                    capture_output=True, text=True).stdout.strip()
-                acl = subprocess.run(["icacls", str(level)], capture_output=True, text=True).stdout
-                print("--- {} (owner: {}; whoami: {})\n{}".format(level, owner, user.strip(), acl), flush=True)
     return path
 
 
