@@ -57,13 +57,13 @@ pub(crate) fn g2_smoke_context(
         .map_err(|_| "Körningen kunde inte läsas")?
         .ok_or("Körningen finns inte")?;
     if run.phase != WorkflowPhase::G2 || run.status != WorkflowStatus::InProgress {
-        return Err("Smoke-fixturen kan bara hanteras medan körningen är i G2".into());
+        return Err("Testunderlaget kan bara hanteras medan körningen är i G2".into());
     }
     let repository_id = run.target_repository_id.clone().ok_or("Körningen saknar målrepository")?;
     let setup = run.g2_setup.as_ref().ok_or("G2-underlaget är inte sparat")?;
     if !setup.valid() || !setup.repository_confirmed || !setup.empty_repository_confirmed {
         return Err(
-            "Bekräfta att repositoryt är rätt och tomt och spara G2-framsteg innan fixturen skapas".into(),
+            "Bekräfta att repositoryt är rätt och tomt och spara G2-framsteg innan testunderlaget skapas".into(),
         );
     }
     Ok(G2SmokeContext {
