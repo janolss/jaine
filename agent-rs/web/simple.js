@@ -1188,11 +1188,20 @@ function handoffContractText(rows) {
     [...objects].map(([object, flows]) => `- ${object}: ${flows.join("; ")}`).join("\n");
 }
 
+// Plans and drafts without a saved setup still get a suggestion from the project name.
+function suggestedRepositorySetup(draftSetup) {
+  if (draftSetup?.repositoryName) return draftSetup;
+  return {
+    repositoryName: `${activeProject?.definition?.name || "IMS"} IMS`.slice(0, 256),
+    primaryLocale: "sv_SE", secondaryLocale: "en_GB"
+  };
+}
+
 async function handoffAutofill() {
   const run = activeRun;
   if (!run || run.phase !== "handoff") return;
   const notes = [];
-  $("handoff-create-repository").hidden = true;
+  $("handoff-create-box").hidden = true;
   try {
     const [draftArtifact, cardsArtifact] = await Promise.all([
       readArtifact(run.projectId, `G1-DRAFT-${run.id}.json`),
@@ -1200,47 +1209,57 @@ async function handoffAutofill() {
     ]);
     if (activeRun?.id !== run.id) return;
     const draft = draftArtifact ? JSON.parse(draftArtifact.text) : null;
-    const setup = draft?.setup;
+    const setup = suggestedRepositorySetup(draft?.setup);
     if (cardsArtifact) {
       const rows = g1HandoffRows(JSON.parse(cardsArtifact.text));
       if (rows.length && !$("handoff-contract-rows").value.trim()) $("handoff-contract-rows").value = rows.join("\n");
       if (rows.length && !$("handoff-contract").value.trim()) $("handoff-contract").value = handoffContractText(rows);
     }
-    if (setup) {
-      if (!$("handoff-root-key").value) $("handoff-root-key").value = setup.documentRootKey;
-      if (!$("handoff-root-value").value) $("handoff-root-value").value = setup.documentRootValue;
-      if (!$("handoff-target-repository").value && availableRepositories.length) {
-        const wanted = setup.repositoryName.trim().toLowerCase();
-        const found = availableRepositories.find(repo => repo.name.trim().toLowerCase() === wanted);
-        if (found) {
-          $("handoff-target-repository").value = found.id;
-          handoffRepositoryId = found.id;
-          notes.push(`Repot "${found.name}" valdes automatiskt.`);
-        } else {
-          notes.push(`Repot "${setup.repositoryName}" finns inte i 2c8 än.`);
-          const create = $("handoff-create-repository");
-          create.hidden = false;
-          create.textContent = `Skapa repot "${setup.repositoryName}" i 2c8 nu`;
-          create.dataset.name = setup.repositoryName;
-          create.dataset.primary = setup.primaryLocale;
-          create.dataset.secondary = setup.secondaryLocale;
+    if (draft?.setup) {
+      if (!$("handoff-root-key").value) $("handoff-root-key").value = setup.documentRootKey || "";
+      if (!$("handoff-root-value").value) $("handoff-root-value").value = setup.documentRootValue || "";
+    }
+    if (!$("handoff-target-repository").value) {
+      const wanted = setup.repositoryName.trim().toLowerCase();
+      const found = availableRepositories.find(repo => repo.name.trim().toLowerCase() === wanted);
+      if (found) {
+        $("handoff-target-repository").value = found.id;
+        handoffRepositoryId = found.id;
+        notes.push(`Repositoryt "${found.name}" valdes automatiskt.`);
+      } else {
+        // Nothing chosen and no match: offer to create it, name and languages editable.
+        notes.push(`Repositoryt "${setup.repositoryName}" finns inte i 2c8 än. Du kan skapa det här under.`);
+        $("handoff-create-box").hidden = false;
+        if (!$("handoff-new-repository-name").value) $("handoff-new-repository-name").value = setup.repositoryName;
+        if (!$("handoff-new-repository-locales").value) {
+          $("handoff-new-repository-locales").value = [setup.primaryLocale, setup.secondaryLocale].filter(Boolean).join(", ");
         }
       }
     }
     const repositoryId = $("handoff-target-repository").value;
     if (repositoryId) {
       const query = new URLSearchParams({ repositoryId });
-      if (setup) { query.set("primary", setup.primaryLocale); query.set("secondary", setup.secondaryLocale); }
+      if (draft?.setup) { query.set("primary", setup.primaryLocale); query.set("secondary", setup.secondaryLocale); }
       const read = await request(`/simple/repository-setup?${query}`);
       if (activeRun?.id !== run.id) return;
       if (read.languages.length && !$("handoff-language-ids").value.trim()) {
         $("handoff-language-ids").value = read.languages.map(language => language.id).join("\n");
       }
-      notes.push(`Språk från 2c8: ${read.languages.map(language => language.label || language.id).join(", ") || "inga"}` +
-        `${read.primaryAndSecondaryMatched || !setup ? "" : " (planens språk hittades inte alla; kontrollera ordningen, första raden är primärspråk)"}.`);
-      notes.push(read.models === null ? "Antalet modeller i repot kunde inte läsas."
-        : read.models === 0 ? "JAIne läste repot: det innehåller inga modeller."
-          : "JAIne läste repot: det innehåller redan modeller, så det är inte tomt.");
+      const labels = read.languages.map(language => language.label || language.id);
+      $("handoff-languages-summary").textContent = labels.length
+        ? `Språk i repositoryt: ${labels.join(", ")}. Det första är huvudspråket.`
+        : "";
+      $("handoff-language-details").open = !$("handoff-language-ids").value.trim();
+      if (!read.languages.length) {
+        notes.push(read.found
+          ? "JAIne hittade språk i repositoryt men kunde inte läsa deras ID. Ange dem under Språk-ID."
+          : "Repositoryt har inga språk. Lägg till språk i 2c8 eller skapa ett nytt repository här.");
+      } else if (!read.primaryAndSecondaryMatched && draft?.setup) {
+        notes.push("Alla språk i planen hittades inte i repositoryt. Kontrollera ordningen, det första är huvudspråket.");
+      }
+      notes.push(read.models === null ? "Antalet modeller i repositoryt kunde inte läsas."
+        : read.models === 0 ? "JAIne läste repositoryt. Det har inga modeller."
+          : "JAIne läste repositoryt. Det har redan modeller, så det är inte tomt.");
     }
   } catch (error) {
     notes.push(`Automatisk ifyllnad avbröts: ${error.message}`);
@@ -1264,13 +1283,14 @@ async function ensureG2Repositories() {
       typeof repo.id === "string" && workflowUuidPattern.test(repo.id)
       && typeof repo.name === "string" && repo.name.trim());
     repositoriesLoaded = true;
-    if (!availableRepositories.length) throw new Error("Inga giltiga repositoryn hittades i 2c8.");
-    select.replaceChildren(new Option("Välj målrepository", ""));
+    select.replaceChildren(new Option(availableRepositories.length ? "Välj målrepository" : "Inga repositoryn finns än", ""));
     for (const repo of availableRepositories) select.add(new Option(repo.name, repo.id));
     const chosen = availableRepositories.some(repo => repo.id === selected) ? selected : "";
     select.value = chosen;
     handoffRepositoryId = chosen;
-    status.textContent = `${availableRepositories.length} repositoryn hämtade.`;
+    status.textContent = availableRepositories.length
+      ? `${availableRepositories.length} repositoryn hämtade.`
+      : "Det finns inga repositoryn i 2c8 än. Du kan skapa ett här under.";
     select.disabled = false;
     void handoffAutofill();
   } catch (error) {
@@ -3246,17 +3266,27 @@ $("handoff-target-repository").addEventListener("change", () => {
 
 $("handoff-create-repository").addEventListener("click", async () => {
   const button = $("handoff-create-repository");
+  const name = $("handoff-new-repository-name").value.trim();
+  const locales = $("handoff-new-repository-locales").value.split(/[\s,;]+/).filter(Boolean);
+  if (!name) {
+    $("handoff-autofill-status").textContent = "Ange ett namn på repositoryt.";
+    return;
+  }
+  if (locales.length < 1 || locales.length > 2) {
+    $("handoff-autofill-status").textContent = "Ange ett eller två språk, till exempel sv_SE, en_GB.";
+    return;
+  }
   button.disabled = true;
-  $("handoff-autofill-status").textContent = `Skapar "${button.dataset.name}" i 2c8 …`;
+  $("handoff-autofill-status").textContent = `Skapar "${name}" i 2c8 …`;
   try {
     const created = await request("/simple/create-repository", {
       method: "POST",
       body: JSON.stringify({
-        name: button.dataset.name, primaryLocale: button.dataset.primary,
-        ...(button.dataset.secondary ? { secondaryLocale: button.dataset.secondary } : {})
+        name, primaryLocale: locales[0],
+        ...(locales[1] ? { secondaryLocale: locales[1] } : {})
       })
     });
-    button.hidden = true;
+    $("handoff-create-box").hidden = true;
     handoffRepositoryId = created.id;
     await ensureG2Repositories();
     if (!$("handoff-target-repository").value) $("handoff-target-repository").value = created.id;
@@ -3264,9 +3294,9 @@ $("handoff-create-repository").addEventListener("click", async () => {
     $("handoff-language-ids").value = "";
     await handoffAutofill();
     $("handoff-autofill-status").textContent =
-      `${created.created ? "Repot skapades" : "Repot fanns redan"} i 2c8. ` + $("handoff-autofill-status").textContent;
+      `${created.created ? "Repositoryt skapades" : "Repositoryt fanns redan"} i 2c8. ` + $("handoff-autofill-status").textContent;
   } catch (error) {
-    $("handoff-autofill-status").textContent = `Repot kunde inte skapas: ${error.message}`;
+    $("handoff-autofill-status").textContent = `Repositoryt kunde inte skapas: ${error.message}`;
   } finally {
     button.disabled = false;
   }

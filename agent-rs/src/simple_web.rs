@@ -1246,6 +1246,7 @@ async fn repository_setup(
             "languages": ordered.iter().map(|row| json!({"id": row.0, "label": row.1})).collect::<Vec<_>>(),
             "allLanguages": rows.iter().map(|row| json!({"id": row.0, "label": row.1})).collect::<Vec<_>>(),
             "primaryAndSecondaryMatched": matched && !ordered.is_empty(),
+            "found": rows.len(),
             "models": models,
         }),
     )

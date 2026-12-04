@@ -173,13 +173,23 @@
                 <p id="handoff-repository-status" class="hint" role="status"></p>
                 <p id="handoff-autofill-status" class="hint" role="status"></p>
                 <button id="handoff-retry-repositories" type="button" class="quiet" hidden>Hämta repositoryn igen</button>
-                <button id="handoff-create-repository" type="button" hidden></button>
+                <div id="handoff-create-box" class="create-repository" hidden>
+                  <label for="handoff-new-repository-name">Nytt repository i 2c8</label>
+                  <input id="handoff-new-repository-name" type="text" maxlength="256" autocomplete="off">
+                  <label for="handoff-new-repository-locales">Språk <span>Huvudspråk först, till exempel sv_SE, en_GB</span></label>
+                  <input id="handoff-new-repository-locales" type="text" maxlength="64" autocomplete="off">
+                  <button id="handoff-create-repository" type="button">Skapa repositoryt i 2c8</button>
+                </div>
                 <label class="review-check"><input id="handoff-repository-confirmed" type="checkbox">
                   Det här är målrepositoryt som verksamheten har godkänt.</label>
                 <label class="review-check"><input id="handoff-empty-confirmed" type="checkbox">
                   Jag har kontrollerat i 2c8 att repositoryt inte har några modeller.</label>
-                <label for="handoff-language-ids">Språk-ID <span>1–16 st, ett per rad. Första raden är huvudspråket.</span></label>
-                <textarea id="handoff-language-ids" rows="3" required placeholder="Kopiera språkens ID från 2c8."></textarea>
+                <p id="handoff-languages-summary" class="hint"></p>
+                <details id="handoff-language-details" open>
+                  <summary>Språk-ID (fylls i av JAIne)</summary>
+                  <label for="handoff-language-ids">Språk-ID <span>1–16 st, ett per rad. Första raden är huvudspråket.</span></label>
+                  <textarea id="handoff-language-ids" rows="3" required placeholder="JAIne hämtar språken från repositoryt när du har valt eller skapat det."></textarea>
+                </details>
                 <label for="handoff-root-key">Nyckel för dokumentrot</label>
                 <input id="handoff-root-key" type="text" maxlength="64" required placeholder="Till exempel: ims-docs">
                 <label for="handoff-root-value">Dokumentrotens adress (URL)</label>
