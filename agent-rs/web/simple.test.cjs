@@ -3193,3 +3193,14 @@ test("a project is deleted only after a second click and the library is refreshe
   assert.equal(vm.runInNewContext("activeProject", context), null);
   assert.equal(elements["project-library"].hidden, false);
 });
+
+test("the left panel can be hidden and shown with the button on a wide screen", async () => {
+  const { elements, ready } = harness();
+  await ready;
+  await elements["sidebar-toggle"].emit("click");
+  assert.match(elements.sidebar.className, /collapsed/);
+  assert.equal(elements["sidebar-toggle"].attributes["aria-expanded"], "false");
+  await elements["sidebar-toggle"].emit("click");
+  assert.doesNotMatch(elements.sidebar.className, /collapsed/);
+  assert.equal(elements["sidebar-toggle"].attributes["aria-expanded"], "true");
+});

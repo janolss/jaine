@@ -18,7 +18,7 @@ body { margin: 0; background: var(--bg); color: var(--text); }
 p { line-height: 1.5; margin: 6px 0; }
 h2, h3 { margin: 0; }
 label { display: block; font-weight: 600; margin: 14px 0 6px; font-size: 14px; }
-input, select, textarea { font: inherit; width: 100%; padding: 8px 10px; color: inherit;
+input, select, textarea { font: inherit; width: 100%; max-width: 100%; padding: 8px 10px; color: inherit;
   background: var(--panel); border: 1px solid var(--line); border-radius: 4px; }
 input[type=checkbox] { width: auto; }
 .checkbox { display: flex; gap: 8px; align-items: center; font-weight: 400; }
@@ -40,7 +40,7 @@ main:focus { outline: none; }
 h1[tabindex="-1"]:focus { outline: none; }
 .visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
 
-.app { display: grid; grid-template-columns: 290px 1fr; height: 100dvh; }
+.app { display: grid; grid-template-columns: 290px minmax(0, 1fr); height: 100dvh; }
 
 /* Left panel */
 .sidebar { display: flex; flex-direction: column; min-height: 0; background: var(--side);
@@ -66,7 +66,8 @@ h1[tabindex="-1"]:focus { outline: none; }
 .main { display: flex; flex-direction: column; min-width: 0; min-height: 0; padding: 0 0 12px; }
 .topbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 8px 18px;
   min-height: 48px; }
-#sidebar-toggle { display: none; }
+.app.sidebar-collapsed { grid-template-columns: minmax(0, 1fr); }
+.sidebar.collapsed { display: none; }
 .session-summary { flex: 1; font-weight: 600; margin: 0; align-self: center; }
 .notes { padding: 0 18px; }
 .notes > * { margin-top: 4px; }
@@ -255,11 +256,11 @@ dialog button { margin-top: 12px; margin-right: 8px; }
 .dialog-actions { text-align: right; margin-top: 8px; }
 
 @media (max-width: 800px) {
-  .app { grid-template-columns: 1fr; }
+  .app, .app.sidebar-collapsed { grid-template-columns: minmax(0, 1fr); }
   .sidebar { position: fixed; inset: 0 25% 0 0; z-index: 5; transform: translateX(-102%);
     transition: transform .15s; }
   .sidebar.open { transform: none; box-shadow: 4px 0 20px #0004; }
-  #sidebar-toggle { display: inline-block; }
+  .sidebar.collapsed { display: flex; }
   .project-library, .project-workspace { padding: 16px 14px 28px; }
   .library-heading, .project-heading { flex-direction: column; gap: 12px; }
   .library-heading > button { margin-top: 0; }
@@ -286,3 +287,7 @@ button.danger:hover:not(:disabled) { background: rgba(163, 32, 26, 0.08); }
   button, input, select, textarea { border: 1px solid ButtonText; }
   .status-chip, .choice { border: 1px solid CanvasText; }
 }
+
+/* Fields may grow taller, never wider than the layout. */
+textarea { resize: vertical; }
+.main, .step-card, .step-form, .guided-section, .workflow-columns > * { min-width: 0; }

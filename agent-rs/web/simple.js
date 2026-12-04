@@ -6086,7 +6086,29 @@ function openSettings() {
 $("settings-open").addEventListener("click", openSettings);
 $("settings-close").addEventListener("click", () => $("settings").close?.());
 
-$("sidebar-toggle").addEventListener("click", () => $("sidebar").classList.toggle("open"));
+// Narrow window: the panel slides over the page ("open"). Wide window: it is
+// taken out of the layout ("collapsed"). Same button, so it works at any width.
+let sidebarShown = true;
+function setSidebar(shown) {
+  sidebarShown = shown;
+  const narrow = (globalThis.innerWidth || 1200) <= 800;
+  const sidebar = $("sidebar");
+  sidebar.classList.remove("open");
+  sidebar.classList.remove("collapsed");
+  if (narrow && shown) sidebar.classList.add("open");
+  if (!narrow && !shown) sidebar.classList.add("collapsed");
+  const app = document.querySelector?.(".app");
+  app?.classList.remove("sidebar-collapsed");
+  if (!narrow && !shown) app?.classList.add("sidebar-collapsed");
+  $("sidebar-toggle").setAttribute("aria-expanded", String(shown));
+}
+setSidebar((globalThis.innerWidth || 1200) > 800);
+$("sidebar-toggle").addEventListener("click", () => {
+  const narrow = (globalThis.innerWidth || 1200) <= 800;
+  // On a narrow screen the panel starts hidden, on a wide one it starts shown.
+  const visible = narrow ? $("sidebar").className.split(/\s+/).includes("open") : sidebarShown;
+  setSidebar(!visible);
+});
 
 $("new-chat").addEventListener("click", () => {
   activeProject = null;
