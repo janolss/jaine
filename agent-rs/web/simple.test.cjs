@@ -75,7 +75,7 @@ function harness(modelReplies, extraReplies = {}) {
     "empty-new", "project-workspace", "workspace-back", "page-title", "project-status",
     "project-title", "project-description", "run-status", "rerun-open", "workflow-stepper",
     "step-kicker", "step-title", "step-purpose", "step-owner", "step-write-policy",
-    "step-instructions", "plan-import-form", "folder-path", "plan-file", "plan-support-files",
+    "step-instructions", "plan-import-form", "folder-path", "folder-browse", "plan-file", "plan-support-files",
     "plan-import-status", "plan-import-submit", "g0-form", "g0-plan-reviewed", "g0-state",
     "g0-target-repository", "g0-target-repository-reviewed", "g0-submit",
     "g1-form", "g1-design", "g1-pilot-area", "g1-pilot-process", "g1-planned-areas", "g1-process-register", "g1-auto-start", "g1-auto-stop", "g1-auto-status", "g1-specialist-reviewed", "g1-submit",
@@ -2994,4 +2994,21 @@ test("the G1 autopilot reads each process document in parts and saves a card per
   assert.doesNotMatch(design, /platshållare/);
   assert.equal(JSON.stringify(vm.runInNewContext("g1HandoffRows", context)(saved)), JSON.stringify(["Order | Sälja | Leverera"]));
   assert.match(elements["g1-auto-status"].textContent, /1 av 2 processkort/);
+});
+
+test("the folder browser fills the path from the agent's native dialog and handles a cancel", async () => {
+  const answers = [{ path: "/Users/x/Foretag" }, { path: null }, { status: 503, error: "Mappväljaren kunde inte öppnas: x" }];
+  const { elements, calls, ready } = harness([], {
+    __fetch: async url => (url === "/v1/system/pick-folder" ? answers.shift() : undefined)
+  });
+  await ready;
+  await elements["folder-browse"].emit("click");
+  assert.equal(elements["folder-path"].value, "/Users/x/Foretag");
+  assert.equal(calls.find(call => call.url === "/v1/system/pick-folder").options.method, "POST");
+  await elements["folder-browse"].emit("click");
+  assert.equal(elements["folder-path"].value, "/Users/x/Foretag");
+  assert.match(elements["plan-import-status"].textContent, /Ingen mapp valdes/);
+  await elements["folder-browse"].emit("click");
+  assert.match(elements["plan-import-status"].textContent, /kunde inte öppnas/);
+  assert.equal(elements["folder-browse"].disabled, false);
 });

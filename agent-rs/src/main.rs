@@ -1917,6 +1917,7 @@ fn router_with_project_data(
             "/v1/projects/{id}/artifacts/{name}/revisions/{revision}",
             get(projects::get_artifact_revision),
         )
+        .route("/v1/system/pick-folder", post(folder_import::pick_folder))
         .route(
             "/v1/projects/{id}/ims/folder-import",
             post(folder_import::folder_import).layer(DefaultBodyLimit::max(8 * 1024)),

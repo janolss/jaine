@@ -2869,6 +2869,20 @@ async function importFromFolder(folderPath) {
   }
 }
 
+$("folder-browse").addEventListener("click", async () => {
+  $("folder-browse").disabled = true;
+  $("plan-import-status").textContent = "Välj mappen i dialogrutan som öppnas …";
+  try {
+    const picked = await request("/v1/system/pick-folder", { method: "POST", body: "{}" });
+    if (picked.path) $("folder-path").value = picked.path;
+    $("plan-import-status").textContent = picked.path ? "" : "Ingen mapp valdes.";
+  } catch (error) {
+    $("plan-import-status").textContent = error.message;
+  } finally {
+    $("folder-browse").disabled = false;
+  }
+});
+
 $("plan-import-form").addEventListener("submit", async event => {
   event.preventDefault();
   if (!activeProject) return;

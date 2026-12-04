@@ -93,8 +93,11 @@
 
             <form id="plan-import-form" class="step-form" hidden>
               <label for="folder-path">Mapp med ert ledningssystem <span>Räcker</span></label>
-              <input id="folder-path" type="text" autocomplete="off" spellcheck="false"
-                placeholder="/Users/…/MittForetag (pdf, Word, Excel, PowerPoint, md, txt, csv)">
+              <div class="folder-pick">
+                <input id="folder-path" type="text" autocomplete="off" spellcheck="false" readonly
+                  placeholder="Ingen mapp vald (pdf, Word, Excel, PowerPoint, md, txt, csv)">
+                <button id="folder-browse" type="button">Bläddra …</button>
+              </div>
               <p class="hint">JAIne läser alla dokument i mappen, tar fram ett förslag på plan, omfattning och pilotområde och startar G0. Du bekräftar förslaget i nästa steg.</p>
               <details class="own-plan">
                 <summary>Jag har redan en ifylld plan</summary>

@@ -189,6 +189,10 @@ button.deny:not(:disabled) { background: var(--quiet); color: #fff; }
 .step-form label span { color: var(--muted); font-weight: 400; font-size: 12px; }
 .step-form textarea { min-height: 120px; background: var(--panel); }
 .step-form input[type=file] { background: var(--panel); }
+.folder-pick { display: flex; gap: 8px; }
+.folder-pick input { flex: 1; min-width: 0; }
+.own-plan { margin-top: 12px; }
+.auto-analysis { margin-bottom: 12px; }
 .step-form .review-check { display: flex; gap: 9px; align-items: flex-start; line-height: 1.4; }
 .review-check input { flex: 0 0 auto; width: auto; margin-top: 3px; }
 .step-form button { justify-self: start; margin-top: 10px; }

@@ -13205,6 +13205,8 @@ async fn folder_import_builds_plan_sources_and_a_run_from_a_bare_folder() {
         .unwrap();
     let id = project["id"].as_str().unwrap().to_owned();
     let url = format!("{}/v1/projects/{id}/ims/folder-import", agent.url);
+    let picker = client.post(format!("{}/v1/system/pick-folder", agent.url)).send().await.unwrap();
+    assert_eq!(picker.status(), StatusCode::UNAUTHORIZED);
 
     let denied = client.post(&url).json(&json!({"path": source})).send().await.unwrap();
     assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
