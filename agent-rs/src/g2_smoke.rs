@@ -28,7 +28,7 @@ struct Live<'a>(&'a AppState);
 
 impl ModelTools for Live<'_> {
     async fn call(&self, name: &str, args: Value) -> Result<Value, String> {
-        let result = mcp::call_modelm8_tool(&self.0.config, name, args)
+        let result = mcp::call_discovered_modelm8_tool(&self.0.config, name, args)
             .await
             .map_err(|error| error.to_string())?;
         Ok(result

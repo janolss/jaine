@@ -1079,7 +1079,7 @@ function parseLanguageIds(value) {
   const ids = value.split(/[\s,;]+/).filter(Boolean);
   if (!ids.length || ids.length > 16 || ids.some(id => !workflowUuidPattern.test(id))
       || new Set(ids).size !== ids.length) {
-    throw new Error("Ange 1–16 olika språk-ID, ett per rad.");
+    throw new Error("Välj språken modellerna ska skapas på. JAIne har inte hittat dem i repositoryt.");
   }
   return ids;
 }
@@ -1316,6 +1316,51 @@ function suggestedRepositorySetup(draftSetup) {
   };
 }
 
+const knownLocales = [
+  ["sv_SE", "Svenska (sv_SE)"], ["en_GB", "Engelska, brittisk (en_GB)"], ["en_US", "Engelska, amerikansk (en_US)"],
+  ["nb_NO", "Norska (nb_NO)"], ["da_DK", "Danska (da_DK)"], ["fi_FI", "Finska (fi_FI)"],
+  ["de_DE", "Tyska (de_DE)"], ["fr_FR", "Franska (fr_FR)"], ["es_ES", "Spanska (es_ES)"]
+];
+
+function fillLocaleSelects() {
+  const primary = $("handoff-primary-locale"), secondary = $("handoff-secondary-locale");
+  primary.replaceChildren(...knownLocales.map(([code, label]) => new Option(label, code)));
+  secondary.replaceChildren(new Option("Inget andra språk", ""), ...knownLocales.map(([code, label]) => new Option(label, code)));
+}
+fillLocaleSelects();
+
+function handoffLocales() {
+  return { primary: $("handoff-primary-locale").value, secondary: $("handoff-secondary-locale").value };
+}
+
+// The person chooses languages by name. The IDs 2c8 needs are looked up here, never typed.
+async function resolveHandoffLanguages(run) {
+  const repositoryId = $("handoff-target-repository").value;
+  const notes = [];
+  $("handoff-language-ids").value = "";
+  $("handoff-languages-summary").textContent = "";
+  if (!repositoryId) return notes;
+  const { primary, secondary } = handoffLocales();
+  const query = new URLSearchParams({ repositoryId });
+  if (primary) query.set("primary", primary);
+  if (secondary) query.set("secondary", secondary);
+  const read = await request(`/simple/repository-setup?${query}`);
+  if (activeRun?.id !== run.id) return notes;
+  if (read.languages.length && read.primaryAndSecondaryMatched) {
+    $("handoff-language-ids").value = read.languages.map(language => language.id).join("\n");
+    $("handoff-languages-summary").textContent =
+      `Modellerna skapas på ${read.languages.map(language => language.label || "").filter(Boolean).join(" och ") || "de valda språken"}. Det första är standardspråk.`;
+  } else {
+    notes.push(read.found
+      ? "Repositoryt har inte alla språk du valde. Välj språk som finns i repositoryt, eller skapa ett nytt repository."
+      : "Repositoryt har inga språk. Skapa ett nytt repository med språken du vill ha.");
+  }
+  notes.push(read.models === null ? "Antalet modeller i repositoryt kunde inte läsas."
+    : read.models === 0 ? "JAIne läste repositoryt. Det har inga modeller."
+      : "JAIne läste repositoryt. Det har redan modeller, så det är inte tomt.");
+  return notes;
+}
+
 async function handoffAutofill() {
   const run = activeRun;
   if (!run || run.phase !== "handoff") return;
@@ -1329,6 +1374,8 @@ async function handoffAutofill() {
     if (activeRun?.id !== run.id) return;
     const draft = draftArtifact ? JSON.parse(draftArtifact.text) : null;
     const setup = suggestedRepositorySetup(draft?.setup);
+    if (!$("handoff-primary-locale").value) $("handoff-primary-locale").value = setup.primaryLocale;
+    if (!$("handoff-secondary-locale").value && setup.secondaryLocale) $("handoff-secondary-locale").value = setup.secondaryLocale;
     handoffRegisterTitles = await loadHandoffRegister(run);
     if (activeRun?.id !== run.id) return;
     renderHandoffSummary();
@@ -1339,15 +1386,16 @@ async function handoffAutofill() {
         ? suggestDeliverables(cardRows, handoffRegisterTitles)
         : { text: "", unresolved: cardRows.map(row => row.replaceAll("|", "→")) };
       $("handoff-contract").value = suggestion.text;
-      if (suggestion.unresolved.length) {
-        notes.push(`JAIne kunde inte koppla ${suggestion.unresolved.length} överlämningar till processer i registret: ${suggestion.unresolved.join("; ")}. Lägg till dem själv om de stämmer.`);
-      }
+      $("handoff-suggestion-note").textContent = suggestion.unresolved.length
+        ? `JAIne kunde inte koppla ${suggestion.unresolved.length} överlämningar till processer i registret: ${suggestion.unresolved.join("; ")}. Lägg till dem ovan om de stämmer.`
+        : "";
       renderHandoffSummary();
     }
     if (draft?.setup) {
       if (!$("handoff-root-key").value) $("handoff-root-key").value = setup.documentRootKey || "";
       if (!$("handoff-root-value").value) $("handoff-root-value").value = setup.documentRootValue || "";
     }
+    $("handoff-root-details").open = !($("handoff-root-key").value && $("handoff-root-value").value);
     if (!$("handoff-target-repository").value) {
       const wanted = setup.repositoryName.trim().toLowerCase();
       const found = availableRepositories.find(repo => repo.name.trim().toLowerCase() === wanted);
@@ -1356,44 +1404,28 @@ async function handoffAutofill() {
         handoffRepositoryId = found.id;
         notes.push(`Repositoryt "${found.name}" valdes automatiskt.`);
       } else {
-        // Nothing chosen and no match: offer to create it, name and languages editable.
         notes.push(`Repositoryt "${setup.repositoryName}" finns inte i 2c8 än. Du kan skapa det här under.`);
         $("handoff-create-box").hidden = false;
         if (!$("handoff-new-repository-name").value) $("handoff-new-repository-name").value = setup.repositoryName;
-        if (!$("handoff-new-repository-locales").value) {
-          $("handoff-new-repository-locales").value = [setup.primaryLocale, setup.secondaryLocale].filter(Boolean).join(", ");
-        }
       }
     }
-    const repositoryId = $("handoff-target-repository").value;
-    if (repositoryId) {
-      const query = new URLSearchParams({ repositoryId });
-      if (draft?.setup) { query.set("primary", setup.primaryLocale); query.set("secondary", setup.secondaryLocale); }
-      const read = await request(`/simple/repository-setup?${query}`);
-      if (activeRun?.id !== run.id) return;
-      if (read.languages.length && !$("handoff-language-ids").value.trim()) {
-        $("handoff-language-ids").value = read.languages.map(language => language.id).join("\n");
-      }
-      const labels = read.languages.map(language => language.label || language.id);
-      $("handoff-languages-summary").textContent = labels.length
-        ? `Språk i repositoryt: ${labels.join(", ")}. Det första är huvudspråket.`
-        : "";
-      $("handoff-language-details").open = !$("handoff-language-ids").value.trim();
-      if (!read.languages.length) {
-        notes.push(read.found
-          ? "JAIne hittade språk i repositoryt men kunde inte läsa deras ID. Ange dem under Språk-ID."
-          : "Repositoryt har inga språk. Lägg till språk i 2c8 eller skapa ett nytt repository här.");
-      } else if (!read.primaryAndSecondaryMatched && draft?.setup) {
-        notes.push("Alla språk i planen hittades inte i repositoryt. Kontrollera ordningen, det första är huvudspråket.");
-      }
-      notes.push(read.models === null ? "Antalet modeller i repositoryt kunde inte läsas."
-        : read.models === 0 ? "JAIne läste repositoryt. Det har inga modeller."
-          : "JAIne läste repositoryt. Det har redan modeller, så det är inte tomt.");
-    }
+    notes.push(...await resolveHandoffLanguages(run));
   } catch (error) {
-    notes.push(`Automatisk ifyllnad avbröts: ${error.message}`);
+    notes.push(`JAIne kunde inte läsa språken från 2c8 (${error.message}). Försök igen, eller kontrollera anslutningen i inställningarna.`);
   }
   if (activeRun?.id === run.id) $("handoff-autofill-status").textContent = notes.join(" ");
+}
+
+for (const id of ["handoff-primary-locale", "handoff-secondary-locale"]) {
+  $(id).addEventListener("change", async () => {
+    const run = activeRun;
+    if (!run || run.phase !== "handoff") return;
+    try {
+      $("handoff-autofill-status").textContent = (await resolveHandoffLanguages(run)).join(" ");
+    } catch (error) {
+      $("handoff-autofill-status").textContent = `JAIne kunde inte läsa språken från 2c8 (${error.message}).`;
+    }
+  });
 }
 
 async function ensureG2Repositories() {
@@ -2965,7 +2997,7 @@ const projectFormPrefixes = [
   "folder-", "plan-", "g0-", "g1-", "g2-", "handoff-", "pilot-", "expansion-", "l0-",
   "consolidation-", "q4-", "q5-", "delivery-", "recovery-", "additional-"
 ];
-const projectStatusIds = ["g1-auto-status", "g1-auto-setup", "handoff-autofill-status", "handoff-repository-status",
+const projectStatusIds = ["handoff-suggestion-note", "handoff-contract-problems", "handoff-languages-summary", "g1-auto-status", "g1-auto-setup", "handoff-autofill-status", "handoff-repository-status",
   "g2-status", "g2-smoke-status", "project-status"];
 
 function resetProjectForms() {
@@ -2979,6 +3011,7 @@ function resetProjectForms() {
     if (el) el.textContent = "";
   }
   g1Watching = "";
+  for (const id of ["handoff-primary-locale", "handoff-secondary-locale"]) document.getElementById(id).value = "";
   handoffRepositoryId = "";
   handoffRegisterTitles = null;
   pilotDesignScope = null;
@@ -3391,21 +3424,20 @@ $("handoff-contract").addEventListener("input", renderHandoffSummary);
 
 $("handoff-target-repository").addEventListener("change", () => {
   handoffRepositoryId = $("handoff-target-repository").value;
-  // A different repository has different languages.
-  $("handoff-language-ids").value = "";
+  // A different repository has different languages; they are looked up again.
   void handoffAutofill();
 });
 
 $("handoff-create-repository").addEventListener("click", async () => {
   const button = $("handoff-create-repository");
   const name = $("handoff-new-repository-name").value.trim();
-  const locales = $("handoff-new-repository-locales").value.split(/[\s,;]+/).filter(Boolean);
-  if (!name) {
-    $("handoff-autofill-status").textContent = "Ange ett namn på repositoryt.";
+  const { primary, secondary } = handoffLocales();
+  if (!primary) {
+    $("handoff-autofill-status").textContent = "Välj ett standardspråk.";
     return;
   }
-  if (locales.length < 1 || locales.length > 2) {
-    $("handoff-autofill-status").textContent = "Ange ett eller två språk, till exempel sv_SE, en_GB.";
+  if (secondary === primary) {
+    $("handoff-autofill-status").textContent = "Standardspråket och andra språket måste vara olika.";
     return;
   }
   button.disabled = true;
@@ -3414,8 +3446,8 @@ $("handoff-create-repository").addEventListener("click", async () => {
     const created = await request("/simple/create-repository", {
       method: "POST",
       body: JSON.stringify({
-        name, primaryLocale: locales[0],
-        ...(locales[1] ? { secondaryLocale: locales[1] } : {})
+        name, primaryLocale: primary,
+        ...(secondary ? { secondaryLocale: secondary } : {})
       })
     });
     $("handoff-create-box").hidden = true;
@@ -3423,7 +3455,6 @@ $("handoff-create-repository").addEventListener("click", async () => {
     await ensureG2Repositories();
     if (!$("handoff-target-repository").value) $("handoff-target-repository").value = created.id;
     handoffRepositoryId = $("handoff-target-repository").value;
-    $("handoff-language-ids").value = "";
     await handoffAutofill();
     $("handoff-autofill-status").textContent =
       `${created.created ? "Repositoryt skapades" : "Repositoryt fanns redan"} i 2c8. ` + $("handoff-autofill-status").textContent;

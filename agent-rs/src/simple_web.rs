@@ -1189,7 +1189,7 @@ async fn repository_setup(
         return reply(StatusCode::BAD_REQUEST, json!({"error":"Ogiltigt repository"}));
     };
     let repository = repository.to_string();
-    let languages = match mcp::call_modelm8_tool(
+    let languages = match mcp::call_discovered_modelm8_tool(
         &state.config,
         "list_languages",
         json!({"repositoryId": repository}),
@@ -1353,7 +1353,7 @@ async fn create_repository(
     if let Some(code) = &secondary {
         languages.push(json!({"name": language_name(code), "locale": code}));
     }
-    let created = mcp::call_modelm8_tool(
+    let created = mcp::call_discovered_modelm8_tool(
         &state.config,
         "create_repository",
         json!({"name": name, "languages": languages}),

@@ -159,6 +159,7 @@
                 <label for="handoff-contract">Leverabler mellan processer <span>Ett block per överlämning, med en tom rad emellan. Använd processernas namn exakt som i processregistret.</span></label>
                 <textarea id="handoff-contract" rows="14" maxlength="16384" required placeholder="Process: Sälja -> Leverera&#10;Leverabler: Handoverdokument, Leveransavtal&#10;&#10;Process: Hantera incidenter -> Problemhantering&#10;Leverabler: Problemärende, Stängd incident"></textarea>
                 <p id="handoff-contract-problems" class="hint" role="status"></p>
+                <p id="handoff-suggestion-note" class="hint"></p>
                 <h4 class="summary-heading">Så här ser det ut per process</h4>
                 <div id="handoff-summary" class="handoff-summary"></div>
                 <label class="review-check"><input id="handoff-contract-reviewed" type="checkbox">
@@ -166,7 +167,7 @@
               </section>
               <section class="guided-section">
                 <h3>2. Förbered G2 i 2c8</h3>
-                <p>JAIne fyller i repository, språk och dokumentrot så långt det går och läser repositoryt i 2c8. Om repositoryt inte finns än kan du skapa det här eller i Modeling Tool.</p>
+                <p>Välj målrepository och vilka språk modellerna ska skapas på. JAIne hämtar resten från 2c8, och kan skapa repositoryt åt dig om det inte finns.</p>
                 <label for="handoff-target-repository">Målrepository i 2c8</label>
                 <select id="handoff-target-repository" required>
                   <option value="">Hämtar repositoryn …</option>
@@ -177,24 +178,26 @@
                 <div id="handoff-create-box" class="create-repository" hidden>
                   <label for="handoff-new-repository-name">Nytt repository i 2c8</label>
                   <input id="handoff-new-repository-name" type="text" maxlength="256" autocomplete="off">
-                  <label for="handoff-new-repository-locales">Språk <span>Huvudspråk först, till exempel sv_SE, en_GB</span></label>
-                  <input id="handoff-new-repository-locales" type="text" maxlength="64" autocomplete="off">
-                  <button id="handoff-create-repository" type="button">Skapa repositoryt i 2c8</button>
+                  <button id="handoff-create-repository" type="button">Skapa repositoryt i 2c8 med språken nedan</button>
                 </div>
                 <label class="review-check"><input id="handoff-repository-confirmed" type="checkbox">
                   Det här är målrepositoryt som verksamheten har godkänt.</label>
                 <label class="review-check"><input id="handoff-empty-confirmed" type="checkbox">
                   Jag har kontrollerat i 2c8 att repositoryt inte har några modeller.</label>
-                <p id="handoff-languages-summary" class="hint"></p>
-                <details id="handoff-language-details" open>
-                  <summary>Språk-ID (fylls i av JAIne)</summary>
-                  <label for="handoff-language-ids">Språk-ID <span>1–16 st, ett per rad. Första raden är huvudspråket.</span></label>
-                  <textarea id="handoff-language-ids" rows="3" required placeholder="JAIne hämtar språken från repositoryt när du har valt eller skapat det."></textarea>
+                <label for="handoff-primary-locale">Standardspråk <span>Modellerna skapas först på det här språket</span></label>
+                <select id="handoff-primary-locale"></select>
+                <label for="handoff-secondary-locale">Andra språk <span>Valfritt. Modellerna får också titlar på det här språket.</span></label>
+                <select id="handoff-secondary-locale"></select>
+                <p id="handoff-languages-summary" class="hint" role="status"></p>
+                <textarea id="handoff-language-ids" hidden aria-hidden="true"></textarea>
+                <details id="handoff-root-details" open>
+                  <summary>Dokumentrot (fylls i av JAIne)</summary>
+                  <p class="hint">Mappen med dokumenten, som modellerna länkar till.</p>
+                  <label for="handoff-root-key">Nyckel för dokumentrot</label>
+                  <input id="handoff-root-key" type="text" maxlength="64" placeholder="Till exempel: ims-docs">
+                  <label for="handoff-root-value">Dokumentrotens adress (URL)</label>
+                  <input id="handoff-root-value" type="text" maxlength="2048" placeholder="https://… eller file:///…">
                 </details>
-                <label for="handoff-root-key">Nyckel för dokumentrot</label>
-                <input id="handoff-root-key" type="text" maxlength="64" required placeholder="Till exempel: ims-docs">
-                <label for="handoff-root-value">Dokumentrotens adress (URL)</label>
-                <input id="handoff-root-value" type="text" maxlength="2048" required placeholder="https://… eller file:///…">
               </section>
               <p class="hint">Det här steget ändrar inget i 2c8. G2-verktygen aktiveras när du har bekräftat repositoryt och att det är tomt.</p>
               <button id="handoff-submit" type="submit" class="primary">Spara överlämningen och börja G2</button>
@@ -205,12 +208,15 @@
                 <h3>1. Bekräfta skrivbehörighet och dokumentrot</h3>
                 <p id="g2-target-summary" class="hint"></p>
                 <p class="hint">Språk och dokumentrot kommer från det granskade överlämningsunderlaget. Vill du ändra dem, starta en ny körning vid överlämningen.</p>
-                <label for="g2-language-ids">Språk-ID:n <span>1–16, ett per rad; första raden är primärspråket</span></label>
-                <textarea id="g2-language-ids" rows="3" readonly required></textarea>
-                <label for="g2-root-key">Nyckel för dokumentrot</label>
-                <input id="g2-root-key" type="text" maxlength="64" readonly required>
-                <label for="g2-root-value">Dokumentrotens URL</label>
-                <input id="g2-root-value" type="text" maxlength="2048" readonly required>
+                <details>
+                  <summary>Språk och dokumentrot från överlämningen</summary>
+                  <label for="g2-language-ids">Språk-ID:n <span>1–16, ett per rad; första raden är primärspråket</span></label>
+                  <textarea id="g2-language-ids" rows="3" readonly required></textarea>
+                  <label for="g2-root-key">Nyckel för dokumentrot</label>
+                  <input id="g2-root-key" type="text" maxlength="64" readonly required>
+                  <label for="g2-root-value">Dokumentrotens URL</label>
+                  <input id="g2-root-value" type="text" maxlength="2048" readonly required>
+                </details>
                 <label class="review-check"><input id="g2-repository-confirmed" type="checkbox">
                   Repository och åtkomst är kontrollerade i 2c8.</label>
                 <label class="review-check"><input id="g2-empty-confirmed" type="checkbox">
