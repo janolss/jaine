@@ -6458,7 +6458,9 @@ function setupFeedback() {
     }
   };
   document.querySelectorAll('[role="status"]').forEach((element) => {
-    if (element === text || element.classList.contains("check-status") || element.closest("dialog")) return;
+    // Status that belongs to a control (provider and login state) stays beside it.
+    const stays = element.id === "models-status" || element.id === "login-status";
+    if (element === text || stays || element.classList.contains("check-status") || element.closest("dialog")) return;
     element.removeAttribute("role");
     element.setAttribute("data-feedback", "");
     if (element.textContent.trim()) show(element);
