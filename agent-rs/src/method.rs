@@ -16,6 +16,7 @@ eller leverans), var och en med eget start och slut och 4–9 aktiviteter i käl
 - Varje aktivitet följs av ett eget affärsobjekt enligt modelM8:s vägledning ovan: värdet eller leveransen som aktiviteten skapar \
 och som bär information vidare. Det är aldrig aktiviteten böjd som utförd, och aldrig `Resultat av …`. Nämner källan inget, \
 fråga dig vad nästa steg behöver få.\n\
+- `används:` är bara för IT-system och applikationer (till exempel CRM eller ärendesystem). Dokument, mallar, formulär, checklistor, policyer och instruktioner som rollen följer eller fyller i skrivs efter `styrdokument:`, aldrig efter `används:`; de blir dokumentsymboler, inte applikationer.\n\
 - Ansvarig roll och system tas ur källan. Anger källan ingen roll utelämnar du rollen (aldrig `inte specificerad`).\n\
 - Hitta inte på steg, roller eller system som källan inte nämner.\n";
 
@@ -27,7 +28,7 @@ Process: <titel>\n\
 Syfte: <en mening ur källan>\n\
 Källa: <filnamn> — <avsnitt>\n\
 Input: <affärsobjekt>\n\
-Aktivitet: <titel> — ansvarig: <roll>[, <roll>] — används: <system eller mall>[, <system eller mall>]\n\
+Aktivitet: <titel> — ansvarig: <roll>[, <roll>] — används: <IT-system>[, <IT-system>] — styrdokument: <mall, formulär eller annat dokument>[, …]\n\
 Output: <resultat>\n\
 (varje Aktivitet följs av en egen Output; sista Output är slutresultatet)\n\
 Vägval: <fråga?>\n\
@@ -40,7 +41,7 @@ Process: Hantera kundreklamation\n\
 Syfte: Ta emot, utreda och avsluta en reklamation.\n\
 Källa: Reklamationsrutin.docx — Hantering\n\
 Input: Kundreklamation\n\
-Aktivitet: Registrera reklamation — ansvarig: Kundtjänst — används: Ärendesystem\n\
+Aktivitet: Registrera reklamation — ansvarig: Kundtjänst — används: Ärendesystem — styrdokument: Reklamationsmall\n\
 Output: Ärendeunderlag\n\
 Aktivitet: Utreda orsak — ansvarig: Kvalitetsansvarig\n\
 Output: Utredningsrapport\n\

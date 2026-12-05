@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 struct Kinds {
     roles: BTreeMap<String, (String, Vec<String>)>,
     systems: BTreeMap<String, (String, Vec<String>)>,
+    documents: BTreeMap<String, (String, Vec<String>)>,
     objects: BTreeMap<String, (String, Vec<String>)>,
 }
 
@@ -40,11 +41,16 @@ fn read_text(kinds: &mut Kinds, process: &str, text: &str) {
         } else if body_lower.starts_with("aktivitet:") {
             for part in body.split(" — ").skip(1) {
                 let part_lower = part.trim().to_lowercase();
-                for (key, target) in [("ansvarig:", true), ("används:", false)] {
+                for key in ["ansvarig:", "används:", "styrdokument:"] {
                     if let Some(rest) = part_lower.strip_prefix(key) {
                         let names = &part.trim()[part.trim().len() - rest.len()..];
                         for name in names.split(',') {
-                            add(if target { &mut kinds.roles } else { &mut kinds.systems }, name, process);
+                            let target = match key {
+                                "ansvarig:" => &mut kinds.roles,
+                                "används:" => &mut kinds.systems,
+                                _ => &mut kinds.documents,
+                            };
+                            add(target, name, process);
                         }
                     }
                 }
@@ -65,7 +71,7 @@ pub(crate) fn from_cards(cards: &Map<String, Value>) -> Value {
             read_text(&mut kinds, process["title"].as_str().unwrap_or_default(), process["text"].as_str().unwrap_or_default());
         }
     }
-    json!({"roles": entries(kinds.roles), "systems": entries(kinds.systems), "businessObjects": entries(kinds.objects)})
+    json!({"roles": entries(kinds.roles), "systems": entries(kinds.systems), "documents": entries(kinds.documents), "businessObjects": entries(kinds.objects)})
 }
 
 #[cfg(test)]

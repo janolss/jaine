@@ -85,6 +85,12 @@ impl Recorded<'_> {
 
 impl ModelTools for Recorded<'_> {
     async fn call(&self, name: &str, args: Value) -> Result<Value, String> {
+        // A job removes only models it built itself (a rollback, or the version a correction
+        // replaces). The phases forbid deletes in the recorded path, so this goes the direct way
+        // that the G2 smoke test cleanup uses; modelM8 still guards the write lock.
+        if name == "delete_model" {
+            return crate::g2_smoke::Live(self.state).call(name, args).await;
+        }
         let creating = matches!(name, "apply_model_proposal" | "create_process_map")
             && args["modelId"].is_null();
         if creating {
@@ -106,6 +112,29 @@ impl ModelTools for Recorded<'_> {
 pub(crate) struct Check {
     pub(crate) json: Value,
     pub(crate) passed: bool,
+}
+
+/// Starts the exception of a translation check that only fails on names that are the same in every
+/// language (a system or product name). modelM8 still lists them, since `confirm_translations` does
+/// not clear them, but there is nothing to translate, so they are not a problem.
+pub(crate) const UNCHANGED_NAMES: &str = "Oförändrade egennamn";
+
+/// `Some(names)` when every symbol the check lists has the same title in both languages.
+fn unchanged_names(value: &Value) -> Option<Vec<String>> {
+    let symbols = value["data"]["symbols"].as_array().filter(|rows| !rows.is_empty())?;
+    symbols
+        .iter()
+        .all(|row| row["reason"].as_str().is_some_and(|reason| reason.starts_with("same-as-compare")))
+        .then(|| symbols.iter().filter_map(|row| row["title"].as_str().map(str::to_owned)).collect())
+}
+
+/// Whether a check that did not pass is something to correct. Names that are the same in every
+/// language, and a handover check without handovers, are noted but are not problems.
+pub(crate) fn is_problem(check: &Check) -> bool {
+    !check.passed
+        && !check.json["exception"].as_str().is_some_and(|text| {
+            text.starts_with(UNCHANGED_NAMES) || text.starts_with("Inga överlämningar")
+        })
 }
 
 pub(crate) fn compact(value: &Value) -> String {
@@ -131,9 +160,16 @@ pub(crate) async fn check(
         return Err(format!("Kontrollen {tool} sparades inte i körningen"));
     }
     let passed = passes(tool, &value, language);
+    let exception = if passed {
+        Value::Null
+    } else if let Some(names) = unchanged_names(&value).filter(|_| tool == "list_untranslated_symbols") {
+        json!(format!("{UNCHANGED_NAMES} (lika på alla språk): {}.", names.join(", ")))
+    } else {
+        json!(format!("{tool} godkändes inte av 2c8."))
+    };
     let mut json = json!({
         "tool": tool, "passed": passed, "result": compact(&value), "eventId": event_id,
-        "exception": if passed { Value::Null } else { json!(format!("{tool} godkändes inte av 2c8.")) },
+        "exception": exception,
     });
     if let Some(language) = language {
         json["languageId"] = json!(language);

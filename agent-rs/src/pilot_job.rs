@@ -330,7 +330,7 @@ async fn build_and_check(
         model_breakdowns.push(json!({"modelId": model, "check": done.json}));
     }
     let single = |check: Check, problem: &str, problems: &mut Vec<String>, checks: &mut Vec<Value>| {
-        if !check.passed {
+        if phase_job::is_problem(&check) {
             problems.push(problem.to_owned());
         }
         checks.push(check.json);

@@ -5532,6 +5532,7 @@ $("pilot-reject-auto").addEventListener("click", async () => {
     if (!(await waitForRunStatus("needs_correction"))) throw new Error("avslaget sparades inte");
     busy("pilot-status", "JAIne förbereder rättningen …");
     $("pilot-corrections-confirmed").checked = true;
+    updatePilotButtons();
     $("pilot-resume").click();
     if (!(await waitForRunStatus("in_progress"))) throw new Error("piloten kunde inte tas upp igen");
     pilotAutoResults.delete(`${run.projectId}/${run.id}`);

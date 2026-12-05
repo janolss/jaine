@@ -38,9 +38,10 @@ Annars skriv processkortet för detta dokument på svenska, exakt i detta format
 Syfte: <en mening>\n\
 Steg:\n1. <aktivitet i infinitiv + substantiv> — <roll>\n(alla steg i dokumentets ordning)\n\
 Roller: <roll> = ansvarig/utförare/informeras (en per rad)\n\
+System: <IT-system och applikationer som används i stegen, ett per rad; aldrig mallar eller dokument>\n\
 Affärsobjekt in: <objekt>; <objekt>\nAffärsobjekt ut: <objekt>; <objekt>\n\
 Vägval: <beslut → utfall> (om det finns)\n\
-Stödjande dokument: <mallar/blanketter som nämns>\n\
+Mallar och dokument i flödet: <mallar, blanketter, checklistor, policyer och andra dokument som stegen följer eller fyller i, med det steg de hör till; de visas som dokumentsymboler i modellen. Inte källdokumentet självt, som beskriver processen och länkas till den separat>\n\
 Överlämning: <affärsobjekt> | <producerande process> | <konsumerande process> (en rad per överlämning, annars ingen)\n\
 Öppna frågor: <det som dokumentet inte besvarar>\n\
 Märk osäkra punkter med BEHÖVER BEKRÄFTAS. Hitta inte på något som inte står i texten.";

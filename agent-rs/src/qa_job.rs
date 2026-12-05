@@ -332,7 +332,7 @@ async fn check_and_map(
             args["compareLanguageId"] = json!(languages[0]);
         }
         let done = phase_job::check(&tools, project_id, run_id, "list_untranslated_symbols", args, Some(language.as_str()), consolidation_job::passes).await?;
-        if !done.passed {
+        if phase_job::is_problem(&done) {
             problems.push("Det finns symboler som inte är översatta.".into());
         }
         checks.push(done.json);

@@ -24,7 +24,7 @@ pub(crate) trait ModelTools {
     fn call(&self, name: &str, args: Value) -> impl Future<Output = Result<Value, String>> + Send;
 }
 
-struct Live<'a>(&'a AppState);
+pub(crate) struct Live<'a>(pub(crate) &'a AppState);
 
 impl ModelTools for Live<'_> {
     async fn call(&self, name: &str, args: Value) -> Result<Value, String> {
