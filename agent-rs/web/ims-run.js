@@ -10,6 +10,8 @@ let cursor = 0;
 let initialEventsLoaded = false;
 let startedAt = Date.now();
 let toastTimer;
+let lastTool = null;
+let waitingForModel = false;
 let selectionToken = null;
 
 $("back").href = `/simple/#${encodeURIComponent(token)}`;
@@ -59,7 +61,7 @@ function render(snapshot) {
   $("progress").hidden = !active;
   $("progress-detail").textContent = run.state === "stopping"
     ? "Avbrott begärt; ett redan skickat anrop kan fortfarande pågå."
-    : `${fieldText(run.step) || "Arbete pågår"} · ${Math.floor((Date.now() - startedAt) / 1000)} s`;
+    : `${fieldText(run.step) || "Arbete pågår"}${waitingForModel ? " · väntar på modellen" : ""} · ${Math.floor((Date.now() - startedAt) / 1000)} s${lastTool ? ` · senaste verktyg: ${lastTool}` : ""}`;
   $("stop").disabled = !["queued", "running", "waitingForDecision"].includes(run.state);
   $("resume").disabled = !["stopped", "blocked"].includes(run.state);
   $("fork").disabled = !run.lastCheckpoint || !["stopped", "blocked", "completed"].includes(run.state);
@@ -84,7 +86,11 @@ function render(snapshot) {
     const list = document.createElement("ul");
     for (const item of items || []) {
       const li = document.createElement("li");
-      li.textContent = fieldText(item.name || item.title || item);
+      li.textContent = typeof item === "object" && item !== null
+        ? [item.name || item.title || item.artifactId || item.modelId, item.verificationStatus || item.status,
+          Array.isArray(item.sourceIds) && item.sourceIds.length ? `källor: ${item.sourceIds.join(", ")}` : ""]
+          .filter(Boolean).join(" · ") || fieldText(item)
+        : fieldText(item);
       list.append(li);
     }
     if (!list.childElementCount) {
@@ -115,6 +121,11 @@ function appendEvents(events, notify) {
     li.textContent = `${event.at || ""} · ${fieldText(event.message) || event.kind}`;
     $("events").append(li);
     cursor = event.seq;
+    if (event.kind === "tool.started" || event.kind === "tool.completed") {
+      lastTool = fieldText(event.data?.toolName || event.data?.name);
+      waitingForModel = false;
+    }
+    if (event.kind === "provider.waiting") waitingForModel = true;
     if (notify && ["run.completed", "run.failed", "stop.confirmed"].includes(event.kind)) toast(event);
   }
 }

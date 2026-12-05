@@ -81,3 +81,20 @@ test("command sends revision and decision ID, stale revision displays current sn
   assert.equal(sent.idempotencyKey, "unique-key");
   assert.match(h.node("connection").textContent, /ändrats/);
 });
+
+test("active run shows progress; a new failure gets a red toast without claiming completion", async () => {
+  const h = harness([
+    response(view(1, 1, "running")),
+    response({ events: [event(1, "run.started")], gap: false }),
+    response(view(2, 2, "blocked")),
+    response({ events: [event(2, "run.failed")], gap: false }),
+  ]);
+  await flush();
+  assert.equal(h.node("progress").hidden, false);
+  assert.match(h.node("progress-detail").textContent, /Söker i källor/);
+  h.timers.shift()();
+  await flush();
+  assert.equal(h.node("progress").hidden, true);
+  assert.match(h.node("toast").className, /error/);
+  assert.equal(h.node("toast").hidden, false);
+});

@@ -91,6 +91,8 @@ pub(crate) fn create_manifest(
     for entry in entries {
         let source_id = Uuid::new_v4();
         let (status, sha256, chars) = match entry.status {
+            FileStatus::Extracted if entry.ext == "zip" =>
+                ("unsupported: arkivlistning är inte källtext".to_owned(), None, 0),
             FileStatus::Extracted => {
                 total = total.checked_add(entry.text.len()).ok_or("Källmaterialet är för stort")?;
                 if total > MAX_CORPUS_BYTES {
