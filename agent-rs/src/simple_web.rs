@@ -245,6 +245,7 @@ pub(crate) fn router(config: config::Config, data: Option<PathBuf>) -> Router {
         .route("/simple/ims-run.js", get(ims_script))
         .route("/simple/ims-run.css", get(ims_style))
         .route("/v1/ims/source-manifests", post(create_source_manifest))
+        .route("/v1/ims/source-manifests/{manifest_id}", get(read_source_manifest))
         .route("/simple/login", post(login).get(login_status))
         .route("/simple/models", get(models))
         .route(
@@ -380,6 +381,37 @@ async fn create_source_manifest(
     }).await {
         Ok(Ok(manifest)) => reply(StatusCode::CREATED, json!(manifest)),
         Ok(Err(error)) => reply(StatusCode::BAD_REQUEST, json!({"error":error})),
+        Err(error) => reply(StatusCode::INTERNAL_SERVER_ERROR, json!({"error":error.to_string()})),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ManifestQuery { project_id: Uuid }
+
+async fn read_source_manifest(
+    State(state): State<Arc<SimpleState>>,
+    headers: HeaderMap,
+    Path(manifest_id): Path<Uuid>,
+    Query(query): Query<ManifestQuery>,
+) -> Response {
+    if !authorized(&headers, &state) {
+        return reply(StatusCode::UNAUTHORIZED, json!({"error":"Unauthorized"}));
+    }
+    let Some(data) = state.data.clone() else {
+        return reply(StatusCode::SERVICE_UNAVAILABLE, json!({"error":"Projektlagring saknas"}));
+    };
+    if !matches!(projects::lookup(&data, query.project_id), projects::ProjectLookup::Found) {
+        return reply(StatusCode::NOT_FOUND, json!({"error":"Projektet finns inte"}));
+    }
+    match tokio::task::spawn_blocking(move || {
+        ims_sources::load_manifest(&data, query.project_id, manifest_id)
+    }).await {
+        Ok(Ok(manifest)) => reply(StatusCode::OK, json!({
+            "manifestId":manifest.manifest_id, "projectId":manifest.project_id,
+            "sources":manifest.sources
+        })),
+        Ok(Err(error)) => reply(StatusCode::SERVICE_UNAVAILABLE, json!({"error":error})),
         Err(error) => reply(StatusCode::INTERNAL_SERVER_ERROR, json!({"error":error.to_string()})),
     }
 }
@@ -2254,5 +2286,40 @@ mod tests {
             .unwrap();
         assert_eq!(response.status(), 401);
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn source_manifest_read_requires_auth_and_the_owning_project() {
+        let root = std::fs::canonicalize(std::env::temp_dir()).unwrap()
+            .join(format!("ims-manifest-route-{}", Uuid::new_v4()));
+        let data = root.join("Data");
+        let folder = root.join("sources");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("uppdrag.txt"), "Pilot Sälj").unwrap();
+        let config = test_config(String::new());
+        let app = crate::router_with_project_data(config.clone(), Some(data.clone()))
+            .merge(router(config, Some(data.clone())));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::new();
+        let project: Value = client.post(format!("http://{address}/v1/projects"))
+            .bearer_auth("test-token").json(&json!({"name":"IMS"}))
+            .send().await.unwrap().json().await.unwrap();
+        let project_id = Uuid::parse_str(project["id"].as_str().unwrap()).unwrap();
+        let manifest = ims_sources::create_manifest(
+            &data, project_id, "Hela uppdraget".into(), folder.to_str().unwrap(),
+        ).unwrap();
+        let url = format!("http://{address}/v1/ims/source-manifests/{}?projectId={project_id}", manifest.manifest_id);
+        assert_eq!(client.get(&url).send().await.unwrap().status(), StatusCode::UNAUTHORIZED);
+        let response: Value = client.get(&url).bearer_auth("test-token")
+            .send().await.unwrap().json().await.unwrap();
+        assert_eq!(response["sources"][0]["name"], "uppdrag.txt");
+        assert!(response.get("missionText").is_none());
+        let other = format!("http://{address}/v1/ims/source-manifests/{}?projectId={}", manifest.manifest_id, Uuid::new_v4());
+        assert_eq!(client.get(other).bearer_auth("test-token")
+            .send().await.unwrap().status(), StatusCode::NOT_FOUND);
+        server.abort();
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

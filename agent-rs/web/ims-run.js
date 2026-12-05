@@ -15,6 +15,7 @@ let lastTool = null;
 let waitingForModel = false;
 let modelLoad = 0;
 let pendingCreate = null;
+let loadedManifestId = null;
 let selectionToken = null;
 
 $("back").href = `/simple/#${encodeURIComponent(token)}`;
@@ -140,6 +141,32 @@ function render(snapshot) {
   }
 }
 
+async function loadSources(snapshot) {
+  if (!snapshot.sourceManifestId || loadedManifestId === snapshot.sourceManifestId) return;
+  const container = $("sources");
+  container.textContent = "Hämtar källförteckningen …";
+  try {
+    const data = await request(`/v1/ims/source-manifests/${encodeURIComponent(snapshot.sourceManifestId)}?projectId=${encodeURIComponent(snapshot.projectId)}`);
+    if (runId !== snapshot.runId) return;
+    if (data.manifestId !== snapshot.sourceManifestId || data.projectId !== snapshot.projectId || !Array.isArray(data.sources)) {
+      throw new Error("Källmanifestet hör inte till körningen");
+    }
+    container.replaceChildren();
+    const heading = document.createElement("h3");
+    heading.textContent = "Versionsbundna källor";
+    const list = document.createElement("ul");
+    for (const source of data.sources) {
+      const item = document.createElement("li");
+      item.textContent = `${source.name} · ${source.status} · ${source.chars} tecken · källa ${source.sourceId}`;
+      list.append(item);
+    }
+    container.append(heading, list);
+    loadedManifestId = data.manifestId;
+  } catch (error) {
+    container.textContent = `Källförteckningen kunde inte läsas: ${error.message}`;
+  }
+}
+
 async function openArtifact(artifactId) {
   const requestedRun = runId;
   const detail = $("artifact-detail");
@@ -195,6 +222,7 @@ async function refresh() {
   const snapshot = await request(`/v1/ims/runs/${encodeURIComponent(runId)}`);
   if (snapshot.projectId !== projectId) throw new Error("Körningen hör till ett annat projekt");
   render(snapshot);
+  await loadSources(snapshot);
   if (!initialEventsLoaded) {
     const baseline = snapshot.eventSeq;
     await loadEvents(baseline, baseline);

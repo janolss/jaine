@@ -243,3 +243,16 @@ test("reconnected progress uses the latest server start timestamp", async () => 
   assert.equal(vm.runInContext("startedAt", h.context), started);
   assert.match(h.node("progress-detail").textContent, /12 s/);
 });
+
+test("reopening a run displays its project-bound source status without exposing the mission", async () => {
+  const h = harness([
+    response({ ...view(1, 1), sourceManifestId: "manifest-1" }),
+    response({ manifestId: "manifest-1", projectId: "p",
+      sources: [{ sourceId: "source-1", name: "uppdrag.txt", status: "readable", chars: 80_000 }] }),
+    response({ events: [event(1, "run.created")], gap: false }),
+  ]);
+  await flush();
+  assert.match(h.node("sources").children[1].children[0].textContent, /uppdrag.txt/);
+  assert.match(h.node("sources").children[1].children[0].textContent, /80 000|80000/);
+  assert.ok(h.calls.some(call => call.url.includes("/v1/ims/source-manifests/manifest-1?projectId=p")));
+});
