@@ -783,6 +783,8 @@ function renderStepDetails(index, readOnly) {
   } else if (selectedCurrent && stage.id === "l0") {
     $("l0-workflow").hidden = false;
     renderL0Evidence();
+    renderL0Auto();
+    void loadL0Auto(activeRun);
   } else if (selectedCurrent && stage.id === "consolidation") {
     $("consolidation-workflow").hidden = false;
     renderConsolidationEvidence();
@@ -3105,7 +3107,7 @@ const projectFormPrefixes = [
   "consolidation-", "q4-", "q5-", "delivery-", "recovery-", "additional-"
 ];
 const projectStatusIds = ["g2-check-status", "handoff-suggestion-note", "handoff-contract-problems", "handoff-languages-summary", "g1-auto-status", "g1-auto-setup", "handoff-autofill-status", "handoff-repository-status",
-  "expansion-auto-status", "expansion-auto-partial", "g2-status", "g2-smoke-status", "project-status"];
+  "expansion-auto-status", "expansion-auto-partial", "l0-auto-status", "l0-auto-partial", "g2-status", "g2-smoke-status", "project-status"];
 
 function resetProjectForms() {
   for (const el of document.querySelectorAll("input, textarea, select")) {
@@ -4381,6 +4383,144 @@ $("l0-save").addEventListener("click", async () => {
   }
 });
 
+// L0 is built and checked by JAIne on the server. The result is kept per run; the person only approves it.
+const l0AutoResults = new Map();
+
+function currentL0Auto() {
+  return activeRun ? l0AutoResults.get(`${activeRun.projectId}/${activeRun.id}`) || null : null;
+}
+
+function renderL0Auto() {
+  const auto = currentL0Auto();
+  const writable = Boolean(activeRun?.phase === "l0" && activeRun.status === "in_progress"
+    && activeRun.id === projectRuns[0]?.id);
+  $("l0-auto-result").hidden = !auto;
+  $("l0-run").hidden = !writable || Boolean(auto?.allPassed);
+  $("l0-run").textContent = auto ? "Kör om kontrollerna" : "Bygg och kontrollera L0";
+  $("l0-auto-approve").disabled = !(writable && auto?.allPassed);
+  if (!auto) return;
+  $("l0-auto-bands").replaceChildren(...(auto.bands || []).filter(band => band.areas.length).map(band => {
+    const row = document.createElement("tr");
+    for (const text of [band.band, band.areas.join(", ")]) {
+      const cell = document.createElement("td");
+      cell.textContent = text;
+      row.append(cell);
+    }
+    return row;
+  }));
+  $("l0-auto-checks").replaceChildren(...[
+    ["Granskning av L0", auto.review.passed], ["Alla modeller går att nå från L0", auto.navigation.passed]
+  ].map(([label, passed]) => {
+    const row = document.createElement("tr");
+    for (const text of [label, passed ? "Godkänd" : "Inte godkänd"]) {
+      const cell = document.createElement("td");
+      cell.textContent = text;
+      row.append(cell);
+    }
+    return row;
+  }));
+  fillList("l0-auto-steps", auto.steps || []);
+  fillList("l0-auto-problems", auto.problems || []);
+}
+
+const l0Job = phaseJob({
+  path: "l0-run",
+  status: "l0-auto-status",
+  button: "l0-run",
+  working: "JAIne bygger L0",
+  failed: "L0 kunde inte byggas",
+  done: (auto) => auto.allPassed
+    ? "L0 är byggd och alla kontroller är godkända. Granska resultatet och godkänn."
+    : "L0 byggdes, men något måste rättas. Se resultatet nedan.",
+  applyResult(run, auto) {
+    l0AutoResults.set(`${run.projectId}/${run.id}`, auto);
+    $("l0-auto-partial").textContent = "";
+    renderL0Auto();
+  },
+});
+
+async function loadL0Auto(run) {
+  const key = `${run.projectId}/${run.id}`;
+  if (l0AutoResults.has(key) || run.phase !== "l0") return;
+  try {
+    const artifact = await readArtifact(run.projectId, `L0-AUTO-${run.id}.json`);
+    if (artifact && typeof artifact.text === "string" && activeRun?.id === run.id) {
+      const saved = JSON.parse(artifact.text);
+      if (saved.review && saved.navigation) {
+        l0AutoResults.set(key, saved);
+        renderL0Auto();
+      } else if (saved.state === "partial") {
+        $("l0-auto-partial").textContent = "L0 är skapad men kontrollerna blev inte klara. Starta igen så körs de om.";
+      }
+    }
+  } catch {
+    // No saved result means L0 has not been built yet.
+  }
+  if (!l0AutoResults.has(key) && activeRun?.id === run.id) {
+    try {
+      const job = await request(phaseJobUrl(run, "l0-run"));
+      if (job.state === "running") void l0Job.watch(run);
+      if (job.state === "failed" && activeRun?.id === run.id) {
+        $("l0-auto-partial").textContent = `Senaste körningen avbröts: ${job.error}`;
+      }
+    } catch {
+      // Not running.
+    }
+  }
+}
+
+$("l0-run").addEventListener("click", async () => {
+  if (!activeProject || !activeRun || activeRun.phase !== "l0" || activeRun.status !== "in_progress") return;
+  $("l0-auto-partial").textContent = "";
+  const name = activeProject.definition?.name;
+  await l0Job.start(activeRun, {
+    provider: $("provider").value, model: $("model").value.trim(), ...reasoningChoice(),
+    ...(name ? { title: `L0 – ${name}`.slice(0, 160) } : {})
+  });
+});
+
+$("l0-auto-approve").addEventListener("click", async () => {
+  const auto = currentL0Auto();
+  if (!activeProject || !activeRun || activeRun.phase !== "l0" || !auto?.allPassed) return;
+  $("l0-auto-approve").disabled = true;
+  busy("l0-auto-status", "Sparar godkännandet …");
+  try {
+    const saved = await approveL0({
+      version: 2,
+      projectId: activeProject.id,
+      runId: activeRun.id,
+      targetRepositoryId: targetRepositoryId(),
+      modelId: auto.modelId,
+      review: auto.review,
+      navigation: auto.navigation
+    });
+    finished("l0-auto-status", saved.applied
+      ? "L0 godkänd. Körningen fortsätter till konsolideringen."
+      : "L0 kunde inte godkännas. Läs om läget och försök igen.");
+  } catch (error) {
+    finished("l0-auto-status", `L0 kunde inte godkännas: ${error.message}`);
+    renderL0Auto();
+  }
+});
+
+function approveL0(artifact) {
+  const decision = {
+    id: randomId(), gate: "l0", actor: "consultant",
+    outcome: "accepted", decidedAtMs: Date.now()
+  };
+  const generatedModels = mergeGeneratedModels(generatedModelIdsForRun([artifact.modelId]));
+  l0Evidence = artifact;
+  return saveWorkflowArtifactCheckpoint("l0", "L0-DELIVERY.json", artifact, {
+    phase: "consolidation",
+    decisions: [...activeRun.decisions, decision],
+    generatedModels,
+    message: "L0 godkänd. Fortsätt med konsolideringen.",
+    applied: run => run.phase === "consolidation" && run.status === "in_progress"
+      && run.decisions.some(item => item.gate === "l0"
+        && item.actor === "consultant" && item.outcome === "accepted")
+  });
+}
+
 $("l0-approve").addEventListener("click", async () => {
   if (!activeRun || activeRun.phase !== "l0") return;
   $("l0-approve").disabled = true;
@@ -4388,21 +4528,7 @@ $("l0-approve").addEventListener("click", async () => {
   try {
     const artifact = readL0Evidence();
     if (!$("l0-reviewed").checked) throw new Error("Bekräfta att L0 och båda kontrollresultaten är granskade.");
-    const decision = {
-      id: randomId(), gate: "l0", actor: "consultant",
-      outcome: "accepted", decidedAtMs: Date.now()
-    };
-    const generatedModels = mergeGeneratedModels(generatedModelIdsForRun([artifact.modelId]));
-    l0Evidence = artifact;
-    const saved = await saveWorkflowArtifactCheckpoint("l0", "L0-DELIVERY.json", artifact, {
-      phase: "consolidation",
-      decisions: [...activeRun.decisions, decision],
-      generatedModels,
-      message: "L0 godkänd. Fortsätt med konsolideringen.",
-      applied: run => run.phase === "consolidation" && run.status === "in_progress"
-        && run.decisions.some(item => item.gate === "l0"
-          && item.actor === "consultant" && item.outcome === "accepted")
-    });
+    const saved = await approveL0(artifact);
     $("l0-status").textContent = saved.applied
       ? "L0 godkänd. Körningen fortsätter till konsolideringen." : "";
   } catch (error) {
@@ -6832,7 +6958,7 @@ function setupFeedback() {
   // Status lines that only describe what is on the screen never give a notice.
   const quiet = new Set(["project-list-status", "saved-status", "project-status", "session-status"]);
   // Status lines for background jobs: they finish long after the click that started them.
-  const jobs = new Set(["pilot-status", "g1-auto-status", "expansion-auto-status"]);
+  const jobs = new Set(["pilot-status", "g1-auto-status", "expansion-auto-status", "l0-auto-status"]);
   const isError = (message) => /kunde inte|misslyck|uppdaterades inte|nekade|nekad|avstängd|fel:|fel\b/i.test(message);
   // Says where the message comes from: the nearest heading above the status line.
   const contextOf = (element) => {

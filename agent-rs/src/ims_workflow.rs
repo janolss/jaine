@@ -171,6 +171,62 @@ pub(crate) fn expansion_inputs(
     })
 }
 
+/// One group of models the L0 map has to reach: an Expansion area, or the pilot.
+pub(crate) struct L0Area {
+    pub name: String,
+    pub detail_model_ids: Vec<String>,
+    pub overview_model_id: Option<String>,
+}
+
+pub(crate) struct L0RunInputs {
+    pub repository_id: String,
+    pub language_ids: Vec<String>,
+    /// The areas that were built (not the ones left out of scope), then the pilot.
+    pub areas: Vec<L0Area>,
+}
+
+/// What JAIne needs to build L0 itself: a run in the L0 phase with the approved Expansion.
+pub(crate) fn l0_inputs(
+    data: &std::path::Path,
+    project_id: Uuid,
+    run_id: Uuid,
+) -> Result<L0RunInputs, String> {
+    let run = disk::get(data, project_id, run_id)
+        .map_err(|_| "Körningen kunde inte läsas")?
+        .ok_or("Körningen finns inte")?;
+    if run.phase != WorkflowPhase::L0 || run.status != WorkflowStatus::InProgress {
+        return Err("L0 kan bara byggas medan körningen är i L0-steget".into());
+    }
+    let repository_id = run.target_repository_id.clone().ok_or("Körningen saknar målrepository")?;
+    let setup = run.g2_setup.as_ref().ok_or("G2-underlaget är inte sparat")?;
+    let pilot = run.pilot_evidence.as_ref().ok_or("Pilotens underlag saknas")?;
+    let expansion = read_gate_artifact::<ExpansionEvidenceArtifact>(
+        data,
+        project_id,
+        &run.gate_evidence,
+        WorkflowGate::Expansion,
+        "IMS-EXPANSION.json",
+    )
+    .map_err(|_| "Expansionens underlag kunde inte läsas")?
+    .ok_or("Expansionens underlag saknas")?;
+    let mut areas: Vec<L0Area> = expansion
+        .areas
+        .iter()
+        .filter(|area| area.disposition == AreaDisposition::Completed)
+        .map(|area| L0Area {
+            name: area.name.clone(),
+            detail_model_ids: area.detail_model_ids.clone(),
+            overview_model_id: area.overview_model_id.clone(),
+        })
+        .collect();
+    areas.push(L0Area {
+        name: pilot.pilot_area.clone(),
+        detail_model_ids: pilot.detail_model_ids.clone(),
+        overview_model_id: pilot.overview_model_id.clone(),
+    });
+    Ok(L0RunInputs { repository_id, language_ids: setup.language_ids.clone(), areas })
+}
+
 /// The newest recorded tool event of a run: its id, tool and result text.
 pub(crate) fn newest_tool_event(
     data: &std::path::Path,

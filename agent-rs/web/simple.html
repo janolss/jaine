@@ -431,8 +431,37 @@
 
             <section id="l0-workflow" class="step-form guided-form" hidden>
               <section class="guided-section">
-                <h3>1. Bygg och verifiera L0</h3>
+                <h3>JAIne bygger toppnivåöversikten (L0)</h3>
                 <p id="l0-target-summary" class="hint"></p>
+                <p>JAIne delar in områdena i ledning, kärna och stöd, bygger L0 i målrepositoryt med en ruta för varje område, översätter och kontrollerar att alla modeller går att nå från L0. Körningen fortsätter på servern även om du lämnar sidan, och du behöver inte fylla i något.</p>
+                <button id="l0-run" type="button" class="primary">Bygg och kontrollera L0</button>
+                <p id="l0-auto-status" role="status"></p>
+                <p id="l0-auto-partial" class="hint"></p>
+                <div id="l0-auto-result" hidden>
+                  <h4>Så här delades områdena in</h4>
+                  <table class="summary-table">
+                    <thead><tr><th scope="col">Band</th><th scope="col">Områden</th></tr></thead>
+                    <tbody id="l0-auto-bands"></tbody>
+                  </table>
+                  <h4>Kontroller</h4>
+                  <table class="summary-table">
+                    <thead><tr><th scope="col">Kontroll</th><th scope="col">Resultat</th></tr></thead>
+                    <tbody id="l0-auto-checks"></tbody>
+                  </table>
+                  <h4>Så här gick det</h4>
+                  <ul id="l0-auto-steps" class="plain-list"></ul>
+                  <h4>Måste rättas</h4>
+                  <ul id="l0-auto-problems" class="plain-list"></ul>
+                </div>
+                <div class="guided-actions">
+                  <button id="l0-auto-approve" type="button" class="primary" disabled>Godkänn L0 och gå vidare till konsolidering</button>
+                </div>
+                <p class="hint">Godkännandet är ditt intyg att du har granskat L0 och resultatet av kontrollerna.</p>
+                <p id="l0-status" role="status"></p>
+              </section>
+              <div id="l0-manual" hidden>
+              <section class="guided-section">
+                <h3>1. Bygg och verifiera L0</h3>
                 <label for="l0-model-id">ID för L0-modellen</label>
                 <input id="l0-model-id" type="text" autocomplete="off" placeholder="Ange modell-ID som du har kontrollerat i verktygsresultaten">
                 <div id="l0-checks" class="observation-list"></div>
@@ -447,9 +476,9 @@
                   <button id="l0-save" type="button" class="quiet">Spara L0-kontroller</button>
                   <button id="l0-approve" type="button" class="primary">Godkänn L0 och gå vidare till konsolidering</button>
                 </div>
-                <p id="l0-status" role="status"></p>
               </section>
               <p class="hint">Resultaten är det du själv har observerat. JAIne läser dem inte automatiskt från 2c8.</p>
+              </div>
             </section>
             <section id="consolidation-workflow" class="step-form guided-form" hidden>
               <section class="guided-section">

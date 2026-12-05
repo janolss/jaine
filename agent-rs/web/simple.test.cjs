@@ -98,6 +98,8 @@ function harness(modelReplies, extraReplies = {}) {
     "pilot-source-fidelity-reviewed", "pilot-review-notes", "pilot-reject", "pilot-accept",
     "pilot-correction-section", "pilot-correction-notes", "pilot-corrections-confirmed",
     "pilot-resume", "pilot-status",
+    "l0-run", "l0-auto-status", "l0-auto-partial", "l0-auto-result", "l0-auto-bands", "l0-auto-checks",
+    "l0-auto-steps", "l0-auto-problems", "l0-auto-approve",
     "expansion-run", "expansion-auto-status", "expansion-auto-partial", "expansion-auto-result", "expansion-auto-areas",
     "expansion-auto-steps", "expansion-auto-notes", "expansion-auto-problems", "expansion-auto-approve", "expansion-target-summary",
     "expansion-workflow", "expansion-planned-areas", "expansion-save-plan", "expansion-design-retry",
@@ -3442,4 +3444,85 @@ test("a stopped Expansion job says how far it got and offers to continue", async
   assert.equal(elements["expansion-run"].hidden, false);
   assert.equal(elements["expansion-auto-result"].hidden, true);
   assert.equal(elements["expansion-auto-approve"].disabled, true);
+});
+
+// ---------------------------------------------------------------------------
+// AP5: L0 is built and checked by JAIne; the person only approves it.
+// ---------------------------------------------------------------------------
+function l0Result(overrides = {}) {
+  return {
+    modelId: "44444444-4444-4444-8444-444444444444",
+    bands: [{ band: "Ledning", areas: [] }, { band: "Kärna", areas: ["Sales", "Delivery"] }, { band: "Stöd", areas: ["Finance"] }],
+    review: expansionCheck("review_process_model"),
+    navigation: expansionCheck("get_navigation_tree"),
+    allPassed: true, problems: [], steps: ["L0 skapades med 3 områden och lästes tillbaka."],
+    ...overrides
+  };
+}
+
+async function l0Harness(result) {
+  const bodies = [];
+  const { elements, context, calls, ready } = harness([], {
+    __fetch: async (url, options) => {
+      if (url.endsWith("/l0-run")) {
+        if (options?.method === "POST") { bodies.push(JSON.parse(options.body)); return { state: "running" }; }
+        return { state: "finished", result };
+      }
+      if (url.includes("/artifacts/L0-AUTO-")) return { status: 404, error: "missing" };
+      return undefined;
+    }
+  });
+  await ready;
+  vm.runInNewContext(`
+    activeProject = { id: "p", definition: { name: "Acme" } };
+    activeRun = { id: "run", projectId: "p", phase: "l0", status: "in_progress", revision: 1,
+      targetRepositoryId: "${expansionRepo}", gateEvidence: [], decisions: [], generatedModels: [] };
+    projectRuns = [activeRun];
+    globalThis.__saved = null;
+    saveWorkflowArtifactCheckpoint = async (gate, name, artifact, options) => {
+      globalThis.__saved = { gate, name, artifact, options };
+      return { saved: { revision: "r" }, applied: true };
+    };
+  `, context);
+  return { elements, context, calls, bodies };
+}
+
+test("L0 is built as a server job, shown by band without IDs, and approved with the checks as evidence", async () => {
+  const { elements, context, bodies } = await l0Harness(l0Result());
+  vm.runInNewContext("renderL0Auto()", context);
+  assert.equal(elements["l0-auto-approve"].disabled, true);
+  await elements["l0-run"].emit("click");
+  assert.equal(bodies[0].title, "L0 – Acme");
+  assert.match(elements["l0-auto-status"].textContent, /L0 är byggd och alla kontroller är godkända/);
+  assert.equal(elements["l0-auto-status"].dataset.busy, undefined);
+  const bands = elements["l0-auto-bands"].children.map(row => row.children.map(cell => cell.textContent));
+  assert.deepEqual(bands, [["Kärna", "Sales, Delivery"], ["Stöd", "Finance"]]);
+  assert.deepEqual(elements["l0-auto-checks"].children.map(row => row.children[1].textContent), ["Godkänd", "Godkänd"]);
+  assert.equal(elements["l0-auto-approve"].disabled, false);
+
+  await elements["l0-auto-approve"].emit("click");
+  const saved = vm.runInNewContext("globalThis.__saved", context);
+  assert.equal(saved.gate, "l0");
+  assert.equal(saved.name, "L0-DELIVERY.json");
+  assert.equal(saved.artifact.version, 2);
+  assert.equal(saved.artifact.modelId, "44444444-4444-4444-8444-444444444444");
+  assert.equal(saved.artifact.review.tool, "review_process_model");
+  assert.equal(saved.artifact.navigation.tool, "get_navigation_tree");
+  assert.equal(saved.options.phase, "consolidation");
+  assert.equal(saved.options.decisions.at(-1).gate, "l0");
+  assert.match(elements["l0-auto-status"].textContent, /L0 godkänd/);
+});
+
+test("L0 cannot be approved while a check fails, and the checks can be run again", async () => {
+  const { elements, context } = await l0Harness(l0Result({
+    allPassed: false, navigation: expansionCheck("get_navigation_tree", false, "get_navigation_tree godkändes inte av 2c8."),
+    problems: ["L0 leder inte till: Finance."]
+  }));
+  await elements["l0-run"].emit("click");
+  assert.deepEqual(elements["l0-auto-checks"].children.map(row => row.children[1].textContent), ["Godkänd", "Inte godkänd"]);
+  assert.match(elements["l0-auto-problems"].children[0].textContent, /Finance/);
+  assert.equal(elements["l0-auto-approve"].disabled, true);
+  assert.equal(elements["l0-run"].hidden, false);
+  await elements["l0-auto-approve"].emit("click");
+  assert.equal(vm.runInNewContext("globalThis.__saved", context), null);
 });

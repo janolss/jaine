@@ -247,7 +247,7 @@ async fn set_area(state: &Arc<AppState>, project_id: Uuid, run_id: Uuid, area: &
     }
 }
 
-async fn ensure_write_lock(tools: &Recorded<'_>, repository_id: &str) -> Result<(), String> {
+pub(crate) async fn ensure_write_lock(tools: &Recorded<'_>, repository_id: &str) -> Result<(), String> {
     let scope = tools.call("get_write_scope", json!({})).await.map_err(|e| format!("Skrivscopet kunde inte läsas: {e}"))?;
     let locked = scope["data"]["repositoryId"].as_str().or_else(|| scope["repositoryId"].as_str());
     if locked == Some(repository_id) {
