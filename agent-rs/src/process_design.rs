@@ -763,15 +763,18 @@ async fn merge_fragments<T: ModelTools>(tools: &T, ask: &Ask<'_>, args: &DesignA
                 .filter_map(|l| l.trim().strip_prefix("Aktivitet:").or_else(|| l.trim().strip_prefix("aktivitet:")))
                 .map(|a| a.split('—').next().unwrap_or(a).trim())
                 .collect();
-            format!("{}. {} — syfte: {} — aktiviteter: {}", i + 1, d.title, d.purpose, activities.join("; "))
+            let flagged: Vec<&str> = d.notes.iter().filter(|n| n.starts_with("[detail-level]")).map(String::as_str).collect();
+            let flag = if flagged.is_empty() { String::new() } else { format!(" — modelM8 varnar: {}", flagged.join(" ")) };
+            format!("{}. {} — syfte: {} — aktiviteter: {}{flag}", i + 1, d.title, d.purpose, activities.join("; "))
         })
         .collect::<Vec<_>>()
         .join("\n");
     let ask_groups = format!(
         "Källdokument: {} ({}). Processerna nedan utformades ur dokumentet del för del.\n{list}\n\n\
-Är några av dem delar av SAMMA flöde, där en del av dokumentet tog slut mitt i flödet och fortsättningen blev en egen process? Svara bara med grupper, \
-en grupp per rad, med numren åtskilda av kommatecken, till exempel `2,3`. Slå bara ihop när det tydligt är samma flöde med samma syfte, aldrig för att processerna \
-är små eller handlar om närliggande saker. Finns inga sådana: svara `Inga`.",
+Är några av dem delar av SAMMA flöde, där en del av dokumentet tog slut mitt i flödet och fortsättningen blev en egen process? Gäller också en process som modelM8 varnar för \
+(för liten, kanske del av en granne): hör den ihop med en granne i samma flöde och med samma syfte, ska de vara en process. Svara bara med grupper, \
+en grupp per rad, med numren åtskilda av kommatecken, till exempel `2,3`. Slå bara ihop när det tydligt är samma flöde med samma syfte, aldrig bara för att processerna \
+handlar om närliggande saker. Finns inga sådana: svara `Inga`.",
         args.entry_title, args.file
     );
     let Ok(answer) = ask.converse(system, &[], &ask_groups).await else { return designs };
