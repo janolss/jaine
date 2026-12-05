@@ -38,6 +38,11 @@
           <h2 id="step">Väntar på agenten</h2>
           <p id="progress"><span class="ims-spinner" aria-hidden="true"></span><span id="progress-detail"></span></p>
           <p id="stop-detail"></p>
+          <div id="block-detail" role="status" hidden>
+            <p id="block-reason"></p>
+            <ul id="unresolved-operations"></ul>
+            <p id="resume-guidance"></p>
+          </div>
           <div class="ims-actions">
             <button id="stop" type="button" class="quiet danger">Avbryt</button>
             <button id="resume" type="button" class="primary">Fortsätt</button>

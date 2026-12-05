@@ -22,6 +22,7 @@ let sendingMessage = false;
 let targetDecisionId = null;
 let targetRepository = null;
 let targetRepositoryError = "";
+let stateEvents = [];
 
 $("back").href = `/simple/${params.get("ims") === "run" ? "?ims=run" : ""}#${encodeURIComponent(token)}`;
 
@@ -82,13 +83,28 @@ function render(snapshot) {
   $("message-text").disabled = run.state === "completed" || pendingMessage !== null;
   $("message-send").disabled = run.state === "completed" || sendingMessage;
   $("stop-detail").textContent = run.stopInfo
-    ? `Avbrott: ${fieldText(run.stopInfo)}. Redan utförda externa ändringar bevaras.`
-    : run.unresolvedOperations?.length
-      ? `${run.unresolvedOperations.length} skrivutfall återstår att stämma av innan arbetet får fortsätta.`
-      : "";
-  if (run.unresolvedOperations?.length) {
-    $("stop-detail").textContent += ` ${run.unresolvedOperations.map(op => `${op.summary}: ${op.state}`).join("; ")}`;
+    ? "Avbrott bekräftat. Redan utförda externa ändringar bevaras."
+    : "";
+  const unresolved = run.unresolvedOperations || [];
+  $("block-detail").hidden = run.state !== "blocked" && !unresolved.length;
+  const latestStateEvent = stateEvents.findLast(event => event.seq <= run.eventSeq);
+  $("block-reason").textContent = run.state === "blocked"
+    ? cursor < run.eventSeq ? "Hämtar blockeringsorsaken …"
+      : latestStateEvent?.kind === "run.failed"
+      ? `Blockerad: ${fieldText(latestStateEvent.message)}`
+      : "Blockerad: orsaken är ännu inte tillgänglig i händelsehistoriken."
+    : "";
+  $("unresolved-operations").replaceChildren();
+  for (const operation of unresolved) {
+    const item = document.createElement("li");
+    item.textContent = `${operation.summary || operation.tool || operation.opId} · ${operation.state === "unknown" ? "okänt utfall" : operation.state}`;
+    $("unresolved-operations").append(item);
   }
+  $("resume-guidance").textContent = unresolved.length
+    ? ["stopped", "blocked"].includes(run.state)
+      ? "Välj Fortsätt för att försöka stämma av skrivningarna innan nytt arbete kan börja. Avstämningen kan kräva ytterligare åtgärder."
+      : "Skrivningarnas utfall behöver stämmas av innan nytt arbete kan fortsätta."
+    : run.state === "blocked" ? "Åtgärda orsaken och välj Fortsätt för att försöka återuppta arbetet." : "";
   const decision = run.pendingDecision;
   if (targetDecisionId !== decision?.decisionId) {
     targetDecisionId = decision?.decisionId || null;
@@ -261,6 +277,9 @@ function appendEvents(events, notify) {
     li.textContent = `${event.at ? new Date(event.at).toLocaleString("sv-SE") : ""} · ${fieldText(event.message) || event.kind}`;
     $("events").append(li);
     cursor = event.seq;
+    if (["run.failed", "resume.requested", "run.started", "stop.confirmed", "run.completed"].includes(event.kind)) {
+      stateEvents.push(event);
+    }
     if (event.kind === "run.completed") {
       const [summary, ...findingParts] = fieldText(event.message).split("\nKvarstående granskningsfynd:\n");
       $("completion").hidden = false;
@@ -314,6 +333,7 @@ async function refresh() {
     $("completion-findings").replaceChildren();
     $("chat-log").replaceChildren();
     cursor = 0;
+    stateEvents = [];
     initialEventsLoaded = false;
     startInitialized = false;
     pendingMessage = null;
@@ -354,6 +374,7 @@ async function command(name, extra = {}) {
       $("completion").hidden = true;
       $("completion-findings").replaceChildren();
       cursor = 0;
+      stateEvents = [];
       initialEventsLoaded = false;
       $("artifact-detail").replaceChildren();
     }

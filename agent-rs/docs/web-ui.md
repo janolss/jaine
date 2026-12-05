@@ -28,6 +28,8 @@ a chat application:
   shows its identity and whether it already contains models. Unknown repository
   status blocks approval, and existing models require an extra confirmation.
   Completed runs show any remaining review findings as a list.
+  A blocked run shows its latest recorded reason and unresolved writes beside
+  **Fortsätt**; resuming attempts reconciliation and does not guarantee success.
 - **IMS projects (`/simple/`):** the landing view lists projects separately
   from chats. Create/open a project without starting a chat; cards show the
   latest run's phase, state, next action, baseline digest, target repository

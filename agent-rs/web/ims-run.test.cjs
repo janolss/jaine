@@ -135,6 +135,41 @@ test("active run shows progress; a new failure gets a red toast without claiming
   assert.equal(h.node("toast").hidden, false);
 });
 
+test("blocked run restores current reason and unknown writes without replaying old failure", async () => {
+  const blocked = { ...view(4, 4, "blocked"), unresolvedOperations: [
+    { summary: "Skriv <pilot>", state: "unknown" },
+  ] };
+  const failure = { ...event(4, "run.failed"), message: "Skrivningens utfall är okänt" };
+  const h = harness([
+    response(blocked),
+    response({ events: [event(1, "run.failed"), event(2, "resume.requested"), event(3, "progress"), failure], gap: false }),
+    response({ run: view(5, 5, "reconciling"), deduplicated: false }),
+    response(view(5, 5, "reconciling")),
+    response({ events: [event(5, "resume.requested")], gap: false }),
+  ]);
+  await flush();
+  assert.equal(h.node("block-detail").hidden, false);
+  assert.match(h.node("block-reason").textContent, /Skrivningens utfall är okänt/);
+  assert.equal(h.node("unresolved-operations").children[0].textContent, "Skriv <pilot> · okänt utfall");
+  assert.match(h.node("resume-guidance").textContent, /Fortsätt.*stämma av/);
+  assert.equal(h.node("resume").disabled, false);
+  assert.equal(h.node("toast").hidden, true);
+  await h.node("resume").onclick();
+  await flush();
+  assert.equal(h.node("block-detail").hidden, true);
+  assert.equal(h.node("block-reason").textContent, "");
+});
+
+test("blocked run does not attribute an old failure after resume", async () => {
+  const h = harness([
+    response(view(3, 3, "blocked")),
+    response({ events: [event(1, "run.failed"), event(2, "resume.requested"), event(3, "progress")], gap: false }),
+  ]);
+  await flush();
+  assert.match(h.node("block-reason").textContent, /orsaken är ännu inte tillgänglig/);
+  assert.doesNotMatch(h.node("block-reason").textContent, /run.failed/);
+});
+
 test("new run sends the selected provider and model with a picker-bound manifest", async () => {
   const h = harness([
     response({ providers: [{ id: "ollama", enabled: true, name: "Ollama" }] }),
