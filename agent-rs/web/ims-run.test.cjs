@@ -4,7 +4,7 @@ const fs = require("node:fs");
 const vm = require("node:vm");
 const path = require("node:path");
 
-function harness(responses) {
+function harness(responses, search = "?projectId=p&runId=r") {
   const nodes = new Map();
   function node(id) {
     if (!nodes.has(id)) nodes.set(id, {
@@ -20,7 +20,7 @@ function harness(responses) {
   node("toast").hidden = true;
   const context = vm.createContext({
     document: { getElementById: node, createElement: () => node(`dynamic-${nodes.size}`) },
-    location: { search: "?projectId=p&runId=r", hash: "#secret", pathname: "/simple/ims-run" },
+    location: { search, hash: "#secret", pathname: "/simple/ims-run" },
     history: { replaceState() {} },
     crypto: { randomUUID: () => "unique-key" },
     fetch: async (url, options) => {
@@ -97,4 +97,29 @@ test("active run shows progress; a new failure gets a red toast without claiming
   assert.equal(h.node("progress").hidden, true);
   assert.match(h.node("toast").className, /error/);
   assert.equal(h.node("toast").hidden, false);
+});
+
+test("new run sends the selected provider and model with a picker-bound manifest", async () => {
+  const h = harness([
+    response({ providers: [{ id: "ollama", enabled: true, name: "Ollama" }] }),
+    response([]),
+    response({ models: [{ id: "local-model", name: "Local model" }] }),
+    response({ path: "/chosen", selectionToken: "selection" }),
+    response({ manifestId: "manifest-1" }),
+    response(view(1, 1)),
+    response(view(1, 1)),
+    response({ events: [], gap: false }),
+  ], "?projectId=p");
+  await flush();
+  h.node("provider").value = "ollama";
+  h.node("model").value = "local-model";
+  await h.node("pick").onclick();
+  h.node("mission").value = "Skapa IMS från uppdraget";
+  await h.node("create").onclick();
+  const manifest = JSON.parse(h.calls.find(call => call.url === "/v1/ims/source-manifests").options.body);
+  assert.equal(manifest.selectionToken, "selection");
+  assert.equal(manifest.folder, undefined);
+  const run = JSON.parse(h.calls.find(call => call.url === "/v1/ims/runs").options.body);
+  assert.equal(run.provider, "ollama");
+  assert.equal(run.model, "local-model");
 });

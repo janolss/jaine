@@ -78,14 +78,14 @@ pub(crate) fn create_manifest(
         return Err("Uppdraget måste innehålla text och får vara högst 1 MB".into());
     }
     let root = folder_extract::resolve_folder(folder)?;
-    let entries = folder_extract::scan_for_ims(&root)?;
-    if entries.is_empty() {
-        return Err("Mappen innehåller inga källor".into());
-    }
     let manifest_id = Uuid::new_v4();
     let dir = manifest_dir(data, project_id, manifest_id);
     private_fs::create_parents(&dir)?;
     private_fs::private_dir(&dir)?;
+    let entries = folder_extract::scan_for_ims(&root, &dir)?;
+    if entries.is_empty() {
+        return Err("Mappen innehåller inga källor".into());
+    }
     let mut total = 0usize;
     let mut sources = Vec::with_capacity(entries.len());
     for entry in entries {
@@ -172,9 +172,9 @@ pub(crate) fn agent_context(
         mission_text: manifest.mission_text,
         manifest_summary: json!({"sourceManifestId": manifest_id, "sources": manifest.sources}),
         tool_defs: json!([
-            {"name":"ims_source_list","description":"Lista versionsbundna källor och lässtatus","inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
-            {"name":"ims_source_search","description":"Sök i alla läsbara källor","inputSchema":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"],"additionalProperties":false}},
-            {"name":"ims_source_read","description":"Läs källtext med teckenoffset; fortsätt med nextOffset","inputSchema":{"type":"object","properties":{"sourceId":{"type":"string"},"offset":{"type":"integer","minimum":0}},"required":["sourceId","offset"],"additionalProperties":false}}
+            {"type":"function","function":{"name":"ims_source_list","description":"Lista versionsbundna källor och lässtatus","parameters":{"type":"object","properties":{},"additionalProperties":false}}},
+            {"type":"function","function":{"name":"ims_source_search","description":"Sök i alla läsbara källor","parameters":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"],"additionalProperties":false}}},
+            {"type":"function","function":{"name":"ims_source_read","description":"Läs källtext med teckenoffset; fortsätt med nextOffset","parameters":{"type":"object","properties":{"sourceId":{"type":"string"},"offset":{"type":"integer","minimum":0}},"required":["sourceId","offset"],"additionalProperties":false}}}
         ]),
     })
 }
@@ -245,7 +245,10 @@ mod tests {
         std::fs::create_dir(&root).unwrap();
         let text = format!("{}Slutlig pilot: Sälj, språk svenska och engelska.", "x".repeat(75_000));
         std::fs::write(root.join("uppdrag.txt"), &text).unwrap();
-        let files = folder_extract::scan_for_ims(&root).unwrap();
+        let snapshots = std::fs::canonicalize(std::env::temp_dir()).unwrap()
+            .join(format!("ims-copy-test-{}", Uuid::new_v4()));
+        private_fs::create_parents(&snapshots).unwrap();
+        let files = folder_extract::scan_for_ims(&root, &snapshots).unwrap();
         assert_eq!(files[0].status, FileStatus::Extracted);
         let (passage, next, has_more) = read_chunk(&files[0].text, 75_000).unwrap();
         assert!(passage.contains("Slutlig pilot: Sälj"));
@@ -253,6 +256,7 @@ mod tests {
         assert_eq!(next, files[0].text.chars().count());
         std::fs::remove_file(root.join("uppdrag.txt")).unwrap();
         std::fs::remove_dir(root).unwrap();
+        std::fs::remove_dir(snapshots).unwrap();
     }
 
     #[test]
