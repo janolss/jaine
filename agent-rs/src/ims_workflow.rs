@@ -361,6 +361,25 @@ pub(crate) fn consolidation_inputs(
     })
 }
 
+/// The runs whose JAIne reports make up the delivery: the run itself and the runs it continues.
+pub(crate) fn delivery_inputs(
+    data: &std::path::Path,
+    project_id: Uuid,
+    run_id: Uuid,
+) -> Result<Vec<Uuid>, String> {
+    let run = disk::get(data, project_id, run_id)
+        .map_err(|_| "Körningen kunde inte läsas")?
+        .ok_or("Körningen finns inte")?;
+    if run.phase != WorkflowPhase::Acceptance
+        || !matches!(run.status, WorkflowStatus::InProgress | WorkflowStatus::NeedsCorrection)
+    {
+        return Err("Leveransen kan bara sammanställas medan körningen är i leveranssteget".into());
+    }
+    let mut runs: Vec<Uuid> = run.inherited_run_ids.iter().filter_map(|id| canonical_uuid(id)).collect();
+    runs.push(run_id);
+    Ok(runs)
+}
+
 /// The newest recorded tool event of a run: its id, tool and result text.
 pub(crate) fn newest_tool_event(
     data: &std::path::Path,

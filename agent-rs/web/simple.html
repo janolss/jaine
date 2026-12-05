@@ -607,13 +607,21 @@
               <section id="delivery-work-section" class="guided-section">
                 <h3>1. Sammanställ leveransen</h3>
                 <p id="delivery-target-summary" class="hint"></p>
-                <label for="delivery-summary">Sammanfattning av det avstämda IMS:et</label>
-                <textarea id="delivery-summary" rows="4" maxlength="16384"></textarea>
-                <label for="delivery-human-tasks">Uppgifter och ansvar som människor har kvar</label>
-                <textarea id="delivery-human-tasks" rows="4" maxlength="16384"></textarea>
+                <p class="hint">JAIne sammanställer leveransen ur rapporterna från de tidigare stegen och skickar den till verksamheten.</p>
                 <div class="guided-actions">
-                  <button id="delivery-submit" type="button" class="primary">Skicka leverans till verksamheten</button>
+                  <button id="delivery-auto" type="button" class="primary">Sammanställ och skicka leveransen</button>
                 </div>
+                <p id="delivery-auto-status" role="status"></p>
+                <details>
+                  <summary>Justera själv</summary>
+                  <label for="delivery-summary">Sammanfattning av det avstämda IMS:et</label>
+                  <textarea id="delivery-summary" rows="4" maxlength="16384"></textarea>
+                  <label for="delivery-human-tasks">Uppgifter och ansvar som människor har kvar</label>
+                  <textarea id="delivery-human-tasks" rows="4" maxlength="16384"></textarea>
+                  <div class="guided-actions">
+                    <button id="delivery-submit" type="button" class="quiet">Skicka den här texten</button>
+                  </div>
+                </details>
                 <p id="delivery-status" role="status"></p>
               </section>
               <section id="delivery-review-section" class="guided-section" hidden>
