@@ -37,6 +37,7 @@ class Element {
   addEventListener(event, handler) { this.handlers[event] = handler; }
   setAttribute(name, value) { (this.attributes ??= {})[name] = value; }
   getAttribute(name) { return this.attributes?.[name] ?? null; }
+  click() { return this.emit("click"); }
   emit(event) {
     const eventObject = { preventDefault() {}, target: this };
     let result;
@@ -98,7 +99,7 @@ function harness(modelReplies, extraReplies = {}) {
     "pilot-source-fidelity-reviewed", "pilot-review-notes", "pilot-reject", "pilot-accept",
     "pilot-correction-section", "pilot-correction-notes", "pilot-corrections-confirmed",
     "pilot-resume", "pilot-status",
-    "consolidation-run", "consolidation-auto-status", "consolidation-auto-partial", "consolidation-auto-result",
+    "delivery-auto", "delivery-auto-status", "consolidation-run", "consolidation-auto-status", "consolidation-auto-partial", "consolidation-auto-result",
     "consolidation-auto-checks", "consolidation-auto-steps", "consolidation-auto-notes", "consolidation-auto-problems",
     "consolidation-auto-approve",
     "l0-run", "l0-auto-status", "l0-auto-partial", "l0-auto-result", "l0-auto-bands", "l0-auto-checks",
@@ -3607,4 +3608,37 @@ test("the consolidation cannot be approved while something must be corrected", a
   assert.equal(elements["consolidation-run"].hidden, false);
   await elements["consolidation-auto-approve"].emit("click");
   assert.equal(vm.runInNewContext("globalThis.__saved", context), null);
+});
+
+// ---------------------------------------------------------------------------
+// AP8: the delivery text is put together by JAIne and sent without typing.
+// ---------------------------------------------------------------------------
+test("the delivery is composed on the server, filled in and sent for approval", async () => {
+  const requests = [];
+  const { elements, context, ready } = harness([], {
+    __fetch: async (url, options) => {
+      if (url.endsWith("/delivery-run")) {
+        requests.push({ method: options?.method || "GET", body: options?.body });
+        return options?.method === "POST"
+          ? { state: "running" }
+          : { state: "finished", result: { summary: "IMS:et är byggt.", humanTasks: "- Utse ansvarig." } };
+      }
+      return undefined;
+    }
+  });
+  await ready;
+  vm.runInNewContext(`
+    activeProject = { id: "p", definition: { name: "P" } };
+    activeRun = { id: "run", projectId: "p", phase: "acceptance", status: "in_progress", revision: 1,
+      targetRepositoryId: "${expansionRepo}", gateEvidence: [], decisions: [], generatedModels: [] };
+    projectRuns = [activeRun];
+    globalThis.__submitted = 0;
+  `, context);
+  await elements["delivery-auto"].emit("click");
+  assert.equal(requests[0].method, "POST");
+  assert.ok(!/[0-9a-f]{8}-[0-9a-f]{4}/.test(JSON.parse(requests[0].body).repositoryName || ""));
+  assert.equal(elements["delivery-summary"].value, "IMS:et är byggt.");
+  assert.equal(elements["delivery-human-tasks"].value, "- Utse ansvarig.");
+  // The ordinary send path ran: without a loaded verification basis it says so instead of staying silent.
+  assert.match(elements["delivery-status"].textContent, /Leveransen kunde inte skickas: Underlag för G3 saknas/);
 });

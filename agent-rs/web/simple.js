@@ -4894,6 +4894,30 @@ $("delivery-support-retry").addEventListener("click", async () => {
   }
 });
 
+// JAIne puts the delivery text together from the reports of the earlier steps, then sends it the
+// same way a hand-written one is sent. The person only approves it afterwards.
+const deliveryJob = phaseJob({
+  path: "delivery-run",
+  status: "delivery-auto-status",
+  button: "delivery-auto",
+  working: "JAIne sammanställer leveransen",
+  failed: "Leveransen kunde inte sammanställas",
+  done: () => "Leveransen är sammanställd och skickad. Väntar på verksamhetens beslut.",
+  applyResult(run, auto) {
+    $("delivery-summary").value = auto.summary || "";
+    $("delivery-human-tasks").value = auto.humanTasks || "";
+    if (activeRun?.status === "needs_correction") $("delivery-corrections-confirmed").checked = true;
+    updatePostWorkflowButtons();
+    $("delivery-submit").click();
+  },
+});
+
+$("delivery-auto").addEventListener("click", async () => {
+  if (!activeProject || !activeRun || activeRun.phase !== "acceptance"
+      || !["in_progress", "needs_correction"].includes(activeRun.status)) return;
+  await deliveryJob.start(activeRun, { repositoryName: targetRepositoryName() });
+});
+
 $("delivery-submit").addEventListener("click", async () => {
   if (!activeRun || activeRun.phase !== "acceptance"
       || !["in_progress", "needs_correction"].includes(activeRun.status)) return;
@@ -7078,7 +7102,7 @@ function setupFeedback() {
   // Status lines that only describe what is on the screen never give a notice.
   const quiet = new Set(["project-list-status", "saved-status", "project-status", "session-status"]);
   // Status lines for background jobs: they finish long after the click that started them.
-  const jobs = new Set(["pilot-status", "g1-auto-status", "expansion-auto-status", "l0-auto-status", "consolidation-auto-status"]);
+  const jobs = new Set(["pilot-status", "g1-auto-status", "expansion-auto-status", "l0-auto-status", "consolidation-auto-status", "delivery-auto-status"]);
   const isError = (message) => /kunde inte|misslyck|uppdaterades inte|nekade|nekad|avstängd|fel:|fel\b/i.test(message);
   // Says where the message comes from: the nearest heading above the status line.
   const contextOf = (element) => {

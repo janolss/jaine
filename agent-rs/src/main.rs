@@ -15,6 +15,7 @@ mod g2_smoke;
 mod method;
 mod expansion_job;
 mod consolidation_job;
+mod delivery_job;
 mod l0_job;
 mod pilot_build;
 mod process_design;
@@ -1945,6 +1946,10 @@ fn router_with_project_data(
         .route(
             "/v1/projects/{id}/ims/runs/{run_id}/consolidation-run",
             post(consolidation_job::run).layer(DefaultBodyLimit::max(4096)).get(consolidation_job::status),
+        )
+        .route(
+            "/v1/projects/{id}/ims/runs/{run_id}/delivery-run",
+            post(delivery_job::run).layer(DefaultBodyLimit::max(4096)).get(delivery_job::status),
         )
         .route(
             "/v1/projects/{id}/ims/runs/{run_id}/g2-check",
