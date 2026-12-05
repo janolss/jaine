@@ -118,6 +118,59 @@ pub(crate) fn pilot_inputs(
     })
 }
 
+pub(crate) struct ExpansionRunInputs {
+    pub repository_id: String,
+    pub language_ids: Vec<String>,
+    pub document_root_key: String,
+    pub pilot_process: String,
+    pub pilot_area: String,
+    pub planned_areas: Vec<String>,
+    /// The approved process register: `(title, source id)`.
+    pub register: Vec<(String, String)>,
+    /// `(business object, producer process, consumer process)` from the reviewed handoff.
+    pub handoffs: Vec<(String, String, String)>,
+    pub pilot_detail_model_ids: Vec<String>,
+    pub pilot_overview_model_id: Option<String>,
+}
+
+/// What JAIne needs to build the remaining areas itself: a run in the Expansion phase with an
+/// approved pilot, a reviewed handoff and an approved G1 design.
+pub(crate) fn expansion_inputs(
+    data: &std::path::Path,
+    project_id: Uuid,
+    run_id: Uuid,
+) -> Result<ExpansionRunInputs, String> {
+    let run = disk::get(data, project_id, run_id)
+        .map_err(|_| "Körningen kunde inte läsas")?
+        .ok_or("Körningen finns inte")?;
+    if run.phase != WorkflowPhase::Expansion || run.status != WorkflowStatus::InProgress {
+        return Err("Områdena kan bara byggas medan körningen är i expansionssteget".into());
+    }
+    let repository_id = run.target_repository_id.clone().ok_or("Körningen saknar målrepository")?;
+    let setup = run.g2_setup.as_ref().ok_or("G2-underlaget är inte sparat")?;
+    let pilot = run.pilot_evidence.as_ref().ok_or("Pilotens underlag saknas")?;
+    let scope = read_g1_scope(data, project_id, &run, &run.gate_evidence)
+        .map_err(|_| "Den godkända G1-designen kunde inte läsas")?;
+    let handoff = read_handoff(data, project_id, &run.gate_evidence)
+        .map_err(|_| "Överlämningen kunde inte läsas")?;
+    Ok(ExpansionRunInputs {
+        repository_id,
+        language_ids: setup.language_ids.clone(),
+        document_root_key: setup.document_root_key.clone(),
+        pilot_process: scope.pilot_process.clone(),
+        pilot_area: scope.pilot_area.clone(),
+        planned_areas: scope.planned_areas.clone(),
+        register: scope.process_register.iter().map(|p| (p.title.clone(), p.source_id.clone())).collect(),
+        handoffs: handoff
+            .contract_rows
+            .iter()
+            .map(|row| (row.business_object.clone(), row.producer_process.clone(), row.consumer_process.clone()))
+            .collect(),
+        pilot_detail_model_ids: pilot.detail_model_ids.clone(),
+        pilot_overview_model_id: pilot.overview_model_id.clone(),
+    })
+}
+
 /// The newest recorded tool event of a run: its id, tool and result text.
 pub(crate) fn newest_tool_event(
     data: &std::path::Path,

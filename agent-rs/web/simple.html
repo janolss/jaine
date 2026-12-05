@@ -355,6 +355,33 @@
 
             <section id="expansion-workflow" class="step-form guided-form" hidden>
               <section class="guided-section">
+                <h3>JAIne bygger resten av områdena</h3>
+                <p id="expansion-target-summary" class="hint"></p>
+                <p id="expansion-auto-intro">JAIne går igenom de planerade områdena från G1 ett i taget: läser områdets dokument, bygger modellerna och en översikt i målrepositoryt, länkar källorna, översätter och kör sedan alla kontroller. Område utan processdokument föreslås som utanför omfattning, med skäl. Körningen fortsätter på servern även om du lämnar sidan, och du behöver inte fylla i något.</p>
+                <button id="expansion-run" type="button" class="primary">Bygg och kontrollera områdena</button>
+                <p id="expansion-auto-status" role="status"></p>
+                <p id="expansion-auto-partial" class="hint"></p>
+                <div id="expansion-auto-result" hidden>
+                  <h4>Resultat per område</h4>
+                  <table class="summary-table">
+                    <thead><tr><th scope="col">Område</th><th scope="col">Resultat</th></tr></thead>
+                    <tbody id="expansion-auto-areas"></tbody>
+                  </table>
+                  <h4>Så här gick det</h4>
+                  <ul id="expansion-auto-steps" class="plain-list"></ul>
+                  <h4>Bra att veta</h4>
+                  <ul id="expansion-auto-notes" class="plain-list"></ul>
+                  <h4>Måste rättas</h4>
+                  <ul id="expansion-auto-problems" class="plain-list"></ul>
+                </div>
+                <div class="guided-actions">
+                  <button id="expansion-auto-approve" type="button" class="primary" disabled>Godkänn expansionen och gå vidare till L0</button>
+                </div>
+                <p class="hint">Godkännandet är ditt intyg att du har granskat resultatet, även de områden som föreslås som utanför omfattning.</p>
+                <p id="expansion-status" role="status"></p>
+              </section>
+              <div id="expansion-manual" hidden>
+              <section class="guided-section">
                 <h3>1. Stäm av områdena från G1</h3>
                 <p>Områdena kommer från den godkända G1-designen. Varje område ska registreras som genomfört eller som utanför omfattning.</p>
                 <label for="expansion-planned-areas">Planerade områden <span>1–32, ett per rad</span></label>
@@ -390,7 +417,6 @@
                   <textarea id="expansion-out-of-scope-reason" rows="3" maxlength="4096"></textarea>
                 </div>
                 <button id="expansion-save-area" type="button" class="quiet">Spara område</button>
-                <p id="expansion-status" role="status"></p>
               </section>
               <section class="guided-section">
                 <h3>3. Granska täckningen och gå vidare till L0</h3>
@@ -400,6 +426,7 @@
                 <button id="expansion-approve" type="button" class="primary">Godkänn expansionen och gå vidare till L0</button>
               </section>
               <p class="hint">Kör kontrollerna i arbetschatten. Anteckningen kopplas till det senaste sparade verktygsresultatet i fasen, så kontrollera att anropet gällde rätt omfattning. Du kan spara en ofullständig områdeslista men inte godkänna den.</p>
+              </div>
             </section>
 
             <section id="l0-workflow" class="step-form guided-form" hidden>

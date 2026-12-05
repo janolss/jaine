@@ -13,6 +13,7 @@ mod analysis_job;
 mod folder_extract;
 mod g2_smoke;
 mod method;
+mod expansion_job;
 mod pilot_build;
 mod process_design;
 mod phase_job;
@@ -1930,6 +1931,10 @@ fn router_with_project_data(
         .route(
             "/v1/projects/{id}/ims/runs/{run_id}/pilot-run",
             post(pilot_job::run).layer(DefaultBodyLimit::max(4096)).get(pilot_job::status),
+        )
+        .route(
+            "/v1/projects/{id}/ims/runs/{run_id}/expansion-run",
+            post(expansion_job::run).layer(DefaultBodyLimit::max(4096)).get(expansion_job::status),
         )
         .route(
             "/v1/projects/{id}/ims/runs/{run_id}/g2-check",

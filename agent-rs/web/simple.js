@@ -777,7 +777,9 @@ function renderStepDetails(index, readOnly) {
       expansionDesignScope = null;
     }
     renderExpansionEvidence();
+    renderExpansionAuto();
     void loadExpansionDesign(activeRun);
+    void loadExpansionAuto(activeRun);
   } else if (selectedCurrent && stage.id === "l0") {
     $("l0-workflow").hidden = false;
     renderL0Evidence();
@@ -3103,7 +3105,7 @@ const projectFormPrefixes = [
   "consolidation-", "q4-", "q5-", "delivery-", "recovery-", "additional-"
 ];
 const projectStatusIds = ["g2-check-status", "handoff-suggestion-note", "handoff-contract-problems", "handoff-languages-summary", "g1-auto-status", "g1-auto-setup", "handoff-autofill-status", "handoff-repository-status",
-  "g2-status", "g2-smoke-status", "project-status"];
+  "expansion-auto-status", "expansion-auto-partial", "g2-status", "g2-smoke-status", "project-status"];
 
 function resetProjectForms() {
   for (const el of document.querySelectorAll("input, textarea, select")) {
@@ -4112,6 +4114,148 @@ $("expansion-save-area").addEventListener("click", async () => {
   }
 });
 
+function approveExpansion(artifact) {
+  const decision = {
+    id: randomId(), gate: "expansion", actor: "consultant",
+    outcome: "accepted", decidedAtMs: Date.now()
+  };
+  const generatedModels = mergeGeneratedModels(generatedModelIdsForRun(expansionModelIds(artifact)));
+  expansionEvidence = artifact;
+  return saveWorkflowArtifactCheckpoint("expansion", "IMS-EXPANSION.json", artifact, {
+    phase: "l0",
+    decisions: [...activeRun.decisions, decision],
+    generatedModels,
+    message: "Expansion godkänd. Fortsätt med L0.",
+    applied: run => run.phase === "l0" && run.status === "in_progress"
+      && run.decisions.some(item => item.gate === "expansion"
+        && item.actor === "consultant" && item.outcome === "accepted")
+  });
+}
+
+// The areas are built and checked by JAIne on the server. The result is kept per run; the person
+// only approves it. Names and counts are shown, never model IDs.
+const expansionAutoResults = new Map();
+
+function currentExpansionAuto() {
+  return activeRun ? expansionAutoResults.get(`${activeRun.projectId}/${activeRun.id}`) || null : null;
+}
+
+const EXPANSION_NOT_A_PROBLEM = /^(Inga överlämningar|Området har en enda detaljmodell)/;
+
+function expansionAreaResult(area) {
+  if (area.disposition === "outOfScope") return `Utanför omfattning: ${area.reason}`;
+  const failed = [...area.modelReviews.map(item => item.check), ...area.modelBreakdowns.map(item => item.check), ...area.checks]
+    .filter(check => !check.passed && !EXPANSION_NOT_A_PROBLEM.test(check.exception || ""));
+  const count = area.detailModelIds.length;
+  return `${count} ${count === 1 ? "process" : "processer"}${area.overviewModelId ? " och en översikt" : ""}. ${failed.length ? "Inte godkänd" : "Godkänd"}.`;
+}
+
+function fillList(id, texts) {
+  $(id).replaceChildren(...texts.map(text => {
+    const item = document.createElement("li");
+    item.textContent = text;
+    return item;
+  }));
+}
+
+function renderExpansionAuto() {
+  const auto = currentExpansionAuto();
+  const writable = Boolean(activeRun?.phase === "expansion" && activeRun.status === "in_progress"
+    && activeRun.id === projectRuns[0]?.id);
+  $("expansion-target-summary").textContent = activeRun?.targetRepositoryId
+    ? `Målrepository: ${targetRepositoryName()}.` : "";
+  $("expansion-auto-result").hidden = !auto;
+  $("expansion-run").hidden = !writable || Boolean(auto?.allPassed);
+  $("expansion-run").textContent = auto ? "Kör om och fortsätt där det saknas" : "Bygg och kontrollera områdena";
+  $("expansion-auto-approve").disabled = !(writable && auto?.allPassed);
+  if (!auto) return;
+  $("expansion-auto-areas").replaceChildren(...auto.areas.map(area => {
+    const row = document.createElement("tr");
+    for (const text of [area.name, expansionAreaResult(area)]) {
+      const cell = document.createElement("td");
+      cell.textContent = text;
+      row.append(cell);
+    }
+    return row;
+  }));
+  fillList("expansion-auto-steps", auto.steps || []);
+  fillList("expansion-auto-notes", auto.notes || []);
+  fillList("expansion-auto-problems", auto.problems || []);
+}
+
+const expansionJob = phaseJob({
+  path: "expansion-run",
+  status: "expansion-auto-status",
+  button: "expansion-run",
+  working: "JAIne bygger områdena",
+  failed: "Områdena kunde inte byggas",
+  done: (auto) => auto.allPassed
+    ? "Alla områden är byggda och kontrollerade. Granska resultatet och godkänn."
+    : "Områdena byggdes, men något måste rättas. Se resultatet nedan.",
+  applyResult(run, auto) {
+    expansionAutoResults.set(`${run.projectId}/${run.id}`, auto);
+    $("expansion-auto-partial").textContent = "";
+    renderExpansionAuto();
+  },
+});
+
+async function loadExpansionAuto(run) {
+  const key = `${run.projectId}/${run.id}`;
+  if (expansionAutoResults.has(key) || run.phase !== "expansion") return;
+  try {
+    const artifact = await readArtifact(run.projectId, `EXPANSION-AUTO-${run.id}.json`);
+    if (artifact && typeof artifact.text === "string" && activeRun?.id === run.id) {
+      const saved = JSON.parse(artifact.text);
+      if (Array.isArray(saved.areas)) {
+        expansionAutoResults.set(key, saved);
+        renderExpansionAuto();
+      } else if (saved.state === "partial") {
+        const done = Object.keys(saved.builtAreas || {}).length;
+        $("expansion-auto-partial").textContent =
+          `En tidigare körning stannade efter ${done} byggda områden. Starta igen så fortsätter JAIne med resten.`;
+      }
+    }
+  } catch {
+    // No saved result means the areas have not been built yet.
+  }
+  if (!expansionAutoResults.has(key) && activeRun?.id === run.id) {
+    try {
+      const job = await request(phaseJobUrl(run, "expansion-run"));
+      if (job.state === "running") void expansionJob.watch(run);
+      if (job.state === "failed" && activeRun?.id === run.id) {
+        $("expansion-auto-partial").textContent = `Senaste körningen avbröts: ${job.error}`;
+      }
+    } catch {
+      // Not running.
+    }
+  }
+}
+
+$("expansion-run").addEventListener("click", async () => {
+  if (!activeProject || !activeRun || activeRun.phase !== "expansion" || activeRun.status !== "in_progress") return;
+  $("expansion-auto-partial").textContent = "";
+  await expansionJob.start(activeRun, { provider: $("provider").value, model: $("model").value.trim(), ...reasoningChoice() });
+});
+
+$("expansion-auto-approve").addEventListener("click", async () => {
+  const auto = currentExpansionAuto();
+  if (!activeProject || !activeRun || activeRun.phase !== "expansion" || !auto?.allPassed) return;
+  $("expansion-auto-approve").disabled = true;
+  busy("expansion-auto-status", "Sparar godkännandet …");
+  try {
+    const artifact = expansionArtifact(readPlannedAreas(), auto.areas);
+    if (!expansionIsComplete(artifact)) {
+      throw new Error("Varje planerat område måste vara byggt eller föreslaget som utanför omfattning.");
+    }
+    const saved = await approveExpansion(artifact);
+    if (saved.applied) finished("expansion-auto-status", "Expansion godkänd. Körningen fortsätter till L0.");
+    else finished("expansion-auto-status", "Expansion kunde inte godkännas. Läs om läget och försök igen.");
+  } catch (error) {
+    finished("expansion-auto-status", `Expansion kunde inte godkännas: ${error.message}`);
+    renderExpansionAuto();
+  }
+});
+
 $("expansion-approve").addEventListener("click", async () => {
   if (!activeRun || activeRun.phase !== "expansion") return;
   $("expansion-approve").disabled = true;
@@ -4122,21 +4266,7 @@ $("expansion-approve").addEventListener("click", async () => {
     if (!expansionIsComplete(artifact) || !$("expansion-reviewed").checked) {
       throw new Error("Spara och granska varje planerat område innan du godkänner Expansion.");
     }
-    const decision = {
-      id: randomId(), gate: "expansion", actor: "consultant",
-      outcome: "accepted", decidedAtMs: Date.now()
-    };
-    const generatedModels = mergeGeneratedModels(generatedModelIdsForRun(expansionModelIds(artifact)));
-    expansionEvidence = artifact;
-    const saved = await saveWorkflowArtifactCheckpoint("expansion", "IMS-EXPANSION.json", artifact, {
-      phase: "l0",
-      decisions: [...activeRun.decisions, decision],
-      generatedModels,
-      message: "Expansion godkänd. Fortsätt med L0.",
-      applied: run => run.phase === "l0" && run.status === "in_progress"
-        && run.decisions.some(item => item.gate === "expansion"
-          && item.actor === "consultant" && item.outcome === "accepted")
-    });
+    const saved = await approveExpansion(artifact);
     $("expansion-status").textContent = saved.applied
       ? "Expansion godkänd. Körningen fortsätter till L0." : "";
   } catch (error) {
@@ -6702,7 +6832,7 @@ function setupFeedback() {
   // Status lines that only describe what is on the screen never give a notice.
   const quiet = new Set(["project-list-status", "saved-status", "project-status", "session-status"]);
   // Status lines for background jobs: they finish long after the click that started them.
-  const jobs = new Set(["pilot-status", "g1-auto-status"]);
+  const jobs = new Set(["pilot-status", "g1-auto-status", "expansion-auto-status"]);
   const isError = (message) => /kunde inte|misslyck|uppdaterades inte|nekade|nekad|avstängd|fel:|fel\b/i.test(message);
   // Says where the message comes from: the nearest heading above the status line.
   const contextOf = (element) => {
