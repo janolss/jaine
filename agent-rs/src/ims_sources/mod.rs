@@ -172,9 +172,9 @@ pub(crate) fn agent_context(
         mission_text: manifest.mission_text,
         manifest_summary: json!({"sourceManifestId": manifest_id, "sources": manifest.sources}),
         tool_defs: json!([
-            {"type":"function","function":{"name":"ims_source_list","description":"Lista versionsbundna källor och lässtatus","parameters":{"type":"object","properties":{},"additionalProperties":false}}},
-            {"type":"function","function":{"name":"ims_source_search","description":"Sök i alla läsbara källor","parameters":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"],"additionalProperties":false}}},
-            {"type":"function","function":{"name":"ims_source_read","description":"Läs källtext med teckenoffset; fortsätt med nextOffset","parameters":{"type":"object","properties":{"sourceId":{"type":"string"},"offset":{"type":"integer","minimum":0}},"required":["sourceId","offset"],"additionalProperties":false}}}
+            {"name":"ims_source_list","description":"Lista versionsbundna källor och lässtatus","inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
+            {"name":"ims_source_search","description":"Sök i alla läsbara källor; använd offset för att läsa träffen","inputSchema":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"],"additionalProperties":false}},
+            {"name":"ims_source_read","description":"Läs källtext med teckenoffset; fortsätt med nextOffset","inputSchema":{"type":"object","properties":{"sourceId":{"type":"string"},"offset":{"type":"integer","minimum":0}},"required":["sourceId","offset"],"additionalProperties":false}}
         ]),
     })
 }
