@@ -102,7 +102,7 @@ test("active run shows progress; a new failure gets a red toast without claiming
 test("new run sends the selected provider and model with a picker-bound manifest", async () => {
   const h = harness([
     response({ providers: [{ id: "ollama", enabled: true, name: "Ollama" }] }),
-    response([]),
+    response({ runs: [] }),
     response({ models: [{ id: "local-model", name: "Local model" }] }),
     response({ path: "/chosen", selectionToken: "selection" }),
     response({ manifestId: "manifest-1" }),
@@ -122,4 +122,31 @@ test("new run sends the selected provider and model with a picker-bound manifest
   const run = JSON.parse(h.calls.find(call => call.url === "/v1/ims/runs").options.body);
   assert.equal(run.provider, "ollama");
   assert.equal(run.model, "local-model");
+});
+
+test("run list uses server envelope and progress follows structured provider/tool events", async () => {
+  const h = harness([
+    response(view(1, 1)),
+    response({ events: [], gap: false }),
+    response(view(1, 2)),
+    response({ events: [event(2, "provider.waiting")], gap: false }),
+    response(view(1, 3)),
+    response({ events: [{ ...event(3, "tool.started"), data: { toolName: "get_methodology" } }], gap: false }),
+  ]);
+  await flush();
+  h.timers.shift()();
+  await flush();
+  assert.match(h.node("progress-detail").textContent, /väntar på modellen/);
+  h.timers.shift()();
+  await flush();
+  assert.match(h.node("progress-detail").textContent, /senaste verktyg: get_methodology/);
+  assert.doesNotMatch(h.node("progress-detail").textContent, /väntar på modellen/);
+
+  const list = harness([
+    response({ providers: [{ id: "ollama", enabled: true }] }),
+    response({ runs: [{ runId: "previous", step: "Pilot", state: "stopped" }] }),
+    response({ models: [{ id: "m", name: "M" }] }),
+  ], "?projectId=p");
+  await flush();
+  assert.equal(list.node("previous-runs").children.length, 2);
 });

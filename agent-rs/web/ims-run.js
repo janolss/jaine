@@ -54,7 +54,7 @@ function render(snapshot) {
   run = snapshot;
   $("start").hidden = true;
   $("run").hidden = false;
-  $("connection").textContent = `Bekräftad revision ${run.revision} · senast uppdaterad ${run.updatedAt || "okänd tid"}`;
+  $("connection").textContent = `Bekräftad revision ${run.revision} · senast uppdaterad ${run.updatedAt ? new Date(run.updatedAt).toLocaleString("sv-SE") : "okänd tid"}`;
   $("connection").className = "";
   $("state").textContent = run.state;
   if (run.agent) $("state").title = `${run.agent.provider} · ${run.agent.model}`;
@@ -126,14 +126,14 @@ function appendEvents(events, notify) {
   for (const event of events) {
     if (!Number.isSafeInteger(event.seq) || event.seq <= cursor) continue;
     const li = document.createElement("li");
-    li.textContent = `${event.at || ""} · ${fieldText(event.message) || event.kind}`;
+    li.textContent = `${event.at ? new Date(event.at).toLocaleString("sv-SE") : ""} · ${fieldText(event.message) || event.kind}`;
     $("events").append(li);
     cursor = event.seq;
-    if (event.kind === "write.intent" || event.kind === "write.outcome") {
-      lastTool = fieldText(event.data?.tool);
+    if (event.kind === "tool.started" || event.kind === "tool.completed" || event.kind === "write.intent") {
+      lastTool = fieldText(event.data?.toolName || event.data?.tool);
       waitingForModel = false;
     }
-    if (event.kind === "progress") waitingForModel = event.data?.waitingForModel === true;
+    if (event.kind === "provider.waiting") waitingForModel = true;
     if (notify && ["run.completed", "run.failed", "stop.confirmed"].includes(event.kind)) toast(event);
   }
 }
@@ -150,6 +150,7 @@ async function refresh() {
     }
     cursor = Math.max(cursor, baseline);
     initialEventsLoaded = true;
+    render(snapshot);
     return;
   }
   const updates = await request(`/v1/ims/runs/${encodeURIComponent(runId)}/events?after=${cursor}&limit=100`);
@@ -160,6 +161,7 @@ async function refresh() {
     return;
   }
   appendEvents(updates.events || [], true);
+  render(snapshot);
 }
 
 async function command(name, extra = {}) {
@@ -298,12 +300,13 @@ if (!projectId || !token) {
   $("state").textContent = "Nytt uppdrag";
   $("connection").textContent = "Ange uppdrag och källor för en ny körning.";
   loadProviders().catch(showError);
-  request(`/v1/ims/runs?projectId=${encodeURIComponent(projectId)}`).then(runs => {
-    if (!Array.isArray(runs) || !runs.length) return;
+  request(`/v1/ims/runs?projectId=${encodeURIComponent(projectId)}`).then(data => {
+    if (!Array.isArray(data.runs)) throw new Error("Ogiltig körningslista");
+    if (!data.runs.length) return;
     const heading = document.createElement("h3");
     heading.textContent = "Tidigare körningar";
     $("previous-runs").append(heading);
-    for (const previous of runs) {
+    for (const previous of data.runs) {
       const link = document.createElement("a");
       link.href = `/simple/ims-run?projectId=${encodeURIComponent(projectId)}&runId=${encodeURIComponent(previous.runId)}#${encodeURIComponent(token)}`;
       link.textContent = `${previous.step || "Körning"} · ${previous.state || "okänd status"}`;

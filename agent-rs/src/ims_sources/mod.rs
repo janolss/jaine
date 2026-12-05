@@ -206,13 +206,8 @@ pub(crate) fn call_tool(
             for source in &manifest.sources {
                 if source.sha256.is_none() { continue; }
                 let text = source_text(data, &manifest, source.source_id)?;
-                for (line_no, line) in text.lines().enumerate() {
-                    if line.to_lowercase().contains(&needle) {
-                        matches.push(json!({"sourceId":source.source_id,"line":line_no + 1,"excerpt":line.chars().take(400).collect::<String>()}));
-                        if matches.len() == 50 {
-                            return Ok(json!({"matches":matches,"more":true}));
-                        }
-                    }
+                if search_text(source.source_id, &text, &needle, &mut matches) {
+                    return Ok(json!({"matches":matches,"more":true}));
                 }
             }
             Ok(json!({"matches":matches,"more":false}))
@@ -225,6 +220,34 @@ pub(crate) fn call_tool(
         }
         _ => Err("Okänt källverktyg".into()),
     }
+}
+
+fn search_text(source_id: Uuid, text: &str, needle: &str, matches: &mut Vec<Value>) -> bool {
+    let mut line_offset = 0;
+    for (line_no, line) in text.split_inclusive('\n').enumerate() {
+        let mut folded = String::new();
+        let mut char_at_byte = Vec::new();
+        for (index, ch) in line.chars().enumerate() {
+            for lower in ch.to_lowercase() {
+                let before = folded.len();
+                folded.push(lower);
+                char_at_byte.extend(std::iter::repeat_n(index, folded.len() - before));
+            }
+        }
+        for (byte, _) in folded.match_indices(needle) {
+            let position = char_at_byte[byte];
+            let start = position.saturating_sub(120);
+            let end = (position + needle.chars().count() + 120).min(line.chars().count());
+            let excerpt: String = line.chars().skip(start).take(end - start).collect();
+            matches.push(json!({
+                "sourceId":source_id, "line":line_no + 1,
+                "offset":line_offset + position, "excerpt":excerpt
+            }));
+            if matches.len() == 50 { return true; }
+        }
+        line_offset += line.chars().count();
+    }
+    false
 }
 
 fn read_chunk(text: &str, offset: usize) -> Result<(String, usize, bool), String> {
@@ -257,6 +280,18 @@ mod tests {
         std::fs::remove_file(root.join("uppdrag.txt")).unwrap();
         std::fs::remove_dir(root).unwrap();
         std::fs::remove_dir(snapshots).unwrap();
+    }
+
+    #[test]
+    fn search_locates_late_match_in_long_unicode_line_for_followup_read() {
+        let source_id = Uuid::new_v4();
+        let text = format!("{}Åtgärd i SÄLJ-piloten", "x".repeat(75_000));
+        let mut matches = Vec::new();
+        assert!(!search_text(source_id, &text, "sälj", &mut matches));
+        assert_eq!(matches[0]["offset"], 75_009);
+        assert!(matches[0]["excerpt"].as_str().unwrap().contains("SÄLJ-piloten"));
+        let offset = matches[0]["offset"].as_u64().unwrap() as usize;
+        assert!(read_chunk(&text, offset).unwrap().0.starts_with("SÄLJ"));
     }
 
     #[test]
