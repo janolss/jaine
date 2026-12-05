@@ -388,7 +388,7 @@ fn split_units(text: &str) -> Vec<String> {
 }
 
 /// The task for one section of the document.
-fn unit_message(args: &DesignArgs, unit: &str, index: usize, total: usize) -> String {
+fn unit_message(args: &DesignArgs, unit: &str, index: usize, total: usize, earlier: &[Design]) -> String {
     let mode = if args.only_handover {
         "Utforma bara den detaljprocess som deltar i överlämningen nedan, och bara om den finns i den här delen (högst ett block)."
     } else {
@@ -418,14 +418,30 @@ fn unit_message(args: &DesignArgs, unit: &str, index: usize, total: usize) -> St
             format!("\nEtt tidigare processkort för hela dokumentet (hjälp; det kan vara ofullständigt eller fel, källan gäller):\n{card}\n")
         })
         .unwrap_or_default();
+    let before = earlier_context(earlier);
     format!(
         "Källdokument: {title} ({file}) — del {index} av {total}.\n\
 Uppgift: utforma processmodeller av just den här delen, enligt metoden. {mode} En del som inte beskriver någon process ger inga block. \
-Skriv titlar på processer, aktiviteter och affärsobjekt på {lang}; roller och systemnamn behåller du som i källan.\n{notes}{hint}\n\
+Skriv titlar på processer, aktiviteter och affärsobjekt på {lang}; roller och systemnamn behåller du som i källan.\n{notes}{hint}{before}\n\
 --- DEL {index} ---\n{unit}",
         title = args.entry_title,
         file = args.file,
         lang = args.language_name,
+    )
+}
+
+/// What the earlier sections made, so that a process the document continues is kept together
+/// instead of cut where the section ends.
+fn earlier_context(earlier: &[Design]) -> String {
+    let Some(last) = earlier.last() else { return String::new() };
+    let titles: Vec<&str> = earlier.iter().map(|d| d.title.as_str()).collect();
+    format!(
+        "\nProcesser från tidigare delar: {}.\n\
+Ett dokument kan beskriva en process över flera delar. Fortsätter den här delen en av dem: skriv HELA blocket igen med exakt samma titel, \
+de tidigare aktiviteterna oförändrade och de nya tillagda efter dem. Gör ingen ny process av en fortsättning. Börjar delen en ny process, skriv ett nytt block.\n\
+Senaste processen hittills, som oftast är den som fortsätter:\n{}\n",
+        titles.join("; "),
+        last.text
     )
 }
 
@@ -573,9 +589,10 @@ pub(crate) async fn design<T: ModelTools>(tools: &T, ask: &Ask<'_>, args: &mut D
     let mut designs = Vec::new();
     let mut left_out: Vec<String> = Vec::new();
     for (index, unit) in units.iter().enumerate() {
-        let message = unit_message(args, unit, index + 1, units.len());
+        let message = unit_message(args, unit, index + 1, units.len(), &designs);
         let (made, refused) = design_unit(tools, ask, args, &system, &message).await?;
         designs.extend(made);
+        designs = merge_duplicates(designs);
         left_out.extend(refused);
     }
     let mut designs = merge_duplicates(designs);
@@ -888,10 +905,22 @@ Aktivitet: Registrera — ansvarig: Support\nOutput: Registrerat ärende\n=====\
         let mut args = args_for("text");
         args.corrections = format!("Fel roller\n{}", "x".repeat(5000));
         args.hands_over = vec!["Överlämningspaket".into()];
-        let message = unit_message(&args, "innehåll", 2, 3);
+        let message = unit_message(&args, "innehåll", 2, 3, &[]);
         assert!(message.contains("del 2 av 3") && message.contains("avslog förra versionen") && message.contains("Fel roller"));
         assert!(message.contains("Output: Överlämningspaket") && message.ends_with("innehåll"));
         assert!(message.chars().count() < 6000);
+    }
+
+    #[test]
+    fn a_later_section_is_told_about_the_open_process_so_it_can_continue_it() {
+        let args = args_for("text");
+        let first = Design {
+            title: "Hantera order".into(), purpose: String::new(), source: String::new(),
+            text: "Aktivitet: Registrera — ansvarig: Säljare".into(), proposal: json!({}), notes: vec![],
+        };
+        let message = unit_message(&args, "innehåll", 2, 3, &[first]);
+        assert!(message.contains("Hantera order") && message.contains("Aktivitet: Registrera") && message.contains("exakt samma titel"));
+        assert!(!unit_message(&args, "innehåll", 1, 3, &[]).contains("tidigare delar"));
     }
 
     #[test]
