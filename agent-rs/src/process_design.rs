@@ -268,6 +268,20 @@ fn proposal_body(value: &Value) -> &Value {
     if value["data"].is_object() { &value["data"] } else { value }
 }
 
+/// One failed modelM8 check as modelM8 words it: the rule id and the hint, unchanged. The same line goes to the
+/// model in the correction loop and to the person in the step views.
+fn finding(check: &Value) -> Option<String> {
+    if check["pass"] != false {
+        return None;
+    }
+    let title = check["title"].as_str().unwrap_or("?");
+    let hint = check["hint"].as_str().unwrap_or("namngivningen följer inte metoden");
+    Some(match check["rule"].as_str() {
+        Some(rule) => format!("[{rule}] \"{title}\": {hint}"),
+        None => format!("\"{title}\": {hint}"),
+    })
+}
+
 /// What is wrong with a block, in words the model can act on. `hard` problems stop the process.
 fn problems(raw: &Raw, proposal: &Value) -> (Vec<String>, Vec<String>) {
     let body = proposal_body(proposal);
@@ -286,15 +300,7 @@ fn problems(raw: &Raw, proposal: &Value) -> (Vec<String>, Vec<String>) {
     } else if count > 12 {
         soft.push(format!("Processen har {count} aktiviteter; slå ihop detaljsteg till 4–9."));
     }
-    for check in body["namingChecks"].as_array().into_iter().flatten() {
-        if check["pass"] == false {
-            soft.push(format!(
-                "\"{}\": {}",
-                check["title"].as_str().unwrap_or("?"),
-                check["hint"].as_str().unwrap_or("namngivningen följer inte metoden")
-            ));
-        }
-    }
+    soft.extend(body["namingChecks"].as_array().into_iter().flatten().filter_map(finding));
     if raw.text.to_lowercase().contains("resultat av ") {
         soft.push("Skriv namngivna resultat, inte \"Resultat av …\".".into());
     }
@@ -737,6 +743,15 @@ Aktivitet: Registrera — ansvarig: Support\nOutput: Registrerat ärende\n=====\
         assert_eq!(blocks[0].source, "Rutin.docx — Hantering");
         assert!(!blocks[0].text.contains("Syfte"));
         assert!(blocks[0].text.contains("Aktivitet: Registrera"));
+    }
+
+    #[test]
+    fn a_failed_check_is_shown_with_modelm8s_rule_id_and_hint_unchanged() {
+        let failed = json!({"title": "Bedömd förfrågan", "pass": false, "rule": "status-echo", "hint": "Namnge värdet, inte aktiviteten böjd."});
+        assert_eq!(finding(&failed).unwrap(), "[status-echo] \"Bedömd förfrågan\": Namnge värdet, inte aktiviteten böjd.");
+        let older = json!({"title": "X", "pass": false, "hint": "Kortare."});
+        assert_eq!(finding(&older).unwrap(), "\"X\": Kortare.");
+        assert!(finding(&json!({"title": "Y", "pass": true, "rule": "title-length"})).is_none());
     }
 
     #[test]

@@ -227,7 +227,7 @@ async fn check_or_refusal(
         "tool": tool, "passed": passed, "result": result, "eventId": event_id,
         "exception": if passed { Value::Null } else { json!(refusal) },
     });
-    Ok(Check { json, passed })
+    Ok(Check { json, passed, findings: Vec::new() })
 }
 
 async fn build_and_check(

@@ -359,7 +359,7 @@ async fn build_and_check(
     )
     .await?;
     if !review.passed {
-        problems.push("Granskningen av L0 hade fel som måste rättas.".into());
+        problems.push(phase_job::with_findings("Granskningen av L0 hade fel som måste rättas.", &review));
     }
     let seen: Mutex<Value> = Mutex::new(Value::Null);
     let navigation = phase_job::check(

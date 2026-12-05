@@ -117,6 +117,35 @@ impl ModelTools for Recorded<'_> {
 pub(crate) struct Check {
     pub(crate) json: Value,
     pub(crate) passed: bool,
+    /// What modelM8 reports as errors, with its rule id and wording unchanged.
+    pub(crate) findings: Vec<String>,
+}
+
+/// The errors of a `review_process_model` answer as modelM8 words them: `[id] message — suggestion`.
+pub(crate) fn review_findings(value: &Value) -> Vec<String> {
+    let body = if value["data"]["findings"].is_array() { &value["data"] } else { value };
+    body["findings"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|f| f["severity"] == "error")
+        .map(|f| {
+            let mut line = format!("[{}] {}", f["id"].as_str().unwrap_or("?"), f["message"].as_str().unwrap_or(""));
+            if let Some(hint) = f["suggestion"].as_str().filter(|h| !h.is_empty()) {
+                line.push_str(&format!(" — {hint}"));
+            }
+            line
+        })
+        .collect()
+}
+
+/// A problem line that carries the first findings modelM8 reported.
+pub(crate) fn with_findings(problem: &str, check: &Check) -> String {
+    if check.findings.is_empty() {
+        return problem.to_owned();
+    }
+    let shown: Vec<String> = check.findings.iter().take(3).map(|f| f.chars().take(400).collect()).collect();
+    format!("{problem} modelM8: {}", shown.join(" | "))
 }
 
 /// Starts the exception of a translation check that only fails on names that are the same in every
@@ -179,7 +208,8 @@ pub(crate) async fn check(
     if let Some(language) = language {
         json["languageId"] = json!(language);
     }
-    Ok(Check { json, passed })
+    let findings = if tool == "review_process_model" && !passed { review_findings(&value) } else { Vec::new() };
+    Ok(Check { json, passed, findings })
 }
 
 type Jobs = std::sync::Mutex<std::collections::HashMap<(Uuid, Uuid, &'static str), Value>>;
@@ -412,6 +442,16 @@ pub(crate) async fn translate_titles(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn review_errors_keep_modelm8s_rule_id_and_wording() {
+        let review = json!({"ok": false, "findings": [
+            {"id": "overview-scope-mismatch", "severity": "error", "message": "SCOPE: process X", "suggestion": "Rätta scope."},
+            {"id": "process-missing-input-bo-approved", "severity": "info", "message": "info"}]});
+        assert_eq!(review_findings(&review), vec!["[overview-scope-mismatch] SCOPE: process X — Rätta scope.".to_owned()]);
+        let check = Check { json: json!({}), passed: false, findings: review_findings(&review) };
+        assert!(with_findings("Granskningen hade fel.", &check).ends_with("modelM8: [overview-scope-mismatch] SCOPE: process X — Rätta scope."));
+    }
 
     #[test]
     fn languages_are_read_from_the_shape_modelm8_returns() {

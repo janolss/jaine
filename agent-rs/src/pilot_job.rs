@@ -102,7 +102,7 @@ pub(crate) async fn check_handoffs(
         "tool": "verify_handoffs", "passed": passed, "result": result, "eventId": event_id,
         "exception": exception,
     });
-    Ok((Check { json, passed }, none))
+    Ok((Check { json, passed, findings: Vec::new() }, none))
 }
 
 pub async fn run(
@@ -318,7 +318,7 @@ async fn build_and_check(
         }
         let done = check(&tools, project_id, run_id, "review_process_model", args, None).await?;
         if !done.passed {
-            problems.push(format!("Granskningen av modellen {model} hade fel som måste rättas."));
+            problems.push(phase_job::with_findings(&format!("Granskningen av modellen {model} hade fel som måste rättas."), &done));
         }
         model_reviews.push(json!({"modelId": model, "check": done.json}));
     }

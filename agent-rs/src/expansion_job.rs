@@ -435,7 +435,7 @@ async fn check_area(
         }
         let done = check("review_process_model", args).await?;
         if !done.passed {
-            problems.push(format!("Område {area}: granskningen av en modell hade fel som måste rättas."));
+            problems.push(phase_job::with_findings(&format!("Område {area}: granskningen av en modell hade fel som måste rättas."), &done));
         }
         model_reviews.push(json!({"modelId": model, "check": done.json}));
     }
