@@ -331,6 +331,16 @@ impl OllamaClient {
         result.map(|_| ())
     }
 
+    /// One exchange for a job that works on a document: a system message, the turns so far and the
+    /// new message, with no tool catalogue and no chat session behind it.
+    pub async fn converse(&self, system: &str, turns: &[Message], message: &str) -> Result<String, OllamaError> {
+        let mut messages = vec![Message::new("system", system)];
+        messages.extend(turns.iter().cloned());
+        messages.push(Message::new("user", message));
+        let reply = self.post_chat(&self.request(&messages, &json!([]))).await?;
+        Ok(reply.message.content)
+    }
+
     fn request(&self, messages: &[Message], tools: &Value) -> Value {
         let mut request = json!({
             "model": self.model,

@@ -17,9 +17,7 @@ use crate::{
     method::{BLOCK_FORMAT, METHOD},
 };
 
-const MAX_SOURCE_CHARS: usize = 30_000;
 const MAX_ATTEMPTS: usize = 3;
-const PART_CHARS: usize = 5600;
 
 /// One question to the chosen model in a session of its own.
 pub(crate) struct Ask<'a> {
@@ -33,6 +31,51 @@ pub(crate) struct Ask<'a> {
 impl Ask<'_> {
     pub(crate) async fn ask(&self, message: String) -> Result<String, String> {
         self.ask_parts(vec![message]).await
+    }
+
+    /// One exchange for the work on a document: a system message, the turns so far (user, assistant,
+    /// user, …) and the new message. It does not go through a chat session, so the chat's limits on
+    /// turns and message size do not apply; the model sees all of it.
+    pub(crate) async fn converse(&self, system: &str, history: &[String], message: &str) -> Result<String, String> {
+        let timeout = std::time::Duration::from_millis(self.state.config.ollama_timeout_ms) + std::time::Duration::from_secs(60);
+        let answered = if self.provider.starts_with("copilot") {
+            let config = self
+                .state
+                .config
+                .copilot
+                .clone()
+                .ok_or("Copilot är inte aktiverat")?
+                .with_model_and_pat(self.model, None)
+                .with_reasoning_effort(self.effort);
+            let turns = history
+                .iter()
+                .enumerate()
+                .map(|(i, content)| crate::sessions::ChatTurn {
+                    role: if i % 2 == 0 { crate::sessions::TurnRole::User } else { crate::sessions::TurnRole::Assistant },
+                    content: content.clone(),
+                })
+                .collect();
+            tokio::time::timeout(timeout, crate::copilot::converse(config, system.to_owned(), turns, message.to_owned())).await
+        } else {
+            let mut config = self.state.config.clone();
+            config.ollama_model = self.model.to_owned();
+            let client = crate::ollama::OllamaClient::new(&config).map_err(|e| e.to_string())?.with_thinking(self.effort);
+            let turns: Vec<crate::provider::Message> = history
+                .iter()
+                .enumerate()
+                .map(|(i, content)| crate::provider::Message::new(if i % 2 == 0 { "user" } else { "assistant" }, content.clone()))
+                .collect();
+            tokio::time::timeout(timeout, async { client.converse(system, &turns, message).await.map_err(|e| e.to_string()) }).await
+        };
+        let reply = answered.map_err(|_| "Modellen svarade inte i tid.".to_owned())??;
+        crate::debuglog::log(
+            "design.converse",
+            json!({"systemChars": system.chars().count(), "turns": history.len(), "messageChars": message.chars().count(), "replyChars": reply.chars().count()}),
+        );
+        if reply.trim().is_empty() {
+            return Err("Modellen svarade tomt.".into());
+        }
+        Ok(reply)
     }
 
     /// Sends the messages in order in one session; the reply to the last one is returned.
@@ -267,68 +310,103 @@ async fn modelm8_method_parts<T: ModelTools>(tools: &T) -> String {
     parts.join(PART_SEP)
 }
 
-/// A session gives the model its last 16 turns, so at most 8 messages with their answers, and a turn
-/// holds 6 000 characters. The document, the method and the task share those 8 messages.
-const MAX_MESSAGES: usize = 8;
-const MESSAGE_CHARS: usize = 5700;
+/// What one source may hold. A longer one is stopped with a message, never cut without saying so.
+const MAX_SOURCE_CHARS: usize = 200_000;
+/// A work unit is a section of the document of 2 500–5 000 characters. Measured as the size that
+/// gives the best coverage: a whole document gives fewer processes than its sections do.
+const UNIT_CHARS: usize = 5000;
+const UNIT_MIN_CHARS: usize = 2500;
+/// The system message holds modelM8's method; this is far more than the compact package needs.
+const MAX_SYSTEM_CHARS: usize = 60_000;
 
-/// The method as messages: modelM8's parts unchanged, packed together as tightly as one message
-/// allows, then what JAIne adds. Older advice (one text without parts) goes together with JAIne's
-/// addendum in one message, as before. No message passes the limit.
-fn method_messages(guidance: &str) -> Vec<String> {
-    if !guidance.contains(PART_SEP) {
-        return vec![format!("{METHOD}\n{guidance}\nLäs detta. Svara endast med OK.")];
+/// What stays the same for every unit of a document: modelM8's method unchanged, what JAIne adds,
+/// and the shape of an answer. It comes first and does not vary, so a provider can reuse it.
+fn system_message(args: &DesignArgs) -> Result<String, String> {
+    let method = args.guidance.split(PART_SEP).collect::<Vec<_>>().join("\n\n");
+    let system = format!(
+        "Du omvandlar ett källdokument till processblock åt modelM8. Anropa inga verktyg.\n\n{method}\n\n{METHOD}\n{BLOCK_FORMAT}\n\
+Svara bara med blocken. Skriv inga lucknoteringar som rader i blocken: utelämna det källan inte säger. Det du inte kunde ta ur källan \
+rapporterar du efter sista blocket, en rad per lucka som börjar med `Luckor:`."
+    );
+    let size = system.chars().count();
+    if size > MAX_SYSTEM_CHARS {
+        return Err(format!("Metoden från modelM8 är för lång ({size} tecken, högst {MAX_SYSTEM_CHARS})."));
     }
-    let texts: Vec<&str> = guidance.split(PART_SEP).chain([METHOD]).collect();
-    let mut packed: Vec<String> = Vec::new();
-    for text in texts {
-        match packed.last_mut() {
-            Some(last) if last.chars().count() + text.chars().count() + 2 <= MESSAGE_CHARS => {
-                last.push_str("\n\n");
-                last.push_str(text);
+    Ok(system)
+}
+
+/// Whether a line looks like the heading of a section.
+fn is_heading(line: &str) -> bool {
+    let line = line.trim();
+    line.starts_with('#')
+        || (line.chars().count() <= 80
+            && line.split_whitespace().count() <= 10
+            && !line.ends_with(['.', ':', ';', ',']))
+}
+
+/// The document cut into sections of 2 500–5 000 characters: at a heading when one comes once a
+/// section is long enough, otherwise at a line. Nothing is dropped.
+fn split_units(text: &str) -> Vec<String> {
+    let mut units: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut size = 0usize;
+    let mut previous_blank = true;
+    for line in text.lines() {
+        let blank = line.trim().is_empty();
+        let length = line.chars().count() + 1;
+        let heading = !blank && previous_blank && is_heading(line);
+        if size > 0 && ((heading && size >= UNIT_MIN_CHARS) || size + length > UNIT_CHARS) {
+            units.push(std::mem::take(&mut current));
+            size = 0;
+        }
+        if length > UNIT_CHARS {
+            // One line longer than a unit: cut it, so no unit passes the limit.
+            let chars: Vec<char> = line.chars().collect();
+            for piece in chars.chunks(UNIT_CHARS) {
+                units.push(piece.iter().collect());
             }
-            _ => packed.push(text.chars().take(MESSAGE_CHARS).collect()),
+        } else {
+            current.push_str(line);
+            current.push('\n');
+            size += length;
+        }
+        previous_blank = blank;
+    }
+    if !current.trim().is_empty() {
+        units.push(current);
+    }
+    // A short rest belongs to the section before it.
+    if let [.., before, last] = units.as_slice() {
+        if last.chars().count() < 500 && before.chars().count() + last.chars().count() <= UNIT_CHARS {
+            let rest = units.pop().unwrap_or_default();
+            if let Some(last) = units.last_mut() {
+                last.push_str(&rest);
+            }
         }
     }
-    packed.into_iter().map(|text| format!("{text}\nLäs detta. Svara endast med OK.")).collect()
+    units.into_iter().filter(|unit| !unit.trim().is_empty()).collect()
 }
 
-fn source_parts(args: &DesignArgs) -> Vec<String> {
-    let text: String = args.source_text.chars().take(MAX_SOURCE_CHARS).collect();
-    let chars: Vec<char> = text.chars().collect();
-    let pieces: Vec<String> = chars.chunks(PART_CHARS).map(|c| c.iter().collect()).collect();
-    let total = pieces.len();
-    pieces
-        .into_iter()
-        .enumerate()
-        .map(|(i, piece)| {
-            format!(
-                "Källdokument: {} ({}) — del {} av {total}.\n\n{piece}\n\nSvara endast med OK.",
-                args.entry_title, args.file, i + 1
-            )
-        })
-        .collect()
-}
-
-fn instruction(args: &DesignArgs, extra: &str) -> Vec<String> {
+/// The task for one section of the document.
+fn unit_message(args: &DesignArgs, unit: &str, index: usize, total: usize) -> String {
     let mode = if args.only_handover {
-        "Utforma bara den detaljprocess i dokumentet som deltar i överlämningen nedan (högst ett block)."
+        "Utforma bara den detaljprocess som deltar i överlämningen nedan, och bara om den finns i den här delen (högst ett block)."
     } else {
-        "Utforma alla detaljprocesser dokumentet beskriver (vanligtvis 1–4 block)."
+        "Utforma alla detaljprocesser som den här delen beskriver."
     };
-    let mut handover = String::new();
+    let mut notes = String::new();
     for bo in &args.hands_over {
-        handover.push_str(&format!(
-            "- Processen lämnar över affärsobjektet `{bo}`: skriv exakt `Output: {bo}` som slutresultat.\n"
+        notes.push_str(&format!(
+            "- Lämnar en process i den här delen över affärsobjektet `{bo}`: skriv exakt `Output: {bo}` som slutresultat.\n"
         ));
     }
     for bo in &args.receives {
-        handover.push_str(&format!(
-            "- Processen tar emot affärsobjektet `{bo}`: skriv exakt `Input: {bo}` som start.\n"
+        notes.push_str(&format!(
+            "- Tar en process i den här delen emot affärsobjektet `{bo}`: skriv exakt `Input: {bo}` som start.\n"
         ));
     }
     if !args.corrections.trim().is_empty() {
-        handover.push_str(&format!(
+        notes.push_str(&format!(
             "- Verksamheten avslog förra versionen med denna kommentar. Rätta det den pekar på, ändra inget annat i onödan:\n  {}\n",
             args.corrections.trim().chars().take(1200).collect::<String>().replace('\n', " ")
         ));
@@ -337,22 +415,18 @@ fn instruction(args: &DesignArgs, extra: &str) -> Vec<String> {
         .card_hint
         .map(|card| {
             let card: String = card.chars().take(1200).collect();
-            format!("\nEtt tidigare processkort (hjälp; det kan vara ofullständigt eller fel, källan gäller):\n{card}\n")
+            format!("\nEtt tidigare processkort för hela dokumentet (hjälp; det kan vara ofullständigt eller fel, källan gäller):\n{card}\n")
         })
         .unwrap_or_default();
-    let mut messages = source_parts(args);
-    messages.extend(method_messages(&args.guidance));
-    messages.push(format!(
-        "Uppgift: utforma processmodeller av källdokumentet {title} ({file}), som du fick i delar ovan, enligt metoden och modelM8:s råd. {mode} \
-Skriv titlar på processer, aktiviteter och affärsobjekt på {lang}; roller och systemnamn behåller du som i källan. \
-Anropa inga verktyg.\n\n\
-{BLOCK_FORMAT}\n{handover}{extra}{hint}\n\
-Svara bara med blocken. Skriv inga lucknoteringar som rader i blocken: utelämna det källan inte säger. Det du inte kunde ta ur källan rapporterar du efter sista blocket, en rad per lucka som börjar med `Luckor:`.",
-        lang = args.language_name,
+    format!(
+        "Källdokument: {title} ({file}) — del {index} av {total}.\n\
+Uppgift: utforma processmodeller av just den här delen, enligt metoden. {mode} En del som inte beskriver någon process ger inga block. \
+Skriv titlar på processer, aktiviteter och affärsobjekt på {lang}; roller och systemnamn behåller du som i källan.\n{notes}{hint}\n\
+--- DEL {index} ---\n{unit}",
         title = args.entry_title,
         file = args.file,
-    ));
-    messages
+        lang = args.language_name,
+    )
 }
 
 fn has_line(text: &str, prefix: &str, value: &str) -> bool {
@@ -479,117 +553,169 @@ pub(crate) async fn from_stored<T: ModelTools>(tools: &T, stored: &Value, args: 
     (!designs.is_empty() && handover_unmet(args, &designs).is_empty()).then_some(designs)
 }
 
-/// Designs the processes of one document and has modelM8 check each.
+/// Designs the processes of one document, section by section, and has modelM8 check each.
 pub(crate) async fn design<T: ModelTools>(tools: &T, ask: &Ask<'_>, args: &mut DesignArgs<'_>) -> Result<Vec<Design>, String> {
     args.guidance = modelm8_method_parts(tools).await;
-    // The package and the document must fit in the messages a session keeps (the task is one more).
-    let fits = |args: &DesignArgs| source_parts(args).len() + method_messages(&args.guidance).len() < MAX_MESSAGES;
-    let mut too_long = false;
-    if !args.guidance.is_empty() && !fits(args) {
-        too_long = true;
-        args.guidance.clear();
-    }
     if args.guidance.is_empty() {
         args.guidance = modelm8_guidance(tools).await;
     }
     crate::debuglog::log("design.guidance", json!({"chars": args.guidance.chars().count(), "text": args.guidance}));
     let args = &*args;
-    let mut extra = String::new();
-    let mut last: Vec<Design> = Vec::new();
-    for _ in 0..MAX_ATTEMPTS {
-        let reply = ask
-            .ask_parts(instruction(args, &extra))
-            .await
-            .map_err(|e| format!("{}: utformningen misslyckades: {e}", args.entry_title))?;
-        let mut raws = parse_blocks(&reply);
-        if args.only_handover {
-            raws.truncate(1);
-        }
-        raws.truncate(4);
-        if raws.is_empty() {
-            extra = "\nFörra svaret hade inga block i rätt format. Följ formatet exakt.\n".into();
-            continue;
-        }
-        let mut designs = Vec::new();
-        for raw in raws {
-            designs.push(checked(tools, ask, args, raw).await?);
-        }
-        align_chain(tools, &mut designs, args.language_name).await;
-        let unmet = handover_unmet(args, &designs);
-        if unmet.is_empty() {
-            note_long_source(&mut designs, too_long);
-            return Ok(designs);
-        }
-        extra = format!("\nFörra försöket uppfyllde inte överlämningen: {} Rätta det.\n", unmet.join(" "));
-        last = designs;
+    let size = args.source_text.chars().count();
+    if size > MAX_SOURCE_CHARS {
+        return Err(format!("{}: dokumentet är för långt ({size} tecken, högst {MAX_SOURCE_CHARS}).", args.entry_title));
     }
-    if last.is_empty() {
+    let system = system_message(args)?;
+    let units = split_units(args.source_text);
+    if units.is_empty() {
+        return Err(format!("{}: dokumentet har ingen text.", args.entry_title));
+    }
+    let mut designs = Vec::new();
+    for (index, unit) in units.iter().enumerate() {
+        let message = unit_message(args, unit, index + 1, units.len());
+        designs.extend(design_unit(tools, ask, args, &system, &message).await?);
+    }
+    let mut designs = merge_duplicates(designs);
+    if args.only_handover {
+        let meets = |d: &Design| {
+            args.hands_over.iter().all(|bo| has_line(&d.text, "output:", bo))
+                && args.receives.iter().all(|bo| has_line(&d.text, "input:", bo))
+        };
+        let position = designs.iter().position(meets).unwrap_or(0);
+        if !designs.is_empty() {
+            designs = vec![designs.swap_remove(position)];
+        }
+    }
+    if designs.is_empty() {
         return Err(format!("{}: ingen process kunde utformas ur dokumentet.", args.entry_title));
     }
-    // Kept: the handover check at the end of the pilot reports the mismatch honestly.
-    note_long_source(&mut last, too_long);
-    for design in &mut last {
-        design.notes.push("Överlämningen mot grannprocessen kunde inte uppfyllas i utformningen.".into());
-    }
-    Ok(last)
-}
-
-/// The document is too long for modelM8's whole method package in the same session, so the shorter advice was used.
-fn note_long_source(designs: &mut [Design], too_long: bool) {
-    if too_long {
-        for design in designs {
-            design.notes.push("Dokumentet är för långt för modelM8:s hela metodpaket i en körning; kortare råd användes.".into());
+    align_chain(tools, &mut designs, args.language_name).await;
+    if !handover_unmet(args, &designs).is_empty() {
+        // Kept: the handover check at the end of the pilot reports the mismatch honestly.
+        for design in &mut designs {
+            design.notes.push("Överlämningen mot grannprocessen kunde inte uppfyllas i utformningen.".into());
         }
     }
+    Ok(designs)
 }
 
-/// Sends one block through modelM8's proposal and lets the model repair what is objected to.
-async fn checked<T: ModelTools>(tools: &T, ask: &Ask<'_>, args: &DesignArgs<'_>, mut raw: Raw) -> Result<Design, String> {
-    let mut soft_left = Vec::new();
+/// One section: one answer from the model, then corrections in the same conversation until modelM8
+/// and the method have no objections left, or the attempts are used.
+async fn design_unit<T: ModelTools>(
+    tools: &T,
+    ask: &Ask<'_>,
+    args: &DesignArgs<'_>,
+    system: &str,
+    message: &str,
+) -> Result<Vec<Design>, String> {
+    let mut history: Vec<String> = Vec::new();
+    let mut sent = message.to_owned();
+    let mut reply = ask
+        .converse(system, &history, &sent)
+        .await
+        .map_err(|e| format!("{}: utformningen misslyckades: {e}", args.entry_title))?;
+    let mut raws = parse_blocks(&reply);
+    raws.truncate(4);
     for attempt in 0..MAX_ATTEMPTS {
-        let proposal = tools
-            .call("propose_model_from_text", json!({"text": raw.text, "language": args.language_name}))
-            .await
-            .map_err(|e| format!("{}: modellförslaget misslyckades: {e}", raw.title))?;
-        let (hard, soft) = problems(&raw, &proposal);
-        if hard.is_empty() && (soft.is_empty() || attempt + 1 == MAX_ATTEMPTS) {
-            return Ok(Design {
-                title: raw.title,
-                purpose: raw.purpose,
-                source: if raw.source.is_empty() { args.file.to_owned() } else { raw.source },
-                text: raw.text,
-                proposal,
-                notes: soft.into_iter().chain(raw.gaps.iter().map(|gap| format!("Källan säger inte: {gap}"))).collect(),
-            });
+        let last = attempt + 1 == MAX_ATTEMPTS;
+        let mut proposals = Vec::new();
+        let mut objections: Vec<(usize, Vec<String>)> = Vec::new();
+        let mut refused: Option<String> = None;
+        for (n, raw) in raws.iter().enumerate() {
+            let proposal = tools
+                .call("propose_model_from_text", json!({"text": raw.text, "language": args.language_name}))
+                .await
+                .map_err(|e| format!("{}: modellförslaget misslyckades: {e}", raw.title))?;
+            let (hard, soft) = problems(raw, &proposal);
+            if !hard.is_empty() && last {
+                refused = Some(format!("{}: modelM8 godtog inte processen efter rättning: {}", raw.title, hard.join(" ")));
+            }
+            if !hard.is_empty() || (!soft.is_empty() && !last) {
+                objections.push((n, [hard, soft.clone()].concat()));
+            }
+            proposals.push((proposal, soft));
         }
-        soft_left = [hard.clone(), soft.clone()].concat();
-        if attempt + 1 == MAX_ATTEMPTS {
-            break;
+        if let Some(message) = refused {
+            return Err(message);
         }
-        let message = format!(
-            "{BLOCK_FORMAT}\nHär är ett block som modelM8 eller metoden har invändningar mot.\n\nBlock:\n=====\n{}\nSyfte: {}\nKälla: {}\n\n\
-Invändningar:\n{}\n\nKälldokumentet fick du i delarna ovan; läs det igen och rätta med stöd av det. Skriv det rättade blocket i samma format, \
-med bara det blocket, på samma språk. Behåll det som är rätt. Hitta inte på något som källan inte säger. Anropa inga verktyg.",
-            raw.text,
-            raw.purpose,
-            raw.source,
-            soft_left.iter().take(12).map(|p| format!("- {p}")).collect::<Vec<_>>().join("\n"),
+        if objections.is_empty() || last {
+            return Ok(raws
+                .into_iter()
+                .zip(proposals)
+                .map(|(raw, (proposal, soft))| Design {
+                    title: raw.title,
+                    purpose: raw.purpose,
+                    source: if raw.source.is_empty() { args.file.to_owned() } else { raw.source },
+                    text: raw.text,
+                    proposal,
+                    notes: soft.into_iter().chain(raw.gaps.iter().map(|gap| format!("Källan säger inte: {gap}"))).collect(),
+                })
+                .collect());
+        }
+        let listed: String = objections
+            .iter()
+            .map(|(n, found)| {
+                format!(
+                    "Block \"{}\":\n{}",
+                    raws[*n].title,
+                    found.iter().take(12).map(|p| format!("- {p}")).collect::<Vec<_>>().join("\n")
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        history.push(sent);
+        history.push(reply.clone());
+        sent = format!(
+            "modelM8 eller metoden har invändningar mot dessa block:\n\n{listed}\n\nDu har källan ovan. Skriv bara de rättade blocken, med samma \
+titel och i samma format. Behåll det som är rätt och hitta inte på något som källan inte säger."
         );
-        let mut messages = source_parts(args);
-        messages.extend(method_messages(&args.guidance));
-        messages.push(message);
-        let reply = ask.ask_parts(messages).await.map_err(|e| format!("{}: rättningen misslyckades: {e}", raw.title))?;
-        if let Some(fixed) = parse_blocks(&reply).into_iter().next() {
-            raw = Raw {
-                source: if fixed.source.is_empty() { raw.source } else { fixed.source },
-                purpose: if fixed.purpose.is_empty() { raw.purpose } else { fixed.purpose },
-                title: fixed.title,
-                text: fixed.text,
-                gaps: if fixed.gaps.is_empty() { raw.gaps } else { fixed.gaps },
-            };
+        reply = ask
+            .converse(system, &history, &sent)
+            .await
+            .map_err(|e| format!("{}: rättningen misslyckades: {e}", args.entry_title))?;
+        let fixed = parse_blocks(&reply);
+        for (position, (n, _)) in objections.iter().enumerate() {
+            let replacement = fixed
+                .iter()
+                .position(|f| f.title.eq_ignore_ascii_case(&raws[*n].title))
+                .or_else(|| (position < fixed.len()).then_some(position));
+            if let Some(index) = replacement {
+                let fixed = &fixed[index];
+                let old = &raws[*n];
+                raws[*n] = Raw {
+                    source: if fixed.source.is_empty() { old.source.clone() } else { fixed.source.clone() },
+                    purpose: if fixed.purpose.is_empty() { old.purpose.clone() } else { fixed.purpose.clone() },
+                    title: fixed.title.clone(),
+                    text: fixed.text.clone(),
+                    gaps: if fixed.gaps.is_empty() { old.gaps.clone() } else { fixed.gaps.clone() },
+                };
+            }
         }
     }
-    Err(format!("{}: modelM8 godtog inte processen efter rättning: {}", raw.title, soft_left.join(" ")))
+    Ok(Vec::new())
+}
+
+/// A process described in two sections comes back twice. The fuller one stays, the other is dropped.
+fn merge_duplicates(designs: Vec<Design>) -> Vec<Design> {
+    let key = |title: &str| title.to_lowercase().split_whitespace().collect::<Vec<_>>().join(" ");
+    let activities = |d: &Design| d.text.lines().filter(|l| l.trim().to_lowercase().contains("aktivitet:")).count();
+    let mut kept: Vec<Design> = Vec::new();
+    for design in designs {
+        match kept.iter().position(|k| key(&k.title) == key(&design.title)) {
+            Some(i) if activities(&design) > activities(&kept[i]) => {
+                kept[i] = design;
+                kept[i].notes.push("Samma process fanns i flera delar av dokumentet; den mest utförliga behölls.".into());
+            }
+            Some(i) => {
+                let note = "Samma process fanns i flera delar av dokumentet; den mest utförliga behölls.".to_owned();
+                if !kept[i].notes.contains(&note) {
+                    kept[i].notes.push(note);
+                }
+            }
+            None => kept.push(design),
+        }
+    }
+    kept
 }
 
 #[cfg(test)]
@@ -634,17 +760,63 @@ Aktivitet: Registrera — ansvarig: Support\nOutput: Registrerat ärende\n=====\
         assert!(finding(&json!({"title": "Y", "pass": true, "rule": "title-length"})).is_none());
     }
 
+    fn args_for<'a>(text: &'a str) -> DesignArgs<'a> {
+        DesignArgs {
+            entry_title: "Titel", file: "a/b.docx", source_text: text, card_hint: None, language_name: "svenska",
+            hands_over: vec![], receives: vec![], only_handover: false, guidance: String::new(), corrections: String::new(),
+        }
+    }
+
     #[test]
-    fn the_parts_of_modelm8s_method_are_packed_unchanged_before_jaines_addendum() {
-        let (a, b) = ("a".repeat(4000), "b".repeat(4000));
-        let messages = method_messages(&[a.as_str(), b.as_str()].join(PART_SEP));
-        assert_eq!(messages.len(), 2);
-        assert!(messages[0].contains(&a) && !messages[0].contains(&b));
-        assert!(messages[1].contains(&b) && messages[1].contains(METHOD));
-        assert_eq!(method_messages(&["kort", "också kort"].join(PART_SEP)).len(), 1);
-        assert_eq!(method_messages("äldre råd").len(), 1);
-        let long = "x".repeat(9000);
-        assert!(method_messages(&[long.as_str(), "b"].join(PART_SEP)).iter().all(|m| m.chars().count() < 6000));
+    fn modelm8s_method_goes_unchanged_into_the_system_message_before_jaines_addendum() {
+        let mut args = args_for("text");
+        args.guidance = ["Del ett", "Del två"].join(PART_SEP);
+        let system = system_message(&args).unwrap();
+        let (one, two, ours) = (system.find("Del ett"), system.find("Del två"), system.find(METHOD));
+        assert!(one.is_some() && one < two && two < ours, "{system}");
+        args.guidance = "x".repeat(MAX_SYSTEM_CHARS + 1);
+        assert!(system_message(&args).is_err());
+    }
+
+    #[test]
+    fn a_document_is_cut_into_sections_at_headings_and_nothing_is_lost() {
+        let paragraph = |n: usize| format!("Stycke {n}. {}\n", "ord ".repeat(300));
+        let mut text = String::new();
+        for n in 0..12 {
+            if n % 3 == 0 {
+                text.push_str(&format!("\nRubrik {n}\n\n"));
+            }
+            text.push_str(&paragraph(n));
+        }
+        let units = split_units(&text);
+        assert!(units.len() > 2);
+        assert!(units.iter().all(|u| u.chars().count() <= UNIT_CHARS + 1), "{:?}", units.iter().map(|u| u.chars().count()).collect::<Vec<_>>());
+        let words = |t: &str| t.split_whitespace().map(str::to_owned).collect::<Vec<_>>();
+        assert_eq!(words(&units.concat()), words(&text));
+        // A heading starts a section once the one before it is long enough.
+        assert!(units.iter().skip(1).any(|u| u.trim_start().starts_with("Rubrik")), "{:?}", units.iter().map(|u| u.lines().next().unwrap_or("").to_owned()).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_line_longer_than_a_section_is_cut_and_a_short_text_is_one_section() {
+        let long = "x".repeat(UNIT_CHARS * 2 + 10);
+        let units = split_units(&long);
+        assert!(units.len() >= 3 && units.iter().all(|u| u.chars().count() <= UNIT_CHARS));
+        assert_eq!(split_units("Kort text\nandra raden").len(), 1);
+        assert!(split_units("  \n \n").is_empty());
+    }
+
+    #[test]
+    fn a_process_in_two_sections_is_kept_once_with_the_fuller_text() {
+        let design = |title: &str, activities: usize| Design {
+            title: title.into(), purpose: String::new(), source: String::new(),
+            text: (0..activities).map(|n| format!("Aktivitet: Steg {n}")).collect::<Vec<_>>().join("\n"),
+            proposal: Value::Null, notes: vec![],
+        };
+        let merged = merge_duplicates(vec![design("Hantera ärende", 2), design("hantera  ärende", 5), design("Annan", 1)]);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].text.lines().count(), 5);
+        assert!(merged[0].notes.iter().any(|n| n.contains("flera delar")));
     }
 
     struct Parts;
@@ -658,18 +830,6 @@ Aktivitet: Registrera — ansvarig: Support\nOutput: Registrerat ärende\n=====\
     #[tokio::test]
     async fn the_method_package_is_read_from_parts() {
         assert_eq!(modelm8_method_parts(&Parts).await, ["Steg", "Format"].join(PART_SEP));
-    }
-
-    #[test]
-    fn no_message_passes_the_limit() {
-        let text = "å".repeat(60_000);
-        let args = DesignArgs {
-            entry_title: "Titel", file: "a/b.docx", source_text: &text, card_hint: Some(&"k".repeat(9000)), language_name: "English",
-            hands_over: vec!["X".repeat(100)], receives: vec!["Y".repeat(100)], only_handover: false, guidance: "g".repeat(3500), corrections: String::new(),
-        };
-        for message in instruction(&args, &"e".repeat(300)) {
-            assert!(message.chars().count() < 6000, "{}", message.chars().count());
-        }
     }
 
     #[test]
@@ -715,16 +875,14 @@ Aktivitet: Registrera — ansvarig: Support\nOutput: Registrerat ärende\n=====\
     }
 
     #[test]
-    fn a_rejection_note_reaches_the_design_and_stays_within_the_message_limit() {
-        let args = DesignArgs {
-            entry_title: "t", file: "f", source_text: "text", card_hint: None, language_name: "svenska",
-            hands_over: vec![], receives: vec![], only_handover: false, guidance: String::new(),
-            corrections: format!("Fel roller\n{}", "x".repeat(5000)),
-        };
-        let messages = instruction(&args, "");
-        let task = messages.last().unwrap();
-        assert!(task.contains("avslog förra versionen") && task.contains("Fel roller"));
-        assert!(messages.iter().all(|m| m.chars().count() < 6000));
+    fn a_rejection_note_and_the_handover_reach_every_section_message() {
+        let mut args = args_for("text");
+        args.corrections = format!("Fel roller\n{}", "x".repeat(5000));
+        args.hands_over = vec!["Överlämningspaket".into()];
+        let message = unit_message(&args, "innehåll", 2, 3);
+        assert!(message.contains("del 2 av 3") && message.contains("avslog förra versionen") && message.contains("Fel roller"));
+        assert!(message.contains("Output: Överlämningspaket") && message.ends_with("innehåll"));
+        assert!(message.chars().count() < 6000);
     }
 
     #[test]

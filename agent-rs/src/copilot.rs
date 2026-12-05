@@ -514,6 +514,26 @@ pub async fn chat(
     Ok(result)
 }
 
+/// One exchange for a job that works on a document: the system message and the earlier turns are
+/// given, and no chat session stands behind it, so the chat's limits on turns and message size do
+/// not apply. Nothing is kept afterwards.
+pub(crate) async fn converse(
+    config: Config,
+    system: String,
+    history: Vec<sessions::ChatTurn>,
+    message: String,
+) -> Result<String, String> {
+    let config = config.with_system(system);
+    if config.contains_token(&message) || history.iter().any(|turn| config.contains_token(&turn.content)) {
+        return Err("Copilot chat unavailable".into());
+    }
+    let result = run(&config, &message, history).await?;
+    if config.contains_token(&result) {
+        return Err("Copilot chat unavailable".into());
+    }
+    Ok(result)
+}
+
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum PlannerError {
     #[error("Copilot 2c8 planner unavailable")]
