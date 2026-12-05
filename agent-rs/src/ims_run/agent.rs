@@ -338,14 +338,7 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                 }
             };
             let mut settled = false;
-            let text: String = if let Some(local) = name.strip_prefix("ims_") {
-                let _ = local;
-                let result = run_tool(&d, mode, &name, &args, &reads_since_write, wrote_since_read, &mut settled, &mut reconcile_reads);
-                match result {
-                    Ok(text) => text,
-                    Err(why) => json!({"error": why}).to_string(),
-                }
-            } else if source_tool(&name) {
+            let text: String = if source_tool(&name) {
                 let (data, project, manifest, tool, a) = (d.data.to_owned(), view.project_id.clone(), view.source_manifest_id.clone(), name.clone(), args.clone());
                 let sources = d.sources.clone();
                 // The adapter is synchronous file work; keep it off the async threads.
@@ -355,6 +348,12 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                     Ok(Ok(text)) => clip(&text, MAX_TOOL_TEXT),
                     Ok(Err(why)) => json!({"error": why}).to_string(),
                     Err(_) => json!({"error": "the source read failed"}).to_string(),
+                }
+            } else if name.starts_with("ims_") {
+                let result = run_tool(&d, mode, &name, &args, &reads_since_write, wrote_since_read, &mut settled, &mut reconcile_reads);
+                match result {
+                    Ok(text) => text,
+                    Err(why) => json!({"error": why}).to_string(),
                 }
             } else {
                 let has_repo = d.modelm8_tools.as_array().is_some_and(|tools| {

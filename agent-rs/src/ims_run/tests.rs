@@ -633,7 +633,7 @@ mod agent_loop {
     struct FakeSources;
     impl Sources for FakeSources {
         fn context(&self, _: &std::path::Path, _: &str, _: &str) -> Result<AgentContext, String> {
-            Ok(AgentContext { mission_text: "Bygg Säljprocessen.".into(), manifest_summary: "1 källa".into(), tools: vec![] })
+            Ok(AgentContext { mission_text: "Bygg Säljprocessen.".into(), manifest_summary: "1 källa".into(), tools: vec![json!({"type": "function", "function": {"name": "ims_source_list", "parameters": {}}})] })
         }
         fn call(&self, _: &std::path::Path, _: &str, _: &str, _: &str, _: Map<String, Value>) -> Result<String, String> {
             Ok("källtext".into())
@@ -672,7 +672,7 @@ mod agent_loop {
 
         // First turn: reads, tries to write before any approval (refused), saves notes, asks.
         let provider = Provider::new(vec![
-            vec![("ims_report_step", json!({"step": "Läser uppdraget"})), ("find_models", json!({}))],
+            vec![("ims_report_step", json!({"step": "Läser uppdraget"})), ("ims_source_list", json!({})), ("find_models", json!({}))],
             vec![("create_process_model", json!({"title": "Sälj"})), ("delete_model", json!({"modelId": "x"}))],
             vec![
                 ("ims_save_artifact", json!({"name": "work-notes", "kind": "notes", "content": "Pilot: Sälj. Antagande: svenska."})),
@@ -688,6 +688,7 @@ mod agent_loop {
         let heard = provider.seen.lock().unwrap().join("\n");
         assert!(heard.contains("Nothing was changed"), "the agent was told its write did not happen: {heard}");
         assert!(heard.contains("not available in IMS runs"), "delete is not offered: {heard}");
+        assert!(heard.contains("källtext"), "a source tool named ims_* reaches the source adapter: {heard}");
 
         // The user approves; a new worker continues from the server's state and the notes.
         let waiting = store.view(&run).unwrap().unwrap();
