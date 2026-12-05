@@ -231,3 +231,15 @@ test("retry after a transient create error reuses manifest and idempotency key",
   assert.equal(creates.length, 2);
   assert.equal(creates[0], creates[1]);
 });
+
+test("reconnected progress uses the latest server start timestamp", async () => {
+  const started = Date.now() - 12_000;
+  const h = harness([
+    response({ ...view(2, 2), createdAt: started - 50_000 }),
+    response({ events: [event(1, "run.created"),
+      { ...event(2, "run.started"), at: started }], gap: false }),
+  ]);
+  await flush();
+  assert.equal(vm.runInContext("startedAt", h.context), started);
+  assert.match(h.node("progress-detail").textContent, /12 s/);
+});

@@ -9,6 +9,7 @@ let run = null;
 let cursor = 0;
 let initialEventsLoaded = false;
 let startedAt = Date.now();
+let startInitialized = false;
 let toastTimer;
 let lastTool = null;
 let waitingForModel = false;
@@ -62,6 +63,10 @@ function render(snapshot) {
   $("step").textContent = fieldText(run.step) || "Agenten förbereder nästa steg";
   const active = ["queued", "running", "stopping", "reconciling"].includes(run.state);
   $("progress").hidden = !active;
+  if (!startInitialized && Number.isSafeInteger(run.createdAt)) {
+    startedAt = run.createdAt;
+    startInitialized = true;
+  }
   $("progress-detail").textContent = run.state === "stopping"
     ? "Avbrott begärt; ett redan skickat anrop kan fortfarande pågå."
     : `${fieldText(run.step) || "Arbete pågår"}${waitingForModel ? " · väntar på modellen" : ""} · ${Math.floor((Date.now() - startedAt) / 1000)} s${lastTool ? ` · senaste verktyg: ${lastTool}` : ""}`;
@@ -174,6 +179,9 @@ function appendEvents(events, notify) {
     li.textContent = `${event.at ? new Date(event.at).toLocaleString("sv-SE") : ""} · ${fieldText(event.message) || event.kind}`;
     $("events").append(li);
     cursor = event.seq;
+    if (["run.started", "resume.requested"].includes(event.kind) && Number.isSafeInteger(event.at)) {
+      startedAt = event.at;
+    }
     if (event.kind === "tool.started" || event.kind === "tool.completed" || event.kind === "write.intent") {
       lastTool = fieldText(event.data?.toolName || event.data?.tool);
       waitingForModel = false;
@@ -198,6 +206,7 @@ async function refresh() {
     $("events").replaceChildren();
     cursor = 0;
     initialEventsLoaded = false;
+    startInitialized = false;
     throw new Error("Händelsesekvensen ändrades; läs om körningen");
   }
   await loadEvents(snapshot.eventSeq, -1);
