@@ -227,6 +227,59 @@ pub(crate) fn l0_inputs(
     Ok(L0RunInputs { repository_id, language_ids: setup.language_ids.clone(), areas })
 }
 
+pub(crate) struct ConsolidationRunInputs {
+    pub repository_id: String,
+    pub language_ids: Vec<String>,
+    /// `(business object, producer process, consumer process)` from the reviewed handoff.
+    pub handoffs: Vec<(String, String, String)>,
+    /// Every detail model built so far: the pilot's and the Expansion areas'.
+    pub detail_model_ids: Vec<String>,
+}
+
+/// What JAIne needs to consolidate itself: a run in the Consolidation phase with an approved L0.
+pub(crate) fn consolidation_inputs(
+    data: &std::path::Path,
+    project_id: Uuid,
+    run_id: Uuid,
+) -> Result<ConsolidationRunInputs, String> {
+    let run = disk::get(data, project_id, run_id)
+        .map_err(|_| "Körningen kunde inte läsas")?
+        .ok_or("Körningen finns inte")?;
+    if run.phase != WorkflowPhase::Consolidation || run.status != WorkflowStatus::InProgress {
+        return Err("Konsolideringen kan bara köras medan körningen är i konsolideringssteget".into());
+    }
+    let repository_id = run.target_repository_id.clone().ok_or("Körningen saknar målrepository")?;
+    let setup = run.g2_setup.as_ref().ok_or("G2-underlaget är inte sparat")?;
+    let pilot = run.pilot_evidence.as_ref().ok_or("Pilotens underlag saknas")?;
+    let handoff = read_handoff(data, project_id, &run.gate_evidence)
+        .map_err(|_| "Överlämningen kunde inte läsas")?;
+    let expansion = read_gate_artifact::<ExpansionEvidenceArtifact>(
+        data,
+        project_id,
+        &run.gate_evidence,
+        WorkflowGate::Expansion,
+        "IMS-EXPANSION.json",
+    )
+    .map_err(|_| "Expansionens underlag kunde inte läsas")?
+    .ok_or("Expansionens underlag saknas")?;
+    let mut detail_model_ids = pilot.detail_model_ids.clone();
+    for id in expansion.areas.iter().flat_map(|area| area.detail_model_ids.iter()) {
+        if !detail_model_ids.contains(id) {
+            detail_model_ids.push(id.clone());
+        }
+    }
+    Ok(ConsolidationRunInputs {
+        repository_id,
+        language_ids: setup.language_ids.clone(),
+        handoffs: handoff
+            .contract_rows
+            .iter()
+            .map(|row| (row.business_object.clone(), row.producer_process.clone(), row.consumer_process.clone()))
+            .collect(),
+        detail_model_ids,
+    })
+}
+
 /// The newest recorded tool event of a run: its id, tool and result text.
 pub(crate) fn newest_tool_event(
     data: &std::path::Path,
@@ -1543,8 +1596,8 @@ struct ConsolidationEvidenceArtifact {
 
 impl ConsolidationEvidenceArtifact {
     fn valid(&self) -> bool {
+        // Only the processes named in the handoff contract need a model, so there may be none.
         self.version == 1
-            && !self.process_models.is_empty()
             && self.process_models.len() <= 256
             && self
                 .process_models
@@ -2107,8 +2160,9 @@ impl HandoffArtifact {
                 && name.len() <= 160
                 && !name.chars().any(char::is_control)
         };
-        self.version == 3
-            && !self.contract_rows.is_empty()
+        // A run without handovers saves version 2 and no rows; that is a complete contract too.
+        ((self.version == 3 && !self.contract_rows.is_empty())
+            || (self.version == 2 && self.contract_rows.is_empty()))
             && self.contract_rows.len() <= 256
             && self.contract_rows.iter().all(|row| {
                 valid_name(&row.business_object)
@@ -6484,6 +6538,12 @@ mod disk {
             ] {
                 assert!(!handoff(rows).rows_match_register(&register));
             }
+            // A run without handovers is saved as version 2 with no rows, and that is complete.
+            let mut none = handoff(json!([]));
+            none.version = 2;
+            assert!(none.rows_match_register(&register));
+            none.version = 3;
+            assert!(!none.rows_match_register(&register));
 
             let (producer, consumer) = (Uuid::new_v4().to_string(), Uuid::new_v4().to_string());
             let rows = vec![("request".to_owned(), producer.as_str(), consumer.as_str())];

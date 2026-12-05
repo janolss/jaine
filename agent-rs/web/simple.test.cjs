@@ -98,6 +98,9 @@ function harness(modelReplies, extraReplies = {}) {
     "pilot-source-fidelity-reviewed", "pilot-review-notes", "pilot-reject", "pilot-accept",
     "pilot-correction-section", "pilot-correction-notes", "pilot-corrections-confirmed",
     "pilot-resume", "pilot-status",
+    "consolidation-run", "consolidation-auto-status", "consolidation-auto-partial", "consolidation-auto-result",
+    "consolidation-auto-checks", "consolidation-auto-steps", "consolidation-auto-notes", "consolidation-auto-problems",
+    "consolidation-auto-approve",
     "l0-run", "l0-auto-status", "l0-auto-partial", "l0-auto-result", "l0-auto-bands", "l0-auto-checks",
     "l0-auto-steps", "l0-auto-problems", "l0-auto-approve",
     "expansion-run", "expansion-auto-status", "expansion-auto-partial", "expansion-auto-result", "expansion-auto-areas",
@@ -3524,5 +3527,84 @@ test("L0 cannot be approved while a check fails, and the checks can be run again
   assert.equal(elements["l0-auto-approve"].disabled, true);
   assert.equal(elements["l0-run"].hidden, false);
   await elements["l0-auto-approve"].emit("click");
+  assert.equal(vm.runInNewContext("globalThis.__saved", context), null);
+});
+
+// ---------------------------------------------------------------------------
+// AP6: the consolidation is done by JAIne; the person only approves it.
+// ---------------------------------------------------------------------------
+function consolidationResult(overrides = {}) {
+  return {
+    processModels: [{ processTitle: "Sälja", modelId: "11111111-1111-4111-8111-111111111111" }],
+    checks: [
+      expansionCheck("verify_handoffs"), expansionCheck("list_orphan_symbols"),
+      { ...expansionCheck("list_untranslated_symbols"), languageId: "22222222-2222-4222-8222-222222222222" },
+      expansionCheck("describe_role", false, "Det finns ingen roll i repositoryt att ta ett stickprov på."),
+      expansionCheck("verify_document_links")
+    ],
+    allPassed: true, problems: [], notes: [], steps: ["1 processer i överlämningarna kopplades till sina modeller."],
+    ...overrides
+  };
+}
+
+async function consolidationHarness(result) {
+  const { elements, context, ready } = harness([], {
+    __fetch: async (url, options) => {
+      if (url.endsWith("/consolidation-run")) {
+        return options?.method === "POST" ? { state: "running" } : { state: "finished", result };
+      }
+      if (url.includes("/artifacts/CONSOLIDATION-AUTO-")) return { status: 404, error: "missing" };
+      return undefined;
+    }
+  });
+  await ready;
+  vm.runInNewContext(`
+    activeProject = { id: "p", definition: { name: "P" } };
+    activeRun = { id: "run", projectId: "p", phase: "consolidation", status: "in_progress", revision: 1,
+      targetRepositoryId: "${expansionRepo}", gateEvidence: [], decisions: [], generatedModels: [] };
+    projectRuns = [activeRun];
+    globalThis.__saved = null;
+    saveWorkflowArtifactCheckpoint = async (gate, name, artifact, options) => {
+      globalThis.__saved = { gate, name, artifact, options };
+      return { saved: { revision: "r" }, applied: true };
+    };
+  `, context);
+  return { elements, context };
+}
+
+test("the consolidation runs as a server job, reads a missing role as nothing to check, and is approved with the checks as evidence", async () => {
+  const { elements, context } = await consolidationHarness(consolidationResult());
+  vm.runInNewContext("renderConsolidationAuto()", context);
+  assert.equal(elements["consolidation-auto-approve"].disabled, true);
+  await elements["consolidation-run"].emit("click");
+  assert.match(elements["consolidation-auto-status"].textContent, /Konsolideringen är klar/);
+  assert.deepEqual(elements["consolidation-auto-checks"].children.map(row => row.children.map(cell => cell.textContent)), [
+    ["Överlämningar mot hela kontraktet", "Godkänd"], ["Symboler utan användning", "Godkänd"],
+    ["Översättningar", "Godkänd"], ["Stickprov på en roll", "Inget att kontrollera"], ["Dokumentlänkar", "Godkänd"]
+  ]);
+  assert.equal(elements["consolidation-auto-approve"].disabled, false);
+  await elements["consolidation-auto-approve"].emit("click");
+  const saved = vm.runInNewContext("globalThis.__saved", context);
+  assert.equal(saved.gate, "consolidation");
+  assert.equal(saved.name, "CONSOLIDATION.json");
+  assert.equal(saved.artifact.version, 1);
+  assert.equal(saved.artifact.processModels[0].processTitle, "Sälja");
+  assert.equal(saved.artifact.checks.length, 5);
+  assert.equal(saved.options.phase, "q4_q5");
+  assert.equal(saved.options.decisions.at(-1).gate, "consolidation");
+});
+
+test("the consolidation cannot be approved while something must be corrected", async () => {
+  const { elements, context } = await consolidationHarness(consolidationResult({
+    allPassed: false, problems: ["Det finns symboler som inte används på någon modell."],
+    notes: ["Symboler utan användning: Gammal roll."],
+    checks: [expansionCheck("list_orphan_symbols", false, "list_orphan_symbols godkändes inte av 2c8.")]
+  }));
+  await elements["consolidation-run"].emit("click");
+  assert.match(elements["consolidation-auto-notes"].children[0].textContent, /Gammal roll/);
+  assert.equal(elements["consolidation-auto-problems"].children.length, 1);
+  assert.equal(elements["consolidation-auto-approve"].disabled, true);
+  assert.equal(elements["consolidation-run"].hidden, false);
+  await elements["consolidation-auto-approve"].emit("click");
   assert.equal(vm.runInNewContext("globalThis.__saved", context), null);
 });

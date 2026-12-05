@@ -482,8 +482,34 @@
             </section>
             <section id="consolidation-workflow" class="step-form guided-form" hidden>
               <section class="guided-section">
-                <h3>1. Konsolidera före slutkontrollen</h3>
+                <h3>JAIne konsoliderar före slutkontrollen</h3>
                 <p id="consolidation-target-summary" class="hint"></p>
+                <p>JAIne översätter titlar som saknar översättning, kopplar processerna i överlämningarna till sina modeller och kontrollerar hela repositoryt: överlämningar mot hela kontraktet, symboler utan användning, översättningar, ett stickprov på en roll och dokumentlänkar. Det JAIne inte kan avgöra på egen hand listas som problem i stället för att gissas. Inga nya modeller, kartor eller länkar skapas. Körningen fortsätter på servern även om du lämnar sidan.</p>
+                <button id="consolidation-run" type="button" class="primary">Konsolidera och kontrollera</button>
+                <p id="consolidation-auto-status" role="status"></p>
+                <p id="consolidation-auto-partial" class="hint"></p>
+                <div id="consolidation-auto-result" hidden>
+                  <h4>Kontroller</h4>
+                  <table class="summary-table">
+                    <thead><tr><th scope="col">Kontroll</th><th scope="col">Resultat</th></tr></thead>
+                    <tbody id="consolidation-auto-checks"></tbody>
+                  </table>
+                  <h4>Så här gick det</h4>
+                  <ul id="consolidation-auto-steps" class="plain-list"></ul>
+                  <h4>Bra att veta</h4>
+                  <ul id="consolidation-auto-notes" class="plain-list"></ul>
+                  <h4>Måste rättas</h4>
+                  <ul id="consolidation-auto-problems" class="plain-list"></ul>
+                </div>
+                <div class="guided-actions">
+                  <button id="consolidation-auto-approve" type="button" class="primary" disabled>Godkänn konsolideringen och gå vidare till Q4/Q5</button>
+                </div>
+                <p class="hint">Godkännandet är ditt intyg att du har granskat resultatet av kontrollerna.</p>
+                <p id="consolidation-status" role="status"></p>
+              </section>
+              <div id="consolidation-manual" hidden>
+              <section class="guided-section">
+                <h3>1. Konsolidera före slutkontrollen</h3>
                 <p class="hint">Rätta dubbletter, alias, översättningar av verksamhetsobjekt och roller, dokumentlänkar och beskrivningar. Du skapar inga nya modeller, kartor eller länkar mellan modeller här.</p>
                 <label for="consolidation-process-models">Detaljmodell för varje process med leverabler <span>En rad per process: process i registret | modell-ID</span></label>
                 <textarea id="consolidation-process-models" rows="4" placeholder="Hantera ärende | 00000000-0000-4000-8000-000000000000"></textarea>
@@ -497,8 +523,8 @@
                   <button id="consolidation-save" type="button" class="quiet">Spara konsolideringen</button>
                   <button id="consolidation-approve" type="button" class="primary">Godkänn konsolideringen och gå vidare till Q4/Q5</button>
                 </div>
-                <p id="consolidation-status" role="status"></p>
               </section>
+              </div>
             </section>
 
             <section id="q4q5-workflow" class="step-form guided-form" hidden>

@@ -788,6 +788,8 @@ function renderStepDetails(index, readOnly) {
   } else if (selectedCurrent && stage.id === "consolidation") {
     $("consolidation-workflow").hidden = false;
     renderConsolidationEvidence();
+    renderConsolidationAuto();
+    void loadConsolidationAuto(activeRun);
   } else if (selectedCurrent && stage.id === "q4_q5") {
     $("q4q5-workflow").hidden = false;
     renderQ4Q5Evidence();
@@ -3107,7 +3109,8 @@ const projectFormPrefixes = [
   "consolidation-", "q4-", "q5-", "delivery-", "recovery-", "additional-"
 ];
 const projectStatusIds = ["g2-check-status", "handoff-suggestion-note", "handoff-contract-problems", "handoff-languages-summary", "g1-auto-status", "g1-auto-setup", "handoff-autofill-status", "handoff-repository-status",
-  "expansion-auto-status", "expansion-auto-partial", "l0-auto-status", "l0-auto-partial", "g2-status", "g2-smoke-status", "project-status"];
+  "expansion-auto-status", "expansion-auto-partial", "l0-auto-status", "l0-auto-partial",
+  "consolidation-auto-status", "consolidation-auto-partial", "g2-status", "g2-smoke-status", "project-status"];
 
 function resetProjectForms() {
   for (const el of document.querySelectorAll("input, textarea, select")) {
@@ -4332,6 +4335,135 @@ $("consolidation-save").addEventListener("click", async () => {
   }
 });
 
+// Consolidation is done by JAIne on the server. The result is kept per run; the person only approves it.
+const consolidationAutoResults = new Map();
+
+function currentConsolidationAuto() {
+  return activeRun ? consolidationAutoResults.get(`${activeRun.projectId}/${activeRun.id}`) || null : null;
+}
+
+const CONSOLIDATION_CHECK_LABELS = {
+  verify_handoffs: "Överlämningar mot hela kontraktet",
+  list_orphan_symbols: "Symboler utan användning",
+  list_untranslated_symbols: "Översättningar",
+  describe_role: "Stickprov på en roll",
+  verify_document_links: "Dokumentlänkar"
+};
+
+function renderConsolidationAuto() {
+  const auto = currentConsolidationAuto();
+  const writable = Boolean(activeRun?.phase === "consolidation" && activeRun.status === "in_progress"
+    && activeRun.id === projectRuns[0]?.id);
+  $("consolidation-auto-result").hidden = !auto;
+  $("consolidation-run").hidden = !writable || Boolean(auto?.allPassed);
+  $("consolidation-run").textContent = auto ? "Kör om konsolideringen" : "Konsolidera och kontrollera";
+  $("consolidation-auto-approve").disabled = !(writable && auto?.allPassed);
+  if (!auto) return;
+  $("consolidation-auto-checks").replaceChildren(...auto.checks.map(check => {
+    const row = document.createElement("tr");
+    const none = /^(Inga överlämningar|Det finns ingen roll)/.test(check.exception || "");
+    for (const text of [CONSOLIDATION_CHECK_LABELS[check.tool] || check.tool,
+      check.passed ? "Godkänd" : none ? "Inget att kontrollera" : "Inte godkänd"]) {
+      const cell = document.createElement("td");
+      cell.textContent = text;
+      row.append(cell);
+    }
+    return row;
+  }));
+  fillList("consolidation-auto-steps", auto.steps || []);
+  fillList("consolidation-auto-notes", auto.notes || []);
+  fillList("consolidation-auto-problems", auto.problems || []);
+}
+
+const consolidationJob = phaseJob({
+  path: "consolidation-run",
+  status: "consolidation-auto-status",
+  button: "consolidation-run",
+  working: "JAIne konsoliderar",
+  failed: "Konsolideringen kunde inte köras",
+  done: (auto) => auto.allPassed
+    ? "Konsolideringen är klar och alla kontroller är godkända. Granska resultatet och godkänn."
+    : "Konsolideringen kördes, men något måste rättas. Se resultatet nedan.",
+  applyResult(run, auto) {
+    consolidationAutoResults.set(`${run.projectId}/${run.id}`, auto);
+    $("consolidation-auto-partial").textContent = "";
+    renderConsolidationAuto();
+  },
+});
+
+async function loadConsolidationAuto(run) {
+  const key = `${run.projectId}/${run.id}`;
+  if (consolidationAutoResults.has(key) || run.phase !== "consolidation") return;
+  try {
+    const artifact = await readArtifact(run.projectId, `CONSOLIDATION-AUTO-${run.id}.json`);
+    if (artifact && typeof artifact.text === "string" && activeRun?.id === run.id) {
+      const saved = JSON.parse(artifact.text);
+      if (Array.isArray(saved.checks)) {
+        consolidationAutoResults.set(key, saved);
+        renderConsolidationAuto();
+      }
+    }
+  } catch {
+    // No saved result means the consolidation has not been run yet.
+  }
+  if (!consolidationAutoResults.has(key) && activeRun?.id === run.id) {
+    try {
+      const job = await request(phaseJobUrl(run, "consolidation-run"));
+      if (job.state === "running") void consolidationJob.watch(run);
+      if (job.state === "failed" && activeRun?.id === run.id) {
+        $("consolidation-auto-partial").textContent = `Senaste körningen avbröts: ${job.error}`;
+      }
+    } catch {
+      // Not running.
+    }
+  }
+}
+
+$("consolidation-run").addEventListener("click", async () => {
+  if (!activeProject || !activeRun || activeRun.phase !== "consolidation" || activeRun.status !== "in_progress") return;
+  $("consolidation-auto-partial").textContent = "";
+  await consolidationJob.start(activeRun, { provider: $("provider").value, model: $("model").value.trim(), ...reasoningChoice() });
+});
+
+$("consolidation-auto-approve").addEventListener("click", async () => {
+  const auto = currentConsolidationAuto();
+  if (!activeProject || !activeRun || activeRun.phase !== "consolidation" || !auto?.allPassed) return;
+  $("consolidation-auto-approve").disabled = true;
+  busy("consolidation-auto-status", "Sparar godkännandet …");
+  try {
+    const saved = await approveConsolidation({
+      version: 1,
+      projectId: activeProject.id,
+      runId: activeRun.id,
+      targetRepositoryId: targetRepositoryId(),
+      processModels: auto.processModels,
+      checks: auto.checks
+    });
+    finished("consolidation-auto-status", saved.applied
+      ? "Konsolideringen godkänd. Körningen fortsätter till Q4/Q5."
+      : "Konsolideringen kunde inte godkännas. Läs om läget och försök igen.");
+  } catch (error) {
+    finished("consolidation-auto-status", `Konsolideringen kunde inte godkännas: ${error.message}`);
+    renderConsolidationAuto();
+  }
+});
+
+function approveConsolidation(artifact) {
+  const decision = {
+    id: randomId(), gate: "consolidation", actor: "consultant",
+    outcome: "accepted", decidedAtMs: Date.now()
+  };
+  consolidationEvidence = artifact;
+  return saveWorkflowArtifactCheckpoint("consolidation", "CONSOLIDATION.json", artifact, {
+    phase: "q4_q5",
+    decisions: [...activeRun.decisions, decision],
+    message: "Konsolideringen godkänd. Fortsätt med Q4/Q5.",
+    applied: run => run.phase === "q4_q5" && run.status === "in_progress"
+      && run.decisions.some(item => item.gate === "consolidation"
+        && item.actor === "consultant" && item.outcome === "accepted")
+  });
+}
+
 $("consolidation-approve").addEventListener("click", async () => {
   if (!activeRun || activeRun.phase !== "consolidation") return;
   $("consolidation-approve").disabled = true;
@@ -4341,19 +4473,7 @@ $("consolidation-approve").addEventListener("click", async () => {
     if (!$("consolidation-reviewed").checked) {
       throw new Error("Bekräfta att konsolideringen och kontrollresultaten är granskade.");
     }
-    const decision = {
-      id: randomId(), gate: "consolidation", actor: "consultant",
-      outcome: "accepted", decidedAtMs: Date.now()
-    };
-    consolidationEvidence = artifact;
-    const saved = await saveWorkflowArtifactCheckpoint("consolidation", "CONSOLIDATION.json", artifact, {
-      phase: "q4_q5",
-      decisions: [...activeRun.decisions, decision],
-      message: "Konsolideringen godkänd. Fortsätt med Q4/Q5.",
-      applied: run => run.phase === "q4_q5" && run.status === "in_progress"
-        && run.decisions.some(item => item.gate === "consolidation"
-          && item.actor === "consultant" && item.outcome === "accepted")
-    });
+    const saved = await approveConsolidation(artifact);
     $("consolidation-status").textContent = saved.applied
       ? "Konsolideringen godkänd. Körningen fortsätter till Q4/Q5." : "";
   } catch (error) {
@@ -6958,7 +7078,7 @@ function setupFeedback() {
   // Status lines that only describe what is on the screen never give a notice.
   const quiet = new Set(["project-list-status", "saved-status", "project-status", "session-status"]);
   // Status lines for background jobs: they finish long after the click that started them.
-  const jobs = new Set(["pilot-status", "g1-auto-status", "expansion-auto-status", "l0-auto-status"]);
+  const jobs = new Set(["pilot-status", "g1-auto-status", "expansion-auto-status", "l0-auto-status", "consolidation-auto-status"]);
   const isError = (message) => /kunde inte|misslyck|uppdaterades inte|nekade|nekad|avstängd|fel:|fel\b/i.test(message);
   // Says where the message comes from: the nearest heading above the status line.
   const contextOf = (element) => {
