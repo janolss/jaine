@@ -5262,8 +5262,8 @@ async fn mcp(State(state): State<Shared>, Json(body): Json<Value>) -> Response {
     Json(response).into_response()
 }
 
-struct TestServer {
-    url: String,
+pub(crate) struct TestServer {
+    pub(crate) url: String,
     task: JoinHandle<()>,
 }
 
@@ -5273,7 +5273,7 @@ impl Drop for TestServer {
     }
 }
 
-async fn serve(router: Router) -> TestServer {
+pub(crate) async fn serve(router: Router) -> TestServer {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
@@ -5314,7 +5314,7 @@ async fn setup_source(state: Shared) -> (TestServer, TestServer) {
     (mock, agent)
 }
 
-fn test_config(url: &str, mcp_timeout_ms: u64, use_llm: bool, max_tool_rounds: usize) -> Config {
+pub(crate) fn test_config(url: &str, mcp_timeout_ms: u64, use_llm: bool, max_tool_rounds: usize) -> Config {
     Config {
         logins: Default::default(),
         port: 0,

@@ -579,7 +579,7 @@ async fn generate_ims_fixtures() {
 
 // ---- the agent loop with a scripted provider --------------------------------------------
 
-mod agent_loop {
+pub(crate) mod agent_loop {
     use super::*;
     use crate::ims_run::agent::{AgentContext, Drive, End, Sources, drive};
     use crate::ims_run::engine::{Cancel, Job, Mode as RunMode};
@@ -587,7 +587,7 @@ mod agent_loop {
     use std::collections::VecDeque;
 
     #[derive(Debug)]
-    struct Scripted404(String);
+    pub(crate) struct Scripted404(String);
     impl std::fmt::Display for Scripted404 {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             f.write_str(&self.0)
@@ -599,13 +599,13 @@ mod agent_loop {
         }
     }
 
-    struct Provider {
+    pub(crate) struct Provider {
         script: Mutex<VecDeque<Vec<(&'static str, Value)>>>,
-        seen: Mutex<Vec<String>>,
+        pub(crate) seen: Mutex<Vec<String>>,
     }
 
     impl Provider {
-        fn new(rounds: Vec<Vec<(&'static str, Value)>>) -> Self {
+        pub(crate) fn new(rounds: Vec<Vec<(&'static str, Value)>>) -> Self {
             Self { script: Mutex::new(rounds.into()), seen: Mutex::new(vec![]) }
         }
     }

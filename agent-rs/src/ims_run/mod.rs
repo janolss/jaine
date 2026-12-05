@@ -11,7 +11,10 @@ pub(crate) mod agent;
 pub(crate) mod engine;
 pub(crate) mod gate;
 pub(crate) mod routes;
+pub(crate) mod sources_adapter;
 pub(crate) mod store;
+#[cfg(test)]
+mod int_tests;
 #[cfg(test)]
 pub(crate) mod tests;
 
@@ -346,7 +349,7 @@ pub(crate) fn install(config: &crate::config::Config, data: Option<&std::path::P
             let sources = SOURCES
                 .get()
                 .cloned()
-                .unwrap_or_else(|| std::sync::Arc::new(agent::NoSources));
+                .unwrap_or_else(|| std::sync::Arc::new(sources_adapter::Adapter));
             engine.set_default_factory(std::sync::Arc::new(agent::ProviderAgent {
                 config: config.clone(),
                 sources,
