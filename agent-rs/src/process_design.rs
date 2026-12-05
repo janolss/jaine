@@ -254,16 +254,6 @@ fn title_issues(text: &str, language: &str) -> Vec<(String, String)> {
     problems
 }
 
-fn role_gaps(text: &str) -> usize {
-    text.lines()
-        .filter(|l| {
-            let lower = l.trim().to_lowercase();
-            let body = lower.strip_prefix("ja:").or_else(|| lower.strip_prefix("nej:")).map_or(lower.as_str(), str::trim);
-            body.starts_with("aktivitet:") && !lower.contains("ansvarig:")
-        })
-        .count()
-}
-
 fn proposal_body(value: &Value) -> &Value {
     if value["data"].is_object() { &value["data"] } else { value }
 }
@@ -357,7 +347,7 @@ const PART_SEP: &str = "\n\u{1f}\n";
 /// answers with `parts[]`, plain text in reading order, each short enough for one message. They are
 /// given to the model as they are. Empty when this modelM8 has no such package.
 async fn modelm8_method_parts<T: ModelTools>(tools: &T) -> String {
-    let Ok(value) = tools.call("get_methodology", json!({"topic": "document-to-model"})).await else { return String::new() };
+    let Ok(value) = tools.call("get_methodology", json!({"topic": "document-to-model", "compact": true})).await else { return String::new() };
     let body = if value["data"]["parts"].is_array() { &value["data"] } else { &value };
     let parts: Vec<&str> = body["parts"]
         .as_array()
@@ -493,7 +483,7 @@ fn last_value(text: &str, prefix: &str) -> Option<String> {
 /// the very same business object. The model words them differently, so the next process takes
 /// over the name of the result before it. modelM8 checks the changed block again; if it objects
 /// the block stays as it was.
-async fn align_chain<T: ModelTools>(tools: &T, designs: &mut [Design]) {
+async fn align_chain<T: ModelTools>(tools: &T, designs: &mut [Design], language: &str) {
     for i in 1..designs.len() {
         let Some(previous) = last_value(&designs[i - 1].text, "output:") else { continue };
         let current = &designs[i];
@@ -511,7 +501,7 @@ async fn align_chain<T: ModelTools>(tools: &T, designs: &mut [Design]) {
             .map(|(n, l)| if n == start { format!("Input: {previous}") } else { l.to_owned() })
             .collect::<Vec<_>>()
             .join("\n");
-        let Ok(proposal) = tools.call("propose_model_from_text", json!({"text": text})).await else { continue };
+        let Ok(proposal) = tools.call("propose_model_from_text", json!({"text": text, "language": language})).await else { continue };
         let raw = Raw { title: current.title.clone(), purpose: current.purpose.clone(), source: current.source.clone(), text: text.clone() };
         if problems(&raw, &proposal).0.is_empty() {
             designs[i].text = text;
@@ -528,7 +518,7 @@ pub(crate) async fn method_version<T: ModelTools>(tools: &T) -> String {
     let mut digest = Sha256::new();
     let mut read = 0;
     for topic in ["document-to-model", "naming", "business-objects", "documents-on-process"] {
-        if let Ok(value) = tools.call("get_methodology", json!({"topic": topic})).await {
+        if let Ok(value) = tools.call("get_methodology", json!({"topic": topic, "compact": true})).await {
             digest.update(topic.as_bytes());
             digest.update(value.to_string().as_bytes());
             read += 1;
@@ -554,7 +544,7 @@ pub(crate) async fn from_stored<T: ModelTools>(tools: &T, stored: &Value, args: 
     let mut designs = Vec::new();
     for process in stored["processes"].as_array()? {
         let text = process["text"].as_str()?.to_owned();
-        let proposal = tools.call("propose_model_from_text", json!({"text": text})).await.ok()?;
+        let proposal = tools.call("propose_model_from_text", json!({"text": text, "language": args.language_name})).await.ok()?;
         let raw = Raw {
             title: process["title"].as_str()?.to_owned(),
             purpose: process["purpose"].as_str().unwrap_or_default().to_owned(),
@@ -615,7 +605,7 @@ pub(crate) async fn design<T: ModelTools>(tools: &T, ask: &Ask<'_>, args: &mut D
         for raw in raws {
             designs.push(checked(tools, ask, args, raw).await?);
         }
-        align_chain(tools, &mut designs).await;
+        align_chain(tools, &mut designs, args.language_name).await;
         let unmet = handover_unmet(args, &designs);
         if unmet.is_empty() {
             note_long_source(&mut designs, too_long);
@@ -759,7 +749,7 @@ async fn checked<T: ModelTools>(tools: &T, ask: &Ask<'_>, args: &DesignArgs<'_>,
         let early = title_problems(&raw.text, args.language_name);
         let proposal = if early.is_empty() {
             tools
-                .call("propose_model_from_text", json!({"text": raw.text}))
+                .call("propose_model_from_text", json!({"text": raw.text, "language": args.language_name}))
                 .await
                 .map_err(|e| format!("{}: modellförslaget misslyckades: {e}", raw.title))?
         } else {
@@ -768,20 +758,13 @@ async fn checked<T: ModelTools>(tools: &T, ask: &Ask<'_>, args: &DesignArgs<'_>,
         let (mut hard, soft) = if early.is_empty() { problems(&raw, &proposal) } else { (Vec::new(), Vec::new()) };
         hard.extend(early);
         if hard.is_empty() && (soft.is_empty() || attempt + 1 == MAX_ATTEMPTS) {
-            let missing = role_gaps(&raw.text);
             return Ok(Design {
                 title: raw.title,
                 purpose: raw.purpose,
                 source: if raw.source.is_empty() { args.file.to_owned() } else { raw.source },
                 text: raw.text,
                 proposal,
-                notes: {
-                    let mut notes = soft;
-                    if missing > 0 {
-                        notes.push(format!("{missing} aktiviteter saknar ansvarig roll i källan (lucka för GAPS)."));
-                    }
-                    notes
-                },
+                notes: soft,
             });
         }
         soft_left = [hard.clone(), soft.clone()].concat();
@@ -842,7 +825,6 @@ Aktivitet: Registrera — ansvarig: Support\nOutput: Registrerat ärende\n=====\
     #[test]
     fn an_unspecified_role_is_dropped() {
         assert_eq!(drop_empty_roles("Aktivitet: A — ansvarig: inte specificerad i källan — används: X"), "Aktivitet: A — används: X");
-        assert_eq!(role_gaps("Aktivitet: A\nJa: Aktivitet: B — ansvarig: C"), 1);
     }
 
     #[test]
@@ -875,7 +857,7 @@ Output: Marketing leads, referrals, inbound inquiries, cold calls\nOutput: Quali
     struct Parts;
     impl ModelTools for Parts {
         async fn call(&self, name: &str, args: Value) -> Result<Value, String> {
-            assert_eq!((name, args["topic"].as_str()), ("get_methodology", Some("document-to-model")));
+            assert_eq!((name, args["topic"].as_str(), args["compact"].as_bool()), ("get_methodology", Some("document-to-model"), Some(true)));
             Ok(json!({"data": {"parts": [{"topic": "document-to-model", "text": "Steg"}, {"topic": "text-format", "text": "Format"}]}}))
         }
     }
