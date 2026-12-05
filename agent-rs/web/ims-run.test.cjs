@@ -1,0 +1,83 @@
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const vm = require("node:vm");
+const path = require("node:path");
+
+function harness(responses) {
+  const nodes = new Map();
+  function node(id) {
+    if (!nodes.has(id)) nodes.set(id, {
+      hidden: false, disabled: false, textContent: "", value: "", children: [],
+      append(...items) { this.children.push(...items); },
+      replaceChildren(...items) { this.children = items; },
+      get childElementCount() { return this.children.length; },
+    });
+    return nodes.get(id);
+  }
+  const timers = [];
+  const calls = [];
+  node("toast").hidden = true;
+  const context = vm.createContext({
+    document: { getElementById: node, createElement: () => node(`dynamic-${nodes.size}`) },
+    location: { search: "?projectId=p&runId=r", hash: "#secret", pathname: "/simple/ims-run" },
+    history: { replaceState() {} },
+    crypto: { randomUUID: () => "unique-key" },
+    fetch: async (url, options) => {
+      calls.push({ url, options });
+      const answer = responses.shift();
+      assert.ok(answer, `unexpected request: ${url}`);
+      return { ok: answer.status !== 409, status: answer.status || 200, json: async () => answer.body };
+    },
+    setTimeout: fn => { timers.push(fn); return timers.length; },
+    clearTimeout() {},
+    confirm: () => true,
+    URLSearchParams,
+    Date,
+    Math,
+  });
+  vm.runInContext(fs.readFileSync(path.join(__dirname, "ims-run.js"), "utf8"), context);
+  return { node, calls, timers, context };
+}
+
+const view = (revision, eventSeq, state = "running") => ({
+  runId: "r", projectId: "p", revision, eventSeq, state, step: "Söker i källor",
+  updatedAt: "2026-12-05", artifacts: [], models: [], pendingDecision: null,
+});
+const event = (seq, kind) => ({ seq, kind, message: kind, at: "2026-12-05", data: {} });
+const response = body => ({ body });
+const flush = () => new Promise(resolve => setImmediate(resolve));
+
+test("old completion is not toasted on reload; new server event is toasted", async () => {
+  const h = harness([
+    response(view(2, 3, "completed")),
+    response({ events: [event(3, "run.completed")], gap: false }),
+    response(view(3, 4, "completed")),
+    response({ events: [event(4, "run.completed")], gap: false }),
+  ]);
+  await flush();
+  assert.equal(h.node("toast").hidden, true);
+  assert.equal(h.node("events").children.length, 1);
+  h.timers.shift()();
+  await flush();
+  assert.equal(h.node("toast").hidden, false);
+  assert.match(h.node("toast").textContent, /run.completed/);
+  assert.equal(h.node("events").children.length, 2);
+});
+
+test("command sends revision and decision ID, stale revision displays current snapshot", async () => {
+  const waiting = { ...view(7, 7, "waitingForDecision"), pendingDecision: { decisionId: "d", summary: "Granska pilot" } };
+  const h = harness([
+    response(waiting),
+    response({ events: [], gap: false }),
+    { status: 409, body: { error: "stale", run: view(8, 8, "running") } },
+  ]);
+  await flush();
+  h.node("approve").onclick();
+  await flush();
+  const sent = JSON.parse(h.calls.at(-1).options.body);
+  assert.equal(sent.expectedRevision, 7);
+  assert.equal(sent.decisionId, "d");
+  assert.equal(sent.idempotencyKey, "unique-key");
+  assert.match(h.node("connection").textContent, /ändrats/);
+});

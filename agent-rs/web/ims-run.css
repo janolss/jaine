@@ -1,0 +1,16 @@
+.ims-page { max-width: 1080px; margin: 0 auto; padding: 2rem; }
+.ims-header, .ims-actions { display: flex; align-items: center; gap: 1rem; flex-wrap: wrap; }
+.ims-header { justify-content: space-between; margin-bottom: 1.5rem; }
+.ims-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 1rem; }
+.ims-grid .step-card { min-width: 0; }
+.ims-page .step-card { margin-bottom: 1rem; padding: 1.5rem; }
+.ims-page textarea { width: 100%; margin: .5rem 0 1rem; }
+.ims-page input { flex: 1; min-width: 160px; }
+.ims-page li { margin: .65rem 0; overflow-wrap: anywhere; }
+.ims-muted { opacity: .7; }
+.ims-error { color: #b3261e; }
+.ims-spinner { display: inline-block; width: 1rem; height: 1rem; border: 2px solid currentColor; border-right-color: transparent; border-radius: 50%; animation: ims-turn .8s linear infinite; margin-right: .5rem; vertical-align: middle; }
+@keyframes ims-turn { to { transform: rotate(360deg); } }
+.ims-toast { position: fixed; bottom: 1.5rem; right: 1.5rem; padding: 1rem 1.5rem; color: white; border-radius: .5rem; background: #176f40; max-width: 28rem; box-shadow: 0 4px 20px #0003; }
+.ims-toast.error { background: #a32025; }
+.ims-toast.info { background: #335674; }
