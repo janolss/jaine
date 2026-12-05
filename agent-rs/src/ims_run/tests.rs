@@ -805,6 +805,27 @@ pub(crate) mod agent_loop {
     }
 
     #[tokio::test]
+    async fn completing_with_open_review_errors_needs_an_explanation() {
+        let store = store();
+        let review = json!({"modelId": "m-1", "summary": {"errorCount": 2, "warningCount": 0}});
+        let backend = Mock::new(Mode::Reply(review));
+        let (run, epoch) = running(&store, REPO);
+        let provider = Provider::new(vec![
+            vec![("review_process_model", json!({"repositoryId": REPO, "modelId": "m-1"}))],
+            vec![("ims_complete", json!({"summary": "Klart"}))],
+            vec![("ims_complete", json!({"summary": "Klart", "openFindings": ["Notering i CRM är ett sekundärt utfall under det primära."]}))],
+        ]);
+        let end = run_drive(&store, &backend, &provider, &job(&store, &run, epoch, RunMode::Continue)).await;
+        assert_eq!(end, End::Settled);
+        let heard = provider.seen.lock().unwrap().join("\n");
+        assert!(heard.contains("still reports errors"), "the first completion was refused: {heard}");
+        let events = store.events_after(&run, 0, 500).unwrap().events;
+        let done = events.iter().find(|e| e.kind == "run.completed").expect("completed with the explanation");
+        assert!(done.message.contains("Kvarstående granskningsfynd"), "{}", done.message);
+        assert!(done.message.contains("Notering i CRM"));
+    }
+
+    #[tokio::test]
     async fn the_agent_can_be_cancelled_between_calls() {
         let store = store();
         let backend = Mock::new(Mode::Ok);
