@@ -1,0 +1,41 @@
+{
+  "runId": "00000000-0000-4000-8000-000000000001",
+  "projectId": "00000000-0000-4000-8000-000000000002",
+  "revision": 6,
+  "eventSeq": 7,
+  "state": "stopped",
+  "step": null,
+  "instructionVersion": "i1",
+  "sourceManifestId": "m1",
+  "repositoryId": "00000000-0000-4000-8000-000000000003",
+  "pendingDecision": null,
+  "mandate": {
+    "decisionId": "00000000-0000-4000-8000-000000000004",
+    "repositoryId": "00000000-0000-4000-8000-000000000003",
+    "classes": [
+      "create",
+      "modify",
+      "lock"
+    ],
+    "area": "Sälj",
+    "revisionOnly": false
+  },
+  "lastCheckpoint": {
+    "checkpointId": "00000000-0000-4000-8000-000000000005",
+    "label": "Före utbyggnad",
+    "eventSeq": 5,
+    "at": 1780000000000,
+    "verified": true
+  },
+  "stopInfo": {
+    "requestedAt": 1780000000000,
+    "confirmedAt": 1780000000000,
+    "unknownWrites": 0
+  },
+  "unresolvedOperations": [],
+  "artifacts": [],
+  "models": [],
+  "forkedFrom": null,
+  "createdAt": 1780000000000,
+  "updatedAt": 1780000000000
+}

@@ -1,0 +1,51 @@
+{
+  "runId": "00000000-0000-4000-8000-000000000001",
+  "projectId": "00000000-0000-4000-8000-000000000002",
+  "revision": 10,
+  "eventSeq": 10,
+  "state": "running",
+  "step": "Bygger piloten: Sälj",
+  "instructionVersion": "i1",
+  "sourceManifestId": "m1",
+  "repositoryId": "00000000-0000-4000-8000-000000000003",
+  "pendingDecision": null,
+  "mandate": {
+    "decisionId": "00000000-0000-4000-8000-000000000004",
+    "repositoryId": "00000000-0000-4000-8000-000000000003",
+    "classes": [
+      "create",
+      "modify",
+      "lock"
+    ],
+    "area": "Sälj",
+    "revisionOnly": false
+  },
+  "lastCheckpoint": {
+    "checkpointId": "00000000-0000-4000-8000-000000000005",
+    "label": "Pilot klar",
+    "eventSeq": 10,
+    "at": 1780000000000,
+    "verified": true
+  },
+  "stopInfo": null,
+  "unresolvedOperations": [],
+  "artifacts": [
+    {
+      "artifactId": "00000000-0000-4000-8000-000000000006",
+      "name": "pilot-design",
+      "kind": "design",
+      "version": 1,
+      "at": 1780000000000
+    }
+  ],
+  "models": [
+    {
+      "modelId": "model-1",
+      "title": "Sälj",
+      "verified": true
+    }
+  ],
+  "forkedFrom": null,
+  "createdAt": 1780000000000,
+  "updatedAt": 1780000000000
+}

@@ -1,0 +1,133 @@
+{
+  "events": [
+    {
+      "seq": 1,
+      "runId": "00000000-0000-4000-8000-000000000001",
+      "at": 1780000000000,
+      "kind": "run.created",
+      "level": "info",
+      "message": "Körningen skapades",
+      "data": {}
+    },
+    {
+      "seq": 2,
+      "runId": "00000000-0000-4000-8000-000000000001",
+      "at": 1780000000000,
+      "kind": "run.started",
+      "level": "info",
+      "message": "Agenten startade",
+      "data": {}
+    },
+    {
+      "seq": 3,
+      "runId": "00000000-0000-4000-8000-000000000001",
+      "at": 1780000000000,
+      "kind": "decision.requested",
+      "level": "info",
+      "message": "Börja skriva",
+      "data": {
+        "decisionId": "00000000-0000-4000-8000-000000000002",
+        "repositoryId": "00000000-0000-4000-8000-000000000003",
+        "classes": [
+          "create",
+          "modify",
+          "lock"
+        ]
+      }
+    },
+    {
+      "seq": 4,
+      "runId": "00000000-0000-4000-8000-000000000001",
+      "at": 1780000000000,
+      "kind": "decision.approved",
+      "level": "info",
+      "message": "Börja skriva",
+      "data": {
+        "decisionId": "00000000-0000-4000-8000-000000000002",
+        "classes": [
+          "create",
+          "modify",
+          "lock"
+        ],
+        "repositoryId": "00000000-0000-4000-8000-000000000003"
+      }
+    },
+    {
+      "seq": 5,
+      "runId": "00000000-0000-4000-8000-000000000001",
+      "at": 1780000000000,
+      "kind": "step.changed",
+      "level": "info",
+      "message": "Bygger piloten: Sälj",
+      "data": {
+        "step": "Bygger piloten: Sälj"
+      }
+    },
+    {
+      "seq": 6,
+      "runId": "00000000-0000-4000-8000-000000000001",
+      "at": 1780000000000,
+      "kind": "artifact.saved",
+      "level": "info",
+      "message": "pilot-design (version 1) sparades",
+      "data": {
+        "artifactId": "00000000-0000-4000-8000-000000000004",
+        "name": "pilot-design",
+        "version": 1
+      }
+    },
+    {
+      "seq": 7,
+      "runId": "00000000-0000-4000-8000-000000000001",
+      "at": 1780000000000,
+      "kind": "write.intent",
+      "level": "info",
+      "message": "create_process_model: Sälj",
+      "data": {
+        "opId": "00000000-0000-4000-8000-000000000005",
+        "tool": "create_process_model",
+        "seq": 1
+      }
+    },
+    {
+      "seq": 8,
+      "runId": "00000000-0000-4000-8000-000000000001",
+      "at": 1780000000000,
+      "kind": "write.outcome",
+      "level": "info",
+      "message": "create_process_model: succeeded",
+      "data": {
+        "opId": "00000000-0000-4000-8000-000000000005",
+        "result": "succeeded",
+        "late": false
+      }
+    },
+    {
+      "seq": 9,
+      "runId": "00000000-0000-4000-8000-000000000001",
+      "at": 1780000000000,
+      "kind": "model.recorded",
+      "level": "info",
+      "message": "Sälj",
+      "data": {
+        "modelId": "model-1",
+        "verified": true
+      }
+    },
+    {
+      "seq": 10,
+      "runId": "00000000-0000-4000-8000-000000000001",
+      "at": 1780000000000,
+      "kind": "checkpoint.saved",
+      "level": "info",
+      "message": "Pilot klar",
+      "data": {
+        "checkpointId": "00000000-0000-4000-8000-000000000006",
+        "verified": true
+      }
+    }
+  ],
+  "nextAfter": 10,
+  "snapshotRevision": 10,
+  "gap": false
+}

@@ -1,0 +1,24 @@
+{
+  "runId": "00000000-0000-4000-8000-000000000001",
+  "projectId": "00000000-0000-4000-8000-000000000002",
+  "revision": 1,
+  "eventSeq": 1,
+  "state": "queued",
+  "step": null,
+  "instructionVersion": "i1",
+  "sourceManifestId": "m1",
+  "repositoryId": null,
+  "pendingDecision": null,
+  "mandate": null,
+  "lastCheckpoint": null,
+  "stopInfo": null,
+  "unresolvedOperations": [],
+  "artifacts": [],
+  "models": [],
+  "forkedFrom": {
+    "runId": "00000000-0000-4000-8000-000000000003",
+    "checkpointId": "00000000-0000-4000-8000-000000000004"
+  },
+  "createdAt": 1780000000000,
+  "updatedAt": 1780000000000
+}

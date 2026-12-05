@@ -475,3 +475,97 @@ impl engine::AgentFactory for Scripted {
         })
     }
 }
+
+fn fixtures_dir() -> std::path::PathBuf {
+    std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ims_run")
+}
+
+/// Contract guard: the fixtures B builds against must deserialize into the real types.
+#[test]
+fn contract_fixtures_deserialize_into_the_run_types() {
+    let dir = fixtures_dir();
+    for name in ["run-active", "run-waiting-for-decision", "run-unknown-write", "run-stopped", "run-forked"] {
+        let text = std::fs::read_to_string(dir.join(format!("{name}.json"))).unwrap();
+        let view: RunView = serde_json::from_str(&text).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(serde_json::to_value(&view).unwrap(), serde_json::from_str::<Value>(&text).unwrap(), "{name} round trip");
+    }
+    let page: EventPage = serde_json::from_str(&std::fs::read_to_string(dir.join("events-page.json")).unwrap()).unwrap();
+    assert!(!page.events.is_empty());
+}
+
+/// Regenerates the fixtures: `UPDATE_IMS_FIXTURES=1 cargo test generate_ims_fixtures`.
+#[tokio::test]
+async fn generate_ims_fixtures() {
+    if std::env::var_os("UPDATE_IMS_FIXTURES").is_none() {
+        return;
+    }
+    fn stable(mut value: Value) -> Value {
+        // Fixed times and ids make the files reviewable.
+        fn walk(value: &mut Value, ids: &mut std::collections::HashMap<String, String>) {
+            match value {
+                Value::Object(map) => {
+                    for (key, inner) in map.iter_mut() {
+                        if matches!(key.as_str(), "createdAt" | "updatedAt" | "at" | "requestedAt" | "confirmedAt") && inner.is_number() {
+                            *inner = json!(1_780_000_000_000_i64);
+                        } else {
+                            walk(inner, ids);
+                        }
+                    }
+                }
+                Value::Array(items) => items.iter_mut().for_each(|i| walk(i, ids)),
+                Value::String(text) if uuid::Uuid::parse_str(text).is_ok() => {
+                    let n = ids.len() + 1;
+                    let fixed = ids.entry(text.clone()).or_insert_with(|| format!("00000000-0000-4000-8000-{n:012}")).clone();
+                    *text = fixed;
+                }
+                _ => {}
+            }
+        }
+        walk(&mut value, &mut Default::default());
+        value
+    }
+    let write = |name: &str, value: Value| {
+        let dir = fixtures_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(format!("{name}.json")), serde_json::to_string_pretty(&stable(value)).unwrap() + "\n").unwrap();
+    };
+    let store = store();
+    let backend = Mock::new(Mode::Ok);
+
+    let (active, epoch) = running(&store, REPO);
+    store.report_step(&active, epoch, "Bygger piloten: Sälj").unwrap();
+    store.save_artifact(&active, epoch, "pilot-design", "design", "{}", &json!(["src-1"])).unwrap();
+    handle(&store, &backend, &active, epoch).execute("create_process_model", args(json!({"title": "Sälj"})), true).await;
+    store.record_model(&active, epoch, "model-1", "Sälj", true).unwrap();
+    store.save_checkpoint(&active, epoch, "Pilot klar", true).unwrap();
+    write("events-page", json!(store.events_after(&active, 0, 100).unwrap()));
+    write("run-active", json!(store.view(&active).unwrap().unwrap()));
+
+    let (view, _) = store.create_run(PROJECT, "w", "m1", "i1").unwrap();
+    let e = store.claim(&view.run_id).unwrap();
+    store.report_step(&view.run_id, e, "Piloten är byggd").unwrap();
+    store.request_decision(&view.run_id, e, &DecisionRequest {
+        title: "Godkänn piloten (G3)".into(), summary: "Sälj-piloten har byggts och verifierats.".into(),
+        evidence: vec!["artifact:pilot-design".into()], repository_id: Some(OTHER.into()),
+        classes: vec![ToolClass::Create, ToolClass::Modify], area: Some("Sälj".into()),
+    }).unwrap();
+    write("run-waiting-for-decision", json!(store.view(&view.run_id).unwrap().unwrap()));
+
+    let hanging = Mock::new(Mode::Hang);
+    let other_repo = "44444444-4444-4444-8444-444444444444";
+    let (unknown, e) = running(&store, other_repo);
+    handle(&store, &hanging, &unknown, e).execute("create_process_model", args(json!({"title": "Support"})), true).await;
+    let v = store.view(&unknown).unwrap().unwrap();
+    let stopped = store.command(&unknown, &cmd("s", v.revision, CommandKind::Stop)).unwrap().run;
+    write("run-unknown-write", json!(stopped));
+
+    let (clean, e) = running(&store, "55555555-5555-4555-8555-555555555555");
+    store.save_checkpoint(&clean, e, "Före utbyggnad", true).unwrap();
+    let v = store.view(&clean).unwrap().unwrap();
+    let stopped = store.command(&clean, &cmd("s", v.revision, CommandKind::Stop)).unwrap().run;
+    write("run-stopped", json!(stopped));
+    let mut fork = cmd("f", stopped.revision, CommandKind::ForkFromCheckpoint);
+    fork.checkpoint_id = Some(stopped.last_checkpoint.unwrap().checkpoint_id);
+    let forked = store.command(&clean, &fork).unwrap().forked.unwrap();
+    write("run-forked", json!(forked));
+}

@@ -1,0 +1,48 @@
+{
+  "runId": "00000000-0000-4000-8000-000000000001",
+  "projectId": "00000000-0000-4000-8000-000000000002",
+  "revision": 7,
+  "eventSeq": 8,
+  "state": "stopped",
+  "step": null,
+  "instructionVersion": "i1",
+  "sourceManifestId": "m1",
+  "repositoryId": "00000000-0000-4000-8000-000000000003",
+  "pendingDecision": null,
+  "mandate": {
+    "decisionId": "00000000-0000-4000-8000-000000000004",
+    "repositoryId": "00000000-0000-4000-8000-000000000003",
+    "classes": [
+      "create",
+      "modify",
+      "lock"
+    ],
+    "area": "Sälj",
+    "revisionOnly": false
+  },
+  "lastCheckpoint": null,
+  "stopInfo": {
+    "requestedAt": 1780000000000,
+    "confirmedAt": 1780000000000,
+    "unknownWrites": 1
+  },
+  "unresolvedOperations": [
+    {
+      "opId": "00000000-0000-4000-8000-000000000005",
+      "seq": 1,
+      "tool": "create_process_model",
+      "class": "create",
+      "repositoryId": "00000000-0000-4000-8000-000000000003",
+      "state": "unknown",
+      "summary": "create_process_model: Support",
+      "evidence": {
+        "reason": "timeout"
+      }
+    }
+  ],
+  "artifacts": [],
+  "models": [],
+  "forkedFrom": null,
+  "createdAt": 1780000000000,
+  "updatedAt": 1780000000000
+}

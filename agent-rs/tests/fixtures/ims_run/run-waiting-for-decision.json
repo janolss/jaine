@@ -1,0 +1,36 @@
+{
+  "runId": "00000000-0000-4000-8000-000000000001",
+  "projectId": "00000000-0000-4000-8000-000000000002",
+  "revision": 4,
+  "eventSeq": 4,
+  "state": "waitingForDecision",
+  "step": "Piloten är byggd",
+  "instructionVersion": "i1",
+  "sourceManifestId": "m1",
+  "repositoryId": null,
+  "pendingDecision": {
+    "decisionId": "00000000-0000-4000-8000-000000000003",
+    "title": "Godkänn piloten (G3)",
+    "summary": "Sälj-piloten har byggts och verifierats.",
+    "evidence": [
+      "artifact:pilot-design"
+    ],
+    "evidenceRevision": 4,
+    "repositoryId": "00000000-0000-4000-8000-000000000004",
+    "classes": [
+      "create",
+      "modify"
+    ],
+    "area": "Sälj",
+    "requestedAt": 1780000000000
+  },
+  "mandate": null,
+  "lastCheckpoint": null,
+  "stopInfo": null,
+  "unresolvedOperations": [],
+  "artifacts": [],
+  "models": [],
+  "forkedFrom": null,
+  "createdAt": 1780000000000,
+  "updatedAt": 1780000000000
+}
