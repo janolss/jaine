@@ -378,6 +378,11 @@ async fn run_loop(
             return Err(format!("Stoppade efter tre fel i rad: {last}"));
         }
     }
+    // The names the designs use, once each, for the phases that build from them.
+    projects::write_artifact_text(
+        data.clone(), project_id, format!("G1-CATALOG-{run_id}.json"), crate::catalog::from_cards(&cards).to_string(),
+    )
+    .await?;
     Ok(())
 }
 

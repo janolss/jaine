@@ -25,6 +25,7 @@ mod ollama;
 mod paths;
 mod platform;
 mod projects;
+mod catalog;
 mod provider;
 mod saved_chats;
 mod session_disk;
