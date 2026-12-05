@@ -5698,11 +5698,19 @@ let g1Watching = "";
 
 function g1CardsName(runId) { return `G1-CARDS-${runId}.json`; }
 
+// The card as the person sees it. modelM8's own rendering (the answer to propose_model_from_text,
+// laid out per step) is used when the card has one and the setting asks for it; the free-text
+// reading stays the default until the two have been compared.
+function g1CardText(card) {
+  const fromModelm8 = card.modelm8Card && globalThis.localStorage?.getItem("jaine.g1Card") === "modelm8";
+  return fromModelm8 ? card.modelm8Card : card.text;
+}
+
 function g1ComposeDesign(draft, cards) {
   const done = draft.processRegister.filter(entry => cards[entry.title]?.status === "done");
   const failed = draft.processRegister.filter(entry => cards[entry.title]?.status === "error");
   let section = "## Processkort (JAIne-analys, EJ GRANSKAD)\n\n";
-  for (const entry of done) section += `### ${entry.title}\nKälla: ${entry.file}\n\n${cards[entry.title].text}\n\n`;
+  for (const entry of done) section += `### ${entry.title}\nKälla: ${entry.file}\n\n${g1CardText(cards[entry.title])}\n\n`;
   if (failed.length) {
     section += "### Kunde inte analyseras\n" +
       failed.map(entry => `- ${entry.title}: ${cards[entry.title].text}`).join("\n") + "\n\n";

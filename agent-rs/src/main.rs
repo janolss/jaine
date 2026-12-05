@@ -20,6 +20,7 @@ mod l0_job;
 mod pilot_build;
 mod qa_job;
 mod process_design;
+mod proposal_card;
 mod phase_job;
 mod pilot_job;
 mod folder_import;

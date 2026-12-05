@@ -3849,3 +3849,13 @@ test("the delivery is composed on the server, filled in and sent for approval", 
   // The ordinary send path ran: without a loaded verification basis it says so instead of staying silent.
   assert.match(elements["delivery-status"].textContent, /Leveransen kunde inte skickas: Underlag för G3 saknas/);
 });
+
+test("the G1 card shows modelM8's own rendering only when the setting asks for it", () => {
+  const { context } = harness([]);
+  const cardText = vm.runInNewContext("g1CardText", context);
+  const card = { text: "Fritext", modelm8Card: "Steg:\n1. Kvalificera kund" };
+  assert.equal(cardText(card), "Fritext");
+  context.localStorage = { getItem: key => (key === "jaine.g1Card" ? "modelm8" : null) };
+  assert.equal(cardText(card), "Steg:\n1. Kvalificera kund");
+  assert.equal(cardText({ text: "Fritext" }), "Fritext");
+});

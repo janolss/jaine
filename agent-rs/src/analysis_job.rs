@@ -347,7 +347,12 @@ async fn run_loop(
                 // The same reading designs the processes the pilot and later phases build from, so
                 // they need not read the document again. A failed design leaves the card as it is.
                 match design_document(state, &data, project_id, run_id, request, entry, &sources).await {
-                    Ok(designed) => stored["design"] = designed,
+                    Ok(designed) => {
+                        // The card as modelM8's own answer shows it; the free-text card above stays until the two are compared.
+                        let shown: Vec<&str> = designed["processes"].as_array().into_iter().flatten().filter_map(|p| p["card"].as_str()).collect();
+                        stored["modelm8Card"] = json!(shown.join("\n\n"));
+                        stored["design"] = designed;
+                    }
                     Err(message) => stored["designError"] = json!(message),
                 }
                 cards.insert(title.clone(), stored);
@@ -436,6 +441,7 @@ async fn design_document(
         "methodVersion": crate::process_design::method_version(&tools).await,
         "processes": made.iter().map(|d| json!({
             "title": d.title, "purpose": d.purpose, "source": d.source, "text": d.text, "notes": d.notes,
+            "card": crate::proposal_card::card(&d.purpose, &d.source, &d.proposal),
         })).collect::<Vec<_>>(),
     }))
 }
