@@ -617,9 +617,9 @@ mod agent_loop {
         }
         async fn send(&self, messages: &[Message], _tools: &Value) -> Result<Message, Scripted404> {
             // What the agent last heard is how a test sees the gate's answers.
-            if let Some(last) = messages.last() {
-                self.seen.lock().unwrap().push(last.content.clone());
-            }
+            let mut seen = self.seen.lock().unwrap();
+            seen.clear();
+            seen.extend(messages.iter().filter(|m| m.role == "tool").map(|m| m.content.clone()));
             let round = self.script.lock().unwrap().pop_front().ok_or_else(|| Scripted404("script ended".into()))?;
             let mut message = Message::new("assistant", "");
             message.tool_calls = round
