@@ -2,22 +2,18 @@
 //!
 //! modelM8 holds the method itself (`get_methodology`: naming, business objects, activities,
 //! branching) and checks every proposal. This is only what it does not say: how a document is cut
-//! into processes, how short a title is, and what to do when the source is silent. Nothing here
+//! into processes and how a block is written. Titles, names, language and what the source supports are
+//! modelM8's rules and checks. Nothing here
 //! names an organisation, a standard or a document.
 
 pub(crate) const METHOD: &str = "\
 ## Tillägg till metoden\n\
 - Ett praktikdokument är sällan en process: dela upp det i detaljprocesser (till exempel olika typer av försäljning \
 eller leverans), var och en med eget start och slut och 4–9 aktiviteter i källans ordning.\n\
-- Titlar är korta, aldrig meningar ur källan. Process 2–4 ord (högst 5), aktivitet 3–4 ord (högst 5), affärsobjekt 1–3 ord \
-(högst 5). Ingen uppräkning, parentes eller `A / B`. Detaljerna hör hemma i beskrivningen, inte i titeln.\n\
-- Allt är på primärspråket: titlar, roller, system och mallar. Översätt källans termer; bara egennamn, produkter och systemnamn behåller originalet.\n\
-- En symbol är ett namn. Står två roller eller system i källan som `A och B` eller `A / B`, dela upp dem i två namn i listan (`A, B`); lämna inte rollen tom för att slippa dela.\n\
 - Varje aktivitet följs av ett eget affärsobjekt enligt modelM8:s vägledning ovan: värdet eller leveransen som aktiviteten skapar \
 och som bär information vidare. Det är aldrig aktiviteten böjd som utförd, och aldrig `Resultat av …`. Nämner källan inget, \
 fråga dig vad nästa steg behöver få.\n\
-- Ansvarig roll och system tas ur källan. Skriv `ansvarig:` bara när källan säger vem som utför steget; härled aldrig en roll och skriv aldrig en platshållare (`inte specificerad`, `Ej angiven`).\n\
-- Hitta inte på steg, roller eller system som källan inte nämner.\n";
+- Ansvarig roll och system tas ur källan. Skriv `ansvarig:` bara när källan säger vem som utför steget; härled aldrig en roll och skriv aldrig en platshållare (`inte specificerad`, `Ej angiven`).\n";
 
 /// The shape of an answer. The block is the prefixed text modelM8 turns into a model.
 pub(crate) const BLOCK_FORMAT: &str = "\

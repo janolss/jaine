@@ -19,7 +19,7 @@ use crate::{
 
 const MAX_SOURCE_CHARS: usize = 30_000;
 const MAX_ATTEMPTS: usize = 3;
-const PART_CHARS: usize = 5000;
+const PART_CHARS: usize = 5600;
 
 /// One question to the chosen model in a session of its own.
 pub(crate) struct Ask<'a> {
@@ -149,7 +149,7 @@ fn parse_blocks(reply: &str) -> Vec<Raw> {
                 if let Some(rest) = lower.strip_prefix("process:") {
                     title = line[line.len() - rest.len()..].trim().to_owned();
                 }
-                lines.push(drop_empty_roles(line));
+                lines.push(line.to_owned());
             }
         }
         let has_activity = lines.iter().any(|l| l.to_lowercase().starts_with("aktivitet:"));
@@ -158,100 +158,6 @@ fn parse_blocks(reply: &str) -> Vec<Raw> {
         }
     }
     blocks
-}
-
-/// `— ansvarig: inte specificerad` is not a role: the part is dropped, the gap is reported.
-fn drop_empty_roles(line: &str) -> String {
-    let parts: Vec<&str> = line.split(" — ").collect();
-    let kept: Vec<&str> = parts
-        .iter()
-        .copied()
-        .filter(|part| {
-            let lower = part.trim().to_lowercase();
-            let Some(value) = lower.strip_prefix("ansvarig:") else { return true };
-            let value = value.trim();
-            !(value.is_empty()
-                || ["inte ", "ej ", "okänd", "saknas", "n/a", "ingen", "ospecificerad", "framgår inte", "not specified"]
-                    .iter()
-                    .any(|w| value.starts_with(w)))
-        })
-        .collect();
-    kept.join(" — ")
-}
-
-const EN_WORDS: &[&str] = &["and", "the", "of", "for", "with", "to", "from", "in", "on", "by", "or", "a", "an"];
-const SV_WORDS: &[&str] = &["och", "att", "för", "med", "av", "till", "i", "på", "som", "en", "ett", "den", "det"];
-
-/// Titles that are sentences, lists or mixed language, with the limit that applies.
-/// The modelM8 naming check only looks at the first word, so this is checked here.
-fn title_problems(text: &str, language: &str) -> Vec<String> {
-    title_issues(text, language).into_iter().map(|(_, problem)| problem).collect()
-}
-
-/// Each offending title with the objection to it.
-fn title_issues(text: &str, language: &str) -> Vec<(String, String)> {
-    let lang = language.to_lowercase();
-    let foreign: Option<&[&str]> = if lang.contains("svensk") || lang.contains("swedish") {
-        Some(EN_WORDS)
-    } else if lang.contains("english") || lang.contains("engelsk") {
-        Some(SV_WORDS)
-    } else {
-        None
-    };
-    let mut problems: Vec<(String, String)> = Vec::new();
-    for line in text.lines() {
-        let line = line.trim();
-        let lower = line.to_lowercase();
-        let body = lower
-            .strip_prefix("ja:")
-            .or_else(|| lower.strip_prefix("nej:"))
-            .map_or(lower.as_str(), str::trim);
-        let original = &line[line.len() - body.len()..];
-        let (kind, rest, max_words, max_chars) = if let Some(r) = body.strip_prefix("process:") {
-            ("processen", &original[original.len() - r.len()..], 5, 40)
-        } else if let Some(r) = body.strip_prefix("aktivitet:") {
-            ("aktiviteten", &original[original.len() - r.len()..], 5, 40)
-        } else if let Some(r) = body.strip_prefix("output:") {
-            ("resultatet", &original[original.len() - r.len()..], 5, 40)
-        } else if let Some(r) = body.strip_prefix("input:") {
-            ("indata", &original[original.len() - r.len()..], 5, 40)
-        } else {
-            continue;
-        };
-        let title = rest.split(" — ").next().unwrap_or("").trim().trim_matches('`');
-        if title.is_empty() {
-            continue;
-        }
-        let words = title.split_whitespace().count();
-        let mut why = Vec::new();
-        if words > max_words {
-            why.push(format!("för lång ({words} ord; högst {max_words})"));
-        } else if title.chars().count() > max_chars {
-            why.push(format!("för lång ({} tecken; högst {max_chars})", title.chars().count()));
-        }
-        if title.contains(',') || title.contains(';') {
-            why.push("innehåller en uppräkning (komma)".into());
-        }
-        if title.contains('(') || title.contains(" / ") {
-            why.push("innehåller parentes eller snedstreck med tillägg".into());
-        }
-        if let Some(list) = foreign {
-            let words_lower = title.to_lowercase();
-            if let Some(hit) = words_lower
-                .split(|c: char| !c.is_alphanumeric())
-                .find(|w| list.contains(w))
-            {
-                why.push(format!("innehåller ordet \"{hit}\" på fel språk; skriv titeln på {language}"));
-            }
-        }
-        if !why.is_empty() {
-            problems.push((
-                title.to_owned(),
-                format!("Titeln på {kind} \"{title}\" är fel: {}. Skriv en kort, saklig titel enligt metoden.", why.join("; ")),
-            ));
-        }
-    }
-    problems
 }
 
 fn proposal_body(value: &Value) -> &Value {
@@ -437,7 +343,7 @@ fn instruction(args: &DesignArgs, extra: &str) -> Vec<String> {
     messages.push(format!(
         "Uppgift: utforma processmodeller av källdokumentet {title} ({file}), som du fick i delar ovan, enligt metoden och modelM8:s råd. {mode} \
 Skriv titlar på processer, aktiviteter och affärsobjekt på {lang}; roller och systemnamn behåller du som i källan. \
-Hitta inte på roller, system eller steg som källan inte nämner. Anropa inga verktyg.\n\n\
+Anropa inga verktyg.\n\n\
 {BLOCK_FORMAT}\n{handover}{extra}{hint}\n\
 Svara bara med blocken.",
         lang = args.language_name,
@@ -634,129 +540,15 @@ fn note_long_source(designs: &mut [Design], too_long: bool) {
     }
 }
 
-/// The names after `ansvarig:` and `används:` one by one: a symbol is one name, so `A och B`,
-/// `A / B` and `A, B` become separate names (modelM8 reads a comma list as separate symbols).
-fn split_names(value: &str) -> Vec<String> {
-    let mut names = vec![value.to_owned()];
-    for separator in [", ", " / ", " och ", " and ", " & ", "; "] {
-        names = names.iter().flat_map(|n| n.split(separator).map(str::to_owned).collect::<Vec<_>>()).collect();
-    }
-    names.into_iter().map(|n| n.trim().trim_matches('`').to_owned()).filter(|n| !n.is_empty()).collect()
-}
-
-/// Splits every `ansvarig:`/`används:` value into single names.
-fn rewrite_names(text: &str, rename: &dyn Fn(&str) -> String) -> String {
-    text.lines()
-        .map(|line| {
-            let parts: Vec<String> = line
-                .split(" — ")
-                .map(|part| {
-                    let lower = part.trim().to_lowercase();
-                    for key in ["ansvarig:", "används:"] {
-                        if lower.starts_with(key) {
-                            let value = part.trim()[key.len()..].trim();
-                            let mut seen: Vec<String> = Vec::new();
-                            for name in split_names(value) {
-                                let name = rename(&name);
-                                if !seen.iter().any(|s| s.eq_ignore_ascii_case(&name)) {
-                                    seen.push(name);
-                                }
-                            }
-                            return format!("{key} {}", seen.join(", "));
-                        }
-                    }
-                    part.to_owned()
-                })
-                .collect();
-            parts.join(" — ")
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-/// Roles, systems and templates get one symbol each and are named in the primary language, like
-/// the titles; product and system names keep their own. The source is often in another language.
-async fn tidy_names(ask: &Ask<'_>, text: &str, language: &str) -> String {
-    let split = rewrite_names(text, &|n| n.to_owned());
-    let collected = std::cell::RefCell::new(Vec::<String>::new());
-    rewrite_names(&split, &|n| {
-        collected.borrow_mut().push(n.to_owned());
-        n.to_owned()
-    });
-    let mut names = collected.into_inner();
-    names.sort();
-    names.dedup();
-    if names.is_empty() {
-        return split;
-    }
-    let list: String = names.iter().enumerate().map(|(i, n)| format!("{}. {n}\n", i + 1)).collect();
-    let message = format!(
-        "Skriv varje namn nedan på {language}. Namnen är roller, system och mallar i en verksamhet. Översätt roller, funktioner och \
-dokumentnamn; behåll produktnamn, systemnamn och företagsnamn som de är. Ett namn som redan är på {language} lämnas orört. \
-Anropa inga verktyg. Svara med exakt {} rader i samma ordning, formen `nummer. namn`, och inget annat.\n\n{list}",
-        names.len()
-    );
-    let Ok(reply) = ask.ask(message).await else { return split };
-    let Ok(done) = crate::phase_job::parse_numbered(&reply, names.len()) else { return split };
-    rewrite_names(&split, &|n| {
-        names.iter().position(|o| o == n).map_or_else(|| n.to_owned(), |i| done[i].clone())
-    })
-}
-
-/// A title that is too long is shortened in a small call of its own: the model keeps the meaning
-/// and drops the detail, without reading the whole document again.
-async fn shorten_titles(ask: &Ask<'_>, text: &str, language: &str) -> String {
-    let mut text = text.to_owned();
-    for (old, problem) in title_issues(&text, language) {
-        let mut current = old.clone();
-        let mut why = problem;
-        for _ in 0..2 {
-            let message = format!(
-                "Förkorta den här titeln till 2–4 ord på {language}. Behåll innebörden, ta bort uppräkningar, citat, parenteser och detaljer. \
-Svara med bara den nya titeln, utan citattecken och utan förklaring. Anropa inga verktyg.\n\nTitel: {current}\nProblem: {why}"
-            );
-            let Ok(reply) = ask.ask(message).await else { break };
-            let new = reply
-                .lines()
-                .next()
-                .unwrap_or("")
-                .trim()
-                .trim_matches(|c| c == '`' || c == '"' || c == '.')
-                .trim()
-                .to_owned();
-            if new.is_empty() || new == current {
-                break;
-            }
-            current = new;
-            match title_issues(&format!("Aktivitet: {current}"), language).into_iter().next() {
-                None => {
-                    text = text.replace(&old, &current);
-                    break;
-                }
-                Some((_, again)) => why = again,
-            }
-        }
-    }
-    text
-}
-
 /// Sends one block through modelM8's proposal and lets the model repair what is objected to.
 async fn checked<T: ModelTools>(tools: &T, ask: &Ask<'_>, args: &DesignArgs<'_>, mut raw: Raw) -> Result<Design, String> {
     let mut soft_left = Vec::new();
     for attempt in 0..MAX_ATTEMPTS {
-        raw.text = shorten_titles(ask, &raw.text, args.language_name).await;
-        raw.text = tidy_names(ask, &raw.text, args.language_name).await;
-        let early = title_problems(&raw.text, args.language_name);
-        let proposal = if early.is_empty() {
-            tools
-                .call("propose_model_from_text", json!({"text": raw.text, "language": args.language_name}))
-                .await
-                .map_err(|e| format!("{}: modellförslaget misslyckades: {e}", raw.title))?
-        } else {
-            Value::Null
-        };
-        let (mut hard, soft) = if early.is_empty() { problems(&raw, &proposal) } else { (Vec::new(), Vec::new()) };
-        hard.extend(early);
+        let proposal = tools
+            .call("propose_model_from_text", json!({"text": raw.text, "language": args.language_name}))
+            .await
+            .map_err(|e| format!("{}: modellförslaget misslyckades: {e}", raw.title))?;
+        let (hard, soft) = problems(&raw, &proposal);
         if hard.is_empty() && (soft.is_empty() || attempt + 1 == MAX_ATTEMPTS) {
             return Ok(Design {
                 title: raw.title,
@@ -823,25 +615,6 @@ Aktivitet: Registrera — ansvarig: Support\nOutput: Registrerat ärende\n=====\
     }
 
     #[test]
-    fn an_unspecified_role_is_dropped() {
-        assert_eq!(drop_empty_roles("Aktivitet: A — ansvarig: inte specificerad i källan — används: X"), "Aktivitet: A — används: X");
-    }
-
-    #[test]
-    fn essay_titles_and_mixed_language_are_rejected_short_ones_pass() {
-        let long = "Process: Leadgenerering och kvalificering (Managed Services/Project/Team/Product)\n\
-Aktivitet: Utvärdera teknisk passform, resurstillgång, risk och lönsamhet samt miljökrav — ansvarig: X\n\
-Output: Marketing leads, referrals, inbound inquiries, cold calls\nOutput: Qualified Opportunity Record of the year";
-        let found = title_problems(long, "Svenska");
-        assert!(found.iter().any(|p| p.contains("processen")), "{found:?}");
-        assert!(found.iter().any(|p| p.contains("aktiviteten") && p.contains("uppräkning")), "{found:?}");
-        assert!(found.iter().any(|p| p.contains("resultatet") && p.contains("fel språk")), "{found:?}");
-        let ok = "Process: Hantera lead\nInput: Inkommande förfrågan\nAktivitet: Kvalificera möjlighet — ansvarig: Säljare\nOutput: Kvalificerad möjlighet\nVägval: Är den relevant?\nNej: Output: Avböjd möjlighet";
-        assert!(title_problems(ok, "Svenska").is_empty(), "{:?}", title_problems(ok, "Svenska"));
-        assert!(title_problems("Output: Go/No-Go-beslut", "Svenska").is_empty());
-    }
-
-    #[test]
     fn the_parts_of_modelm8s_method_are_packed_unchanged_before_jaines_addendum() {
         let (a, b) = ("a".repeat(4000), "b".repeat(4000));
         let messages = method_messages(&[a.as_str(), b.as_str()].join(PART_SEP));
@@ -875,7 +648,7 @@ Output: Marketing leads, referrals, inbound inquiries, cold calls\nOutput: Quali
             hands_over: vec!["X".repeat(100)], receives: vec!["Y".repeat(100)], only_handover: false, guidance: "g".repeat(3500), corrections: String::new(),
         };
         for message in instruction(&args, &"e".repeat(300)) {
-            assert!(message.chars().count() < 8000, "{}", message.chars().count());
+            assert!(message.chars().count() < 6000, "{}", message.chars().count());
         }
     }
 
@@ -931,7 +704,7 @@ Output: Marketing leads, referrals, inbound inquiries, cold calls\nOutput: Quali
         let messages = instruction(&args, "");
         let task = messages.last().unwrap();
         assert!(task.contains("avslog förra versionen") && task.contains("Fel roller"));
-        assert!(messages.iter().all(|m| m.chars().count() < 8000));
+        assert!(messages.iter().all(|m| m.chars().count() < 6000));
     }
 
     #[test]
@@ -942,14 +715,5 @@ Output: Marketing leads, referrals, inbound inquiries, cold calls\nOutput: Quali
         let (hard, soft) = problems(&raw, &proposal);
         assert!(hard.is_empty());
         assert!(soft.iter().any(|p| p.contains("Resultat av")));
-    }
-
-    #[test]
-    fn joined_roles_and_systems_become_separate_names() {
-        let text = "Aktivitet: Registrera ärende — ansvarig: Kundtjänst och Support — används: Ärendesystem / Mallbibliotek\nOutput: Ärendeunderlag";
-        let out = rewrite_names(text, &|n| n.to_owned());
-        assert!(out.contains("ansvarig: Kundtjänst, Support"), "{out}");
-        assert!(out.contains("används: Ärendesystem, Mallbibliotek"), "{out}");
-        assert!(out.contains("Output: Ärendeunderlag"));
     }
 }
