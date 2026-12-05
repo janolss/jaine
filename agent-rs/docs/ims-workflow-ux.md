@@ -206,6 +206,30 @@ L0 IDs. G1 design content is still supplied/reviewed in the workspace; the
 user reviews and copies the project chat's draft into `G1-DESIGN.md` and
 explicitly supplies its pilot process, pilot area and planned areas.
 
+## The agent does the work, the person approves
+
+Every step after G1 is run by JAIne. The page shows one button that starts a
+server job, a progress line with a spinner while it works (never a notice), a
+result in names and counts, a list of what must be corrected and one approval.
+The job runs on the server, so closing the page stops nothing; reopening the step
+shows the saved result or follows the job. A notice appears only when a step has
+finished (green) or failed (red). The same `phaseJob` helper in `simple.js` and
+`phase_job.rs` on the server give every step the same behaviour.
+
+| Step | What JAIne does | Approval saves |
+|---|---|---|
+| Handoff | Reads the cards, the register and 2c8; fills in repository (created if missing), languages, document root and the deliverables. The confirmation boxes are set from JAIne's own reading of the repository. Anything adjustable is under *Justera själv*. | `HANDOFF-<run>.json`, then G2 |
+| G2 | One button: checks repository and write lock, runs the smoke test of the document link, removes it again and saves the result. | G2 decision |
+| Pilot | `pilot-run`: designs, builds, links, translates and checks. | G3 decision |
+| Expansion | `expansion-run`: for each planned area, in order, designs its processes, builds them and an overview, links the sources, translates, and **only then** runs the checks of every area, each under its active area. The gate only accepts checks recorded after the last write of the whole phase, so all writing comes first. An area without process documents is proposed as out of scope with the reason. Processes in the pilot area that the pilot did not build become that area's own models with their own overview. | `IMS-EXPANSION.json` (the job's `areas`, unchanged), then L0 |
+| L0 | `l0-run`: the model sorts the areas into ledning, kärna and stöd; one `threeBand` map with a chevron per area overview (or lone detail model), read back, translated, then `review_process_model` and `get_navigation_tree` with the coverage the gate demands. | `L0-DELIVERY.json`, then Consolidation |
+| Consolidation | `consolidation-run`: translates what is untranslated, ties the processes of the handoff contract to their models (from the business objects, then the titles) and runs the handover, orphan, translation, sample-role and document-link checks. Only translations are fixed; the rest is listed as a problem. | `CONSOLIDATION.json`, then Q4/Q5 |
+| Q4/Q5 | `qa-run`: read-only checks (navigation from L0, coverage of the register, handovers, links, orphans, translations) and the source map, built from the coverage result. Sources without a model (the plan, requirement documents, other material) are marked with the reason. | Q4 and Q5 decisions, then delivery |
+
+A run without handovers is valid: the handoff is saved as version 2 without rows,
+the consolidation needs no process models, and the handover check is recorded as
+"no handovers", not as a failure.
+
 The agent still relies on user-managed repository/type preparation and
 Modeling Tool tasks documented above. Sources are plain UTF-8 text only;
 extraction from PDF, DOCX or other formats, user-facing deletion and automatic

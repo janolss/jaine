@@ -33,9 +33,15 @@ a chat application:
   attestations for reviews, breakdowns, translations, documents and handoffs.
   Submission pauses model writes until the business specialist accepts or
   rejects; rejection stores correction notes and requires an explicit resume.
-  Expansion records each planned area as completed or out of scope, with
-  model IDs and four observed checks for completed areas. L0 records its model
-  ID and breakdown/navigation results. Q4 captures six validation types, with
+  Every step from the handoff onwards is done by JAIne and approved by the
+  person with one click (see [the automated steps](ims-workflow-ux.md#the-agent-does-the-work-the-person-approves)):
+  the handoff shows a prepared summary, G2 runs its checks and the document-link
+  smoke test from one button, and the pilot, Expansion, L0, Consolidation and
+  Q4/Q5 are server jobs that keep running when the page is closed. Names and
+  counts are shown, never model or repository IDs; the manual forms are kept
+  hidden. Expansion records each planned area as completed or out of scope,
+  with the evidence the gate reads. L0 records its model and the review and
+  navigation results. Q4 captures six validation types, with
   a separate translation check for each configured language, and
   the backend denies model writes in Q4/Q5; Q5 requires a source map containing
   every plan and source ID in the locked baseline. Each phase has a revisioned
