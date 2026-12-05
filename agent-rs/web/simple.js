@@ -5744,7 +5744,8 @@ function g1HandoffRows(cards) {
   const rows = new Set();
   for (const card of Object.values(cards)) {
     if (card.status !== "done") continue;
-    for (const line of card.text.split(/\r?\n/)) {
+    for (const row of card.handoffRows || []) rows.add(row);
+    for (const line of (card.text || "").split(/\r?\n/)) {
       const match = line.match(/^\s*(?:[-*]\s*)?Överlämning:\s*(.+)$/i);
       if (!match) continue;
       const parts = match[1].split("|").map(part => part.trim());

@@ -383,6 +383,13 @@ async fn run_loop(
             return Err(format!("Stoppade efter tre fel i rad: {last}"));
         }
     }
+    // What one document's process ends with and another's starts from is a handover; it is kept on
+    // the producing card, next to the rows the free-text reading wrote.
+    let rows = crate::catalog::handover_rows(&cards);
+    for (title, card) in cards.iter_mut() {
+        card["handoffRows"] = json!(rows.get(title).cloned().unwrap_or_default());
+    }
+    projects::write_artifact_text(data.clone(), project_id, cards_name(run_id), Value::Object(cards.clone()).to_string()).await?;
     // The names the designs use, once each, for the phases that build from them.
     projects::write_artifact_text(
         data.clone(), project_id, format!("G1-CATALOG-{run_id}.json"), crate::catalog::from_cards(&cards).to_string(),

@@ -3859,3 +3859,13 @@ test("the G1 card shows modelM8's own rendering only when the setting asks for i
   assert.equal(cardText(card), "Steg:\n1. Kvalificera kund");
   assert.equal(cardText({ text: "Fritext" }), "Fritext");
 });
+
+test("handovers found between the documents' designs are used together with the card text", () => {
+  const { context } = harness([]);
+  const rows = vm.runInNewContext("g1HandoffRows", context)({
+    a: { status: "done", text: "Syfte: x", handoffRows: ["Kundavtal | Sälja | Leverera"] },
+    b: { status: "done", text: "Överlämning: Order | Sälja | Leverera" },
+    c: { status: "done", text: "Syfte: y", handoffRows: ["Kundavtal | Sälja | Leverera"] }
+  });
+  assert.equal(JSON.stringify(rows), JSON.stringify(["Kundavtal | Sälja | Leverera", "Order | Sälja | Leverera"]));
+});

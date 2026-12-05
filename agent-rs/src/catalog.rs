@@ -68,9 +68,62 @@ pub(crate) fn from_cards(cards: &Map<String, Value>) -> Value {
     json!({"roles": entries(kinds.roles), "systems": entries(kinds.systems), "businessObjects": entries(kinds.objects)})
 }
 
+/// The value after `prefix` on a line, up to the first ` — `.
+fn line_value(line: &str, prefix: &str) -> Option<String> {
+    let line = line.trim();
+    line.get(..prefix.len())
+        .filter(|head| head.eq_ignore_ascii_case(prefix))
+        .map(|_| line[prefix.len()..].split(" — ").next().unwrap_or("").trim().trim_matches('`').to_owned())
+        .filter(|value| !value.is_empty())
+}
+
+/// Handovers between the documents' processes: a business object one document's process ends with
+/// is the very object another document's process starts from. A pure match of the names modelM8
+/// built the chains from; nothing is judged. Rows are `object | producing | consuming`, with the
+/// register titles, kept on the producing document's card.
+pub(crate) fn handover_rows(cards: &Map<String, Value>) -> BTreeMap<String, Vec<String>> {
+    let (mut starts, mut ends) = (Vec::new(), Vec::new());
+    for (title, card) in cards {
+        for process in card["design"]["processes"].as_array().into_iter().flatten() {
+            let text = process["text"].as_str().unwrap_or_default();
+            if let Some(object) = text.lines().find_map(|l| line_value(l, "input:")) {
+                starts.push((title.clone(), object));
+            }
+            if let Some(object) = text.lines().rev().find_map(|l| line_value(l, "output:")) {
+                ends.push((title.clone(), object));
+            }
+        }
+    }
+    let mut rows: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (producer, output) in &ends {
+        for (consumer, input) in &starts {
+            if producer != consumer && output.eq_ignore_ascii_case(input) {
+                let row = format!("{output} | {producer} | {consumer}");
+                let list = rows.entry(producer.clone()).or_default();
+                if !list.contains(&row) {
+                    list.push(row);
+                }
+            }
+        }
+    }
+    rows
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_one_document_ends_with_another_starts_from_is_a_handover() {
+        let mut cards = Map::new();
+        cards.insert("Sälja".into(), json!({"design": {"processes": [{"text": "Input: Förfrågan\nAktivitet: A\nOutput: Kundavtal"}]}}));
+        cards.insert("Leverera".into(), json!({"design": {"processes": [
+            {"text": "Input: kundavtal — från försäljning\nAktivitet: B\nOutput: Leverans"},
+            {"text": "Input: Leverans\nAktivitet: C\nOutput: Faktura"}]}}));
+        let rows = handover_rows(&cards);
+        assert_eq!(rows["Sälja"], vec!["Kundavtal | Sälja | Leverera".to_owned()]);
+        assert_eq!(rows.len(), 1, "a chain inside one document is not a handover");
+    }
 
     #[test]
     fn names_are_collected_once_with_the_processes_that_use_them() {
