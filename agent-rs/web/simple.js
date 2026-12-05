@@ -4721,17 +4721,17 @@ async function watchPilot(run) {
       if (job.state === "failed") throw new Error(job.error);
       if (job.state === "idle") return;
       if (activeRun?.id !== run.id) return;
-      $("pilot-status").textContent = `JAIne bygger piloten: ${job.message || "arbetar"}`;
+      busy("pilot-status", `JAIne bygger piloten: ${job.message || "arbetar"}`);
       await new Promise((resolve) => setTimeout(resolve, 3000));
     }
     pilotAutoResults.set(`${run.projectId}/${run.id}`, auto);
-    $("pilot-status").textContent = auto.allPassed
+    finished("pilot-status", auto.allPassed
       ? "Piloten är byggd och alla kontroller är godkända. Granska resultatet och godkänn."
-      : "Piloten byggdes, men några kontroller blev inte godkända. Se resultatet nedan.";
+      : "Piloten byggdes, men några kontroller blev inte godkända. Se resultatet nedan.");
     renderPilotAuto();
     updatePilotButtons();
   } catch (error) {
-    $("pilot-status").textContent = `Piloten kunde inte byggas: ${error.message}`;
+    finished("pilot-status", `Piloten kunde inte byggas: ${error.message}`);
   } finally {
     $("pilot-run").disabled = false;
   }
@@ -4741,7 +4741,7 @@ $("pilot-run").addEventListener("click", async () => {
   if (!activeProject || !activeRun || activeRun.phase !== "pilot" || activeRun.status !== "in_progress") return;
   const run = activeRun;
   $("pilot-run").disabled = true;
-  $("pilot-status").textContent = "JAIne startar bygget av piloten …";
+  busy("pilot-status", "JAIne startar bygget av piloten …");
   try {
     await request(pilotUrl(run), { method: "POST", body: JSON.stringify({ provider: $("provider").value, model: $("model").value.trim(), ...reasoningChoice() }) });
   } catch (error) {
@@ -5008,6 +5008,20 @@ function g1AutoPath(run) {
   return `/v1/projects/${encodeURIComponent(run.projectId)}/ims/runs/${encodeURIComponent(run.id)}/analysis`;
 }
 
+// One way to show anything that takes a while, in every step: busy() puts the text in the progress
+// line (spinner, never a notice); finished() ends it and gives the notice, green or red.
+function busy(id, text) {
+  const element = $(id);
+  element.dataset.busy = text;
+  element.textContent = text;
+}
+
+function finished(id, text) {
+  const element = $(id);
+  delete element.dataset.busy;
+  element.textContent = text;
+}
+
 function g1AutoStatusText(status) {
   const progress = `${status.done} av ${status.total} processkort klara${status.failed ? `, ${status.failed} misslyckade` : ""}`;
   if (status.state === "running") return `Analyserar på servern: ${progress}${status.current ? ` — nu: ${status.current}` : ""}. Du kan lämna sidan.`;
@@ -5041,7 +5055,7 @@ async function g1AutoWatch() {
       if (activeRun?.id !== run.id || activeRun.phase !== "g1") return;
       const status = await request(g1AutoPath(run));
       const active = status.state === "running" || status.state === "stopping";
-      $("g1-auto-status").textContent = g1AutoStatusText(status);
+      (active ? busy : finished)("g1-auto-status", g1AutoStatusText(status));
       $("g1-auto-start").disabled = active;
       $("g1-auto-stop").hidden = !active;
       const signature = `${status.done}/${status.failed}/${status.state}`;
@@ -5053,7 +5067,7 @@ async function g1AutoWatch() {
       await new Promise(resolve => setTimeout(resolve, 3000));
     }
   } catch (error) {
-    $("g1-auto-status").textContent = `Kunde inte läsa analysens status: ${error.message}`;
+    finished("g1-auto-status", `Kunde inte läsa analysens status: ${error.message}`);
   } finally {
     if (g1Watching === key) g1Watching = "";
   }
@@ -6684,7 +6698,8 @@ function setupFeedback() {
   };
   const show = (element) => {
     const message = element.textContent.trim();
-    const working = /…$/.test(message);
+    const working = element.dataset.busy === message || /…$/.test(message)
+      || /^(Analyserar|Bygger|Läser|Sparar|Kör|Skapar|Hämtar|Kontrollerar|Startar|Stoppar|Översätter|Länkar|Ansluter|Väntar|Importerar|Rensar|Skickar)\b/.test(message);
     element.classList.toggle("inline-working", working && !isError(message));
     if (!message || working) {
       if (source === element) hide();
