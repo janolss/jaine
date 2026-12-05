@@ -56,6 +56,8 @@ them.
 | `GET /v1/projects/{id}/ims/runs/{runId}/tool-events` | Read run-bound tool events and write state. |
 | `POST /v1/projects/{id}/ims/runs/{runId}/recovery-decisions` | Record a human decision for an unresolved prior run. |
 | `POST /v1/projects/{id}/ims/runs/{runId}/active-area` | Record the Expansion area that following writes and checks belong to. |
+| `POST`, `GET /v1/projects/{id}/ims/runs/{run_id}/g2-check` | JAIne checks the G2 target itself: that the repository exists and is empty and that the write lock sits on it. Reply `{repositoryConfirmed, emptyRepositoryConfirmed, writeScopeLocked, problems}`. |
+| `POST`, `GET /v1/projects/{id}/ims/runs/{run_id}/{phase}-run` | The phase jobs: `pilot-run`, `expansion-run`, `l0-run`, `consolidation-run` and `qa-run` (Q4 and Q5). `POST` starts the job in the background and answers 202 (409 while it runs, 403 when web writes are off); `GET` answers `{state: idle\|running\|finished\|failed, message, result\|error}` and the job survives a closed page, not an agent restart. Body `{provider, model, reasoningEffort?}`; `l0-run` also takes `title?`, `qa-run` has no `reasoningEffort`. Every modelM8 call goes through the recorded, phase-checked path, so the results are the gate evidence. The result is kept as `PILOT-AUTO`, `EXPANSION-AUTO`, `L0-AUTO`, `CONSOLIDATION-AUTO` or `QA-AUTO` `-<run>.json`; `expansion-run` and `l0-run` also keep partial progress there, so a stopped job continues with what is missing. |
 | `GET /v1/projects/{id}/sources` | List source IDs, paged. |
 | `GET`, `PUT /v1/projects/{id}/sources/{sourceId}` | Read / store a source. |
 | `GET /v1/projects/{id}/artifacts` | List all artifacts (unpaged). |
