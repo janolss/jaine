@@ -568,6 +568,14 @@ impl StdioManager {
         ))
     }
 
+    /// The usage rules the server sent when the connection was set up. A general agent
+    /// receives them as part of its context; an IMS run has to pass them on itself.
+    pub(crate) fn server_instructions(&self) -> Option<String> {
+        let state = self.state.read().expect("MCP process state lock poisoned");
+        let info = state.peer.as_ref()?.peer_info()?;
+        info.instructions.clone().filter(|text| !text.trim().is_empty())
+    }
+
     pub(crate) fn all_tools(&self) -> Result<Value, McpError> {
         let state = self.state.read().expect("MCP process state lock poisoned");
         if !state.accepting

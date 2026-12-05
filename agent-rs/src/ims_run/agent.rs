@@ -84,6 +84,18 @@ verified milestone. Verify by reading back from modelM8; the server decides what
 - Report your current step with ims_report_step. Finish with ims_complete only when the assignment is done and verified, \
 or ims_block when you cannot go on and say exactly what is needed.";
 
+/// The run's rules, followed by modelM8's own usage rules exactly as the server sent them.
+pub(super) fn system_prompt(rules: Option<&str>) -> String {
+    match rules {
+        Some(rules) => format!(
+            "{SYSTEM}\n\n- Every layout, branching and naming warning from review_process_model is fixed, or \
+explained in the next decision or the notes, before you save a checkpoint.\n\n\
+The modelM8 server's usage rules (follow them):\n{rules}"
+        ),
+        None => SYSTEM.to_owned(),
+    }
+}
+
 fn run_tool_definitions() -> Vec<Value> {
     let f = |name: &str, description: &str, properties: Value, required: &[&str]| {
         json!({"type": "function", "function": {
@@ -136,6 +148,8 @@ pub(crate) struct Drive<'a, P: LlmProvider, B: Backend> {
     pub(crate) job: &'a Job,
     /// Function schemas of the modelM8 catalogue, before filtering.
     pub(crate) modelm8_tools: &'a Value,
+    /// The modelM8 server's own usage rules (layout, branching, naming), passed on unchanged.
+    pub(crate) method_rules: Option<String>,
     pub(crate) call_timeout: Duration,
 }
 
@@ -266,7 +280,7 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
     };
     let source_tool = |name: &str| ctx.tools.iter().any(|t| t["function"]["name"] == name);
     let mut messages = vec![
-        Message::new("system", SYSTEM),
+        Message::new("system", system_prompt(d.method_rules.as_deref())),
         Message::new("user", brief(store, &view, &ctx, mode)),
     ];
     let handle = RunHandle { store, backend: d.backend, run_id, epoch, call_timeout: d.call_timeout };
@@ -626,6 +640,7 @@ impl super::engine::AgentFactory for ProviderAgent {
                 data: &job.data,
                 job: &job,
                 modelm8_tools: &catalogue,
+                method_rules: writer.as_ref().unwrap_or(&shared).server_instructions(),
                 call_timeout: gate::CALL_TIMEOUT,
             })
             .await;

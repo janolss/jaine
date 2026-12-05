@@ -34,7 +34,7 @@ impl AgentFactory for Factory {
                 sources: &sources,
                 data: &data,
                 job: &job,
-                modelm8_tools: &catalogue,
+                modelm8_tools: &catalogue, method_rules: None,
                 call_timeout: Duration::from_secs(2),
             })
             .await;

@@ -596,6 +596,15 @@ fn run_chat_is_stored_once_per_key_and_reaches_the_agent_without_changing_state(
 }
 
 pub(crate) mod agent_loop {
+    #[test]
+    fn the_server_usage_rules_reach_the_system_prompt_unchanged() {
+        let rules = "7. FLOW on process/activity: enter left edge, leave right edge.";
+        let prompt = super::super::agent::system_prompt(Some(rules));
+        assert!(prompt.contains(rules));
+        assert!(prompt.contains("layout, branching and naming warning"));
+        assert!(!super::super::agent::system_prompt(None).contains("usage rules"));
+    }
+
     use super::*;
     use crate::ims_run::agent::{AgentContext, Drive, End, Sources, drive};
     use crate::ims_run::engine::{Cancel, Job, Mode as RunMode};
@@ -672,7 +681,7 @@ pub(crate) mod agent_loop {
             {"type": "function", "function": {"name": "delete_model", "parameters": {"properties": {"repositoryId": {}}}}},
         ]);
         drive(Drive {
-            provider, backend, store, sources: &sources, data: std::path::Path::new(""), job, modelm8_tools: &catalogue,
+            provider, backend, store, sources: &sources, data: std::path::Path::new(""), job, modelm8_tools: &catalogue, method_rules: None,
             call_timeout: Duration::from_secs(2),
         })
         .await
@@ -744,7 +753,7 @@ pub(crate) mod agent_loop {
             let sources: Arc<dyn Sources> = Arc::new(FakeSources);
             let catalogue = json!([{"type": "function", "function": {"name": "create_process_model", "parameters": {"properties": {"repositoryId": {}}}}}]);
             let j = job(&store, &run, epoch, RunMode::Continue);
-            drive(Drive { provider: &provider, backend: &hang, store: &store, sources: &sources, data: std::path::Path::new(""), job: &j, modelm8_tools: &catalogue, call_timeout: Duration::from_millis(100) }).await
+            drive(Drive { provider: &provider, backend: &hang, store: &store, sources: &sources, data: std::path::Path::new(""), job: &j, modelm8_tools: &catalogue, method_rules: None, call_timeout: Duration::from_millis(100) }).await
         };
         assert_eq!(end, End::Settled);
         let view = store.view(&run).unwrap().unwrap();
