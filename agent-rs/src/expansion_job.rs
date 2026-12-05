@@ -334,22 +334,27 @@ async fn design_area(
             .iter()
             .find(|(name, card)| same(name, title) && card["status"] == "done")
             .and_then(|(_, card)| card["text"].as_str());
-        let made = process_design::design(
-            cx.tools,
-            cx.ask,
-            &mut process_design::DesignArgs {
-                entry_title: title,
-                file: &file,
-                source_text: &text,
-                card_hint: card,
-                language_name: &language_name(cx.names, language_id),
-                hands_over: cx.inputs.handoffs.iter().filter(|h| same(&h.1, title)).map(|h| h.0.clone()).collect(),
-                receives: cx.inputs.handoffs.iter().filter(|h| same(&h.2, title)).map(|h| h.0.clone()).collect(),
-                only_handover: false,
-                guidance: String::new(),
-            },
-        )
-        .await?;
+        let mut design_args = process_design::DesignArgs {
+            entry_title: title,
+            file: &file,
+            source_text: &text,
+            card_hint: card,
+            language_name: &language_name(cx.names, language_id),
+            hands_over: cx.inputs.handoffs.iter().filter(|h| same(&h.1, title)).map(|h| h.0.clone()).collect(),
+            receives: cx.inputs.handoffs.iter().filter(|h| same(&h.2, title)).map(|h| h.0.clone()).collect(),
+            only_handover: false,
+            guidance: String::new(),
+            corrections: String::new(),
+        };
+        // The G1 reading already designed this document: take that up when it fits, else design again.
+        let stored = match cx.sources.cards.iter().find(|(name, card)| same(name, title) && card["design"].is_object()) {
+            Some((_, card)) => process_design::from_stored(cx.tools, &card["design"], &design_args).await,
+            None => None,
+        };
+        let made = match stored {
+            Some(made) => made,
+            None => process_design::design(cx.tools, cx.ask, &mut design_args).await?,
+        };
         for design in made {
             files.push(file.clone());
             designs.push(design);

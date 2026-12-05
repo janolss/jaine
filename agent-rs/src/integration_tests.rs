@@ -5241,6 +5241,11 @@ async fn mcp(State(state): State<Shared>, Json(body): Json<Value>) -> Response {
             }),
             "search_documents" => json!({"content": [{"type": "text", "text": "Dokument A"}]}),
             "review_process_model" => json!({"content": [{"type": "text", "text": "Metodfel"}]}),
+            // The G1 reading also tries to design the processes; without these it keeps the card as it is.
+            "list_languages" | "get_methodology" | "propose_model_from_text" => json!({
+                "isError": true,
+                "content": [{"type": "text", "text": "Not available in this mock"}]
+            }),
             name => panic!("Unexpected tool {name}"),
         }
     } else {
