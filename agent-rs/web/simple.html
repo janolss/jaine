@@ -42,11 +42,11 @@
           <div>
             <p class="eyebrow">IMS FRÅN PLAN</p>
             <h1 id="library-title" tabindex="-1">Bygg ett IMS från er egen dokumentation</h1>
-            <p>Här samlas plan, underlag, beslut och körningar. Arbetet delas upp i kontrollpunkter (G0, G1 och så vidare). Du godkänner varje kontrollpunkt själv.</p>
+            <p id="library-intro">Här samlas plan, underlag, beslut och körningar. Arbetet delas upp i kontrollpunkter (G0, G1 och så vidare). Du godkänner varje kontrollpunkt själv.</p>
           </div>
           <button id="library-new" type="button" class="primary">Skapa projekt</button>
         </div>
-        <div class="journey-preview" aria-label="Arbetsgång">
+        <div id="journey-preview" class="journey-preview" aria-label="Arbetsgång">
           <div><span>01</span><strong>Förbered</strong><small>Plan och underlag</small></div>
           <div><span>02</span><strong>Utforma</strong><small>G0 och G1, inget skrivs till 2c8</small></div>
           <div><span>03</span><strong>Bygg och granska</strong><small>G2 till leverans</small></div>
@@ -61,7 +61,7 @@
         <div id="project-cards" class="project-cards"></div>
         <div id="project-empty" class="empty-projects" hidden>
           <h2>Inga IMS-projekt ännu</h2>
-          <p>Skapa ett projekt och välj mappen med era dokument. JAIne sparar dem som en låst utgångspunkt (baslinje) innan arbetet börjar.</p>
+          <p id="empty-intro">Skapa ett projekt och välj mappen med era dokument. JAIne sparar dem som en låst utgångspunkt (baslinje) innan arbetet börjar.</p>
           <button id="empty-new" type="button" class="primary">Skapa ditt första projekt</button>
         </div>
       </section>

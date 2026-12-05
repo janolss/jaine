@@ -66,6 +66,21 @@ test("old completion is not toasted on reload; new server event is toasted", asy
   assert.equal(h.node("events").children.length, 2);
 });
 
+test("completed run shows each open finding as text on reload without replaying toast", async () => {
+  const done = { ...event(1, "run.completed"),
+    message: "Klart\nKvarstående granskningsfynd:\n- <b>Fel ett</b>\n- Fel två" };
+  const h = harness([response(view(2, 1, "completed")), response({ events: [done], gap: false })],
+    "?projectId=p&runId=r&ims=run");
+  await flush();
+  assert.equal(h.node("completion").hidden, false);
+  assert.equal(h.node("completion-summary").textContent, "Klart");
+  const [heading, list] = h.node("completion-findings").children;
+  assert.match(heading.textContent, /Kvarstående/);
+  assert.deepEqual(list.children.map(item => item.textContent), ["<b>Fel ett</b>", "Fel två"]);
+  assert.equal(h.node("toast").hidden, true);
+  assert.equal(h.node("back").href, "/simple/?ims=run#secret");
+});
+
 test("command sends revision and decision ID, stale revision displays current snapshot", async () => {
   const waiting = { ...view(7, 7, "waitingForDecision"), pendingDecision: { decisionId: "d", summary: "Granska pilot" } };
   const h = harness([
@@ -130,6 +145,8 @@ test("new run sends the selected provider and model with a picker-bound manifest
     response(view(1, 1)),
     response(view(1, 1)),
     response({ events: [event(1, "run.created")], gap: false }),
+    response(view(2, 2, "completed")),
+    response({ events: [event(2, "run.completed")], gap: false }),
   ], "?projectId=p");
   await flush();
   h.node("provider").value = "ollama";
@@ -143,6 +160,11 @@ test("new run sends the selected provider and model with a picker-bound manifest
   const run = JSON.parse(h.calls.find(call => call.url === "/v1/ims/runs").options.body);
   assert.equal(run.provider, "ollama");
   assert.equal(run.model, "local-model");
+  assert.equal(h.timers.length, 1);
+  h.timers.shift()();
+  await flush();
+  assert.equal(h.node("state").textContent, "completed");
+  assert.equal(h.node("toast").hidden, false);
 });
 
 test("run list uses server envelope and progress follows structured provider/tool events", async () => {
@@ -167,9 +189,10 @@ test("run list uses server envelope and progress follows structured provider/too
     response({ providers: [{ id: "ollama", enabled: true }] }),
     response({ runs: [{ runId: "previous", step: "Pilot", state: "stopped" }] }),
     response({ models: [{ id: "m", name: "M" }] }),
-  ], "?projectId=p");
+  ], "?projectId=p&ims=run");
   await flush();
   assert.equal(list.node("previous-runs").children.length, 2);
+  assert.match(list.node("previous-runs").children[1].children[0].href, /&ims=run#/);
 });
 
 test("reopening a long run pages through its full history without replaying old toasts", async () => {

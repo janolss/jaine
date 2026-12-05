@@ -20,6 +20,14 @@ can run per user: a second `jaine-agent web` refuses to start while the one in
 `http://127.0.0.1:<port>/simple/#<token>` and opens it. The page is laid out as
 a chat application:
 
+- **Agent-driven IMS preview:** add `?ims=run` before the `#<token>` in the
+  project-library URL to open projects directly in the new run view. This is
+  off by default; the legacy IMS routes remain available until the server-side
+  transition. The preview does not itself enforce the single-write-path policy.
+  The agent proposes the target repository for approval; the decision card
+  shows its identity and whether it already contains models. Unknown repository
+  status blocks approval, and existing models require an extra confirmation.
+  Completed runs show any remaining review findings as a list.
 - **IMS projects (`/simple/`):** the landing view lists projects separately
   from chats. Create/open a project without starting a chat; cards show the
   latest run's phase, state, next action, baseline digest, target repository

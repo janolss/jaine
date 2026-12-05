@@ -23,7 +23,7 @@ let targetDecisionId = null;
 let targetRepository = null;
 let targetRepositoryError = "";
 
-$("back").href = `/simple/#${encodeURIComponent(token)}`;
+$("back").href = `/simple/${params.get("ims") === "run" ? "?ims=run" : ""}#${encodeURIComponent(token)}`;
 
 async function request(path, options = {}) {
   const response = await fetch(path, {
@@ -248,7 +248,7 @@ function toast(event) {
   node.className = `ims-toast ${level}`;
   node.textContent = event.kind === "stop.confirmed"
     ? `Avbrottet bekräftat. ${event.data?.unknownWrites ? "Skrivutfall behöver stämmas av." : "Inga okända skrivutfall."}`
-    : fieldText(event.message) || (level === "error" ? "Körningen misslyckades" : "Körningen är klar");
+    : fieldText(event.message).split("\nKvarstående granskningsfynd:\n")[0] || (level === "error" ? "Körningen misslyckades" : "Körningen är klar");
   node.hidden = false;
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => { node.hidden = true; }, 7000);
@@ -261,6 +261,23 @@ function appendEvents(events, notify) {
     li.textContent = `${event.at ? new Date(event.at).toLocaleString("sv-SE") : ""} · ${fieldText(event.message) || event.kind}`;
     $("events").append(li);
     cursor = event.seq;
+    if (event.kind === "run.completed") {
+      const [summary, ...findingParts] = fieldText(event.message).split("\nKvarstående granskningsfynd:\n");
+      $("completion").hidden = false;
+      $("completion-summary").textContent = summary;
+      $("completion-findings").replaceChildren();
+      if (findingParts.length) {
+        const heading = document.createElement("h3");
+        heading.textContent = "Kvarstående granskningsfynd";
+        const list = document.createElement("ul");
+        for (const finding of findingParts.join("\nKvarstående granskningsfynd:\n").split(/\n- /)) {
+          const item = document.createElement("li");
+          item.textContent = finding.replace(/^- /, "");
+          list.append(item);
+        }
+        $("completion-findings").append(heading, list);
+      }
+    }
     if (event.kind === "user.message" || event.kind === "progress") {
       const message = document.createElement("li");
       message.textContent = `${event.kind === "user.message" ? "Du" : "Agent"}: ${fieldText(event.message)}`;
@@ -293,6 +310,8 @@ async function refresh() {
   }
   if (cursor > snapshot.eventSeq) {
     $("events").replaceChildren();
+    $("completion").hidden = true;
+    $("completion-findings").replaceChildren();
     $("chat-log").replaceChildren();
     cursor = 0;
     initialEventsLoaded = false;
@@ -332,6 +351,8 @@ async function command(name, extra = {}) {
       params.set("runId", runId);
       history.replaceState(null, "", `${location.pathname}?${params}#${encodeURIComponent(token)}`);
       $("events").replaceChildren();
+      $("completion").hidden = true;
+      $("completion-findings").replaceChildren();
       cursor = 0;
       initialEventsLoaded = false;
       $("artifact-detail").replaceChildren();
@@ -479,7 +500,7 @@ $("create").onclick = async () => {
     cursor = 0;
     initialEventsLoaded = false;
     render(created);
-    await refresh();
+    await poll();
   } catch (error) {
     if (error.status && error.status < 500) pendingCreate = null;
     showError(error);
@@ -510,7 +531,7 @@ if (!projectId || !token) {
     $("previous-runs").append(heading);
     for (const previous of data.runs) {
       const link = document.createElement("a");
-      link.href = `/simple/ims-run?projectId=${encodeURIComponent(projectId)}&runId=${encodeURIComponent(previous.runId)}#${encodeURIComponent(token)}`;
+      link.href = `/simple/ims-run?projectId=${encodeURIComponent(projectId)}&runId=${encodeURIComponent(previous.runId)}${params.get("ims") === "run" ? "&ims=run" : ""}#${encodeURIComponent(token)}`;
       link.textContent = `${previous.step || "Körning"} · ${previous.state || "okänd status"}`;
       const line = document.createElement("p");
       line.append(link);

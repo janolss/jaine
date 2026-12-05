@@ -62,7 +62,7 @@ class Element {
   close() { this.open = false; }
 }
 
-function harness(modelReplies, extraReplies = {}) {
+function harness(modelReplies, extraReplies = {}, search = "") {
   const ids = ["provider", "login", "login-status", "base-url", "api-key", "writes", "connect",
     "connect-status", "repository", "model", "start", "session-status", "message",
     "send", "chat-form", "chat-status", "conversation", "models-status", "retry-models",
@@ -72,7 +72,7 @@ function harness(modelReplies, extraReplies = {}) {
     "session-summary", "connect-hint", "settings", "settings-open", "settings-close",
     "sidebar", "sidebar-toggle", "new-chat", "copy-address", "copy-token", "copy-status",
     "save-settings", "forget-settings", "project-new", "project-nav", "project-library",
-    "library-title", "library-new", "project-list-status", "project-cards", "project-empty",
+    "library-title", "library-intro", "journey-preview", "empty-intro", "library-new", "project-list-status", "project-cards", "project-empty",
     "empty-new", "project-workspace", "workspace-back", "page-title", "project-status",
     "project-title", "project-description", "run-status", "rerun-open", "workflow-stepper",
     "step-kicker", "step-title", "step-purpose", "step-owner", "step-write-policy",
@@ -192,7 +192,7 @@ function harness(modelReplies, extraReplies = {}) {
         return element;
       }
     },
-    location: { hash: "#agent-token", pathname: "/simple/" },
+    location: { hash: "#agent-token", pathname: "/simple/", search },
     history: { replaceState() {} },
     crypto: { randomUUID: () =>
       `00000000-0000-4000-8000-${String(++uuid).padStart(12, "0")}` },
@@ -233,6 +233,18 @@ test("write and delete access is off until the user selects it", () => {
   const html = fs.readFileSync(path.join(__dirname, "simple.html"), "utf8");
   const [writes] = html.match(/<input[^>]*id="writes"[^>]*>/);
   assert.doesNotMatch(writes, /\schecked\b/);
+});
+
+test("flagged project library opens only the agent run view without requesting legacy phases", async () => {
+  const project = { id: "p", definition: { name: "Projekt" } };
+  const h = harness([], { "/v1/project-pages?limit=100": [{ projects: [project], nextCursor: null }] }, "?ims=run");
+  await h.ready;
+  assert.equal(h.elements["journey-preview"].hidden, true);
+  assert.match(h.elements["library-intro"].textContent, /Agenten/);
+  assert.equal(h.calls.some(call => call.url.includes("/ims/runs")), false);
+  await vm.runInNewContext(`openProject({ id: "p", definition: { name: "Projekt" } })`, h.context);
+  assert.equal(h.context.location.href, "/simple/ims-run?projectId=p&ims=run#agent-token");
+  assert.equal(h.calls.some(call => call.url.includes("/ims/runs")), false);
 });
 
 test("run-bound modelM8 results render as text in the guided stage", async () => {

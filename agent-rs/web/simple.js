@@ -2,7 +2,13 @@
 
 const $ = id => document.getElementById(id);
 const token = decodeURIComponent(location.hash.slice(1));
-history.replaceState(null, "", location.pathname);
+const agentRunMode = new URLSearchParams(location.search).get("ims") === "run";
+history.replaceState(null, "", `${location.pathname}${agentRunMode ? "?ims=run" : ""}`);
+if (agentRunMode) {
+  $("library-intro").textContent = "Skapa ett projekt, beskriv uppdraget och välj källor. Agenten arbetar vidare och ber om beslut när det behövs.";
+  $("journey-preview").hidden = true;
+  $("empty-intro").textContent = "Skapa ett projekt för att starta ett agentdrivet uppdrag.";
+}
 $("agent-run-open")?.addEventListener("click", () => {
   if (!activeProject) return;
   location.href = `/simple/ims-run?projectId=${encodeURIComponent(activeProject.id)}#${encodeURIComponent(token)}`;
@@ -328,7 +334,11 @@ function renderProjectLibrary() {
     const chip = document.createElement("span");
     chip.className = "status-chip";
     const summary = projectRunSummaries.get(project.id);
-    if (!summary) {
+    if (agentRunMode) {
+      chip.textContent = "Agentdrivet IMS";
+      meta.append(chip);
+      nextAction.textContent = "Öppna projektet för att starta eller fortsätta en körning.";
+    } else if (!summary) {
       chip.textContent = "Hämtar projektstatus …";
       meta.append(chip);
       nextAction.textContent = "Nästa: hämtar projektets senaste körning.";
@@ -396,6 +406,7 @@ async function refreshProjects() {
     projects.sort((left, right) => left.definition.name.localeCompare(right.definition.name));
     projectRunSummaries = new Map();
     renderProjectLibrary();
+    if (agentRunMode) return;
     let nextProject = 0;
     const workerCount = Math.min(4, projects.length);
     await Promise.all(Array.from({ length: workerCount }, async () => {
@@ -3152,6 +3163,10 @@ function resetProjectForms() {
 }
 
 async function openProject(project) {
+  if (agentRunMode) {
+    location.href = `/simple/ims-run?projectId=${encodeURIComponent(project.id)}&ims=run#${encodeURIComponent(token)}`;
+    return;
+  }
   pilotReviewRunKey = "";
   $("pilot-checks").dataset.checkFieldsKey = "";
   const projectChanged = activeProject?.id !== project.id;
