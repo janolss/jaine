@@ -804,6 +804,15 @@ pub(crate) mod agent_loop {
         assert!(kinds.contains(&"reconcile.done".to_owned()));
     }
 
+    #[test]
+    fn repository_set_up_tools_are_creates_and_deletes_stay_closed() {
+        use super::super::gate::classify;
+        assert_eq!(classify("create_document_root"), Some(ToolClass::Create));
+        assert_eq!(classify("create_document_type"), Some(ToolClass::Create));
+        assert_eq!(classify("delete_document_root"), None);
+        assert_eq!(classify("create_repository"), None);
+    }
+
     #[tokio::test]
     async fn completing_with_open_review_errors_needs_an_explanation() {
         let store = store();

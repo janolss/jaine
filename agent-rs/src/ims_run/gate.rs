@@ -27,6 +27,9 @@ const CREATE: &[&str] = &[
     "create_canvas_edge",
     "apply_model_proposal",
     "add_process_step",
+    // Repository set-up the assignment can call for; additive and inside the approved repository.
+    "create_document_root",
+    "create_document_type",
 ];
 
 const MODIFY: &[&str] = &[
