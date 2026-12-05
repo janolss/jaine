@@ -369,18 +369,30 @@ async fn modelm8_method_parts<T: ModelTools>(tools: &T) -> String {
     parts.join(PART_SEP)
 }
 
-/// The method as messages: modelM8's parts one by one, then what JAIne adds. Older advice (one text
-/// without parts) goes together with JAIne's addendum in one message, as before. No message passes the limit.
+/// A session gives the model its last 16 turns, so at most 8 messages with their answers, and a turn
+/// holds 6 000 characters. The document, the method and the task share those 8 messages.
+const MAX_MESSAGES: usize = 8;
+const MESSAGE_CHARS: usize = 5700;
+
+/// The method as messages: modelM8's parts unchanged, packed together as tightly as one message
+/// allows, then what JAIne adds. Older advice (one text without parts) goes together with JAIne's
+/// addendum in one message, as before. No message passes the limit.
 fn method_messages(guidance: &str) -> Vec<String> {
     if !guidance.contains(PART_SEP) {
         return vec![format!("{METHOD}\n{guidance}\nLäs detta. Svara endast med OK.")];
     }
-    let mut out: Vec<String> = guidance
-        .split(PART_SEP)
-        .map(|part| format!("modelM8:s metod:\n{}\nLäs detta. Svara endast med OK.", part.chars().take(7500).collect::<String>()))
-        .collect();
-    out.push(format!("{METHOD}\nLäs detta. Svara endast med OK."));
-    out
+    let texts: Vec<&str> = guidance.split(PART_SEP).chain([METHOD]).collect();
+    let mut packed: Vec<String> = Vec::new();
+    for text in texts {
+        match packed.last_mut() {
+            Some(last) if last.chars().count() + text.chars().count() + 2 <= MESSAGE_CHARS => {
+                last.push_str("\n\n");
+                last.push_str(text);
+            }
+            _ => packed.push(text.chars().take(MESSAGE_CHARS).collect()),
+        }
+    }
+    packed.into_iter().map(|text| format!("{text}\nLäs detta. Svara endast med OK.")).collect()
 }
 
 fn source_parts(args: &DesignArgs) -> Vec<String> {
@@ -571,6 +583,13 @@ pub(crate) async fn from_stored<T: ModelTools>(tools: &T, stored: &Value, args: 
 /// Designs the processes of one document and has modelM8 check each.
 pub(crate) async fn design<T: ModelTools>(tools: &T, ask: &Ask<'_>, args: &mut DesignArgs<'_>) -> Result<Vec<Design>, String> {
     args.guidance = modelm8_method_parts(tools).await;
+    // The package and the document must fit in the messages a session keeps (the task is one more).
+    let fits = |args: &DesignArgs| source_parts(args).len() + method_messages(&args.guidance).len() < MAX_MESSAGES;
+    let mut too_long = false;
+    if !args.guidance.is_empty() && !fits(args) {
+        too_long = true;
+        args.guidance.clear();
+    }
     if args.guidance.is_empty() {
         args.guidance = modelm8_guidance(tools).await;
     }
@@ -599,6 +618,7 @@ pub(crate) async fn design<T: ModelTools>(tools: &T, ask: &Ask<'_>, args: &mut D
         align_chain(tools, &mut designs).await;
         let unmet = handover_unmet(args, &designs);
         if unmet.is_empty() {
+            note_long_source(&mut designs, too_long);
             return Ok(designs);
         }
         extra = format!("\nFörra försöket uppfyllde inte överlämningen: {} Rätta det.\n", unmet.join(" "));
@@ -608,10 +628,20 @@ pub(crate) async fn design<T: ModelTools>(tools: &T, ask: &Ask<'_>, args: &mut D
         return Err(format!("{}: ingen process kunde utformas ur dokumentet.", args.entry_title));
     }
     // Kept: the handover check at the end of the pilot reports the mismatch honestly.
+    note_long_source(&mut last, too_long);
     for design in &mut last {
         design.notes.push("Överlämningen mot grannprocessen kunde inte uppfyllas i utformningen.".into());
     }
     Ok(last)
+}
+
+/// The document is too long for modelM8's whole method package in the same session, so the shorter advice was used.
+fn note_long_source(designs: &mut [Design], too_long: bool) {
+    if too_long {
+        for design in designs {
+            design.notes.push("Dokumentet är för långt för modelM8:s hela metodpaket i en körning; kortare råd användes.".into());
+        }
+    }
 }
 
 /// The names after `ansvarig:` and `används:` one by one: a symbol is one name, so `A och B`,
@@ -830,15 +860,16 @@ Output: Marketing leads, referrals, inbound inquiries, cold calls\nOutput: Quali
     }
 
     #[test]
-    fn the_parts_of_modelm8s_method_are_separate_messages_before_jaines_addendum() {
-        let guidance = ["Del ett", "Del två"].join(PART_SEP);
-        let messages = method_messages(&guidance);
-        assert_eq!(messages.len(), 3);
-        assert!(messages[0].contains("Del ett") && messages[1].contains("Del två"));
-        assert!(messages[2].starts_with(METHOD));
+    fn the_parts_of_modelm8s_method_are_packed_unchanged_before_jaines_addendum() {
+        let (a, b) = ("a".repeat(4000), "b".repeat(4000));
+        let messages = method_messages(&[a.as_str(), b.as_str()].join(PART_SEP));
+        assert_eq!(messages.len(), 2);
+        assert!(messages[0].contains(&a) && !messages[0].contains(&b));
+        assert!(messages[1].contains(&b) && messages[1].contains(METHOD));
+        assert_eq!(method_messages(&["kort", "också kort"].join(PART_SEP)).len(), 1);
         assert_eq!(method_messages("äldre råd").len(), 1);
         let long = "x".repeat(9000);
-        assert!(method_messages(&[long.as_str(), "b"].join(PART_SEP)).iter().all(|m| m.chars().count() < 8000));
+        assert!(method_messages(&[long.as_str(), "b"].join(PART_SEP)).iter().all(|m| m.chars().count() < 6000));
     }
 
     struct Parts;
