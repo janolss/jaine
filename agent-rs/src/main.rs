@@ -22,6 +22,7 @@ mod process_design;
 mod phase_job;
 mod pilot_job;
 mod folder_import;
+mod ims_run;
 mod ims_workflow;
 mod journal;
 mod mcp;

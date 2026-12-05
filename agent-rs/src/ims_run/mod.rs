@@ -1,0 +1,317 @@
+//! Agent-driven IMS runs: durable run state, commands, events and the single write gate.
+//!
+//! This module replaces the phase-by-phase IMS pipeline for new runs. The run lives on
+//! the server (a closed tab stops nothing), every state change is one SQLite
+//! transaction together with its event, and every 2c8 mutation passes `gate`.
+//! Contract and fixtures: `tests/fixtures/ims_run/`.
+
+#![allow(dead_code)]
+
+pub(crate) mod gate;
+pub(crate) mod store;
+#[cfg(test)]
+mod tests;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// Longest text kept in one event message or data object. Events never carry source
+/// documents or raw tool responses.
+pub(crate) const MAX_EVENT_MESSAGE: usize = 2 * 1024;
+pub(crate) const MAX_EVENT_DATA: usize = 8 * 1024;
+pub(crate) const MAX_ARTIFACT_BYTES: usize = 1024 * 1024;
+pub(crate) const MAX_KEY_LEN: usize = 128;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum RunState {
+    Queued,
+    Running,
+    WaitingForDecision,
+    Stopping,
+    Stopped,
+    Reconciling,
+    Blocked,
+    Completed,
+}
+
+impl RunState {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Running => "running",
+            Self::WaitingForDecision => "waitingForDecision",
+            Self::Stopping => "stopping",
+            Self::Stopped => "stopped",
+            Self::Reconciling => "reconciling",
+            Self::Blocked => "blocked",
+            Self::Completed => "completed",
+        }
+    }
+
+    pub(crate) fn parse(text: &str) -> Option<Self> {
+        Some(match text {
+            "queued" => Self::Queued,
+            "running" => Self::Running,
+            "waitingForDecision" => Self::WaitingForDecision,
+            "stopping" => Self::Stopping,
+            "stopped" => Self::Stopped,
+            "reconciling" => Self::Reconciling,
+            "blocked" => Self::Blocked,
+            "completed" => Self::Completed,
+            _ => return None,
+        })
+    }
+}
+
+/// What a write may do. Deleting, configuration changes and scripts are not a class:
+/// they are never part of a mandate in the first delivery.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum ToolClass {
+    /// Reads only; needs no mandate.
+    Read,
+    /// Creates models, symbols or links that did not exist.
+    Create,
+    /// Changes something that exists, without removing it.
+    Modify,
+    /// Locks or unlocks the write scope of a repository.
+    Lock,
+}
+
+/// The bounded authority a user's approval gives. Only `approve` creates or replaces
+/// one; nothing the agent reports can widen it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Mandate {
+    pub(crate) decision_id: String,
+    pub(crate) repository_id: String,
+    pub(crate) classes: Vec<ToolClass>,
+    /// Area the mandate is limited to (agent-reported label shown to the user), if any.
+    pub(crate) area: Option<String>,
+    /// A directed change: only revision of what exists, nothing new.
+    pub(crate) revision_only: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct DecisionRequest {
+    pub(crate) title: String,
+    /// What the user is asked to decide, in the user's words.
+    pub(crate) summary: String,
+    /// Artifact/model references the decision rests on.
+    #[serde(default)]
+    pub(crate) evidence: Vec<String>,
+    /// Repository the mandate would apply to, or `null` for a reserved new repository.
+    #[serde(default)]
+    pub(crate) repository_id: Option<String>,
+    /// Classes the agent asks for; validated against policy, shown before approval.
+    #[serde(default)]
+    pub(crate) classes: Vec<ToolClass>,
+    #[serde(default)]
+    pub(crate) area: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PendingDecision {
+    pub(crate) decision_id: String,
+    pub(crate) title: String,
+    pub(crate) summary: String,
+    pub(crate) evidence: Vec<String>,
+    pub(crate) evidence_revision: i64,
+    pub(crate) repository_id: Option<String>,
+    pub(crate) classes: Vec<ToolClass>,
+    pub(crate) area: Option<String>,
+    pub(crate) requested_at: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CheckpointRef {
+    pub(crate) checkpoint_id: String,
+    pub(crate) label: String,
+    pub(crate) event_seq: i64,
+    pub(crate) at: i64,
+    /// True only when the models it refers to were read back after the last write.
+    pub(crate) verified: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct StopInfo {
+    pub(crate) requested_at: i64,
+    pub(crate) confirmed_at: Option<i64>,
+    /// Writes sent but without a known outcome when the stop was confirmed.
+    pub(crate) unknown_writes: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ForkedFrom {
+    pub(crate) run_id: String,
+    pub(crate) checkpoint_id: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct OperationView {
+    pub(crate) op_id: String,
+    pub(crate) seq: i64,
+    pub(crate) tool: String,
+    pub(crate) class: ToolClass,
+    pub(crate) repository_id: String,
+    pub(crate) state: String,
+    pub(crate) summary: String,
+    pub(crate) evidence: Option<Value>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ArtifactRef {
+    pub(crate) artifact_id: String,
+    pub(crate) name: String,
+    pub(crate) kind: String,
+    pub(crate) version: i64,
+    pub(crate) at: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ModelRef {
+    pub(crate) model_id: String,
+    pub(crate) title: String,
+    pub(crate) verified: bool,
+}
+
+/// The server-projected state of a run: the only thing a client renders from.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RunView {
+    pub(crate) run_id: String,
+    pub(crate) project_id: String,
+    pub(crate) revision: i64,
+    pub(crate) event_seq: i64,
+    pub(crate) state: RunState,
+    pub(crate) step: Option<String>,
+    pub(crate) instruction_version: String,
+    pub(crate) source_manifest_id: String,
+    pub(crate) repository_id: Option<String>,
+    pub(crate) pending_decision: Option<PendingDecision>,
+    pub(crate) mandate: Option<Mandate>,
+    pub(crate) last_checkpoint: Option<CheckpointRef>,
+    pub(crate) stop_info: Option<StopInfo>,
+    pub(crate) unresolved_operations: Vec<OperationView>,
+    pub(crate) artifacts: Vec<ArtifactRef>,
+    pub(crate) models: Vec<ModelRef>,
+    pub(crate) forked_from: Option<ForkedFrom>,
+    pub(crate) created_at: i64,
+    pub(crate) updated_at: i64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum Level {
+    Info,
+    Success,
+    Error,
+}
+
+impl Level {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Info => "info",
+            Self::Success => "success",
+            Self::Error => "error",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Event {
+    pub(crate) seq: i64,
+    pub(crate) run_id: String,
+    /// Unix epoch milliseconds.
+    pub(crate) at: i64,
+    pub(crate) kind: String,
+    pub(crate) level: Level,
+    pub(crate) message: String,
+    pub(crate) data: Value,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct EventPage {
+    pub(crate) events: Vec<Event>,
+    pub(crate) next_after: i64,
+    pub(crate) snapshot_revision: i64,
+    /// The client's cursor is ahead of the server: read the snapshot again.
+    pub(crate) gap: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum CommandKind {
+    Stop,
+    Resume,
+    Approve,
+    RequestChanges,
+    ForkFromCheckpoint,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct Command {
+    pub(crate) idempotency_key: String,
+    pub(crate) expected_revision: i64,
+    pub(crate) command: CommandKind,
+    #[serde(default)]
+    pub(crate) decision_id: Option<String>,
+    #[serde(default)]
+    pub(crate) checkpoint_id: Option<String>,
+    #[serde(default)]
+    pub(crate) note: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct CommandOutcome {
+    pub(crate) run: RunView,
+    /// For `forkFromCheckpoint`: the new run.
+    pub(crate) forked: Option<RunView>,
+    /// The exact retry of an earlier command; nothing was applied again.
+    pub(crate) deduplicated: bool,
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) enum StoreError {
+    NotFound,
+    /// The client's view is out of date; the current view is fetched by the caller.
+    Stale,
+    /// The idempotency key was used with a different payload.
+    KeyReused,
+    /// The command is not valid in the current state.
+    Invalid(String),
+    /// Another run holds the repository.
+    Reserved(String),
+    Storage(String),
+}
+
+impl From<rusqlite::Error> for StoreError {
+    fn from(error: rusqlite::Error) -> Self {
+        Self::Storage(error.to_string())
+    }
+}
+
+impl std::fmt::Display for StoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotFound => f.write_str("run not found"),
+            Self::Stale => f.write_str("the run changed; reload it"),
+            Self::KeyReused => f.write_str("idempotency key reused with a different request"),
+            Self::Invalid(why) => f.write_str(why),
+            Self::Reserved(by) => write!(f, "the repository is reserved by run {by}"),
+            Self::Storage(why) => write!(f, "run storage failed: {why}"),
+        }
+    }
+}

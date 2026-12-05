@@ -1,0 +1,1714 @@
+//! Transactional run storage (SQLite). One mutation is one `BEGIN IMMEDIATE`
+//! transaction: run status, revision and the event that explains them become
+//! visible together. No transaction is ever held across a network call.
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use uuid::Uuid;
+
+use super::*;
+
+pub(crate) const DB_NAME: &str = "ims-runs.sqlite3";
+
+const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS runs (
+  run_id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  state TEXT NOT NULL,
+  revision INTEGER NOT NULL,
+  event_seq INTEGER NOT NULL,
+  step TEXT,
+  instruction_version TEXT NOT NULL,
+  source_manifest_id TEXT NOT NULL,
+  repository_id TEXT,
+  pending_decision TEXT,
+  mandate TEXT,
+  last_checkpoint TEXT,
+  stop_info TEXT,
+  forked_from TEXT,
+  worker_epoch INTEGER NOT NULL DEFAULT 0,
+  create_key TEXT,
+  create_hash TEXT,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS runs_create_key ON runs(project_id, create_key) WHERE create_key IS NOT NULL;
+CREATE INDEX IF NOT EXISTS runs_project ON runs(project_id, created_at);
+CREATE TABLE IF NOT EXISTS events (
+  run_id TEXT NOT NULL,
+  seq INTEGER NOT NULL,
+  at INTEGER NOT NULL,
+  kind TEXT NOT NULL,
+  level TEXT NOT NULL,
+  message TEXT NOT NULL,
+  data TEXT NOT NULL,
+  PRIMARY KEY (run_id, seq)
+);
+CREATE TABLE IF NOT EXISTS commands (
+  run_id TEXT NOT NULL,
+  idem_key TEXT NOT NULL,
+  hash TEXT NOT NULL,
+  result TEXT NOT NULL,
+  at INTEGER NOT NULL,
+  PRIMARY KEY (run_id, idem_key)
+);
+CREATE TABLE IF NOT EXISTS operations (
+  op_id TEXT PRIMARY KEY,
+  run_id TEXT NOT NULL,
+  seq INTEGER NOT NULL,
+  epoch INTEGER NOT NULL,
+  tool TEXT NOT NULL,
+  class TEXT NOT NULL,
+  repository_id TEXT NOT NULL,
+  target TEXT,
+  args_digest TEXT NOT NULL,
+  summary TEXT NOT NULL,
+  state TEXT NOT NULL,
+  evidence TEXT,
+  intent_at INTEGER NOT NULL,
+  finished_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS operations_run ON operations(run_id, seq);
+CREATE TABLE IF NOT EXISTS decisions (
+  decision_id TEXT PRIMARY KEY,
+  run_id TEXT NOT NULL,
+  request TEXT NOT NULL,
+  evidence_revision INTEGER NOT NULL,
+  status TEXT NOT NULL,
+  note TEXT,
+  requested_at INTEGER NOT NULL,
+  resolved_at INTEGER
+);
+CREATE TABLE IF NOT EXISTS checkpoints (
+  checkpoint_id TEXT PRIMARY KEY,
+  run_id TEXT NOT NULL,
+  label TEXT NOT NULL,
+  event_seq INTEGER NOT NULL,
+  last_op_seq INTEGER NOT NULL,
+  manifest_id TEXT NOT NULL,
+  instruction_version TEXT NOT NULL,
+  snapshot TEXT NOT NULL,
+  verified INTEGER NOT NULL,
+  at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS artifacts (
+  artifact_id TEXT PRIMARY KEY,
+  run_id TEXT NOT NULL,
+  name TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  version INTEGER NOT NULL,
+  content TEXT NOT NULL,
+  source_refs TEXT NOT NULL,
+  at INTEGER NOT NULL,
+  UNIQUE (run_id, name, version)
+);
+CREATE TABLE IF NOT EXISTS models (
+  run_id TEXT NOT NULL,
+  model_id TEXT NOT NULL,
+  title TEXT NOT NULL,
+  verified INTEGER NOT NULL,
+  PRIMARY KEY (run_id, model_id)
+);
+CREATE TABLE IF NOT EXISTS reservations (
+  repository_id TEXT PRIMARY KEY,
+  run_id TEXT NOT NULL,
+  at INTEGER NOT NULL
+);
+";
+
+pub(crate) fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+pub(crate) fn digest(text: &str) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(64);
+    for byte in Sha256::digest(text.as_bytes()) {
+        write!(&mut out, "{byte:02x}").expect("writing to a string cannot fail");
+    }
+    out
+}
+
+fn clip(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_owned();
+    }
+    let mut end = max;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &text[..end])
+}
+
+fn json_text<T: serde::Serialize>(value: &T) -> String {
+    serde_json::to_string(value).unwrap_or_else(|_| "null".into())
+}
+
+fn from_json<T: serde::de::DeserializeOwned>(text: Option<String>) -> Option<T> {
+    text.and_then(|text| serde_json::from_str(&text).ok())
+}
+
+/// Why a write was not allowed to leave the server.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Refusal {
+    NotRunning(RunState),
+    /// The worker was replaced (resume, restart) and may no longer write.
+    StaleWorker,
+    NoMandate,
+    ClassNotAllowed(ToolClass),
+    WrongRepository,
+    UnresolvedWrites,
+    Storage(String),
+}
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotRunning(state) => write!(f, "the run is {}, not running", state.as_str()),
+            Self::StaleWorker => f.write_str("this worker no longer owns the run"),
+            Self::NoMandate => f.write_str("no approved mandate allows writing yet"),
+            Self::ClassNotAllowed(class) => {
+                write!(f, "the mandate does not allow {class:?} changes")
+            }
+            Self::WrongRepository => f.write_str("the call does not target the run's repository"),
+            Self::UnresolvedWrites => {
+                f.write_str("an earlier write has an unknown outcome; no new write was sent")
+            }
+            Self::Storage(why) => write!(f, "write intent could not be stored: {why}"),
+        }
+    }
+}
+
+pub(crate) struct OpIntent {
+    pub(crate) tool: String,
+    pub(crate) class: ToolClass,
+    pub(crate) repository_id: String,
+    pub(crate) target: Option<String>,
+    pub(crate) args_digest: String,
+    pub(crate) summary: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OpResult {
+    Succeeded,
+    /// 2c8 answered with an error: known not applied.
+    Failed,
+    /// Failed before anything was sent.
+    NotSent,
+    /// Possibly sent, outcome not known.
+    Unknown,
+}
+
+impl OpResult {
+    fn state(self) -> &'static str {
+        match self {
+            Self::Succeeded => "succeeded",
+            Self::Failed => "failed",
+            Self::NotSent => "notSent",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+struct Row {
+    run_id: String,
+    project_id: String,
+    state: RunState,
+    revision: i64,
+    event_seq: i64,
+    step: Option<String>,
+    instruction_version: String,
+    source_manifest_id: String,
+    repository_id: Option<String>,
+    pending_decision: Option<PendingDecision>,
+    mandate: Option<Mandate>,
+    last_checkpoint: Option<CheckpointRef>,
+    stop_info: Option<StopInfo>,
+    forked_from: Option<ForkedFrom>,
+    worker_epoch: i64,
+    created_at: i64,
+    updated_at: i64,
+}
+
+struct NewEvent {
+    kind: &'static str,
+    level: Level,
+    message: String,
+    data: Value,
+}
+
+fn ev(kind: &'static str, level: Level, message: impl Into<String>, data: Value) -> NewEvent {
+    NewEvent {
+        kind,
+        level,
+        message: message.into(),
+        data,
+    }
+}
+
+pub(crate) struct Store {
+    conn: Mutex<Connection>,
+}
+
+type Registry = Mutex<Vec<(PathBuf, Arc<Store>)>>;
+
+fn registry() -> &'static Registry {
+    static STORES: OnceLock<Registry> = OnceLock::new();
+    STORES.get_or_init(Default::default)
+}
+
+/// The store of a user data directory, opened once per process.
+pub(crate) fn for_data(data: &Path) -> Result<Arc<Store>, StoreError> {
+    let mut stores = registry().lock().map_err(|_| StoreError::Storage("poisoned".into()))?;
+    if let Some((_, store)) = stores.iter().find(|(path, _)| path == data) {
+        return Ok(store.clone());
+    }
+    let dir = data.join("ims-runs");
+    crate::platform::private_fs::create_parents(&dir.join(DB_NAME)).map_err(StoreError::Storage)?;
+    crate::platform::private_fs::private_dir(&dir).map_err(StoreError::Storage)?;
+    let store = Arc::new(Store::open(&dir.join(DB_NAME))?);
+    stores.push((data.to_path_buf(), store.clone()));
+    Ok(store)
+}
+
+impl Store {
+    pub(crate) fn open(path: &Path) -> Result<Self, StoreError> {
+        // Create the file privately first; SQLite then keeps its sidecar files alike.
+        drop(crate::platform::private_fs::open_private(path, true).map_err(StoreError::Storage)?);
+        let conn = Connection::open(path)?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "synchronous", "FULL")?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        conn.execute_batch(SCHEMA)?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_memory() -> Self {
+        let conn = Connection::open_in_memory().expect("memory db");
+        conn.execute_batch(SCHEMA).expect("schema");
+        Self {
+            conn: Mutex::new(conn),
+        }
+    }
+
+    fn tx<T>(
+        &self,
+        f: impl FnOnce(&Transaction) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| StoreError::Storage("store lock poisoned".into()))?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let value = f(&tx)?;
+        tx.commit()?;
+        Ok(value)
+    }
+
+    /// Loads a run, lets `f` change it, bumps the revision, writes the events `f`
+    /// produced and returns the new view, all in one transaction.
+    fn mutate<T>(
+        &self,
+        run_id: &str,
+        f: impl FnOnce(&Transaction, &mut Row) -> Result<(T, Vec<NewEvent>), StoreError>,
+    ) -> Result<(T, RunView), StoreError> {
+        self.tx(|tx| {
+            let mut row = load(tx, run_id)?.ok_or(StoreError::NotFound)?;
+            let (value, events) = f(tx, &mut row)?;
+            commit_row(tx, &mut row, events)?;
+            Ok((value, view(tx, &row)?))
+        })
+    }
+
+    // ---- reads ---------------------------------------------------------------------
+
+    pub(crate) fn view(&self, run_id: &str) -> Result<Option<RunView>, StoreError> {
+        self.tx(|tx| match load(tx, run_id)? {
+            Some(row) => Ok(Some(view(tx, &row)?)),
+            None => Ok(None),
+        })
+    }
+
+    pub(crate) fn list(&self, project_id: &str) -> Result<Vec<RunView>, StoreError> {
+        self.tx(|tx| {
+            let ids: Vec<String> = tx
+                .prepare("SELECT run_id FROM runs WHERE project_id = ?1 ORDER BY created_at DESC, rowid DESC")?
+                .query_map([project_id], |r| r.get(0))?
+                .collect::<Result<_, _>>()?;
+            let mut out = Vec::new();
+            for id in ids {
+                if let Some(row) = load(tx, &id)? {
+                    out.push(view(tx, &row)?);
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    pub(crate) fn events_after(
+        &self,
+        run_id: &str,
+        after: i64,
+        limit: i64,
+    ) -> Result<EventPage, StoreError> {
+        self.tx(|tx| {
+            let row = load(tx, run_id)?.ok_or(StoreError::NotFound)?;
+            let limit = limit.clamp(1, 500);
+            let events: Vec<Event> = tx
+                .prepare(
+                    "SELECT seq, run_id, at, kind, level, message, data FROM events
+                     WHERE run_id = ?1 AND seq > ?2 ORDER BY seq LIMIT ?3",
+                )?
+                .query_map(params![run_id, after.max(0), limit], |r| {
+                    let level: String = r.get(4)?;
+                    let data: String = r.get(6)?;
+                    Ok(Event {
+                        seq: r.get(0)?,
+                        run_id: r.get(1)?,
+                        at: r.get(2)?,
+                        kind: r.get(3)?,
+                        level: match level.as_str() {
+                            "success" => Level::Success,
+                            "error" => Level::Error,
+                            _ => Level::Info,
+                        },
+                        message: r.get(5)?,
+                        data: serde_json::from_str(&data).unwrap_or(Value::Null),
+                    })
+                })?
+                .collect::<Result<_, _>>()?;
+            let next_after = events.last().map_or(after.max(0), |e| e.seq);
+            Ok(EventPage {
+                events,
+                next_after,
+                snapshot_revision: row.revision,
+                gap: after > row.event_seq,
+            })
+        })
+    }
+
+    pub(crate) fn artifact(
+        &self,
+        run_id: &str,
+        artifact_id: &str,
+    ) -> Result<Option<(ArtifactRef, String, Value)>, StoreError> {
+        self.tx(|tx| {
+            Ok(tx
+                .query_row(
+                    "SELECT artifact_id, name, kind, version, at, content, source_refs
+                     FROM artifacts WHERE run_id = ?1 AND artifact_id = ?2",
+                    params![run_id, artifact_id],
+                    |r| {
+                        let refs: String = r.get(6)?;
+                        Ok((
+                            ArtifactRef {
+                                artifact_id: r.get(0)?,
+                                name: r.get(1)?,
+                                kind: r.get(2)?,
+                                version: r.get(3)?,
+                                at: r.get(4)?,
+                            },
+                            r.get(5)?,
+                            serde_json::from_str(&refs).unwrap_or(Value::Null),
+                        ))
+                    },
+                )
+                .optional()?)
+        })
+    }
+
+    /// The run that holds a repository, if any. Other JAIne write paths must refuse.
+    pub(crate) fn reserved_by(&self, repository_id: &str) -> Result<Option<String>, StoreError> {
+        self.tx(|tx| reserved_by(tx, repository_id))
+    }
+
+    /// Runs that were active when the server last stopped, for the start-up check.
+    pub(crate) fn active_run_ids(&self) -> Result<Vec<String>, StoreError> {
+        self.tx(|tx| {
+            Ok(tx
+                .prepare(
+                    "SELECT run_id FROM runs WHERE state IN
+                     ('queued','running','waitingForDecision','stopping','reconciling')",
+                )?
+                .query_map([], |r| r.get(0))?
+                .collect::<Result<_, _>>()?)
+        })
+    }
+
+    // ---- create, commands ----------------------------------------------------------
+
+    pub(crate) fn create_run(
+        &self,
+        project_id: &str,
+        key: &str,
+        source_manifest_id: &str,
+        instruction_version: &str,
+    ) -> Result<(RunView, bool), StoreError> {
+        valid_key(key)?;
+        if source_manifest_id.trim().is_empty() || instruction_version.trim().is_empty() {
+            return Err(StoreError::Invalid(
+                "sourceManifestId and instructionVersion are required".into(),
+            ));
+        }
+        let hash = digest(&format!("{project_id}\n{source_manifest_id}\n{instruction_version}"));
+        self.tx(|tx| {
+            let existing: Option<(String, String)> = tx
+                .query_row(
+                    "SELECT run_id, create_hash FROM runs WHERE project_id = ?1 AND create_key = ?2",
+                    params![project_id, key],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            if let Some((run_id, stored)) = existing {
+                if stored != hash {
+                    return Err(StoreError::KeyReused);
+                }
+                let row = load(tx, &run_id)?.ok_or(StoreError::NotFound)?;
+                return Ok((view(tx, &row)?, false));
+            }
+            let now = now_ms();
+            let mut row = Row {
+                run_id: Uuid::new_v4().to_string(),
+                project_id: project_id.to_owned(),
+                state: RunState::Queued,
+                revision: 0,
+                event_seq: 0,
+                step: None,
+                instruction_version: instruction_version.to_owned(),
+                source_manifest_id: source_manifest_id.to_owned(),
+                repository_id: None,
+                pending_decision: None,
+                mandate: None,
+                last_checkpoint: None,
+                stop_info: None,
+                forked_from: None,
+                worker_epoch: 0,
+                created_at: now,
+                updated_at: now,
+            };
+            tx.execute(
+                "INSERT INTO runs (run_id, project_id, state, revision, event_seq, instruction_version,
+                   source_manifest_id, worker_epoch, create_key, create_hash, created_at, updated_at)
+                 VALUES (?1,?2,'queued',0,0,?3,?4,0,?5,?6,?7,?7)",
+                params![row.run_id, project_id, instruction_version, source_manifest_id, key, hash, now],
+            )?;
+            commit_row(
+                tx,
+                &mut row,
+                vec![ev("run.created", Level::Info, "Körningen skapades", json!({}))],
+            )?;
+            Ok((view(tx, &row)?, true))
+        })
+    }
+
+    pub(crate) fn command(
+        &self,
+        run_id: &str,
+        command: &Command,
+    ) -> Result<CommandOutcome, StoreError> {
+        valid_key(&command.idempotency_key)?;
+        let hash = digest(&json_text(command));
+        // Exact retries are answered before the revision check.
+        let stored = self.tx(|tx| {
+            Ok(tx
+                .query_row(
+                    "SELECT hash, result FROM commands WHERE run_id = ?1 AND idem_key = ?2",
+                    params![run_id, command.idempotency_key],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                )
+                .optional()?)
+        })?;
+        if let Some((stored_hash, result)) = stored {
+            // The retry carries the same revision as the first attempt, not the current one.
+            if stored_hash != digest(&json_text(command)) {
+                return Err(StoreError::KeyReused);
+            }
+            let run = self.view(run_id)?.ok_or(StoreError::NotFound)?;
+            let forked = serde_json::from_str::<Value>(&result)
+                .ok()
+                .and_then(|v| v["forkedRunId"].as_str().map(str::to_owned))
+                .map(|id| self.view(&id))
+                .transpose()?
+                .flatten();
+            return Ok(CommandOutcome {
+                run,
+                forked,
+                deduplicated: true,
+            });
+        }
+        self.tx(|tx| {
+            let mut row = load(tx, run_id)?.ok_or(StoreError::NotFound)?;
+            if row.revision != command.expected_revision {
+                return Err(StoreError::Stale);
+            }
+            let note = command.note.as_deref().map(|n| clip(n, 2000));
+            let mut forked_id = None;
+            let events = match command.command {
+                CommandKind::Stop => stop(tx, &mut row)?,
+                CommandKind::Resume => resume(tx, &mut row)?,
+                CommandKind::Approve => {
+                    approve(tx, &mut row, command.decision_id.as_deref(), note.as_deref())?
+                }
+                CommandKind::RequestChanges => request_changes(
+                    tx,
+                    &mut row,
+                    command.decision_id.as_deref(),
+                    note.as_deref(),
+                )?,
+                CommandKind::ForkFromCheckpoint => {
+                    let id = fork(tx, &mut row, command.checkpoint_id.as_deref())?;
+                    forked_id = Some(id.clone());
+                    vec![ev(
+                        "fork.created",
+                        Level::Info,
+                        "En ny gren skapades från kontrollpunkten",
+                        json!({"forkedRunId": id, "checkpointId": command.checkpoint_id}),
+                    )]
+                }
+            };
+            commit_row(tx, &mut row, events)?;
+            tx.execute(
+                "INSERT INTO commands (run_id, idem_key, hash, result, at) VALUES (?1,?2,?3,?4,?5)",
+                params![
+                    run_id,
+                    command.idempotency_key,
+                    hash,
+                    json!({"forkedRunId": forked_id}).to_string(),
+                    now_ms()
+                ],
+            )?;
+            let run = view(tx, &row)?;
+            let forked = match forked_id {
+                Some(id) => {
+                    let forked_row = load(tx, &id)?.ok_or(StoreError::NotFound)?;
+                    Some(view(tx, &forked_row)?)
+                }
+                None => None,
+            };
+            Ok(CommandOutcome {
+                run,
+                forked,
+                deduplicated: false,
+            })
+        })
+    }
+
+    // ---- worker side ---------------------------------------------------------------
+
+    /// Claims a queued run for a worker. Returns the epoch the worker must present.
+    pub(crate) fn claim(&self, run_id: &str) -> Result<i64, StoreError> {
+        let (epoch, _) = self.mutate(run_id, |_, row| {
+            if row.state != RunState::Queued {
+                return Err(StoreError::Invalid(format!(
+                    "run is {}, not queued",
+                    row.state.as_str()
+                )));
+            }
+            row.worker_epoch += 1;
+            row.state = RunState::Running;
+            Ok((
+                row.worker_epoch,
+                vec![ev("run.started", Level::Info, "Agenten startade", json!({}))],
+            ))
+        })?;
+        Ok(epoch)
+    }
+
+    /// The epoch of a run that a command just handed to a new worker
+    /// (`running` after approve, `reconciling` after resume).
+    pub(crate) fn current_epoch(&self, run_id: &str) -> Result<i64, StoreError> {
+        self.tx(|tx| Ok(load(tx, run_id)?.ok_or(StoreError::NotFound)?.worker_epoch))
+    }
+
+    fn owned<T>(
+        &self,
+        run_id: &str,
+        epoch: i64,
+        allowed: &[RunState],
+        f: impl FnOnce(&Transaction, &mut Row) -> Result<(T, Vec<NewEvent>), StoreError>,
+    ) -> Result<(T, RunView), StoreError> {
+        let allowed = allowed.to_vec();
+        self.mutate(run_id, move |tx, row| {
+            if row.worker_epoch != epoch {
+                return Err(StoreError::Invalid("this worker no longer owns the run".into()));
+            }
+            if !allowed.contains(&row.state) {
+                return Err(StoreError::Invalid(format!(
+                    "not allowed while the run is {}",
+                    row.state.as_str()
+                )));
+            }
+            f(tx, row)
+        })
+    }
+
+    pub(crate) fn report_step(&self, run_id: &str, epoch: i64, step: &str) -> Result<RunView, StoreError> {
+        let step = clip(step.trim(), 200);
+        self.owned(run_id, epoch, &[RunState::Running, RunState::Reconciling], |_, row| {
+            row.step = Some(step.clone());
+            Ok(((), vec![ev("step.changed", Level::Info, step.clone(), json!({"step": step}))]))
+        })
+        .map(|(_, view)| view)
+    }
+
+    pub(crate) fn report_progress(&self, run_id: &str, epoch: i64, message: &str) -> Result<(), StoreError> {
+        let message = clip(message, MAX_EVENT_MESSAGE);
+        self.owned(run_id, epoch, &[RunState::Running, RunState::Reconciling], |_, _| {
+            Ok(((), vec![ev("progress", Level::Info, message, json!({}))]))
+        })
+        .map(|_| ())
+    }
+
+    pub(crate) fn request_decision(
+        &self,
+        run_id: &str,
+        epoch: i64,
+        request: &DecisionRequest,
+    ) -> Result<PendingDecision, StoreError> {
+        if request.title.trim().is_empty() || request.summary.trim().is_empty() {
+            return Err(StoreError::Invalid("a decision needs a title and a summary".into()));
+        }
+        if !request.classes.is_empty() && request.repository_id.is_none() {
+            return Err(StoreError::Invalid(
+                "a decision that asks to write must name its target repository".into(),
+            ));
+        }
+        if request.classes.contains(&ToolClass::Read) {
+            return Err(StoreError::Invalid("reads need no mandate".into()));
+        }
+        let (decision, _) = self.owned(run_id, epoch, &[RunState::Running], |tx, row| {
+            if let Some(repo) = &request.repository_id {
+                if let Some(other) = reserved_by(tx, repo)? {
+                    if other != row.run_id {
+                        return Err(StoreError::Reserved(other));
+                    }
+                }
+            }
+            let decision = PendingDecision {
+                decision_id: Uuid::new_v4().to_string(),
+                title: clip(request.title.trim(), 200),
+                summary: clip(request.summary.trim(), 4000),
+                evidence: request.evidence.iter().take(50).map(|e| clip(e, 200)).collect(),
+                evidence_revision: row.revision + 1,
+                repository_id: request.repository_id.clone(),
+                classes: dedup_classes(&request.classes),
+                area: request.area.as_deref().map(|a| clip(a, 200)),
+                requested_at: now_ms(),
+            };
+            tx.execute(
+                "INSERT INTO decisions (decision_id, run_id, request, evidence_revision, status, requested_at)
+                 VALUES (?1,?2,?3,?4,'pending',?5)",
+                params![
+                    decision.decision_id,
+                    row.run_id,
+                    json_text(&decision),
+                    decision.evidence_revision,
+                    decision.requested_at
+                ],
+            )?;
+            row.pending_decision = Some(decision.clone());
+            row.state = RunState::WaitingForDecision;
+            Ok((
+                decision.clone(),
+                vec![ev(
+                    "decision.requested",
+                    Level::Info,
+                    decision.title.clone(),
+                    json!({"decisionId": decision.decision_id, "repositoryId": decision.repository_id, "classes": decision.classes}),
+                )],
+            ))
+        })?;
+        Ok(decision)
+    }
+
+    pub(crate) fn save_artifact(
+        &self,
+        run_id: &str,
+        epoch: i64,
+        name: &str,
+        kind: &str,
+        content: &str,
+        source_refs: &Value,
+    ) -> Result<ArtifactRef, StoreError> {
+        if name.trim().is_empty() || name.len() > 200 || kind.trim().is_empty() || kind.len() > 64 {
+            return Err(StoreError::Invalid("invalid artifact name or kind".into()));
+        }
+        if content.len() > MAX_ARTIFACT_BYTES {
+            return Err(StoreError::Invalid("artifact is too large".into()));
+        }
+        let (artifact, _) = self.owned(
+            run_id,
+            epoch,
+            &[RunState::Running, RunState::Reconciling],
+            |tx, row| {
+                let version: i64 = tx.query_row(
+                    "SELECT COALESCE(MAX(version), 0) + 1 FROM artifacts WHERE run_id = ?1 AND name = ?2",
+                    params![row.run_id, name],
+                    |r| r.get(0),
+                )?;
+                let artifact = ArtifactRef {
+                    artifact_id: Uuid::new_v4().to_string(),
+                    name: name.to_owned(),
+                    kind: kind.to_owned(),
+                    version,
+                    at: now_ms(),
+                };
+                tx.execute(
+                    "INSERT INTO artifacts (artifact_id, run_id, name, kind, version, content, source_refs, at)
+                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+                    params![
+                        artifact.artifact_id,
+                        row.run_id,
+                        name,
+                        kind,
+                        version,
+                        content,
+                        json_text(source_refs),
+                        artifact.at
+                    ],
+                )?;
+                Ok((
+                    artifact.clone(),
+                    vec![ev(
+                        "artifact.saved",
+                        Level::Info,
+                        format!("{name} (version {version}) sparades"),
+                        json!({"artifactId": artifact.artifact_id, "name": name, "version": version}),
+                    )],
+                ))
+            },
+        )?;
+        Ok(artifact)
+    }
+
+    pub(crate) fn record_model(
+        &self,
+        run_id: &str,
+        epoch: i64,
+        model_id: &str,
+        title: &str,
+        verified: bool,
+    ) -> Result<(), StoreError> {
+        self.owned(run_id, epoch, &[RunState::Running, RunState::Reconciling], |tx, row| {
+            tx.execute(
+                "INSERT INTO models (run_id, model_id, title, verified) VALUES (?1,?2,?3,?4)
+                 ON CONFLICT(run_id, model_id) DO UPDATE SET title = ?3, verified = ?4",
+                params![row.run_id, model_id, clip(title, 200), verified],
+            )?;
+            Ok((
+                (),
+                vec![ev(
+                    "model.recorded",
+                    Level::Info,
+                    clip(title, 200),
+                    json!({"modelId": model_id, "verified": verified}),
+                )],
+            ))
+        })
+        .map(|_| ())
+    }
+
+    /// Binds the run to the repository its mandate names and reserves it.
+    pub(crate) fn bind_repository(&self, run_id: &str, epoch: i64, repository_id: &str) -> Result<(), StoreError> {
+        self.owned(run_id, epoch, &[RunState::Running, RunState::Reconciling], |tx, row| {
+            if row.repository_id.as_deref().is_some_and(|bound| bound != repository_id) {
+                return Err(StoreError::Invalid("the run is already bound to another repository".into()));
+            }
+            reserve(tx, row, repository_id)?;
+            row.repository_id = Some(repository_id.to_owned());
+            Ok((
+                (),
+                vec![ev("repository.bound", Level::Info, "Målrepot reserverades", json!({"repositoryId": repository_id}))],
+            ))
+        })
+        .map(|_| ())
+    }
+
+    pub(crate) fn save_checkpoint(
+        &self,
+        run_id: &str,
+        epoch: i64,
+        label: &str,
+        read_back: bool,
+    ) -> Result<CheckpointRef, StoreError> {
+        let (checkpoint, _) = self.owned(
+            run_id,
+            epoch,
+            &[RunState::Running, RunState::Reconciling],
+            |tx, row| {
+                let unresolved = unresolved_count(tx, &row.run_id)?;
+                let last_op: i64 = tx.query_row(
+                    "SELECT COALESCE(MAX(seq),0) FROM operations WHERE run_id = ?1",
+                    [&row.run_id],
+                    |r| r.get(0),
+                )?;
+                let artifacts: Vec<Value> = tx
+                    .prepare(
+                        "SELECT artifact_id, name, version FROM artifacts a WHERE run_id = ?1
+                         AND version = (SELECT MAX(version) FROM artifacts WHERE run_id = a.run_id AND name = a.name)
+                         ORDER BY name",
+                    )?
+                    .query_map([&row.run_id], |r| {
+                        Ok(json!({"artifactId": r.get::<_, String>(0)?, "name": r.get::<_, String>(1)?, "version": r.get::<_, i64>(2)?}))
+                    })?
+                    .collect::<Result<_, _>>()?;
+                let models: Vec<Value> = tx
+                    .prepare("SELECT model_id, title, verified FROM models WHERE run_id = ?1 ORDER BY title")?
+                    .query_map([&row.run_id], |r| {
+                        Ok(json!({"modelId": r.get::<_, String>(0)?, "title": r.get::<_, String>(1)?, "verified": r.get::<_, bool>(2)?}))
+                    })?
+                    .collect::<Result<_, _>>()?;
+                let decisions: Vec<Value> = tx
+                    .prepare("SELECT decision_id, status FROM decisions WHERE run_id = ?1 AND status != 'pending' ORDER BY requested_at")?
+                    .query_map([&row.run_id], |r| {
+                        Ok(json!({"decisionId": r.get::<_, String>(0)?, "status": r.get::<_, String>(1)?}))
+                    })?
+                    .collect::<Result<_, _>>()?;
+                let checkpoint = CheckpointRef {
+                    checkpoint_id: Uuid::new_v4().to_string(),
+                    label: clip(label.trim(), 200),
+                    event_seq: row.event_seq + 1,
+                    at: now_ms(),
+                    verified: read_back && unresolved == 0,
+                };
+                let snapshot = json!({
+                    "artifacts": artifacts, "models": models, "decisions": decisions,
+                    "repositoryId": row.repository_id, "mandate": row.mandate,
+                });
+                tx.execute(
+                    "INSERT INTO checkpoints (checkpoint_id, run_id, label, event_seq, last_op_seq, manifest_id,
+                       instruction_version, snapshot, verified, at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+                    params![
+                        checkpoint.checkpoint_id,
+                        row.run_id,
+                        checkpoint.label,
+                        checkpoint.event_seq,
+                        last_op,
+                        row.source_manifest_id,
+                        row.instruction_version,
+                        snapshot.to_string(),
+                        checkpoint.verified,
+                        checkpoint.at
+                    ],
+                )?;
+                row.last_checkpoint = Some(checkpoint.clone());
+                Ok((
+                    checkpoint.clone(),
+                    vec![ev(
+                        "checkpoint.saved",
+                        Level::Info,
+                        checkpoint.label.clone(),
+                        json!({"checkpointId": checkpoint.checkpoint_id, "verified": checkpoint.verified}),
+                    )],
+                ))
+            },
+        )?;
+        Ok(checkpoint)
+    }
+
+    pub(crate) fn complete(&self, run_id: &str, epoch: i64, summary: &str) -> Result<RunView, StoreError> {
+        let summary = clip(summary, MAX_EVENT_MESSAGE);
+        self.owned(run_id, epoch, &[RunState::Running], |tx, row| {
+            if unresolved_count(tx, &row.run_id)? > 0 {
+                return Err(StoreError::Invalid(
+                    "the run cannot complete while a write has an unknown outcome".into(),
+                ));
+            }
+            row.state = RunState::Completed;
+            row.pending_decision = None;
+            release(tx, &row.run_id)?;
+            Ok(((), vec![ev("run.completed", Level::Success, summary.clone(), json!({}))]))
+        })
+        .map(|(_, view)| view)
+    }
+
+    /// The agent or the engine cannot go on: the run is blocked with a readable reason.
+    pub(crate) fn block(&self, run_id: &str, epoch: i64, reason: &str, evidence: Value) -> Result<RunView, StoreError> {
+        let reason = clip(reason, MAX_EVENT_MESSAGE);
+        self.owned(
+            run_id,
+            epoch,
+            &[RunState::Running, RunState::Reconciling],
+            |_, row| {
+                row.state = RunState::Blocked;
+                Ok((
+                    (),
+                    vec![ev(
+                        "run.failed",
+                        Level::Error,
+                        reason.clone(),
+                        bounded(json!({"evidence": evidence})),
+                    )],
+                ))
+            },
+        )
+        .map(|(_, view)| view)
+    }
+
+    /// Reconciliation finished: nothing is unresolved, so the worker may write again.
+    pub(crate) fn finish_reconcile(&self, run_id: &str, epoch: i64) -> Result<RunView, StoreError> {
+        self.owned(run_id, epoch, &[RunState::Reconciling], |tx, row| {
+            if unresolved_count(tx, &row.run_id)? > 0 {
+                return Err(StoreError::Invalid("unresolved writes remain".into()));
+            }
+            row.state = if row.pending_decision.is_some() {
+                RunState::WaitingForDecision
+            } else {
+                RunState::Running
+            };
+            Ok(((), vec![ev("reconcile.done", Level::Info, "Tidigare skrivningar är avstämda", json!({}))]))
+        })
+        .map(|(_, view)| view)
+    }
+
+    // ---- the write gate's persistence ---------------------------------------------
+
+    /// Checks run state, worker epoch, mandate and unresolved writes, and stores the
+    /// intent, in one transaction. Only after this returns may the call be sent.
+    pub(crate) fn begin_operation(
+        &self,
+        run_id: &str,
+        epoch: i64,
+        intent: &OpIntent,
+    ) -> Result<String, Refusal> {
+        let result = self.tx(|tx| {
+            let mut row = load(tx, run_id)?.ok_or(StoreError::NotFound)?;
+            if row.worker_epoch != epoch {
+                return Ok(Err(Refusal::StaleWorker));
+            }
+            if row.state != RunState::Running {
+                return Ok(Err(Refusal::NotRunning(row.state)));
+            }
+            let Some(mandate) = row.mandate.clone() else {
+                return Ok(Err(Refusal::NoMandate));
+            };
+            if !mandate.classes.contains(&intent.class) {
+                return Ok(Err(Refusal::ClassNotAllowed(intent.class)));
+            }
+            if mandate.revision_only && intent.class == ToolClass::Create {
+                return Ok(Err(Refusal::ClassNotAllowed(intent.class)));
+            }
+            if mandate.repository_id != intent.repository_id
+                || row.repository_id.as_deref() != Some(intent.repository_id.as_str())
+                || reserved_by(tx, &intent.repository_id)?.as_deref() != Some(row.run_id.as_str())
+            {
+                return Ok(Err(Refusal::WrongRepository));
+            }
+            if unresolved_count(tx, run_id)? > 0 {
+                return Ok(Err(Refusal::UnresolvedWrites));
+            }
+            let seq: i64 = tx.query_row(
+                "SELECT COALESCE(MAX(seq),0)+1 FROM operations WHERE run_id = ?1",
+                [run_id],
+                |r| r.get(0),
+            )?;
+            let op_id = Uuid::new_v4().to_string();
+            tx.execute(
+                "INSERT INTO operations (op_id, run_id, seq, epoch, tool, class, repository_id, target,
+                   args_digest, summary, state, intent_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,'intent',?11)",
+                params![
+                    op_id,
+                    run_id,
+                    seq,
+                    epoch,
+                    intent.tool,
+                    class_name(intent.class),
+                    intent.repository_id,
+                    intent.target,
+                    intent.args_digest,
+                    clip(&intent.summary, 300),
+                    now_ms()
+                ],
+            )?;
+            commit_row(
+                tx,
+                &mut row,
+                vec![ev(
+                    "write.intent",
+                    Level::Info,
+                    clip(&intent.summary, 300),
+                    json!({"opId": op_id, "tool": intent.tool, "seq": seq}),
+                )],
+            )?;
+            Ok(Ok(op_id))
+        });
+        match result {
+            Ok(inner) => inner,
+            Err(error) => Err(Refusal::Storage(error.to_string())),
+        }
+    }
+
+    /// Records what happened to a call. Accepted also while the run is stopping and for
+    /// a call a stop already marked unknown (late, real evidence).
+    pub(crate) fn finish_operation(
+        &self,
+        run_id: &str,
+        op_id: &str,
+        result: OpResult,
+        evidence: Value,
+    ) -> Result<RunView, StoreError> {
+        self.mutate(run_id, |tx, row| {
+            let (state, tool): (String, String) = tx
+                .query_row(
+                    "SELECT state, tool FROM operations WHERE op_id = ?1 AND run_id = ?2",
+                    params![op_id, run_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?
+                .ok_or(StoreError::NotFound)?;
+            if state != "intent" && state != "unknown" {
+                return Err(StoreError::Invalid("the operation is already settled".into()));
+            }
+            let evidence = bounded(evidence);
+            tx.execute(
+                "UPDATE operations SET state = ?1, evidence = ?2, finished_at = ?3 WHERE op_id = ?4",
+                params![result.state(), evidence.to_string(), now_ms(), op_id],
+            )?;
+            let level = match result {
+                OpResult::Succeeded => Level::Info,
+                OpResult::Failed | OpResult::NotSent => Level::Info,
+                OpResult::Unknown => Level::Error,
+            };
+            Ok((
+                (),
+                vec![ev(
+                    "write.outcome",
+                    level,
+                    format!("{tool}: {}", result.state()),
+                    json!({"opId": op_id, "result": result.state(), "late": state == "unknown"}),
+                )],
+            ))
+        })
+        .map(|(_, view)| view)
+    }
+
+    /// Settles a write whose outcome was unknown, after an authoritative read-back.
+    pub(crate) fn resolve_operation(
+        &self,
+        run_id: &str,
+        epoch: i64,
+        op_id: &str,
+        applied: bool,
+        evidence: Value,
+    ) -> Result<RunView, StoreError> {
+        self.owned(run_id, epoch, &[RunState::Reconciling], |tx, _| {
+            let state: String = tx
+                .query_row(
+                    "SELECT state FROM operations WHERE op_id = ?1 AND run_id = ?2",
+                    params![op_id, run_id],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .ok_or(StoreError::NotFound)?;
+            if state != "unknown" && state != "intent" {
+                return Err(StoreError::Invalid("the operation is already settled".into()));
+            }
+            let new_state = if applied { "reconciledApplied" } else { "reconciledNotApplied" };
+            tx.execute(
+                "UPDATE operations SET state = ?1, evidence = ?2, finished_at = ?3 WHERE op_id = ?4",
+                params![new_state, bounded(evidence).to_string(), now_ms(), op_id],
+            )?;
+            Ok((
+                (),
+                vec![ev(
+                    "write.reconciled",
+                    Level::Info,
+                    format!("Skrivningen stämdes av: {new_state}"),
+                    json!({"opId": op_id, "applied": applied}),
+                )],
+            ))
+        })
+        .map(|(_, view)| view)
+    }
+
+    /// Ends a stop: with `give_up`, calls still in flight become unknown. Returns the
+    /// view and whether the run is now `stopped`.
+    pub(crate) fn settle_stop(&self, run_id: &str, give_up: bool) -> Result<(RunView, bool), StoreError> {
+        let (stopped, view) = self.mutate(run_id, |tx, row| {
+            if row.state != RunState::Stopping {
+                return Ok((row.state == RunState::Stopped, vec![]));
+            }
+            if give_up {
+                tx.execute(
+                    "UPDATE operations SET state = 'unknown' WHERE run_id = ?1 AND state = 'intent'",
+                    [&row.run_id],
+                )?;
+            }
+            let in_flight: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM operations WHERE run_id = ?1 AND state = 'intent'",
+                [&row.run_id],
+                |r| r.get(0),
+            )?;
+            if in_flight > 0 {
+                return Ok((false, vec![]));
+            }
+            Ok((true, confirm_stop(tx, row)?))
+        })?;
+        Ok((view, stopped))
+    }
+
+    /// Start-up check: runs that were active when the server stopped never restart on
+    /// their own. Writes possibly in flight become unknown; the run waits for `resume`.
+    pub(crate) fn recover_on_start(&self) -> Result<Vec<String>, StoreError> {
+        let ids = self.active_run_ids()?;
+        for id in &ids {
+            self.mutate(id, |tx, row| {
+                tx.execute(
+                    "UPDATE operations SET state = 'unknown' WHERE run_id = ?1 AND state = 'intent'",
+                    [&row.run_id],
+                )?;
+                match row.state {
+                    RunState::WaitingForDecision => {
+                        // The decision is durable; nothing needs to run until it is answered.
+                        Ok(((), vec![]))
+                    }
+                    _ => {
+                        let unknown = unresolved_count(tx, &row.run_id)?;
+                        let requested = row.stop_info.as_ref().map_or(now_ms(), |s| s.requested_at);
+                        row.stop_info = Some(StopInfo {
+                            requested_at: requested,
+                            confirmed_at: Some(now_ms()),
+                            unknown_writes: unknown,
+                        });
+                        row.state = RunState::Stopped;
+                        // Writes with unknown outcome keep the reservation until reconciled.
+                        if unknown == 0 {
+                            release(tx, &row.run_id)?;
+                        }
+                        Ok((
+                            (),
+                            vec![ev(
+                                "stop.confirmed",
+                                Level::Info,
+                                "Servern startades om; körningen väntar på Fortsätt",
+                                json!({"reason": "restart", "unknownWrites": unknown}),
+                            )],
+                        ))
+                    }
+                }
+            })?;
+        }
+        Ok(ids)
+    }
+
+    pub(crate) fn unresolved(&self, run_id: &str) -> Result<Vec<OperationView>, StoreError> {
+        self.tx(|tx| unresolved_ops(tx, run_id))
+    }
+
+    pub(crate) fn mandate(&self, run_id: &str) -> Result<Option<Mandate>, StoreError> {
+        self.tx(|tx| Ok(load(tx, run_id)?.ok_or(StoreError::NotFound)?.mandate))
+    }
+
+    /// The note the user gave when asking for a directed change, for the new worker.
+    pub(crate) fn latest_decision_note(&self, run_id: &str) -> Result<Option<(String, String)>, StoreError> {
+        self.tx(|tx| {
+            Ok(tx
+                .query_row(
+                    "SELECT status, COALESCE(note,'') FROM decisions WHERE run_id = ?1 AND status != 'pending'
+                     ORDER BY resolved_at DESC, rowid DESC LIMIT 1",
+                    [run_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?)
+        })
+    }
+}
+
+// ---- transaction helpers -----------------------------------------------------------
+
+fn valid_key(key: &str) -> Result<(), StoreError> {
+    if key.is_empty()
+        || key.len() > MAX_KEY_LEN
+        || !key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
+    {
+        return Err(StoreError::Invalid("invalid idempotency key".into()));
+    }
+    Ok(())
+}
+
+fn bounded(value: Value) -> Value {
+    let text = value.to_string();
+    if text.len() <= MAX_EVENT_DATA {
+        value
+    } else {
+        json!({"truncated": true, "preview": clip(&text, 1024)})
+    }
+}
+
+fn dedup_classes(classes: &[ToolClass]) -> Vec<ToolClass> {
+    let mut out: Vec<ToolClass> = Vec::new();
+    for class in classes {
+        if !out.contains(class) {
+            out.push(*class);
+        }
+    }
+    out
+}
+
+pub(crate) fn class_name(class: ToolClass) -> &'static str {
+    match class {
+        ToolClass::Read => "read",
+        ToolClass::Create => "create",
+        ToolClass::Modify => "modify",
+        ToolClass::Lock => "lock",
+    }
+}
+
+fn class_parse(name: &str) -> ToolClass {
+    match name {
+        "create" => ToolClass::Create,
+        "modify" => ToolClass::Modify,
+        "lock" => ToolClass::Lock,
+        _ => ToolClass::Read,
+    }
+}
+
+fn load(tx: &Transaction, run_id: &str) -> Result<Option<Row>, StoreError> {
+    Ok(tx
+        .query_row(
+            "SELECT run_id, project_id, state, revision, event_seq, step, instruction_version,
+                    source_manifest_id, repository_id, pending_decision, mandate, last_checkpoint,
+                    stop_info, forked_from, worker_epoch, created_at, updated_at
+             FROM runs WHERE run_id = ?1",
+            [run_id],
+            |r| {
+                let state: String = r.get(2)?;
+                Ok(Row {
+                    run_id: r.get(0)?,
+                    project_id: r.get(1)?,
+                    state: RunState::parse(&state).unwrap_or(RunState::Blocked),
+                    revision: r.get(3)?,
+                    event_seq: r.get(4)?,
+                    step: r.get(5)?,
+                    instruction_version: r.get(6)?,
+                    source_manifest_id: r.get(7)?,
+                    repository_id: r.get(8)?,
+                    pending_decision: from_json(r.get(9)?),
+                    mandate: from_json(r.get(10)?),
+                    last_checkpoint: from_json(r.get(11)?),
+                    stop_info: from_json(r.get(12)?),
+                    forked_from: from_json(r.get(13)?),
+                    worker_epoch: r.get(14)?,
+                    created_at: r.get(15)?,
+                    updated_at: r.get(16)?,
+                })
+            },
+        )
+        .optional()?)
+}
+
+fn commit_row(tx: &Transaction, row: &mut Row, events: Vec<NewEvent>) -> Result<(), StoreError> {
+    let now = now_ms();
+    for event in events {
+        row.event_seq += 1;
+        tx.execute(
+            "INSERT INTO events (run_id, seq, at, kind, level, message, data) VALUES (?1,?2,?3,?4,?5,?6,?7)",
+            params![
+                row.run_id,
+                row.event_seq,
+                now,
+                event.kind,
+                event.level.as_str(),
+                clip(&event.message, MAX_EVENT_MESSAGE),
+                bounded(event.data).to_string()
+            ],
+        )?;
+    }
+    row.revision += 1;
+    row.updated_at = now;
+    let opt = |v: Option<String>| v;
+    tx.execute(
+        "UPDATE runs SET state=?2, revision=?3, event_seq=?4, step=?5, repository_id=?6,
+           pending_decision=?7, mandate=?8, last_checkpoint=?9, stop_info=?10, forked_from=?11,
+           worker_epoch=?12, updated_at=?13 WHERE run_id=?1",
+        params![
+            row.run_id,
+            row.state.as_str(),
+            row.revision,
+            row.event_seq,
+            row.step,
+            row.repository_id,
+            opt(row.pending_decision.as_ref().map(json_text)),
+            opt(row.mandate.as_ref().map(json_text)),
+            opt(row.last_checkpoint.as_ref().map(json_text)),
+            opt(row.stop_info.as_ref().map(json_text)),
+            opt(row.forked_from.as_ref().map(json_text)),
+            row.worker_epoch,
+            row.updated_at
+        ],
+    )?;
+    Ok(())
+}
+
+fn unresolved_count(tx: &Transaction, run_id: &str) -> Result<i64, StoreError> {
+    Ok(tx.query_row(
+        "SELECT COUNT(*) FROM operations WHERE run_id = ?1 AND state IN ('intent','unknown')",
+        [run_id],
+        |r| r.get(0),
+    )?)
+}
+
+fn unresolved_ops(tx: &Transaction, run_id: &str) -> Result<Vec<OperationView>, StoreError> {
+    Ok(tx
+        .prepare(
+            "SELECT op_id, seq, tool, class, repository_id, state, summary, evidence FROM operations
+             WHERE run_id = ?1 AND state IN ('intent','unknown') ORDER BY seq",
+        )?
+        .query_map([run_id], |r| {
+            let class: String = r.get(3)?;
+            let evidence: Option<String> = r.get(7)?;
+            Ok(OperationView {
+                op_id: r.get(0)?,
+                seq: r.get(1)?,
+                tool: r.get(2)?,
+                class: class_parse(&class),
+                repository_id: r.get(4)?,
+                state: r.get(5)?,
+                summary: r.get(6)?,
+                evidence: evidence.and_then(|e| serde_json::from_str(&e).ok()),
+            })
+        })?
+        .collect::<Result<_, _>>()?)
+}
+
+fn view(tx: &Transaction, row: &Row) -> Result<RunView, StoreError> {
+    let artifacts = tx
+        .prepare(
+            "SELECT artifact_id, name, kind, version, at FROM artifacts a WHERE run_id = ?1
+             AND version = (SELECT MAX(version) FROM artifacts WHERE run_id = a.run_id AND name = a.name)
+             ORDER BY name",
+        )?
+        .query_map([&row.run_id], |r| {
+            Ok(ArtifactRef {
+                artifact_id: r.get(0)?,
+                name: r.get(1)?,
+                kind: r.get(2)?,
+                version: r.get(3)?,
+                at: r.get(4)?,
+            })
+        })?
+        .collect::<Result<_, _>>()?;
+    let models = tx
+        .prepare("SELECT model_id, title, verified FROM models WHERE run_id = ?1 ORDER BY title")?
+        .query_map([&row.run_id], |r| {
+            Ok(ModelRef {
+                model_id: r.get(0)?,
+                title: r.get(1)?,
+                verified: r.get(2)?,
+            })
+        })?
+        .collect::<Result<_, _>>()?;
+    Ok(RunView {
+        run_id: row.run_id.clone(),
+        project_id: row.project_id.clone(),
+        revision: row.revision,
+        event_seq: row.event_seq,
+        state: row.state,
+        step: row.step.clone(),
+        instruction_version: row.instruction_version.clone(),
+        source_manifest_id: row.source_manifest_id.clone(),
+        repository_id: row.repository_id.clone(),
+        pending_decision: row.pending_decision.clone(),
+        mandate: row.mandate.clone(),
+        last_checkpoint: row.last_checkpoint.clone(),
+        stop_info: row.stop_info.clone(),
+        unresolved_operations: unresolved_ops(tx, &row.run_id)?,
+        artifacts,
+        models,
+        forked_from: row.forked_from.clone(),
+        created_at: row.created_at,
+        updated_at: row.updated_at,
+    })
+}
+
+fn reserved_by(tx: &Transaction, repository_id: &str) -> Result<Option<String>, StoreError> {
+    Ok(tx
+        .query_row(
+            "SELECT run_id FROM reservations WHERE repository_id = ?1",
+            [repository_id],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+fn reserve(tx: &Transaction, row: &Row, repository_id: &str) -> Result<(), StoreError> {
+    match reserved_by(tx, repository_id)? {
+        Some(other) if other != row.run_id => Err(StoreError::Reserved(other)),
+        Some(_) => Ok(()),
+        None => {
+            tx.execute(
+                "INSERT INTO reservations (repository_id, run_id, at) VALUES (?1,?2,?3)",
+                params![repository_id, row.run_id, now_ms()],
+            )?;
+            Ok(())
+        }
+    }
+}
+
+fn release(tx: &Transaction, run_id: &str) -> Result<(), StoreError> {
+    tx.execute("DELETE FROM reservations WHERE run_id = ?1", [run_id])?;
+    Ok(())
+}
+
+fn confirm_stop(tx: &Transaction, row: &mut Row) -> Result<Vec<NewEvent>, StoreError> {
+    let unknown = unresolved_count(tx, &row.run_id)?;
+    let requested = row.stop_info.as_ref().map_or(now_ms(), |s| s.requested_at);
+    row.state = RunState::Stopped;
+    row.stop_info = Some(StopInfo {
+        requested_at: requested,
+        confirmed_at: Some(now_ms()),
+        unknown_writes: unknown,
+    });
+    if unknown == 0 {
+        release(tx, &row.run_id)?;
+    }
+    Ok(vec![ev(
+        "stop.confirmed",
+        Level::Info,
+        if unknown == 0 {
+            "Körningen stoppades".to_owned()
+        } else {
+            format!("Körningen stoppades; {unknown} skrivning(ar) har okänt utfall och stäms av vid Fortsätt")
+        },
+        json!({"unknownWrites": unknown}),
+    )])
+}
+
+// ---- commands ------------------------------------------------------------------------
+
+fn stop(tx: &Transaction, row: &mut Row) -> Result<Vec<NewEvent>, StoreError> {
+    match row.state {
+        RunState::Queued | RunState::Running | RunState::WaitingForDecision | RunState::Reconciling => {}
+        RunState::Stopping | RunState::Stopped => {
+            return Err(StoreError::Invalid("the run is already stopping or stopped".into()));
+        }
+        RunState::Blocked | RunState::Completed => {
+            return Err(StoreError::Invalid(format!(
+                "a {} run cannot be stopped",
+                row.state.as_str()
+            )));
+        }
+    }
+    let in_flight: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM operations WHERE run_id = ?1 AND state = 'intent'",
+        [&row.run_id],
+        |r| r.get(0),
+    )?;
+    // The old worker can never reach the gate again, even if it is still alive.
+    row.worker_epoch += 1;
+    let requested = now_ms();
+    let mut events = vec![ev("stop.requested", Level::Info, "Stopp begärt", json!({"inFlight": in_flight}))];
+    if in_flight > 0 {
+        row.state = RunState::Stopping;
+        row.stop_info = Some(StopInfo {
+            requested_at: requested,
+            confirmed_at: None,
+            unknown_writes: 0,
+        });
+    } else {
+        row.stop_info = Some(StopInfo {
+            requested_at: requested,
+            confirmed_at: None,
+            unknown_writes: 0,
+        });
+        // A pending decision stays answerable after resume; it is not discarded.
+        events.extend(confirm_stop(tx, row)?);
+    }
+    Ok(events)
+}
+
+fn resume(tx: &Transaction, row: &mut Row) -> Result<Vec<NewEvent>, StoreError> {
+    if !matches!(row.state, RunState::Stopped | RunState::Blocked) {
+        return Err(StoreError::Invalid(format!(
+            "a {} run cannot be resumed",
+            row.state.as_str()
+        )));
+    }
+    if let Some(repo) = row.repository_id.clone() {
+        reserve(tx, row, &repo)?;
+    }
+    row.worker_epoch += 1;
+    row.state = RunState::Reconciling;
+    row.stop_info = None;
+    let unresolved = unresolved_count(tx, &row.run_id)?;
+    Ok(vec![ev(
+        "resume.requested",
+        Level::Info,
+        "Fortsätt begärt; tillståndet verifieras före nytt arbete",
+        json!({"unresolvedWrites": unresolved}),
+    )])
+}
+
+fn pending<'a>(row: &'a Row, decision_id: Option<&str>) -> Result<&'a PendingDecision, StoreError> {
+    let decision = row
+        .pending_decision
+        .as_ref()
+        .filter(|_| row.state == RunState::WaitingForDecision)
+        .ok_or_else(|| StoreError::Invalid("there is no decision to answer".into()))?;
+    match decision_id {
+        Some(id) if id == decision.decision_id => Ok(decision),
+        _ => Err(StoreError::Stale),
+    }
+}
+
+fn approve(
+    tx: &Transaction,
+    row: &mut Row,
+    decision_id: Option<&str>,
+    note: Option<&str>,
+) -> Result<Vec<NewEvent>, StoreError> {
+    let decision = pending(row, decision_id)?.clone();
+    if let Some(repo) = &decision.repository_id {
+        reserve(tx, row, repo)?;
+        row.repository_id = Some(repo.clone());
+    }
+    row.mandate = match (&decision.repository_id, decision.classes.is_empty()) {
+        (Some(repo), false) => Some(Mandate {
+            decision_id: decision.decision_id.clone(),
+            repository_id: repo.clone(),
+            classes: decision.classes.clone(),
+            area: decision.area.clone(),
+            revision_only: false,
+        }),
+        _ => None,
+    };
+    tx.execute(
+        "UPDATE decisions SET status='approved', note=?2, resolved_at=?3 WHERE decision_id=?1",
+        params![decision.decision_id, note, now_ms()],
+    )?;
+    row.pending_decision = None;
+    row.state = RunState::Running;
+    row.worker_epoch += 1;
+    Ok(vec![ev(
+        "decision.approved",
+        Level::Info,
+        decision.title,
+        json!({"decisionId": decision.decision_id, "classes": decision.classes, "repositoryId": decision.repository_id}),
+    )])
+}
+
+fn request_changes(
+    tx: &Transaction,
+    row: &mut Row,
+    decision_id: Option<&str>,
+    note: Option<&str>,
+) -> Result<Vec<NewEvent>, StoreError> {
+    let decision = pending(row, decision_id)?.clone();
+    if note.is_none_or(|n| n.trim().is_empty()) {
+        return Err(StoreError::Invalid("requestChanges needs a note describing the change".into()));
+    }
+    let repo = decision.repository_id.clone().or_else(|| row.repository_id.clone());
+    if let Some(repo) = &repo {
+        reserve(tx, row, repo)?;
+        row.repository_id = Some(repo.clone());
+    }
+    // Only a bounded revision of what exists; the next area stays blocked.
+    row.mandate = repo.map(|repo| Mandate {
+        decision_id: decision.decision_id.clone(),
+        repository_id: repo,
+        classes: vec![ToolClass::Modify],
+        area: decision.area.clone(),
+        revision_only: true,
+    });
+    tx.execute(
+        "UPDATE decisions SET status='changesRequested', note=?2, resolved_at=?3 WHERE decision_id=?1",
+        params![decision.decision_id, note, now_ms()],
+    )?;
+    row.pending_decision = None;
+    row.state = RunState::Running;
+    row.worker_epoch += 1;
+    Ok(vec![ev(
+        "decision.changesRequested",
+        Level::Info,
+        decision.title,
+        json!({"decisionId": decision.decision_id}),
+    )])
+}
+
+fn fork(tx: &Transaction, row: &mut Row, checkpoint_id: Option<&str>) -> Result<String, StoreError> {
+    let checkpoint_id = checkpoint_id.ok_or_else(|| StoreError::Invalid("checkpointId is required".into()))?;
+    let (manifest, instruction, label): (String, String, String) = tx
+        .query_row(
+            "SELECT manifest_id, instruction_version, label FROM checkpoints WHERE checkpoint_id = ?1 AND run_id = ?2",
+            params![checkpoint_id, row.run_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?
+        .ok_or_else(|| StoreError::Invalid("unknown checkpoint".into()))?;
+    let now = now_ms();
+    let mut fresh = Row {
+        run_id: Uuid::new_v4().to_string(),
+        project_id: row.project_id.clone(),
+        state: RunState::Queued,
+        revision: 0,
+        event_seq: 0,
+        step: None,
+        instruction_version: instruction.clone(),
+        source_manifest_id: manifest.clone(),
+        repository_id: None,
+        pending_decision: None,
+        mandate: None,
+        last_checkpoint: None,
+        stop_info: None,
+        forked_from: Some(ForkedFrom {
+            run_id: row.run_id.clone(),
+            checkpoint_id: checkpoint_id.to_owned(),
+        }),
+        worker_epoch: 0,
+        created_at: now,
+        updated_at: now,
+    };
+    tx.execute(
+        "INSERT INTO runs (run_id, project_id, state, revision, event_seq, instruction_version,
+           source_manifest_id, forked_from, worker_epoch, created_at, updated_at)
+         VALUES (?1,?2,'queued',0,0,?3,?4,?5,0,?6,?6)",
+        params![
+            fresh.run_id,
+            fresh.project_id,
+            instruction,
+            manifest,
+            json_text(fresh.forked_from.as_ref().expect("set above")),
+            now
+        ],
+    )?;
+    // The checkpoint's own artifact versions are carried over, not later edits.
+    let snapshot: String = tx.query_row(
+        "SELECT snapshot FROM checkpoints WHERE checkpoint_id = ?1",
+        [checkpoint_id],
+        |r| r.get(0),
+    )?;
+    let snapshot: Value = serde_json::from_str(&snapshot).unwrap_or(Value::Null);
+    let mut carried = 0;
+    for entry in snapshot["artifacts"].as_array().into_iter().flatten() {
+        let Some(id) = entry["artifactId"].as_str() else { continue };
+        carried += tx.execute(
+            "INSERT INTO artifacts (artifact_id, run_id, name, kind, version, content, source_refs, at)
+             SELECT ?1, ?2, name, kind, 1, content, source_refs, ?3 FROM artifacts
+             WHERE artifact_id = ?4 AND run_id = ?5",
+            params![Uuid::new_v4().to_string(), fresh.run_id, now, id, row.run_id],
+        )?;
+    }
+    commit_row(
+        tx,
+        &mut fresh,
+        vec![ev(
+            "run.created",
+            Level::Info,
+            format!("Gren från kontrollpunkten ”{label}”"),
+            json!({"forkedFrom": row.run_id, "checkpointId": checkpoint_id, "carriedArtifacts": carried}),
+        )],
+    )?;
+    Ok(fresh.run_id)
+}

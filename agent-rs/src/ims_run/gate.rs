@@ -1,0 +1,354 @@
+//! The one write path. Every IMS tool call from a run goes through `execute`:
+//! classify, freeze the effective arguments, check the mandate and store the intent
+//! (one transaction), only then send, and record what came back.
+//!
+//! Unknown tool classes, an unconfirmed repository, a replaced worker or an
+//! unreadable journal all mean stop, never a fallback route.
+
+use std::future::Future;
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde_json::{Map, Value, json};
+use uuid::Uuid;
+
+use super::store::{OpIntent, OpResult, Store, digest};
+use super::{RunState, ToolClass};
+
+pub(crate) const MAX_ARGS_BYTES: usize = 256 * 1024;
+/// How long a sent call is awaited before its outcome is recorded as unknown.
+pub(crate) const CALL_TIMEOUT: Duration = Duration::from_secs(120);
+
+const CREATE: &[&str] = &[
+    "create_process_model",
+    "create_process_map",
+    "create_symbol",
+    "create_breakdown",
+    "create_canvas_edge",
+    "apply_model_proposal",
+    "add_process_step",
+];
+
+const MODIFY: &[&str] = &[
+    "link_breakdown",
+    "link_document",
+    "unlink_document",
+    "reuse_symbol",
+    "retarget_vertex_symbol",
+    "update_titles",
+    "update_model_description",
+    "update_symbol_description",
+    "update_canvas_edges",
+    "move_canvas_vertices",
+    "place_in_swimlane",
+    "set_step_io",
+    "set_activity_controls",
+    "set_activity_performer",
+    "set_activity_used_by",
+    "update_swimlane_settings",
+    "confirm_translations",
+];
+
+/// What class a tool belongs to, or `None` when IMS must not call it at all:
+/// deletes, repository/configuration changes, unlocking, scripts and anything new.
+pub(crate) fn classify(tool: &str) -> Option<ToolClass> {
+    if crate::tools::is_read_only_tool(tool) {
+        Some(ToolClass::Read)
+    } else if CREATE.contains(&tool) {
+        Some(ToolClass::Create)
+    } else if MODIFY.contains(&tool) {
+        Some(ToolClass::Modify)
+    } else if tool == "lock_write_repository" {
+        Some(ToolClass::Lock)
+    } else {
+        None
+    }
+}
+
+/// The tool catalogue the agent is shown: classified tools only.
+pub(crate) fn exposed_schemas(schemas: &Value) -> Value {
+    Value::Array(
+        schemas
+            .as_array()
+            .map(|tools| {
+                tools
+                    .iter()
+                    .filter(|tool| {
+                        tool["function"]["name"]
+                            .as_str()
+                            .is_some_and(|name| classify(name).is_some())
+                    })
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default(),
+    )
+}
+
+pub(crate) struct Frozen {
+    pub(crate) tool: String,
+    pub(crate) class: ToolClass,
+    pub(crate) args: Map<String, Value>,
+    pub(crate) digest: String,
+    pub(crate) target: Option<String>,
+    pub(crate) summary: String,
+}
+
+fn normalized(id: &str) -> Option<String> {
+    Uuid::parse_str(id).ok().map(|id| id.to_string())
+}
+
+/// Collects every repository identifier anywhere in the arguments. A model can put
+/// one in a nested `body`, so the top level alone proves nothing.
+fn repository_ids(value: &Value, found: &mut Vec<String>, bad: &mut bool) {
+    match value {
+        Value::Object(map) => {
+            for (key, inner) in map {
+                let key = key.to_ascii_lowercase();
+                if key == "repositoryid" || key.ends_with("repositoryid") || key == "repository" {
+                    match inner {
+                        Value::Null => {}
+                        Value::String(text) => match normalized(text) {
+                            Some(id) => found.push(id),
+                            None => *bad = true,
+                        },
+                        _ => *bad = true,
+                    }
+                } else {
+                    repository_ids(inner, found, bad);
+                }
+            }
+        }
+        Value::Array(items) => items.iter().for_each(|i| repository_ids(i, found, bad)),
+        _ => {}
+    }
+}
+
+/// Freezes the effective parameters server-side. What is compared with the mandate and
+/// journaled is exactly what is sent.
+pub(crate) fn freeze(
+    bound_repository: &str,
+    tool: &str,
+    mut args: Map<String, Value>,
+    schema_has_repository: bool,
+) -> Result<Frozen, String> {
+    let class = classify(tool).ok_or_else(|| format!("{tool} is not available in IMS runs"))?;
+    let bound = normalized(bound_repository).ok_or("the run has no valid bound repository")?;
+    let text = Value::Object(args.clone()).to_string();
+    if text.len() > MAX_ARGS_BYTES {
+        return Err("the tool arguments are too large".into());
+    }
+    let (mut found, mut bad) = (Vec::new(), false);
+    repository_ids(&Value::Object(args.clone()), &mut found, &mut bad);
+    if bad || found.iter().any(|id| *id != bound) {
+        return Err("the call does not target the run's repository".into());
+    }
+    if schema_has_repository || !found.is_empty() {
+        args.insert("repositoryId".into(), json!(bound));
+    }
+    if tool == "lock_write_repository" && args.keys().any(|key| key != "repositoryId") {
+        return Err("lock_write_repository takes only the target repositoryId".into());
+    }
+    let target = ["modelId", "targetModelId", "symbolId", "title", "name"]
+        .iter()
+        .find_map(|key| args.get(*key).and_then(Value::as_str))
+        .map(|text| text.chars().take(120).collect::<String>());
+    let summary = match &target {
+        Some(target) => format!("{tool}: {target}"),
+        None => tool.to_owned(),
+    };
+    let digest = digest(&Value::Object(args.clone()).to_string());
+    Ok(Frozen {
+        tool: tool.to_owned(),
+        class,
+        args,
+        digest,
+        target,
+        summary,
+    })
+}
+
+#[derive(Debug)]
+pub(crate) enum BackendError {
+    /// Failed before anything was sent.
+    NotSent(String),
+    /// 2c8 answered with an error: nothing was applied.
+    Rejected(String),
+    /// Possibly sent; no usable answer (timeout, transport loss, malformed reply).
+    Unknown(String),
+}
+
+/// The transport to modelM8. The real one is the run's own stdio process; tests script it.
+pub(crate) trait Backend: Send + Sync {
+    fn call(
+        &self,
+        tool: &str,
+        args: Value,
+    ) -> impl Future<Output = Result<Value, BackendError>> + Send;
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) enum Outcome {
+    /// Read result or applied write; the text goes back to the model.
+    Done { op_id: Option<String>, result: Value },
+    /// Not sent. Nothing changed.
+    Refused { reason: String },
+    /// 2c8 rejected the call. Nothing changed.
+    Rejected { op_id: String, reason: String },
+    /// Outcome unknown: no further writes until a read-back settles it.
+    Unknown { op_id: String, reason: String },
+}
+
+impl Outcome {
+    /// What the model is told.
+    pub(crate) fn for_model(&self, tool: &str) -> String {
+        match self {
+            Self::Done { result, .. } => result.to_string(),
+            Self::Refused { reason } => json!({
+                "error": format!("{reason} Nothing was changed."),
+                "tool": tool,
+            })
+            .to_string(),
+            Self::Rejected { reason, .. } => json!({
+                "error": reason,
+                "tool": tool,
+                "note": "2c8 rejected the call; nothing was changed.",
+            })
+            .to_string(),
+            Self::Unknown { reason, .. } => json!({
+                "error": format!("The outcome of this write is unknown: {reason}"),
+                "tool": tool,
+                "note": "No further writes will be sent until the outcome is settled by a read-back. Do not repeat the call.",
+            })
+            .to_string(),
+        }
+    }
+}
+
+pub(crate) struct RunHandle<'a, B: Backend> {
+    pub(crate) store: &'a Arc<Store>,
+    pub(crate) backend: &'a B,
+    pub(crate) run_id: &'a str,
+    pub(crate) epoch: i64,
+    pub(crate) call_timeout: Duration,
+}
+
+impl<B: Backend> RunHandle<'_, B> {
+    /// Runs one tool call for the agent through the gate.
+    pub(crate) async fn execute(
+        &self,
+        tool: &str,
+        args: Map<String, Value>,
+        schema_has_repository: bool,
+    ) -> Outcome {
+        let Some(class) = classify(tool) else {
+            return Outcome::Refused {
+                reason: format!("{tool} is not available in IMS runs."),
+            };
+        };
+        let view = match self.store.view(self.run_id) {
+            Ok(Some(view)) => view,
+            Ok(None) => return Outcome::Refused { reason: "The run does not exist.".into() },
+            Err(error) => return Outcome::Refused { reason: error.to_string() },
+        };
+        if class == ToolClass::Read {
+            let current = self.store.current_epoch(self.run_id).ok() == Some(self.epoch);
+            if !current || !matches!(view.state, RunState::Running | RunState::Reconciling) {
+                return Outcome::Refused {
+                    reason: format!("The run is {}.", view.state.as_str()),
+                };
+            }
+            return match tokio::time::timeout(
+                self.call_timeout,
+                self.backend.call(tool, Value::Object(args)),
+            )
+            .await
+            {
+                Ok(Ok(result)) => Outcome::Done { op_id: None, result },
+                Ok(Err(BackendError::NotSent(why) | BackendError::Rejected(why) | BackendError::Unknown(why))) => {
+                    Outcome::Refused { reason: format!("The read failed: {why}.") }
+                }
+                Err(_) => Outcome::Refused { reason: "The read timed out.".into() },
+            };
+        }
+        // A write needs a bound repository before anything else.
+        let Some(repository) = view.repository_id.clone() else {
+            return Outcome::Refused {
+                reason: "The run has no bound repository; ask for a decision first.".into(),
+            };
+        };
+        let frozen = match freeze(&repository, tool, args, schema_has_repository) {
+            Ok(frozen) => frozen,
+            Err(reason) => return Outcome::Refused { reason: format!("{reason}.") },
+        };
+        let intent = OpIntent {
+            tool: frozen.tool.clone(),
+            class: frozen.class,
+            repository_id: repository,
+            target: frozen.target.clone(),
+            args_digest: frozen.digest.clone(),
+            summary: frozen.summary.clone(),
+        };
+        let store = self.store.clone();
+        let run_id = self.run_id.to_owned();
+        let epoch = self.epoch;
+        let begun = tokio::task::spawn_blocking(move || store.begin_operation(&run_id, epoch, &intent)).await;
+        let op_id = match begun {
+            Ok(Ok(op_id)) => op_id,
+            Ok(Err(refusal)) => return Outcome::Refused { reason: format!("{refusal}.") },
+            Err(_) => return Outcome::Refused { reason: "The write intent could not be stored.".into() },
+        };
+        // From here the call may leave the server; every exit records an outcome.
+        let sent = tokio::time::timeout(
+            self.call_timeout,
+            self.backend.call(&frozen.tool, Value::Object(frozen.args.clone())),
+        )
+        .await;
+        let (result, evidence, outcome) = match sent {
+            Ok(Ok(result)) => (
+                OpResult::Succeeded,
+                json!({"digest": frozen.digest}),
+                Outcome::Done { op_id: Some(op_id.clone()), result },
+            ),
+            Ok(Err(BackendError::NotSent(why))) => (
+                OpResult::NotSent,
+                json!({"reason": why}),
+                Outcome::Refused { reason: format!("The call was not sent: {why}.") },
+            ),
+            Ok(Err(BackendError::Rejected(why))) => (
+                OpResult::Failed,
+                json!({"reason": why}),
+                Outcome::Rejected { op_id: op_id.clone(), reason: why },
+            ),
+            Ok(Err(BackendError::Unknown(why))) => (
+                OpResult::Unknown,
+                json!({"reason": why}),
+                Outcome::Unknown { op_id: op_id.clone(), reason: why },
+            ),
+            Err(_) => (
+                OpResult::Unknown,
+                json!({"reason": "timeout"}),
+                Outcome::Unknown { op_id: op_id.clone(), reason: "the call timed out".into() },
+            ),
+        };
+        let store = self.store.clone();
+        let run_id = self.run_id.to_owned();
+        let finished = tokio::task::spawn_blocking(move || {
+            store.finish_operation(&run_id, &op_id, result, evidence)
+        })
+        .await;
+        match finished {
+            Ok(Ok(_)) => outcome,
+            // The journal could not take the outcome: the write stays "intent", which
+            // blocks further writes and becomes unknown on stop or restart.
+            _ => Outcome::Unknown {
+                op_id: match &outcome {
+                    Outcome::Done { op_id: Some(id), .. } => id.clone(),
+                    Outcome::Rejected { op_id, .. } | Outcome::Unknown { op_id, .. } => op_id.clone(),
+                    _ => String::new(),
+                },
+                reason: "the outcome could not be recorded".into(),
+            },
+        }
+    }
+}
