@@ -474,6 +474,42 @@ async fn align_chain<T: ModelTools>(tools: &T, designs: &mut [Design]) {
     }
 }
 
+/// Takes up the processes the G1 reading already designed for this document, when they are in the
+/// language asked for and meet the handover. modelM8 checks the text again (it costs no model time),
+/// so what is built is as validated as a fresh design. `None` means: design it again.
+pub(crate) async fn from_stored<T: ModelTools>(tools: &T, stored: &Value, args: &DesignArgs<'_>) -> Option<Vec<Design>> {
+    if stored["languageName"].as_str() != Some(args.language_name) {
+        return None;
+    }
+    let mut designs = Vec::new();
+    for process in stored["processes"].as_array()? {
+        let text = process["text"].as_str()?.to_owned();
+        let proposal = tools.call("propose_model_from_text", json!({"text": text})).await.ok()?;
+        let raw = Raw {
+            title: process["title"].as_str()?.to_owned(),
+            purpose: process["purpose"].as_str().unwrap_or_default().to_owned(),
+            source: process["source"].as_str().unwrap_or_default().to_owned(),
+            text: text.clone(),
+        };
+        if !problems(&raw, &proposal).0.is_empty() {
+            return None;
+        }
+        designs.push(Design {
+            title: raw.title, purpose: raw.purpose, source: raw.source, text, proposal,
+            notes: process["notes"].as_array().into_iter().flatten().filter_map(|n| n.as_str().map(str::to_owned)).collect(),
+        });
+    }
+    if args.only_handover {
+        let meets = |d: &Design| {
+            args.hands_over.iter().all(|bo| has_line(&d.text, "output:", bo))
+                && args.receives.iter().all(|bo| has_line(&d.text, "input:", bo))
+        };
+        let one = designs.into_iter().find(meets)?;
+        designs = vec![one];
+    }
+    (!designs.is_empty() && handover_unmet(args, &designs).is_empty()).then_some(designs)
+}
+
 /// Designs the processes of one document and has modelM8 check each.
 pub(crate) async fn design<T: ModelTools>(tools: &T, ask: &Ask<'_>, args: &mut DesignArgs<'_>) -> Result<Vec<Design>, String> {
     args.guidance = modelm8_guidance(tools).await;
@@ -747,6 +783,27 @@ Output: Marketing leads, referrals, inbound inquiries, cold calls\nOutput: Quali
         };
         assert!(handover_unmet(&args, &[design("Output: Överlämningspaket")]).is_empty());
         assert_eq!(handover_unmet(&args, &[design("Output: Paket")]).len(), 1);
+    }
+
+    struct Accepting;
+    impl ModelTools for Accepting {
+        async fn call(&self, _name: &str, _args: Value) -> Result<Value, String> {
+            Ok(json!({"chain": [{"kind": "activity"}, {"kind": "activity"}, {"kind": "activity"}, {"kind": "activity"}],
+                "activities": [{"title": "A", "performers": ["R"]}], "namingChecks": []}))
+        }
+    }
+
+    #[tokio::test]
+    async fn the_g1_design_is_reused_only_when_language_and_handover_fit() {
+        let stored = json!({"languageName": "svenska", "processes": [
+            {"title": "P", "purpose": "", "source": "", "text": "Input: Order\nAktivitet: Skicka\nOutput: Paket", "notes": []}]});
+        let args = |lang: &'static str, hands_over: Vec<String>| DesignArgs {
+            entry_title: "t", file: "f", source_text: "", card_hint: None, language_name: lang,
+            hands_over, receives: vec![], only_handover: false, guidance: String::new(), corrections: String::new(),
+        };
+        assert_eq!(from_stored(&Accepting, &stored, &args("svenska", vec!["Paket".into()])).await.map(|d| d.len()), Some(1));
+        assert!(from_stored(&Accepting, &stored, &args("English", vec![])).await.is_none());
+        assert!(from_stored(&Accepting, &stored, &args("svenska", vec!["Faktura".into()])).await.is_none());
     }
 
     #[test]

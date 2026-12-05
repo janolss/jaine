@@ -340,7 +340,14 @@ async fn run_loop(
         let result = analyse_entry(state, &data, project_id, run_id, request, entry, &mut sources).await;
         match result {
             Ok(Reading::Card(card)) => {
-                cards.insert(title.clone(), json!({"status": "done", "text": card}));
+                let mut stored = json!({"status": "done", "text": card});
+                // The same reading designs the processes the pilot and later phases build from, so
+                // they need not read the document again. A failed design leaves the card as it is.
+                match design_document(state, &data, project_id, run_id, request, entry, &sources).await {
+                    Ok(designed) => stored["design"] = designed,
+                    Err(message) => stored["designError"] = json!(message),
+                }
+                cards.insert(title.clone(), stored);
                 consecutive_errors = 0;
             }
             Ok(Reading::Other { kind, reason }) => {
@@ -372,6 +379,62 @@ async fn run_loop(
         }
     }
     Ok(())
+}
+
+/// Designs the detail processes of a document the way the pilot does, validated by modelM8.
+/// The result is kept with the card: the language it is written in and every process block.
+async fn design_document(
+    state: &Arc<AppState>,
+    data: &std::path::Path,
+    project_id: Uuid,
+    run_id: Uuid,
+    request: &StartRequest,
+    entry: &Value,
+    sources: &HashMap<String, String>,
+) -> Result<Value, String> {
+    let title = entry["title"].as_str().unwrap_or_default();
+    let file = entry["file"].as_str().unwrap_or_default();
+    let text = sources.get(entry["sourceId"].as_str().unwrap_or_default()).map(|b| document_text(b, file)).unwrap_or_default();
+    if text.trim().is_empty() {
+        return Err("Dokumentet saknar läsbar text.".into());
+    }
+    let session_id = crate::phase_job::open_session(
+        state, project_id, run_id, &request.provider, &request.model, "g1", &request.repository_id,
+    )
+    .await?;
+    let tools = crate::phase_job::Recorded {
+        state, data: data.to_path_buf(), session_id, repository_id: request.repository_id.clone(),
+    };
+    use crate::g2_smoke::ModelTools;
+    let languages = tools.call("list_languages", json!({"repositoryId": request.repository_id})).await?;
+    let primary = languages["data"]["languages"]
+        .as_array()
+        .or_else(|| languages["languages"].as_array())
+        .and_then(|rows| rows.first())
+        .and_then(|l| l["uuid"].as_str().or_else(|| l["id"].as_str()))
+        .ok_or("Repositoryt saknar språk")?
+        .to_owned();
+    let language = crate::phase_job::language_name(&languages, &primary);
+    let ask = crate::process_design::Ask {
+        state, provider: &request.provider, model: &request.model, repository_id: &request.repository_id,
+        effort: request.reasoning_effort.as_deref(),
+    };
+    let made = crate::process_design::design(
+        &tools,
+        &ask,
+        &mut crate::process_design::DesignArgs {
+            entry_title: title, file, source_text: &text, card_hint: None, language_name: &language,
+            hands_over: vec![], receives: vec![], only_handover: false, guidance: String::new(), corrections: String::new(),
+        },
+    )
+    .await?;
+    Ok(json!({
+        "languageId": primary,
+        "languageName": language,
+        "processes": made.iter().map(|d| json!({
+            "title": d.title, "purpose": d.purpose, "source": d.source, "text": d.text, "notes": d.notes,
+        })).collect::<Vec<_>>(),
+    }))
 }
 
 /// What a reading of one document gave.

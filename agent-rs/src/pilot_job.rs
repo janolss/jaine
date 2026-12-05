@@ -211,6 +211,7 @@ async fn build_and_check(
     // JAIne designs the detail processes from the sources, following the method.
     let mut designs: Vec<crate::process_design::Design> = Vec::new();
     let mut design_files: Vec<String> = Vec::new();
+    let mut built_steps: Vec<String> = Vec::new();
     let mut missing = Vec::new();
     for title in &titles {
         phase_job::progress(project_id, run_id, PHASE, format!("Läser {title} och utformar processerna …"));
@@ -235,23 +236,33 @@ async fn build_and_check(
         let card = cards.iter()
             .find(|(key, card)| key.trim().eq_ignore_ascii_case(title.trim()) && card["status"] == "done")
             .and_then(|(_, card)| card["text"].as_str());
-        let made = crate::process_design::design(
-            &tools,
-            &ask,
-            &mut crate::process_design::DesignArgs {
-                entry_title: title,
-                file: &file,
-                source_text: &text,
-                card_hint: card,
-                language_name: &language_name(&names, &language_id),
-                hands_over: inputs.handoffs.iter().filter(|h| h.1.eq_ignore_ascii_case(title)).map(|h| h.0.clone()).collect(),
-                receives: inputs.handoffs.iter().filter(|h| h.2.eq_ignore_ascii_case(title)).map(|h| h.0.clone()).collect(),
-                only_handover: !title.eq_ignore_ascii_case(&inputs.pilot_process),
-                guidance: String::new(),
-                corrections: request.corrections.clone().unwrap_or_default(),
-            },
-        )
-        .await?;
+        let mut design_args = crate::process_design::DesignArgs {
+            entry_title: title,
+            file: &file,
+            source_text: &text,
+            card_hint: card,
+            language_name: &language_name(&names, &language_id),
+            hands_over: inputs.handoffs.iter().filter(|h| h.1.eq_ignore_ascii_case(title)).map(|h| h.0.clone()).collect(),
+            receives: inputs.handoffs.iter().filter(|h| h.2.eq_ignore_ascii_case(title)).map(|h| h.0.clone()).collect(),
+            only_handover: !title.eq_ignore_ascii_case(&inputs.pilot_process),
+            guidance: String::new(),
+            corrections: request.corrections.clone().unwrap_or_default(),
+        };
+        // The G1 reading already designed this document; take that up unless the business asked for
+        // corrections or the design does not fit the handover and the language.
+        let stored = match (&cards.iter().find(|(key, _)| key.trim().eq_ignore_ascii_case(title.trim())), design_args.corrections.is_empty()) {
+            (Some((_, card)), true) if card["design"].is_object() => {
+                crate::process_design::from_stored(&tools, &card["design"], &design_args).await
+            }
+            _ => None,
+        };
+        let made = match stored {
+            Some(made) => {
+                built_steps.push(format!("{title}: utformningen från G1-genomläsningen användes."));
+                made
+            }
+            None => crate::process_design::design(&tools, &ask, &mut design_args).await?,
+        };
         for design in made {
             design_files.push(file.clone());
             designs.push(design);
@@ -277,6 +288,7 @@ async fn build_and_check(
         },
     )
     .await?;
+    built.steps.splice(0..0, built_steps);
     phase_job::progress(project_id, run_id, PHASE, "Länkar källdokumenten …");
     link_sources(&tools, &inputs, &mut built, &design_files).await;
     phase_job::progress(project_id, run_id, PHASE, "Översätter titlarna …");
