@@ -412,13 +412,7 @@ async fn design_document(
     };
     use crate::g2_smoke::ModelTools;
     let languages = tools.call("list_languages", json!({"repositoryId": request.repository_id})).await?;
-    let primary = languages["data"]["languages"]
-        .as_array()
-        .or_else(|| languages["languages"].as_array())
-        .and_then(|rows| rows.first())
-        .and_then(|l| l["uuid"].as_str().or_else(|| l["id"].as_str()))
-        .ok_or("Repositoryt saknar språk")?
-        .to_owned();
+    let primary = crate::phase_job::primary_language(&languages).ok_or("Repositoryt saknar språk")?;
     let language = crate::phase_job::language_name(&languages, &primary);
     let ask = crate::process_design::Ask {
         state, provider: &request.provider, model: &request.model, repository_id: &request.repository_id,

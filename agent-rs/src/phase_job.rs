@@ -237,13 +237,36 @@ pub(crate) async fn open_session(
     Ok(session_id)
 }
 
-pub(crate) fn language_name(names: &Value, id: &str) -> String {
-    names["data"]["languages"]
+/// The languages of a `list_languages` answer: the rows are in `data` (as modelM8 returns them), and
+/// older shapes with `data.languages` or `languages` are read too.
+fn language_rows(names: &Value) -> Vec<&Value> {
+    names["data"]
         .as_array()
+        .or_else(|| names["data"]["languages"].as_array())
         .or_else(|| names["languages"].as_array())
         .into_iter()
         .flatten()
-        .find(|l| l["uuid"].as_str() == Some(id) || l["id"].as_str() == Some(id))
+        .collect()
+}
+
+fn language_id(row: &Value) -> Option<&str> {
+    row["uuid"].as_str().or_else(|| row["id"].as_str())
+}
+
+/// The repository's default language, else the first one.
+pub(crate) fn primary_language(names: &Value) -> Option<String> {
+    let rows = language_rows(names);
+    rows.iter()
+        .find(|row| row["defaultLanguage"] == true)
+        .or_else(|| rows.first())
+        .and_then(|row| language_id(row))
+        .map(str::to_owned)
+}
+
+pub(crate) fn language_name(names: &Value, id: &str) -> String {
+    language_rows(names)
+        .into_iter()
+        .find(|l| language_id(l) == Some(id))
         .and_then(|l| l["title"].as_str().or_else(|| l["name"].as_str()).or_else(|| l["code"].as_str()))
         .unwrap_or("språket")
         .to_owned()
@@ -334,4 +357,23 @@ pub(crate) async fn translate_titles(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn languages_are_read_from_the_shape_modelm8_returns() {
+        let answer = json!({"data": [
+            {"uuid": "a", "defaultLanguage": false, "name": "English"},
+            {"uuid": "b", "defaultLanguage": true, "name": "Svenska"}]});
+        assert_eq!(primary_language(&answer).as_deref(), Some("b"));
+        assert_eq!(language_name(&answer, "a"), "English");
+        assert_eq!(language_name(&answer, "zzz"), "språket");
+        // The older shapes still read.
+        let older = json!({"data": {"languages": [{"id": "x", "title": "Norsk"}]}});
+        assert_eq!(primary_language(&older).as_deref(), Some("x"));
+        assert_eq!(language_name(&older, "x"), "Norsk");
+    }
 }
