@@ -150,3 +150,17 @@ test("run list uses server envelope and progress follows structured provider/too
   await flush();
   assert.equal(list.node("previous-runs").children.length, 2);
 });
+
+test("reopening a long run pages through its full history without replaying old toasts", async () => {
+  const events = Array.from({ length: 220 }, (_, index) => event(index + 1,
+    index === 219 ? "run.completed" : "progress"));
+  const h = harness([
+    response(view(220, 220, "completed")),
+    response({ events: events.slice(0, 100), nextAfter: 100, gap: false }),
+    response({ events: events.slice(100, 200), nextAfter: 200, gap: false }),
+    response({ events: events.slice(200), nextAfter: 220, gap: false }),
+  ]);
+  await flush();
+  assert.equal(h.node("events").children.length, 220);
+  assert.equal(h.node("toast").hidden, true);
+});

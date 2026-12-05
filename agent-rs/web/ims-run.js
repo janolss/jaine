@@ -144,26 +144,30 @@ async function refresh() {
   render(snapshot);
   if (!initialEventsLoaded) {
     const baseline = snapshot.eventSeq;
-    const history = await request(`/v1/ims/runs/${encodeURIComponent(runId)}/events?after=0&limit=100`);
-    for (const event of history.events || []) {
-      appendEvents([event], event.seq > baseline);
-    }
-    cursor = Math.max(cursor, baseline);
+    await loadEvents(baseline, baseline);
     initialEventsLoaded = true;
     render(snapshot);
     return;
   }
-  const updates = await request(`/v1/ims/runs/${encodeURIComponent(runId)}/events?after=${cursor}&limit=100`);
-  if (updates.gap) {
+  if (cursor > snapshot.eventSeq) {
     $("events").replaceChildren();
+    cursor = 0;
     initialEventsLoaded = false;
-    await refresh();
-    return;
+    throw new Error("Händelsesekvensen ändrades; läs om körningen");
   }
-  appendEvents(updates.events || [], true);
+  await loadEvents(snapshot.eventSeq, -1);
   render(snapshot);
 }
 
+async function loadEvents(targetSeq, baseline) {
+  do {
+    const before = cursor;
+    const page = await request(`/v1/ims/runs/${encodeURIComponent(runId)}/events?after=${before}&limit=100`);
+    if (page.gap || !Array.isArray(page.events)) throw new Error("Händelserna är inte sammanhängande; läs om körningen");
+    for (const event of page.events) appendEvents([event], event.seq > baseline);
+    if (cursor <= before && cursor < targetSeq) throw new Error("Saknade händelser i körningens historik");
+  } while (cursor < targetSeq);
+}
 async function command(name, extra = {}) {
   if (!run) return;
   const expectedRevision = run.revision;
