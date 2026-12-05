@@ -36,14 +36,11 @@ Verksamhetsbeskrivning = beskriver hur arbetet går till (rutin, praktik, instru
 Stöd = mall, blankett, checklista. Övrigt = det som inte beskriver verksamhetens arbetssätt. Är typen något annat än verksamhetsbeskrivning: sluta där och skriv inget kort. \
 Annars skriv processkortet för detta dokument på svenska, exakt i detta format direkt efter Typ-raden:\n\
 Syfte: <en mening>\n\
-Steg:\n1. <aktivitet i infinitiv + substantiv> — <roll>\n(alla steg i dokumentets ordning)\n\
+Steg:\n1. <aktivitet i infinitiv + substantiv> — <roll, bara om dokumentet anger vem som utför steget>\n(alla steg i dokumentets ordning)\n\
 Roller: <roll> = ansvarig/utförare/informeras (en per rad)\n\
-System: <IT-system och applikationer som används i stegen, ett per rad; aldrig mallar eller dokument>\n\
 Affärsobjekt in: <objekt>; <objekt>\nAffärsobjekt ut: <objekt>; <objekt>\n\
 Vägval: <beslut → utfall> (om det finns)\n\
-Mallar och hjälpmedel: <mallar, blanketter och checklistor som rollen använder som stöd i ett steg, med steget; ritas nedanför aktiviteten (Is used by)>\n\
-Styrande dokument: <policyer, riktlinjer, instruktioner och rutiner som styr hur ett steg ska utföras, med steget; ritas ovanför aktiviteten (Styr)>\n\
-(Ett dokument är aldrig affärsobjekt eller in-/utdata. Källdokumentet självt är inget av dem; det beskriver processen och länkas till den separat.)\n\
+Stödjande dokument: <mallar/blanketter som nämns>\n\
 Överlämning: <affärsobjekt> | <producerande process> | <konsumerande process> (en rad per överlämning, annars ingen)\n\
 Öppna frågor: <det som dokumentet inte besvarar>\n\
 Märk osäkra punkter med BEHÖVER BEKRÄFTAS. Hitta inte på något som inte står i texten.";

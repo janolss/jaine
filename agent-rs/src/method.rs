@@ -16,7 +16,7 @@ eller leverans), var och en med eget start och slut och 4–9 aktiviteter i käl
 - Varje aktivitet följs av ett eget affärsobjekt enligt modelM8:s vägledning ovan: värdet eller leveransen som aktiviteten skapar \
 och som bär information vidare. Det är aldrig aktiviteten böjd som utförd, och aldrig `Resultat av …`. Nämner källan inget, \
 fråga dig vad nästa steg behöver få.\n\
-- Ansvarig roll och system tas ur källan: varje aktivitet har `ansvarig:` med närmaste namngivna roll ur källans rollavsnitt. Finns ingen roll alls i källan utelämnar du raden (aldrig `inte specificerad`).\n\
+- Ansvarig roll och system tas ur källan. Skriv `ansvarig:` bara när källan säger vem som utför steget; härled aldrig en roll och skriv aldrig en platshållare (`inte specificerad`, `Ej angiven`).\n\
 - Hitta inte på steg, roller eller system som källan inte nämner.\n";
 
 /// The shape of an answer. The block is the prefixed text modelM8 turns into a model.
@@ -27,7 +27,7 @@ Process: <titel>\n\
 Syfte: <en mening ur källan>\n\
 Källa: <filnamn> — <avsnitt>\n\
 Input: <affärsobjekt>\n\
-Aktivitet: <titel> — ansvarig: <roll>[, <roll>] (alltid med) — används: <IT-system>[, …]\n\
+Aktivitet: <titel> — ansvarig: <roll>[, <roll>] — används: <IT-system>[, …]\n\
 (före en Aktivitet: valfria rader `Mall: <namn>` och `Styrdokument: <namn>`)\n\
 Output: <resultat>\n\
 (varje Aktivitet följs av en egen Output; sista Output är slutresultatet)\n\
