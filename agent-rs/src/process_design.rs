@@ -350,9 +350,37 @@ fn collect_advice(value: &Value, lines: &mut Vec<String>) {
     }
 }
 
-/// The method as a message of its own, so no single message passes the limit.
-fn method_part(guidance: &str) -> String {
-    format!("{METHOD}\n{guidance}\nLäs detta. Svara endast med OK.")
+/// Separates the parts of modelM8's `document-to-model` method inside `DesignArgs::guidance`.
+const PART_SEP: &str = "\n\u{1f}\n";
+
+/// modelM8's own method package for turning a document into a model: `get_methodology('document-to-model')`
+/// answers with `parts[]`, plain text in reading order, each short enough for one message. They are
+/// given to the model as they are. Empty when this modelM8 has no such package.
+async fn modelm8_method_parts<T: ModelTools>(tools: &T) -> String {
+    let Ok(value) = tools.call("get_methodology", json!({"topic": "document-to-model"})).await else { return String::new() };
+    let body = if value["data"]["parts"].is_array() { &value["data"] } else { &value };
+    let parts: Vec<&str> = body["parts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|part| part["text"].as_str())
+        .filter(|text| !text.trim().is_empty())
+        .collect();
+    parts.join(PART_SEP)
+}
+
+/// The method as messages: modelM8's parts one by one, then what JAIne adds. Older advice (one text
+/// without parts) goes together with JAIne's addendum in one message, as before. No message passes the limit.
+fn method_messages(guidance: &str) -> Vec<String> {
+    if !guidance.contains(PART_SEP) {
+        return vec![format!("{METHOD}\n{guidance}\nLäs detta. Svara endast med OK.")];
+    }
+    let mut out: Vec<String> = guidance
+        .split(PART_SEP)
+        .map(|part| format!("modelM8:s metod:\n{}\nLäs detta. Svara endast med OK.", part.chars().take(7500).collect::<String>()))
+        .collect();
+    out.push(format!("{METHOD}\nLäs detta. Svara endast med OK."));
+    out
 }
 
 fn source_parts(args: &DesignArgs) -> Vec<String> {
@@ -403,7 +431,7 @@ fn instruction(args: &DesignArgs, extra: &str) -> Vec<String> {
         })
         .unwrap_or_default();
     let mut messages = source_parts(args);
-    messages.push(method_part(&args.guidance));
+    messages.extend(method_messages(&args.guidance));
     messages.push(format!(
         "Uppgift: utforma processmodeller av källdokumentet {title} ({file}), som du fick i delar ovan, enligt metoden och modelM8:s råd. {mode} \
 Skriv titlar på processer, aktiviteter och affärsobjekt på {lang}; roller och systemnamn behåller du som i källan. \
@@ -487,7 +515,7 @@ pub(crate) async fn method_version<T: ModelTools>(tools: &T) -> String {
     use sha2::{Digest, Sha256};
     let mut digest = Sha256::new();
     let mut read = 0;
-    for topic in ["naming", "business-objects", "documents-on-process"] {
+    for topic in ["document-to-model", "naming", "business-objects", "documents-on-process"] {
         if let Ok(value) = tools.call("get_methodology", json!({"topic": topic})).await {
             digest.update(topic.as_bytes());
             digest.update(value.to_string().as_bytes());
@@ -542,7 +570,10 @@ pub(crate) async fn from_stored<T: ModelTools>(tools: &T, stored: &Value, args: 
 
 /// Designs the processes of one document and has modelM8 check each.
 pub(crate) async fn design<T: ModelTools>(tools: &T, ask: &Ask<'_>, args: &mut DesignArgs<'_>) -> Result<Vec<Design>, String> {
-    args.guidance = modelm8_guidance(tools).await;
+    args.guidance = modelm8_method_parts(tools).await;
+    if args.guidance.is_empty() {
+        args.guidance = modelm8_guidance(tools).await;
+    }
     crate::debuglog::log("design.guidance", json!({"chars": args.guidance.chars().count(), "text": args.guidance}));
     let args = &*args;
     let mut extra = String::new();
@@ -737,7 +768,7 @@ med bara det blocket, på samma språk. Behåll det som är rätt. Hitta inte p�
             soft_left.iter().take(12).map(|p| format!("- {p}")).collect::<Vec<_>>().join("\n"),
         );
         let mut messages = source_parts(args);
-        messages.push(method_part(&args.guidance));
+        messages.extend(method_messages(&args.guidance));
         messages.push(message);
         let reply = ask.ask_parts(messages).await.map_err(|e| format!("{}: rättningen misslyckades: {e}", raw.title))?;
         if let Some(fixed) = parse_blocks(&reply).into_iter().next() {
@@ -796,6 +827,31 @@ Output: Marketing leads, referrals, inbound inquiries, cold calls\nOutput: Quali
         let ok = "Process: Hantera lead\nInput: Inkommande förfrågan\nAktivitet: Kvalificera möjlighet — ansvarig: Säljare\nOutput: Kvalificerad möjlighet\nVägval: Är den relevant?\nNej: Output: Avböjd möjlighet";
         assert!(title_problems(ok, "Svenska").is_empty(), "{:?}", title_problems(ok, "Svenska"));
         assert!(title_problems("Output: Go/No-Go-beslut", "Svenska").is_empty());
+    }
+
+    #[test]
+    fn the_parts_of_modelm8s_method_are_separate_messages_before_jaines_addendum() {
+        let guidance = ["Del ett", "Del två"].join(PART_SEP);
+        let messages = method_messages(&guidance);
+        assert_eq!(messages.len(), 3);
+        assert!(messages[0].contains("Del ett") && messages[1].contains("Del två"));
+        assert!(messages[2].starts_with(METHOD));
+        assert_eq!(method_messages("äldre råd").len(), 1);
+        let long = "x".repeat(9000);
+        assert!(method_messages(&[long.as_str(), "b"].join(PART_SEP)).iter().all(|m| m.chars().count() < 8000));
+    }
+
+    struct Parts;
+    impl ModelTools for Parts {
+        async fn call(&self, name: &str, args: Value) -> Result<Value, String> {
+            assert_eq!((name, args["topic"].as_str()), ("get_methodology", Some("document-to-model")));
+            Ok(json!({"data": {"parts": [{"topic": "document-to-model", "text": "Steg"}, {"topic": "text-format", "text": "Format"}]}}))
+        }
+    }
+
+    #[tokio::test]
+    async fn the_method_package_is_read_from_parts() {
+        assert_eq!(modelm8_method_parts(&Parts).await, ["Steg", "Format"].join(PART_SEP));
     }
 
     #[test]
