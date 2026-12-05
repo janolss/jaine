@@ -13,6 +13,7 @@ let toastTimer;
 let lastTool = null;
 let waitingForModel = false;
 let modelLoad = 0;
+let pendingCreate = null;
 let selectionToken = null;
 
 $("back").href = `/simple/#${encodeURIComponent(token)}`;
@@ -314,19 +315,22 @@ async function loadProviders() {
 }
 $("create").onclick = async () => {
   const missionText = $("mission").value.trim();
-  if (!missionText || !selectionToken || $("model").disabled || !$("model").value) {
+  if (!pendingCreate && (!missionText || !selectionToken || $("model").disabled || !$("model").value)) {
     $("connection").textContent = "Ange uppdrag, välj källmapp och en tillgänglig modell."; return;
   }
   $("create").disabled = true;
   try {
-    const manifest = await request("/v1/ims/source-manifests", {
-      method: "POST", body: JSON.stringify({ projectId, missionText, selectionToken }),
-    });
+    if (!pendingCreate) {
+      const manifest = await request("/v1/ims/source-manifests", {
+        method: "POST", body: JSON.stringify({ projectId, missionText, selectionToken }),
+      });
+      pendingCreate = { projectId, sourceManifestId: manifest.manifestId,
+        provider: $("provider").value, model: $("model").value, idempotencyKey: crypto.randomUUID() };
+    }
     const created = await request("/v1/ims/runs", {
-      method: "POST",
-      body: JSON.stringify({ projectId, sourceManifestId: manifest.manifestId,
-        provider: $("provider").value, model: $("model").value, idempotencyKey: crypto.randomUUID() }),
+      method: "POST", body: JSON.stringify(pendingCreate),
     });
+    pendingCreate = null;
     runId = created.runId;
     params.set("runId", runId);
     history.replaceState(null, "", `${location.pathname}?${params}#${encodeURIComponent(token)}`);
@@ -334,7 +338,10 @@ $("create").onclick = async () => {
     initialEventsLoaded = false;
     render(created);
     await refresh();
-  } catch (error) { showError(error); }
+  } catch (error) {
+    if (error.status && error.status < 500) pendingCreate = null;
+    showError(error);
+  }
   finally { $("create").disabled = false; }
 };
 

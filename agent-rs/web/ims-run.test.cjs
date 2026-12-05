@@ -27,7 +27,7 @@ function harness(responses, search = "?projectId=p&runId=r") {
       calls.push({ url, options });
       const answer = responses.shift();
       assert.ok(answer, `unexpected request: ${url}`);
-      return { ok: answer.status !== 409, status: answer.status || 200, json: async () => answer.body };
+      return { ok: !answer.status || answer.status < 400, status: answer.status || 200, json: async () => answer.body };
     },
     setTimeout: fn => { timers.push(fn); return timers.length; },
     clearTimeout() {},
@@ -204,4 +204,30 @@ test("decision evidence opens the versioned artifact and renders source text as 
   await h.node("decision-detail").children[1].onclick();
   assert.equal(h.node("artifact-detail").children[2].textContent, "<script>inte HTML</script>");
   assert.match(h.node("artifact-detail").children[1].textContent, /source-1/);
+});
+
+test("retry after a transient create error reuses manifest and idempotency key", async () => {
+  const h = harness([
+    response({ providers: [{ id: "ollama", enabled: true }] }),
+    response({ runs: [] }),
+    response({ models: [{ id: "m", name: "M" }] }),
+    response({ path: "/chosen", selectionToken: "selected" }),
+    response({ manifestId: "manifest-1" }),
+    { status: 503, body: { error: "Backend unavailable" } },
+    response(view(1, 1)),
+    response(view(1, 1)),
+    response({ events: [event(1, "run.created")], gap: false }),
+  ], "?projectId=p");
+  await flush();
+  h.node("provider").value = "ollama";
+  h.node("model").value = "m";
+  h.node("mission").value = "Uppdrag";
+  await h.node("pick").onclick();
+  await h.node("create").onclick();
+  assert.match(h.node("connection").textContent, /Backend unavailable/);
+  await h.node("create").onclick();
+  assert.equal(h.calls.filter(call => call.url === "/v1/ims/source-manifests").length, 1);
+  const creates = h.calls.filter(call => call.url === "/v1/ims/runs").map(call => call.options.body);
+  assert.equal(creates.length, 2);
+  assert.equal(creates[0], creates[1]);
 });
