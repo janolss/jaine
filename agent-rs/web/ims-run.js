@@ -17,6 +17,8 @@ let modelLoad = 0;
 let pendingCreate = null;
 let loadedManifestId = null;
 let selectionToken = null;
+let pendingMessage = null;
+let sendingMessage = false;
 
 $("back").href = `/simple/#${encodeURIComponent(token)}`;
 
@@ -74,6 +76,8 @@ function render(snapshot) {
   $("stop").disabled = !["queued", "running", "waitingForDecision"].includes(run.state);
   $("resume").disabled = !["stopped", "blocked"].includes(run.state);
   $("fork").disabled = !run.lastCheckpoint || !["stopped", "blocked", "completed"].includes(run.state);
+  $("message-text").disabled = run.state === "completed" || pendingMessage !== null;
+  $("message-send").disabled = run.state === "completed" || sendingMessage;
   $("stop-detail").textContent = run.stopInfo
     ? `Avbrott: ${fieldText(run.stopInfo)}. Redan utförda externa ändringar bevaras.`
     : run.unresolvedOperations?.length
@@ -206,6 +210,11 @@ function appendEvents(events, notify) {
     li.textContent = `${event.at ? new Date(event.at).toLocaleString("sv-SE") : ""} · ${fieldText(event.message) || event.kind}`;
     $("events").append(li);
     cursor = event.seq;
+    if (event.kind === "user.message" || event.kind === "progress") {
+      const message = document.createElement("li");
+      message.textContent = `${event.kind === "user.message" ? "Du" : "Agent"}: ${fieldText(event.message)}`;
+      $("chat-log").append(message);
+    }
     if (["run.started", "resume.requested"].includes(event.kind) && Number.isSafeInteger(event.at)) {
       startedAt = event.at;
     }
@@ -232,9 +241,12 @@ async function refresh() {
   }
   if (cursor > snapshot.eventSeq) {
     $("events").replaceChildren();
+    $("chat-log").replaceChildren();
     cursor = 0;
     initialEventsLoaded = false;
     startInitialized = false;
+    pendingMessage = null;
+    $("chat-log").replaceChildren();
     throw new Error("Händelsesekvensen ändrades; läs om körningen");
   }
   await loadEvents(snapshot.eventSeq, -1);
@@ -283,6 +295,39 @@ async function command(name, extra = {}) {
     }
   }
 }
+
+$("message-form").onsubmit = async event => {
+  event.preventDefault();
+  if (!run || sendingMessage || run.state === "completed") return;
+  if (!pendingMessage) {
+    const text = $("message-text").value.trim();
+    const length = new TextEncoder().encode(text).length;
+    if (!length || length > 8000) {
+      $("message-status").textContent = "Meddelandet måste innehålla 1–8000 byte.";
+      return;
+    }
+    pendingMessage = { idempotencyKey: crypto.randomUUID(), text };
+  }
+  sendingMessage = true;
+  $("message-send").disabled = true;
+  $("message-text").disabled = true;
+  try {
+    const response = await request(`/v1/ims/runs/${encodeURIComponent(runId)}/messages`, {
+      method: "POST", body: JSON.stringify(pendingMessage),
+    });
+    if (!Number.isSafeInteger(response.eventSeq)) throw new Error("Ogiltigt meddelandesvar från servern");
+    pendingMessage = null;
+    $("message-text").value = "";
+    $("message-status").textContent = `Meddelandet sparades (händelse ${response.eventSeq}). Det är inget godkännande.${["stopped", "waitingForDecision"].includes(run.state) ? " Agenten läser det när arbetet fortsätter." : ""}`;
+  } catch (error) {
+    if (error.status && error.status < 500) pendingMessage = null;
+    $("message-status").textContent = `Meddelandet kunde inte bekräftas: ${error.message}${pendingMessage ? ". Försök igen med samma meddelande." : ""}`;
+  } finally {
+    sendingMessage = false;
+    $("message-send").disabled = run?.state === "completed";
+    $("message-text").disabled = run?.state === "completed" || pendingMessage !== null;
+  }
+};
 
 $("stop").onclick = () => {
   if (confirm("Avbryt stoppar nya skrivningar, men anrop som redan skickats till 2c8 kan ha utförts. Fortsätt?")) {

@@ -33,6 +33,7 @@ function harness(responses, search = "?projectId=p&runId=r") {
     clearTimeout() {},
     confirm: () => true,
     URLSearchParams,
+    TextEncoder,
     Date,
     Math,
   });
@@ -255,4 +256,43 @@ test("reopening a run displays its project-bound source status without exposing 
   assert.match(h.node("sources").children[1].children[0].textContent, /uppdrag.txt/);
   assert.match(h.node("sources").children[1].children[0].textContent, /80 000|80000/);
   assert.ok(h.calls.some(call => call.url.includes("/v1/ims/source-manifests/manifest-1?projectId=p")));
+});
+
+test("free chat saves a run message without approving a pending decision", async () => {
+  const waiting = { ...view(4, 1, "waitingForDecision"),
+    pendingDecision: { decisionId: "decision", title: "Granska pilot", classes: ["create"] } };
+  const h = harness([
+    response(waiting),
+    response({ events: [event(1, "decision.requested")], gap: false }),
+    response({ eventSeq: 2, deduplicated: false }),
+    response({ ...waiting, eventSeq: 2 }),
+    response({ events: [{ ...event(2, "user.message"), message: "Behöver vi ändra piloten?" }], gap: false }),
+  ]);
+  await flush();
+  h.node("message-text").value = "Behöver vi ändra piloten?";
+  await h.node("message-form").onsubmit({ preventDefault() {} });
+  const sent = h.calls.find(call => call.url.endsWith("/messages"));
+  assert.equal(JSON.parse(sent.options.body).text, "Behöver vi ändra piloten?");
+  assert.equal(h.calls.some(call => call.url.endsWith("/commands")), false);
+  assert.match(h.node("message-status").textContent, /inget godkännande/);
+  h.timers.shift()();
+  await flush();
+  assert.match(h.node("chat-log").children[0].textContent, /Du: Behöver vi ändra piloten/);
+  assert.equal(h.node("approve").disabled, false);
+});
+
+test("a transient chat failure retries the same message key", async () => {
+  const h = harness([
+    response(view(1, 1)),
+    response({ events: [event(1, "run.started")], gap: false }),
+    { status: 503, body: { error: "Storage unavailable" } },
+    response({ eventSeq: 2, deduplicated: false }),
+  ]);
+  await flush();
+  h.node("message-text").value = "Fråga";
+  await h.node("message-form").onsubmit({ preventDefault() {} });
+  await h.node("message-form").onsubmit({ preventDefault() {} });
+  const sent = h.calls.filter(call => call.url.endsWith("/messages")).map(call => call.options.body);
+  assert.equal(sent.length, 2);
+  assert.equal(sent[0], sent[1]);
 });
