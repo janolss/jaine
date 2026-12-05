@@ -587,7 +587,8 @@ impl Store {
         }
         self.tx(|tx| {
             let mut row = load(tx, run_id)?.ok_or(StoreError::NotFound)?;
-            if row.revision != command.expected_revision {
+            // Stopping is safe from any view; every other command needs the current one.
+            if row.revision != command.expected_revision && command.command != CommandKind::Stop {
                 return Err(StoreError::Stale);
             }
             let note = command.note.as_deref().map(|n| clip(n, 2000));
@@ -700,12 +701,42 @@ impl Store {
         .map(|(_, view)| view)
     }
 
-    pub(crate) fn report_progress(&self, run_id: &str, epoch: i64, message: &str) -> Result<(), StoreError> {
+    /// Progress, model waits and tool calls: they appear in the event log but do not change
+    /// what a client's decision rests on, so they leave the revision alone (a command sent
+    /// from a view a few seconds old must not conflict with every tool call).
+    pub(crate) fn activity(
+        &self,
+        run_id: &str,
+        epoch: i64,
+        kind: &str,
+        message: &str,
+        data: Value,
+    ) -> Result<(), StoreError> {
+        let kind: &'static str = match kind {
+            "progress" => "progress",
+            "provider.waiting" => "provider.waiting",
+            "tool.started" => "tool.started",
+            "tool.completed" => "tool.completed",
+            _ => return Err(StoreError::Invalid("unknown activity kind".into())),
+        };
         let message = clip(message, MAX_EVENT_MESSAGE);
-        self.owned(run_id, epoch, &[RunState::Running, RunState::Reconciling], |_, _| {
-            Ok(((), vec![ev("progress", Level::Info, message, json!({}))]))
+        self.tx(|tx| {
+            let mut row = load(tx, run_id)?.ok_or(StoreError::NotFound)?;
+            if row.worker_epoch != epoch || !matches!(row.state, RunState::Running | RunState::Reconciling) {
+                return Err(StoreError::Invalid("this worker no longer owns the run".into()));
+            }
+            row.event_seq += 1;
+            tx.execute(
+                "INSERT INTO events (run_id, seq, at, kind, level, message, data) VALUES (?1,?2,?3,?4,'info',?5,?6)",
+                params![row.run_id, row.event_seq, now_ms(), kind, message, bounded(data).to_string()],
+            )?;
+            tx.execute("UPDATE runs SET event_seq = ?2 WHERE run_id = ?1", params![row.run_id, row.event_seq])?;
+            Ok(())
         })
-        .map(|_| ())
+    }
+
+    pub(crate) fn report_progress(&self, run_id: &str, epoch: i64, message: &str) -> Result<(), StoreError> {
+        self.activity(run_id, epoch, "progress", message, json!({}))
     }
 
     pub(crate) fn request_decision(

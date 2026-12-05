@@ -805,3 +805,22 @@ fn other_write_paths_are_blocked_for_a_reserved_repository() {
     assert_eq!(write_blocked(&dir, REPO), None, "completion releases the repository");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn activity_does_not_change_the_revision_and_stop_works_from_a_stale_view() {
+    let store = store();
+    let (run, epoch) = running(&store, REPO);
+    let before = store.view(&run).unwrap().unwrap();
+    store.activity(&run, epoch, "tool.started", "find_models", json!({"toolName": "find_models"})).unwrap();
+    store.activity(&run, epoch, "provider.waiting", "Väntar", json!({})).unwrap();
+    assert!(store.activity(&run, epoch, "run.completed", "x", json!({})).is_err(), "no other kind may be emitted");
+    let after = store.view(&run).unwrap().unwrap();
+    assert_eq!(after.revision, before.revision);
+    assert_eq!(after.event_seq, before.event_seq + 2);
+    // A decision-bound command from the old view is still stale after a real change…
+    store.report_step(&run, epoch, "Nästa").unwrap();
+    assert_eq!(store.command(&run, &cmd("c", before.revision, CommandKind::Resume)), Err(StoreError::Stale));
+    // …but stopping is accepted from any view.
+    let stopped = store.command(&run, &cmd("s", before.revision, CommandKind::Stop)).unwrap().run;
+    assert_eq!(stopped.state, RunState::Stopped);
+}
