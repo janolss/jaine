@@ -243,6 +243,21 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
             return End::Settled;
         }
     }
+    // Nothing to settle: reconciling is only the check of sources and backend above.
+    let mut mode = d.job.mode;
+    let mut view = view;
+    if mode == Mode::Reconcile && view.unresolved_operations.is_empty() {
+        match store.finish_reconcile(run_id, epoch) {
+            Ok(after) => {
+                if after.state == super::RunState::WaitingForDecision {
+                    return End::Settled;
+                }
+                view = after;
+                mode = Mode::Continue;
+            }
+            Err(error) => return End::Failed(error.to_string()),
+        }
+    }
     let tool_schemas = {
         let mut tools = gate::exposed_schemas(d.modelm8_tools).as_array().cloned().unwrap_or_default();
         tools.extend(run_tool_definitions());
@@ -252,7 +267,7 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
     let source_tool = |name: &str| ctx.tools.iter().any(|t| t["function"]["name"] == name);
     let mut messages = vec![
         Message::new("system", SYSTEM),
-        Message::new("user", brief(store, &view, &ctx, d.job.mode)),
+        Message::new("user", brief(store, &view, &ctx, mode)),
     ];
     let handle = RunHandle { store, backend: d.backend, run_id, epoch, call_timeout: d.call_timeout };
     let mut reads_since_write = String::new();
@@ -325,7 +340,7 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
             let mut settled = false;
             let text: String = if let Some(local) = name.strip_prefix("ims_") {
                 let _ = local;
-                let result = run_tool(&d, &name, &args, &reads_since_write, wrote_since_read, &mut settled, &mut reconcile_reads);
+                let result = run_tool(&d, mode, &name, &args, &reads_since_write, wrote_since_read, &mut settled, &mut reconcile_reads);
                 match result {
                     Ok(text) => text,
                     Err(why) => json!({"error": why}).to_string(),
@@ -350,7 +365,7 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                 match (&outcome, class) {
                     (Outcome::Done { result, .. }, Some(ToolClass::Read)) => {
                         wrote_since_read = false;
-                        if d.job.mode == Mode::Reconcile {
+                        if mode == Mode::Reconcile {
                             reconcile_reads += 1;
                         }
                         if reads_since_write.len() < 1_000_000 {
@@ -384,6 +399,7 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
 
 fn run_tool<P: LlmProvider, B: Backend>(
     d: &Drive<'_, P, B>,
+    mode: Mode,
     name: &str,
     args: &Map<String, Value>,
     reads: &str,
@@ -448,7 +464,7 @@ fn run_tool<P: LlmProvider, B: Backend>(
             Ok(json!({"ok": true, "verified": checkpoint.verified}).to_string())
         }
         "ims_resolve_write" => {
-            if d.job.mode != Mode::Reconcile {
+            if mode != Mode::Reconcile {
                 return Err("only available while reconciling".into());
             }
             if *reconcile_reads == 0 {

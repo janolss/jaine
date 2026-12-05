@@ -741,6 +741,13 @@ pub(crate) async fn run_experimental_tool(
         }
         args.insert("repositoryId".into(), json!(repository));
     }
+    // A repository an IMS run has reserved is written only through that run's gate.
+    if !tools::is_read_only_tool(name)
+        && let Some(data) = project_data
+        && let Some(reason) = crate::ims_run::write_blocked(data, repository)
+    {
+        return Ok(json!({"error": reason, "tool": name}).to_string());
+    }
     let project_id = match crate::sessions::read_project(session_id) {
         Ok(Some((_, Some(project_id)))) => Some(project_id),
         Ok(_) => None,

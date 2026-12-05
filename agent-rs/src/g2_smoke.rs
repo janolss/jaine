@@ -28,6 +28,15 @@ struct Live<'a>(&'a AppState);
 
 impl ModelTools for Live<'_> {
     async fn call(&self, name: &str, args: Value) -> Result<Value, String> {
+        if !crate::tools::is_read_only_tool(name)
+            && let (Some(data), Some(repository)) = (
+                self.0.project_data.as_deref(),
+                args.get("repositoryId").and_then(Value::as_str),
+            )
+            && let Some(reason) = crate::ims_run::write_blocked(data, repository)
+        {
+            return Err(reason);
+        }
         let result = mcp::call_discovered_modelm8_tool(&self.0.config, name, args)
             .await
             .map_err(|error| error.to_string())?;

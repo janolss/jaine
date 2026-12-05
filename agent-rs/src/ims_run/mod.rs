@@ -355,3 +355,18 @@ pub(crate) fn install(config: &crate::config::Config, data: Option<&std::path::P
         Err(error) => tracing::warn!(%error, "IMS run storage could not be opened"),
     }
 }
+
+/// Every other JAIne path that could change 2c8 asks this first: a repository reserved by
+/// an IMS run is written only through that run's gate. An unreadable journal blocks too.
+pub(crate) fn write_blocked(data: &std::path::Path, repository_id: &str) -> Option<String> {
+    let repository = uuid::Uuid::parse_str(repository_id).ok()?.to_string();
+    match store::for_data(data).and_then(|store| store.reserved_by(&repository)) {
+        Ok(None) => None,
+        Ok(Some(run)) => Some(format!(
+            "The repository is reserved by IMS run {run}. Changes to it go through that run only; nothing was changed."
+        )),
+        Err(error) => Some(format!(
+            "The IMS run journal cannot be read ({error}), so a change to the repository is not allowed; nothing was changed."
+        )),
+    }
+}

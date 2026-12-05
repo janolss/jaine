@@ -758,6 +758,27 @@ mod agent_loop {
     }
 
     #[tokio::test]
+    async fn resuming_a_cleanly_stopped_run_needs_no_settling_and_carries_on() {
+        let store = store();
+        let backend = Mock::new(Mode::Ok);
+        let (run, epoch) = running(&store, REPO);
+        let view = store.view(&run).unwrap().unwrap();
+        store.command(&run, &cmd("s", view.revision, CommandKind::Stop)).unwrap();
+        let _ = epoch;
+        let stopped = store.view(&run).unwrap().unwrap();
+        assert_eq!(stopped.state, RunState::Stopped);
+        let resumed = store.command(&run, &cmd("r", stopped.revision, CommandKind::Resume)).unwrap().run;
+        assert_eq!(resumed.state, RunState::Reconciling);
+        let epoch = store.current_epoch(&run).unwrap();
+        let provider = Provider::new(vec![vec![("ims_complete", json!({"summary": "Klart"}))]]);
+        let end = run_drive(&store, &backend, &provider, &job(&store, &run, epoch, RunMode::Reconcile)).await;
+        assert_eq!(end, End::Settled);
+        assert_eq!(store.view(&run).unwrap().unwrap().state, RunState::Completed);
+        let kinds: Vec<String> = store.events_after(&run, 0, 500).unwrap().events.into_iter().map(|e| e.kind).collect();
+        assert!(kinds.contains(&"reconcile.done".to_owned()));
+    }
+
+    #[tokio::test]
     async fn the_agent_can_be_cancelled_between_calls() {
         let store = store();
         let backend = Mock::new(Mode::Ok);
@@ -768,4 +789,18 @@ mod agent_loop {
         assert_eq!(run_drive(&store, &backend, &provider, &j).await, End::Cancelled);
         assert_eq!(backend.count(), 0);
     }
+}
+
+#[test]
+fn other_write_paths_are_blocked_for_a_reserved_repository() {
+    let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target").join(format!("ims-reserved-{}", uuid::Uuid::new_v4()));
+    let store = store::for_data(&dir).unwrap();
+    assert_eq!(write_blocked(&dir, REPO), None);
+    let (run, epoch) = running(&store, REPO);
+    let reason = write_blocked(&dir, REPO).expect("reserved");
+    assert!(reason.contains(&run));
+    assert_eq!(write_blocked(&dir, OTHER), None);
+    store.complete(&run, epoch, "klart").unwrap();
+    assert_eq!(write_blocked(&dir, REPO), None, "completion releases the repository");
+    let _ = std::fs::remove_dir_all(dir);
 }
