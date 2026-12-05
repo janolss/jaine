@@ -480,11 +480,35 @@ async fn align_chain<T: ModelTools>(tools: &T, designs: &mut [Design]) {
     }
 }
 
+/// The version of the method a design was made under: a hash of what modelM8 says about naming,
+/// business objects and documents. A design made under other advice is made again. Empty when
+/// modelM8 cannot be asked, which matches nothing.
+pub(crate) async fn method_version<T: ModelTools>(tools: &T) -> String {
+    use sha2::{Digest, Sha256};
+    let mut digest = Sha256::new();
+    let mut read = 0;
+    for topic in ["naming", "business-objects", "documents-on-process"] {
+        if let Ok(value) = tools.call("get_methodology", json!({"topic": topic})).await {
+            digest.update(topic.as_bytes());
+            digest.update(value.to_string().as_bytes());
+            read += 1;
+        }
+    }
+    if read == 0 {
+        return String::new();
+    }
+    digest.finalize().iter().take(8).map(|b| format!("{b:02x}")).collect()
+}
+
 /// Takes up the processes the G1 reading already designed for this document, when they are in the
 /// language asked for and meet the handover. modelM8 checks the text again (it costs no model time),
 /// so what is built is as validated as a fresh design. `None` means: design it again.
 pub(crate) async fn from_stored<T: ModelTools>(tools: &T, stored: &Value, args: &DesignArgs<'_>) -> Option<Vec<Design>> {
     if stored["languageName"].as_str() != Some(args.language_name) {
+        return None;
+    }
+    let now = method_version(tools).await;
+    if now.is_empty() || stored["methodVersion"].as_str() != Some(now.as_str()) {
         return None;
     }
     let mut designs = Vec::new();
@@ -809,8 +833,10 @@ Output: Marketing leads, referrals, inbound inquiries, cold calls\nOutput: Quali
     }
 
     #[tokio::test]
-    async fn the_g1_design_is_reused_only_when_language_and_handover_fit() {
-        let stored = json!({"languageName": "svenska", "processes": [
+    async fn the_g1_design_is_reused_only_when_language_handover_and_method_version_fit() {
+        let version = method_version(&Accepting).await;
+        assert!(!version.is_empty());
+        let stored = json!({"languageName": "svenska", "methodVersion": version, "processes": [
             {"title": "P", "purpose": "", "source": "", "text": "Input: Order\nAktivitet: Skicka\nOutput: Paket", "notes": []}]});
         let args = |lang: &'static str, hands_over: Vec<String>| DesignArgs {
             entry_title: "t", file: "f", source_text: "", card_hint: None, language_name: lang,
@@ -819,6 +845,11 @@ Output: Marketing leads, referrals, inbound inquiries, cold calls\nOutput: Quali
         assert_eq!(from_stored(&Accepting, &stored, &args("svenska", vec!["Paket".into()])).await.map(|d| d.len()), Some(1));
         assert!(from_stored(&Accepting, &stored, &args("English", vec![])).await.is_none());
         assert!(from_stored(&Accepting, &stored, &args("svenska", vec!["Faktura".into()])).await.is_none());
+        let mut older = stored.clone();
+        older["methodVersion"] = json!("annan");
+        assert!(from_stored(&Accepting, &older, &args("svenska", vec![])).await.is_none());
+        older.as_object_mut().unwrap().remove("methodVersion");
+        assert!(from_stored(&Accepting, &older, &args("svenska", vec![])).await.is_none());
     }
 
     #[test]

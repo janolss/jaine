@@ -433,6 +433,7 @@ async fn design_document(
     Ok(json!({
         "languageId": primary,
         "languageName": language,
+        "methodVersion": crate::process_design::method_version(&tools).await,
         "processes": made.iter().map(|d| json!({
             "title": d.title, "purpose": d.purpose, "source": d.source, "text": d.text, "notes": d.notes,
         })).collect::<Vec<_>>(),
