@@ -12,11 +12,10 @@ eller leverans), var och en med eget start och slut och 4–9 aktiviteter i käl
 - Titlar är korta, aldrig meningar ur källan. Process 2–4 ord (högst 5), aktivitet 3–4 ord (högst 5), affärsobjekt 1–3 ord \
 (högst 5). Ingen uppräkning, parentes eller `A / B`. Detaljerna hör hemma i beskrivningen, inte i titeln.\n\
 - Allt är på primärspråket: titlar, roller, system och mallar. Översätt källans termer; bara egennamn, produkter och systemnamn behåller originalet.\n\
-- En symbol är ett namn. Flera roller eller system skrivs som en lista med komma, aldrig `A och B` eller `A / B` i samma namn.\n\
+- En symbol är ett namn. Står två roller eller system i källan som `A och B` eller `A / B`, dela upp dem i två namn i listan (`A, B`); lämna inte rollen tom för att slippa dela.\n\
 - Varje aktivitet följs av ett eget affärsobjekt enligt modelM8:s vägledning ovan: värdet eller leveransen som aktiviteten skapar \
 och som bär information vidare. Det är aldrig aktiviteten böjd som utförd, och aldrig `Resultat av …`. Nämner källan inget, \
 fråga dig vad nästa steg behöver få.\n\
-- Dokument i flödet skrivs med modelM8:s egna rader, på en egen rad direkt FÖRE aktiviteten de hör till: `Mall: <namn>` för mallar, blanketter och checklistor som rollen använder som stöd (ritas nedanför aktiviteten, Is used by) och `Styrdokument: <namn>` för policyer, riktlinjer, instruktioner och rutiner som styr hur aktiviteten ska utföras (ritas ovanför, Styr). `används:` på aktivitetsraden är bara IT-system och applikationer. Ett dokument är aldrig Input eller Output. Källdokumentet självt nämns inte; det länkas till processen separat.\n\
 - Ansvarig roll och system tas ur källan. Anger källan ingen roll utelämnar du rollen (aldrig `inte specificerad`).\n\
 - Hitta inte på steg, roller eller system som källan inte nämner.\n";
 
