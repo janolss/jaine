@@ -7,10 +7,12 @@
 
 #![allow(dead_code)]
 
+pub(crate) mod engine;
 pub(crate) mod gate;
+pub(crate) mod routes;
 pub(crate) mod store;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

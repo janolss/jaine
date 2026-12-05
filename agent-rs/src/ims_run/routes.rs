@@ -1,0 +1,309 @@
+//! HTTP surface of IMS runs: `/v1/ims/runs…`. The browser reads server projections and
+//! sends commands; it never sets a state or grants a mandate.
+
+use std::sync::Arc;
+
+use axum::{
+    body::Bytes,
+    extract::{Path as ApiPath, Query, State},
+    http::{HeaderMap, StatusCode, header},
+    response::{IntoResponse, Json, Response},
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use super::engine::{self, Engine};
+use super::{Command, RunView, StoreError};
+use crate::AppState;
+
+fn respond(status: StatusCode, value: Value) -> Response {
+    (status, [(header::CACHE_CONTROL, "no-store")], Json(value)).into_response()
+}
+
+fn authorized(headers: &HeaderMap, state: &AppState) -> bool {
+    crate::auth_ok(
+        headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()),
+        &state.config.agent_token,
+    )
+}
+
+fn engine_for(state: &AppState) -> Result<Arc<Engine>, Response> {
+    let Some(data) = state.project_data.as_deref() else {
+        return Err(respond(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error": "Project storage unavailable"}),
+        ));
+    };
+    engine::for_data(data).map_err(|error| {
+        tracing::warn!(%error, "IMS run storage unavailable");
+        respond(StatusCode::SERVICE_UNAVAILABLE, json!({"error": "Run storage unavailable"}))
+    })
+}
+
+fn canonical_uuid(text: &str) -> Option<Uuid> {
+    Uuid::parse_str(text).ok().filter(|id| id.to_string() == text)
+}
+
+/// The caller may see a run only while its project still exists.
+async fn project_exists(state: &AppState, project_id: &str) -> Result<(), Response> {
+    let (Some(data), Some(id)) = (state.project_data.clone(), canonical_uuid(project_id)) else {
+        return Err(respond(StatusCode::NOT_FOUND, json!({"error": "Project not found"})));
+    };
+    match tokio::task::spawn_blocking(move || crate::projects::lookup(&data, id)).await {
+        Ok(crate::projects::ProjectLookup::Found) => Ok(()),
+        Ok(crate::projects::ProjectLookup::NotFound) => {
+            Err(respond(StatusCode::NOT_FOUND, json!({"error": "Project not found"})))
+        }
+        _ => Err(respond(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error": "Project storage failed"}),
+        )),
+    }
+}
+
+fn error_response(error: StoreError, current: Option<RunView>) -> Response {
+    match error {
+        StoreError::NotFound => respond(StatusCode::NOT_FOUND, json!({"error": "Run not found"})),
+        StoreError::Stale => respond(
+            StatusCode::CONFLICT,
+            json!({"error": "stale", "message": "Körningen har ändrats; läs om den.", "run": current}),
+        ),
+        StoreError::KeyReused => respond(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            json!({"error": "idempotency-key-reused"}),
+        ),
+        StoreError::Invalid(why) => respond(StatusCode::BAD_REQUEST, json!({"error": why})),
+        StoreError::Reserved(_) => respond(
+            StatusCode::CONFLICT,
+            json!({"error": "repository-reserved", "message": "Målrepot används av en annan körning."}),
+        ),
+        StoreError::Storage(why) => {
+            tracing::warn!(error = %why, "IMS run storage failed");
+            respond(StatusCode::SERVICE_UNAVAILABLE, json!({"error": "Run storage failed"}))
+        }
+    }
+}
+
+/// Loads a run and checks that its project is still there.
+async fn visible_run(state: &AppState, engine: &Arc<Engine>, run_id: &str) -> Result<RunView, Response> {
+    if canonical_uuid(run_id).is_none() {
+        return Err(respond(StatusCode::BAD_REQUEST, json!({"error": "Invalid run ID"})));
+    }
+    let store = engine.store.clone();
+    let id = run_id.to_owned();
+    let view = tokio::task::spawn_blocking(move || store.view(&id))
+        .await
+        .map_err(|_| respond(StatusCode::SERVICE_UNAVAILABLE, json!({"error": "Run storage failed"})))?
+        .map_err(|error| error_response(error, None))?
+        .ok_or_else(|| error_response(StoreError::NotFound, None))?;
+    project_exists(state, &view.project_id).await?;
+    Ok(view)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CreateBody {
+    project_id: String,
+    idempotency_key: String,
+    source_manifest_id: String,
+    #[serde(default)]
+    instruction_version: Option<String>,
+}
+
+/// The instruction set the run starts from: the modelM8 method the agent reads.
+fn default_instruction_version() -> String {
+    "modelm8-method-v1".into()
+}
+
+pub(crate) async fn create(State(state): State<Arc<AppState>>, headers: HeaderMap, body: Bytes) -> Response {
+    if !authorized(&headers, &state) {
+        return respond(StatusCode::UNAUTHORIZED, json!({"error": "Unauthorized"}));
+    }
+    let Ok(body) = serde_json::from_slice::<CreateBody>(&body) else {
+        return respond(StatusCode::BAD_REQUEST, json!({"error": "Invalid request"}));
+    };
+    if canonical_uuid(&body.source_manifest_id).is_none() {
+        return respond(StatusCode::BAD_REQUEST, json!({"error": "Invalid sourceManifestId"}));
+    }
+    let engine = match engine_for(&state) {
+        Ok(engine) => engine,
+        Err(response) => return response,
+    };
+    if let Err(response) = project_exists(&state, &body.project_id).await {
+        return response;
+    }
+    let store = engine.store.clone();
+    let instruction = body.instruction_version.unwrap_or_else(default_instruction_version);
+    let created = tokio::task::spawn_blocking(move || {
+        store.create_run(&body.project_id, &body.idempotency_key, &body.source_manifest_id, &instruction)
+    })
+    .await;
+    match created {
+        Ok(Ok((view, true))) => {
+            engine.dispatch(&view.run_id);
+            respond(StatusCode::CREATED, json!(engine.store.view(&view.run_id).ok().flatten().unwrap_or(view)))
+        }
+        Ok(Ok((view, false))) => respond(StatusCode::OK, json!(view)),
+        Ok(Err(error)) => error_response(error, None),
+        Err(_) => respond(StatusCode::SERVICE_UNAVAILABLE, json!({"error": "Run storage failed"})),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ListQuery {
+    project_id: String,
+}
+
+pub(crate) async fn list(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<ListQuery>,
+) -> Response {
+    if !authorized(&headers, &state) {
+        return respond(StatusCode::UNAUTHORIZED, json!({"error": "Unauthorized"}));
+    }
+    let engine = match engine_for(&state) {
+        Ok(engine) => engine,
+        Err(response) => return response,
+    };
+    if let Err(response) = project_exists(&state, &query.project_id).await {
+        return response;
+    }
+    let store = engine.store.clone();
+    match tokio::task::spawn_blocking(move || store.list(&query.project_id)).await {
+        Ok(Ok(runs)) => respond(StatusCode::OK, json!({"runs": runs})),
+        Ok(Err(error)) => error_response(error, None),
+        Err(_) => respond(StatusCode::SERVICE_UNAVAILABLE, json!({"error": "Run storage failed"})),
+    }
+}
+
+pub(crate) async fn get(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    ApiPath(run_id): ApiPath<String>,
+) -> Response {
+    if !authorized(&headers, &state) {
+        return respond(StatusCode::UNAUTHORIZED, json!({"error": "Unauthorized"}));
+    }
+    let engine = match engine_for(&state) {
+        Ok(engine) => engine,
+        Err(response) => return response,
+    };
+    match visible_run(&state, &engine, &run_id).await {
+        Ok(view) => respond(StatusCode::OK, json!(view)),
+        Err(response) => response,
+    }
+}
+
+#[derive(Deserialize)]
+pub(crate) struct EventsQuery {
+    #[serde(default)]
+    after: i64,
+    #[serde(default)]
+    limit: Option<i64>,
+}
+
+pub(crate) async fn events(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    ApiPath(run_id): ApiPath<String>,
+    Query(query): Query<EventsQuery>,
+) -> Response {
+    if !authorized(&headers, &state) {
+        return respond(StatusCode::UNAUTHORIZED, json!({"error": "Unauthorized"}));
+    }
+    let engine = match engine_for(&state) {
+        Ok(engine) => engine,
+        Err(response) => return response,
+    };
+    if let Err(response) = visible_run(&state, &engine, &run_id).await {
+        return response;
+    }
+    let store = engine.store.clone();
+    let limit = query.limit.unwrap_or(200);
+    match tokio::task::spawn_blocking(move || store.events_after(&run_id, query.after, limit)).await {
+        Ok(Ok(page)) => respond(StatusCode::OK, json!(page)),
+        Ok(Err(error)) => error_response(error, None),
+        Err(_) => respond(StatusCode::SERVICE_UNAVAILABLE, json!({"error": "Run storage failed"})),
+    }
+}
+
+pub(crate) async fn command(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    ApiPath(run_id): ApiPath<String>,
+    body: Bytes,
+) -> Response {
+    if !authorized(&headers, &state) {
+        return respond(StatusCode::UNAUTHORIZED, json!({"error": "Unauthorized"}));
+    }
+    let Ok(command) = serde_json::from_slice::<Command>(&body) else {
+        return respond(StatusCode::BAD_REQUEST, json!({"error": "Invalid command"}));
+    };
+    let engine = match engine_for(&state) {
+        Ok(engine) => engine,
+        Err(response) => return response,
+    };
+    if let Err(response) = visible_run(&state, &engine, &run_id).await {
+        return response;
+    }
+    let store = engine.store.clone();
+    let id = run_id.clone();
+    let applied = tokio::task::spawn_blocking(move || store.command(&id, &command)).await;
+    match applied {
+        Ok(Ok(outcome)) => {
+            if !outcome.deduplicated {
+                engine.dispatch(&run_id);
+                if let Some(forked) = &outcome.forked {
+                    engine.dispatch(&forked.run_id);
+                }
+            }
+            let run = engine.store.view(&run_id).ok().flatten().unwrap_or(outcome.run);
+            let forked = outcome
+                .forked
+                .and_then(|forked| engine.store.view(&forked.run_id).ok().flatten());
+            respond(
+                StatusCode::OK,
+                json!({"run": run, "forkedRun": forked, "deduplicated": outcome.deduplicated}),
+            )
+        }
+        Ok(Err(error)) => {
+            let current = if matches!(error, StoreError::Stale) {
+                engine.store.view(&run_id).ok().flatten()
+            } else {
+                None
+            };
+            error_response(error, current)
+        }
+        Err(_) => respond(StatusCode::SERVICE_UNAVAILABLE, json!({"error": "Run storage failed"})),
+    }
+}
+
+pub(crate) async fn artifact(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    ApiPath((run_id, artifact_id)): ApiPath<(String, String)>,
+) -> Response {
+    if !authorized(&headers, &state) {
+        return respond(StatusCode::UNAUTHORIZED, json!({"error": "Unauthorized"}));
+    }
+    let engine = match engine_for(&state) {
+        Ok(engine) => engine,
+        Err(response) => return response,
+    };
+    if let Err(response) = visible_run(&state, &engine, &run_id).await {
+        return response;
+    }
+    let store = engine.store.clone();
+    match tokio::task::spawn_blocking(move || store.artifact(&run_id, &artifact_id)).await {
+        Ok(Ok(Some((meta, content, sources)))) => respond(
+            StatusCode::OK,
+            json!({"artifact": meta, "content": content, "sourceRefs": sources}),
+        ),
+        Ok(Ok(None)) => respond(StatusCode::NOT_FOUND, json!({"error": "Artifact not found"})),
+        Ok(Err(error)) => error_response(error, None),
+        Err(_) => respond(StatusCode::SERVICE_UNAVAILABLE, json!({"error": "Run storage failed"})),
+    }
+}

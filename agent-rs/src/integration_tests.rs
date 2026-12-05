@@ -13614,3 +13614,132 @@ async fn a_project_can_be_deleted_with_everything_stored_for_it() {
         .unwrap();
     assert_eq!(note.status(), StatusCode::OK);
 }
+
+#[tokio::test]
+async fn ims_run_lives_on_the_server_and_is_driven_by_commands() {
+    use crate::ims_run::tests::{Mock, Mode, Scripted};
+    use std::{fs, path::PathBuf, sync::Arc, time::Duration};
+    use tokio::sync::Notify;
+    use uuid::Uuid;
+
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join(format!("ims-run-http-{}", Uuid::new_v4()));
+    fs::create_dir_all(&root).unwrap();
+    let data = root.join("Data");
+    let repo = Uuid::new_v4().to_string();
+    let backend = Arc::new(Mock::new(Mode::Ok));
+    let engine = crate::ims_run::engine::for_data(&data).unwrap();
+    engine.set_factory(Arc::new(Scripted { backend: backend.clone(), repository: repo.clone() }));
+    let agent = serve(crate::router_with_project_data(
+        test_config("http://127.0.0.1:1", 5000, false, 1),
+        Some(data.clone()),
+    ))
+    .await;
+    let client = reqwest::Client::new();
+    let post = |path: String, body: Value| {
+        let client = client.clone();
+        let url = agent.url.clone();
+        async move {
+            client.post(format!("{url}{path}")).bearer_auth("test-token").json(&body).send().await.unwrap()
+        }
+    };
+    let get = |path: String| {
+        let client = client.clone();
+        let url = agent.url.clone();
+        async move { client.get(format!("{url}{path}")).bearer_auth("test-token").send().await.unwrap() }
+    };
+    let wait_for = |run: String, state: &'static str| {
+        let get = &get;
+        async move {
+            for _ in 0..200 {
+                let view: Value = get(format!("/v1/ims/runs/{run}")).await.json().await.unwrap();
+                if view["state"] == state {
+                    return view;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            panic!("run never reached {state}");
+        }
+    };
+
+    // Access is checked on every call.
+    let anonymous = client.get(format!("{}/v1/ims/runs?projectId={}", agent.url, Uuid::new_v4())).send().await.unwrap();
+    assert_eq!(anonymous.status(), 401);
+    let project: Value = post("/v1/projects".into(), json!({"name": "IMS"})).await.json().await.unwrap();
+    let project_id = project["id"].as_str().unwrap().to_owned();
+    let manifest = Uuid::new_v4().to_string();
+    let body = json!({"projectId": project_id, "idempotencyKey": "start-1", "sourceManifestId": manifest});
+    let created = post("/v1/ims/runs".into(), body.clone()).await;
+    assert_eq!(created.status(), 201);
+    let created: Value = created.json().await.unwrap();
+    let run = created["runId"].as_str().unwrap().to_owned();
+    // The browser never looked again; the run went on by itself to the decision.
+    let waiting = wait_for(run.clone(), "waitingForDecision").await;
+    assert_eq!(post("/v1/ims/runs".into(), body).await.status(), 200, "retry returns the same run");
+    assert_eq!(waiting["pendingDecision"]["repositoryId"], repo);
+    assert_eq!(backend.calls.lock().unwrap().len(), 0, "nothing was written before approval");
+
+    let decision = waiting["pendingDecision"]["decisionId"].as_str().unwrap().to_owned();
+    let stale = post(format!("/v1/ims/runs/{run}/commands"), json!({
+        "idempotencyKey": "ap-0", "expectedRevision": 1, "command": "approve", "decisionId": decision
+    })).await;
+    assert_eq!(stale.status(), 409);
+    assert_eq!(stale.json::<Value>().await.unwrap()["run"]["revision"], waiting["revision"]);
+    let approve = json!({
+        "idempotencyKey": "ap-1", "expectedRevision": waiting["revision"], "command": "approve", "decisionId": decision
+    });
+    assert_eq!(post(format!("/v1/ims/runs/{run}/commands"), approve.clone()).await.status(), 200);
+    let done = wait_for(run.clone(), "completed").await;
+    let retry: Value = post(format!("/v1/ims/runs/{run}/commands"), approve).await.json().await.unwrap();
+    assert_eq!(retry["deduplicated"], true);
+    assert_eq!(backend.calls.lock().unwrap().len(), 1, "an approval retry sends nothing twice");
+    assert_eq!(done["lastCheckpoint"]["verified"], true);
+
+    // Events: snapshot first, then after the cursor; the last event is the completion.
+    let page: Value = get(format!("/v1/ims/runs/{run}/events?after=0")).await.json().await.unwrap();
+    assert_eq!(page["nextAfter"], done["eventSeq"]);
+    let kinds: Vec<&str> = page["events"].as_array().unwrap().iter().map(|e| e["kind"].as_str().unwrap()).collect();
+    assert_eq!(kinds.last(), Some(&"run.completed"));
+    assert!(kinds.contains(&"write.intent") && kinds.contains(&"write.outcome"));
+    let tail: Value = get(format!("/v1/ims/runs/{run}/events?after={}", page["nextAfter"])).await.json().await.unwrap();
+    assert!(tail["events"].as_array().unwrap().is_empty());
+
+    // Fork from the checkpoint: a new run; the first stays completed with its repository.
+    let checkpoint = done["lastCheckpoint"]["checkpointId"].as_str().unwrap();
+    let fork: Value = post(format!("/v1/ims/runs/{run}/commands"), json!({
+        "idempotencyKey": "fork-1", "expectedRevision": done["revision"], "command": "forkFromCheckpoint", "checkpointId": checkpoint
+    })).await.json().await.unwrap();
+    let forked = fork["forkedRun"]["runId"].as_str().unwrap().to_owned();
+    assert_eq!(fork["forkedRun"]["forkedFrom"]["checkpointId"], checkpoint);
+    wait_for(forked.clone(), "waitingForDecision").await;
+    let source: Value = get(format!("/v1/ims/runs/{run}")).await.json().await.unwrap();
+    assert_eq!(source["state"], "completed");
+
+    // Stop while a write is in flight: stopping, then stopped once the call returned.
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    backend.set(Mode::Hold(entered.clone(), release.clone()));
+    let forked_view: Value = get(format!("/v1/ims/runs/{forked}")).await.json().await.unwrap();
+    let forked_decision = forked_view["pendingDecision"]["decisionId"].as_str().unwrap();
+    // The first run completed, so its repository was released and the branch may take it.
+    let approved = post(format!("/v1/ims/runs/{forked}/commands"), json!({
+        "idempotencyKey": "ap-f", "expectedRevision": forked_view["revision"], "command": "approve", "decisionId": forked_decision
+    })).await;
+    assert_eq!(approved.status(), 200);
+    entered.notified().await;
+    let running: Value = get(format!("/v1/ims/runs/{forked}")).await.json().await.unwrap();
+    assert_eq!(running["unresolvedOperations"].as_array().unwrap().len(), 1);
+    let stopping: Value = post(format!("/v1/ims/runs/{forked}/commands"), json!({
+        "idempotencyKey": "stop-f", "expectedRevision": running["revision"], "command": "stop"
+    })).await.json().await.unwrap();
+    assert_eq!(stopping["run"]["state"], "stopping");
+    release.notify_one();
+    let stopped = wait_for(forked.clone(), "stopped").await;
+    assert_eq!(stopped["stopInfo"]["unknownWrites"], 0);
+    assert_eq!(stopped["state"], "stopped");
+    let events: Value = get(format!("/v1/ims/runs/{forked}/events?after=0")).await.json().await.unwrap();
+    assert!(events["events"].as_array().unwrap().iter().any(|e| e["kind"] == "stop.confirmed"));
+    assert_eq!(backend.calls.lock().unwrap().len(), 2);
+    let _ = fs::remove_dir_all(root);
+}

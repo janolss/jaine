@@ -4,6 +4,7 @@ use std::time::Duration;
 use serde_json::{Map, Value, json};
 use tokio::sync::Notify;
 
+use super::engine;
 use super::gate::{Backend, BackendError, Outcome, RunHandle};
 use super::store::Store;
 use super::*;
@@ -60,7 +61,7 @@ fn running(store: &Store, repo: &str) -> (String, i64) {
 }
 
 #[derive(Clone)]
-enum Mode {
+pub(crate) enum Mode {
     Ok,
     Reject,
     Hang,
@@ -68,16 +69,16 @@ enum Mode {
     Hold(Arc<Notify>, Arc<Notify>),
 }
 
-struct Mock {
-    calls: Mutex<Vec<(String, Value)>>,
+pub(crate) struct Mock {
+    pub(crate) calls: Mutex<Vec<(String, Value)>>,
     mode: Mutex<Mode>,
 }
 
 impl Mock {
-    fn new(mode: Mode) -> Self {
+    pub(crate) fn new(mode: Mode) -> Self {
         Self { calls: Mutex::new(vec![]), mode: Mutex::new(mode) }
     }
-    fn set(&self, mode: Mode) {
+    pub(crate) fn set(&self, mode: Mode) {
         *self.mode.lock().unwrap() = mode;
     }
     fn count(&self) -> usize {
@@ -425,4 +426,52 @@ fn a_replaced_worker_cannot_report() {
     store.command(&run, &cmd("s", view.revision, CommandKind::Stop)).unwrap();
     assert!(store.report_step(&run, epoch, "late").is_err());
     assert!(store.complete(&run, epoch, "done").is_err());
+}
+
+/// A scripted agent: asks for a decision, then writes one model and completes.
+pub(crate) struct Scripted {
+    pub(crate) backend: Arc<Mock>,
+    pub(crate) repository: String,
+}
+
+impl engine::AgentFactory for Scripted {
+    fn start(&self, job: engine::Job) -> engine::BoxFuture {
+        let backend = self.backend.clone();
+        let repository = self.repository.clone();
+        Box::pin(async move {
+            let store = &job.store;
+            let (run, epoch) = (job.run_id.as_str(), job.epoch);
+            match job.mode {
+                engine::Mode::Fresh => {
+                    let _ = store.report_step(run, epoch, "Läser uppdraget");
+                    let _ = store.save_artifact(run, epoch, "pilot-design", "design", "{\"processes\":[]}", &json!(["s1"]));
+                    let _ = store.request_decision(
+                        run,
+                        epoch,
+                        &DecisionRequest {
+                            title: "Börja bygga piloten".into(),
+                            summary: "Designen är klar.".into(),
+                            evidence: vec![],
+                            repository_id: Some(repository),
+                            classes: vec![ToolClass::Create, ToolClass::Modify],
+                            area: Some("Sälj".into()),
+                        },
+                    );
+                }
+                engine::Mode::Continue => {
+                    let _ = store.report_step(run, epoch, "Bygger piloten");
+                    let h = RunHandle { store, backend: &*backend, run_id: run, epoch, call_timeout: Duration::from_secs(5) };
+                    let outcome = h.execute("create_process_model", args(json!({"title": "Sälj"})), true).await;
+                    if matches!(outcome, Outcome::Done { .. }) && !job.cancel.is_cancelled() {
+                        let _ = store.record_model(run, epoch, "m-1", "Sälj", true);
+                        let _ = store.save_checkpoint(run, epoch, "Pilot klar", true);
+                        let _ = store.complete(run, epoch, "Piloten är byggd och verifierad");
+                    }
+                }
+                engine::Mode::Reconcile => {
+                    let _ = store.block(run, epoch, "Inte skriptad", json!({}));
+                }
+            }
+        })
+    }
 }

@@ -271,7 +271,7 @@ pub(crate) fn for_data(data: &Path) -> Result<Arc<Store>, StoreError> {
         return Ok(store.clone());
     }
     let dir = data.join("ims-runs");
-    crate::platform::private_fs::create_parents(&dir.join(DB_NAME)).map_err(StoreError::Storage)?;
+    crate::platform::private_fs::create_parents(&dir).map_err(StoreError::Storage)?;
     crate::platform::private_fs::private_dir(&dir).map_err(StoreError::Storage)?;
     let store = Arc::new(Store::open(&dir.join(DB_NAME))?);
     stores.push((data.to_path_buf(), store.clone()));
@@ -1057,7 +1057,7 @@ impl Store {
         result: OpResult,
         evidence: Value,
     ) -> Result<RunView, StoreError> {
-        self.mutate(run_id, |tx, row| {
+        self.mutate(run_id, |tx, _row| {
             let (state, tool): (String, String) = tx
                 .query_row(
                     "SELECT state, tool FROM operations WHERE op_id = ?1 AND run_id = ?2",

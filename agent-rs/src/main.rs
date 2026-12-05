@@ -1888,6 +1888,14 @@ fn router_with_project_data(
             post(bind_session_project).get(read_session_project),
         )
         .route("/v1/projects", post(projects::create).get(projects::list))
+        .route("/v1/ims/runs", post(ims_run::routes::create).get(ims_run::routes::list))
+        .route("/v1/ims/runs/{run_id}", get(ims_run::routes::get))
+        .route("/v1/ims/runs/{run_id}/events", get(ims_run::routes::events))
+        .route("/v1/ims/runs/{run_id}/commands", post(ims_run::routes::command))
+        .route(
+            "/v1/ims/runs/{run_id}/artifacts/{artifact_id}",
+            get(ims_run::routes::artifact),
+        )
         .route(
             "/v1/projects/{id}/ims/runs",
             post(ims_workflow::create_run).get(ims_workflow::list_runs),
