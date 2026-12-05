@@ -154,22 +154,22 @@
 
             <form id="handoff-form" class="step-form guided-form" hidden>
               <section class="guided-section">
-                <h3>1. Stäm av leverablerna mellan processerna</h3>
-                <p>En leverabel är något som en process lämnar över till en annan, till exempel ett dokument, ett beslut eller ett ärende. JAIne har gjort ett förslag utifrån processkorten. Läs det, rätta det tillsammans med verksamheten och godkänn när det stämmer. Texten är redigerbar och sparas först när du trycker på knappen längst ned.</p>
-                <label for="handoff-contract">Leverabler mellan processer <span>Valfritt. Ett block per överlämning, med en tom rad emellan, processernas namn som i registret. Lämna tomt om processerna inte lämnar över något till varandra.</span></label>
-                <textarea id="handoff-contract" rows="14" maxlength="16384" placeholder="Process: Sälja -> Leverera&#10;Leverabler: Handoverdokument, Leveransavtal&#10;&#10;Process: Hantera incidenter -> Problemhantering&#10;Leverabler: Problemärende, Stängd incident"></textarea>
+                <h3>JAIne har förberett överlämningen</h3>
+                <p>JAIne har läst processkorten och 2c8 och förberett leveranserna mellan processerna, målrepositoryt, språken och dokumentroten. Läs sammanfattningen och godkänn när den stämmer med verksamheten. Det här steget ändrar inget i 2c8 förrän du godkänner; då skapar JAIne målrepositoryt om det saknas.</p>
+                <p id="handoff-auto-status" role="status"></p>
+                <p id="handoff-prepared" class="check-status"></p>
                 <p id="handoff-contract-problems" class="hint" role="status"></p>
                 <p id="handoff-suggestion-note" class="hint"></p>
-                <h4 class="summary-heading">Så här ser det ut per process</h4>
+                <h4 id="handoff-summary-heading" class="summary-heading">Så här ser det ut per process</h4>
                 <div id="handoff-summary" class="handoff-summary"></div>
-                <label class="review-check"><input id="handoff-contract-reviewed" type="checkbox">
-                  Jag har stämt av leverablerna med verksamheten.</label>
               </section>
-              <section class="guided-section">
-                <h3>2. Förbered G2 i 2c8</h3>
-                <p>Välj målrepository och vilka språk modellerna ska skapas på. JAIne hämtar resten från 2c8, och kan skapa repositoryt åt dig om det inte finns.</p>
+              <details id="handoff-adjust" class="guided-section">
+                <summary>Justera själv (valfritt)</summary>
+                <p>En leverans är något som en process lämnar över till en annan, till exempel ett dokument, ett beslut eller ett ärende. Texten sparas först när du godkänner.</p>
+                <label for="handoff-contract">Leveranser mellan processer <span>Valfritt. Ett block per överlämning, med en tom rad emellan, processernas namn som i registret. Lämna tomt om processerna inte lämnar över något till varandra.</span></label>
+                <textarea id="handoff-contract" rows="14" maxlength="16384" placeholder="Process: Sälja -> Leverera&#10;Leverabler: Handoverdokument, Leveransavtal&#10;&#10;Process: Hantera incidenter -> Problemhantering&#10;Leverabler: Problemärende, Stängd incident"></textarea>
                 <label for="handoff-target-repository">Målrepository i 2c8</label>
-                <select id="handoff-target-repository" required>
+                <select id="handoff-target-repository">
                   <option value="">Hämtar repositoryn …</option>
                 </select>
                 <p id="handoff-repository-status" class="hint" role="status"></p>
@@ -179,11 +179,10 @@
                   <label for="handoff-new-repository-name">Namn på det nya repositoryt <span>JAIne skapar det i 2c8 när du sparar</span></label>
                   <input id="handoff-new-repository-name" type="text" maxlength="256" autocomplete="off">
                 </div>
-                <div id="handoff-confirmations">
-                  <label class="review-check"><input id="handoff-repository-confirmed" type="checkbox">
-                    Det här är målrepositoryt som verksamheten har godkänt.</label>
-                  <label class="review-check"><input id="handoff-empty-confirmed" type="checkbox">
-                    Jag har kontrollerat i 2c8 att repositoryt inte har några modeller.</label>
+                <div id="handoff-confirmations" hidden>
+                  <input id="handoff-repository-confirmed" type="checkbox" tabindex="-1">
+                  <input id="handoff-empty-confirmed" type="checkbox" tabindex="-1">
+                  <input id="handoff-contract-reviewed" type="checkbox" tabindex="-1">
                 </div>
                 <label for="handoff-primary-locale">Standardspråk <span>Modellerna skapas först på det här språket</span></label>
                 <select id="handoff-primary-locale"></select>
@@ -199,56 +198,46 @@
                   <label for="handoff-root-value">Dokumentrotens adress (URL)</label>
                   <input id="handoff-root-value" type="text" maxlength="2048" placeholder="https://… eller file:///…">
                 </details>
-              </section>
-              <p class="hint">Det här steget ändrar inget i 2c8. G2-verktygen aktiveras när du har bekräftat repositoryt och att det är tomt.</p>
-              <button id="handoff-submit" type="submit" class="primary">Spara överlämningen och börja G2</button>
+              </details>
+              <button id="handoff-submit" type="submit" class="primary">Godkänn och gå vidare till G2</button>
             </form>
 
             <form id="g2-form" class="step-form guided-form" hidden>
               <section class="guided-section">
-                <h3>1. Kontrollera målrepositoryt</h3>
+                <h3>JAIne kontrollerar repositoryt och dokumentlänken</h3>
                 <p id="g2-target-summary" class="hint"></p>
-                <p class="hint">Språk och dokumentrot kommer från det granskade överlämningsunderlaget. Vill du ändra dem, starta en ny körning vid överlämningen.</p>
-                <details>
-                  <summary>Språk och dokumentrot från överlämningen</summary>
-                  <label for="g2-language-ids">Språk-ID:n <span>1–16, ett per rad; första raden är primärspråket</span></label>
-                  <textarea id="g2-language-ids" rows="3" readonly required></textarea>
-                  <label for="g2-root-key">Nyckel för dokumentrot</label>
-                  <input id="g2-root-key" type="text" maxlength="64" readonly required>
-                  <label for="g2-root-value">Dokumentrotens URL</label>
-                  <input id="g2-root-value" type="text" maxlength="2048" readonly required>
-                </details>
+                <p id="g2-setup-summary" class="hint"></p>
+                <p>JAIne kontrollerar att målrepositoryt finns och är tomt och att skrivlåset ligger på det. Sedan körs ett smoketest av dokumentlänken: en tillfällig modell och symbol skapas, länkas till en testfil, kontrolleras för alla språk och tas bort igen. Skrivning och radering måste vara påslagna i inställningarna.</p>
+                <div class="guided-actions">
+                  <button id="g2-auto-start" type="button">Låt JAIne köra kontrollerna</button>
+                </div>
+                <p id="g2-auto-status" role="status"></p>
                 <p id="g2-check-status" class="check-status" role="status">JAIne kontrollerar målrepositoryt …</p>
+                <p id="g2-smoke-status" class="hint" role="status"></p>
+              </section>
+              <div id="g2-manual" hidden>
+                <textarea id="g2-language-ids" rows="3" readonly></textarea>
+                <input id="g2-root-key" type="text" maxlength="64" readonly>
+                <input id="g2-root-value" type="text" maxlength="2048" readonly>
                 <button id="g2-check-run" type="button" class="quiet">Kontrollera igen</button>
-                <div id="g2-check-boxes" hidden>
+                <div id="g2-check-boxes">
                   <input id="g2-repository-confirmed" type="checkbox" tabindex="-1">
                   <input id="g2-empty-confirmed" type="checkbox" tabindex="-1">
                   <input id="g2-scope-locked" type="checkbox" tabindex="-1">
                 </div>
-              </section>
-              <section class="guided-section">
-                <h3>2. Testa dokumentlänken</h3>
-                <p>JAIne kör ett smoketest: en tillfällig modell och symbol skapas i målrepositoryt. Du måste först ha bekräftat repositoryt och att det är tomt. Sedan skapar JAIne en testfil, länkar den till symbolen och kontrollerar länken, och du rensar bort allt efteråt. Skrivning och radering måste vara påslagna i inställningarna.</p>
-                <div class="guided-actions">
-                  <button id="g2-smoke-create" type="button" class="quiet">Kör smoketest</button>
-                  <button id="g2-smoke-cleanup" type="button" class="quiet">Rensa bort smoketestet</button>
-                </div>
-                <p id="g2-smoke-status" class="hint" role="status"></p>
-                <label for="g2-smoke-symbol">ID för den tillfälliga smoketest-symbolen</label>
-                <input id="g2-smoke-symbol" type="text" autocomplete="off" placeholder="00000000-0000-4000-8000-000000000000">
-                <label class="review-check"><input id="g2-smoke-link-verified" type="checkbox">
-                  Jag har kontrollerat att testlänken pekar på rätt symbol och dokument.</label>
-                <label class="review-check"><input id="g2-languages-verified" type="checkbox">
-                  Jag har kontrollerat dokumentlänkarna för alla språk.</label>
-                <label class="review-check"><input id="g2-fixture-removed" type="checkbox">
-                  Smoketestet, länken och dokumentet är borttagna.</label>
-              </section>
+                <button id="g2-smoke-create" type="button" class="quiet">Kör smoketest</button>
+                <button id="g2-smoke-cleanup" type="button" class="quiet">Rensa bort smoketestet</button>
+                <input id="g2-smoke-symbol" type="text" autocomplete="off" tabindex="-1">
+                <input id="g2-smoke-link-verified" type="checkbox" tabindex="-1">
+                <input id="g2-languages-verified" type="checkbox" tabindex="-1">
+                <input id="g2-fixture-removed" type="checkbox" tabindex="-1">
+                <button id="g2-save" type="submit" class="quiet">Spara G2</button>
+              </div>
               <p id="g2-status" role="status"></p>
               <div class="guided-actions">
-                <button id="g2-save" type="submit" class="quiet">Spara G2 och fortsätt senare</button>
                 <button id="g2-approve" type="button" class="primary">Godkänn G2 och gå vidare till piloten</button>
               </div>
-              <p class="hint">Godkännandet är ditt eget intyg. JAIne kontrollerar det inte automatiskt i 2c8. Varje ändring av en modell måste fortfarande godkännas för sig.</p>
+              <p class="hint">Knappen blir aktiv när JAIne har kontrollerat repositoryt, skrivlåset och dokumentlänken. Varje ändring av en modell måste fortfarande godkännas för sig.</p>
             </form>
 
             <section id="pilot-workflow" class="step-form guided-form" hidden>

@@ -88,6 +88,7 @@ function harness(modelReplies, extraReplies = {}) {
     "g2-repository-confirmed", "g2-empty-confirmed", "g2-scope-locked", "g2-smoke-symbol",
     "g2-smoke-link-verified", "g2-smoke-create", "g2-smoke-cleanup", "g2-smoke-status", "g2-languages-verified", "g2-fixture-removed", "g2-status",
     "g2-save", "g2-approve", "project-delete", "g2-check-status", "g2-check-run", "g2-check-boxes",
+    "handoff-auto-status", "handoff-prepared", "handoff-adjust", "handoff-summary-heading", "g2-auto-start", "g2-auto-status", "g2-setup-summary", "g2-manual",
     "pilot-workflow", "pilot-work-section", "pilot-target-summary", "pilot-saved-area",
     "pilot-design-status", "pilot-design", "pilot-design-retry", "pilot-handoff-status", "pilot-handoff",
     "pilot-handoff-retry", "pilot-area",
@@ -3093,9 +3094,17 @@ test("the handoff step fills repository, languages, document root and contract w
   assert.equal(elements["handoff-summary"].children.length, 1);
   assert.match(elements["handoff-autofill-status"].textContent, /valdes automatiskt/);
   assert.match(elements["handoff-autofill-status"].textContent, /inga modeller/);
-  // The confirmations stay with the person.
-  assert.equal(elements["handoff-repository-confirmed"].checked, false);
-  assert.equal(elements["handoff-empty-confirmed"].checked, false);
+  // JAIne's own reading of the repository (no models) is the confirmation; nobody ticks anything.
+  assert.equal(elements["handoff-repository-confirmed"].checked, true);
+  assert.equal(elements["handoff-empty-confirmed"].checked, true);
+  assert.match(elements["handoff-prepared"].textContent, /✓ Målrepository: .*finns och är tomt/);
+  assert.match(elements["handoff-prepared"].textContent, /✓ Språk: Svenska och Engelska/);
+  assert.match(elements["handoff-prepared"].textContent, /✓ Dokumentrot: .*file:\/\/\/Users\/x\/Acme\//);
+  assert.match(elements["handoff-prepared"].textContent, /✓ Leveranser: 2 mellan 2 processer/);
+  assert.doesNotMatch(elements["handoff-prepared"].textContent, /[0-9a-f]{8}-[0-9a-f]{4}-/);
+  assert.match(elements["handoff-auto-status"].textContent, /är förberedd/);
+  assert.equal(elements["handoff-auto-status"].dataset.busy, undefined);
+  assert.equal(elements["handoff-adjust"].open, false);
   const setupCall = calls.find(call => call.url.startsWith("/simple/repository-setup"));
   assert.match(setupCall.url, /repositoryId=bbbbbbbb/);
   assert.equal(elements["handoff-primary-locale"].value, "sv_SE");
@@ -3138,7 +3147,7 @@ test("a missing target repository can be created from the handoff step and is th
   assert.equal(elements["handoff-secondary-locale"].value, "en_GB");
   // No match: "create new" is chosen for the person, who is only asked for the name.
   assert.equal(elements["handoff-target-repository"].value, "__new__");
-  assert.equal(elements["handoff-confirmations"].hidden, true);
+  assert.match(elements["handoff-prepared"].textContent, /Acme IMS. JAIne skapar det i 2c8 när du godkänner/);
   await vm.runInNewContext("createHandoffRepository()", context);
   const create = calls.find(call => call.url === "/simple/create-repository");
   assert.deepEqual(JSON.parse(create.options.body), { name: "Acme IMS", primaryLocale: "sv_SE", secondaryLocale: "en_GB" });
@@ -3309,4 +3318,115 @@ test("the repository name agreed in G0 wins over the name derived from the folde
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(elements["handoff-target-repository"].value, "__new__");
   assert.equal(elements["handoff-new-repository-name"].value, "loop5_TechSeed IMS");
+});
+
+// ---------------------------------------------------------------------------
+// AP2: handoff and G2 are one click plus an approval.
+// ---------------------------------------------------------------------------
+async function g2AutoHarness({ check, smoke }) {
+  const sequence = [];
+  const { elements, context, ready } = harness([], {
+    __fetch: async (url, options) => {
+      if (url.endsWith("/g2-check")) { sequence.push("check"); return check; }
+      if (url.endsWith("/g2-smoke")) {
+        const action = JSON.parse(options.body).action;
+        sequence.push(action);
+        return smoke[action];
+      }
+      return undefined;
+    }
+  });
+  await ready;
+  vm.runInNewContext(`
+    activeProject = { id: "p", definition: { name: "P" } };
+    activeRun = { id: "run", projectId: "p", phase: "g2", status: "in_progress",
+      targetRepositoryId: "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee" };
+    projectRuns = [{ id: "run" }];
+    saveG2Progress = async () => true;
+  `, context);
+  elements["g2-language-ids"].value = "11111111-1111-4111-8111-111111111111";
+  elements["g2-root-key"].value = "ims-docs";
+  elements["g2-root-value"].value = "https://example.test/ims/";
+  return { elements, context, sequence };
+}
+
+const g2Ok = { repositoryConfirmed: true, emptyRepositoryConfirmed: true, writeScopeLocked: true, problems: [] };
+const g2Created = { status: "created", symbolId: "22222222-2222-4222-8222-222222222222", linkVerified: true, steps: ["Skapad."] };
+
+test("G2 runs check, smoke test and cleanup from one click and only then lets the person approve", async () => {
+  const { elements, sequence } = await g2AutoHarness({
+    check: g2Ok, smoke: { create: g2Created, cleanup: { status: "removed", steps: ["Borttagen."] } }
+  });
+  await elements["g2-auto-start"].emit("click");
+  assert.deepEqual(sequence, ["check", "create", "cleanup"]);
+  assert.equal(elements["g2-smoke-link-verified"].checked, true);
+  assert.equal(elements["g2-languages-verified"].checked, true);
+  assert.equal(elements["g2-fixture-removed"].checked, true);
+  assert.equal(elements["g2-approve"].disabled, false);
+  assert.match(elements["g2-auto-status"].textContent, /^Klart:/);
+  assert.equal(elements["g2-auto-status"].dataset.busy, undefined);
+  assert.equal(elements["g2-auto-start"].disabled, false);
+});
+
+test("G2 writes nothing when the repository check fails, and reports a link that did not verify", async () => {
+  const refused = await g2AutoHarness({
+    check: { ...g2Ok, emptyRepositoryConfirmed: false, problems: ["Repositoryt har modeller."] },
+    smoke: { create: g2Created, cleanup: { status: "removed", steps: [] } }
+  });
+  await refused.elements["g2-auto-start"].emit("click");
+  assert.deepEqual(refused.sequence, ["check"]);
+  assert.match(refused.elements["g2-auto-status"].textContent, /kunde inte slutföras/);
+  assert.equal(refused.elements["g2-approve"].disabled, true);
+
+  const unverified = await g2AutoHarness({
+    check: g2Ok, smoke: { create: { ...g2Created, linkVerified: false }, cleanup: { status: "removed", steps: [] } }
+  });
+  await unverified.elements["g2-auto-start"].emit("click");
+  assert.deepEqual(unverified.sequence, ["check", "create", "cleanup"]);
+  assert.match(unverified.elements["g2-auto-status"].textContent, /misslyckades/);
+  assert.equal(unverified.elements["g2-languages-verified"].checked, false);
+  assert.equal(unverified.elements["g2-approve"].disabled, true);
+});
+
+test("G2 reports leftovers from an incomplete cleanup and keeps approval closed", async () => {
+  const { elements } = await g2AutoHarness({
+    check: g2Ok, smoke: { create: g2Created, cleanup: { status: "cleanup_incomplete", leftovers: ["symbolen"], steps: [] } }
+  });
+  await elements["g2-auto-start"].emit("click");
+  assert.match(elements["g2-auto-status"].textContent, /Kvar: symbolen/);
+  assert.equal(elements["g2-fixture-removed"].checked, false);
+  assert.equal(elements["g2-approve"].disabled, true);
+});
+
+test("the handoff step cannot be approved onto a repository JAIne found to have models", async () => {
+  const { elements, context, calls, ready } = harness([], {
+    "/simple/repositories": [{ repositories: [{ id: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", name: "Acme IMS" }] }],
+    __fetch: async url => {
+      if (url.endsWith("/artifacts/G1-DRAFT-run.json")) {
+        return { revision: "r", text: JSON.stringify({ setup: { repositoryName: "Acme IMS", primaryLocale: "sv_SE",
+          documentRootKey: "k", documentRootValue: "file:///x/" } }) };
+      }
+      if (url.endsWith("/artifacts/G1-CARDS-run.json")) return { status: 404, error: "missing" };
+      if (url.startsWith("/simple/repository-setup")) {
+        return { languages: [{ id: "11111111-1111-4111-8111-111111111111", label: "Svenska" }], models: 3 };
+      }
+      return undefined;
+    }
+  });
+  await ready;
+  vm.runInNewContext(`
+    activeProject = { id: "p", definition: { name: "P" } };
+    activeRun = { id: "run", projectId: "p", phase: "handoff", status: "in_progress", plan: { sourceId: "x" },
+      sourceBaseline: [], gateEvidence: [{ gate: "g1", artifactName: "G1-DESIGN.md", artifactRevision: "d" }] };
+  `, context);
+  await vm.runInNewContext("ensureG2Repositories()", context);
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(elements["handoff-empty-confirmed"].checked, false);
+  assert.match(elements["handoff-prepared"].textContent, /✗ Målrepository: Acme IMS/);
+  assert.equal(elements["handoff-adjust"].open, true);
+  assert.match(elements["handoff-auto-status"].textContent, /kunde inte förberedas helt/);
+  await elements["handoff-form"].emit("submit");
+  assert.match(elements["project-status"].textContent, /inte kunnat bekräfta/);
+  assert.equal(calls.some(call => call.url === "/simple/create-repository"), false);
 });
