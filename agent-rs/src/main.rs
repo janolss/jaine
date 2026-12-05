@@ -15,6 +15,7 @@ mod g2_smoke;
 mod method;
 mod pilot_build;
 mod process_design;
+mod phase_job;
 mod pilot_job;
 mod folder_import;
 mod ims_workflow;

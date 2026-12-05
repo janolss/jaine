@@ -4707,49 +4707,76 @@ async function loadPilotAuto(run) {
 }
 
 function pilotUrl(run) {
-  return `/v1/projects/${encodeURIComponent(run.projectId)}/ims/runs/${encodeURIComponent(run.id)}/pilot-run`;
+  return phaseJobUrl(run, "pilot-run");
 }
 
-// Follows a build that runs in the agent until it is done. Closing the page does not stop it.
-async function watchPilot(run) {
-  $("pilot-run").disabled = true;
-  try {
-    let auto = null;
-    for (;;) {
-      const job = await request(pilotUrl(run));
-      if (job.state === "finished") { auto = job.result; break; }
-      if (job.state === "failed") throw new Error(job.error);
-      if (job.state === "idle") return;
-      if (activeRun?.id !== run.id) return;
-      busy("pilot-status", `JAIne bygger piloten: ${job.message || "arbetar"}`);
-      await new Promise((resolve) => setTimeout(resolve, 3000));
+function phaseJobUrl(run, path) {
+  return `/v1/projects/${encodeURIComponent(run.projectId)}/ims/runs/${encodeURIComponent(run.id)}/${path}`;
+}
+
+// Every phase the agent does itself runs the same way: the agent works on the server (closing the
+// page does not stop it), the page shows an inline progress line while it works and one result
+// message when it ends. `watch` follows a job that is already running, `start` begins one.
+function phaseJob({ path, status, button, working, done, failed, applyResult }) {
+  async function watch(run) {
+    $(button).disabled = true;
+    try {
+      let result = null;
+      for (;;) {
+        const job = await request(phaseJobUrl(run, path));
+        if (job.state === "finished") { result = job.result; break; }
+        if (job.state === "failed") throw new Error(job.error);
+        if (job.state === "idle") return;
+        if (activeRun?.id !== run.id) return;
+        busy(status, `${working}: ${job.message || "arbetar"}`);
+        await new Promise((resolve) => setTimeout(resolve, 3000));
+      }
+      applyResult(run, result);
+      finished(status, done(result));
+    } catch (error) {
+      finished(status, `${failed}: ${error.message}`);
+    } finally {
+      $(button).disabled = false;
     }
+  }
+  async function start(run, body) {
+    $(button).disabled = true;
+    busy(status, `${working} startar …`);
+    try {
+      await request(phaseJobUrl(run, path), { method: "POST", body: JSON.stringify(body) });
+    } catch (error) {
+      $(status).textContent = `${failed}: ${error.message}`;
+      $(button).disabled = false;
+      return;
+    }
+    await watch(run);
+  }
+  return { watch, start };
+}
+
+const pilotJob = phaseJob({
+  path: "pilot-run",
+  status: "pilot-status",
+  button: "pilot-run",
+  working: "JAIne bygger piloten",
+  failed: "Piloten kunde inte byggas",
+  done: (auto) => auto.allPassed
+    ? "Piloten är byggd och alla kontroller är godkända. Granska resultatet och godkänn."
+    : "Piloten byggdes, men några kontroller blev inte godkända. Se resultatet nedan.",
+  applyResult(run, auto) {
     pilotAutoResults.set(`${run.projectId}/${run.id}`, auto);
-    finished("pilot-status", auto.allPassed
-      ? "Piloten är byggd och alla kontroller är godkända. Granska resultatet och godkänn."
-      : "Piloten byggdes, men några kontroller blev inte godkända. Se resultatet nedan.");
     renderPilotAuto();
     updatePilotButtons();
-  } catch (error) {
-    finished("pilot-status", `Piloten kunde inte byggas: ${error.message}`);
-  } finally {
-    $("pilot-run").disabled = false;
-  }
+  },
+});
+
+function watchPilot(run) {
+  return pilotJob.watch(run);
 }
 
 $("pilot-run").addEventListener("click", async () => {
   if (!activeProject || !activeRun || activeRun.phase !== "pilot" || activeRun.status !== "in_progress") return;
-  const run = activeRun;
-  $("pilot-run").disabled = true;
-  busy("pilot-status", "JAIne startar bygget av piloten …");
-  try {
-    await request(pilotUrl(run), { method: "POST", body: JSON.stringify({ provider: $("provider").value, model: $("model").value.trim(), ...reasoningChoice() }) });
-  } catch (error) {
-    $("pilot-status").textContent = `Piloten kunde inte startas: ${error.message}`;
-    $("pilot-run").disabled = false;
-    return;
-  }
-  await watchPilot(run);
+  await pilotJob.start(activeRun, { provider: $("provider").value, model: $("model").value.trim(), ...reasoningChoice() });
 });
 
 async function submitPilotAuto() {

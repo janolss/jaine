@@ -572,7 +572,7 @@ Anropa inga verktyg. Svara med exakt {} rader i samma ordning, formen `nummer. n
         names.len()
     );
     let Ok(reply) = ask.ask(message).await else { return split };
-    let Ok(done) = crate::pilot_job::parse_numbered(&reply, names.len()) else { return split };
+    let Ok(done) = crate::phase_job::parse_numbered(&reply, names.len()) else { return split };
     rewrite_names(&split, &|n| {
         names.iter().position(|o| o == n).map_or_else(|| n.to_owned(), |i| done[i].clone())
     })
