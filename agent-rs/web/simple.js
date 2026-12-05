@@ -2005,7 +2005,7 @@ async function loadQ4Register(run) {
     if (scope.version !== 2) throw new Error("Äldre G1-design saknar processregister. Starta en ny körning från G1.");
     if (!isCurrent()) return;
     q4Register = scope.processRegister;
-    $("q4-process-register").textContent = q4Register.map(item => `${item.title} | ${item.sourceId}`).join("\n");
+    $("q4-process-register").textContent = q4Register.map(item => `${item.title} — ${sourceName(item.sourceId)}`).join("\n");
   } catch (error) {
     if (!isCurrent()) return;
     $("q4-process-register").textContent = `Kunde inte läsa processregistret: ${error.message}`;
@@ -2653,7 +2653,7 @@ function renderQ4Q5Evidence() {
   $("q5-source-ids").replaceChildren();
   for (const sourceId of baselineSourceIds()) {
     const item = document.createElement("li");
-    item.textContent = `${sourceName(sourceId)} · ${sourceId}`;
+    item.textContent = sourceName(sourceId);
     $("q5-source-ids").append(item);
   }
   renderQ5SourceLinks();

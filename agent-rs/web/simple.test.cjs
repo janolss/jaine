@@ -1152,7 +1152,7 @@ test("Q4 loads the approved register and uses exact titles in its prompt", async
     }) + '\\n-->\\nA sufficiently long reviewed design narrative for this test.' });
     loadQ4Register(activeRun);
   `, context);
-  assert.match(elements["q4-process-register"].textContent, /Handle requests \| source/);
+  assert.match(elements["q4-process-register"].textContent, /^Handle requests — /);
   const prompt = vm.runInNewContext(`stepPrompt({id: "q4_q5", purpose: "", instructions: []})`, context);
   assert.match(prompt, /expected=\[{"title":"Handle requests"}\]/);
   vm.runInNewContext(`activeRun.gateEvidence[0].artifactRevision = "other"`, context);
