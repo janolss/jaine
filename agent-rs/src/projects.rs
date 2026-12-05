@@ -197,6 +197,10 @@ pub(crate) fn artifact_revision_text(
     }
 }
 
+/// The most tool results one run keeps. A run that builds a whole management system makes a few
+/// thousand calls (every write, read-back and check is evidence), so the bound is generous but still a bound.
+pub(crate) const MAX_RUN_TOOL_EVENTS: usize = 5000;
+
 pub(crate) async fn store_run_tool_event(
     data: std::path::PathBuf,
     project_id: Uuid,
@@ -222,7 +226,7 @@ pub(crate) fn list_run_tool_event_texts(
     project_id: Uuid,
     run_id: Uuid,
 ) -> Result<Vec<(bool, String)>, String> {
-    const MAX_EVENTS: usize = 500;
+    const MAX_EVENTS: usize = MAX_RUN_TOOL_EVENTS;
     let run_prefix = run_id.simple().to_string();
     let prefix = format!("IMS-TOOL-{}-", &run_prefix[..16]);
     let artifacts =
@@ -260,7 +264,7 @@ pub(crate) fn ensure_tool_write_event_capacity(
 ) -> Result<(), String> {
     let events = disk::tool_event_list(data, project_id, run_id)
         .map_err(|_| "Model tool event storage unavailable")?;
-    if events.len() > 498 {
+    if events.len() > MAX_RUN_TOOL_EVENTS - 2 {
         return Err("Not enough space for both model write events".into());
     }
     Ok(())
@@ -2715,7 +2719,7 @@ mod disk {
                 files.push(entry.path());
             }
         }
-        if files.len() > 500 {
+        if files.len() > super::MAX_RUN_TOOL_EVENTS {
             return Err(ArtifactError::Quota);
         }
         files.sort();
@@ -2731,7 +2735,7 @@ mod disk {
     ) -> Result<(), ArtifactError> {
         let store = Store::open(data).map_err(|_| ArtifactError::Storage)?;
         let dir = tool_event_dir(data, &store, id, run_id, true)?.ok_or(ArtifactError::Storage)?;
-        if tool_event_files(&dir, true)?.len() >= 500 {
+        if tool_event_files(&dir, true)?.len() >= super::MAX_RUN_TOOL_EVENTS {
             return Err(ArtifactError::Quota);
         }
         let target = dir.join(format!("{event_id}.json"));

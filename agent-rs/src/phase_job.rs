@@ -91,6 +91,11 @@ impl ModelTools for Recorded<'_> {
         if name == "delete_model" {
             return crate::g2_smoke::Live(self.state).call(name, args).await;
         }
+        // Method advice, language lists and proposals are working material, not evidence of what
+        // was written or checked. Recording them filled the run's event store with design traffic.
+        if matches!(name, "get_methodology" | "propose_model_from_text" | "list_languages") {
+            return crate::g2_smoke::Live(self.state).call(name, args).await.map_err(|e| format!("{name}: {e}"));
+        }
         let creating = matches!(name, "apply_model_proposal" | "create_process_map")
             && args["modelId"].is_null();
         if creating {
@@ -352,6 +357,7 @@ pub(crate) async fn translate_titles(
     let Some(primary) = languages.first() else { return Ok(()) };
     for language in languages.iter().skip(1) {
         let mut done = 0usize;
+        let mut previous: Vec<String> = Vec::new();
         for _ in 0..12 {
             let listed = tools
                 .call(
@@ -372,6 +378,14 @@ pub(crate) async fn translate_titles(
             if rows.is_empty() {
                 break;
             }
+            // Names that stay the same in the other language come back every time: stop when a
+            // pass finds exactly what the last one did, instead of translating them over and over.
+            let mut now: Vec<String> = rows.iter().map(|(id, _)| id.clone()).collect();
+            now.sort();
+            if now == previous {
+                break;
+            }
+            previous = now;
             for chunk in rows.chunks(40) {
                 let titles: Vec<String> = chunk.iter().map(|(_, t)| t.clone()).collect();
                 let translated = translate_batch(ask, &language_name(names, language), &titles).await?;

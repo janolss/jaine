@@ -5911,7 +5911,8 @@ fn stage_model_tool_allowed(phase: &WorkflowPhase, name: &str) -> bool {
         WorkflowPhase::L0 => {
             matches!(
                 name,
-                "create_process_map"
+                "confirm_translations"
+                    | "create_process_map"
                     | "link_breakdown"
                     | "reuse_symbol"
                     | "update_model_description"
@@ -6946,6 +6947,7 @@ mod disk {
             assert!(allowed(&WorkflowPhase::Expansion, "link_breakdown"));
             assert!(allowed(&WorkflowPhase::Expansion, "confirm_translations"));
             assert!(allowed(&WorkflowPhase::L0, "create_process_map"));
+            assert!(allowed(&WorkflowPhase::L0, "confirm_translations"));
             assert!(allowed(&WorkflowPhase::L0, "update_canvas_edges"));
             assert!(!allowed(&WorkflowPhase::L0, "create_process_model"));
 

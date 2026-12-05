@@ -16,7 +16,7 @@ eller leverans), var och en med eget start och slut och 4–9 aktiviteter i käl
 - Varje aktivitet följs av ett eget affärsobjekt enligt modelM8:s vägledning ovan: värdet eller leveransen som aktiviteten skapar \
 och som bär information vidare. Det är aldrig aktiviteten böjd som utförd, och aldrig `Resultat av …`. Nämner källan inget, \
 fråga dig vad nästa steg behöver få.\n\
-- `används:` är bara för IT-system och applikationer (till exempel CRM eller ärendesystem). Dokument, mallar, formulär, checklistor, policyer och instruktioner som rollen följer eller fyller i skrivs efter `styrdokument:`, aldrig efter `används:`; de blir dokumentsymboler, inte applikationer.\n\
+- Dokument i flödet skrivs med modelM8:s egna rader, på en egen rad direkt FÖRE aktiviteten de hör till: `Mall: <namn>` för mallar, blanketter och checklistor som rollen använder som stöd (ritas nedanför aktiviteten, Is used by) och `Styrdokument: <namn>` för policyer, riktlinjer, instruktioner och rutiner som styr hur aktiviteten ska utföras (ritas ovanför, Styr). `används:` på aktivitetsraden är bara IT-system och applikationer. Ett dokument är aldrig Input eller Output. Källdokumentet självt nämns inte; det länkas till processen separat.\n\
 - Ansvarig roll och system tas ur källan. Anger källan ingen roll utelämnar du rollen (aldrig `inte specificerad`).\n\
 - Hitta inte på steg, roller eller system som källan inte nämner.\n";
 
@@ -28,7 +28,8 @@ Process: <titel>\n\
 Syfte: <en mening ur källan>\n\
 Källa: <filnamn> — <avsnitt>\n\
 Input: <affärsobjekt>\n\
-Aktivitet: <titel> — ansvarig: <roll>[, <roll>] — används: <IT-system>[, <IT-system>] — styrdokument: <mall, formulär eller annat dokument>[, …]\n\
+Aktivitet: <titel> — ansvarig: <roll>[, <roll>] — används: <IT-system>[, …]\n\
+(före en Aktivitet: valfria rader `Mall: <namn>` och `Styrdokument: <namn>`)\n\
 Output: <resultat>\n\
 (varje Aktivitet följs av en egen Output; sista Output är slutresultatet)\n\
 Vägval: <fråga?>\n\
@@ -41,7 +42,9 @@ Process: Hantera kundreklamation\n\
 Syfte: Ta emot, utreda och avsluta en reklamation.\n\
 Källa: Reklamationsrutin.docx — Hantering\n\
 Input: Kundreklamation\n\
-Aktivitet: Registrera reklamation — ansvarig: Kundtjänst — används: Ärendesystem — styrdokument: Reklamationsmall\n\
+Mall: Reklamationsmall\n\
+Styrdokument: Reklamationspolicy\n\
+Aktivitet: Registrera reklamation — ansvarig: Kundtjänst — används: Ärendesystem\n\
 Output: Ärendeunderlag\n\
 Aktivitet: Utreda orsak — ansvarig: Kvalitetsansvarig\n\
 Output: Utredningsrapport\n\

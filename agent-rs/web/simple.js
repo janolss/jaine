@@ -4311,7 +4311,7 @@ function currentExpansionAuto() {
   return activeRun ? expansionAutoResults.get(`${activeRun.projectId}/${activeRun.id}`) || null : null;
 }
 
-const EXPANSION_NOT_A_PROBLEM = /^(Inga överlämningar|Området har en enda detaljmodell)/;
+const EXPANSION_NOT_A_PROBLEM = /^(Inga överlämningar|Området har en enda detaljmodell|Oförändrade egennamn)/;
 
 function expansionAreaResult(area) {
   if (area.disposition === "outOfScope") return `Utanför omfattning: ${area.reason}`;
@@ -4527,7 +4527,7 @@ function renderConsolidationAuto() {
   if (!auto) return;
   $("consolidation-auto-checks").replaceChildren(...auto.checks.map(check => {
     const row = document.createElement("tr");
-    const none = /^(Inga överlämningar|Det finns ingen roll)/.test(check.exception || "");
+    const none = /^(Inga överlämningar|Det finns ingen roll|Oförändrade egennamn)/.test(check.exception || "");
     for (const text of [CONSOLIDATION_CHECK_LABELS[check.tool] || check.tool,
       check.passed ? "Godkänd" : none ? "Inget att kontrollera" : "Inte godkänd"]) {
       const cell = document.createElement("td");
@@ -4989,7 +4989,8 @@ function renderQaAuto() {
   };
   $("q4q5-auto-checks").replaceChildren(...auto.checks.map(check => cells([
     QA_CHECK_LABELS[check.tool] || check.tool,
-    check.passed ? "Godkänd" : /^Inga överlämningar/.test(check.exception || "") ? "Inga överlämningar" : "Inte godkänd"])));
+    check.passed ? "Godkänd" : /^Inga överlämningar/.test(check.exception || "") ? "Inga överlämningar"
+      : /^Oförändrade egennamn/.test(check.exception || "") ? "Godkänd (oförändrade egennamn)" : "Inte godkänd"])));
   $("q4q5-auto-sources").replaceChildren(...auto.sources.map(source => cells([
     source.name, source.linked ? `Modeller för: ${source.processes.join(", ")}` : `Ingen modell. ${source.note}`])));
   fillList("q4q5-auto-steps", auto.steps || []);
@@ -5358,11 +5359,11 @@ function renderPilotAuto() {
     ...auto.modelReviews.map((item, index) => [`Granskning av modell ${index + 1}`, item.check.passed]),
     ...auto.modelBreakdowns.map((item, index) => [`Nedbrytning av modell ${index + 1}`, item.check.passed]),
     ...auto.checks.map(item => [PILOT_CHECK_LABELS[item.tool] || item.tool, item.passed,
-      /^Inga överlämningar/.test(item.exception || "")])
+      /^(Inga överlämningar|Oförändrade egennamn)/.test(item.exception || "")])
   ];
   $("pilot-auto-checks").replaceChildren(...rows.map(([label, passed, none]) => {
     const row = document.createElement("tr");
-    for (const text of [label, passed ? "Godkänd" : none ? "Inga överlämningar" : "Inte godkänd"]) {
+    for (const text of [label, passed ? "Godkänd" : none ? "Inget att åtgärda" : "Inte godkänd"]) {
       const cell = document.createElement("td");
       cell.textContent = text;
       row.append(cell);

@@ -483,8 +483,7 @@ pub(crate) async fn from_stored<T: ModelTools>(tools: &T, stored: &Value, args: 
     }
     let mut designs = Vec::new();
     for process in stored["processes"].as_array()? {
-        // Cards made before documents had their own line carry templates after `används:`.
-        let text = sort_documents(process["text"].as_str()?);
+        let text = process["text"].as_str()?.to_owned();
         let proposal = tools.call("propose_model_from_text", json!({"text": text})).await.ok()?;
         let raw = Raw {
             title: process["title"].as_str()?.to_owned(),
@@ -564,62 +563,7 @@ fn split_names(value: &str) -> Vec<String> {
     names.into_iter().map(|n| n.trim().trim_matches('`').to_owned()).filter(|n| !n.is_empty()).collect()
 }
 
-/// Words that make a name a document and not a system. A system is an application (an IT symbol);
-/// a template, form, checklist or policy is a document that controls the activity.
-const DOCUMENT_WORDS: &[&str] = &[
-    "template", "templates", "mall", "mallen", "mallar", "form", "formulär", "checklist", "checklista", "one-pager",
-    "onepager", "policy", "guideline", "guidelines", "riktlinje", "riktlinjer", "instruction", "instruktion", "procedure",
-    "rutin", "document", "dokument", "protocol", "protokoll", "agreement", "avtal", "manual", "handbook", "handbok",
-];
-const DOCUMENT_LEADS: &[&str] = &["mall", "template", "formulär", "checklista", "checklist", "policy"];
-
-fn is_document_name(name: &str) -> bool {
-    let words: Vec<String> = name
-        .split_whitespace()
-        .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric() && c != '-').to_lowercase())
-        .collect();
-    // Swedish compounds: Offertmall, Riskformulär, Kvalitetschecklista.
-    const SUFFIXES: &[&str] = &["mall", "formulär", "checklista", "blankett", "riktlinje"];
-    words.last().is_some_and(|w| DOCUMENT_WORDS.contains(&w.as_str()) || SUFFIXES.iter().any(|s| w.ends_with(s)))
-        || words.first().is_some_and(|w| DOCUMENT_LEADS.contains(&w.as_str()))
-}
-
-/// Moves the documents out of `används:` into `styrdokument:`: modelM8 makes an application symbol
-/// of everything after `används:`, and a template is not an application.
-fn sort_documents(text: &str) -> String {
-    text.lines()
-        .map(|line| {
-            let parts: Vec<&str> = line.split(" — ").collect();
-            let value = |part: &str, key: &str| {
-                let part = part.trim();
-                part.to_lowercase().starts_with(key).then(|| part[key.len()..].trim().to_owned())
-            };
-            let used: Vec<String> = parts.iter().filter_map(|p| value(p, "används:")).collect();
-            let used_names: Vec<String> =
-                used.iter().flat_map(|v| v.split(", ").map(str::to_owned).collect::<Vec<_>>()).collect();
-            let (docs, systems): (Vec<String>, Vec<String>) = used_names.into_iter().partition(|n| is_document_name(n));
-            if docs.is_empty() {
-                return line.to_owned();
-            }
-            let mut controls: Vec<String> =
-                parts.iter().filter_map(|p| value(p, "styrdokument:")).flat_map(|v| v.split(", ").map(str::to_owned).collect::<Vec<_>>()).collect();
-            controls.extend(docs);
-            let mut out: Vec<String> = parts
-                .iter()
-                .filter(|p| value(p, "används:").is_none() && value(p, "styrdokument:").is_none())
-                .map(|p| (*p).to_owned())
-                .collect();
-            if !systems.is_empty() {
-                out.push(format!("används: {}", systems.join(", ")));
-            }
-            out.push(format!("styrdokument: {}", controls.join(", ")));
-            out.join(" — ")
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-/// Splits every `ansvarig:`/`används:`/`styrdokument:` value into single names.
+/// Splits every `ansvarig:`/`används:` value into single names.
 fn rewrite_names(text: &str, rename: &dyn Fn(&str) -> String) -> String {
     text.lines()
         .map(|line| {
@@ -627,7 +571,7 @@ fn rewrite_names(text: &str, rename: &dyn Fn(&str) -> String) -> String {
                 .split(" — ")
                 .map(|part| {
                     let lower = part.trim().to_lowercase();
-                    for key in ["ansvarig:", "används:", "styrdokument:"] {
+                    for key in ["ansvarig:", "används:"] {
                         if lower.starts_with(key) {
                             let value = part.trim()[key.len()..].trim();
                             let mut seen: Vec<String> = Vec::new();
@@ -652,7 +596,7 @@ fn rewrite_names(text: &str, rename: &dyn Fn(&str) -> String) -> String {
 /// Roles, systems and templates get one symbol each and are named in the primary language, like
 /// the titles; product and system names keep their own. The source is often in another language.
 async fn tidy_names(ask: &Ask<'_>, text: &str, language: &str) -> String {
-    let split = sort_documents(&rewrite_names(text, &|n| n.to_owned()));
+    let split = rewrite_names(text, &|n| n.to_owned());
     let collected = std::cell::RefCell::new(Vec::<String>::new());
     rewrite_names(&split, &|n| {
         collected.borrow_mut().push(n.to_owned());
@@ -673,9 +617,9 @@ Anropa inga verktyg. Svara med exakt {} rader i samma ordning, formen `nummer. n
     );
     let Ok(reply) = ask.ask(message).await else { return split };
     let Ok(done) = crate::phase_job::parse_numbered(&reply, names.len()) else { return split };
-    sort_documents(&rewrite_names(&split, &|n| {
+    rewrite_names(&split, &|n| {
         names.iter().position(|o| o == n).map_or_else(|| n.to_owned(), |i| done[i].clone())
-    }))
+    })
 }
 
 /// A title that is too long is shortened in a small call of its own: the model keeps the meaning
@@ -892,29 +836,5 @@ Output: Marketing leads, referrals, inbound inquiries, cold calls\nOutput: Quali
         assert!(out.contains("ansvarig: Kundtjänst, Support"), "{out}");
         assert!(out.contains("används: Ärendesystem, Mallbibliotek"), "{out}");
         assert!(out.contains("Output: Ärendeunderlag"));
-    }
-
-    #[test]
-    fn templates_and_forms_after_anvands_become_styrdokument_and_systems_stay() {
-        let text = "Aktivitet: Planera konto — ansvarig: Säljare — används: CRM, TechSeed AM One-Pager template, Mall för offert\nOutput: Kontoplan";
-        assert_eq!(
-            sort_documents(text),
-            "Aktivitet: Planera konto — ansvarig: Säljare — används: CRM — styrdokument: TechSeed AM One-Pager template, Mall för offert\nOutput: Kontoplan"
-        );
-        // Nothing but systems: the line is left as it is.
-        let systems = "Aktivitet: A — används: CRM, Reporting tool";
-        assert_eq!(sort_documents(systems), systems);
-        // Already in the right place and merged with what is there.
-        assert_eq!(
-            sort_documents("Aktivitet: A — används: Offertmall — styrdokument: Policy för pris"),
-            "Aktivitet: A — styrdokument: Policy för pris, Offertmall"
-        );
-        assert!(is_document_name("Quality checklist") && !is_document_name("Cinode CRM"));
-    }
-
-    #[test]
-    fn the_method_tells_the_model_where_documents_go() {
-        assert!(crate::method::BLOCK_FORMAT.contains("styrdokument:"));
-        assert!(crate::method::METHOD.contains("aldrig efter `används:`"));
     }
 }
