@@ -31,7 +31,10 @@ const CHUNK_CHARS: usize = 5000;
 const MAX_CHUNKS: usize = 4;
 const MAX_CONSECUTIVE_ERRORS: usize = 3;
 
-const CARD_INSTRUCTION: &str = "Skriv nu processkortet för detta dokument på svenska, exakt i detta format och utan inledning:\n\
+const CARD_INSTRUCTION: &str = "Bedöm först vad dokumentet är och skriv det på första raden: `Typ: <verksamhetsbeskrivning|krav|stöd|övrigt> — <motivering på en rad>`. \
+Verksamhetsbeskrivning = beskriver hur arbetet går till (rutin, praktik, instruktion). Krav = standarder, lagar och andra krav som ska efterlevas men inte beskriver hur man arbetar. \
+Stöd = mall, blankett, checklista. Övrigt = det som inte beskriver verksamhetens arbetssätt. Är typen något annat än verksamhetsbeskrivning: sluta där och skriv inget kort. \
+Annars skriv processkortet för detta dokument på svenska, exakt i detta format direkt efter Typ-raden:\n\
 Syfte: <en mening>\n\
 Steg:\n1. <aktivitet i infinitiv + substantiv> — <roll>\n(alla steg i dokumentets ordning)\n\
 Roller: <roll> = ansvarig/utförare/informeras (en per rad)\n\
@@ -124,7 +127,7 @@ async fn progress_from_artifacts(
         .and_then(|text| serde_json::from_str::<Map<String, Value>>(&text).ok())
         .unwrap_or_default();
     let count = |status: &str| cards.values().filter(|card| card["status"] == status).count();
-    (count("done"), count("error"), total)
+    (count("done") + count("reclassified"), count("error"), total)
 }
 
 pub(crate) fn authorize(headers: &HeaderMap, state: &AppState) -> bool {
@@ -318,7 +321,7 @@ async fn run_loop(
     let mut sources: HashMap<String, String> = HashMap::new();
     let mut consecutive_errors = 0;
     let count = |cards: &Map<String, Value>, status: &str| {
-        cards.values().filter(|card| card["status"] == status).count()
+        cards.values().filter(|card| card["status"] == status || (status == "done" && card["status"] == "reclassified")).count()
     };
     set_status(job, |status| {
         status.total = entries.len();
@@ -330,14 +333,21 @@ async fn run_loop(
             return Ok(());
         }
         let title = entry["title"].as_str().unwrap_or_default().to_owned();
-        if cards.get(&title).is_some_and(|card| card["status"] == "done") {
+        if cards.get(&title).is_some_and(|card| matches!(card["status"].as_str(), Some("done" | "reclassified"))) {
             continue;
         }
         set_status(job, |status| status.current = Some(title.clone()));
         let result = analyse_entry(state, &data, project_id, run_id, request, entry, &mut sources).await;
         match result {
-            Ok(card) => {
+            Ok(Reading::Card(card)) => {
                 cards.insert(title.clone(), json!({"status": "done", "text": card}));
+                consecutive_errors = 0;
+            }
+            Ok(Reading::Other { kind, reason }) => {
+                // Reading showed that the document is not a description of the business: it
+                // leaves the process register and is listed with its kind and why.
+                cards.insert(title.clone(), json!({"status": "reclassified", "kind": kind, "reason": reason}));
+                move_to_other_sources(&data, project_id, run_id, entry, &kind, &reason).await?;
                 consecutive_errors = 0;
             }
             Err(message) => {
@@ -364,6 +374,68 @@ async fn run_loop(
     Ok(())
 }
 
+/// What a reading of one document gave.
+enum Reading {
+    Card(String),
+    Other { kind: String, reason: String },
+}
+
+/// Splits the `Typ:` line from the reply. A reply without it counts as a card, so that a model
+/// which forgets the line does not take documents out of the register.
+fn read_type(reply: &str) -> Reading {
+    let reply = reply.trim();
+    let mut lines = reply.lines();
+    let first = lines.next().unwrap_or("").trim().trim_start_matches(['`', '*', '#', ' ']);
+    let lower = first.to_lowercase();
+    let Some(rest) = lower.strip_prefix("typ:") else { return Reading::Card(reply.to_owned()) };
+    let value = first[first.len() - rest.len()..].trim().trim_end_matches('`');
+    let (kind, reason) = value.split_once(" — ").or_else(|| value.split_once(" - ")).unwrap_or((value, ""));
+    let kind = kind.trim().trim_matches(['`', '*']).to_lowercase();
+    if kind.starts_with("verksamhet") || kind.starts_with("process") || kind.is_empty() {
+        return Reading::Card(lines.collect::<Vec<_>>().join("\n").trim().to_owned());
+    }
+    let kind = if kind.starts_with("krav") {
+        "krav"
+    } else if kind.starts_with("stöd") || kind.starts_with("stod") {
+        "stöd"
+    } else {
+        "övrigt"
+    };
+    Reading::Other { kind: kind.to_owned(), reason: reason.trim().to_owned() }
+}
+
+/// Moves a document from the process register to `otherSources` in the saved draft.
+async fn move_to_other_sources(
+    data: &std::path::Path,
+    project_id: Uuid,
+    run_id: Uuid,
+    entry: &Value,
+    kind: &str,
+    reason: &str,
+) -> Result<(), String> {
+    let name = draft_name(run_id);
+    let text = projects::read_artifact_text(data.to_path_buf(), project_id, name.clone())
+        .await?
+        .ok_or("Utkastet finns inte längre")?;
+    let mut draft: Value = serde_json::from_str(&text).map_err(|_| "Utkastet är skadat")?;
+    let file = entry["file"].as_str().unwrap_or_default();
+    if let Some(register) = draft["processRegister"].as_array_mut() {
+        register.retain(|item| item["file"].as_str() != Some(file));
+    }
+    if !draft["otherSources"].is_array() {
+        draft["otherSources"] = json!([]);
+    }
+    if let Some(others) = draft["otherSources"].as_array_mut() {
+        others.retain(|item| item["file"].as_str() != Some(file));
+        others.push(json!({
+            "file": file, "sourceId": entry["sourceId"], "kind": kind,
+            "reason": if reason.is_empty() { "Bedömd vid genomläsningen." } else { reason },
+            "decidedBy": "genomläsning",
+        }));
+    }
+    projects::write_artifact_text(data.to_path_buf(), project_id, name, draft.to_string()).await
+}
+
 async fn analyse_entry(
     state: &Arc<AppState>,
     data: &std::path::Path,
@@ -372,7 +444,7 @@ async fn analyse_entry(
     request: &StartRequest,
     entry: &Value,
     sources: &mut HashMap<String, String>,
-) -> Result<String, String> {
+) -> Result<Reading, String> {
     let source_id = entry["sourceId"].as_str().unwrap_or_default().to_owned();
     let file = entry["file"].as_str().unwrap_or_default();
     let title = entry["title"].as_str().unwrap_or_default();
@@ -412,7 +484,7 @@ async fn analyse_entry(
         };
         let reply = chat_turn(state, &session, request, message).await?;
         if index == last {
-            return Ok(reply.trim().to_owned());
+            return Ok(read_type(&reply));
         }
     }
     Err("Dokumentet saknar läsbar text.".into())
@@ -561,5 +633,18 @@ mod tests {
         let (parts, truncated) = chunks("kort");
         assert_eq!((parts.len(), truncated), (1, false));
         assert_eq!(chunks("   ").0.len(), 0);
+    }
+
+    #[test]
+    fn the_type_line_decides_whether_a_document_becomes_a_card() {
+        match read_type("Typ: krav — Standard som ska efterlevas") {
+            Reading::Other { kind, reason } => assert_eq!((kind.as_str(), reason.as_str()), ("krav", "Standard som ska efterlevas")),
+            Reading::Card(_) => panic!("a requirement is not a card"),
+        }
+        match read_type("Typ: verksamhetsbeskrivning — Rutin\nSyfte: Sälja") {
+            Reading::Card(text) => assert_eq!(text, "Syfte: Sälja"),
+            Reading::Other { .. } => panic!("a practice is a card"),
+        }
+        assert!(matches!(read_type("Syfte: utan typrad"), Reading::Card(_)));
     }
 }

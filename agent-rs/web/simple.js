@@ -1167,7 +1167,6 @@ function parseDeliverables(text, registerTitles) {
       }
     }
   });
-  if (!blocks.length) problems.push("Skriv minst en överlämning mellan två processer.");
   const seen = new Set();
   const unique = rows.filter(row => {
     const key = `${row.businessObject.toLowerCase()}|${row.producerProcess}|${row.consumerProcess}`;
@@ -1249,7 +1248,7 @@ function restoreHandoffArtifact(text, run) {
   $("handoff-language-ids").value = artifact.setup.languageIds.join("\n");
   $("handoff-root-key").value = artifact.setup.documentRootKey;
   $("handoff-root-value").value = artifact.setup.documentRootValue;
-  $("handoff-contract-reviewed").checked = artifact.version === 3 && artifact.reviewed === true;
+  $("handoff-contract-reviewed").checked = (artifact.version === 3 || artifact.version === 2) && artifact.reviewed === true;
   $("handoff-repository-confirmed").checked = artifact.setup.repositoryConfirmed;
   $("handoff-empty-confirmed").checked = artifact.setup.emptyRepositoryConfirmed;
 }
@@ -1480,9 +1479,9 @@ async function handoffAutofill() {
         ? suggestDeliverables(cardRows, handoffRegisterTitles)
         : { text: "", unresolved: cardRows.map(row => row.replaceAll("|", "→")) };
       $("handoff-contract").value = suggestion.text;
-      $("handoff-suggestion-note").textContent = suggestion.unresolved.length
-        ? `JAIne kunde inte koppla ${suggestion.unresolved.length} överlämningar till processer i registret: ${suggestion.unresolved.join("; ")}. Lägg till dem ovan om de stämmer.`
-        : "";
+      // Handovers the cards name but the register does not contain are the model's guesses at
+      // neighbouring processes, not something to fix, so they are not listed.
+      $("handoff-suggestion-note").textContent = "";
       renderHandoffSummary();
     }
     if (draft?.setup) {
@@ -3649,10 +3648,9 @@ $("handoff-form").addEventListener("submit", async event => {
   const button = $("handoff-submit");
   button.disabled = true;
   try {
-    const handoffContract = $("handoff-contract").value.trim();
-    if (handoffContract.length < 20) {
-      throw new Error("Skriv minst en överlämning mellan två processer.");
-    }
+    // Not every process hands something over to another one; an empty text is a valid answer.
+    const none = !$("handoff-contract").value.trim();
+    const handoffContract = none ? "Inga överlämningar mellan processerna." : $("handoff-contract").value.trim();
     if (utf8Length(handoffContract) > 16384 || /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/.test(handoffContract)) {
       throw new Error("Texten får vara högst 16 KiB och får inte innehålla kontrolltecken.");
     }
@@ -3692,7 +3690,7 @@ $("handoff-form").addEventListener("submit", async event => {
       item.gate === "g1" && item.artifactName === "G1-DESIGN.md").at(-1);
     if (!designRef) throw new Error("Den godkända G1-designrevisionen saknas.");
     const artifact = {
-      version: 3,
+      version: none ? 2 : 3,
       projectId: activeProject.id,
       runId: activeRun.id,
       targetRepositoryId,
@@ -4662,11 +4660,12 @@ function renderPilotAuto() {
   const rows = [
     ...auto.modelReviews.map((item, index) => [`Granskning av modell ${index + 1}`, item.check.passed]),
     ...auto.modelBreakdowns.map((item, index) => [`Nedbrytning av modell ${index + 1}`, item.check.passed]),
-    ...auto.checks.map(item => [PILOT_CHECK_LABELS[item.tool] || item.tool, item.passed])
+    ...auto.checks.map(item => [PILOT_CHECK_LABELS[item.tool] || item.tool, item.passed,
+      /^Inga överlämningar/.test(item.exception || "")])
   ];
-  $("pilot-auto-checks").replaceChildren(...rows.map(([label, passed]) => {
+  $("pilot-auto-checks").replaceChildren(...rows.map(([label, passed, none]) => {
     const row = document.createElement("tr");
-    for (const text of [label, passed ? "Godkänd" : "Inte godkänd"]) {
+    for (const text of [label, passed ? "Godkänd" : none ? "Inga överlämningar" : "Inte godkänd"]) {
       const cell = document.createElement("td");
       cell.textContent = text;
       row.append(cell);
@@ -4962,8 +4961,25 @@ function g1ComposeDesign(draft, cards) {
   if (pending) section += `_${pending} processer är inte analyserade ännu._\n\n`;
   const start = draft.design.indexOf("## Processkort");
   const end = draft.design.indexOf("## CATALOG.md");
-  if (start < 0 || end < start) return `${draft.design}\n\n${section}`;
-  return draft.design.slice(0, start) + section + draft.design.slice(end);
+  let text = start < 0 || end < start ? `${draft.design}\n\n${section}`
+    : draft.design.slice(0, start) + section + draft.design.slice(end);
+  return g1WithOtherSources(text, draft.otherSources || []);
+}
+
+// Documents that are not descriptions of the business (requirements, support), with the reason
+// and whether they were sorted from the name or changed when the document was read.
+function g1WithOtherSources(text, others) {
+  const heading = "## Dokument som inte blev processer";
+  const from = text.indexOf(heading);
+  if (from >= 0) {
+    const next = text.indexOf("\n## ", from + heading.length);
+    text = text.slice(0, from) + text.slice(next < 0 ? text.length : next + 1);
+  }
+  if (!others.length) return text;
+  const rows = others.map(item => `| ${String(item.file).replace(/\|/g, "/")} | ${item.kind} | ${item.reason} (${item.decidedBy === "genomläsning" ? "ändrat vid genomläsning" : "förslag"}) |`);
+  const table = `${heading} (FÖRSLAG)\n\nKrav och stöd beskriver inte hur verksamheten arbetar. De används som kravkälla och stöd, inte som processer.\n\n| Dokument | Typ | Varför |\n|---|---|---|\n${rows.join("\n")}\n\n`;
+  const anchor = text.indexOf("## Föreslagen dokumentrot");
+  return anchor < 0 ? `${text}\n\n${table}` : text.slice(0, anchor) + table + text.slice(anchor);
 }
 
 function g1HandoffRows(cards) {

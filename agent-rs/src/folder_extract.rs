@@ -685,6 +685,10 @@ pub(crate) struct G1Draft {
     pub pilot_process: String,
     pub planned_areas: Vec<String>,
     pub process_register: Vec<RegisterEntry>,
+    /// Documents that are not descriptions of how the business works (requirements such as
+    /// standards, support material), with the reason. The analysis can add to the list when a
+    /// reading shows that a document was sorted wrongly.
+    pub other_sources: Vec<OtherSource>,
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -724,6 +728,49 @@ pub(crate) struct RegisterEntry {
     pub source_id: String,
     /// Relative path of the document, so the analysis can find its text in the bundle.
     pub file: String,
+}
+
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct OtherSource {
+    pub file: String,
+    pub source_id: String,
+    /// `krav` | `stöd` | `övrigt`
+    pub kind: String,
+    pub reason: String,
+    /// `förslag` (sorted from name and opening text) or `genomläsning` (changed when read).
+    pub decided_by: String,
+}
+
+/// Sorts out documents that cannot be processes: standards, laws and other requirements to
+/// comply with. Returns the kind and why, or `None` when the document may describe a process.
+/// This is a first guess from the file name and the opening text; the reading of the document
+/// can overrule it either way.
+pub(crate) fn not_a_process(rel: &str, text: &str) -> Option<(&'static str, String)> {
+    let name = rel.rsplit('/').next().unwrap_or(rel).to_lowercase().replace(['_', '-', '.'], " ");
+    let tokens: Vec<&str> = name.split_whitespace().collect();
+    let numbered_standard = tokens.iter().enumerate().any(|(i, token)| {
+        let rest = token.strip_prefix("iso").or_else(|| token.strip_prefix("sis")).or_else(|| token.strip_prefix("iec"));
+        match rest {
+            Some("") => tokens.get(i + 1).is_some_and(|next| next.chars().next().is_some_and(|c| c.is_ascii_digit())),
+            Some(rest) => rest.chars().next().is_some_and(|c| c.is_ascii_digit() || c == '/'),
+            None => false,
+        }
+    }) || name.contains("ss en ") || name.starts_with("en iso");
+    if numbered_standard {
+        return Some(("krav", "Filnamnet är en standard (ISO/IEC/SIS) som ska efterlevas.".into()));
+    }
+    if ["förordning", "gdpr", "regulation", "lagtext"].iter().any(|key| name.contains(key)) {
+        return Some(("krav", "Filnamnet pekar på en lag eller förordning.".into()));
+    }
+    let opening: String = text.chars().take(4_000).collect::<String>().to_lowercase();
+    if ["international standard", "internationell standard", "svensk standard", "iso/iec", "specifies requirements for", "anger krav för"]
+        .iter()
+        .any(|key| opening.contains(key))
+    {
+        return Some(("krav", "Inledningen beskriver en standard eller ett kravdokument.".into()));
+    }
+    None
 }
 
 fn process_title(rel: &str) -> String {
@@ -786,8 +833,19 @@ pub(crate) fn g1_draft(
     let mut entries_by_area: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let pilot_key = p.pilot_area.to_lowercase();
     let mut pilot_process = String::new();
+    let mut other_sources: Vec<OtherSource> = Vec::new();
     for file in files.iter().filter(|f| is_process_document(&f.rel)) {
         let Some(source_id) = source_of.get(&file.rel) else { continue };
+        if let Some((kind, reason)) = not_a_process(&file.rel, &file.text) {
+            other_sources.push(OtherSource {
+                file: file.rel.clone(),
+                source_id: source_id.clone(),
+                kind: kind.into(),
+                reason,
+                decided_by: "förslag".into(),
+            });
+            continue;
+        }
         let title = process_title(&file.rel);
         if register.len() >= 256 || !seen.insert(title.to_lowercase()) {
             continue;
@@ -799,6 +857,23 @@ pub(crate) fn g1_draft(
         }
         entries_by_area.entry(file.area.clone()).or_default().push(title.clone());
         register.push(RegisterEntry { title, source_id: source_id.clone(), file: file.rel.clone() });
+    }
+    // Requirements that no process document name points to are still listed, so that nobody
+    // wonders where the standards went.
+    for file in files.iter().filter(|f| !is_process_document(&f.rel)) {
+        let Some(source_id) = source_of.get(&file.rel) else { continue };
+        if other_sources.len() >= 64 {
+            break;
+        }
+        if let Some((kind, reason)) = not_a_process(&file.rel, &file.text) {
+            other_sources.push(OtherSource {
+                file: file.rel.clone(),
+                source_id: source_id.clone(),
+                kind: kind.into(),
+                reason,
+                decided_by: "förslag".into(),
+            });
+        }
     }
     if pilot_process.is_empty() {
         if let Some(first) = register.first() {
@@ -845,6 +920,20 @@ Allt nedan är härlett ur mappstruktur och filnamn och är märkt FÖRSLAG till
         design.push_str(&format!("| {} | extracted |
 ", file.rel.replace('|', "/")));
     }
+    if !other_sources.is_empty() {
+        design.push_str("
+## Dokument som inte blev processer (FÖRSLAG)
+
+Krav och stöd beskriver inte hur verksamheten arbetar. De används som kravkälla och stöd, inte som processer.
+
+| Dokument | Typ | Varför |
+|---|---|---|
+");
+        for other in &other_sources {
+            design.push_str(&format!("| {} | {} | {} |
+", other.file.replace('|', "/"), other.kind, other.reason));
+        }
+    }
     design.push_str(&format!(
         "
 ## Föreslagen dokumentrot
@@ -876,6 +965,7 @@ Allt nedan är härlett ur mappstruktur och filnamn och är märkt FÖRSLAG till
         pilot_process,
         planned_areas: areas,
         process_register: register,
+        other_sources,
     }
 }
 
@@ -959,5 +1049,19 @@ mod tests {
         }
         let bundles = bundle(&files, 60, 3 << 20);
         println!("bundles: {} sizes {:?}", bundles.len(), bundles.iter().map(|b| b.text.len()).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn standards_are_requirements_and_practices_are_not() {
+        for name in ["Krav/ISO 9001 2015.pdf", "Standarder/ISO27001-Information security.pdf", "SS-EN ISO 14001.pdf", "sis_iso 45001.pdf"] {
+            assert_eq!(not_a_process(name, "").map(|(kind, _)| kind), Some("krav"), "{name}");
+        }
+        assert_eq!(not_a_process("Sales/Sales Practice.docx", "Så arbetar vi med försäljning").map(|(k, _)| k), None);
+        assert_eq!(
+            not_a_process("Leverans/Delivery Standard.pdf", "This International Standard specifies requirements for").map(|(k, _)| k),
+            Some("krav")
+        );
+        // A practice that merely mentions a standard stays a candidate process.
+        assert_eq!(not_a_process("Rutin avvikelse.docx", "Enligt ISO 9001 hanterar vi avvikelser så här").map(|(k, _)| k), None);
     }
 }

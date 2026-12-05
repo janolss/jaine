@@ -3088,7 +3088,7 @@ test("the handoff step fills repository, languages, document root and contract w
   assert.equal(elements["handoff-root-key"].value, "acme-docs");
   assert.equal(elements["handoff-root-value"].value, "file:///Users/x/Acme/");
   assert.equal(elements["handoff-contract"].value, "Process: Sälja -> Leverera\nLeverabler: Order, Handoverdokument");
-  assert.match(elements["handoff-suggestion-note"].textContent, /Audit → Management review/);
+  assert.equal(elements["handoff-suggestion-note"].textContent, "");  // unmatched guesses are not listed
   assert.doesNotMatch(elements["handoff-autofill-status"].textContent, /Audit/);
   assert.equal(elements["handoff-summary"].children.length, 1);
   assert.match(elements["handoff-autofill-status"].textContent, /valdes automatiskt/);

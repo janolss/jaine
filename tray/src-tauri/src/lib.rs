@@ -194,11 +194,29 @@ fn endpoint(state: &App) -> Result<Endpoint, String> {
         .ok_or_else(|| "Agenten är inte igång än".to_string())
 }
 
+/// JAIne has an icon in the Dock or taskbar only while the settings window is open; otherwise it
+/// lives in the tray alone. On macOS that is the app's activation policy.
 fn show_settings(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("settings") {
+        #[cfg(target_os = "macos")]
+        let _ = app.set_activation_policy(tauri::ActivationPolicy::Regular);
+        #[cfg(not(target_os = "macos"))]
+        let _ = window.set_skip_taskbar(false);
+        let _ = window.unminimize();
         let _ = window.show();
         let _ = window.set_focus();
     }
+}
+
+/// Closing or minimizing the settings window sends it back to the tray: no Dock or taskbar icon.
+fn hide_settings(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("settings") {
+        #[cfg(not(target_os = "macos"))]
+        let _ = window.set_skip_taskbar(true);
+        let _ = window.hide();
+    }
+    #[cfg(target_os = "macos")]
+    let _ = app.set_activation_policy(tauri::ActivationPolicy::Accessory);
 }
 
 fn open_jaine(app: &AppHandle, state: &App) {
@@ -429,13 +447,20 @@ pub fn run() {
                 .build(app)?;
 
             if let Some(window) = app.get_webview_window("settings") {
-                let hidden = window.clone();
-                window.on_window_event(move |event| {
-                    if let WindowEvent::CloseRequested { api, .. } = event {
+                let watched = window.clone();
+                let handle = app.handle().clone();
+                window.on_window_event(move |event| match event {
+                    WindowEvent::CloseRequested { api, .. } => {
                         api.prevent_close();
-                        let _ = hidden.hide();
+                        hide_settings(&handle);
                     }
+                    // Minimizing would leave an icon behind; it goes to the tray like closing does.
+                    WindowEvent::Resized(_) if watched.is_minimized().unwrap_or(false) => hide_settings(&handle),
+                    _ => {}
                 });
+                // Until the settings are opened, JAIne is in the tray only.
+                #[cfg(target_os = "macos")]
+                let _ = app.handle().set_activation_policy(tauri::ActivationPolicy::Accessory);
             }
 
             // Ctrl-C, `kill` and a closed terminal end the agent too. Windows has no

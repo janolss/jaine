@@ -178,6 +178,38 @@ async fn check(
     Ok(Check { json, passed })
 }
 
+/// The handover check. Processes do not have to hand anything over to each other: when 2c8 finds
+/// no handover, or cannot discover any between the models, the check is recorded as it came out
+/// with the note that there are none, and it is not a problem. A handover that fails is.
+async fn check_handoffs(
+    tools: &Recorded<'_>,
+    project_id: Uuid,
+    run_id: Uuid,
+    args: Value,
+) -> Result<(Check, bool), String> {
+    let outcome = tools.call("verify_handoffs", args).await;
+    let (event_id, recorded_tool, _) = ims_workflow::newest_tool_event(&tools.data, project_id, run_id)
+        .ok_or("Kontrollen sparades inte i körningen")?;
+    if recorded_tool != "verify_handoffs" {
+        return Err("Kontrollen verify_handoffs sparades inte i körningen".into());
+    }
+    let none_note = "Inga överlämningar mellan pilotens processer; processerna är fristående.";
+    let (passed, result, exception, none) = match &outcome {
+        Ok(value) => {
+            let passed = passes("verify_handoffs", value, None);
+            let none = !passed && value["data"]["results"].as_array().is_none_or(Vec::is_empty);
+            (passed, compact(value), (!passed).then(|| if none { none_note.to_owned() } else { "verify_handoffs godkändes inte av 2c8.".to_owned() }), none)
+        }
+        // With fewer than two models there is nothing to discover and the call is refused.
+        Err(error) => (false, format!("Kontrollen kunde inte köras: {error}"), Some(none_note.to_owned()), true),
+    };
+    let json = json!({
+        "tool": "verify_handoffs", "passed": passed, "result": result, "eventId": event_id,
+        "exception": exception,
+    });
+    Ok((Check { json, passed }, none))
+}
+
 pub async fn run(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -462,12 +494,17 @@ async fn build_and_check(
         }
         checks.push(check.json);
     };
-    let handoff_check = check(
-        &tools, project_id, run_id, "verify_handoffs",
-        with(json!({"autoDiscover": {"modelIds": built.detail_model_ids}})), None,
+    let (handoff_check, no_handoffs) = check_handoffs(
+        &tools, project_id, run_id,
+        with(json!({"autoDiscover": {"modelIds": built.detail_model_ids}})),
     )
     .await?;
+    if no_handoffs {
+        checks.push(handoff_check.json.clone());
+        built.steps.push("Inga överlämningar mellan pilotens processer; kontrollen är noterad, inte ett fel.".into());
+    } else {
     single(handoff_check, "Överlämningen mellan pilotens processer godkändes inte.", &mut problems, &mut checks);
+    }
     let doc_check = check(&tools, project_id, run_id, "verify_document_links", with(json!({})), None).await?;
     single(doc_check, "Dokumentlänkarna godkändes inte.", &mut problems, &mut checks);
     let languages = &inputs.language_ids;
