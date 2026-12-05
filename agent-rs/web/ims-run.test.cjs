@@ -69,7 +69,7 @@ test("command sends revision and decision ID, stale revision displays current sn
   const waiting = { ...view(7, 7, "waitingForDecision"), pendingDecision: { decisionId: "d", summary: "Granska pilot" } };
   const h = harness([
     response(waiting),
-    response({ events: [], gap: false }),
+    response({ events: Array.from({ length: 7 }, (_, index) => event(index + 1, "progress")), gap: false }),
     { status: 409, body: { error: "stale", run: view(8, 8, "running") } },
   ]);
   await flush();
@@ -80,6 +80,26 @@ test("command sends revision and decision ID, stale revision displays current sn
   assert.equal(sent.decisionId, "d");
   assert.equal(sent.idempotencyKey, "unique-key");
   assert.match(h.node("connection").textContent, /ändrats/);
+});
+
+test("successful command reads the wrapped run and follows a forked run", async () => {
+  const checkpoint = { checkpointId: "cp", verified: true };
+  const original = { ...view(4, 4, "stopped"), lastCheckpoint: checkpoint };
+  const fork = { ...view(1, 1, "queued"), runId: "fork" };
+  const h = harness([
+    response(original),
+    response({ events: Array.from({ length: 4 }, (_, index) => event(index + 1, "progress")), gap: false }),
+    response({ run: original, forkedRun: fork, deduplicated: false }),
+    response(fork),
+    response({ events: [event(1, "fork.created")], gap: false }),
+  ]);
+  await flush();
+  h.node("fork").onclick();
+  await flush();
+  assert.equal(h.node("state").textContent, "queued");
+  assert.ok(h.calls.some(call => call.url === "/v1/ims/runs/fork"));
+  const sent = JSON.parse(h.calls.find(call => call.url.endsWith("/commands")).options.body);
+  assert.equal(sent.checkpointId, "cp");
 });
 
 test("active run shows progress; a new failure gets a red toast without claiming completion", async () => {
@@ -108,7 +128,7 @@ test("new run sends the selected provider and model with a picker-bound manifest
     response({ manifestId: "manifest-1" }),
     response(view(1, 1)),
     response(view(1, 1)),
-    response({ events: [], gap: false }),
+    response({ events: [event(1, "run.created")], gap: false }),
   ], "?projectId=p");
   await flush();
   h.node("provider").value = "ollama";
@@ -127,7 +147,7 @@ test("new run sends the selected provider and model with a picker-bound manifest
 test("run list uses server envelope and progress follows structured provider/tool events", async () => {
   const h = harness([
     response(view(1, 1)),
-    response({ events: [], gap: false }),
+    response({ events: [event(1, "run.created")], gap: false }),
     response(view(1, 2)),
     response({ events: [event(2, "provider.waiting")], gap: false }),
     response(view(1, 3)),
@@ -163,4 +183,25 @@ test("reopening a long run pages through its full history without replaying old 
   await flush();
   assert.equal(h.node("events").children.length, 220);
   assert.equal(h.node("toast").hidden, true);
+});
+
+test("decision evidence opens the versioned artifact and renders source text as data", async () => {
+  const waiting = {
+    ...view(4, 1, "waitingForDecision"),
+    artifacts: [{ artifactId: "artifact-1", name: "pilot-design", version: 2 }],
+    pendingDecision: { decisionId: "d", title: "Pilot", evidenceRevision: 4,
+      evidence: ["artifact:pilot-design"], classes: ["create"], repositoryId: "repo" },
+  };
+  const h = harness([
+    response(waiting),
+    response({ events: [event(1, "decision.requested")], gap: false }),
+    response({ artifact: { artifactId: "artifact-1", name: "pilot-design", version: 2 },
+      sourceRefs: ["source-1"], content: "<script>inte HTML</script>" }),
+  ]);
+  await flush();
+  assert.match(h.node("decision-policy").textContent, /skapa modeller/);
+  assert.match(h.node("decision-policy").textContent, /repo/);
+  await h.node("decision-detail").children[1].onclick();
+  assert.equal(h.node("artifact-detail").children[2].textContent, "<script>inte HTML</script>");
+  assert.match(h.node("artifact-detail").children[1].textContent, /source-1/);
 });

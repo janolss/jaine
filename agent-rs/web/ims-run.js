@@ -78,7 +78,21 @@ function render(snapshot) {
   const decision = run.pendingDecision;
   $("decision-card").hidden = !decision;
   if (decision) {
-    $("decision-detail").textContent = `${decision.title || "Beslut"}: ${decision.summary || ""} · underlag revision ${decision.evidenceRevision ?? "okänd"}. ${decision.evidence?.join(", ") || ""}`;
+    $("decision-detail").replaceChildren();
+    const description = document.createElement("p");
+    description.textContent = `${decision.title || "Beslut"}: ${decision.summary || ""} · underlag revision ${decision.evidenceRevision ?? "okänd"}.`;
+    $("decision-detail").append(description);
+    for (const reference of decision.evidence || []) {
+      const artifact = run.artifacts?.find(item => reference === `artifact:${item.name}`);
+      const item = document.createElement(artifact ? "button" : "span");
+      item.textContent = reference;
+      if (artifact) {
+        item.type = "button";
+        item.className = "quiet";
+        item.onclick = () => openArtifact(artifact.artifactId);
+      }
+      $("decision-detail").append(item);
+    }
     $("decision-policy").textContent = `Målrepo: ${decision.repositoryId || "ännu inte bundet"} · område: ${decision.area || "hela uppdraget"} · ${decision.classes?.map(value => ({
       create: "skapa modeller", modify: "ändra modeller", lock: "låsa målrepot",
     })[value] || value).join(", ") || "inga skrivrättigheter"}. Godkännandet gäller bara detta underlag och denna avgränsning.`;
@@ -93,12 +107,22 @@ function render(snapshot) {
     const list = document.createElement("ul");
     for (const item of items || []) {
       const li = document.createElement("li");
-      li.textContent = typeof item === "object" && item !== null
+      const text = typeof item === "object" && item !== null
         ? [item.name || item.title || item.artifactId || item.modelId, item.verificationStatus || item.status,
           item.verified === true ? "verifierad" : item.verified === false ? "ej verifierad" : "",
           Array.isArray(item.sourceRefs) && item.sourceRefs.length ? `källor: ${item.sourceRefs.join(", ")}` : ""]
           .filter(Boolean).join(" · ") || fieldText(item)
         : fieldText(item);
+      if (item.artifactId) {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "quiet";
+        button.textContent = text;
+        button.onclick = () => openArtifact(item.artifactId);
+        li.append(button);
+      } else {
+        li.textContent = text;
+      }
       list.append(li);
     }
     if (!list.childElementCount) {
@@ -107,6 +131,26 @@ function render(snapshot) {
       list.append(li);
     }
     results.append(list);
+  }
+}
+
+async function openArtifact(artifactId) {
+  const requestedRun = runId;
+  const detail = $("artifact-detail");
+  detail.textContent = "Hämtar versionsbundet underlag …";
+  try {
+    const data = await request(`/v1/ims/runs/${encodeURIComponent(requestedRun)}/artifacts/${encodeURIComponent(artifactId)}`);
+    if (runId !== requestedRun || data.artifact?.artifactId !== artifactId) return;
+    detail.replaceChildren();
+    const title = document.createElement("h3");
+    title.textContent = `${data.artifact.name} · version ${data.artifact.version}`;
+    const sources = document.createElement("p");
+    sources.textContent = `Källreferenser: ${data.sourceRefs?.join(", ") || "inga angivna"}`;
+    const content = document.createElement("pre");
+    content.textContent = fieldText(data.content);
+    detail.append(title, sources, content);
+  } catch (error) {
+    detail.textContent = `Underlaget kunde inte läsas: ${error.message}`;
   }
 }
 
@@ -173,10 +217,14 @@ async function command(name, extra = {}) {
   const expectedRevision = run.revision;
   for (const id of ["stop", "resume", "fork", "approve", "request-changes"]) $(id).disabled = true;
   try {
-    const next = await request(`/v1/ims/runs/${encodeURIComponent(runId)}/commands`, {
+    const outcome = await request(`/v1/ims/runs/${encodeURIComponent(runId)}/commands`, {
       method: "POST",
       body: JSON.stringify({ command: name, idempotencyKey: crypto.randomUUID(), expectedRevision, ...extra }),
     });
+    if (!outcome.run || (name === "forkFromCheckpoint" && !outcome.forkedRun)) {
+      throw new Error("Ogiltigt kommandosvar från servern");
+    }
+    const next = outcome.forkedRun || outcome.run;
     if (next.runId !== runId) {
       runId = next.runId;
       params.set("runId", runId);
@@ -184,6 +232,7 @@ async function command(name, extra = {}) {
       $("events").replaceChildren();
       cursor = 0;
       initialEventsLoaded = false;
+      $("artifact-detail").replaceChildren();
     }
     render(next);
     await refresh();
