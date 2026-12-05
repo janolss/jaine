@@ -11,9 +11,13 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
+use uuid::Uuid;
 
 use crate::session_disk::{read_private, replace_private};
-use crate::{auth_ok, chat, config, mcp, provider, saved_chats, sessions, settings_store};
+use crate::{auth_ok, chat, config, folder_import, mcp, projects, provider, saved_chats, sessions, settings_store};
+
+#[path = "ims_sources/mod.rs"]
+pub(crate) mod ims_sources;
 
 /// The model last used with each provider. It is kept by the agent, because the
 /// web port, and with it the browser's own storage, changes between starts.
@@ -237,6 +241,10 @@ pub(crate) fn router(config: config::Config, data: Option<PathBuf>) -> Router {
         .route("/simple/", get(index))
         .route("/simple/app.js", get(script))
         .route("/simple/style.css", get(style))
+        .route("/simple/ims-run", get(ims_page))
+        .route("/simple/ims-run.js", get(ims_script))
+        .route("/simple/ims-run.css", get(ims_style))
+        .route("/v1/ims/source-manifests", post(create_source_manifest))
         .route("/simple/login", post(login).get(login_status))
         .route("/simple/models", get(models))
         .route(
@@ -327,6 +335,53 @@ async fn style(State(state): State<Arc<SimpleState>>, headers: HeaderMap) -> Res
         "text/css; charset=utf-8",
         include_str!("../web/simple.css"),
     )
+}
+
+async fn ims_page(State(state): State<Arc<SimpleState>>, headers: HeaderMap) -> Response {
+    asset(&headers, &state, "text/html; charset=utf-8", include_str!("../web/ims-run.html"))
+}
+
+async fn ims_script(State(state): State<Arc<SimpleState>>, headers: HeaderMap) -> Response {
+    asset(&headers, &state, "text/javascript; charset=utf-8", include_str!("../web/ims-run.js"))
+}
+
+async fn ims_style(State(state): State<Arc<SimpleState>>, headers: HeaderMap) -> Response {
+    asset(&headers, &state, "text/css; charset=utf-8", include_str!("../web/ims-run.css"))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SourceManifestRequest {
+    project_id: Uuid,
+    mission_text: String,
+    selection_token: String,
+}
+
+async fn create_source_manifest(
+    State(state): State<Arc<SimpleState>>,
+    headers: HeaderMap,
+    Json(request): Json<SourceManifestRequest>,
+) -> Response {
+    if !authorized(&headers, &state) {
+        return reply(StatusCode::UNAUTHORIZED, json!({"error":"Unauthorized"}));
+    }
+    let Some(data) = state.data.clone() else {
+        return reply(StatusCode::SERVICE_UNAVAILABLE, json!({"error":"Projektlagring saknas"}));
+    };
+    if !matches!(projects::lookup(&data, request.project_id), projects::ProjectLookup::Found) {
+        return reply(StatusCode::NOT_FOUND, json!({"error":"Projektet finns inte"}));
+    }
+    let folder = match folder_import::take_selected_folder(&request.selection_token) {
+        Ok(folder) => folder,
+        Err(error) => return reply(StatusCode::BAD_REQUEST, json!({"error":error})),
+    };
+    match tokio::task::spawn_blocking(move || {
+        ims_sources::create_manifest(&data, request.project_id, request.mission_text, &folder)
+    }).await {
+        Ok(Ok(manifest)) => reply(StatusCode::CREATED, json!(manifest)),
+        Ok(Err(error)) => reply(StatusCode::BAD_REQUEST, json!({"error":error})),
+        Err(error) => reply(StatusCode::INTERNAL_SERVER_ERROR, json!({"error":error.to_string()})),
+    }
 }
 
 fn reply(status: StatusCode, body: Value) -> Response {

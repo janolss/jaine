@@ -3,6 +3,10 @@
 const $ = id => document.getElementById(id);
 const token = decodeURIComponent(location.hash.slice(1));
 history.replaceState(null, "", location.pathname);
+$("agent-run-open")?.addEventListener("click", () => {
+  if (!activeProject) return;
+  location.href = `/simple/ims-run?projectId=${encodeURIComponent(activeProject.id)}#${encodeURIComponent(token)}`;
+});
 let loggedIn = false;
 let session = null;
 let repository = null;

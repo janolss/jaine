@@ -65,19 +65,29 @@ fn ignored_name(name: &str) -> bool {
 }
 
 pub(crate) fn scan(root: &Path) -> Result<Vec<FileEntry>, String> {
+    scan_with_limit(root, MAX_FILE_CHARS)
+}
+
+/// IMS sources are read by source ID and offset, not by the legacy extract bundle.
+pub(crate) fn scan_for_ims(root: &Path) -> Result<Vec<FileEntry>, String> {
+    scan_with_limit(root, 4_000_000)
+}
+
+fn scan_with_limit(root: &Path, max_chars: usize) -> Result<Vec<FileEntry>, String> {
     if !root.is_dir() {
         return Err("Sökvägen är inte en mapp".into());
     }
     let mut paths = Vec::new();
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
-        let Ok(read) = fs::read_dir(&dir) else { continue };
-        for entry in read.flatten() {
+        let read = fs::read_dir(&dir).map_err(|error| format!("Kan inte läsa källmappen: {error}"))?;
+        for item in read {
+            let entry = item.map_err(|error| format!("Kan inte läsa källmappen: {error}"))?;
             let name = entry.file_name().to_string_lossy().into_owned();
             if ignored_name(&name) {
                 continue;
             }
-            let Ok(kind) = entry.file_type() else { continue };
+            let kind = entry.file_type().map_err(|error| format!("Kan inte läsa källfil: {error}"))?;
             if kind.is_symlink() {
                 continue;
             }
@@ -102,13 +112,13 @@ pub(crate) fn scan(root: &Path) -> Result<Vec<FileEntry>, String> {
             !(first.as_deref() == Some("templates")
                 || (top_level_file && matches!(first.as_deref(), Some("Create-2c8-IMS.md" | "README.md"))))
         })
-        .map(|path| read_entry(root, &path))
+        .map(|path| read_entry(root, &path, max_chars))
         .collect();
     assign_areas(&mut files);
     Ok(files)
 }
 
-fn read_entry(root: &Path, path: &Path) -> FileEntry {
+fn read_entry(root: &Path, path: &Path, max_chars: usize) -> FileEntry {
     let rel = path
         .strip_prefix(root)
         .unwrap_or(path)
@@ -129,13 +139,13 @@ fn read_entry(root: &Path, path: &Path) -> FileEntry {
     let path = path.to_path_buf();
     let ext = entry.ext.clone();
     // Parsers of untrusted documents must never take the agent down.
-    let result = std::panic::catch_unwind(move || extract(&path, &ext));
+    let result = std::panic::catch_unwind(move || extract(&path, &ext, max_chars));
     match result {
         Ok(Ok(Some(text))) => {
-            let (text, truncated) = truncate(normalize(&text));
+            let (text, truncated) = truncate(normalize(&text), max_chars);
             entry.status = if text.trim().is_empty() {
                 FileStatus::Empty
-            } else if truncated {
+            } else if truncated || (max_chars != MAX_FILE_CHARS && entry.ext == "xlsx" && text.contains(" rader till]")) {
                 FileStatus::Truncated
             } else {
                 FileStatus::Extracted
@@ -149,11 +159,11 @@ fn read_entry(root: &Path, path: &Path) -> FileEntry {
     entry
 }
 
-fn truncate(text: String) -> (String, bool) {
-    if text.chars().count() <= MAX_FILE_CHARS {
+fn truncate(text: String, max_chars: usize) -> (String, bool) {
+    if text.chars().count() <= max_chars {
         return (text, false);
     }
-    (text.chars().take(MAX_FILE_CHARS).collect(), true)
+    (text.chars().take(max_chars).collect(), true)
 }
 
 fn normalize(text: &str) -> String {
@@ -176,7 +186,7 @@ fn normalize(text: &str) -> String {
 }
 
 /// `Ok(None)` means the file type is not supported.
-fn extract(path: &Path, ext: &str) -> Result<Option<String>, String> {
+fn extract(path: &Path, ext: &str, max_chars: usize) -> Result<Option<String>, String> {
     let text = match ext {
         "md" | "txt" | "csv" | "tsv" | "json" | "yaml" | "yml" | "xml" | "html" | "htm" | "log" => {
             let bytes = fs::read(path).map_err(|error| error.to_string())?;
@@ -190,7 +200,7 @@ fn extract(path: &Path, ext: &str) -> Result<Option<String>, String> {
             "a:t",
         )?,
         "xlsx" | "xltx" | "xlsm" => xlsx_text(path)?,
-        "pdf" => pdf_text(path)?,
+        "pdf" => pdf_text(path, max_chars)?,
         "zip" => zip_listing(path)?,
         _ => return Ok(None),
     };
@@ -217,12 +227,12 @@ fn ooxml_text(
     let mut out = String::new();
     for (index, name) in names.iter().enumerate() {
         let mut xml = String::new();
-        archive
-            .by_name(name)
-            .map_err(|error| error.to_string())?
-            .take(32 * 1024 * 1024)
-            .read_to_string(&mut xml)
+        archive.by_name(name).map_err(|error| error.to_string())?
+            .take(32 * 1024 * 1024 + 1).read_to_string(&mut xml)
             .map_err(|error| error.to_string())?;
+        if xml.len() > 32 * 1024 * 1024 {
+            return Err("Dokumentdelen överskrider extraktionsgränsen".into());
+        }
         if names.len() > 1 {
             out.push_str(&format!("\n[Bild {}]\n", index + 1));
         }
@@ -302,16 +312,15 @@ fn xlsx_text(path: &Path) -> Result<String, String> {
     Ok(out)
 }
 
-fn pdf_text(path: &Path) -> Result<String, String> {
+fn pdf_text(path: &Path, max_chars: usize) -> Result<String, String> {
     let document = lopdf::Document::load(path).map_err(|error| error.to_string())?;
     let pages: Vec<u32> = document.get_pages().keys().copied().collect();
     let mut out = String::new();
     for page in pages {
-        if let Ok(text) = document.extract_text(&[page]) {
-            out.push_str(&text);
-            out.push('\n');
-        }
-        if out.chars().count() > MAX_FILE_CHARS * 2 {
+        let text = document.extract_text(&[page]).map_err(|error| error.to_string())?;
+        out.push_str(&text);
+        out.push('\n');
+        if out.chars().count() > max_chars * 2 {
             break;
         }
     }

@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="sv">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>IMS-körning · JAIne</title>
+  <link rel="stylesheet" href="/simple/style.css">
+  <link rel="stylesheet" href="/simple/ims-run.css">
+  <script src="/simple/ims-run.js" defer></script>
+</head>
+<body>
+  <main class="ims-page">
+    <header class="ims-header">
+      <a id="back" href="/simple/">← Projekt</a>
+      <div><p class="eyebrow">JAIne · IMS</p><h1>Agentens arbete</h1></div>
+      <span id="state" class="status-chip">Ansluter …</span>
+    </header>
+    <p id="connection" role="status">Hämtar bekräftat tillstånd från servern …</p>
+    <section id="start" class="step-card" hidden>
+      <h2>Starta ett uppdrag</h2>
+      <div id="previous-runs"></div>
+      <p>Beskriv hela uppdraget. Välj källmappen; agenten avgör själv hur underlaget ska användas.</p>
+      <label for="mission">Uppdrag</label>
+      <textarea id="mission" rows="8"></textarea>
+      <label for="folder">Källmapp</label>
+      <div class="ims-actions"><input id="folder" type="text" readonly><button id="pick" type="button" class="quiet">Välj mapp</button></div>
+      <button id="create" type="button" class="primary">Starta agenten</button>
+    </section>
+    <section id="run" hidden>
+      <div class="ims-grid">
+        <article class="step-card" aria-live="polite">
+          <h2 id="step">Väntar på agenten</h2>
+          <p id="progress"><span class="ims-spinner" aria-hidden="true"></span><span id="progress-detail"></span></p>
+          <p id="stop-detail"></p>
+          <div class="ims-actions">
+            <button id="stop" type="button" class="quiet danger">Avbryt</button>
+            <button id="resume" type="button" class="primary">Fortsätt</button>
+            <button id="fork" type="button" class="quiet">Gör om från kontrollpunkt</button>
+          </div>
+        </article>
+        <article id="decision-card" class="step-card" hidden>
+          <h2>Nästa mänskliga beslut</h2>
+          <p id="decision-detail"></p>
+          <p id="decision-policy"></p>
+          <label for="decision-note">Kommentar vid riktad ändring</label>
+          <textarea id="decision-note" rows="3"></textarea>
+          <div class="ims-actions">
+            <button id="approve" type="button" class="primary">Godkänn</button>
+            <button id="request-changes" type="button" class="quiet">Begär riktad ändring</button>
+          </div>
+        </article>
+      </div>
+      <section class="step-card"><h2>Resultat och kontroll</h2><div id="results"></div></section>
+      <details class="step-card"><summary>Händelser</summary><ol id="events"></ol></details>
+    </section>
+    <div id="toast" class="ims-toast" role="status" hidden></div>
+  </main>
+</body>
+</html>
