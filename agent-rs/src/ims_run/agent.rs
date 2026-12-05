@@ -282,6 +282,7 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
             return End::Cancelled;
         }
         compact(&mut messages);
+        let _ = store.activity(run_id, epoch, "provider.waiting", "Väntar på modellen", json!({}));
         let asked = tokio::select! {
             biased;
             () = d.job.cancel.cancelled() => return End::Cancelled,
@@ -338,6 +339,11 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                 }
             };
             let mut settled = false;
+            // Only names from the catalogue are reported; a model can invent others.
+            let listed = tool_schemas.as_array().is_some_and(|tools| tools.iter().any(|t| t["function"]["name"] == name.as_str()));
+            if listed {
+                let _ = store.activity(run_id, epoch, "tool.started", &name, json!({"toolName": name}));
+            }
             let text: String = if source_tool(&name) {
                 let (data, project, manifest, tool, a) = (d.data.to_owned(), view.project_id.clone(), view.source_manifest_id.clone(), name.clone(), args.clone());
                 let sources = d.sources.clone();
@@ -384,6 +390,10 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                 }
                 clip(&outcome.for_model(&name), MAX_TOOL_TEXT)
             };
+            if listed && !settled {
+                let failed = text.starts_with("{\"error\"");
+                let _ = store.activity(run_id, epoch, "tool.completed", &name, json!({"toolName": name, "ok": !failed}));
+            }
             let mut message = Message::new("tool", text);
             message.tool_name = Some(name);
             messages.push(message);
