@@ -13,7 +13,11 @@ mod analysis_job;
 mod folder_extract;
 mod g2_smoke;
 mod method;
+mod expansion_job;
+mod consolidation_job;
+mod l0_job;
 mod pilot_build;
+mod qa_job;
 mod process_design;
 mod phase_job;
 mod pilot_job;
@@ -1931,6 +1935,22 @@ fn router_with_project_data(
         .route(
             "/v1/projects/{id}/ims/runs/{run_id}/pilot-run",
             post(pilot_job::run).layer(DefaultBodyLimit::max(4096)).get(pilot_job::status),
+        )
+        .route(
+            "/v1/projects/{id}/ims/runs/{run_id}/expansion-run",
+            post(expansion_job::run).layer(DefaultBodyLimit::max(4096)).get(expansion_job::status),
+        )
+        .route(
+            "/v1/projects/{id}/ims/runs/{run_id}/l0-run",
+            post(l0_job::run).layer(DefaultBodyLimit::max(4096)).get(l0_job::status),
+        )
+        .route(
+            "/v1/projects/{id}/ims/runs/{run_id}/consolidation-run",
+            post(consolidation_job::run).layer(DefaultBodyLimit::max(4096)).get(consolidation_job::status),
+        )
+        .route(
+            "/v1/projects/{id}/ims/runs/{run_id}/qa-run",
+            post(qa_job::run).layer(DefaultBodyLimit::max(4096)).get(qa_job::status),
         )
         .route(
             "/v1/projects/{id}/ims/runs/{run_id}/g2-check",

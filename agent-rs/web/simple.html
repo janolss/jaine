@@ -344,6 +344,33 @@
 
             <section id="expansion-workflow" class="step-form guided-form" hidden>
               <section class="guided-section">
+                <h3>JAIne bygger resten av områdena</h3>
+                <p id="expansion-target-summary" class="hint"></p>
+                <p id="expansion-auto-intro">JAIne går igenom de planerade områdena från G1 ett i taget: läser områdets dokument, bygger modellerna och en översikt i målrepositoryt, länkar källorna, översätter och kör sedan alla kontroller. Område utan processdokument föreslås som utanför omfattning, med skäl. Körningen fortsätter på servern även om du lämnar sidan, och du behöver inte fylla i något.</p>
+                <button id="expansion-run" type="button" class="primary">Bygg och kontrollera områdena</button>
+                <p id="expansion-auto-status" role="status"></p>
+                <p id="expansion-auto-partial" class="hint"></p>
+                <div id="expansion-auto-result" hidden>
+                  <h4>Resultat per område</h4>
+                  <table class="summary-table">
+                    <thead><tr><th scope="col">Område</th><th scope="col">Resultat</th></tr></thead>
+                    <tbody id="expansion-auto-areas"></tbody>
+                  </table>
+                  <h4>Så här gick det</h4>
+                  <ul id="expansion-auto-steps" class="plain-list"></ul>
+                  <h4>Bra att veta</h4>
+                  <ul id="expansion-auto-notes" class="plain-list"></ul>
+                  <h4>Måste rättas</h4>
+                  <ul id="expansion-auto-problems" class="plain-list"></ul>
+                </div>
+                <div class="guided-actions">
+                  <button id="expansion-auto-approve" type="button" class="primary" disabled>Godkänn expansionen och gå vidare till L0</button>
+                </div>
+                <p class="hint">Godkännandet är ditt intyg att du har granskat resultatet, även de områden som föreslås som utanför omfattning.</p>
+                <p id="expansion-status" role="status"></p>
+              </section>
+              <div id="expansion-manual" hidden>
+              <section class="guided-section">
                 <h3>1. Stäm av områdena från G1</h3>
                 <p>Områdena kommer från den godkända G1-designen. Varje område ska registreras som genomfört eller som utanför omfattning.</p>
                 <label for="expansion-planned-areas">Planerade områden <span>1–32, ett per rad</span></label>
@@ -379,7 +406,6 @@
                   <textarea id="expansion-out-of-scope-reason" rows="3" maxlength="4096"></textarea>
                 </div>
                 <button id="expansion-save-area" type="button" class="quiet">Spara område</button>
-                <p id="expansion-status" role="status"></p>
               </section>
               <section class="guided-section">
                 <h3>3. Granska täckningen och gå vidare till L0</h3>
@@ -389,12 +415,42 @@
                 <button id="expansion-approve" type="button" class="primary">Godkänn expansionen och gå vidare till L0</button>
               </section>
               <p class="hint">Kör kontrollerna i arbetschatten. Anteckningen kopplas till det senaste sparade verktygsresultatet i fasen, så kontrollera att anropet gällde rätt omfattning. Du kan spara en ofullständig områdeslista men inte godkänna den.</p>
+              </div>
             </section>
 
             <section id="l0-workflow" class="step-form guided-form" hidden>
               <section class="guided-section">
-                <h3>1. Bygg och verifiera L0</h3>
+                <h3>JAIne bygger toppnivåöversikten (L0)</h3>
                 <p id="l0-target-summary" class="hint"></p>
+                <p>JAIne delar in områdena i ledning, kärna och stöd, bygger L0 i målrepositoryt med en ruta för varje område, översätter och kontrollerar att alla modeller går att nå från L0. Körningen fortsätter på servern även om du lämnar sidan, och du behöver inte fylla i något.</p>
+                <button id="l0-run" type="button" class="primary">Bygg och kontrollera L0</button>
+                <p id="l0-auto-status" role="status"></p>
+                <p id="l0-auto-partial" class="hint"></p>
+                <div id="l0-auto-result" hidden>
+                  <h4>Så här delades områdena in</h4>
+                  <table class="summary-table">
+                    <thead><tr><th scope="col">Band</th><th scope="col">Områden</th></tr></thead>
+                    <tbody id="l0-auto-bands"></tbody>
+                  </table>
+                  <h4>Kontroller</h4>
+                  <table class="summary-table">
+                    <thead><tr><th scope="col">Kontroll</th><th scope="col">Resultat</th></tr></thead>
+                    <tbody id="l0-auto-checks"></tbody>
+                  </table>
+                  <h4>Så här gick det</h4>
+                  <ul id="l0-auto-steps" class="plain-list"></ul>
+                  <h4>Måste rättas</h4>
+                  <ul id="l0-auto-problems" class="plain-list"></ul>
+                </div>
+                <div class="guided-actions">
+                  <button id="l0-auto-approve" type="button" class="primary" disabled>Godkänn L0 och gå vidare till konsolidering</button>
+                </div>
+                <p class="hint">Godkännandet är ditt intyg att du har granskat L0 och resultatet av kontrollerna.</p>
+                <p id="l0-status" role="status"></p>
+              </section>
+              <div id="l0-manual" hidden>
+              <section class="guided-section">
+                <h3>1. Bygg och verifiera L0</h3>
                 <label for="l0-model-id">ID för L0-modellen</label>
                 <input id="l0-model-id" type="text" autocomplete="off" placeholder="Ange modell-ID som du har kontrollerat i verktygsresultaten">
                 <div id="l0-checks" class="observation-list"></div>
@@ -409,14 +465,40 @@
                   <button id="l0-save" type="button" class="quiet">Spara L0-kontroller</button>
                   <button id="l0-approve" type="button" class="primary">Godkänn L0 och gå vidare till konsolidering</button>
                 </div>
-                <p id="l0-status" role="status"></p>
               </section>
               <p class="hint">Resultaten är det du själv har observerat. JAIne läser dem inte automatiskt från 2c8.</p>
+              </div>
             </section>
             <section id="consolidation-workflow" class="step-form guided-form" hidden>
               <section class="guided-section">
-                <h3>1. Konsolidera före slutkontrollen</h3>
+                <h3>JAIne konsoliderar före slutkontrollen</h3>
                 <p id="consolidation-target-summary" class="hint"></p>
+                <p>JAIne översätter titlar som saknar översättning, kopplar processerna i överlämningarna till sina modeller och kontrollerar hela repositoryt: överlämningar mot hela kontraktet, symboler utan användning, översättningar, ett stickprov på en roll och dokumentlänkar. Det JAIne inte kan avgöra på egen hand listas som problem i stället för att gissas. Inga nya modeller, kartor eller länkar skapas. Körningen fortsätter på servern även om du lämnar sidan.</p>
+                <button id="consolidation-run" type="button" class="primary">Konsolidera och kontrollera</button>
+                <p id="consolidation-auto-status" role="status"></p>
+                <p id="consolidation-auto-partial" class="hint"></p>
+                <div id="consolidation-auto-result" hidden>
+                  <h4>Kontroller</h4>
+                  <table class="summary-table">
+                    <thead><tr><th scope="col">Kontroll</th><th scope="col">Resultat</th></tr></thead>
+                    <tbody id="consolidation-auto-checks"></tbody>
+                  </table>
+                  <h4>Så här gick det</h4>
+                  <ul id="consolidation-auto-steps" class="plain-list"></ul>
+                  <h4>Bra att veta</h4>
+                  <ul id="consolidation-auto-notes" class="plain-list"></ul>
+                  <h4>Måste rättas</h4>
+                  <ul id="consolidation-auto-problems" class="plain-list"></ul>
+                </div>
+                <div class="guided-actions">
+                  <button id="consolidation-auto-approve" type="button" class="primary" disabled>Godkänn konsolideringen och gå vidare till Q4/Q5</button>
+                </div>
+                <p class="hint">Godkännandet är ditt intyg att du har granskat resultatet av kontrollerna.</p>
+                <p id="consolidation-status" role="status"></p>
+              </section>
+              <div id="consolidation-manual" hidden>
+              <section class="guided-section">
+                <h3>1. Konsolidera före slutkontrollen</h3>
                 <p class="hint">Rätta dubbletter, alias, översättningar av verksamhetsobjekt och roller, dokumentlänkar och beskrivningar. Du skapar inga nya modeller, kartor eller länkar mellan modeller här.</p>
                 <label for="consolidation-process-models">Detaljmodell för varje process med leverabler <span>En rad per process: process i registret | modell-ID</span></label>
                 <textarea id="consolidation-process-models" rows="4" placeholder="Hantera ärende | 00000000-0000-4000-8000-000000000000"></textarea>
@@ -430,11 +512,39 @@
                   <button id="consolidation-save" type="button" class="quiet">Spara konsolideringen</button>
                   <button id="consolidation-approve" type="button" class="primary">Godkänn konsolideringen och gå vidare till Q4/Q5</button>
                 </div>
-                <p id="consolidation-status" role="status"></p>
               </section>
+              </div>
             </section>
 
             <section id="q4q5-workflow" class="step-form guided-form" hidden>
+              <section class="guided-section">
+                <h3>JAIne gör slutkontrollerna (Q4) och bygger källkartan (Q5)</h3>
+                <p>Q4 skriver ingenting i 2c8. JAIne kontrollerar att allt går att nå från L0, att varje process i registret har en modell, överlämningarna mot hela kontraktet, dokumentlänkar, symboler utan användning och översättningar. Därefter bygger JAIne källkartan: varje källa knyts till de modeller den ligger till grund för, och källor utan modell, som planen och kravdokument, markeras med skäl. Körningen fortsätter på servern även om du lämnar sidan.</p>
+                <button id="q4q5-run" type="button" class="primary">Kör Q4 och bygg källkartan</button>
+                <p id="q4q5-auto-status" role="status"></p>
+                <p id="q4q5-auto-partial" class="hint"></p>
+                <div id="q4q5-auto-result" hidden>
+                  <h4>Q4: kontroller</h4>
+                  <table class="summary-table">
+                    <thead><tr><th scope="col">Kontroll</th><th scope="col">Resultat</th></tr></thead>
+                    <tbody id="q4q5-auto-checks"></tbody>
+                  </table>
+                  <h4>Q5: källor</h4>
+                  <table class="summary-table">
+                    <thead><tr><th scope="col">Källa</th><th scope="col">Stöds av</th></tr></thead>
+                    <tbody id="q4q5-auto-sources"></tbody>
+                  </table>
+                  <h4>Så här gick det</h4>
+                  <ul id="q4q5-auto-steps" class="plain-list"></ul>
+                  <h4>Måste rättas</h4>
+                  <ul id="q4q5-auto-problems" class="plain-list"></ul>
+                </div>
+                <div class="guided-actions">
+                  <button id="q4q5-auto-approve" type="button" class="primary" disabled>Godkänn Q4 och Q5 och gå vidare till leveransen</button>
+                </div>
+                <p class="hint">Godkännandet gäller både Q4 och Q5 och är ditt intyg att du har granskat resultatet, även källorna som markerats utan modell.</p>
+              </section>
+              <div id="q4q5-manual" hidden>
               <section id="q4-section" class="guided-section">
                 <h3>1. Kör Q4 utan att reparera något</h3>
                 <p class="hint">Granskat processregister från G1. Använd varje titel exakt som den står, som <code>title</code> i verify_process_coverage:</p>
@@ -476,6 +586,7 @@
                 <button id="q4q5-continue" type="button" class="primary">Gå vidare till leveransgranskningen</button>
               </section>
               <p class="hint">Q4 och Q5 är två separata underlag, och du beslutar om var och en. Reparationer görs i ett senare steg som du godkänner särskilt.</p>
+              </div>
             </section>
 
             <section id="acceptance-workflow" class="step-form guided-form" hidden>

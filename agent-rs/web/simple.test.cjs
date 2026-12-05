@@ -99,6 +99,15 @@ function harness(modelReplies, extraReplies = {}) {
     "pilot-source-fidelity-reviewed", "pilot-review-notes", "pilot-reject", "pilot-accept",
     "pilot-correction-section", "pilot-correction-notes", "pilot-corrections-confirmed",
     "pilot-resume", "pilot-status",
+    "q4q5-run", "q4q5-auto-status", "q4q5-auto-partial", "q4q5-auto-result", "q4q5-auto-checks", "q4q5-auto-sources",
+    "q4q5-auto-steps", "q4q5-auto-problems", "q4q5-auto-approve",
+    "consolidation-run", "consolidation-auto-status", "consolidation-auto-partial", "consolidation-auto-result",
+    "consolidation-auto-checks", "consolidation-auto-steps", "consolidation-auto-notes", "consolidation-auto-problems",
+    "consolidation-auto-approve",
+    "l0-run", "l0-auto-status", "l0-auto-partial", "l0-auto-result", "l0-auto-bands", "l0-auto-checks",
+    "l0-auto-steps", "l0-auto-problems", "l0-auto-approve",
+    "expansion-run", "expansion-auto-status", "expansion-auto-partial", "expansion-auto-result", "expansion-auto-areas",
+    "expansion-auto-steps", "expansion-auto-notes", "expansion-auto-problems", "expansion-auto-approve", "expansion-target-summary",
     "expansion-workflow", "expansion-planned-areas", "expansion-save-plan", "expansion-design-retry",
     "expansion-activate-area", "expansion-active-area",
     "expansion-saved-summary", "expansion-area-select", "expansion-disposition",
@@ -3318,6 +3327,382 @@ test("the repository name agreed in G0 wins over the name derived from the folde
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(elements["handoff-target-repository"].value, "__new__");
   assert.equal(elements["handoff-new-repository-name"].value, "loop5_TechSeed IMS");
+});
+
+// ---------------------------------------------------------------------------
+// AP4: the areas are built and checked by JAIne; the person only approves.
+// ---------------------------------------------------------------------------
+const expansionRepo = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
+const expansionCheck = (tool, passed = true, exception = null) =>
+  ({ tool, passed, result: "ok", exception, eventId: "aaaaaaaa-0000-4000-8000-000000000001" });
+
+function expansionResult(overrides = {}) {
+  return {
+    plannedAreas: ["Support", "Sales"],
+    areas: [
+      { name: "Support", disposition: "completed",
+        detailModelIds: ["11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"],
+        overviewModelId: "33333333-3333-4333-8333-333333333333",
+        modelReviews: [{ modelId: "11111111-1111-4111-8111-111111111111", check: expansionCheck("review_process_model") }],
+        modelBreakdowns: [{ modelId: "11111111-1111-4111-8111-111111111111", check: expansionCheck("get_breakdowns") }],
+        checks: [expansionCheck("verify_handoffs", false, "Inga överlämningar mellan pilotens processer; processerna är fristående."),
+          expansionCheck("verify_document_links")],
+        reason: "" },
+      { name: "Sales", disposition: "outOfScope", detailModelIds: [], overviewModelId: null,
+        modelReviews: [], modelBreakdowns: [], checks: [], reason: "Inga processdokument i G1-processregistret hör till området." }
+    ],
+    allPassed: true, problems: [], notes: ["Processen Avtala ligger i ingen planerad mapp och byggdes inte."],
+    steps: ["Support: Översikten skapades."],
+    ...overrides
+  };
+}
+
+async function expansionHarness(result) {
+  const polls = [];
+  const { elements, context, calls, ready } = harness([], {
+    __fetch: async (url, options) => {
+      if (url.endsWith("/expansion-run")) {
+        if (options?.method === "POST") { polls.push("start"); return { state: "running" }; }
+        polls.push("poll");
+        return polls.filter(item => item === "poll").length < 2
+          ? { state: "running", message: "Bygger område 1 av 2: Support …" }
+          : { state: "finished", result };
+      }
+      if (url.includes("/artifacts/EXPANSION-AUTO-")) return { status: 404, error: "missing" };
+      return undefined;
+    }
+  });
+  await ready;
+  vm.runInNewContext(`
+    activeProject = { id: "p", definition: { name: "P" } };
+    activeRun = { id: "run", projectId: "p", phase: "expansion", status: "in_progress", revision: 1,
+      targetRepositoryId: "${expansionRepo}", gateEvidence: [], decisions: [], generatedModels: [] };
+    projectRuns = [activeRun];
+    expansionDesignScope = { plannedAreas: ["Support", "Sales"] };
+    globalThis.__saved = null;
+    saveWorkflowArtifactCheckpoint = async (gate, name, artifact, options) => {
+      globalThis.__saved = { gate, name, artifact, options };
+      return { saved: { revision: "r" }, applied: true };
+    };
+  `, context);
+  return { elements, context, calls, polls };
+}
+
+test("Expansion runs as a server job, shows names and counts, and is approved with one click", async () => {
+  const { elements, context, calls, polls } = await expansionHarness(expansionResult());
+  vm.runInNewContext("renderExpansionAuto()", context);
+  assert.equal(elements["expansion-auto-approve"].disabled, true);
+  await elements["expansion-run"].emit("click");
+  const start = calls.find(call => call.url.endsWith("/expansion-run") && call.options?.method === "POST");
+  assert.deepEqual(Object.keys(JSON.parse(start.options.body)).sort().slice(0, 2), ["model", "provider"]);
+  assert.deepEqual(polls.filter(item => item === "poll").length, 2);
+  assert.equal(elements["expansion-auto-status"].dataset.busy, undefined);
+  assert.match(elements["expansion-auto-status"].textContent, /Alla områden är byggda och kontrollerade/);
+  assert.equal(elements["expansion-auto-result"].hidden, false);
+  const rows = elements["expansion-auto-areas"].children.map(row => row.children.map(cell => cell.textContent));
+  assert.deepEqual(rows, [
+    ["Support", "2 processer och en översikt. Godkänd."],
+    ["Sales", "Utanför omfattning: Inga processdokument i G1-processregistret hör till området."]
+  ]);
+  assert.match(elements["expansion-auto-notes"].children[0].textContent, /Avtala/);
+  assert.doesNotMatch(elements["expansion-auto-areas"].children.map(row => row.children[1].textContent).join(" "), /[0-9a-f]{8}-[0-9a-f]{4}-/);
+  assert.equal(elements["expansion-auto-approve"].disabled, false);
+
+  await elements["expansion-auto-approve"].emit("click");
+  const saved = vm.runInNewContext("globalThis.__saved", context);
+  assert.equal(saved.gate, "expansion");
+  assert.equal(saved.name, "IMS-EXPANSION.json");
+  assert.equal(saved.artifact.version, 3);
+  assert.deepEqual([...saved.artifact.plannedAreas], ["Support", "Sales"]);
+  assert.equal(saved.artifact.areas.length, 2);
+  assert.equal(saved.options.phase, "l0");
+  assert.equal(saved.options.decisions.at(-1).gate, "expansion");
+  assert.equal(saved.options.generatedModels.length, 3);
+  assert.match(elements["expansion-auto-status"].textContent, /Expansion godkänd/);
+});
+
+test("Expansion cannot be approved while something must be corrected, and a rerun is offered", async () => {
+  const { elements, context } = await expansionHarness(expansionResult({
+    allPassed: false, problems: ["Område Support: dokumentlänkarna godkändes inte."]
+  }));
+  await elements["expansion-run"].emit("click");
+  assert.match(elements["expansion-auto-status"].textContent, /något måste rättas/);
+  assert.equal(elements["expansion-auto-problems"].children.length, 1);
+  assert.equal(elements["expansion-auto-approve"].disabled, true);
+  assert.equal(elements["expansion-run"].hidden, false);
+  assert.match(elements["expansion-run"].textContent, /Kör om/);
+  await elements["expansion-auto-approve"].emit("click");
+  assert.equal(vm.runInNewContext("globalThis.__saved", context), null);
+});
+
+test("a stopped Expansion job says how far it got and offers to continue", async () => {
+  const { elements, context, ready } = harness([], {
+    __fetch: async url => {
+      if (url.includes("/artifacts/EXPANSION-AUTO-")) {
+        return { revision: "r", text: JSON.stringify({ state: "partial", builtAreas: { Support: {}, Sales: {} }, problems: [] }) };
+      }
+      if (url.endsWith("/expansion-run")) return { state: "idle" };
+      return undefined;
+    }
+  });
+  await ready;
+  vm.runInNewContext(`
+    activeProject = { id: "p", definition: { name: "P" } };
+    activeRun = { id: "run", projectId: "p", phase: "expansion", status: "in_progress", targetRepositoryId: "${expansionRepo}" };
+    projectRuns = [activeRun];
+    renderExpansionAuto();
+    void loadExpansionAuto(activeRun);
+  `, context);
+  await settled();
+  assert.match(elements["expansion-auto-partial"].textContent, /stannade efter 2 byggda områden/);
+  assert.equal(elements["expansion-run"].hidden, false);
+  assert.equal(elements["expansion-auto-result"].hidden, true);
+  assert.equal(elements["expansion-auto-approve"].disabled, true);
+});
+
+// ---------------------------------------------------------------------------
+// AP5: L0 is built and checked by JAIne; the person only approves it.
+// ---------------------------------------------------------------------------
+function l0Result(overrides = {}) {
+  return {
+    modelId: "44444444-4444-4444-8444-444444444444",
+    bands: [{ band: "Ledning", areas: [] }, { band: "Kärna", areas: ["Sales", "Delivery"] }, { band: "Stöd", areas: ["Finance"] }],
+    review: expansionCheck("review_process_model"),
+    navigation: expansionCheck("get_navigation_tree"),
+    allPassed: true, problems: [], steps: ["L0 skapades med 3 områden och lästes tillbaka."],
+    ...overrides
+  };
+}
+
+async function l0Harness(result) {
+  const bodies = [];
+  const { elements, context, calls, ready } = harness([], {
+    __fetch: async (url, options) => {
+      if (url.endsWith("/l0-run")) {
+        if (options?.method === "POST") { bodies.push(JSON.parse(options.body)); return { state: "running" }; }
+        return { state: "finished", result };
+      }
+      if (url.includes("/artifacts/L0-AUTO-")) return { status: 404, error: "missing" };
+      return undefined;
+    }
+  });
+  await ready;
+  vm.runInNewContext(`
+    activeProject = { id: "p", definition: { name: "Acme" } };
+    activeRun = { id: "run", projectId: "p", phase: "l0", status: "in_progress", revision: 1,
+      targetRepositoryId: "${expansionRepo}", gateEvidence: [], decisions: [], generatedModels: [] };
+    projectRuns = [activeRun];
+    globalThis.__saved = null;
+    saveWorkflowArtifactCheckpoint = async (gate, name, artifact, options) => {
+      globalThis.__saved = { gate, name, artifact, options };
+      return { saved: { revision: "r" }, applied: true };
+    };
+  `, context);
+  return { elements, context, calls, bodies };
+}
+
+test("L0 is built as a server job, shown by band without IDs, and approved with the checks as evidence", async () => {
+  const { elements, context, bodies } = await l0Harness(l0Result());
+  vm.runInNewContext("renderL0Auto()", context);
+  assert.equal(elements["l0-auto-approve"].disabled, true);
+  await elements["l0-run"].emit("click");
+  assert.equal(bodies[0].title, "L0 – Acme");
+  assert.match(elements["l0-auto-status"].textContent, /L0 är byggd och alla kontroller är godkända/);
+  assert.equal(elements["l0-auto-status"].dataset.busy, undefined);
+  const bands = elements["l0-auto-bands"].children.map(row => row.children.map(cell => cell.textContent));
+  assert.deepEqual(bands, [["Kärna", "Sales, Delivery"], ["Stöd", "Finance"]]);
+  assert.deepEqual(elements["l0-auto-checks"].children.map(row => row.children[1].textContent), ["Godkänd", "Godkänd"]);
+  assert.equal(elements["l0-auto-approve"].disabled, false);
+
+  await elements["l0-auto-approve"].emit("click");
+  const saved = vm.runInNewContext("globalThis.__saved", context);
+  assert.equal(saved.gate, "l0");
+  assert.equal(saved.name, "L0-DELIVERY.json");
+  assert.equal(saved.artifact.version, 2);
+  assert.equal(saved.artifact.modelId, "44444444-4444-4444-8444-444444444444");
+  assert.equal(saved.artifact.review.tool, "review_process_model");
+  assert.equal(saved.artifact.navigation.tool, "get_navigation_tree");
+  assert.equal(saved.options.phase, "consolidation");
+  assert.equal(saved.options.decisions.at(-1).gate, "l0");
+  assert.match(elements["l0-auto-status"].textContent, /L0 godkänd/);
+});
+
+test("L0 cannot be approved while a check fails, and the checks can be run again", async () => {
+  const { elements, context } = await l0Harness(l0Result({
+    allPassed: false, navigation: expansionCheck("get_navigation_tree", false, "get_navigation_tree godkändes inte av 2c8."),
+    problems: ["L0 leder inte till: Finance."]
+  }));
+  await elements["l0-run"].emit("click");
+  assert.deepEqual(elements["l0-auto-checks"].children.map(row => row.children[1].textContent), ["Godkänd", "Inte godkänd"]);
+  assert.match(elements["l0-auto-problems"].children[0].textContent, /Finance/);
+  assert.equal(elements["l0-auto-approve"].disabled, true);
+  assert.equal(elements["l0-run"].hidden, false);
+  await elements["l0-auto-approve"].emit("click");
+  assert.equal(vm.runInNewContext("globalThis.__saved", context), null);
+});
+
+// ---------------------------------------------------------------------------
+// AP6: the consolidation is done by JAIne; the person only approves it.
+// ---------------------------------------------------------------------------
+function consolidationResult(overrides = {}) {
+  return {
+    processModels: [{ processTitle: "Sälja", modelId: "11111111-1111-4111-8111-111111111111" }],
+    checks: [
+      expansionCheck("verify_handoffs"), expansionCheck("list_orphan_symbols"),
+      { ...expansionCheck("list_untranslated_symbols"), languageId: "22222222-2222-4222-8222-222222222222" },
+      expansionCheck("describe_role", false, "Det finns ingen roll i repositoryt att ta ett stickprov på."),
+      expansionCheck("verify_document_links")
+    ],
+    allPassed: true, problems: [], notes: [], steps: ["1 processer i överlämningarna kopplades till sina modeller."],
+    ...overrides
+  };
+}
+
+async function consolidationHarness(result) {
+  const { elements, context, ready } = harness([], {
+    __fetch: async (url, options) => {
+      if (url.endsWith("/consolidation-run")) {
+        return options?.method === "POST" ? { state: "running" } : { state: "finished", result };
+      }
+      if (url.includes("/artifacts/CONSOLIDATION-AUTO-")) return { status: 404, error: "missing" };
+      return undefined;
+    }
+  });
+  await ready;
+  vm.runInNewContext(`
+    activeProject = { id: "p", definition: { name: "P" } };
+    activeRun = { id: "run", projectId: "p", phase: "consolidation", status: "in_progress", revision: 1,
+      targetRepositoryId: "${expansionRepo}", gateEvidence: [], decisions: [], generatedModels: [] };
+    projectRuns = [activeRun];
+    globalThis.__saved = null;
+    saveWorkflowArtifactCheckpoint = async (gate, name, artifact, options) => {
+      globalThis.__saved = { gate, name, artifact, options };
+      return { saved: { revision: "r" }, applied: true };
+    };
+  `, context);
+  return { elements, context };
+}
+
+test("the consolidation runs as a server job, reads a missing role as nothing to check, and is approved with the checks as evidence", async () => {
+  const { elements, context } = await consolidationHarness(consolidationResult());
+  vm.runInNewContext("renderConsolidationAuto()", context);
+  assert.equal(elements["consolidation-auto-approve"].disabled, true);
+  await elements["consolidation-run"].emit("click");
+  assert.match(elements["consolidation-auto-status"].textContent, /Konsolideringen är klar/);
+  assert.deepEqual(elements["consolidation-auto-checks"].children.map(row => row.children.map(cell => cell.textContent)), [
+    ["Överlämningar mot hela kontraktet", "Godkänd"], ["Symboler utan användning", "Godkänd"],
+    ["Översättningar", "Godkänd"], ["Stickprov på en roll", "Inget att kontrollera"], ["Dokumentlänkar", "Godkänd"]
+  ]);
+  assert.equal(elements["consolidation-auto-approve"].disabled, false);
+  await elements["consolidation-auto-approve"].emit("click");
+  const saved = vm.runInNewContext("globalThis.__saved", context);
+  assert.equal(saved.gate, "consolidation");
+  assert.equal(saved.name, "CONSOLIDATION.json");
+  assert.equal(saved.artifact.version, 1);
+  assert.equal(saved.artifact.processModels[0].processTitle, "Sälja");
+  assert.equal(saved.artifact.checks.length, 5);
+  assert.equal(saved.options.phase, "q4_q5");
+  assert.equal(saved.options.decisions.at(-1).gate, "consolidation");
+});
+
+test("the consolidation cannot be approved while something must be corrected", async () => {
+  const { elements, context } = await consolidationHarness(consolidationResult({
+    allPassed: false, problems: ["Det finns symboler som inte används på någon modell."],
+    notes: ["Symboler utan användning: Gammal roll."],
+    checks: [expansionCheck("list_orphan_symbols", false, "list_orphan_symbols godkändes inte av 2c8.")]
+  }));
+  await elements["consolidation-run"].emit("click");
+  assert.match(elements["consolidation-auto-notes"].children[0].textContent, /Gammal roll/);
+  assert.equal(elements["consolidation-auto-problems"].children.length, 1);
+  assert.equal(elements["consolidation-auto-approve"].disabled, true);
+  assert.equal(elements["consolidation-run"].hidden, false);
+  await elements["consolidation-auto-approve"].emit("click");
+  assert.equal(vm.runInNewContext("globalThis.__saved", context), null);
+});
+
+// ---------------------------------------------------------------------------
+// AP7: Q4 and Q5 are run by JAIne; the person approves both at once.
+// ---------------------------------------------------------------------------
+function qaResult(overrides = {}) {
+  const source = "11111111-1111-4111-8111-111111111111";
+  return {
+    checks: [expansionCheck("get_navigation_tree"), expansionCheck("verify_process_coverage"),
+      expansionCheck("verify_handoffs", false, "Inga överlämningar mellan pilotens processer; processerna är fristående."),
+      expansionCheck("verify_document_links"), expansionCheck("list_orphan_symbols"),
+      { ...expansionCheck("list_untranslated_symbols"), languageId: "22222222-2222-4222-8222-222222222222" }],
+    mappedSourceIds: [source, "33333333-3333-4333-8333-333333333333"],
+    sourceMap: `| Plan | ${source} |`,
+    sourceLinks: [{ sourceId: source, modelIds: [], note: "Planen gäller hela ledningssystemet.", exception: true },
+      { sourceId: "33333333-3333-4333-8333-333333333333", modelIds: ["44444444-4444-4444-8444-444444444444"], note: "Grund för Sälja.", exception: false }],
+    sources: [{ name: "plan.md", processes: [], linked: false, note: "Planen gäller hela ledningssystemet." },
+      { name: "Sälj.docx", processes: ["Sälja"], linked: true, note: "Grund för Sälja." }],
+    allPassed: true, problems: [], steps: ["1 av 2 källor knöts till modeller; resten är markerade med skäl."],
+    ...overrides
+  };
+}
+
+async function qaHarness(result) {
+  const { elements, context, ready } = harness([], {
+    __fetch: async (url, options) => {
+      if (url.endsWith("/qa-run")) return options?.method === "POST" ? { state: "running" } : { state: "finished", result };
+      if (url.includes("/artifacts/QA-AUTO-")) return { status: 404, error: "missing" };
+      return undefined;
+    }
+  });
+  await ready;
+  vm.runInNewContext(`
+    activeProject = { id: "p", definition: { name: "P" } };
+    activeRun = { id: "run", projectId: "p", phase: "q4_q5", status: "in_progress", revision: 1,
+      targetRepositoryId: "${expansionRepo}", gateEvidence: [], decisions: [], generatedModels: [] };
+    projectRuns = [activeRun];
+    globalThis.__saved = [];
+    globalThis.__patched = null;
+    saveWorkflowArtifactCheckpoint = async (gate, name, artifact, options) => {
+      globalThis.__saved.push({ gate, name, artifact });
+      activeRun.decisions = options.decisions;
+      return { saved: { revision: "r" }, applied: true };
+    };
+    patchWorkflowRun = async update => { globalThis.__patched = update; return true; };
+    loadDeliverySupport = async () => {};
+    renderProjectWorkspace = () => {};
+  `, context);
+  return { elements, context };
+}
+
+test("Q4 and Q5 run as one server job and one approval saves both decisions and moves on to delivery", async () => {
+  const { elements, context } = await qaHarness(qaResult());
+  vm.runInNewContext("renderQaAuto()", context);
+  assert.equal(elements["q4q5-auto-approve"].disabled, true);
+  await elements["q4q5-run"].emit("click");
+  assert.match(elements["q4q5-auto-status"].textContent, /Q4 är godkänd och källkartan är byggd/);
+  assert.deepEqual(elements["q4q5-auto-checks"].children.map(row => row.children[1].textContent),
+    ["Godkänd", "Godkänd", "Inga överlämningar", "Godkänd", "Godkänd", "Godkänd"]);
+  assert.deepEqual(elements["q4q5-auto-sources"].children.map(row => row.children[0].textContent), ["plan.md", "Sälj.docx"]);
+  assert.match(elements["q4q5-auto-sources"].children[1].children[1].textContent, /Sälja/);
+  assert.equal(elements["q4q5-auto-approve"].disabled, false);
+
+  await elements["q4q5-auto-approve"].emit("click");
+  const saved = vm.runInNewContext("globalThis.__saved", context);
+  assert.deepEqual(JSON.parse(JSON.stringify(saved.map(item => [item.gate, item.name]))),
+    [["q4", "Q4-VALIDATION.json"], ["q5", "Q5-SOURCE-MAP.json"]]);
+  assert.equal(saved[0].artifact.version, 1);
+  assert.equal(saved[0].artifact.checks.length, 6);
+  assert.equal(saved[1].artifact.version, 2);
+  assert.equal(saved[1].artifact.sourceLinks.length, 2);
+  assert.equal(vm.runInNewContext("globalThis.__patched.phase", context), "acceptance");
+  assert.match(elements["q4q5-auto-status"].textContent, /Körningen fortsätter till leveransen/);
+});
+
+test("Q4 and Q5 are not approved while a check fails", async () => {
+  const { elements, context } = await qaHarness(qaResult({
+    allPassed: false, problems: ["Dessa processer i registret saknar en modell med samma titel: Hantera ärende."]
+  }));
+  await elements["q4q5-run"].emit("click");
+  assert.match(elements["q4q5-auto-problems"].children[0].textContent, /Hantera ärende/);
+  assert.equal(elements["q4q5-auto-approve"].disabled, true);
+  assert.equal(elements["q4q5-run"].hidden, false);
+  await elements["q4q5-auto-approve"].emit("click");
+  assert.equal(vm.runInNewContext("globalThis.__saved.length", context), 0);
 });
 
 // ---------------------------------------------------------------------------

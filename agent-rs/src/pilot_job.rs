@@ -49,7 +49,7 @@ async fn check(
     phase_job::check(tools, project_id, run_id, tool, args, language, passes).await
 }
 
-fn passes(tool: &str, value: &Value, language: Option<&str>) -> bool {
+pub(crate) fn passes(tool: &str, value: &Value, language: Option<&str>) -> bool {
     let data = &value["data"];
     match tool {
         "review_process_model" => {
@@ -76,7 +76,7 @@ fn passes(tool: &str, value: &Value, language: Option<&str>) -> bool {
 /// The handover check. Processes do not have to hand anything over to each other: when 2c8 finds
 /// no handover, or cannot discover any between the models, the check is recorded as it came out
 /// with the note that there are none, and it is not a problem. A handover that fails is.
-async fn check_handoffs(
+pub(crate) async fn check_handoffs(
     tools: &Recorded<'_>,
     project_id: Uuid,
     run_id: Uuid,
@@ -376,7 +376,7 @@ async fn build_and_check(
 
 
 /// Links each detail process to the document it was designed from, on the process symbol.
-async fn link_sources(tools: &Recorded<'_>, inputs: &ims_workflow::PilotRunInputs, built: &mut pilot_build::PilotBuilt, files: &[String]) {
+pub(crate) async fn link_sources(tools: &Recorded<'_>, inputs: &ims_workflow::PilotRunInputs, built: &mut pilot_build::PilotBuilt, files: &[String]) {
     let mut linked = std::collections::BTreeSet::new();
     for ((model_id, title), file) in built.model_titles.clone().iter().zip(files) {
         if file.is_empty() {

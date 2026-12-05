@@ -118,6 +118,249 @@ pub(crate) fn pilot_inputs(
     })
 }
 
+pub(crate) struct ExpansionRunInputs {
+    pub repository_id: String,
+    pub language_ids: Vec<String>,
+    pub document_root_key: String,
+    pub pilot_process: String,
+    pub pilot_area: String,
+    pub planned_areas: Vec<String>,
+    /// The approved process register: `(title, source id)`.
+    pub register: Vec<(String, String)>,
+    /// `(business object, producer process, consumer process)` from the reviewed handoff.
+    pub handoffs: Vec<(String, String, String)>,
+    pub pilot_detail_model_ids: Vec<String>,
+    pub pilot_overview_model_id: Option<String>,
+}
+
+/// What JAIne needs to build the remaining areas itself: a run in the Expansion phase with an
+/// approved pilot, a reviewed handoff and an approved G1 design.
+pub(crate) fn expansion_inputs(
+    data: &std::path::Path,
+    project_id: Uuid,
+    run_id: Uuid,
+) -> Result<ExpansionRunInputs, String> {
+    let run = disk::get(data, project_id, run_id)
+        .map_err(|_| "Körningen kunde inte läsas")?
+        .ok_or("Körningen finns inte")?;
+    if run.phase != WorkflowPhase::Expansion || run.status != WorkflowStatus::InProgress {
+        return Err("Områdena kan bara byggas medan körningen är i expansionssteget".into());
+    }
+    let repository_id = run.target_repository_id.clone().ok_or("Körningen saknar målrepository")?;
+    let setup = run.g2_setup.as_ref().ok_or("G2-underlaget är inte sparat")?;
+    let pilot = run.pilot_evidence.as_ref().ok_or("Pilotens underlag saknas")?;
+    let scope = read_g1_scope(data, project_id, &run, &run.gate_evidence)
+        .map_err(|_| "Den godkända G1-designen kunde inte läsas")?;
+    let handoff = read_handoff(data, project_id, &run.gate_evidence)
+        .map_err(|_| "Överlämningen kunde inte läsas")?;
+    Ok(ExpansionRunInputs {
+        repository_id,
+        language_ids: setup.language_ids.clone(),
+        document_root_key: setup.document_root_key.clone(),
+        pilot_process: scope.pilot_process.clone(),
+        pilot_area: scope.pilot_area.clone(),
+        planned_areas: scope.planned_areas.clone(),
+        register: scope.process_register.iter().map(|p| (p.title.clone(), p.source_id.clone())).collect(),
+        handoffs: handoff
+            .contract_rows
+            .iter()
+            .map(|row| (row.business_object.clone(), row.producer_process.clone(), row.consumer_process.clone()))
+            .collect(),
+        pilot_detail_model_ids: pilot.detail_model_ids.clone(),
+        pilot_overview_model_id: pilot.overview_model_id.clone(),
+    })
+}
+
+/// One group of models the L0 map has to reach: an Expansion area, or the pilot.
+pub(crate) struct L0Area {
+    pub name: String,
+    pub detail_model_ids: Vec<String>,
+    pub overview_model_id: Option<String>,
+}
+
+pub(crate) struct L0RunInputs {
+    pub repository_id: String,
+    pub language_ids: Vec<String>,
+    /// The areas that were built (not the ones left out of scope), then the pilot.
+    pub areas: Vec<L0Area>,
+}
+
+/// What JAIne needs to build L0 itself: a run in the L0 phase with the approved Expansion.
+pub(crate) fn l0_inputs(
+    data: &std::path::Path,
+    project_id: Uuid,
+    run_id: Uuid,
+) -> Result<L0RunInputs, String> {
+    let run = disk::get(data, project_id, run_id)
+        .map_err(|_| "Körningen kunde inte läsas")?
+        .ok_or("Körningen finns inte")?;
+    if run.phase != WorkflowPhase::L0 || run.status != WorkflowStatus::InProgress {
+        return Err("L0 kan bara byggas medan körningen är i L0-steget".into());
+    }
+    let repository_id = run.target_repository_id.clone().ok_or("Körningen saknar målrepository")?;
+    let setup = run.g2_setup.as_ref().ok_or("G2-underlaget är inte sparat")?;
+    let pilot = run.pilot_evidence.as_ref().ok_or("Pilotens underlag saknas")?;
+    let expansion = read_gate_artifact::<ExpansionEvidenceArtifact>(
+        data,
+        project_id,
+        &run.gate_evidence,
+        WorkflowGate::Expansion,
+        "IMS-EXPANSION.json",
+    )
+    .map_err(|_| "Expansionens underlag kunde inte läsas")?
+    .ok_or("Expansionens underlag saknas")?;
+    Ok(L0RunInputs {
+        repository_id,
+        language_ids: setup.language_ids.clone(),
+        areas: built_areas(&expansion, pilot),
+    })
+}
+
+fn built_areas(expansion: &ExpansionEvidenceArtifact, pilot: &PilotEvidence) -> Vec<L0Area> {
+    let mut areas: Vec<L0Area> = expansion
+        .areas
+        .iter()
+        .filter(|area| area.disposition == AreaDisposition::Completed)
+        .map(|area| L0Area {
+            name: area.name.clone(),
+            detail_model_ids: area.detail_model_ids.clone(),
+            overview_model_id: area.overview_model_id.clone(),
+        })
+        .collect();
+    areas.push(L0Area {
+        name: pilot.pilot_area.clone(),
+        detail_model_ids: pilot.detail_model_ids.clone(),
+        overview_model_id: pilot.overview_model_id.clone(),
+    });
+    areas
+}
+
+pub(crate) struct QaRunInputs {
+    pub repository_id: String,
+    pub language_ids: Vec<String>,
+    pub l0_model_id: String,
+    /// The approved process register: `(title, source id)`.
+    pub register: Vec<(String, String)>,
+    /// `(business object, producer model, consumer model)` of the handoff contract, from Consolidation.
+    pub handoffs: Vec<(String, String, String)>,
+    pub areas: Vec<L0Area>,
+    /// The plan and every source of the locked baseline.
+    pub source_ids: Vec<String>,
+}
+
+/// What JAIne needs to run Q4 and Q5 itself: a run in the Q4/Q5 phase with an approved Consolidation.
+pub(crate) fn qa_inputs(
+    data: &std::path::Path,
+    project_id: Uuid,
+    run_id: Uuid,
+) -> Result<QaRunInputs, String> {
+    let run = disk::get(data, project_id, run_id)
+        .map_err(|_| "Körningen kunde inte läsas")?
+        .ok_or("Körningen finns inte")?;
+    if run.phase != WorkflowPhase::Q4Q5 || run.status != WorkflowStatus::InProgress {
+        return Err("Q4 och Q5 kan bara köras medan körningen är i det steget".into());
+    }
+    let repository_id = run.target_repository_id.clone().ok_or("Körningen saknar målrepository")?;
+    let setup = run.g2_setup.as_ref().ok_or("G2-underlaget är inte sparat")?;
+    let pilot = run.pilot_evidence.as_ref().ok_or("Pilotens underlag saknas")?;
+    let scope = read_g1_scope(data, project_id, &run, &run.gate_evidence)
+        .map_err(|_| "Den godkända G1-designen kunde inte läsas")?;
+    if scope.version != 2 {
+        return Err("G1-designens processregister är i ett gammalt format; börja om vid G1".into());
+    }
+    let handoff = read_handoff(data, project_id, &run.gate_evidence)
+        .map_err(|_| "Överlämningen kunde inte läsas")?;
+    let expansion = read_gate_artifact::<ExpansionEvidenceArtifact>(
+        data, project_id, &run.gate_evidence, WorkflowGate::Expansion, "IMS-EXPANSION.json",
+    )
+    .map_err(|_| "Expansionens underlag kunde inte läsas")?
+    .ok_or("Expansionens underlag saknas")?;
+    let l0 = read_gate_artifact::<L0EvidenceArtifact>(
+        data, project_id, &run.gate_evidence, WorkflowGate::L0, "L0-DELIVERY.json",
+    )
+    .map_err(|_| "L0-underlaget kunde inte läsas")?
+    .ok_or("L0-underlaget saknas")?;
+    let consolidation = read_gate_artifact::<ConsolidationEvidenceArtifact>(
+        data, project_id, &run.gate_evidence, WorkflowGate::Consolidation, "CONSOLIDATION.json",
+    )
+    .map_err(|_| "Konsolideringens underlag kunde inte läsas")?
+    .ok_or("Konsolideringens underlag saknas")?;
+    let handoffs = consolidation
+        .contract_models(&handoff)
+        .ok_or("Konsolideringen saknar en modell för en process i överlämningarna")?
+        .into_iter()
+        .map(|(object, producer, consumer)| (object, producer.to_owned(), consumer.to_owned()))
+        .collect();
+    let mut source_ids = vec![run.plan.source_id.clone()];
+    for source in &run.source_baseline {
+        if !source_ids.contains(&source.source_id) {
+            source_ids.push(source.source_id.clone());
+        }
+    }
+    Ok(QaRunInputs {
+        repository_id,
+        language_ids: setup.language_ids.clone(),
+        l0_model_id: l0.model_id.clone(),
+        register: scope.process_register.iter().map(|p| (p.title.clone(), p.source_id.clone())).collect(),
+        handoffs,
+        areas: built_areas(&expansion, pilot),
+        source_ids,
+    })
+}
+
+pub(crate) struct ConsolidationRunInputs {
+    pub repository_id: String,
+    pub language_ids: Vec<String>,
+    /// `(business object, producer process, consumer process)` from the reviewed handoff.
+    pub handoffs: Vec<(String, String, String)>,
+    /// Every detail model built so far: the pilot's and the Expansion areas'.
+    pub detail_model_ids: Vec<String>,
+}
+
+/// What JAIne needs to consolidate itself: a run in the Consolidation phase with an approved L0.
+pub(crate) fn consolidation_inputs(
+    data: &std::path::Path,
+    project_id: Uuid,
+    run_id: Uuid,
+) -> Result<ConsolidationRunInputs, String> {
+    let run = disk::get(data, project_id, run_id)
+        .map_err(|_| "Körningen kunde inte läsas")?
+        .ok_or("Körningen finns inte")?;
+    if run.phase != WorkflowPhase::Consolidation || run.status != WorkflowStatus::InProgress {
+        return Err("Konsolideringen kan bara köras medan körningen är i konsolideringssteget".into());
+    }
+    let repository_id = run.target_repository_id.clone().ok_or("Körningen saknar målrepository")?;
+    let setup = run.g2_setup.as_ref().ok_or("G2-underlaget är inte sparat")?;
+    let pilot = run.pilot_evidence.as_ref().ok_or("Pilotens underlag saknas")?;
+    let handoff = read_handoff(data, project_id, &run.gate_evidence)
+        .map_err(|_| "Överlämningen kunde inte läsas")?;
+    let expansion = read_gate_artifact::<ExpansionEvidenceArtifact>(
+        data,
+        project_id,
+        &run.gate_evidence,
+        WorkflowGate::Expansion,
+        "IMS-EXPANSION.json",
+    )
+    .map_err(|_| "Expansionens underlag kunde inte läsas")?
+    .ok_or("Expansionens underlag saknas")?;
+    let mut detail_model_ids = pilot.detail_model_ids.clone();
+    for id in expansion.areas.iter().flat_map(|area| area.detail_model_ids.iter()) {
+        if !detail_model_ids.contains(id) {
+            detail_model_ids.push(id.clone());
+        }
+    }
+    Ok(ConsolidationRunInputs {
+        repository_id,
+        language_ids: setup.language_ids.clone(),
+        handoffs: handoff
+            .contract_rows
+            .iter()
+            .map(|row| (row.business_object.clone(), row.producer_process.clone(), row.consumer_process.clone()))
+            .collect(),
+        detail_model_ids,
+    })
+}
+
 /// The newest recorded tool event of a run: its id, tool and result text.
 pub(crate) fn newest_tool_event(
     data: &std::path::Path,
@@ -1434,8 +1677,8 @@ struct ConsolidationEvidenceArtifact {
 
 impl ConsolidationEvidenceArtifact {
     fn valid(&self) -> bool {
+        // Only the processes named in the handoff contract need a model, so there may be none.
         self.version == 1
-            && !self.process_models.is_empty()
             && self.process_models.len() <= 256
             && self
                 .process_models
@@ -1998,8 +2241,9 @@ impl HandoffArtifact {
                 && name.len() <= 160
                 && !name.chars().any(char::is_control)
         };
-        self.version == 3
-            && !self.contract_rows.is_empty()
+        // A run without handovers saves version 2 and no rows; that is a complete contract too.
+        ((self.version == 3 && !self.contract_rows.is_empty())
+            || (self.version == 2 && self.contract_rows.is_empty()))
             && self.contract_rows.len() <= 256
             && self.contract_rows.iter().all(|row| {
                 valid_name(&row.business_object)
@@ -6375,6 +6619,12 @@ mod disk {
             ] {
                 assert!(!handoff(rows).rows_match_register(&register));
             }
+            // A run without handovers is saved as version 2 with no rows, and that is complete.
+            let mut none = handoff(json!([]));
+            none.version = 2;
+            assert!(none.rows_match_register(&register));
+            none.version = 3;
+            assert!(!none.rows_match_register(&register));
 
             let (producer, consumer) = (Uuid::new_v4().to_string(), Uuid::new_v4().to_string());
             let rows = vec![("request".to_owned(), producer.as_str(), consumer.as_str())];
