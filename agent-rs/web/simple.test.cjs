@@ -98,6 +98,8 @@ function harness(modelReplies, extraReplies = {}) {
     "pilot-source-fidelity-reviewed", "pilot-review-notes", "pilot-reject", "pilot-accept",
     "pilot-correction-section", "pilot-correction-notes", "pilot-corrections-confirmed",
     "pilot-resume", "pilot-status",
+    "q4q5-run", "q4q5-auto-status", "q4q5-auto-partial", "q4q5-auto-result", "q4q5-auto-checks", "q4q5-auto-sources",
+    "q4q5-auto-steps", "q4q5-auto-problems", "q4q5-auto-approve",
     "consolidation-run", "consolidation-auto-status", "consolidation-auto-partial", "consolidation-auto-result",
     "consolidation-auto-checks", "consolidation-auto-steps", "consolidation-auto-notes", "consolidation-auto-problems",
     "consolidation-auto-approve",
@@ -3607,4 +3609,89 @@ test("the consolidation cannot be approved while something must be corrected", a
   assert.equal(elements["consolidation-run"].hidden, false);
   await elements["consolidation-auto-approve"].emit("click");
   assert.equal(vm.runInNewContext("globalThis.__saved", context), null);
+});
+
+// ---------------------------------------------------------------------------
+// AP7: Q4 and Q5 are run by JAIne; the person approves both at once.
+// ---------------------------------------------------------------------------
+function qaResult(overrides = {}) {
+  const source = "11111111-1111-4111-8111-111111111111";
+  return {
+    checks: [expansionCheck("get_navigation_tree"), expansionCheck("verify_process_coverage"),
+      expansionCheck("verify_handoffs", false, "Inga överlämningar mellan pilotens processer; processerna är fristående."),
+      expansionCheck("verify_document_links"), expansionCheck("list_orphan_symbols"),
+      { ...expansionCheck("list_untranslated_symbols"), languageId: "22222222-2222-4222-8222-222222222222" }],
+    mappedSourceIds: [source, "33333333-3333-4333-8333-333333333333"],
+    sourceMap: `| Plan | ${source} |`,
+    sourceLinks: [{ sourceId: source, modelIds: [], note: "Planen gäller hela ledningssystemet.", exception: true },
+      { sourceId: "33333333-3333-4333-8333-333333333333", modelIds: ["44444444-4444-4444-8444-444444444444"], note: "Grund för Sälja.", exception: false }],
+    sources: [{ name: "plan.md", processes: [], linked: false, note: "Planen gäller hela ledningssystemet." },
+      { name: "Sälj.docx", processes: ["Sälja"], linked: true, note: "Grund för Sälja." }],
+    allPassed: true, problems: [], steps: ["1 av 2 källor knöts till modeller; resten är markerade med skäl."],
+    ...overrides
+  };
+}
+
+async function qaHarness(result) {
+  const { elements, context, ready } = harness([], {
+    __fetch: async (url, options) => {
+      if (url.endsWith("/qa-run")) return options?.method === "POST" ? { state: "running" } : { state: "finished", result };
+      if (url.includes("/artifacts/QA-AUTO-")) return { status: 404, error: "missing" };
+      return undefined;
+    }
+  });
+  await ready;
+  vm.runInNewContext(`
+    activeProject = { id: "p", definition: { name: "P" } };
+    activeRun = { id: "run", projectId: "p", phase: "q4_q5", status: "in_progress", revision: 1,
+      targetRepositoryId: "${expansionRepo}", gateEvidence: [], decisions: [], generatedModels: [] };
+    projectRuns = [activeRun];
+    globalThis.__saved = [];
+    globalThis.__patched = null;
+    saveWorkflowArtifactCheckpoint = async (gate, name, artifact, options) => {
+      globalThis.__saved.push({ gate, name, artifact });
+      activeRun.decisions = options.decisions;
+      return { saved: { revision: "r" }, applied: true };
+    };
+    patchWorkflowRun = async update => { globalThis.__patched = update; return true; };
+    loadDeliverySupport = async () => {};
+    renderProjectWorkspace = () => {};
+  `, context);
+  return { elements, context };
+}
+
+test("Q4 and Q5 run as one server job and one approval saves both decisions and moves on to delivery", async () => {
+  const { elements, context } = await qaHarness(qaResult());
+  vm.runInNewContext("renderQaAuto()", context);
+  assert.equal(elements["q4q5-auto-approve"].disabled, true);
+  await elements["q4q5-run"].emit("click");
+  assert.match(elements["q4q5-auto-status"].textContent, /Q4 är godkänd och källkartan är byggd/);
+  assert.deepEqual(elements["q4q5-auto-checks"].children.map(row => row.children[1].textContent),
+    ["Godkänd", "Godkänd", "Inga överlämningar", "Godkänd", "Godkänd", "Godkänd"]);
+  assert.deepEqual(elements["q4q5-auto-sources"].children.map(row => row.children[0].textContent), ["plan.md", "Sälj.docx"]);
+  assert.match(elements["q4q5-auto-sources"].children[1].children[1].textContent, /Sälja/);
+  assert.equal(elements["q4q5-auto-approve"].disabled, false);
+
+  await elements["q4q5-auto-approve"].emit("click");
+  const saved = vm.runInNewContext("globalThis.__saved", context);
+  assert.deepEqual(JSON.parse(JSON.stringify(saved.map(item => [item.gate, item.name]))),
+    [["q4", "Q4-VALIDATION.json"], ["q5", "Q5-SOURCE-MAP.json"]]);
+  assert.equal(saved[0].artifact.version, 1);
+  assert.equal(saved[0].artifact.checks.length, 6);
+  assert.equal(saved[1].artifact.version, 2);
+  assert.equal(saved[1].artifact.sourceLinks.length, 2);
+  assert.equal(vm.runInNewContext("globalThis.__patched.phase", context), "acceptance");
+  assert.match(elements["q4q5-auto-status"].textContent, /Körningen fortsätter till leveransen/);
+});
+
+test("Q4 and Q5 are not approved while a check fails", async () => {
+  const { elements, context } = await qaHarness(qaResult({
+    allPassed: false, problems: ["Dessa processer i registret saknar en modell med samma titel: Hantera ärende."]
+  }));
+  await elements["q4q5-run"].emit("click");
+  assert.match(elements["q4q5-auto-problems"].children[0].textContent, /Hantera ärende/);
+  assert.equal(elements["q4q5-auto-approve"].disabled, true);
+  assert.equal(elements["q4q5-run"].hidden, false);
+  await elements["q4q5-auto-approve"].emit("click");
+  assert.equal(vm.runInNewContext("globalThis.__saved.length", context), 0);
 });

@@ -141,7 +141,7 @@ fn tops(areas: &[L0Area]) -> Vec<Top> {
 }
 
 /// Every model L0 must lead to, and the overview → detail links below the chevrons.
-fn expected(areas: &[L0Area]) -> (BTreeSet<String>, BTreeSet<(String, String)>) {
+pub(crate) fn expected(areas: &[L0Area]) -> (BTreeSet<String>, BTreeSet<(String, String)>) {
     let mut models = BTreeSet::new();
     let mut edges = BTreeSet::new();
     for area in areas {
@@ -224,7 +224,7 @@ fn read_tree(value: &Value, root: &str) -> Option<Navigation> {
 
 /// Mirrors what the gate demands of a passing navigation check: one tree from L0, no model without
 /// an upward link, and every model and every overview → detail link of the evidence in the tree.
-fn navigation_passes(
+pub(crate) fn navigation_passes(
     value: &Value,
     root: &str,
     models: &BTreeSet<String>,

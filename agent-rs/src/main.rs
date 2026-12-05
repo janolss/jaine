@@ -17,6 +17,7 @@ mod expansion_job;
 mod consolidation_job;
 mod l0_job;
 mod pilot_build;
+mod qa_job;
 mod process_design;
 mod phase_job;
 mod pilot_job;
@@ -1945,6 +1946,10 @@ fn router_with_project_data(
         .route(
             "/v1/projects/{id}/ims/runs/{run_id}/consolidation-run",
             post(consolidation_job::run).layer(DefaultBodyLimit::max(4096)).get(consolidation_job::status),
+        )
+        .route(
+            "/v1/projects/{id}/ims/runs/{run_id}/qa-run",
+            post(qa_job::run).layer(DefaultBodyLimit::max(4096)).get(qa_job::status),
         )
         .route(
             "/v1/projects/{id}/ims/runs/{run_id}/g2-check",

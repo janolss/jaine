@@ -528,6 +528,34 @@
             </section>
 
             <section id="q4q5-workflow" class="step-form guided-form" hidden>
+              <section class="guided-section">
+                <h3>JAIne gör slutkontrollerna (Q4) och bygger källkartan (Q5)</h3>
+                <p>Q4 skriver ingenting i 2c8. JAIne kontrollerar att allt går att nå från L0, att varje process i registret har en modell, överlämningarna mot hela kontraktet, dokumentlänkar, symboler utan användning och översättningar. Därefter bygger JAIne källkartan: varje källa knyts till de modeller den ligger till grund för, och källor utan modell, som planen och kravdokument, markeras med skäl. Körningen fortsätter på servern även om du lämnar sidan.</p>
+                <button id="q4q5-run" type="button" class="primary">Kör Q4 och bygg källkartan</button>
+                <p id="q4q5-auto-status" role="status"></p>
+                <p id="q4q5-auto-partial" class="hint"></p>
+                <div id="q4q5-auto-result" hidden>
+                  <h4>Q4: kontroller</h4>
+                  <table class="summary-table">
+                    <thead><tr><th scope="col">Kontroll</th><th scope="col">Resultat</th></tr></thead>
+                    <tbody id="q4q5-auto-checks"></tbody>
+                  </table>
+                  <h4>Q5: källor</h4>
+                  <table class="summary-table">
+                    <thead><tr><th scope="col">Källa</th><th scope="col">Stöds av</th></tr></thead>
+                    <tbody id="q4q5-auto-sources"></tbody>
+                  </table>
+                  <h4>Så här gick det</h4>
+                  <ul id="q4q5-auto-steps" class="plain-list"></ul>
+                  <h4>Måste rättas</h4>
+                  <ul id="q4q5-auto-problems" class="plain-list"></ul>
+                </div>
+                <div class="guided-actions">
+                  <button id="q4q5-auto-approve" type="button" class="primary" disabled>Godkänn Q4 och Q5 och gå vidare till leveransen</button>
+                </div>
+                <p class="hint">Godkännandet gäller både Q4 och Q5 och är ditt intyg att du har granskat resultatet, även källorna som markerats utan modell.</p>
+              </section>
+              <div id="q4q5-manual" hidden>
               <section id="q4-section" class="guided-section">
                 <h3>1. Kör Q4 utan att reparera något</h3>
                 <p class="hint">Granskat processregister från G1. Använd varje titel exakt som den står, som <code>title</code> i verify_process_coverage:</p>
@@ -569,6 +597,7 @@
                 <button id="q4q5-continue" type="button" class="primary">Gå vidare till leveransgranskningen</button>
               </section>
               <p class="hint">Q4 och Q5 är två separata underlag, och du beslutar om var och en. Reparationer görs i ett senare steg som du godkänner särskilt.</p>
+              </div>
             </section>
 
             <section id="acceptance-workflow" class="step-form guided-form" hidden>

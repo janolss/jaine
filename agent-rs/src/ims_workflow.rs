@@ -209,6 +209,14 @@ pub(crate) fn l0_inputs(
     )
     .map_err(|_| "Expansionens underlag kunde inte läsas")?
     .ok_or("Expansionens underlag saknas")?;
+    Ok(L0RunInputs {
+        repository_id,
+        language_ids: setup.language_ids.clone(),
+        areas: built_areas(&expansion, pilot),
+    })
+}
+
+fn built_areas(expansion: &ExpansionEvidenceArtifact, pilot: &PilotEvidence) -> Vec<L0Area> {
     let mut areas: Vec<L0Area> = expansion
         .areas
         .iter()
@@ -224,7 +232,80 @@ pub(crate) fn l0_inputs(
         detail_model_ids: pilot.detail_model_ids.clone(),
         overview_model_id: pilot.overview_model_id.clone(),
     });
-    Ok(L0RunInputs { repository_id, language_ids: setup.language_ids.clone(), areas })
+    areas
+}
+
+pub(crate) struct QaRunInputs {
+    pub repository_id: String,
+    pub language_ids: Vec<String>,
+    pub l0_model_id: String,
+    /// The approved process register: `(title, source id)`.
+    pub register: Vec<(String, String)>,
+    /// `(business object, producer model, consumer model)` of the handoff contract, from Consolidation.
+    pub handoffs: Vec<(String, String, String)>,
+    pub areas: Vec<L0Area>,
+    /// The plan and every source of the locked baseline.
+    pub source_ids: Vec<String>,
+}
+
+/// What JAIne needs to run Q4 and Q5 itself: a run in the Q4/Q5 phase with an approved Consolidation.
+pub(crate) fn qa_inputs(
+    data: &std::path::Path,
+    project_id: Uuid,
+    run_id: Uuid,
+) -> Result<QaRunInputs, String> {
+    let run = disk::get(data, project_id, run_id)
+        .map_err(|_| "Körningen kunde inte läsas")?
+        .ok_or("Körningen finns inte")?;
+    if run.phase != WorkflowPhase::Q4Q5 || run.status != WorkflowStatus::InProgress {
+        return Err("Q4 och Q5 kan bara köras medan körningen är i det steget".into());
+    }
+    let repository_id = run.target_repository_id.clone().ok_or("Körningen saknar målrepository")?;
+    let setup = run.g2_setup.as_ref().ok_or("G2-underlaget är inte sparat")?;
+    let pilot = run.pilot_evidence.as_ref().ok_or("Pilotens underlag saknas")?;
+    let scope = read_g1_scope(data, project_id, &run, &run.gate_evidence)
+        .map_err(|_| "Den godkända G1-designen kunde inte läsas")?;
+    if scope.version != 2 {
+        return Err("G1-designens processregister är i ett gammalt format; börja om vid G1".into());
+    }
+    let handoff = read_handoff(data, project_id, &run.gate_evidence)
+        .map_err(|_| "Överlämningen kunde inte läsas")?;
+    let expansion = read_gate_artifact::<ExpansionEvidenceArtifact>(
+        data, project_id, &run.gate_evidence, WorkflowGate::Expansion, "IMS-EXPANSION.json",
+    )
+    .map_err(|_| "Expansionens underlag kunde inte läsas")?
+    .ok_or("Expansionens underlag saknas")?;
+    let l0 = read_gate_artifact::<L0EvidenceArtifact>(
+        data, project_id, &run.gate_evidence, WorkflowGate::L0, "L0-DELIVERY.json",
+    )
+    .map_err(|_| "L0-underlaget kunde inte läsas")?
+    .ok_or("L0-underlaget saknas")?;
+    let consolidation = read_gate_artifact::<ConsolidationEvidenceArtifact>(
+        data, project_id, &run.gate_evidence, WorkflowGate::Consolidation, "CONSOLIDATION.json",
+    )
+    .map_err(|_| "Konsolideringens underlag kunde inte läsas")?
+    .ok_or("Konsolideringens underlag saknas")?;
+    let handoffs = consolidation
+        .contract_models(&handoff)
+        .ok_or("Konsolideringen saknar en modell för en process i överlämningarna")?
+        .into_iter()
+        .map(|(object, producer, consumer)| (object, producer.to_owned(), consumer.to_owned()))
+        .collect();
+    let mut source_ids = vec![run.plan.source_id.clone()];
+    for source in &run.source_baseline {
+        if !source_ids.contains(&source.source_id) {
+            source_ids.push(source.source_id.clone());
+        }
+    }
+    Ok(QaRunInputs {
+        repository_id,
+        language_ids: setup.language_ids.clone(),
+        l0_model_id: l0.model_id.clone(),
+        register: scope.process_register.iter().map(|p| (p.title.clone(), p.source_id.clone())).collect(),
+        handoffs,
+        areas: built_areas(&expansion, pilot),
+        source_ids,
+    })
 }
 
 pub(crate) struct ConsolidationRunInputs {

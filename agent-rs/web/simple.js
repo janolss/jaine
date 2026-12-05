@@ -793,6 +793,8 @@ function renderStepDetails(index, readOnly) {
   } else if (selectedCurrent && stage.id === "q4_q5") {
     $("q4q5-workflow").hidden = false;
     renderQ4Q5Evidence();
+    renderQaAuto();
+    void loadQaAuto(activeRun);
     void loadQ4Register(activeRun);
   } else if (selectedCurrent && stage.id === "acceptance") {
     $("acceptance-workflow").hidden = false;
@@ -3110,7 +3112,7 @@ const projectFormPrefixes = [
 ];
 const projectStatusIds = ["g2-check-status", "handoff-suggestion-note", "handoff-contract-problems", "handoff-languages-summary", "g1-auto-status", "g1-auto-setup", "handoff-autofill-status", "handoff-repository-status",
   "expansion-auto-status", "expansion-auto-partial", "l0-auto-status", "l0-auto-partial",
-  "consolidation-auto-status", "consolidation-auto-partial", "g2-status", "g2-smoke-status", "project-status"];
+  "consolidation-auto-status", "consolidation-auto-partial", "q4q5-auto-status", "q4q5-auto-partial", "g2-status", "g2-smoke-status", "project-status"];
 
 function resetProjectForms() {
   for (const el of document.querySelectorAll("input, textarea, select")) {
@@ -4765,29 +4767,160 @@ $("q5-approve").addEventListener("click", async () => {
   }
 });
 
+async function continueToAcceptance() {
+  if (latestDecision(activeRun, "q4")?.outcome !== "accepted"
+      || latestDecision(activeRun, "q5")?.outcome !== "accepted") {
+    throw new Error("Godkänn både Q4 och Q5 innan du fortsätter.");
+  }
+  const update = workflowRunUpdate("acceptance", activeRun.targetRepositoryId,
+    activeRun.g2Setup, [...activeRun.gateEvidence], [...activeRun.decisions]);
+  const saved = await patchWorkflowRun(update,
+    run => run.phase === "acceptance" && run.status === "in_progress",
+    "Q4/Q5 godkända. Leveransgranskning är redo.");
+  if (saved) {
+    try {
+      await loadDeliverySupport();
+      $("delivery-support-status").textContent = "";
+    } catch (error) {
+      $("delivery-support-status").textContent = `Underlaget kunde inte läsas: ${error.message}`;
+    }
+    renderProjectWorkspace();
+  }
+  return saved;
+}
+
+// Q4 and Q5 are run by JAIne on the server. The result is kept per run; the person only approves it.
+const qaAutoResults = new Map();
+
+function currentQaAuto() {
+  return activeRun ? qaAutoResults.get(`${activeRun.projectId}/${activeRun.id}`) || null : null;
+}
+
+const QA_CHECK_LABELS = {
+  get_navigation_tree: "Allt går att nå från L0",
+  verify_process_coverage: "Varje process i registret har en modell",
+  verify_handoffs: "Överlämningar",
+  verify_document_links: "Dokumentlänkar",
+  list_orphan_symbols: "Symboler utan användning",
+  list_untranslated_symbols: "Översättningar"
+};
+
+function renderQaAuto() {
+  const auto = currentQaAuto();
+  const writable = Boolean(activeRun?.phase === "q4_q5" && activeRun.status === "in_progress"
+    && activeRun.id === projectRuns[0]?.id);
+  $("q4q5-auto-result").hidden = !auto;
+  $("q4q5-run").hidden = !writable || Boolean(auto?.allPassed);
+  $("q4q5-run").textContent = auto ? "Kör om kontrollerna" : "Kör Q4 och bygg källkartan";
+  $("q4q5-auto-approve").disabled = !(writable && auto?.allPassed);
+  if (!auto) return;
+  const cells = texts => {
+    const row = document.createElement("tr");
+    for (const text of texts) {
+      const cell = document.createElement("td");
+      cell.textContent = text;
+      row.append(cell);
+    }
+    return row;
+  };
+  $("q4q5-auto-checks").replaceChildren(...auto.checks.map(check => cells([
+    QA_CHECK_LABELS[check.tool] || check.tool,
+    check.passed ? "Godkänd" : /^Inga överlämningar/.test(check.exception || "") ? "Inga överlämningar" : "Inte godkänd"])));
+  $("q4q5-auto-sources").replaceChildren(...auto.sources.map(source => cells([
+    source.name, source.linked ? `Modeller för: ${source.processes.join(", ")}` : `Ingen modell. ${source.note}`])));
+  fillList("q4q5-auto-steps", auto.steps || []);
+  fillList("q4q5-auto-problems", auto.problems || []);
+}
+
+const qaJob = phaseJob({
+  path: "qa-run",
+  status: "q4q5-auto-status",
+  button: "q4q5-run",
+  working: "JAIne kör slutkontrollerna",
+  failed: "Slutkontrollerna kunde inte köras",
+  done: (auto) => auto.allPassed
+    ? "Q4 är godkänd och källkartan är byggd. Granska resultatet och godkänn."
+    : "Kontrollerna kördes, men något måste rättas. Se resultatet nedan.",
+  applyResult(run, auto) {
+    qaAutoResults.set(`${run.projectId}/${run.id}`, auto);
+    $("q4q5-auto-partial").textContent = "";
+    renderQaAuto();
+  },
+});
+
+async function loadQaAuto(run) {
+  const key = `${run.projectId}/${run.id}`;
+  if (qaAutoResults.has(key) || run.phase !== "q4_q5") return;
+  try {
+    const artifact = await readArtifact(run.projectId, `QA-AUTO-${run.id}.json`);
+    if (artifact && typeof artifact.text === "string" && activeRun?.id === run.id) {
+      const saved = JSON.parse(artifact.text);
+      if (Array.isArray(saved.checks) && Array.isArray(saved.sourceLinks)) {
+        qaAutoResults.set(key, saved);
+        renderQaAuto();
+      }
+    }
+  } catch {
+    // No saved result means the checks have not been run yet.
+  }
+  if (!qaAutoResults.has(key) && activeRun?.id === run.id) {
+    try {
+      const job = await request(phaseJobUrl(run, "qa-run"));
+      if (job.state === "running") void qaJob.watch(run);
+      if (job.state === "failed" && activeRun?.id === run.id) {
+        $("q4q5-auto-partial").textContent = `Senaste körningen avbröts: ${job.error}`;
+      }
+    } catch {
+      // Not running.
+    }
+  }
+}
+
+$("q4q5-run").addEventListener("click", async () => {
+  if (!activeProject || !activeRun || activeRun.phase !== "q4_q5" || activeRun.status !== "in_progress") return;
+  $("q4q5-auto-partial").textContent = "";
+  await qaJob.start(activeRun, { provider: $("provider").value, model: $("model").value.trim() });
+});
+
+// Q4 and Q5 are two decisions, saved one after the other, then the run moves on to delivery.
+$("q4q5-auto-approve").addEventListener("click", async () => {
+  const auto = currentQaAuto();
+  if (!activeProject || !activeRun || activeRun.phase !== "q4_q5" || !auto?.allPassed) return;
+  $("q4q5-auto-approve").disabled = true;
+  busy("q4q5-auto-status", "Sparar godkännandet av Q4 och Q5 …");
+  try {
+    const base = () => ({
+      projectId: activeProject.id, runId: activeRun.id, targetRepositoryId: targetRepositoryId()
+    });
+    const accept = gate => ({ id: randomId(), gate, actor: "consultant", outcome: "accepted", decidedAtMs: Date.now() });
+    if (latestDecision(activeRun, "q4")?.outcome !== "accepted") {
+      const q4 = await saveWorkflowArtifactCheckpoint("q4", "Q4-VALIDATION.json",
+        { version: 1, ...base(), checks: auto.checks },
+        { decisions: [...activeRun.decisions, accept("q4")], message: "Q4-kontrollen godkänd." });
+      if (!q4.applied) throw new Error("Q4 kunde inte sparas. Läs om läget och försök igen.");
+    }
+    if (latestDecision(activeRun, "q5")?.outcome !== "accepted") {
+      const q5 = await saveWorkflowArtifactCheckpoint("q5", "Q5-SOURCE-MAP.json", {
+        version: 2, ...base(), mappedSourceIds: auto.mappedSourceIds, sourceMap: auto.sourceMap, sourceLinks: auto.sourceLinks
+      }, { decisions: [...activeRun.decisions, accept("q5")], message: "Q5-källkartan godkänd." });
+      if (!q5.applied) throw new Error("Q5 kunde inte sparas. Läs om läget och försök igen.");
+    }
+    const moved = await continueToAcceptance();
+    finished("q4q5-auto-status", moved
+      ? "Q4 och Q5 godkända. Körningen fortsätter till leveransen."
+      : "Q4 och Q5 är godkända men körningen kunde inte gå vidare. Läs om läget och försök igen.");
+  } catch (error) {
+    finished("q4q5-auto-status", `Q4 och Q5 kunde inte godkännas: ${error.message}`);
+    renderQaAuto();
+  }
+});
+
 $("q4q5-continue").addEventListener("click", async () => {
   if (!activeRun || activeRun.phase !== "q4_q5") return;
   $("q4q5-continue").disabled = true;
   $("q4q5-review-summary").textContent = "Sparar grindövergången …";
   try {
-    if (latestDecision(activeRun, "q4")?.outcome !== "accepted"
-        || latestDecision(activeRun, "q5")?.outcome !== "accepted") {
-      throw new Error("Godkänn både Q4 och Q5 innan du fortsätter.");
-    }
-    const update = workflowRunUpdate("acceptance", activeRun.targetRepositoryId,
-      activeRun.g2Setup, [...activeRun.gateEvidence], [...activeRun.decisions]);
-    const saved = await patchWorkflowRun(update,
-      run => run.phase === "acceptance" && run.status === "in_progress",
-      "Q4/Q5 godkända. Leveransgranskning är redo.");
-    if (saved) {
-      try {
-        await loadDeliverySupport();
-        $("delivery-support-status").textContent = "";
-      } catch (error) {
-        $("delivery-support-status").textContent = `Underlaget kunde inte läsas: ${error.message}`;
-      }
-      renderProjectWorkspace();
-    }
+    const saved = await continueToAcceptance();
     $("q4q5-review-summary").textContent = saved
       ? "Q4 och Q5 är godkända. Körningen fortsätter till leveransgranskning." : "";
   } catch (error) {
@@ -7078,7 +7211,7 @@ function setupFeedback() {
   // Status lines that only describe what is on the screen never give a notice.
   const quiet = new Set(["project-list-status", "saved-status", "project-status", "session-status"]);
   // Status lines for background jobs: they finish long after the click that started them.
-  const jobs = new Set(["pilot-status", "g1-auto-status", "expansion-auto-status", "l0-auto-status", "consolidation-auto-status"]);
+  const jobs = new Set(["pilot-status", "g1-auto-status", "expansion-auto-status", "l0-auto-status", "consolidation-auto-status", "q4q5-auto-status"]);
   const isError = (message) => /kunde inte|misslyck|uppdaterades inte|nekade|nekad|avstängd|fel:|fel\b/i.test(message);
   // Says where the message comes from: the nearest heading above the status line.
   const contextOf = (element) => {

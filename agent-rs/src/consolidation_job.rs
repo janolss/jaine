@@ -175,7 +175,7 @@ fn read_scope(id: &str, reply: &Value) -> ModelScope {
 }
 
 /// What the checks say about each tool; the tools the pilot already judges are judged the same way.
-fn passes(tool: &str, value: &Value, language: Option<&str>) -> bool {
+pub(crate) fn passes(tool: &str, value: &Value, language: Option<&str>) -> bool {
     let data = &value["data"];
     match tool {
         "list_orphan_symbols" => {
