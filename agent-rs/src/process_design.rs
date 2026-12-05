@@ -571,9 +571,12 @@ pub(crate) async fn design<T: ModelTools>(tools: &T, ask: &Ask<'_>, args: &mut D
         return Err(format!("{}: dokumentet har ingen text.", args.entry_title));
     }
     let mut designs = Vec::new();
+    let mut left_out: Vec<String> = Vec::new();
     for (index, unit) in units.iter().enumerate() {
         let message = unit_message(args, unit, index + 1, units.len());
-        designs.extend(design_unit(tools, ask, args, &system, &message).await?);
+        let (made, refused) = design_unit(tools, ask, args, &system, &message).await?;
+        designs.extend(made);
+        left_out.extend(refused);
     }
     let mut designs = merge_duplicates(designs);
     if args.only_handover {
@@ -587,7 +590,12 @@ pub(crate) async fn design<T: ModelTools>(tools: &T, ask: &Ask<'_>, args: &mut D
         }
     }
     if designs.is_empty() {
-        return Err(format!("{}: ingen process kunde utformas ur dokumentet.", args.entry_title));
+        let why = if left_out.is_empty() { String::new() } else { format!(" {}", left_out.join(" ")) };
+        return Err(format!("{}: ingen process kunde utformas ur dokumentet.{why}", args.entry_title));
+    }
+    // What modelM8 did not accept after the corrections is left out, and the person is told.
+    if let Some(first) = designs.first_mut() {
+        first.notes.extend(left_out);
     }
     align_chain(tools, &mut designs, args.language_name).await;
     if !handover_unmet(args, &designs).is_empty() {
@@ -607,7 +615,7 @@ async fn design_unit<T: ModelTools>(
     args: &DesignArgs<'_>,
     system: &str,
     message: &str,
-) -> Result<Vec<Design>, String> {
+) -> Result<(Vec<Design>, Vec<String>), String> {
     let mut history: Vec<String> = Vec::new();
     let mut sent = message.to_owned();
     let mut reply = ask
@@ -620,7 +628,7 @@ async fn design_unit<T: ModelTools>(
         let last = attempt + 1 == MAX_ATTEMPTS;
         let mut proposals = Vec::new();
         let mut objections: Vec<(usize, Vec<String>)> = Vec::new();
-        let mut refused: Option<String> = None;
+        let mut refused: Vec<(usize, String)> = Vec::new();
         for (n, raw) in raws.iter().enumerate() {
             let proposal = tools
                 .call("propose_model_from_text", json!({"text": raw.text, "language": args.language_name}))
@@ -628,21 +636,21 @@ async fn design_unit<T: ModelTools>(
                 .map_err(|e| format!("{}: modellförslaget misslyckades: {e}", raw.title))?;
             let (hard, soft) = problems(raw, &proposal);
             if !hard.is_empty() && last {
-                refused = Some(format!("{}: modelM8 godtog inte processen efter rättning: {}", raw.title, hard.join(" ")));
+                refused.push((n, format!("Processen \"{}\" utelämnades: modelM8 godtog den inte efter rättning: {}", raw.title, hard.join(" "))));
             }
             if !hard.is_empty() || (!soft.is_empty() && !last) {
                 objections.push((n, [hard, soft.clone()].concat()));
             }
             proposals.push((proposal, soft));
         }
-        if let Some(message) = refused {
-            return Err(message);
-        }
         if objections.is_empty() || last {
-            return Ok(raws
+            let left_out: Vec<String> = refused.iter().map(|(_, why)| why.clone()).collect();
+            let designs = raws
                 .into_iter()
                 .zip(proposals)
-                .map(|(raw, (proposal, soft))| Design {
+                .enumerate()
+                .filter(|(n, _)| !refused.iter().any(|(r, _)| r == n))
+                .map(|(_, (raw, (proposal, soft)))| Design {
                     title: raw.title,
                     purpose: raw.purpose,
                     source: if raw.source.is_empty() { args.file.to_owned() } else { raw.source },
@@ -650,7 +658,8 @@ async fn design_unit<T: ModelTools>(
                     proposal,
                     notes: soft.into_iter().chain(raw.gaps.iter().map(|gap| format!("Källan säger inte: {gap}"))).collect(),
                 })
-                .collect());
+                .collect();
+            return Ok((designs, left_out));
         }
         let listed: String = objections
             .iter()
@@ -692,7 +701,7 @@ titel och i samma format. Behåll det som är rätt och hitta inte på något so
             }
         }
     }
-    Ok(Vec::new())
+    Ok((Vec::new(), Vec::new()))
 }
 
 /// A process described in two sections comes back twice. The fuller one stays, the other is dropped.
