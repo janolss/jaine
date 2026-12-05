@@ -19,6 +19,9 @@ let loadedManifestId = null;
 let selectionToken = null;
 let pendingMessage = null;
 let sendingMessage = false;
+let targetDecisionId = null;
+let targetRepository = null;
+let targetRepositoryError = "";
 
 $("back").href = `/simple/#${encodeURIComponent(token)}`;
 
@@ -87,6 +90,11 @@ function render(snapshot) {
     $("stop-detail").textContent += ` ${run.unresolvedOperations.map(op => `${op.summary}: ${op.state}`).join("; ")}`;
   }
   const decision = run.pendingDecision;
+  if (targetDecisionId !== decision?.decisionId) {
+    targetDecisionId = decision?.decisionId || null;
+    targetRepository = null;
+    targetRepositoryError = "";
+  }
   $("decision-card").hidden = !decision;
   if (decision) {
     $("decision-detail").replaceChildren();
@@ -104,10 +112,18 @@ function render(snapshot) {
       }
       $("decision-detail").append(item);
     }
-    $("decision-policy").textContent = `Målrepo: ${decision.repositoryId || "ännu inte bundet"} · område: ${decision.area || "hela uppdraget"} · ${decision.classes?.map(value => ({
+    const writes = decision.classes?.some(value => ["create", "modify", "lock"].includes(value));
+    const repo = targetRepository?.id === decision.repositoryId ? targetRepository : null;
+    const target = repo
+      ? `${repo.name} (${repo.id}) · ${repo.models === 0 ? "tomt repo" : "innehåller redan modeller"}`
+      : `${decision.repositoryId || "målrepo saknas"} · ${targetRepositoryError || (writes ? "kontrollerar repo och befintliga modeller …" : "ingen skrivning begärd")}`;
+    $("decision-policy").textContent = `Målrepo: ${target} · område: ${decision.area || "hela uppdraget"} · ${decision.classes?.map(value => ({
       create: "skapa modeller", modify: "ändra modeller", lock: "låsa målrepot",
     })[value] || value).join(", ") || "inga skrivrättigheter"}. Godkännandet gäller bara detta underlag och denna avgränsning.`;
-    $("approve").disabled = $("request-changes").disabled = run.state !== "waitingForDecision";
+    $("decision-policy").className = targetRepositoryError ? "ims-error"
+      : repo?.models > 0 ? "ims-warning" : "";
+    $("approve").disabled = run.state !== "waitingForDecision" || (writes && !repo);
+    $("request-changes").disabled = run.state !== "waitingForDecision";
   }
   const results = $("results");
   results.replaceChildren();
@@ -143,6 +159,41 @@ function render(snapshot) {
     }
     results.append(list);
   }
+}
+
+async function loadDecisionRepository(snapshot, force = false) {
+  const decision = snapshot.pendingDecision;
+  if (!decision?.classes?.some(value => ["create", "modify", "lock"].includes(value))) return;
+  if (force) {
+    targetRepository = null;
+    render(snapshot);
+  }
+  if (!decision.repositoryId) {
+    targetRepositoryError = "skrivmandat kräver ett utpekat målrepo";
+    render(snapshot);
+    return;
+  }
+  if (!force && targetRepository?.id === decision.repositoryId) return;
+  const requestedRun = snapshot.runId;
+  try {
+    const result = await request("/v1/repositories");
+    if (!Array.isArray(result.repositories)) throw new Error("Ogiltig repoförteckning");
+    const repository = result.repositories.find(item => item.id === decision.repositoryId);
+    if (!repository?.name) throw new Error("Målrepot hittades inte i 2c8");
+    const setup = await request(`/simple/repository-setup?repositoryId=${encodeURIComponent(repository.id)}`);
+    if (setup.models !== 0 && setup.models !== 1) {
+      throw new Error("Kunde inte fastställa om målrepot redan innehåller modeller");
+    }
+    if (runId !== requestedRun || run?.revision !== snapshot.revision
+      || run?.pendingDecision?.decisionId !== decision.decisionId) return;
+    targetRepository = { id: repository.id, name: repository.name, models: setup.models };
+    targetRepositoryError = "";
+  } catch (error) {
+    if (runId !== requestedRun || run?.revision !== snapshot.revision
+      || run?.pendingDecision?.decisionId !== decision.decisionId) return;
+    targetRepositoryError = `målrepot kunde inte kontrolleras: ${error.message}`;
+  }
+  render(snapshot);
 }
 
 async function loadSources(snapshot) {
@@ -231,6 +282,7 @@ async function refresh() {
   const snapshot = await request(`/v1/ims/runs/${encodeURIComponent(runId)}`);
   if (snapshot.projectId !== projectId) throw new Error("Körningen hör till ett annat projekt");
   render(snapshot);
+  await loadDecisionRepository(snapshot);
   await loadSources(snapshot);
   if (!initialEventsLoaded) {
     const baseline = snapshot.eventSeq;
@@ -342,7 +394,15 @@ $("fork").onclick = () => {
     command("forkFromCheckpoint", { checkpointId: checkpoint.checkpointId || checkpoint.id });
   }
 };
-$("approve").onclick = () => command("approve", { decisionId: run?.pendingDecision?.decisionId || run?.pendingDecision?.id });
+$("approve").onclick = async () => {
+  if ($("approve").disabled || !run?.pendingDecision) return;
+  const snapshot = run;
+  await loadDecisionRepository(snapshot, true);
+  if (run?.revision !== snapshot.revision || $("approve").disabled) return;
+  if (targetRepository?.models > 0
+    && !confirm(`Målrepot "${targetRepository.name}" innehåller redan modeller. Godkänn skrivmandatet för detta repo?`)) return;
+  await command("approve", { decisionId: snapshot.pendingDecision.decisionId });
+};
 $("request-changes").onclick = () => {
   const note = $("decision-note").value.trim();
   if (!note) { $("connection").textContent = "Beskriv vilken riktad ändring som behövs."; return; }

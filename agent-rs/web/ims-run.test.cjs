@@ -195,13 +195,15 @@ test("decision evidence opens the versioned artifact and renders source text as 
   };
   const h = harness([
     response(waiting),
+    response({ repositories: [{ id: "repo", name: "Testrepo" }] }),
+    response({ models: 0 }),
     response({ events: [event(1, "decision.requested")], gap: false }),
     response({ artifact: { artifactId: "artifact-1", name: "pilot-design", version: 2 },
       sourceRefs: ["source-1"], content: "<script>inte HTML</script>" }),
   ]);
   await flush();
   assert.match(h.node("decision-policy").textContent, /skapa modeller/);
-  assert.match(h.node("decision-policy").textContent, /repo/);
+  assert.match(h.node("decision-policy").textContent, /Testrepo/);
   await h.node("decision-detail").children[1].onclick();
   assert.equal(h.node("artifact-detail").children[2].textContent, "<script>inte HTML</script>");
   assert.match(h.node("artifact-detail").children[1].textContent, /source-1/);
@@ -260,7 +262,7 @@ test("reopening a run displays its project-bound source status without exposing 
 
 test("free chat saves a run message without approving a pending decision", async () => {
   const waiting = { ...view(4, 1, "waitingForDecision"),
-    pendingDecision: { decisionId: "decision", title: "Granska pilot", classes: ["create"] } };
+    pendingDecision: { decisionId: "decision", title: "Granska pilot", classes: [] } };
   const h = harness([
     response(waiting),
     response({ events: [event(1, "decision.requested")], gap: false }),
@@ -279,6 +281,39 @@ test("free chat saves a run message without approving a pending decision", async
   await flush();
   assert.match(h.node("chat-log").children[0].textContent, /Du: Behöver vi ändra piloten/);
   assert.equal(h.node("approve").disabled, false);
+});
+
+test("writing approval shows repo identity and existing models; unknown status blocks approval", async () => {
+  const pendingDecision = { decisionId: "d", title: "Skriv pilot", classes: ["create", "modify"],
+    repositoryId: "repo-id", evidenceRevision: 7 };
+  const waiting = { ...view(7, 1, "waitingForDecision"), pendingDecision };
+  const h = harness([
+    response(waiting),
+    response({ repositories: [{ id: "repo-id", name: "TechSeed IMS (befintligt)" }] }),
+    response({ models: 1 }),
+    response({ events: [event(1, "decision.requested")], gap: false }),
+    response({ repositories: [{ id: "repo-id", name: "TechSeed IMS (befintligt)" }] }),
+    response({ models: null }),
+  ]);
+  await flush();
+  assert.match(h.node("decision-policy").textContent, /TechSeed IMS \(befintligt\) \(repo-id\)/);
+  assert.match(h.node("decision-policy").textContent, /innehåller redan modeller/);
+  assert.match(h.node("decision-policy").className, /ims-warning/);
+  assert.equal(h.node("approve").disabled, false);
+  await h.node("approve").onclick();
+  assert.equal(h.node("approve").disabled, true, "newly unknown status prevents approval");
+  assert.equal(h.calls.some(call => call.url.endsWith("/commands")), false);
+
+  const unknown = harness([
+    response(waiting),
+    response({ repositories: [{ id: "repo-id", name: "TechSeed IMS" }] }),
+    response({ models: null }),
+    response({ events: [event(1, "decision.requested")], gap: false }),
+  ]);
+  await flush();
+  assert.equal(unknown.node("approve").disabled, true);
+  assert.equal(unknown.node("request-changes").disabled, false);
+  assert.match(unknown.node("decision-policy").textContent, /Kunde inte fastställa/);
 });
 
 test("a transient chat failure retries the same message key", async () => {
