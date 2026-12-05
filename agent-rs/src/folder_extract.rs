@@ -121,15 +121,15 @@ fn secure_paths(root: &Path, root_handle: &fs::File) -> Result<Vec<PathBuf>, Str
 }
 
 pub(crate) fn scan(root: &Path) -> Result<Vec<FileEntry>, String> {
-    scan_with_limit(root, MAX_FILE_CHARS, None)
+    scan_with_limit(root, MAX_FILE_CHARS, None, None)
 }
 
 /// IMS sources are read by source ID and offset, not by the legacy extract bundle.
 pub(crate) fn scan_for_ims(root: &Path, snapshot_dir: &Path) -> Result<Vec<FileEntry>, String> {
-    scan_with_limit(root, 4_000_000, Some(snapshot_dir))
+    scan_with_limit(root, 4_000_000, Some(snapshot_dir), Some(128 * 1024 * 1024))
 }
 
-fn scan_with_limit(root: &Path, max_chars: usize, snapshot_dir: Option<&Path>) -> Result<Vec<FileEntry>, String> {
+fn scan_with_limit(root: &Path, max_chars: usize, snapshot_dir: Option<&Path>, max_total: Option<usize>) -> Result<Vec<FileEntry>, String> {
     if !root.is_dir() {
         return Err("Sökvägen är inte en mapp".into());
     }
@@ -175,18 +175,24 @@ fn scan_with_limit(root: &Path, max_chars: usize, snapshot_dir: Option<&Path>) -
         }
     }
     paths.sort();
-    let mut files: Vec<FileEntry> = paths
-        .into_iter()
-        .filter(|path| {
-            // Run scaffolding that sits next to the sources is not source material.
-            let rel = path.strip_prefix(root).unwrap_or(path);
-            let first = rel.components().next().map(|c| c.as_os_str().to_string_lossy().into_owned());
-            let top_level_file = rel.components().count() == 1;
-            !(first.as_deref() == Some("templates")
-                || (top_level_file && matches!(first.as_deref(), Some("Create-2c8-IMS.md" | "README.md"))))
-        })
-        .map(|path| read_entry(root, &path, max_chars, snapshot_dir, root_handle.as_ref()))
-        .collect();
+    let mut files = Vec::new();
+    let mut total = 0usize;
+    for path in paths {
+        // Run scaffolding that sits next to the sources is not source material.
+        let rel = path.strip_prefix(root).unwrap_or(path.as_path());
+        let first = rel.components().next().map(|c| c.as_os_str().to_string_lossy().into_owned());
+        let top_level_file = rel.components().count() == 1;
+        if first.as_deref() == Some("templates")
+            || (top_level_file && matches!(first.as_deref(), Some("Create-2c8-IMS.md" | "README.md"))) {
+            continue;
+        }
+        let file = read_entry(root, &path, max_chars, snapshot_dir, root_handle.as_ref());
+        total = total.checked_add(file.text.len()).ok_or("Källmaterialet är för stort")?;
+        if max_total.is_some_and(|max| total > max) {
+            return Err("Källmaterialet överskrider tillåten totalstorlek".into());
+        }
+        files.push(file);
+    }
     assign_areas(&mut files);
     Ok(files)
 }
@@ -229,7 +235,9 @@ fn read_entry(root: &Path, path: &Path, max_chars: usize, snapshot_dir: Option<&
             let (text, truncated) = truncate(normalize(&text), max_chars);
             entry.status = if text.trim().is_empty() {
                 FileStatus::Empty
-            } else if truncated || (max_chars != MAX_FILE_CHARS && entry.ext == "xlsx" && text.contains(" rader till]")) {
+            } else if truncated || (max_chars != MAX_FILE_CHARS
+                && matches!(entry.ext.as_str(), "xlsx" | "xltx" | "xlsm")
+                && text.contains(" rader till]")) {
                 FileStatus::Truncated
             } else {
                 FileStatus::Extracted
@@ -1161,6 +1169,27 @@ mod tests {
         assert!(snapshot_original(&root, &root.join("folder/outside.txt"), &copies, "txt", None).is_err());
         fs::remove_file(root.join("folder")).unwrap();
         fs::remove_file(base.join("outside.txt")).unwrap();
+        fs::remove_dir(root).unwrap();
+        fs::remove_dir(copies).unwrap();
+        fs::remove_dir(base).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ims_scan_stops_at_total_text_limit() {
+        let base = std::fs::canonicalize(std::env::temp_dir()).unwrap()
+            .join(format!("ims-size-test-{}", uuid::Uuid::new_v4()));
+        let root = base.join("approved");
+        let copies = base.join("copies");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir(&copies).unwrap();
+        fs::write(root.join("a.txt"), "tio tecken").unwrap();
+        fs::write(root.join("b.txt"), "ytterligare text").unwrap();
+        let result = scan_with_limit(&root, 4_000_000, Some(&copies), Some(15));
+        assert!(result.unwrap_err().contains("totalstorlek"));
+        assert_eq!(fs::read_dir(&copies).unwrap().count(), 0, "temporary originals are removed");
+        fs::remove_file(root.join("a.txt")).unwrap();
+        fs::remove_file(root.join("b.txt")).unwrap();
         fs::remove_dir(root).unwrap();
         fs::remove_dir(copies).unwrap();
         fs::remove_dir(base).unwrap();
