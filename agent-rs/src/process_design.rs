@@ -122,11 +122,14 @@ pub(crate) struct DesignArgs<'a> {
     pub corrections: String,
 }
 
+#[derive(Default)]
 struct Raw {
     title: String,
     purpose: String,
     source: String,
     text: String,
+    /// What the source does not say, as the model reported it outside the block.
+    gaps: Vec<String>,
 }
 
 fn parse_blocks(reply: &str) -> Vec<Raw> {
@@ -135,6 +138,7 @@ fn parse_blocks(reply: &str) -> Vec<Raw> {
         let mut title = String::new();
         let (mut purpose, mut source) = (String::new(), String::new());
         let mut lines = Vec::new();
+        let mut gaps = Vec::new();
         for line in part.lines() {
             let line = line.trim().trim_start_matches(['*', '`', '-', ' ']).trim_end_matches(['*', '`']);
             if line.is_empty() || line.starts_with("=====") || line.starts_with("```") {
@@ -145,6 +149,11 @@ fn parse_blocks(reply: &str) -> Vec<Raw> {
                 purpose = line[line.len() - rest.len()..].trim().to_owned();
             } else if let Some(rest) = lower.strip_prefix("källa:") {
                 source = line[line.len() - rest.len()..].trim().to_owned();
+            } else if let Some(rest) = lower.strip_prefix("luckor:").or_else(|| lower.strip_prefix("lucka:")) {
+                let gap = line[line.len() - rest.len()..].trim();
+                if !gap.is_empty() {
+                    gaps.push(gap.to_owned());
+                }
             } else {
                 if let Some(rest) = lower.strip_prefix("process:") {
                     title = line[line.len() - rest.len()..].trim().to_owned();
@@ -154,7 +163,7 @@ fn parse_blocks(reply: &str) -> Vec<Raw> {
         }
         let has_activity = lines.iter().any(|l| l.to_lowercase().starts_with("aktivitet:"));
         if !title.is_empty() && has_activity {
-            blocks.push(Raw { title, purpose, source, text: lines.join("\n") });
+            blocks.push(Raw { title, purpose, source, text: lines.join("\n"), gaps });
         }
     }
     blocks
@@ -188,13 +197,6 @@ fn problems(raw: &Raw, proposal: &Value) -> (Vec<String>, Vec<String>) {
     let chain = body["chain"].as_array().cloned().unwrap_or_default();
     if chain.is_empty() {
         hard.push("Förslaget fick ingen kedja av aktiviteter och affärsobjekt.".into());
-    }
-    let activities = body["activities"].as_array().cloned().unwrap_or_default();
-    let count = chain.iter().filter(|n| n["kind"] == "activity").count().max(activities.len());
-    if count < 3 {
-        soft.push(format!("Processen har bara {count} aktiviteter; riktvärdet är 4–9."));
-    } else if count > 12 {
-        soft.push(format!("Processen har {count} aktiviteter; slå ihop detaljsteg till 4–9."));
     }
     soft.extend(body["namingChecks"].as_array().into_iter().flatten().filter_map(finding));
     if raw.text.to_lowercase().contains("resultat av ") {
@@ -345,7 +347,7 @@ fn instruction(args: &DesignArgs, extra: &str) -> Vec<String> {
 Skriv titlar på processer, aktiviteter och affärsobjekt på {lang}; roller och systemnamn behåller du som i källan. \
 Anropa inga verktyg.\n\n\
 {BLOCK_FORMAT}\n{handover}{extra}{hint}\n\
-Svara bara med blocken.",
+Svara bara med blocken. Skriv inga lucknoteringar som rader i blocken: utelämna det källan inte säger. Det du inte kunde ta ur källan rapporterar du efter sista blocket, en rad per lucka som börjar med `Luckor:`.",
         lang = args.language_name,
         title = args.entry_title,
         file = args.file,
@@ -408,7 +410,7 @@ async fn align_chain<T: ModelTools>(tools: &T, designs: &mut [Design], language:
             .collect::<Vec<_>>()
             .join("\n");
         let Ok(proposal) = tools.call("propose_model_from_text", json!({"text": text, "language": language})).await else { continue };
-        let raw = Raw { title: current.title.clone(), purpose: current.purpose.clone(), source: current.source.clone(), text: text.clone() };
+        let raw = Raw { title: current.title.clone(), purpose: current.purpose.clone(), source: current.source.clone(), text: text.clone(), ..Raw::default() };
         if problems(&raw, &proposal).0.is_empty() {
             designs[i].text = text;
             designs[i].proposal = proposal;
@@ -456,6 +458,7 @@ pub(crate) async fn from_stored<T: ModelTools>(tools: &T, stored: &Value, args: 
             purpose: process["purpose"].as_str().unwrap_or_default().to_owned(),
             source: process["source"].as_str().unwrap_or_default().to_owned(),
             text: text.clone(),
+            ..Raw::default()
         };
         if !problems(&raw, &proposal).0.is_empty() {
             return None;
@@ -556,7 +559,7 @@ async fn checked<T: ModelTools>(tools: &T, ask: &Ask<'_>, args: &DesignArgs<'_>,
                 source: if raw.source.is_empty() { args.file.to_owned() } else { raw.source },
                 text: raw.text,
                 proposal,
-                notes: soft,
+                notes: soft.into_iter().chain(raw.gaps.iter().map(|gap| format!("Källan säger inte: {gap}"))).collect(),
             });
         }
         soft_left = [hard.clone(), soft.clone()].concat();
@@ -582,6 +585,7 @@ med bara det blocket, på samma språk. Behåll det som är rätt. Hitta inte p�
                 purpose: if fixed.purpose.is_empty() { raw.purpose } else { fixed.purpose },
                 title: fixed.title,
                 text: fixed.text,
+                gaps: if fixed.gaps.is_empty() { raw.gaps } else { fixed.gaps },
             };
         }
     }
@@ -603,6 +607,22 @@ Aktivitet: Registrera — ansvarig: Support\nOutput: Registrerat ärende\n=====\
         assert_eq!(blocks[0].source, "Rutin.docx — Hantering");
         assert!(!blocks[0].text.contains("Syfte"));
         assert!(blocks[0].text.contains("Aktivitet: Registrera"));
+    }
+
+    #[test]
+    fn gaps_reported_after_the_block_are_notes_not_lines_of_the_model_text() {
+        let reply = "=====\nProcess: Hantera ärende\nAktivitet: Registrera — ansvarig: Support\nOutput: Registrerat ärende\nLuckor: Källan säger inte vem som avslutar ärendet.\n";
+        let blocks = parse_blocks(reply);
+        assert_eq!(blocks[0].gaps, vec!["Källan säger inte vem som avslutar ärendet.".to_owned()]);
+        assert!(!blocks[0].text.to_lowercase().contains("lucka") && !blocks[0].text.to_lowercase().contains("luckor"));
+    }
+
+    #[test]
+    fn a_short_process_is_not_a_finding() {
+        let raw = Raw { title: "P".into(), text: "Aktivitet: A".into(), ..Raw::default() };
+        let proposal = json!({"chain": [{"kind": "activity"}, {"kind": "activity"}], "activities": [], "namingChecks": []});
+        let (hard, soft) = problems(&raw, &proposal);
+        assert!(hard.is_empty() && soft.is_empty(), "{hard:?} {soft:?}");
     }
 
     #[test]
@@ -709,7 +729,7 @@ Aktivitet: Registrera — ansvarig: Support\nOutput: Registrerat ärende\n=====\
 
     #[test]
     fn missing_roles_and_status_echoes_are_problems_for_the_model_to_fix() {
-        let raw = Raw { title: "P".into(), purpose: String::new(), source: String::new(), text: "Output: Resultat av x".into() };
+        let raw = Raw { title: "P".into(), text: "Output: Resultat av x".into(), ..Raw::default() };
         let proposal = json!({"chain": [{"kind": "activity"}, {"kind": "activity"}, {"kind": "activity"}, {"kind": "activity"}],
             "activities": [{"title": "A", "performers": []}], "namingChecks": []});
         let (hard, soft) = problems(&raw, &proposal);
