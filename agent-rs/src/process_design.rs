@@ -248,6 +248,21 @@ fn problems(raw: &Raw, proposal: &Value) -> (Vec<String>, Vec<String>) {
     (hard, soft)
 }
 
+/// modelM8's advisories (for instance a level of detail that may be too high). They are shown to the
+/// person as modelM8 words them and never make the model rewrite anything.
+fn advisories(proposal: &Value) -> Vec<String> {
+    proposal_body(proposal)["advisories"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|item| {
+            let hint = item["hint"].as_str()?.trim();
+            let rule = item["rule"].as_str().unwrap_or_default();
+            (!hint.is_empty()).then(|| if rule.is_empty() { hint.to_owned() } else { format!("[{rule}] {hint}") })
+        })
+        .collect()
+}
+
 /// The document in parts and then the task: no single message may pass the 8 000 character limit.
 /// modelM8's own guidance for the object types a process uses, read when the design starts so it
 /// follows whatever the connected modelM8 says. Only the advice is kept, not the metadata.
@@ -596,6 +611,9 @@ pub(crate) async fn design<T: ModelTools>(tools: &T, ask: &Ask<'_>, args: &mut D
         left_out.extend(refused);
     }
     let mut designs = merge_duplicates(designs);
+    if !args.only_handover {
+        designs = merge_fragments(tools, ask, args, &system, designs).await;
+    }
     if args.only_handover {
         let meets = |d: &Design| {
             args.hands_over.iter().all(|bo| has_line(&d.text, "output:", bo))
@@ -667,13 +685,20 @@ async fn design_unit<T: ModelTools>(
                 .zip(proposals)
                 .enumerate()
                 .filter(|(n, _)| !refused.iter().any(|(r, _)| r == n))
-                .map(|(_, (raw, (proposal, soft)))| Design {
-                    title: raw.title,
-                    purpose: raw.purpose,
-                    source: if raw.source.is_empty() { args.file.to_owned() } else { raw.source },
-                    text: raw.text,
-                    proposal,
-                    notes: soft.into_iter().chain(raw.gaps.iter().map(|gap| format!("Källan säger inte: {gap}"))).collect(),
+                .map(|(_, (raw, (proposal, soft)))| {
+                    let notes = soft
+                        .into_iter()
+                        .chain(advisories(&proposal))
+                        .chain(raw.gaps.iter().map(|gap| format!("Källan säger inte: {gap}")))
+                        .collect();
+                    Design {
+                        title: raw.title,
+                        purpose: raw.purpose,
+                        source: if raw.source.is_empty() { args.file.to_owned() } else { raw.source },
+                        text: raw.text,
+                        proposal,
+                        notes,
+                    }
                 })
                 .collect();
             return Ok((designs, left_out));
@@ -719,6 +744,99 @@ titel och i samma format. Behåll det som är rätt och hitta inte på något so
         }
     }
     Ok((Vec::new(), Vec::new()))
+}
+
+/// The last step: the model reads the list of what was made and says which processes are pieces of
+/// one flow that a section boundary cut apart. Each such group is rewritten as one process, and
+/// modelM8 must accept it, otherwise the pieces stay as they were.
+async fn merge_fragments<T: ModelTools>(tools: &T, ask: &Ask<'_>, args: &DesignArgs<'_>, system: &str, designs: Vec<Design>) -> Vec<Design> {
+    if designs.len() < 2 {
+        return designs;
+    }
+    let list: String = designs
+        .iter()
+        .enumerate()
+        .map(|(i, d)| {
+            let activities: Vec<&str> = d
+                .text
+                .lines()
+                .filter_map(|l| l.trim().strip_prefix("Aktivitet:").or_else(|| l.trim().strip_prefix("aktivitet:")))
+                .map(|a| a.split('—').next().unwrap_or(a).trim())
+                .collect();
+            format!("{}. {} — syfte: {} — aktiviteter: {}", i + 1, d.title, d.purpose, activities.join("; "))
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let ask_groups = format!(
+        "Källdokument: {} ({}). Processerna nedan utformades ur dokumentet del för del.\n{list}\n\n\
+Är några av dem delar av SAMMA flöde, där en del av dokumentet tog slut mitt i flödet och fortsättningen blev en egen process? Svara bara med grupper, \
+en grupp per rad, med numren åtskilda av kommatecken, till exempel `2,3`. Slå bara ihop när det tydligt är samma flöde med samma syfte, aldrig för att processerna \
+är små eller handlar om närliggande saker. Finns inga sådana: svara `Inga`.",
+        args.entry_title, args.file
+    );
+    let Ok(answer) = ask.converse(system, &[], &ask_groups).await else { return designs };
+    let mut used = vec![false; designs.len()];
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    for line in answer.lines() {
+        let mut group: Vec<usize> = line
+            .split(|c: char| !c.is_ascii_digit())
+            .filter_map(|n| n.parse::<usize>().ok())
+            .filter(|n| (1..=designs.len()).contains(n))
+            .map(|n| n - 1)
+            .collect();
+        group.dedup();
+        if group.len() >= 2 && group.iter().all(|i| !used[*i]) {
+            group.iter().for_each(|i| used[*i] = true);
+            groups.push(group);
+        }
+    }
+    let mut merged: Vec<(usize, Option<Design>)> = Vec::new();
+    for group in groups {
+        let parts: String = group
+            .iter()
+            .map(|i| format!("=== {} ===\nSyfte: {}\n{}", designs[*i].title, designs[*i].purpose, designs[*i].text))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let message = format!(
+            "Dessa block är delar av samma flöde. Skriv ETT block för hela flödet i samma format, i flödets ordning, med en titel som täcker hela flödet. \
+Ta inte bort något som finns, hitta inte på något, och låt inte ett affärsobjekt som ett block lämnar och nästa tar emot stå som både Output och Input.\n\n{parts}"
+        );
+        let Ok(reply) = ask.converse(system, &[], &message).await else { continue };
+        let Some(raw) = parse_blocks(&reply).into_iter().next() else { continue };
+        let Ok(proposal) = tools.call("propose_model_from_text", json!({"text": raw.text, "language": args.language_name})).await else { continue };
+        let (hard, soft) = problems(&raw, &proposal);
+        if !hard.is_empty() {
+            continue;
+        }
+        let first = &designs[group[0]];
+        let mut notes: Vec<String> = group.iter().flat_map(|i| designs[*i].notes.clone()).collect();
+        notes.retain(|n| !n.starts_with("Samma process fanns"));
+        notes.extend(soft);
+        notes.extend(advisories(&proposal));
+        notes.push(format!("{} delar av samma flöde slogs ihop till en process.", group.len()));
+        merged.push((
+            group[0],
+            Some(Design {
+                title: raw.title,
+                purpose: if raw.purpose.is_empty() { first.purpose.clone() } else { raw.purpose },
+                source: first.source.clone(),
+                text: raw.text,
+                proposal,
+                notes,
+            }),
+        ));
+        for i in &group[1..] {
+            merged.push((*i, None));
+        }
+    }
+    designs
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, d)| match merged.iter_mut().find(|(at, _)| *at == i) {
+            Some((_, replacement)) => replacement.take(),
+            None => Some(d),
+        })
+        .collect()
 }
 
 /// A process described in two sections comes back twice. The fuller one stays, the other is dropped.
@@ -767,6 +885,15 @@ Aktivitet: Registrera — ansvarig: Support\nOutput: Registrerat ärende\n=====\
         let blocks = parse_blocks(reply);
         assert_eq!(blocks[0].gaps, vec!["Källan säger inte vem som avslutar ärendet.".to_owned()]);
         assert!(!blocks[0].text.to_lowercase().contains("lucka") && !blocks[0].text.to_lowercase().contains("luckor"));
+    }
+
+    #[test]
+    fn modelm8s_advisories_become_notes_as_worded_and_are_not_problems() {
+        let proposal = json!({"chain": [{"kind": "activity"}], "namingChecks": [],
+            "advisories": [{"rule": "detail-level", "title": "P", "severity": "warning", "hint": "Höj nivån."}]});
+        assert_eq!(advisories(&proposal), vec!["[detail-level] Höj nivån.".to_owned()]);
+        let (hard, soft) = problems(&Raw::default(), &proposal);
+        assert!(hard.is_empty() && soft.is_empty());
     }
 
     #[test]
