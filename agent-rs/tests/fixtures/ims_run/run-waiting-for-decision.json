@@ -7,6 +7,11 @@
   "step": "Piloten är byggd",
   "instructionVersion": "i1",
   "sourceManifestId": "m1",
+  "agent": {
+    "provider": "ollama",
+    "model": "test",
+    "reasoningEffort": null
+  },
   "repositoryId": null,
   "pendingDecision": {
     "decisionId": "00000000-0000-4000-8000-000000000003",

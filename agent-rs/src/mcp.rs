@@ -114,6 +114,9 @@ pub(crate) struct StdioProcessSpec {
     pub(crate) select_tools: fn(Vec<rmcp::model::Tool>) -> Result<Value, McpError>,
     web_key: Option<Arc<WebKey>>,
     web_settings: Option<(String, bool)>,
+    /// Applied last, so it wins over the web settings: how an IMS run's own modelM8
+    /// process gets locked, delete-free write settings.
+    extra_env: Vec<(&'static str, &'static str)>,
 }
 
 pub(crate) struct WebKey(String);
@@ -222,6 +225,9 @@ impl StdioConnection {
         }
         if let Some((base_url, allow_writes)) = &spec.web_settings {
             apply_web_settings(&mut process, base_url, *allow_writes);
+        }
+        for (name, value) in &spec.extra_env {
+            process.env(name, value);
         }
         if crate::debuglog::enabled()
             && let Some(path) = crate::debuglog::path()
@@ -840,7 +846,83 @@ fn modelm8_process_spec(command: &Path) -> StdioProcessSpec {
         select_tools: select_modelm8_tools,
         web_key: None,
         web_settings: None,
+        extra_env: Vec::new(),
     }
+}
+
+/// A modelM8 process of its own for one writing IMS run: writes require a lock on one
+/// repository, deleting is off and unlocking needs a restart. It uses the connection
+/// settings of `parent` and never more write permission than `parent` has.
+pub(crate) async fn start_run_process(
+    parent: &StdioManager,
+    command: &Path,
+    timeout_ms: u64,
+) -> Result<StdioManager, McpError> {
+    let writes_allowed = match parent.web_test_writes() {
+        Some(allowed) => allowed,
+        None => std::env::var("TWO_C8_ALLOW_WRITES").is_ok_and(|v| v.eq_ignore_ascii_case("true")),
+    };
+    if !writes_allowed {
+        return Err(McpError::Rpc(
+            "Writing is switched off for this modelM8 connection".into(),
+        ));
+    }
+    let mut spec = modelm8_process_spec(command);
+    spec.web_key = parent.web_key();
+    spec.web_settings = parent.web_backend().map(|url| (url, true));
+    spec.extra_env = vec![
+        ("TWO_C8_ALLOW_WRITES", "true"),
+        ("TWO_C8_ALLOW_DELETES", "false"),
+        ("TWO_C8_WRITE_REQUIRE_LOCK", "true"),
+        ("TWO_C8_WRITE_AUTO_LOCK_ON_CREATE", "false"),
+        ("TWO_C8_WRITE_UNLOCK_MODE", "restart"),
+    ];
+    StdioManager::start_with_spec(spec, timeout_ms).await
+}
+
+/// How a call from an IMS run ended, as far as the run's journal needs to know.
+pub(crate) enum RunCallError {
+    /// It failed before anything could have changed.
+    NotSent(String),
+    /// modelM8 or 2c8 answered with an error: nothing was applied.
+    Rejected(String),
+    /// Possibly sent without a usable answer.
+    Unknown(String),
+}
+
+pub(crate) async fn call_run_tool(
+    manager: &StdioManager,
+    name: &str,
+    arguments: serde_json::Map<String, Value>,
+) -> Result<McpTextResult, RunCallError> {
+    let result = match manager.call_discovered_tool(name, arguments).await {
+        Ok(result) => result,
+        Err(error) if error.stopped_before_execution() => {
+            return Err(RunCallError::NotSent(error.to_string()));
+        }
+        Err(error) => return Err(RunCallError::Unknown(error.to_string())),
+    };
+    if result.is_error.unwrap_or(false) {
+        let text: String = result
+            .content
+            .iter()
+            .filter_map(|content| content.as_text().map(|text| text.text.as_str()))
+            .collect::<Vec<_>>()
+            .join("\n")
+            .chars()
+            .take(300)
+            .collect();
+        let lower = text.to_ascii_lowercase();
+        return Err(if lower.starts_with("write blocked") {
+            RunCallError::NotSent(text)
+        } else if lower.contains("failed with 5") {
+            // A server-side failure can have applied part of the change.
+            RunCallError::Unknown(text)
+        } else {
+            RunCallError::Rejected(text)
+        });
+    }
+    tool_result(name, result).map_err(|error| RunCallError::Unknown(error.to_string()))
 }
 
 /// The distribution root when `command` is the bundled launcher of this installation.
@@ -1331,6 +1413,7 @@ mod tests {
                 redact_errors: false,
                 web_key: None,
                 web_settings: None,
+                extra_env: Vec::new(),
             },
             5000,
         )

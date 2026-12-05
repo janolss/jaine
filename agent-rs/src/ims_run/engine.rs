@@ -101,6 +101,8 @@ pub(crate) struct Engine {
     pub(crate) store: Arc<Store>,
     data: PathBuf,
     factory: Mutex<Arc<dyn AgentFactory>>,
+    /// A factory set on purpose (tests, embedding) is not replaced by the default.
+    explicit: AtomicBool,
     workers: Mutex<HashMap<String, Worker>>,
     grace: Mutex<Duration>,
 }
@@ -134,6 +136,7 @@ impl Engine {
             store,
             data,
             factory: Mutex::new(factory),
+            explicit: AtomicBool::new(false),
             workers: Mutex::new(HashMap::new()),
             grace: Mutex::new(STOP_GRACE),
         }
@@ -141,6 +144,14 @@ impl Engine {
 
     pub(crate) fn set_factory(&self, factory: Arc<dyn AgentFactory>) {
         *self.factory.lock().expect("factory lock") = factory;
+        self.explicit.store(true, Ordering::SeqCst);
+    }
+
+    /// The production agent, unless one was set on purpose.
+    pub(crate) fn set_default_factory(&self, factory: Arc<dyn AgentFactory>) {
+        if !self.explicit.load(Ordering::SeqCst) {
+            *self.factory.lock().expect("factory lock") = factory;
+        }
     }
 
     #[cfg(test)]

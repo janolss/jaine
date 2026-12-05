@@ -13,6 +13,10 @@ const PROJECT: &str = "11111111-1111-4111-8111-111111111111";
 const REPO: &str = "22222222-2222-4222-8222-222222222222";
 const OTHER: &str = "33333333-3333-4333-8333-333333333333";
 
+fn agent() -> AgentChoice {
+    AgentChoice { provider: "ollama".into(), model: "test".into(), reasoning_effort: None }
+}
+
 fn store() -> Arc<Store> {
     Arc::new(Store::open_memory())
 }
@@ -34,7 +38,7 @@ fn args(value: Value) -> Map<String, Value> {
 
 /// A run that is running with an approved mandate on REPO. Returns (run id, epoch).
 fn running(store: &Store, repo: &str) -> (String, i64) {
-    let (view, _) = store.create_run(PROJECT, &format!("k{}", uuid::Uuid::new_v4()), "m1", "i1").unwrap();
+    let (view, _) = store.create_run(PROJECT, &format!("k{}", uuid::Uuid::new_v4()), "m1", "i1", &agent()).unwrap();
     let epoch = store.claim(&view.run_id).unwrap();
     store
         .request_decision(
@@ -65,6 +69,8 @@ pub(crate) enum Mode {
     Ok,
     Reject,
     Hang,
+    /// Answers every call with this value.
+    Reply(Value),
     /// Waits for the notify before answering.
     Hold(Arc<Notify>, Arc<Notify>),
 }
@@ -92,6 +98,7 @@ impl Backend for Mock {
         let mode = self.mode.lock().unwrap().clone();
         match mode {
             Mode::Ok => Ok(json!({"ok": true})),
+            Mode::Reply(value) => Ok(value),
             Mode::Reject => Err(BackendError::Rejected("invalid".into())),
             Mode::Hang => {
                 tokio::time::sleep(Duration::from_secs(3600)).await;
@@ -113,12 +120,12 @@ fn handle<'a>(store: &'a Arc<Store>, backend: &'a Mock, run: &'a str, epoch: i64
 #[test]
 fn create_is_idempotent_and_rejects_a_reused_key() {
     let store = store();
-    let (first, created) = store.create_run(PROJECT, "key-1", "m1", "i1").unwrap();
+    let (first, created) = store.create_run(PROJECT, "key-1", "m1", "i1", &agent()).unwrap();
     assert!(created);
-    let (again, created) = store.create_run(PROJECT, "key-1", "m1", "i1").unwrap();
+    let (again, created) = store.create_run(PROJECT, "key-1", "m1", "i1", &agent()).unwrap();
     assert!(!created);
     assert_eq!(first.run_id, again.run_id);
-    assert_eq!(store.create_run(PROJECT, "key-1", "m2", "i1"), Err(StoreError::KeyReused));
+    assert_eq!(store.create_run(PROJECT, "key-1", "m2", "i1", &agent()), Err(StoreError::KeyReused));
     assert_eq!(store.list(PROJECT).unwrap().len(), 1);
 }
 
@@ -149,7 +156,7 @@ async fn gate_refuses_without_mandate_unknown_tools_and_foreign_repositories() {
     let store = store();
     let backend = Mock::new(Mode::Ok);
     // No decision yet: queued → running without mandate or repository.
-    let (view, _) = store.create_run(PROJECT, "k", "m1", "i1").unwrap();
+    let (view, _) = store.create_run(PROJECT, "k", "m1", "i1", &agent()).unwrap();
     let epoch = store.claim(&view.run_id).unwrap();
     let h = handle(&store, &backend, &view.run_id, epoch);
     assert!(matches!(h.execute("create_process_model", args(json!({"title": "x"})), true).await, Outcome::Refused { .. }));
@@ -307,7 +314,7 @@ fn a_decision_survives_restart_and_is_bound_to_the_run() {
     let path = dir.join("runs.sqlite3");
     let run = {
         let store = Store::open(&path).unwrap();
-        let (view, _) = store.create_run(PROJECT, "k", "m1", "i1").unwrap();
+        let (view, _) = store.create_run(PROJECT, "k", "m1", "i1", &agent()).unwrap();
         let epoch = store.claim(&view.run_id).unwrap();
         store
             .request_decision(&view.run_id, epoch, &DecisionRequest {
@@ -328,7 +335,7 @@ fn a_decision_survives_restart_and_is_bound_to_the_run() {
     approve.idempotency_key = "a2".into();
     let done = store.command(&run, &approve).unwrap();
     assert_eq!(done.run.state, RunState::Running);
-    assert_eq!(done.run.mandate.unwrap().classes, vec![ToolClass::Modify]);
+    assert_eq!(done.run.mandate.unwrap().classes, vec![ToolClass::Modify, ToolClass::Lock]);
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -336,7 +343,7 @@ fn a_decision_survives_restart_and_is_bound_to_the_run() {
 fn only_one_run_may_reserve_a_repository() {
     let store = store();
     let (first, _) = running(&store, REPO);
-    let (view, _) = store.create_run(PROJECT, "k2", "m1", "i1").unwrap();
+    let (view, _) = store.create_run(PROJECT, "k2", "m1", "i1", &agent()).unwrap();
     let epoch = store.claim(&view.run_id).unwrap();
     let denied = store.request_decision(&view.run_id, epoch, &DecisionRequest {
         title: "Skriv".into(), summary: "x".into(), evidence: vec![], repository_id: Some(REPO.into()),
@@ -348,7 +355,7 @@ fn only_one_run_may_reserve_a_repository() {
 #[test]
 fn request_changes_opens_only_a_bounded_revision_mandate() {
     let store = store();
-    let (view, _) = store.create_run(PROJECT, "k", "m1", "i1").unwrap();
+    let (view, _) = store.create_run(PROJECT, "k", "m1", "i1", &agent()).unwrap();
     let epoch = store.claim(&view.run_id).unwrap();
     let decision = store
         .request_decision(&view.run_id, epoch, &DecisionRequest {
@@ -364,7 +371,7 @@ fn request_changes_opens_only_a_bounded_revision_mandate() {
     let done = store.command(&view.run_id, &change).unwrap().run;
     let mandate = done.mandate.unwrap();
     assert!(mandate.revision_only);
-    assert_eq!(mandate.classes, vec![ToolClass::Modify]);
+    assert_eq!(mandate.classes, vec![ToolClass::Modify, ToolClass::Lock]);
     assert_eq!(store.latest_decision_note(&view.run_id).unwrap().unwrap().1, "Byt namn på rollerna");
 }
 
@@ -541,7 +548,7 @@ async fn generate_ims_fixtures() {
     write("events-page", json!(store.events_after(&active, 0, 100).unwrap()));
     write("run-active", json!(store.view(&active).unwrap().unwrap()));
 
-    let (view, _) = store.create_run(PROJECT, "w", "m1", "i1").unwrap();
+    let (view, _) = store.create_run(PROJECT, "w", "m1", "i1", &agent()).unwrap();
     let e = store.claim(&view.run_id).unwrap();
     store.report_step(&view.run_id, e, "Piloten är byggd").unwrap();
     store.request_decision(&view.run_id, e, &DecisionRequest {
@@ -568,4 +575,197 @@ async fn generate_ims_fixtures() {
     fork.checkpoint_id = Some(stopped.last_checkpoint.unwrap().checkpoint_id);
     let forked = store.command(&clean, &fork).unwrap().forked.unwrap();
     write("run-forked", json!(forked));
+}
+
+// ---- the agent loop with a scripted provider --------------------------------------------
+
+mod agent_loop {
+    use super::*;
+    use crate::ims_run::agent::{AgentContext, Drive, End, Sources, drive};
+    use crate::ims_run::engine::{Cancel, Job, Mode as RunMode};
+    use crate::provider::{LlmProvider, Message, ProviderError, ProviderErrorKind, ToolCall, ToolFunction};
+    use std::collections::VecDeque;
+
+    #[derive(Debug)]
+    struct Scripted404(String);
+    impl std::fmt::Display for Scripted404 {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(&self.0)
+        }
+    }
+    impl ProviderError for Scripted404 {
+        fn kind(&self) -> ProviderErrorKind {
+            ProviderErrorKind::Other
+        }
+    }
+
+    struct Provider {
+        script: Mutex<VecDeque<Vec<(&'static str, Value)>>>,
+        seen: Mutex<Vec<String>>,
+    }
+
+    impl Provider {
+        fn new(rounds: Vec<Vec<(&'static str, Value)>>) -> Self {
+            Self { script: Mutex::new(rounds.into()), seen: Mutex::new(vec![]) }
+        }
+    }
+
+    impl LlmProvider for Provider {
+        type Error = Scripted404;
+        async fn list_models(&self) -> Result<Vec<String>, Scripted404> {
+            Ok(vec!["m".into()])
+        }
+        async fn send(&self, messages: &[Message], _tools: &Value) -> Result<Message, Scripted404> {
+            // What the agent last heard is how a test sees the gate's answers.
+            if let Some(last) = messages.last() {
+                self.seen.lock().unwrap().push(last.content.clone());
+            }
+            let round = self.script.lock().unwrap().pop_front().ok_or_else(|| Scripted404("script ended".into()))?;
+            let mut message = Message::new("assistant", "");
+            message.tool_calls = round
+                .into_iter()
+                .map(|(name, arguments)| ToolCall { kind: None, function: ToolFunction { name: name.into(), arguments } })
+                .collect();
+            Ok(message)
+        }
+    }
+
+    struct FakeSources;
+    impl Sources for FakeSources {
+        fn context(&self, _: &std::path::Path, _: &str, _: &str) -> Result<AgentContext, String> {
+            Ok(AgentContext { mission_text: "Bygg Säljprocessen.".into(), manifest_summary: "1 källa".into(), tools: vec![] })
+        }
+        fn call(&self, _: &std::path::Path, _: &str, _: &str, _: &str, _: Map<String, Value>) -> Result<String, String> {
+            Ok("källtext".into())
+        }
+        fn verify(&self, _: &std::path::Path, _: &str, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    fn job(store: &Arc<Store>, run: &str, epoch: i64, mode: RunMode) -> Job {
+        Job { store: store.clone(), data: std::path::PathBuf::new(), run_id: run.into(), epoch, mode, cancel: Arc::new(Cancel::default()) }
+    }
+
+    async fn run_drive(store: &Arc<Store>, backend: &Mock, provider: &Provider, job: &Job) -> End {
+        let sources: Arc<dyn Sources> = Arc::new(FakeSources);
+        let catalogue = json!([
+            {"type": "function", "function": {"name": "find_models", "parameters": {"properties": {"repositoryId": {}}}}},
+            {"type": "function", "function": {"name": "lock_write_repository", "parameters": {"properties": {"repositoryId": {}}}}},
+            {"type": "function", "function": {"name": "create_process_model", "parameters": {"properties": {"repositoryId": {}}}}},
+            {"type": "function", "function": {"name": "delete_model", "parameters": {"properties": {"repositoryId": {}}}}},
+        ]);
+        drive(Drive {
+            provider, backend, store, sources: &sources, data: std::path::Path::new(""), job, modelm8_tools: &catalogue,
+            call_timeout: Duration::from_secs(2),
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn the_agent_works_from_mission_to_decision_to_verified_completion() {
+        let store = store();
+        let backend = Mock::new(Mode::Reply(json!({"models": [{"modelId": "m-1", "title": "Sälj"}]})));
+        let (run, _) = store.create_run(PROJECT, "k", "m1", "i1", &agent()).unwrap();
+        let run = run.run_id;
+        let epoch = store.claim(&run).unwrap();
+
+        // First turn: reads, tries to write before any approval (refused), saves notes, asks.
+        let provider = Provider::new(vec![
+            vec![("ims_report_step", json!({"step": "Läser uppdraget"})), ("find_models", json!({}))],
+            vec![("create_process_model", json!({"title": "Sälj"})), ("delete_model", json!({"modelId": "x"}))],
+            vec![
+                ("ims_save_artifact", json!({"name": "work-notes", "kind": "notes", "content": "Pilot: Sälj. Antagande: svenska."})),
+                ("ims_request_decision", json!({"title": "Börja bygga", "summary": "Designen är klar.", "repositoryId": REPO, "classes": ["create", "modify"], "area": "Sälj"})),
+            ],
+        ]);
+        let end = run_drive(&store, &backend, &provider, &job(&store, &run, epoch, RunMode::Fresh)).await;
+        assert_eq!(end, End::Settled);
+        let view = store.view(&run).unwrap().unwrap();
+        assert_eq!(view.state, RunState::WaitingForDecision);
+        assert_eq!(view.step.as_deref(), Some("Läser uppdraget"));
+        assert_eq!(backend.count(), 1, "only the read reached modelM8");
+        let heard = provider.seen.lock().unwrap().join("\n");
+        assert!(heard.contains("Nothing was changed"), "the agent was told its write did not happen: {heard}");
+        assert!(heard.contains("not available in IMS runs"), "delete is not offered: {heard}");
+
+        // The user approves; a new worker continues from the server's state and the notes.
+        let waiting = store.view(&run).unwrap().unwrap();
+        let mut approve = cmd("ap", waiting.revision, CommandKind::Approve);
+        approve.decision_id = Some(waiting.pending_decision.unwrap().decision_id);
+        store.command(&run, &approve).unwrap();
+        let epoch = store.current_epoch(&run).unwrap();
+        let provider = Provider::new(vec![
+            vec![("lock_write_repository", json!({"repositoryId": REPO})), ("create_process_model", json!({"title": "Sälj"}))],
+            // A model is not verified before a read returned its id.
+            vec![("ims_record_model", json!({"modelId": "m-1", "title": "Sälj"})), ("ims_save_checkpoint", json!({"label": "för tidigt"}))],
+            vec![("find_models", json!({})), ("ims_record_model", json!({"modelId": "m-1", "title": "Sälj"})), ("ims_save_checkpoint", json!({"label": "Pilot klar"}))],
+            vec![("ims_complete", json!({"summary": "Klart"}))],
+        ]);
+        let end = run_drive(&store, &backend, &provider, &job(&store, &run, epoch, RunMode::Continue)).await;
+        assert_eq!(end, End::Settled);
+        let done = store.view(&run).unwrap().unwrap();
+        assert_eq!(done.state, RunState::Completed);
+        assert!(done.last_checkpoint.unwrap().verified);
+        assert_eq!(done.models.len(), 1);
+        assert!(done.models[0].verified);
+        let events = store.events_after(&run, 0, 500).unwrap().events;
+        let first = events.iter().position(|e| e.kind == "model.recorded").unwrap();
+        assert_eq!(events[first].data["verified"], false, "unverified until read back");
+        let checkpoints: Vec<bool> = events.iter().filter(|e| e.kind == "checkpoint.saved").map(|e| e.data["verified"].as_bool().unwrap()).collect();
+        assert_eq!(checkpoints, vec![false, true], "the agent cannot claim verification");
+        assert_eq!(done.artifacts.iter().find(|a| a.name == "work-notes").map(|a| a.version), Some(1));
+    }
+
+    #[tokio::test]
+    async fn an_unknown_write_blocks_the_run_and_reconcile_needs_evidence_from_a_read() {
+        let store = store();
+        let hang = Mock::new(Mode::Hang);
+        let (run, epoch) = running(&store, REPO);
+        let provider = Provider::new(vec![vec![("create_process_model", json!({"title": "Sälj"}))]]);
+        let end = {
+            let sources: Arc<dyn Sources> = Arc::new(FakeSources);
+            let catalogue = json!([{"type": "function", "function": {"name": "create_process_model", "parameters": {"properties": {"repositoryId": {}}}}}]);
+            let j = job(&store, &run, epoch, RunMode::Continue);
+            drive(Drive { provider: &provider, backend: &hang, store: &store, sources: &sources, data: std::path::Path::new(""), job: &j, modelm8_tools: &catalogue, call_timeout: Duration::from_millis(100) }).await
+        };
+        assert_eq!(end, End::Settled);
+        let view = store.view(&run).unwrap().unwrap();
+        assert_eq!(view.state, RunState::Blocked);
+        assert_eq!(view.unresolved_operations.len(), 1);
+        let op = view.unresolved_operations[0].op_id.clone();
+
+        // Resume → reconciling; the agent must read before it may settle, and by id.
+        let resumed = store.command(&run, &cmd("r", view.revision, CommandKind::Resume)).unwrap().run;
+        assert_eq!(resumed.state, RunState::Reconciling);
+        let epoch = store.current_epoch(&run).unwrap();
+        let backend = Mock::new(Mode::Reply(json!({"models": [{"modelId": "m-9", "title": "Sälj"}]})));
+        let provider = Provider::new(vec![
+            vec![("ims_resolve_write", json!({"opId": op, "applied": true, "modelId": "m-9", "evidence": "gissning"}))],
+            vec![("find_models", json!({}))],
+            vec![("ims_resolve_write", json!({"opId": op, "applied": true, "modelId": "not-read", "evidence": "titel"}))],
+            vec![("ims_resolve_write", json!({"opId": op, "applied": true, "modelId": "m-9", "evidence": "find_models returnerade m-9 'Sälj'"}))],
+            vec![("ims_complete", json!({"summary": "Klart efter avstämning"}))],
+        ]);
+        let end = run_drive(&store, &backend, &provider, &job(&store, &run, epoch, RunMode::Reconcile)).await;
+        assert_eq!(end, End::Settled);
+        let heard = provider.seen.lock().unwrap().clone();
+        assert!(heard.iter().any(|h| h.contains("read the repository first")));
+        assert!(heard.iter().any(|h| h.contains("not returned by a read")));
+        let done = store.view(&run).unwrap().unwrap();
+        assert_eq!(done.state, RunState::Completed);
+        assert!(done.unresolved_operations.is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_agent_can_be_cancelled_between_calls() {
+        let store = store();
+        let backend = Mock::new(Mode::Ok);
+        let (run, epoch) = running(&store, REPO);
+        let provider = Provider::new(vec![vec![("find_models", json!({}))]]);
+        let j = job(&store, &run, epoch, RunMode::Continue);
+        j.cancel.cancel();
+        assert_eq!(run_drive(&store, &backend, &provider, &j).await, End::Cancelled);
+        assert_eq!(backend.count(), 0);
+    }
 }

@@ -13669,7 +13669,7 @@ async fn ims_run_lives_on_the_server_and_is_driven_by_commands() {
     let project: Value = post("/v1/projects".into(), json!({"name": "IMS"})).await.json().await.unwrap();
     let project_id = project["id"].as_str().unwrap().to_owned();
     let manifest = Uuid::new_v4().to_string();
-    let body = json!({"projectId": project_id, "idempotencyKey": "start-1", "sourceManifestId": manifest});
+    let body = json!({"projectId": project_id, "idempotencyKey": "start-1", "sourceManifestId": manifest, "provider": "ollama", "model": "test"});
     let created = post("/v1/ims/runs".into(), body.clone()).await;
     assert_eq!(created.status(), 201);
     let created: Value = created.json().await.unwrap();

@@ -1843,6 +1843,7 @@ fn router_with_project_data(
                 header::HeaderName::from_static("idempotency-key"),
             ]);
     }
+    ims_run::install(&config, project_data.as_deref());
     let provider_routes = simple_web::provider_router(config.clone());
     let state = Arc::new(AppState {
         config,

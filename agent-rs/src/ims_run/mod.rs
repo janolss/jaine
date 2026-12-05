@@ -7,6 +7,7 @@
 
 #![allow(dead_code)]
 
+pub(crate) mod agent;
 pub(crate) mod engine;
 pub(crate) mod gate;
 pub(crate) mod routes;
@@ -186,6 +187,16 @@ pub(crate) struct ModelRef {
     pub(crate) verified: bool,
 }
 
+/// The model the run's agent uses. Not a secret; credentials never enter a run.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct AgentChoice {
+    pub(crate) provider: String,
+    pub(crate) model: String,
+    #[serde(default)]
+    pub(crate) reasoning_effort: Option<String>,
+}
+
 /// The server-projected state of a run: the only thing a client renders from.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -198,6 +209,7 @@ pub(crate) struct RunView {
     pub(crate) step: Option<String>,
     pub(crate) instruction_version: String,
     pub(crate) source_manifest_id: String,
+    pub(crate) agent: AgentChoice,
     pub(crate) repository_id: Option<String>,
     pub(crate) pending_decision: Option<PendingDecision>,
     pub(crate) mandate: Option<Mandate>,
@@ -315,5 +327,31 @@ impl std::fmt::Display for StoreError {
             Self::Reserved(by) => write!(f, "the repository is reserved by run {by}"),
             Self::Storage(why) => write!(f, "run storage failed: {why}"),
         }
+    }
+}
+
+static SOURCES: std::sync::OnceLock<std::sync::Arc<dyn agent::Sources>> = std::sync::OnceLock::new();
+
+/// Connects the source library (B's adapter). Called once at start-up.
+pub(crate) fn install_sources(sources: std::sync::Arc<dyn agent::Sources>) {
+    let _ = SOURCES.set(sources);
+}
+
+/// Called when the router is built: the engine of this data directory gets the
+/// production agent, and runs that were active at the last stop wait for `resume`.
+pub(crate) fn install(config: &crate::config::Config, data: Option<&std::path::Path>) {
+    let Some(data) = data else { return };
+    match engine::for_data(data) {
+        Ok(engine) => {
+            let sources = SOURCES
+                .get()
+                .cloned()
+                .unwrap_or_else(|| std::sync::Arc::new(agent::NoSources));
+            engine.set_default_factory(std::sync::Arc::new(agent::ProviderAgent {
+                config: config.clone(),
+                sources,
+            }));
+        }
+        Err(error) => tracing::warn!(%error, "IMS run storage could not be opened"),
     }
 }

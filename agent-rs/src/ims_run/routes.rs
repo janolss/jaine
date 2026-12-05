@@ -109,6 +109,10 @@ struct CreateBody {
     source_manifest_id: String,
     #[serde(default)]
     instruction_version: Option<String>,
+    provider: String,
+    model: String,
+    #[serde(default)]
+    reasoning_effort: Option<String>,
 }
 
 /// The instruction set the run starts from: the modelM8 method the agent reads.
@@ -136,7 +140,12 @@ pub(crate) async fn create(State(state): State<Arc<AppState>>, headers: HeaderMa
     let store = engine.store.clone();
     let instruction = body.instruction_version.unwrap_or_else(default_instruction_version);
     let created = tokio::task::spawn_blocking(move || {
-        store.create_run(&body.project_id, &body.idempotency_key, &body.source_manifest_id, &instruction)
+        let agent = super::AgentChoice {
+            provider: body.provider,
+            model: body.model,
+            reasoning_effort: body.reasoning_effort,
+        };
+        store.create_run(&body.project_id, &body.idempotency_key, &body.source_manifest_id, &instruction, &agent)
     })
     .await;
     match created {

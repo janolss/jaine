@@ -24,6 +24,7 @@ CREATE TABLE IF NOT EXISTS runs (
   step TEXT,
   instruction_version TEXT NOT NULL,
   source_manifest_id TEXT NOT NULL,
+  agent TEXT NOT NULL DEFAULT '{}',
   repository_id TEXT,
   pending_decision TEXT,
   mandate TEXT,
@@ -226,6 +227,7 @@ struct Row {
     step: Option<String>,
     instruction_version: String,
     source_manifest_id: String,
+    agent: AgentChoice,
     repository_id: Option<String>,
     pending_decision: Option<PendingDecision>,
     mandate: Option<Mandate>,
@@ -427,6 +429,35 @@ impl Store {
         })
     }
 
+    /// The latest version of an artifact, by name.
+    pub(crate) fn artifact_by_name(
+        &self,
+        run_id: &str,
+        name: &str,
+    ) -> Result<Option<(ArtifactRef, String)>, StoreError> {
+        self.tx(|tx| {
+            Ok(tx
+                .query_row(
+                    "SELECT artifact_id, name, kind, version, at, content FROM artifacts
+                     WHERE run_id = ?1 AND name = ?2 ORDER BY version DESC LIMIT 1",
+                    params![run_id, name],
+                    |r| {
+                        Ok((
+                            ArtifactRef {
+                                artifact_id: r.get(0)?,
+                                name: r.get(1)?,
+                                kind: r.get(2)?,
+                                version: r.get(3)?,
+                                at: r.get(4)?,
+                            },
+                            r.get(5)?,
+                        ))
+                    },
+                )
+                .optional()?)
+        })
+    }
+
     /// The run that holds a repository, if any. Other JAIne write paths must refuse.
     pub(crate) fn reserved_by(&self, repository_id: &str) -> Result<Option<String>, StoreError> {
         self.tx(|tx| reserved_by(tx, repository_id))
@@ -453,6 +484,7 @@ impl Store {
         key: &str,
         source_manifest_id: &str,
         instruction_version: &str,
+        agent: &AgentChoice,
     ) -> Result<(RunView, bool), StoreError> {
         valid_key(key)?;
         if source_manifest_id.trim().is_empty() || instruction_version.trim().is_empty() {
@@ -460,7 +492,13 @@ impl Store {
                 "sourceManifestId and instructionVersion are required".into(),
             ));
         }
-        let hash = digest(&format!("{project_id}\n{source_manifest_id}\n{instruction_version}"));
+        if agent.provider.trim().is_empty() || agent.model.trim().is_empty() {
+            return Err(StoreError::Invalid("provider and model are required".into()));
+        }
+        let hash = digest(&format!(
+            "{project_id}\n{source_manifest_id}\n{instruction_version}\n{}",
+            json_text(agent)
+        ));
         self.tx(|tx| {
             let existing: Option<(String, String)> = tx
                 .query_row(
@@ -486,6 +524,7 @@ impl Store {
                 step: None,
                 instruction_version: instruction_version.to_owned(),
                 source_manifest_id: source_manifest_id.to_owned(),
+                agent: agent.clone(),
                 repository_id: None,
                 pending_decision: None,
                 mandate: None,
@@ -498,9 +537,9 @@ impl Store {
             };
             tx.execute(
                 "INSERT INTO runs (run_id, project_id, state, revision, event_seq, instruction_version,
-                   source_manifest_id, worker_epoch, create_key, create_hash, created_at, updated_at)
-                 VALUES (?1,?2,'queued',0,0,?3,?4,0,?5,?6,?7,?7)",
-                params![row.run_id, project_id, instruction_version, source_manifest_id, key, hash, now],
+                   source_manifest_id, agent, worker_epoch, create_key, create_hash, created_at, updated_at)
+                 VALUES (?1,?2,'queued',0,0,?3,?4,?8,0,?5,?6,?7,?7)",
+                params![row.run_id, project_id, instruction_version, source_manifest_id, key, hash, now, json_text(agent)],
             )?;
             commit_row(
                 tx,
@@ -1247,6 +1286,15 @@ fn bounded(value: Value) -> Value {
     }
 }
 
+/// Locking the target repository is part of any write mandate: modelM8 requires it.
+fn with_lock(classes: &[ToolClass]) -> Vec<ToolClass> {
+    let mut out = classes.to_vec();
+    if !out.contains(&ToolClass::Lock) {
+        out.push(ToolClass::Lock);
+    }
+    out
+}
+
 fn dedup_classes(classes: &[ToolClass]) -> Vec<ToolClass> {
     let mut out: Vec<ToolClass> = Vec::new();
     for class in classes {
@@ -1280,7 +1328,7 @@ fn load(tx: &Transaction, run_id: &str) -> Result<Option<Row>, StoreError> {
         .query_row(
             "SELECT run_id, project_id, state, revision, event_seq, step, instruction_version,
                     source_manifest_id, repository_id, pending_decision, mandate, last_checkpoint,
-                    stop_info, forked_from, worker_epoch, created_at, updated_at
+                    stop_info, forked_from, worker_epoch, created_at, updated_at, agent
              FROM runs WHERE run_id = ?1",
             [run_id],
             |r| {
@@ -1303,6 +1351,11 @@ fn load(tx: &Transaction, run_id: &str) -> Result<Option<Row>, StoreError> {
                     worker_epoch: r.get(14)?,
                     created_at: r.get(15)?,
                     updated_at: r.get(16)?,
+                    agent: from_json(r.get(17)?).unwrap_or(AgentChoice {
+                        provider: String::new(),
+                        model: String::new(),
+                        reasoning_effort: None,
+                    }),
                 })
             },
         )
@@ -1419,6 +1472,7 @@ fn view(tx: &Transaction, row: &Row) -> Result<RunView, StoreError> {
         step: row.step.clone(),
         instruction_version: row.instruction_version.clone(),
         source_manifest_id: row.source_manifest_id.clone(),
+        agent: row.agent.clone(),
         repository_id: row.repository_id.clone(),
         pending_decision: row.pending_decision.clone(),
         mandate: row.mandate.clone(),
@@ -1578,7 +1632,7 @@ fn approve(
         (Some(repo), false) => Some(Mandate {
             decision_id: decision.decision_id.clone(),
             repository_id: repo.clone(),
-            classes: decision.classes.clone(),
+            classes: with_lock(&decision.classes),
             area: decision.area.clone(),
             revision_only: false,
         }),
@@ -1618,7 +1672,7 @@ fn request_changes(
     row.mandate = repo.map(|repo| Mandate {
         decision_id: decision.decision_id.clone(),
         repository_id: repo,
-        classes: vec![ToolClass::Modify],
+        classes: vec![ToolClass::Modify, ToolClass::Lock],
         area: decision.area.clone(),
         revision_only: true,
     });
@@ -1657,6 +1711,7 @@ fn fork(tx: &Transaction, row: &mut Row, checkpoint_id: Option<&str>) -> Result<
         step: None,
         instruction_version: instruction.clone(),
         source_manifest_id: manifest.clone(),
+        agent: row.agent.clone(),
         repository_id: None,
         pending_decision: None,
         mandate: None,
@@ -1672,15 +1727,16 @@ fn fork(tx: &Transaction, row: &mut Row, checkpoint_id: Option<&str>) -> Result<
     };
     tx.execute(
         "INSERT INTO runs (run_id, project_id, state, revision, event_seq, instruction_version,
-           source_manifest_id, forked_from, worker_epoch, created_at, updated_at)
-         VALUES (?1,?2,'queued',0,0,?3,?4,?5,0,?6,?6)",
+           source_manifest_id, forked_from, agent, worker_epoch, created_at, updated_at)
+         VALUES (?1,?2,'queued',0,0,?3,?4,?5,?7,0,?6,?6)",
         params![
             fresh.run_id,
             fresh.project_id,
             instruction,
             manifest,
             json_text(fresh.forked_from.as_ref().expect("set above")),
-            now
+            now,
+            json_text(&fresh.agent)
         ],
     )?;
     // The checkpoint's own artifact versions are carried over, not later edits.
