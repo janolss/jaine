@@ -9,9 +9,13 @@ let run = null;
 let cursor = 0;
 let initialEventsLoaded = false;
 let startedAt = Date.now();
+let startInitialized = false;
 let toastTimer;
 let lastTool = null;
 let waitingForModel = false;
+let modelLoad = 0;
+let pendingCreate = null;
+let loadedManifestId = null;
 let selectionToken = null;
 
 $("back").href = `/simple/#${encodeURIComponent(token)}`;
@@ -53,12 +57,17 @@ function render(snapshot) {
   run = snapshot;
   $("start").hidden = true;
   $("run").hidden = false;
-  $("connection").textContent = `Bekräftad revision ${run.revision} · senast uppdaterad ${run.updatedAt || "okänd tid"}`;
+  $("connection").textContent = `Bekräftad revision ${run.revision} · senast uppdaterad ${run.updatedAt ? new Date(run.updatedAt).toLocaleString("sv-SE") : "okänd tid"}`;
   $("connection").className = "";
   $("state").textContent = run.state;
+  if (run.agent) $("state").title = `${run.agent.provider} · ${run.agent.model}`;
   $("step").textContent = fieldText(run.step) || "Agenten förbereder nästa steg";
   const active = ["queued", "running", "stopping", "reconciling"].includes(run.state);
   $("progress").hidden = !active;
+  if (!startInitialized && Number.isSafeInteger(run.createdAt)) {
+    startedAt = run.createdAt;
+    startInitialized = true;
+  }
   $("progress-detail").textContent = run.state === "stopping"
     ? "Avbrott begärt; ett redan skickat anrop kan fortfarande pågå."
     : `${fieldText(run.step) || "Arbete pågår"}${waitingForModel ? " · väntar på modellen" : ""} · ${Math.floor((Date.now() - startedAt) / 1000)} s${lastTool ? ` · senaste verktyg: ${lastTool}` : ""}`;
@@ -70,11 +79,30 @@ function render(snapshot) {
     : run.unresolvedOperations?.length
       ? `${run.unresolvedOperations.length} skrivutfall återstår att stämma av innan arbetet får fortsätta.`
       : "";
+  if (run.unresolvedOperations?.length) {
+    $("stop-detail").textContent += ` ${run.unresolvedOperations.map(op => `${op.summary}: ${op.state}`).join("; ")}`;
+  }
   const decision = run.pendingDecision;
   $("decision-card").hidden = !decision;
   if (decision) {
-    $("decision-detail").textContent = fieldText(decision.summary || decision.message || decision);
-    $("decision-policy").textContent = fieldText(decision.policy || decision.scope || "");
+    $("decision-detail").replaceChildren();
+    const description = document.createElement("p");
+    description.textContent = `${decision.title || "Beslut"}: ${decision.summary || ""} · underlag revision ${decision.evidenceRevision ?? "okänd"}.`;
+    $("decision-detail").append(description);
+    for (const reference of decision.evidence || []) {
+      const artifact = run.artifacts?.find(item => reference === `artifact:${item.name}`);
+      const item = document.createElement(artifact ? "button" : "span");
+      item.textContent = reference;
+      if (artifact) {
+        item.type = "button";
+        item.className = "quiet";
+        item.onclick = () => openArtifact(artifact.artifactId);
+      }
+      $("decision-detail").append(item);
+    }
+    $("decision-policy").textContent = `Målrepo: ${decision.repositoryId || "ännu inte bundet"} · område: ${decision.area || "hela uppdraget"} · ${decision.classes?.map(value => ({
+      create: "skapa modeller", modify: "ändra modeller", lock: "låsa målrepot",
+    })[value] || value).join(", ") || "inga skrivrättigheter"}. Godkännandet gäller bara detta underlag och denna avgränsning.`;
     $("approve").disabled = $("request-changes").disabled = run.state !== "waitingForDecision";
   }
   const results = $("results");
@@ -86,11 +114,22 @@ function render(snapshot) {
     const list = document.createElement("ul");
     for (const item of items || []) {
       const li = document.createElement("li");
-      li.textContent = typeof item === "object" && item !== null
+      const text = typeof item === "object" && item !== null
         ? [item.name || item.title || item.artifactId || item.modelId, item.verificationStatus || item.status,
-          Array.isArray(item.sourceIds) && item.sourceIds.length ? `källor: ${item.sourceIds.join(", ")}` : ""]
+          item.verified === true ? "verifierad" : item.verified === false ? "ej verifierad" : "",
+          Array.isArray(item.sourceRefs) && item.sourceRefs.length ? `källor: ${item.sourceRefs.join(", ")}` : ""]
           .filter(Boolean).join(" · ") || fieldText(item)
         : fieldText(item);
+      if (item.artifactId) {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "quiet";
+        button.textContent = text;
+        button.onclick = () => openArtifact(item.artifactId);
+        li.append(button);
+      } else {
+        li.textContent = text;
+      }
       list.append(li);
     }
     if (!list.childElementCount) {
@@ -99,6 +138,52 @@ function render(snapshot) {
       list.append(li);
     }
     results.append(list);
+  }
+}
+
+async function loadSources(snapshot) {
+  if (!snapshot.sourceManifestId || loadedManifestId === snapshot.sourceManifestId) return;
+  const container = $("sources");
+  container.textContent = "Hämtar källförteckningen …";
+  try {
+    const data = await request(`/v1/ims/source-manifests/${encodeURIComponent(snapshot.sourceManifestId)}?projectId=${encodeURIComponent(snapshot.projectId)}`);
+    if (runId !== snapshot.runId) return;
+    if (data.manifestId !== snapshot.sourceManifestId || data.projectId !== snapshot.projectId || !Array.isArray(data.sources)) {
+      throw new Error("Källmanifestet hör inte till körningen");
+    }
+    container.replaceChildren();
+    const heading = document.createElement("h3");
+    heading.textContent = "Versionsbundna källor";
+    const list = document.createElement("ul");
+    for (const source of data.sources) {
+      const item = document.createElement("li");
+      item.textContent = `${source.name} · ${source.status} · ${source.chars} tecken · källa ${source.sourceId}`;
+      list.append(item);
+    }
+    container.append(heading, list);
+    loadedManifestId = data.manifestId;
+  } catch (error) {
+    container.textContent = `Källförteckningen kunde inte läsas: ${error.message}`;
+  }
+}
+
+async function openArtifact(artifactId) {
+  const requestedRun = runId;
+  const detail = $("artifact-detail");
+  detail.textContent = "Hämtar versionsbundet underlag …";
+  try {
+    const data = await request(`/v1/ims/runs/${encodeURIComponent(requestedRun)}/artifacts/${encodeURIComponent(artifactId)}`);
+    if (runId !== requestedRun || data.artifact?.artifactId !== artifactId) return;
+    detail.replaceChildren();
+    const title = document.createElement("h3");
+    title.textContent = `${data.artifact.name} · version ${data.artifact.version}`;
+    const sources = document.createElement("p");
+    sources.textContent = `Källreferenser: ${data.sourceRefs?.join(", ") || "inga angivna"}`;
+    const content = document.createElement("pre");
+    content.textContent = fieldText(data.content);
+    detail.append(title, sources, content);
+  } catch (error) {
+    detail.textContent = `Underlaget kunde inte läsas: ${error.message}`;
   }
 }
 
@@ -118,11 +203,14 @@ function appendEvents(events, notify) {
   for (const event of events) {
     if (!Number.isSafeInteger(event.seq) || event.seq <= cursor) continue;
     const li = document.createElement("li");
-    li.textContent = `${event.at || ""} · ${fieldText(event.message) || event.kind}`;
+    li.textContent = `${event.at ? new Date(event.at).toLocaleString("sv-SE") : ""} · ${fieldText(event.message) || event.kind}`;
     $("events").append(li);
     cursor = event.seq;
-    if (event.kind === "tool.started" || event.kind === "tool.completed") {
-      lastTool = fieldText(event.data?.toolName || event.data?.name);
+    if (["run.started", "resume.requested"].includes(event.kind) && Number.isSafeInteger(event.at)) {
+      startedAt = event.at;
+    }
+    if (event.kind === "tool.started" || event.kind === "tool.completed" || event.kind === "write.intent") {
+      lastTool = fieldText(event.data?.toolName || event.data?.tool);
       waitingForModel = false;
     }
     if (event.kind === "provider.waiting") waitingForModel = true;
@@ -134,35 +222,47 @@ async function refresh() {
   const snapshot = await request(`/v1/ims/runs/${encodeURIComponent(runId)}`);
   if (snapshot.projectId !== projectId) throw new Error("Körningen hör till ett annat projekt");
   render(snapshot);
+  await loadSources(snapshot);
   if (!initialEventsLoaded) {
     const baseline = snapshot.eventSeq;
-    const history = await request(`/v1/ims/runs/${encodeURIComponent(runId)}/events?after=0&limit=100`);
-    for (const event of history.events || []) {
-      appendEvents([event], event.seq > baseline);
-    }
-    cursor = Math.max(cursor, baseline);
+    await loadEvents(baseline, baseline);
     initialEventsLoaded = true;
+    render(snapshot);
     return;
   }
-  const updates = await request(`/v1/ims/runs/${encodeURIComponent(runId)}/events?after=${cursor}&limit=100`);
-  if (updates.gap) {
+  if (cursor > snapshot.eventSeq) {
     $("events").replaceChildren();
+    cursor = 0;
     initialEventsLoaded = false;
-    await refresh();
-    return;
+    startInitialized = false;
+    throw new Error("Händelsesekvensen ändrades; läs om körningen");
   }
-  appendEvents(updates.events || [], true);
+  await loadEvents(snapshot.eventSeq, -1);
+  render(snapshot);
 }
 
+async function loadEvents(targetSeq, baseline) {
+  do {
+    const before = cursor;
+    const page = await request(`/v1/ims/runs/${encodeURIComponent(runId)}/events?after=${before}&limit=100`);
+    if (page.gap || !Array.isArray(page.events)) throw new Error("Händelserna är inte sammanhängande; läs om körningen");
+    for (const event of page.events) appendEvents([event], event.seq > baseline);
+    if (cursor <= before && cursor < targetSeq) throw new Error("Saknade händelser i körningens historik");
+  } while (cursor < targetSeq);
+}
 async function command(name, extra = {}) {
   if (!run) return;
   const expectedRevision = run.revision;
   for (const id of ["stop", "resume", "fork", "approve", "request-changes"]) $(id).disabled = true;
   try {
-    const next = await request(`/v1/ims/runs/${encodeURIComponent(runId)}/commands`, {
+    const outcome = await request(`/v1/ims/runs/${encodeURIComponent(runId)}/commands`, {
       method: "POST",
       body: JSON.stringify({ command: name, idempotencyKey: crypto.randomUUID(), expectedRevision, ...extra }),
     });
+    if (!outcome.run || (name === "forkFromCheckpoint" && !outcome.forkedRun)) {
+      throw new Error("Ogiltigt kommandosvar från servern");
+    }
+    const next = outcome.forkedRun || outcome.run;
     if (next.runId !== runId) {
       runId = next.runId;
       params.set("runId", runId);
@@ -170,6 +270,7 @@ async function command(name, extra = {}) {
       $("events").replaceChildren();
       cursor = 0;
       initialEventsLoaded = false;
+      $("artifact-detail").replaceChildren();
     }
     render(next);
     await refresh();
@@ -211,18 +312,62 @@ $("pick").onclick = async () => {
     }
   } catch (error) { showError(error); }
 };
+async function loadModels() {
+  const generation = ++modelLoad;
+  const provider = $("provider").value;
+  $("model").replaceChildren();
+  $("model").disabled = true;
+  $("model-status").textContent = "Hämtar modeller …";
+  try {
+    const data = await request(`/v1/providers/${encodeURIComponent(provider)}/models`);
+    if (generation !== modelLoad) return;
+    if (!Array.isArray(data.models) || !data.models.length) throw new Error("Inga modeller hittades.");
+    for (const model of data.models) {
+      const option = document.createElement("option");
+      option.value = model.id;
+      option.textContent = model.name;
+      $("model").append(option);
+    }
+    $("model").disabled = false;
+    $("model-status").textContent = `${data.models.length} modeller tillgängliga.`;
+  } catch (error) {
+    if (generation !== modelLoad) return;
+    $("model-status").textContent = `${error.message} Logga in via projektvyn om providern kräver det.`;
+  }
+}
+$("provider").onchange = loadModels;
+async function loadProviders() {
+  const data = await request("/v1/providers");
+  if (!Array.isArray(data.providers)) throw new Error("Ogiltigt providersvar");
+  const available = data.providers.filter(provider =>
+    provider.enabled && ["ollama", "copilot-2c8-grounded"].includes(provider.id));
+  if (!available.length) throw new Error("Ingen provider för IMS-körningar är tillgänglig");
+  for (const provider of available) {
+    const option = document.createElement("option");
+    option.value = provider.id;
+    option.textContent = provider.name || provider.id;
+    $("provider").append(option);
+  }
+  await loadModels();
+}
 $("create").onclick = async () => {
   const missionText = $("mission").value.trim();
-  if (!missionText || !selectionToken) { $("connection").textContent = "Ange uppdrag och välj källmapp."; return; }
+  if (!pendingCreate && (!missionText || !selectionToken || $("model").disabled || !$("model").value)) {
+    $("connection").textContent = "Ange uppdrag, välj källmapp och en tillgänglig modell."; return;
+  }
   $("create").disabled = true;
   try {
-    const manifest = await request("/v1/ims/source-manifests", {
-      method: "POST", body: JSON.stringify({ projectId, missionText, selectionToken }),
-    });
+    if (!pendingCreate) {
+      const manifest = await request("/v1/ims/source-manifests", {
+        method: "POST", body: JSON.stringify({ projectId, missionText, selectionToken }),
+      });
+      pendingCreate = { projectId, sourceManifestId: manifest.manifestId,
+        provider: $("provider").value, model: $("model").value, idempotencyKey: crypto.randomUUID() };
+    }
     const created = await request("/v1/ims/runs", {
-      method: "POST",
-      body: JSON.stringify({ projectId, sourceManifestId: manifest.manifestId, idempotencyKey: crypto.randomUUID() }),
+      method: "POST", body: JSON.stringify(pendingCreate),
     });
+    pendingCreate = null;
     runId = created.runId;
     params.set("runId", runId);
     history.replaceState(null, "", `${location.pathname}?${params}#${encodeURIComponent(token)}`);
@@ -230,7 +375,10 @@ $("create").onclick = async () => {
     initialEventsLoaded = false;
     render(created);
     await refresh();
-  } catch (error) { showError(error); }
+  } catch (error) {
+    if (error.status && error.status < 500) pendingCreate = null;
+    showError(error);
+  }
   finally { $("create").disabled = false; }
 };
 
@@ -248,12 +396,14 @@ if (!projectId || !token) {
   $("start").hidden = false;
   $("state").textContent = "Nytt uppdrag";
   $("connection").textContent = "Ange uppdrag och källor för en ny körning.";
-  request(`/v1/ims/runs?projectId=${encodeURIComponent(projectId)}`).then(runs => {
-    if (!Array.isArray(runs) || !runs.length) return;
+  loadProviders().catch(showError);
+  request(`/v1/ims/runs?projectId=${encodeURIComponent(projectId)}`).then(data => {
+    if (!Array.isArray(data.runs)) throw new Error("Ogiltig körningslista");
+    if (!data.runs.length) return;
     const heading = document.createElement("h3");
     heading.textContent = "Tidigare körningar";
     $("previous-runs").append(heading);
-    for (const previous of runs) {
+    for (const previous of data.runs) {
       const link = document.createElement("a");
       link.href = `/simple/ims-run?projectId=${encodeURIComponent(projectId)}&runId=${encodeURIComponent(previous.runId)}#${encodeURIComponent(token)}`;
       link.textContent = `${previous.step || "Körning"} · ${previous.state || "okänd status"}`;

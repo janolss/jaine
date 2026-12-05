@@ -4,7 +4,7 @@ const fs = require("node:fs");
 const vm = require("node:vm");
 const path = require("node:path");
 
-function harness(responses) {
+function harness(responses, search = "?projectId=p&runId=r") {
   const nodes = new Map();
   function node(id) {
     if (!nodes.has(id)) nodes.set(id, {
@@ -20,14 +20,14 @@ function harness(responses) {
   node("toast").hidden = true;
   const context = vm.createContext({
     document: { getElementById: node, createElement: () => node(`dynamic-${nodes.size}`) },
-    location: { search: "?projectId=p&runId=r", hash: "#secret", pathname: "/simple/ims-run" },
+    location: { search, hash: "#secret", pathname: "/simple/ims-run" },
     history: { replaceState() {} },
     crypto: { randomUUID: () => "unique-key" },
     fetch: async (url, options) => {
       calls.push({ url, options });
       const answer = responses.shift();
       assert.ok(answer, `unexpected request: ${url}`);
-      return { ok: answer.status !== 409, status: answer.status || 200, json: async () => answer.body };
+      return { ok: !answer.status || answer.status < 400, status: answer.status || 200, json: async () => answer.body };
     },
     setTimeout: fn => { timers.push(fn); return timers.length; },
     clearTimeout() {},
@@ -69,7 +69,7 @@ test("command sends revision and decision ID, stale revision displays current sn
   const waiting = { ...view(7, 7, "waitingForDecision"), pendingDecision: { decisionId: "d", summary: "Granska pilot" } };
   const h = harness([
     response(waiting),
-    response({ events: [], gap: false }),
+    response({ events: Array.from({ length: 7 }, (_, index) => event(index + 1, "progress")), gap: false }),
     { status: 409, body: { error: "stale", run: view(8, 8, "running") } },
   ]);
   await flush();
@@ -80,6 +80,26 @@ test("command sends revision and decision ID, stale revision displays current sn
   assert.equal(sent.decisionId, "d");
   assert.equal(sent.idempotencyKey, "unique-key");
   assert.match(h.node("connection").textContent, /ändrats/);
+});
+
+test("successful command reads the wrapped run and follows a forked run", async () => {
+  const checkpoint = { checkpointId: "cp", verified: true };
+  const original = { ...view(4, 4, "stopped"), lastCheckpoint: checkpoint };
+  const fork = { ...view(1, 1, "queued"), runId: "fork" };
+  const h = harness([
+    response(original),
+    response({ events: Array.from({ length: 4 }, (_, index) => event(index + 1, "progress")), gap: false }),
+    response({ run: original, forkedRun: fork, deduplicated: false }),
+    response(fork),
+    response({ events: [event(1, "fork.created")], gap: false }),
+  ]);
+  await flush();
+  h.node("fork").onclick();
+  await flush();
+  assert.equal(h.node("state").textContent, "queued");
+  assert.ok(h.calls.some(call => call.url === "/v1/ims/runs/fork"));
+  const sent = JSON.parse(h.calls.find(call => call.url.endsWith("/commands")).options.body);
+  assert.equal(sent.checkpointId, "cp");
 });
 
 test("active run shows progress; a new failure gets a red toast without claiming completion", async () => {
@@ -97,4 +117,142 @@ test("active run shows progress; a new failure gets a red toast without claiming
   assert.equal(h.node("progress").hidden, true);
   assert.match(h.node("toast").className, /error/);
   assert.equal(h.node("toast").hidden, false);
+});
+
+test("new run sends the selected provider and model with a picker-bound manifest", async () => {
+  const h = harness([
+    response({ providers: [{ id: "ollama", enabled: true, name: "Ollama" }] }),
+    response({ runs: [] }),
+    response({ models: [{ id: "local-model", name: "Local model" }] }),
+    response({ path: "/chosen", selectionToken: "selection" }),
+    response({ manifestId: "manifest-1" }),
+    response(view(1, 1)),
+    response(view(1, 1)),
+    response({ events: [event(1, "run.created")], gap: false }),
+  ], "?projectId=p");
+  await flush();
+  h.node("provider").value = "ollama";
+  h.node("model").value = "local-model";
+  await h.node("pick").onclick();
+  h.node("mission").value = "Skapa IMS från uppdraget";
+  await h.node("create").onclick();
+  const manifest = JSON.parse(h.calls.find(call => call.url === "/v1/ims/source-manifests").options.body);
+  assert.equal(manifest.selectionToken, "selection");
+  assert.equal(manifest.folder, undefined);
+  const run = JSON.parse(h.calls.find(call => call.url === "/v1/ims/runs").options.body);
+  assert.equal(run.provider, "ollama");
+  assert.equal(run.model, "local-model");
+});
+
+test("run list uses server envelope and progress follows structured provider/tool events", async () => {
+  const h = harness([
+    response(view(1, 1)),
+    response({ events: [event(1, "run.created")], gap: false }),
+    response(view(1, 2)),
+    response({ events: [event(2, "provider.waiting")], gap: false }),
+    response(view(1, 3)),
+    response({ events: [{ ...event(3, "tool.started"), data: { toolName: "get_methodology" } }], gap: false }),
+  ]);
+  await flush();
+  h.timers.shift()();
+  await flush();
+  assert.match(h.node("progress-detail").textContent, /väntar på modellen/);
+  h.timers.shift()();
+  await flush();
+  assert.match(h.node("progress-detail").textContent, /senaste verktyg: get_methodology/);
+  assert.doesNotMatch(h.node("progress-detail").textContent, /väntar på modellen/);
+
+  const list = harness([
+    response({ providers: [{ id: "ollama", enabled: true }] }),
+    response({ runs: [{ runId: "previous", step: "Pilot", state: "stopped" }] }),
+    response({ models: [{ id: "m", name: "M" }] }),
+  ], "?projectId=p");
+  await flush();
+  assert.equal(list.node("previous-runs").children.length, 2);
+});
+
+test("reopening a long run pages through its full history without replaying old toasts", async () => {
+  const events = Array.from({ length: 220 }, (_, index) => event(index + 1,
+    index === 219 ? "run.completed" : "progress"));
+  const h = harness([
+    response(view(220, 220, "completed")),
+    response({ events: events.slice(0, 100), nextAfter: 100, gap: false }),
+    response({ events: events.slice(100, 200), nextAfter: 200, gap: false }),
+    response({ events: events.slice(200), nextAfter: 220, gap: false }),
+  ]);
+  await flush();
+  assert.equal(h.node("events").children.length, 220);
+  assert.equal(h.node("toast").hidden, true);
+});
+
+test("decision evidence opens the versioned artifact and renders source text as data", async () => {
+  const waiting = {
+    ...view(4, 1, "waitingForDecision"),
+    artifacts: [{ artifactId: "artifact-1", name: "pilot-design", version: 2 }],
+    pendingDecision: { decisionId: "d", title: "Pilot", evidenceRevision: 4,
+      evidence: ["artifact:pilot-design"], classes: ["create"], repositoryId: "repo" },
+  };
+  const h = harness([
+    response(waiting),
+    response({ events: [event(1, "decision.requested")], gap: false }),
+    response({ artifact: { artifactId: "artifact-1", name: "pilot-design", version: 2 },
+      sourceRefs: ["source-1"], content: "<script>inte HTML</script>" }),
+  ]);
+  await flush();
+  assert.match(h.node("decision-policy").textContent, /skapa modeller/);
+  assert.match(h.node("decision-policy").textContent, /repo/);
+  await h.node("decision-detail").children[1].onclick();
+  assert.equal(h.node("artifact-detail").children[2].textContent, "<script>inte HTML</script>");
+  assert.match(h.node("artifact-detail").children[1].textContent, /source-1/);
+});
+
+test("retry after a transient create error reuses manifest and idempotency key", async () => {
+  const h = harness([
+    response({ providers: [{ id: "ollama", enabled: true }] }),
+    response({ runs: [] }),
+    response({ models: [{ id: "m", name: "M" }] }),
+    response({ path: "/chosen", selectionToken: "selected" }),
+    response({ manifestId: "manifest-1" }),
+    { status: 503, body: { error: "Backend unavailable" } },
+    response(view(1, 1)),
+    response(view(1, 1)),
+    response({ events: [event(1, "run.created")], gap: false }),
+  ], "?projectId=p");
+  await flush();
+  h.node("provider").value = "ollama";
+  h.node("model").value = "m";
+  h.node("mission").value = "Uppdrag";
+  await h.node("pick").onclick();
+  await h.node("create").onclick();
+  assert.match(h.node("connection").textContent, /Backend unavailable/);
+  await h.node("create").onclick();
+  assert.equal(h.calls.filter(call => call.url === "/v1/ims/source-manifests").length, 1);
+  const creates = h.calls.filter(call => call.url === "/v1/ims/runs").map(call => call.options.body);
+  assert.equal(creates.length, 2);
+  assert.equal(creates[0], creates[1]);
+});
+
+test("reconnected progress uses the latest server start timestamp", async () => {
+  const started = Date.now() - 12_000;
+  const h = harness([
+    response({ ...view(2, 2), createdAt: started - 50_000 }),
+    response({ events: [event(1, "run.created"),
+      { ...event(2, "run.started"), at: started }], gap: false }),
+  ]);
+  await flush();
+  assert.equal(vm.runInContext("startedAt", h.context), started);
+  assert.match(h.node("progress-detail").textContent, /12 s/);
+});
+
+test("reopening a run displays its project-bound source status without exposing the mission", async () => {
+  const h = harness([
+    response({ ...view(1, 1), sourceManifestId: "manifest-1" }),
+    response({ manifestId: "manifest-1", projectId: "p",
+      sources: [{ sourceId: "source-1", name: "uppdrag.txt", status: "readable", chars: 80_000 }] }),
+    response({ events: [event(1, "run.created")], gap: false }),
+  ]);
+  await flush();
+  assert.match(h.node("sources").children[1].children[0].textContent, /uppdrag.txt/);
+  assert.match(h.node("sources").children[1].children[0].textContent, /80 000|80000/);
+  assert.ok(h.calls.some(call => call.url.includes("/v1/ims/source-manifests/manifest-1?projectId=p")));
 });
