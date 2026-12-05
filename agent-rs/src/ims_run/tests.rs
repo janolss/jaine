@@ -579,6 +579,22 @@ async fn generate_ims_fixtures() {
 
 // ---- the agent loop with a scripted provider --------------------------------------------
 
+#[test]
+fn run_chat_is_stored_once_per_key_and_reaches_the_agent_without_changing_state() {
+    let store = store();
+    let (run, _) = running(&store, REPO);
+    let before = store.view(&run).unwrap().unwrap();
+    let (_, new) = store.post_message(&run, "m1", "Kan du ta Support före Sälj?").unwrap();
+    assert!(new);
+    assert!(!store.post_message(&run, "m1", "Kan du ta Support före Sälj?").unwrap().1);
+    assert_eq!(store.post_message(&run, "m1", "annat"), Err(StoreError::KeyReused));
+    let after = store.view(&run).unwrap().unwrap();
+    assert_eq!((after.state, after.revision, after.mandate.clone()), (before.state, before.revision, before.mandate));
+    assert_eq!(store.take_messages(&run).unwrap().len(), 1);
+    assert!(store.take_messages(&run).unwrap().is_empty());
+    assert!(store.events_after(&run, 0, 100).unwrap().events.iter().any(|e| e.kind == "user.message"));
+}
+
 pub(crate) mod agent_loop {
     use super::*;
     use crate::ims_run::agent::{AgentContext, Drive, End, Sources, drive};

@@ -316,3 +316,41 @@ pub(crate) async fn artifact(
         Err(_) => respond(StatusCode::SERVICE_UNAVAILABLE, json!({"error": "Run storage failed"})),
     }
 }
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct MessageBody {
+    idempotency_key: String,
+    text: String,
+}
+
+/// Free chat with the run. It is not a command: it never approves, stops or widens anything.
+pub(crate) async fn message(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    ApiPath(run_id): ApiPath<String>,
+    body: Bytes,
+) -> Response {
+    if !authorized(&headers, &state) {
+        return respond(StatusCode::UNAUTHORIZED, json!({"error": "Unauthorized"}));
+    }
+    let Ok(body) = serde_json::from_slice::<MessageBody>(&body) else {
+        return respond(StatusCode::BAD_REQUEST, json!({"error": "Invalid message"}));
+    };
+    let engine = match engine_for(&state) {
+        Ok(engine) => engine,
+        Err(response) => return response,
+    };
+    if let Err(response) = visible_run(&state, &engine, &run_id).await {
+        return response;
+    }
+    let store = engine.store.clone();
+    let id = run_id.clone();
+    match tokio::task::spawn_blocking(move || store.post_message(&id, &body.idempotency_key, &body.text)).await {
+        Ok(Ok((event_seq, accepted))) => {
+            respond(StatusCode::OK, json!({"eventSeq": event_seq, "deduplicated": !accepted}))
+        }
+        Ok(Err(error)) => error_response(error, None),
+        Err(_) => respond(StatusCode::SERVICE_UNAVAILABLE, json!({"error": "Run storage failed"})),
+    }
+}

@@ -114,6 +114,16 @@ CREATE TABLE IF NOT EXISTS models (
   verified INTEGER NOT NULL,
   PRIMARY KEY (run_id, model_id)
 );
+CREATE TABLE IF NOT EXISTS run_messages (
+  run_id TEXT NOT NULL,
+  seq INTEGER NOT NULL,
+  idem_key TEXT NOT NULL,
+  text TEXT NOT NULL,
+  at INTEGER NOT NULL,
+  delivered INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (run_id, seq),
+  UNIQUE (run_id, idem_key)
+);
 CREATE TABLE IF NOT EXISTS reservations (
   repository_id TEXT PRIMARY KEY,
   run_id TEXT NOT NULL,
@@ -426,6 +436,62 @@ impl Store {
                     },
                 )
                 .optional()?)
+        })
+    }
+
+    /// Free chat with a run: a comment or question for the agent. It is only text; it
+    /// grants no permission and changes no mandate. Returns the event sequence.
+    pub(crate) fn post_message(&self, run_id: &str, key: &str, text: &str) -> Result<(i64, bool), StoreError> {
+        valid_key(key)?;
+        let text = text.trim();
+        if text.is_empty() || text.len() > 8000 {
+            return Err(StoreError::Invalid("a message must be 1–8000 bytes".into()));
+        }
+        self.tx(|tx| {
+            let mut row = load(tx, run_id)?.ok_or(StoreError::NotFound)?;
+            if row.state == RunState::Completed {
+                return Err(StoreError::Invalid("the run is completed".into()));
+            }
+            let existing: Option<(i64, String)> = tx
+                .query_row(
+                    "SELECT seq, text FROM run_messages WHERE run_id = ?1 AND idem_key = ?2",
+                    params![run_id, key],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            if let Some((seq, stored)) = existing {
+                return if stored == text { Ok((seq, false)) } else { Err(StoreError::KeyReused) };
+            }
+            let seq: i64 = tx.query_row(
+                "SELECT COALESCE(MAX(seq),0)+1 FROM run_messages WHERE run_id = ?1",
+                [run_id],
+                |r| r.get(0),
+            )?;
+            tx.execute(
+                "INSERT INTO run_messages (run_id, seq, idem_key, text, at) VALUES (?1,?2,?3,?4,?5)",
+                params![run_id, seq, key, text, now_ms()],
+            )?;
+            row.event_seq += 1;
+            tx.execute(
+                "INSERT INTO events (run_id, seq, at, kind, level, message, data) VALUES (?1,?2,?3,'user.message','info',?4,?5)",
+                params![run_id, row.event_seq, now_ms(), clip(text, MAX_EVENT_MESSAGE), json!({"messageSeq": seq}).to_string()],
+            )?;
+            tx.execute("UPDATE runs SET event_seq = ?2 WHERE run_id = ?1", params![run_id, row.event_seq])?;
+            Ok((row.event_seq, true))
+        })
+    }
+
+    /// Messages the agent has not seen yet; marks them delivered.
+    pub(crate) fn take_messages(&self, run_id: &str) -> Result<Vec<String>, StoreError> {
+        self.tx(|tx| {
+            let texts: Vec<String> = tx
+                .prepare("SELECT text FROM run_messages WHERE run_id = ?1 AND delivered = 0 ORDER BY seq")?
+                .query_map([run_id], |r| r.get(0))?
+                .collect::<Result<_, _>>()?;
+            if !texts.is_empty() {
+                tx.execute("UPDATE run_messages SET delivered = 1 WHERE run_id = ?1", [run_id])?;
+            }
+            Ok(texts)
         })
     }
 
