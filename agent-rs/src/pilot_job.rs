@@ -36,6 +36,9 @@ struct Request {
     model: String,
     #[serde(default)]
     reasoning_effort: Option<String>,
+    /// Set when the business rejected the pilot: the earlier models are replaced by a corrected build.
+    #[serde(default)]
+    corrections: Option<String>,
 }
 
 
@@ -197,6 +200,9 @@ async fn build_and_check(
             .map_err(|e| format!("Skrivlåset kunde inte sättas på målrepositoryt: {e}"))?;
         tools.call("get_write_scope", json!({})).await.map_err(|e| format!("Skrivscopet kunde inte läsas: {e}"))?;
     }
+    if request.corrections.as_deref().is_some_and(|c| !c.trim().is_empty()) {
+        replace_earlier_pilot(&tools, data, project_id, run_id, &inputs.repository_id).await?;
+    }
     let names = tools.call("list_languages", json!({"repositoryId": inputs.repository_id})).await.unwrap_or(Value::Null);
     let ask = crate::process_design::Ask {
         state, provider: &request.provider, model: &request.model, repository_id: &inputs.repository_id,
@@ -242,6 +248,7 @@ async fn build_and_check(
                 receives: inputs.handoffs.iter().filter(|h| h.2.eq_ignore_ascii_case(title)).map(|h| h.0.clone()).collect(),
                 only_handover: !title.eq_ignore_ascii_case(&inputs.pilot_process),
                 guidance: String::new(),
+                corrections: request.corrections.clone().unwrap_or_default(),
             },
         )
         .await?;
@@ -399,4 +406,33 @@ async fn link_sources(tools: &Recorded<'_>, inputs: &ims_workflow::PilotRunInput
             Err(error) => built.steps.push(format!("{title}: källdokumentet kunde inte länkas: {error}")),
         }
     }
+}
+
+/// A corrected build replaces the models this job itself built earlier (their IDs are in the saved
+/// result). Nothing else in the repository is touched.
+async fn replace_earlier_pilot(
+    tools: &Recorded<'_>,
+    data: &std::path::Path,
+    project_id: Uuid,
+    run_id: Uuid,
+    repository_id: &str,
+) -> Result<(), String> {
+    let earlier: Value = projects::read_artifact_text(data.to_path_buf(), project_id, format!("PILOT-AUTO-{run_id}.json"))
+        .await?
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or(Value::Null);
+    let mut ids: Vec<String> = earlier["detailModelIds"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|id| id.as_str().map(str::to_owned))
+        .collect();
+    ids.extend(earlier["overviewModelId"].as_str().map(str::to_owned));
+    phase_job::progress(project_id, run_id, PHASE, "Tar bort förra versionen av pilotens modeller …");
+    for id in ids {
+        // Best effort: after a failed correction the models may already be gone. A model that stays
+        // is reported by the duplicate-title check before anything new is written.
+        let _ = tools.call("delete_model", json!({"repositoryId": repository_id, "modelId": id})).await;
+    }
+    Ok(())
 }

@@ -118,6 +118,8 @@ pub(crate) struct DesignArgs<'a> {
     pub only_handover: bool,
     /// modelM8's own advice, fetched when the design starts.
     pub guidance: String,
+    /// What the business asked to have corrected when it rejected an earlier version. Empty at first build.
+    pub corrections: String,
 }
 
 struct Raw {
@@ -379,6 +381,12 @@ fn instruction(args: &DesignArgs, extra: &str) -> Vec<String> {
     for bo in &args.receives {
         handover.push_str(&format!(
             "- Processen tar emot affärsobjektet `{bo}`: skriv exakt `Input: {bo}` som start.\n"
+        ));
+    }
+    if !args.corrections.trim().is_empty() {
+        handover.push_str(&format!(
+            "- Verksamheten avslog förra versionen med denna kommentar. Rätta det den pekar på, ändra inget annat i onödan:\n  {}\n",
+            args.corrections.trim().chars().take(1200).collect::<String>().replace('\n', " ")
         ));
     }
     let hint = args
@@ -720,7 +728,7 @@ Output: Marketing leads, referrals, inbound inquiries, cold calls\nOutput: Quali
         let text = "å".repeat(60_000);
         let args = DesignArgs {
             entry_title: "Titel", file: "a/b.docx", source_text: &text, card_hint: Some(&"k".repeat(9000)), language_name: "English",
-            hands_over: vec!["X".repeat(100)], receives: vec!["Y".repeat(100)], only_handover: false, guidance: "g".repeat(3500),
+            hands_over: vec!["X".repeat(100)], receives: vec!["Y".repeat(100)], only_handover: false, guidance: "g".repeat(3500), corrections: String::new(),
         };
         for message in instruction(&args, &"e".repeat(300)) {
             assert!(message.chars().count() < 8000, "{}", message.chars().count());
@@ -735,10 +743,23 @@ Output: Marketing leads, referrals, inbound inquiries, cold calls\nOutput: Quali
         };
         let args = DesignArgs {
             entry_title: "t", file: "f", source_text: "", card_hint: None, language_name: "svenska",
-            hands_over: vec!["Överlämningspaket".into()], receives: vec![], only_handover: false, guidance: String::new(),
+            hands_over: vec!["Överlämningspaket".into()], receives: vec![], only_handover: false, guidance: String::new(), corrections: String::new(),
         };
         assert!(handover_unmet(&args, &[design("Output: Överlämningspaket")]).is_empty());
         assert_eq!(handover_unmet(&args, &[design("Output: Paket")]).len(), 1);
+    }
+
+    #[test]
+    fn a_rejection_note_reaches_the_design_and_stays_within_the_message_limit() {
+        let args = DesignArgs {
+            entry_title: "t", file: "f", source_text: "text", card_hint: None, language_name: "svenska",
+            hands_over: vec![], receives: vec![], only_handover: false, guidance: String::new(),
+            corrections: format!("Fel roller\n{}", "x".repeat(5000)),
+        };
+        let messages = instruction(&args, "");
+        let task = messages.last().unwrap();
+        assert!(task.contains("avslog förra versionen") && task.contains("Fel roller"));
+        assert!(messages.iter().all(|m| m.chars().count() < 8000));
     }
 
     #[test]

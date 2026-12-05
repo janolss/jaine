@@ -4807,6 +4807,16 @@ $("pilot-approve").addEventListener("click", async () => {
   }
 });
 
+async function waitForRunStatus(status) {
+  for (let tries = 0; tries < 40; tries += 1) {
+    if (activeRun?.status === status) return true;
+    await new Promise((resolve) => setTimeout(resolve, 250));
+  }
+  return false;
+}
+
+// A rejection is a correction order: JAIne records it, takes the pilot up again and rebuilds it
+// with the note as an instruction. The person only approves the corrected result.
 $("pilot-reject-auto").addEventListener("click", async () => {
   if (!activeProject || !activeRun || activeRun.phase !== "pilot") return;
   const notes = $("pilot-reject-notes").value.trim();
@@ -4814,14 +4824,28 @@ $("pilot-reject-auto").addEventListener("click", async () => {
     $("pilot-status").textContent = "Skriv vad som behöver rättas innan du avslår piloten.";
     return;
   }
+  const run = activeRun;
+  $("pilot-reject-auto").disabled = true;
   try {
     if (activeRun.status === "in_progress") await submitPilotAuto();
     $("pilot-client-reviewed").checked = true;
     $("pilot-review-notes").value = notes;
     updatePilotButtons();
     $("pilot-reject").click();
+    if (!(await waitForRunStatus("needs_correction"))) throw new Error("avslaget sparades inte");
+    busy("pilot-status", "JAIne förbereder rättningen …");
+    $("pilot-corrections-confirmed").checked = true;
+    $("pilot-resume").click();
+    if (!(await waitForRunStatus("in_progress"))) throw new Error("piloten kunde inte tas upp igen");
+    pilotAutoResults.delete(`${run.projectId}/${run.id}`);
+    $("pilot-reject-notes").value = "";
+    await pilotJob.start(activeRun, {
+      provider: $("provider").value, model: $("model").value.trim(), ...reasoningChoice(), corrections: notes,
+    });
   } catch (error) {
-    $("pilot-status").textContent = `Piloten kunde inte avslås: ${error.message}`;
+    finished("pilot-status", `Piloten kunde inte rättas: ${error.message}`);
+  } finally {
+    $("pilot-reject-auto").disabled = false;
   }
 });
 
