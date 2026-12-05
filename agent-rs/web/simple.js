@@ -1307,7 +1307,36 @@ function restoreG2SetupToForm(setup) {
   $("g2-languages-verified").checked = current.allLanguagesVerified === true;
   $("g2-fixture-removed").checked = current.fixtureRemoved === true;
   updateG2ApprovalButton();
+  void g2ShowSetupSummary(current);
   void runG2Check();
+}
+
+// Languages and document root in words. The language names come from 2c8; until they arrive, or
+// if they cannot be read, the summary says what is known without showing any ID.
+const g2LanguageNames = new Map();
+
+async function g2ShowSetupSummary(setup) {
+  const run = activeRun;
+  const ids = setup?.languageIds || [];
+  const root = setup?.documentRootKey && setup?.documentRootValue
+    ? ` Dokumentrot: ${setup.documentRootKey} (${setup.documentRootValue}).` : "";
+  const show = names => {
+    if (activeRun?.id === run?.id) {
+      $("g2-setup-summary").textContent = `${names ? `Språk: ${names}.` : "Språken är valda i överlämningen."}${root}`;
+    }
+  };
+  const key = `${run?.targetRepositoryId}/${ids.join(",")}`;
+  show(g2LanguageNames.get(key) || "");
+  if (!run?.targetRepositoryId || !ids.length || g2LanguageNames.has(key)) return;
+  try {
+    const read = await request(`/simple/repository-setup?${new URLSearchParams({ repositoryId: run.targetRepositoryId })}`);
+    const all = read?.allLanguages || read?.languages || [];
+    const names = ids.map(id => all.find(language => language.id === id)?.label).filter(Boolean);
+    if (names.length === ids.length) {
+      g2LanguageNames.set(key, names.join(" och "));
+      show(g2LanguageNames.get(key));
+    }
+  } catch { /* the summary stays without language names */ }
 }
 
 // ---------------------------------------------------------------------------
@@ -1375,7 +1404,6 @@ const NEW_REPOSITORY = "__new__";
 function syncNewRepositoryUi() {
   const isNew = $("handoff-target-repository").value === NEW_REPOSITORY;
   $("handoff-create-box").hidden = !isNew;
-  $("handoff-confirmations").hidden = isNew;
 }
 
 const knownLocales = [
@@ -1412,6 +1440,8 @@ async function resolveHandoffLanguages(run, { fromRepository = false } = {}) {
   const repositoryId = $("handoff-target-repository").value;
   const notes = [];
   $("handoff-language-ids").value = "";
+  $("handoff-repository-confirmed").checked = false;
+  $("handoff-empty-confirmed").checked = false;
   $("handoff-languages-summary").textContent = "";
   if (!repositoryId) return notes;
   if (repositoryId === NEW_REPOSITORY) {
@@ -1430,6 +1460,9 @@ async function resolveHandoffLanguages(run, { fromRepository = false } = {}) {
   }
   const { primary, secondary } = handoffLocales();
   const pick = locale => all.find(language => locale && localeOfLanguage(language) === locale);
+  // JAIne's own reading of the repository is the confirmation that it exists and is empty.
+  $("handoff-repository-confirmed").checked = true;
+  $("handoff-empty-confirmed").checked = read.models === 0;
   const chosen = [pick(primary), secondary ? pick(secondary) : null].filter(Boolean);
   const missing = [primary, secondary].filter(locale => locale && !pick(locale));
   if (chosen.length && !missing.length) {
@@ -1448,10 +1481,56 @@ async function resolveHandoffLanguages(run, { fromRepository = false } = {}) {
   return notes;
 }
 
+function localeLabel(code) {
+  return knownLocales.find(([value]) => value === code)?.[1].replace(/\s*\(.*\)$/, "") || code;
+}
+
+// The summary the person reads and approves: what JAIne prepared, in names and never in IDs.
+// Returns what is still missing; the adjust section opens when something is.
+function renderHandoffPrepared() {
+  const chosen = $("handoff-target-repository").value;
+  const lines = [];
+  const missing = [];
+  const line = (ok, text, problem) => {
+    lines.push(`${ok ? "✓" : "✗"} ${text}`);
+    if (!ok && problem) missing.push(problem);
+  };
+  if (chosen === NEW_REPOSITORY) {
+    const name = $("handoff-new-repository-name").value.trim();
+    line(Boolean(name), `Målrepository: ${name || "saknar namn"}. JAIne skapar det i 2c8 när du godkänner.`,
+      "Målrepositoryt saknar namn; skriv det under Justera själv.");
+  } else if (chosen) {
+    const name = availableRepositories.find(repo => repo.id === chosen)?.name || "valt repository";
+    const ready = $("handoff-repository-confirmed").checked && $("handoff-empty-confirmed").checked;
+    line(ready, `Målrepository: ${name}${ready ? ". Det finns och är tomt." : ". JAIne har inte kunnat bekräfta att det är tomt."}`,
+      `Repositoryt ${name} har modeller eller kunde inte läsas. Välj ett annat eller skapa ett nytt under Justera själv.`);
+  } else {
+    line(false, "Inget målrepository är valt.", "Välj målrepository under Justera själv.");
+  }
+  const { primary, secondary } = handoffLocales();
+  const hasLanguages = chosen === NEW_REPOSITORY ? Boolean(primary) : Boolean($("handoff-language-ids").value.trim());
+  line(hasLanguages, hasLanguages
+    ? `Språk: ${[primary, secondary].filter(Boolean).map(localeLabel).join(" och ")}. Det första är standardspråk.`
+    : "Språk: saknas.", "Språken kunde inte avgöras. Välj språk under Justera själv.");
+  const key = $("handoff-root-key").value.trim(), value = $("handoff-root-value").value.trim();
+  line(Boolean(key && value), key && value ? `Dokumentrot: ${key} (${value})` : "Dokumentrot: saknas.",
+    "Dokumentroten saknas. Fyll i den under Justera själv.");
+  const { rows, problems } = parseDeliverables($("handoff-contract").value, handoffRegisterTitles);
+  const processes = new Set(rows.flatMap(row => [row.producerProcess, row.consumerProcess]));
+  line(!problems.length, rows.length
+    ? `Leveranser: ${rows.length} mellan ${processes.size} processer.`
+    : "Leveranser: inga överlämningar mellan processerna.", "Leveranserna behöver rättas under Justera själv.");
+  $("handoff-prepared").textContent = lines.join("\n");
+  $("handoff-summary-heading").hidden = rows.length === 0;
+  return missing;
+}
+
 async function handoffAutofill() {
   const run = activeRun;
   if (!run || run.phase !== "handoff") return;
   const notes = [];
+  busy("handoff-auto-status", "Läser processkorten och 2c8 och förbereder överlämningen …");
+  let failed = "";
   try {
     const [draftArtifact, cardsArtifact] = await Promise.all([
       readArtifact(run.projectId, `G1-DRAFT-${run.id}.json`),
@@ -1507,9 +1586,18 @@ async function handoffAutofill() {
     syncNewRepositoryUi();
     notes.push(...await resolveHandoffLanguages(run, { fromRepository: true }));
   } catch (error) {
+    failed = error.message;
     notes.push(`JAIne kunde inte läsa språken från 2c8 (${error.message}). Försök igen, eller kontrollera anslutningen i inställningarna.`);
   }
-  if (activeRun?.id === run.id) $("handoff-autofill-status").textContent = notes.join(" ");
+  if (activeRun?.id !== run.id) return;
+  $("handoff-autofill-status").textContent = notes.join(" ");
+  const missing = renderHandoffPrepared();
+  $("handoff-adjust").open = missing.length > 0;
+  finished("handoff-auto-status", failed
+    ? `Överlämningen kunde inte förberedas: ${failed}. Kontrollera anslutningen och försök igen.`
+    : missing.length
+      ? `Överlämningen kunde inte förberedas helt: ${missing.join(" ")}`
+      : "Överlämningen är förberedd. Läs sammanfattningen och godkänn.");
 }
 
 for (const id of ["handoff-primary-locale", "handoff-secondary-locale"]) {
@@ -1521,7 +1609,12 @@ for (const id of ["handoff-primary-locale", "handoff-secondary-locale"]) {
     } catch (error) {
       $("handoff-autofill-status").textContent = `JAIne kunde inte läsa språken från 2c8 (${error.message}).`;
     }
+    renderHandoffPrepared();
   });
+}
+
+for (const id of ["handoff-root-key", "handoff-root-value", "handoff-new-repository-name"]) {
+  $(id).addEventListener("input", renderHandoffPrepared);
 }
 
 async function ensureG2Repositories({ autofill = true } = {}) {
@@ -3103,6 +3196,7 @@ const projectFormPrefixes = [
   "consolidation-", "q4-", "q5-", "delivery-", "recovery-", "additional-"
 ];
 const projectStatusIds = ["g2-check-status", "handoff-suggestion-note", "handoff-contract-problems", "handoff-languages-summary", "g1-auto-status", "g1-auto-setup", "handoff-autofill-status", "handoff-repository-status",
+  "handoff-auto-status", "handoff-prepared", "g2-auto-status", "g2-setup-summary",
   "g2-status", "g2-smoke-status", "project-status"];
 
 function resetProjectForms() {
@@ -3526,7 +3620,10 @@ async function approveGate(gate, actor, artifactName, text, nextPhase) {
   }
 }
 
-$("handoff-contract").addEventListener("input", renderHandoffSummary);
+$("handoff-contract").addEventListener("input", () => {
+  renderHandoffSummary();
+  renderHandoffPrepared();
+});
 
 $("handoff-target-repository").addEventListener("change", () => {
   handoffRepositoryId = $("handoff-target-repository").value === NEW_REPOSITORY ? "" : $("handoff-target-repository").value;
@@ -3654,11 +3751,8 @@ $("handoff-form").addEventListener("submit", async event => {
     if (utf8Length(handoffContract) > 16384 || /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/.test(handoffContract)) {
       throw new Error("Texten får vara högst 16 KiB och får inte innehålla kontrolltecken.");
     }
-    const parsed = parseDeliverables(handoffContract, handoffRegisterTitles);
+    const parsed = none ? { rows: [], problems: [] } : parseDeliverables(handoffContract, handoffRegisterTitles);
     if (parsed.problems.length) throw new Error(parsed.problems.join(" "));
-    if (!$("handoff-contract-reviewed").checked) {
-      throw new Error("Bekräfta först att leverablerna är avstämda med verksamheten.");
-    }
     const contractRows = parsed.rows;
     if ($("handoff-target-repository").value === NEW_REPOSITORY) {
       validateDocumentRoot($("handoff-root-key").value, $("handoff-root-value").value);
@@ -3668,7 +3762,7 @@ $("handoff-form").addEventListener("submit", async event => {
     const selectedRepository = availableRepositories.find(repo => repo.id === targetRepositoryId);
     if (!selectedRepository) throw new Error("Välj ett målrepository från den hämtade 2c8-listan.");
     if (!$("handoff-repository-confirmed").checked || !$("handoff-empty-confirmed").checked) {
-      throw new Error("Bekräfta både målrepositoryt och att det inte har några modeller.");
+      throw new Error("JAIne har inte kunnat bekräfta att målrepositoryt finns och är tomt. Välj ett annat repository eller skapa ett nytt under Justera själv");
     }
     const { documentRootKey, documentRootValue } = validateDocumentRoot(
       $("handoff-root-key").value, $("handoff-root-value").value
@@ -3754,7 +3848,7 @@ async function saveG2Progress() {
         && run.gateEvidence.some(item => item.gate === "g2"
           && item.artifactName === "G2-REPOSITORY.json" && item.artifactRevision === saved.revision),
       "G2-framsteg sparade.");
-    $("g2-status").textContent = applied ? "G2-framsteg sparade." : "";
+    $("g2-status").textContent = "";
     return Boolean(applied);
   } catch (error) {
     $("g2-status").textContent = `G2-framsteg kunde inte sparas: ${error.message}`;
@@ -3768,6 +3862,29 @@ function g2SmokePath() {
   return `/v1/projects/${encodeURIComponent(activeRun.projectId)}/ims/runs/${encodeURIComponent(activeRun.id)}/g2-smoke`;
 }
 
+// The smoke test steps are shared by the one-click run and the buttons kept for recovery.
+async function g2SmokeCreate() {
+  $("g2-fixture-removed").checked = false;
+  if (!(await saveG2Progress())) throw new Error("G2-framstegen kunde inte sparas först.");
+  const created = await request(g2SmokePath(), { method: "POST", body: JSON.stringify({ action: "create" }) });
+  $("g2-smoke-symbol").value = created.symbolId;
+  // verify_document_links reads every language back, so its verdict is the check of all languages.
+  $("g2-smoke-link-verified").checked = created.linkVerified === true;
+  $("g2-languages-verified").checked = created.linkVerified === true;
+  updateG2ApprovalButton();
+  await saveG2Progress();
+  return created;
+}
+
+async function g2SmokeCleanup() {
+  const cleaned = await request(g2SmokePath(), { method: "POST", body: JSON.stringify({ action: "cleanup" }) });
+  if (cleaned.status === "removed") {
+    $("g2-fixture-removed").checked = true;
+    updateG2ApprovalButton();
+  }
+  return cleaned;
+}
+
 $("g2-smoke-create").addEventListener("click", async () => {
   if (!activeProject || !activeRun || activeRun.phase !== "g2") return;
   const status = $("g2-smoke-status");
@@ -3778,11 +3895,7 @@ $("g2-smoke-create").addEventListener("click", async () => {
   $("g2-smoke-create").disabled = true;
   status.textContent = "Sparar G2 och kör smoketestet i 2c8 …";
   try {
-    if (!(await saveG2Progress())) throw new Error("G2-framstegen kunde inte sparas först.");
-    const created = await request(g2SmokePath(), { method: "POST", body: JSON.stringify({ action: "create" }) });
-    $("g2-smoke-symbol").value = created.symbolId;
-    updateG2ApprovalButton();
-    await saveG2Progress();
+    const created = await g2SmokeCreate();
     status.textContent = `${created.steps.join(" ")} Rensa bort smoketestet när du är klar.`;
   } catch (error) {
     status.textContent = `Smoketestet kunde inte köras: ${error.message}`;
@@ -3797,10 +3910,8 @@ $("g2-smoke-cleanup").addEventListener("click", async () => {
   $("g2-smoke-cleanup").disabled = true;
   status.textContent = "Rensar bort smoketestet i 2c8 …";
   try {
-    const cleaned = await request(g2SmokePath(), { method: "POST", body: JSON.stringify({ action: "cleanup" }) });
+    const cleaned = await g2SmokeCleanup();
     if (cleaned.status === "removed") {
-      $("g2-fixture-removed").checked = true;
-      updateG2ApprovalButton();
       status.textContent = `${cleaned.steps.join(" ")} JAIne läste in repositoryt igen. Inget finns kvar med testets titel.`;
     } else {
       status.textContent = `Rensningen blev inte komplett. Kvar: ${cleaned.leftovers.join(", ")}. Ta bort resten i Modeling Tool.`;
@@ -3811,6 +3922,59 @@ $("g2-smoke-cleanup").addEventListener("click", async () => {
     $("g2-smoke-cleanup").disabled = false;
   }
 });
+
+// One click: check the repository and the write lock, run the smoke test, remove it again and
+// save what was found. The person only approves the result.
+let g2AutoRunning = false;
+
+async function runG2Auto() {
+  const run = activeRun;
+  if (!activeProject || !run || run.phase !== "g2" || g2AutoRunning) return;
+  g2AutoRunning = true;
+  $("g2-auto-start").disabled = true;
+  const current = () => activeRun?.id === run.id;
+  const smoke = $("g2-smoke-status");
+  smoke.textContent = "";
+  try {
+    busy("g2-auto-status", "Kontrollerar målrepositoryt och skrivlåset i 2c8 …");
+    await runG2Check({ force: true });
+    if (!current()) return;
+    if (!["g2-repository-confirmed", "g2-empty-confirmed", "g2-scope-locked"].every(id => $(id).checked)) {
+      finished("g2-auto-status", "Kontrollerna kunde inte slutföras: repositoryt eller skrivlåset är inte godkänt. Läs resultatet nedan, rätta det och kör kontrollerna igen.");
+      return;
+    }
+    busy("g2-auto-status", "Kör smoketestet: skapar en tillfällig modell och länkar ett testdokument …");
+    let created;
+    try {
+      created = await g2SmokeCreate();
+    } catch (error) {
+      // A half-made fixture must not stay behind; the cleanup reads back what exists.
+      await g2SmokeCleanup().catch(() => {});
+      throw error;
+    }
+    if (!current()) return;
+    busy("g2-auto-status", "Rensar bort smoketestet i 2c8 …");
+    const cleaned = await g2SmokeCleanup();
+    if (!current()) return;
+    smoke.textContent = [...created.steps, ...cleaned.steps].join(" ");
+    if (cleaned.status !== "removed") {
+      finished("g2-auto-status", `Rensningen av smoketestet blev inte komplett. Kvar: ${cleaned.leftovers.join(", ")}. Ta bort resten i Modeling Tool och kör kontrollerna igen.`);
+      return;
+    }
+    await saveG2Progress();
+    if (!current()) return;
+    finished("g2-auto-status", created.linkVerified === true
+      ? "Klart: repositoryt, skrivlåset och dokumentlänken är kontrollerade och smoketestet är borttaget. Godkänn G2 för att gå vidare till piloten."
+      : "Kontrollen av dokumentlänken misslyckades: länken godkändes inte för alla språk. Smoketestet är borttaget. Kontrollera dokumentroten och kör kontrollerna igen.");
+  } catch (error) {
+    if (current()) finished("g2-auto-status", `Kontrollerna kunde inte slutföras: ${error.message}`);
+  } finally {
+    g2AutoRunning = false;
+    $("g2-auto-start").disabled = false;
+  }
+}
+
+$("g2-auto-start").addEventListener("click", runG2Auto);
 
 $("g2-approve").addEventListener("click", async () => {
   if (!activeProject || !activeRun || activeRun.phase !== "g2") return;
