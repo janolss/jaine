@@ -660,6 +660,20 @@ pub(crate) mod agent_loop {
         }
     }
 
+    #[test]
+    fn resumed_context_includes_results_sources_and_decisions() {
+        let store = store();
+        let (run, epoch) = running(&store, REPO);
+        store.save_artifact(&run, epoch, "processregister", "analysis", "Process A från källan", &json!(["source-1"])).unwrap();
+        let view = store.view(&run).unwrap().unwrap();
+        let ctx = AgentContext { mission_text: "Skapa IMS".into(), manifest_summary: "Källa 1".into(), tools: vec![] };
+        let text = super::super::agent::brief(&store, &view, &ctx, RunMode::Continue);
+        assert!(text.contains("Process A från källan"));
+        assert!(text.contains("source-1"));
+        assert!(text.contains("Börja skriva"));
+        assert!(text.contains("approved"));
+    }
+
     use super::*;
     use crate::ims_run::agent::{AgentContext, Drive, End, Sources, drive};
     use crate::ims_run::engine::{Cancel, Job, Mode as RunMode};

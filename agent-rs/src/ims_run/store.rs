@@ -1391,6 +1391,23 @@ impl Store {
                 .optional()?)
         })
     }
+
+    /// Resolved decisions and their evidence, in the order they were answered.
+    pub(crate) fn decision_history(&self, run_id: &str) -> Result<Vec<Value>, StoreError> {
+        self.tx(|tx| {
+            let mut query = tx.prepare(
+                "SELECT request, status, COALESCE(note, '') FROM decisions
+                 WHERE run_id = ?1 AND status != 'pending' ORDER BY resolved_at, rowid"
+            )?;
+            let rows = query.query_map([run_id], |row| {
+                let request: String = row.get(0)?;
+                let status: String = row.get(1)?;
+                let note: String = row.get(2)?;
+                Ok(json!({"decision": serde_json::from_str::<Value>(&request).unwrap_or(Value::Null), "status": status, "note": note}))
+            })?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        })
+    }
 }
 
 // ---- transaction helpers -----------------------------------------------------------

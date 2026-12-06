@@ -168,7 +168,7 @@ fn clip(text: &str, max: usize) -> String {
     format!("{}\n[… {} bytes omitted]", &text[..end], text.len() - end)
 }
 
-fn brief(store: &Store, view: &RunView, ctx: &AgentContext, mode: Mode) -> String {
+pub(super) fn brief(store: &Store, view: &RunView, ctx: &AgentContext, mode: Mode) -> String {
     let mut out = String::new();
     out.push_str("# Assignment\n");
     out.push_str(&ctx.mission_text);
@@ -191,8 +191,12 @@ fn brief(store: &Store, view: &RunView, ctx: &AgentContext, mode: Mode) -> Strin
         )),
         None => out.push_str("mandate: none (read-only until a decision is approved)\n"),
     }
-    if let Ok(Some((status, note))) = store.latest_decision_note(&view.run_id) {
-        out.push_str(&format!("latest decision answered: {status}; note: {note}\n"));
+    if let Ok(decisions) = store.decision_history(&view.run_id) {
+        out.push_str("resolved decisions (including evidence and user feedback):\n");
+        for decision in decisions {
+            out.push_str(&clip(&decision.to_string(), 6000));
+            out.push('\n');
+        }
     }
     if let Some(checkpoint) = &view.last_checkpoint {
         out.push_str(&format!("last checkpoint: {} (verified: {})\n", checkpoint.label, checkpoint.verified));
@@ -212,6 +216,21 @@ fn brief(store: &Store, view: &RunView, ctx: &AgentContext, mode: Mode) -> Strin
         out.push_str("\n# Your work notes\n");
         out.push_str(&clip(&notes, 30 * 1024));
         out.push('\n');
+    }
+    let mut remaining = 48 * 1024;
+    for artifact in &view.artifacts {
+        if artifact.name == NOTES { continue; }
+        if let Ok(Some((_, content, refs))) = store.artifact(&view.run_id, &artifact.artifact_id) {
+            out.push_str(&format!("\n# Artifact {} v{} (id {}, sources {})\n", artifact.name, artifact.version, artifact.artifact_id, refs));
+            let excerpt = clip(&content, remaining.min(8 * 1024));
+            remaining = remaining.saturating_sub(excerpt.len());
+            out.push_str(&excerpt);
+            out.push('\n');
+            if remaining == 0 {
+                out.push_str("Further artifact contents are available through ims_read_artifact.\n");
+                break;
+            }
+        }
     }
     match mode {
         Mode::Fresh => out.push_str("\nStart the work."),
@@ -299,6 +318,9 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
         round += 1;
         if d.job.cancel.is_cancelled() {
             return End::Cancelled;
+        }
+        if let Ok(Some(current)) = store.view(run_id) {
+            messages[1] = Message::new("user", brief(store, &current, &ctx, if round == 1 { mode } else { Mode::Continue }));
         }
         compact(&mut messages);
         if let Ok(texts) = store.take_messages(run_id) {
