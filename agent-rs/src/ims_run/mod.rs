@@ -127,9 +127,35 @@ pub(crate) struct PendingDecision {
     pub(crate) evidence: Vec<String>,
     pub(crate) evidence_revision: i64,
     pub(crate) repository_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) repository_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) primary_locale: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) secondary_locale: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) model_count: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) is_empty: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) models_empty: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) previous_repository_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) previous_repository_name: Option<String>,
     pub(crate) classes: Vec<ToolClass>,
     pub(crate) area: Option<String>,
     pub(crate) requested_at: i64,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct RepositoryIdentity {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) primary_locale: Option<String>,
+    pub(crate) secondary_locale: Option<String>,
+    pub(crate) model_count: Option<u64>,
+    pub(crate) is_empty: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -285,6 +311,8 @@ pub(crate) struct Command {
     pub(crate) command: CommandKind,
     #[serde(default)]
     pub(crate) decision_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) repository_id: Option<String>,
     #[serde(default)]
     pub(crate) checkpoint_id: Option<String>,
     #[serde(default)]

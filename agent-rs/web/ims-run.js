@@ -130,15 +130,17 @@ function render(snapshot) {
     }
     const writes = decision.classes?.some(value => ["create", "modify", "lock"].includes(value));
     const repo = targetRepository?.id === decision.repositoryId ? targetRepository : null;
-    const target = repo
-      ? `${repo.name} (${repo.id}) · ${repo.models === 0 ? "tomt repo" : "innehåller redan modeller"}`
+    const target = repo && decision.repositoryName
+      ? `${decision.repositoryName} (${repo.id.slice(0, 8)}…) · språk: ${decision.primaryLocale || "okänt"}${decision.secondaryLocale ? `, ${decision.secondaryLocale}` : ""} · ${repo.models === 0 && decision.modelsEmpty ? "Inga modeller hittades (dokument ej kontrollerade)" : decision.modelCount ? `Innehåller ${decision.modelCount} modeller` : "Innehåller modeller"}`
       : `${decision.repositoryId || "målrepo saknas"} · ${targetRepositoryError || (writes ? "kontrollerar repo och befintliga modeller …" : "ingen skrivning begärd")}`;
-    $("decision-policy").textContent = `Målrepo: ${target} · område: ${decision.area || "hela uppdraget"} · ${decision.classes?.map(value => ({
+    const change = decision.previousRepositoryId ? `Byte av målrepo: ${decision.previousRepositoryName || decision.previousRepositoryId} → ${decision.repositoryName || decision.repositoryId}. ` : "";
+    const warning = repo && (!decision.modelsEmpty || repo.models > 0) ? " Körningen får skriva i ett repo som redan har innehåll." : "";
+    $("decision-policy").textContent = `${change}Målrepo: ${target} · område: ${decision.area || "hela uppdraget"} · ${decision.classes?.map(value => ({
       create: "skapa modeller", modify: "ändra modeller", lock: "låsa målrepot",
-    })[value] || value).join(", ") || "inga skrivrättigheter"}. Godkännandet gäller bara detta underlag och denna avgränsning.`;
+    })[value] || value).join(", ") || "inga skrivrättigheter"}. Godkännandet gäller bara detta underlag och denna avgränsning.${warning}`;
     $("decision-policy").className = targetRepositoryError ? "ims-error"
-      : repo?.models > 0 ? "ims-warning" : "";
-    $("approve").disabled = run.state !== "waitingForDecision" || (writes && !repo);
+      : repo && (!decision.modelsEmpty || repo.models > 0) ? "ims-warning" : "";
+    $("approve").disabled = run.state !== "waitingForDecision" || !decision.repositoryId || (writes && (!repo || !decision.repositoryName || typeof decision.modelsEmpty !== "boolean"));
     $("request-changes").disabled = run.state !== "waitingForDecision";
   }
   const results = $("results");
@@ -196,6 +198,7 @@ async function loadDecisionRepository(snapshot, force = false) {
     if (!Array.isArray(result.repositories)) throw new Error("Ogiltig repoförteckning");
     const repository = result.repositories.find(item => item.id === decision.repositoryId);
     if (!repository?.name) throw new Error("Målrepot hittades inte i 2c8");
+    if (repository.name !== decision.repositoryName) throw new Error("Målrepots namn har ändrats; begär ett nytt beslut");
     const setup = await request(`/simple/repository-setup?repositoryId=${encodeURIComponent(repository.id)}`);
     if (setup.models !== 0 && setup.models !== 1) {
       throw new Error("Kunde inte fastställa om målrepot redan innehåller modeller");
@@ -443,7 +446,7 @@ $("approve").onclick = async () => {
   if (run?.revision !== snapshot.revision || $("approve").disabled) return;
   if (targetRepository?.models > 0
     && !confirm(`Målrepot "${targetRepository.name}" innehåller redan modeller. Godkänn skrivmandatet för detta repo?`)) return;
-  await command("approve", { decisionId: snapshot.pendingDecision.decisionId });
+  await command("approve", { decisionId: snapshot.pendingDecision.decisionId, repositoryId: snapshot.pendingDecision.repositoryId });
 };
 $("request-changes").onclick = () => {
   const note = $("decision-note").value.trim();

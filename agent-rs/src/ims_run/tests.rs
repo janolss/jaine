@@ -27,6 +27,7 @@ fn cmd(key: &str, revision: i64, command: CommandKind) -> Command {
         expected_revision: revision,
         command,
         decision_id: None,
+        repository_id: None,
         checkpoint_id: None,
         note: None,
     }
@@ -94,6 +95,12 @@ impl Mock {
 
 impl Backend for Mock {
     async fn call(&self, tool: &str, args: Value) -> Result<Value, BackendError> {
+        match tool {
+            "list_repositories" => return Ok(json!({"data":[{"uuid":REPO,"name":"Serverrepo"},{"uuid":OTHER,"name":"Annat repo"}]})),
+            "list_languages" => return Ok(json!({"data":[{"locale":"sv_SE","defaultLanguage":true},{"locale":"en_GB"}]})),
+            "find_models" if args.get("maxResults").and_then(Value::as_str) == Some("1") => return Ok(json!({"models":[],"total":0})),
+            _ => {}
+        }
         self.calls.lock().unwrap().push((tool.to_owned(), args));
         let mode = self.mode.lock().unwrap().clone();
         match mode {
@@ -352,8 +359,8 @@ fn only_one_run_may_reserve_a_repository() {
     assert_eq!(denied, Err(StoreError::Reserved(first)));
 }
 
-#[test]
-fn request_changes_opens_only_a_bounded_revision_mandate() {
+#[tokio::test]
+async fn request_changes_cannot_grant_a_first_mandate() {
     let store = store();
     let (view, _) = store.create_run(PROJECT, "k", "m1", "i1", &agent()).unwrap();
     let epoch = store.claim(&view.run_id).unwrap();
@@ -369,10 +376,47 @@ fn request_changes_opens_only_a_bounded_revision_mandate() {
     assert!(store.command(&view.run_id, &change).is_err(), "a note is required");
     change.note = Some("Byt namn på rollerna".into());
     let done = store.command(&view.run_id, &change).unwrap().run;
-    let mandate = done.mandate.unwrap();
-    assert!(mandate.revision_only);
-    assert_eq!(mandate.classes, vec![ToolClass::Modify, ToolClass::Lock]);
+    assert!(done.mandate.is_none());
+    assert!(done.repository_id.is_none());
+    assert!(store.reserved_by(REPO).unwrap().is_none());
+    let backend = Mock::new(Mode::Ok);
+    let epoch = store.current_epoch(&view.run_id).unwrap();
+    for tool in ["create_process_model", "update_titles"] {
+        assert!(matches!(handle(&store, &backend, &view.run_id, epoch).execute(tool, args(json!({"repositoryId":REPO})), true).await, Outcome::Refused { .. }));
+    }
+    assert_eq!(backend.count(), 0);
     assert_eq!(store.latest_decision_note(&view.run_id).unwrap().unwrap().1, "Byt namn på rollerna");
+}
+
+#[tokio::test]
+async fn repository_change_requires_new_decision_and_moves_reservation() {
+    let store = store();
+    let backend = Mock::new(Mode::Ok);
+    let (run, epoch) = running(&store, REPO);
+    let request = DecisionRequest { title: "Byt".into(), summary: "Annat repo".into(), evidence: vec![],
+        repository_id: Some(OTHER.into()), classes: vec![ToolClass::Create], area: None };
+    let identity = RepositoryIdentity { id: OTHER.into(), name: "Annat repo".into(), primary_locale: Some("sv_SE".into()),
+        secondary_locale: Some("en_GB".into()), model_count: Some(0), is_empty: true };
+    let decision = store.request_decision_with_identity(&run, epoch, &request, Some(&identity)).unwrap();
+    assert_eq!(decision.previous_repository_id.as_deref(), Some(REPO));
+    assert_eq!(store.reserved_by(REPO).unwrap().as_deref(), Some(run.as_str()));
+    assert_eq!(store.reserved_by(OTHER).unwrap(), None);
+    let waiting = store.view(&run).unwrap().unwrap();
+    let mut approve = cmd("new-approval", waiting.revision, CommandKind::Approve);
+    approve.decision_id = Some("wrong".into());
+    assert_eq!(store.command(&run, &approve), Err(StoreError::Stale));
+    approve.decision_id = Some(decision.decision_id);
+    approve.repository_id = Some(REPO.into());
+    assert_eq!(store.command(&run, &approve), Err(StoreError::Stale));
+    approve.repository_id = Some(OTHER.into());
+    let done = store.command(&run, &approve).unwrap().run;
+    assert_eq!(done.repository_id.as_deref(), Some(OTHER));
+    assert_eq!(store.reserved_by(REPO).unwrap(), None);
+    assert_eq!(store.reserved_by(OTHER).unwrap().as_deref(), Some(run.as_str()));
+    let next_epoch = store.current_epoch(&run).unwrap();
+    let outcome = handle(&store, &backend, &run, next_epoch).execute("create_process_model", args(json!({"repositoryId": REPO})), true).await;
+    assert!(matches!(outcome, Outcome::Refused { .. }));
+    assert_eq!(backend.count(), 0);
 }
 
 #[tokio::test]
@@ -603,6 +647,7 @@ pub(crate) mod agent_loop {
         assert!(prompt.contains(rules));
         assert!(prompt.contains("layout, branching and naming warning"));
         assert!(!super::super::agent::system_prompt(None).contains("usage rules"));
+        assert!(prompt.contains("never assume an existing repository is the target"));
     }
 
     use super::*;
@@ -685,6 +730,39 @@ pub(crate) mod agent_loop {
             call_timeout: Duration::from_secs(2),
         })
         .await
+    }
+
+    #[tokio::test]
+    async fn decision_rejects_unknown_or_missing_repository_and_uses_server_identity() {
+        let store = store();
+        let backend = Mock::new(Mode::Ok);
+        let (run, _) = store.create_run(PROJECT, "repo-check", "m1", "i1", &agent()).unwrap();
+        let epoch = store.claim(&run.run_id).unwrap();
+        let provider = Provider::new(vec![
+            vec![
+                ("ims_request_decision", json!({"title":"Skriv", "summary":"x", "classes":["create"]})),
+                ("ims_request_decision", json!({"title":"Skriv", "summary":"x", "repositoryId":"44444444-4444-4444-8444-444444444444", "classes":["create"]})),
+            ],
+            vec![("ims_request_decision", json!({"title":"Skriv", "summary":"Agenten påstår annat", "repositoryId": REPO, "repositoryName":"Fel namn", "classes":["create"]}))],
+        ]);
+        assert_eq!(run_drive(&store, &backend, &provider, &job(&store, &run.run_id, epoch, RunMode::Fresh)).await, End::Settled);
+        let heard = provider.seen.lock().unwrap().join("\n");
+        assert!(heard.contains("must propose a target repository"), "{heard}");
+        assert!(heard.contains("repository id not found"), "{heard}");
+        let view = store.view(&run.run_id).unwrap().unwrap();
+        let decision = view.pending_decision.unwrap();
+        assert_eq!(decision.repository_name.as_deref(), Some("Serverrepo"));
+        assert_eq!(decision.primary_locale.as_deref(), Some("sv_SE"));
+        assert_eq!(decision.secondary_locale.as_deref(), Some("en_GB"));
+        assert_eq!((decision.is_empty, decision.models_empty, decision.model_count), (None, Some(true), Some(0)));
+        let json = serde_json::to_value(&decision).unwrap();
+        assert_eq!(json["repositoryName"], "Serverrepo");
+        assert_eq!(json["modelsEmpty"], true);
+        assert_eq!(json["modelCount"], 0);
+        assert!(json.get("isEmpty").is_none(), "documents have not been checked");
+        assert!(view.mandate.is_none());
+        assert_eq!(store.reserved_by(REPO).unwrap(), None);
+        assert!(matches!(handle(&store, &backend, &run.run_id, epoch).execute("create_process_model", args(json!({"repositoryId":REPO})), true).await, Outcome::Refused { .. }));
     }
 
     #[tokio::test]

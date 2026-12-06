@@ -85,7 +85,7 @@ async fn the_agent_reads_a_passage_after_the_old_extract_limit_and_goes_on_witho
         vec![("ims_source_read", json!({"sourceId": source_id, "offset": 80_000}))],
         vec![
             ("ims_save_artifact", json!({"name": "work-notes", "kind": "notes", "content": "Pilot Sälj, språk sv+en, handoff Support (källa uppdrag.txt)", "sourceRefs": [source_id]})),
-            ("ims_request_decision", json!({"title": "Börja bygga piloten Sälj", "summary": "Pilot, språk och handoff står i uppdraget.", "repositoryId": Uuid::new_v4().to_string(), "classes": ["create", "modify"]})),
+            ("ims_request_decision", json!({"title": "Börja bygga piloten Sälj", "summary": "Pilot, språk och handoff står i uppdraget.", "repositoryId": "22222222-2222-4222-8222-222222222222", "classes": ["create", "modify"]})),
         ],
     ]));
     engine.set_factory(Arc::new(Factory { provider: provider.clone(), backend: backend.clone(), sources, heard: heard.clone() }));

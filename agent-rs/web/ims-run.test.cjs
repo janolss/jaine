@@ -82,7 +82,7 @@ test("completed run shows each open finding as text on reload without replaying 
 });
 
 test("command sends revision and decision ID, stale revision displays current snapshot", async () => {
-  const waiting = { ...view(7, 7, "waitingForDecision"), pendingDecision: { decisionId: "d", summary: "Granska pilot" } };
+  const waiting = { ...view(7, 7, "waitingForDecision"), pendingDecision: { decisionId: "d", summary: "Granska pilot", repositoryId: "repo" } };
   const h = harness([
     response(waiting),
     response({ events: Array.from({ length: 7 }, (_, index) => event(index + 1, "progress")), gap: false }),
@@ -249,7 +249,7 @@ test("decision evidence opens the versioned artifact and renders source text as 
     ...view(4, 1, "waitingForDecision"),
     artifacts: [{ artifactId: "artifact-1", name: "pilot-design", version: 2 }],
     pendingDecision: { decisionId: "d", title: "Pilot", evidenceRevision: 4,
-      evidence: ["artifact:pilot-design"], classes: ["create"], repositoryId: "repo" },
+      evidence: ["artifact:pilot-design"], classes: ["create"], repositoryId: "repo", repositoryName: "Testrepo", modelsEmpty: true, modelCount: 0 },
   };
   const h = harness([
     response(waiting),
@@ -262,6 +262,7 @@ test("decision evidence opens the versioned artifact and renders source text as 
   await flush();
   assert.match(h.node("decision-policy").textContent, /skapa modeller/);
   assert.match(h.node("decision-policy").textContent, /Testrepo/);
+  assert.match(h.node("decision-policy").textContent, /Inga modeller hittades \(dokument ej kontrollerade\)/);
   await h.node("decision-detail").children[1].onclick();
   assert.equal(h.node("artifact-detail").children[2].textContent, "<script>inte HTML</script>");
   assert.match(h.node("artifact-detail").children[1].textContent, /source-1/);
@@ -338,12 +339,12 @@ test("free chat saves a run message without approving a pending decision", async
   h.timers.shift()();
   await flush();
   assert.match(h.node("chat-log").children[0].textContent, /Du: Behöver vi ändra piloten/);
-  assert.equal(h.node("approve").disabled, false);
+  assert.equal(h.node("approve").disabled, true);
 });
 
 test("writing approval shows repo identity and existing models; unknown status blocks approval", async () => {
   const pendingDecision = { decisionId: "d", title: "Skriv pilot", classes: ["create", "modify"],
-    repositoryId: "repo-id", evidenceRevision: 7 };
+    repositoryId: "repo-id", repositoryName: "TechSeed IMS (befintligt)", primaryLocale: "sv_SE", secondaryLocale: "en_GB", modelCount: 3, isEmpty: false, modelsEmpty: false, previousRepositoryId: "old-repo", previousRepositoryName: "Gamla repot", evidenceRevision: 7 };
   const waiting = { ...view(7, 1, "waitingForDecision"), pendingDecision };
   const h = harness([
     response(waiting),
@@ -354,8 +355,11 @@ test("writing approval shows repo identity and existing models; unknown status b
     response({ models: null }),
   ]);
   await flush();
-  assert.match(h.node("decision-policy").textContent, /TechSeed IMS \(befintligt\) \(repo-id\)/);
-  assert.match(h.node("decision-policy").textContent, /innehåller redan modeller/);
+  assert.match(h.node("decision-policy").textContent, /TechSeed IMS \(befintligt\) \(repo-id…\)/);
+  assert.match(h.node("decision-policy").textContent, /Innehåller 3 modeller/);
+  assert.match(h.node("decision-policy").textContent, /sv_SE, en_GB/);
+  assert.match(h.node("decision-policy").textContent, /Byte av målrepo: Gamla repot/);
+  assert.match(h.node("decision-policy").textContent, /Körningen får skriva i ett repo som redan har innehåll/);
   assert.match(h.node("decision-policy").className, /ims-warning/);
   assert.equal(h.node("approve").disabled, false);
   await h.node("approve").onclick();
@@ -364,7 +368,7 @@ test("writing approval shows repo identity and existing models; unknown status b
 
   const unknown = harness([
     response(waiting),
-    response({ repositories: [{ id: "repo-id", name: "TechSeed IMS" }] }),
+    response({ repositories: [{ id: "repo-id", name: "TechSeed IMS (befintligt)" }] }),
     response({ models: null }),
     response({ events: [event(1, "decision.requested")], gap: false }),
   ]);
