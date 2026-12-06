@@ -1439,6 +1439,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn source_manifest_request_has_a_built_in_mission() {
+        let request: SourceManifestRequest = serde_json::from_value(json!({
+            "projectId": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+            "selectionToken": "selection"
+        })).unwrap();
+        assert_eq!(request.mission_text, default_ims_mission());
+    }
+
+    #[test]
     fn languages_are_matched_by_code_or_name_and_models_found_in_any_array() {
         let swedish = json!({"uuid": "11111111-1111-4111-8111-111111111111", "name": "Svenska", "locale": "sv-SE"});
         let english = json!({"uuid": "22222222-2222-4222-8222-222222222222", "name": "English"});

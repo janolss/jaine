@@ -650,6 +650,16 @@ pub(crate) mod agent_loop {
         assert!(prompt.contains("never assume an existing repository is the target"));
     }
 
+    #[test]
+    fn ims_plan_is_available_with_and_without_method_rules() {
+        for rules in [None, Some("modelM8-regler")] {
+            let prompt = super::super::agent::system_prompt(rules);
+            for requirement in ["IMS-arbetsplan, version 1", "Förbereda", "Utforma", "Bygga och granska", "pilotversion", "källtrohet"] {
+                assert!(prompt.contains(requirement), "missing {requirement}");
+            }
+        }
+    }
+
     use super::*;
     use crate::ims_run::agent::{AgentContext, Drive, End, Sources, drive};
     use crate::ims_run::engine::{Cancel, Job, Mode as RunMode};

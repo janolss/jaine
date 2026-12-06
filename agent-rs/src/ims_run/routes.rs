@@ -117,9 +117,9 @@ struct CreateBody {
     reasoning_effort: Option<String>,
 }
 
-/// The instruction set the run starts from: the modelM8 method the agent reads.
+/// Identifies the embedded IMS work plan used by new runs.
 fn default_instruction_version() -> String {
-    "modelm8-method-v1".into()
+    "ims-plan-v1".into()
 }
 
 pub(crate) async fn create(State(state): State<Arc<AppState>>, headers: HeaderMap, body: Bytes) -> Response {
@@ -146,6 +146,9 @@ pub(crate) async fn create(State(state): State<Arc<AppState>>, headers: HeaderMa
     }
     let store = engine.store.clone();
     let instruction = body.instruction_version.unwrap_or_else(default_instruction_version);
+    if instruction != "ims-plan-v1" {
+        return respond(StatusCode::BAD_REQUEST, json!({"error": "Unknown IMS instruction version"}));
+    }
     let created = tokio::task::spawn_blocking(move || {
         let agent = super::AgentChoice {
             provider: body.provider,

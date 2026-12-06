@@ -87,13 +87,15 @@ or ims_block when you cannot go on and say exactly what is needed.";
 
 /// The run's rules, followed by modelM8's own usage rules exactly as the server sent them.
 pub(super) fn system_prompt(rules: Option<&str>) -> String {
+    let plan = include_str!("ims_plan_v1.txt");
+    let system = format!("{SYSTEM}\n\n{plan}");
     match rules {
         Some(rules) => format!(
-            "{SYSTEM}\n\n- Every layout, branching and naming warning from review_process_model is fixed, or \
+            "{system}\n\n- Every layout, branching and naming warning from review_process_model is fixed, or \
 explained in the next decision or the notes, before you save a checkpoint.\n\n\
 The modelM8 server's usage rules (follow them):\n{rules}"
         ),
-        None => SYSTEM.to_owned(),
+        None => system,
     }
 }
 
