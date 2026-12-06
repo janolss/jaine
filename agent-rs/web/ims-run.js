@@ -140,11 +140,23 @@ function render(snapshot) {
     })[value] || value).join(", ") || "inga skrivrättigheter"}. Godkännandet gäller bara detta underlag och denna avgränsning.${warning}`;
     $("decision-policy").className = targetRepositoryError ? "ims-error"
       : repo && (!decision.modelsEmpty || repo.models > 0) ? "ims-warning" : "";
-    $("approve").disabled = run.state !== "waitingForDecision" || !decision.repositoryId || (writes && (!repo || !decision.repositoryName || typeof decision.modelsEmpty !== "boolean"));
+    $("approve").disabled = run.state !== "waitingForDecision" || (writes && (!decision.repositoryId || !repo || !decision.repositoryName || typeof decision.modelsEmpty !== "boolean"));
     $("request-changes").disabled = run.state !== "waitingForDecision";
   }
   const results = $("results");
   results.replaceChildren();
+  if (run.planItems?.length) {
+    const heading = document.createElement("h3");
+    heading.textContent = "Arbetets omfattning";
+    const list = document.createElement("ul");
+    for (const item of run.planItems) {
+      const li = document.createElement("li");
+      const status = { open: "återstår", done: "underlag registrerat", stale: "underlaget behöver stämmas av igen" }[item.status] || item.status;
+      li.textContent = `${item.label} · ${status}`;
+      list.append(li);
+    }
+    results.append(heading, list);
+  }
   for (const [label, items] of [["Käll- och arbetsartefakter", run.artifacts], ["Modeller", run.models]]) {
     const heading = document.createElement("h3");
     heading.textContent = label;

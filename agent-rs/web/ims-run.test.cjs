@@ -368,7 +368,7 @@ test("free chat saves a run message without approving a pending decision", async
   h.timers.shift()();
   await flush();
   assert.match(h.node("chat-log").children[0].textContent, /Du: Behöver vi ändra piloten/);
-  assert.equal(h.node("approve").disabled, true);
+  assert.equal(h.node("approve").disabled, false);
 });
 
 test("writing approval shows repo identity and existing models; unknown status blocks approval", async () => {

@@ -114,6 +114,12 @@ CREATE TABLE IF NOT EXISTS models (
   verified INTEGER NOT NULL,
   PRIMARY KEY (run_id, model_id)
 );
+CREATE TABLE IF NOT EXISTS plan_evidence (
+  run_id TEXT NOT NULL,
+  item_id TEXT NOT NULL,
+  artifact_id TEXT NOT NULL,
+  PRIMARY KEY (run_id, item_id)
+);
 CREATE TABLE IF NOT EXISTS run_messages (
   run_id TEXT NOT NULL,
   seq INTEGER NOT NULL,
@@ -1101,6 +1107,14 @@ impl Store {
     pub(crate) fn complete(&self, run_id: &str, epoch: i64, summary: &str) -> Result<RunView, StoreError> {
         let summary = clip(summary, MAX_EVENT_MESSAGE);
         self.owned(run_id, epoch, &[RunState::Running], |tx, row| {
+            if row.instruction_version == "ims-plan-v2" {
+                let outstanding: Vec<String> = plan_items(tx, row)?.into_iter()
+                    .filter(|item| item.status != "done")
+                    .map(|item| item.id).collect();
+                if !outstanding.is_empty() {
+                    return Err(StoreError::Invalid(format!("IMS plan items need current evidence: {}", outstanding.join(", "))));
+                }
+            }
             if unresolved_count(tx, &row.run_id)? > 0 {
                 return Err(StoreError::Invalid(
                     "the run cannot complete while a write has an unknown outcome".into(),
@@ -1112,6 +1126,33 @@ impl Store {
             Ok(((), vec![ev("run.completed", Level::Success, summary.clone(), json!({}))]))
         })
         .map(|(_, view)| view)
+    }
+
+    pub(crate) fn record_plan_evidence(&self, run_id: &str, epoch: i64, item_id: &str, artifact_id: &str) -> Result<RunView, StoreError> {
+        if !PLAN_ITEMS.iter().any(|(id, _)| *id == item_id) {
+            return Err(StoreError::Invalid("unknown IMS plan item".into()));
+        }
+        self.owned(run_id, epoch, &[RunState::Running], |tx, row| {
+            if row.instruction_version != "ims-plan-v2" {
+                return Err(StoreError::Invalid("plan tracking is not available for this instruction version".into()));
+            }
+            let artifact: Option<(String, i64, String)> = tx.query_row(
+                "SELECT name, version, content FROM artifacts WHERE run_id = ?1 AND artifact_id = ?2",
+                params![row.run_id, artifact_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            ).optional()?;
+            let Some((name, version, content)) = artifact else { return Err(StoreError::Invalid("unknown artifact".into())); };
+            let latest: i64 = tx.query_row("SELECT MAX(version) FROM artifacts WHERE run_id = ?1 AND name = ?2", params![row.run_id, name], |r| r.get(0))?;
+            if content.trim().is_empty() || version != latest {
+                return Err(StoreError::Invalid("evidence must be nonempty and the current artifact version".into()));
+            }
+            let used: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM plan_evidence WHERE run_id = ?1 AND artifact_id = ?2 AND item_id != ?3)",
+                params![row.run_id, artifact_id, item_id], |r| r.get(0)
+            )?;
+            if used { return Err(StoreError::Invalid("each plan item needs its own evidence artifact".into())); }
+            tx.execute("INSERT INTO plan_evidence(run_id, item_id, artifact_id) VALUES (?1, ?2, ?3) ON CONFLICT(run_id, item_id) DO UPDATE SET artifact_id = excluded.artifact_id", params![row.run_id, item_id, artifact_id])?;
+            Ok(((), vec![ev("plan.evidence", Level::Info, format!("Underlag registrerat för {item_id}"), json!({"itemId":item_id,"artifactId":artifact_id,"version":version}))]))
+        }).map(|(_, view)| view)
     }
 
     /// The agent or the engine cannot go on: the run is blocked with a readable reason.
@@ -1596,6 +1637,25 @@ fn unresolved_ops(tx: &Transaction, run_id: &str) -> Result<Vec<OperationView>, 
         .collect::<Result<_, _>>()?)
 }
 
+fn plan_items(tx: &Transaction, row: &Row) -> Result<Vec<PlanItem>, StoreError> {
+    if row.instruction_version != "ims-plan-v2" { return Ok(Vec::new()); }
+    let mut items = Vec::with_capacity(PLAN_ITEMS.len());
+    for (id, label) in PLAN_ITEMS {
+        let evidence: Option<(String, i64, i64)> = tx.query_row(
+            "SELECT a.artifact_id, a.version, (SELECT MAX(b.version) FROM artifacts b WHERE b.run_id=a.run_id AND b.name=a.name)
+             FROM plan_evidence p JOIN artifacts a ON a.run_id=p.run_id AND a.artifact_id=p.artifact_id
+             WHERE p.run_id=?1 AND p.item_id=?2",
+            params![row.run_id, id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        ).optional()?;
+        let (status, artifact_id, artifact_version) = match evidence {
+            Some((artifact_id, version, latest)) => (if version == latest { "done" } else { "stale" }, Some(artifact_id), Some(version)),
+            None => ("open", None, None),
+        };
+        items.push(PlanItem { id: (*id).into(), label: (*label).into(), status: status.into(), artifact_id, artifact_version });
+    }
+    Ok(items)
+}
+
 fn view(tx: &Transaction, row: &Row) -> Result<RunView, StoreError> {
     let artifacts = tx
         .prepare(
@@ -1640,6 +1700,7 @@ fn view(tx: &Transaction, row: &Row) -> Result<RunView, StoreError> {
         stop_info: row.stop_info.clone(),
         unresolved_operations: unresolved_ops(tx, &row.run_id)?,
         artifacts,
+        plan_items: plan_items(tx, row)?,
         models,
         forked_from: row.forked_from.clone(),
         created_at: row.created_at,

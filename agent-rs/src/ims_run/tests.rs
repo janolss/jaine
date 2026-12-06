@@ -21,6 +21,22 @@ fn store() -> Arc<Store> {
     Arc::new(Store::open_memory())
 }
 
+#[test]
+fn plan_evidence_tracks_current_artifact_and_blocks_incomplete_delivery() {
+    let store = store();
+    let (run, _) = store.create_run(PROJECT, "plan-items", "m1", "ims-plan-v2", &agent()).unwrap();
+    let epoch = store.claim(&run.run_id).unwrap();
+    assert_eq!(store.view(&run.run_id).unwrap().unwrap().plan_items.len(), 11);
+    assert!(store.complete(&run.run_id, epoch, "klar").is_err());
+    let first = store.save_artifact(&run.run_id, epoch, "källor", "analysis", "Inventering", &json!(["source-1"])).unwrap();
+    let view = store.record_plan_evidence(&run.run_id, epoch, "sources", &first.artifact_id).unwrap();
+    assert_eq!(view.plan_items[0].status, "done");
+    store.save_artifact(&run.run_id, epoch, "källor", "analysis", "Uppdaterad inventering", &json!(["source-1"])).unwrap();
+    assert_eq!(store.view(&run.run_id).unwrap().unwrap().plan_items[0].status, "stale");
+    assert!(store.record_plan_evidence(&run.run_id, epoch, "sources", &first.artifact_id).is_err());
+    assert!(store.complete(&run.run_id, epoch, "klar").is_err());
+}
+
 fn cmd(key: &str, revision: i64, command: CommandKind) -> Command {
     Command {
         idempotency_key: key.into(),
@@ -643,17 +659,17 @@ pub(crate) mod agent_loop {
     #[test]
     fn the_server_usage_rules_reach_the_system_prompt_unchanged() {
         let rules = "7. FLOW on process/activity: enter left edge, leave right edge.";
-        let prompt = super::super::agent::system_prompt(Some(rules));
+        let prompt = super::super::agent::system_prompt(Some(rules), "ims-plan-v1");
         assert!(prompt.contains(rules));
         assert!(prompt.contains("layout, branching and naming warning"));
-        assert!(!super::super::agent::system_prompt(None).contains("usage rules"));
+        assert!(!super::super::agent::system_prompt(None, "ims-plan-v1").contains("usage rules"));
         assert!(prompt.contains("never assume an existing repository is the target"));
     }
 
     #[test]
     fn ims_plan_is_available_with_and_without_method_rules() {
         for rules in [None, Some("modelM8-regler")] {
-            let prompt = super::super::agent::system_prompt(rules);
+            let prompt = super::super::agent::system_prompt(rules, "ims-plan-v1");
             for requirement in ["IMS-arbetsplan, version 1", "Förbereda", "Utforma", "Bygga och granska", "pilotversion", "källtrohet"] {
                 assert!(prompt.contains(requirement), "missing {requirement}");
             }

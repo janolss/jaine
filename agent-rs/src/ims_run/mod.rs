@@ -208,6 +208,30 @@ pub(crate) struct ArtifactRef {
     pub(crate) at: i64,
 }
 
+pub(crate) const PLAN_ITEMS: &[(&str, &str)] = &[
+    ("sources", "Inventera och bedöma källor"),
+    ("register", "Ta fram processregister och verksamhetsunderlag"),
+    ("preparation", "Stämma av underlag och förutsättningar"),
+    ("design", "Utforma helhet och överlämningar"),
+    ("pilot_scope", "Välja och förankra pilot och målrepo"),
+    ("repository_setup", "Verifiera och förbereda målrepo"),
+    ("pilot_build", "Bygga och verifiera pilotprocess"),
+    ("pilot_approval", "Förankra pilot och gemensamma beslut"),
+    ("build", "Bygga processer och översikter"),
+    ("review", "Konsolidera och granska ledningssystemet"),
+    ("delivery", "Sammanställa och bekräfta leverans"),
+];
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PlanItem {
+    pub(crate) id: String,
+    pub(crate) label: String,
+    pub(crate) status: String,
+    pub(crate) artifact_id: Option<String>,
+    pub(crate) artifact_version: Option<i64>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ModelRef {
@@ -246,6 +270,8 @@ pub(crate) struct RunView {
     pub(crate) stop_info: Option<StopInfo>,
     pub(crate) unresolved_operations: Vec<OperationView>,
     pub(crate) artifacts: Vec<ArtifactRef>,
+    #[serde(default)]
+    pub(crate) plan_items: Vec<PlanItem>,
     pub(crate) models: Vec<ModelRef>,
     pub(crate) forked_from: Option<ForkedFrom>,
     pub(crate) created_at: i64,

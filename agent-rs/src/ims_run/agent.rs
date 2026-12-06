@@ -86,8 +86,8 @@ verified milestone. Verify by reading back from modelM8; the server decides what
 or ims_block when you cannot go on and say exactly what is needed.";
 
 /// The run's rules, followed by modelM8's own usage rules exactly as the server sent them.
-pub(super) fn system_prompt(rules: Option<&str>) -> String {
-    let plan = include_str!("ims_plan_v1.txt");
+pub(super) fn system_prompt(rules: Option<&str>, version: &str) -> String {
+    let plan = if version == "ims-plan-v2" { include_str!("ims_plan_v2.txt") } else { include_str!("ims_plan_v1.txt") };
     let system = format!("{SYSTEM}\n\n{plan}");
     match rules {
         Some(rules) => format!(
@@ -114,6 +114,8 @@ fn run_tool_definitions() -> Vec<Value> {
                    "sourceRefs": {"type": "array", "items": {"type": "string"}}}), &["name", "kind", "content"]),
         f("ims_read_artifact", "Read an artifact by name and optional version, in pages. Pass nextOffset to read the next page.",
             json!({"name": {"type": "string"}, "version": {"type": "integer", "minimum": 1}, "offset": {"type": "integer", "minimum": 0}}), &["name"]),
+        f("ims_record_plan_item", "Register the current artifact containing the evidence for a completed IMS plan item. A newer artifact version makes the registration stale.",
+            json!({"itemId": {"type": "string"}, "artifactId": {"type": "string"}}), &["itemId", "artifactId"]),
         f("ims_request_decision", "Ask the user for a decision and stop until it is answered. To write you must name repositoryId and the classes you need (create, modify).",
             json!({"title": {"type": "string"}, "summary": {"type": "string"},
                    "evidence": {"type": "array", "items": {"type": "string"}},
@@ -212,6 +214,12 @@ pub(super) fn brief(store: &Store, view: &RunView, ctx: &AgentContext, mode: Mod
         out.push_str(&view.artifacts.iter().map(|a| format!("{} v{}", a.name, a.version)).collect::<Vec<_>>().join(", "));
         out.push('\n');
     }
+    if !view.plan_items.is_empty() {
+        out.push_str("IMS plan items and their evidence:\n");
+        for item in &view.plan_items {
+            out.push_str(&format!("- {}: {} ({}) evidence: {} version {}\n", item.id, item.label, item.status, item.artifact_id.as_deref().unwrap_or("none"), item.artifact_version.map(|v| v.to_string()).unwrap_or_else(|| "-".into())));
+        }
+    }
     if let Ok(Some((_, notes))) = store.artifact_by_name(&view.run_id, NOTES) {
         out.push_str("\n# Your work notes\n");
         out.push_str(&clip(&notes, 30 * 1024));
@@ -303,7 +311,7 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
     };
     let source_tool = |name: &str| ctx.tools.iter().any(|t| t["function"]["name"] == name);
     let mut messages = vec![
-        Message::new("system", system_prompt(d.method_rules.as_deref())),
+        Message::new("system", system_prompt(d.method_rules.as_deref(), &view.instruction_version)),
         Message::new("user", brief(store, &view, &ctx, mode)),
     ];
     let handle = RunHandle { store, backend: d.backend, run_id, epoch, call_timeout: d.call_timeout };
@@ -519,6 +527,10 @@ async fn run_tool<P: LlmProvider, B: Backend>(
             let next = offset + page.chars().count();
             Ok(json!({"artifactId": meta.artifact_id, "version": version, "sourceRefs": refs, "content": page, "nextOffset": (next < total).then_some(next)}).to_string())
         },
+        "ims_record_plan_item" => {
+            store.record_plan_evidence(run_id, epoch, need("itemId")?, need("artifactId")?).map_err(err)?;
+            Ok(json!({"ok": true}).to_string())
+        }
         "ims_request_decision" => {
             let classes: Vec<ToolClass> = args
                 .get("classes")
