@@ -672,6 +672,10 @@ pub(crate) mod agent_loop {
         assert!(text.contains("source-1"));
         assert!(text.contains("Börja skriva"));
         assert!(text.contains("approved"));
+        store.save_artifact(&run, epoch, "processregister", "analysis", "Ändrad version", &json!(["source-2"])).unwrap();
+        let (_, original, refs) = store.artifact_version(&run, "processregister", 1).unwrap().unwrap();
+        assert_eq!(original, "Process A från källan");
+        assert_eq!(refs, json!(["source-1"]));
     }
 
     use super::*;

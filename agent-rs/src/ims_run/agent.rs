@@ -112,8 +112,8 @@ fn run_tool_definitions() -> Vec<Value> {
         f("ims_save_artifact", "Save a versioned work result. Use name 'work-notes' for your own working memory. sourceRefs are the source ids the content rests on.",
             json!({"name": {"type": "string"}, "kind": {"type": "string"}, "content": {"type": "string"},
                    "sourceRefs": {"type": "array", "items": {"type": "string"}}}), &["name", "kind", "content"]),
-        f("ims_read_artifact", "Read the latest version of an artifact of this run.",
-            json!({"name": {"type": "string"}}), &["name"]),
+        f("ims_read_artifact", "Read an artifact by name and optional version, in pages. Pass nextOffset to read the next page.",
+            json!({"name": {"type": "string"}, "version": {"type": "integer", "minimum": 1}, "offset": {"type": "integer", "minimum": 0}}), &["name"]),
         f("ims_request_decision", "Ask the user for a decision and stop until it is answered. To write you must name repositoryId and the classes you need (create, modify).",
             json!({"title": {"type": "string"}, "summary": {"type": "string"},
                    "evidence": {"type": "array", "items": {"type": "string"}},
@@ -502,9 +502,22 @@ async fn run_tool<P: LlmProvider, B: Backend>(
                 .map_err(err)?;
             Ok(json!({"ok": true, "artifactId": saved.artifact_id, "version": saved.version}).to_string())
         }
-        "ims_read_artifact" => match store.artifact_by_name(run_id, need("name")?).map_err(err)? {
-            Some((meta, content)) => Ok(json!({"version": meta.version, "content": clip(&content, MAX_TOOL_TEXT)}).to_string()),
-            None => Err("no such artifact".into()),
+        "ims_read_artifact" => {
+            let name = need("name")?;
+            let version = match args.get("version") {
+                Some(value) => value.as_i64().filter(|v| *v > 0).ok_or("invalid version")?,
+                None => store.artifact_by_name(run_id, name).map_err(err)?.ok_or("no such artifact")?.0.version,
+            };
+            let offset = match args.get("offset") {
+                Some(value) => value.as_u64().and_then(|v| usize::try_from(v).ok()).ok_or("invalid offset")?,
+                None => 0,
+            };
+            let (meta, content, refs) = store.artifact_version(run_id, name, version).map_err(err)?.ok_or("no such artifact version")?;
+            let total = content.chars().count();
+            if offset > total { return Err("offset exceeds artifact length".into()); }
+            let page: String = content.chars().skip(offset).take(4000).collect();
+            let next = offset + page.chars().count();
+            Ok(json!({"artifactId": meta.artifact_id, "version": version, "sourceRefs": refs, "content": page, "nextOffset": (next < total).then_some(next)}).to_string())
         },
         "ims_request_decision" => {
             let classes: Vec<ToolClass> = args

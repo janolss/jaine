@@ -524,6 +524,19 @@ impl Store {
         })
     }
 
+    pub(crate) fn artifact_version(&self, run_id: &str, name: &str, version: i64) -> Result<Option<(ArtifactRef, String, Value)>, StoreError> {
+        self.tx(|tx| {
+            let id: Option<String> = tx.query_row(
+                "SELECT artifact_id FROM artifacts WHERE run_id = ?1 AND name = ?2 AND version = ?3",
+                params![run_id, name, version], |row| row.get(0)
+            ).optional()?;
+            Ok(id)
+        }).and_then(|id| match id {
+            Some(id) => self.artifact(run_id, &id),
+            None => Ok(None),
+        })
+    }
+
     /// The run that holds a repository, if any. Other JAIne write paths must refuse.
     pub(crate) fn reserved_by(&self, repository_id: &str) -> Result<Option<String>, StoreError> {
         self.tx(|tx| reserved_by(tx, repository_id))
