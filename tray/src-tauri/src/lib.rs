@@ -235,9 +235,33 @@ async fn save_2c8(
 }
 
 #[tauri::command]
+async fn save_codex(state: tauri::State<'_, Arc<App>>, enabled: bool) -> Result<(), String> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || endpoint(&state)?.save_codex(enabled))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
 async fn copilot_login(state: tauri::State<'_, Arc<App>>) -> Result<(), String> {
     let state = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || endpoint(&state)?.start_login(COPILOT))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn setup_codex_sandbox(state: tauri::State<'_, Arc<App>>) -> Result<(), String> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || endpoint(&state)?.setup_codex_sandbox())
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn codex_login(state: tauri::State<'_, Arc<App>>) -> Result<(), String> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || endpoint(&state)?.start_login("codex"))
         .await
         .map_err(|error| error.to_string())?
 }
@@ -292,7 +316,10 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_view,
             save_2c8,
+            save_codex,
             copilot_login,
+            codex_login,
+            setup_codex_sandbox,
             set_options,
             restart
         ])

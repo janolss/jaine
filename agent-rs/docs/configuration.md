@@ -90,6 +90,31 @@ saved in session snapshots. A PAT session can never fall back to the server
 token, and a server-token session cannot use a PAT. The Copilot CLI documents a
 fine-grained PAT with the *Copilot Requests* permission.
 
+### Codex
+
+Codex is off and hidden by default. Enable it explicitly in the tray settings,
+then sign in with a ChatGPT account. The choice is stored privately and takes
+effect for subsequent requests. Disabling while a Codex request or sign-in is
+running is refused; stop it or wait for it to finish first. `JAINE_CODEX_ENABLED=false` additionally
+disables it; an environment variable cannot enable it without the saved choice.
+`JAINE_CODEX_CLI` optionally selects an absolute executable path; only the
+pinned Codex CLI 0.169.0 for macOS arm64 or Windows x64 is accepted. Otherwise
+the bundled `codex/bin/codex` (`codex.exe` on Windows) is used. The binary and
+its parent directories are checked before every start. Login state, HOME,
+working directory and cache are isolated under the agent's private data folder.
+
+Codex runs with read-only sandbox, approval policy `never`, web search and the
+shell feature disabled. These settings do not prove that every built-in tool is
+disabled. JAIne aborts a turn when it detects an own-tool event, but detection
+can happen after a side effect. Codex is consequently not stable for IMS and
+must be activated only after accepting this limitation. In particular the pinned
+App Server's read-only policy does not restrict filesystem reads to the private
+working directory; isolation of `HOME` is not a filesystem sandbox.
+On Windows JAIne requires the Codex Windows sandbox to report `ready` before a
+model turn. If it is not configured or needs updating, use *Förbered
+Windows-sandlådan* in the tray and confirm the local setup. JAIne requests the
+unelevated setup; if it fails, the model turn remains blocked.
+
 ## modelM8 transports
 
 - **`http`** (default): the agent opens a new MCP connection per tool call to

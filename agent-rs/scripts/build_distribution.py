@@ -17,6 +17,7 @@ import zipfile
 
 import fetch_modelm8
 import fetch_copilot
+import fetch_codex
 import platforms
 
 AGENT_DIR = Path(__file__).resolve().parent.parent
@@ -254,6 +255,7 @@ def build(destination, plugin_jar=None, archive=None):
         fetch_modelm8.fetch(lock, distribution / "modelm8")
         if info["tier"] == 1:
             fetch_copilot.fetch(distribution / "copilot", model_target)
+            fetch_codex.fetch(distribution / "codex", model_target)
         target_dir = AGENT_DIR / "target"
         subprocess.run(
             ["cargo", "build", "--locked", "--release", "--target", rust_target,

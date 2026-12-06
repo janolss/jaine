@@ -17,18 +17,16 @@ fn system_env() -> Vec<(&'static str, String)> {
 
 fn example(name: &str) -> PathBuf {
     let exe = std::env::current_exe().unwrap();
-    let mut path = exe
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .join("examples")
-        .join(name);
-    if cfg!(windows) {
-        path.set_extension("exe");
+    for ancestor in exe.ancestors() {
+        let mut path = ancestor.join("examples").join(name);
+        if cfg!(windows) {
+            path.set_extension("exe");
+        }
+        if path.is_file() {
+            return path;
+        }
     }
-    assert!(path.is_file(), "missing example {}", path.display());
-    path
+    panic!("missing example {name} near {}", exe.display());
 }
 
 /// A copy of the example at `path`; the doubles keep their control files next to themselves.

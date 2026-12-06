@@ -38,6 +38,14 @@
     </section>
 
     <section>
+      <h2>Codex</h2>
+      <label class="check"><input id="codex-enabled" type="checkbox"> Aktivera Codex</label>
+      <small>Codex är inte stabil för IMS: leverantörens egna verktyg (kommandokörning, filändringar med mera) går inte att stänga av helt. En IMS-körning kan därför inte garanteras använda enbart JAIne:s verktyg. Aktivera bara om du förstår risken.</small>
+      <div class="row"><span id="codex-status"></span><button id="codex-login" type="button">Logga in med ChatGPT</button></div>
+      <div id="codex-sandbox-row" class="row" hidden><button id="codex-sandbox" type="button">Förbered Windows-sandlådan</button><span id="codex-sandbox-status" role="status"></span></div>
+    </section>
+
+    <section>
       <h2>Program</h2>
       <label class="check"><input id="autostart" type="checkbox"> Starta JAIne vid inloggning</label>
       <label class="check"><input id="notify" type="checkbox"> Visa notis när JAIne slutar fungera</label>
