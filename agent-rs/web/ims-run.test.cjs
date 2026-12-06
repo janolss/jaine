@@ -215,10 +215,12 @@ test("new run sends the selected provider and model with a picker-bound manifest
   h.node("provider").value = "ollama";
   h.node("model").value = "local-model";
   await h.node("pick").onclick();
-  h.node("mission").value = "Skapa IMS från uppdraget";
+  assert.equal(h.node("start-explanation").hidden, false);
+  assert.equal(h.calls.some(call => call.url === "/v1/ims/runs"), false);
   await h.node("create").onclick();
   const manifest = JSON.parse(h.calls.find(call => call.url === "/v1/ims/source-manifests").options.body);
   assert.equal(manifest.selectionToken, "selection");
+  assert.equal(manifest.missionText, undefined);
   assert.equal(manifest.folder, undefined);
   const run = JSON.parse(h.calls.find(call => call.url === "/v1/ims/runs").options.body);
   assert.equal(run.provider, "ollama");
@@ -311,7 +313,6 @@ test("retry after a transient create error reuses manifest and idempotency key",
   await flush();
   h.node("provider").value = "ollama";
   h.node("model").value = "m";
-  h.node("mission").value = "Uppdrag";
   await h.node("pick").onclick();
   await h.node("create").onclick();
   assert.match(h.node("connection").textContent, /Backend unavailable/);

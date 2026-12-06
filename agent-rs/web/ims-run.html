@@ -18,19 +18,18 @@
     </header>
     <p id="connection" role="status">Hämtar bekräftat tillstånd från servern …</p>
     <section id="start" class="step-card" hidden>
-      <h2>Starta ett uppdrag</h2>
+      <h2>Starta IMS-arbetet</h2>
       <div id="previous-runs"></div>
-      <p>Beskriv hela uppdraget. Välj källmappen; agenten avgör själv hur underlaget ska användas.</p>
+      <p>Välj mappen med organisationens underlag.</p>
       <label for="provider">Provider</label>
       <select id="provider"></select>
       <label for="model">Modell</label>
       <select id="model"></select>
       <p id="model-status" role="status"></p>
-      <label for="mission">Uppdrag</label>
-      <textarea id="mission" rows="8"></textarea>
       <label for="folder">Källmapp</label>
       <div class="ims-actions"><input id="folder" type="text" readonly><button id="pick" type="button" class="quiet">Välj mapp</button></div>
-      <button id="create" type="button" class="primary">Starta agenten</button>
+      <p id="start-explanation" hidden>JAIne läser underlaget, utformar ledningssystemet och tar fram en pilotprocess för din granskning. Därefter bygger och granskar JAIne ledningssystemet i 2c8 med dina godkända beslut som grund.</p>
+      <button id="create" type="button" class="primary">Starta IMS-arbetet</button>
     </section>
     <section id="run" hidden>
       <div class="ims-grid">

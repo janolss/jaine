@@ -459,6 +459,7 @@ $("pick").onclick = async () => {
     if (picked.path && picked.selectionToken) {
       $("folder").value = picked.path;
       selectionToken = picked.selectionToken;
+      $("start-explanation").hidden = false;
     }
   } catch (error) { showError(error); }
 };
@@ -501,15 +502,14 @@ async function loadProviders() {
   await loadModels();
 }
 $("create").onclick = async () => {
-  const missionText = $("mission").value.trim();
-  if (!pendingCreate && (!missionText || !selectionToken || $("model").disabled || !$("model").value)) {
-    $("connection").textContent = "Ange uppdrag, välj källmapp och en tillgänglig modell."; return;
+  if (!pendingCreate && (!selectionToken || $("model").disabled || !$("model").value)) {
+    $("connection").textContent = "Välj källmapp och en tillgänglig modell."; return;
   }
   $("create").disabled = true;
   try {
     if (!pendingCreate) {
       const manifest = await request("/v1/ims/source-manifests", {
-        method: "POST", body: JSON.stringify({ projectId, missionText, selectionToken }),
+        method: "POST", body: JSON.stringify({ projectId, selectionToken }),
       });
       pendingCreate = { projectId, sourceManifestId: manifest.manifestId,
         provider: $("provider").value, model: $("model").value, idempotencyKey: crypto.randomUUID() };
@@ -545,7 +545,7 @@ if (!projectId || !token) {
 } else {
   $("start").hidden = false;
   $("state").textContent = "Nytt uppdrag";
-  $("connection").textContent = "Ange uppdrag och källor för en ny körning.";
+  $("connection").textContent = "Välj källmapp för en ny körning.";
   loadProviders().catch(showError);
   request(`/v1/ims/runs?projectId=${encodeURIComponent(projectId)}`).then(data => {
     if (!Array.isArray(data.runs)) throw new Error("Ogiltig körningslista");

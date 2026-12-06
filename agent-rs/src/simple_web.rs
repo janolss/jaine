@@ -382,8 +382,13 @@ async fn ims_style(State(state): State<Arc<SimpleState>>, headers: HeaderMap) ->
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct SourceManifestRequest {
     project_id: Uuid,
+    #[serde(default = "default_ims_mission")]
     mission_text: String,
     selection_token: String,
+}
+
+fn default_ims_mission() -> String {
+    "Skapa ett ledningssystem utifrån organisationens underlag enligt JAIne:s IMS-arbetsplan.".into()
 }
 
 async fn create_source_manifest(
