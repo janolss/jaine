@@ -1309,11 +1309,11 @@ struct SetupQuery {
 }
 
 /// The first array found in a tool result, whatever the tool names it.
-fn first_array(value: &Value) -> Option<Vec<Value>> {
+pub(crate) fn first_array(value: &Value) -> Option<Vec<Value>> {
     match value {
         Value::Array(rows) => Some(rows.clone()),
         Value::String(text) => serde_json::from_str::<Value>(text).ok().and_then(|v| first_array(&v)),
-        Value::Object(map) => ["data", "languages", "models", "items", "results", "content"]
+        Value::Object(map) => ["data", "repositories", "languages", "models", "items", "results", "content"]
             .iter()
             .find_map(|key| map.get(*key).and_then(first_array)),
         _ => None,

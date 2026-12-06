@@ -155,5 +155,3 @@ and copy the app icon files (not the Android/iOS ones) to `src-tauri/icons/`.
   on Windows see SmartScreen above. Updates the app fetches itself carry no such mark.
 - Not tried on a clean Mac or a clean Windows machine; the Windows CI job and the
   manual test matrix have not been run yet.
-- The Windows release also needs the modelM8 Windows package, which does not exist
-  yet (see the [distribution guide](../agent-rs/DISTRIBUTION.md#known-limitations)).

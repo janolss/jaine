@@ -76,6 +76,7 @@ write, or for a real obstacle that needs a business decision or new material. Sa
 - You cannot write to 2c8 until a decision has been approved: first request one that names the target repository \
 and what you will do (create, modify). After approval call lock_write_repository for that repository, then build. \
 Other repositories, deleting and unlocking are not available.\n\
+- Propose the target repository in your first decision; never assume an existing repository is the target; if the user's task or chat names one, propose that one and quote the name.\n\
 - Your conversation can be lost at any time. Keep the work state in the artifact 'work-notes' (ims_save_artifact): \
 what is done, what is next, assumptions, ids of models you built. Save a checkpoint (ims_save_checkpoint) after a \
 verified milestone. Verify by reading back from modelM8; the server decides what counts as verified.\n\
@@ -380,7 +381,7 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                     Err(_) => json!({"error": "the source read failed"}).to_string(),
                 }
             } else if name.starts_with("ims_") {
-                let result = run_tool(&d, mode, &name, &args, &reads_since_write, wrote_since_read, review_errors.values().filter(|n| **n > 0).count(), &mut settled, &mut reconcile_reads);
+                let result = run_tool(&d, mode, &name, &args, &reads_since_write, wrote_since_read, review_errors.values().filter(|n| **n > 0).count(), &mut settled, &mut reconcile_reads).await;
                 match result {
                     Ok(text) => text,
                     Err(why) => json!({"error": why}).to_string(),
@@ -450,7 +451,7 @@ fn review_errors_of(result: &Value) -> Option<(String, i64)> {
     Some((model, errors))
 }
 
-fn run_tool<P: LlmProvider, B: Backend>(
+async fn run_tool<P: LlmProvider, B: Backend>(
     d: &Drive<'_, P, B>,
     mode: Mode,
     name: &str,
@@ -493,7 +494,7 @@ fn run_tool<P: LlmProvider, B: Backend>(
                     }).collect()
                 })
                 .unwrap_or_default();
-            let request = DecisionRequest {
+            let mut request = DecisionRequest {
                 title: need("title")?.to_owned(),
                 summary: need("summary")?.to_owned(),
                 evidence: args.get("evidence").and_then(Value::as_array).map(|v| v.iter().filter_map(Value::as_str).map(str::to_owned).collect()).unwrap_or_default(),
@@ -501,7 +502,15 @@ fn run_tool<P: LlmProvider, B: Backend>(
                 classes,
                 area: text("area").map(str::to_owned),
             };
-            store.request_decision(run_id, epoch, &request).map_err(err)?;
+            if !request.classes.is_empty() && request.repository_id.is_none() {
+                return Err("a decision that asks to write must propose a target repository".into());
+            }
+            let identity = match request.repository_id.as_deref() {
+                Some(id) => Some(repository_identity(d.backend, id, d.call_timeout).await?),
+                None => None,
+            };
+            if let Some(identity) = &identity { request.repository_id = Some(identity.id.clone()); }
+            store.request_decision_with_identity(run_id, epoch, &request, identity.as_ref()).map_err(err)?;
             *settled = true;
             Ok(json!({"ok": true, "note": "The run now waits for the user's decision."}).to_string())
         }
@@ -568,6 +577,38 @@ fn run_tool<P: LlmProvider, B: Backend>(
         }
         _ => Err("unknown tool".into()),
     }
+}
+
+async fn repository_identity<B: Backend>(backend: &B, id: &str, timeout: Duration) -> Result<super::RepositoryIdentity, String> {
+    let id = uuid::Uuid::parse_str(id).map_err(|_| "repository id not found, ask the user to create or pick one")?.to_string();
+    async fn read<B: Backend>(backend: &B, name: &str, args: Value, timeout: Duration) -> Result<Value, String> {
+        tokio::time::timeout(timeout, backend.call(name, args)).await
+            .map_err(|_| "repository information could not be verified".to_owned())?
+            .map_err(|_| "repository information could not be verified".to_owned())
+    }
+    let list = read(backend, "list_repositories", json!({"maxResults":"200","projection":"SIMPLE"}), timeout).await?;
+    let repos = crate::simple_web::first_array(&list).ok_or("repository information could not be verified")?;
+    let row = repos.iter().find(|row| row.get("uuid").or_else(|| row.get("id")).and_then(Value::as_str)
+        .and_then(|value| uuid::Uuid::parse_str(value).ok()).is_some_and(|value| value.to_string() == id))
+        .ok_or("repository id not found, ask the user to create or pick one")?;
+    let name = row.get("name").and_then(Value::as_str).filter(|name| !name.trim().is_empty())
+        .ok_or("repository name could not be verified")?.chars().take(200).collect();
+    let languages = read(backend, "list_languages", json!({"repositoryId":id}), timeout).await?;
+    let languages = crate::simple_web::first_array(&languages).ok_or("repository languages could not be verified")?;
+    let label = |row: &Value| ["locale", "code", "name", "title"].iter()
+        .find_map(|key| row.get(*key).and_then(Value::as_str)).filter(|s| !s.is_empty()).map(str::to_owned);
+    let primary_index = languages.iter().position(|row| row.get("defaultLanguage").and_then(Value::as_bool) == Some(true));
+    let primary_locale = primary_index.and_then(|i| label(&languages[i]));
+    let others: Vec<_> = languages.iter().enumerate().filter(|(i, _)| Some(*i) != primary_index).filter_map(|(_, row)| label(row)).collect();
+    let secondary_locale = (primary_index.is_some() && others.len() == 1).then(|| others[0].clone());
+    let models = read(backend, "find_models", json!({"repositoryId":id,"maxResults":"1"}), timeout).await?;
+    let rows = crate::simple_web::first_array(&models).ok_or("repository contents could not be verified")?;
+    let model_count = models.get("total").or_else(|| models.get("data").and_then(|v| v.get("total")))
+        .and_then(Value::as_u64).or_else(|| rows.is_empty().then_some(0));
+    if model_count == Some(0) && !rows.is_empty() || model_count.is_some_and(|count| count > 0) && rows.is_empty() {
+        return Err("repository contents could not be verified".into());
+    }
+    Ok(super::RepositoryIdentity { id, name, primary_locale, secondary_locale, model_count, is_empty: rows.is_empty() && model_count == Some(0) })
 }
 
 pub(crate) type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;

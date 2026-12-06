@@ -663,6 +663,11 @@ impl Store {
                 CommandKind::Stop => stop(tx, &mut row)?,
                 CommandKind::Resume => resume(tx, &mut row)?,
                 CommandKind::Approve => {
+                    if command.repository_id.as_ref().is_some_and(|id| {
+                        row.pending_decision.as_ref().and_then(|d| d.repository_id.as_ref()) != Some(id)
+                    }) {
+                        return Err(StoreError::Stale);
+                    }
                     approve(tx, &mut row, command.decision_id.as_deref(), note.as_deref())?
                 }
                 CommandKind::RequestChanges => request_changes(
@@ -805,11 +810,19 @@ impl Store {
         self.activity(run_id, epoch, "progress", message, json!({}))
     }
 
+    #[cfg(test)]
     pub(crate) fn request_decision(
         &self,
         run_id: &str,
         epoch: i64,
         request: &DecisionRequest,
+    ) -> Result<PendingDecision, StoreError> {
+        self.request_decision_with_identity(run_id, epoch, request, None)
+    }
+
+    pub(crate) fn request_decision_with_identity(
+        &self, run_id: &str, epoch: i64, request: &DecisionRequest,
+        identity: Option<&super::RepositoryIdentity>,
     ) -> Result<PendingDecision, StoreError> {
         if request.title.trim().is_empty() || request.summary.trim().is_empty() {
             return Err(StoreError::Invalid("a decision needs a title and a summary".into()));
@@ -822,6 +835,9 @@ impl Store {
         if request.classes.contains(&ToolClass::Read) {
             return Err(StoreError::Invalid("reads need no mandate".into()));
         }
+        if identity.is_some_and(|identity| request.repository_id.as_deref() != Some(identity.id.as_str())) {
+            return Err(StoreError::Invalid("repository identity does not match the decision".into()));
+        }
         let (decision, _) = self.owned(run_id, epoch, &[RunState::Running], |tx, row| {
             if let Some(repo) = &request.repository_id {
                 if let Some(other) = reserved_by(tx, repo)? {
@@ -830,6 +846,14 @@ impl Store {
                     }
                 }
             }
+            let previous_repository_id = row.repository_id.clone().filter(|old| Some(old) != request.repository_id.as_ref());
+            let previous_repository_name = if previous_repository_id.is_some() {
+                row.mandate.as_ref().and_then(|mandate| {
+                    tx.query_row("SELECT request FROM decisions WHERE decision_id=?1", [&mandate.decision_id], |r| r.get::<_, String>(0))
+                        .ok().and_then(|value| serde_json::from_str::<PendingDecision>(&value).ok())
+                        .and_then(|decision| decision.repository_name)
+                })
+            } else { None };
             let decision = PendingDecision {
                 decision_id: Uuid::new_v4().to_string(),
                 title: clip(request.title.trim(), 200),
@@ -837,6 +861,15 @@ impl Store {
                 evidence: request.evidence.iter().take(50).map(|e| clip(e, 200)).collect(),
                 evidence_revision: row.revision + 1,
                 repository_id: request.repository_id.clone(),
+                repository_name: identity.map(|i| i.name.clone()),
+                primary_locale: identity.and_then(|i| i.primary_locale.clone()),
+                secondary_locale: identity.and_then(|i| i.secondary_locale.clone()),
+                model_count: identity.and_then(|i| i.model_count),
+                // A model search cannot prove that the repository has no documents.
+                is_empty: identity.and_then(|i| (!i.is_empty).then_some(false)),
+                models_empty: identity.map(|i| i.is_empty),
+                previous_repository_id,
+                previous_repository_name,
                 classes: dedup_classes(&request.classes),
                 area: request.area.as_deref().map(|a| clip(a, 200)),
                 requested_at: now_ms(),
@@ -1722,7 +1755,13 @@ fn approve(
 ) -> Result<Vec<NewEvent>, StoreError> {
     let decision = pending(row, decision_id)?.clone();
     if let Some(repo) = &decision.repository_id {
+        if row.repository_id.as_deref().is_some_and(|old| old != repo) && unresolved_count(tx, &row.run_id)? > 0 {
+            return Err(StoreError::Invalid("unresolved writes must be reconciled before changing repository".into()));
+        }
         reserve(tx, row, repo)?;
+        if row.repository_id.as_deref().is_some_and(|old| old != repo) {
+            tx.execute("DELETE FROM reservations WHERE run_id=?1 AND repository_id<>?2", params![row.run_id, repo])?;
+        }
         row.repository_id = Some(repo.clone());
     }
     row.mandate = match (&decision.repository_id, decision.classes.is_empty()) {
@@ -1760,18 +1799,12 @@ fn request_changes(
     if note.is_none_or(|n| n.trim().is_empty()) {
         return Err(StoreError::Invalid("requestChanges needs a note describing the change".into()));
     }
-    let repo = decision.repository_id.clone().or_else(|| row.repository_id.clone());
-    if let Some(repo) = &repo {
-        reserve(tx, row, repo)?;
-        row.repository_id = Some(repo.clone());
-    }
-    // Only a bounded revision of what exists; the next area stays blocked.
-    row.mandate = repo.map(|repo| Mandate {
-        decision_id: decision.decision_id.clone(),
-        repository_id: repo,
-        classes: vec![ToolClass::Modify, ToolClass::Lock],
-        area: decision.area.clone(),
-        revision_only: true,
+    // A request for changes never grants a new repository or new permissions.
+    // An existing approval may only be narrowed to revision of its own repository.
+    row.mandate = row.mandate.take().map(|mut mandate| {
+        mandate.classes.retain(|class| matches!(class, ToolClass::Modify | ToolClass::Lock));
+        mandate.revision_only = true;
+        mandate
     });
     tx.execute(
         "UPDATE decisions SET status='changesRequested', note=?2, resolved_at=?3 WHERE decision_id=?1",
