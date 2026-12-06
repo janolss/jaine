@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::session_disk::{read_private, replace_private};
-use crate::{auth_ok, chat, config, folder_import, mcp, projects, provider, saved_chats, sessions, settings_store};
+use crate::{auth_ok, chat, config, folder_picker, mcp, projects, provider, saved_chats, sessions, settings_store};
 
 #[path = "ims_sources/mod.rs"]
 pub(crate) mod ims_sources;
@@ -288,7 +288,6 @@ pub(crate) fn router(config: config::Config, data: Option<PathBuf>) -> Router {
         .route("/simple/connect", post(connect))
         .route("/simple/repositories", get(repositories))
         .route("/simple/repository-setup", get(repository_setup))
-        .route("/simple/create-repository", post(create_repository))
         .route("/v1/repositories", get(repositories))
         // The saved chats are reached under both prefixes, so that the plugin,
         // which only knows /v1, and the web view share them.
@@ -401,7 +400,7 @@ async fn create_source_manifest(
     if !matches!(projects::lookup(&data, request.project_id), projects::ProjectLookup::Found) {
         return reply(StatusCode::NOT_FOUND, json!({"error":"Projektet finns inte"}));
     }
-    let folder = match folder_import::take_selected_folder(&request.selection_token) {
+    let folder = match folder_picker::take_selected_folder(&request.selection_token) {
         Ok(folder) => folder,
         Err(error) => return reply(StatusCode::BAD_REQUEST, json!({"error":error})),
     };
@@ -775,7 +774,7 @@ async fn track_chat(
             json!({"error":"Sessionen finns inte"}),
         );
     };
-    let Some((project_id, workflow_binding, model_writes_blocked)) =
+    let Some((project_id, model_writes_blocked)) =
         sessions::freeze_project_binding(&request.session_id)
             .ok()
             .flatten()
@@ -786,7 +785,7 @@ async fn track_chat(
         saved_chats::SavedChat::new(repository, backend, selection.provider, selection.model);
     chat.scope = Some(saved_chats::SavedChatScope {
         project_id,
-        workflow_binding,
+        workflow_binding: None,
         model_writes_blocked,
     });
     let earlier = || {
@@ -882,15 +881,7 @@ async fn open_chat(
                 let _ = sessions::clear_session(&session);
                 return unavailable("Chattens projektkoppling kunde inte återställas");
             };
-            if !matches!(
-                sessions::bind_project_workflow(
-                    &session,
-                    generation,
-                    project_id,
-                    scope.workflow_binding.clone(),
-                ),
-                Ok(sessions::BindProject::Bound)
-            ) {
+            if !matches!(sessions::bind_project(&session, generation, project_id), Ok(sessions::BindProject::Bound)) {
                 let _ = sessions::clear_session(&session);
                 return unavailable("Chattens projektkoppling kunde inte återställas");
             }
@@ -902,7 +893,7 @@ async fn open_chat(
     let writes_blocked = saved
         .scope
         .as_ref()
-        .is_none_or(|scope| scope.model_writes_blocked);
+        .is_none_or(|scope| scope.model_writes_blocked || scope.workflow_binding.is_some());
     if writes_blocked && sessions::block_model_writes(&session).is_err() {
         let _ = sessions::clear_session(&session);
         return unavailable("Chattens skrivskydd kunde inte återställas");
@@ -1362,8 +1353,7 @@ fn row_label(row: &Value) -> String {
         .to_owned()
 }
 
-/// What the handoff step needs to know about the chosen repository, read from 2c8:
-/// its languages (the plan's primary language first) and whether it holds models.
+/// Reads languages and model presence for the selected repository.
 async fn repository_setup(
     State(state): State<Arc<SimpleState>>,
     headers: HeaderMap,
@@ -1439,155 +1429,9 @@ async fn repository_setup(
     )
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct CreateRepository {
-    name: String,
-    primary_locale: String,
-    #[serde(default)]
-    secondary_locale: Option<String>,
-}
-
-fn valid_locale(code: &str) -> bool {
-    let bytes = code.as_bytes();
-    bytes.len() == 5
-        && bytes[2] == b'_'
-        && bytes[..2].iter().all(u8::is_ascii_lowercase)
-        && bytes[3..].iter().all(u8::is_ascii_uppercase)
-}
-
-fn language_name(code: &str) -> &str {
-    match &code[..2] {
-        "sv" => "Svenska",
-        "en" => "English",
-        "nb" => "Norsk",
-        "da" => "Dansk",
-        "fi" => "Suomi",
-        "de" => "Deutsch",
-        _ => code,
-    }
-}
-
-fn find_uuid(value: &Value) -> Option<String> {
-    match value {
-        Value::Object(map) => ["repositoryId", "uuid", "id"]
-            .iter()
-            .find_map(|key| map.get(*key).and_then(Value::as_str).and_then(|id| uuid::Uuid::parse_str(id).ok()))
-            .map(|id| id.to_string())
-            .or_else(|| map.values().find_map(find_uuid)),
-        Value::Array(rows) => rows.iter().find_map(find_uuid),
-        Value::String(text) => serde_json::from_str::<Value>(text).ok().and_then(|v| find_uuid(&v)),
-        _ => None,
-    }
-}
-
-async fn repository_id_by_name(state: &SimpleState, name: &str) -> Result<Option<String>, String> {
-    let result = mcp::call_modelm8_tool(
-        &state.config,
-        "list_repositories",
-        json!({"maxResults":"200","projection":"SIMPLE"}),
-    )
-    .await
-    .map_err(|error| error.to_string())?;
-    let mut rows = result.structured.as_ref().map(chat::extract_rows).unwrap_or_default();
-    if rows.is_empty() {
-        rows = chat::extract_rows(&Value::String(result.text));
-    }
-    Ok(rows.into_iter().find_map(|row| {
-        let same = row.get("name")?.as_str()?.trim().eq_ignore_ascii_case(name.trim());
-        same.then(|| row_id(&row)).flatten()
-    }))
-}
-
-/// Creates the target repository of an IMS project in 2c8 on the user's explicit request
-/// (a button that names the repository). It never replaces an existing repository: a
-/// repository with the same name is returned as it is.
-async fn create_repository(
-    State(state): State<Arc<SimpleState>>,
-    headers: HeaderMap,
-    Json(request): Json<CreateRepository>,
-) -> Response {
-    if !authorized(&headers, &state) {
-        return reply(StatusCode::UNAUTHORIZED, json!({"error":"Obehörig"}));
-    }
-    let name = request.name.trim().to_owned();
-    if name.is_empty() || name.len() > 160 || name.chars().any(char::is_control) {
-        return reply(StatusCode::BAD_REQUEST, json!({"error":"Ogiltigt repositorynamn"}));
-    }
-    let secondary = request.secondary_locale.filter(|code| !code.is_empty());
-    if !valid_locale(&request.primary_locale) || secondary.as_deref().is_some_and(|code| !valid_locale(code)) {
-        return reply(StatusCode::BAD_REQUEST, json!({"error":"Ogiltigt språk (förväntar t.ex. sv_SE)"}));
-    }
-    if state.config.modelm8_process.as_ref().and_then(|manager| manager.web_test_writes()) != Some(true) {
-        return reply(
-            StatusCode::FORBIDDEN,
-            json!({"error":"Skrivning mot 2c8 är avstängd. Slå på skrivning i inställningarna och anslut igen."}),
-        );
-    }
-    match repository_id_by_name(&state, &name).await {
-        Ok(Some(id)) => return reply(StatusCode::OK, json!({"id": id, "name": name, "created": false})),
-        Ok(None) => {}
-        Err(error) => {
-            return reply(
-                StatusCode::SERVICE_UNAVAILABLE,
-                json!({"error": format!("Kunde inte läsa repon från 2c8: {error}")}),
-            );
-        }
-    }
-    let mut languages = vec![json!({
-        "name": language_name(&request.primary_locale), "locale": request.primary_locale, "default": true
-    })];
-    if let Some(code) = &secondary {
-        languages.push(json!({"name": language_name(code), "locale": code}));
-    }
-    let created = mcp::call_discovered_modelm8_tool(
-        &state.config,
-        "create_repository",
-        json!({"name": name, "languages": languages}),
-    )
-    .await;
-    let result = match created {
-        Ok(result) => result,
-        Err(error) => {
-            return reply(
-                StatusCode::BAD_GATEWAY,
-                json!({"error": format!("2c8 skapade inte repositoryt: {error}")}),
-            );
-        }
-    };
-    // The reply's shape is not fixed: look for the id in it, then fall back to the name.
-    let id = match result
-        .structured
-        .as_ref()
-        .and_then(find_uuid)
-        .or_else(|| find_uuid(&Value::String(result.text.clone())))
-    {
-        Some(id) => Some(id),
-        None => repository_id_by_name(&state, &name).await.ok().flatten(),
-    };
-    match id {
-        Some(id) => reply(StatusCode::CREATED, json!({"id": id, "name": name, "created": true})),
-        None => reply(
-            StatusCode::BAD_GATEWAY,
-            json!({"error":"Repositoryt verkar ha skapats men ID:t kunde inte läsas. Hämta repositoryn igen."}),
-        ),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn repository_creation_input_is_validated_and_the_id_found_in_any_reply_shape() {
-        assert!(valid_locale("sv_SE") && !valid_locale("sv-SE") && !valid_locale("SV_se") && !valid_locale("sv_SEE"));
-        assert_eq!(language_name("en_GB"), "English");
-        let id = "33333333-3333-4333-8333-333333333333";
-        assert_eq!(find_uuid(&json!({"data": {"uuid": id}})).as_deref(), Some(id));
-        assert_eq!(find_uuid(&json!(format!("{{\"repositoryId\": \"{id}\"}}"))).as_deref(), Some(id));
-        assert_eq!(find_uuid(&json!({"writeScope": {"repositoryId": id}})).as_deref(), Some(id));
-        assert!(find_uuid(&json!({"name": "x"})).is_none());
-    }
 
     #[test]
     fn languages_are_matched_by_code_or_name_and_models_found_in_any_array() {
@@ -2013,21 +1857,8 @@ mod tests {
         )
         .unwrap();
         let project_id = uuid::Uuid::new_v4().to_string();
-        let workflow = sessions::WorkflowSessionBinding {
-            run_id: uuid::Uuid::new_v4().to_string(),
-            phase: "pilot".into(),
-        };
         let generation = sessions::read_project(&project_session).unwrap().unwrap().0;
-        assert_eq!(
-            sessions::bind_project_workflow(
-                &project_session,
-                generation,
-                &project_id,
-                Some(workflow.clone())
-            )
-            .unwrap(),
-            sessions::BindProject::Bound
-        );
+        assert_eq!(sessions::bind_project(&project_session, generation, &project_id).unwrap(), sessions::BindProject::Bound);
         sessions::append_session_turn(&project_session, sessions::TurnRole::User, "Pilot").unwrap();
         let saved_project = body(
             track(headers.clone(), &project_session).await,
@@ -2044,10 +1875,6 @@ mod tests {
         assert_eq!(
             sessions::read_project(reopened_session).unwrap().unwrap().1,
             Some(project_id.clone())
-        );
-        assert_eq!(
-            sessions::read_workflow_binding(reopened_session).unwrap(),
-            Some(workflow)
         );
         assert_eq!(reopened["modelWritesBlocked"], false);
 

@@ -42,7 +42,8 @@ pub(crate) struct SavedChat {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct SavedChatScope {
     pub(crate) project_id: Option<String>,
-    pub(crate) workflow_binding: Option<crate::sessions::WorkflowSessionBinding>,
+    // Retained only to recognize old saved chats and restore them read-only.
+    pub(crate) workflow_binding: Option<serde_json::Value>,
     pub(crate) model_writes_blocked: bool,
 }
 

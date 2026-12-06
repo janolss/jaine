@@ -45,17 +45,9 @@ them.
 | `POST`, `GET /v1/projects` | Create / list all projects. |
 | `GET /v1/project-pages` | List projects, paged. |
 | `GET /v1/projects/{id}` | Read a project. |
-| `DELETE /v1/projects/{id}` | Permanently removes the project with its sources, artifacts, runs and history. 409 while a G1 analysis is running for it; 404 if it does not exist. Irreversible. |
-| `POST`, `GET /v1/projects/{id}/ims/runs/{runId}/analysis`, `POST …/analysis/stop` | Start, follow and stop the server-side G1 analysis. Body `{provider, model, repositoryId, reasoningEffort?}`. Runs one project-bound G1 session per proposed process document with `authMode: server`, no approvals and no 2c8 writes, and saves cards in the `G1-CARDS-<runId>.json` artifact. Status: `idle`/`running`/`stopping`/`finished`/`stopped`/`failed` with `done`, `failed`, `total`, `current`. Survives a closed page, not an agent restart; a second start only redoes missing or failed cards. |
-| `POST /v1/projects/{id}/ims/folder-import` | Body `{"path": "/absolute/folder"}`. Reads every document in a local folder, stores extracted text as baseline sources (inventory + up to 60 bundles) and a generated plan, and returns `planSourceId`, `sourceIds`, derived `parameters`, `unread` files and a `g1Draft`. Start the run with the returned IDs. |
-| `POST /v1/projects/{id}/ims/runs/{run_id}/g2-smoke` | Body `{"action":"create"\|"cleanup"}`. In G2 with confirmed, empty target repository and web writes enabled (otherwise 403/409): `create` locks the write scope, creates the document root and a temporary model + symbol titled `JAIne G2 Smoke <run>`; `cleanup` unlinks/deletes them and reads the repository back. State is kept in artifact `G2-SMOKE-<run>.json`. `create` also creates the test document, links it to the symbol (`link_document`), runs an unfiltered `verify_document_links` and records `get_write_scope` plus the verification as run tool events (the G2 gate evidence). Needs deletes enabled. |
+| `DELETE /v1/projects/{id}` | Permanently removes the project with its sources, artifacts, runs and history. 404 if it does not exist. Irreversible. |
 | `POST /v1/system/pick-folder` | Opens the native folder dialog on the machine running the agent; returns `{"path": "..."}` or `{"path": null}` if cancelled. |
-| `GET /simple/repository-setup`, `POST /simple/create-repository` | Language lookup for a target repository, and creation of a missing repository (`{name, primaryLocale, secondaryLocale?}`, web writes must be enabled). |
-| `POST`, `GET /v1/projects/{id}/ims/runs` | Create an immutable IMS run baseline / list run summaries. |
-| `GET /v1/projects/{id}/ims/runs/{runId}` | Read an IMS run without opening a chat session. |
-| `GET /v1/projects/{id}/ims/runs/{runId}/tool-events` | Read run-bound tool events and write state. |
-| `POST /v1/projects/{id}/ims/runs/{runId}/recovery-decisions` | Record a human decision for an unresolved prior run. |
-| `POST /v1/projects/{id}/ims/runs/{runId}/active-area` | Record the Expansion area that following writes and checks belong to. |
+| `GET /simple/repository-setup` | Read languages and model presence for a target repository. |
 | `GET /v1/projects/{id}/sources` | List source IDs, paged. |
 | `GET`, `PUT /v1/projects/{id}/sources/{sourceId}` | Read / store a source. |
 | `GET /v1/projects/{id}/artifacts` | List all artifacts (unpaged). |
@@ -247,81 +239,6 @@ an agent restart. A separate HTTP modelM8 server is not affected.
 **`GET /v1/project-pages?limit=50&after=<uuid>`** returns
 `{"projects": [...], "nextCursor": …}`; `limit` 1–100, default 50.
 **`GET /v1/projects/{id}`** returns one project.
-
-### IMS runs
-
-**`POST /v1/projects/{id}/ims/runs`** creates a persisted run identity from
-`{"runId": "<client-generated UUID>", "planSourceId": "<source UUID>",
-"sourceIds": ["<source UUID>"], "targetRepositoryId": "<optional 2c8 UUID>"}`.
-The plan and source IDs must already exist in that project. JAIne reads each
-snapshot and records its SHA-256; clients cannot supply or override the hashes.
-The run stores IDs and hashes, not duplicate document text. A new run returns
-`201`; repeating the same run ID and baseline returns the same record with
-`200`; reusing it for different input returns `409`.
-
-The initial record contains the project/run IDs, immutable source baseline and
-digest, optional target repository, `phase: "g0"` and `status: "in_progress"`.
-Gate evidence, human decisions and generated model references start empty. The
-optional target UUID is recorded but is **not** verified against 2c8 at creation.
-
-**`GET /v1/projects/{id}/ims/runs?limit=50&after=<uuid>`** returns summaries in
-UUID order (`limit` 1–100) and `nextCursor`. **`GET
-/v1/projects/{id}/ims/runs/{runId}`** returns the current full run record.
-These GETs do not create or reopen chat sessions. Clients can page through
-summaries and sort them by `createdAtMs`; use the full-record endpoint before
-comparing a run or creating a fork.
-
-**`GET /v1/projects/{id}/ims/runs/{runId}/tool-events`** returns `events`,
-`unresolvedWrites`, `createdModels` and `writeSnapshot`. Events identify their
-`storageOrigin`; legacy logs are not authoritative evidence.
-
-**`POST /v1/projects/{id}/ims/runs/{runId}/active-area`** accepts `{"area": "..."}`
-for the latest run while it is in Expansion and in progress. The area must be
-in the approved G1 design, and no write may be unresolved. The server records a
-run-bound event; later Expansion writes and checks carry the area, and an area's
-evidence accepts only its own models and checks. Returns 201 with `eventId`.
-
-**`POST /v1/projects/{id}/ims/runs/{runId}/recovery-decisions`** accepts
-`expectedRevision`, `sourceRunId`, `sourceRevision`, `sourceWriteSnapshot`,
-`inspectionEventId`, `notes` and `confirmed: true`. The active run and source
-must belong to the same project and repository. The source must have unresolved
-writes and match the supplied revision and snapshot. The inspection must be a
-successful supported read in the active run; known created but unverified models
-also require matching `get_process_overview` reads in that run. A separate
-decision is required for each unresolved source run. This records a human
-assessment, not proof of the effect of an uncertain write, and never replays it.
-Later source revisions or writes invalidate the decision. Cross-project use of
-the same repository is not covered by this guard.
-
-**`PATCH /v1/projects/{id}/ims/runs/{runId}`** updates a persisted checkpoint
-with `expectedRevision`, `phase`, `status`, `targetRepositoryId`,
-`gateEvidence`, `decisions` and `generatedModels`; optional `g2Setup` and
-`pilotEvidence` hold phase-specific evidence. `expectedRevision` is a
-compare-and-swap guard: a stale revision returns `409`. Existing evidence
-cannot be removed; decisions and generated-model references cannot be removed
-or reordered, and a set target repository cannot be changed. Each evidence
-reference names an existing artifact revision in the project.
-
-Phases can advance only in order:
-`g0 → g1 → handoff → g2 → pilot → expansion → l0 → q4_q5 → acceptance`.
-G0 → G1 requires `STATE.md` evidence and an accepted consultant decision;
-G1 → Handoff requires a structured `G1-DESIGN.md` revision and an accepted
-business-specialist decision bound to that revision. Handoff → G2 requires a
-version 2 `HANDOFF-<runId>.json` revision in the `handoff` gate, bound to G1,
-the target repository and the language/root setup. See
-[ims-workflow-data-model.md](ims-workflow-data-model.md) for the formats and
-legacy migration. Later transitions have their own evidence and actor checks. API
-validation enforces the structured checkpoint; it does not prove that a
-human-attested result was actually observed in 2c8.
-
-To fork, include all three fields `sourceRunId`, `startPhase` and
-`rerunReview` in the same `POST`. `rerunReview` is
-`{"sourceChanges", "expectedChanges", "observedCurrentState"}` and every value
-must be non-empty. A changed plan/source baseline may only start from G0.
-Starting later requires the exact same plan, source baseline and target
-repository, an eligible source run and accepted evidence-backed prior gates.
-The new run retains its source-run relationship and does not replay old tool
-calls. Run IDs remain idempotent; a retry must use the same request values.
 
 ## Sources
 

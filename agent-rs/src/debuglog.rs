@@ -218,7 +218,7 @@ pub(crate) async fn get_log(
     headers: HeaderMap,
     axum::extract::Query(query): axum::extract::Query<std::collections::HashMap<String, String>>,
 ) -> Response {
-    if !crate::analysis_job::authorize(&headers, &state) {
+    if !crate::auth_ok(headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()), &state.config.agent_token) {
         return (StatusCode::UNAUTHORIZED, Json(json!({"error": "Unauthorized"}))).into_response();
     }
     let bytes = query.get("bytes").and_then(|v| v.parse::<u64>().ok()).unwrap_or(200_000).clamp(1_000, 2_000_000);
@@ -236,7 +236,7 @@ pub(crate) async fn get_log(
 }
 
 pub(crate) async fn delete_log(State(state): State<Arc<crate::AppState>>, headers: HeaderMap) -> Response {
-    if !crate::analysis_job::authorize(&headers, &state) {
+    if !crate::auth_ok(headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()), &state.config.agent_token) {
         return (StatusCode::UNAUTHORIZED, Json(json!({"error": "Unauthorized"}))).into_response();
     }
     let cleared = clear();

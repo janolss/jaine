@@ -67,31 +67,6 @@ pub fn is_copilot_provider(provider: &str) -> bool {
     matches!(provider, "copilot-chat-only" | "copilot-2c8-grounded")
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub(crate) struct WorkflowSessionBinding {
-    pub run_id: String,
-    pub phase: String,
-}
-
-impl WorkflowSessionBinding {
-    fn valid(&self) -> bool {
-        valid_project_id(&self.run_id)
-            && matches!(
-                self.phase.as_str(),
-                "g0" | "g1"
-                    | "handoff"
-                    | "g2"
-                    | "pilot"
-                    | "expansion"
-                    | "l0"
-                    | "consolidation"
-                    | "q4_q5"
-                    | "acceptance"
-            )
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SessionRecord {
@@ -110,7 +85,8 @@ pub(crate) struct SessionRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     project_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    workflow_binding: Option<WorkflowSessionBinding>,
+    // Old saved sessions may carry this field. Keep them read-only.
+    workflow_binding: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     project_binding_frozen: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -164,10 +140,6 @@ impl SessionRecord {
                 .as_ref()
                 .is_none_or(|s| s.validate().is_ok())
             && self.project_id.as_deref().is_none_or(valid_project_id)
-            && self
-                .workflow_binding
-                .as_ref()
-                .is_none_or(|binding| self.project_id.is_some() && binding.valid())
             && self.repository_id.as_deref().is_none_or(|id| {
                 uuid::Uuid::parse_str(id).is_ok_and(|parsed| parsed.to_string() == id)
             })
@@ -598,18 +570,6 @@ pub fn read_project(id: &str) -> Result<Option<(uuid::Uuid, Option<String>)>, St
         .map(|r| (r.generation, r.project_id.clone())))
 }
 
-pub(crate) fn read_workflow_binding(id: &str) -> Result<Option<WorkflowSessionBinding>, String> {
-    let guard = sessions();
-    if guard.failed {
-        return Err("session storage unavailable; restart required".into());
-    }
-    Ok(guard
-        .map
-        .get(id)
-        .filter(|record| !expired(record, Instant::now()))
-        .and_then(|record| record.workflow_binding.clone()))
-}
-
 pub(crate) fn model_writes_blocked(id: &str) -> Result<bool, String> {
     let guard = sessions();
     if guard.failed {
@@ -619,7 +579,7 @@ pub(crate) fn model_writes_blocked(id: &str) -> Result<bool, String> {
         .map
         .get(id)
         .filter(|record| !expired(record, Instant::now()))
-        .map(|record| record.model_writes_blocked)
+        .map(|record| record.model_writes_blocked || record.workflow_binding.is_some())
         .ok_or_else(|| "session not found".into())
 }
 
@@ -632,7 +592,7 @@ pub(crate) fn block_model_writes(id: &str) -> Result<(), String> {
     })?
 }
 
-type FrozenProjectBinding = (Option<String>, Option<WorkflowSessionBinding>, bool);
+type FrozenProjectBinding = (Option<String>, bool);
 
 pub(crate) fn freeze_project_binding(id: &str) -> Result<Option<FrozenProjectBinding>, String> {
     update(|sessions| {
@@ -641,8 +601,7 @@ pub(crate) fn freeze_project_binding(id: &str) -> Result<Option<FrozenProjectBin
         record.touch();
         Some((
             record.project_id.clone(),
-            record.workflow_binding.clone(),
-            record.model_writes_blocked,
+            record.model_writes_blocked || record.workflow_binding.is_some(),
         ))
     })
 }
@@ -659,20 +618,8 @@ pub fn bind_project(
     generation: uuid::Uuid,
     project_id: &str,
 ) -> Result<BindProject, String> {
-    bind_project_workflow(id, generation, project_id, None)
-}
-
-pub(crate) fn bind_project_workflow(
-    id: &str,
-    generation: uuid::Uuid,
-    project_id: &str,
-    binding: Option<WorkflowSessionBinding>,
-) -> Result<BindProject, String> {
     if !valid_project_id(project_id) {
         return Err("invalid project ID".into());
-    }
-    if binding.as_ref().is_some_and(|binding| !binding.valid()) {
-        return Err("invalid workflow binding".into());
     }
     update(|s| {
         let Some(record) = s.map.get_mut(id).filter(|r| r.generation == generation) else {
@@ -686,14 +633,13 @@ pub(crate) fn bind_project_workflow(
             return BindProject::Conflict;
         }
         match record.project_id.as_deref() {
-            Some(existing) if existing == project_id && record.workflow_binding == binding => {
+            Some(existing) if existing == project_id => {
                 BindProject::Bound
             }
             Some(_) => BindProject::Conflict,
             None if record.project_binding_frozen => BindProject::Conflict,
             None => {
                 record.project_id = Some(project_id.to_owned());
-                record.workflow_binding = binding;
                 record.touch();
                 BindProject::Bound
             }
@@ -944,6 +890,21 @@ pub fn clear_session(id: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_workflow_chat_remains_readable_but_cannot_write() {
+        let id = create_model_session(
+            "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+            ModelSelection { provider: "ollama".into(), model: "test".into() },
+            None,
+        ).unwrap();
+        update(|sessions| {
+            sessions.map.get_mut(&id).unwrap().workflow_binding = Some(serde_json::json!({"runId": "old", "phase": "pilot"}));
+        }).unwrap();
+        assert!(model_writes_blocked(&id).unwrap());
+        assert!(freeze_project_binding(&id).unwrap().unwrap().1);
+        clear_session(&id).unwrap();
+    }
 
     fn isolated_expiry_test(mode: &str) {
         // Any update in this process can prune another test's expired record.
