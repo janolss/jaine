@@ -49,6 +49,34 @@ const event = (seq, kind) => ({ seq, kind, message: kind, at: "2026-12-05", data
 const response = body => ({ body });
 const flush = () => new Promise(resolve => setImmediate(resolve));
 
+test("enabled Codex can be selected for IMS and loads its models with a warning", async () => {
+  const h = harness([
+    response({ providers: [{ id: "ollama", enabled: true }, { id: "codex", name: "OpenAI Codex", enabled: true }, { id: "copilot-chat-only", enabled: true }] }),
+    response({ runs: [] }),
+    response({ models: [{ id: "m", name: "Model" }] }),
+    response({ models: [{ id: "codex-model", name: "Codex Model" }] }),
+  ], "?projectId=p");
+  await flush();
+  assert.ok(h.node("provider").children.some(option => option.value === "codex"));
+  assert.ok(!h.node("provider").children.some(option => option.value === "copilot-chat-only"));
+  h.node("provider").value = "codex";
+  await h.node("provider").onchange();
+  assert.ok(h.calls.some(call => call.url === "/v1/providers/codex/models"));
+  assert.equal(h.node("model").disabled, false);
+  assert.equal(h.node("model").children[0].value, "codex-model");
+  assert.match(h.node("model-status").textContent, /Codex är inte stabil för IMS/);
+});
+
+test("disabled Codex is not offered for IMS", async () => {
+  const h = harness([
+    response({ providers: [{ id: "ollama", enabled: true }, { id: "codex", enabled: false }] }),
+    response({ runs: [] }),
+    response({ models: [{ id: "m", name: "Model" }] }),
+  ], "?projectId=p");
+  await flush();
+  assert.ok(!h.node("provider").children.some(option => option.value === "codex"));
+});
+
 test("old completion is not toasted on reload; new server event is toasted", async () => {
   const h = harness([
     response(view(2, 3, "completed")),

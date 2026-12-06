@@ -476,7 +476,7 @@ async function loadModels() {
       $("model").append(option);
     }
     $("model").disabled = false;
-    $("model-status").textContent = `${data.models.length} modeller tillgängliga.`;
+    $("model-status").textContent = `${data.models.length} modeller tillgängliga.${provider === "codex" ? " Codex är inte stabil för IMS: dess egna verktyg kan inte stängas av helt." : ""}`;
   } catch (error) {
     if (generation !== modelLoad) return;
     $("model-status").textContent = `${error.message} Logga in via projektvyn om providern kräver det.`;
@@ -487,7 +487,7 @@ async function loadProviders() {
   const data = await request("/v1/providers");
   if (!Array.isArray(data.providers)) throw new Error("Ogiltigt providersvar");
   const available = data.providers.filter(provider =>
-    provider.enabled && ["ollama", "copilot-2c8-grounded"].includes(provider.id));
+    provider.enabled && ["ollama", "copilot-2c8-grounded", "codex"].includes(provider.id));
   if (!available.length) throw new Error("Ingen provider för IMS-körningar är tillgänglig");
   for (const provider of available) {
     const option = document.createElement("option");
