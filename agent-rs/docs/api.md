@@ -96,7 +96,7 @@ support, not that storage or providers are reachable right now.
 
 ## Providers and sessions
 
-**`GET /v1/providers`** lists `ollama` and, if configured, the Copilot provider. Each provider has an `id` for the API and a `name` for people (*Ollama*, *GitHub Copilot*); clients show the name.
+**`GET /v1/providers`** lists `ollama`, configured Copilot and, after explicit tray activation, `codex`. Each provider has an `id` for the API and a name for people; clients show the name.
 Each entry has `id`, `enabled`, `status` and `requiresLogin`. Ollama also has
 `configuredModel`, `models` and `configuredModelPresent`; the model list is
 fetched on every call. When Ollama cannot be reached, `status` is `unavailable`
@@ -365,6 +365,8 @@ the 2c8 API key.
 | Endpoint | Purpose |
 |---|---|
 | `GET /v1/settings` | The 2c8 connection (`baseUrl`, `connected`, `state`, `hasKey`, `allowWrites`, `saved`), each provider with `requiresLogin` and `login` (`not_started`, `pending`, `ready` or `failed`), and whether chats are saved. A Copilot login made before the start shows as `ready`. |
+| `PUT /v1/settings/codex` | `{"enabled":true\|false}` saves the Codex opt-in. Disabling while a Codex process is active returns `409`. The environment can independently disable it. |
+| `POST /v1/settings/codex/sandbox` | With Codex enabled on Windows, starts unelevated Windows sandbox setup after the user's confirmation. Returns `202`; `/v1/settings` reports `codex.sandboxSetup`. |
 | `PUT /v1/settings/2c8` | `{"baseUrl", "apiKey"?, "allowWrites"}` saves the settings; without `apiKey` the saved key is kept, but only if `baseUrl` is the address it was saved for; otherwise the agent answers `400`, so that the key is never sent to another address. If the settings cannot be saved the agent answers `500` instead of reporting success. If modelM8 is still waiting for a key it starts at once (`202`, `starting`); otherwise the change applies from the next start (`202`, `appliesAfterRestart`). |
 | `DELETE /v1/settings` | Forgets the saved settings. A running connection is not affected. If they cannot be removed the agent answers `500`. |
 | `GET /v1/repositories`, `GET /simple/repositories` | Repositories from modelM8 (`list_repositories`). |
@@ -374,7 +376,7 @@ the 2c8 API key.
 | `GET`, `DELETE /v1/chats/{id}` | Read / delete one saved chat. |
 | `POST /v1/chats/{id}/open` | Continue a saved chat in a new session. |
 | `POST`, `GET /simple/login` | Start / poll GitHub login. |
-| `GET /simple/models` | Models of the selected provider. |
+| `GET /simple/models` | Legacy Copilot model list; provider-generic clients use `/v1/providers/{id}/models`. |
 | `GET`, `POST /simple/model-choice` | Last model per provider. |
 | `GET`, `POST /simple/last-choice` | Last provider and repository: `{"provider"?, "repositoryId"?}`; the parts are saved one by one. |
 | `POST /simple/connect` | `{"baseUrl", "apiKey", "allowWrites"}` — start modelM8 without saving. |

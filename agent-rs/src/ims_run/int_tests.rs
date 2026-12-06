@@ -57,7 +57,7 @@ async fn the_agent_reads_a_passage_after_the_old_extract_limit_and_goes_on_witho
     let heard = Arc::new(Mutex::new(vec![]));
     let sources: Arc<dyn Sources> = Arc::new(Adapter);
     let router = crate::router_with_project_data(
-        crate::integration_tests::test_config("http://127.0.0.1:1", 5000, false, 1),
+        crate::integration_tests::test_config("http://127.0.0.1:1", 5000, true, 1),
         Some(data.clone()),
     );
     let agent_server = crate::integration_tests::serve(router).await;

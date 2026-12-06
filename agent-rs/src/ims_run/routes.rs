@@ -35,10 +35,12 @@ fn engine_for(state: &AppState) -> Result<Arc<Engine>, Response> {
             json!({"error": "Project storage unavailable"}),
         ));
     };
-    engine::for_data(data).map_err(|error| {
+    let engine = engine::for_data(data).map_err(|error| {
         tracing::warn!(%error, "IMS run storage unavailable");
         respond(StatusCode::SERVICE_UNAVAILABLE, json!({"error": "Run storage unavailable"}))
-    })
+    })?;
+    super::install(&state.config, Some(data));
+    Ok(engine)
 }
 
 fn canonical_uuid(text: &str) -> Option<Uuid> {
@@ -127,6 +129,11 @@ pub(crate) async fn create(State(state): State<Arc<AppState>>, headers: HeaderMa
     let Ok(body) = serde_json::from_slice::<CreateBody>(&body) else {
         return respond(StatusCode::BAD_REQUEST, json!({"error": "Invalid request"}));
     };
+    if crate::provider::registered_provider(&body.provider)
+        .is_none_or(|provider| !provider.enabled(&state.config) || !provider.visible(&state.config))
+    {
+        return respond(StatusCode::BAD_REQUEST, json!({"error": "Unknown provider"}));
+    }
     if canonical_uuid(&body.source_manifest_id).is_none() {
         return respond(StatusCode::BAD_REQUEST, json!({"error": "Invalid sourceManifestId"}));
     }

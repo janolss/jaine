@@ -880,7 +880,7 @@ impl From<ReplyCall> for crate::provider::ToolCall {
 
 /// The dialogue and catalogue with calls and tools written the way replies are
 /// asked for, so the model has no nested form to copy.
-fn flattened(
+pub(crate) fn flattened(
     messages: &[crate::provider::Message],
     tools: &serde_json::Value,
 ) -> Result<serde_json::Value, serde_json::Error> {
@@ -908,7 +908,7 @@ const EMPTY_REPLY: &str = "Copilot reply was empty";
 
 /// What stays the same between the requests of a chat: the protocol and the
 /// catalogue. It is sent as the system message, which providers can cache.
-fn tool_loop_instructions(tools: &serde_json::Value) -> String {
+pub(crate) fn tool_loop_instructions(tools: &serde_json::Value) -> String {
     let catalogue = crate::catalogue::signatures(tools);
     let catalogue = if catalogue.is_empty() {
         NO_TOOLS.to_string()
@@ -1085,6 +1085,33 @@ fn tool_loop_message(
     let mut message = crate::provider::Message::new("assistant", content);
     message.tool_calls = calls;
     Ok(message)
+}
+
+/// Shared validation of a text-based tool-call envelope.
+pub(crate) fn parse_tool_loop_reply(
+    reply: &str,
+    tools: &serde_json::Value,
+) -> Result<crate::provider::Message, ()> {
+    let value = serde_json::from_str(unfenced(reply)).map_err(|_| ())?;
+    tool_loop_message(value, tools).map_err(|_| ())
+}
+
+pub(crate) fn parse_grounded_reply(
+    reply: &str,
+    tools: &serde_json::Value,
+) -> Result<crate::provider::Message, ()> {
+    let value: serde_json::Value = serde_json::from_str(unfenced(reply)).map_err(|_| ())?;
+    if let Some(fields) = value.as_object()
+        && fields
+            .keys()
+            .all(|key| ["role", "content", "tool_calls"].contains(&key.as_str()))
+        && value["role"] == "assistant"
+        && (value["content"].is_null() || value["content"].as_str() == Some(""))
+        && value["tool_calls"].as_array().is_some_and(Vec::is_empty)
+    {
+        return Ok(crate::provider::Message::new("assistant", ""));
+    }
+    tool_loop_message(value, tools).map_err(|_| ())
 }
 
 impl crate::provider::LlmProvider for ToolLoopPlanner {

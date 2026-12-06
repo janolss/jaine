@@ -10,13 +10,16 @@ use std::{
 
 fn example(name: &str) -> PathBuf {
     let exe = std::env::current_exe().unwrap();
-    let profile = exe.parent().unwrap().parent().unwrap();
-    let mut path = profile.join("examples").join(name);
-    if cfg!(windows) {
-        path.set_extension("exe");
+    for ancestor in exe.ancestors() {
+        let mut path = ancestor.join("examples").join(name);
+        if cfg!(windows) {
+            path.set_extension("exe");
+        }
+        if path.is_file() {
+            return path;
+        }
     }
-    assert!(path.is_file(), "missing example {}", path.display());
-    path
+    panic!("missing example {name} near {}", exe.display());
 }
 
 /// Copies the example into a fresh directory, as the real tests do.

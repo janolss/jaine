@@ -13616,6 +13616,34 @@ async fn a_project_can_be_deleted_with_everything_stored_for_it() {
 }
 
 #[tokio::test]
+async fn ims_create_rejects_disabled_codex_like_unknown_provider() {
+    const CHILD: &str = "JAINE_TEST_IMS_CODEX_DISABLED_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "integration_tests::ims_create_rejects_disabled_codex_like_unknown_provider"])
+            .env(CHILD, "1").env("JAINE_CODEX_ENABLED", "false")
+            .status().unwrap();
+        assert!(status.success());
+        return;
+    }
+    let server = serve(crate::router_with_project_data(test_config("http://127.0.0.1:1", 5000, false, 1), None)).await;
+    let client = reqwest::Client::new();
+    let mut responses = Vec::new();
+    for provider in ["codex", "unknown-provider"] {
+        let response = client.post(format!("{}/v1/ims/runs", server.url))
+            .bearer_auth("test-token")
+            .json(&json!({"projectId": "unused", "idempotencyKey": "key", "sourceManifestId": "unused", "provider": provider, "model": "test"}))
+            .send().await.unwrap();
+        let status = response.status();
+        let body: Value = response.json().await.unwrap();
+        responses.push((status, body));
+    }
+    assert_eq!(responses[0], responses[1]);
+    assert_eq!(responses[0].0, StatusCode::BAD_REQUEST);
+    assert_eq!(responses[0].1, json!({"error":"Unknown provider"}));
+}
+
+#[tokio::test]
 async fn ims_run_lives_on_the_server_and_is_driven_by_commands() {
     use crate::ims_run::tests::{Mock, Mode, Scripted};
     use std::{fs, path::PathBuf, sync::Arc, time::Duration};
@@ -13632,7 +13660,7 @@ async fn ims_run_lives_on_the_server_and_is_driven_by_commands() {
     let engine = crate::ims_run::engine::for_data(&data).unwrap();
     engine.set_factory(Arc::new(Scripted { backend: backend.clone(), repository: repo.clone() }));
     let agent = serve(crate::router_with_project_data(
-        test_config("http://127.0.0.1:1", 5000, false, 1),
+        test_config("http://127.0.0.1:1", 5000, true, 1),
         Some(data.clone()),
     ))
     .await;

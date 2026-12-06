@@ -22,13 +22,21 @@ function show(view) {
     $("notify").checked = view.notify;
     $("check-updates").checked = view.checkUpdates;
     $("debug-log").checked = view.debugLog;
+    $("codex-enabled").checked = !!(view.settings.codex || {}).enabled;
   }
   $("key-hint").textContent = two.hasKey
     ? "En nyckel är sparad. Lämna tomt för att behålla den."
     : "Ingen nyckel är sparad.";
-  const copilot = ((view.settings || {}).providers || []).find((p) => p.requiresLogin);
+  const copilot = ((view.settings || {}).providers || []).find((p) => p.id === "copilot-2c8-grounded");
   $("copilot-status").textContent = copilot ? COPILOT_LOGIN[copilot.login] || "Okänd" : "Ej tillgängligt";
   $("copilot-login").disabled = !copilot || copilot.login === "ready" || copilot.login === "pending";
+  const codex = ((view.settings || {}).providers || []).find((p) => p.id === "codex");
+  const codexSettings = (view.settings || {}).codex || {};
+  $("codex-status").textContent = codex ? COPILOT_LOGIN[codex.login] || "Okänd" : codexSettings.enabled && !codexSettings.available ? "Avstängd av miljöinställningen" : "Ej tillgängligt";
+  $("codex-login").disabled = !codex || codex.login === "ready" || codex.login === "pending";
+  $("codex-sandbox-row").hidden = !codexSettings.windowsSandbox;
+  $("codex-sandbox").disabled = !codexSettings.available || codexSettings.sandboxSetup === "pending";
+  $("codex-sandbox-status").textContent = ({pending: "Förbereder…", ready: "Klar", failed: "Kunde inte förbereda sandlådan"})[codexSettings.sandboxSetup] || "";
 }
 
 async function refresh() {
@@ -57,6 +65,15 @@ $("two-c8").addEventListener("submit", (event) => {
 });
 $("copilot-login").addEventListener("click", () => run($("copilot-login"), () => invoke("copilot_login").catch((e) => say(e))));
 $("open-log").addEventListener("click", () => run($("open-log"), () => invoke("open_log").catch((e) => say(e))));
+$("codex-login").addEventListener("click", () => run($("codex-login"), () => invoke("codex_login").catch((e) => say(e))));
+$("codex-sandbox").addEventListener("click", () => {
+  if (!window.confirm("Förbereda Codex Windows-sandlåda? Det kan ändra lokala sandlådeinställningar och behörigheter.")) return;
+  run($("codex-sandbox"), () => invoke("setup_codex_sandbox").catch((e) => say(e)));
+});
+$("codex-enabled").addEventListener("change", () => {
+  const enabled = $("codex-enabled").checked;
+  invoke("save_codex", { enabled }).catch((error) => { $("codex-enabled").checked = !enabled; say(error); });
+});
 $("restart").addEventListener("click", () => run($("restart"), () => invoke("restart").catch((e) => say(e))));
 for (const id of ["autostart", "notify", "check-updates", "debug-log"]) {
   $(id).addEventListener("change", () =>

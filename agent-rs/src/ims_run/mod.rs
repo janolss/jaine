@@ -344,6 +344,7 @@ pub(crate) fn install_sources(sources: std::sync::Arc<dyn agent::Sources>) {
 /// production agent, and runs that were active at the last stop wait for `resume`.
 pub(crate) fn install(config: &crate::config::Config, data: Option<&std::path::Path>) {
     let Some(data) = data else { return };
+    if !data.exists() { return; }
     match engine::for_data(data) {
         Ok(engine) => {
             let sources = SOURCES

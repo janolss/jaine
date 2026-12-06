@@ -276,11 +276,12 @@ pub(crate) fn private_directory(path: &Path) -> bool {
 }
 
 pub(crate) fn verified_cli(path: &Path) -> bool {
+    super::pins::expected_cli_sha256().is_some_and(|expected| verified_binary(path, expected))
+}
+
+pub(crate) fn verified_binary(path: &Path, expected: &str) -> bool {
     use sha2::{Digest, Sha256};
     use std::io::Read;
-    let Some(expected) = super::pins::expected_cli_sha256() else {
-        return false;
-    };
     let Some(parent) = path.parent() else {
         return false;
     };

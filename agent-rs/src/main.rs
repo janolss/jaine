@@ -2,6 +2,7 @@ mod approvals;
 mod catalogue;
 mod changes;
 mod chat;
+mod codex;
 mod compatibility;
 mod config;
 mod copilot;
@@ -887,6 +888,12 @@ async fn create_provider_session(
             json!({"error": "Unknown provider"}),
         );
     };
+    if selection.provider == "codex" && !registered.visible(&state.config) {
+        return model_selection_response(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "Unknown provider"}),
+        );
+    }
     let credential = match browser_pat(&headers, &state.config) {
         Ok(credential) => credential,
         Err(_) => {

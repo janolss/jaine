@@ -21,6 +21,7 @@ import urllib.request
 
 from build_distribution import start_file_for
 import fetch_copilot
+import fetch_codex
 import fetch_modelm8
 import platforms
 import proc
@@ -156,6 +157,23 @@ def verify_bundled_copilot(distribution, target=None):
                 digest.update(chunk)
         if digest.hexdigest() != expected:
             raise ValueError("Copilot distribution checksum mismatch")
+
+
+def verify_bundled_codex(distribution, target):
+    root = Path(distribution) / "codex"
+    cli = root / "bin" / ("codex.exe" if target == "windows-x64" else "codex")
+    license_path = root / "LICENSE"
+    if cli.is_symlink() or not proc.is_executable(cli):
+        raise ValueError("Missing bundled Codex CLI")
+    for path, expected in ((cli, fetch_codex.TARGETS[target][2]),
+                           (license_path, fetch_codex.LICENSE_HASH)):
+        if path.is_symlink() or not path.is_file() or fetch_copilot._sha256_file(path) != expected:
+            raise ValueError("Codex distribution checksum mismatch")
+    if target == "windows-x64":
+        for name, (_, expected) in fetch_codex.WINDOWS_HELPERS.items():
+            path = root / "codex-resources" / name
+            if path.is_symlink() or not path.is_file() or fetch_copilot._sha256_file(path) != expected:
+                raise ValueError("Codex sandbox helper checksum mismatch")
 
 
 def verify_web(base, assets=SIMPLE_ASSETS):
@@ -306,6 +324,7 @@ def verify(distribution):
     copilot = start_file_for(target) is not None
     if copilot:
         verify_bundled_copilot(distribution, target)
+        verify_bundled_codex(distribution, target)
     verify_agent_with_modelm8(distribution, lock["version"], copilot)
     if copilot:
         verify_simple_web(proc.agent_path(distribution), distribution.parent)

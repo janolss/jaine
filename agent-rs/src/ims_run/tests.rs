@@ -688,6 +688,39 @@ pub(crate) mod agent_loop {
     }
 
     #[tokio::test]
+    async fn codex_planner_drives_ims_source_tool_and_receives_its_result() {
+        let _guard = crate::codex::TEST_RUNTIME_LOCK.lock().await;
+        let parent = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target").join(format!("codex-ims-{}", uuid::Uuid::new_v4()));
+        let agent = crate::config::Config {
+            port: 0, agent_token: "synthetic-agent-secret".into(), cors_origin: None,
+            modelm8_url: String::new(), modelm8_command: None, modelm8_process: None,
+            mcp_timeout_ms: 100, ollama_base_url: String::new(), ollama_model: String::new(),
+            ollama_timeout_ms: 100, use_llm: true, max_tool_rounds: 1, source_grounded: true,
+            copilot: None, logins: Default::default(),
+        };
+        let provider = crate::codex::test_planner(&parent, &agent);
+        let store = store();
+        let backend = Mock::new(Mode::Ok);
+        let (run, _) = store.create_run(PROJECT, "codex", "m1", "i1", &super::agent()).unwrap();
+        let epoch = store.claim(&run.run_id).unwrap();
+        let job = job(&store, &run.run_id, epoch, RunMode::Fresh);
+        let sources: Arc<dyn Sources> = Arc::new(FakeSources);
+        let end = drive(Drive {
+            provider: &provider, backend: &backend, store: &store, sources: &sources,
+            data: std::path::Path::new(""), job: &job, modelm8_tools: &json!([]),
+            method_rules: None, call_timeout: Duration::from_secs(2),
+        }).await;
+        assert_eq!(end, End::Settled);
+        let view = store.view(&run.run_id).unwrap().unwrap();
+        assert_eq!(view.state, RunState::Blocked);
+        let events = store.events_after(&run.run_id, 0, 100).unwrap().events;
+        assert!(events.iter().any(|event| event.kind == "tool.completed" && event.data.to_string().contains("ims_source_list")));
+        assert!(events.iter().any(|event| event.message.contains("Källan lästes av JAIne")));
+        std::fs::remove_dir_all(parent).unwrap();
+    }
+
+    #[tokio::test]
     async fn the_agent_works_from_mission_to_decision_to_verified_completion() {
         let store = store();
         let backend = Mock::new(Mode::Reply(json!({"models": [{"modelId": "m-1", "title": "Sälj"}]})));

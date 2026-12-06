@@ -69,6 +69,10 @@ path = "tests/support/mock_diagnostics.rs"
 name = "mock-copilot"
 path = "tests/support/mock_copilot.rs"
 
+[[example]]
+name = "mock-codex"
+path = "tests/support/mock_codex.rs"
+
 [profile.release]
 lto = true
 codegen-units = 1

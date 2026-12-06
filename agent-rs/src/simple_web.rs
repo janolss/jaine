@@ -25,6 +25,7 @@ const CHOICES_FILE: &str = "web-model-choice.json";
 const MAX_CHOICES_BYTES: u64 = 16 * 1024;
 /// The provider and the repository chosen last, kept in the same way.
 const LAST_FILE: &str = "web-last-choice.json";
+static CODEX_SANDBOX_SETUP: Mutex<&str> = Mutex::new("not_started");
 
 type Choices = BTreeMap<String, String>;
 
@@ -88,6 +89,20 @@ impl Logins {
     /// the start. Callers that arrive during the look wait for it. A look that
     /// is dropped halfway (the page was reloaded) is made again.
     async fn look_for_saved(&self, config: &config::Config, id: &str) {
+        if id == "codex" {
+            let mut looked = self.1.lock().await;
+            if looked.contains(id) || !matches!(self.get(id), Login::NotStarted) {
+                return;
+            }
+            if let Some(codex) = crate::codex::Config::from_environment()
+                && codex.signed_in().await
+                && matches!(self.get(id), Login::NotStarted)
+            {
+                self.set(id, Login::Ready);
+            }
+            looked.insert(id.to_owned());
+            return;
+        }
         if id != COPILOT {
             return;
         }
@@ -156,6 +171,9 @@ async fn provider_login(
     let Some(provider) = provider::registered_provider(&id) else {
         return reply(StatusCode::NOT_FOUND, json!({"error":"Okänd provider"}));
     };
+    if !provider.visible(&state.config) {
+        return reply(StatusCode::NOT_FOUND, json!({"error":"Okänd provider"}));
+    }
     if !provider.enabled(&state.config) || !provider.requires_login(&state.config) {
         return reply(
             StatusCode::BAD_REQUEST,
@@ -187,7 +205,7 @@ async fn provider_login_status(
     if !provider_authorized(&headers, &state) {
         return reply(StatusCode::UNAUTHORIZED, json!({"error":"Obehörig"}));
     }
-    if provider::registered_provider(&id).is_none() {
+    if provider::registered_provider(&id).is_none_or(|provider| !provider.visible(&state.config)) {
         return reply(StatusCode::NOT_FOUND, json!({"error":"Okänd provider"}));
     }
     state.config.logins.look_for_saved(&state.config, &id).await;
@@ -214,6 +232,9 @@ async fn provider_models(
     let Some(provider) = provider::registered_provider(&id) else {
         return reply(StatusCode::NOT_FOUND, json!({"error":"Okänd provider"}));
     };
+    if !provider.visible(&state.config) {
+        return reply(StatusCode::NOT_FOUND, json!({"error":"Okänd provider"}));
+    }
     let models = if credential.is_some() {
         provider.session_models(&state.config, credential).await
     } else {
@@ -238,6 +259,14 @@ pub(crate) fn router(config: config::Config, data: Option<PathBuf>) -> Router {
     Router::new()
         .route("/v1/settings", get(settings).delete(forget_settings))
         .route("/v1/settings/2c8", axum::routing::put(update_settings))
+        .route(
+            "/v1/settings/codex",
+            axum::routing::put(update_codex_settings),
+        )
+        .route(
+            "/v1/settings/codex/sandbox",
+            post(start_codex_sandbox_setup),
+        )
         .route("/simple/", get(index))
         .route("/simple/app.js", get(script))
         .route("/simple/style.css", get(style))
@@ -976,6 +1005,71 @@ struct SettingsUpdate {
     allow_writes: bool,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CodexSettingsUpdate {
+    enabled: bool,
+}
+
+async fn start_codex_sandbox_setup(
+    State(state): State<Arc<SimpleState>>,
+    headers: HeaderMap,
+) -> Response {
+    if !authorized(&headers, &state) {
+        return reply(StatusCode::UNAUTHORIZED, json!({"error":"Obehörig"}));
+    }
+    if crate::platform::layout::host_target() != Some("windows-x64") {
+        return reply(
+            StatusCode::NOT_FOUND,
+            json!({"error":"Inställningen finns inte på denna plattform"}),
+        );
+    }
+    let Some(codex) = crate::codex::Config::from_environment() else {
+        return reply(
+            StatusCode::BAD_REQUEST,
+            json!({"error":"Aktivera Codex först"}),
+        );
+    };
+    {
+        let mut status = CODEX_SANDBOX_SETUP.lock().expect("sandbox setup lock");
+        if *status == "pending" {
+            return reply(
+                StatusCode::CONFLICT,
+                json!({"error":"Förberedelsen pågår redan"}),
+            );
+        }
+        *status = "pending";
+    }
+    tokio::spawn(async move {
+        let result = codex.setup_windows_sandbox().await;
+        *CODEX_SANDBOX_SETUP.lock().expect("sandbox setup lock") =
+            if result.is_ok() { "ready" } else { "failed" };
+    });
+    reply(StatusCode::ACCEPTED, json!({"status":"pending"}))
+}
+
+async fn update_codex_settings(
+    State(state): State<Arc<SimpleState>>,
+    headers: HeaderMap,
+    Json(request): Json<CodexSettingsUpdate>,
+) -> Response {
+    if !authorized(&headers, &state) {
+        return reply(StatusCode::UNAUTHORIZED, json!({"error":"Obehörig"}));
+    }
+    match state
+        .data
+        .as_deref()
+        .map(|dir| crate::codex::set_enabled(dir, request.enabled))
+    {
+        Some(Ok(())) => reply(StatusCode::OK, json!({"enabled":request.enabled})),
+        Some(Err(error)) => reply(StatusCode::CONFLICT, json!({"error":error})),
+        None => reply(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!({"error":"Inställningen kunde inte sparas"}),
+        ),
+    }
+}
+
 /// Changes the 2c8 settings. They are kept at once; modelM8 is started with them
 /// if it still waits for them, and otherwise they are used from the next start.
 async fn update_settings(
@@ -1129,6 +1223,12 @@ async fn settings(State(state): State<Arc<SimpleState>>, headers: HeaderMap) -> 
                 "saved": saved,
             },
             "providers": providers,
+            "codex": {
+                "enabled": state.data.as_deref().is_some_and(settings_store::codex_enabled),
+                "available": state.data.as_deref().is_some_and(settings_store::codex_effective_enabled),
+                "windowsSandbox": crate::platform::layout::host_target() == Some("windows-x64"),
+                "sandboxSetup": *CODEX_SANDBOX_SETUP.lock().expect("sandbox setup lock"),
+            },
             "savedChats": {"enabled": state.chats.as_ref().is_some_and(|store| store.enabled())},
         }),
     )
@@ -2222,6 +2322,49 @@ mod tests {
             "https://example.test/mt"
         );
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn codex_setting_requires_authentication_and_is_persisted() {
+        let dir = std::env::temp_dir().join(format!("jaine-codex-{}", uuid::Uuid::new_v4()));
+        crate::platform::private_fs::private_dir(&dir).unwrap();
+        let state = Arc::new(SimpleState {
+            config: test_config(String::new()),
+            choices: Mutex::new(None),
+            chats: None,
+            data: Some(dir.clone()),
+        });
+        let response = update_codex_settings(
+            State(state.clone()),
+            HeaderMap::new(),
+            Json(CodexSettingsUpdate { enabled: true }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert!(!settings_store::codex_enabled(&dir));
+        let mut headers = HeaderMap::new();
+        headers.insert(header::AUTHORIZATION, "Bearer test-token".parse().unwrap());
+        let response = update_codex_settings(
+            State(state),
+            headers,
+            Json(CodexSettingsUpdate { enabled: true }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(settings_store::codex_enabled(&dir));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn codex_sandbox_setup_requires_authentication() {
+        let state = Arc::new(SimpleState {
+            config: test_config(String::new()),
+            choices: Mutex::new(None),
+            chats: None,
+            data: None,
+        });
+        let response = start_codex_sandbox_setup(State(state), HeaderMap::new()).await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     }
 
     #[tokio::test]

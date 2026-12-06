@@ -96,6 +96,8 @@ pub(crate) enum ModelError {
     Ollama(#[from] OllamaError),
     #[error("{0}")]
     Copilot(#[from] crate::copilot::PlannerError),
+    #[error("{0}")]
+    Codex(#[from] crate::codex::Error),
 }
 
 impl ProviderError for ModelError {
@@ -103,6 +105,7 @@ impl ProviderError for ModelError {
         match self {
             Self::Ollama(error) => error.kind(),
             Self::Copilot(error) => error.kind(),
+            Self::Codex(error) => error.kind(),
         }
     }
 }
@@ -111,6 +114,7 @@ pub(crate) enum ModelClient {
     Ollama(OllamaClient),
     CopilotGrounded(crate::copilot::GroundedPlanner),
     CopilotTools(crate::copilot::ToolLoopPlanner),
+    Codex(crate::codex::Planner),
 }
 
 impl ModelClient {
@@ -119,6 +123,7 @@ impl ModelClient {
             Self::Ollama(_) => Ok(()),
             Self::CopilotGrounded(planner) => planner.check_message(message).map_err(Into::into),
             Self::CopilotTools(planner) => planner.check_message(message).map_err(Into::into),
+            Self::Codex(planner) => planner.check_message(message).map_err(Into::into),
         }
     }
 }
@@ -131,6 +136,7 @@ impl LlmProvider for ModelClient {
             Self::Ollama(client) => client.list_models().await.map_err(Into::into),
             Self::CopilotGrounded(client) => client.list_models().await.map_err(Into::into),
             Self::CopilotTools(client) => client.list_models().await.map_err(Into::into),
+            Self::Codex(client) => client.list_models().await.map_err(Into::into),
         }
     }
 
@@ -139,6 +145,7 @@ impl LlmProvider for ModelClient {
             Self::Ollama(client) => client.needs_tool_names(),
             Self::CopilotGrounded(client) => client.needs_tool_names(),
             Self::CopilotTools(client) => client.needs_tool_names(),
+            Self::Codex(client) => client.needs_tool_names(),
         }
     }
 
@@ -163,6 +170,7 @@ impl LlmProvider for ModelClient {
             Self::Ollama(client) => client.warm_up_key(),
             Self::CopilotGrounded(client) => client.warm_up_key(),
             Self::CopilotTools(client) => client.warm_up_key(),
+            Self::Codex(client) => client.warm_up_key(),
         }
     }
 
@@ -171,6 +179,7 @@ impl LlmProvider for ModelClient {
             Self::Ollama(client) => client.tool_rounds(configured),
             Self::CopilotGrounded(client) => client.tool_rounds(configured),
             Self::CopilotTools(client) => client.tool_rounds(configured),
+            Self::Codex(client) => client.tool_rounds(configured),
         }
     }
 
@@ -179,16 +188,18 @@ impl LlmProvider for ModelClient {
             Self::Ollama(client) => client.send(messages, tools).await.map_err(Into::into),
             Self::CopilotGrounded(client) => client.send(messages, tools).await.map_err(Into::into),
             Self::CopilotTools(client) => client.send(messages, tools).await.map_err(Into::into),
+            Self::Codex(client) => client.send(messages, tools).await.map_err(Into::into),
         }
     }
 }
 
 impl ModelClient {
-    /// Applies a turn's thinking setting to Ollama. Copilot takes its reasoning
-    /// level from its configuration.
+    /// Applies a turn's thinking setting to Ollama and Codex. Copilot takes its
+    /// reasoning level from its configuration.
     pub fn with_thinking(self, thinking: Option<&str>) -> Self {
         match self {
             Self::Ollama(client) => Self::Ollama(client.with_thinking(thinking)),
+            Self::Codex(client) => Self::Codex(client.with_thinking(thinking)),
             other => other,
         }
     }
@@ -234,12 +245,14 @@ pub trait RegisteredProvider: Sync {
 }
 
 struct OllamaProvider;
+struct CodexProvider;
 struct CopilotProvider {
     id: &'static str,
     needs_tools: bool,
 }
 
 static OLLAMA_PROVIDER: OllamaProvider = OllamaProvider;
+static CODEX_PROVIDER: CodexProvider = CodexProvider;
 static COPILOT_PROVIDER: CopilotProvider = CopilotProvider {
     id: "copilot-2c8-grounded",
     needs_tools: true,
@@ -258,8 +271,132 @@ pub fn registered_provider(id: &str) -> Option<&'static dyn RegisteredProvider> 
         .find(|provider| provider.id() == id)
 }
 
-pub fn registered_providers() -> [&'static dyn RegisteredProvider; 2] {
-    [&OLLAMA_PROVIDER, &COPILOT_PROVIDER]
+pub fn registered_providers() -> [&'static dyn RegisteredProvider; 3] {
+    [&OLLAMA_PROVIDER, &COPILOT_PROVIDER, &CODEX_PROVIDER]
+}
+
+static CODEX_IDENTITY: std::sync::LazyLock<std::sync::RwLock<uuid::Uuid>> =
+    std::sync::LazyLock::new(|| std::sync::RwLock::new(uuid::Uuid::new_v4()));
+
+impl RegisteredProvider for CodexProvider {
+    fn id(&self) -> &'static str {
+        "codex"
+    }
+    fn display_name(&self) -> &'static str {
+        "OpenAI Codex"
+    }
+    fn requires_binding(&self) -> bool {
+        true
+    }
+    fn requires_login(&self, _: &Config) -> bool {
+        true
+    }
+    fn enabled(&self, _: &Config) -> bool {
+        crate::codex::Config::from_environment().is_some()
+    }
+    fn visible(&self, config: &Config) -> bool {
+        self.enabled(config)
+    }
+    fn session_binding(
+        &self,
+        _: &Config,
+        credential: Option<&str>,
+    ) -> Option<sessions::ProviderBinding> {
+        if credential.is_some() {
+            return None;
+        }
+        Some(sessions::ProviderBinding::Server(
+            *CODEX_IDENTITY.read().ok()?,
+        ))
+    }
+    fn overview<'a>(&'a self, config: &'a Config) -> OverviewFuture<'a> {
+        Box::pin(async move {
+            serde_json::json!({"id":self.id(),"name":self.display_name(),"enabled":self.enabled(config),"status":"login_required","models":null,"requiresLogin":true})
+        })
+    }
+    fn login<'a>(&'a self, _: &'a Config) -> ProviderFuture<'a, ()> {
+        Box::pin(async move {
+            let codex = crate::codex::Config::from_environment().ok_or(AccessError::Unavailable)?;
+            *CODEX_IDENTITY
+                .write()
+                .map_err(|_| AccessError::Unavailable)? = uuid::Uuid::new_v4();
+            codex.login().await.map_err(|_| AccessError::Unavailable)
+        })
+    }
+    fn models<'a>(&'a self, _: &'a Config) -> ProviderFuture<'a, Vec<Value>> {
+        Box::pin(async move {
+            crate::codex::Config::from_environment()
+                .ok_or(AccessError::Unavailable)?
+                .models()
+                .await
+                .map_err(|_| AccessError::Unavailable)
+        })
+    }
+    fn session_models<'a>(
+        &'a self,
+        config: &'a Config,
+        credential: Option<&'a str>,
+    ) -> ProviderFuture<'a, Vec<Value>> {
+        if credential.is_some() {
+            Box::pin(async { Err(AccessError::Invalid) })
+        } else {
+            self.models(config)
+        }
+    }
+    fn legacy_text_only(&self) -> bool {
+        false
+    }
+    fn model_client(
+        &self,
+        config: &Config,
+        model: &str,
+        credential: Option<&str>,
+        grounded: bool,
+    ) -> Result<ModelClient, ModelError> {
+        if credential.is_some() {
+            return Err(crate::codex::Error::unavailable().into());
+        }
+        let codex =
+            crate::codex::Config::from_environment().ok_or(crate::codex::Error::unavailable())?;
+        Ok(ModelClient::Codex(crate::codex::Planner::new(
+            codex, model, config, grounded,
+        )))
+    }
+    fn agent_error(&self, error: &crate::grounded::GroundedError) -> String {
+        error.to_string()
+    }
+    fn open_session<'a>(
+        &'a self,
+        config: &'a Config,
+        repository: &'a str,
+        model: &'a str,
+        authentication: SessionAuthentication<'a>,
+    ) -> ProviderFuture<'a, String> {
+        Box::pin(async move {
+            if authentication.credential.is_some()
+                || authentication.mode.is_some_and(|mode| mode != "server")
+            {
+                return Err(AccessError::Invalid);
+            }
+            let codex = crate::codex::Config::from_environment().ok_or(AccessError::Unavailable)?;
+            if !codex.signed_in().await {
+                return Err(AccessError::Unavailable);
+            }
+            let models = codex.models().await.map_err(|_| AccessError::Unavailable)?;
+            if !models.iter().any(|entry| entry["id"] == model) {
+                return Err(AccessError::ModelUnavailable);
+            }
+            sessions::create_model_session(
+                repository,
+                ModelSelection {
+                    provider: self.id().into(),
+                    model: model.into(),
+                },
+                self.session_binding(config, None),
+            )
+            .map_err(|_| AccessError::Unavailable)
+        })
+    }
 }
 
 impl RegisteredProvider for OllamaProvider {

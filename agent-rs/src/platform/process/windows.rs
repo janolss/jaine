@@ -103,6 +103,16 @@ pub(crate) fn apply_base_env(command: &mut Command, profile: EnvProfile<'_>) {
                 .env("COPILOT_HOME", state)
                 .env("COPILOT_TELEMETRY_DISABLED", "true");
         }
+        EnvProfile::Codex { state } => {
+            command
+                .env("USERPROFILE", state)
+                .env("HOME", state)
+                .env("CODEX_HOME", state.join("codex"))
+                .env("APPDATA", state.join("config"))
+                .env("LOCALAPPDATA", state.join("cache"))
+                .env("TMP", state.join("tmp"))
+                .env("TEMP", state.join("tmp"));
+        }
     }
 }
 

@@ -69,6 +69,11 @@ class BuildDistributionTests(unittest.TestCase):
                 (path / "bin/copilot").write_bytes(b"synthetic cli")
                 (path / "LICENSE.md").write_bytes(b"synthetic license")
 
+            def fake_codex(path, target):
+                (path / "bin").mkdir(parents=True)
+                (path / "bin/codex").write_bytes(b"synthetic codex")
+                (path / "LICENSE").write_bytes(b"synthetic license")
+
             with mock.patch("build_distribution.platform.system", return_value="Darwin"), \
                     mock.patch("build_distribution.platform.machine", return_value="arm64"), \
                     mock.patch("build_distribution.AGENT_DIR", agent), \
@@ -76,6 +81,7 @@ class BuildDistributionTests(unittest.TestCase):
                     mock.patch("build_distribution.fetch_modelm8.load_lock", return_value={}), \
                     mock.patch("build_distribution.fetch_modelm8.fetch", side_effect=fake_fetch), \
                     mock.patch("build_distribution.fetch_copilot.fetch", side_effect=fake_copilot), \
+                    mock.patch("build_distribution.fetch_codex.fetch", side_effect=fake_codex), \
                     mock.patch("build_distribution.subprocess.run"):
                 build_distribution.build(destination, jar)
                 build_distribution.build(root / "agent-only")
@@ -84,6 +90,7 @@ class BuildDistributionTests(unittest.TestCase):
             self.assertTrue(os.access(destination / build_distribution.START_FILE, os.X_OK))
             self.assertEqual((destination / "copilot/bin/copilot").read_bytes(), b"synthetic cli")
             self.assertEqual((destination / "copilot/LICENSE.md").read_bytes(), b"synthetic license")
+            self.assertEqual((destination / "codex/bin/codex").read_bytes(), b"synthetic codex")
             archive = root / "distribution.tar.gz"
             with tarfile.open(archive, "w:gz") as tar:
                 tar.add(destination, arcname="distribution")
@@ -248,12 +255,18 @@ class BuildDistributionTests(unittest.TestCase):
             (path / "bin/copilot.exe").write_bytes(b"synthetic cli")
             (path / "LICENSE.md").write_bytes(b"synthetic license")
 
-        return agent, lock, fake_modelm8, fake_copilot
+        def fake_codex(path, target):
+            self.assertEqual(target, "windows-x64")
+            (path / "bin").mkdir(parents=True)
+            (path / "bin/codex.exe").write_bytes(b"synthetic codex")
+            (path / "LICENSE").write_bytes(b"synthetic license")
+
+        return agent, lock, fake_modelm8, fake_copilot, fake_codex
 
     def build_windows(self, root, name, **kwargs):
-        agent, lock, fake_modelm8, fake_copilot = self.windows_package(root) \
+        agent, lock, fake_modelm8, fake_copilot, fake_codex = self.windows_package(root) \
             if not (root / "agent").exists() else self._windows
-        self._windows = (agent, lock, fake_modelm8, fake_copilot)
+        self._windows = (agent, lock, fake_modelm8, fake_copilot, fake_codex)
         with mock.patch("build_distribution.platform.system", return_value="Windows"), \
                 mock.patch("build_distribution.platform.machine", return_value="AMD64"), \
                 mock.patch("build_distribution.AGENT_DIR", agent), \
@@ -261,6 +274,7 @@ class BuildDistributionTests(unittest.TestCase):
                 mock.patch("build_distribution.fetch_modelm8.load_lock", return_value={}), \
                 mock.patch("build_distribution.fetch_modelm8.fetch", side_effect=fake_modelm8), \
                 mock.patch("build_distribution.fetch_copilot.fetch", side_effect=fake_copilot), \
+                mock.patch("build_distribution.fetch_codex.fetch", side_effect=fake_codex), \
                 mock.patch("build_distribution.subprocess.run") as run:
             result = build_distribution.build(root / name, **kwargs)
             self.assertIn("x86_64-pc-windows-msvc", run.call_args.args[0])
