@@ -158,6 +158,14 @@ fn pilot_scope_binds_one_created_model_and_rejects_other_targets() {
     approve.decision_id = Some(build.decision_id);
     store.command(&run.run_id, &approve).unwrap();
     epoch = store.current_epoch(&run.run_id).unwrap();
+    let built = store.save_artifact(&run.run_id, epoch, "bygge", "evidence", &json!({"processes":[{"processId":"p1","modelId":model,"pilotBuildArtifactId":updated.artifact_id,"pilotReviewDecisionId":review.decision_id,"appliedDecisionIds":[]}]}).to_string(), &json!([])).unwrap();
+    store.record_plan_evidence(&run.run_id, epoch, "build", &built.artifact_id).unwrap();
+    let checked = store.save_artifact(&run.run_id, epoch, "granskning", "evidence", &json!({"models":[{"modelId":model,"errors":0,"warnings":0}]}).to_string(), &json!([])).unwrap();
+    store.record_plan_evidence(&run.run_id, epoch, "review", &checked.artifact_id).unwrap();
+    let delivery = store.save_artifact(&run.run_id, epoch, "leverans", "evidence", "Leveransrapport", &json!([])).unwrap();
+    store.record_plan_evidence(&run.run_id, epoch, "delivery", &delivery.artifact_id).unwrap();
+    let incomplete = DecisionRequest { title: "Granska leverans".into(), summary: "Leverans".into(), evidence: vec![built.artifact_id, checked.artifact_id, delivery.artifact_id], repository_id: None, classes: vec![], area: None };
+    assert!(store.request_decision_with_identity(&run.run_id, epoch, &incomplete, None, Some("delivery_review")).is_err(), "shared pilot decisions must be applied to every process");
     let built = store.save_artifact(&run.run_id, epoch, "bygge", "evidence", &json!({"processes":[{"processId":"p1","modelId":model,"pilotBuildArtifactId":updated.artifact_id,"pilotReviewDecisionId":review.decision_id,"appliedDecisionIds":["shared-1"]}]}).to_string(), &json!([])).unwrap();
     store.record_plan_evidence(&run.run_id, epoch, "build", &built.artifact_id).unwrap();
     let checked = store.save_artifact(&run.run_id, epoch, "granskning", "evidence", &json!({"models":[{"modelId":model,"errors":0,"warnings":0}]}).to_string(), &json!([])).unwrap();
