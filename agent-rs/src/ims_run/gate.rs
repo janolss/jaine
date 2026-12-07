@@ -31,6 +31,7 @@ const CREATE: &[&str] = &[
     // Repository set-up the assignment can call for; additive and inside the approved repository.
     "create_document_root",
     "create_document_type",
+    "create_description_type",
 ];
 
 const MODIFY: &[&str] = &[
@@ -330,6 +331,7 @@ impl<B: Backend> RunHandle<'_, B> {
                     && data.get("repositoryId").and_then(Value::as_str) == Some(frozen.args.get("repositoryId").and_then(Value::as_str).unwrap_or_default())
                     && data.get("languageIds").and_then(Value::as_array).is_some_and(|v| !v.is_empty())
                     && data.get("documentTypeIds").and_then(Value::as_array).is_some_and(|v| !v.is_empty())
+                    && data.get("descriptionTypeIds").and_then(Value::as_array).is_some_and(|v| !v.is_empty())
                     && data.get("documentId").and_then(Value::as_str).is_some_and(|s| !s.is_empty()));
                 if smoke && !smoke_passed {
                     (OpResult::Unknown, json!({"reason": "document smoke failed or cleanup is uncertain", "smoke": smoke_data}), Outcome::Unknown { op_id: op_id.clone(), reason: "document smoke or cleanup could not be verified; inspect the temporary fixture before continuing".into() })
