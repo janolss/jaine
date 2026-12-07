@@ -61,8 +61,38 @@ fn pilot_write_requires_current_preparation_approval() {
     assert!(store.request_decision_with_identity(&run.run_id, epoch, &pilot, None, Some("pilot_write")).is_err());
 }
 
-#[test]
-fn pilot_scope_binds_one_created_model_and_rejects_other_targets() {
+#[tokio::test]
+async fn failed_smoke_blocks_writes_until_reconciled() {
+    let store = store();
+    let (run, _) = store.create_run(PROJECT, "smoke-failure", "m1", "ims-plan-v3", &agent()).unwrap();
+    let mut epoch = store.claim(&run.run_id).unwrap();
+    let mut ids = Vec::new();
+    for item in ["sources", "register", "preparation", "design", "pilot_scope"] {
+        let content = if item == "pilot_scope" { r#"{"pilotTitle":"Pilot"}"# } else { "underlag" };
+        let artifact = store.save_artifact(&run.run_id, epoch, item, "analysis", content, &json!([])).unwrap();
+        store.record_plan_evidence(&run.run_id, epoch, item, &artifact.artifact_id).unwrap();
+        ids.push(artifact.artifact_id);
+    }
+    let prep = DecisionRequest { title: "Förberedelse".into(), summary: "Granska".into(), evidence: ids[..3].to_vec(), repository_id: None, classes: vec![], area: None };
+    let prep = store.request_decision_with_identity(&run.run_id, epoch, &prep, None, Some("preparation_review")).unwrap();
+    let mut approve = cmd("smoke-prep", store.view(&run.run_id).unwrap().unwrap().revision, CommandKind::Approve);
+    approve.decision_id = Some(prep.decision_id); store.command(&run.run_id, &approve).unwrap();
+    epoch = store.current_epoch(&run.run_id).unwrap();
+    let pilot = DecisionRequest { title: "Pilot".into(), summary: "Skapa".into(), evidence: ids[3..].to_vec(), repository_id: Some(REPO.into()), classes: vec![ToolClass::Create], area: None };
+    let pilot = store.request_decision_with_identity(&run.run_id, epoch, &pilot, None, Some("pilot_write")).unwrap();
+    let mut approve = cmd("smoke-pilot", store.view(&run.run_id).unwrap().unwrap().revision, CommandKind::Approve);
+    approve.decision_id = Some(pilot.decision_id); store.command(&run.run_id, &approve).unwrap();
+    epoch = store.current_epoch(&run.run_id).unwrap();
+    let backend = Mock::new(Mode::Reply(json!({"data":{"passed":false,"cleanupVerified":false,"repositoryId":REPO}})));
+    let h = handle(&store, &backend, &run.run_id, epoch);
+    assert!(matches!(h.execute("run_ims_document_smoke", args(json!({"sourceId":"source"})), true).await, Outcome::Unknown { .. }));
+    assert!(matches!(h.execute("create_process_model", args(json!({"title":"Pilot"})), true).await, Outcome::Refused { .. }));
+    assert_eq!(backend.count(), 1);
+    assert_eq!(store.view(&run.run_id).unwrap().unwrap().unresolved_operations.len(), 1);
+}
+
+#[tokio::test]
+async fn pilot_scope_binds_one_created_model_and_rejects_other_targets() {
     let store = store();
     let (run, _) = store.create_run(PROJECT, "pilot-scope", "m1", "ims-plan-v3", &agent()).unwrap();
     let mut epoch = store.claim(&run.run_id).unwrap();
@@ -93,6 +123,15 @@ fn pilot_scope_binds_one_created_model_and_rejects_other_targets() {
     let make = |tool: &str, class: ToolClass, args: Value| store::OpIntent { tool: tool.into(), class, repository_id: REPO.into(), target: None, args_digest: "digest".into(), summary: tool.into(), args };
     assert!(store.begin_operation(&run.run_id, epoch, &make("create_process_model", ToolClass::Create, json!({"title":"Annan"}))).is_err());
     assert!(store.begin_operation(&run.run_id, epoch, &make("create_process_model", ToolClass::Create, json!({"title":"Pilotprocess", "body":{}}))).is_err());
+    assert!(store.begin_operation(&run.run_id, epoch, &make("create_process_model", ToolClass::Create, json!({"title":"Pilotprocess"}))).is_err(), "pilot requires document smoke");
+    let backend = Mock::new(Mode::Reply(json!({"data":{"passed":true,"cleanupVerified":true,"reused":true,"allPass":true,"repositoryId":REPO,"languageIds":["sv"],"documentTypeIds":["type"],"documentId":"doc"}})));
+    let smoke = handle(&store, &backend, &run.run_id, epoch).execute("run_ims_document_smoke", args(json!({"sourceId":"source-1"})), true).await;
+    assert!(matches!(smoke, Outcome::Done { .. }), "{smoke:?}");
+    let change = store.begin_operation(&run.run_id, epoch, &make("create_document_type", ToolClass::Create, json!({}))).unwrap();
+    store.finish_operation(&run.run_id, &change, store::OpResult::Succeeded, json!({})).unwrap();
+    assert!(store.begin_operation(&run.run_id, epoch, &make("create_process_model", ToolClass::Create, json!({"title":"Pilotprocess"}))).is_err(), "changed document configuration invalidates the smoke result");
+    let smoke = handle(&store, &backend, &run.run_id, epoch).execute("run_ims_document_smoke", args(json!({"sourceId":"source-1"})), true).await;
+    assert!(matches!(smoke, Outcome::Done { .. }), "{smoke:?}");
     let create = store.begin_operation(&run.run_id, epoch, &make("create_process_model", ToolClass::Create, json!({"title":"Pilotprocess"}))).unwrap();
     let model = "44444444-4444-4444-8444-444444444444";
     store.finish_operation(&run.run_id, &create, store::OpResult::Succeeded, json!({"pilotModelId":model})).unwrap();

@@ -49,6 +49,7 @@ pub(crate) trait Sources: Send + Sync {
     /// Whether the originals are the ones the manifest was made from.
     fn verify(&self, data: &Path, project_id: &str, manifest_id: &str) -> Result<(), String>;
     fn validate_refs(&self, _data: &Path, _project_id: &str, _manifest_id: &str, _refs: &[String]) -> Result<(), String> { Ok(()) }
+    fn smoke_source_file(&self, _data: &Path, _project_id: &str, _manifest_id: &str, _source_id: &str, _relative_path: &str) -> Result<String, String> { Err("Källfilens plats kan inte verifieras".into()) }
 }
 
 /// Until the source adapter is connected, a run cannot start work.
@@ -397,7 +398,7 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                 return End::Cancelled;
             }
             let name = call.function.name.clone();
-            let args = match call.arguments() {
+            let mut args = match call.arguments() {
                 Ok(args) => args,
                 Err(error) => {
                     let mut message = Message::new("tool", json!({"error": error.to_string()}).to_string());
@@ -406,6 +407,22 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                     continue;
                 }
             };
+            if name == "run_ims_document_smoke" {
+                let source_id = args.get("sourceId").and_then(Value::as_str).unwrap_or_default();
+                let relative = args.get("relativePath").and_then(Value::as_str).unwrap_or_default();
+                match d.sources.smoke_source_file(d.data, &view.project_id, &view.source_manifest_id, source_id, relative) {
+                    Ok(path) => {
+                        args.insert("expectedSourceFile".into(), json!(path));
+                        args.insert("probeId".into(), json!(uuid::Uuid::new_v4().to_string()));
+                    },
+                    Err(why) => {
+                        let mut message = Message::new("tool", json!({"error": why}).to_string());
+                        message.tool_name = Some(name);
+                        messages.push(message);
+                        continue;
+                    }
+                }
+            }
             let mut settled = false;
             // Only names from the catalogue are reported; a model can invent others.
             let listed = tool_schemas.as_array().is_some_and(|tools| tools.iter().any(|t| t["function"]["name"] == name.as_str()));
@@ -814,6 +831,7 @@ impl super::engine::AgentFactory for ProviderAgent {
             let mut method_rules = writer.as_ref().unwrap_or(&shared).server_instructions().unwrap_or_default();
             if view.instruction_version == "ims-plan-v3" {
                 let scoped_documents = catalogue.as_array().is_some_and(|tools| tools.iter().any(|tool| tool["function"]["name"] == "link_documents_to_exclusive_model_symbol"));
+                let smoke_tool = catalogue.as_array().is_some_and(|tools| tools.iter().any(|tool| tool["function"]["name"] == "run_ims_document_smoke"));
                 let mut missing = Vec::new();
                 for topic in ["document-to-model", "source-fidelity", "ims-pilot"] {
                     let method = tokio::time::timeout(gate::CALL_TIMEOUT, backend.call("get_methodology", json!({"topic":topic}))).await;
@@ -825,11 +843,11 @@ impl super::engine::AgentFactory for ProviderAgent {
                     }
                 }
                 let analysis_method_missing = missing.iter().any(|topic| *topic == "document-to-model" || *topic == "source-fidelity");
-                if analysis_method_missing || (view.mandate.is_some() && (!scoped_documents || !missing.is_empty())) {
+                if analysis_method_missing || (view.mandate.is_some() && (!scoped_documents || !smoke_tool || !missing.is_empty())) {
                     if let Some(writer) = &writer { let _ = writer.close().await; }
-                    return block(&format!("Den installerade modelM8-versionen saknar metod eller verktyg för IMS. Saknade metoddelar: {}. Dokumentkopplingsverktyg tillgängligt: {}. Uppdatera modelM8 och fortsätt körningen.", missing.join(", "), scoped_documents));
+                    return block(&format!("Den installerade modelM8-versionen saknar metod eller verktyg för IMS. Saknade metoddelar: {}. Dokumentkopplingsverktyg tillgängligt: {}. Dokumentröktest tillgängligt: {}. Uppdatera modelM8 och fortsätt körningen.", missing.join(", "), scoped_documents, smoke_tool));
                 }
-                if !missing.is_empty() || !scoped_documents {
+                if !missing.is_empty() || !scoped_documents || !smoke_tool {
                     method_rules.push_str("\n\nDen installerade modelM8-versionen saknar delar av IMS-metoden; modellskrivning kräver en version som tillhandahåller dem.");
                 }
             }

@@ -20,6 +20,7 @@ pub(crate) const MAX_ARGS_BYTES: usize = 256 * 1024;
 pub(crate) const CALL_TIMEOUT: Duration = Duration::from_secs(120);
 
 const CREATE: &[&str] = &[
+    "run_ims_document_smoke",
     "create_process_model",
     "create_process_map",
     "create_symbol",
@@ -153,7 +154,7 @@ pub(crate) fn freeze(
     if tool == "lock_write_repository" && args.keys().any(|key| key != "repositoryId") {
         return Err("lock_write_repository takes only the target repositoryId".into());
     }
-    let target = ["modelId", "targetModelId", "symbolId", "title", "name"]
+    let target = ["modelId", "targetModelId", "symbolId", "probeId", "title", "name"]
         .iter()
         .find_map(|key| args.get(*key).and_then(Value::as_str))
         .map(|text| text.chars().take(120).collect::<String>());
@@ -318,10 +319,23 @@ impl<B: Backend> RunHandle<'_, B> {
                 let model_id = result.pointer("/data/uuid").or_else(|| result.pointer("/data/model/uuid"))
                     .and_then(Value::as_str).and_then(|id| Uuid::parse_str(id).ok()).map(|id| id.to_string());
                 let track_model = view.instruction_version == "ims-plan-v3" && frozen.tool == "create_process_model";
-                if (pilot_creation || track_model) && model_id.is_none() {
+                let smoke = view.instruction_version == "ims-plan-v3" && frozen.tool == "run_ims_document_smoke";
+                let smoke_data = result.get("data");
+                let smoke_passed = smoke_data.is_some_and(|data|
+                    data.get("passed").and_then(Value::as_bool) == Some(true)
+                    && data.get("cleanupVerified").and_then(Value::as_bool) == Some(true)
+                    && data.get("reused").and_then(Value::as_bool) == Some(true)
+                    && data.get("allPass").and_then(Value::as_bool) == Some(true)
+                    && data.get("repositoryId").and_then(Value::as_str) == Some(frozen.args.get("repositoryId").and_then(Value::as_str).unwrap_or_default())
+                    && data.get("languageIds").and_then(Value::as_array).is_some_and(|v| !v.is_empty())
+                    && data.get("documentTypeIds").and_then(Value::as_array).is_some_and(|v| !v.is_empty())
+                    && data.get("documentId").and_then(Value::as_str).is_some_and(|s| !s.is_empty()));
+                if smoke && !smoke_passed {
+                    (OpResult::Unknown, json!({"reason": "document smoke failed or cleanup is uncertain", "smoke": smoke_data}), Outcome::Unknown { op_id: op_id.clone(), reason: "document smoke or cleanup could not be verified; inspect the temporary fixture before continuing".into() })
+                } else if (pilot_creation || track_model) && model_id.is_none() {
                     (OpResult::Unknown, json!({"reason": "created model id missing"}), Outcome::Unknown { op_id: op_id.clone(), reason: "the model was created but its ID was not returned; inspect the repository".into() })
                 } else {
-                    (OpResult::Succeeded, json!({"digest": frozen.digest, "createdModelId": if track_model { model_id.clone() } else { None }, "pilotModelId": if pilot_creation { model_id } else { None }}), Outcome::Done { op_id: Some(op_id.clone()), result })
+                    (OpResult::Succeeded, json!({"digest": frozen.digest, "smokePassed": smoke && smoke_passed, "smoke": if smoke { smoke_data } else { None }, "createdModelId": if track_model { model_id.clone() } else { None }, "pilotModelId": if pilot_creation { model_id } else { None }}), Outcome::Done { op_id: Some(op_id.clone()), result })
                 }
             },
             Ok(Err(BackendError::NotSent(why))) => (
@@ -330,7 +344,7 @@ impl<B: Backend> RunHandle<'_, B> {
                 Outcome::Refused { reason: format!("The call was not sent: {why}.") },
             ),
             Ok(Err(BackendError::Rejected(why))) => {
-                let composite = matches!(frozen.tool.as_str(), "apply_model_proposal" | "create_process_map" | "add_process_step" | "link_document" | "link_documents_to_exclusive_model_symbol" | "set_activity_performer" | "set_activity_used_by" | "set_activity_controls");
+                let composite = matches!(frozen.tool.as_str(), "run_ims_document_smoke" | "apply_model_proposal" | "create_process_map" | "add_process_step" | "link_document" | "link_documents_to_exclusive_model_symbol" | "set_activity_performer" | "set_activity_used_by" | "set_activity_controls");
                 if view.instruction_version == "ims-plan-v3" && composite {
                     (OpResult::Unknown, json!({"reason": why}), Outcome::Unknown { op_id: op_id.clone(), reason: format!("a multi-step tool failed after it may have changed 2c8: {why}") })
                 } else {

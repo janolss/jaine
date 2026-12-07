@@ -78,6 +78,16 @@ impl Sources for Adapter {
         }
     }
 
+    fn smoke_source_file(&self, data: &Path, project_id: &str, manifest_id: &str, source_id: &str, relative_path: &str) -> Result<String, String> {
+        let (project, manifest) = ids(project_id, manifest_id)?;
+        let manifest = ims_sources::load_manifest(data, project, manifest)?;
+        let id = Uuid::parse_str(source_id).map_err(|_| "Ogiltigt käll-ID")?;
+        let source = manifest.sources.iter().find(|source| source.source_id == id && source.name == relative_path && source.status == "readable")
+            .ok_or("Röktestet kräver en läsbar källa och dess exakta sökväg i manifestet")?;
+        let root = manifest.source_folder.ok_or("Källmappens plats saknas i det äldre manifestet; välj mappen igen")?;
+        source_file_in_folder(Path::new(&root), &source.name)
+    }
+
     fn validate_refs(&self, data: &Path, project_id: &str, manifest_id: &str, refs: &[String]) -> Result<(), String> {
         let (project, manifest) = ids(project_id, manifest_id)?;
         let manifest = ims_sources::load_manifest(data, project, manifest)?;
@@ -88,5 +98,34 @@ impl Sources for Adapter {
             }
         }
         Ok(())
+    }
+}
+
+fn source_file_in_folder(root: &Path, relative_path: &str) -> Result<String, String> {
+    let root = std::fs::canonicalize(root).map_err(|_| "Källmappen är inte tillgänglig")?;
+    let file = std::fs::canonicalize(root.join(relative_path)).map_err(|_| "Källfilen är inte tillgänglig")?;
+    if !file.starts_with(&root) || !file.is_file() { return Err("Källfilen ligger inte i den valda mappen".into()); }
+    file.to_str().map(str::to_owned).ok_or_else(|| "Källfilens sökväg kan inte representeras".into())
+}
+
+#[cfg(test)]
+mod smoke_tests {
+    use super::*;
+
+    #[test]
+    fn selected_file_must_remain_inside_source_folder() {
+        let root = std::env::temp_dir().join(format!("ims-smoke-source-{}", Uuid::new_v4()));
+        let folder = root.join("sources");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("källa.txt"), "källa").unwrap();
+        std::fs::write(root.join("annan.txt"), "annan").unwrap();
+        assert_eq!(std::fs::canonicalize(folder.join("källa.txt")).unwrap().to_str().unwrap(), source_file_in_folder(&folder, "källa.txt").unwrap());
+        assert!(source_file_in_folder(&folder, "../annan.txt").is_err());
+        assert!(source_file_in_folder(&folder, "saknas.txt").is_err());
+        #[cfg(unix)] {
+            std::os::unix::fs::symlink(root.join("annan.txt"), folder.join("utanför.txt")).unwrap();
+            assert!(source_file_in_folder(&folder, "utanför.txt").is_err());
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

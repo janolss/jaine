@@ -1800,10 +1800,14 @@ fn validate_write_scope(tx: &Transaction, row: &Row, mandate: &Mandate, intent: 
     ).map_err(|_| "pilot scope is unavailable".to_owned())?;
     match intent.tool.as_str() {
         "lock_write_repository" | "create_document_root" | "create_document_type" => Ok(()),
+        "run_ims_document_smoke" if create_op.is_none() && model_id.is_none() => Ok(()),
         "link_document" if ["symbolId", "documentIds", "updateDocumentId", "updateDocumentBody"].iter().all(|key| intent.args.get(*key).is_none_or(Value::is_null)) => Ok(()),
         "create_process_model" if create_op.is_none() && model_id.is_none()
             && intent.args.get("title").and_then(Value::as_str) == Some(title.as_str())
-            && intent.args.get("body").is_none_or(Value::is_null) => Ok(()),
+            && intent.args.get("body").is_none_or(Value::is_null) => {
+                let passed: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM operations WHERE run_id=?1 AND repository_id=?2 AND tool='run_ims_document_smoke' AND state='succeeded' AND json_extract(evidence,'$.smokePassed')=1 AND seq=(SELECT MAX(seq) FROM operations WHERE run_id=?1 AND tool='run_ims_document_smoke') AND seq > COALESCE((SELECT MAX(seq) FROM operations WHERE run_id=?1 AND tool IN ('create_document_root','create_document_type') AND state IN ('succeeded','reconciledApplied')), 0))", params![row.run_id, intent.repository_id], |r| r.get(0)).map_err(|error| error.to_string())?;
+                if passed { Ok(()) } else { Err("A successful document smoke test with confirmed cleanup is required before creating the pilot".into()) }
+            },
         "apply_model_proposal" | "add_process_step" | "create_canvas_edge" | "move_canvas_vertices"
         | "update_canvas_edges" | "set_step_io" | "set_activity_controls" | "set_activity_performer"
         | "set_activity_used_by" | "update_model_description" | "update_swimlane_settings" | "place_in_swimlane"

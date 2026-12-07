@@ -28,6 +28,8 @@ pub(crate) struct Manifest {
     pub manifest_id: Uuid,
     pub project_id: Uuid,
     pub mission_text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_folder: Option<String>,
     pub sources: Vec<Source>,
 }
 
@@ -109,7 +111,8 @@ pub(crate) fn create_manifest(
         };
         sources.push(Source { source_id, name: entry.rel, status, sha256, chars });
     }
-    let manifest = Manifest { manifest_id, project_id, mission_text, sources };
+    let source_folder = Some(root.to_string_lossy().into_owned());
+    let manifest = Manifest { manifest_id, project_id, mission_text, source_folder, sources };
     let bytes = serde_json::to_vec(&manifest).map_err(|error| error.to_string())?;
     if bytes.len() as u64 > MAX_MANIFEST_BYTES {
         return Err("Källförteckningen är för stor".into());
@@ -306,7 +309,7 @@ mod tests {
         let path = dir.join(format!("{source_id}.txt"));
         write_new(&path, b"Original").unwrap();
         let manifest = Manifest {
-            manifest_id, project_id, mission_text: "Uppdrag".into(),
+            manifest_id, project_id, mission_text: "Uppdrag".into(), source_folder: None,
             sources: vec![Source { source_id, name: "test.txt".into(), status: "readable".into(),
                 sha256: Some(projects::source_digest("Original")), chars: 8 }],
         };
