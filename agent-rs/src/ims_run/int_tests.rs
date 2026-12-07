@@ -35,7 +35,7 @@ impl AgentFactory for Factory {
                 data: &data,
                 job: &job,
                 modelm8_tools: &catalogue, method_rules: None,
-                call_timeout: Duration::from_secs(2),
+                call_timeout: Duration::from_secs(2), inference_policy: Default::default(),
             })
             .await;
             *heard.lock().unwrap() = provider.seen.lock().unwrap().clone();

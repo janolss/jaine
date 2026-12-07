@@ -247,6 +247,13 @@ impl<B: Backend> RunHandle<'_, B> {
         args: Map<String, Value>,
         schema_has_repository: bool,
     ) -> Outcome {
+        self.execute_traced(tool, args, schema_has_repository, None).await
+    }
+
+    pub(crate) async fn execute_traced(
+        &self, tool: &str, args: Map<String, Value>, schema_has_repository: bool,
+        trace: Option<super::inference::ToolTrace>,
+    ) -> Outcome {
         let Some(class) = classify(tool) else {
             return Outcome::Refused {
                 reason: format!("{tool} is not available in IMS runs."),
@@ -299,7 +306,7 @@ impl<B: Backend> RunHandle<'_, B> {
         let store = self.store.clone();
         let run_id = self.run_id.to_owned();
         let epoch = self.epoch;
-        let begun = tokio::task::spawn_blocking(move || store.begin_operation(&run_id, epoch, &intent)).await;
+        let begun = tokio::task::spawn_blocking(move || store.begin_operation_traced(&run_id, epoch, &intent, trace)).await;
         let op_id = match begun {
             Ok(Ok(op_id)) => op_id,
             Ok(Err(refusal)) => return Outcome::Refused { reason: format!("{refusal}.") },

@@ -44,6 +44,8 @@ with higher priority exists. Copy the generated `AGENT_TOKEN` to the plugin's co
 | `OLLAMA_BASE_URL` | `http://localhost:11434` | Ollama server. |
 | `OLLAMA_MODEL` | `gemma4:12b-mlx` on macOS arm64, `gemma3:12b` elsewhere (the MLX build only exists on Apple silicon) | Default model for new sessions. |
 | `OLLAMA_TIMEOUT_MS` | `900000` | Timeout per Ollama request, including loading the model. Long on purpose: local models are slow and G1 analysis is a batch job. |
+| `JAINE_IMS_INFERENCE` | Unset | Optional JSON with IMS timeout and context reporting overrides by provider and model. |
+| `JAINE_DEBUG_LOG_FULL` | Off | With `JAINE_DEBUG_LOG=1`, includes fast successful IMS polling and the redacted Ollama request bodies for IMS. |
 | `MAX_TOOL_ROUNDS` | `6` | Tool rounds per turn in the tool loop (12 in web mode; doubled for Copilot). |
 | `SOURCE_GROUNDED` | `true` | `false` uses the generic tool loop instead of the source-grounded mode. See [chat](chat.md#the-three-answering-paths). |
 
@@ -244,3 +246,24 @@ credentials and non-canonical values are rejected at start.
 CORS is a browser protection, not authentication. A trusted origin gets the same
 permissions as the token. The `Host` check applies only to the web UI assets and
 is not a general DNS-rebinding protection for API clients.
+
+
+### IMS inference deadlines
+
+Set `JAINE_IMS_INFERENCE` in the agent process environment. Each model inherits its provider defaults and may override individual fields.
+
+```json
+{
+  "ollama": {
+    "defaults": { "totalMs": 900000 },
+    "models": {
+      "inkling-2-mini:26b-a5b-nvfp4": { "contextLimit": 65536 }
+    }
+  }
+}
+```
+
+- `totalMs` bounds model waiting and the optional retry together for one IMS iteration. The default comes from `OLLAMA_TIMEOUT_MS` for Ollama. Other providers have a 15-minute IMS cap in addition to their own transport or planner limits. Ollama connections also have a 30-second connection deadline.
+- `firstResponseMs` limits waiting for response body data. In adapters that deliver only a complete reply, this limits waiting for the reply. `idleMs` applies after body data has been observed and measures the time between observed data chunks. Both are opt-in. A buffered reply can be silent while inference is progressing.
+- `contextLimit` labels an operator-supplied value in telemetry. It does not configure the model context window. Missing measurements appear as null.
+- IMS retries a temporary unavailable or rate-limit error once when the iteration has time left. A deadline or persistent provider error leaves the run blocked at its saved state. Fortsätt starts reconciliation before new work. Stopping cancels the local provider wait. An already dispatched write remains subject to write-outcome tracking and read-back.

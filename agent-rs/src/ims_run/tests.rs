@@ -1060,7 +1060,7 @@ pub(crate) mod agent_loop {
         ]);
         drive(Drive {
             provider, backend, store, sources: &sources, data: std::path::Path::new(""), job, modelm8_tools: &catalogue, method_rules: None,
-            call_timeout: Duration::from_secs(2),
+            call_timeout: Duration::from_secs(2), inference_policy: Default::default(),
         })
         .await
     }
@@ -1120,7 +1120,7 @@ pub(crate) mod agent_loop {
         let end = drive(Drive {
             provider: &provider, backend: &backend, store: &store, sources: &sources,
             data: std::path::Path::new(""), job: &job, modelm8_tools: &json!([]),
-            method_rules: None, call_timeout: Duration::from_secs(2),
+            method_rules: None, call_timeout: Duration::from_secs(2), inference_policy: Default::default(),
         }).await;
         assert_eq!(end, End::Settled);
         let view = store.view(&run.run_id).unwrap().unwrap();
@@ -1180,6 +1180,12 @@ pub(crate) mod agent_loop {
         assert_eq!(done.models.len(), 1);
         assert!(done.models[0].verified);
         let events = store.events_after(&run, 0, 500).unwrap().events;
+        for event in events.iter().filter(|event| matches!(event.kind.as_str(), "checkpoint.saved" | "write.intent" | "decision.requested")) {
+            assert!(event.data["toolCallId"].is_string());
+            let request_id = &event.data["inference"]["requestId"];
+            assert!(request_id.is_string());
+            assert!(events.iter().any(|entry| entry.kind == "provider.finished" && &entry.data["requestId"] == request_id));
+        }
         let first = events.iter().position(|e| e.kind == "model.recorded").unwrap();
         assert_eq!(events[first].data["verified"], false, "unverified until read back");
         let checkpoints: Vec<bool> = events.iter().filter(|e| e.kind == "checkpoint.saved").map(|e| e.data["verified"].as_bool().unwrap()).collect();
@@ -1197,7 +1203,7 @@ pub(crate) mod agent_loop {
             let sources: Arc<dyn Sources> = Arc::new(FakeSources);
             let catalogue = json!([{"type": "function", "function": {"name": "create_process_model", "parameters": {"properties": {"repositoryId": {}}}}}]);
             let j = job(&store, &run, epoch, RunMode::Continue);
-            drive(Drive { provider: &provider, backend: &hang, store: &store, sources: &sources, data: std::path::Path::new(""), job: &j, modelm8_tools: &catalogue, method_rules: None, call_timeout: Duration::from_millis(100) }).await
+            drive(Drive { provider: &provider, backend: &hang, store: &store, sources: &sources, data: std::path::Path::new(""), job: &j, modelm8_tools: &catalogue, method_rules: None, call_timeout: Duration::from_millis(100), inference_policy: Default::default() }).await
         };
         assert_eq!(end, End::Settled);
         let view = store.view(&run).unwrap().unwrap();

@@ -1,10 +1,13 @@
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::config::Config;
-use crate::provider::{LlmProvider, Message, ProviderError, ProviderErrorKind, Written};
+use crate::provider::{
+    InferenceEvent, InferenceObserver, InferenceUsage, LlmProvider, Message, ProviderError,
+    ProviderErrorKind, Written,
+};
 
 #[derive(Debug, thiserror::Error)]
 pub enum OllamaError {
@@ -54,6 +57,7 @@ impl ProviderError for OllamaError {
 
 pub struct OllamaClient {
     client: reqwest::Client,
+    timeout: Duration,
     base_url: String,
     model: String,
     /// The thinking setting asked for in the current turn, if any.
@@ -78,10 +82,13 @@ fn thinking_word(value: &Value) -> Option<String> {
 
 impl OllamaClient {
     pub fn new(config: &Config) -> Result<Self, OllamaError> {
+        let timeout = Duration::from_millis(config.ollama_timeout_ms);
         Ok(Self {
             client: reqwest::Client::builder()
-                .timeout(Duration::from_millis(config.ollama_timeout_ms))
+                .connect_timeout(Duration::from_secs(30))
+                .timeout(timeout)
                 .build()?,
+            timeout,
             base_url: config.ollama_base_url.clone(),
             model: config.ollama_model.clone(),
             thinking: None,
@@ -95,6 +102,7 @@ impl OllamaClient {
                 .redirect(reqwest::redirect::Policy::none())
                 .no_proxy()
                 .build()?,
+            timeout,
             base_url: config.ollama_base_url.clone(),
             model: config.ollama_model.clone(),
             thinking: None,
@@ -208,6 +216,34 @@ impl LlmProvider for OllamaClient {
         result.map(|reply| reply.message)
     }
 
+    fn inference_timeout(&self) -> Duration {
+        self.timeout
+    }
+
+    async fn send_observed(
+        &self,
+        messages: &[Message],
+        tools: &Value,
+        timeout: Duration,
+        observe: &InferenceObserver<'_>,
+    ) -> Result<Message, OllamaError> {
+        let mut response = self.open_chat(&self.request(messages, tools), Some((observe, timeout))).await?;
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await? {
+            if !chunk.is_empty() {
+                observe(InferenceEvent::ResponseData);
+            }
+            body.extend_from_slice(&chunk);
+        }
+        let reply: ChatResponse = serde_json::from_slice(&body)
+            .map_err(|_| OllamaError::InvalidResponse("Ollama /api/chat returnerade ett ogiltigt svar".into()))?;
+        if reply.done == Some(false) {
+            return Err(OllamaError::InvalidResponse("Ollama /api/chat returnerade ett ofullständigt svar".into()));
+        }
+        observe(InferenceEvent::Usage(reply.usage.stats()));
+        Ok(reply.message)
+    }
+
     async fn send_watched(
         &self,
         messages: &[Message],
@@ -234,23 +270,50 @@ impl LlmProvider for OllamaClient {
 #[derive(Deserialize)]
 struct ChatResponse {
     message: Message,
+    done: Option<bool>,
     #[serde(flatten)]
     usage: Usage,
+    #[serde(skip)]
+    first_token_ms: Option<u64>,
 }
 
 /// Only logged, so an unexpected value must not reject the reply.
 #[derive(Default, Deserialize)]
 struct Usage {
     #[serde(default)]
+    total_duration: Value,
+    #[serde(default)]
     load_duration: Value,
     #[serde(default)]
     prompt_eval_count: Value,
+    #[serde(default)]
+    prompt_eval_cached_count: Value,
     #[serde(default)]
     prompt_eval_duration: Value,
     #[serde(default)]
     eval_count: Value,
     #[serde(default)]
     eval_duration: Value,
+    #[serde(default)]
+    done_reason: Value,
+}
+
+impl Usage {
+    fn stats(&self) -> InferenceUsage {
+        InferenceUsage {
+            total_ns: self.total_duration.as_u64(),
+            load_ns: self.load_duration.as_u64(),
+            prefill_ns: self.prompt_eval_duration.as_u64(),
+            decode_ns: self.eval_duration.as_u64(),
+            input_tokens: self.prompt_eval_count.as_u64(),
+            cached_input_tokens: self.prompt_eval_cached_count.as_u64(),
+            output_tokens: self.eval_count.as_u64(),
+            finish_reason: self.done_reason.as_str()
+                .filter(|reason| reason.len() <= 32 && reason.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+                .map(str::to_owned),
+            ..Default::default()
+        }
+    }
 }
 
 /// One line of a streamed reply.
@@ -267,6 +330,8 @@ struct StreamPart {
 /// The reply that the lines of a stream add up to.
 struct Streamed {
     message: Message,
+    started: Instant,
+    first_token_ms: Option<u64>,
 }
 
 impl Streamed {
@@ -287,6 +352,11 @@ impl Streamed {
             return Err(invalid("Ollama /api/chat avbröt svaret med ett fel"));
         }
         if let Some(message) = part.message {
+            if !message.tool_calls.is_empty() || !message.content.is_empty()
+                || message.thinking.as_ref().is_some_and(|text| !text.is_empty())
+            {
+                self.first_token_ms.get_or_insert_with(|| self.started.elapsed().as_millis() as u64);
+            }
             self.message.tool_calls.extend(message.tool_calls);
             if let Some(thinking) = message.thinking.filter(|t| !t.is_empty()) {
                 self.message
@@ -308,6 +378,8 @@ impl Streamed {
         Ok(part.done.then(|| ChatResponse {
             message: std::mem::replace(&mut self.message, Message::new("assistant", "")),
             usage: part.usage,
+            done: Some(true),
+            first_token_ms: self.first_token_ms,
         }))
     }
 }
@@ -363,6 +435,9 @@ impl OllamaClient {
             prompt_ms = usage.and_then(|u| ms(&u.prompt_eval_duration)),
             output_tokens = usage.and_then(|u| u.eval_count.as_u64()),
             output_ms = usage.and_then(|u| ms(&u.eval_duration)),
+            total_ms = usage.and_then(|u| ms(&u.total_duration)),
+            done_reason = ?usage.and_then(|u| u.stats().finish_reason),
+            first_token_ms = reply.and_then(|r| r.first_token_ms),
             first_answer_ms = first_answer_ms.map(|ms| ms as u64),
             ok = result.is_ok(),
             "Ollama call"
@@ -375,9 +450,12 @@ impl OllamaClient {
         request: &Value,
         mut watch: impl FnMut(Written<'_>),
     ) -> Result<ChatResponse, OllamaError> {
-        let mut response = self.open_chat(request).await?;
+        let started = Instant::now();
+        let mut response = self.open_chat(request, None).await?;
         let mut reply = Streamed {
             message: Message::new("assistant", ""),
+            started,
+            first_token_ms: None,
         };
         let mut pending = Vec::new();
         while let Some(chunk) = response.chunk().await? {
@@ -401,30 +479,46 @@ impl OllamaClient {
     }
 
     async fn post_chat(&self, request: &Value) -> Result<ChatResponse, OllamaError> {
-        Ok(self.open_chat(request).await?.json().await?)
+        Ok(self.open_chat(request, None).await?.json().await?)
     }
 
-    async fn open_chat(&self, request: &Value) -> Result<reqwest::Response, OllamaError> {
-        let started = std::time::Instant::now();
-        crate::debuglog::log(
-            "ollama.request",
-            json!({"method": "POST", "url": format!("{}/api/chat", self.base_url), "body": request}),
-        );
-        let response = self
-            .client
-            .post(format!("{}/api/chat", self.base_url))
-            .json(request)
-            .send()
+    async fn open_chat(&self, request: &Value, observed: Option<(&InferenceObserver<'_>, Duration)>) -> Result<reqwest::Response, OllamaError> {
+        let started = Instant::now();
+        let builder = self.client.post(format!("{}/api/chat", self.base_url)).json(request);
+        let wire_request = match observed {
+            Some((_, timeout)) => builder.timeout(timeout).build()?,
+            None => builder.build()?,
+        };
+        if let Some((observe, _)) = observed
+            && let Some(bytes) = wire_request.body().and_then(reqwest::Body::as_bytes)
+        {
+            observe(InferenceEvent::RequestBody { bytes: bytes.len() });
+        }
+        let full_log = observed.is_none() || crate::debuglog::full();
+        if full_log && crate::debuglog::enabled() {
+            crate::debuglog::log(
+                "ollama.request",
+                json!({"method": "POST", "url": format!("{}/api/chat", self.base_url), "body": request}),
+            );
+        }
+        let response = self.client.execute(wire_request)
             .await
             .map_err(|error| {
-                crate::debuglog::log("ollama.error", json!({"url": "/api/chat", "error": error.to_string(), "ms": started.elapsed().as_millis() as u64}));
+                if full_log {
+                    crate::debuglog::log("ollama.error", json!({"url": "/api/chat", "error": http_error_description(&error), "ms": started.elapsed().as_millis() as u64}));
+                }
                 error
             })?;
         let status = response.status();
-        crate::debuglog::log(
-            "ollama.response",
-            json!({"url": "/api/chat", "status": status.as_u16(), "ms": started.elapsed().as_millis() as u64}),
-        );
+        if let Some((observe, _)) = observed {
+            observe(InferenceEvent::ResponseHeaders);
+        }
+        if full_log {
+            crate::debuglog::log(
+                "ollama.response",
+                json!({"url": "/api/chat", "status": status.as_u16(), "ms": started.elapsed().as_millis() as u64}),
+            );
+        }
         if !status.is_success() {
             return Err(OllamaError::Response {
                 endpoint: "/api/chat",
@@ -432,5 +526,51 @@ impl OllamaClient {
             });
         }
         Ok(response)
+    }
+}
+
+#[cfg(test)]
+mod inference_tests {
+    use std::sync::Mutex;
+
+    use axum::{Router, body::Bytes, routing::post};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn observed_request_measures_the_ollama_body_with_multibyte_text() {
+        let wire_bytes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let capture = wire_bytes.clone();
+        let server = crate::integration_tests::serve(Router::new().route("/api/chat", post(move |body: Bytes| async move {
+            capture.store(body.len(), std::sync::atomic::Ordering::SeqCst);
+            axum::Json(json!({
+                "message": {"role":"assistant", "content":"klart"},
+                "done_reason":"stop",
+                "total_duration":8000000,
+                "load_duration":1000000,
+                "prompt_eval_count":17,
+                "prompt_eval_cached_count":5,
+                "prompt_eval_duration":4000000,
+                "eval_count":3,
+                "eval_duration":2000000
+            }))
+        }))).await;
+        let mut config = crate::integration_tests::test_config(&server.url, 2000, true, 1);
+        config.ollama_base_url = server.url.clone();
+        let client = OllamaClient::new(&config).unwrap();
+        let observed = Mutex::new(Vec::new());
+        let reply = client.send_observed(
+            &[Message::new("user", "Granska källorna → 日本語")], &json!([]), Duration::from_secs(2),
+            &|event| observed.lock().unwrap().push(event),
+        ).await.unwrap();
+        assert_eq!(reply.content, "klart");
+        let facts = observed.into_inner().unwrap();
+        assert!(matches!(facts[0], InferenceEvent::RequestBody { bytes } if bytes == wire_bytes.load(std::sync::atomic::Ordering::SeqCst)));
+        assert!(matches!(facts[1], InferenceEvent::ResponseHeaders));
+        assert!(matches!(facts[2], InferenceEvent::ResponseData));
+        let Some(InferenceEvent::Usage(usage)) = facts.last() else { panic!("missing usage") };
+        assert_eq!(usage.total_ns, Some(8_000_000));
+        assert_eq!(usage.cached_input_tokens, Some(5));
+        assert_eq!(usage.finish_reason.as_deref(), Some("stop"));
     }
 }

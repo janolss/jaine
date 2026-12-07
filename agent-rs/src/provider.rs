@@ -1,6 +1,7 @@
 use std::fmt::Display;
 use std::future::Future;
 use std::pin::Pin;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -38,6 +39,32 @@ pub enum Written<'a> {
     Answer(&'a str),
 }
 
+/// Optional measurements at the provider's transport boundary.
+#[derive(Default, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InferenceUsage {
+    pub total_ns: Option<u64>,
+    pub load_ns: Option<u64>,
+    pub prefill_ns: Option<u64>,
+    pub decode_ns: Option<u64>,
+    pub input_tokens: Option<u64>,
+    pub cached_input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub reasoning_tokens: Option<u64>,
+    pub first_token_ms: Option<f64>,
+    pub request_body_bytes: Option<u64>,
+    pub finish_reason: Option<String>,
+}
+
+pub enum InferenceEvent {
+    RequestBody { bytes: usize },
+    ResponseHeaders,
+    ResponseData,
+    Usage(InferenceUsage),
+}
+
+pub type InferenceObserver<'a> = dyn Fn(InferenceEvent) + Send + Sync + 'a;
+
 pub trait LlmProvider {
     type Error: ProviderError;
 
@@ -47,6 +74,21 @@ pub trait LlmProvider {
         messages: &[Message],
         tools: &Value,
     ) -> impl Future<Output = Result<Message, Self::Error>> + Send;
+
+    fn inference_timeout(&self) -> Duration {
+        Duration::from_secs(900)
+    }
+
+    fn send_observed(
+        &self,
+        messages: &[Message],
+        tools: &Value,
+        timeout: Duration,
+        observe: &InferenceObserver<'_>,
+    ) -> impl Future<Output = Result<Message, Self::Error>> + Send {
+        let _ = (timeout, observe);
+        self.send(messages, tools)
+    }
     /// Whether the instructions should name the tools, which is redundant for a
     /// provider that writes the catalogue into its own instructions.
     fn needs_tool_names(&self) -> bool {
@@ -130,6 +172,27 @@ impl ModelClient {
 
 impl LlmProvider for ModelClient {
     type Error = ModelError;
+
+    fn inference_timeout(&self) -> Duration {
+        match self {
+            Self::Ollama(client) => client.inference_timeout(),
+            _ => Duration::from_secs(900),
+        }
+    }
+
+    async fn send_observed(
+        &self,
+        messages: &[Message],
+        tools: &Value,
+        timeout: Duration,
+        observe: &InferenceObserver<'_>,
+    ) -> Result<Message, Self::Error> {
+        match self {
+            Self::Ollama(client) => client.send_observed(messages, tools, timeout, observe).await.map_err(Into::into),
+            Self::CopilotTools(client) => client.send_observed(messages, tools, timeout, observe).await.map_err(Into::into),
+            _ => self.send(messages, tools).await,
+        }
+    }
 
     async fn list_models(&self) -> Result<Vec<String>, Self::Error> {
         match self {

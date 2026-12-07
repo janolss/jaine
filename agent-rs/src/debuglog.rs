@@ -22,6 +22,7 @@ static ACTIVE: OnceLock<LogState> = OnceLock::new();
 struct LogState {
     path: Option<PathBuf>,
     enabled: bool,
+    full: bool,
     secrets: Mutex<Vec<String>>,
     write: Mutex<()>,
 }
@@ -30,12 +31,17 @@ pub(crate) fn enabled() -> bool {
     ACTIVE.get().is_some_and(|active| active.enabled)
 }
 
+pub(crate) fn full() -> bool {
+    ACTIVE.get().is_some_and(|active| active.full)
+}
+
 /// Sets up logging. A second call is ignored.
 pub(crate) fn start(data: Option<&Path>) -> bool {
     let enabled = std::env::var("JAINE_DEBUG_LOG").is_ok_and(|value| matches!(value.as_str(), "1" | "true"));
     let _ = ACTIVE.set(LogState {
         path: data.map(|dir| dir.join(FILE)),
         enabled,
+        full: std::env::var("JAINE_DEBUG_LOG_FULL").is_ok_and(|value| matches!(value.as_str(), "1" | "true")),
         secrets: Mutex::new(Vec::new()),
         write: Mutex::new(()),
     });
@@ -202,14 +208,26 @@ pub(crate) async fn requests(request: Request, next: Next) -> Response {
         .and_then(|value| value.to_str().ok().map(str::to_owned));
     let started = std::time::Instant::now();
     let response = next.run(request).await;
-    if !path.starts_with("/v1/debug-log") {
+    let ms = started.elapsed().as_millis() as u64;
+    if !path.starts_with("/v1/debug-log")
+        && (full() || !routine_poll(&method, &path, response.status(), ms))
+    {
         log(
             "agent.request",
             json!({"method": method, "path": path, "bodyBytes": length,
-                "status": response.status().as_u16(), "ms": started.elapsed().as_millis() as u64}),
+                "status": response.status().as_u16(), "ms": ms}),
         );
     }
     response
+}
+
+fn routine_poll(method: &str, path: &str, status: StatusCode, ms: u64) -> bool {
+    if method != "GET" || status != StatusCode::OK || ms >= 250 {
+        return false;
+    }
+    let Some(rest) = path.strip_prefix("/v1/ims/runs/") else { return false };
+    let (run, suffix) = rest.split_once('/').unwrap_or((rest, ""));
+    !run.is_empty() && matches!(suffix, "" | "events")
 }
 
 /// `GET /v1/debug-log?bytes=N`: whether logging is on, where the file is and its end.
@@ -266,5 +284,23 @@ mod tests {
     fn timestamps_are_utc() {
         assert_eq!(timestamp(0), "1970-01-01T00:00:00.000Z");
         assert_eq!(timestamp(1_700_000_000_123), "2023-11-14T22:13:20.123Z");
+    }
+}
+
+#[cfg(test)]
+mod polling_tests {
+    use super::*;
+
+    #[test]
+    fn only_fast_successful_ims_status_and_event_requests_are_routine() {
+        let status = "/v1/ims/runs/run-1";
+        let events = "/v1/ims/runs/run-1/events";
+        assert!(routine_poll("GET", status, StatusCode::OK, 249));
+        assert!(routine_poll("GET", events, StatusCode::OK, 5));
+        assert!(!routine_poll("GET", events, StatusCode::OK, 250));
+        assert!(!routine_poll("GET", events, StatusCode::UNAUTHORIZED, 5));
+        assert!(!routine_poll("GET", "/v1/ims/runs", StatusCode::OK, 5));
+        assert!(!routine_poll("GET", "/v1/ims/runs/run-1/artifacts/a", StatusCode::OK, 5));
+        assert!(!routine_poll("POST", status, StatusCode::OK, 5));
     }
 }

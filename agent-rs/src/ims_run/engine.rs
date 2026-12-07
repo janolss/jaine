@@ -29,8 +29,8 @@ pub(crate) enum Mode {
     Reconcile,
 }
 
-/// Tells a worker that it should wrap up. It is only checked between calls: a write
-/// that was sent is always awaited.
+/// Cancels provider and read waits. A write that was sent remains in the journal
+/// while the worker waits for its outcome.
 #[derive(Default)]
 pub(crate) struct Cancel {
     flag: AtomicBool,
@@ -161,57 +161,36 @@ impl Engine {
 
     /// Acts on the run's committed state. Idempotent: calling it twice starts one worker.
     pub(crate) fn dispatch(self: &Arc<Self>, run_id: &str) {
-        let view = match self.store.view(run_id) {
-            Ok(Some(view)) => view,
-            _ => return,
-        };
-        match view.state {
+        let mut workers = self.workers.lock().expect("workers lock");
+        let Ok((state, epoch)) = self.store.worker_state(run_id) else { return };
+        let (epoch, mode) = match state {
             RunState::Queued => match self.store.claim(run_id) {
-                Ok(epoch) => self.spawn(run_id, epoch, Mode::Fresh),
-                Err(error) => tracing::warn!(%error, "could not claim a queued IMS run"),
+                Ok(epoch) => (epoch, Mode::Fresh),
+                Err(error) => {
+                    tracing::debug!(%error, "could not claim a queued IMS run");
+                    return;
+                }
             },
-            RunState::Running => match self.store.current_epoch(run_id) {
-                Ok(epoch) => self.spawn(run_id, epoch, Mode::Continue),
-                Err(_) => {}
-            },
-            RunState::Reconciling => match self.store.current_epoch(run_id) {
-                Ok(epoch) => self.spawn(run_id, epoch, Mode::Reconcile),
-                Err(_) => {}
-            },
-            RunState::Stopping => {
-                self.cancel_workers(run_id);
-                let engine = self.clone();
-                let run_id = run_id.to_owned();
-                tokio::spawn(async move { engine.settle_stop(&run_id).await });
-            }
-            RunState::Stopped | RunState::Blocked | RunState::Completed | RunState::WaitingForDecision => {
-                self.cancel_workers(run_id);
-            }
-        }
-    }
-
-    fn cancel_workers(&self, run_id: &str) {
-        if let Some(worker) = self.workers.lock().expect("workers lock").remove(run_id) {
-            worker.cancel.cancel();
-        }
-    }
-
-    fn spawn(self: &Arc<Self>, run_id: &str, epoch: i64, mode: Mode) {
-        let cancel = Arc::new(Cancel::default());
-        {
-            let mut workers = self.workers.lock().expect("workers lock");
-            if workers.get(run_id).is_some_and(|w| w.epoch == epoch) {
+            RunState::Running => (epoch, Mode::Continue),
+            RunState::Reconciling => (epoch, Mode::Reconcile),
+            RunState::Stopping | RunState::Stopped | RunState::Blocked | RunState::Completed | RunState::WaitingForDecision => {
+                if let Some(worker) = workers.remove(run_id) {
+                    worker.cancel.cancel();
+                }
+                if state == RunState::Stopping {
+                    let engine = self.clone();
+                    let run_id = run_id.to_owned();
+                    tokio::spawn(async move { engine.settle_stop(&run_id, epoch).await });
+                }
                 return;
             }
-            if let Some(old) = workers.insert(
-                run_id.to_owned(),
-                Worker {
-                    epoch,
-                    cancel: cancel.clone(),
-                },
-            ) {
-                old.cancel.cancel();
-            }
+        };
+        if workers.get(run_id).is_some_and(|worker| worker.epoch == epoch) {
+            return;
+        }
+        let cancel = Arc::new(Cancel::default());
+        if let Some(old) = workers.insert(run_id.to_owned(), Worker { epoch, cancel: cancel.clone() }) {
+            old.cancel.cancel();
         }
         let job = Job {
             store: self.store.clone(),
@@ -233,17 +212,13 @@ impl Engine {
 
     /// An agent that returns while its run is still `running` has not finished it.
     fn worker_ended(&self, run_id: &str, epoch: i64, panicked: bool) {
-        {
-            let mut workers = self.workers.lock().expect("workers lock");
-            if workers.get(run_id).is_some_and(|w| w.epoch == epoch) {
-                workers.remove(run_id);
-            }
-        }
-        let Ok(Some(view)) = self.store.view(run_id) else { return };
-        if self.store.current_epoch(run_id).ok() != Some(epoch) {
+        let mut workers = self.workers.lock().expect("workers lock");
+        if !workers.get(run_id).is_some_and(|worker| worker.epoch == epoch) {
             return;
         }
-        if matches!(view.state, RunState::Running | RunState::Reconciling) {
+        workers.remove(run_id);
+        let Ok((state, current_epoch)) = self.store.worker_state(run_id) else { return };
+        if current_epoch == epoch && matches!(state, RunState::Running | RunState::Reconciling) {
             let why = if panicked {
                 "Agenten avslutades oväntat."
             } else {
@@ -253,14 +228,14 @@ impl Engine {
         }
     }
 
-    async fn settle_stop(&self, run_id: &str) {
+    async fn settle_stop(&self, run_id: &str, epoch: i64) {
         let grace = *self.grace.lock().expect("grace lock");
         let deadline = tokio::time::Instant::now() + grace;
         loop {
             let give_up = tokio::time::Instant::now() >= deadline;
             let store = self.store.clone();
             let id = run_id.to_owned();
-            let settled = tokio::task::spawn_blocking(move || store.settle_stop(&id, give_up)).await;
+            let settled = tokio::task::spawn_blocking(move || store.settle_stop_for_epoch(&id, Some(epoch), give_up)).await;
             match settled {
                 Ok(Ok((_, true))) => return,
                 Ok(Ok((_, false))) if !give_up => {

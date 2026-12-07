@@ -1135,6 +1135,16 @@ impl crate::provider::LlmProvider for ToolLoopPlanner {
         messages: &[crate::provider::Message],
         tools: &serde_json::Value,
     ) -> Result<crate::provider::Message, Self::Error> {
+        self.send_observed(messages, tools, self.0.copilot.timeout, &|_| {}).await
+    }
+
+    async fn send_observed(
+        &self,
+        messages: &[crate::provider::Message],
+        tools: &serde_json::Value,
+        _timeout: Duration,
+        observe: &crate::provider::InferenceObserver<'_>,
+    ) -> Result<crate::provider::Message, Self::Error> {
         let payload = flattened(messages, tools).map_err(|_| PlannerError::InvalidPlan)?;
         if self.0.contains_secret_value(&payload) {
             return Err(PlannerError::Safety);
@@ -1160,7 +1170,7 @@ impl crate::provider::LlmProvider for ToolLoopPlanner {
                     PlannerError::InvalidPlan
                 });
             }
-            let reply = match run(&copilot, &prompt, vec![]).await {
+            let reply = match run_observed(&copilot, &prompt, vec![], Some(observe)).await {
                 Ok(reply) => reply,
                 // An empty reply is corrected like any other unusable one.
                 Err(error) if error == EMPTY_REPLY => String::new(),
@@ -1507,9 +1517,18 @@ async fn run(
     message: &str,
     history: Vec<sessions::ChatTurn>,
 ) -> Result<String, String> {
+    run_observed(config, message, history, None).await
+}
+
+async fn run_observed(
+    config: &Config,
+    message: &str,
+    history: Vec<sessions::ChatTurn>,
+    observe: Option<&crate::provider::InferenceObserver<'_>>,
+) -> Result<String, String> {
     let mut timing = crate::timing::Timing::start();
     let mut reused = false;
-    let result = exchange(config, message, &history, &mut timing, &mut reused).await;
+    let result = exchange(config, message, &history, &mut timing, &mut reused, observe).await;
     timing.mark("closed");
     tracing::debug!(
         target: crate::timing::TARGET,
@@ -1532,6 +1551,7 @@ async fn exchange(
     history: &[sessions::ChatTurn],
     timing: &mut crate::timing::Timing,
     reused: &mut bool,
+    observe: Option<&crate::provider::InferenceObserver<'_>>,
 ) -> Result<String, String> {
     let keeper = config.pool.as_ref().zip(RuntimeKey::of(config));
     let (mut kept, generation) = keeper
@@ -1559,6 +1579,7 @@ async fn exchange(
                 &runtime.directory.path,
                 prepare_by,
                 timing,
+                observe,
             ),
         )
         .await;
@@ -1779,6 +1800,7 @@ async fn ask(
     dir: &std::path::Path,
     prepare_by: tokio::time::Instant,
     timing: &mut crate::timing::Timing,
+    observe: Option<&crate::provider::InferenceObserver<'_>>,
 ) -> Result<(String, Session), AskFailure> {
     let options = CreateSessionOptions::default()
         .with_model(&config.model)
@@ -1890,6 +1912,18 @@ async fn ask(
                         timing.event(&event_mark(&event.event_type, &event.data));
                         if event.event_type == "assistant.usage" {
                             log_usage(&event.data);
+                            if let Some(observe) = observe {
+                                let data = &event.data;
+                                observe(crate::provider::InferenceEvent::Usage(crate::provider::InferenceUsage {
+                                    input_tokens: data["inputTokens"].as_u64(),
+                                    cached_input_tokens: data["cacheReadTokens"].as_u64(),
+                                    output_tokens: data["outputTokens"].as_u64(),
+                                    reasoning_tokens: data["reasoningTokens"].as_u64(),
+                                    first_token_ms: data["timeToFirstTokenMs"].as_f64().filter(|ms| *ms >= 0.0),
+                                    request_body_bytes: data["requestBodyBytes"].as_u64(),
+                                    ..Default::default()
+                                }));
+                            }
                         }
                         out_of_quota |= event.event_type == "session.error"
                             && event.data["errorType"] == "quota";
@@ -1914,6 +1948,9 @@ async fn ask(
     })?;
     let reply = answer.and_then(|answer| answer.data["content"].as_str().map(str::to_owned));
     let reply = reply.ok_or(AskFailure::AfterSending)?;
+    if let Some(observe) = observe {
+        observe(crate::provider::InferenceEvent::ResponseData);
+    }
     Ok((reply, session))
 }
 

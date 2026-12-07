@@ -10,6 +10,7 @@
 pub(crate) mod agent;
 pub(crate) mod engine;
 pub(crate) mod gate;
+mod inference;
 pub(crate) mod routes;
 pub(crate) mod sources_adapter;
 pub(crate) mod store;
@@ -280,6 +281,8 @@ pub(crate) struct RunView {
     pub(crate) forked_from: Option<ForkedFrom>,
     pub(crate) created_at: i64,
     pub(crate) updated_at: i64,
+    #[serde(default)]
+    pub(crate) active_inference: Option<Value>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

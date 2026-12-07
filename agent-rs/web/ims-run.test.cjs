@@ -323,7 +323,7 @@ test("retry after a transient create error reuses manifest and idempotency key",
   assert.equal(creates[0], creates[1]);
 });
 
-test("reconnected progress uses the latest server start timestamp", async () => {
+test("reconnected progress measures total time from creation", async () => {
   const started = Date.now() - 12_000;
   const h = harness([
     response({ ...view(2, 2), createdAt: started - 50_000 }),
@@ -332,7 +332,7 @@ test("reconnected progress uses the latest server start timestamp", async () => 
   ]);
   await flush();
   assert.equal(vm.runInContext("startedAt", h.context), started);
-  assert.match(h.node("progress-detail").textContent, /12 s/);
+  assert.match(h.node("progress-detail").textContent, /tid sedan start: 1 min 2 sek/);
 });
 
 test("reopening a run displays its project-bound source status without exposing the mission", async () => {
@@ -421,4 +421,27 @@ test("a transient chat failure retries the same message key", async () => {
   const sent = h.calls.filter(call => call.url.endsWith("/messages")).map(call => call.options.body);
   assert.equal(sent.length, 2);
   assert.equal(sent[0], sent[1]);
+});
+
+test("the current model attempt has its own timer and clears at terminal status", async () => {
+  const started = Date.now() - 5063000;
+  const attempt = { requestId: "req", state: "waiting", startedAt: Date.now() - 108000 };
+  const h = harness([
+    response({ ...view(2, 1), createdAt: started, activeInference: attempt }),
+    response({ events: [event(1, "provider.waiting")], gap: false }),
+    response({ ...view(2, 2), createdAt: started, activeInference: { ...attempt, state: "receiving" } }),
+    response({ events: [event(2, "provider.activity")], gap: false }),
+    response({ ...view(2, 3), createdAt: started, activeInference: null }),
+    response({ events: [event(3, "provider.finished")], gap: false }),
+  ]);
+  await flush();
+  assert.match(h.node("progress-detail").textContent, /tid sedan start: 1 tim 24 min/);
+  assert.match(h.node("progress-detail").textContent, /aktuellt modellanrop: 1 min 48 sek/);
+  assert.match(h.node("progress-detail").textContent, /aktivitet ännu inte bekräftad/);
+  h.timers.shift()();
+  await flush();
+  assert.match(h.node("progress-detail").textContent, /tar emot svar från modellen/);
+  h.timers.shift()();
+  await flush();
+  assert.doesNotMatch(h.node("progress-detail").textContent, /modellanrop|väntar på modellen/);
 });

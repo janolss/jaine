@@ -25,5 +25,6 @@
     "checkpointId": "00000000-0000-4000-8000-000000000004"
   },
   "createdAt": 1780000000000,
-  "updatedAt": 1780000000000
+  "updatedAt": 1780000000000,
+  "activeInference": null
 }

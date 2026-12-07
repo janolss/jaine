@@ -100,3 +100,12 @@ tool results, user text, or logs kept by providers or a separate modelM8 server.
 Ollama transport errors in chat and health do not contain the URL; for HTTP
 errors the status is shown but not the response body. The start-up log does not
 show the Ollama URL.
+
+
+### IMS inference events
+
+The IMS status snapshot exposes `activeInference` with the request ID, start time and latest observed transport state. Timeout, success and provider error close that attempt in `provider.finished`. Stop and restart also retire a pending attempt and distinguish cancellation from an unknown outcome.
+
+When the worker observes completion, the terminal event records separately measured wall time and request composition, provider-reported usage when available, and calculated rates. For Ollama the request size is the UTF-8 byte length of the HTTP body. Copilot can report token usage, request bytes and time to first token from its SDK. Provider usage describes the latest reported event if a planner made multiple internal requests. Fields the adapter cannot observe are null. A context estimate is a byte-based heuristic and is labeled separately from provider token counts. A derived prefill rate uses uncached input tokens when the provider supplies a cache count.
+
+Match `requestId` to `inference.requestId` on tools, write intents, checkpoints and decision requests. Use `toolCallId` and `opId` for the write journal, and `decisionId` to follow the user's response. Provider activity and timing events leave the revision used for decision approval alone. With debug logging enabled, `ims.inference` also records terminal attempts, including cancellation when the worker lost ownership. Fast successful status/event polls are filtered by default. Slow polls and errors still appear. Set `JAINE_DEBUG_LOG_FULL=1` for full poll logging and IMS Ollama payload diagnostics.

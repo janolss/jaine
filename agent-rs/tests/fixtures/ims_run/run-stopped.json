@@ -42,5 +42,6 @@
   "models": [],
   "forkedFrom": null,
   "createdAt": 1780000000000,
-  "updatedAt": 1780000000000
+  "updatedAt": 1780000000000,
+  "activeInference": null
 }

@@ -49,6 +49,8 @@ CREATE TABLE IF NOT EXISTS events (
   data TEXT NOT NULL,
   PRIMARY KEY (run_id, seq)
 );
+CREATE INDEX IF NOT EXISTS events_inference ON events(run_id, seq)
+  WHERE kind IN ('provider.waiting','provider.activity','provider.finished');
 CREATE TABLE IF NOT EXISTS commands (
   run_id TEXT NOT NULL,
   idem_key TEXT NOT NULL,
@@ -555,6 +557,30 @@ impl Store {
         })
     }
 
+    pub(crate) fn undelivered_messages(&self, run_id: &str) -> Result<Vec<(i64, String)>, StoreError> {
+        self.tx(|tx| Ok(tx.prepare("SELECT seq,text FROM run_messages WHERE run_id=?1 AND delivered=0 ORDER BY seq")?
+            .query_map([run_id], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<Result<_, _>>()?))
+    }
+
+    pub(crate) fn acknowledge_messages(&self, run_id: &str, epoch: i64, through: i64) -> Result<(), StoreError> {
+        self.tx(|tx| {
+            let row = load(tx, run_id)?.ok_or(StoreError::NotFound)?;
+            if row.worker_epoch != epoch || !matches!(row.state, RunState::Running | RunState::Reconciling) {
+                return Err(StoreError::Invalid("this worker no longer owns the run".into()));
+            }
+            tx.execute("UPDATE run_messages SET delivered=1 WHERE run_id=?1 AND seq<=?2", params![run_id, through])?;
+            Ok(())
+        })
+    }
+
+    pub(crate) fn recent_messages(&self, run_id: &str, limit: i64) -> Result<Vec<(i64, String)>, StoreError> {
+        self.tx(|tx| Ok(tx.prepare(
+            "SELECT seq,text FROM (SELECT seq,text FROM run_messages WHERE run_id=?1 ORDER BY seq DESC LIMIT ?2) ORDER BY seq")?
+            .query_map(params![run_id, limit], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<Result<_, _>>()?))
+    }
+
     pub(crate) fn message_history(&self, run_id: &str, after: i64, limit: i64) -> Result<Vec<(i64, String)>, StoreError> {
         self.tx(|tx| Ok(tx.prepare("SELECT seq, text FROM run_messages WHERE run_id=?1 AND seq>?2 ORDER BY seq LIMIT ?3")?
             .query_map(params![run_id, after, limit], |r| Ok((r.get(0)?, r.get(1)?)))?
@@ -814,6 +840,25 @@ impl Store {
         Ok(epoch)
     }
 
+    pub(crate) fn worker_state(&self, run_id: &str) -> Result<(RunState, i64), StoreError> {
+        self.tx(|tx| {
+            let row = load(tx, run_id)?.ok_or(StoreError::NotFound)?;
+            Ok((row.state, row.worker_epoch))
+        })
+    }
+
+    pub(crate) fn last_inference_context(&self, run_id: &str) -> Result<Option<Value>, StoreError> {
+        self.tx(|tx| {
+            let context: Option<String> = tx.query_row(
+                "SELECT json_extract(data, '$.context') FROM events WHERE run_id=?1
+                 AND kind IN ('provider.waiting','provider.activity','provider.finished')
+                 AND kind='provider.waiting' AND json_type(data, '$.context')='object' ORDER BY seq DESC LIMIT 1",
+                [run_id], |row| row.get(0),
+            ).optional()?;
+            Ok(from_json(context))
+        })
+    }
+
     /// The epoch of a run that a command just handed to a new worker
     /// (`running` after approve, `reconciling` after resume).
     pub(crate) fn current_epoch(&self, run_id: &str) -> Result<i64, StoreError> {
@@ -865,6 +910,8 @@ impl Store {
         let kind: &'static str = match kind {
             "progress" => "progress",
             "provider.waiting" => "provider.waiting",
+            "provider.activity" => "provider.activity",
+            "provider.finished" => "provider.finished",
             "tool.started" => "tool.started",
             "tool.completed" => "tool.completed",
             _ => return Err(StoreError::Invalid("unknown activity kind".into())),
@@ -872,13 +919,20 @@ impl Store {
         let message = clip(message, MAX_EVENT_MESSAGE);
         self.tx(|tx| {
             let mut row = load(tx, run_id)?.ok_or(StoreError::NotFound)?;
-            if row.worker_epoch != epoch || !matches!(row.state, RunState::Running | RunState::Reconciling) {
+            let running = matches!(row.state, RunState::Running | RunState::Reconciling);
+            let final_tool = kind == "tool.completed" && matches!(row.state, RunState::WaitingForDecision | RunState::Completed | RunState::Blocked);
+            if row.worker_epoch != epoch || !(running || final_tool) {
                 return Err(StoreError::Invalid("this worker no longer owns the run".into()));
             }
+            let level = if kind == "provider.finished" && matches!(data["outcome"].as_str(), Some("providerError" | "timedOut")) {
+                Level::Error
+            } else {
+                Level::Info
+            };
             row.event_seq += 1;
             tx.execute(
-                "INSERT INTO events (run_id, seq, at, kind, level, message, data) VALUES (?1,?2,?3,?4,'info',?5,?6)",
-                params![row.run_id, row.event_seq, now_ms(), kind, message, bounded(data).to_string()],
+                "INSERT INTO events (run_id, seq, at, kind, level, message, data) VALUES (?1,?2,?3,?4,?5,?6,?7)",
+                params![row.run_id, row.event_seq, now_ms(), kind, level.as_str(), message, bounded(data).to_string()],
             )?;
             tx.execute("UPDATE runs SET event_seq = ?2 WHERE run_id = ?1", params![row.run_id, row.event_seq])?;
             Ok(())
@@ -902,6 +956,14 @@ impl Store {
     pub(crate) fn request_decision_with_identity(
         &self, run_id: &str, epoch: i64, request: &DecisionRequest,
         identity: Option<&super::RepositoryIdentity>, purpose: Option<&str>,
+    ) -> Result<PendingDecision, StoreError> {
+        self.request_decision_traced(run_id, epoch, request, identity, purpose, None)
+    }
+
+    pub(crate) fn request_decision_traced(
+        &self, run_id: &str, epoch: i64, request: &DecisionRequest,
+        identity: Option<&super::RepositoryIdentity>, purpose: Option<&str>,
+        trace: Option<inference::ToolTrace>,
     ) -> Result<PendingDecision, StoreError> {
         if request.title.trim().is_empty() || request.summary.trim().is_empty() {
             return Err(StoreError::Invalid("a decision needs a title and a summary".into()));
@@ -972,13 +1034,15 @@ impl Store {
             )?;
             row.pending_decision = Some(decision.clone());
             row.state = RunState::WaitingForDecision;
+            let mut data = json!({"decisionId": decision.decision_id, "repositoryId": decision.repository_id, "classes": decision.classes});
+            if let Some(trace) = trace { trace.attach(&mut data); }
             Ok((
                 decision.clone(),
                 vec![ev(
                     "decision.requested",
                     Level::Info,
                     decision.title.clone(),
-                    json!({"decisionId": decision.decision_id, "repositoryId": decision.repository_id, "classes": decision.classes}),
+                    data,
                 )],
             ))
         })?;
@@ -1095,6 +1159,12 @@ impl Store {
         label: &str,
         read_back: bool,
     ) -> Result<CheckpointRef, StoreError> {
+        self.save_checkpoint_traced(run_id, epoch, label, read_back, None)
+    }
+
+    pub(crate) fn save_checkpoint_traced(
+        &self, run_id: &str, epoch: i64, label: &str, read_back: bool, trace: Option<inference::ToolTrace>,
+    ) -> Result<CheckpointRef, StoreError> {
         let (checkpoint, _) = self.owned(
             run_id,
             epoch,
@@ -1162,13 +1232,15 @@ impl Store {
                     ],
                 )?;
                 row.last_checkpoint = Some(checkpoint.clone());
+                let mut data = json!({"checkpointId": checkpoint.checkpoint_id, "verified": checkpoint.verified});
+                if let Some(trace) = trace { trace.attach(&mut data); }
                 Ok((
                     checkpoint.clone(),
                     vec![ev(
                         "checkpoint.saved",
                         Level::Info,
                         checkpoint.label.clone(),
-                        json!({"checkpointId": checkpoint.checkpoint_id, "verified": checkpoint.verified}),
+                        data,
                     )],
                 ))
             },
@@ -1317,17 +1389,11 @@ impl Store {
             run_id,
             epoch,
             &[RunState::Running, RunState::Reconciling],
-            |_, row| {
+            |tx, row| {
+                let mut events = close_inference(tx, row, "unknown", "Modellanropets slutläge kunde inte bekräftas.")?;
                 row.state = RunState::Blocked;
-                Ok((
-                    (),
-                    vec![ev(
-                        "run.failed",
-                        Level::Error,
-                        reason.clone(),
-                        bounded(json!({"evidence": evidence})),
-                    )],
-                ))
+                events.push(ev("run.failed", Level::Error, reason.clone(), bounded(json!({"evidence": evidence}))));
+                Ok(((), events))
             },
         )
         .map(|(_, view)| view)
@@ -1359,6 +1425,12 @@ impl Store {
         epoch: i64,
         intent: &OpIntent,
     ) -> Result<String, Refusal> {
+        self.begin_operation_traced(run_id, epoch, intent, None)
+    }
+
+    pub(crate) fn begin_operation_traced(
+        &self, run_id: &str, epoch: i64, intent: &OpIntent, trace: Option<inference::ToolTrace>,
+    ) -> Result<String, Refusal> {
         let result = self.tx(|tx| {
             let mut row = load(tx, run_id)?.ok_or(StoreError::NotFound)?;
             if row.worker_epoch != epoch {
@@ -1385,6 +1457,12 @@ impl Store {
             if unresolved_count(tx, run_id)? > 0 {
                 return Ok(Err(Refusal::UnresolvedWrites));
             }
+            let op_id = trace.map_or_else(Uuid::new_v4, |trace| trace.call_id).to_string();
+            if trace.is_some() && tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM operations WHERE op_id=?1)", [&op_id], |r| r.get::<_, bool>(0),
+            )? {
+                return Ok(Err(Refusal::Policy("this tool call already has a recorded write intent".into())));
+            }
             if row.instruction_version == "ims-plan-v3" {
                 if let Err(reason) = validate_write_scope(tx, &row, &mandate, intent) {
                     return Ok(Err(Refusal::Policy(reason)));
@@ -1396,7 +1474,6 @@ impl Store {
                 [run_id],
                 |r| r.get(0),
             )?;
-            let op_id = Uuid::new_v4().to_string();
             if row.instruction_version == "ims-plan-v3" && intent.tool == "create_process_model" {
                 let purpose: String = tx.query_row("SELECT request FROM decisions WHERE decision_id=?1", [&mandate.decision_id], |r| r.get(0))?;
                 let purpose: PendingDecision = serde_json::from_str(&purpose).map_err(|_| StoreError::Storage("invalid stored decision".into()))?;
@@ -1421,6 +1498,8 @@ impl Store {
                     now_ms()
                 ],
             )?;
+            let mut data = json!({"opId": op_id, "tool": intent.tool, "seq": seq});
+            if let Some(trace) = trace { trace.attach(&mut data); }
             commit_row(
                 tx,
                 &mut row,
@@ -1428,7 +1507,7 @@ impl Store {
                     "write.intent",
                     Level::Info,
                     clip(&intent.summary, 300),
-                    json!({"opId": op_id, "tool": intent.tool, "seq": seq}),
+                    data,
                 )],
             )?;
             Ok(Ok(op_id))
@@ -1572,9 +1651,19 @@ impl Store {
     /// Ends a stop: with `give_up`, calls still in flight become unknown. Returns the
     /// view and whether the run is now `stopped`.
     pub(crate) fn settle_stop(&self, run_id: &str, give_up: bool) -> Result<(RunView, bool), StoreError> {
-        let (stopped, view) = self.mutate(run_id, |tx, row| {
+        self.settle_stop_for_epoch(run_id, None, give_up)
+    }
+
+    pub(crate) fn settle_stop_for_epoch(
+        &self, run_id: &str, epoch: Option<i64>, give_up: bool,
+    ) -> Result<(RunView, bool), StoreError> {
+        self.tx(|tx| {
+            let mut row = load(tx, run_id)?.ok_or(StoreError::NotFound)?;
+            if epoch.is_some_and(|epoch| row.worker_epoch != epoch) {
+                return Ok((view(tx, &row)?, true));
+            }
             if row.state != RunState::Stopping {
-                return Ok((row.state == RunState::Stopped, vec![]));
+                return Ok((view(tx, &row)?, row.state == RunState::Stopped));
             }
             if give_up {
                 tx.execute(
@@ -1588,12 +1677,14 @@ impl Store {
                 |r| r.get(0),
             )?;
             if in_flight > 0 {
-                return Ok((false, vec![]));
+                return Ok((view(tx, &row)?, false));
             }
-            Ok((true, confirm_stop(tx, row)?))
-        })?;
-        Ok((view, stopped))
+            let events = confirm_stop(tx, &mut row)?;
+            commit_row(tx, &mut row, events)?;
+            Ok((view(tx, &row)?, true))
+        })
     }
+
 
     /// Start-up check: runs that were active when the server stopped never restart on
     /// their own. Writes possibly in flight become unknown; the run waits for `resume`.
@@ -1618,20 +1709,15 @@ impl Store {
                             confirmed_at: Some(now_ms()),
                             unknown_writes: unknown,
                         });
+                        let mut events = close_inference(tx, row, "unknown", "Modellanropets slutläge kunde inte bekräftas efter omstart.")?;
                         row.state = RunState::Stopped;
                         // Writes with unknown outcome keep the reservation until reconciled.
                         if unknown == 0 {
                             release(tx, &row.run_id)?;
                         }
-                        Ok((
-                            (),
-                            vec![ev(
-                                "stop.confirmed",
-                                Level::Info,
-                                "Servern startades om; körningen väntar på Fortsätt",
-                                json!({"reason": "restart", "unknownWrites": unknown}),
-                            )],
-                        ))
+                        events.push(ev("stop.confirmed", Level::Info, "Servern startades om; körningen väntar på Fortsätt",
+                            json!({"reason": "restart", "unknownWrites": unknown})));
+                        Ok(((), events))
                     }
                 }
             })?;
@@ -1662,6 +1748,14 @@ impl Store {
     }
 
     /// Resolved decisions and their evidence, in the order they were answered.
+    pub(crate) fn recent_writes(&self, run_id: &str) -> Result<Vec<(String, String, String)>, StoreError> {
+        self.tx(|tx| Ok(tx.prepare(
+            "SELECT op_id, summary, state FROM operations
+             WHERE run_id=?1 AND class!='lock' ORDER BY seq DESC LIMIT 20")?
+            .query_map([run_id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+            .collect::<Result<_, _>>()?))
+    }
+
     pub(crate) fn decision_history(&self, run_id: &str) -> Result<Vec<Value>, StoreError> {
         self.tx(|tx| {
             let mut query = tx.prepare(
@@ -2259,7 +2353,38 @@ fn view(tx: &Transaction, row: &Row) -> Result<RunView, StoreError> {
         forked_from: row.forked_from.clone(),
         created_at: row.created_at,
         updated_at: row.updated_at,
+        active_inference: active_inference(tx, row)?,
     })
+}
+
+fn active_inference(tx: &Transaction, row: &Row) -> Result<Option<Value>, StoreError> {
+    if !matches!(row.state, RunState::Running | RunState::Reconciling) {
+        return Ok(None);
+    }
+    let latest: Option<(String, String)> = tx.query_row(
+        "SELECT kind,data FROM events WHERE run_id=?1 AND kind IN
+         ('provider.waiting','provider.activity','provider.finished') ORDER BY seq DESC LIMIT 1",
+        [&row.run_id], |r| Ok((r.get(0)?, r.get(1)?)),
+    ).optional()?;
+    let Some((kind, data)) = latest else { return Ok(None) };
+    if kind == "provider.finished" {
+        return Ok(None);
+    }
+    let mut data: Value = serde_json::from_str(&data).map_err(|error| StoreError::Storage(error.to_string()))?;
+    if data["epoch"].as_i64() != Some(row.worker_epoch) {
+        return Ok(None);
+    }
+    if kind == "provider.waiting" {
+        data["state"] = json!("waiting");
+    }
+    Ok(Some(data))
+}
+
+fn close_inference(tx: &Transaction, row: &Row, outcome: &str, message: &str) -> Result<Vec<NewEvent>, StoreError> {
+    Ok(active_inference(tx, row)?.into_iter().map(|mut data| {
+        data["outcome"] = json!(outcome);
+        ev("provider.finished", Level::Info, message, data)
+    }).collect())
 }
 
 fn reserved_by(tx: &Transaction, repository_id: &str) -> Result<Option<String>, StoreError> {
@@ -2335,10 +2460,11 @@ fn stop(tx: &Transaction, row: &mut Row) -> Result<Vec<NewEvent>, StoreError> {
         [&row.run_id],
         |r| r.get(0),
     )?;
+    let mut events = close_inference(tx, row, "cancelled", "JAIne avbröt väntan på modellen.")?;
     // The old worker can never reach the gate again, even if it is still alive.
     row.worker_epoch += 1;
     let requested = now_ms();
-    let mut events = vec![ev("stop.requested", Level::Info, "Stopp begärt", json!({"inFlight": in_flight}))];
+    events.push(ev("stop.requested", Level::Info, "Stopp begärt", json!({"inFlight": in_flight})));
     if in_flight > 0 {
         row.state = RunState::Stopping;
         row.stop_info = Some(StopInfo {

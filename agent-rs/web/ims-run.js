@@ -12,7 +12,7 @@ let startedAt = Date.now();
 let startInitialized = false;
 let toastTimer;
 let lastTool = null;
-let waitingForModel = false;
+let legacyModelWait = null;
 let modelLoad = 0;
 let pendingCreate = null;
 let loadedManifestId = null;
@@ -56,6 +56,14 @@ function fieldText(value) {
   return JSON.stringify(value);
 }
 
+function elapsed(at) {
+  const seconds = Math.max(0, Math.floor((Date.now() - at) / 1000));
+  const minutes = Math.floor(seconds / 60);
+  if (minutes >= 60) return `${Math.floor(minutes / 60)} tim ${minutes % 60} min`;
+  if (minutes > 0) return `${minutes} min ${seconds % 60} sek`;
+  return `${seconds} s`;
+}
+
 function render(snapshot) {
   if (!snapshot || !Number.isSafeInteger(snapshot.revision) || !Number.isSafeInteger(snapshot.eventSeq)) {
     throw new Error("Ogiltig körningsbild från servern");
@@ -74,10 +82,24 @@ function render(snapshot) {
     startedAt = run.createdAt;
     startInitialized = true;
   }
+  const attempt = Object.hasOwn(run, "activeInference") ? run.activeInference : legacyModelWait;
+  const createdAt = Number.isSafeInteger(run.createdAt) ? run.createdAt : startedAt;
+  const progress = [fieldText(run.step) || "Arbete pågår", `tid sedan start: ${elapsed(createdAt)}`];
+  if (attempt) {
+    const status = {
+      waiting: "väntar på modellen · aktivitet ännu inte bekräftad",
+      headersReceived: "modelltjänsten har svarat · inväntar data",
+      receiving: "tar emot svar från modellen",
+    }[attempt.state];
+    if (status) progress.push(status);
+    if (Number.isSafeInteger(attempt.startedAt)) progress.push(`aktuellt modellanrop: ${elapsed(attempt.startedAt)}`);
+    if (Number.isSafeInteger(attempt.observedAt)) progress.push(`senaste observerade aktivitet: för ${elapsed(attempt.observedAt)} sedan`);
+  }
+  if (lastTool) progress.push(`senaste verktyg: ${lastTool}`);
   $("progress-detail").textContent = run.state === "stopping"
     ? "Avbrott begärt; ett redan skickat anrop kan fortfarande pågå."
-    : `${fieldText(run.step) || "Arbete pågår"}${waitingForModel ? " · väntar på modellen" : ""} · ${Math.floor((Date.now() - startedAt) / 1000)} s${lastTool ? ` · senaste verktyg: ${lastTool}` : ""}`;
-  $("stop").disabled = !["queued", "running", "waitingForDecision"].includes(run.state);
+    : progress.join(" · ");
+  $("stop").disabled = !["queued", "running", "waitingForDecision", "reconciling"].includes(run.state);
   $("resume").disabled = !["stopped", "blocked"].includes(run.state);
   $("fork").disabled = !run.lastCheckpoint || !["stopped", "blocked", "completed"].includes(run.state);
   $("message-text").disabled = run.state === "completed" || pendingMessage !== null;
@@ -322,9 +344,12 @@ function appendEvents(events, notify) {
     }
     if (event.kind === "tool.started" || event.kind === "tool.completed" || event.kind === "write.intent") {
       lastTool = fieldText(event.data?.toolName || event.data?.tool);
-      waitingForModel = false;
+      legacyModelWait = null;
     }
-    if (event.kind === "provider.waiting") waitingForModel = true;
+    if (event.kind === "provider.waiting") legacyModelWait = { state: "waiting", startedAt: event.at };
+    if (["provider.finished", "run.failed", "resume.requested", "stop.confirmed", "run.completed"].includes(event.kind)) {
+      legacyModelWait = null;
+    }
     if (notify && ["run.completed", "run.failed", "stop.confirmed"].includes(event.kind)) toast(event);
   }
 }
@@ -391,6 +416,9 @@ async function command(name, extra = {}) {
       cursor = 0;
       stateEvents = [];
       initialEventsLoaded = false;
+      startInitialized = false;
+      lastTool = null;
+      legacyModelWait = null;
       $("artifact-detail").replaceChildren();
     }
     render(next);

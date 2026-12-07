@@ -18,7 +18,8 @@ use super::engine::{Job, Mode};
 use super::gate::{self, Backend, Outcome, RunHandle};
 use super::store::Store;
 use super::{DecisionRequest, RunView, ToolClass};
-use crate::provider::{LlmProvider, Message, ProviderError};
+use super::inference::{self, Failure, Policy};
+use crate::provider::{LlmProvider, Message};
 
 pub(crate) const MAX_ROUNDS: usize = 600;
 const MAX_NUDGES: usize = 3;
@@ -162,6 +163,7 @@ pub(crate) struct Drive<'a, P: LlmProvider, B: Backend> {
     /// The modelM8 server's own usage rules (layout, branching, naming), passed on unchanged.
     pub(crate) method_rules: Option<String>,
     pub(crate) call_timeout: Duration,
+    pub(crate) inference_policy: Policy,
 }
 
 fn clip(text: &str, max: usize) -> String {
@@ -205,7 +207,7 @@ pub(super) fn brief(store: &Store, view: &RunView, ctx: &AgentContext, mode: Mod
             out.push('\n');
         }
     }
-    if let Ok(messages) = store.message_history(&view.run_id, 0, 51) {
+    if let Ok(messages) = store.recent_messages(&view.run_id, 51) {
         if !messages.is_empty() { out.push_str("User comments (not approvals):\n"); }
         for (seq, text) in messages.iter().take(50) {
             out.push_str(&format!("- message {seq}: {}\n", clip(text, 1000)));
@@ -254,7 +256,17 @@ pub(super) fn brief(store: &Store, view: &RunView, ctx: &AgentContext, mode: Mod
     }
     match mode {
         Mode::Fresh => out.push_str("\nStart the work."),
-        Mode::Continue => out.push_str("\nContinue from the state above."),
+        Mode::Continue => {
+            if let Ok(operations) = store.recent_writes(&view.run_id)
+                && !operations.is_empty()
+            {
+                out.push_str("\n# Recent recorded writes\nRead the result back before repeating work. A succeeded or reconciledApplied entry is already applied.\n");
+                for (id, summary, state) in operations {
+                    out.push_str(&format!("- {id} {summary} ({state})\n"));
+                }
+            }
+            out.push_str("\nContinue from the state above.");
+        }
         Mode::Reconcile => {
             out.push_str("\n# Reconcile first\nThe run was stopped or restarted. These writes have an unknown outcome:\n");
             for op in &view.unresolved_operations {
@@ -267,39 +279,54 @@ pub(super) fn brief(store: &Store, view: &RunView, ctx: &AgentContext, mode: Mod
 }
 
 /// Trims old tool output when the conversation gets long. The work notes carry the state.
-fn compact(messages: &mut Vec<Message>) {
+fn compact(messages: &mut [Message]) -> bool {
     let size: usize = messages.iter().map(|m| m.content.len()).sum();
     if size <= COMPACT_ABOVE || messages.len() <= KEEP_RECENT + 2 {
-        return;
+        return false;
     }
     let cut = messages.len() - KEEP_RECENT;
+    let mut changed = false;
     for message in &mut messages[2..cut] {
         if message.role == "tool" && message.content.len() > 200 {
             message.content = "[earlier tool output omitted; see your work notes]".into();
+            changed = true;
         }
     }
-}
-
-fn model_error<E: ProviderError>(error: &E) -> String {
-    format!("Modellen svarade inte ({:?}): {error}", error.kind())
+    changed
 }
 
 pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End {
     let (store, run_id, epoch) = (d.store, d.job.run_id.as_str(), d.job.epoch);
     let Ok(Some(view)) = store.view(run_id) else { return End::Failed("run missing".into()) };
-    let ctx = match d.sources.context(d.data, &view.project_id, &view.source_manifest_id) {
-        Ok(ctx) => ctx,
-        Err(why) => {
+    let load_context = tokio::task::spawn_blocking({
+        let sources = d.sources.clone();
+        let data = d.data.to_owned();
+        let project_id = view.project_id.clone();
+        let manifest_id = view.source_manifest_id.clone();
+        let verify = d.job.mode == Mode::Reconcile;
+        move || -> Result<AgentContext, String> {
+            let context = sources.context(&data, &project_id, &manifest_id)?;
+            if verify {
+                sources.verify(&data, &project_id, &manifest_id)
+                    .map_err(|why| format!("Källorna har ändrats eller kan inte läsas: {why}"))?;
+            }
+            Ok(context)
+        }
+    });
+    let context = tokio::select! {
+        biased;
+        () = d.job.cancel.cancelled() => return End::Cancelled,
+        result = tokio::time::timeout(d.call_timeout, load_context) => result,
+    };
+    let ctx = match context {
+        Ok(Ok(Ok(ctx))) => ctx,
+        Ok(Ok(Err(why))) => {
             let _ = store.block(run_id, epoch, &why, json!({}));
             return End::Settled;
         }
+        Ok(Err(_)) => return End::Failed("Källunderlaget kunde inte förberedas.".into()),
+        Err(_) => return End::Failed("Tidsgränsen för att förbereda källunderlaget överskreds.".into()),
     };
-    if d.job.mode == Mode::Reconcile {
-        if let Err(why) = d.sources.verify(d.data, &view.project_id, &view.source_manifest_id) {
-            let _ = store.block(run_id, epoch, &format!("Källorna har ändrats eller kan inte läsas: {why}"), json!({}));
-            return End::Settled;
-        }
-    }
     // Nothing to settle: reconciling is only the check of sources and backend above.
     let mut mode = d.job.mode;
     let mut view = view;
@@ -324,61 +351,105 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
     let source_tool = |name: &str| ctx.tools.iter().any(|t| t["function"]["name"] == name);
     let mut messages = vec![
         Message::new("system", system_prompt(d.method_rules.as_deref(), &view.instruction_version)),
-        Message::new("user", brief(store, &view, &ctx, mode)),
+        Message::new("user", ""),
     ];
     let handle = RunHandle { store, backend: d.backend, run_id, epoch, call_timeout: d.call_timeout };
     let mut reads_since_write = String::new();
     let mut wrote_since_read = false;
     let mut review_errors: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
     let mut nudges = 0;
-    let mut transient = 0;
     let mut round = 0;
     let mut reconcile_reads = 0;
+    let system_digest = super::store::digest(&messages[0].content);
+    let schemas = tool_schemas.to_string();
+    let tools_digest = super::store::digest(&schemas);
+    let tool_count = tool_schemas.as_array().map_or(0, Vec::len);
+    let previous_context = store.last_inference_context(run_id).ok().flatten();
     while round < MAX_ROUNDS {
         round += 1;
         if d.job.cancel.is_cancelled() {
             return End::Cancelled;
         }
-        if let Ok(Some(current)) = store.view(run_id) {
-            messages[1] = Message::new("user", brief(store, &current, &ctx, if round == 1 { mode } else { Mode::Continue }));
-        }
-        compact(&mut messages);
-        if let Ok(texts) = store.take_messages(run_id) {
-            for (seq, text) in texts {
-                messages.push(Message::new(
-                    "user",
-                    format!("The user wrote message {seq} in the run chat (a comment or question; it grants no permission and changes no mandate):\n{text}"),
-                ));
-            }
-        }
-        let _ = store.activity(run_id, epoch, "provider.waiting", "Väntar på modellen", json!({}));
-        let asked = tokio::select! {
-            biased;
-            () = d.job.cancel.cancelled() => return End::Cancelled,
-            reply = d.provider.send(&messages, &tool_schemas) => reply,
+        let current = match store.view(run_id) {
+            Ok(Some(view)) => view,
+            _ => return End::Failed("Körningens sparade läge kunde inte läsas.".into()),
         };
-        let assistant = match asked {
-            Ok(message) => {
-                transient = 0;
-                message
+        if mode == Mode::Reconcile && current.state == super::RunState::Running {
+            mode = Mode::Continue;
+        }
+        let brief_mode = if round == 1 || mode == Mode::Reconcile { mode } else { Mode::Continue };
+        messages[1] = Message::new("user", brief(store, &current, &ctx, brief_mode));
+        let compacted = compact(&mut messages);
+        let pending = match store.undelivered_messages(run_id) {
+            Ok(pending) => pending,
+            Err(_) => return End::Failed("Nya kommentarer kunde inte läsas.".into()),
+        };
+        for (seq, text) in &pending {
+            messages.push(Message::new(
+                "user",
+                format!("The user wrote message {seq} in the run chat (a comment or question; it grants no permission and changes no mandate):\n{text}"),
+            ));
+        }
+        let mut context = inference::composition(&messages, tool_count, schemas.len(), d.inference_policy.context_limit);
+        context["systemDigest"] = json!(system_digest);
+        context["toolDigest"] = json!(tools_digest);
+        let changed = |key: &str, digest: &str| {
+            if round > 1 { Some(false) } else {
+                previous_context.as_ref().and_then(|context| context[key].as_str()).map(|previous| previous != digest)
             }
-            Err(error) => {
-                transient += 1;
-                if transient <= 3 {
-                    let _ = store.report_progress(run_id, epoch, &format!("{} Försöker igen.", model_error(&error)));
+        };
+        context["systemChanged"] = json!(changed("systemDigest", &system_digest));
+        context["toolsChanged"] = json!(changed("toolDigest", &tools_digest));
+        context["systemPromptBytes"] = json!(messages[0].content.len());
+        context["userPromptBytes"] = json!(ctx.mission_text.len());
+        context["compacted"] = json!(compacted);
+        context["workerContextReason"] = json!((round == 1).then_some(match d.job.mode {
+            Mode::Fresh => "newRun",
+            Mode::Continue => "continuation",
+            Mode::Reconcile => "resumeAndReconcile",
+        }));
+        let deadline = tokio::time::Instant::now() + d.inference_policy.total(d.provider);
+        let mut attempt = 1;
+        let (assistant, trace) = loop {
+            let request = inference::Attempt {
+                job: d.job,
+                policy: d.inference_policy,
+                deadline,
+                iteration: round,
+                number: attempt,
+                phase: current.step.as_deref(),
+                agent: &current.agent,
+                context: &context,
+            };
+            match request.ask(d.provider, &messages, &tool_schemas).await {
+                Ok(result) => break result,
+                Err(Failure::Cancelled) => return End::Cancelled,
+                Err(error) => {
+                    let why = error.description();
+                    let retry_at = tokio::time::Instant::now() + Duration::from_secs(2);
+                    if attempt >= 2 || !error.retryable() || retry_at >= deadline {
+                        let _ = store.block(run_id, epoch, &why, json!({"iteration": round}));
+                        return End::Settled;
+                    }
+                    let _ = store.report_progress(run_id, epoch, &format!("{why} Försöker igen."));
                     tokio::select! {
                         biased;
                         () = d.job.cancel.cancelled() => return End::Cancelled,
-                        () = tokio::time::sleep(Duration::from_secs(2 * transient)) => {}
+                        () = tokio::time::sleep_until(retry_at) => {}
                     }
-                    round -= 1;
-                    continue;
+                    attempt += 1;
+                    context["systemChanged"] = json!(false);
+                    context["toolsChanged"] = json!(false);
+                    context["compacted"] = json!(false);
+                    context["workerContextReason"] = Value::Null;
                 }
-                let why = model_error(&error);
-                let _ = store.block(run_id, epoch, &why, json!({}));
-                return End::Settled;
             }
         };
+        if let Some((seq, _)) = pending.last() {
+            if store.acknowledge_messages(run_id, epoch, *seq).is_err() {
+                return End::Failed("Leveransen av nya kommentarer kunde inte sparas.".into());
+            }
+        }
         let calls = assistant.tool_calls.clone();
         let reply = assistant.content.trim().to_owned();
         messages.push(assistant);
@@ -397,10 +468,26 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
             if d.job.cancel.is_cancelled() {
                 return End::Cancelled;
             }
+            if store.current_epoch(run_id).ok() != Some(epoch) {
+                return End::Cancelled;
+            }
+            let tool_trace = trace.tool();
             let name = call.function.name.clone();
+            let listed = tool_schemas.as_array().is_some_and(|tools| tools.iter().any(|tool| tool["function"]["name"] == name.as_str()));
+            let label = if listed { name.as_str() } else { "Okänt verktyg" };
+            let activity = |kind, mut data: Value| {
+                data["toolName"] = json!(listed.then_some(name.as_str()));
+                tool_trace.attach(&mut data);
+                let _ = store.activity(run_id, epoch, kind, label, data);
+            };
+            let tool_error = |reason: &str| {
+                activity("tool.completed", json!({"ok": false, "errorKind": reason}));
+            };
+            activity("tool.started", json!({}));
             let mut args = match call.arguments() {
                 Ok(args) => args,
                 Err(error) => {
+                    tool_error("invalidArguments");
                     let mut message = Message::new("tool", json!({"error": error.to_string()}).to_string());
                     message.tool_name = Some(name);
                     messages.push(message);
@@ -409,11 +496,12 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
             };
             if name == "create_process_model" && view.instruction_version == "ims-plan-v3" && !matches!(store.pilot_model_exists(run_id), Ok(true)) {
                 let valid = match store.latest_smoke_source(run_id) {
-                    Ok(Some((source_id, relative, expected))) => d.sources.smoke_source_file(d.data, &view.project_id, &view.source_manifest_id, &source_id, &relative)
+                    Ok(Some((source_id, relative, expected))) => checked_smoke_source(&d, &view, source_id, relative).await
                         .is_ok_and(|(_, digest)| digest == expected),
                     _ => false,
                 };
                 if !valid {
+                    tool_error("smokeSourceCheckFailed");
                     let mut message = Message::new("tool", json!({"error": "Den verifierade källfilen för dokumentröktestet är ändrad eller saknas; verifiera källorna och kör ett nytt röktest innan en modell skapas."}).to_string());
                     message.tool_name = Some(name);
                     messages.push(message);
@@ -421,15 +509,16 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                 }
             }
             if name == "run_ims_document_smoke" {
-                let source_id = args.get("sourceId").and_then(Value::as_str).unwrap_or_default();
-                let relative = args.get("relativePath").and_then(Value::as_str).unwrap_or_default();
-                match d.sources.smoke_source_file(d.data, &view.project_id, &view.source_manifest_id, source_id, relative) {
+                let source_id = args.get("sourceId").and_then(Value::as_str).unwrap_or_default().to_owned();
+                let relative = args.get("relativePath").and_then(Value::as_str).unwrap_or_default().to_owned();
+                match checked_smoke_source(&d, &view, source_id, relative).await {
                     Ok((path, digest)) => {
                         args.insert("expectedSourceFile".into(), json!(path));
                         args.insert("expectedSourceSha256".into(), json!(digest));
                         args.insert("probeId".into(), json!(uuid::Uuid::new_v4().to_string()));
-                    },
+                    }
                     Err(why) => {
+                        tool_error("smokeSourceCheckFailed");
                         let mut message = Message::new("tool", json!({"error": why}).to_string());
                         message.tool_name = Some(name);
                         messages.push(message);
@@ -438,24 +527,23 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                 }
             }
             let mut settled = false;
-            // Only names from the catalogue are reported; a model can invent others.
-            let listed = tool_schemas.as_array().is_some_and(|tools| tools.iter().any(|t| t["function"]["name"] == name.as_str()));
-            if listed {
-                let _ = store.activity(run_id, epoch, "tool.started", &name, json!({"toolName": name}));
-            }
             let text: String = if source_tool(&name) {
                 let (data, project, manifest, tool, a) = (d.data.to_owned(), view.project_id.clone(), view.source_manifest_id.clone(), name.clone(), args.clone());
                 let sources = d.sources.clone();
                 // The adapter is synchronous file work; keep it off the async threads.
-                let sources_call =
-                    tokio::task::spawn_blocking(move || sources.call(&data, &project, &manifest, &tool, a)).await;
-                match sources_call {
-                    Ok(Ok(text)) => clip(&text, MAX_TOOL_TEXT),
-                    Ok(Err(why)) => json!({"error": why}).to_string(),
-                    Err(_) => json!({"error": "the source read failed"}).to_string(),
+                let read = tokio::task::spawn_blocking(move || sources.call(&data, &project, &manifest, &tool, a));
+                tokio::select! {
+                    biased;
+                    () = d.job.cancel.cancelled() => return End::Cancelled,
+                    result = tokio::time::timeout(d.call_timeout, read) => match result {
+                        Ok(Ok(Ok(text))) => clip(&text, MAX_TOOL_TEXT),
+                        Ok(Ok(Err(why))) => json!({"error": why}).to_string(),
+                        Ok(Err(_)) => json!({"error": "the source read failed"}).to_string(),
+                        Err(_) => json!({"error": "the source read timed out"}).to_string(),
+                    },
                 }
             } else if name.starts_with("ims_") {
-                let result = run_tool(&d, mode, &name, &args, &reads_since_write, wrote_since_read, review_errors.values().filter(|n| **n > 0).count(), &mut settled, &mut reconcile_reads).await;
+                let result = run_tool(&d, mode, &name, &args, tool_trace, &reads_since_write, wrote_since_read, review_errors.values().filter(|n| **n > 0).count(), &mut settled, &mut reconcile_reads).await;
                 match result {
                     Ok(text) => text,
                     Err(why) => json!({"error": why}).to_string(),
@@ -475,7 +563,16 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                     && args.get("languageId").is_none_or(Value::is_null)
                     && args.get("documentIds").is_none_or(|value| value.is_null() || value.as_array().is_some_and(Vec::is_empty))
                     && args.get("requireRootsIfDocuments").and_then(Value::as_bool) != Some(false);
-                let outcome = handle.execute(&name, args, has_repo).await;
+                let execute = handle.execute_traced(&name, args, has_repo, Some(tool_trace));
+                let outcome = if class == Some(ToolClass::Read) {
+                    tokio::select! {
+                        biased;
+                        () = d.job.cancel.cancelled() => return End::Cancelled,
+                        result = execute => result,
+                    }
+                } else {
+                    execute.await
+                };
                 match (&outcome, class) {
                     (Outcome::Done { result, .. }, Some(ToolClass::Read)) => {
                         wrote_since_read = false;
@@ -534,17 +631,15 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                     }
                     _ => {}
                 }
-                if let Outcome::Unknown { reason, .. } = &outcome {
+                if let Outcome::Unknown { reason, op_id } = &outcome {
+                    activity("tool.completed", json!({"ok": false, "outcome": "unknown", "opId": op_id}));
                     // Further writes are refused; the run waits for Fortsätt and a read-back.
                     let _ = store.block(run_id, epoch, &format!("En skrivning har okänt utfall ({reason}). Inga fler skrivningar skickas före avstämning."), json!({}));
                     return End::Settled;
                 }
                 clip(&outcome.for_model(&name), MAX_TOOL_TEXT)
             };
-            if listed && !settled {
-                let failed = text.starts_with("{\"error\"");
-                let _ = store.activity(run_id, epoch, "tool.completed", &name, json!({"toolName": name, "ok": !failed}));
-            }
+            activity("tool.completed", json!({"ok": !text.starts_with("{\"error\"")}));
             let mut message = Message::new("tool", text);
             message.tool_name = Some(name);
             messages.push(message);
@@ -555,6 +650,25 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
     }
     let _ = store.block(run_id, epoch, "Agenten nådde rundgränsen; Fortsätt för att gå vidare från sparat läge.", json!({}));
     End::Settled
+}
+
+async fn checked_smoke_source<P: LlmProvider, B: Backend>(
+    d: &Drive<'_, P, B>, view: &RunView, source_id: String, relative: String,
+) -> Result<(String, String), String> {
+    let sources = d.sources.clone();
+    let data = d.data.to_owned();
+    let project = view.project_id.clone();
+    let manifest = view.source_manifest_id.clone();
+    let check = tokio::task::spawn_blocking(move || sources.smoke_source_file(&data, &project, &manifest, &source_id, &relative));
+    tokio::select! {
+        biased;
+        () = d.job.cancel.cancelled() => Err("Körningen stoppades.".into()),
+        result = tokio::time::timeout(d.call_timeout, check) => match result {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err("Röktestets källa kunde inte kontrolleras.".into()),
+            Err(_) => Err("Tidsgränsen för kontroll av röktestets källa överskreds.".into()),
+        },
+    }
 }
 
 /// The model id and error count of a `review_process_model` result.
@@ -637,6 +751,7 @@ async fn run_tool<P: LlmProvider, B: Backend>(
     mode: Mode,
     name: &str,
     args: &Map<String, Value>,
+    trace: inference::ToolTrace,
     reads: &str,
     wrote_since_read: bool,
     models_with_open_errors: usize,
@@ -736,11 +851,15 @@ async fn run_tool<P: LlmProvider, B: Backend>(
                 return Err("a decision that asks to write must propose a target repository".into());
             }
             let identity = match request.repository_id.as_deref() {
-                Some(id) => Some(repository_identity(d.backend, id, d.call_timeout).await?),
+                Some(id) => Some(tokio::select! {
+                    biased;
+                    () = d.job.cancel.cancelled() => return Err("the run was stopped".into()),
+                    result = repository_identity(d.backend, id, d.call_timeout) => result?,
+                }),
                 None => None,
             };
             if let Some(identity) = &identity { request.repository_id = Some(identity.id.clone()); }
-            store.request_decision_with_identity(run_id, epoch, &request, identity.as_ref(), text("purpose")).map_err(err)?;
+            store.request_decision_traced(run_id, epoch, &request, identity.as_ref(), text("purpose"), Some(trace)).map_err(err)?;
             *settled = true;
             Ok(json!({"ok": true, "note": "The run now waits for the user's decision."}).to_string())
         }
@@ -753,7 +872,7 @@ async fn run_tool<P: LlmProvider, B: Backend>(
         "ims_save_checkpoint" => {
             // Verified only when a read followed the last write and nothing is unresolved.
             let read_back = !wrote_since_read && !reads.is_empty();
-            let checkpoint = store.save_checkpoint(run_id, epoch, need("label")?, read_back).map_err(err)?;
+            let checkpoint = store.save_checkpoint_traced(run_id, epoch, need("label")?, read_back, Some(trace)).map_err(err)?;
             Ok(json!({"ok": true, "verified": checkpoint.verified}).to_string())
         }
         "ims_resolve_write" => {
@@ -910,6 +1029,10 @@ impl super::engine::AgentFactory for ProviderAgent {
                 let _ = store.block(&run_id, epoch, why, json!({}));
             };
             let Ok(Some(view)) = store.view(&run_id) else { return };
+            let inference_policy = match Policy::configured(&view.agent) {
+                Ok(policy) => policy,
+                Err(why) => return block(&why),
+            };
             let Some(registered) = crate::provider::registered_provider(&view.agent.provider) else {
                 return block("Den valda modellleverantören finns inte.");
             };
@@ -924,7 +1047,12 @@ impl super::engine::AgentFactory for ProviderAgent {
                 return block("IMS-körningar kräver modelM8 via stdio; den anslutningen finns inte.");
             };
             let writer = if view.mandate.is_some() {
-                match crate::mcp::start_run_process(&shared, &command, config.mcp_timeout_ms).await {
+                let started = tokio::select! {
+                    biased;
+                    () = job.cancel.cancelled() => return,
+                    result = crate::mcp::start_run_process(&shared, &command, config.mcp_timeout_ms) => result,
+                };
+                match started {
                     Ok(manager) => Some(Arc::new(manager)),
                     Err(error) => return block(&format!("Körningens modelM8-process kunde inte startas: {error}")),
                 }
@@ -947,7 +1075,12 @@ impl super::engine::AgentFactory for ProviderAgent {
                 let smoke_tool = catalogue.as_array().is_some_and(|tools| tools.iter().any(|tool| tool["function"]["name"] == "run_ims_document_smoke"));
                 let mut missing = Vec::new();
                 for topic in ["document-to-model", "source-fidelity", "ims-pilot"] {
-                    let method = tokio::time::timeout(gate::CALL_TIMEOUT, backend.call("get_methodology", json!({"topic":topic}))).await;
+                    let read = tokio::time::timeout(gate::CALL_TIMEOUT, backend.call("get_methodology", json!({"topic":topic})));
+                    let method = tokio::select! {
+                        biased;
+                        () = job.cancel.cancelled() => break,
+                        result = read => result,
+                    };
                     match method {
                         Ok(Ok(value)) if value.get("id").and_then(Value::as_str) == Some(topic) => {
                             method_rules.push_str(&format!("\n\nmodelM8:s metod {topic}:\n{value}"));
@@ -964,6 +1097,12 @@ impl super::engine::AgentFactory for ProviderAgent {
                     method_rules.push_str("\n\nDen installerade modelM8-versionen saknar delar av IMS-metoden; modellskrivning kräver en version som tillhandahåller dem.");
                 }
             }
+            if job.cancel.is_cancelled() {
+                if let Some(writer) = writer {
+                    let _ = writer.close().await;
+                }
+                return;
+            }
             let end = drive(Drive {
                 provider: &client,
                 backend: &backend,
@@ -974,6 +1113,7 @@ impl super::engine::AgentFactory for ProviderAgent {
                 modelm8_tools: &catalogue,
                 method_rules: (!method_rules.is_empty()).then_some(method_rules),
                 call_timeout: gate::CALL_TIMEOUT,
+                inference_policy,
             })
             .await;
             if let Some(writer) = writer {
