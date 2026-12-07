@@ -2298,6 +2298,8 @@ mod tests {
             &data, project_id, "Hela uppdraget".into(), folder.to_str().unwrap(),
         ).unwrap();
         assert_eq!(manifest.sources[0].original_sha256.as_deref(), Some(crate::folder_extract::file_sha256(&folder.join("uppdrag.txt")).unwrap().as_str()));
+        let context = ims_sources::agent_context(&data, project_id, manifest.manifest_id).unwrap();
+        assert_eq!(context.manifest_summary["sourceFolder"], folder.to_str().unwrap());
         let url = format!("http://{address}/v1/ims/source-manifests/{}?projectId={project_id}", manifest.manifest_id);
         assert_eq!(client.get(&url).send().await.unwrap().status(), StatusCode::UNAUTHORIZED);
         let response: Value = client.get(&url).bearer_auth("test-token")

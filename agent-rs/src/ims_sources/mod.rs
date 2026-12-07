@@ -175,7 +175,7 @@ pub(crate) fn agent_context(
     }
     Ok(AgentContext {
         mission_text: manifest.mission_text,
-        manifest_summary: json!({"sourceManifestId": manifest_id, "sources": manifest.sources}),
+        manifest_summary: json!({"sourceManifestId": manifest_id, "sourceFolder": manifest.source_folder, "sources": manifest.sources}),
         tool_defs: json!([
             {"name":"ims_source_list","description":"Lista versionsbundna källor och lässtatus","inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
             {"name":"ims_source_search","description":"Sök i alla läsbara källor; använd offset för att läsa träffen","inputSchema":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"],"additionalProperties":false}},
