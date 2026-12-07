@@ -143,6 +143,13 @@ CREATE TABLE IF NOT EXISTS document_reviews (
   language_count INTEGER NOT NULL,
   reviewed_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS navigation_reviews (
+  run_id TEXT PRIMARY KEY,
+  write_seq INTEGER NOT NULL,
+  root_model_id TEXT NOT NULL,
+  reachable_models TEXT NOT NULL,
+  reviewed_at INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS delivery_approvals (
   run_id TEXT PRIMARY KEY,
   decision_id TEXT NOT NULL,
@@ -1238,6 +1245,24 @@ impl Store {
         }).map(|(_, view)| view)
     }
 
+    pub(crate) fn clear_navigation_review(&self, run_id: &str, epoch: i64) -> Result<RunView, StoreError> {
+        self.owned(run_id, epoch, &[RunState::Running], |tx, row| {
+            tx.execute("DELETE FROM navigation_reviews WHERE run_id=?1", [&row.run_id])?;
+            Ok(((), vec![ev("navigation.incomplete", Level::Info, "Navigationen kunde inte verifieras", json!({}))]))
+        }).map(|(_, view)| view)
+    }
+
+    pub(crate) fn record_navigation_review(&self, run_id: &str, epoch: i64, root: &str, models: &[String]) -> Result<RunView, StoreError> {
+        if Uuid::parse_str(root).is_err() || !models.iter().any(|id| id == root) || models.len() > 10_000 || models.iter().any(|id| Uuid::parse_str(id).is_err()) {
+            return Err(StoreError::Invalid("invalid navigation review".into()));
+        }
+        self.owned(run_id, epoch, &[RunState::Running], |tx, row| {
+            let seq: i64 = tx.query_row("SELECT COALESCE(MAX(seq),0) FROM operations WHERE run_id=?1 AND class!='lock' AND state IN ('succeeded','reconciledApplied')", [&row.run_id], |r| r.get(0))?;
+            tx.execute("INSERT INTO navigation_reviews(run_id,write_seq,root_model_id,reachable_models,reviewed_at) VALUES (?1,?2,?3,?4,?5) ON CONFLICT(run_id) DO UPDATE SET write_seq=excluded.write_seq,root_model_id=excluded.root_model_id,reachable_models=excluded.reachable_models,reviewed_at=excluded.reviewed_at", params![row.run_id,seq,root,json_text(&models),now_ms()])?;
+            Ok(((), vec![ev("navigation.reviewed", Level::Info, "Modellnavigation granskad", json!({"rootModelId":root,"models":models.len(),"writeSeq":seq}))]))
+        }).map(|(_, view)| view)
+    }
+
     pub(crate) fn record_document_review(&self, run_id: &str, epoch: i64, passed: bool, documents: i64, languages: i64) -> Result<RunView, StoreError> {
         if documents < 0 || languages < 0 { return Err(StoreError::Invalid("invalid document review".into())); }
         self.owned(run_id, epoch, &[RunState::Running], |tx, row| {
@@ -1970,12 +1995,24 @@ fn plan_artifact_json(tx: &Transaction, row: &Row, item: &str) -> Result<Value, 
     serde_json::from_str(&content).map_err(|_| StoreError::Invalid(format!("{item} evidence must be JSON")))
 }
 
+pub(crate) fn navigation_model_covered(reachable: &[String], exceptions: &[Value], model: &str) -> bool {
+    reachable.iter().any(|id| id == model) || exceptions.iter().any(|exception|
+        exception.get("modelId").and_then(Value::as_str) == Some(model)
+        && exception.get("reason").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty()))
+}
+
 fn validate_delivery_coverage(tx: &Transaction, row: &Row) -> Result<(), StoreError> {
     let documents_current: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM document_reviews WHERE run_id=?1 AND passed=1 AND write_seq=(SELECT COALESCE(MAX(seq),0) FROM operations WHERE run_id=?1 AND class!='lock' AND state IN ('succeeded','reconciledApplied')))", [&row.run_id], |r| r.get(0))?;
     if !documents_current { return Err(StoreError::Invalid("run verify_document_links for the entire repository and all languages after the last write before delivery".into())); }
     let register = plan_artifact_json(tx, row, "register")?;
     let build = plan_artifact_json(tx, row, "build")?;
     let review = plan_artifact_json(tx, row, "review")?;
+    let nav: Option<(String, String)> = tx.query_row("SELECT root_model_id,reachable_models FROM navigation_reviews WHERE run_id=?1 AND write_seq=(SELECT COALESCE(MAX(seq),0) FROM operations WHERE run_id=?1 AND class!='lock' AND state IN ('succeeded','reconciledApplied'))", [&row.run_id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+    let (root, nav) = nav.ok_or_else(|| StoreError::Invalid("read the current navigation tree from the root model before delivery".into()))?;
+    let reachable: Vec<String> = serde_json::from_str(&nav).map_err(|_| StoreError::Storage("invalid stored navigation review".into()))?;
+    let root_verified: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM models WHERE run_id=?1 AND model_id=?2 AND verified=1)", params![row.run_id, root], |r| r.get(0))?;
+    if !root_verified { return Err(StoreError::Invalid("the navigation root needs a verified model".into())); }
+    let exceptions = review.get("navigationExceptions").and_then(Value::as_array).cloned().unwrap_or_default();
     let expected = register.get("processes").and_then(Value::as_array).filter(|v| !v.is_empty())
         .ok_or_else(|| StoreError::Invalid("register needs a nonempty processes list".into()))?;
     let built = build.get("processes").and_then(Value::as_array)
@@ -2007,6 +2044,9 @@ fn validate_delivery_coverage(tx: &Transaction, row: &Row) -> Result<(), StoreEr
                 return Err(StoreError::Invalid(format!("process {id} is missing shared pilot decision {shared_id}")));
             }
         }
+        if !navigation_model_covered(&reachable, &exceptions, model) {
+            return Err(StoreError::Invalid(format!("process {id} is not reachable from the navigation root; document justified exceptions in the review artifact as navigationExceptions entries with modelId and reason")));
+        }
         let verified: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM models WHERE run_id=?1 AND model_id=?2 AND verified=1)", params![row.run_id, model], |r| r.get(0))?;
         if !verified || !current_model_review(tx, row, model)? { return Err(StoreError::Invalid(format!("process {id} needs a verified and reviewed model"))); }
     }
@@ -2015,6 +2055,9 @@ fn validate_delivery_coverage(tx: &Transaction, row: &Row) -> Result<(), StoreEr
     let rows = query.query_map([&row.run_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?, r.get::<_, Option<i64>>(2)?, r.get::<_, Option<i64>>(3)?)))?;
     for result in rows {
         let (model, verified, errors, warnings) = result?;
+        if !navigation_model_covered(&reachable, &exceptions, &model) {
+            return Err(StoreError::Invalid(format!("model {model} is not reachable; document justified exceptions in the review artifact as navigationExceptions entries with modelId and reason")));
+        }
         if !verified || !current_model_review(tx, row, &model)? || errors.is_none() || warnings.is_none() {
             return Err(StoreError::Invalid(format!("model {model} needs a current read-back and review")));
         }

@@ -22,6 +22,25 @@ fn store() -> Arc<Store> {
 }
 
 #[test]
+fn navigation_exceptions_need_a_model_and_a_reason() {
+    let reachable = vec!["model-a".to_owned()];
+    assert!(store::navigation_model_covered(&reachable, &[], "model-a"));
+    assert!(!store::navigation_model_covered(&reachable, &[], "model-b"));
+    assert!(!store::navigation_model_covered(&reachable, &[json!({"modelId":"model-b","reason":" "})], "model-b"));
+    assert!(store::navigation_model_covered(&reachable, &[json!({"modelId":"model-b","reason":"Källunderlag saknas"})], "model-b"));
+}
+
+#[test]
+fn navigation_review_requires_the_requested_root_and_valid_tree() {
+    let root = "44444444-4444-4444-8444-444444444444";
+    let child = "55555555-5555-4555-8555-555555555555";
+    let valid = json!({"data":{"roots":[{"modelId":root,"children":[{"modelId":child,"children":[]}]}]}});
+    assert_eq!(super::agent::navigation_models_of(&valid, root).unwrap(), vec![root.to_owned(), child.to_owned()]);
+    assert!(super::agent::navigation_models_of(&valid, child).is_none());
+    assert!(super::agent::navigation_models_of(&json!({"data":{"roots":[{"modelId":root}]}}), root).is_none());
+}
+
+#[test]
 fn document_review_requires_complete_nonempty_multilingual_evidence() {
     let valid = json!({"data":{"allPass":true,"truncated":false,"documentCount":2,"languageIds":["sv","en"],"checkedCount":4,"rootCount":1}});
     assert_eq!(super::agent::document_review_of(&valid), (true, 2, 2));
@@ -217,6 +236,7 @@ async fn pilot_scope_binds_one_created_model_and_rejects_other_targets() {
     let delivery = store.save_artifact(&run.run_id, epoch, "leverans", "evidence", "Leveransrapport", &json!([])).unwrap();
     store.record_plan_evidence(&run.run_id, epoch, "delivery", &delivery.artifact_id).unwrap();
     store.record_document_review(&run.run_id, epoch, true, 1, 2).unwrap();
+    store.record_navigation_review(&run.run_id, epoch, model, &[model.into()]).unwrap();
     let incomplete = DecisionRequest { title: "Granska leverans".into(), summary: "Leverans".into(), evidence: vec![built.artifact_id, checked.artifact_id, delivery.artifact_id], repository_id: None, classes: vec![], area: None };
     assert!(store.request_decision_with_identity(&run.run_id, epoch, &incomplete, None, Some("delivery_review")).is_err(), "shared pilot decisions must be applied to every process");
     let built = store.save_artifact(&run.run_id, epoch, "bygge", "evidence", &json!({"processes":[{"processId":"p1","modelId":model,"pilotBuildArtifactId":updated.artifact_id,"pilotReviewDecisionId":review.decision_id,"appliedDecisionIds":["shared-1"]}]}).to_string(), &json!([])).unwrap();
@@ -230,6 +250,9 @@ async fn pilot_scope_binds_one_created_model_and_rejects_other_targets() {
     store.record_document_review(&run.run_id, epoch, false, 1, 2).unwrap();
     assert!(store.request_decision_with_identity(&run.run_id, epoch, &review, None, Some("delivery_review")).is_err(), "failed document checks block delivery");
     store.record_document_review(&run.run_id, epoch, true, 1, 2).unwrap();
+    store.clear_navigation_review(&run.run_id, epoch).unwrap();
+    assert!(store.request_decision_with_identity(&run.run_id, epoch, &review, None, Some("delivery_review")).is_err(), "delivery requires a current navigation tree");
+    store.record_navigation_review(&run.run_id, epoch, model, &[model.into()]).unwrap();
     let review = store.request_decision_with_identity(&run.run_id, epoch, &review, None, Some("delivery_review")).unwrap();
     let mut approve = cmd("approve-delivery", store.view(&run.run_id).unwrap().unwrap().revision, CommandKind::Approve);
     approve.decision_id = Some(review.decision_id);
@@ -246,6 +269,7 @@ async fn pilot_scope_binds_one_created_model_and_rejects_other_targets() {
     store.finish_operation(&run.run_id, &write, store::OpResult::Succeeded, json!({})).unwrap();
     store.record_model_review(&run.run_id, epoch, model, 0, 0).unwrap();
     store.record_document_review(&run.run_id, epoch, true, 1, 2).unwrap();
+    store.record_navigation_review(&run.run_id, epoch, model, &[model.into()]).unwrap();
     assert!(store.complete(&run.run_id, epoch, "klar").is_err(), "approval before a later write cannot approve the changed delivery");
     let current = store.view(&run.run_id).unwrap().unwrap();
     let evidence = |item: &str| current.plan_items.iter().find(|entry| entry.id == item).unwrap().artifact_id.clone().unwrap();

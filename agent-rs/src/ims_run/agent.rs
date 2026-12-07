@@ -466,6 +466,8 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                 });
                 let class = gate::classify(&name);
                 let review_target = args.get("modelId").and_then(Value::as_str).map(str::to_owned);
+                let navigation_root = (name == "get_navigation_tree" && args.get("repositoryId").and_then(Value::as_str) == view.repository_id.as_deref())
+                    .then(|| args.get("rootModelId").and_then(Value::as_str).map(str::to_owned)).flatten();
                 let full_document_review = name == "verify_document_links"
                     && args.get("repositoryId").and_then(Value::as_str) == view.repository_id.as_deref()
                     && args.get("languageId").is_none_or(Value::is_null)
@@ -484,6 +486,18 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                                     return End::Settled;
                                 }
                                 review_errors.insert(model, errors);
+                            }
+                        }
+                        if view.instruction_version == "ims-plan-v3" && mode != Mode::Reconcile {
+                            if let Some(root) = navigation_root.as_deref() {
+                                let saved = match navigation_models_of(result, root) {
+                                    Some(models) => store.record_navigation_review(run_id, epoch, root, &models),
+                                    None => store.clear_navigation_review(run_id, epoch),
+                                };
+                                if saved.is_err() {
+                                    let _ = store.block(run_id, epoch, "Navigationskontrollen kunde inte sparas; läs trädet igen.", json!({}));
+                                    return End::Settled;
+                                }
                             }
                         }
                         if full_document_review && view.instruction_version == "ims-plan-v3" && mode != Mode::Reconcile {
@@ -530,6 +544,24 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
 }
 
 /// The model id and error count of a `review_process_model` result.
+pub(crate) fn navigation_models_of(result: &Value, root: &str) -> Option<Vec<String>> {
+    uuid::Uuid::parse_str(root).ok()?;
+    let roots = result.get("data")?.get("roots")?.as_array()?;
+    if roots.len() != 1 || roots[0].get("modelId")?.as_str()? != root { return None; }
+    let mut stack = vec![&roots[0]];
+    let mut models = std::collections::BTreeSet::new();
+    let mut count = 0usize;
+    while let Some(node) = stack.pop() {
+        count += 1;
+        if count > 10_000 { return None; }
+        let id = node.get("modelId")?.as_str()?;
+        uuid::Uuid::parse_str(id).ok()?;
+        models.insert(id.to_owned());
+        for child in node.get("children")?.as_array()? { stack.push(child); }
+    }
+    Some(models.into_iter().collect())
+}
+
 pub(crate) fn document_review_of(result: &Value) -> (bool, i64, i64) {
     let data = result.get("data");
     let documents = data.and_then(|v| v.get("documentCount")).and_then(Value::as_i64).filter(|n| *n >= 0).unwrap_or(0);
