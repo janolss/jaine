@@ -1390,6 +1390,12 @@ impl Store {
                     OpResult::Unknown => {}
                 }
             }
+            if matches!(result, OpResult::Succeeded) && tool == "create_process_model" {
+                if let Some(model) = evidence.get("createdModelId").or_else(|| evidence.get("pilotModelId"))
+                    .and_then(Value::as_str).and_then(|id| Uuid::parse_str(id).ok()) {
+                    tx.execute("INSERT INTO models(run_id,model_id,title,verified) VALUES (?1,?2,'',0) ON CONFLICT(run_id,model_id) DO NOTHING", params![run_id, model.to_string()])?;
+                }
+            }
             let evidence = bounded(evidence);
             tx.execute(
                 "UPDATE operations SET state = ?1, evidence = ?2, finished_at = ?3 WHERE op_id = ?4",
@@ -1955,12 +1961,14 @@ fn validate_delivery_coverage(tx: &Transaction, row: &Row) -> Result<(), StoreEr
         if !verified || !current_model_review(tx, row, model)? { return Err(StoreError::Invalid(format!("process {id} needs a verified and reviewed model"))); }
     }
     if built.len() != expected.len() { return Err(StoreError::Invalid("build evidence contains unregistered or duplicate processes".into())); }
-    let mut query = tx.prepare("SELECT model_id, error_count, warning_count FROM model_reviews WHERE run_id=?1")?;
-    let rows = query.query_map([&row.run_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)))?;
+    let mut query = tx.prepare("SELECT m.model_id, m.verified, r.error_count, r.warning_count FROM models m LEFT JOIN model_reviews r ON r.run_id=m.run_id AND r.model_id=m.model_id WHERE m.run_id=?1")?;
+    let rows = query.query_map([&row.run_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?, r.get::<_, Option<i64>>(2)?, r.get::<_, Option<i64>>(3)?)))?;
     for result in rows {
-        let (model, errors, warnings) = result?;
-        let registered: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM models WHERE run_id=?1 AND model_id=?2)", params![row.run_id, model], |r| r.get(0))?;
-        if !registered { continue; }
+        let (model, verified, errors, warnings) = result?;
+        if !verified || !current_model_review(tx, row, &model)? || errors.is_none() || warnings.is_none() {
+            return Err(StoreError::Invalid(format!("model {model} needs a current read-back and review")));
+        }
+        let (errors, warnings) = (errors.unwrap(), warnings.unwrap());
         let entries: Vec<_> = reviewed.iter().filter(|entry| entry.get("modelId").and_then(Value::as_str) == Some(model.as_str())).collect();
         if entries.len() != 1 || entries[0].get("errors").and_then(Value::as_i64) != Some(errors)
             || entries[0].get("warnings").and_then(Value::as_i64) != Some(warnings)

@@ -317,10 +317,11 @@ impl<B: Backend> RunHandle<'_, B> {
             Ok(Ok(result)) => {
                 let model_id = result.pointer("/data/uuid").or_else(|| result.pointer("/data/model/uuid"))
                     .and_then(Value::as_str).and_then(|id| Uuid::parse_str(id).ok()).map(|id| id.to_string());
-                if pilot_creation && model_id.is_none() {
-                    (OpResult::Unknown, json!({"reason": "pilot model id missing"}), Outcome::Unknown { op_id: op_id.clone(), reason: "the pilot model was created but its ID was not returned; inspect the repository".into() })
+                let track_model = view.instruction_version == "ims-plan-v3" && frozen.tool == "create_process_model";
+                if (pilot_creation || track_model) && model_id.is_none() {
+                    (OpResult::Unknown, json!({"reason": "created model id missing"}), Outcome::Unknown { op_id: op_id.clone(), reason: "the model was created but its ID was not returned; inspect the repository".into() })
                 } else {
-                    (OpResult::Succeeded, json!({"digest": frozen.digest, "pilotModelId": if pilot_creation { model_id } else { None }}), Outcome::Done { op_id: Some(op_id.clone()), result })
+                    (OpResult::Succeeded, json!({"digest": frozen.digest, "createdModelId": if track_model { model_id.clone() } else { None }, "pilotModelId": if pilot_creation { model_id } else { None }}), Outcome::Done { op_id: Some(op_id.clone()), result })
                 }
             },
             Ok(Err(BackendError::NotSent(why))) => (
