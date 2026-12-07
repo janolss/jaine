@@ -1270,12 +1270,13 @@ impl Store {
         self.owned(run_id, epoch, &[RunState::Running], |tx, row| {
             let seq: i64 = tx.query_row("SELECT COALESCE(MAX(seq),0) FROM operations WHERE run_id=?1 AND class!='lock' AND state IN ('succeeded','reconciledApplied')", [&row.run_id], |r| r.get(0))?;
             let (register, build) = match (current_evidence(tx, row, "register"), current_evidence(tx, row, "build")) {
+                (Err(error), _) if !matches!(error, StoreError::Invalid(_)) => return Err(error),
+                (_, Err(error)) if !matches!(error, StoreError::Invalid(_)) => return Err(error),
                 (Ok(register), Ok(build)) => (register, build),
-                (Err(StoreError::Invalid(_)), _) | (_, Err(StoreError::Invalid(_))) => {
+                _ => {
                     tx.execute("DELETE FROM coverage_reviews WHERE run_id=?1", [&row.run_id])?;
                     return Ok(((), vec![ev("coverage.incomplete", Level::Info, "Processtäckningen behöver aktuellt register och byggunderlag", json!({}))]));
                 }
-                (Err(error), _) | (_, Err(error)) => return Err(error),
             };
             tx.execute("INSERT INTO coverage_reviews(run_id,write_seq,root_model_id,register_artifact_id,build_artifact_id,expected_count,matched_models,passed,reviewed_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9) ON CONFLICT(run_id) DO UPDATE SET write_seq=excluded.write_seq,root_model_id=excluded.root_model_id,register_artifact_id=excluded.register_artifact_id,build_artifact_id=excluded.build_artifact_id,expected_count=excluded.expected_count,matched_models=excluded.matched_models,passed=excluded.passed,reviewed_at=excluded.reviewed_at", params![row.run_id,seq,root,register,build,expected_count,json_text(&models),passed,now_ms()])?;
             Ok(((), vec![ev("coverage.reviewed", Level::Info, "Processtäckning granskad", json!({"rootModelId":root,"expected":expected_count,"passed":passed,"writeSeq":seq}))]))
