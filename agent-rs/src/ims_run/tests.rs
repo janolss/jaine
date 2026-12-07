@@ -22,6 +22,17 @@ fn store() -> Arc<Store> {
 }
 
 #[test]
+fn document_review_requires_complete_nonempty_multilingual_evidence() {
+    let valid = json!({"data":{"allPass":true,"truncated":false,"documentCount":2,"languageIds":["sv","en"],"checkedCount":4,"rootCount":1}});
+    assert_eq!(super::agent::document_review_of(&valid), (true, 2, 2));
+    for (field, value) in [("checkedCount", json!(3)), ("truncated", json!(true)), ("allPass", json!(false)), ("rootCount", json!(0)), ("languageIds", json!(["sv","sv"]))] {
+        let mut invalid = valid.clone(); invalid["data"][field] = value;
+        assert!(!super::agent::document_review_of(&invalid).0, "{field}");
+    }
+    assert!(!super::agent::document_review_of(&json!({"data":{"allPass":true}})).0);
+}
+
+#[test]
 fn plan_evidence_tracks_current_artifact_and_blocks_incomplete_delivery() {
     let store = store();
     let (run, _) = store.create_run(PROJECT, "plan-items", "m1", "ims-plan-v2", &agent()).unwrap();

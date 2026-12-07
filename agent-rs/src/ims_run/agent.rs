@@ -487,16 +487,7 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                             }
                         }
                         if full_document_review && view.instruction_version == "ims-plan-v3" && mode != Mode::Reconcile {
-                            let data = result.get("data");
-                            let documents = data.and_then(|v| v.get("documentCount")).and_then(Value::as_i64).filter(|n| *n >= 0).unwrap_or(0);
-                            let langs = data.and_then(|v| v.get("languageIds")).and_then(Value::as_array);
-                            let language_count = langs.map_or(0, |v| v.len() as i64);
-                            let passed = data.is_some_and(|v| v.get("allPass").and_then(Value::as_bool) == Some(true)
-                                && v.get("truncated").and_then(Value::as_bool) == Some(false)
-                                && v.get("documentCount").and_then(Value::as_i64) == Some(documents)
-                                && documents > 0 && language_count > 0 && langs.is_some_and(|ids| ids.iter().all(|id| id.as_str().is_some_and(|s| !s.is_empty())))
-                                && documents.checked_mul(language_count).is_some_and(|expected| v.get("checkedCount").and_then(Value::as_i64) == Some(expected))
-                                && (documents == 0 || v.get("rootCount").and_then(Value::as_i64).is_some_and(|n| n > 0)));
+                            let (passed, documents, language_count) = document_review_of(result);
                             if store.record_document_review(run_id, epoch, passed, documents, language_count).is_err() {
                                 let _ = store.block(run_id, epoch, "Dokumentkontrollen kunde inte sparas; kontrollera länkarna igen.", json!({}));
                                 return End::Settled;
@@ -539,6 +530,23 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
 }
 
 /// The model id and error count of a `review_process_model` result.
+pub(crate) fn document_review_of(result: &Value) -> (bool, i64, i64) {
+    let data = result.get("data");
+    let documents = data.and_then(|v| v.get("documentCount")).and_then(Value::as_i64).filter(|n| *n >= 0).unwrap_or(0);
+    let langs = data.and_then(|v| v.get("languageIds")).and_then(Value::as_array);
+    let language_count = langs.map_or(0, |v| v.len() as i64);
+    let passed = data.is_some_and(|v| v.get("allPass").and_then(Value::as_bool) == Some(true)
+        && v.get("truncated").and_then(Value::as_bool) == Some(false)
+        && v.get("documentCount").and_then(Value::as_i64) == Some(documents)
+        && documents > 0 && language_count > 0 && langs.is_some_and(|ids| {
+            let mut unique = std::collections::HashSet::new();
+            ids.iter().all(|id| id.as_str().is_some_and(|s| !s.is_empty() && unique.insert(s)))
+        })
+        && documents.checked_mul(language_count).is_some_and(|expected| v.get("checkedCount").and_then(Value::as_i64) == Some(expected))
+        && v.get("rootCount").and_then(Value::as_i64).is_some_and(|n| n > 0));
+    (passed, documents, language_count)
+}
+
 fn review_errors_of(result: &Value) -> Option<(String, i64, i64)> {
     let parsed;
     let object = match result {
