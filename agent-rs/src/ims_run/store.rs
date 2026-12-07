@@ -1350,6 +1350,17 @@ impl Store {
         }
     }
 
+    pub(crate) fn pilot_model_exists(&self, run_id: &str) -> Result<bool, StoreError> {
+        self.tx(|tx| Ok(tx.query_row("SELECT EXISTS(SELECT 1 FROM pilot_scope WHERE run_id=?1 AND model_id IS NOT NULL)", [run_id], |r| r.get(0))?))
+    }
+
+    pub(crate) fn latest_smoke_source(&self, run_id: &str) -> Result<Option<(String, String, String)>, StoreError> {
+        self.tx(|tx| Ok(tx.query_row(
+            "SELECT json_extract(evidence,'$.smokeSourceId'), json_extract(evidence,'$.smokeRelativePath'), json_extract(evidence,'$.smokeSourceSha256') FROM operations WHERE run_id=?1 AND tool='run_ims_document_smoke' AND state='succeeded' AND json_extract(evidence,'$.smokePassed')=1 ORDER BY seq DESC LIMIT 1",
+            [run_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        ).optional()?))
+    }
+
     pub(crate) fn is_pilot_creation(&self, run_id: &str, op_id: &str) -> Result<bool, StoreError> {
         self.tx(|tx| Ok(tx.query_row("SELECT EXISTS(SELECT 1 FROM pilot_scope WHERE run_id=?1 AND create_op=?2)", params![run_id, op_id], |r| r.get(0))?))
     }

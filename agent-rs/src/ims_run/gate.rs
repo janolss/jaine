@@ -336,7 +336,7 @@ impl<B: Backend> RunHandle<'_, B> {
                 } else if (pilot_creation || track_model) && model_id.is_none() {
                     (OpResult::Unknown, json!({"reason": "created model id missing"}), Outcome::Unknown { op_id: op_id.clone(), reason: "the model was created but its ID was not returned; inspect the repository".into() })
                 } else {
-                    (OpResult::Succeeded, json!({"digest": frozen.digest, "smokePassed": smoke && smoke_passed, "smoke": if smoke { smoke_data } else { None }, "createdModelId": if track_model { model_id.clone() } else { None }, "pilotModelId": if pilot_creation { model_id } else { None }}), Outcome::Done { op_id: Some(op_id.clone()), result })
+                    (OpResult::Succeeded, json!({"digest": frozen.digest, "smokePassed": smoke && smoke_passed, "smoke": if smoke { smoke_data } else { None }, "smokeSourceId": if smoke { frozen.args.get("sourceId") } else { None }, "smokeRelativePath": if smoke { frozen.args.get("relativePath") } else { None }, "smokeSourceSha256": if smoke { frozen.args.get("expectedSourceSha256") } else { None }, "createdModelId": if track_model { model_id.clone() } else { None }, "pilotModelId": if pilot_creation { model_id } else { None }}), Outcome::Done { op_id: Some(op_id.clone()), result })
                 }
             },
             Ok(Err(BackendError::NotSent(why))) => (

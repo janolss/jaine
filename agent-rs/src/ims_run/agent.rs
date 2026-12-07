@@ -407,6 +407,19 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                     continue;
                 }
             };
+            if name == "create_process_model" && view.instruction_version == "ims-plan-v3" && !matches!(store.pilot_model_exists(run_id), Ok(true)) {
+                let valid = match store.latest_smoke_source(run_id) {
+                    Ok(Some((source_id, relative, expected))) => d.sources.smoke_source_file(d.data, &view.project_id, &view.source_manifest_id, &source_id, &relative)
+                        .is_ok_and(|(_, digest)| digest == expected),
+                    _ => false,
+                };
+                if !valid {
+                    let mut message = Message::new("tool", json!({"error": "Den verifierade källfilen för dokumentröktestet är ändrad eller saknas; verifiera källorna och kör ett nytt röktest innan en modell skapas."}).to_string());
+                    message.tool_name = Some(name);
+                    messages.push(message);
+                    continue;
+                }
+            }
             if name == "run_ims_document_smoke" {
                 let source_id = args.get("sourceId").and_then(Value::as_str).unwrap_or_default();
                 let relative = args.get("relativePath").and_then(Value::as_str).unwrap_or_default();
