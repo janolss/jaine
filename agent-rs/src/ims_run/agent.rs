@@ -466,6 +466,11 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                 });
                 let class = gate::classify(&name);
                 let review_target = args.get("modelId").and_then(Value::as_str).map(str::to_owned);
+                let full_document_review = name == "verify_document_links"
+                    && args.get("repositoryId").and_then(Value::as_str) == view.repository_id.as_deref()
+                    && args.get("languageId").is_none_or(Value::is_null)
+                    && args.get("documentIds").is_none_or(|value| value.is_null() || value.as_array().is_some_and(Vec::is_empty))
+                    && args.get("requireRootsIfDocuments").and_then(Value::as_bool) != Some(false);
                 let outcome = handle.execute(&name, args, has_repo).await;
                 match (&outcome, class) {
                     (Outcome::Done { result, .. }, Some(ToolClass::Read)) => {
@@ -479,6 +484,22 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                                     return End::Settled;
                                 }
                                 review_errors.insert(model, errors);
+                            }
+                        }
+                        if full_document_review && view.instruction_version == "ims-plan-v3" && mode != Mode::Reconcile {
+                            let data = result.get("data");
+                            let documents = data.and_then(|v| v.get("documentCount")).and_then(Value::as_i64).filter(|n| *n >= 0).unwrap_or(0);
+                            let langs = data.and_then(|v| v.get("languageIds")).and_then(Value::as_array);
+                            let language_count = langs.map_or(0, |v| v.len() as i64);
+                            let passed = data.is_some_and(|v| v.get("allPass").and_then(Value::as_bool) == Some(true)
+                                && v.get("truncated").and_then(Value::as_bool) == Some(false)
+                                && v.get("documentCount").and_then(Value::as_i64) == Some(documents)
+                                && documents > 0 && language_count > 0 && langs.is_some_and(|ids| ids.iter().all(|id| id.as_str().is_some_and(|s| !s.is_empty())))
+                                && documents.checked_mul(language_count).is_some_and(|expected| v.get("checkedCount").and_then(Value::as_i64) == Some(expected))
+                                && (documents == 0 || v.get("rootCount").and_then(Value::as_i64).is_some_and(|n| n > 0)));
+                            if store.record_document_review(run_id, epoch, passed, documents, language_count).is_err() {
+                                let _ = store.block(run_id, epoch, "Dokumentkontrollen kunde inte sparas; kontrollera länkarna igen.", json!({}));
+                                return End::Settled;
                             }
                         }
                         if mode == Mode::Reconcile {

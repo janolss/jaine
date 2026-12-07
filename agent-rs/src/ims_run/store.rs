@@ -135,6 +135,19 @@ CREATE TABLE IF NOT EXISTS model_reviews (
   reviewed_at INTEGER NOT NULL,
   PRIMARY KEY (run_id, model_id)
 );
+CREATE TABLE IF NOT EXISTS document_reviews (
+  run_id TEXT PRIMARY KEY,
+  write_seq INTEGER NOT NULL,
+  passed INTEGER NOT NULL,
+  document_count INTEGER NOT NULL,
+  language_count INTEGER NOT NULL,
+  reviewed_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS delivery_approvals (
+  run_id TEXT PRIMARY KEY,
+  decision_id TEXT NOT NULL,
+  write_seq INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS run_messages (
   run_id TEXT NOT NULL,
   seq INTEGER NOT NULL,
@@ -1160,6 +1173,10 @@ impl Store {
                     return Err(StoreError::Invalid("the current pilot and delivery must be approved before completion".into()));
                 }
                 if row.instruction_version == "ims-plan-v3" {
+                    validate_pilot_decisions(tx, row)?;
+                    validate_delivery_coverage(tx, row)?;
+                    let current_approval: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM delivery_approvals a JOIN decisions d ON d.decision_id=a.decision_id AND d.run_id=a.run_id WHERE a.run_id=?1 AND d.status='approved' AND a.write_seq=(SELECT COALESCE(MAX(seq),0) FROM operations WHERE run_id=?1 AND class!='lock' AND state IN ('succeeded','reconciledApplied')) AND a.decision_id=(SELECT decision_id FROM decisions WHERE run_id=?1 AND json_extract(request,'$.purpose')='delivery_review' ORDER BY requested_at DESC, rowid DESC LIMIT 1))", [&row.run_id], |r| r.get(0))?;
+                    if !current_approval { return Err(StoreError::Invalid("the current delivery needs approval after the last write".into())); }
                     let models: Vec<(String, bool)> = tx.prepare("SELECT model_id, verified FROM models WHERE run_id=?1")?
                         .query_map([&row.run_id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
                     if models.is_empty() { return Err(StoreError::Invalid("no models have been registered".into())); }
@@ -1218,6 +1235,15 @@ impl Store {
             let seq: i64 = tx.query_row("SELECT COALESCE(MAX(seq),0) FROM operations WHERE run_id=?1 AND class!='lock' AND state IN ('succeeded','reconciledApplied')", [&row.run_id], |r| r.get(0))?;
             tx.execute("INSERT INTO model_reviews(run_id,model_id,write_seq,error_count,warning_count,reviewed_at) VALUES (?1,?2,?3,?4,?5,?6) ON CONFLICT(run_id,model_id) DO UPDATE SET write_seq=excluded.write_seq,error_count=excluded.error_count,warning_count=excluded.warning_count,reviewed_at=excluded.reviewed_at", params![row.run_id,model_id,seq,errors,warnings,now_ms()])?;
             Ok(((), vec![ev("model.reviewed", Level::Info, "Modellgranskning registrerad", json!({"modelId":model_id,"errors":errors,"warnings":warnings,"writeSeq":seq}))]))
+        }).map(|(_, view)| view)
+    }
+
+    pub(crate) fn record_document_review(&self, run_id: &str, epoch: i64, passed: bool, documents: i64, languages: i64) -> Result<RunView, StoreError> {
+        if documents < 0 || languages < 0 { return Err(StoreError::Invalid("invalid document review".into())); }
+        self.owned(run_id, epoch, &[RunState::Running], |tx, row| {
+            let seq: i64 = tx.query_row("SELECT COALESCE(MAX(seq),0) FROM operations WHERE run_id=?1 AND class!='lock' AND state IN ('succeeded','reconciledApplied')", [&row.run_id], |r| r.get(0))?;
+            tx.execute("INSERT INTO document_reviews(run_id,write_seq,passed,document_count,language_count,reviewed_at) VALUES (?1,?2,?3,?4,?5,?6) ON CONFLICT(run_id) DO UPDATE SET write_seq=excluded.write_seq,passed=excluded.passed,document_count=excluded.document_count,language_count=excluded.language_count,reviewed_at=excluded.reviewed_at", params![row.run_id,seq,passed,documents,languages,now_ms()])?;
+            Ok(((), vec![ev("documents.reviewed", Level::Info, "Dokumentlänkar granskade", json!({"passed":passed,"documents":documents,"languages":languages,"writeSeq":seq}))]))
         }).map(|(_, view)| view)
     }
 
@@ -1945,6 +1971,8 @@ fn plan_artifact_json(tx: &Transaction, row: &Row, item: &str) -> Result<Value, 
 }
 
 fn validate_delivery_coverage(tx: &Transaction, row: &Row) -> Result<(), StoreError> {
+    let documents_current: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM document_reviews WHERE run_id=?1 AND passed=1 AND write_seq=(SELECT COALESCE(MAX(seq),0) FROM operations WHERE run_id=?1 AND class!='lock' AND state IN ('succeeded','reconciledApplied')))", [&row.run_id], |r| r.get(0))?;
+    if !documents_current { return Err(StoreError::Invalid("run verify_document_links for the entire repository and all languages after the last write before delivery".into())); }
     let register = plan_artifact_json(tx, row, "register")?;
     let build = plan_artifact_json(tx, row, "build")?;
     let review = plan_artifact_json(tx, row, "review")?;
@@ -2317,6 +2345,10 @@ fn approve(
         "UPDATE decisions SET status='approved', note=?2, resolved_at=?3 WHERE decision_id=?1",
         params![decision.decision_id, note, now_ms()],
     )?;
+    if row.instruction_version == "ims-plan-v3" && decision.purpose.as_deref() == Some("delivery_review") {
+        let seq: i64 = tx.query_row("SELECT COALESCE(MAX(seq),0) FROM operations WHERE run_id=?1 AND class!='lock' AND state IN ('succeeded','reconciledApplied')", [&row.run_id], |r| r.get(0))?;
+        tx.execute("INSERT INTO delivery_approvals(run_id,decision_id,write_seq) VALUES (?1,?2,?3) ON CONFLICT(run_id) DO UPDATE SET decision_id=excluded.decision_id,write_seq=excluded.write_seq", params![row.run_id, decision.decision_id, seq])?;
+    }
     row.pending_decision = None;
     row.state = RunState::Running;
     row.worker_epoch += 1;
