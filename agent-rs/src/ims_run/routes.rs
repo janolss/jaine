@@ -119,7 +119,7 @@ struct CreateBody {
 
 /// Identifies the embedded IMS work plan used by new runs.
 fn default_instruction_version() -> String {
-    "ims-plan-v2".into()
+    "ims-plan-v3".into()
 }
 
 pub(crate) async fn create(State(state): State<Arc<AppState>>, headers: HeaderMap, body: Bytes) -> Response {
@@ -146,7 +146,7 @@ pub(crate) async fn create(State(state): State<Arc<AppState>>, headers: HeaderMa
     }
     let store = engine.store.clone();
     let instruction = body.instruction_version.unwrap_or_else(default_instruction_version);
-    if instruction != "ims-plan-v2" {
+    if instruction != "ims-plan-v3" {
         return respond(StatusCode::BAD_REQUEST, json!({"error": "Unknown IMS instruction version"}));
     }
     let created = tokio::task::spawn_blocking(move || {

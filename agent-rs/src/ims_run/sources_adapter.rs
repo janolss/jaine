@@ -77,4 +77,16 @@ impl Sources for Adapter {
             Err(format!("ändrade eller saknade källor: {}", verified.changed.join(", ")))
         }
     }
+
+    fn validate_refs(&self, data: &Path, project_id: &str, manifest_id: &str, refs: &[String]) -> Result<(), String> {
+        let (project, manifest) = ids(project_id, manifest_id)?;
+        let manifest = ims_sources::load_manifest(data, project, manifest)?;
+        for id in refs {
+            let parsed = Uuid::parse_str(id).map_err(|_| "Ogiltig källreferens")?;
+            if !manifest.sources.iter().any(|source| source.source_id == parsed) {
+                return Err(format!("Källreferensen {id} finns inte i körningens källmanifest"));
+            }
+        }
+        Ok(())
+    }
 }

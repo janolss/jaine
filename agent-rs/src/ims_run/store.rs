@@ -120,6 +120,21 @@ CREATE TABLE IF NOT EXISTS plan_evidence (
   artifact_id TEXT NOT NULL,
   PRIMARY KEY (run_id, item_id)
 );
+CREATE TABLE IF NOT EXISTS pilot_scope (
+  run_id TEXT PRIMARY KEY,
+  title TEXT NOT NULL,
+  create_op TEXT,
+  model_id TEXT
+);
+CREATE TABLE IF NOT EXISTS model_reviews (
+  run_id TEXT NOT NULL,
+  model_id TEXT NOT NULL,
+  write_seq INTEGER NOT NULL,
+  error_count INTEGER NOT NULL,
+  warning_count INTEGER NOT NULL,
+  reviewed_at INTEGER NOT NULL,
+  PRIMARY KEY (run_id, model_id)
+);
 CREATE TABLE IF NOT EXISTS run_messages (
   run_id TEXT NOT NULL,
   seq INTEGER NOT NULL,
@@ -182,6 +197,7 @@ pub(crate) enum Refusal {
     ClassNotAllowed(ToolClass),
     WrongRepository,
     UnresolvedWrites,
+    Policy(String),
     Storage(String),
 }
 
@@ -198,6 +214,7 @@ impl std::fmt::Display for Refusal {
             Self::UnresolvedWrites => {
                 f.write_str("an earlier write has an unknown outcome; no new write was sent")
             }
+            Self::Policy(why) => f.write_str(why),
             Self::Storage(why) => write!(f, "write intent could not be stored: {why}"),
         }
     }
@@ -210,6 +227,7 @@ pub(crate) struct OpIntent {
     pub(crate) target: Option<String>,
     pub(crate) args_digest: String,
     pub(crate) summary: String,
+    pub(crate) args: Value,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -466,7 +484,12 @@ impl Store {
                 )
                 .optional()?;
             if let Some((seq, stored)) = existing {
-                return if stored == text { Ok((seq, false)) } else { Err(StoreError::KeyReused) };
+                if stored != text { return Err(StoreError::KeyReused); }
+                let event_seq = tx.query_row(
+                    "SELECT seq FROM events WHERE run_id=?1 AND kind='user.message' AND json_extract(data, '$.messageSeq')=?2",
+                    params![run_id, seq], |r| r.get(0)
+                )?;
+                return Ok((event_seq, false));
             }
             let seq: i64 = tx.query_row(
                 "SELECT COALESCE(MAX(seq),0)+1 FROM run_messages WHERE run_id = ?1",
@@ -488,17 +511,23 @@ impl Store {
     }
 
     /// Messages the agent has not seen yet; marks them delivered.
-    pub(crate) fn take_messages(&self, run_id: &str) -> Result<Vec<String>, StoreError> {
+    pub(crate) fn take_messages(&self, run_id: &str) -> Result<Vec<(i64, String)>, StoreError> {
         self.tx(|tx| {
-            let texts: Vec<String> = tx
-                .prepare("SELECT text FROM run_messages WHERE run_id = ?1 AND delivered = 0 ORDER BY seq")?
-                .query_map([run_id], |r| r.get(0))?
+            let texts: Vec<(i64, String)> = tx
+                .prepare("SELECT seq, text FROM run_messages WHERE run_id = ?1 AND delivered = 0 ORDER BY seq")?
+                .query_map([run_id], |r| Ok((r.get(0)?, r.get(1)?)))?
                 .collect::<Result<_, _>>()?;
             if !texts.is_empty() {
                 tx.execute("UPDATE run_messages SET delivered = 1 WHERE run_id = ?1", [run_id])?;
             }
             Ok(texts)
         })
+    }
+
+    pub(crate) fn message_history(&self, run_id: &str, after: i64, limit: i64) -> Result<Vec<(i64, String)>, StoreError> {
+        self.tx(|tx| Ok(tx.prepare("SELECT seq, text FROM run_messages WHERE run_id=?1 AND seq>?2 ORDER BY seq LIMIT ?3")?
+            .query_map(params![run_id, after, limit], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?))
     }
 
     /// The latest version of an artifact, by name.
@@ -836,12 +865,12 @@ impl Store {
         epoch: i64,
         request: &DecisionRequest,
     ) -> Result<PendingDecision, StoreError> {
-        self.request_decision_with_identity(run_id, epoch, request, None)
+        self.request_decision_with_identity(run_id, epoch, request, None, None)
     }
 
     pub(crate) fn request_decision_with_identity(
         &self, run_id: &str, epoch: i64, request: &DecisionRequest,
-        identity: Option<&super::RepositoryIdentity>,
+        identity: Option<&super::RepositoryIdentity>, purpose: Option<&str>,
     ) -> Result<PendingDecision, StoreError> {
         if request.title.trim().is_empty() || request.summary.trim().is_empty() {
             return Err(StoreError::Invalid("a decision needs a title and a summary".into()));
@@ -858,6 +887,10 @@ impl Store {
             return Err(StoreError::Invalid("repository identity does not match the decision".into()));
         }
         let (decision, _) = self.owned(run_id, epoch, &[RunState::Running], |tx, row| {
+            if row.instruction_version == "ims-plan-v3" {
+                validate_plan_decision(tx, row, request, purpose)?;
+                validate_forked_pilot(tx, row, purpose)?;
+            }
             if let Some(repo) = &request.repository_id {
                 if let Some(other) = reserved_by(tx, repo)? {
                     if other != row.run_id {
@@ -875,6 +908,8 @@ impl Store {
             } else { None };
             let decision = PendingDecision {
                 decision_id: Uuid::new_v4().to_string(),
+                purpose: purpose.map(str::to_owned),
+                pilot_title: if purpose == Some("pilot_write") { Some(pilot_title(tx, row)?) } else { None },
                 title: clip(request.title.trim(), 200),
                 summary: clip(request.summary.trim(), 4000),
                 evidence: request.evidence.iter().take(50).map(|e| clip(e, 200)).collect(),
@@ -1062,6 +1097,11 @@ impl Store {
                         Ok(json!({"decisionId": r.get::<_, String>(0)?, "status": r.get::<_, String>(1)?}))
                     })?
                     .collect::<Result<_, _>>()?;
+                let pilot: Option<Value> = tx.query_row(
+                    "SELECT title, create_op, model_id FROM pilot_scope WHERE run_id=?1", [&row.run_id],
+                    |r| Ok(json!({"title":r.get::<_, String>(0)?, "createOp":r.get::<_, Option<String>>(1)?, "modelId":r.get::<_, Option<String>>(2)?}))
+                ).optional()?;
+                let last_message: i64 = tx.query_row("SELECT COALESCE(MAX(seq),0) FROM run_messages WHERE run_id=?1", [&row.run_id], |r| r.get(0))?;
                 let checkpoint = CheckpointRef {
                     checkpoint_id: Uuid::new_v4().to_string(),
                     label: clip(label.trim(), 200),
@@ -1072,6 +1112,7 @@ impl Store {
                 let snapshot = json!({
                     "artifacts": artifacts, "models": models, "decisions": decisions,
                     "repositoryId": row.repository_id, "mandate": row.mandate,
+                    "planItems": plan_items(tx, row)?, "pilotScope": pilot, "lastMessageSeq": last_message,
                 });
                 tx.execute(
                     "INSERT INTO checkpoints (checkpoint_id, run_id, label, event_seq, last_op_seq, manifest_id,
@@ -1107,12 +1148,26 @@ impl Store {
     pub(crate) fn complete(&self, run_id: &str, epoch: i64, summary: &str) -> Result<RunView, StoreError> {
         let summary = clip(summary, MAX_EVENT_MESSAGE);
         self.owned(run_id, epoch, &[RunState::Running], |tx, row| {
-            if row.instruction_version == "ims-plan-v2" {
+            if matches!(row.instruction_version.as_str(), "ims-plan-v2" | "ims-plan-v3") {
                 let outstanding: Vec<String> = plan_items(tx, row)?.into_iter()
                     .filter(|item| item.status != "done")
                     .map(|item| item.id).collect();
                 if !outstanding.is_empty() {
                     return Err(StoreError::Invalid(format!("IMS plan items need current evidence: {}", outstanding.join(", "))));
+                }
+                if row.instruction_version == "ims-plan-v3" && (!approved_evidence(tx, row, "pilot_review", "pilot_build")?
+                    || !approved_evidence(tx, row, "delivery_review", "delivery")?) {
+                    return Err(StoreError::Invalid("the current pilot and delivery must be approved before completion".into()));
+                }
+                if row.instruction_version == "ims-plan-v3" {
+                    let models: Vec<(String, bool)> = tx.prepare("SELECT model_id, verified FROM models WHERE run_id=?1")?
+                        .query_map([&row.run_id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
+                    if models.is_empty() { return Err(StoreError::Invalid("no models have been registered".into())); }
+                    for (model, verified) in models {
+                        if !verified || !current_model_review(tx, row, &model)? {
+                            return Err(StoreError::Invalid(format!("model {model} needs a current readback and review")));
+                        }
+                    }
                 }
             }
             if unresolved_count(tx, &row.run_id)? > 0 {
@@ -1133,7 +1188,7 @@ impl Store {
             return Err(StoreError::Invalid("unknown IMS plan item".into()));
         }
         self.owned(run_id, epoch, &[RunState::Running], |tx, row| {
-            if row.instruction_version != "ims-plan-v2" {
+            if !matches!(row.instruction_version.as_str(), "ims-plan-v2" | "ims-plan-v3") {
                 return Err(StoreError::Invalid("plan tracking is not available for this instruction version".into()));
             }
             let artifact: Option<(String, i64, String)> = tx.query_row(
@@ -1152,6 +1207,17 @@ impl Store {
             if used { return Err(StoreError::Invalid("each plan item needs its own evidence artifact".into())); }
             tx.execute("INSERT INTO plan_evidence(run_id, item_id, artifact_id) VALUES (?1, ?2, ?3) ON CONFLICT(run_id, item_id) DO UPDATE SET artifact_id = excluded.artifact_id", params![row.run_id, item_id, artifact_id])?;
             Ok(((), vec![ev("plan.evidence", Level::Info, format!("Underlag registrerat för {item_id}"), json!({"itemId":item_id,"artifactId":artifact_id,"version":version}))]))
+        }).map(|(_, view)| view)
+    }
+
+    pub(crate) fn record_model_review(&self, run_id: &str, epoch: i64, model_id: &str, errors: i64, warnings: i64) -> Result<RunView, StoreError> {
+        if Uuid::parse_str(model_id).is_err() || errors < 0 || warnings < 0 {
+            return Err(StoreError::Invalid("invalid model review".into()));
+        }
+        self.owned(run_id, epoch, &[RunState::Running], |tx, row| {
+            let seq: i64 = tx.query_row("SELECT COALESCE(MAX(seq),0) FROM operations WHERE run_id=?1 AND class!='lock' AND state IN ('succeeded','reconciledApplied')", [&row.run_id], |r| r.get(0))?;
+            tx.execute("INSERT INTO model_reviews(run_id,model_id,write_seq,error_count,warning_count,reviewed_at) VALUES (?1,?2,?3,?4,?5,?6) ON CONFLICT(run_id,model_id) DO UPDATE SET write_seq=excluded.write_seq,error_count=excluded.error_count,warning_count=excluded.warning_count,reviewed_at=excluded.reviewed_at", params![row.run_id,model_id,seq,errors,warnings,now_ms()])?;
+            Ok(((), vec![ev("model.reviewed", Level::Info, "Modellgranskning registrerad", json!({"modelId":model_id,"errors":errors,"warnings":warnings,"writeSeq":seq}))]))
         }).map(|(_, view)| view)
     }
 
@@ -1230,12 +1296,25 @@ impl Store {
             if unresolved_count(tx, run_id)? > 0 {
                 return Ok(Err(Refusal::UnresolvedWrites));
             }
+            if row.instruction_version == "ims-plan-v3" {
+                if let Err(reason) = validate_write_scope(tx, &row, &mandate, intent) {
+                    return Ok(Err(Refusal::Policy(reason)));
+                }
+                invalidate_pilot_for_write(tx, &row, &mandate, intent)?;
+            }
             let seq: i64 = tx.query_row(
                 "SELECT COALESCE(MAX(seq),0)+1 FROM operations WHERE run_id = ?1",
                 [run_id],
                 |r| r.get(0),
             )?;
             let op_id = Uuid::new_v4().to_string();
+            if row.instruction_version == "ims-plan-v3" && intent.tool == "create_process_model" {
+                let purpose: String = tx.query_row("SELECT request FROM decisions WHERE decision_id=?1", [&mandate.decision_id], |r| r.get(0))?;
+                let purpose: PendingDecision = serde_json::from_str(&purpose).map_err(|_| StoreError::Storage("invalid stored decision".into()))?;
+                if purpose.purpose.as_deref() == Some("pilot_write") {
+                    tx.execute("UPDATE pilot_scope SET create_op=?2 WHERE run_id=?1", params![run_id, op_id])?;
+                }
+            }
             tx.execute(
                 "INSERT INTO operations (op_id, run_id, seq, epoch, tool, class, repository_id, target,
                    args_digest, summary, state, intent_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,'intent',?11)",
@@ -1271,6 +1350,10 @@ impl Store {
         }
     }
 
+    pub(crate) fn is_pilot_creation(&self, run_id: &str, op_id: &str) -> Result<bool, StoreError> {
+        self.tx(|tx| Ok(tx.query_row("SELECT EXISTS(SELECT 1 FROM pilot_scope WHERE run_id=?1 AND create_op=?2)", params![run_id, op_id], |r| r.get(0))?))
+    }
+
     /// Records what happened to a call. Accepted also while the run is stopping and for
     /// a call a stop already marked unknown (late, real evidence).
     pub(crate) fn finish_operation(
@@ -1291,6 +1374,21 @@ impl Store {
                 .ok_or(StoreError::NotFound)?;
             if state != "intent" && state != "unknown" {
                 return Err(StoreError::Invalid("the operation is already settled".into()));
+            }
+            let pilot: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM pilot_scope WHERE run_id=?1 AND create_op=?2)", params![run_id, op_id], |r| r.get(0))?;
+            if pilot {
+                match result {
+                    OpResult::Succeeded => {
+                        let model = evidence.get("pilotModelId").and_then(Value::as_str)
+                            .and_then(|id| Uuid::parse_str(id).ok()).map(|id| id.to_string())
+                            .ok_or_else(|| StoreError::Invalid("pilot creation requires the returned model ID".into()))?;
+                        tx.execute("UPDATE pilot_scope SET model_id=?2 WHERE run_id=?1", params![run_id, model])?;
+                    }
+                    OpResult::Failed | OpResult::NotSent => {
+                        tx.execute("UPDATE pilot_scope SET create_op=NULL WHERE run_id=?1", [run_id])?;
+                    }
+                    OpResult::Unknown => {}
+                }
             }
             let evidence = bounded(evidence);
             tx.execute(
@@ -1335,6 +1433,17 @@ impl Store {
                 .ok_or(StoreError::NotFound)?;
             if state != "unknown" && state != "intent" {
                 return Err(StoreError::Invalid("the operation is already settled".into()));
+            }
+            let pilot: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM pilot_scope WHERE run_id=?1 AND create_op=?2)", params![run_id, op_id], |r| r.get(0))?;
+            if pilot {
+                if applied {
+                    let model = evidence.get("modelId").and_then(Value::as_str)
+                        .and_then(|id| Uuid::parse_str(id).ok()).map(|id| id.to_string())
+                        .ok_or_else(|| StoreError::Invalid("pilot reconciliation needs the verified model ID".into()))?;
+                    tx.execute("UPDATE pilot_scope SET model_id=?2 WHERE run_id=?1", params![run_id, model])?;
+                } else {
+                    tx.execute("UPDATE pilot_scope SET create_op=NULL WHERE run_id=?1", [run_id])?;
+                }
             }
             let new_state = if applied { "reconciledApplied" } else { "reconciledNotApplied" };
             tx.execute(
@@ -1637,8 +1746,303 @@ fn unresolved_ops(tx: &Transaction, run_id: &str) -> Result<Vec<OperationView>, 
         .collect::<Result<_, _>>()?)
 }
 
+fn references_other_models(value: &Value, allowed: &str) -> bool {
+    match value {
+        Value::Object(map) => map.iter().any(|(key, value)| {
+            let key = key.to_ascii_lowercase();
+            (key.ends_with("modelid") && !value.is_null() && value.as_str() != Some(allowed))
+                || references_other_models(value, allowed)
+        }),
+        Value::Array(values) => values.iter().any(|v| references_other_models(v, allowed)),
+        _ => false,
+    }
+}
+
+fn invalidate_pilot_for_write(tx: &Transaction, row: &Row, mandate: &Mandate, intent: &OpIntent) -> Result<(), StoreError> {
+    let raw: String = tx.query_row("SELECT request FROM decisions WHERE decision_id=?1", [&mandate.decision_id], |r| r.get(0))?;
+    let decision: PendingDecision = serde_json::from_str(&raw).map_err(|_| StoreError::Storage("invalid stored decision".into()))?;
+    if decision.purpose.as_deref() != Some("build_write") { return Ok(()); }
+    let pilot: Option<String> = tx.query_row("SELECT model_id FROM pilot_scope WHERE run_id=?1", [&row.run_id], |r| r.get(0)).optional()?.flatten();
+    let Some(pilot) = pilot else { return Ok(()); };
+    let directly_targets_pilot = ["modelId", "targetModelId", "detailModelId"].iter()
+        .any(|key| intent.args.get(*key).and_then(Value::as_str) == Some(pilot.as_str()));
+    let changes_shared_objects = matches!(intent.tool.as_str(), "update_titles" | "update_symbol_description" | "unlink_document" | "confirm_translations")
+        || (intent.tool == "link_document" && ["symbolId", "updateDocumentId", "updateDocumentBody"].iter().any(|key| intent.args.get(*key).is_some_and(|value| !value.is_null())));
+    if directly_targets_pilot || changes_shared_objects {
+        tx.execute("DELETE FROM plan_evidence WHERE run_id=?1 AND item_id IN ('pilot_build','pilot_approval','build','review','delivery')", [&row.run_id])?;
+    }
+    Ok(())
+}
+
+fn validate_write_scope(tx: &Transaction, row: &Row, mandate: &Mandate, intent: &OpIntent) -> Result<(), String> {
+    let raw: String = tx.query_row("SELECT request FROM decisions WHERE run_id=?1 AND decision_id=?2 AND status='approved'", params![row.run_id, mandate.decision_id], |r| r.get(0)).map_err(|_| "approved write decision is unavailable".to_owned())?;
+    let decision: PendingDecision = serde_json::from_str(&raw).map_err(|_| "approved write decision is invalid".to_owned())?;
+    let request = DecisionRequest { title: decision.title, summary: decision.summary, evidence: decision.evidence, repository_id: decision.repository_id, classes: decision.classes, area: decision.area };
+    validate_plan_decision(tx, row, &request, decision.purpose.as_deref()).map_err(|e| e.to_string())?;
+    if decision.purpose.as_deref() == Some("build_write") { return Ok(()); }
+    if decision.purpose.as_deref() != Some("pilot_write") { return Err("pilot or build approval is required".into()); }
+    let (title, create_op, model_id): (String, Option<String>, Option<String>) = tx.query_row(
+        "SELECT title, create_op, model_id FROM pilot_scope WHERE run_id=?1", [&row.run_id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+    ).map_err(|_| "pilot scope is unavailable".to_owned())?;
+    match intent.tool.as_str() {
+        "lock_write_repository" | "create_document_root" | "create_document_type" => Ok(()),
+        "link_document" if ["symbolId", "documentIds", "updateDocumentId", "updateDocumentBody"].iter().all(|key| intent.args.get(*key).is_none_or(Value::is_null)) => Ok(()),
+        "create_process_model" if create_op.is_none() && model_id.is_none()
+            && intent.args.get("title").and_then(Value::as_str) == Some(title.as_str())
+            && intent.args.get("body").is_none_or(Value::is_null) => Ok(()),
+        "apply_model_proposal" | "add_process_step" | "create_canvas_edge" | "move_canvas_vertices"
+        | "update_canvas_edges" | "set_step_io" | "set_activity_controls" | "set_activity_performer"
+        | "set_activity_used_by" | "update_model_description" | "update_swimlane_settings" | "place_in_swimlane"
+        | "link_documents_to_exclusive_model_symbol"
+            if model_id.as_deref().is_some_and(|id| intent.args.get("modelId").and_then(Value::as_str) == Some(id) && !references_other_models(&intent.args, id)) => Ok(()),
+        _ => Err("the approved pilot scope permits one named process model and its own proposal only".into()),
+    }
+}
+
+fn current_evidence(tx: &Transaction, row: &Row, id: &str) -> Result<String, StoreError> {
+    plan_items(tx, row)?.into_iter().find(|item| item.id == id && item.status == "done")
+        .and_then(|item| item.artifact_id)
+        .ok_or_else(|| StoreError::Invalid(format!("current evidence is required for {id}")))
+}
+
+fn approved_evidence(tx: &Transaction, row: &Row, purpose: &str, item: &str) -> Result<bool, StoreError> {
+    let artifact = current_evidence(tx, row, item)?;
+    let mut query = tx.prepare("SELECT request, status FROM decisions WHERE run_id = ?1 ORDER BY requested_at DESC, rowid DESC")?;
+    let decisions = query.query_map([&row.run_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+    for decision in decisions {
+        let (request, status) = decision?;
+        let request: PendingDecision = serde_json::from_str(&request).map_err(|_| StoreError::Storage("invalid stored decision".into()))?;
+        if request.purpose.as_deref() == Some(purpose) {
+            let required: &[&str] = match purpose {
+                "preparation_review" => &["sources", "register", "preparation"],
+                "pilot_review" => &["repository_setup", "pilot_build"],
+                "delivery_review" => &["build", "review", "delivery"],
+                _ => &[item],
+            };
+            if status != "approved" || !request.evidence.contains(&artifact) { return Ok(false); }
+            for id in required {
+                let current = match current_evidence(tx, row, id) {
+                    Ok(current) => current,
+                    Err(StoreError::Invalid(_)) => return Ok(false),
+                    Err(error) => return Err(error),
+                };
+                if !request.evidence.contains(&current) { return Ok(false); }
+            }
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn pilot_title(tx: &Transaction, row: &Row) -> Result<String, StoreError> {
+    let id = current_evidence(tx, row, "pilot_scope")?;
+    let content: String = tx.query_row("SELECT content FROM artifacts WHERE run_id = ?1 AND artifact_id = ?2", params![row.run_id, id], |r| r.get(0))?;
+    let value: Value = serde_json::from_str(&content).map_err(|_| StoreError::Invalid("pilot_scope evidence must be JSON with pilotTitle".into()))?;
+    let title = value.get("pilotTitle").and_then(Value::as_str).map(str::trim).filter(|title| !title.is_empty() && title.len() <= 200)
+        .ok_or_else(|| StoreError::Invalid("pilot_scope evidence needs a pilotTitle".into()))?;
+    Ok(title.to_owned())
+}
+
+fn current_model_review(tx: &Transaction, row: &Row, model_id: &str) -> Result<bool, StoreError> {
+    Ok(tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM model_reviews WHERE run_id=?1 AND model_id=?2 AND write_seq=(SELECT COALESCE(MAX(seq),0) FROM operations WHERE run_id=?1 AND class!='lock' AND state IN ('succeeded','reconciledApplied')))",
+        params![row.run_id, model_id], |r| r.get(0)
+    )?)
+}
+
+fn validate_pilot_decisions(tx: &Transaction, row: &Row) -> Result<(), StoreError> {
+    let approval_artifact = current_evidence(tx, row, "pilot_approval")?;
+    let pilot_artifact = current_evidence(tx, row, "pilot_build")?;
+    let content: String = tx.query_row("SELECT content FROM artifacts WHERE run_id=?1 AND artifact_id=?2", params![row.run_id, approval_artifact], |r| r.get(0))?;
+    let value: Value = serde_json::from_str(&content).map_err(|_| StoreError::Invalid("pilot_approval evidence must be JSON".into()))?;
+    if value.get("pilotBuildArtifactId").and_then(Value::as_str) != Some(pilot_artifact.as_str())
+        || !value.get("decisions").is_some_and(Value::is_array) {
+        return Err(StoreError::Invalid("pilot approval must identify the current pilot artifact and contain shared decisions".into()));
+    }
+    let feedback = value.get("feedbackDecisionIds").and_then(Value::as_array).ok_or_else(|| StoreError::Invalid("pilot approval needs feedbackDecisionIds".into()))?;
+    let messages = value.get("feedbackMessageSeqs").and_then(Value::as_array).ok_or_else(|| StoreError::Invalid("pilot approval needs feedbackMessageSeqs".into()))?;
+    let decisions = value.get("decisions").and_then(Value::as_array).unwrap();
+    let mut decision_ids = std::collections::HashSet::new();
+    for decision in decisions {
+        let id = decision.get("id").and_then(Value::as_str).filter(|s| !s.trim().is_empty()).ok_or_else(|| StoreError::Invalid("each pilot decision needs an id".into()))?;
+        if !decision_ids.insert(id) || decision.get("description").and_then(Value::as_str).is_none_or(|s| s.trim().is_empty())
+            || !matches!(decision.get("appliesTo").and_then(Value::as_str), Some("all" | "pilot")) {
+            return Err(StoreError::Invalid("pilot decisions need unique ids, descriptions and an all or pilot scope".into()));
+        }
+    }
+    for feedback_id in feedback {
+        if feedback_id.as_str().is_none_or(|id| !decisions.iter().any(|d| d.get("feedbackDecisionIds").and_then(Value::as_array).is_some_and(|ids| ids.iter().any(|v| v.as_str() == Some(id))))) {
+            return Err(StoreError::Invalid("each pilot feedback decision needs a documented outcome".into()));
+        }
+    }
+    for message in messages {
+        if message.as_i64().is_none_or(|seq| !decisions.iter().any(|d| d.get("feedbackMessageSeqs").and_then(Value::as_array).is_some_and(|ids| ids.iter().any(|v| v.as_i64() == Some(seq))))) {
+            return Err(StoreError::Invalid("each pilot feedback message needs a documented outcome".into()));
+        }
+    }
+    let mut query = tx.prepare("SELECT request, status, requested_at, resolved_at FROM decisions WHERE run_id=?1 ORDER BY requested_at DESC, rowid DESC")?;
+    let rows = query.query_map([&row.run_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?, r.get::<_, Option<i64>>(3)?)))?;
+    let mut approved_id = None;
+    let mut approved_at = None;
+    let mut first_review = None;
+    for row in rows {
+        let (request, status, requested_at, resolved_at) = row?;
+        let decision: PendingDecision = serde_json::from_str(&request).map_err(|_| StoreError::Storage("invalid stored decision".into()))?;
+        if decision.purpose.as_deref() != Some("pilot_review") { continue; }
+        first_review = Some(first_review.map_or(requested_at, |first: i64| first.min(requested_at)));
+        if status == "approved" && approved_id.is_none() { approved_id = Some(decision.decision_id); approved_at = resolved_at; }
+        else if status == "changesRequested" && !feedback.iter().any(|id| id.as_str() == Some(decision.decision_id.as_str())) {
+            return Err(StoreError::Invalid("pilot feedback decisions must be included in the approved pilot record".into()));
+        }
+    }
+    if value.get("pilotReviewDecisionId").and_then(Value::as_str) != approved_id.as_deref() || approved_id.is_none() {
+        return Err(StoreError::Invalid("pilot approval must identify the user's approved review".into()));
+    }
+    let mut query = tx.prepare("SELECT seq, delivered FROM run_messages WHERE run_id=?1 AND at>=?2 AND at<=?3 ORDER BY seq")?;
+    let rows = query.query_map(params![row.run_id, first_review.unwrap_or_default(), approved_at.unwrap_or_default()], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, bool>(1)?)))?;
+    for row in rows {
+        let (seq, delivered) = row?;
+        if !delivered || !messages.iter().any(|entry| entry.as_i64() == Some(seq)) {
+            return Err(StoreError::Invalid(format!("pilot comment {seq} must be read and included in the pilot decisions")));
+        }
+    }
+    Ok(())
+}
+
+fn plan_artifact_json(tx: &Transaction, row: &Row, item: &str) -> Result<Value, StoreError> {
+    let id = current_evidence(tx, row, item)?;
+    let content: String = tx.query_row("SELECT content FROM artifacts WHERE run_id=?1 AND artifact_id=?2", params![row.run_id, id], |r| r.get(0))?;
+    serde_json::from_str(&content).map_err(|_| StoreError::Invalid(format!("{item} evidence must be JSON")))
+}
+
+fn validate_delivery_coverage(tx: &Transaction, row: &Row) -> Result<(), StoreError> {
+    let register = plan_artifact_json(tx, row, "register")?;
+    let build = plan_artifact_json(tx, row, "build")?;
+    let review = plan_artifact_json(tx, row, "review")?;
+    let expected = register.get("processes").and_then(Value::as_array).filter(|v| !v.is_empty())
+        .ok_or_else(|| StoreError::Invalid("register needs a nonempty processes list".into()))?;
+    let built = build.get("processes").and_then(Value::as_array)
+        .ok_or_else(|| StoreError::Invalid("build evidence needs a processes list".into()))?;
+    let reviewed = review.get("models").and_then(Value::as_array)
+        .ok_or_else(|| StoreError::Invalid("review evidence needs a models list".into()))?;
+    let pilot = current_evidence(tx, row, "pilot_build")?;
+    let pilot_decisions = plan_artifact_json(tx, row, "pilot_approval")?;
+    let decision = pilot_decisions.get("pilotReviewDecisionId").and_then(Value::as_str).ok_or_else(|| StoreError::Invalid("pilot review decision missing".into()))?;
+    let mut ids = std::collections::HashSet::new();
+    for process in expected {
+        let id = process.get("id").and_then(Value::as_str).filter(|id| !id.trim().is_empty()).ok_or_else(|| StoreError::Invalid("a register process needs an id".into()))?;
+        if !ids.insert(id) || process.get("name").and_then(Value::as_str).is_none_or(|name| name.trim().is_empty())
+            || process.get("sourceIds").and_then(Value::as_array).is_none_or(|sources| sources.is_empty() || sources.iter().any(|source| source.as_str().is_none_or(|s| s.trim().is_empty()))) {
+            return Err(StoreError::Invalid(format!("process {id} needs a unique id, name and sources")));
+        }
+        let matches: Vec<_> = built.iter().filter(|entry| entry.get("processId").and_then(Value::as_str) == Some(id)).collect();
+        if matches.len() != 1 { return Err(StoreError::Invalid(format!("process {id} needs exactly one build record"))); }
+        let entry = matches[0];
+        let model = entry.get("modelId").and_then(Value::as_str).ok_or_else(|| StoreError::Invalid(format!("process {id} needs a model id")))?;
+        if entry.get("pilotBuildArtifactId").and_then(Value::as_str) != Some(pilot.as_str())
+            || entry.get("pilotReviewDecisionId").and_then(Value::as_str) != Some(decision) {
+            return Err(StoreError::Invalid(format!("process {id} is not bound to the approved pilot")));
+        }
+        let applied = entry.get("appliedDecisionIds").and_then(Value::as_array).ok_or_else(|| StoreError::Invalid(format!("process {id} needs its applied pilot decisions")))?;
+        for shared in pilot_decisions.get("decisions").and_then(Value::as_array).into_iter().flatten().filter(|d| d.get("appliesTo").and_then(Value::as_str) == Some("all")) {
+            let shared_id = shared.get("id").and_then(Value::as_str).unwrap_or_default();
+            if !applied.iter().any(|v| v.as_str() == Some(shared_id)) {
+                return Err(StoreError::Invalid(format!("process {id} is missing shared pilot decision {shared_id}")));
+            }
+        }
+        let verified: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM models WHERE run_id=?1 AND model_id=?2 AND verified=1)", params![row.run_id, model], |r| r.get(0))?;
+        if !verified || !current_model_review(tx, row, model)? { return Err(StoreError::Invalid(format!("process {id} needs a verified and reviewed model"))); }
+    }
+    if built.len() != expected.len() { return Err(StoreError::Invalid("build evidence contains unregistered or duplicate processes".into())); }
+    let mut query = tx.prepare("SELECT model_id, error_count, warning_count FROM model_reviews WHERE run_id=?1")?;
+    let rows = query.query_map([&row.run_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)))?;
+    for result in rows {
+        let (model, errors, warnings) = result?;
+        let registered: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM models WHERE run_id=?1 AND model_id=?2)", params![row.run_id, model], |r| r.get(0))?;
+        if !registered { continue; }
+        let entries: Vec<_> = reviewed.iter().filter(|entry| entry.get("modelId").and_then(Value::as_str) == Some(model.as_str())).collect();
+        if entries.len() != 1 || entries[0].get("errors").and_then(Value::as_i64) != Some(errors)
+            || entries[0].get("warnings").and_then(Value::as_i64) != Some(warnings)
+            || (errors > 0 && entries[0].get("explanation").and_then(Value::as_str).is_none_or(|s| s.trim().is_empty())) {
+            return Err(StoreError::Invalid(format!("review evidence does not account for current findings in model {model}")));
+        }
+    }
+    Ok(())
+}
+
+fn validate_plan_decision(tx: &Transaction, row: &Row, request: &DecisionRequest, purpose: Option<&str>) -> Result<(), StoreError> {
+    let purpose = purpose.unwrap_or("");
+    let writes = !request.classes.is_empty();
+    if writes && !matches!(purpose, "pilot_write" | "build_write") {
+        return Err(StoreError::Invalid("a write decision needs purpose pilot_write or build_write".into()));
+    }
+    if !writes && matches!(purpose, "pilot_write" | "build_write") {
+        return Err(StoreError::Invalid("a write decision needs write classes".into()));
+    }
+    let existing_pilot: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM pilot_scope WHERE run_id=?1 AND model_id IS NOT NULL)", [&row.run_id], |r| r.get(0))?;
+    if writes && existing_pilot && row.repository_id.as_ref() != request.repository_id.as_ref() {
+        return Err(StoreError::Invalid("the existing pilot belongs to a different repository; start a new run for another target".into()));
+    }
+    let required: &[&str] = match purpose {
+        "" => &[],
+        "preparation_review" => &["sources", "register", "preparation"],
+        "pilot_write" => &["design", "pilot_scope"],
+        "pilot_review" => &["repository_setup", "pilot_build"],
+        "build_write" => &["pilot_approval"],
+        "delivery_review" => &["build", "review", "delivery"],
+        _ => return Err(StoreError::Invalid("unknown decision purpose".into())),
+    };
+    for id in required {
+        let artifact = current_evidence(tx, row, id)?;
+        if !request.evidence.contains(&artifact) {
+            return Err(StoreError::Invalid(format!("decision must reference current evidence for {id}")));
+        }
+    }
+    if purpose == "pilot_write" && !approved_evidence(tx, row, "preparation_review", "preparation")? {
+        return Err(StoreError::Invalid("preparation must be approved before pilot writing".into()));
+    }
+    if purpose == "build_write" && !approved_evidence(tx, row, "pilot_review", "pilot_build")? {
+        return Err(StoreError::Invalid("the current pilot must be approved before building the remaining processes".into()));
+    }
+    if purpose == "build_write" { validate_pilot_decisions(tx, row)?; }
+    if purpose == "delivery_review" { validate_pilot_decisions(tx, row)?; validate_delivery_coverage(tx, row)?; }
+    if purpose == "pilot_review" {
+        let (total, verified): (i64, i64) = tx.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(verified), 0) FROM models WHERE run_id = ?1",
+            [&row.run_id], |r| Ok((r.get(0)?, r.get(1)?))
+        )?;
+        let build_started: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM decisions WHERE run_id=?1 AND status='approved' AND json_extract(request, '$.purpose')='build_write')", [&row.run_id], |r| r.get(0))?;
+        if row.forked_from.is_none() && !build_started && (total != 1 || verified != 1) {
+            return Err(StoreError::Invalid("pilot review requires one verified pilot model".into()));
+        }
+        let model: Option<String> = tx.query_row("SELECT model_id FROM pilot_scope WHERE run_id=?1", [&row.run_id], |r| r.get(0)).optional()?.flatten();
+        let Some(model) = model else { return Err(StoreError::Invalid("the pilot model has not been bound to its creation".into())); };
+        let recorded: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM models WHERE run_id=?1 AND model_id=?2 AND verified=1)", params![row.run_id, model], |r| r.get(0))?;
+        if !recorded { return Err(StoreError::Invalid("the created pilot model must be read back and verified".into())); }
+        if !current_model_review(tx, row, &model)? { return Err(StoreError::Invalid("the pilot model needs a current modelM8 review".into())); }
+        let artifact = current_evidence(tx, row, "pilot_build")?;
+        let content: String = tx.query_row("SELECT content FROM artifacts WHERE run_id=?1 AND artifact_id=?2", params![row.run_id, artifact], |r| r.get(0))?;
+        let value: Value = serde_json::from_str(&content).map_err(|_| StoreError::Invalid("pilot_build evidence must be JSON with pilotModelId".into()))?;
+        if value.get("pilotModelId").and_then(Value::as_str) != Some(model.as_str()) {
+            return Err(StoreError::Invalid("pilot evidence does not identify the created model".into()));
+        }
+    }
+    Ok(())
+}
+
+fn validate_forked_pilot(tx: &Transaction, row: &Row, purpose: Option<&str>) -> Result<(), StoreError> {
+    if row.forked_from.is_some() && purpose == Some("build_write") {
+        let model: Option<String> = tx.query_row("SELECT model_id FROM pilot_scope WHERE run_id=?1", [&row.run_id], |r| r.get(0)).optional()?.flatten();
+        let Some(model) = model else { return Err(StoreError::Invalid("the inherited pilot is not available".into())); };
+        let verified: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM models WHERE run_id=?1 AND model_id=?2 AND verified=1)", params![row.run_id,model], |r| r.get(0))?;
+        if !verified || !current_model_review(tx, row, &model)? { return Err(StoreError::Invalid("read back and review the inherited pilot before requesting build access".into())); }
+    }
+    Ok(())
+}
+
 fn plan_items(tx: &Transaction, row: &Row) -> Result<Vec<PlanItem>, StoreError> {
-    if row.instruction_version != "ims-plan-v2" { return Ok(Vec::new()); }
+    if !matches!(row.instruction_version.as_str(), "ims-plan-v2" | "ims-plan-v3") { return Ok(Vec::new()); }
     let mut items = Vec::with_capacity(PLAN_ITEMS.len());
     for (id, label) in PLAN_ITEMS {
         let evidence: Option<(String, i64, i64)> = tx.query_row(
@@ -1845,6 +2249,20 @@ fn approve(
     note: Option<&str>,
 ) -> Result<Vec<NewEvent>, StoreError> {
     let decision = pending(row, decision_id)?.clone();
+    if row.instruction_version == "ims-plan-v3" {
+        let request = DecisionRequest { title: decision.title.clone(), summary: decision.summary.clone(), evidence: decision.evidence.clone(), repository_id: decision.repository_id.clone(), classes: decision.classes.clone(), area: decision.area.clone() };
+        validate_plan_decision(tx, row, &request, decision.purpose.as_deref())?;
+        validate_forked_pilot(tx, row, decision.purpose.as_deref())?;
+        if decision.purpose.as_deref() == Some("pilot_write") {
+            let title = pilot_title(tx, row)?;
+            if decision.pilot_title.as_deref() != Some(title.as_str()) { return Err(StoreError::Stale); }
+            let previous: Option<(String, Option<String>)> = tx.query_row("SELECT title, create_op FROM pilot_scope WHERE run_id = ?1", [&row.run_id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+            if previous.as_ref().is_some_and(|(old, op)| old != &title && op.is_some()) {
+                return Err(StoreError::Invalid("a created pilot cannot be replaced in the same run".into()));
+            }
+            tx.execute("INSERT INTO pilot_scope(run_id, title) VALUES (?1, ?2) ON CONFLICT(run_id) DO UPDATE SET title=excluded.title", params![row.run_id, title])?;
+        }
+    }
     if let Some(repo) = &decision.repository_id {
         if row.repository_id.as_deref().is_some_and(|old| old != repo) && unresolved_count(tx, &row.run_id)? > 0 {
             return Err(StoreError::Invalid("unresolved writes must be reconciled before changing repository".into()));
@@ -1892,11 +2310,13 @@ fn request_changes(
     }
     // A request for changes never grants a new repository or new permissions.
     // An existing approval may only be narrowed to revision of its own repository.
-    row.mandate = row.mandate.take().map(|mut mandate| {
-        mandate.classes.retain(|class| matches!(class, ToolClass::Modify | ToolClass::Lock));
-        mandate.revision_only = true;
-        mandate
-    });
+    if row.instruction_version != "ims-plan-v3" || decision.purpose.as_deref() != Some("pilot_review") {
+        row.mandate = row.mandate.take().map(|mut mandate| {
+            mandate.classes.retain(|class| matches!(class, ToolClass::Modify | ToolClass::Lock));
+            mandate.revision_only = true;
+            mandate
+        });
+    }
     tx.execute(
         "UPDATE decisions SET status='changesRequested', note=?2, resolved_at=?3 WHERE decision_id=?1",
         params![decision.decision_id, note, now_ms()],
@@ -1910,6 +2330,91 @@ fn request_changes(
         decision.title,
         json!({"decisionId": decision.decision_id}),
     )])
+}
+
+fn remap_checkpoint_ids(value: &mut Value, mapping: &std::collections::HashMap<String, String>) {
+    match value {
+        Value::String(text) => { if let Some(replacement) = mapping.get(text) { *text = replacement.clone(); } }
+        Value::Array(values) => values.iter_mut().for_each(|value| remap_checkpoint_ids(value, mapping)),
+        Value::Object(values) => values.values_mut().for_each(|value| remap_checkpoint_ids(value, mapping)),
+        _ => {}
+    }
+}
+
+fn copy_plan_checkpoint(tx: &Transaction, source: &Row, fresh: &mut Row, checkpoint_id: &str, snapshot: &Value, now: i64) -> Result<(usize, Vec<NewEvent>), StoreError> {
+    let artifacts = snapshot.get("artifacts").and_then(Value::as_array).ok_or_else(|| StoreError::Invalid("checkpoint artifacts are missing".into()))?;
+    let decisions = snapshot.get("decisions").and_then(Value::as_array).ok_or_else(|| StoreError::Invalid("checkpoint decisions are missing".into()))?;
+    let items = snapshot.get("planItems").and_then(Value::as_array).ok_or_else(|| StoreError::Invalid("checkpoint plan evidence is missing".into()))?;
+    let mut mapping = std::collections::HashMap::new();
+    for entry in artifacts.iter().chain(decisions) {
+        let id = entry.get("artifactId").or_else(|| entry.get("decisionId")).and_then(Value::as_str).ok_or_else(|| StoreError::Invalid("invalid checkpoint reference".into()))?;
+        mapping.insert(id.to_owned(), Uuid::new_v4().to_string());
+    }
+    for entry in artifacts {
+        let id = entry["artifactId"].as_str().ok_or_else(|| StoreError::Invalid("invalid artifact reference".into()))?;
+        let (name, kind, version, content, refs): (String, String, i64, String, String) = tx.query_row(
+            "SELECT name,kind,version,content,source_refs FROM artifacts WHERE run_id=?1 AND artifact_id=?2",
+            params![source.run_id, id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        )?;
+        let content = match serde_json::from_str::<Value>(&content) {
+            Ok(mut value) => { remap_checkpoint_ids(&mut value, &mapping); value.to_string() }
+            Err(_) => content,
+        };
+        tx.execute("INSERT INTO artifacts(artifact_id,run_id,name,kind,version,content,source_refs,at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+            params![mapping[id], fresh.run_id, name, kind, version, content, refs, now])?;
+    }
+    for entry in decisions {
+        let id = entry["decisionId"].as_str().ok_or_else(|| StoreError::Invalid("invalid decision reference".into()))?;
+        let (request, status, note, requested_at, resolved_at): (String, String, Option<String>, i64, Option<i64>) = tx.query_row(
+            "SELECT request,status,note,requested_at,resolved_at FROM decisions WHERE run_id=?1 AND decision_id=?2",
+            params![source.run_id, id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))
+        )?;
+        if entry["status"].as_str() != Some(status.as_str()) { return Err(StoreError::Invalid("checkpoint decision changed".into())); }
+        let mut request: Value = serde_json::from_str(&request).map_err(|_| StoreError::Invalid("invalid checkpoint decision".into()))?;
+        remap_checkpoint_ids(&mut request, &mapping);
+        let evidence_revision = request["evidenceRevision"].as_i64().ok_or_else(|| StoreError::Invalid("invalid decision revision".into()))?;
+        tx.execute("INSERT INTO decisions(decision_id,run_id,request,evidence_revision,status,note,requested_at,resolved_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+            params![mapping[id], fresh.run_id, request.to_string(), evidence_revision, status, note, requested_at, resolved_at])?;
+    }
+    for entry in items {
+        if entry["status"].as_str() != Some("done") { continue; }
+        let item = entry["id"].as_str().ok_or_else(|| StoreError::Invalid("invalid plan item".into()))?;
+        let artifact = entry["artifactId"].as_str().and_then(|id| mapping.get(id)).ok_or_else(|| StoreError::Invalid("missing plan evidence".into()))?;
+        tx.execute("INSERT INTO plan_evidence(run_id,item_id,artifact_id) VALUES (?1,?2,?3)", params![fresh.run_id, item, artifact])?;
+    }
+    for model in snapshot["models"].as_array().into_iter().flatten() {
+        let id = model["modelId"].as_str().ok_or_else(|| StoreError::Invalid("invalid checkpoint model".into()))?;
+        let title = model["title"].as_str().ok_or_else(|| StoreError::Invalid("invalid checkpoint model title".into()))?;
+        tx.execute("INSERT INTO models(run_id,model_id,title,verified) VALUES (?1,?2,?3,0)", params![fresh.run_id,id,title])?;
+    }
+    let original_pilot: Option<(Option<String>, Option<String>)> = tx.query_row("SELECT create_op, model_id FROM pilot_scope WHERE run_id=?1", [&source.run_id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+    let pilot = snapshot.get("pilotScope").filter(|value| !value.is_null());
+    let snapshot_model = pilot.and_then(|value| value["modelId"].as_str());
+    if original_pilot.as_ref().is_some_and(|(op, model)| op.is_some() && model.is_none()) {
+        return Err(StoreError::Invalid("pilot creation must be reconciled before forking".into()));
+    }
+    if original_pilot.and_then(|(_, model)| model).as_deref().is_some_and(|id| Some(id) != snapshot_model) {
+        return Err(StoreError::Invalid("checkpoint predates a created pilot; select a later checkpoint".into()));
+    }
+    if let Some(pilot) = pilot {
+        let title = pilot["title"].as_str().ok_or_else(|| StoreError::Invalid("invalid checkpoint pilot".into()))?;
+        if !pilot["createOp"].is_null() && snapshot_model.is_none() {
+            return Err(StoreError::Invalid("pilot creation must be reconciled before forking".into()));
+        }
+        fresh.repository_id = snapshot["repositoryId"].as_str().map(str::to_owned);
+        if fresh.repository_id.is_none() { return Err(StoreError::Invalid("checkpoint pilot repository is missing".into())); }
+        let origin = snapshot_model.map(|_| format!("checkpoint:{checkpoint_id}"));
+        tx.execute("INSERT INTO pilot_scope(run_id,title,create_op,model_id) VALUES (?1,?2,?3,?4)", params![fresh.run_id,title,origin,snapshot_model])?;
+    }
+    let last_message = snapshot["lastMessageSeq"].as_i64().ok_or_else(|| StoreError::Invalid("checkpoint message position is missing".into()))?;
+    let messages: Vec<(i64, String, i64)> = tx.prepare("SELECT seq,text,at FROM run_messages WHERE run_id=?1 AND seq<=?2 ORDER BY seq")?
+        .query_map(params![source.run_id,last_message], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?.collect::<Result<_, _>>()?;
+    let mut events = Vec::new();
+    for (seq, text, at) in messages {
+        tx.execute("INSERT INTO run_messages(run_id,seq,idem_key,text,at,delivered) VALUES (?1,?2,?3,?4,?5,1)", params![fresh.run_id,seq,Uuid::new_v4().to_string(),text,at])?;
+        events.push(ev("user.message", Level::Info, clip(&text, MAX_EVENT_MESSAGE), json!({"messageSeq":seq,"inherited":true})));
+    }
+    Ok((artifacts.len(), events))
 }
 
 fn fork(tx: &Transaction, row: &mut Row, checkpoint_id: Option<&str>) -> Result<String, StoreError> {
@@ -1967,25 +2472,27 @@ fn fork(tx: &Transaction, row: &mut Row, checkpoint_id: Option<&str>) -> Result<
         |r| r.get(0),
     )?;
     let snapshot: Value = serde_json::from_str(&snapshot).unwrap_or(Value::Null);
+    let mut inherited_events = Vec::new();
     let mut carried = 0;
-    for entry in snapshot["artifacts"].as_array().into_iter().flatten() {
-        let Some(id) = entry["artifactId"].as_str() else { continue };
-        carried += tx.execute(
-            "INSERT INTO artifacts (artifact_id, run_id, name, kind, version, content, source_refs, at)
-             SELECT ?1, ?2, name, kind, 1, content, source_refs, ?3 FROM artifacts
-             WHERE artifact_id = ?4 AND run_id = ?5",
-            params![Uuid::new_v4().to_string(), fresh.run_id, now, id, row.run_id],
-        )?;
+    if instruction == "ims-plan-v3" {
+        (carried, inherited_events) = copy_plan_checkpoint(tx, row, &mut fresh, checkpoint_id, &snapshot, now)?;
+    } else {
+        for entry in snapshot["artifacts"].as_array().into_iter().flatten() {
+            let Some(id) = entry["artifactId"].as_str() else { continue };
+            carried += tx.execute(
+                "INSERT INTO artifacts (artifact_id, run_id, name, kind, version, content, source_refs, at)
+                 SELECT ?1, ?2, name, kind, 1, content, source_refs, ?3 FROM artifacts
+                 WHERE artifact_id = ?4 AND run_id = ?5",
+                params![Uuid::new_v4().to_string(), fresh.run_id, now, id, row.run_id],
+            )?;
+        }
     }
+    let mut events = vec![ev("run.created", Level::Info, format!("Gren från kontrollpunkten ”{label}”"), json!({"forkedFrom": row.run_id, "checkpointId": checkpoint_id, "carriedArtifacts": carried}))];
+    events.extend(inherited_events);
     commit_row(
         tx,
         &mut fresh,
-        vec![ev(
-            "run.created",
-            Level::Info,
-            format!("Gren från kontrollpunkten ”{label}”"),
-            json!({"forkedFrom": row.run_id, "checkpointId": checkpoint_id, "carriedArtifacts": carried}),
-        )],
+        events,
     )?;
     Ok(fresh.run_id)
 }

@@ -1,6 +1,6 @@
 //! The run's agent: one general model loop that reads the mission, searches the sources,
-//! uses modelM8 and reports through a few `ims_*` tools. JAIne does not split the work
-//! into phases, files or extracts; it supplies context, tools and the gate.
+//! uses modelM8 and reports through `ims_*` tools. JAIne supplies the versioned work
+//! plan, persisted context, evidence tracking and the write gate.
 //!
 //! Nothing the agent says can change what the server knows to be true: a checkpoint is
 //! verified only when a read followed the last write, a model is verified only when a
@@ -48,6 +48,7 @@ pub(crate) trait Sources: Send + Sync {
     ) -> Result<String, String>;
     /// Whether the originals are the ones the manifest was made from.
     fn verify(&self, data: &Path, project_id: &str, manifest_id: &str) -> Result<(), String>;
+    fn validate_refs(&self, _data: &Path, _project_id: &str, _manifest_id: &str, _refs: &[String]) -> Result<(), String> { Ok(()) }
 }
 
 /// Until the source adapter is connected, a run cannot start work.
@@ -87,7 +88,7 @@ or ims_block when you cannot go on and say exactly what is needed.";
 
 /// The run's rules, followed by modelM8's own usage rules exactly as the server sent them.
 pub(super) fn system_prompt(rules: Option<&str>, version: &str) -> String {
-    let plan = if version == "ims-plan-v2" { include_str!("ims_plan_v2.txt") } else { include_str!("ims_plan_v1.txt") };
+    let plan = match version { "ims-plan-v3" => include_str!("ims_plan_v3.txt"), "ims-plan-v2" => include_str!("ims_plan_v2.txt"), _ => include_str!("ims_plan_v1.txt") };
     let system = format!("{SYSTEM}\n\n{plan}");
     match rules {
         Some(rules) => format!(
@@ -116,9 +117,12 @@ fn run_tool_definitions() -> Vec<Value> {
             json!({"name": {"type": "string"}, "version": {"type": "integer", "minimum": 1}, "offset": {"type": "integer", "minimum": 0}}), &["name"]),
         f("ims_record_plan_item", "Register the current artifact containing the evidence for a completed IMS plan item. A newer artifact version makes the registration stale.",
             json!({"itemId": {"type": "string"}, "artifactId": {"type": "string"}}), &["itemId", "artifactId"]),
+        f("ims_read_messages", "Read user comments in sequence order. Pass nextAfter to read the next page; comments do not themselves grant permission.",
+            json!({"after": {"type": "integer", "minimum": 0}}), &[]),
         f("ims_request_decision", "Ask the user for a decision and stop until it is answered. To write you must name repositoryId and the classes you need (create, modify).",
             json!({"title": {"type": "string"}, "summary": {"type": "string"},
                    "evidence": {"type": "array", "items": {"type": "string"}},
+                   "purpose": {"type": "string", "enum": ["preparation_review", "pilot_write", "pilot_review", "build_write", "delivery_review"]},
                    "repositoryId": {"type": "string"}, "area": {"type": "string"},
                    "classes": {"type": "array", "items": {"type": "string", "enum": ["create", "modify"]}}}),
             &["title", "summary"]),
@@ -199,6 +203,13 @@ pub(super) fn brief(store: &Store, view: &RunView, ctx: &AgentContext, mode: Mod
             out.push_str(&clip(&decision.to_string(), 6000));
             out.push('\n');
         }
+    }
+    if let Ok(messages) = store.message_history(&view.run_id, 0, 51) {
+        if !messages.is_empty() { out.push_str("User comments (not approvals):\n"); }
+        for (seq, text) in messages.iter().take(50) {
+            out.push_str(&format!("- message {seq}: {}\n", clip(text, 1000)));
+        }
+        if messages.len() > 50 { out.push_str("More comments are available through ims_read_messages.\n"); }
     }
     if let Some(checkpoint) = &view.last_checkpoint {
         out.push_str(&format!("last checkpoint: {} (verified: {})\n", checkpoint.label, checkpoint.verified));
@@ -332,10 +343,10 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
         }
         compact(&mut messages);
         if let Ok(texts) = store.take_messages(run_id) {
-            for text in texts {
+            for (seq, text) in texts {
                 messages.push(Message::new(
                     "user",
-                    format!("The user wrote in the run chat (a comment or question; it grants no permission and changes no mandate):\n{text}"),
+                    format!("The user wrote message {seq} in the run chat (a comment or question; it grants no permission and changes no mandate):\n{text}"),
                 ));
             }
         }
@@ -423,12 +434,19 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                     tools.iter().any(|t| t["function"]["name"] == name.as_str() && t["function"]["parameters"]["properties"].get("repositoryId").is_some())
                 });
                 let class = gate::classify(&name);
+                let review_target = args.get("modelId").and_then(Value::as_str).map(str::to_owned);
                 let outcome = handle.execute(&name, args, has_repo).await;
                 match (&outcome, class) {
                     (Outcome::Done { result, .. }, Some(ToolClass::Read)) => {
                         wrote_since_read = false;
                         if name == "review_process_model" {
-                            if let Some((model, errors)) = review_errors_of(result) {
+                            if let Some((model, errors, warnings)) = review_errors_of(result)
+                                && review_target.as_deref() == Some(model.as_str())
+                            {
+                                if view.instruction_version == "ims-plan-v3" && store.record_model_review(run_id, epoch, &model, errors, warnings).is_err() {
+                                    let _ = store.block(run_id, epoch, "Modellgranskningen kunde inte sparas; granska modellen igen efter återupptagning.", json!({}));
+                                    return End::Settled;
+                                }
                                 review_errors.insert(model, errors);
                             }
                         }
@@ -469,7 +487,7 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
 }
 
 /// The model id and error count of a `review_process_model` result.
-fn review_errors_of(result: &Value) -> Option<(String, i64)> {
+fn review_errors_of(result: &Value) -> Option<(String, i64, i64)> {
     let parsed;
     let object = match result {
         Value::String(text) => {
@@ -479,8 +497,9 @@ fn review_errors_of(result: &Value) -> Option<(String, i64)> {
         other => other,
     };
     let errors = object.pointer("/summary/errorCount")?.as_i64()?;
+    let warnings = object.pointer("/summary/warningCount")?.as_i64()?;
     let model = object.get("modelId")?.as_str()?.to_owned();
-    Some((model, errors))
+    Some((model, errors, warnings))
 }
 
 async fn run_tool<P: LlmProvider, B: Backend>(
@@ -505,6 +524,12 @@ async fn run_tool<P: LlmProvider, B: Backend>(
         }
         "ims_save_artifact" => {
             let refs = args.get("sourceRefs").cloned().unwrap_or(json!([]));
+            let refs_array = refs.as_array().ok_or("sourceRefs must be an array")?;
+            let source_ids: Vec<String> = refs_array.iter().map(|value| value.as_str().filter(|s| !s.is_empty()).map(str::to_owned).ok_or("invalid source reference")).collect::<Result<_, _>>()?;
+            let view = store.view(run_id).map_err(err)?.ok_or("run not found")?;
+            if view.instruction_version == "ims-plan-v3" {
+                d.sources.validate_refs(d.data, &view.project_id, &view.source_manifest_id, &source_ids)?;
+            }
             let saved = store
                 .save_artifact(run_id, epoch, need("name")?, need("kind")?, args.get("content").and_then(Value::as_str).unwrap_or_default(), &refs)
                 .map_err(err)?;
@@ -528,8 +553,34 @@ async fn run_tool<P: LlmProvider, B: Backend>(
             Ok(json!({"artifactId": meta.artifact_id, "version": version, "sourceRefs": refs, "content": page, "nextOffset": (next < total).then_some(next)}).to_string())
         },
         "ims_record_plan_item" => {
-            store.record_plan_evidence(run_id, epoch, need("itemId")?, need("artifactId")?).map_err(err)?;
+            let item = need("itemId")?;
+            let artifact_id = need("artifactId")?;
+            if item == "register" && store.view(run_id).map_err(err)?.ok_or("run not found")?.instruction_version == "ims-plan-v3" {
+                let (_, content, _) = store.artifact(run_id, artifact_id).map_err(err)?.ok_or("no such artifact")?;
+                let value: Value = serde_json::from_str(&content).map_err(|_| "register must be JSON")?;
+                let processes = value.get("processes").and_then(Value::as_array).filter(|v| !v.is_empty()).ok_or("register needs a nonempty processes list")?;
+                let mut refs = Vec::new();
+                let mut process_ids = std::collections::HashSet::new();
+                for process in processes {
+                    let id = process.get("id").and_then(Value::as_str).filter(|s| !s.trim().is_empty()).ok_or("each process needs an id")?;
+                    if !process_ids.insert(id) || process.get("name").and_then(Value::as_str).is_none_or(|name| name.trim().is_empty()) {
+                        return Err("each process needs a unique id and a name".into());
+                    }
+                    let ids = process.get("sourceIds").and_then(Value::as_array).filter(|v| !v.is_empty()).ok_or("each process needs sourceIds")?;
+                    for id in ids { refs.push(id.as_str().filter(|s| !s.is_empty()).ok_or("invalid source id")?.to_owned()); }
+                }
+                let view = store.view(run_id).map_err(err)?.ok_or("run not found")?;
+                d.sources.validate_refs(d.data, &view.project_id, &view.source_manifest_id, &refs)?;
+            }
+            store.record_plan_evidence(run_id, epoch, item, artifact_id).map_err(err)?;
             Ok(json!({"ok": true}).to_string())
+        }
+        "ims_read_messages" => {
+            let after = args.get("after").map(|v| v.as_i64().filter(|n| *n >= 0).ok_or("invalid message offset")).transpose()?.unwrap_or(0);
+            let messages = store.message_history(run_id, after, 21).map_err(err)?;
+            let next_after = if messages.len() > 20 { Some(messages[19].0) } else { None };
+            let entries: Vec<Value> = messages.into_iter().take(20).map(|(seq, text)| json!({"seq":seq,"text":text})).collect();
+            Ok(json!({"messages":entries,"nextAfter":next_after}).to_string())
         }
         "ims_request_decision" => {
             let classes: Vec<ToolClass> = args
@@ -559,7 +610,7 @@ async fn run_tool<P: LlmProvider, B: Backend>(
                 None => None,
             };
             if let Some(identity) = &identity { request.repository_id = Some(identity.id.clone()); }
-            store.request_decision_with_identity(run_id, epoch, &request, identity.as_ref()).map_err(err)?;
+            store.request_decision_with_identity(run_id, epoch, &request, identity.as_ref(), text("purpose")).map_err(err)?;
             *settled = true;
             Ok(json!({"ok": true, "note": "The run now waits for the user's decision."}).to_string())
         }
@@ -760,6 +811,28 @@ impl super::engine::AgentFactory for ProviderAgent {
                     return block(&format!("modelM8:s verktyg kunde inte läsas: {error}"));
                 }
             };
+            let mut method_rules = writer.as_ref().unwrap_or(&shared).server_instructions().unwrap_or_default();
+            if view.instruction_version == "ims-plan-v3" {
+                let scoped_documents = catalogue.as_array().is_some_and(|tools| tools.iter().any(|tool| tool["function"]["name"] == "link_documents_to_exclusive_model_symbol"));
+                let mut missing = Vec::new();
+                for topic in ["document-to-model", "source-fidelity", "ims-pilot"] {
+                    let method = tokio::time::timeout(gate::CALL_TIMEOUT, backend.call("get_methodology", json!({"topic":topic}))).await;
+                    match method {
+                        Ok(Ok(value)) if value.get("id").and_then(Value::as_str) == Some(topic) => {
+                            method_rules.push_str(&format!("\n\nmodelM8:s metod {topic}:\n{value}"));
+                        }
+                        _ => missing.push(topic),
+                    }
+                }
+                let analysis_method_missing = missing.iter().any(|topic| *topic == "document-to-model" || *topic == "source-fidelity");
+                if analysis_method_missing || (view.mandate.is_some() && (!scoped_documents || !missing.is_empty())) {
+                    if let Some(writer) = &writer { let _ = writer.close().await; }
+                    return block(&format!("Den installerade modelM8-versionen saknar metod eller verktyg för IMS. Saknade metoddelar: {}. Dokumentkopplingsverktyg tillgängligt: {}. Uppdatera modelM8 och fortsätt körningen.", missing.join(", "), scoped_documents));
+                }
+                if !missing.is_empty() || !scoped_documents {
+                    method_rules.push_str("\n\nDen installerade modelM8-versionen saknar delar av IMS-metoden; modellskrivning kräver en version som tillhandahåller dem.");
+                }
+            }
             let end = drive(Drive {
                 provider: &client,
                 backend: &backend,
@@ -768,7 +841,7 @@ impl super::engine::AgentFactory for ProviderAgent {
                 data: &job.data,
                 job: &job,
                 modelm8_tools: &catalogue,
-                method_rules: writer.as_ref().unwrap_or(&shared).server_instructions(),
+                method_rules: (!method_rules.is_empty()).then_some(method_rules),
                 call_timeout: gate::CALL_TIMEOUT,
             })
             .await;

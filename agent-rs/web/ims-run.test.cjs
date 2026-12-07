@@ -279,7 +279,7 @@ test("decision evidence opens the versioned artifact and renders source text as 
     ...view(4, 1, "waitingForDecision"),
     artifacts: [{ artifactId: "artifact-1", name: "pilot-design", version: 2 }],
     pendingDecision: { decisionId: "d", title: "Pilot", evidenceRevision: 4,
-      evidence: ["artifact:pilot-design"], classes: ["create"], repositoryId: "repo", repositoryName: "Testrepo", modelsEmpty: true, modelCount: 0 },
+      evidence: ["artifact-1"], classes: ["create"], repositoryId: "repo", repositoryName: "Testrepo", modelsEmpty: true, modelCount: 0 },
   };
   const h = harness([
     response(waiting),

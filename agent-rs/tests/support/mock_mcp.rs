@@ -70,7 +70,10 @@ fn main() {
         exit(1);
     }
     if dir.join("hang-start").exists() {
-        let _ = fs::write(dir.join("pid"), std::process::id().to_string());
+        let temporary_pid = dir.join("pid.tmp");
+        if fs::write(&temporary_pid, std::process::id().to_string()).is_ok() {
+            let _ = fs::rename(temporary_pid, dir.join("pid"));
+        }
         let alive = OpenOptions::new()
             .create(true)
             .write(true)

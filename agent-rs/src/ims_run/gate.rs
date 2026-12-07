@@ -35,6 +35,7 @@ const CREATE: &[&str] = &[
 const MODIFY: &[&str] = &[
     "link_breakdown",
     "link_document",
+    "link_documents_to_exclusive_model_symbol",
     "unlink_document",
     "reuse_symbol",
     "retarget_vertex_symbol",
@@ -291,6 +292,7 @@ impl<B: Backend> RunHandle<'_, B> {
             target: frozen.target.clone(),
             args_digest: frozen.digest.clone(),
             summary: frozen.summary.clone(),
+            args: Value::Object(frozen.args.clone()),
         };
         let store = self.store.clone();
         let run_id = self.run_id.to_owned();
@@ -301,6 +303,10 @@ impl<B: Backend> RunHandle<'_, B> {
             Ok(Err(refusal)) => return Outcome::Refused { reason: format!("{refusal}.") },
             Err(_) => return Outcome::Refused { reason: "The write intent could not be stored.".into() },
         };
+        let pilot_creation = match self.store.is_pilot_creation(self.run_id, &op_id) {
+            Ok(value) => value,
+            Err(_) => return Outcome::Unknown { op_id, reason: "the pilot scope could not be verified; the call was not sent".into() },
+        };
         // From here the call may leave the server; every exit records an outcome.
         let sent = tokio::time::timeout(
             self.call_timeout,
@@ -308,21 +314,28 @@ impl<B: Backend> RunHandle<'_, B> {
         )
         .await;
         let (result, evidence, outcome) = match sent {
-            Ok(Ok(result)) => (
-                OpResult::Succeeded,
-                json!({"digest": frozen.digest}),
-                Outcome::Done { op_id: Some(op_id.clone()), result },
-            ),
+            Ok(Ok(result)) => {
+                let model_id = result.pointer("/data/uuid").or_else(|| result.pointer("/data/model/uuid"))
+                    .and_then(Value::as_str).and_then(|id| Uuid::parse_str(id).ok()).map(|id| id.to_string());
+                if pilot_creation && model_id.is_none() {
+                    (OpResult::Unknown, json!({"reason": "pilot model id missing"}), Outcome::Unknown { op_id: op_id.clone(), reason: "the pilot model was created but its ID was not returned; inspect the repository".into() })
+                } else {
+                    (OpResult::Succeeded, json!({"digest": frozen.digest, "pilotModelId": if pilot_creation { model_id } else { None }}), Outcome::Done { op_id: Some(op_id.clone()), result })
+                }
+            },
             Ok(Err(BackendError::NotSent(why))) => (
                 OpResult::NotSent,
                 json!({"reason": why}),
                 Outcome::Refused { reason: format!("The call was not sent: {why}.") },
             ),
-            Ok(Err(BackendError::Rejected(why))) => (
-                OpResult::Failed,
-                json!({"reason": why}),
-                Outcome::Rejected { op_id: op_id.clone(), reason: why },
-            ),
+            Ok(Err(BackendError::Rejected(why))) => {
+                let composite = matches!(frozen.tool.as_str(), "apply_model_proposal" | "create_process_map" | "add_process_step" | "link_document" | "link_documents_to_exclusive_model_symbol" | "set_activity_performer" | "set_activity_used_by" | "set_activity_controls");
+                if view.instruction_version == "ims-plan-v3" && composite {
+                    (OpResult::Unknown, json!({"reason": why}), Outcome::Unknown { op_id: op_id.clone(), reason: format!("a multi-step tool failed after it may have changed 2c8: {why}") })
+                } else {
+                    (OpResult::Failed, json!({"reason": why}), Outcome::Rejected { op_id: op_id.clone(), reason: why })
+                }
+            },
             Ok(Err(BackendError::Unknown(why))) => (
                 OpResult::Unknown,
                 json!({"reason": why}),

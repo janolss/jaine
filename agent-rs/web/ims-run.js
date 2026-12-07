@@ -118,9 +118,9 @@ function render(snapshot) {
     description.textContent = `${decision.title || "Beslut"}: ${decision.summary || ""} · underlag revision ${decision.evidenceRevision ?? "okänd"}.`;
     $("decision-detail").append(description);
     for (const reference of decision.evidence || []) {
-      const artifact = run.artifacts?.find(item => reference === `artifact:${item.name}`);
+      const artifact = run.artifacts?.find(item => reference === item.artifactId || reference === `artifact:${item.name}`);
       const item = document.createElement(artifact ? "button" : "span");
-      item.textContent = reference;
+      item.textContent = artifact ? `${artifact.name} · version ${artifact.version}` : reference;
       if (artifact) {
         item.type = "button";
         item.className = "quiet";
@@ -135,7 +135,7 @@ function render(snapshot) {
       : `${decision.repositoryId || "målrepo saknas"} · ${targetRepositoryError || (writes ? "kontrollerar repo och befintliga modeller …" : "ingen skrivning begärd")}`;
     const change = decision.previousRepositoryId ? `Byte av målrepo: ${decision.previousRepositoryName || decision.previousRepositoryId} → ${decision.repositoryName || decision.repositoryId}. ` : "";
     const warning = repo && (!decision.modelsEmpty || repo.models > 0) ? " Körningen får skriva i ett repo som redan har innehåll." : "";
-    $("decision-policy").textContent = `${change}Målrepo: ${target} · område: ${decision.area || "hela uppdraget"} · ${decision.classes?.map(value => ({
+    $("decision-policy").textContent = `${change}Målrepo: ${target}${decision.pilotTitle ? ` · pilotmodell: ${decision.pilotTitle}` : ""} · område: ${decision.area || "hela uppdraget"} · ${decision.classes?.map(value => ({
       create: "skapa modeller", modify: "ändra modeller", lock: "låsa målrepot",
     })[value] || value).join(", ") || "inga skrivrättigheter"}. Godkännandet gäller bara detta underlag och denna avgränsning.${warning}`;
     $("decision-policy").className = targetRepositoryError ? "ims-error"
@@ -456,7 +456,7 @@ $("approve").onclick = async () => {
   const snapshot = run;
   await loadDecisionRepository(snapshot, true);
   if (run?.revision !== snapshot.revision || $("approve").disabled) return;
-  if (targetRepository?.models > 0
+  if (snapshot.pendingDecision.classes?.some(value => ["create", "modify", "lock"].includes(value)) && targetRepository?.models > 0
     && !confirm(`Målrepot "${targetRepository.name}" innehåller redan modeller. Godkänn skrivmandatet för detta repo?`)) return;
   await command("approve", { decisionId: snapshot.pendingDecision.decisionId, repositoryId: snapshot.pendingDecision.repositoryId });
 };

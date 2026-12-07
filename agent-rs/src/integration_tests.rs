@@ -8964,14 +8964,14 @@ async fn ims_run_lives_on_the_server_and_is_driven_by_commands() {
     let project: Value = post("/v1/projects".into(), json!({"name": "IMS"})).await.json().await.unwrap();
     let project_id = project["id"].as_str().unwrap().to_owned();
     let manifest = Uuid::new_v4().to_string();
-    let body = json!({"projectId": project_id, "idempotencyKey": "start-1", "sourceManifestId": manifest, "provider": "ollama", "model": "test"});
-    let created = post("/v1/ims/runs".into(), body.clone()).await;
-    assert_eq!(created.status(), 201);
-    let created: Value = created.json().await.unwrap();
-    let run = created["runId"].as_str().unwrap().to_owned();
-    // The browser never looked again; the run went on by itself to the decision.
+    // Exercise continuation of a run created before the current plan version.
+    let choice = crate::ims_run::AgentChoice { provider: "ollama".into(), model: "test".into(), reasoning_effort: None };
+    let (created, fresh) = engine.store.create_run(&project_id, "start-1", &manifest, "i1", &choice).unwrap();
+    assert!(fresh);
+    let run = created.run_id.clone();
+    engine.dispatch(&run);
     let waiting = wait_for(run.clone(), "waitingForDecision").await;
-    assert_eq!(post("/v1/ims/runs".into(), body).await.status(), 200, "retry returns the same run");
+    assert!(!engine.store.create_run(&project_id, "start-1", &manifest, "i1", &choice).unwrap().1);
     assert_eq!(waiting["pendingDecision"]["repositoryId"], repo);
     assert_eq!(backend.calls.lock().unwrap().len(), 0, "nothing was written before approval");
 

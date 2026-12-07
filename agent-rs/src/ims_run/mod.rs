@@ -122,6 +122,10 @@ pub(crate) struct DecisionRequest {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct PendingDecision {
     pub(crate) decision_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) purpose: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) pilot_title: Option<String>,
     pub(crate) title: String,
     pub(crate) summary: String,
     pub(crate) evidence: Vec<String>,
@@ -270,7 +274,7 @@ pub(crate) struct RunView {
     pub(crate) stop_info: Option<StopInfo>,
     pub(crate) unresolved_operations: Vec<OperationView>,
     pub(crate) artifacts: Vec<ArtifactRef>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) plan_items: Vec<PlanItem>,
     pub(crate) models: Vec<ModelRef>,
     pub(crate) forked_from: Option<ForkedFrom>,

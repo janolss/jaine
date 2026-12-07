@@ -37,6 +37,162 @@ fn plan_evidence_tracks_current_artifact_and_blocks_incomplete_delivery() {
     assert!(store.complete(&run.run_id, epoch, "klar").is_err());
 }
 
+#[test]
+fn pilot_write_requires_current_preparation_approval() {
+    let store = store();
+    let (run, _) = store.create_run(PROJECT, "pilot-gates", "m1", "ims-plan-v3", &agent()).unwrap();
+    let epoch = store.claim(&run.run_id).unwrap();
+    let mut ids = Vec::new();
+    for item in ["sources", "register", "preparation", "design", "pilot_scope"] {
+        let artifact = store.save_artifact(&run.run_id, epoch, item, "analysis", "underlag", &json!([])).unwrap();
+        store.record_plan_evidence(&run.run_id, epoch, item, &artifact.artifact_id).unwrap();
+        ids.push(artifact.artifact_id);
+    }
+    let pilot = DecisionRequest { title: "Pilot".into(), summary: "Skriv pilot".into(), evidence: ids[3..5].to_vec(), repository_id: Some(REPO.into()), classes: vec![ToolClass::Create], area: None };
+    assert!(store.request_decision_with_identity(&run.run_id, epoch, &pilot, None, Some("pilot_write")).is_err());
+    let review = DecisionRequest { title: "Underlag".into(), summary: "Granska".into(), evidence: ids[..3].to_vec(), repository_id: None, classes: vec![], area: None };
+    let decision = store.request_decision_with_identity(&run.run_id, epoch, &review, None, Some("preparation_review")).unwrap();
+    let waiting = store.view(&run.run_id).unwrap().unwrap();
+    let mut approve = cmd("approve-prep", waiting.revision, CommandKind::Approve);
+    approve.decision_id = Some(decision.decision_id);
+    store.command(&run.run_id, &approve).unwrap();
+    let epoch = store.current_epoch(&run.run_id).unwrap();
+    store.save_artifact(&run.run_id, epoch, "preparation", "analysis", "ändrat", &json!([])).unwrap();
+    assert!(store.request_decision_with_identity(&run.run_id, epoch, &pilot, None, Some("pilot_write")).is_err());
+}
+
+#[test]
+fn pilot_scope_binds_one_created_model_and_rejects_other_targets() {
+    let store = store();
+    let (run, _) = store.create_run(PROJECT, "pilot-scope", "m1", "ims-plan-v3", &agent()).unwrap();
+    let mut epoch = store.claim(&run.run_id).unwrap();
+    let mut ids = Vec::new();
+    for item in ["sources", "register", "preparation", "design", "pilot_scope"] {
+        let content = match item {
+            "pilot_scope" => r#"{"pilotTitle":"Pilotprocess"}"#,
+            "register" => r#"{"processes":[{"id":"p1","name":"Pilotprocess","sourceIds":["source-1"]}]}"#,
+            _ => "underlag",
+        };
+        let artifact = store.save_artifact(&run.run_id, epoch, item, "analysis", content, &json!([])).unwrap();
+        store.record_plan_evidence(&run.run_id, epoch, item, &artifact.artifact_id).unwrap();
+        ids.push(artifact.artifact_id);
+    }
+    let review = DecisionRequest { title: "Underlag".into(), summary: "Granska".into(), evidence: ids[..3].to_vec(), repository_id: None, classes: vec![], area: None };
+    let decision = store.request_decision_with_identity(&run.run_id, epoch, &review, None, Some("preparation_review")).unwrap();
+    let mut approve = cmd("approve-prep", store.view(&run.run_id).unwrap().unwrap().revision, CommandKind::Approve);
+    approve.decision_id = Some(decision.decision_id);
+    store.command(&run.run_id, &approve).unwrap();
+    epoch = store.current_epoch(&run.run_id).unwrap();
+    let pilot = DecisionRequest { title: "Pilot".into(), summary: "Skapa pilot".into(), evidence: ids[3..5].to_vec(), repository_id: Some(REPO.into()), classes: vec![ToolClass::Create, ToolClass::Modify], area: None };
+    let decision = store.request_decision_with_identity(&run.run_id, epoch, &pilot, None, Some("pilot_write")).unwrap();
+    assert_eq!(decision.pilot_title.as_deref(), Some("Pilotprocess"));
+    let mut approve = cmd("approve-pilot", store.view(&run.run_id).unwrap().unwrap().revision, CommandKind::Approve);
+    approve.decision_id = Some(decision.decision_id);
+    store.command(&run.run_id, &approve).unwrap();
+    epoch = store.current_epoch(&run.run_id).unwrap();
+    let make = |tool: &str, class: ToolClass, args: Value| store::OpIntent { tool: tool.into(), class, repository_id: REPO.into(), target: None, args_digest: "digest".into(), summary: tool.into(), args };
+    assert!(store.begin_operation(&run.run_id, epoch, &make("create_process_model", ToolClass::Create, json!({"title":"Annan"}))).is_err());
+    assert!(store.begin_operation(&run.run_id, epoch, &make("create_process_model", ToolClass::Create, json!({"title":"Pilotprocess", "body":{}}))).is_err());
+    let create = store.begin_operation(&run.run_id, epoch, &make("create_process_model", ToolClass::Create, json!({"title":"Pilotprocess"}))).unwrap();
+    let model = "44444444-4444-4444-8444-444444444444";
+    store.finish_operation(&run.run_id, &create, store::OpResult::Succeeded, json!({"pilotModelId":model})).unwrap();
+    assert!(store.begin_operation(&run.run_id, epoch, &make("create_process_model", ToolClass::Create, json!({"title":"Pilotprocess"}))).is_err());
+    assert!(store.begin_operation(&run.run_id, epoch, &make("apply_model_proposal", ToolClass::Create, json!({"modelId":OTHER}))).is_err());
+    assert!(store.begin_operation(&run.run_id, epoch, &make("apply_model_proposal", ToolClass::Create, json!({"modelId":model,"proposal":{"modelId":OTHER}}))).is_err());
+    let apply = store.begin_operation(&run.run_id, epoch, &make("apply_model_proposal", ToolClass::Create, json!({"modelId":model,"proposal":{}}))).unwrap();
+    store.finish_operation(&run.run_id, &apply, store::OpResult::Succeeded, json!({})).unwrap();
+    store.record_model(&run.run_id, epoch, model, "Pilotprocess", true).unwrap();
+    store.record_model_review(&run.run_id, epoch, model, 0, 0).unwrap();
+    let setup = store.save_artifact(&run.run_id, epoch, "repo", "evidence", "Kontrollerat", &json!([])).unwrap();
+    store.record_plan_evidence(&run.run_id, epoch, "repository_setup", &setup.artifact_id).unwrap();
+    let built = store.save_artifact(&run.run_id, epoch, "pilot", "evidence", &json!({"pilotModelId":model}).to_string(), &json!([])).unwrap();
+    store.record_plan_evidence(&run.run_id, epoch, "pilot_build", &built.artifact_id).unwrap();
+    let review = DecisionRequest { title: "Granska pilot".into(), summary: "Pilot".into(), evidence: vec![setup.artifact_id.clone(), built.artifact_id.clone()], repository_id: None, classes: vec![], area: None };
+    let review = store.request_decision_with_identity(&run.run_id, epoch, &review, None, Some("pilot_review")).unwrap();
+    let feedback_id = review.decision_id.clone();
+    store.post_message(&run.run_id, "pilot-message", "Använd samma ansvar i alla processer").unwrap();
+    let feedback_message = store.message_history(&run.run_id, 0, 10).unwrap()[0].0;
+    let mut changes = cmd("pilot-feedback", store.view(&run.run_id).unwrap().unwrap().revision, CommandKind::RequestChanges);
+    changes.decision_id = Some(feedback_id.clone());
+    changes.note = Some("Förtydliga pilotprocessen".into());
+    store.command(&run.run_id, &changes).unwrap();
+    epoch = store.current_epoch(&run.run_id).unwrap();
+    assert_eq!(store.take_messages(&run.run_id).unwrap()[0].0, feedback_message);
+    let correction = store.begin_operation(&run.run_id, epoch, &make("apply_model_proposal", ToolClass::Create, json!({"modelId":model,"proposal":{}}))).unwrap();
+    store.finish_operation(&run.run_id, &correction, store::OpResult::Succeeded, json!({})).unwrap();
+    store.record_model_review(&run.run_id, epoch, model, 0, 0).unwrap();
+    let built = store.save_artifact(&run.run_id, epoch, "pilot", "evidence", &json!({"pilotModelId":model,"feedback":"förtydligad"}).to_string(), &json!([])).unwrap();
+    store.record_plan_evidence(&run.run_id, epoch, "pilot_build", &built.artifact_id).unwrap();
+    let review = DecisionRequest { title: "Granska rättad pilot".into(), summary: "Pilot".into(), evidence: vec![setup.artifact_id.clone(), built.artifact_id.clone()], repository_id: None, classes: vec![], area: None };
+    let review = store.request_decision_with_identity(&run.run_id, epoch, &review, None, Some("pilot_review")).unwrap();
+    let mut approve = cmd("approve-pilot-review", store.view(&run.run_id).unwrap().unwrap().revision, CommandKind::Approve);
+    approve.decision_id = Some(review.decision_id.clone());
+    store.command(&run.run_id, &approve).unwrap();
+    epoch = store.current_epoch(&run.run_id).unwrap();
+    let approval = store.save_artifact(&run.run_id, epoch, "pilotbeslut", "decision", &json!({"pilotBuildArtifactId":built.artifact_id, "pilotReviewDecisionId":review.decision_id, "feedbackDecisionIds":[feedback_id], "feedbackMessageSeqs":[], "decisions":[{"id":"shared-1","description":"Tillämpa pilotens återkoppling","appliesTo":"all","feedbackDecisionIds":[feedback_id],"feedbackMessageSeqs":[feedback_message]}]}).to_string(), &json!([])).unwrap();
+    store.record_plan_evidence(&run.run_id, epoch, "pilot_approval", &approval.artifact_id).unwrap();
+    let build = DecisionRequest { title: "Bygg".into(), summary: "Fortsätt".into(), evidence: vec![approval.artifact_id], repository_id: Some(REPO.into()), classes: vec![ToolClass::Create], area: None };
+    assert!(store.request_decision_with_identity(&run.run_id, epoch, &build, None, Some("build_write")).is_err(), "pilot comments must be included");
+    let approval = store.save_artifact(&run.run_id, epoch, "pilotbeslut", "decision", &json!({"pilotBuildArtifactId":built.artifact_id, "pilotReviewDecisionId":review.decision_id, "feedbackDecisionIds":[feedback_id], "feedbackMessageSeqs":[feedback_message], "decisions":[{"id":"shared-1","description":"Tillämpa pilotens återkoppling","appliesTo":"all","feedbackDecisionIds":[feedback_id],"feedbackMessageSeqs":[feedback_message]}]}).to_string(), &json!([])).unwrap();
+    store.record_plan_evidence(&run.run_id, epoch, "pilot_approval", &approval.artifact_id).unwrap();
+    let build = DecisionRequest { title: "Bygg".into(), summary: "Fortsätt".into(), evidence: vec![approval.artifact_id], repository_id: Some(REPO.into()), classes: vec![ToolClass::Create], area: None };
+    let build = store.request_decision_with_identity(&run.run_id, epoch, &build, None, Some("build_write")).unwrap();
+    let mut approve = cmd("approve-build", store.view(&run.run_id).unwrap().unwrap().revision, CommandKind::Approve);
+    approve.decision_id = Some(build.decision_id);
+    store.command(&run.run_id, &approve).unwrap();
+    epoch = store.current_epoch(&run.run_id).unwrap();
+    let updated = store.save_artifact(&run.run_id, epoch, "pilot", "evidence", &json!({"pilotModelId":model,"changed":true}).to_string(), &json!([])).unwrap();
+    assert!(store.begin_operation(&run.run_id, epoch, &make("create_process_model", ToolClass::Create, json!({"title":"Nästa"}))).is_err(), "changed pilot invalidates expansion approval");
+    store.record_plan_evidence(&run.run_id, epoch, "pilot_build", &updated.artifact_id).unwrap();
+    let review = DecisionRequest { title: "Granska ändrad pilot".into(), summary: "Pilot".into(), evidence: vec![setup.artifact_id, updated.artifact_id.clone()], repository_id: None, classes: vec![], area: None };
+    let review = store.request_decision_with_identity(&run.run_id, epoch, &review, None, Some("pilot_review")).unwrap();
+    let mut approve = cmd("approve-pilot-review-2", store.view(&run.run_id).unwrap().unwrap().revision, CommandKind::Approve);
+    approve.decision_id = Some(review.decision_id.clone());
+    store.command(&run.run_id, &approve).unwrap();
+    epoch = store.current_epoch(&run.run_id).unwrap();
+    let approval = store.save_artifact(&run.run_id, epoch, "pilotbeslut", "decision", &json!({"pilotBuildArtifactId":updated.artifact_id, "pilotReviewDecisionId":review.decision_id, "feedbackDecisionIds":[feedback_id], "feedbackMessageSeqs":[feedback_message], "decisions":[{"id":"shared-1","description":"Tillämpa pilotens återkoppling","appliesTo":"all","feedbackDecisionIds":[feedback_id],"feedbackMessageSeqs":[feedback_message]}]}).to_string(), &json!([])).unwrap();
+    store.record_plan_evidence(&run.run_id, epoch, "pilot_approval", &approval.artifact_id).unwrap();
+    let build = DecisionRequest { title: "Bygg".into(), summary: "Fortsätt".into(), evidence: vec![approval.artifact_id], repository_id: Some(REPO.into()), classes: vec![ToolClass::Create], area: None };
+    let build = store.request_decision_with_identity(&run.run_id, epoch, &build, None, Some("build_write")).unwrap();
+    let mut approve = cmd("approve-build-2", store.view(&run.run_id).unwrap().unwrap().revision, CommandKind::Approve);
+    approve.decision_id = Some(build.decision_id);
+    store.command(&run.run_id, &approve).unwrap();
+    epoch = store.current_epoch(&run.run_id).unwrap();
+    let built = store.save_artifact(&run.run_id, epoch, "bygge", "evidence", &json!({"processes":[{"processId":"p1","modelId":model,"pilotBuildArtifactId":updated.artifact_id,"pilotReviewDecisionId":review.decision_id,"appliedDecisionIds":["shared-1"]}]}).to_string(), &json!([])).unwrap();
+    store.record_plan_evidence(&run.run_id, epoch, "build", &built.artifact_id).unwrap();
+    let checked = store.save_artifact(&run.run_id, epoch, "granskning", "evidence", &json!({"models":[{"modelId":model,"errors":0,"warnings":0}]}).to_string(), &json!([])).unwrap();
+    store.record_plan_evidence(&run.run_id, epoch, "review", &checked.artifact_id).unwrap();
+    let delivery = store.save_artifact(&run.run_id, epoch, "leverans", "evidence", "Leveransrapport", &json!([])).unwrap();
+    store.record_plan_evidence(&run.run_id, epoch, "delivery", &delivery.artifact_id).unwrap();
+    assert!(store.complete(&run.run_id, epoch, "klar").is_err(), "delivery must be approved");
+    let review = DecisionRequest { title: "Granska leverans".into(), summary: "Leverans".into(), evidence: vec![built.artifact_id, checked.artifact_id, delivery.artifact_id], repository_id: None, classes: vec![], area: None };
+    let review = store.request_decision_with_identity(&run.run_id, epoch, &review, None, Some("delivery_review")).unwrap();
+    let mut approve = cmd("approve-delivery", store.view(&run.run_id).unwrap().unwrap().revision, CommandKind::Approve);
+    approve.decision_id = Some(review.decision_id);
+    store.command(&run.run_id, &approve).unwrap();
+    epoch = store.current_epoch(&run.run_id).unwrap();
+    let checkpoint = store.save_checkpoint(&run.run_id, epoch, "Verifierad leverans", true).unwrap();
+    let completed = store.complete(&run.run_id, epoch, "klar").unwrap();
+    assert_eq!(completed.state, RunState::Completed);
+    let mut fork = cmd("fork-plan", completed.revision, CommandKind::ForkFromCheckpoint);
+    fork.checkpoint_id = Some(checkpoint.checkpoint_id);
+    let branch = store.command(&run.run_id, &fork).unwrap().forked.unwrap();
+    assert_eq!(branch.repository_id.as_deref(), Some(REPO));
+    assert!(branch.mandate.is_none());
+    assert!(branch.models.iter().all(|model| !model.verified));
+    assert!(branch.plan_items.iter().all(|item| item.status == "done"));
+    assert_eq!(store.message_history(&branch.run_id, 0, 10).unwrap()[0].0, feedback_message);
+    let (_, copied, _) = store.artifact(&branch.run_id, &branch.plan_items.iter().find(|item| item.id == "pilot_approval").unwrap().artifact_id.clone().unwrap()).unwrap().unwrap();
+    let copied: Value = serde_json::from_str(&copied).unwrap();
+    assert_eq!(copied["pilotBuildArtifactId"], branch.plan_items.iter().find(|item| item.id == "pilot_build").unwrap().artifact_id.clone().unwrap());
+    let branch_epoch = store.claim(&branch.run_id).unwrap();
+    let decision = DecisionRequest { title: "Bygg vidare".into(), summary: "Fortsätt".into(), evidence: vec![branch.plan_items.iter().find(|item| item.id == "pilot_approval").unwrap().artifact_id.clone().unwrap()], repository_id: Some(REPO.into()), classes: vec![ToolClass::Create], area: None };
+    assert!(store.request_decision_with_identity(&branch.run_id, branch_epoch, &decision, None, Some("build_write")).is_err(), "inherited pilot must be read back and reviewed");
+    store.record_model(&branch.run_id, branch_epoch, model, "Pilotprocess", true).unwrap();
+    store.record_model_review(&branch.run_id, branch_epoch, model, 0, 0).unwrap();
+    assert!(store.request_decision_with_identity(&branch.run_id, branch_epoch, &decision, None, Some("build_write")).is_ok());
+}
+
 fn cmd(key: &str, revision: i64, command: CommandKind) -> Command {
     Command {
         idempotency_key: key.into(),
@@ -297,6 +453,7 @@ fn giving_up_on_a_stop_marks_calls_in_flight_unknown() {
         target: None,
         args_digest: "d".into(),
         summary: "x".into(),
+        args: json!({}),
     };
     store.begin_operation(&run, epoch, &intent).unwrap();
     let view = store.view(&run).unwrap().unwrap();
@@ -318,6 +475,7 @@ fn restart_after_intent_never_resumes_a_writing_run_by_itself() {
         target: None,
         args_digest: "d".into(),
         summary: "x".into(),
+        args: json!({}),
     };
     store.begin_operation(&run, epoch, &intent).unwrap();
     assert_eq!(store.recover_on_start().unwrap(), vec![run.clone()]);
@@ -413,7 +571,7 @@ async fn repository_change_requires_new_decision_and_moves_reservation() {
         repository_id: Some(OTHER.into()), classes: vec![ToolClass::Create], area: None };
     let identity = RepositoryIdentity { id: OTHER.into(), name: "Annat repo".into(), primary_locale: Some("sv_SE".into()),
         secondary_locale: Some("en_GB".into()), model_count: Some(0), is_empty: true };
-    let decision = store.request_decision_with_identity(&run, epoch, &request, Some(&identity)).unwrap();
+    let decision = store.request_decision_with_identity(&run, epoch, &request, Some(&identity), None).unwrap();
     assert_eq!(decision.previous_repository_id.as_deref(), Some(REPO));
     assert_eq!(store.reserved_by(REPO).unwrap().as_deref(), Some(run.as_str()));
     assert_eq!(store.reserved_by(OTHER).unwrap(), None);
@@ -644,9 +802,11 @@ fn run_chat_is_stored_once_per_key_and_reaches_the_agent_without_changing_state(
     let store = store();
     let (run, _) = running(&store, REPO);
     let before = store.view(&run).unwrap().unwrap();
-    let (_, new) = store.post_message(&run, "m1", "Kan du ta Support före Sälj?").unwrap();
+    let (event_seq, new) = store.post_message(&run, "m1", "Kan du ta Support före Sälj?").unwrap();
     assert!(new);
-    assert!(!store.post_message(&run, "m1", "Kan du ta Support före Sälj?").unwrap().1);
+    let (retry_seq, new) = store.post_message(&run, "m1", "Kan du ta Support före Sälj?").unwrap();
+    assert!(!new);
+    assert_eq!(retry_seq, event_seq);
     assert_eq!(store.post_message(&run, "m1", "annat"), Err(StoreError::KeyReused));
     let after = store.view(&run).unwrap().unwrap();
     assert_eq!((after.state, after.revision, after.mandate.clone()), (before.state, before.revision, before.mandate));
