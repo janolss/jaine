@@ -2625,6 +2625,16 @@ mod tests {
                     .any(|tool| { tool["function"]["name"] == expected })
             );
         }
+        if std::env::var_os("JAINE_TEST_IMS_TOOLS").is_some() {
+            for expected in ["run_ims_document_smoke", "link_documents_to_exclusive_model_symbol"] {
+                assert!(all_tools.as_array().unwrap().iter().any(|tool| tool["function"]["name"] == expected), "packaged modelM8 lacks {expected}");
+            }
+            let run_manager = start_run_process(&web_manager, config.modelm8_command.as_ref().unwrap(), 10_000).await.unwrap();
+            let run_tools = run_manager.all_tools().unwrap();
+            assert!(run_tools.as_array().unwrap().iter().any(|tool| tool["function"]["name"] == "run_ims_document_smoke"));
+            assert!(!run_tools.as_array().unwrap().iter().any(|tool| tool["function"]["name"] == "delete_model"));
+            run_manager.close().await.unwrap();
+        }
         web_manager.close().await.unwrap();
         {
             let pid = manager.state.read().unwrap().child_id.unwrap();
