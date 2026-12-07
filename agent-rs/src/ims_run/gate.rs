@@ -326,6 +326,7 @@ impl<B: Backend> RunHandle<'_, B> {
                     && data.get("cleanupVerified").and_then(Value::as_bool) == Some(true)
                     && data.get("reused").and_then(Value::as_bool) == Some(true)
                     && data.get("allPass").and_then(Value::as_bool) == Some(true)
+                    && data.get("attachmentVerified").and_then(Value::as_bool) == Some(true)
                     && data.get("repositoryId").and_then(Value::as_str) == Some(frozen.args.get("repositoryId").and_then(Value::as_str).unwrap_or_default())
                     && data.get("languageIds").and_then(Value::as_array).is_some_and(|v| !v.is_empty())
                     && data.get("documentTypeIds").and_then(Value::as_array).is_some_and(|v| !v.is_empty())

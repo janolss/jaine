@@ -124,7 +124,7 @@ async fn pilot_scope_binds_one_created_model_and_rejects_other_targets() {
     assert!(store.begin_operation(&run.run_id, epoch, &make("create_process_model", ToolClass::Create, json!({"title":"Annan"}))).is_err());
     assert!(store.begin_operation(&run.run_id, epoch, &make("create_process_model", ToolClass::Create, json!({"title":"Pilotprocess", "body":{}}))).is_err());
     assert!(store.begin_operation(&run.run_id, epoch, &make("create_process_model", ToolClass::Create, json!({"title":"Pilotprocess"}))).is_err(), "pilot requires document smoke");
-    let backend = Mock::new(Mode::Reply(json!({"data":{"passed":true,"cleanupVerified":true,"reused":true,"allPass":true,"repositoryId":REPO,"languageIds":["sv"],"documentTypeIds":["type"],"documentId":"doc"}})));
+    let backend = Mock::new(Mode::Reply(json!({"data":{"passed":true,"cleanupVerified":true,"reused":true,"allPass":true,"attachmentVerified":true,"repositoryId":REPO,"languageIds":["sv"],"documentTypeIds":["type"],"documentId":"doc"}})));
     let smoke = handle(&store, &backend, &run.run_id, epoch).execute("run_ims_document_smoke", args(json!({"sourceId":"source-1"})), true).await;
     assert!(matches!(smoke, Outcome::Done { .. }), "{smoke:?}");
     let change = store.begin_operation(&run.run_id, epoch, &make("create_document_type", ToolClass::Create, json!({}))).unwrap();
