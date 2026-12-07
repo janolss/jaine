@@ -19,6 +19,8 @@ pub(crate) struct Source {
     pub name: String,
     pub status: String,
     pub sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_sha256: Option<String>,
     pub chars: usize,
 }
 
@@ -109,7 +111,7 @@ pub(crate) fn create_manifest(
             FileStatus::Failed(reason) => (format!("unreadable: {reason}"), None, 0),
             FileStatus::Skipped(reason) => (format!("unsupported: {reason}"), None, 0),
         };
-        sources.push(Source { source_id, name: entry.rel, status, sha256, chars });
+        sources.push(Source { source_id, name: entry.rel, status, sha256, original_sha256: entry.original_sha256, chars });
     }
     let source_folder = Some(root.to_string_lossy().into_owned());
     let manifest = Manifest { manifest_id, project_id, mission_text, source_folder, sources };
@@ -311,7 +313,7 @@ mod tests {
         let manifest = Manifest {
             manifest_id, project_id, mission_text: "Uppdrag".into(), source_folder: None,
             sources: vec![Source { source_id, name: "test.txt".into(), status: "readable".into(),
-                sha256: Some(projects::source_digest("Original")), chars: 8 }],
+                sha256: Some(projects::source_digest("Original")), original_sha256: None, chars: 8 }],
         };
         assert_eq!(source_text(&data, &manifest, source_id).unwrap(), "Original");
         std::fs::write(&path, "Ändrat").unwrap();

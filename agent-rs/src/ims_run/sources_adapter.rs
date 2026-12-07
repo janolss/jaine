@@ -78,14 +78,16 @@ impl Sources for Adapter {
         }
     }
 
-    fn smoke_source_file(&self, data: &Path, project_id: &str, manifest_id: &str, source_id: &str, relative_path: &str) -> Result<String, String> {
+    fn smoke_source_file(&self, data: &Path, project_id: &str, manifest_id: &str, source_id: &str, relative_path: &str) -> Result<(String, String), String> {
         let (project, manifest) = ids(project_id, manifest_id)?;
         let manifest = ims_sources::load_manifest(data, project, manifest)?;
         let id = Uuid::parse_str(source_id).map_err(|_| "Ogiltigt käll-ID")?;
         let source = manifest.sources.iter().find(|source| source.source_id == id && source.name == relative_path && source.status == "readable")
             .ok_or("Röktestet kräver en läsbar källa och dess exakta sökväg i manifestet")?;
         let root = manifest.source_folder.ok_or("Källmappens plats saknas i det äldre manifestet; välj mappen igen")?;
-        source_file_in_folder(Path::new(&root), &source.name)
+        let expected = source.original_sha256.as_deref().ok_or("Källfilens ursprungsversion saknas; välj mappen igen")?;
+        let file = source_file_with_digest(Path::new(&root), &source.name, expected)?;
+        Ok((file, expected.to_owned()))
     }
 
     fn validate_refs(&self, data: &Path, project_id: &str, manifest_id: &str, refs: &[String]) -> Result<(), String> {
@@ -99,6 +101,14 @@ impl Sources for Adapter {
         }
         Ok(())
     }
+}
+
+fn source_file_with_digest(root: &Path, relative_path: &str, expected: &str) -> Result<String, String> {
+    let file = source_file_in_folder(root, relative_path)?;
+    if crate::folder_extract::file_sha256(Path::new(&file))? != expected {
+        return Err("Källfilen har ändrats sedan mappen valdes; välj mappen igen".into());
+    }
+    Ok(file)
 }
 
 fn source_file_in_folder(root: &Path, relative_path: &str) -> Result<String, String> {
@@ -122,6 +132,10 @@ mod smoke_tests {
         assert_eq!(std::fs::canonicalize(folder.join("källa.txt")).unwrap().to_str().unwrap(), source_file_in_folder(&folder, "källa.txt").unwrap());
         assert!(source_file_in_folder(&folder, "../annan.txt").is_err());
         assert!(source_file_in_folder(&folder, "saknas.txt").is_err());
+        let expected = crate::folder_extract::file_sha256(&folder.join("källa.txt")).unwrap();
+        assert!(source_file_with_digest(&folder, "källa.txt", &expected).is_ok());
+        std::fs::write(folder.join("källa.txt"), "ändrad källa").unwrap();
+        assert!(source_file_with_digest(&folder, "källa.txt", &expected).is_err());
         #[cfg(unix)] {
             std::os::unix::fs::symlink(root.join("annan.txt"), folder.join("utanför.txt")).unwrap();
             assert!(source_file_in_folder(&folder, "utanför.txt").is_err());

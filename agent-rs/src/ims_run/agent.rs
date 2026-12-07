@@ -49,7 +49,7 @@ pub(crate) trait Sources: Send + Sync {
     /// Whether the originals are the ones the manifest was made from.
     fn verify(&self, data: &Path, project_id: &str, manifest_id: &str) -> Result<(), String>;
     fn validate_refs(&self, _data: &Path, _project_id: &str, _manifest_id: &str, _refs: &[String]) -> Result<(), String> { Ok(()) }
-    fn smoke_source_file(&self, _data: &Path, _project_id: &str, _manifest_id: &str, _source_id: &str, _relative_path: &str) -> Result<String, String> { Err("Källfilens plats kan inte verifieras".into()) }
+    fn smoke_source_file(&self, _data: &Path, _project_id: &str, _manifest_id: &str, _source_id: &str, _relative_path: &str) -> Result<(String, String), String> { Err("Källfilens plats kan inte verifieras".into()) }
 }
 
 /// Until the source adapter is connected, a run cannot start work.
@@ -411,8 +411,9 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                 let source_id = args.get("sourceId").and_then(Value::as_str).unwrap_or_default();
                 let relative = args.get("relativePath").and_then(Value::as_str).unwrap_or_default();
                 match d.sources.smoke_source_file(d.data, &view.project_id, &view.source_manifest_id, source_id, relative) {
-                    Ok(path) => {
+                    Ok((path, digest)) => {
                         args.insert("expectedSourceFile".into(), json!(path));
+                        args.insert("expectedSourceSha256".into(), json!(digest));
                         args.insert("probeId".into(), json!(uuid::Uuid::new_v4().to_string()));
                     },
                     Err(why) => {

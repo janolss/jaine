@@ -412,7 +412,10 @@ async fn create_source_manifest(
     match tokio::task::spawn_blocking(move || {
         ims_sources::create_manifest(&data, request.project_id, request.mission_text, &folder)
     }).await {
-        Ok(Ok(manifest)) => reply(StatusCode::CREATED, json!(manifest)),
+        Ok(Ok(manifest)) => reply(StatusCode::CREATED, json!({
+            "manifestId":manifest.manifest_id, "projectId":manifest.project_id,
+            "missionText":manifest.mission_text, "sources":manifest.sources
+        })),
         Ok(Err(error)) => reply(StatusCode::BAD_REQUEST, json!({"error":error})),
         Err(error) => reply(StatusCode::INTERNAL_SERVER_ERROR, json!({"error":error.to_string()})),
     }
@@ -2294,6 +2297,7 @@ mod tests {
         let manifest = ims_sources::create_manifest(
             &data, project_id, "Hela uppdraget".into(), folder.to_str().unwrap(),
         ).unwrap();
+        assert_eq!(manifest.sources[0].original_sha256.as_deref(), Some(crate::folder_extract::file_sha256(&folder.join("uppdrag.txt")).unwrap().as_str()));
         let url = format!("http://{address}/v1/ims/source-manifests/{}?projectId={project_id}", manifest.manifest_id);
         assert_eq!(client.get(&url).send().await.unwrap().status(), StatusCode::UNAUTHORIZED);
         let response: Value = client.get(&url).bearer_auth("test-token")

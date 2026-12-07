@@ -29,6 +29,7 @@ pub(crate) struct FileEntry {
     pub ext: String,
     pub status: FileStatus,
     pub text: String,
+    pub original_sha256: Option<String>,
 }
 
 fn ignored_name(name: &str) -> bool {
@@ -167,7 +168,7 @@ fn read_entry(root: &Path, path: &Path, max_chars: usize, snapshot_dir: Option<&
         .map(|ext| ext.to_string_lossy().to_lowercase())
         .unwrap_or_default();
     let bytes = if snapshot_dir.is_some() { 0 } else { fs::metadata(path).map(|meta| meta.len()).unwrap_or(0) };
-    let mut entry = FileEntry { rel, ext, status: FileStatus::Empty, text: String::new() };
+    let mut entry = FileEntry { rel, ext, status: FileStatus::Empty, text: String::new(), original_sha256: None };
     if bytes > MAX_FILE_BYTES {
         entry.status = FileStatus::Skipped("filen är för stor".into());
         return entry;
@@ -184,6 +185,12 @@ fn read_entry(root: &Path, path: &Path, max_chars: usize, snapshot_dir: Option<&
     };
     let path = snapshot.as_ref()
         .and_then(|copy| copy.path.as_ref()).cloned().unwrap_or_else(|| path.to_path_buf());
+    if snapshot.is_some() {
+        match file_sha256(&path) {
+            Ok(hash) => entry.original_sha256 = Some(hash),
+            Err(error) => { entry.status = FileStatus::Failed(error); return entry; }
+        }
+    }
     let ext = entry.ext.clone();
     // Parsers of untrusted documents must never take the agent down.
     let result = std::panic::catch_unwind(move || extract(&path, &ext, max_chars));
@@ -207,6 +214,31 @@ fn read_entry(root: &Path, path: &Path, max_chars: usize, snapshot_dir: Option<&
     }
     drop(snapshot);
     entry
+}
+
+pub(crate) fn file_sha256(path: &Path) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    #[cfg(unix)]
+    let mut file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(path)
+            .map_err(|error| error.to_string())?
+    };
+    #[cfg(not(unix))]
+    let mut file = fs::File::open(path).map_err(|error| error.to_string())?;
+    let metadata = file.metadata().map_err(|error| error.to_string())?;
+    if !metadata.is_file() || metadata.len() > MAX_FILE_BYTES { return Err("Källan är inte en vanlig fil under 64 MB".into()); }
+    let mut hash = Sha256::new();
+    let mut total = 0u64;
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let count = file.read(&mut buffer).map_err(|error| error.to_string())?;
+        if count == 0 { break; }
+        total += count as u64;
+        if total > MAX_FILE_BYTES { return Err("Källan växte över 64 MB".into()); }
+        hash.update(&buffer[..count]);
+    }
+    Ok(hash.finalize().iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
 struct OriginalSnapshot { path: Option<PathBuf> }
