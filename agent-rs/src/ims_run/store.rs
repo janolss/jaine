@@ -1785,7 +1785,14 @@ fn validate_write_scope(tx: &Transaction, row: &Row, mandate: &Mandate, intent: 
     let decision: PendingDecision = serde_json::from_str(&raw).map_err(|_| "approved write decision is invalid".to_owned())?;
     let request = DecisionRequest { title: decision.title, summary: decision.summary, evidence: decision.evidence, repository_id: decision.repository_id, classes: decision.classes, area: decision.area };
     validate_plan_decision(tx, row, &request, decision.purpose.as_deref()).map_err(|e| e.to_string())?;
-    if decision.purpose.as_deref() == Some("build_write") { return Ok(()); }
+    if decision.purpose.as_deref() == Some("build_write") {
+        if matches!(intent.tool.as_str(), "create_process_map" | "apply_model_proposal") {
+            let id = intent.args.get("modelId").and_then(Value::as_str).ok_or_else(|| "create and register the target model before using a composite model tool".to_owned())?;
+            let tracked: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM models WHERE run_id=?1 AND model_id=?2)", params![row.run_id, id], |r| r.get(0)).map_err(|e| e.to_string())?;
+            if !tracked { return Err("the target model is not tracked by this IMS run".into()); }
+        }
+        return Ok(());
+    }
     if decision.purpose.as_deref() != Some("pilot_write") { return Err("pilot or build approval is required".into()); }
     let (title, create_op, model_id): (String, Option<String>, Option<String>) = tx.query_row(
         "SELECT title, create_op, model_id FROM pilot_scope WHERE run_id=?1", [&row.run_id],
