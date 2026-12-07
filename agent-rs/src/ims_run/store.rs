@@ -143,6 +143,17 @@ CREATE TABLE IF NOT EXISTS document_reviews (
   language_count INTEGER NOT NULL,
   reviewed_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS coverage_reviews (
+  run_id TEXT PRIMARY KEY,
+  write_seq INTEGER NOT NULL,
+  root_model_id TEXT NOT NULL,
+  register_artifact_id TEXT NOT NULL,
+  build_artifact_id TEXT NOT NULL,
+  expected_count INTEGER NOT NULL,
+  matched_models TEXT NOT NULL,
+  passed INTEGER NOT NULL,
+  reviewed_at INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS navigation_reviews (
   run_id TEXT PRIMARY KEY,
   write_seq INTEGER NOT NULL,
@@ -1245,6 +1256,32 @@ impl Store {
         }).map(|(_, view)| view)
     }
 
+    pub(crate) fn clear_coverage_review(&self, run_id: &str, epoch: i64) -> Result<RunView, StoreError> {
+        self.owned(run_id, epoch, &[RunState::Running], |tx, row| {
+            tx.execute("DELETE FROM coverage_reviews WHERE run_id=?1", [&row.run_id])?;
+            Ok(((), vec![ev("coverage.incomplete", Level::Info, "Processtäckningen kunde inte verifieras", json!({}))]))
+        }).map(|(_, view)| view)
+    }
+
+    pub(crate) fn record_coverage_review(&self, run_id: &str, epoch: i64, root: &str, expected_count: i64, models: &[String], passed: bool) -> Result<RunView, StoreError> {
+        if Uuid::parse_str(root).is_err() || expected_count < 1 || expected_count > 10_000 || models.len() > 10_000 || models.iter().any(|id| Uuid::parse_str(id).is_err()) {
+            return Err(StoreError::Invalid("invalid process coverage review".into()));
+        }
+        self.owned(run_id, epoch, &[RunState::Running], |tx, row| {
+            let seq: i64 = tx.query_row("SELECT COALESCE(MAX(seq),0) FROM operations WHERE run_id=?1 AND class!='lock' AND state IN ('succeeded','reconciledApplied')", [&row.run_id], |r| r.get(0))?;
+            let (register, build) = match (current_evidence(tx, row, "register"), current_evidence(tx, row, "build")) {
+                (Ok(register), Ok(build)) => (register, build),
+                (Err(StoreError::Invalid(_)), _) | (_, Err(StoreError::Invalid(_))) => {
+                    tx.execute("DELETE FROM coverage_reviews WHERE run_id=?1", [&row.run_id])?;
+                    return Ok(((), vec![ev("coverage.incomplete", Level::Info, "Processtäckningen behöver aktuellt register och byggunderlag", json!({}))]));
+                }
+                (Err(error), _) | (_, Err(error)) => return Err(error),
+            };
+            tx.execute("INSERT INTO coverage_reviews(run_id,write_seq,root_model_id,register_artifact_id,build_artifact_id,expected_count,matched_models,passed,reviewed_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9) ON CONFLICT(run_id) DO UPDATE SET write_seq=excluded.write_seq,root_model_id=excluded.root_model_id,register_artifact_id=excluded.register_artifact_id,build_artifact_id=excluded.build_artifact_id,expected_count=excluded.expected_count,matched_models=excluded.matched_models,passed=excluded.passed,reviewed_at=excluded.reviewed_at", params![row.run_id,seq,root,register,build,expected_count,json_text(&models),passed,now_ms()])?;
+            Ok(((), vec![ev("coverage.reviewed", Level::Info, "Processtäckning granskad", json!({"rootModelId":root,"expected":expected_count,"passed":passed,"writeSeq":seq}))]))
+        }).map(|(_, view)| view)
+    }
+
     pub(crate) fn clear_navigation_review(&self, run_id: &str, epoch: i64) -> Result<RunView, StoreError> {
         self.owned(run_id, epoch, &[RunState::Running], |tx, row| {
             tx.execute("DELETE FROM navigation_reviews WHERE run_id=?1", [&row.run_id])?;
@@ -2017,6 +2054,14 @@ fn validate_delivery_coverage(tx: &Transaction, row: &Row) -> Result<(), StoreEr
         .ok_or_else(|| StoreError::Invalid("register needs a nonempty processes list".into()))?;
     let built = build.get("processes").and_then(Value::as_array)
         .ok_or_else(|| StoreError::Invalid("build evidence needs a processes list".into()))?;
+    let coverage: Option<(String, String, String, i64, String, bool)> = tx.query_row("SELECT root_model_id,register_artifact_id,build_artifact_id,expected_count,matched_models,passed FROM coverage_reviews WHERE run_id=?1 AND write_seq=(SELECT COALESCE(MAX(seq),0) FROM operations WHERE run_id=?1 AND class!='lock' AND state IN ('succeeded','reconciledApplied'))", [&row.run_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))).optional()?;
+    let (coverage_root, coverage_register, coverage_build, coverage_count, coverage_models, coverage_passed) = coverage.ok_or_else(|| StoreError::Invalid("run verify_process_coverage for the approved register and navigation root after the last write".into()))?;
+    let coverage_models: Vec<String> = serde_json::from_str(&coverage_models).map_err(|_| StoreError::Storage("invalid stored coverage review".into()))?;
+    if !coverage_passed || coverage_root != root || coverage_count != expected.len() as i64
+        || coverage_register != current_evidence(tx, row, "register")? || coverage_build != current_evidence(tx, row, "build")? {
+        return Err(StoreError::Invalid("process coverage must pass for each registered process and the current navigation root".into()));
+    }
+
     let reviewed = review.get("models").and_then(Value::as_array)
         .ok_or_else(|| StoreError::Invalid("review evidence needs a models list".into()))?;
     let pilot = current_evidence(tx, row, "pilot_build")?;
@@ -2043,6 +2088,9 @@ fn validate_delivery_coverage(tx: &Transaction, row: &Row) -> Result<(), StoreEr
             if !applied.iter().any(|v| v.as_str() == Some(shared_id)) {
                 return Err(StoreError::Invalid(format!("process {id} is missing shared pilot decision {shared_id}")));
             }
+        }
+        if !coverage_models.iter().any(|id| id == model) {
+            return Err(StoreError::Invalid(format!("process {id} is not included in the verified process coverage")));
         }
         if !navigation_model_covered(&reachable, &exceptions, model) {
             return Err(StoreError::Invalid(format!("process {id} is not reachable from the navigation root; document justified exceptions in the review artifact as navigationExceptions entries with modelId and reason")));

@@ -468,6 +468,8 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                 let review_target = args.get("modelId").and_then(Value::as_str).map(str::to_owned);
                 let navigation_root = (name == "get_navigation_tree" && args.get("repositoryId").and_then(Value::as_str) == view.repository_id.as_deref())
                     .then(|| args.get("rootModelId").and_then(Value::as_str).map(str::to_owned)).flatten();
+                let coverage_request = (name == "verify_process_coverage" && args.get("repositoryId").and_then(Value::as_str) == view.repository_id.as_deref())
+                    .then(|| args.get("rootModelId").and_then(Value::as_str).map(|root| (root.to_owned(), args.get("expected").cloned().unwrap_or(Value::Null)))).flatten();
                 let full_document_review = name == "verify_document_links"
                     && args.get("repositoryId").and_then(Value::as_str) == view.repository_id.as_deref()
                     && args.get("languageId").is_none_or(Value::is_null)
@@ -496,6 +498,18 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                                 };
                                 if saved.is_err() {
                                     let _ = store.block(run_id, epoch, "Navigationskontrollen kunde inte sparas; läs trädet igen.", json!({}));
+                                    return End::Settled;
+                                }
+                            }
+                        }
+                        if view.instruction_version == "ims-plan-v3" && mode != Mode::Reconcile {
+                            if let Some((root, expected)) = coverage_request.as_ref() {
+                                let saved = match process_coverage_of(result, expected, root) {
+                                    Some((count, models, passed)) => store.record_coverage_review(run_id, epoch, root, count, &models, passed),
+                                    None => store.clear_coverage_review(run_id, epoch),
+                                };
+                                if saved.is_err() {
+                                    let _ = store.block(run_id, epoch, "Processtäckningen kunde inte sparas; kontrollera igen.", json!({}));
                                     return End::Settled;
                                 }
                             }
@@ -544,6 +558,28 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
 }
 
 /// The model id and error count of a `review_process_model` result.
+pub(crate) fn process_coverage_of(result: &Value, expected: &Value, root: &str) -> Option<(i64, Vec<String>, bool)> {
+    uuid::Uuid::parse_str(root).ok()?;
+    let expected = expected.as_array().filter(|items| !items.is_empty() && items.len() <= 10_000)?;
+    let data = result.get("data")?;
+    let rows = data.get("rows")?.as_array()?;
+    if rows.len() != expected.len() || data.get("total")?.as_u64()? != expected.len() as u64 { return None; }
+    let mut ids = std::collections::BTreeSet::new();
+    let mut passed = data.get("allPass").and_then(Value::as_bool).is_some();
+    for (row, input) in rows.iter().zip(expected) {
+        if row.get("expected")? != input { return None; }
+        let reachable = row.get("reachableFromRoot").and_then(Value::as_bool)?;
+        passed &= row.get("covered").and_then(Value::as_bool) == Some(true)
+            && row.get("pass").and_then(Value::as_bool) == Some(reachable);
+        for matched in row.get("matches")?.as_array()? {
+            let id = matched.get("modelId")?.as_str()?;
+            uuid::Uuid::parse_str(id).ok()?;
+            ids.insert(id.to_owned());
+        }
+    }
+    Some((expected.len() as i64, ids.into_iter().collect(), passed))
+}
+
 pub(crate) fn navigation_models_of(result: &Value, root: &str) -> Option<Vec<String>> {
     uuid::Uuid::parse_str(root).ok()?;
     let roots = result.get("data")?.get("roots")?.as_array()?;

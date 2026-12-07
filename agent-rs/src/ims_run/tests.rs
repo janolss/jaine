@@ -22,6 +22,19 @@ fn store() -> Arc<Store> {
 }
 
 #[test]
+fn process_coverage_requires_the_requested_rows_and_reachable_models() {
+    let id = "44444444-4444-4444-8444-444444444444";
+    let expected = json!([{"title":"Pilot"}]);
+    let result = json!({"data":{"allPass":true,"total":1,"rows":[{"expected":{"title":"Pilot"},"pass":true,"covered":true,"reachableFromRoot":true,"matches":[{"modelId":id}]}]}});
+    assert_eq!(super::agent::process_coverage_of(&result, &expected, id), Some((1, vec![id.to_owned()], true)));
+    assert!(super::agent::process_coverage_of(&result, &json!([{"title":"Annan"}]), id).is_none());
+    let mut failed = result.clone(); failed["data"]["rows"][0]["covered"] = json!(false);
+    assert!(!super::agent::process_coverage_of(&failed, &expected, id).unwrap().2);
+    let mut exception = result.clone(); exception["data"]["allPass"] = json!(false); exception["data"]["rows"][0]["pass"] = json!(false); exception["data"]["rows"][0]["reachableFromRoot"] = json!(false);
+    assert!(super::agent::process_coverage_of(&exception, &expected, id).unwrap().2, "unreachable covered models are handled by explicit navigation exceptions");
+}
+
+#[test]
 fn navigation_exceptions_need_a_model_and_a_reason() {
     let reachable = vec!["model-a".to_owned()];
     assert!(store::navigation_model_covered(&reachable, &[], "model-a"));
@@ -237,6 +250,7 @@ async fn pilot_scope_binds_one_created_model_and_rejects_other_targets() {
     store.record_plan_evidence(&run.run_id, epoch, "delivery", &delivery.artifact_id).unwrap();
     store.record_document_review(&run.run_id, epoch, true, 1, 2).unwrap();
     store.record_navigation_review(&run.run_id, epoch, model, &[model.into()]).unwrap();
+    store.record_coverage_review(&run.run_id, epoch, model, 1, &[model.into()], true).unwrap();
     let incomplete = DecisionRequest { title: "Granska leverans".into(), summary: "Leverans".into(), evidence: vec![built.artifact_id, checked.artifact_id, delivery.artifact_id], repository_id: None, classes: vec![], area: None };
     assert!(store.request_decision_with_identity(&run.run_id, epoch, &incomplete, None, Some("delivery_review")).is_err(), "shared pilot decisions must be applied to every process");
     let built = store.save_artifact(&run.run_id, epoch, "bygge", "evidence", &json!({"processes":[{"processId":"p1","modelId":model,"pilotBuildArtifactId":updated.artifact_id,"pilotReviewDecisionId":review.decision_id,"appliedDecisionIds":["shared-1"]}]}).to_string(), &json!([])).unwrap();
@@ -250,9 +264,14 @@ async fn pilot_scope_binds_one_created_model_and_rejects_other_targets() {
     store.record_document_review(&run.run_id, epoch, false, 1, 2).unwrap();
     assert!(store.request_decision_with_identity(&run.run_id, epoch, &review, None, Some("delivery_review")).is_err(), "failed document checks block delivery");
     store.record_document_review(&run.run_id, epoch, true, 1, 2).unwrap();
+    assert!(store.request_decision_with_identity(&run.run_id, epoch, &review, None, Some("delivery_review")).is_err(), "changed build evidence invalidates process coverage");
+    store.record_coverage_review(&run.run_id, epoch, model, 1, &[model.into()], true).unwrap();
     store.clear_navigation_review(&run.run_id, epoch).unwrap();
     assert!(store.request_decision_with_identity(&run.run_id, epoch, &review, None, Some("delivery_review")).is_err(), "delivery requires a current navigation tree");
     store.record_navigation_review(&run.run_id, epoch, model, &[model.into()]).unwrap();
+    store.clear_coverage_review(&run.run_id, epoch).unwrap();
+    assert!(store.request_decision_with_identity(&run.run_id, epoch, &review, None, Some("delivery_review")).is_err(), "delivery requires process coverage");
+    store.record_coverage_review(&run.run_id, epoch, model, 1, &[model.into()], true).unwrap();
     let review = store.request_decision_with_identity(&run.run_id, epoch, &review, None, Some("delivery_review")).unwrap();
     let mut approve = cmd("approve-delivery", store.view(&run.run_id).unwrap().unwrap().revision, CommandKind::Approve);
     approve.decision_id = Some(review.decision_id);
@@ -270,6 +289,7 @@ async fn pilot_scope_binds_one_created_model_and_rejects_other_targets() {
     store.record_model_review(&run.run_id, epoch, model, 0, 0).unwrap();
     store.record_document_review(&run.run_id, epoch, true, 1, 2).unwrap();
     store.record_navigation_review(&run.run_id, epoch, model, &[model.into()]).unwrap();
+    store.record_coverage_review(&run.run_id, epoch, model, 1, &[model.into()], true).unwrap();
     assert!(store.complete(&run.run_id, epoch, "klar").is_err(), "approval before a later write cannot approve the changed delivery");
     let current = store.view(&run.run_id).unwrap().unwrap();
     let evidence = |item: &str| current.plan_items.iter().find(|entry| entry.id == item).unwrap().artifact_id.clone().unwrap();
