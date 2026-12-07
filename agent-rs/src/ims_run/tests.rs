@@ -28,6 +28,8 @@ fn process_coverage_requires_the_requested_rows_and_reachable_models() {
     let result = json!({"data":{"allPass":true,"total":1,"rows":[{"expected":{"title":"Pilot"},"pass":true,"covered":true,"reachableFromRoot":true,"matches":[{"modelId":id}]}]}});
     assert_eq!(super::agent::process_coverage_of(&result, &expected, id), Some((1, vec![id.to_owned()], true)));
     assert!(super::agent::process_coverage_of(&result, &json!([{"title":"Annan"}]), id).is_none());
+    let mut inconsistent = result.clone(); inconsistent["data"]["allPass"] = json!(false);
+    assert!(super::agent::process_coverage_of(&inconsistent, &expected, id).is_none());
     let mut failed = result.clone(); failed["data"]["rows"][0]["covered"] = json!(false);
     assert!(!super::agent::process_coverage_of(&failed, &expected, id).unwrap().2);
     let mut exception = result.clone(); exception["data"]["allPass"] = json!(false); exception["data"]["rows"][0]["pass"] = json!(false); exception["data"]["rows"][0]["reachableFromRoot"] = json!(false);

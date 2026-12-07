@@ -564,8 +564,10 @@ pub(crate) fn process_coverage_of(result: &Value, expected: &Value, root: &str) 
     let data = result.get("data")?;
     let rows = data.get("rows")?.as_array()?;
     if rows.len() != expected.len() || data.get("total")?.as_u64()? != expected.len() as u64 { return None; }
+    let reported_pass = data.get("allPass").and_then(Value::as_bool)?;
+    if reported_pass != rows.iter().all(|row| row.get("pass").and_then(Value::as_bool) == Some(true)) { return None; }
     let mut ids = std::collections::BTreeSet::new();
-    let mut passed = data.get("allPass").and_then(Value::as_bool).is_some();
+    let mut passed = true;
     for (row, input) in rows.iter().zip(expected) {
         if row.get("expected")? != input { return None; }
         let reachable = row.get("reachableFromRoot").and_then(Value::as_bool)?;
