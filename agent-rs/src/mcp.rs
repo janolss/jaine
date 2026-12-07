@@ -2633,6 +2633,9 @@ mod tests {
             let run_tools = run_manager.all_tools().unwrap();
             assert!(run_tools.as_array().unwrap().iter().any(|tool| tool["function"]["name"] == "run_ims_document_smoke"));
             assert!(!run_tools.as_array().unwrap().iter().any(|tool| tool["function"]["name"] == "delete_model"));
+            let method = run_manager.call_discovered_tool("get_methodology", json!({"topic":"ims-pilot"}).as_object().unwrap().clone()).await.unwrap();
+            assert_ne!(method.is_error, Some(true));
+            assert!(method.content.iter().filter_map(|item| item.as_text()).any(|part| part.text.contains("run_ims_document_smoke")));
             run_manager.close().await.unwrap();
         }
         web_manager.close().await.unwrap();
