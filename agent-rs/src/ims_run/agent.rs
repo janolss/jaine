@@ -101,6 +101,7 @@ fn run_tool_definitions() -> Vec<Value> {
                    "evidence": {"type": "array", "items": {"type": "string"}},
                    "purpose": {"type": "string", "enum": ["preparation_review", "pilot_write", "pilot_review", "build_write", "delivery_review"]},
                    "repositoryId": {"type": "string"}, "area": {"type": "string"},
+                   "languages": {"type": "array", "items": {"type": "string"}, "description": "All repository languages as codes like sv_SE, the default first. Required for preparation_review and whenever a target repository is named; binding once approved."},
                    "newRepository": {"type": "object", "description": "Ask JAIne to create the target repository when it does not exist yet. Send only title, summary and this; JAIne creates it after approval.",
                        "properties": {"name": {"type": "string"}, "primaryLocale": {"type": "string", "description": "like sv_SE"}, "secondaryLocale": {"type": "string"}}, "required": ["name", "primaryLocale"]},
                    "classes": {"type": "array", "items": {"type": "string", "enum": ["create", "modify"]}}}),
@@ -239,6 +240,17 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
         }
         Provisioned::Block(why) => {
             let _ = store.block(run_id, epoch, &why, json!({}));
+            return End::Settled;
+        }
+    }
+    // Nothing goes on in a repository that lacks what was decided.
+    if mode != Mode::Reconcile && let Some(repository) = view.repository_id.as_deref() {
+        let checked = match store.decided_languages(run_id) {
+            Ok(decided) => super::languages::verify(d.backend, repository, &decided, d.call_timeout).await,
+            Err(error) => Err(error.to_string()),
+        };
+        if let Err(why) = checked {
+            let _ = store.block(run_id, epoch, &format!("{why} Lägg till språken i repot i 2c8 och välj Fortsätt."), json!({}));
             return End::Settled;
         }
     }
@@ -635,7 +647,8 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                                 }
                                 if view.instruction_version == "ims-plan-v3"
                                     && let Some((passed, symbols, unchanged)) = translations_of(result)
-                                    && store.record_translation_review(run_id, epoch, &model, passed, &symbols, &unchanged).is_err()
+                                    // A check that did not cover every decided language does not pass.
+                                    && store.record_translation_review(run_id, epoch, &model, passed && checked_languages(store, run_id, result), &symbols, &unchanged).is_err()
                                 {
                                     let _ = store.block(run_id, epoch, "Språkkontrollen kunde inte sparas; granska modellen igen efter återupptagning.", json!({}));
                                     return End::Settled;
@@ -675,6 +688,7 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                             }
                         if full_document_review && view.instruction_version == "ims-plan-v3" && mode != Mode::Reconcile {
                             let (passed, documents, language_count) = document_review_of(result);
+                            let passed = passed && store.decided_languages(run_id).is_ok_and(|decided| language_count >= decided.len() as i64);
                             if store.record_document_review(run_id, epoch, passed, documents, language_count).is_err() {
                                 let _ = store.block(run_id, epoch, "Dokumentkontrollen kunde inte sparas; kontrollera länkarna igen.", json!({}));
                                 return End::Settled;
@@ -827,6 +841,21 @@ pub(crate) fn document_review_of(result: &Value) -> (bool, i64, i64) {
         && documents.checked_mul(language_count).is_some_and(|expected| v.get("checkedCount").and_then(Value::as_i64) == Some(expected))
         && v.get("rootCount").and_then(Value::as_i64).is_some_and(|n| n > 0));
     (passed, documents, language_count)
+}
+
+/// Whether a review's language check covered every decided language.
+fn checked_languages(store: &Store, run_id: &str, result: &Value) -> bool {
+    let parsed;
+    let object = match result {
+        Value::String(text) => {
+            parsed = serde_json::from_str::<Value>(text).unwrap_or(Value::Null);
+            &parsed
+        }
+        other => other,
+    };
+    store.decided_languages(run_id).is_ok_and(|decided| {
+        decided.is_empty() || object["translations"]["languages"].as_array().is_some_and(|rows| super::languages::check(&decided, rows).is_ok())
+    })
 }
 
 /// Passed, symbols on the model and declared proper names from a review's `translations`.
@@ -985,8 +1014,47 @@ async fn run_tool<P: LlmProvider, B: Backend>(
                 repository_id: text("repositoryId").filter(|_| !creates).map(str::to_owned),
                 classes,
                 area: text("area").filter(|_| !creates).map(str::to_owned),
-                new_repository: args.get("newRepository").filter(|v| !v.is_null()).map(provision::parse).transpose()?,
+                new_repository: None,
+                languages: Vec::new(),
             };
+            let mut stated: Vec<String> = Vec::new();
+            for value in args.get("languages").and_then(Value::as_array).into_iter().flatten() {
+                let code = value.as_str().map(str::trim).filter(|code| provision::valid_locale(code)).ok_or("a language is written like sv_SE")?;
+                if !stated.iter().any(|s| s == code) {
+                    stated.push(code.to_owned());
+                }
+            }
+            let decided = store.decided_languages(run_id).map_err(err)?;
+            if !decided.is_empty() && !stated.is_empty() && !super::languages::same(&decided, &stated) {
+                return Err(format!("the languages of this run are decided and cannot change: {}", decided.join(", ")));
+            }
+            let mut languages = if decided.is_empty() { stated } else { decided };
+            if let Some(new) = args.get("newRepository").filter(|v| !v.is_null()) {
+                let mut new = new.clone();
+                // The decided languages are the repository's, whatever else is written here.
+                if let (Some(first), Some(object)) = (languages.first(), new.as_object_mut()) {
+                    object.insert("primaryLocale".into(), json!(first));
+                    match languages.get(1) {
+                        Some(second) => object.insert("secondaryLocale".into(), json!(second)),
+                        None => object.remove("secondaryLocale"),
+                    };
+                }
+                let new = provision::parse(&new)?;
+                if languages.is_empty() {
+                    languages = std::iter::once(new.primary_locale.clone()).chain(new.secondary_locale.clone()).collect();
+                }
+                request.new_repository = Some(new);
+            }
+            let view = store.view(run_id).map_err(err)?.ok_or("run not found")?;
+            let needed = purpose == Some("preparation_review") || creates || request.repository_id.is_some();
+            if view.instruction_version == "ims-plan-v3" && needed && languages.is_empty() {
+                return Err("state every repository language in `languages`, the default first, for example [\"sv_SE\", \"en_US\"]".into());
+            }
+            // The target named here, or the one the run already has, is checked before the user is asked.
+            if !creates && let Some(target) = request.repository_id.as_deref().or(view.repository_id.as_deref()) {
+                super::languages::verify(d.backend, target, &languages, d.call_timeout).await?;
+            }
+            request.languages = languages;
             if let Some(new) = &request.new_repository {
                 let existing = tokio::select! {
                     biased;
@@ -1055,6 +1123,10 @@ async fn run_tool<P: LlmProvider, B: Backend>(
                 .and_then(Value::as_array)
                 .map(|list| list.iter().filter_map(Value::as_str).map(str::trim).filter(|t| !t.is_empty()).map(str::to_owned).collect())
                 .unwrap_or_default();
+            if let Some(repository) = store.view(run_id).map_err(err)?.ok_or("run not found")?.repository_id {
+                let decided = store.decided_languages(run_id).map_err(err)?;
+                super::languages::verify(d.backend, &repository, &decided, d.call_timeout).await?;
+            }
             if models_with_open_errors > 0 && findings.is_empty() {
                 return Err(format!(
                     "The latest review_process_model of {models_with_open_errors} model(s) still reports errors. Fix them and review again, or list each one in openFindings with the reason."

@@ -13,6 +13,7 @@ pub(crate) mod context;
 pub(crate) mod engine;
 pub(crate) mod gate;
 mod inference;
+mod languages;
 mod provision;
 mod toolset;
 pub(crate) mod routes;
@@ -124,6 +125,9 @@ pub(crate) struct DecisionRequest {
     /// A repository JAIne is asked to create. Approval creates it; it grants no writes.
     #[serde(default)]
     pub(crate) new_repository: Option<NewRepository>,
+    /// The repository languages as locale codes, the default first.
+    #[serde(default)]
+    pub(crate) languages: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -141,6 +145,9 @@ pub(crate) struct PendingDecision {
     pub(crate) decision_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) purpose: Option<String>,
+    /// Binding for the run once approved.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) languages: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) pilot_title: Option<String>,
     pub(crate) title: String,

@@ -167,6 +167,9 @@ function render(snapshot) {
       $("decision-policy").textContent = `Nytt repo skapas i 2c8 när du godkänner: ${created.name} · språk: ${[created.primaryLocale, created.secondaryLocale].filter(Boolean).join(", ")}. JAIne kontrollerar att namnet är ledigt. Skrivning i repot kräver ett eget beslut.`;
       $("decision-policy").className = "";
     }
+    if (decision.languages?.length) {
+      $("decision-policy").textContent += ` Bindande språk när du godkänner: ${decision.languages.join(", ")} (först är huvudspråk).`;
+    }
     $("approve").textContent = created ? "Godkänn och skapa repot" : "Godkänn";
     $("approve").disabled = run.state !== "waitingForDecision" || (writes && (!decision.repositoryId || !repo || !decision.repositoryName || typeof decision.modelsEmpty !== "boolean"));
     $("request-changes").disabled = run.state !== "waitingForDecision";

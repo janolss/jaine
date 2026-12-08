@@ -34,7 +34,8 @@ write, to have a repository created, or for a real obstacle that needs a busines
 and what you will do (create, modify). After approval build directly: JAIne locks modelM8 to that repository itself, so lock_write_repository and get_write_scope are not needed. \
 Other repositories, deleting and unlocking are not available.\n\
 - Propose the target repository in your first decision; never assume an existing repository is the target; if the user's task or chat names one, propose that one and quote the name. \
-If the target does not exist, request it with newRepository (name and languages); JAIne creates it after approval. Do not ask the user to create it.\n\
+State the repository languages in `languages` when you ask for the preparation review or name a target. Once approved they bind the run: the target must have every one of them. \
+If the target does not exist, request it with newRepository; JAIne creates it after approval. Do not ask the user to create it.\n\
 - Your conversation can be lost at any time. Keep the work state in the artifact 'work-notes' (ims_save_artifact): \
 what is done, what is next, assumptions, ids of models you built. Keep it short, with what matters most first. Save a checkpoint (ims_save_checkpoint) after a \
 verified milestone. Verify by reading back from modelM8; the server decides what counts as verified.\n\
@@ -314,6 +315,10 @@ pub(super) fn brief(
             ),
         ),
     ];
+    let decided = store.decided_languages(&view.run_id).unwrap_or_default();
+    if !decided.is_empty() {
+        parts.push(("runState", format!("Decided languages, binding for the whole run (the first is the default): {}. The target repository must have every one of them, and every title is written in each.", decided.join(", "))));
+    }
     if !repository.is_empty() {
         parts.push(("repositoryContext", format!("# Target repository (read by JAIne just now)\n{repository}")));
     }

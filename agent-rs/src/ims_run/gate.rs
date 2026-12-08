@@ -290,6 +290,15 @@ impl<B: Backend> RunHandle<'_, B> {
                 reason: "The run has no bound repository; ask for a decision first.".into(),
             };
         };
+        if class != ToolClass::Lock {
+            let decided = match self.store.decided_languages(self.run_id) {
+                Ok(decided) => decided,
+                Err(error) => return Outcome::Refused { reason: error.to_string() },
+            };
+            if let Err(reason) = super::languages::verify(self.backend, &repository, &decided, self.call_timeout).await {
+                return Outcome::Refused { reason };
+            }
+        }
         let frozen = match freeze(&repository, tool, args, schema_has_repository) {
             Ok(frozen) => frozen,
             Err(reason) => return Outcome::Refused { reason: format!("{reason}.") },

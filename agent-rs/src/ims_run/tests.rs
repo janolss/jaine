@@ -93,9 +93,9 @@ fn pilot_write_requires_current_preparation_approval() {
         store.record_plan_evidence(&run.run_id, epoch, item, &artifact.artifact_id).unwrap();
         ids.push(artifact.artifact_id);
     }
-    let pilot = DecisionRequest { title: "Pilot".into(), summary: "Skriv pilot".into(), evidence: ids[3..5].to_vec(), repository_id: Some(REPO.into()), classes: vec![ToolClass::Create], area: None, new_repository: None };
+    let pilot = DecisionRequest { title: "Pilot".into(), summary: "Skriv pilot".into(), evidence: ids[3..5].to_vec(), repository_id: Some(REPO.into()), classes: vec![ToolClass::Create], area: None, new_repository: None, languages: vec![] };
     assert!(store.request_decision_with_identity(&run.run_id, epoch, &pilot, None, Some("pilot_write")).is_err());
-    let review = DecisionRequest { title: "Underlag".into(), summary: "Granska".into(), evidence: ids[..3].to_vec(), repository_id: None, classes: vec![], area: None, new_repository: None };
+    let review = DecisionRequest { title: "Underlag".into(), summary: "Granska".into(), evidence: ids[..3].to_vec(), repository_id: None, classes: vec![], area: None, new_repository: None, languages: vec![] };
     let decision = store.request_decision_with_identity(&run.run_id, epoch, &review, None, Some("preparation_review")).unwrap();
     let waiting = store.view(&run.run_id).unwrap().unwrap();
     let mut approve = cmd("approve-prep", waiting.revision, CommandKind::Approve);
@@ -118,12 +118,12 @@ async fn failed_smoke_blocks_writes_until_reconciled() {
         store.record_plan_evidence(&run.run_id, epoch, item, &artifact.artifact_id).unwrap();
         ids.push(artifact.artifact_id);
     }
-    let prep = DecisionRequest { title: "Förberedelse".into(), summary: "Granska".into(), evidence: ids[..3].to_vec(), repository_id: None, classes: vec![], area: None, new_repository: None };
+    let prep = DecisionRequest { title: "Förberedelse".into(), summary: "Granska".into(), evidence: ids[..3].to_vec(), repository_id: None, classes: vec![], area: None, new_repository: None, languages: vec![] };
     let prep = store.request_decision_with_identity(&run.run_id, epoch, &prep, None, Some("preparation_review")).unwrap();
     let mut approve = cmd("smoke-prep", store.view(&run.run_id).unwrap().unwrap().revision, CommandKind::Approve);
     approve.decision_id = Some(prep.decision_id); store.command(&run.run_id, &approve).unwrap();
     epoch = store.current_epoch(&run.run_id).unwrap();
-    let pilot = DecisionRequest { title: "Pilot".into(), summary: "Skapa".into(), evidence: ids[3..].to_vec(), repository_id: Some(REPO.into()), classes: vec![ToolClass::Create], area: None, new_repository: None };
+    let pilot = DecisionRequest { title: "Pilot".into(), summary: "Skapa".into(), evidence: ids[3..].to_vec(), repository_id: Some(REPO.into()), classes: vec![ToolClass::Create], area: None, new_repository: None, languages: vec![] };
     let pilot = store.request_decision_with_identity(&run.run_id, epoch, &pilot, None, Some("pilot_write")).unwrap();
     let mut approve = cmd("smoke-pilot", store.view(&run.run_id).unwrap().unwrap().revision, CommandKind::Approve);
     approve.decision_id = Some(pilot.decision_id); store.command(&run.run_id, &approve).unwrap();
@@ -152,13 +152,13 @@ async fn pilot_scope_binds_one_created_model_and_rejects_other_targets() {
         store.record_plan_evidence(&run.run_id, epoch, item, &artifact.artifact_id).unwrap();
         ids.push(artifact.artifact_id);
     }
-    let review = DecisionRequest { title: "Underlag".into(), summary: "Granska".into(), evidence: ids[..3].to_vec(), repository_id: None, classes: vec![], area: None, new_repository: None };
+    let review = DecisionRequest { title: "Underlag".into(), summary: "Granska".into(), evidence: ids[..3].to_vec(), repository_id: None, classes: vec![], area: None, new_repository: None, languages: vec![] };
     let decision = store.request_decision_with_identity(&run.run_id, epoch, &review, None, Some("preparation_review")).unwrap();
     let mut approve = cmd("approve-prep", store.view(&run.run_id).unwrap().unwrap().revision, CommandKind::Approve);
     approve.decision_id = Some(decision.decision_id);
     store.command(&run.run_id, &approve).unwrap();
     epoch = store.current_epoch(&run.run_id).unwrap();
-    let pilot = DecisionRequest { title: "Pilot".into(), summary: "Skapa pilot".into(), evidence: ids[3..5].to_vec(), repository_id: Some(REPO.into()), classes: vec![ToolClass::Create, ToolClass::Modify], area: None, new_repository: None };
+    let pilot = DecisionRequest { title: "Pilot".into(), summary: "Skapa pilot".into(), evidence: ids[3..5].to_vec(), repository_id: Some(REPO.into()), classes: vec![ToolClass::Create, ToolClass::Modify], area: None, new_repository: None, languages: vec![] };
     let decision = store.request_decision_with_identity(&run.run_id, epoch, &pilot, None, Some("pilot_write")).unwrap();
     assert_eq!(decision.pilot_title.as_deref(), Some("Pilotprocess"));
     let mut approve = cmd("approve-pilot", store.view(&run.run_id).unwrap().unwrap().revision, CommandKind::Approve);
@@ -194,7 +194,7 @@ async fn pilot_scope_binds_one_created_model_and_rejects_other_targets() {
     store.record_plan_evidence(&run.run_id, epoch, "repository_setup", &setup.artifact_id).unwrap();
     let built = store.save_artifact(&run.run_id, epoch, "pilot", "evidence", &json!({"pilotModelId":model}).to_string(), &json!([])).unwrap();
     store.record_plan_evidence(&run.run_id, epoch, "pilot_build", &built.artifact_id).unwrap();
-    let review = DecisionRequest { title: "Granska pilot".into(), summary: "Pilot".into(), evidence: vec![setup.artifact_id.clone(), built.artifact_id.clone()], repository_id: None, classes: vec![], area: None, new_repository: None };
+    let review = DecisionRequest { title: "Granska pilot".into(), summary: "Pilot".into(), evidence: vec![setup.artifact_id.clone(), built.artifact_id.clone()], repository_id: None, classes: vec![], area: None, new_repository: None, languages: vec![] };
     let symbol = "77777777-7777-4777-8777-777777777777";
     let titles = |value: serde_json::Value| make("update_titles", ToolClass::Modify, value);
     assert!(store.begin_operation(&run.run_id, epoch, &titles(json!({"items":[{"symbolId":symbol,"title":"Audit"}]}))).is_err(), "the pilot's symbols are unknown before a review");
@@ -225,7 +225,7 @@ async fn pilot_scope_binds_one_created_model_and_rejects_other_targets() {
     store.record_model_review(&run.run_id, epoch, model, 0, 0).unwrap();
     let built = store.save_artifact(&run.run_id, epoch, "pilot", "evidence", &json!({"pilotModelId":model,"feedback":"förtydligad"}).to_string(), &json!([])).unwrap();
     store.record_plan_evidence(&run.run_id, epoch, "pilot_build", &built.artifact_id).unwrap();
-    let review = DecisionRequest { title: "Granska rättad pilot".into(), summary: "Pilot".into(), evidence: vec![setup.artifact_id.clone(), built.artifact_id.clone()], repository_id: None, classes: vec![], area: None, new_repository: None };
+    let review = DecisionRequest { title: "Granska rättad pilot".into(), summary: "Pilot".into(), evidence: vec![setup.artifact_id.clone(), built.artifact_id.clone()], repository_id: None, classes: vec![], area: None, new_repository: None, languages: vec![] };
     let review = store.request_decision_with_identity(&run.run_id, epoch, &review, None, Some("pilot_review")).unwrap();
     let mut approve = cmd("approve-pilot-review", store.view(&run.run_id).unwrap().unwrap().revision, CommandKind::Approve);
     approve.decision_id = Some(review.decision_id.clone());
@@ -233,11 +233,11 @@ async fn pilot_scope_binds_one_created_model_and_rejects_other_targets() {
     epoch = store.current_epoch(&run.run_id).unwrap();
     let approval = store.save_artifact(&run.run_id, epoch, "pilotbeslut", "decision", &json!({"pilotBuildArtifactId":built.artifact_id, "pilotReviewDecisionId":review.decision_id, "feedbackDecisionIds":[feedback_id], "feedbackMessageSeqs":[], "decisions":[{"id":"shared-1","description":"Tillämpa pilotens återkoppling","appliesTo":"all","feedbackDecisionIds":[feedback_id],"feedbackMessageSeqs":[feedback_message]}]}).to_string(), &json!([])).unwrap();
     store.record_plan_evidence(&run.run_id, epoch, "pilot_approval", &approval.artifact_id).unwrap();
-    let build = DecisionRequest { title: "Bygg".into(), summary: "Fortsätt".into(), evidence: vec![approval.artifact_id], repository_id: Some(REPO.into()), classes: vec![ToolClass::Create], area: None, new_repository: None };
+    let build = DecisionRequest { title: "Bygg".into(), summary: "Fortsätt".into(), evidence: vec![approval.artifact_id], repository_id: Some(REPO.into()), classes: vec![ToolClass::Create], area: None, new_repository: None, languages: vec![] };
     assert!(store.request_decision_with_identity(&run.run_id, epoch, &build, None, Some("build_write")).is_err(), "pilot comments must be included");
     let approval = store.save_artifact(&run.run_id, epoch, "pilotbeslut", "decision", &json!({"pilotBuildArtifactId":built.artifact_id, "pilotReviewDecisionId":review.decision_id, "feedbackDecisionIds":[feedback_id], "feedbackMessageSeqs":[feedback_message], "decisions":[{"id":"shared-1","description":"Tillämpa pilotens återkoppling","appliesTo":"all","feedbackDecisionIds":[feedback_id],"feedbackMessageSeqs":[feedback_message]}]}).to_string(), &json!([])).unwrap();
     store.record_plan_evidence(&run.run_id, epoch, "pilot_approval", &approval.artifact_id).unwrap();
-    let build = DecisionRequest { title: "Bygg".into(), summary: "Fortsätt".into(), evidence: vec![approval.artifact_id], repository_id: Some(REPO.into()), classes: vec![ToolClass::Create], area: None, new_repository: None };
+    let build = DecisionRequest { title: "Bygg".into(), summary: "Fortsätt".into(), evidence: vec![approval.artifact_id], repository_id: Some(REPO.into()), classes: vec![ToolClass::Create], area: None, new_repository: None, languages: vec![] };
     let build = store.request_decision_with_identity(&run.run_id, epoch, &build, None, Some("build_write")).unwrap();
     let mut approve = cmd("approve-build", store.view(&run.run_id).unwrap().unwrap().revision, CommandKind::Approve);
     approve.decision_id = Some(build.decision_id);
@@ -246,7 +246,7 @@ async fn pilot_scope_binds_one_created_model_and_rejects_other_targets() {
     let updated = store.save_artifact(&run.run_id, epoch, "pilot", "evidence", &json!({"pilotModelId":model,"changed":true}).to_string(), &json!([])).unwrap();
     assert!(store.begin_operation(&run.run_id, epoch, &make("create_process_model", ToolClass::Create, json!({"title":"Nästa"}))).is_err(), "changed pilot invalidates expansion approval");
     store.record_plan_evidence(&run.run_id, epoch, "pilot_build", &updated.artifact_id).unwrap();
-    let review = DecisionRequest { title: "Granska ändrad pilot".into(), summary: "Pilot".into(), evidence: vec![setup.artifact_id, updated.artifact_id.clone()], repository_id: None, classes: vec![], area: None, new_repository: None };
+    let review = DecisionRequest { title: "Granska ändrad pilot".into(), summary: "Pilot".into(), evidence: vec![setup.artifact_id, updated.artifact_id.clone()], repository_id: None, classes: vec![], area: None, new_repository: None, languages: vec![] };
     let review = store.request_decision_with_identity(&run.run_id, epoch, &review, None, Some("pilot_review")).unwrap();
     let mut approve = cmd("approve-pilot-review-2", store.view(&run.run_id).unwrap().unwrap().revision, CommandKind::Approve);
     approve.decision_id = Some(review.decision_id.clone());
@@ -254,7 +254,7 @@ async fn pilot_scope_binds_one_created_model_and_rejects_other_targets() {
     epoch = store.current_epoch(&run.run_id).unwrap();
     let approval = store.save_artifact(&run.run_id, epoch, "pilotbeslut", "decision", &json!({"pilotBuildArtifactId":updated.artifact_id, "pilotReviewDecisionId":review.decision_id, "feedbackDecisionIds":[feedback_id], "feedbackMessageSeqs":[feedback_message], "decisions":[{"id":"shared-1","description":"Tillämpa pilotens återkoppling","appliesTo":"all","feedbackDecisionIds":[feedback_id],"feedbackMessageSeqs":[feedback_message]}]}).to_string(), &json!([])).unwrap();
     store.record_plan_evidence(&run.run_id, epoch, "pilot_approval", &approval.artifact_id).unwrap();
-    let build = DecisionRequest { title: "Bygg".into(), summary: "Fortsätt".into(), evidence: vec![approval.artifact_id], repository_id: Some(REPO.into()), classes: vec![ToolClass::Create], area: None, new_repository: None };
+    let build = DecisionRequest { title: "Bygg".into(), summary: "Fortsätt".into(), evidence: vec![approval.artifact_id], repository_id: Some(REPO.into()), classes: vec![ToolClass::Create], area: None, new_repository: None, languages: vec![] };
     let build = store.request_decision_with_identity(&run.run_id, epoch, &build, None, Some("build_write")).unwrap();
     let mut approve = cmd("approve-build-2", store.view(&run.run_id).unwrap().unwrap().revision, CommandKind::Approve);
     approve.decision_id = Some(build.decision_id);
@@ -270,7 +270,7 @@ async fn pilot_scope_binds_one_created_model_and_rejects_other_targets() {
     store.record_document_review(&run.run_id, epoch, true, 1, 2).unwrap();
     store.record_navigation_review(&run.run_id, epoch, model, &[model.into()]).unwrap();
     store.record_coverage_review(&run.run_id, epoch, model, 1, &[model.into()], true).unwrap();
-    let incomplete = DecisionRequest { title: "Granska leverans".into(), summary: "Leverans".into(), evidence: vec![built.artifact_id, checked.artifact_id, delivery.artifact_id], repository_id: None, classes: vec![], area: None, new_repository: None };
+    let incomplete = DecisionRequest { title: "Granska leverans".into(), summary: "Leverans".into(), evidence: vec![built.artifact_id, checked.artifact_id, delivery.artifact_id], repository_id: None, classes: vec![], area: None, new_repository: None, languages: vec![] };
     assert!(store.request_decision_with_identity(&run.run_id, epoch, &incomplete, None, Some("delivery_review")).is_err(), "shared pilot decisions must be applied to every process");
     let built = store.save_artifact(&run.run_id, epoch, "bygge", "evidence", &json!({"processes":[{"processId":"p1","modelId":model,"pilotBuildArtifactId":updated.artifact_id,"pilotReviewDecisionId":review.decision_id,"appliedDecisionIds":["shared-1"]}]}).to_string(), &json!([])).unwrap();
     store.record_plan_evidence(&run.run_id, epoch, "build", &built.artifact_id).unwrap();
@@ -279,7 +279,7 @@ async fn pilot_scope_binds_one_created_model_and_rejects_other_targets() {
     let delivery = store.save_artifact(&run.run_id, epoch, "leverans", "evidence", "Leveransrapport", &json!([])).unwrap();
     store.record_plan_evidence(&run.run_id, epoch, "delivery", &delivery.artifact_id).unwrap();
     assert!(store.complete(&run.run_id, epoch, "klar").is_err(), "delivery must be approved");
-    let review = DecisionRequest { title: "Granska leverans".into(), summary: "Leverans".into(), evidence: vec![built.artifact_id, checked.artifact_id, delivery.artifact_id], repository_id: None, classes: vec![], area: None, new_repository: None };
+    let review = DecisionRequest { title: "Granska leverans".into(), summary: "Leverans".into(), evidence: vec![built.artifact_id, checked.artifact_id, delivery.artifact_id], repository_id: None, classes: vec![], area: None, new_repository: None, languages: vec![] };
     store.record_document_review(&run.run_id, epoch, false, 1, 2).unwrap();
     assert!(store.request_decision_with_identity(&run.run_id, epoch, &review, None, Some("delivery_review")).is_err(), "failed document checks block delivery");
     store.record_document_review(&run.run_id, epoch, true, 1, 2).unwrap();
@@ -298,7 +298,7 @@ async fn pilot_scope_binds_one_created_model_and_rejects_other_targets() {
     epoch = store.current_epoch(&run.run_id).unwrap();
     let state = store.view(&run.run_id).unwrap().unwrap();
     let evidence = |item: &str| state.plan_items.iter().find(|entry| entry.id == item).unwrap().artifact_id.clone().unwrap();
-    let more = DecisionRequest { title: "Komplettera".into(), summary: "Uppdatera repo".into(), evidence: vec![evidence("pilot_approval")], repository_id: Some(REPO.into()), classes: vec![ToolClass::Create], area: None, new_repository: None };
+    let more = DecisionRequest { title: "Komplettera".into(), summary: "Uppdatera repo".into(), evidence: vec![evidence("pilot_approval")], repository_id: Some(REPO.into()), classes: vec![ToolClass::Create], area: None, new_repository: None, languages: vec![] };
     let more = store.request_decision_with_identity(&run.run_id, epoch, &more, None, Some("build_write")).unwrap();
     let mut approve = cmd("approve-extra-write", store.view(&run.run_id).unwrap().unwrap().revision, CommandKind::Approve);
     approve.decision_id = Some(more.decision_id); store.command(&run.run_id, &approve).unwrap();
@@ -312,7 +312,7 @@ async fn pilot_scope_binds_one_created_model_and_rejects_other_targets() {
     assert!(store.complete(&run.run_id, epoch, "klar").is_err(), "approval before a later write cannot approve the changed delivery");
     let current = store.view(&run.run_id).unwrap().unwrap();
     let evidence = |item: &str| current.plan_items.iter().find(|entry| entry.id == item).unwrap().artifact_id.clone().unwrap();
-    let review = DecisionRequest { title: "Granska ändrad leverans".into(), summary: "Leverans".into(), evidence: vec![evidence("build"), evidence("review"), evidence("delivery")], repository_id: None, classes: vec![], area: None, new_repository: None };
+    let review = DecisionRequest { title: "Granska ändrad leverans".into(), summary: "Leverans".into(), evidence: vec![evidence("build"), evidence("review"), evidence("delivery")], repository_id: None, classes: vec![], area: None, new_repository: None, languages: vec![] };
     let review = store.request_decision_with_identity(&run.run_id, epoch, &review, None, Some("delivery_review")).unwrap();
     let mut approve = cmd("approve-delivery-after-write", store.view(&run.run_id).unwrap().unwrap().revision, CommandKind::Approve);
     approve.decision_id = Some(review.decision_id); store.command(&run.run_id, &approve).unwrap();
@@ -332,7 +332,7 @@ async fn pilot_scope_binds_one_created_model_and_rejects_other_targets() {
     let copied: Value = serde_json::from_str(&copied).unwrap();
     assert_eq!(copied["pilotBuildArtifactId"], branch.plan_items.iter().find(|item| item.id == "pilot_build").unwrap().artifact_id.clone().unwrap());
     let branch_epoch = store.claim(&branch.run_id).unwrap();
-    let decision = DecisionRequest { title: "Bygg vidare".into(), summary: "Fortsätt".into(), evidence: vec![branch.plan_items.iter().find(|item| item.id == "pilot_approval").unwrap().artifact_id.clone().unwrap()], repository_id: Some(REPO.into()), classes: vec![ToolClass::Create], area: None, new_repository: None };
+    let decision = DecisionRequest { title: "Bygg vidare".into(), summary: "Fortsätt".into(), evidence: vec![branch.plan_items.iter().find(|item| item.id == "pilot_approval").unwrap().artifact_id.clone().unwrap()], repository_id: Some(REPO.into()), classes: vec![ToolClass::Create], area: None, new_repository: None, languages: vec![] };
     assert!(store.request_decision_with_identity(&branch.run_id, branch_epoch, &decision, None, Some("build_write")).is_err(), "inherited pilot must be read back and reviewed");
     store.record_model(&branch.run_id, branch_epoch, model, "Pilotprocess", true).unwrap();
     store.record_model_review(&branch.run_id, branch_epoch, model, 0, 0).unwrap();
@@ -370,7 +370,7 @@ fn running(store: &Store, repo: &str) -> (String, i64) {
                 repository_id: Some(repo.into()),
                 classes: vec![ToolClass::Create, ToolClass::Modify, ToolClass::Lock],
                 area: Some("Sälj".into()),
-                new_repository: None,
+                new_repository: None, languages: vec![],
             },
         )
         .unwrap();
@@ -648,7 +648,7 @@ fn a_decision_survives_restart_and_is_bound_to_the_run() {
             .request_decision(&view.run_id, epoch, &DecisionRequest {
                 title: "G3".into(), summary: "Godkänn piloten".into(), evidence: vec!["a1".into()],
                 repository_id: Some(REPO.into()), classes: vec![ToolClass::Modify], area: None,
-                new_repository: None,
+                new_repository: None, languages: vec![],
             })
             .unwrap();
         view.run_id
@@ -677,7 +677,7 @@ fn only_one_run_may_reserve_a_repository() {
     let denied = store.request_decision(&view.run_id, epoch, &DecisionRequest {
         title: "Skriv".into(), summary: "x".into(), evidence: vec![], repository_id: Some(REPO.into()),
         classes: vec![ToolClass::Create], area: None,
-        new_repository: None,
+        new_repository: None, languages: vec![],
     });
     assert_eq!(denied, Err(StoreError::Reserved(first)));
 }
@@ -691,7 +691,7 @@ async fn request_changes_cannot_grant_a_first_mandate() {
         .request_decision(&view.run_id, epoch, &DecisionRequest {
             title: "G3".into(), summary: "Pilot".into(), evidence: vec![], repository_id: Some(REPO.into()),
             classes: vec![ToolClass::Create, ToolClass::Modify], area: Some("Sälj".into()),
-            new_repository: None,
+            new_repository: None, languages: vec![],
         })
         .unwrap();
     let waiting = store.view(&view.run_id).unwrap().unwrap();
@@ -718,7 +718,7 @@ async fn repository_change_requires_new_decision_and_moves_reservation() {
     let backend = Mock::new(Mode::Ok);
     let (run, epoch) = running(&store, REPO);
     let request = DecisionRequest { title: "Byt".into(), summary: "Annat repo".into(), evidence: vec![],
-        repository_id: Some(OTHER.into()), classes: vec![ToolClass::Create], area: None, new_repository: None };
+        repository_id: Some(OTHER.into()), classes: vec![ToolClass::Create], area: None, new_repository: None, languages: vec![] };
     let identity = RepositoryIdentity { id: OTHER.into(), name: "Annat repo".into(), primary_locale: Some("sv_SE".into()),
         secondary_locale: Some("en_GB".into()), model_count: Some(0), is_empty: true };
     let decision = store.request_decision_with_identity(&run, epoch, &request, Some(&identity), None).unwrap();
@@ -830,7 +830,7 @@ impl engine::AgentFactory for Scripted {
                             repository_id: Some(repository),
                             classes: vec![ToolClass::Create, ToolClass::Modify],
                             area: Some("Sälj".into()),
-                            new_repository: None,
+                            new_repository: None, languages: vec![],
                         },
                     );
                 }
@@ -924,7 +924,7 @@ async fn generate_ims_fixtures() {
         title: "Godkänn piloten (G3)".into(), summary: "Sälj-piloten har byggts och verifierats.".into(),
         evidence: vec!["artifact:pilot-design".into()], repository_id: Some(OTHER.into()),
         classes: vec![ToolClass::Create, ToolClass::Modify], area: Some("Sälj".into()),
-        new_repository: None,
+        new_repository: None, languages: vec![],
     }).unwrap();
     write("run-waiting-for-decision", json!(store.view(&view.run_id).unwrap().unwrap()));
 
@@ -1254,6 +1254,60 @@ pub(crate) mod agent_loop {
         let decision = store.view(&run.run_id).unwrap().unwrap().pending_decision.expect("the creation was asked");
         assert!(decision.classes.is_empty() && decision.repository_id.is_none() && decision.area.is_none());
         assert!(serde_json::to_value(&decision).unwrap().get("purpose").is_none_or(Value::is_null));
+    }
+
+    #[tokio::test]
+    async fn decided_languages_hold_at_every_later_step() {
+        let store = store();
+        // The mock repository has Swedish, the default, and English.
+        let backend = Mock::new(Mode::Ok);
+        let (run, _) = store.create_run(PROJECT, "languages", "m1", "i1", &agent()).unwrap();
+        let run = run.run_id;
+        let epoch = store.claim(&run).unwrap();
+        let ask = |languages: Value| ("ims_request_decision", json!({"title":"Skriv", "summary":"x", "repositoryId": REPO, "classes":["create"], "languages": languages}));
+        let provider = Provider::new(vec![
+            vec![ask(json!(["sv_SE", "en_US", "de_DE"]))],
+            vec![ask(json!(["sv_SE", "en_US"]))],
+        ]);
+        run_drive(&store, &backend, &provider, &job(&store, &run, epoch, RunMode::Fresh)).await;
+        assert!(provider.seen.lock().unwrap().join("\n").contains("saknar beslutade språk: de_DE"));
+        assert!(store.decided_languages(&run).unwrap().is_empty(), "nothing is binding before the approval");
+        let waiting = store.view(&run).unwrap().unwrap();
+        let mut approve = cmd("go", waiting.revision, CommandKind::Approve);
+        approve.decision_id = Some(waiting.pending_decision.unwrap().decision_id);
+        store.command(&run, &approve).unwrap();
+        assert_eq!(store.decided_languages(&run).unwrap(), vec!["sv_SE", "en_US"]);
+        assert!(brief_of(&store, &run).contains("binding for the whole run (the first is the default): sv_SE, en_US"));
+
+        // A later decision cannot say anything else.
+        let epoch = store.current_epoch(&run).unwrap();
+        let provider = Provider::new(vec![vec![ask(json!(["sv_SE"]))], vec![("ims_block", json!({"reason": "x"}))]]);
+        run_drive(&store, &backend, &provider, &job(&store, &run, epoch, RunMode::Continue)).await;
+        assert!(provider.seen.lock().unwrap().join("\n").contains("decided and cannot change"));
+    }
+
+    #[tokio::test]
+    async fn a_repository_that_lacks_a_decided_language_stops_writes_and_the_run() {
+        let store = store();
+        let backend = Mock::new(Mode::Ok);
+        let (run, _) = store.create_run(PROJECT, "missing-language", "m1", "i1", &agent()).unwrap();
+        let run = run.run_id;
+        let epoch = store.claim(&run).unwrap();
+        // Approved with a language the repository does not have, as when it is removed afterwards.
+        let request = DecisionRequest { title: "Skriv".into(), summary: "x".into(), evidence: vec![], repository_id: Some(REPO.into()), classes: vec![ToolClass::Create], area: None, new_repository: None, languages: vec!["sv_SE".into(), "de_DE".into()] };
+        store.request_decision_with_identity(&run, epoch, &request, None, None).unwrap();
+        let waiting = store.view(&run).unwrap().unwrap();
+        let mut approve = cmd("go", waiting.revision, CommandKind::Approve);
+        approve.decision_id = Some(waiting.pending_decision.unwrap().decision_id);
+        store.command(&run, &approve).unwrap();
+        let epoch = store.current_epoch(&run).unwrap();
+        let outcome = handle(&store, &backend, &run, epoch).execute("create_process_model", args(json!({"repositoryId": REPO})), true).await;
+        assert!(matches!(&outcome, Outcome::Refused { reason } if reason.contains("de_DE")), "{outcome:?}");
+        let provider = Provider::new(vec![vec![("ims_complete", json!({"summary": "Klart"}))]]);
+        run_drive(&store, &backend, &provider, &job(&store, &run, epoch, RunMode::Continue)).await;
+        assert_eq!(store.view(&run).unwrap().unwrap().state, RunState::Blocked);
+        assert!(provider.requests.lock().unwrap().is_empty(), "the agent is not even asked");
+        assert_eq!(backend.count(), 0, "nothing was written");
     }
 
     #[tokio::test]
@@ -1613,7 +1667,7 @@ fn a_run_holds_its_local_model_while_it_works_and_for_a_while_when_it_waits() {
     let epoch = store.current_epoch(&run).unwrap();
     store
         .request_decision(&run, epoch, &DecisionRequest {
-            title: "Vänta".into(), summary: "Granska".into(), evidence: vec![], repository_id: None, classes: vec![], area: None, new_repository: None,
+            title: "Vänta".into(), summary: "Granska".into(), evidence: vec![], repository_id: None, classes: vec![], area: None, new_repository: None, languages: vec![],
         })
         .unwrap();
     assert_eq!(store.run_holding_model(&model, 60_000).unwrap().as_deref(), Some(run.as_str()));
@@ -1669,7 +1723,7 @@ pub(crate) mod provisioning {
         store
             .request_decision(&view.run_id, epoch, &DecisionRequest {
                 title: "Skapa repot".into(), summary: "Behövs".into(), evidence: vec![], repository_id: None, classes: vec![], area: None,
-                new_repository: Some(NewRepository { name: name.into(), primary_locale: "sv_SE".into(), secondary_locale: None }),
+                new_repository: Some(NewRepository { name: name.into(), primary_locale: "sv_SE".into(), secondary_locale: None }), languages: vec![],
             })
             .unwrap();
         let waiting = store.view(&view.run_id).unwrap().unwrap();

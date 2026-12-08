@@ -788,7 +788,7 @@ mod tests {
                     evidence: vec![],
                     classes: vec![ToolClass::Create],
                     area: None,
-                    new_repository: None,
+                    new_repository: None, languages: vec![],
                 },
             )
             .unwrap();

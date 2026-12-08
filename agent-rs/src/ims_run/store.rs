@@ -63,6 +63,10 @@ CREATE TABLE IF NOT EXISTS phase_tools (
     name TEXT NOT NULL,
     UNIQUE (run_id, phase, name)
 );
+CREATE TABLE IF NOT EXISTS run_languages (
+    run_id TEXT PRIMARY KEY,
+    languages TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS source_reads (
     run_id TEXT NOT NULL,
     source_id TEXT NOT NULL,
@@ -1001,6 +1005,11 @@ impl Store {
         })
     }
 
+    /// The languages an approved decision settled for the run; empty before that.
+    pub(crate) fn decided_languages(&self, run_id: &str) -> Result<Vec<String>, StoreError> {
+        self.tx(|tx| decided_languages(tx, run_id))
+    }
+
     pub(crate) fn note_source_read(&self, run_id: &str, source_id: &str, name: &str) -> Result<(), StoreError> {
         self.tx(|tx| {
             tx.execute("INSERT OR IGNORE INTO source_reads (run_id, source_id, name) VALUES (?1,?2,?3)", params![run_id, source_id, name])?;
@@ -1255,6 +1264,10 @@ impl Store {
                     return Err(StoreError::Invalid("this run already works in a repository; start a new run for another target".into()));
                 }
             }
+            let decided = decided_languages(tx, &row.run_id)?;
+            if !decided.is_empty() && !request.languages.is_empty() && !super::languages::same(&decided, &request.languages) {
+                return Err(StoreError::Invalid(format!("the languages of this run are decided and cannot change: {}", decided.join(", "))));
+            }
             let previous_repository_id = row.repository_id.clone().filter(|old| Some(old) != request.repository_id.as_ref());
             let previous_repository_name = if previous_repository_id.is_some() {
                 row.mandate.as_ref().and_then(|mandate| {
@@ -1273,6 +1286,7 @@ impl Store {
             let decision = PendingDecision {
                 decision_id: Uuid::new_v4().to_string(),
                 purpose: purpose.map(str::to_owned),
+                languages: if decided.is_empty() { request.languages.clone() } else { decided },
                 pilot_title: if purpose == Some("pilot_write") { Some(pilot_title(tx, row)?) } else { None },
                 title: clip(request.title.trim(), 200),
                 summary,
@@ -2067,6 +2081,14 @@ impl Store {
 
 // ---- transaction helpers -----------------------------------------------------------
 
+fn decided_languages(tx: &Transaction, run_id: &str) -> Result<Vec<String>, StoreError> {
+    let saved: Option<String> = tx.query_row("SELECT languages FROM run_languages WHERE run_id=?1", [run_id], |r| r.get(0)).optional()?;
+    match saved {
+        Some(saved) => serde_json::from_str(&saved).map_err(|_| StoreError::Invalid("the decided languages cannot be read".into())),
+        None => Ok(Vec::new()),
+    }
+}
+
 fn valid_key(key: &str) -> Result<(), StoreError> {
     if key.is_empty()
         || key.len() > MAX_KEY_LEN
@@ -2269,7 +2291,7 @@ fn invalidate_pilot_for_write(tx: &Transaction, row: &Row, mandate: &Mandate, in
 fn validate_write_scope(tx: &Transaction, row: &Row, mandate: &Mandate, intent: &OpIntent) -> Result<(), String> {
     let raw: String = tx.query_row("SELECT request FROM decisions WHERE run_id=?1 AND decision_id=?2 AND status='approved'", params![row.run_id, mandate.decision_id], |r| r.get(0)).map_err(|_| "approved write decision is unavailable".to_owned())?;
     let decision: PendingDecision = serde_json::from_str(&raw).map_err(|_| "approved write decision is invalid".to_owned())?;
-    let request = DecisionRequest { title: decision.title, summary: decision.summary, evidence: decision.evidence, repository_id: decision.repository_id, classes: decision.classes, area: decision.area, new_repository: None };
+    let request = DecisionRequest { title: decision.title, summary: decision.summary, evidence: decision.evidence, repository_id: decision.repository_id, classes: decision.classes, area: decision.area, new_repository: None, languages: decision.languages };
     validate_plan_decision(tx, row, &request, decision.purpose.as_deref()).map_err(|e| e.to_string())?;
     if decision.purpose.as_deref() == Some("build_write") {
         if matches!(intent.tool.as_str(), "create_process_map" | "apply_model_proposal") {
@@ -2870,7 +2892,7 @@ fn approve(
 ) -> Result<Vec<NewEvent>, StoreError> {
     let decision = pending(row, decision_id)?.clone();
     if row.instruction_version == "ims-plan-v3" {
-        let request = DecisionRequest { title: decision.title.clone(), summary: decision.summary.clone(), evidence: decision.evidence.clone(), repository_id: decision.repository_id.clone(), classes: decision.classes.clone(), area: decision.area.clone(), new_repository: decision.new_repository.clone() };
+        let request = DecisionRequest { title: decision.title.clone(), summary: decision.summary.clone(), evidence: decision.evidence.clone(), repository_id: decision.repository_id.clone(), classes: decision.classes.clone(), area: decision.area.clone(), new_repository: decision.new_repository.clone(), languages: decision.languages.clone() };
         validate_plan_decision(tx, row, &request, decision.purpose.as_deref())?;
         validate_forked_pilot(tx, row, decision.purpose.as_deref())?;
         if decision.purpose.as_deref() == Some("pilot_write") {
@@ -2882,6 +2904,18 @@ fn approve(
             }
             tx.execute("INSERT INTO pilot_scope(run_id, title) VALUES (?1, ?2) ON CONFLICT(run_id) DO UPDATE SET title=excluded.title", params![row.run_id, title])?;
         }
+    }
+    // What is approved here holds for the rest of the run.
+    let approved = match &decision.new_repository {
+        Some(new) if decision.languages.is_empty() => std::iter::once(new.primary_locale.clone()).chain(new.secondary_locale.clone()).collect(),
+        _ => decision.languages.clone(),
+    };
+    let decided = decided_languages(tx, &row.run_id)?;
+    if !approved.is_empty() {
+        if !decided.is_empty() && !super::languages::same(&decided, &approved) {
+            return Err(StoreError::Invalid(format!("the languages of this run are decided and cannot change: {}", decided.join(", "))));
+        }
+        tx.execute("INSERT OR IGNORE INTO run_languages (run_id, languages) VALUES (?1,?2)", params![row.run_id, json_text(&approved)])?;
     }
     if let Some(new) = &decision.new_repository {
         tx.execute(
@@ -3096,6 +3130,7 @@ fn fork(tx: &Transaction, row: &mut Row, checkpoint_id: Option<&str>) -> Result<
             json_text(&fresh.agent)
         ],
     )?;
+    tx.execute("INSERT INTO run_languages (run_id, languages) SELECT ?1, languages FROM run_languages WHERE run_id=?2", params![fresh.run_id, row.run_id])?;
     // The checkpoint's own artifact versions are carried over, not later edits.
     let snapshot: String = tx.query_row(
         "SELECT snapshot FROM checkpoints WHERE checkpoint_id = ?1",

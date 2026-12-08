@@ -199,10 +199,10 @@ async fn live_prepare_phase_with_ollama_and_modelm8() {
                 .unwrap();
         };
         let prepared: Vec<String> = ["sources", "register", "preparation"].iter().map(|item| evidence(epoch, item, "klart")).collect();
-        approve(super::DecisionRequest { title: "Underlag".into(), summary: "Granska".into(), evidence: prepared, repository_id: None, classes: vec![], area: None, new_repository: None }, "preparation_review");
+        approve(super::DecisionRequest { title: "Underlag".into(), summary: "Granska".into(), evidence: prepared, repository_id: None, classes: vec![], area: None, new_repository: None, languages: vec![] }, "preparation_review");
         epoch = store.current_epoch(run).unwrap();
         let design = vec![evidence(epoch, "design", "Säljprocess"), evidence(epoch, "pilot_scope", r#"{"pilotTitle":"Sälja uppdrag"}"#)];
-        approve(super::DecisionRequest { title: "Pilot".into(), summary: "Bygg piloten Sälja uppdrag".into(), evidence: design, repository_id: Some("44444444-4444-4444-8444-444444444444".into()), classes: vec![super::ToolClass::Create, super::ToolClass::Modify], area: None, new_repository: None }, "pilot_write");
+        approve(super::DecisionRequest { title: "Pilot".into(), summary: "Bygg piloten Sälja uppdrag".into(), evidence: design, repository_id: Some("44444444-4444-4444-8444-444444444444".into()), classes: vec![super::ToolClass::Create, super::ToolClass::Modify], area: None, new_repository: None, languages: vec![] }, "pilot_write");
         epoch = store.current_epoch(run).unwrap();
         mode = Mode::Continue;
     }

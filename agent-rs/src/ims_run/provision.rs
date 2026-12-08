@@ -15,7 +15,7 @@ use super::store::Store;
 const PAGE: usize = 200;
 const MAX_NAME: usize = 160;
 
-fn valid_locale(code: &str) -> bool {
+pub(super) fn valid_locale(code: &str) -> bool {
     let bytes = code.as_bytes();
     bytes.len() == 5
         && bytes[2] == b'_'
@@ -150,12 +150,18 @@ pub(super) async fn carry_out<B: Backend>(
     if let Err(error) = store.mark_provision_sent(run_id, epoch, true) {
         return retry(&error.to_string());
     }
-    let mut languages = vec![json!({
-        "name": language_name(&request.primary_locale), "locale": request.primary_locale, "default": true
-    })];
-    if let Some(code) = &request.secondary_locale {
-        languages.push(json!({"name": language_name(code), "locale": code}));
+    // Every decided language, the default first.
+    let mut decided = store.decided_languages(run_id).unwrap_or_default();
+    if decided.is_empty() {
+        decided = std::iter::once(request.primary_locale.clone()).chain(request.secondary_locale.clone()).collect();
     }
+    let languages: Vec<Value> = decided.iter().enumerate().map(|(index, code)| {
+        let mut language = json!({"name": language_name(code), "locale": code});
+        if index == 0 {
+            language["default"] = json!(true);
+        }
+        language
+    }).collect();
     // A sent creation is always awaited.
     let sent = tokio::time::timeout(
         timeout,
