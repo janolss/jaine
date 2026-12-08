@@ -25,6 +25,7 @@ const RECENT_SAMPLES: usize = 8;
 /// Tool results shorter than this are not worth taking out.
 const WORTH_MOVING: usize = 600;
 const LEFT_OUT: &str = "[Left out to fit the context:";
+const SOURCE_READ: &str = "ims_source_read";
 /// Used only when the limit is unknown.
 const UNKNOWN_LIMIT_BYTES: usize = 600_000;
 
@@ -122,6 +123,29 @@ fn kept_from(messages: &[Message]) -> usize {
     from
 }
 
+/// Whether the model sent a placeholder back as if it were the text itself.
+pub(super) fn repeats_placeholder(value: &Value) -> bool {
+    match value {
+        Value::String(text) => text.contains(LEFT_OUT),
+        Value::Array(items) => items.iter().any(repeats_placeholder),
+        Value::Object(fields) => fields.values().any(repeats_placeholder),
+        _ => false,
+    }
+}
+
+/// What stands where a result was. A source is named, so that it is not taken for unread
+/// or missing later.
+fn left_out_result(tool: &str, content: &str, id: &str) -> String {
+    let source = (tool == SOURCE_READ)
+        .then(|| serde_json::from_str::<Value>(content).ok())
+        .flatten()
+        .and_then(|read| Some((read["name"].as_str()?.to_owned(), read["offset"].as_u64()?)));
+    match source {
+        Some((name, offset)) => format!("{LEFT_OUT} you read the source {} from offset {offset}. Read it with ims_read_result id={id} if you need it.]", json!(name)),
+        None => format!("{LEFT_OUT} result of {tool}. Read it with ims_read_result id={id} if you need it.]"),
+    }
+}
+
 /// Makes room when the request no longer fits: earlier reasoning goes first, then older
 /// tool results oldest first, then large arguments of older calls, until the history is
 /// within its target. Calls and their answers stay paired.
@@ -165,14 +189,17 @@ pub(super) fn reduce(
         let tool = message.tool_name.clone().unwrap_or_default();
         let content = std::mem::take(&mut message.content);
         let length = content.len();
-        let id = done.keep(&tool, content);
-        message.content = format!("{LEFT_OUT} result of {tool}. Read it with ims_read_result id={id} if you need it.]");
+        let id = uuid::Uuid::new_v4().to_string();
+        message.content = left_out_result(&tool, &content, &id);
+        done.moved.push(Moved { id, tool, content });
         excess = excess.saturating_sub(length.saturating_sub(message.content.len()));
         done.results += 1;
     }
     for call in messages.iter_mut().take(end).flat_map(|m| m.tool_calls.iter_mut()) {
         let tool = call.function.name.clone();
         let Value::Object(arguments) = &mut call.function.arguments else { continue };
+        // A saved artifact is read by its name; there is no id for the model to copy.
+        let artifact = (tool == "ims_save_artifact").then(|| arguments.get("name").and_then(Value::as_str).map(str::to_owned)).flatten();
         for value in arguments.values_mut() {
             if excess == 0 {
                 return done;
@@ -183,7 +210,10 @@ pub(super) fn reduce(
             }
             let length = content.len();
             let id = done.keep(&tool, content);
-            let reference = format!("{LEFT_OUT} argument of {tool}. Read it with ims_read_result id={id}; do not send this text.]");
+            let reference = match &artifact {
+                Some(name) => format!("{LEFT_OUT} this text is saved in the artifact {}; read it with ims_read_artifact. Never send this line.]", json!(name)),
+                None => format!("{LEFT_OUT} argument of {tool}. Read it with ims_read_result id={id}; never send this line.]"),
+            };
             excess = excess.saturating_sub(length.saturating_sub(reference.len()));
             *value = Value::String(reference);
             done.arguments += 1;
@@ -261,5 +291,20 @@ mod tests {
         assert!(done.arguments > 0);
         assert!(messages[2].tool_calls[0].function.arguments["content"].as_str().unwrap().starts_with(LEFT_OUT));
         assert_eq!(messages[2].tool_calls[0].function.arguments["name"], "n");
+        let reference = &messages[2].tool_calls[0].function.arguments["content"];
+        assert!(reference.as_str().unwrap().contains("ims_read_artifact") && !reference.as_str().unwrap().contains("id="));
+        assert!(repeats_placeholder(&json!({"processes": [{"name": reference}]})));
+        assert!(!repeats_placeholder(&json!({"content": "Left out of scope"})));
+    }
+
+    #[test]
+    fn a_source_that_was_taken_out_is_still_named() {
+        let mut messages = vec![Message::new("system", "s"), Message::new("user", "brief")];
+        let mut read = Message::new("tool", json!({"sourceId": "id-1", "name": "Styrning/Direktiv.pdf", "offset": 8000, "text": "x".repeat(20_000)}).to_string());
+        read.tool_name = Some(SOURCE_READ.into());
+        messages.push(read);
+        messages.extend(turn(1, 100));
+        reduce(&mut messages, 0, &Calibration::from(&[(1000, 400)]), Some(8_000));
+        assert!(messages[2].content.contains("\"Styrning/Direktiv.pdf\" from offset 8000"), "{}", messages[2].content);
     }
 }

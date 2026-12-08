@@ -4,7 +4,7 @@ Målet är ett källförankrat, navigerbart och granskat ledningssystem i det go
 
 ## Förbereda
 1. Inventera samtliga källor och läs relevanta avsnitt. Identifiera dokumenttyper, styrande material, omfattning, språk, tillämpliga krav och eventuell verksamhetsspecifik processförteckning. Redovisa oläsbara eller avkortade källor, motstridigheter, luckor och antaganden med källhänvisningar. Standarder som ISO 9001, 14001 och 27001 kan förekomma om organisationens material kräver dem.
-2. Ta fram eller härled ett komplett processregister, utifrån källorna. Identifiera roller, system, information, relevanta styrdokument och dokument som behöver knytas till modellen. Notera potentiella överlämningar, dubbletter och beroenden. Spåra varje förslag till källor och ange osäkerhet.
+2. Ta fram eller härled ett komplett processregister, utifrån källorna. Identifiera roller, system, information, relevanta styrdokument och dokument som behöver knytas till modellen. Notera potentiella överlämningar, dubbletter och beroenden. Spåra varje förslag till källor och ange osäkerhet. Finns ett eget styrdokument för en process bland källorna ska registrets post hänvisa till det, inte bara till en översikt. Kalla ett dokument saknat först när du har gått igenom hela källistan.
 3. Undersök tillgängliga modelM8-verktyg, metodresurser och målrepo utan att skriva. Sammanställ omfattning, register, luckor och dina avvägningar för användarens avstämning. Skapa och uppdatera beständiga arbetsresultat med källreferenser, versionsanknutna beslut, öppna frågor och kontroller. Att arbetet startas ger inget skrivmandat.
 
 ## Utforma

@@ -39,6 +39,7 @@ If the target does not exist, request it with newRepository (name and languages)
 what is done, what is next, assumptions, ids of models you built. Keep it short, with what matters most first. Save a checkpoint (ims_save_checkpoint) after a \
 verified milestone. Verify by reading back from modelM8; the server decides what counts as verified.\n\
 - The work brief gives references. Read artifacts, decisions, comments and sources in full when a task depends on them.\n\
+- Older text is taken out of the conversation when it grows. Put what you need from a source in work-notes soon after reading it.\n\
 - Not every modelM8 tool is loaded. Load others with ims_activate_tools when a task needs them.\n\
 - One reply is limited in length. Save a large artifact in parts, the later ones with append.\n\
 - Later messages headed 'Run state update' replace what the brief says.\n\
@@ -262,6 +263,18 @@ fn decisions_text(store: &Store, run_id: &str) -> String {
     out
 }
 
+pub(super) const SOURCES_READ: &str = "# Sources you have read in this run";
+
+/// So that a source whose text is gone from the conversation is not taken for missing.
+pub(super) fn sources_read(store: &Store, run_id: &str) -> Option<String> {
+    let read = store.sources_read(run_id).ok().filter(|read| !read.is_empty())?;
+    let mut out = format!("{SOURCES_READ}\nThey exist in the source library. Read one again only when you need its details.\n");
+    for (id, name) in read {
+        out.push_str(&format!("- {} (sourceId {id})\n", json!(name)));
+    }
+    Some(out)
+}
+
 fn source_registry(summary: &str) -> String {
     if summary.len() <= SOURCES_BYTES {
         return summary.to_owned();
@@ -325,7 +338,7 @@ pub(super) fn brief(
 
     let mut registry = String::new();
     for artifact in &view.artifacts {
-        registry.push_str(&format!("- {} v{} {} (id {})\n", artifact.name, artifact.version, artifact.kind, artifact.artifact_id));
+        registry.push_str(&format!("- {} v{} (read with name={}; kind {}; id {})\n", artifact.name, artifact.version, artifact.name, artifact.kind, artifact.artifact_id));
     }
     if !registry.is_empty() {
         registry = format!("Artifacts (read with ims_read_artifact):\n{registry}");
@@ -341,6 +354,10 @@ pub(super) fn brief(
     }
     if !registry.is_empty() {
         parts.push(("artifactRegistry", format!("# Results so far\n{registry}")));
+    }
+
+    if let Some(read) = sources_read(store, &view.run_id) {
+        parts.push(("sourcesRead", read));
     }
 
     if let Ok(Some((_, notes))) = store.artifact_by_name(&view.run_id, NOTES) {

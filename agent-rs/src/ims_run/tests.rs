@@ -1121,7 +1121,10 @@ pub(crate) mod agent_loop {
         fn context(&self, _: &std::path::Path, _: &str, _: &str) -> Result<AgentContext, String> {
             Ok(AgentContext { mission_text: "Bygg Säljprocessen.".into(), manifest_summary: "1 källa".into(), tools: vec![json!({"type": "function", "function": {"name": "ims_source_list", "parameters": {}}})] })
         }
-        fn call(&self, _: &std::path::Path, _: &str, _: &str, _: &str, _: Map<String, Value>) -> Result<String, String> {
+        fn call(&self, _: &std::path::Path, _: &str, _: &str, tool: &str, _: Map<String, Value>) -> Result<String, String> {
+            if tool == "ims_source_read" {
+                return Ok(json!({"sourceId":"s1", "name":"Direktiv.pdf", "offset":0, "text":"källtext"}).to_string());
+            }
             Ok("källtext".into())
         }
         fn verify(&self, _: &std::path::Path, _: &str, _: &str) -> Result<(), String> {
@@ -1163,6 +1166,94 @@ pub(crate) mod agent_loop {
         assert!(heard.contains("no such artifact; saved: pilot_scope"), "{heard}");
         let view = store.view(&run.run_id).unwrap().unwrap();
         assert!(view.pending_decision.unwrap().classes.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_placeholder_sent_back_is_refused_and_the_reason_is_kept() {
+        let store = store();
+        let backend = Mock::new(Mode::Ok);
+        let (run, epoch) = running(&store, REPO);
+        let line = "[Left out to fit the context: argument of ims_save_artifact. Read it with ims_read_result id=x; do not send this text.]";
+        let provider = Provider::new(vec![
+            vec![
+                ("ims_save_artifact", json!({"name":"preparation", "kind":"notes", "content": line})),
+                ("create_process_model", json!({"repositoryId": REPO, "title": line})),
+                ("ims_read_artifact", json!({"name":"saknas"})),
+            ],
+            vec![("ims_complete", json!({"summary": "Klart"}))],
+        ]);
+        run_drive(&store, &backend, &provider, &job(&store, &run, epoch, RunMode::Continue)).await;
+        assert!(store.artifact_by_name(&run, "preparation").unwrap().is_none());
+        assert_eq!(backend.count(), 0, "nothing reached modelM8");
+        let errors: Vec<String> = store.events_after(&run, 0, 500).unwrap().events.into_iter()
+            .filter(|e| e.kind == "tool.completed" && e.data["ok"] == false)
+            .filter_map(|e| e.data["error"].as_str().map(str::to_owned)).collect();
+        assert_eq!(errors.len(), 3, "{errors:?}");
+        assert!(errors[0].contains("Write the content itself") && errors[2].starts_with("no such artifact"));
+    }
+
+    #[tokio::test]
+    async fn before_a_mandate_write_tools_are_not_loaded_and_read_sources_are_remembered() {
+        let store = store();
+        let backend = Mock::new(Mode::Ok);
+        let (run, _) = store.create_run(PROJECT, "prepare-tools", "m1", "i1", &agent()).unwrap();
+        let epoch = store.claim(&run.run_id).unwrap();
+        let catalogue = json!([
+            {"type": "function", "function": {"name": "find_models", "parameters": {}}, "baseFor": ["explore"]},
+            {"type": "function", "function": {"name": "describe_process", "parameters": {}}},
+            {"type": "function", "function": {"name": "update_titles", "parameters": {}}},
+        ]);
+        let provider = Provider::new(vec![
+            vec![("ims_activate_tools", json!({"names": ["describe_process", "update_titles"]})), ("update_titles", json!({}))],
+            vec![("ims_request_decision", json!({"title": "Stäm av", "summary": "x"}))],
+        ]);
+        let sources: Arc<dyn Sources> = Arc::new(FakeSources);
+        let j = job(&store, &run.run_id, epoch, RunMode::Fresh);
+        drive(Drive { provider: &provider, backend: &backend, store: &store, sources: &sources, data: std::path::Path::new(""), job: &j, modelm8_tools: &catalogue, method: Default::default(), call_timeout: Duration::from_secs(2), inference_policy: Default::default() }).await;
+        assert!(provider.seen.lock().unwrap()[0].contains("needsWriteMandate"));
+        assert_eq!(store.active_tools(&run.run_id, "prepare").unwrap(), vec!["describe_process".to_owned()]);
+        assert!(store.active_tools(&run.run_id, "pilot").unwrap().is_empty(), "another phase starts from its own basics");
+
+        let (run, epoch) = running(&store, OTHER);
+        let provider = Provider::new(vec![
+            vec![("ims_source_read", json!({"sourceId": "s1", "offset": 0}))],
+            vec![("ims_complete", json!({"summary": "Klart"}))],
+        ]);
+        // FakeSources lists only ims_source_list as a source tool.
+        let sources: Arc<dyn Sources> = Arc::new(ReadingSources);
+        let j = job(&store, &run, epoch, RunMode::Continue);
+        drive(Drive { provider: &provider, backend: &backend, store: &store, sources: &sources, data: std::path::Path::new(""), job: &j, modelm8_tools: &json!([]), method: Default::default(), call_timeout: Duration::from_secs(2), inference_policy: Default::default() }).await;
+        assert_eq!(store.sources_read(&run).unwrap(), vec![("s1".to_owned(), "Direktiv.pdf".to_owned())]);
+        assert!(brief_of(&store, &run).contains("\"Direktiv.pdf\" (sourceId s1)"));
+    }
+
+    struct ReadingSources;
+    impl Sources for ReadingSources {
+        fn context(&self, _: &std::path::Path, _: &str, _: &str) -> Result<AgentContext, String> {
+            Ok(AgentContext { mission_text: "Läs.".into(), manifest_summary: "1 källa".into(), tools: vec![json!({"type": "function", "function": {"name": "ims_source_read", "parameters": {}}})] })
+        }
+        fn call(&self, data: &std::path::Path, project: &str, manifest: &str, tool: &str, args: Map<String, Value>) -> Result<String, String> {
+            FakeSources.call(data, project, manifest, tool, args)
+        }
+        fn verify(&self, _: &std::path::Path, _: &str, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_new_repository_request_drops_what_it_cannot_ask() {
+        let store = store();
+        let backend = Mock::new(Mode::Ok);
+        let (run, _) = store.create_run(PROJECT, "new-repo-extras", "m1", "i1", &agent()).unwrap();
+        let epoch = store.claim(&run.run_id).unwrap();
+        let provider = Provider::new(vec![vec![("ims_request_decision", json!({
+            "title": "Skapa repo", "summary": "x", "purpose": "pilot_write", "classes": ["create"], "area": "Pilot", "repositoryId": "nytt",
+            "newRepository": {"name": "Nytt IMS", "primaryLocale": "sv_SE"}
+        }))]]);
+        assert_eq!(run_drive(&store, &backend, &provider, &job(&store, &run.run_id, epoch, RunMode::Fresh)).await, End::Settled);
+        let decision = store.view(&run.run_id).unwrap().unwrap().pending_decision.expect("the creation was asked");
+        assert!(decision.classes.is_empty() && decision.repository_id.is_none() && decision.area.is_none());
+        assert!(serde_json::to_value(&decision).unwrap().get("purpose").is_none_or(Value::is_null));
     }
 
     #[tokio::test]
@@ -1289,7 +1380,7 @@ pub(crate) mod agent_loop {
         drive(Drive { provider: &provider, backend: &backend, store: &store, sources: &sources, data: std::path::Path::new(""), job: &j, modelm8_tools: &catalogue, method: Default::default(), call_timeout: Duration::from_secs(2), inference_policy: Default::default() }).await;
         assert!(provider.seen.lock().unwrap()[0].contains("was not loaded; it is now"));
         assert_eq!(backend.count(), 0, "nothing reached modelM8");
-        assert_eq!(store.active_tools(&run).unwrap(), vec!["update_titles".to_owned()]);
+        assert_eq!(store.active_tools(&run, "pilot").unwrap(), vec!["update_titles".to_owned()]);
     }
 
     #[tokio::test]

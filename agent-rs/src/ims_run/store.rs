@@ -57,10 +57,17 @@ CREATE TABLE IF NOT EXISTS provisions (
     request TEXT NOT NULL,
     sent INTEGER NOT NULL DEFAULT 0
 );
-CREATE TABLE IF NOT EXISTS run_tools (
+CREATE TABLE IF NOT EXISTS phase_tools (
     run_id TEXT NOT NULL,
+    phase TEXT NOT NULL,
     name TEXT NOT NULL,
-    UNIQUE (run_id, name)
+    UNIQUE (run_id, phase, name)
+);
+CREATE TABLE IF NOT EXISTS source_reads (
+    run_id TEXT NOT NULL,
+    source_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    UNIQUE (run_id, source_id)
 );
 CREATE TABLE IF NOT EXISTS tool_results (
     run_id TEXT NOT NULL,
@@ -979,18 +986,34 @@ impl Store {
     }
 
     /// Tools loaded beyond a phase's own, in the order they were loaded.
-    pub(crate) fn active_tools(&self, run_id: &str) -> Result<Vec<String>, StoreError> {
+    pub(crate) fn active_tools(&self, run_id: &str, phase: &str) -> Result<Vec<String>, StoreError> {
         self.tx(|tx| {
-            let mut query = tx.prepare("SELECT name FROM run_tools WHERE run_id=?1 ORDER BY rowid")?;
-            let rows = query.query_map([run_id], |r| r.get(0))?;
+            let mut query = tx.prepare("SELECT name FROM phase_tools WHERE run_id=?1 AND phase=?2 ORDER BY rowid")?;
+            let rows = query.query_map([run_id, phase], |r| r.get(0))?;
             Ok(rows.collect::<Result<Vec<_>, _>>()?)
         })
     }
 
-    pub(crate) fn add_tool(&self, run_id: &str, name: &str) -> Result<(), StoreError> {
+    pub(crate) fn add_tool(&self, run_id: &str, phase: &str, name: &str) -> Result<(), StoreError> {
         self.tx(|tx| {
-            tx.execute("INSERT OR IGNORE INTO run_tools (run_id, name) VALUES (?1,?2)", params![run_id, name])?;
+            tx.execute("INSERT OR IGNORE INTO phase_tools (run_id, phase, name) VALUES (?1,?2,?3)", params![run_id, phase, name])?;
             Ok(())
+        })
+    }
+
+    pub(crate) fn note_source_read(&self, run_id: &str, source_id: &str, name: &str) -> Result<(), StoreError> {
+        self.tx(|tx| {
+            tx.execute("INSERT OR IGNORE INTO source_reads (run_id, source_id, name) VALUES (?1,?2,?3)", params![run_id, source_id, name])?;
+            Ok(())
+        })
+    }
+
+    /// (source id, name) of every source the run has read, in the order first read.
+    pub(crate) fn sources_read(&self, run_id: &str) -> Result<Vec<(String, String)>, StoreError> {
+        self.tx(|tx| {
+            let mut query = tx.prepare("SELECT source_id, name FROM source_reads WHERE run_id=?1 ORDER BY rowid")?;
+            let rows = query.query_map([run_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
         })
     }
 
@@ -1561,7 +1584,7 @@ impl Store {
             ).optional()?;
             let Some((name, version, content)) = artifact else { return Err(StoreError::Invalid("unknown artifact".into())); };
             let latest: i64 = tx.query_row("SELECT MAX(version) FROM artifacts WHERE run_id = ?1 AND name = ?2", params![row.run_id, name], |r| r.get(0))?;
-            if content.trim().is_empty() || version != latest {
+            if content.trim().is_empty() || super::budget::repeats_placeholder(&Value::String(content)) || version != latest {
                 return Err(StoreError::Invalid("evidence must be nonempty and the current artifact version".into()));
             }
             let used: bool = tx.query_row(

@@ -126,16 +126,37 @@ async fn live_prepare_phase_with_ollama_and_modelm8() {
     use super::engine::{AgentFactory, Cancel, Job, Mode};
     use super::store::Store;
 
+    // With JAINE_TEST_LONG set there are many long sources, so that the history is reduced.
+    fn long() -> bool {
+        std::env::var_os("JAINE_TEST_LONG").is_some()
+    }
+    fn source_id(number: usize) -> String {
+        format!("11111111-1111-4111-8111-{number:012}")
+    }
+
     struct Mission;
     impl Sources for Mission {
         fn context(&self, _: &std::path::Path, _: &str, _: &str) -> Result<AgentContext, String> {
+            let (mission, listed) = if long() {
+                ("Läs först rutin-1 till rutin-4 och spara en utförlig anteckning (minst 2000 tecken) i underlaget sources-inventory. Läs sedan rutin-5 till rutin-14, en i taget. Spara sist underlaget preparation med en rad per källa, rutin-1 till rutin-14.",
+                 (1..=14).map(|n| format!("- rutin-{n}.txt (sourceId {}; readable; 16000 tecken)\n", source_id(n))).collect::<String>())
+            } else {
+                ("Bygg ett litet ledningssystem för ett konsultbolag. Börja med att inventera källorna.",
+                 format!("- uppdrag.txt (sourceId {}; readable; 200 tecken)\n", source_id(1)))
+            };
             Ok(AgentContext {
-                mission_text: "Bygg ett litet ledningssystem för ett konsultbolag. Börja med att inventera källorna.".into(),
-                manifest_summary: "- uppdrag.txt (sourceId 11111111-1111-4111-8111-111111111111; readable; 200 tecken)\n".into(),
+                mission_text: mission.into(),
+                manifest_summary: listed,
                 tools: vec![serde_json::json!({"type": "function", "function": {"name": "ims_source_read", "description": "Read a source", "parameters": {"type": "object", "properties": {"sourceId": {"type": "string"}}}}})],
             })
         }
-        fn call(&self, _: &std::path::Path, _: &str, _: &str, _: &str, _: serde_json::Map<String, serde_json::Value>) -> Result<String, String> {
+        fn call(&self, _: &std::path::Path, _: &str, _: &str, _: &str, args: serde_json::Map<String, serde_json::Value>) -> Result<String, String> {
+            if long() {
+                let id = args.get("sourceId").and_then(serde_json::Value::as_str).unwrap_or_default();
+                let number: usize = id.rsplit('-').next().and_then(|n| n.parse().ok()).ok_or("unknown source")?;
+                let text = format!("Rutin {number}. Ansvarig: roll {number}. ") + &"Arbetet planeras, utförs, följs upp och dokumenteras enligt rutinen. ".repeat(220);
+                return Ok(json!({"sourceId": id, "name": format!("rutin-{number}.txt"), "offset": 0, "text": text, "hasMore": false}).to_string());
+            }
             Ok("Processer: sälja uppdrag, leverera uppdrag, fakturera. Säljaren äger säljprocessen.".into())
         }
         fn verify(&self, _: &std::path::Path, _: &str, _: &str) -> Result<(), String> {
@@ -190,17 +211,27 @@ async fn live_prepare_phase_with_ollama_and_modelm8() {
     let agent = ProviderAgent { config, sources: Arc::new(Mission) };
     let worker = tokio::spawn(agent.start(job));
     let run = view.run_id.clone();
+    let calls = if long() { 24 } else { 4 };
     for _ in 0..600 {
-        let events = store.events_after(&run, 0, 500).unwrap().events;
-        if worker.is_finished() || events.iter().filter(|e| e.kind == "provider.finished").count() >= 4 {
+        let events = store.events_after(&run, 0, 1000).unwrap().events;
+        if worker.is_finished() || events.iter().filter(|e| e.kind == "provider.finished").count() >= calls {
             break;
         }
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
     }
     cancel.cancel();
     let _ = worker.await;
-    for event in store.events_after(&run, 0, 500).unwrap().events {
+    println!("sources read: {}", store.sources_read(&run).unwrap().len());
+    for name in ["preparation", "work-notes"] {
+        if let Some((_, content)) = store.artifact_by_name(&run, name).unwrap() {
+            println!("artifact {name}: {} bytes: {}", content.len(), content.chars().take(900).collect::<String>());
+        }
+    }
+    for event in store.events_after(&run, 0, 1000).unwrap().events {
         let data = &event.data;
+        if !data["context"]["reduction"].is_null() && event.kind == "provider.finished" {
+            println!("reduction: {}", data["context"]["reduction"]);
+        }
         match event.kind.as_str() {
             "provider.finished" => println!(
                 "call: outcome={} tools={} toolBytes={} systemBytes={} briefBytes={} input={} cached={} output={} truncated={} estimateError={} budget={}",
@@ -208,7 +239,7 @@ async fn live_prepare_phase_with_ollama_and_modelm8() {
                 data["context"]["userBriefBytes"], data["providerReported"]["inputTokens"], data["providerReported"]["cachedInputTokens"],
                 data["providerReported"]["outputTokens"], data["outputTruncated"], data["estimateErrorPercent"], data["context"]["budget"],
             ),
-            "tool.completed" => println!("tool: {} ok={}", data["toolName"], data["ok"]),
+            "tool.completed" => println!("tool: {} ok={} {}", data["toolName"], data["ok"], data["error"].as_str().unwrap_or("")),
             _ => println!("{}: {}", event.kind, event.message),
         }
         if let Some(parts) = data["context"]["systemParts"].as_array() {

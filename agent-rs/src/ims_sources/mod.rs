@@ -237,7 +237,8 @@ pub(crate) fn call_tool(
             let ReadArgs { source_id, offset } = serde_json::from_value(args).map_err(|error| error.to_string())?;
             let text = source_text(data, &manifest, source_id)?;
             let (chunk, next, has_more) = read_chunk(&text, offset)?;
-            Ok(json!({"sourceId":source_id,"offset":offset,"text":chunk,"nextOffset":next,"hasMore":has_more}))
+            let name = manifest.sources.iter().find(|source| source.source_id == source_id).map(|source| source.name.as_str());
+            Ok(json!({"sourceId":source_id,"name":name,"offset":offset,"text":chunk,"nextOffset":next,"hasMore":has_more}))
         }
         _ => Err("Okänt källverktyg".into()),
     }

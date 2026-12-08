@@ -27,6 +27,8 @@ use crate::provider::{LlmProvider, Message};
 
 pub(crate) const MAX_ROUNDS: usize = 600;
 const MAX_NUDGES: usize = 3;
+/// How much of a refusal is kept in the run's events.
+const MAX_ERROR_TEXT: usize = 300;
 const MAX_TOOL_TEXT: usize = 24 * 1024;
 /// The most of one repository fact a brief carries.
 const FACT_BYTES: usize = 800;
@@ -84,7 +86,7 @@ fn run_tool_definitions() -> Vec<Value> {
         f("ims_save_artifact", "Save a versioned work result. Use name 'work-notes' for your own working memory. sourceRefs are the source ids the content rests on. With append, content is added to the end of the latest version.",
             json!({"name": {"type": "string"}, "kind": {"type": "string"}, "content": {"type": "string"}, "append": {"type": "boolean"},
                    "sourceRefs": {"type": "array", "items": {"type": "string"}}}), &["name", "kind", "content"]),
-        f("ims_read_artifact", "Read an artifact by name and optional version, in pages. Pass nextOffset to read the next page.",
+        f("ims_read_artifact", "Read an artifact by the name it was saved under (not its kind or id) and optional version, in pages. Pass nextOffset to read the next page.",
             json!({"name": {"type": "string"}, "version": {"type": "integer", "minimum": 1}, "offset": {"type": "integer", "minimum": 0}}), &["name"]),
         f("ims_record_plan_item", "Register the current artifact containing the evidence for a completed IMS plan item. A newer artifact version makes the registration stale.",
             json!({"itemId": {"type": "string"}, "artifactId": {"type": "string"}}), &["itemId", "artifactId"]),
@@ -244,7 +246,7 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
     let mut own = run_tool_definitions();
     own.extend(ctx.tools.iter().cloned());
     let allowed = gate::exposed_schemas(d.modelm8_tools).as_array().cloned().unwrap_or_default();
-    let earlier = store.active_tools(run_id).unwrap_or_default();
+    let earlier = store.active_tools(run_id, phase.as_str()).unwrap_or_default();
     let mut tools = Toolset::new(allowed, own, phase, mode, &earlier, toolset::full_catalogue());
     let source_tool = |name: &str| ctx.tools.iter().any(|t| t["function"]["name"] == name);
     let (system, system_parts) = context::system_prompt(&d.method, &view.instruction_version, phase);
@@ -338,6 +340,11 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
             }
         }
         let compacted = !reduction.moved.is_empty();
+        // The cache is already lost here, so the earlier list is replaced rather than repeated.
+        if compacted && let Some(read) = context::sources_read(store, run_id) {
+            messages.retain(|m| m.role != "user" || !m.content.starts_with(context::SOURCES_READ));
+            messages.push(Message::new("user", read));
+        }
         let mut context = inference::composition(&messages, tool_count, schemas.len(), d.inference_policy.context_limit);
         let bytes = budget::bytes_of(&messages, schemas.len());
         let estimate = calibration.estimate(bytes);
@@ -473,43 +480,63 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                 tool_trace.attach(&mut data);
                 let _ = store.activity(run_id, epoch, kind, label, data);
             };
-            let tool_error = |reason: &str| {
-                activity("tool.completed", json!({"ok": false, "errorKind": reason}));
+            let tool_error = |reason: &str, why: &str| {
+                activity("tool.completed", json!({"ok": false, "errorKind": reason, "error": clip(why, MAX_ERROR_TEXT)}));
             };
             activity("tool.started", json!({}));
             let mut args = match call.arguments() {
                 Ok(args) => args,
                 Err(error) => {
-                    tool_error("invalidArguments");
+                    tool_error("invalidArguments", &error.to_string());
                     let mut message = Message::new("tool", json!({"error": error.to_string()}).to_string());
                     message.tool_name = Some(name);
                     messages.push(message);
                     continue;
                 }
             };
-            if name == toolset::ACTIVATE {
-                let wanted: Vec<&str> = args.get("names").and_then(Value::as_array).map(|v| v.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
-                let (known, unknown): (Vec<&str>, Vec<&str>) = wanted.into_iter().partition(|tool| tools.is_known(tool));
-                for tool in &known {
-                    if tools.activate(tool) && store.add_tool(run_id, tool).is_err() {
-                        return End::Failed("De valda verktygen kunde inte sparas.".into());
-                    }
-                }
-                activity("tool.completed", json!({"ok": !known.is_empty()}));
-                let mut message = Message::new("tool", json!({"loaded": known, "notAvailable": unknown}).to_string());
+            if args.values().any(budget::repeats_placeholder) {
+                let why = "an argument holds the line JAIne puts where older text was taken out. Nothing was done. Write the content itself; read a saved artifact with ims_read_artifact.";
+                tool_error("placeholderArgument", why);
+                let mut message = Message::new("tool", json!({"error": why}).to_string());
                 message.tool_name = Some(name);
                 messages.push(message);
                 continue;
             }
-            if tools.is_known(&name) && !tools.is_active(&name) {
+            if name == toolset::ACTIVATE {
+                let wanted: Vec<&str> = args.get("names").and_then(Value::as_array).map(|v| v.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+                let (known, unknown): (Vec<&str>, Vec<&str>) = wanted.into_iter().partition(|tool| tools.is_known(tool));
+                // A tool that writes is of no use before there is a mandate to write.
+                let (later, known): (Vec<&str>, Vec<&str>) = known.into_iter()
+                    .partition(|tool| current.mandate.is_none() && gate::classify(tool) != Some(ToolClass::Read));
+                for tool in &known {
+                    if tools.activate(tool) && store.add_tool(run_id, phase.as_str(), tool).is_err() {
+                        return End::Failed("De valda verktygen kunde inte sparas.".into());
+                    }
+                }
+                activity("tool.completed", json!({"ok": !known.is_empty() || !later.is_empty()}));
+                let mut answer = json!({"loaded": known, "notAvailable": unknown});
+                if !later.is_empty() {
+                    answer["needsWriteMandate"] = json!(later);
+                    answer["note"] = json!("These write; they are loaded once a write decision is approved.");
+                }
+                let mut message = Message::new("tool", answer.to_string());
+                message.tool_name = Some(name);
+                messages.push(message);
+                continue;
+            }
+            // Without a mandate the gate refuses a write; loading its schema would not help.
+            if tools.is_known(&name) && !tools.is_active(&name)
+                && (current.mandate.is_some() || gate::classify(&name) == Some(ToolClass::Read))
+            {
                 tools.activate(&name);
-                if store.add_tool(run_id, &name).is_err() {
+                if store.add_tool(run_id, phase.as_str(), &name).is_err() {
                     return End::Failed("De valda verktygen kunde inte sparas.".into());
                 }
                 // A read is harmless to run at once. A write is not sent on guessed arguments.
-                if gate::classify(&name) != Some(ToolClass::Read) && current.mandate.is_some() {
-                    tool_error("toolNotLoaded");
-                    let mut message = Message::new("tool", json!({"error": format!("{name} was not loaded; it is now. Nothing was changed. Call it again following its schema.")}).to_string());
+                if gate::classify(&name) != Some(ToolClass::Read) {
+                    let why = format!("{name} was not loaded; it is now. Nothing was changed. Call it again following its schema.");
+                    tool_error("toolNotLoaded", &why);
+                    let mut message = Message::new("tool", json!({"error": why}).to_string());
                     message.tool_name = Some(name);
                     messages.push(message);
                     continue;
@@ -522,8 +549,9 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                     _ => false,
                 };
                 if !valid {
-                    tool_error("smokeSourceCheckFailed");
-                    let mut message = Message::new("tool", json!({"error": "Den verifierade källfilen för dokumentröktestet är ändrad eller saknas; verifiera källorna och kör ett nytt röktest innan en modell skapas."}).to_string());
+                    let why = "Den verifierade källfilen för dokumentröktestet är ändrad eller saknas; verifiera källorna och kör ett nytt röktest innan en modell skapas.";
+                    tool_error("smokeSourceCheckFailed", why);
+                    let mut message = Message::new("tool", json!({"error": why}).to_string());
                     message.tool_name = Some(name);
                     messages.push(message);
                     continue;
@@ -539,7 +567,7 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                         args.insert("probeId".into(), json!(uuid::Uuid::new_v4().to_string()));
                     }
                     Err(why) => {
-                        tool_error("smokeSourceCheckFailed");
+                        tool_error("smokeSourceCheckFailed", &why);
                         let mut message = Message::new("tool", json!({"error": why}).to_string());
                         message.tool_name = Some(name);
                         messages.push(message);
@@ -673,7 +701,19 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                 }
                 clip(&outcome.for_model(&name), MAX_TOOL_TEXT)
             };
-            activity("tool.completed", json!({"ok": !text.starts_with("{\"error\"")}));
+            let failed = text.starts_with("{\"error\"");
+            let mut completed = json!({"ok": !failed});
+            if failed && let Ok(answer) = serde_json::from_str::<Value>(&text) && let Some(why) = answer["error"].as_str() {
+                completed["error"] = json!(clip(why, MAX_ERROR_TEXT));
+            }
+            if !failed && name == "ims_source_read"
+                && let Ok(read) = serde_json::from_str::<Value>(&text)
+                && let (Some(id), Some(source)) = (read["sourceId"].as_str(), read["name"].as_str())
+                && store.note_source_read(run_id, id, source).is_err()
+            {
+                return End::Failed("Den lästa källan kunde inte noteras.".into());
+            }
+            activity("tool.completed", completed);
             let mut message = Message::new("tool", text);
             message.tool_name = Some(name);
             messages.push(message);
@@ -934,19 +974,20 @@ async fn run_tool<P: LlmProvider, B: Backend>(
                 .unwrap_or_default();
             // A review asks for no permission; classes sent with one would only get it refused.
             let classes = if text("purpose").is_some_and(|p| p.ends_with("_review")) { Vec::new() } else { classes };
+            // The creation is all such a decision can ask; anything else sent with it is dropped.
+            let creates = args.get("newRepository").is_some_and(|v| !v.is_null());
+            let classes = if creates { Vec::new() } else { classes };
+            let purpose = text("purpose").filter(|_| !creates);
             let mut request = DecisionRequest {
                 title: need("title")?.to_owned(),
                 summary: need("summary")?.to_owned(),
                 evidence: args.get("evidence").and_then(Value::as_array).map(|v| v.iter().filter_map(Value::as_str).map(str::to_owned).collect()).unwrap_or_default(),
-                repository_id: text("repositoryId").map(str::to_owned),
+                repository_id: text("repositoryId").filter(|_| !creates).map(str::to_owned),
                 classes,
-                area: text("area").map(str::to_owned),
+                area: text("area").filter(|_| !creates).map(str::to_owned),
                 new_repository: args.get("newRepository").filter(|v| !v.is_null()).map(provision::parse).transpose()?,
             };
             if let Some(new) = &request.new_repository {
-                if request.repository_id.is_some() || !request.classes.is_empty() || text("purpose").is_some() {
-                    return Err("a decision with newRepository takes only title, summary and evidence".into());
-                }
                 let existing = tokio::select! {
                     biased;
                     () = d.job.cancel.cancelled() => return Err("the run was stopped".into()),
@@ -968,7 +1009,7 @@ async fn run_tool<P: LlmProvider, B: Backend>(
                 None => None,
             };
             if let Some(identity) = &identity { request.repository_id = Some(identity.id.clone()); }
-            store.request_decision_traced(run_id, epoch, &request, identity.as_ref(), text("purpose"), Some(trace)).map_err(err)?;
+            store.request_decision_traced(run_id, epoch, &request, identity.as_ref(), purpose, Some(trace)).map_err(err)?;
             *settled = true;
             Ok(json!({"ok": true, "note": "The run now waits for the user's decision."}).to_string())
         }

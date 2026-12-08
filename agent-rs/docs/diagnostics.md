@@ -110,6 +110,8 @@ When the worker observes completion, the terminal event records separately measu
 
 Match `requestId` to `inference.requestId` on tools, write intents, checkpoints and decision requests. Use `toolCallId` and `opId` for the write journal, and `decisionId` to follow the user's response. Provider activity and timing events leave the revision used for decision approval alone. With debug logging enabled, `ims.inference` also records terminal attempts, including cancellation when the worker lost ownership. Fast successful status/event polls are filtered by default. Slow polls and errors still appear. Set `JAINE_DEBUG_LOG_FULL=1` for full poll logging and IMS Ollama payload diagnostics.
 
+A `tool.completed` event with `ok` false carries `error`: the first 300 characters of the answer the agent got. Call arguments are not stored, but a parse or validation message can quote a value from them.
+
 ### Context limits
 
 `contextLimits` in `provider.finished` keeps each statement about the context window apart, with its source and the time it was read. No `num_ctx` is sent. How the limit is used is described under [context budget](#context-budget).
@@ -132,7 +134,7 @@ The limit the provider runs the model with governs: Ollama's `runtime` value, re
 
 `context.budget` in `provider.finished` holds the limit, the budget, a likely and a cautious token estimate and `overBudget`. The estimate comes from what the same provider and model counted for earlier requests; `estimateErrorPercent` compares it with the count.
 
-When a request would not fit, JAIne removes earlier reasoning, then replaces older tool results and, if still needed, large arguments of older calls with references the agent can read with `ims_read_result`. It aims at 65 % of the budget and leaves the latest turn untouched. `context.movedResults` counts the results; `context.reduction` gives the estimate before and after, what was taken out and the calls since the previous reduction. If it still does not fit, the run says so once per worker in a `context.warning` event and sends the request anyway. Nothing is refused.
+When a request would not fit, JAIne removes earlier reasoning, then replaces older tool results and, if still needed, large arguments of older calls with references the agent can read with `ims_read_result`. The line for a source names the file, the line for a saved artifact names the artifact, and the agent then gets one list of the sources read so far. A tool call that sends such a line back as content is refused. It aims at 65 % of the budget and leaves the latest turn untouched. `context.movedResults` counts the results; `context.reduction` gives the estimate before and after, what was taken out and the calls since the previous reduction. If it still does not fit, the run says so once per worker in a `context.warning` event and sends the request anyway. Nothing is refused.
 
 ### What a request holds
 
