@@ -1792,6 +1792,7 @@ enum AskFailure {
 
 /// Asks one question in a new runtime session and returns the reply with that
 /// session, which the caller closes.
+#[allow(clippy::too_many_arguments)] // one request's separate inputs
 async fn ask(
     client: &Client,
     config: &Config,

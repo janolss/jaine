@@ -966,6 +966,22 @@ pub(crate) mod agent_loop {
     }
 
     #[test]
+    fn the_newest_comments_are_the_ones_kept_in_the_context() {
+        let store = store();
+        let (run, _) = running(&store, REPO);
+        for number in 1..=52 {
+            store.post_message(&run, &format!("key-{number}"), &format!("kommentar nummer {number}.")).unwrap();
+        }
+        let view = store.view(&run).unwrap().unwrap();
+        let ctx = AgentContext { mission_text: "Skapa IMS".into(), manifest_summary: "Källa 1".into(), tools: vec![] };
+        let text = super::super::agent::brief(&store, &view, &ctx, RunMode::Continue);
+        assert!(text.contains("kommentar nummer 52."));
+        assert!(text.contains("kommentar nummer 3."));
+        assert!(!text.contains("kommentar nummer 2."));
+        assert!(text.contains("ims_read_messages"));
+    }
+
+    #[test]
     fn resumed_context_includes_results_sources_and_decisions() {
         let store = store();
         let (run, epoch) = running(&store, REPO);

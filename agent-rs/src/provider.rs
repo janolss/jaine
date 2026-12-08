@@ -56,7 +56,52 @@ pub struct InferenceUsage {
     pub finish_reason: Option<String>,
 }
 
+/// One source's statement about the context window.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextValue {
+    pub tokens: u64,
+    pub source: &'static str,
+    pub observed_at: i64,
+}
+
+impl ContextValue {
+    pub fn now(tokens: u64, source: &'static str) -> Self {
+        let observed_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |at| at.as_millis() as i64);
+        Self { tokens, source, observed_at }
+    }
+}
+
+/// What is known about a model's context window, kept apart by source. A value
+/// that no source reported stays empty. Observation only: nothing is enforced.
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextDescription {
+    pub model: String,
+    pub model_digest: Option<String>,
+    pub runner: Option<String>,
+    pub server_version: Option<String>,
+    /// The most the model itself declares.
+    pub declared_maximum: Option<ContextValue>,
+    /// A context size stored with the model.
+    pub model_parameter: Option<ContextValue>,
+    /// What JAIne asked for in the request.
+    pub requested: Option<ContextValue>,
+    /// What the operator configured for the telemetry.
+    pub operator_reported: Option<ContextValue>,
+    /// What the server reports for the loaded model.
+    pub runtime: Option<ContextValue>,
+    /// `loaded`, `notLoaded`, `digestMismatch` or `unavailable`.
+    pub runtime_state: Option<&'static str>,
+    /// A limit that a test has proven. No provider can fill this in yet.
+    pub verified_effective: Option<ContextValue>,
+}
+
 pub enum InferenceEvent {
+    /// The request as the adapter sends it, without its text.
+    Prompt(crate::fingerprint::PromptFingerprint),
     RequestBody { bytes: usize },
     ResponseHeaders,
     ResponseData,
@@ -88,6 +133,11 @@ pub trait LlmProvider {
     ) -> impl Future<Output = Result<Message, Self::Error>> + Send {
         let _ = (timeout, observe);
         self.send(messages, tools)
+    }
+    /// What the provider can say about the context window. A source that cannot
+    /// be read leaves its value empty and never fails a request.
+    fn describe_context(&self) -> impl Future<Output = Option<ContextDescription>> + Send {
+        std::future::ready(None)
     }
     /// Whether the instructions should name the tools, which is redundant for a
     /// provider that writes the catalogue into its own instructions.
@@ -177,6 +227,13 @@ impl LlmProvider for ModelClient {
         match self {
             Self::Ollama(client) => client.inference_timeout(),
             _ => Duration::from_secs(900),
+        }
+    }
+
+    async fn describe_context(&self) -> Option<ContextDescription> {
+        match self {
+            Self::Ollama(client) => client.describe_context().await,
+            _ => None,
         }
     }
 

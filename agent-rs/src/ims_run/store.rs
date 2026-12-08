@@ -51,6 +51,11 @@ CREATE TABLE IF NOT EXISTS events (
 );
 CREATE INDEX IF NOT EXISTS events_inference ON events(run_id, seq)
   WHERE kind IN ('provider.waiting','provider.activity','provider.finished');
+-- The latest request of a run, as fingerprints only, to compare the next one with.
+CREATE TABLE IF NOT EXISTS prompt_fingerprints (
+    run_id TEXT PRIMARY KEY,
+    data TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS commands (
   run_id TEXT NOT NULL,
   idem_key TEXT NOT NULL,
@@ -859,6 +864,31 @@ impl Store {
         })
     }
 
+    /// Keeps this request's fingerprints and returns those of the one before.
+    /// A worker that no longer owns the run changes nothing.
+    pub(crate) fn swap_prompt_fingerprint(
+        &self,
+        run_id: &str,
+        epoch: i64,
+        data: &Value,
+    ) -> Result<Option<Value>, StoreError> {
+        self.tx(|tx| {
+            let row = load(tx, run_id)?.ok_or(StoreError::NotFound)?;
+            if row.worker_epoch != epoch {
+                return Err(StoreError::Invalid("this worker no longer owns the run".into()));
+            }
+            let previous: Option<String> = tx
+                .query_row("SELECT data FROM prompt_fingerprints WHERE run_id=?1", [run_id], |r| r.get(0))
+                .optional()?;
+            tx.execute(
+                "INSERT INTO prompt_fingerprints (run_id, data) VALUES (?1,?2)
+                 ON CONFLICT(run_id) DO UPDATE SET data=excluded.data",
+                params![run_id, data.to_string()],
+            )?;
+            Ok(from_json(previous))
+        })
+    }
+
     /// The epoch of a run that a command just handed to a new worker
     /// (`running` after approve, `reconciling` after resume).
     pub(crate) fn current_epoch(&self, run_id: &str) -> Result<i64, StoreError> {
@@ -984,13 +1014,11 @@ impl Store {
                 validate_plan_decision(tx, row, request, purpose)?;
                 validate_forked_pilot(tx, row, purpose)?;
             }
-            if let Some(repo) = &request.repository_id {
-                if let Some(other) = reserved_by(tx, repo)? {
-                    if other != row.run_id {
+            if let Some(repo) = &request.repository_id
+                && let Some(other) = reserved_by(tx, repo)?
+                    && other != row.run_id {
                         return Err(StoreError::Reserved(other));
                     }
-                }
-            }
             let previous_repository_id = row.repository_id.clone().filter(|old| Some(old) != request.repository_id.as_ref());
             let previous_repository_name = if previous_repository_id.is_some() {
                 row.mandate.as_ref().and_then(|mandate| {
@@ -1336,7 +1364,7 @@ impl Store {
     }
 
     pub(crate) fn record_coverage_review(&self, run_id: &str, epoch: i64, root: &str, expected_count: i64, models: &[String], passed: bool) -> Result<RunView, StoreError> {
-        if Uuid::parse_str(root).is_err() || expected_count < 1 || expected_count > 10_000 || models.len() > 10_000 || models.iter().any(|id| Uuid::parse_str(id).is_err()) {
+        if Uuid::parse_str(root).is_err() || !(1..=10_000).contains(&expected_count) || models.len() > 10_000 || models.iter().any(|id| Uuid::parse_str(id).is_err()) {
             return Err(StoreError::Invalid("invalid process coverage review".into()));
         }
         self.owned(run_id, epoch, &[RunState::Running], |tx, row| {
@@ -1569,12 +1597,11 @@ impl Store {
                     OpResult::Unknown => {}
                 }
             }
-            if matches!(result, OpResult::Succeeded) && tool == "create_process_model" {
-                if let Some(model) = evidence.get("createdModelId").or_else(|| evidence.get("pilotModelId"))
+            if matches!(result, OpResult::Succeeded) && tool == "create_process_model"
+                && let Some(model) = evidence.get("createdModelId").or_else(|| evidence.get("pilotModelId"))
                     .and_then(Value::as_str).and_then(|id| Uuid::parse_str(id).ok()) {
                     tx.execute("INSERT INTO models(run_id,model_id,title,verified) VALUES (?1,?2,'',0) ON CONFLICT(run_id,model_id) DO NOTHING", params![run_id, model.to_string()])?;
                 }
-            }
             let evidence = bounded(evidence);
             tx.execute(
                 "UPDATE operations SET state = ?1, evidence = ?2, finished_at = ?3 WHERE op_id = ?4",

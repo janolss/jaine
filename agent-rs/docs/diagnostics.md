@@ -109,3 +109,29 @@ The IMS status snapshot exposes `activeInference` with the request ID, start tim
 When the worker observes completion, the terminal event records separately measured wall time and request composition, provider-reported usage when available, and calculated rates. For Ollama the request size is the UTF-8 byte length of the HTTP body. Copilot can report token usage, request bytes and time to first token from its SDK. Provider usage describes the latest reported event if a planner made multiple internal requests. Fields the adapter cannot observe are null. A context estimate is a byte-based heuristic and is labeled separately from provider token counts. A derived prefill rate uses uncached input tokens when the provider supplies a cache count.
 
 Match `requestId` to `inference.requestId` on tools, write intents, checkpoints and decision requests. Use `toolCallId` and `opId` for the write journal, and `decisionId` to follow the user's response. Provider activity and timing events leave the revision used for decision approval alone. With debug logging enabled, `ims.inference` also records terminal attempts, including cancellation when the worker lost ownership. Fast successful status/event polls are filtered by default. Slow polls and errors still appear. Set `JAINE_DEBUG_LOG_FULL=1` for full poll logging and IMS Ollama payload diagnostics.
+
+### Context limits
+
+`contextLimits` in `provider.finished` keeps each statement about the context window apart, with its source and the time it was read. It is observation only: nothing is enforced and no `num_ctx` is sent.
+
+| Field | Meaning |
+|---|---|
+| `declaredMaximum` | The model's `context_length` from Ollama `/api/show`. It is not a tested working budget. |
+| `modelParameter` | A `num_ctx` stored with the model, from `/api/show`. |
+| `requested` | What JAIne asked for. Empty, because JAIne sends no `num_ctx`. |
+| `operatorReported` | `contextLimit` from `JAINE_IMS_INFERENCE`. |
+| `runtime` | `context_length` for the loaded model from `/api/ps`, read after each attempt. |
+| `runtimeState` | `loaded`, `notLoaded`, `digestMismatch` or `unavailable`. |
+| `verifiedEffective` | Empty until a controlled test has proven a limit. |
+
+The two can differ widely: an MLX model may report 65 536 for the loaded model and declare 1 048 576. `model`, `modelDigest`, `runner` and `serverVersion` identify what was observed. The model's facts are read once per worker. Each read has a two-second limit, and a failed read leaves its field empty without affecting the request. Providers other than Ollama report only the operator's value.
+
+### Prompt prefix
+
+`prompt` in `provider.finished` compares the request with the run's previous one: `previousRequestId`, `commonPrefixMessages` and `commonPrefixBytes`, `firstDifference`, `addedMessages`, `removedMessages`, `settingsChanged` and `tools`. `compared` says whether a comparison was made (`previousRequest`, `firstRequest`, `differentModelOrFormat` or `unavailable`). A pure append has no `firstDifference`.
+
+`representation` says what was measured. For Ollama it is the messages and tools exactly as they are in the request body. For other providers it is JAIne's own messages, before the adapter reshapes them.
+
+The run keeps only the latest request's roles, tool names, sizes and SHA-256 digests, never its text. With debug logging enabled, `ims.prompt` lists them for each request, at most 200 messages and 200 tools.
+
+Equal fingerprints show that JAIne sent the same input. The provider's template can still render a different token prefix, so a cache miss with an unchanged prefix has another cause or an unknown one.

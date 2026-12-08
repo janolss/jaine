@@ -4,9 +4,10 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::config::Config;
+use crate::fingerprint::PromptFingerprint;
 use crate::provider::{
-    InferenceEvent, InferenceObserver, InferenceUsage, LlmProvider, Message, ProviderError,
-    ProviderErrorKind, Written,
+    ContextDescription, ContextValue, InferenceEvent, InferenceObserver, InferenceUsage,
+    LlmProvider, Message, ProviderError, ProviderErrorKind, Written,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -62,6 +63,32 @@ pub struct OllamaClient {
     model: String,
     /// The thinking setting asked for in the current turn, if any.
     thinking: Option<String>,
+    /// The model's own facts, read once for the lifetime of this client.
+    facts: tokio::sync::Mutex<Option<ContextDescription>>,
+}
+
+/// How long one read of context information may take.
+const CONTEXT_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Whether a listed name is this model. An untagged name means `latest`.
+fn same_model(listed: &Value, model: &str) -> bool {
+    let tagged = |name: &str| {
+        let last = name.rsplit('/').next().unwrap_or(name);
+        if last.contains(':') { name.to_owned() } else { format!("{name}:latest") }
+    };
+    listed.as_str().is_some_and(|name| tagged(name) == tagged(model))
+}
+
+/// The entry for the model in an `/api/tags` or `/api/ps` listing.
+fn listed<'a>(listing: &'a Value, model: &str) -> Option<&'a Value> {
+    listing["models"]
+        .as_array()?
+        .iter()
+        .find(|entry| same_model(&entry["name"], model) || same_model(&entry["model"], model))
+}
+
+fn text(value: &Value) -> Option<String> {
+    value.as_str().filter(|text| !text.is_empty() && text.len() <= 128).map(str::to_owned)
 }
 
 /// How long the model list waits for one model's details.
@@ -92,6 +119,7 @@ impl OllamaClient {
             base_url: config.ollama_base_url.clone(),
             model: config.ollama_model.clone(),
             thinking: None,
+            facts: Default::default(),
         })
     }
 
@@ -106,6 +134,7 @@ impl OllamaClient {
             base_url: config.ollama_base_url.clone(),
             model: config.ollama_model.clone(),
             thinking: None,
+            facts: Default::default(),
         })
     }
 
@@ -149,6 +178,90 @@ impl OllamaClient {
             metadata["defaultReasoningEffort"] = standard.into();
         }
         metadata
+    }
+
+    async fn read_json(&self, request: reqwest::RequestBuilder) -> Option<Value> {
+        let response = request.timeout(CONTEXT_TIMEOUT).send().await.ok()?;
+        if !response.status().is_success() {
+            return None;
+        }
+        response.json().await.ok()
+    }
+
+    async fn get_json(&self, path: &str) -> Option<Value> {
+        self.read_json(self.client.get(format!("{}{path}", self.base_url))).await
+    }
+
+    /// The facts that do not change while the model stays the same. The flag
+    /// says whether both main sources answered, so that they can be kept.
+    async fn model_facts(&self) -> (ContextDescription, bool) {
+        let show = self.read_json(
+            self.client
+                .post(format!("{}/api/show", self.base_url))
+                .json(&json!({"model": self.model})),
+        );
+        let (show, tags, version) =
+            tokio::join!(show, self.get_json("/api/tags"), self.get_json("/api/version"));
+        let mut facts = ContextDescription {
+            model: self.model.clone(),
+            ..Default::default()
+        };
+        facts.server_version = version.and_then(|v| text(&v["version"]));
+        let complete = show.is_some() && tags.is_some();
+        if let Some(show) = show {
+            let info = &show["model_info"];
+            facts.declared_maximum = info["general.architecture"]
+                .as_str()
+                .and_then(|arch| info[format!("{arch}.context_length")].as_u64())
+                .map(|tokens| ContextValue::now(tokens, "ollama /api/show model_info"));
+            facts.model_parameter = show["parameters"]
+                .as_str()
+                .and_then(|parameters| {
+                    parameters.lines().find_map(|line| {
+                        let mut words = line.split_whitespace();
+                        (words.next() == Some("num_ctx")).then(|| words.next()?.parse().ok())?
+                    })
+                })
+                .map(|tokens| ContextValue::now(tokens, "ollama /api/show parameters"));
+            facts.runner = text(&show["details"]["runner"]);
+        }
+        facts.model_digest = tags
+            .as_ref()
+            .and_then(|tags| listed(tags, &self.model))
+            .and_then(|entry| text(&entry["digest"]));
+        (facts, complete)
+    }
+
+    async fn context_description(&self) -> ContextDescription {
+        let mut cached = self.facts.lock().await;
+        let (mut description, keep) = match cached.clone() {
+            Some(facts) => (facts, true),
+            None => self.model_facts().await,
+        };
+        if keep {
+            *cached = Some(description.clone());
+        }
+        // The loaded model can change between requests, so it is always read anew.
+        let Some(running) = self.get_json("/api/ps").await.filter(|v| v["models"].is_array()) else {
+            description.runtime_state = Some("unavailable");
+            return description;
+        };
+        let Some(entry) = listed(&running, &self.model) else {
+            description.runtime_state = Some("notLoaded");
+            return description;
+        };
+        let loaded = text(&entry["digest"]);
+        if matches!((&loaded, &description.model_digest), (Some(a), Some(b)) if a != b) {
+            // The model was replaced: read its facts again next time.
+            *cached = None;
+            description.runtime_state = Some("digestMismatch");
+            return description;
+        }
+        description.runtime_state = Some("loaded");
+        description.runtime = entry["context_length"]
+            .as_u64()
+            .map(|tokens| ContextValue::now(tokens, "ollama /api/ps context_length"));
+        description
     }
 
     async fn models_response(&self) -> Result<reqwest::Response, OllamaError> {
@@ -218,6 +331,10 @@ impl LlmProvider for OllamaClient {
 
     fn inference_timeout(&self) -> Duration {
         self.timeout
+    }
+
+    async fn describe_context(&self) -> Option<ContextDescription> {
+        Some(self.context_description().await)
     }
 
     async fn send_observed(
@@ -493,6 +610,7 @@ impl OllamaClient {
             && let Some(bytes) = wire_request.body().and_then(reqwest::Body::as_bytes)
         {
             observe(InferenceEvent::RequestBody { bytes: bytes.len() });
+            observe(InferenceEvent::Prompt(PromptFingerprint::of("ollama /api/chat", request)));
         }
         let full_log = observed.is_none() || crate::debuglog::full();
         if full_log && crate::debuglog::enabled() {
@@ -503,11 +621,10 @@ impl OllamaClient {
         }
         let response = self.client.execute(wire_request)
             .await
-            .map_err(|error| {
+            .inspect_err(|error| {
                 if full_log {
-                    crate::debuglog::log("ollama.error", json!({"url": "/api/chat", "error": http_error_description(&error), "ms": started.elapsed().as_millis() as u64}));
+                    crate::debuglog::log("ollama.error", json!({"url": "/api/chat", "error": http_error_description(error), "ms": started.elapsed().as_millis() as u64}));
                 }
-                error
             })?;
         let status = response.status();
         if let Some((observe, _)) = observed {
@@ -566,11 +683,130 @@ mod inference_tests {
         assert_eq!(reply.content, "klart");
         let facts = observed.into_inner().unwrap();
         assert!(matches!(facts[0], InferenceEvent::RequestBody { bytes } if bytes == wire_bytes.load(std::sync::atomic::Ordering::SeqCst)));
-        assert!(matches!(facts[1], InferenceEvent::ResponseHeaders));
-        assert!(matches!(facts[2], InferenceEvent::ResponseData));
+        let InferenceEvent::Prompt(prompt) = &facts[1] else { panic!("missing fingerprint") };
+        assert_eq!(prompt.representation, "ollama /api/chat");
+        assert_eq!(prompt.messages[0].label, "user");
+        assert!(matches!(facts[2], InferenceEvent::ResponseHeaders));
+        assert!(matches!(facts[3], InferenceEvent::ResponseData));
         let Some(InferenceEvent::Usage(usage)) = facts.last() else { panic!("missing usage") };
         assert_eq!(usage.total_ns, Some(8_000_000));
         assert_eq!(usage.cached_input_tokens, Some(5));
         assert_eq!(usage.finish_reason.as_deref(), Some("stop"));
+    }
+}
+
+#[cfg(test)]
+mod context_tests {
+    use std::sync::{Arc, Mutex};
+
+    use axum::{Router, routing::{get, post}, Json};
+
+    use super::*;
+
+    const MODEL: &str = "inkling-2-mini:26b-a5b-nvfp4";
+
+    #[derive(Clone)]
+    struct Answers {
+        show: Value,
+        tags: Value,
+        ps: Value,
+    }
+
+    fn mlx() -> Answers {
+        Answers {
+            show: json!({"model_info": {"general.architecture": "inkling2_loop", "inkling2_loop.context_length": 1048576},
+                         "details": {"runner": "mlx"}}),
+            tags: json!({"models": [{"name": MODEL, "digest": "d183"}]}),
+            ps: json!({"models": [{"name": MODEL, "digest": "d183", "context_length": 65536}]}),
+        }
+    }
+
+    async fn client(answers: Arc<Mutex<Answers>>, shows: Arc<Mutex<usize>>) -> (OllamaClient, crate::integration_tests::TestServer) {
+        let (a, b, c) = (answers.clone(), answers.clone(), answers);
+        let server = crate::integration_tests::serve(
+            Router::new()
+                .route("/api/show", post(move || async move {
+                    *shows.lock().unwrap() += 1;
+                    Json(a.lock().unwrap().show.clone())
+                }))
+                .route("/api/tags", get(move || async move { Json(b.lock().unwrap().tags.clone()) }))
+                .route("/api/ps", get(move || async move { Json(c.lock().unwrap().ps.clone()) }))
+                .route("/api/version", get(|| async { Json(json!({"version": "0.40.21"})) })),
+        )
+        .await;
+        let mut config = crate::integration_tests::test_config(&server.url, 2000, true, 1);
+        config.ollama_base_url = server.url.clone();
+        config.ollama_model = MODEL.into();
+        (OllamaClient::new(&config).unwrap(), server)
+    }
+
+    fn tokens(value: &Option<ContextValue>) -> Option<u64> {
+        value.as_ref().map(|value| value.tokens)
+    }
+
+    #[tokio::test]
+    async fn the_declared_and_the_running_context_are_both_kept() {
+        let shows = Arc::new(Mutex::new(0));
+        let (client, _server) = client(Arc::new(Mutex::new(mlx())), shows.clone()).await;
+        let described = client.context_description().await;
+        assert_eq!(tokens(&described.declared_maximum), Some(1_048_576));
+        assert_eq!(tokens(&described.runtime), Some(65_536));
+        assert_eq!(described.runner.as_deref(), Some("mlx"));
+        assert_eq!(described.model_digest.as_deref(), Some("d183"));
+        assert_eq!(described.server_version.as_deref(), Some("0.40.21"));
+        assert_eq!(described.runtime_state, Some("loaded"));
+        assert!(described.requested.is_none() && described.verified_effective.is_none());
+        assert!(described.model_parameter.is_none() && described.operator_reported.is_none());
+        client.context_description().await;
+        assert_eq!(*shows.lock().unwrap(), 1, "model facts are read once");
+    }
+
+    #[tokio::test]
+    async fn cold_start_replaced_model_and_missing_fields_stay_empty() {
+        let mut first = mlx();
+        first.ps = json!({"models": [{"name": "another:latest", "context_length": 4096}]});
+        let answers = Arc::new(Mutex::new(first));
+        let shows = Arc::new(Mutex::new(0));
+        let (client, _server) = client(answers.clone(), shows.clone()).await;
+        let cold = client.context_description().await;
+        assert_eq!(cold.runtime_state, Some("notLoaded"));
+        assert!(cold.runtime.is_none() && cold.declared_maximum.is_some());
+
+        answers.lock().unwrap().ps = json!({"models": [{"name": MODEL, "digest": "beef", "context_length": 4096}]});
+        let replaced = client.context_description().await;
+        assert_eq!(replaced.runtime_state, Some("digestMismatch"));
+        assert!(replaced.runtime.is_none());
+
+        *answers.lock().unwrap() = Answers {
+            show: json!({"parameters": "temperature 1\nnum_ctx    8192"}),
+            tags: json!({}),
+            ps: json!({"unexpected": true}),
+        };
+        let bare = client.context_description().await;
+        assert_eq!(*shows.lock().unwrap(), 2, "a replaced model is read again");
+        assert!(bare.declared_maximum.is_none() && bare.runner.is_none() && bare.model_digest.is_none());
+        assert_eq!(tokens(&bare.model_parameter), Some(8192));
+        assert_eq!(bare.runtime_state, Some("unavailable"));
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_or_silent_server_only_leaves_values_empty() {
+        let silent = crate::integration_tests::serve(Router::new().fallback(std::future::pending::<()>)).await;
+        for url in ["http://127.0.0.1:1".to_owned(), silent.url.clone()] {
+            let mut config = crate::integration_tests::test_config(&url, 60_000, true, 1);
+            config.ollama_base_url = url;
+            let started = Instant::now();
+            let described = OllamaClient::new(&config).unwrap().context_description().await;
+            assert_eq!(described.runtime_state, Some("unavailable"));
+            assert!(described.runtime.is_none() && described.declared_maximum.is_none());
+            assert!(started.elapsed() < CONTEXT_TIMEOUT * 3);
+        }
+    }
+
+    #[test]
+    fn an_untagged_name_means_latest() {
+        assert!(same_model(&json!("gemma:latest"), "gemma"));
+        assert!(same_model(&json!("host:5000/team/gemma:latest"), "host:5000/team/gemma"));
+        assert!(!same_model(&json!("gemma:12b"), "gemma"));
     }
 }

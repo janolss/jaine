@@ -4266,6 +4266,15 @@ async fn a_warm_up_asked_for_during_an_answer_follows_it() {
     crate::sessions::clear_session(&session).unwrap();
 }
 
+/// Codex is listed only where its user has enabled it, so the overview tests
+/// leave it out rather than depend on the machine they run on.
+fn without_codex(mut overview: Value) -> Value {
+    if let Some(providers) = overview["providers"].as_array_mut() {
+        providers.retain(|provider| provider["id"] != "codex");
+    }
+    overview
+}
+
 #[tokio::test]
 async fn provider_overview_requires_auth_and_reports_model_presence() {
     let state = Arc::new(Mutex::new(MockState::default()));
@@ -4296,7 +4305,7 @@ async fn provider_overview_requires_auth_and_reports_model_presence() {
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
-        let body: Value = response.json().await.unwrap();
+        let body = without_codex(response.json().await.unwrap());
         assert_eq!(
             body,
             json!({"providers": [{
@@ -4324,7 +4333,7 @@ async fn provider_overview_handles_disabled_and_failed_checks_without_leaking_de
         .await
         .unwrap();
     assert_eq!(
-        response,
+        without_codex(response),
         json!({"providers": [{
             "id": "ollama", "name": "Ollama", "enabled": false, "configuredModel": "test-model",
             "status": "not_checked", "models": null, "configuredModelPresent": null,
@@ -4354,7 +4363,7 @@ async fn provider_overview_handles_disabled_and_failed_checks_without_leaking_de
             .await
             .unwrap();
         assert_eq!(
-            response,
+            without_codex(response),
             json!({"providers": [{
                 "id": "ollama", "name": "Ollama", "enabled": true, "configuredModel": "test-model",
                 "status": "unavailable", "models": null, "configuredModelPresent": null,

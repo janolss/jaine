@@ -1,6 +1,9 @@
 //! HTTP surface of IMS runs: `/v1/ims/runs…`. The browser reads server projections and
 //! sends commands; it never sets a state or grants a mandate.
 
+// The handlers' helpers return the ready HTTP response as their error.
+#![allow(clippy::result_large_err)]
+
 use std::sync::Arc;
 
 use axum::{

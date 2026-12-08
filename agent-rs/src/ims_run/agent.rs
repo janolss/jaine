@@ -209,7 +209,7 @@ pub(super) fn brief(store: &Store, view: &RunView, ctx: &AgentContext, mode: Mod
     }
     if let Ok(messages) = store.recent_messages(&view.run_id, 51) {
         if !messages.is_empty() { out.push_str("User comments (not approvals):\n"); }
-        for (seq, text) in messages.iter().take(50) {
+        for (seq, text) in messages.iter().skip(messages.len().saturating_sub(50)) {
             out.push_str(&format!("- message {seq}: {}\n", clip(text, 1000)));
         }
         if messages.len() > 50 { out.push_str("More comments are available through ims_read_messages.\n"); }
@@ -445,11 +445,10 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                 }
             }
         };
-        if let Some((seq, _)) = pending.last() {
-            if store.acknowledge_messages(run_id, epoch, *seq).is_err() {
+        if let Some((seq, _)) = pending.last()
+            && store.acknowledge_messages(run_id, epoch, *seq).is_err() {
                 return End::Failed("Leveransen av nya kommentarer kunde inte sparas.".into());
             }
-        }
         let calls = assistant.tool_calls.clone();
         let reply = assistant.content.trim().to_owned();
         messages.push(assistant);
@@ -576,8 +575,8 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                 match (&outcome, class) {
                     (Outcome::Done { result, .. }, Some(ToolClass::Read)) => {
                         wrote_since_read = false;
-                        if name == "review_process_model" {
-                            if let Some((model, errors, warnings)) = review_errors_of(result)
+                        if name == "review_process_model"
+                            && let Some((model, errors, warnings)) = review_errors_of(result)
                                 && review_target.as_deref() == Some(model.as_str())
                             {
                                 if view.instruction_version == "ims-plan-v3" && store.record_model_review(run_id, epoch, &model, errors, warnings).is_err() {
@@ -586,9 +585,8 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                                 }
                                 review_errors.insert(model, errors);
                             }
-                        }
-                        if view.instruction_version == "ims-plan-v3" && mode != Mode::Reconcile {
-                            if let Some(root) = navigation_root.as_deref() {
+                        if view.instruction_version == "ims-plan-v3" && mode != Mode::Reconcile
+                            && let Some(root) = navigation_root.as_deref() {
                                 let saved = match navigation_models_of(result, root) {
                                     Some(models) => store.record_navigation_review(run_id, epoch, root, &models),
                                     None => store.clear_navigation_review(run_id, epoch),
@@ -598,9 +596,8 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                                     return End::Settled;
                                 }
                             }
-                        }
-                        if view.instruction_version == "ims-plan-v3" && mode != Mode::Reconcile {
-                            if let Some((root, expected)) = coverage_request.as_ref() {
+                        if view.instruction_version == "ims-plan-v3" && mode != Mode::Reconcile
+                            && let Some((root, expected)) = coverage_request.as_ref() {
                                 let saved = match process_coverage_of(result, expected, root) {
                                     Some((count, models, passed)) => store.record_coverage_review(run_id, epoch, root, count, &models, passed),
                                     None => store.clear_coverage_review(run_id, epoch),
@@ -610,7 +607,6 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                                     return End::Settled;
                                 }
                             }
-                        }
                         if full_document_review && view.instruction_version == "ims-plan-v3" && mode != Mode::Reconcile {
                             let (passed, documents, language_count) = document_review_of(result);
                             if store.record_document_review(run_id, epoch, passed, documents, language_count).is_err() {
@@ -746,6 +742,7 @@ fn review_errors_of(result: &Value) -> Option<(String, i64, i64)> {
     Some((model, errors, warnings))
 }
 
+#[allow(clippy::too_many_arguments)] // the loop state one tool call reads and updates
 async fn run_tool<P: LlmProvider, B: Backend>(
     d: &Drive<'_, P, B>,
     mode: Mode,

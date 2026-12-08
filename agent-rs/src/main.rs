@@ -10,6 +10,7 @@ mod debuglog;
 mod doctor;
 mod doctor_modelm8;
 mod grounded;
+mod fingerprint;
 mod folder_extract;
 mod folder_picker;
 mod ims_run;

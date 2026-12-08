@@ -7,8 +7,10 @@ use serde_json::{Value, json};
 use tokio::{sync::Notify, time::Instant};
 use uuid::Uuid;
 
+use crate::fingerprint::{self, PromptFingerprint};
 use crate::provider::{
-    InferenceEvent, InferenceUsage, LlmProvider, Message, ProviderError, ProviderErrorKind,
+    ContextDescription, ContextValue, InferenceEvent, InferenceUsage, LlmProvider, Message,
+    ProviderError, ProviderErrorKind,
 };
 
 use super::{AgentChoice, engine::Job, store};
@@ -51,6 +53,9 @@ impl ToolTrace {
         data["toolCallId"] = json!(self.call_id);
     }
 }
+
+/// How long the whole context description may take after an attempt.
+const DESCRIBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// All values are optional. A model entry overrides its provider's values field by field.
 #[derive(Clone, Copy, Default, Deserialize)]
@@ -133,6 +138,8 @@ struct Observations {
     last_activity_event_at: Option<Instant>,
     usage: Option<InferenceUsage>,
     usage_events: usize,
+    /// How this request relates to the run's previous one.
+    prompt: Option<Value>,
 }
 
 pub(super) enum Failure<E> {
@@ -218,7 +225,64 @@ pub(super) struct Attempt<'a> {
     pub(super) context: &'a Value,
 }
 
+/// The short form kept in the run's event. `previous` is empty when the saved
+/// fingerprints could not be read.
+fn prompt_overview(previous: Option<Option<Value>>, saved: &Value, print: &PromptFingerprint) -> Value {
+    let mut overview = json!({
+        "representation": print.representation,
+        "messages": print.messages.len(),
+        "messageBytes": print.messages.iter().map(|p| p.bytes).sum::<usize>(),
+    });
+    let Some(previous) = previous else {
+        overview["compared"] = json!("unavailable");
+        return overview;
+    };
+    let Some(previous) = previous else {
+        overview["compared"] = json!("firstRequest");
+        return overview;
+    };
+    overview["previousRequestId"] = previous["requestId"].clone();
+    let earlier = serde_json::from_value::<PromptFingerprint>(previous["fingerprint"].clone())
+        .ok()
+        .filter(|earlier| {
+            earlier.representation == print.representation
+                && previous["provider"] == saved["provider"]
+                && previous["model"] == saved["model"]
+        });
+    let Some(earlier) = earlier else {
+        overview["compared"] = json!("differentModelOrFormat");
+        return overview;
+    };
+    overview["compared"] = json!("previousRequest");
+    if let (Some(overview), Ok(Value::Object(comparison))) = (
+        overview.as_object_mut(),
+        serde_json::to_value(fingerprint::compare(&earlier, print)),
+    ) {
+        overview.extend(comparison);
+    }
+    overview
+}
+
 impl Attempt<'_> {
+    /// The context window as each source describes it. This only observes: a
+    /// failure or a slow source leaves values empty.
+    async fn context_limits<P: LlmProvider>(&self, provider: &P) -> Option<ContextDescription> {
+        let described = tokio::select! {
+            biased;
+            () = self.job.cancel.cancelled() => None,
+            described = tokio::time::timeout(DESCRIBE_TIMEOUT, provider.describe_context()) => described.ok().flatten(),
+        };
+        let Some(limit) = self.policy.context_limit else {
+            return described;
+        };
+        let mut described = described.unwrap_or_else(|| ContextDescription {
+            model: self.agent.model.clone(),
+            ..Default::default()
+        });
+        described.operator_reported = Some(ContextValue::now(limit, "JAINE_IMS_INFERENCE contextLimit"));
+        Some(described)
+    }
+
     pub(super) async fn ask<P: LlmProvider>(
         self,
         provider: &P,
@@ -251,11 +315,39 @@ impl Attempt<'_> {
 
         let observed = Mutex::new(Observations::default());
         let changed = Notify::new();
+        // Compared and saved as soon as the request is known, so that a restart
+        // during the wait still compares with what was last sent.
+        let record = |print: PromptFingerprint| {
+            let saved = json!({
+                "requestId": trace.request_id,
+                "provider": self.agent.provider,
+                "model": self.agent.model,
+                "fingerprint": print,
+            });
+            let previous = self
+                .job
+                .store
+                .swap_prompt_fingerprint(&self.job.run_id, self.job.epoch, &saved);
+            let overview = prompt_overview(previous.ok(), &saved, &print);
+            if crate::debuglog::enabled() {
+                crate::debuglog::log("ims.prompt", json!({
+                    "runId": self.job.run_id,
+                    "requestId": trace.request_id,
+                    "overview": overview,
+                    "fingerprint": print.logged(),
+                }));
+            }
+            overview
+        };
         let observe = |event| {
             let at = Instant::now();
             let status = {
                 let mut facts = observed.lock().expect("inference observations");
                 match event {
+                    InferenceEvent::Prompt(print) => {
+                        facts.prompt = Some(record(print));
+                        None
+                    }
                     InferenceEvent::RequestBody { bytes } => {
                         facts.request_bytes = Some(bytes);
                         None
@@ -327,8 +419,16 @@ impl Attempt<'_> {
                 }
             }
         };
-        let facts = observed.lock().expect("inference observations");
         let wall = started.elapsed();
+        let limits = self.context_limits(provider).await;
+        let mut facts = observed.lock().expect("inference observations");
+        if facts.prompt.is_none() {
+            // The adapter cannot show what it sends: measure JAIne's own messages.
+            facts.prompt = Some(record(PromptFingerprint::of(
+                "jaine messages",
+                &json!({"messages": messages, "tools": tools}),
+            )));
+        }
         let usage = facts.usage.as_ref();
         let ms = |at: Option<Instant>| at.map(|at| at.duration_since(started).as_millis() as u64);
         let from_ns = |ns: Option<u64>| ns.map(|ns| ns as f64 / 1_000_000.0);
@@ -344,6 +444,8 @@ impl Attempt<'_> {
         terminal["model"] = json!(self.agent.model);
         terminal["phase"] = json!(self.phase);
         terminal["context"] = self.context.clone();
+        terminal["prompt"] = json!(facts.prompt);
+        terminal["contextLimits"] = json!(limits);
         terminal["providerReported"] = json!(usage);
         terminal["providerUsageEvents"] = json!(facts.usage_events);
         terminal["measured"] = json!({
@@ -715,5 +817,104 @@ mod tests {
             .begin_operation_traced(&job.run_id, epoch, &intent, Some(trace.tool()))
             .unwrap();
         assert_ne!(op, next);
+    }
+
+    async fn sent(job: &Job, messages: &[Message], policy: Policy) -> Value {
+        let (agent, context) = (choice(), json!({}));
+        attempt(job, &agent, &context, policy)
+            .ask(&Mock::Success, messages, &json!([]))
+            .await
+            .ok()
+            .expect("diagnostics never fail a request");
+        let events = job.store.events_after(&job.run_id, 0, 500).unwrap().events;
+        events.last().unwrap().data.clone()
+    }
+
+    #[tokio::test]
+    async fn each_request_is_compared_with_the_run_s_previous_one() {
+        let job = job();
+        let mut messages = vec![Message::new("system", "regler"), Message::new("user", "läge ett")];
+        let first = sent(&job, &messages, Policy::default()).await;
+        assert_eq!(first["prompt"]["compared"], "firstRequest");
+        assert_eq!(first["prompt"]["representation"], "jaine messages");
+        assert_eq!(first["contextLimits"], Value::Null);
+
+        // A retry sends the same request.
+        let retry = sent(&job, &messages, Policy::default()).await;
+        assert_eq!(retry["prompt"]["previousRequestId"], first["requestId"]);
+        assert_eq!(retry["prompt"]["commonPrefixMessages"], 2);
+        assert_eq!(retry["prompt"]["firstDifference"], Value::Null);
+
+        // A new worker for the same run still has the earlier fingerprints.
+        let restarted = Job { cancel: Arc::new(Cancel::default()), store: job.store.clone(), run_id: job.run_id.clone(), data: PathBuf::new(), epoch: job.epoch, mode: Mode::Continue };
+        messages[1] = Message::new("user", "läge två");
+        let changed = sent(&restarted, &messages, Policy { context_limit: Some(65536), ..Default::default() }).await;
+        assert_eq!(changed["prompt"]["previousRequestId"], retry["requestId"]);
+        assert_eq!(changed["prompt"]["commonPrefixMessages"], 1);
+        assert_eq!(changed["prompt"]["firstDifference"]["index"], 1);
+        assert_eq!(changed["contextLimits"]["operatorReported"]["tokens"], 65536);
+        assert_eq!(changed["contextLimits"]["verifiedEffective"], Value::Null);
+        assert!(!changed.to_string().contains("läge"));
+    }
+
+    #[tokio::test]
+    async fn runs_are_compared_apart_and_a_stale_worker_changes_nothing() {
+        let one = job();
+        let (run, _) = one.store.create_run("other", "other-key", "manifest", "v1", &choice()).unwrap();
+        let epoch = one.store.claim(&run.run_id).unwrap();
+        let two = Job { cancel: Arc::new(Cancel::default()), store: one.store.clone(), run_id: run.run_id, data: PathBuf::new(), epoch, mode: Mode::Fresh };
+        let messages = [Message::new("user", "samma")];
+        let first = sent(&one, &messages, Policy::default()).await;
+        assert_eq!(sent(&two, &messages, Policy::default()).await["prompt"]["compared"], "firstRequest");
+        let stale = one.store.swap_prompt_fingerprint(&one.run_id, one.epoch - 1, &json!({}));
+        assert!(stale.is_err());
+        assert_eq!(sent(&one, &messages, Policy::default()).await["prompt"]["previousRequestId"], first["requestId"]);
+    }
+
+    #[test]
+    fn another_model_or_unreadable_history_is_not_compared() {
+        let print = PromptFingerprint::of("test", &json!({"messages": [], "tools": []}));
+        let saved = |model: &str| json!({"requestId": "a", "provider": "ollama", "model": model, "fingerprint": print});
+        let compared = |previous| prompt_overview(previous, &saved("m"), &print)["compared"].clone();
+        assert_eq!(compared(Some(Some(saved("m")))), "previousRequest");
+        assert_eq!(compared(Some(Some(saved("n")))), "differentModelOrFormat");
+        assert_eq!(compared(Some(Some(json!({"fingerprint": "trasig"})))), "differentModelOrFormat");
+        assert_eq!(compared(None), "unavailable");
+    }
+
+    /// Reads from and writes to a running Ollama. Load nothing else while it runs.
+    #[tokio::test]
+    #[ignore = "needs a local Ollama and JAINE_TEST_OLLAMA_MODEL"]
+    async fn live_ollama_reports_context_sources_and_prompt_prefix() {
+        let model = std::env::var("JAINE_TEST_OLLAMA_MODEL").expect("JAINE_TEST_OLLAMA_MODEL");
+        let mut config = crate::integration_tests::test_config("http://127.0.0.1:1", 120_000, true, 1);
+        config.ollama_base_url = "http://127.0.0.1:11434".into();
+        config.ollama_model = model.clone();
+        // Thinking off keeps the replies short.
+        let provider = crate::ollama::OllamaClient::new(&config).unwrap().with_thinking(Some("off"));
+        let job = job();
+        let agent = AgentChoice { provider: "ollama".into(), model, reasoning_effort: None };
+        let filler = "En syntetisk rad om en påhittad process. ".repeat(200);
+        let mut messages = vec![
+            Message::new("system", format!("Svara med ett ord. {filler}")),
+            Message::new("user", "Säg klart."),
+        ];
+        for step in 0..3 {
+            if step == 1 {
+                messages.push(Message::new("assistant", "klart"));
+                messages.push(Message::new("user", "Säg klart igen."));
+            }
+            if step == 2 {
+                messages[1] = Message::new("user", "Säg start.");
+            }
+            let context = json!({});
+            let mut request = attempt(&job, &agent, &context, Policy::default());
+            request.deadline = Instant::now() + Duration::from_secs(120);
+            request.ask(&provider, &messages, &json!([])).await.ok().expect("reply");
+            let events = job.store.events_after(&job.run_id, 0, 500).unwrap().events;
+            let data = &events.last().unwrap().data;
+            println!("{}", json!({"prompt": data["prompt"], "contextLimits": data["contextLimits"],
+                "providerReported": data["providerReported"], "measured": data["measured"]}));
+        }
     }
 }
