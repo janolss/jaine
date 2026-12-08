@@ -94,7 +94,7 @@ fn run_tool_definitions() -> Vec<Value> {
             json!({"offset": {"type": "integer", "minimum": 0}}), &[]),
         f("ims_read_result", "Read an earlier tool result that was left out of the conversation, in pages.",
             json!({"id": {"type": "string"}, "offset": {"type": "integer", "minimum": 0}}), &["id"]),
-        f("ims_request_decision", "Ask the user for a decision and stop until it is answered. To write you must name repositoryId and the classes you need (create, modify).",
+        f("ims_request_decision", "Ask the user for a decision and stop until it is answered. pilot_write and build_write ask to write: name repositoryId and classes (create, modify). preparation_review, pilot_review and delivery_review only ask for a review and take no classes.",
             json!({"title": {"type": "string"}, "summary": {"type": "string"},
                    "evidence": {"type": "array", "items": {"type": "string"}},
                    "purpose": {"type": "string", "enum": ["preparation_review", "pilot_write", "pilot_review", "build_write", "delivery_review"]},
@@ -287,6 +287,7 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
     let mut round = 0;
     let mut reconcile_reads = 0;
     let mut warned = false;
+    let mut last_reduction = None;
     let system_digest = super::store::digest(&messages[0].content);
     let mut previous_tools: Option<String> = None;
     let previous_context = store.last_inference_context(run_id).ok().flatten();
@@ -329,13 +330,14 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
         };
         let limit = runtime.or(d.inference_policy.context_limit);
         let calibration = Calibration::from(&store.token_samples(&current.agent.provider, &current.agent.model).unwrap_or_default());
-        let moved = budget::reduce(&mut messages, schemas.len(), &calibration, limit);
-        for result in &moved {
+        let before = calibration.estimate(budget::bytes_of(&messages, schemas.len()));
+        let reduction = budget::reduce(&mut messages, schemas.len(), &calibration, limit);
+        for result in &reduction.moved {
             if store.keep_result(run_id, &result.id, &result.tool, &result.content).is_err() {
                 return End::Failed("Ett tidigare verktygsresultat kunde inte sparas.".into());
             }
         }
-        let compacted = !moved.is_empty();
+        let compacted = !reduction.moved.is_empty();
         let mut context = inference::composition(&messages, tool_count, schemas.len(), d.inference_policy.context_limit);
         let bytes = budget::bytes_of(&messages, schemas.len());
         let estimate = calibration.estimate(bytes);
@@ -360,7 +362,15 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
         context["systemPromptBytes"] = json!(messages[0].content.len());
         context["userPromptBytes"] = json!(ctx.mission_text.len());
         context["compacted"] = json!(compacted);
-        context["movedResults"] = json!(moved.len());
+        context["movedResults"] = json!(reduction.results);
+        if compacted {
+            context["reduction"] = json!({
+                "tokensBefore": before.cautious, "tokensAfter": estimate.cautious,
+                "results": reduction.results, "reasoning": reduction.reasoning, "arguments": reduction.arguments,
+                "callsSincePrevious": last_reduction.map(|previous| round - previous),
+            });
+            last_reduction = Some(round);
+        }
         if round == 1 {
             context["systemParts"] = system_parts.clone();
             context["briefParts"] = if continued { Value::Null } else { brief_parts.clone() };
@@ -419,6 +429,7 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                     context["toolsChanged"] = json!(false);
                     context["compacted"] = json!(false);
                     context["movedResults"] = json!(0);
+                    if let Some(context) = context.as_object_mut() { context.remove("reduction"); }
                     context["workerContextReason"] = Value::Null;
                 }
             }
@@ -599,6 +610,15 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                                     && store.record_translation_review(run_id, epoch, &model, passed, &symbols, &unchanged).is_err()
                                 {
                                     let _ = store.block(run_id, epoch, "Språkkontrollen kunde inte sparas; granska modellen igen efter återupptagning.", json!({}));
+                                    return End::Settled;
+                                }
+                                // The review read the model back, so a model the run created needs no extra call.
+                                if view.instruction_version == "ims-plan-v3" && mode != Mode::Reconcile
+                                    && matches!(store.created_model(run_id, &model), Ok(true))
+                                    && let Some(title) = result.get("modelTitle").and_then(Value::as_str)
+                                    && store.record_model(run_id, epoch, &model, title, true).is_err()
+                                {
+                                    let _ = store.block(run_id, epoch, "Modellen kunde inte registreras; granska den igen efter återupptagning.", json!({}));
                                     return End::Settled;
                                 }
                                 review_errors.insert(model, errors);
@@ -847,7 +867,14 @@ async fn run_tool<P: LlmProvider, B: Backend>(
             let name = need("name")?;
             let version = match args.get("version") {
                 Some(value) => value.as_i64().filter(|v| *v > 0).ok_or("invalid version")?,
-                None => store.artifact_by_name(run_id, name).map_err(err)?.ok_or("no such artifact")?.0.version,
+                None => match store.artifact_by_name(run_id, name).map_err(err)? {
+                    Some(found) => found.0.version,
+                    None => {
+                        let view = store.view(run_id).map_err(err)?.ok_or("run not found")?;
+                        let names: std::collections::BTreeSet<&str> = view.artifacts.iter().map(|a| a.name.as_str()).collect();
+                        return Err(format!("no such artifact; saved: {}", names.into_iter().collect::<Vec<_>>().join(", ")));
+                    }
+                },
             };
             let (meta, content, refs) = store.artifact_version(run_id, name, version).map_err(err)?.ok_or("no such artifact version")?;
             let (content, next) = page(&content, args)?;
@@ -905,6 +932,8 @@ async fn run_tool<P: LlmProvider, B: Backend>(
                     }).collect()
                 })
                 .unwrap_or_default();
+            // A review asks for no permission; classes sent with one would only get it refused.
+            let classes = if text("purpose").is_some_and(|p| p.ends_with("_review")) { Vec::new() } else { classes };
             let mut request = DecisionRequest {
                 title: need("title")?.to_owned(),
                 summary: need("summary")?.to_owned(),
@@ -1056,6 +1085,14 @@ fn as_value(result: crate::mcp::McpTextResult) -> Value {
         .unwrap_or_else(|| json!({"text": clip(&result.text, MAX_TOOL_TEXT)}))
 }
 
+async fn write_scope(manager: &Arc<crate::mcp::StdioManager>) -> Result<Value, gate::BackendError> {
+    let scope = crate::mcp::call_run_tool(manager, "get_write_scope", Map::new())
+        .await
+        .map(as_value)
+        .map_err(|_| gate::BackendError::NotSent("the write scope could not be read".into()))?;
+    Ok(scope.get("data").cloned().unwrap_or(scope))
+}
+
 impl Backend for RunBackend {
     async fn call(&self, tool: &str, args: Value) -> Result<Value, gate::BackendError> {
         use crate::mcp::{RunCallError, call_run_tool};
@@ -1073,17 +1110,17 @@ impl Backend for RunBackend {
             // The lock lives in the process: re-check it before every write, since a
             // restarted process has none.
             let expected = arguments.get("repositoryId").and_then(Value::as_str).unwrap_or_default().to_owned();
-            let scope = call_run_tool(manager, "get_write_scope", Map::new())
-                .await
-                .map(as_value)
-                .map_err(|_| BackendError::NotSent("the write scope could not be read".into()))?;
-            let scope = scope.get("data").unwrap_or(&scope);
+            let mut scope = write_scope(manager).await?;
+            if scope["locked"] != true && !expected.is_empty() {
+                let lock = Map::from_iter([("repositoryId".to_owned(), json!(expected))]);
+                if call_run_tool(manager, "lock_write_repository", lock).await.is_ok() {
+                    scope = write_scope(manager).await?;
+                }
+            }
             let locked_here = scope["locked"] == true
                 && scope["repositoryId"].as_str().is_some_and(|id| id.eq_ignore_ascii_case(&expected));
             if !locked_here {
-                return Err(BackendError::NotSent(
-                    "modelM8 is not locked to the run's repository; call lock_write_repository first".into(),
-                ));
+                return Err(BackendError::NotSent("modelM8 could not be locked to the run's repository".into()));
             }
         }
         match call_run_tool(manager, tool, arguments).await {

@@ -153,7 +153,7 @@ pub(crate) fn freeze(
         args.insert("repositoryId".into(), json!(bound));
     }
     if tool == "lock_write_repository" && args.keys().any(|key| key != "repositoryId") {
-        return Err("lock_write_repository takes only the target repositoryId".into());
+        return Err("lock_write_repository takes only the target repositoryId. You do not need it: JAIne locks the approved repository itself".into());
     }
     let target = ["modelId", "targetModelId", "symbolId", "probeId", "title", "name"]
         .iter()

@@ -132,7 +132,7 @@ The limit the provider runs the model with governs: Ollama's `runtime` value, re
 
 `context.budget` in `provider.finished` holds the limit, the budget, a likely and a cautious token estimate and `overBudget`. The estimate comes from what the same provider and model counted for earlier requests; `estimateErrorPercent` compares it with the count.
 
-When a request would not fit, older tool results are replaced by references the agent can read with `ims_read_result` (`context.movedResults`). If it still does not fit, the run says so once per worker in a `context.warning` event and sends the request anyway. Nothing is refused.
+When a request would not fit, JAIne removes earlier reasoning, then replaces older tool results and, if still needed, large arguments of older calls with references the agent can read with `ims_read_result`. It aims at 65 % of the budget and leaves the latest turn untouched. `context.movedResults` counts the results; `context.reduction` gives the estimate before and after, what was taken out and the calls since the previous reduction. If it still does not fit, the run says so once per worker in a `context.warning` event and sends the request anyway. Nothing is refused.
 
 ### What a request holds
 

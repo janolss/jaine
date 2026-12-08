@@ -1385,6 +1385,14 @@ impl Store {
         .map(|_| ())
     }
 
+    /// Whether this run's own journal says it created the model.
+    pub(crate) fn created_model(&self, run_id: &str, model_id: &str) -> Result<bool, StoreError> {
+        self.tx(|tx| Ok(tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM operations WHERE run_id=?1 AND state IN ('succeeded','reconciledApplied') AND json_extract(evidence,'$.createdModelId')=?2)",
+            params![run_id, model_id], |r| r.get(0),
+        )?))
+    }
+
     /// Binds the run to the repository its mandate names and reserves it.
     pub(crate) fn bind_repository(&self, run_id: &str, epoch: i64, repository_id: &str) -> Result<(), StoreError> {
         self.owned(run_id, epoch, &[RunState::Running, RunState::Reconciling], |tx, row| {
@@ -2570,7 +2578,7 @@ fn validate_plan_decision(tx: &Transaction, row: &Row, request: &DecisionRequest
         )?;
         let build_started: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM decisions WHERE run_id=?1 AND status='approved' AND json_extract(request, '$.purpose')='build_write')", [&row.run_id], |r| r.get(0))?;
         if row.forked_from.is_none() && !build_started && (total != 1 || verified != 1) {
-            return Err(StoreError::Invalid("pilot review requires one verified pilot model".into()));
+            return Err(StoreError::Invalid("pilot review requires one verified pilot model: run review_process_model on the pilot, which registers it".into()));
         }
         let model: Option<String> = tx.query_row("SELECT model_id FROM pilot_scope WHERE run_id=?1", [&row.run_id], |r| r.get(0)).optional()?.flatten();
         let Some(model) = model else { return Err(StoreError::Invalid("the pilot model has not been bound to its creation".into())); };

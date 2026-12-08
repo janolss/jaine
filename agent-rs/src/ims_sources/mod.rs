@@ -177,11 +177,27 @@ pub(crate) fn agent_context(
         mission_text: manifest.mission_text,
         manifest_summary: json!({"sourceManifestId": manifest_id, "sourceFolder": manifest.source_folder, "sources": manifest.sources}),
         tool_defs: json!([
-            {"name":"ims_source_list","description":"Lista versionsbundna källor och lässtatus","inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
+            {"name":"ims_source_list","description":"Lista versionsbundna källor och lässtatus, i sidor; fortsätt med nextOffset","inputSchema":{"type":"object","properties":{"offset":{"type":"integer","minimum":0}},"additionalProperties":false}},
             {"name":"ims_source_search","description":"Sök i alla läsbara källor; använd offset för att läsa träffen","inputSchema":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"],"additionalProperties":false}},
             {"name":"ims_source_read","description":"Läs källtext med teckenoffset; fortsätt med nextOffset","inputSchema":{"type":"object","properties":{"sourceId":{"type":"string"},"offset":{"type":"integer","minimum":0}},"required":["sourceId","offset"],"additionalProperties":false}}
         ]),
     })
+}
+
+const LIST_PAGE: usize = 50;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ListArgs { #[serde(default)] offset: usize }
+
+/// One page of the source list: what is needed to choose and read a source. The hashes
+/// that bind a source to its version stay with JAIne.
+fn list_page(sources: &[Source], offset: usize) -> Value {
+    let rows: Vec<Value> = sources.iter().skip(offset).take(LIST_PAGE)
+        .map(|s| json!({"sourceId":s.source_id,"name":s.name,"status":s.status,"chars":s.chars}))
+        .collect();
+    let next = offset.saturating_add(rows.len());
+    json!({"sources":rows,"total":sources.len(),"nextOffset":(next < sources.len()).then_some(next)})
 }
 
 #[derive(Deserialize)]
@@ -198,8 +214,8 @@ pub(crate) fn call_tool(
     let manifest = load_manifest(data, project_id, manifest_id)?;
     match name {
         "ims_source_list" => {
-            if args != json!({}) { return Err("Ogiltiga listargument".into()); }
-            Ok(json!({"sources":manifest.sources}))
+            let ListArgs { offset } = serde_json::from_value(args).map_err(|_| "Ogiltiga listargument".to_owned())?;
+            Ok(list_page(&manifest.sources, offset))
         }
         "ims_source_search" => {
             let SearchArgs { query } = serde_json::from_value(args).map_err(|error| error.to_string())?;
@@ -266,6 +282,18 @@ fn read_chunk(text: &str, offset: usize) -> Result<(String, usize, bool), String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_source_list_is_paged_and_complete() {
+        let source = |n: usize| Source { source_id: Uuid::new_v4(), name: format!("källa {n}"), status: "readable".into(), sha256: Some("a".repeat(64)), original_sha256: None, chars: n };
+        let sources: Vec<Source> = (0..LIST_PAGE + 3).map(source).collect();
+        let first = list_page(&sources, 0);
+        assert_eq!((first["total"].as_u64(), first["nextOffset"].as_u64()), (Some(53), Some(50)));
+        assert!(!first.to_string().contains("sha256"));
+        let last = list_page(&sources, 50);
+        assert_eq!(last["sources"].as_array().unwrap().len(), 3);
+        assert!(last["nextOffset"].is_null());
+    }
 
     #[test]
     fn reads_passages_beyond_legacy_extraction_limit() {

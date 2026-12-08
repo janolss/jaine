@@ -11,6 +11,8 @@
 //! - `hang-start`: write `pid`, hold an exclusive lock on `alive` (the OS releases it when this
 //!   process ends, so a test can tell that it is gone without OS-specific calls), then sleep.
 //! - `crash-after-init`: exit 1 after `tools/list` when generation > 1.
+//! - `write-lock`: offer the write-lock tools and a write instead; the lock is the file `locked`,
+//!   holding the repository id.
 use std::{
     fs::{self, OpenOptions},
     io::{BufRead, Write},
@@ -103,6 +105,26 @@ fn main() {
             send(&format!(
                 "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{{\"tools\":{{}}}},\"serverInfo\":{{\"name\":\"mock\",\"version\":\"1\"}}}}}}"
             ));
+        } else if line.contains("\"tools/list\"") && dir.join("write-lock").exists() {
+            let tools: Vec<String> = ["list_repositories", "get_write_scope", "lock_write_repository", "create_process_model"]
+                .iter()
+                .map(|name| format!("{{\"name\":\"{name}\",\"inputSchema\":{{\"type\":\"object\"}}}}"))
+                .collect();
+            send(&format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"tools\":[{}]}}}}", tools.join(",")));
+        } else if line.contains("\"tools/call\"") && dir.join("write-lock").exists() {
+            if line.contains("\"lock_write_repository\"") {
+                let repository = line.split("\"repositoryId\":\"").nth(1).and_then(|rest| rest.split('"').next());
+                let _ = fs::write(dir.join("locked"), repository.unwrap_or_default());
+            }
+            let text = if line.contains("\"get_write_scope\"") {
+                match fs::read_to_string(dir.join("locked")) {
+                    Ok(id) => format!("{{\\\"locked\\\":true,\\\"repositoryId\\\":\\\"{id}\\\"}}"),
+                    Err(_) => "{\\\"locked\\\":false}".to_string(),
+                }
+            } else {
+                "{}".to_string()
+            };
+            send(&format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"content\":[{{\"type\":\"text\",\"text\":\"{text}\"}}]}}}}"));
         } else if line.contains("\"tools/list\"") {
             send(&format!(
                 "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"tools\":[{{\"name\":\"list_repositories\",\"description\":\"discovered schema {generation}\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"query\":{{\"type\":\"string\"}}}}}}}},{{\"name\":\"find_models\",\"inputSchema\":{{\"type\":\"object\"}}}},{{\"name\":\"delete_model\",\"inputSchema\":{{\"type\":\"object\"}}}}]}}}}"

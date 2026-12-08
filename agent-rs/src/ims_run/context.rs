@@ -31,7 +31,7 @@ pilot, document root, mandate limits). Search first. State reasonable, reversibl
 - Ask for a human decision (ims_request_decision) only for an explicit gate in the assignment, for permission to \
 write, to have a repository created, or for a real obstacle that needs a business decision or new material. Say what you already did to resolve it.\n\
 - You cannot write to 2c8 until a decision has been approved: first request one that names the target repository \
-and what you will do (create, modify). After approval call lock_write_repository for that repository, then build. \
+and what you will do (create, modify). After approval build directly: JAIne locks modelM8 to that repository itself, so lock_write_repository and get_write_scope are not needed. \
 Other repositories, deleting and unlocking are not available.\n\
 - Propose the target repository in your first decision; never assume an existing repository is the target; if the user's task or chat names one, propose that one and quote the name. \
 If the target does not exist, request it with newRepository (name and languages); JAIne creates it after approval. Do not ask the user to create it.\n\
@@ -272,7 +272,7 @@ fn source_registry(summary: &str) -> String {
     }
     let end = summary[..end].rfind('\n').unwrap_or(end);
     format!(
-        "{}\n[The list goes on: {} sources in all. Get every one with ims_source_list.]",
+        "{}\n[The list goes on: {} sources in all. Get every one with ims_source_list, page by page.]",
         &summary[..end],
         summary.lines().filter(|line| line.starts_with("- ")).count()
     )

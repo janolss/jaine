@@ -180,7 +180,9 @@ async fn pilot_scope_binds_one_created_model_and_rejects_other_targets() {
     assert!(matches!(smoke, Outcome::Done { .. }), "{smoke:?}");
     let create = store.begin_operation(&run.run_id, epoch, &make("create_process_model", ToolClass::Create, json!({"title":"Pilotprocess"}))).unwrap();
     let model = "44444444-4444-4444-8444-444444444444";
-    store.finish_operation(&run.run_id, &create, store::OpResult::Succeeded, json!({"pilotModelId":model})).unwrap();
+    store.finish_operation(&run.run_id, &create, store::OpResult::Succeeded, json!({"pilotModelId":model,"createdModelId":model})).unwrap();
+    assert!(store.created_model(&run.run_id, model).unwrap());
+    assert!(!store.created_model(&run.run_id, OTHER).unwrap());
     assert!(store.begin_operation(&run.run_id, epoch, &make("create_process_model", ToolClass::Create, json!({"title":"Pilotprocess"}))).is_err());
     assert!(store.begin_operation(&run.run_id, epoch, &make("apply_model_proposal", ToolClass::Create, json!({"modelId":OTHER}))).is_err());
     assert!(store.begin_operation(&run.run_id, epoch, &make("apply_model_proposal", ToolClass::Create, json!({"modelId":model,"proposal":{"modelId":OTHER}}))).is_err());
@@ -1147,6 +1149,23 @@ pub(crate) mod agent_loop {
     }
 
     #[tokio::test]
+    async fn a_review_decision_asks_for_no_permission_and_a_missing_artifact_names_the_saved_ones() {
+        let store = store();
+        let backend = Mock::new(Mode::Ok);
+        let (run, _) = store.create_run(PROJECT, "review-classes", "m1", "i1", &agent()).unwrap();
+        let epoch = store.claim(&run.run_id).unwrap();
+        let provider = Provider::new(vec![
+            vec![("ims_save_artifact", json!({"name":"pilot_scope", "kind":"evidence", "content":"x"})), ("ims_read_artifact", json!({"name":"pilot-scope"}))],
+            vec![("ims_request_decision", json!({"title":"Granska", "summary":"x", "purpose":"pilot_review", "classes":["create","modify"]}))],
+        ]);
+        assert_eq!(run_drive(&store, &backend, &provider, &job(&store, &run.run_id, epoch, RunMode::Fresh)).await, End::Settled);
+        let heard = provider.seen.lock().unwrap().join("\n");
+        assert!(heard.contains("no such artifact; saved: pilot_scope"), "{heard}");
+        let view = store.view(&run.run_id).unwrap().unwrap();
+        assert!(view.pending_decision.unwrap().classes.is_empty());
+    }
+
+    #[tokio::test]
     async fn decision_rejects_unknown_or_missing_repository_and_uses_server_identity() {
         let store = store();
         let backend = Mock::new(Mode::Ok);
@@ -1624,4 +1643,20 @@ fn a_review_without_a_translation_result_is_not_read_as_one() {
     assert_eq!(super::agent::translations_of(&json!({"summary":{}})), None);
     let result = json!({"translations":{"passed":false,"symbolIds":["a"],"unchangedProperNames":["SAP"]}});
     assert_eq!(super::agent::translations_of(&serde_json::Value::String(result.to_string())), Some((false, vec!["a".into()], vec!["SAP".into()])));
+}
+
+#[tokio::test]
+async fn a_write_locks_the_runs_own_process_and_never_another_repository() {
+    use super::agent::RunBackend;
+    use super::gate::{Backend, BackendError};
+    let command = crate::test_support::mock_mcp();
+    let dir = command.parent().unwrap().to_owned();
+    std::fs::write(dir.join("write-lock"), "").unwrap();
+    let manager = Arc::new(crate::mcp::StdioManager::start(&command, 5000).await.unwrap());
+    let backend = RunBackend { reader: manager.clone(), writer: Some(manager.clone()) };
+    backend.call("create_process_model", json!({"repositoryId": REPO})).await.unwrap();
+    assert_eq!(std::fs::read_to_string(dir.join("locked")).unwrap(), REPO);
+    let other = backend.call("create_process_model", json!({"repositoryId": "44444444-4444-4444-8444-444444444444"})).await;
+    assert!(matches!(other, Err(BackendError::NotSent(_))));
+    assert_eq!(std::fs::read_to_string(dir.join("locked")).unwrap(), REPO, "an existing lock is not moved");
 }

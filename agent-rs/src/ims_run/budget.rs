@@ -11,10 +11,20 @@ pub(super) const REPLY_TOKENS: u64 = 4000;
 /// Bytes per token before anything is known about a model.
 const LIKELY_BYTES_PER_TOKEN: f64 = 3.0;
 const CAUTIOUS_BYTES_PER_TOKEN: f64 = 2.4;
-/// Messages at the end of the history that are never shortened.
+/// The latest turn is never shortened; older messages are kept with it up to this
+/// many, and only while they are small.
 const KEEP_RECENT: usize = 6;
+const KEEP_RECENT_BYTES: usize = 12_000;
+/// What a reduction aims at, as a share of the budget. It costs the provider's prompt
+/// cache, so it makes room for a long stretch of work.
+const TARGET: f64 = 0.65;
+/// Call arguments longer than this can be taken out too.
+const LARGE_ARGUMENT: usize = 1500;
+/// How many of the newest counted requests the estimate rests on.
+const RECENT_SAMPLES: usize = 8;
 /// Tool results shorter than this are not worth taking out.
 const WORTH_MOVING: usize = 600;
+const LEFT_OUT: &str = "[Left out to fit the context:";
 /// Used only when the limit is unknown.
 const UNKNOWN_LIMIT_BYTES: usize = 600_000;
 
@@ -33,9 +43,11 @@ pub(super) struct Calibration {
 impl Calibration {
     /// `samples` are (request bytes, input tokens the provider reported).
     pub(super) fn from(samples: &[(u64, u64)]) -> Self {
+        // Old extremes do not describe what the history holds now.
         let mut ratios: Vec<f64> = samples
             .iter()
             .filter(|(bytes, tokens)| *bytes > 0 && *tokens > 0)
+            .take(RECENT_SAMPLES)
             .map(|(bytes, tokens)| *tokens as f64 / *bytes as f64)
             .collect();
         ratios.sort_by(f64::total_cmp);
@@ -66,26 +78,60 @@ pub(super) fn input_budget(limit: u64, calibrated: bool) -> u64 {
     limit.saturating_sub(REPLY_TOKENS + margin)
 }
 
-/// A tool result taken out of the history, to be kept for reading again.
+/// Something taken out of the history. It is kept, and what can be needed again has a
+/// reference in its place.
 pub(super) struct Moved {
     pub(super) id: String,
     pub(super) tool: String,
     pub(super) content: String,
 }
 
+#[derive(Default)]
+pub(super) struct Reduction {
+    /// Everything taken out, to be stored.
+    pub(super) moved: Vec<Moved>,
+    pub(super) results: usize,
+    pub(super) reasoning: usize,
+    pub(super) arguments: usize,
+}
+
+impl Reduction {
+    fn keep(&mut self, tool: &str, content: String) -> String {
+        let id = uuid::Uuid::new_v4().to_string();
+        self.moved.push(Moved { id: id.clone(), tool: tool.to_owned(), content });
+        id
+    }
+}
+
 pub(super) fn bytes_of(messages: &[Message], tool_bytes: usize) -> usize {
     tool_bytes + messages.iter().map(|m| serde_json::to_vec(m).map_or(0, |b| b.len())).sum::<usize>()
 }
 
-/// Replaces older tool results with references until the history is within its target:
-/// four fifths of the budget, so that it is not done again at once. Calls and their
-/// answers stay paired; only the answer's text changes. Returns what was taken out.
+/// Where the part of the history that is left as it is begins.
+fn kept_from(messages: &[Message]) -> usize {
+    let len = messages.len();
+    let mut from = messages.iter().rposition(|m| m.role == "assistant").unwrap_or(len.saturating_sub(1));
+    let mut size = bytes_of(&messages[from..], 0);
+    while from > 0 && len - from < KEEP_RECENT {
+        size += bytes_of(&messages[from - 1..from], 0);
+        if size > KEEP_RECENT_BYTES {
+            break;
+        }
+        from -= 1;
+    }
+    from
+}
+
+/// Makes room when the request no longer fits: earlier reasoning goes first, then older
+/// tool results oldest first, then large arguments of older calls, until the history is
+/// within its target. Calls and their answers stay paired.
 pub(super) fn reduce(
     messages: &mut [Message],
     tool_bytes: usize,
     calibration: &Calibration,
     limit: Option<u64>,
-) -> Vec<Moved> {
+) -> Reduction {
+    let mut done = Reduction::default();
     let bytes = bytes_of(messages, tool_bytes);
     // How many bytes have to go, if any.
     let mut excess = match limit {
@@ -93,33 +139,57 @@ pub(super) fn reduce(
             let estimate = calibration.estimate(bytes);
             let budget = input_budget(limit, estimate.calibrated);
             if estimate.cautious <= budget {
-                return Vec::new();
+                return done;
             }
             let per_byte = estimate.cautious as f64 / bytes.max(1) as f64;
-            bytes.saturating_sub((budget as f64 * 0.8 / per_byte) as usize)
+            bytes.saturating_sub((budget as f64 * TARGET / per_byte) as usize)
         }
         None if bytes > UNKNOWN_LIMIT_BYTES => bytes - UNKNOWN_LIMIT_BYTES * 4 / 5,
-        None => return Vec::new(),
+        None => return done,
     };
-    let end = messages.len().saturating_sub(KEEP_RECENT);
-    let mut moved = Vec::new();
+    let end = kept_from(messages);
+    for message in messages.iter_mut().take(end) {
+        if let Some(thinking) = message.thinking.take() {
+            excess = excess.saturating_sub(thinking.len());
+            done.reasoning += 1;
+            done.keep("reasoning", thinking);
+        }
+    }
     for message in messages.iter_mut().take(end) {
         if excess == 0 {
             break;
         }
-        if message.role != "tool" || message.content.len() <= WORTH_MOVING {
+        if message.role != "tool" || message.content.len() <= WORTH_MOVING || message.content.starts_with(LEFT_OUT) {
             continue;
         }
-        let id = uuid::Uuid::new_v4().to_string();
         let tool = message.tool_name.clone().unwrap_or_default();
-        let reference = format!(
-            "[The earlier result of {tool} was left out to fit the context. Read it with ims_read_result id={id} if you need it.]"
-        );
-        let content = std::mem::replace(&mut message.content, reference);
-        excess = excess.saturating_sub(content.len().saturating_sub(message.content.len()));
-        moved.push(Moved { id, tool, content });
+        let content = std::mem::take(&mut message.content);
+        let length = content.len();
+        let id = done.keep(&tool, content);
+        message.content = format!("{LEFT_OUT} result of {tool}. Read it with ims_read_result id={id} if you need it.]");
+        excess = excess.saturating_sub(length.saturating_sub(message.content.len()));
+        done.results += 1;
     }
-    moved
+    for call in messages.iter_mut().take(end).flat_map(|m| m.tool_calls.iter_mut()) {
+        let tool = call.function.name.clone();
+        let Value::Object(arguments) = &mut call.function.arguments else { continue };
+        for value in arguments.values_mut() {
+            if excess == 0 {
+                return done;
+            }
+            let content = value.as_str().map_or_else(|| value.to_string(), str::to_owned);
+            if content.len() <= LARGE_ARGUMENT {
+                continue;
+            }
+            let length = content.len();
+            let id = done.keep(&tool, content);
+            let reference = format!("{LEFT_OUT} argument of {tool}. Read it with ims_read_result id={id}; do not send this text.]");
+            excess = excess.saturating_sub(length.saturating_sub(reference.len()));
+            *value = Value::String(reference);
+            done.arguments += 1;
+        }
+    }
+    done
 }
 
 /// What the run records about a request's budget.
@@ -150,23 +220,46 @@ mod tests {
         assert_eq!(input_budget(65_536, false), 65_536 - 4000 - 6553);
     }
 
+    fn turn(number: usize, size: usize) -> [Message; 2] {
+        let mut call = Message::new("assistant", "");
+        call.thinking = Some("t".repeat(500));
+        call.tool_calls = vec![serde_json::from_value(json!({"function": {"name": "ims_save_artifact", "arguments": {"name": "n", "content": "c".repeat(2000)}}})).unwrap()];
+        let mut result = Message::new("tool", format!("{number}:{}", "x".repeat(size)));
+        result.tool_name = Some("ims_source_read".into());
+        [call, result]
+    }
+
     #[test]
-    fn older_results_leave_the_history_only_when_it_does_not_fit() {
+    fn the_history_is_reduced_only_when_it_does_not_fit() {
         let mut messages = vec![Message::new("system", "s"), Message::new("user", "brief")];
         for number in 0..10 {
-            let mut message = Message::new("tool", format!("{number}:{}", "x".repeat(3000)));
-            message.tool_name = Some("ims_source_read".into());
-            messages.push(message);
+            messages.extend(turn(number, 3000));
         }
         let calibration = Calibration::from(&[(1000, 400)]);
-        assert!(reduce(&mut messages, 0, &calibration, Some(65_536)).is_empty());
-        let moved = reduce(&mut messages, 0, &calibration, Some(14_000));
-        assert!(!moved.is_empty());
-        assert!(moved[0].content.starts_with("0:"), "the oldest goes first");
-        assert!(messages[2].content.contains(&moved[0].id));
-        assert_eq!(messages.len(), 12);
-        let kept = &messages[messages.len() - KEEP_RECENT..];
-        assert!(kept.iter().all(|m| m.content.len() > 3000));
-        assert!(reduce(&mut messages, 0, &calibration, None).is_empty());
+        assert!(reduce(&mut messages, 0, &calibration, Some(65_536)).moved.is_empty());
+        let done = reduce(&mut messages, 0, &calibration, Some(14_000));
+        assert!(done.results > 0 && done.reasoning > 0);
+        let first = done.moved.iter().find(|m| m.tool == "ims_source_read").unwrap();
+        assert!(first.content.starts_with("0:"), "the oldest result goes first");
+        assert!(messages[3].content.contains(&first.id));
+        assert!(messages[2].thinking.is_none());
+        assert_eq!(messages.len(), 22);
+        // The latest turn is untouched.
+        assert!(messages[20].thinking.is_some() && messages[21].content.len() > 3000);
+        assert_eq!(messages[20].tool_calls[0].function.arguments["content"].as_str().unwrap().len(), 2000);
+        assert!(reduce(&mut messages, 0, &calibration, None).moved.is_empty());
+    }
+
+    #[test]
+    fn large_arguments_go_last_and_a_large_recent_result_does_not_stay_for_its_age() {
+        let mut messages = vec![Message::new("system", "s"), Message::new("user", "brief")];
+        messages.extend(turn(0, 100));
+        messages.extend(turn(1, 20_000));
+        messages.extend(turn(2, 100));
+        let done = reduce(&mut messages, 0, &Calibration::from(&[(1000, 400)]), Some(8_000));
+        assert_eq!(done.results, 1, "the large result before the latest turn is moved");
+        assert!(done.arguments > 0);
+        assert!(messages[2].tool_calls[0].function.arguments["content"].as_str().unwrap().starts_with(LEFT_OUT));
+        assert_eq!(messages[2].tool_calls[0].function.arguments["name"], "n");
     }
 }
