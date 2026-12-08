@@ -31,7 +31,7 @@ pilot, document root, mandate limits). Search first. State reasonable, reversibl
 - Ask for a human decision (ims_request_decision) only for an explicit gate in the assignment, for permission to \
 write, to have a repository created, or for a real obstacle that needs a business decision or new material. Say what you already did to resolve it.\n\
 - You cannot write to 2c8 until a decision has been approved: first request one that names the target repository \
-and what you will do (create, modify). After approval build directly: JAIne locks modelM8 to that repository itself, so lock_write_repository and get_write_scope are not needed. \
+and what you will do (create, modify). After approval build directly: JAIne locks modelM8 to that repository itself. \
 Other repositories, deleting and unlocking are not available.\n\
 - Propose the target repository in your first decision; never assume an existing repository is the target; if the user's task or chat names one, propose that one and quote the name. \
 State the repository languages in `languages` when you ask for the preparation review or name a target. Once approved they bind the run: the target must have every one of them. \

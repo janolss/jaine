@@ -13,6 +13,9 @@ use super::engine::Mode;
 use crate::mcp::BASE_FOR;
 
 pub(super) const ACTIVATE: &str = "ims_activate_tools";
+/// JAIne locks the approved repository itself, so these are never described to the model.
+/// A call to one is still answered by the gate.
+pub(super) const MANAGED: [&str; 2] = ["lock_write_repository", "get_write_scope"];
 
 fn name(tool: &Value) -> &str {
     tool["function"]["name"].as_str().unwrap_or("")
@@ -43,6 +46,7 @@ impl Toolset {
         earlier: &[String],
         full: bool,
     ) -> Self {
+        let allowed: Vec<Value> = allowed.into_iter().filter(|tool| !MANAGED.contains(&name(tool))).collect();
         // An older modelM8 marks nothing, and then everything is loaded.
         let marked = allowed.iter().any(|tool| tool.get(BASE_FOR).is_some());
         let basic = |tool: &Value| {
@@ -115,6 +119,16 @@ impl Toolset {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_lock_tools_are_never_offered() {
+        for full in [false, true] {
+            let allowed = vec![tool("get_write_scope"), tool("lock_write_repository"), tool("find_models")];
+            let mut tools = Toolset::new(allowed, vec![], Phase::Write { pilot: true }, Mode::Fresh, &[], full);
+            assert!(!tools.activate("lock_write_repository"));
+            assert_eq!(names(&tools.schemas()), vec!["find_models"]);
+        }
+    }
 
     fn tool(name: &str) -> Value {
         json!({"type": "function", "function": {"name": name, "parameters": {}}})

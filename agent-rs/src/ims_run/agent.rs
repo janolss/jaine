@@ -467,7 +467,7 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                 return End::Settled;
             }
             messages.push(Message::new("user", if trace.truncated() {
-                "Your reply was cut off at the length limit. Go on in smaller steps; save a large artifact in parts, the later ones with append."
+                "Your reply was cut off at the length limit before it did anything. Stop weighing alternatives: take the best one you have and call the tool now, its checks will judge it. Note open doubts in work-notes. Save a large artifact in parts, the later ones with append."
             } else {
                 "Continue the work with tools, or finish with ims_complete, ims_request_decision or ims_block."
             }));
@@ -484,7 +484,7 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
             }
             let tool_trace = trace.tool();
             let name = call.function.name.clone();
-            let listed = tools.is_known(&name)
+            let listed = tools.is_known(&name) || toolset::MANAGED.contains(&name.as_str())
                 || tool_schemas.as_array().is_some_and(|tools| tools.iter().any(|tool| tool["function"]["name"] == name.as_str()));
             let label = if listed { name.as_str() } else { "Okänt verktyg" };
             let activity = |kind, mut data: Value| {
@@ -1003,10 +1003,13 @@ async fn run_tool<P: LlmProvider, B: Backend>(
                 .unwrap_or_default();
             // A review asks for no permission; classes sent with one would only get it refused.
             let classes = if text("purpose").is_some_and(|p| p.ends_with("_review")) { Vec::new() } else { classes };
+            let purpose_asked = text("purpose");
             // The creation is all such a decision can ask; anything else sent with it is dropped.
             let creates = args.get("newRepository").is_some_and(|v| !v.is_null());
             let classes = if creates { Vec::new() } else { classes };
-            let purpose = text("purpose").filter(|_| !creates);
+            // Building the pilot always means both: its documents are linked by changing it.
+            let classes = if purpose_asked == Some("pilot_write") && !creates { vec![ToolClass::Create, ToolClass::Modify] } else { classes };
+            let purpose = purpose_asked.filter(|_| !creates);
             let mut request = DecisionRequest {
                 title: need("title")?.to_owned(),
                 summary: need("summary")?.to_owned(),

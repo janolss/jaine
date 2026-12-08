@@ -1311,6 +1311,33 @@ pub(crate) mod agent_loop {
     }
 
     #[tokio::test]
+    async fn a_pilot_mandate_always_covers_creating_and_changing() {
+        let store = store();
+        let backend = Mock::new(Mode::Ok);
+        let (run, _) = store.create_run(PROJECT, "pilot-classes", "m1", "ims-plan-v3", &agent()).unwrap();
+        let run = run.run_id;
+        let epoch = store.claim(&run).unwrap();
+        let mut ids = Vec::new();
+        for item in ["sources", "register", "preparation", "design", "pilot_scope"] {
+            let content = if item == "pilot_scope" { r#"{"pilotTitle":"Pilot"}"# } else { "underlag" };
+            let artifact = store.save_artifact(&run, epoch, item, "analysis", content, &json!([])).unwrap();
+            store.record_plan_evidence(&run, epoch, item, &artifact.artifact_id).unwrap();
+            ids.push(artifact.artifact_id);
+        }
+        let review = DecisionRequest { title: "Underlag".into(), summary: "Granska".into(), evidence: ids[..3].to_vec(), repository_id: None, classes: vec![], area: None, new_repository: None, languages: vec!["sv_SE".into(), "en_GB".into()] };
+        store.request_decision_with_identity(&run, epoch, &review, None, Some("preparation_review")).unwrap();
+        let waiting = store.view(&run).unwrap().unwrap();
+        let mut approve = cmd("prep", waiting.revision, CommandKind::Approve);
+        approve.decision_id = Some(waiting.pending_decision.unwrap().decision_id);
+        store.command(&run, &approve).unwrap();
+        let epoch = store.current_epoch(&run).unwrap();
+        let provider = Provider::new(vec![vec![("ims_request_decision", json!({"title":"Pilot", "summary":"x", "purpose":"pilot_write", "repositoryId": REPO, "classes":["create"], "evidence": ids[3..5]}))]]);
+        run_drive(&store, &backend, &provider, &job(&store, &run, epoch, RunMode::Continue)).await;
+        let view = store.view(&run).unwrap().unwrap();
+        assert_eq!(view.pending_decision.expect("the mandate was asked").classes, vec![ToolClass::Create, ToolClass::Modify]);
+    }
+
+    #[tokio::test]
     async fn decision_rejects_unknown_or_missing_repository_and_uses_server_identity() {
         let store = store();
         let backend = Mock::new(Mode::Ok);
