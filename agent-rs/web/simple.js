@@ -1436,7 +1436,6 @@ async function loadDebugLog() {
       ? `Debugloggning är på. Filen: ${log.path || "okänd"}.`
       : "Debugloggning är av. Slå på den i tray-appens inställningar och försök igen.";
     $("debug-log-text").hidden = false;
-    $("debug-log-clear").hidden = !log.enabled;
     $("debug-log-text").textContent = log.text || "(Loggen är tom.)";
     $("debug-log-text").scrollTop = $("debug-log-text").scrollHeight;
   } catch (error) {
@@ -1449,7 +1448,7 @@ $("debug-log-clear").addEventListener("click", async () => {
     await request("/v1/debug-log", { method: "DELETE" });
     await loadDebugLog();
   } catch (error) {
-    $("debug-log-state").textContent = `Loggen kunde inte rensas: ${error.message}`;
+    $("debug-log-state").textContent = `Loggen kunde inte nollställas: ${error.message}`;
   }
 });
 

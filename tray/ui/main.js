@@ -65,6 +65,7 @@ $("two-c8").addEventListener("submit", (event) => {
 });
 $("copilot-login").addEventListener("click", () => run($("copilot-login"), () => invoke("copilot_login").catch((e) => say(e))));
 $("open-log").addEventListener("click", () => run($("open-log"), () => invoke("open_log").catch((e) => say(e))));
+$("clear-log").addEventListener("click", () => run($("clear-log"), () => invoke("clear_log").then(() => say("Debugloggen är nollställd.")).catch((e) => say(e))));
 $("codex-login").addEventListener("click", () => run($("codex-login"), () => invoke("codex_login").catch((e) => say(e))));
 $("codex-sandbox").addEventListener("click", () => {
   if (!window.confirm("Förbereda Codex Windows-sandlåda? Det kan ändra lokala sandlådeinställningar och behörigheter.")) return;

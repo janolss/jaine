@@ -2,8 +2,8 @@
 //!
 //! Off unless the agent was started with `JAINE_DEBUG_LOG=1` (the tray sets it from its
 //! settings). When on, `debug.log` in the data folder records what is called, where it goes and
-//! with which data: calls to modelM8 with arguments and result, requests to Ollama, and requests
-//! to the agent itself. Keys and tokens never reach the file; the content of documents and
+//! with which data: calls to modelM8 with arguments and result, requests to Ollama, what an IMS
+//! run sends its model and gets back with every tool call, and requests to the agent itself. Keys and tokens never reach the file; the content of documents and
 //! models does, which is why it is off by default.
 
 use serde_json::{Map, Value, json};
@@ -14,8 +14,9 @@ use std::{
 };
 
 const FILE: &str = "debug.log";
-const MAX_BYTES: u64 = 20 * 1024 * 1024;
-const MAX_STRING: usize = 20_000;
+const MAX_BYTES: u64 = 100 * 1024 * 1024;
+/// Long enough for a whole system prompt or tool result; the point is to see the data.
+const MAX_STRING: usize = 200_000;
 
 static ACTIVE: OnceLock<LogState> = OnceLock::new();
 
@@ -183,8 +184,16 @@ pub(crate) fn tail(max_bytes: u64) -> String {
     }
 }
 
+/// Empties the log and removes the rotated one.
 pub(crate) fn clear() -> bool {
-    path().is_some_and(|path| std::fs::write(path, b"").is_ok())
+    let Some(active) = ACTIVE.get() else { return false };
+    let _guard = active.write.lock();
+    active.path.as_deref().is_some_and(clear_files)
+}
+
+fn clear_files(path: &Path) -> bool {
+    let rotated = std::fs::remove_file(path.with_extension("log.1"));
+    std::fs::write(path, b"").is_ok() && rotated.map_or_else(|error| error.kind() == std::io::ErrorKind::NotFound, |()| true)
 }
 
 use axum::{
@@ -279,6 +288,20 @@ mod tests {
         assert_eq!(cleaned["args"]["n"], 1);
         assert!(cleaned["long"].as_str().unwrap().ends_with("[+5 tecken]"));
         assert_eq!(cleaned["header"], "Authorization: Bearer *** ok");
+    }
+
+    #[test]
+    fn clearing_removes_the_rotated_log_too() {
+        let dir = std::env::temp_dir().join(format!("jaine-log-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(FILE);
+        std::fs::write(&path, "rad").unwrap();
+        std::fs::write(path.with_extension("log.1"), "äldre").unwrap();
+        assert!(clear_files(&path));
+        assert_eq!(std::fs::read(&path).unwrap(), b"");
+        assert!(!path.with_extension("log.1").exists());
+        assert!(clear_files(&path), "nothing rotated is fine");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

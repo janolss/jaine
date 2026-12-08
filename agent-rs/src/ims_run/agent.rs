@@ -358,6 +358,8 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
     let system_digest = super::store::digest(&messages[0].content);
     let mut previous_tools: Option<String> = None;
     let previous_context = store.last_inference_context(run_id).ok().flatten();
+    // The messages already written to the debug log, so each is written once.
+    let mut logged: Vec<String> = Vec::new();
     while round < MAX_ROUNDS {
         round += 1;
         if d.job.cancel.is_cancelled() {
@@ -467,6 +469,9 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
             };
             let _ = store.activity(run_id, epoch, "context.warning", &message, context["budget"].clone());
         }
+        if crate::debuglog::enabled() {
+            log_request(run_id, epoch, round, &messages, &tool_schemas, &mut logged);
+        }
         let deadline = tokio::time::Instant::now() + d.inference_policy.total(d.provider);
         let mut attempt = 1;
         let (assistant, trace) = loop {
@@ -510,6 +515,10 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
             && store.acknowledge_messages(run_id, epoch, *seq).is_err() {
                 return End::Failed("Leveransen av nya kommentarer kunde inte sparas.".into());
             }
+        if crate::debuglog::enabled() {
+            crate::debuglog::log("ims.reply", json!({"runId": run_id, "epoch": epoch, "iteration": round, "message": &assistant}));
+            logged.push(serde_json::to_string(&assistant).unwrap_or_default());
+        }
         let calls = assistant.tool_calls.clone();
         let reply = assistant.content.trim().to_owned();
         messages.push(assistant);
@@ -549,6 +558,9 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                 activity("tool.completed", json!({"ok": false, "errorKind": reason, "error": clip(why, MAX_ERROR_TEXT)}));
             };
             activity("tool.started", json!({}));
+            if crate::debuglog::enabled() {
+                crate::debuglog::log("ims.tool.call", json!({"runId": run_id, "epoch": epoch, "iteration": round, "tool": &name, "args": &call.function.arguments}));
+            }
             let mut args = match call.arguments() {
                 Ok(args) => args,
                 Err(error) => {
@@ -795,6 +807,9 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                 return End::Failed("Den lästa källan kunde inte noteras.".into());
             }
             activity("tool.completed", completed);
+            if crate::debuglog::enabled() {
+                crate::debuglog::log("ims.tool.result", json!({"runId": run_id, "epoch": epoch, "iteration": round, "tool": &name, "text": &text}));
+            }
             let mut message = Message::new("tool", text);
             message.tool_name = Some(name);
             messages.push(message);
@@ -807,6 +822,17 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
     }
     let _ = store.block(run_id, epoch, "Agenten nådde rundgränsen; Fortsätt för att gå vidare från sparat läge.", json!({}));
     End::Settled
+}
+
+/// What this request adds to the conversation already logged; from the first message that
+/// differs, so a shortened history is shown as it is now sent.
+fn log_request(run_id: &str, epoch: i64, iteration: usize, messages: &[Message], tools: &Value, logged: &mut Vec<String>) {
+    let now: Vec<String> = messages.iter().map(|message| serde_json::to_string(message).unwrap_or_default()).collect();
+    let from = now.iter().zip(logged.iter()).take_while(|(a, b)| a == b).count();
+    let names: Vec<&Value> = tools.as_array().into_iter().flatten().map(|tool| &tool["function"]["name"]).collect();
+    crate::debuglog::log("ims.request", json!({"runId": run_id, "epoch": epoch, "iteration": iteration,
+        "fromMessage": from, "messageCount": messages.len(), "messages": &messages[from..], "tools": names}));
+    *logged = now;
 }
 
 /// Only saves work already done; a failure means the next worker starts from a brief.

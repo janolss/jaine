@@ -148,6 +148,17 @@ IMS says which kinds of 2c8 work a phase does (`explore` and `design` before a w
 
 `representation` says what was measured. For Ollama it is the messages and tools exactly as they are in the request body. For other providers it is JAIne's own messages, before the adapter reshapes them.
 
+The debug log has the data itself, for every provider:
+
+| Entry | Content |
+|---|---|
+| `ims.request` | The messages this request adds, from `fromMessage` on (all of them on a worker's first request), and the tool names |
+| `ims.reply` | The model's message: text, reasoning and tool calls |
+| `ims.tool.call`, `ims.tool.result` | Each tool call of the agent, its arguments and the text it got back |
+| `modelm8.call`, `modelm8.result`, `modelm8.error` with `run: true` | What went to modelM8 and what it answered, JAIne's own calls included |
+
+Strings are cut at 200 000 characters. The file is rotated to `debug.log.1` at 100 MB; "Nollställ loggen" empties both.
+
 The run keeps only the latest request's roles, tool names, sizes and SHA-256 digests, never its text. With debug logging enabled, `ims.prompt` lists them for each request, at most 200 messages and 200 tools.
 
 Equal fingerprints show that JAIne sent the same input. The provider's template can still render a different token prefix, so a cache miss with an unchanged prefix has another cause or an unknown one.

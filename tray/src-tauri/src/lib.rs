@@ -337,6 +337,14 @@ async fn open_log(app: AppHandle, state: tauri::State<'_, Arc<App>>) -> Result<(
 }
 
 #[tauri::command]
+async fn clear_log(state: tauri::State<'_, Arc<App>>) -> Result<(), String> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || endpoint(&state)?.clear_debug_log())
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
 async fn restart(app: AppHandle, state: tauri::State<'_, Arc<App>>) -> Result<(), String> {
     let state = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || restart_agent(&app, &state))
@@ -365,6 +373,7 @@ pub fn run() {
             setup_codex_sandbox,
             set_options,
             open_log,
+            clear_log,
             restart
         ])
         .setup(|app| {

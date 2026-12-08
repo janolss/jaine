@@ -912,7 +912,23 @@ pub(crate) async fn call_run_tool(
     name: &str,
     arguments: serde_json::Map<String, Value>,
 ) -> Result<McpTextResult, RunCallError> {
-    let result = match manager.call_discovered_tool(name, arguments).await {
+    // An IMS run's own calls, the agent's and JAIne's, with what was sent and answered.
+    if crate::debuglog::enabled() {
+        crate::debuglog::log("modelm8.call", serde_json::json!({"tool": name, "run": true, "args": &arguments}));
+    }
+    let started = std::time::Instant::now();
+    let answered = manager.call_discovered_tool(name, arguments).await;
+    if crate::debuglog::enabled() {
+        let ms = started.elapsed().as_millis() as u64;
+        match &answered {
+            Ok(result) => {
+                let text: Vec<&str> = result.content.iter().filter_map(|content| content.as_text().map(|text| text.text.as_str())).collect();
+                crate::debuglog::log("modelm8.result", serde_json::json!({"tool": name, "run": true, "ms": ms, "isError": result.is_error, "text": text.join("\n"), "structured": result.structured_content}));
+            }
+            Err(error) => crate::debuglog::log("modelm8.error", serde_json::json!({"tool": name, "run": true, "ms": ms, "error": format!("{error:?}")})),
+        }
+    }
+    let result = match answered {
         Ok(result) => result,
         Err(error) if error.stopped_before_execution() => {
             return Err(RunCallError::NotSent(error.to_string()));

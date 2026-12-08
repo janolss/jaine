@@ -142,6 +142,24 @@ impl Endpoint {
         Ok(value["path"].as_str().map(str::to_owned))
     }
 
+    /// Empties the debug log, the rotated one included.
+    pub fn clear_debug_log(&self) -> Result<(), String> {
+        let mut reply = Self::client()
+            .delete(format!("{}/v1/debug-log", self.base_url))
+            .header("Authorization", format!("Bearer {}", self.token))
+            .call()
+            .map_err(|error| error.to_string())?;
+        if !reply.status().is_success() {
+            return Err(format!("Agenten svarade {}", reply.status()));
+        }
+        let value: serde_json::Value = reply.body_mut().read_json().map_err(|error| error.to_string())?;
+        if value["cleared"] == true {
+            Ok(())
+        } else {
+            Err("Loggen kunde inte nollställas.".into())
+        }
+    }
+
     /// `apiKey` empty means "keep the saved key"; the agent only allows that for
     /// the address the key was saved for.
     pub fn save_2c8(
