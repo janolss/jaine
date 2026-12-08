@@ -147,7 +147,7 @@ fn approved_pilot(key: &str) -> (Arc<Store>, String, i64) {
     let mut approve = cmd("smoke-prep", store.view(&run.run_id).unwrap().unwrap().revision, CommandKind::Approve);
     approve.decision_id = Some(prep.decision_id); store.command(&run.run_id, &approve).unwrap();
     epoch = store.current_epoch(&run.run_id).unwrap();
-    let pilot = DecisionRequest { title: "Pilot".into(), summary: "Skapa".into(), evidence: ids[3..].to_vec(), repository_id: Some(REPO.into()), classes: vec![ToolClass::Create], area: None, new_repository: None, languages: vec![] };
+    let pilot = DecisionRequest { title: "Pilot".into(), summary: "Skapa".into(), evidence: ids[3..].to_vec(), repository_id: Some(REPO.into()), classes: vec![ToolClass::Create, ToolClass::Modify], area: None, new_repository: None, languages: vec![] };
     let pilot = store.request_decision_with_identity(&run.run_id, epoch, &pilot, None, Some("pilot_write")).unwrap();
     let mut approve = cmd("smoke-pilot", store.view(&run.run_id).unwrap().unwrap().revision, CommandKind::Approve);
     approve.decision_id = Some(pilot.decision_id); store.command(&run.run_id, &approve).unwrap();
@@ -1092,7 +1092,7 @@ pub(crate) mod agent_loop {
         }
         assert!(has(&preparing, &["\n1. ", "\n5. ", "pilot_scope ska vara JSON", "Underlaget register ska vara JSON"]));
         assert!(lacks(&preparing, &["\n6. ", "\n9. ", "ska pilot_approval vara JSON", "appliedDecisionIds"]));
-        assert!(has(&piloting, &["\n6. ", "\n7. ", "\n8. ", "pilot_build ska vara JSON", "Pilotmandatet tillåter"]));
+        assert!(has(&piloting, &["\n6. ", "\n7. ", "\n8. ", "Underlaget för pilot_build", "Pilotmandatet tillåter"]));
         assert!(lacks(&piloting, &["\n1. ", "\n9. ", "ska pilot_approval vara JSON", "Underlaget build"]));
         assert_eq!(approved, building);
         assert!(has(&building, &["\n8. ", "\n9. ", "\n11. ", "ska pilot_approval vara JSON", "Underlaget build", "Underlaget review", "Underlaget register", "appliedDecisionIds"]));
@@ -1302,7 +1302,7 @@ pub(crate) mod agent_loop {
             self.0.lock().unwrap().push(tool.to_owned());
             Ok(match tool {
                 "apply_model_proposal" => json!({"data":{"modelId":args["modelId"],"placed":[{"title":"Steg"}],"linked":{"usedBy":1}},"methodologyNotes":["allmänt råd"]}),
-                "review_process_model" => json!({"modelId":args["modelId"],"modelTitle":"Pilot","summary":{"errorCount":0,"warningCount":2},"correctionTools":["delete_canvas_edge","delete_model"]}),
+                "review_process_model" => json!({"modelId":args["modelId"],"modelTitle":"Pilot","summary":{"errorCount":0,"warningCount":2},"correctionTools":["delete_canvas_edge","delete_model"],"translations":{"passed":true,"symbolIds":["77777777-7777-4777-8777-777777777777"]}}),
                 "list_languages" => json!({"data":[{"uuid":"sv","name":"Svenska","defaultLanguage":true}]}),
                 _ => json!({"data":[]}),
             })
@@ -1340,6 +1340,34 @@ pub(crate) mod agent_loop {
         for kind in ["model.reviewed", "model.recorded"] {
             assert!(events.iter().any(|e| e.kind == kind), "{kind}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_title_for_a_symbol_added_since_the_last_review_is_checked_against_a_new_one() {
+        let (store, run, epoch) = super::approved_pilot("new-symbol");
+        let model = "44444444-4444-4444-8444-444444444444";
+        let backend = ReviewedRepository(Default::default());
+        let smoke = store.begin_operation(&run, epoch, &super::store::OpIntent { tool: "run_ims_document_smoke".into(), class: ToolClass::Create, repository_id: REPO.into(), target: None, args_digest: "d".into(), summary: "smoke".into(), args: json!({}) }).unwrap();
+        store.finish_operation(&run, &smoke, super::store::OpResult::Succeeded, json!({"smokePassed": true})).unwrap();
+        let create = store.begin_operation(&run, epoch, &super::store::OpIntent { tool: "create_process_model".into(), class: ToolClass::Create, repository_id: REPO.into(), target: None, args_digest: "d".into(), summary: "create".into(), args: json!({"title":"Pilot"}) }).unwrap();
+        store.finish_operation(&run, &create, super::store::OpResult::Succeeded, json!({"pilotModelId": model, "createdModelId": model})).unwrap();
+        let provider = Provider::new(vec![
+            vec![("update_titles", json!({"repositoryId": REPO, "symbolId": "77777777-7777-4777-8777-777777777777", "title": "Sales"}))],
+            vec![("ims_block", json!({"reason": "slut"}))],
+        ]);
+        let sources: Arc<dyn Sources> = Arc::new(FakeSources);
+        let catalogue = json!([
+            {"type": "function", "function": {"name": "update_titles", "parameters": {"properties": {"repositoryId": {}}}}, "baseFor": ["model"]},
+            {"type": "function", "function": {"name": "review_process_model", "parameters": {"properties": {"repositoryId": {}}}}, "baseFor": ["model"]},
+        ]);
+        let j = job(&store, &run, epoch, RunMode::Continue);
+        drive(Drive { provider: &provider, backend: &backend, store: &store, sources: &sources, data: std::path::Path::new(""), job: &j, modelm8_tools: &catalogue, method: Default::default(), call_timeout: Duration::from_secs(2), inference_policy: Default::default() }).await;
+        let calls = backend.0.lock().unwrap().clone();
+        let order: Vec<&str> = calls.iter().map(String::as_str).filter(|c| matches!(*c, "review_process_model" | "update_titles")).collect();
+        assert_eq!(order, ["review_process_model", "update_titles"]);
+        let missing = store.decision_evidence(&run, "pilot_review").unwrap_err().to_string();
+        assert!(missing.contains("repository_setup") && missing.contains("pilot_build"), "{missing}");
+        assert_eq!(store.decision_evidence(&run, "pilot_write").unwrap().len(), 2);
     }
 
     #[tokio::test]

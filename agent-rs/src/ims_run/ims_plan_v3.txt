@@ -38,14 +38,14 @@ Behåll helhetsplanen i varje modellkonversation. För löpande anteckningar och
 
 För vart och ett av arbetsmomenten 1–11 ska du spara ett underlag som visar arbetet, dess källor, resultat och kontroller och registrera den aktuella artefaktens ID med ims_record_plan_item. Använd i ordning itemId sources, register, preparation, design, pilot_scope, repository_setup, pilot_build, pilot_approval, build, review och delivery. När ett underlag ändras ska du granska och registrera aktuell version igen. En registrering ersätter inte nödvändiga kontroller eller användarens godkännanden.
 
-Vid beslut använder du ims_request_decision med purpose preparation_review, pilot_write, pilot_review, build_write eller delivery_review. Ange i evidence de aktuella artefakt-ID:n som beslutet gäller. Först bekräftas förberedelsernas tre underlag, sedan design och pilotomfattning inför pilotens skrivmandat. För pilotgranskning krävs registrerat repo- och pilotunderlag samt en verifierad pilotmodell. Återstående bygge kräver godkänd aktuell pilot och registrerade pilotbeslut. Slutligt leveransbeslut ska hänvisa till aktuellt bygg-, gransknings- och leveransunderlag.
+Vid beslut använder du ims_request_decision med purpose preparation_review, pilot_write, pilot_review, build_write eller delivery_review. JAIne lägger själv till de registrerade underlag beslutet gäller; ange i evidence bara annat du vill hänvisa till. Först bekräftas förberedelsernas tre underlag, sedan design och pilotomfattning inför pilotens skrivmandat. För pilotgranskning krävs registrerat repo- och pilotunderlag samt en verifierad pilotmodell. Återstående bygge kräver godkänd aktuell pilot och registrerade pilotbeslut. Slutligt leveransbeslut ska hänvisa till aktuellt bygg-, gransknings- och leveransunderlag.
 
 @@ prepare
 Underlaget för pilot_scope ska vara JSON med fältet pilotTitle som anger namnet på den enda pilotmodell som användaren godkänner.
 @@ prepare pilot
 Hämta modelM8:s metod för den avgränsade piloten och följ dess anvisningar för modellbygge och dokumentkoppling. Pilotmandatet tillåter enbart den godkända pilotmodellen och nödvändiga förberedelser i målrepot.
 @@ pilot
-Underlaget för pilot_build ska vara JSON med pilotModelId och de källbaserade resultaten och kontrollerna. Läs tillbaka den skapade modellen och registrera den som verifierad innan pilotgranskningen begärs.
+Underlaget för pilot_build ska redovisa de källbaserade resultaten och kontrollerna; JAIne vet vilken modell som är piloten och granskar om den vid behov när pilotgranskningen begärs.
 @@ pilot build
 Om modelM8 inte kan verifiera en planerad dokumentkopplings omfattning ska hindret redovisas och ingen osäker koppling göras.
 @@ build

@@ -87,12 +87,12 @@ fn run_tool_definitions() -> Vec<Value> {
     vec![
         f("ims_report_step", "Report what you are working on now (short label, shown to the user).",
             json!({"step": {"type": "string"}}), &["step"]),
-        f("ims_save_artifact", "Save a versioned work result. Use name 'work-notes' for your own working memory. sourceRefs are the source ids the content rests on. With append, content is added to the end of the latest version.",
+        f("ims_save_artifact", "Save a versioned work result. Use name 'work-notes' for your own working memory. sourceRefs are the sourceId values of the source documents the content rests on, never artifact ids. With append, content is added to the end of the latest version.",
             json!({"name": {"type": "string"}, "kind": {"type": "string"}, "content": {"type": "string"}, "append": {"type": "boolean"},
                    "sourceRefs": {"type": "array", "items": {"type": "string"}}}), &["name", "kind", "content"]),
         f("ims_read_artifact", "Read an artifact by the name it was saved under (not its kind or id) and optional version, in pages. Pass nextOffset to read the next page.",
             json!({"name": {"type": "string"}, "version": {"type": "integer", "minimum": 1}, "offset": {"type": "integer", "minimum": 0}}), &["name"]),
-        f("ims_record_plan_item", "Register the current artifact containing the evidence for a completed IMS plan item. A newer artifact version makes the registration stale.",
+        f("ims_record_plan_item", "Register the current artifact containing the evidence for a completed IMS plan item. Each item needs its own artifact. A newer artifact version makes the registration stale.",
             json!({"itemId": {"type": "string"}, "artifactId": {"type": "string"}}), &["itemId", "artifactId"]),
         f("ims_read_messages", "Read user comments in sequence order. Pass nextAfter to read the next page; comments do not themselves grant permission.",
             json!({"after": {"type": "integer", "minimum": 0}}), &[]),
@@ -689,6 +689,13 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                     && args.get("languageId").is_none_or(Value::is_null)
                     && args.get("documentIds").is_none_or(|value| value.is_null() || value.as_array().is_some_and(Vec::is_empty))
                     && args.get("requireRootsIfDocuments").and_then(Value::as_bool) != Some(false);
+                if name == "update_titles" && phase == (Phase::Write { pilot: true })
+                    && store.pilot_review_state(run_id).is_ok_and(|state| state.is_some_and(|pilot| !pilot.current && names_unknown_symbol(&args, &pilot.symbols)))
+                    && let Err(why) = review_pilot_again(&d, mode).await
+                {
+                    let _ = store.block(run_id, epoch, &why, json!({}));
+                    return End::Settled;
+                }
                 let execute = handle.execute_traced(&name, args, has_repo, Some(tool_trace));
                 let outcome = if class == Some(ToolClass::Read) {
                     tokio::select! {
@@ -773,7 +780,7 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                             Some(model) => tokio::select! {
                                 biased;
                                 () = d.job.cancel.cancelled() => return End::Cancelled,
-                                review = review_of(&d, &handle, &view, model) => review.map(|review| (model.to_owned(), result, review)),
+                                review = review_of(&d, &handle, &view, model, &[]) => review.map(|review| (model.to_owned(), result, review)),
                             },
                             None => None,
                         }
@@ -1049,6 +1056,14 @@ fn load_corrections(store: &Store, run_id: &str, phase: Phase, tools: &mut tools
     Ok(())
 }
 
+/// Whether a title change names a symbol the last review did not see.
+fn names_unknown_symbol(args: &Map<String, Value>, known: &[String]) -> bool {
+    let items = args.get("items").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_object);
+    std::iter::once(args).chain(items)
+        .filter_map(|entry| entry.get("symbolId").and_then(Value::as_str))
+        .any(|id| !known.iter().any(|symbol| symbol == id))
+}
+
 /// The tools a review names for correcting what it found.
 fn correction_tools(review: &Value) -> Vec<String> {
     let parsed;
@@ -1062,11 +1077,27 @@ fn correction_tools(review: &Value) -> Vec<String> {
     review["correctionTools"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect()
 }
 
+/// Reviews the pilot after changes made since its last review, with the proper names declared
+/// then, so that what JAIne knows about the pilot is current.
+async fn review_pilot_again<P: LlmProvider, B: Backend>(d: &Drive<'_, P, B>, mode: Mode) -> Result<(), String> {
+    let (store, run_id, epoch) = (d.store, d.job.run_id.as_str(), d.job.epoch);
+    let Some(pilot) = store.pilot_review_state(run_id).map_err(|e| e.to_string())? else { return Ok(()) };
+    let view = store.view(run_id).map_err(|e| e.to_string())?.ok_or("run not found")?;
+    let handle = RunHandle { store, backend: d.backend, run_id, epoch, call_timeout: d.call_timeout };
+    if let Some(review) = review_of(d, &handle, &view, &pilot.model, &pilot.unchanged).await {
+        record_review(store, &view, mode, epoch, &review, Some(&pilot.model))?;
+    }
+    Ok(())
+}
+
 /// The review of a model just written; `None` leaves the agent to ask for it.
-async fn review_of<P: LlmProvider, B: Backend>(d: &Drive<'_, P, B>, handle: &RunHandle<'_, B>, view: &RunView, model: &str) -> Option<Value> {
+async fn review_of<P: LlmProvider, B: Backend>(d: &Drive<'_, P, B>, handle: &RunHandle<'_, B>, view: &RunView, model: &str, unchanged: &[String]) -> Option<Value> {
     let offered = d.modelm8_tools.as_array().is_some_and(|tools| tools.iter().any(|tool| tool["function"]["name"] == "review_process_model"));
     let repository = view.repository_id.as_deref().filter(|_| offered)?;
-    let args = json!({"repositoryId": repository, "modelId": model});
+    let mut args = json!({"repositoryId": repository, "modelId": model});
+    if !unchanged.is_empty() {
+        args["unchangedTitles"] = json!(unchanged);
+    }
     match handle.execute("review_process_model", args.as_object().cloned()?, true).await {
         Outcome::Done { result, .. } => match result {
             Value::String(text) => serde_json::from_str(&text).ok(),
@@ -1123,6 +1154,17 @@ fn review_errors_of(result: &Value) -> Option<(String, i64, i64)> {
     Some((model, errors, warnings))
 }
 
+/// The field a plan item's evidence must have for JAIne to use it later.
+fn evidence_shape(item: &str) -> Option<(&'static str, &'static str)> {
+    Some(match item {
+        "pilot_scope" => ("pilotTitle", r#"{"pilotTitle":"…"}"#),
+        "pilot_approval" => ("decisions", r#"{"pilotBuildArtifactId":"…","pilotReviewDecisionId":"…","feedbackDecisionIds":[],"feedbackMessageSeqs":[],"decisions":[]}"#),
+        "build" => ("processes", r#"{"processes":[{"processId":"…","modelId":"…"}]}"#),
+        "review" => ("models", r#"{"models":[{"modelId":"…","errors":0,"warnings":0}]}"#),
+        _ => return None,
+    })
+}
+
 #[allow(clippy::too_many_arguments)] // the loop state one tool call reads and updates
 async fn run_tool<P: LlmProvider, B: Backend>(
     d: &Drive<'_, P, B>,
@@ -1150,9 +1192,15 @@ async fn run_tool<P: LlmProvider, B: Backend>(
             let refs_array = refs.as_array().ok_or("sourceRefs must be an array")?;
             let source_ids: Vec<String> = refs_array.iter().map(|value| value.as_str().filter(|s| !s.is_empty()).map(str::to_owned).ok_or("invalid source reference")).collect::<Result<_, _>>()?;
             let view = store.view(run_id).map_err(err)?.ok_or("run not found")?;
-            if view.instruction_version == "ims-plan-v3" {
-                d.sources.validate_refs(d.data, &view.project_id, &view.source_manifest_id, &source_ids)?;
+            let mut artifacts = Vec::new();
+            let mut sources = Vec::new();
+            for id in source_ids {
+                if store.artifact(run_id, &id).map_err(err)?.is_some() { artifacts.push(id) } else { sources.push(id) }
             }
+            if view.instruction_version == "ims-plan-v3" {
+                d.sources.validate_refs(d.data, &view.project_id, &view.source_manifest_id, &sources)?;
+            }
+            let refs = json!(sources);
             let mut content = args.get("content").and_then(Value::as_str).unwrap_or_default().to_owned();
             if args.get("append").and_then(Value::as_bool) == Some(true)
                 && let Some((_, earlier)) = store.artifact_by_name(run_id, need("name")?).map_err(err)?
@@ -1162,7 +1210,12 @@ async fn run_tool<P: LlmProvider, B: Backend>(
             let saved = store
                 .save_artifact(run_id, epoch, need("name")?, need("kind")?, &content, &refs)
                 .map_err(err)?;
-            Ok(json!({"ok": true, "artifactId": saved.artifact_id, "version": saved.version}).to_string())
+            let mut answer = json!({"ok": true, "artifactId": saved.artifact_id, "version": saved.version});
+            if !artifacts.is_empty() {
+                answer["leftOutOfSourceRefs"] = json!(artifacts);
+                answer["note"] = json!("Those are artifacts, not source documents.");
+            }
+            Ok(answer.to_string())
         }
         "ims_read_artifact" => {
             let name = need("name")?;
@@ -1210,6 +1263,14 @@ async fn run_tool<P: LlmProvider, B: Backend>(
                 }
                 let view = store.view(run_id).map_err(err)?.ok_or("run not found")?;
                 d.sources.validate_refs(d.data, &view.project_id, &view.source_manifest_id, &refs)?;
+            }
+            if let Some((field, shape)) = evidence_shape(item)
+                && store.view(run_id).map_err(err)?.ok_or("run not found")?.instruction_version == "ims-plan-v3"
+            {
+                let (_, content, _) = store.artifact(run_id, artifact_id).map_err(err)?.ok_or("no such artifact")?;
+                if serde_json::from_str::<Value>(&content).ok().and_then(|v| v.get(field).cloned()).is_none() {
+                    return Err(format!("evidence for {item} must be JSON like {shape}"));
+                }
             }
             store.record_plan_evidence(run_id, epoch, item, artifact_id).map_err(err)?;
             Ok(json!({"ok": true}).to_string())
@@ -1322,6 +1383,16 @@ async fn run_tool<P: LlmProvider, B: Backend>(
                 None => None,
             };
             if let Some(identity) = &identity { request.repository_id = Some(identity.id.clone()); }
+            if view.instruction_version == "ims-plan-v3" && let Some(purpose) = purpose {
+                for artifact in store.decision_evidence(run_id, purpose).map_err(err)? {
+                    if !request.evidence.contains(&artifact) {
+                        request.evidence.push(artifact);
+                    }
+                }
+                if purpose == "pilot_review" && store.pilot_review_state(run_id).map_err(err)?.is_some_and(|pilot| !pilot.current) {
+                    review_pilot_again(d, mode).await?;
+                }
+            }
             store.request_decision_traced(run_id, epoch, &request, identity.as_ref(), purpose, Some(trace)).map_err(err)?;
             *settled = true;
             let mut note = "The run now waits for the user's decision.".to_owned();

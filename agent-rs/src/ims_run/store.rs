@@ -1424,6 +1424,38 @@ impl Store {
         .map(|_| ())
     }
 
+    /// The current evidence a decision of this purpose rests on. Everything that is missing is
+    /// said at once.
+    pub(crate) fn decision_evidence(&self, run_id: &str, purpose: &str) -> Result<Vec<String>, StoreError> {
+        self.tx(|tx| {
+            let row = load(tx, run_id)?.ok_or(StoreError::NotFound)?;
+            let items = plan_items(tx, &row)?;
+            let (mut found, mut missing) = (Vec::new(), Vec::new());
+            for id in required_items(purpose).unwrap_or_default() {
+                match items.iter().find(|item| item.id == *id) {
+                    Some(PlanItem { status, artifact_id: Some(artifact), .. }) if status == "done" => found.push(artifact.clone()),
+                    Some(item) if item.status == "stale" => missing.push(format!("{id} (its artifact has a newer version)")),
+                    _ => missing.push(format!("{id} (not recorded)")),
+                }
+            }
+            if missing.is_empty() { return Ok(found); }
+            Err(StoreError::Invalid(format!("current evidence is required for {}: save an artifact for each and record it with ims_record_plan_item", missing.join(", "))))
+        })
+    }
+
+    /// The pilot model and what its last review showed.
+    pub(crate) fn pilot_review_state(&self, run_id: &str) -> Result<Option<PilotReview>, StoreError> {
+        self.tx(|tx| {
+            let row = load(tx, run_id)?.ok_or(StoreError::NotFound)?;
+            let model: Option<String> = tx.query_row("SELECT model_id FROM pilot_scope WHERE run_id=?1", [run_id], |r| r.get(0)).optional()?.flatten();
+            let Some(model) = model else { return Ok(None) };
+            let stored: Option<(String, String)> = tx.query_row("SELECT unchanged, symbol_ids FROM translation_reviews WHERE run_id=?1 AND model_id=?2", params![run_id, model], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+            let (unchanged, symbols) = stored.map(|(u, s)| (serde_json::from_str(&u).unwrap_or_default(), serde_json::from_str(&s).unwrap_or_default())).unwrap_or_default();
+            let current = current_model_review(tx, &row, &model)?;
+            Ok(Some(PilotReview { model, unchanged, current, symbols }))
+        })
+    }
+
     /// Whether this run's own journal says it created the model.
     pub(crate) fn created_model(&self, run_id: &str, model_id: &str) -> Result<bool, StoreError> {
         self.tx(|tx| created_by_run(tx, run_id, model_id))
@@ -1604,7 +1636,10 @@ impl Store {
                 "SELECT EXISTS(SELECT 1 FROM plan_evidence WHERE run_id = ?1 AND artifact_id = ?2 AND item_id != ?3)",
                 params![row.run_id, artifact_id, item_id], |r| r.get(0)
             )?;
-            if used { return Err(StoreError::Invalid("each plan item needs its own evidence artifact".into())); }
+            if used {
+                let other: String = tx.query_row("SELECT item_id FROM plan_evidence WHERE run_id = ?1 AND artifact_id = ?2 AND item_id != ?3 LIMIT 1", params![row.run_id, artifact_id, item_id], |r| r.get(0))?;
+                return Err(StoreError::Invalid(format!("each plan item needs its own evidence artifact: '{name}' is already the evidence for {other}. Save another artifact for {item_id}")));
+            }
             tx.execute("INSERT INTO plan_evidence(run_id, item_id, artifact_id) VALUES (?1, ?2, ?3) ON CONFLICT(run_id, item_id) DO UPDATE SET artifact_id = excluded.artifact_id", params![row.run_id, item_id, artifact_id])?;
             Ok(((), vec![ev("plan.evidence", Level::Info, format!("Underlag registrerat för {item_id}"), json!({"itemId":item_id,"artifactId":artifact_id,"version":version}))]))
         }).map(|(_, view)| view)
@@ -2343,6 +2378,7 @@ fn validate_write_scope(tx: &Transaction, row: &Row, mandate: &Mandate, intent: 
         | "set_activity_used_by" | "update_model_description" | "update_swimlane_settings" | "place_in_swimlane"
         | "link_documents_to_exclusive_model_symbol" | "delete_canvas_edge" | "delete_canvas_vertex"
             if model_id.as_deref().is_some_and(|id| intent.args.get("modelId").and_then(Value::as_str) == Some(id) && !references_other_models(&intent.args, id)) => Ok(()),
+        "confirm_translations" => Err("confirm_translations changes the whole repository and is not part of the pilot; write titles with update_titles".into()),
         "update_titles" => match model_id.as_deref() {
             Some(pilot) => titles_within_pilot(tx, row, &intent.args, pilot),
             None => Err("create the pilot model before changing titles".into()),
@@ -2602,6 +2638,28 @@ fn validate_delivery_coverage(tx: &Transaction, row: &Row) -> Result<(), StoreEr
     Ok(())
 }
 
+/// What JAIne knows about the pilot from its last review.
+pub(crate) struct PilotReview {
+    pub(crate) model: String,
+    /// Titles declared proper names, the same in every language.
+    pub(crate) unchanged: Vec<String>,
+    /// Whether nothing has been written since the review.
+    pub(crate) current: bool,
+    pub(crate) symbols: Vec<String>,
+}
+
+fn required_items(purpose: &str) -> Option<&'static [&'static str]> {
+    Some(match purpose {
+        "" => &[],
+        "preparation_review" => &["sources", "register", "preparation"],
+        "pilot_write" => &["design", "pilot_scope"],
+        "pilot_review" => &["repository_setup", "pilot_build"],
+        "build_write" => &["pilot_approval"],
+        "delivery_review" => &["build", "review", "delivery"],
+        _ => return None,
+    })
+}
+
 fn validate_plan_decision(tx: &Transaction, row: &Row, request: &DecisionRequest, purpose: Option<&str>) -> Result<(), StoreError> {
     let purpose = purpose.unwrap_or("");
     let writes = !request.classes.is_empty();
@@ -2615,15 +2673,7 @@ fn validate_plan_decision(tx: &Transaction, row: &Row, request: &DecisionRequest
     if writes && existing_pilot && row.repository_id.as_ref() != request.repository_id.as_ref() {
         return Err(StoreError::Invalid("the existing pilot belongs to a different repository; start a new run for another target".into()));
     }
-    let required: &[&str] = match purpose {
-        "" => &[],
-        "preparation_review" => &["sources", "register", "preparation"],
-        "pilot_write" => &["design", "pilot_scope"],
-        "pilot_review" => &["repository_setup", "pilot_build"],
-        "build_write" => &["pilot_approval"],
-        "delivery_review" => &["build", "review", "delivery"],
-        _ => return Err(StoreError::Invalid("unknown decision purpose".into())),
-    };
+    let required = required_items(purpose).ok_or_else(|| StoreError::Invalid("unknown decision purpose".into()))?;
     for id in required {
         let artifact = current_evidence(tx, row, id)?;
         if !request.evidence.contains(&artifact) {
@@ -2655,8 +2705,9 @@ fn validate_plan_decision(tx: &Transaction, row: &Row, request: &DecisionRequest
         require_translations(tx, row, &model)?;
         let artifact = current_evidence(tx, row, "pilot_build")?;
         let content: String = tx.query_row("SELECT content FROM artifacts WHERE run_id=?1 AND artifact_id=?2", params![row.run_id, artifact], |r| r.get(0))?;
-        let value: Value = serde_json::from_str(&content).map_err(|_| StoreError::Invalid("pilot_build evidence must be JSON with pilotModelId".into()))?;
-        if value.get("pilotModelId").and_then(Value::as_str) != Some(model.as_str()) {
+        // JAIne knows which model the pilot is; only evidence that names another one is wrong.
+        let value: Value = serde_json::from_str(&content).unwrap_or_default();
+        if value.get("pilotModelId").is_some_and(|named| named.as_str() != Some(model.as_str())) {
             return Err(StoreError::Invalid("pilot evidence does not identify the created model".into()));
         }
     }
