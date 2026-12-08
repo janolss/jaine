@@ -56,6 +56,8 @@ pub(crate) trait Sources: Send + Sync {
     fn verify(&self, data: &Path, project_id: &str, manifest_id: &str) -> Result<(), String>;
     fn validate_refs(&self, _data: &Path, _project_id: &str, _manifest_id: &str, _refs: &[String]) -> Result<(), String> { Ok(()) }
     fn smoke_source_file(&self, _data: &Path, _project_id: &str, _manifest_id: &str, _source_id: &str, _relative_path: &str) -> Result<(String, String), String> { Err("Källfilens plats kan inte verifieras".into()) }
+    /// A readable original (id, path in the folder) the document smoke test can link.
+    fn smoke_candidate(&self, _data: &Path, _project_id: &str, _manifest_id: &str) -> Option<(String, String)> { None }
 }
 
 /// Until the source adapter is connected, a run cannot start work.
@@ -284,6 +286,22 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
         if let Err(why) = checked {
             let _ = store.block(run_id, epoch, &format!("{why} Lägg till språken i repot i 2c8 och välj Fortsätt."), json!({}));
             return End::Settled;
+        }
+    }
+    if mode != Mode::Reconcile {
+        match pilot_setup(&d, &view).await {
+            Setup::Nothing => {}
+            Setup::Done(note) => {
+                provisioned = Some(provisioned.map_or_else(|| note.clone(), |earlier: String| format!("{earlier}\n{note}")));
+                view = match store.view(run_id) {
+                    Ok(Some(view)) => view,
+                    _ => return End::Failed("Körningens sparade läge kunde inte läsas.".into()),
+                };
+            }
+            Setup::Block(why) => {
+                let _ = store.block(run_id, epoch, &why, json!({}));
+                return End::Settled;
+            }
         }
     }
     let phase = Phase::of(store, &view);
@@ -797,6 +815,60 @@ fn page(text: &str, args: &Map<String, Value>) -> Result<(String, Option<usize>)
     Ok((page, (next < total).then_some(next)))
 }
 
+enum Setup {
+    /// Nothing to set up; the agent goes on as usual.
+    Nothing,
+    /// Tells the agent what JAIne did, or what is left for it.
+    Done(String),
+    /// A write has an unknown outcome.
+    Block(String),
+}
+
+/// The part of an approved pilot that needs no judgement: the document smoke test (which
+/// makes the document root and type it needs) and the empty pilot model. Both go through
+/// the write gate like any other write. What fails is left to the agent.
+async fn pilot_setup<P: LlmProvider, B: Backend>(d: &Drive<'_, P, B>, view: &RunView) -> Setup {
+    let (store, run_id) = (&d.job.store, d.job.run_id.as_str());
+    let has_smoke = d.modelm8_tools.as_array().is_some_and(|tools| tools.iter().any(|tool| tool["function"]["name"] == "run_ims_document_smoke" || tool["name"] == "run_ims_document_smoke"));
+    let (Some(mandate), Some(repository)) = (view.mandate.as_ref(), view.repository_id.as_deref()) else { return Setup::Nothing };
+    if view.instruction_version != "ims-plan-v3" || !has_smoke {
+        return Setup::Nothing;
+    }
+    let Ok(Some(title)) = store.pilot_to_set_up(run_id, &mandate.decision_id) else { return Setup::Nothing };
+    let Some((source_id, relative)) = d.sources.smoke_candidate(d.data, &view.project_id, &view.source_manifest_id) else { return Setup::Nothing };
+    let Ok((file, digest)) = checked_smoke_source(d, view, source_id.clone(), relative.clone()).await else { return Setup::Nothing };
+    let handle = RunHandle { store, backend: d.backend, run_id, epoch: d.job.epoch, call_timeout: d.call_timeout };
+    let left = |what: &str, why: &Outcome| Setup::Done(format!("JAIne tried {what} for the approved pilot and it did not succeed: {}. Do the remaining setup yourself.", why.for_model(what)));
+    let unknown = |reason: &str| Setup::Block(format!("En skrivning har okänt utfall ({reason}). Inga fler skrivningar skickas före avstämning."));
+    let name = Path::new(&relative).file_stem().and_then(|stem| stem.to_str()).unwrap_or(&relative).to_owned();
+    let smoke = json!({"repositoryId": repository, "documentRootKey": "ims-sources", "relativePath": relative, "sourceId": source_id, "title": name,
+        "expectedSourceFile": file, "expectedSourceSha256": digest, "probeId": uuid::Uuid::new_v4().to_string()});
+    match handle.execute("run_ims_document_smoke", smoke.as_object().cloned().unwrap_or_default(), true).await {
+        Outcome::Done { .. } => {}
+        Outcome::Unknown { reason, .. } => return unknown(&reason),
+        other => return left("the document smoke test", &other),
+    }
+    let languages = tokio::time::timeout(d.call_timeout, d.backend.call("list_languages", json!({"repositoryId": repository}))).await;
+    let language = languages.ok().and_then(Result::ok).and_then(|read| {
+        crate::simple_web::first_array(&read)?.iter().find(|row| row["defaultLanguage"] == true || row["default"] == true)
+            .and_then(|row| row["uuid"].as_str().or_else(|| row["id"].as_str())).map(str::to_owned)
+    });
+    let Some(language) = language else {
+        return Setup::Done("JAIne ran the document smoke test for the approved pilot and it passed. Create the pilot model yourself.".into());
+    };
+    let model = json!({"repositoryId": repository, "title": title, "languageId": language});
+    match handle.execute("create_process_model", model.as_object().cloned().unwrap_or_default(), true).await {
+        Outcome::Done { result, .. } => {
+            let id = result.pointer("/data/uuid").or_else(|| result.pointer("/data/model/uuid")).and_then(Value::as_str).unwrap_or_default();
+            Setup::Done(format!(
+                "JAIne has done the setup of the approved pilot: the document smoke test passed (document root ims-sources, document type in place) and the empty pilot model \"{title}\" exists with modelId {id}; default languageId {language}. Do not create a document root, document type, smoke test or model for it. Propose with propose_model_from_text, then apply_model_proposal with that proposalId and modelId."
+            ))
+        }
+        Outcome::Unknown { reason, .. } => unknown(&reason),
+        other => left("creating the pilot model", &other),
+    }
+}
+
 async fn checked_smoke_source<P: LlmProvider, B: Backend>(
     d: &Drive<'_, P, B>, view: &RunView, source_id: String, relative: String,
 ) -> Result<(String, String), String> {
@@ -1044,6 +1116,15 @@ async fn run_tool<P: LlmProvider, B: Backend>(
             // Building the pilot always means both: its documents are linked by changing it.
             let classes = if purpose_asked == Some("pilot_write") && !creates { vec![ToolClass::Create, ToolClass::Modify] } else { classes };
             let purpose = purpose_asked.filter(|purpose| !creates || *purpose == "preparation_review");
+            // Said back to the agent, so that it does not believe it was asked.
+            let ignored: Vec<&str> = if creates {
+                ["repositoryId", "classes", "area"].into_iter()
+                    .filter(|key| args.get(*key).is_some_and(|v| !v.is_null() && v.as_array().is_none_or(|a| !a.is_empty())))
+                    .chain(purpose_asked.filter(|_| purpose.is_none()).map(|_| "purpose"))
+                    .collect()
+            } else {
+                Vec::new()
+            };
             let mut request = DecisionRequest {
                 title: need("title")?.to_owned(),
                 summary: need("summary")?.to_owned(),
@@ -1116,7 +1197,11 @@ async fn run_tool<P: LlmProvider, B: Backend>(
             if let Some(identity) = &identity { request.repository_id = Some(identity.id.clone()); }
             store.request_decision_traced(run_id, epoch, &request, identity.as_ref(), purpose, Some(trace)).map_err(err)?;
             *settled = true;
-            Ok(json!({"ok": true, "note": "The run now waits for the user's decision."}).to_string())
+            let mut note = "The run now waits for the user's decision.".to_owned();
+            if !ignored.is_empty() {
+                note.push_str(&format!(" Not part of this decision, because it creates a repository: {}. Ask for that separately once the repository exists.", ignored.join(", ")));
+            }
+            Ok(json!({"ok": true, "note": note}).to_string())
         }
         "ims_record_model" => {
             let id = need("modelId")?;

@@ -130,10 +130,10 @@ fn a_preparation_review_that_also_creates_the_repository_counts_as_both() {
     store.request_decision_with_identity(&run.run_id, epoch, &pilot, None, Some("pilot_write")).unwrap();
 }
 
-#[tokio::test]
-async fn failed_smoke_blocks_writes_until_reconciled() {
+/// A run whose pilot write has been approved.
+fn approved_pilot(key: &str) -> (Arc<Store>, String, i64) {
     let store = store();
-    let (run, _) = store.create_run(PROJECT, "smoke-failure", "m1", "ims-plan-v3", &agent()).unwrap();
+    let (run, _) = store.create_run(PROJECT, key, "m1", "ims-plan-v3", &agent()).unwrap();
     let mut epoch = store.claim(&run.run_id).unwrap();
     let mut ids = Vec::new();
     for item in ["sources", "register", "preparation", "design", "pilot_scope"] {
@@ -152,17 +152,33 @@ async fn failed_smoke_blocks_writes_until_reconciled() {
     let mut approve = cmd("smoke-pilot", store.view(&run.run_id).unwrap().unwrap().revision, CommandKind::Approve);
     approve.decision_id = Some(pilot.decision_id); store.command(&run.run_id, &approve).unwrap();
     epoch = store.current_epoch(&run.run_id).unwrap();
-    // A failed precondition wrote nothing: the agent can put it right and go on.
-    let refusing = Mock::new(Mode::RejectWith("Nothing was written to 2c8. No description type with an ID is available."));
-    let refused = handle(&store, &refusing, &run.run_id, epoch).execute("run_ims_document_smoke", args(json!({"sourceId":"source"})), true).await;
-    assert!(matches!(refused, Outcome::Rejected { .. }), "{refused:?}");
-    assert!(store.view(&run.run_id).unwrap().unwrap().unresolved_operations.is_empty());
-    let backend = Mock::new(Mode::Reply(json!({"data":{"passed":false,"cleanupVerified":false,"repositoryId":REPO}})));
-    let h = handle(&store, &backend, &run.run_id, epoch);
-    assert!(matches!(h.execute("run_ims_document_smoke", args(json!({"sourceId":"source"})), true).await, Outcome::Unknown { .. }));
+    (store, run.run_id, epoch)
+}
+
+#[tokio::test]
+async fn an_error_answer_goes_back_to_the_agent_and_never_stops_the_run() {
+    let (store, run, epoch) = approved_pilot("error-answers");
+    for why in [
+        "Nothing was written to 2c8. No description type with an ID is available.",
+        "MCP error -32602: Input validation error: Invalid arguments for tool run_ims_document_smoke",
+        "2c8 API POST failed with 400",
+    ] {
+        let backend = Mock::new(Mode::RejectWith(why));
+        let outcome = handle(&store, &backend, &run, epoch).execute("run_ims_document_smoke", args(json!({"sourceId":"source"})), true).await;
+        let Outcome::Rejected { partial, .. } = &outcome else { panic!("{outcome:?}") };
+        assert_eq!(*partial, why.starts_with("2c8 API"), "{why}");
+        assert!(outcome.for_model("run_ims_document_smoke").contains(why));
+    }
+    let backend = Mock::new(Mode::Reply(json!({"data":{"passed":false,"cleanupVerified":false,"repositoryId":REPO,"failure":"länken saknas"}})));
+    let h = handle(&store, &backend, &run, epoch);
+    let failed = h.execute("run_ims_document_smoke", args(json!({"sourceId":"source"})), true).await;
+    assert!(failed.for_model("run_ims_document_smoke").contains("länken saknas"), "{failed:?}");
+    // The pilot still needs a passed test, but nothing waits for a reconciliation.
     assert!(matches!(h.execute("create_process_model", args(json!({"title":"Pilot"})), true).await, Outcome::Refused { .. }));
-    assert_eq!(backend.count(), 1);
-    assert_eq!(store.view(&run.run_id).unwrap().unwrap().unresolved_operations.len(), 1);
+    assert!(store.view(&run).unwrap().unwrap().unresolved_operations.is_empty());
+    // A lost answer is still unknown.
+    let silent = Mock::new(Mode::Hang);
+    assert!(matches!(handle(&store, &silent, &run, epoch).execute("run_ims_document_smoke", args(json!({"sourceId":"source"})), true).await, Outcome::Unknown { .. }));
 }
 
 #[tokio::test]
@@ -1225,6 +1241,54 @@ pub(crate) mod agent_loop {
             call_timeout: Duration::from_secs(2), inference_policy: Default::default(),
         })
         .await
+    }
+
+    struct PilotSources;
+    impl Sources for PilotSources {
+        fn context(&self, _: &std::path::Path, _: &str, _: &str) -> Result<AgentContext, String> {
+            Ok(AgentContext { mission_text: "Bygg".into(), manifest_summary: "1 källa".into(), tools: vec![] })
+        }
+        fn call(&self, _: &std::path::Path, _: &str, _: &str, _: &str, _: Map<String, Value>) -> Result<String, String> {
+            Ok("källtext".into())
+        }
+        fn verify(&self, _: &std::path::Path, _: &str, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn smoke_candidate(&self, _: &std::path::Path, _: &str, _: &str) -> Option<(String, String)> {
+            Some(("source-1".into(), "Praxis.docx".into()))
+        }
+        fn smoke_source_file(&self, _: &std::path::Path, _: &str, _: &str, _: &str, _: &str) -> Result<(String, String), String> {
+            Ok(("/mapp/Praxis.docx".into(), "digest".into()))
+        }
+    }
+
+    struct PilotRepository(std::sync::Mutex<Vec<String>>);
+    impl Backend for PilotRepository {
+        async fn call(&self, tool: &str, _: Value) -> Result<Value, super::BackendError> {
+            self.0.lock().unwrap().push(tool.to_owned());
+            Ok(match tool {
+                "run_ims_document_smoke" => json!({"data":{"passed":true,"cleanupVerified":true,"reused":true,"allPass":true,"attachmentVerified":true,"repositoryId":REPO,"languageIds":["sv"],"documentTypeIds":["type"],"descriptionTypeIds":["description"],"documentId":"doc"}}),
+                "list_languages" => json!({"data":[{"uuid":"language-sv","name":"Svenska","defaultLanguage":true}]}),
+                "create_process_model" => json!({"data":{"uuid":"44444444-4444-4444-8444-444444444444"}}),
+                _ => json!({"data":[]}),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn an_approved_pilot_is_set_up_by_jaine_before_the_agent_starts() {
+        let (store, run, epoch) = super::approved_pilot("pilot-setup");
+        let backend = PilotRepository(Default::default());
+        let provider = Provider::new(vec![vec![("ims_block", json!({"reason": "slut"}))]]);
+        let sources: Arc<dyn Sources> = Arc::new(PilotSources);
+        let catalogue = json!([{"type": "function", "function": {"name": "run_ims_document_smoke", "parameters": {"properties": {"repositoryId": {}}}}}]);
+        let j = job(&store, &run, epoch, RunMode::Continue);
+        drive(Drive { provider: &provider, backend: &backend, store: &store, sources: &sources, data: std::path::Path::new(""), job: &j, modelm8_tools: &catalogue, method: Default::default(), call_timeout: Duration::from_secs(2), inference_policy: Default::default() }).await;
+        let calls = backend.0.lock().unwrap().clone();
+        let writes: Vec<&str> = calls.iter().map(String::as_str).filter(|c| matches!(*c, "run_ims_document_smoke" | "create_process_model")).collect();
+        assert_eq!(writes, ["run_ims_document_smoke", "create_process_model"]);
+        assert!(store.pilot_model_exists(&run).unwrap());
+        assert!(provider.requests.lock().unwrap()[0].join("\n").contains("modelId 44444444-4444-4444-8444-444444444444"));
     }
 
     #[tokio::test]

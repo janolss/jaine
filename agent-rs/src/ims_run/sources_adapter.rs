@@ -93,6 +93,16 @@ impl Sources for Adapter {
         Ok((file, expected.to_owned()))
     }
 
+    fn smoke_candidate(&self, data: &Path, project_id: &str, manifest_id: &str) -> Option<(String, String)> {
+        let (project, manifest) = ids(project_id, manifest_id).ok()?;
+        let manifest = ims_sources::load_manifest(data, project, manifest).ok()?;
+        manifest.source_folder.as_ref()?;
+        let usable = || manifest.sources.iter().filter(|source| source.status == "readable" && source.original_sha256.is_some());
+        let office = |name: &str| [".docx", ".pdf", ".pptx", ".xlsx"].iter().any(|end| name.to_lowercase().ends_with(end));
+        usable().find(|source| office(&source.name)).or_else(|| usable().next())
+            .map(|source| (source.source_id.to_string(), source.name.clone()))
+    }
+
     fn validate_refs(&self, data: &Path, project_id: &str, manifest_id: &str, refs: &[String]) -> Result<(), String> {
         let (project, manifest) = ids(project_id, manifest_id)?;
         let manifest = ims_sources::load_manifest(data, project, manifest)?;

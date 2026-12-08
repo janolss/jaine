@@ -130,7 +130,7 @@ The two can differ widely: an MLX model may report 65 536 for the loaded model a
 
 ### Context budget
 
-The limit the provider runs the model with governs: Ollama's `runtime` value, read before each request (the model is loaded first if needed), otherwise `contextLimit` from `JAINE_IMS_INFERENCE`. The input budget is the limit less 4 000 tokens for the reply and a margin of 2 % (10 % until the estimate is calibrated). Ollama replies are capped at 4 000 tokens; `outputTruncated` marks one that reached the cap.
+The limit the provider runs the model with governs: Ollama's `runtime` value, read before each request (the model is loaded first if needed), otherwise `contextLimit` from `JAINE_IMS_INFERENCE`. The input budget is the limit less 8 000 tokens for the reply and a margin of 2 % (10 % until the estimate is calibrated). Ollama replies are capped at 8 000 tokens; `outputTruncated` marks one that reached the cap.
 
 `context.budget` in `provider.finished` holds the limit, the budget, a likely and a cautious token estimate and `overBudget`. The estimate comes from what the same provider and model counted for earlier requests; `estimateErrorPercent` compares it with the count.
 

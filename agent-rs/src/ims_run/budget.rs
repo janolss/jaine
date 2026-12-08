@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use crate::provider::Message;
 
 /// Room kept for the model's reply, and the most one reply may be.
-pub(super) const REPLY_TOKENS: u64 = 4000;
+pub(super) const REPLY_TOKENS: u64 = 8000;
 /// Bytes per token before anything is known about a model.
 const LIKELY_BYTES_PER_TOKEN: f64 = 3.0;
 const CAUTIOUS_BYTES_PER_TOKEN: f64 = 2.4;
@@ -246,8 +246,8 @@ mod tests {
         assert_eq!((cold.likely, cold.cautious, cold.calibrated), (800, 1000, false));
         let known = Calibration::from(&[(1000, 380), (1000, 400), (1000, 390)]).estimate(10_000);
         assert_eq!((known.likely, known.cautious, known.calibrated), (3900, 4000, true));
-        assert_eq!(input_budget(65_536, true), 65_536 - 4000 - 1310);
-        assert_eq!(input_budget(65_536, false), 65_536 - 4000 - 6553);
+        assert_eq!(input_budget(65_536, true), 65_536 - 8000 - 1310);
+        assert_eq!(input_budget(65_536, false), 65_536 - 8000 - 6553);
     }
 
     fn turn(number: usize, size: usize) -> [Message; 2] {

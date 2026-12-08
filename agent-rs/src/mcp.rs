@@ -927,10 +927,13 @@ pub(crate) async fn call_run_tool(
             .collect::<Vec<_>>()
             .join("\n")
             .chars()
-            .take(300)
+            // Long enough to keep what a multi-step tool says it had already written.
+            .take(1500)
             .collect();
         let lower = text.to_ascii_lowercase();
-        return Err(if lower.starts_with("write blocked") {
+        return Err(if lower.starts_with("nothing was written to 2c8.") {
+            RunCallError::Rejected(text)
+        } else if lower.starts_with("write blocked") {
             RunCallError::NotSent(text)
         } else if lower.contains("failed with 5") {
             // A server-side failure can have applied part of the change.

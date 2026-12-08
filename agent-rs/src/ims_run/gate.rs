@@ -174,6 +174,13 @@ pub(crate) fn freeze(
     })
 }
 
+/// Whether a failed call may have written something before it failed.
+fn may_be_partial(tool: &str, why: &str) -> bool {
+    let several_steps = matches!(tool, "run_ims_document_smoke" | "apply_model_proposal" | "create_process_map" | "add_process_step" | "link_document" | "link_documents_to_exclusive_model_symbol" | "set_activity_performer" | "set_activity_used_by" | "set_activity_controls" | "retarget_vertex_symbol" | "move_canvas_vertices" | "update_titles");
+    // modelM8 says when it failed before its first write; invalid arguments never ran.
+    several_steps && !why.contains("Nothing was written to 2c8.") && !why.starts_with("MCP error -32602")
+}
+
 #[derive(Debug)]
 pub(crate) enum BackendError {
     /// Failed before anything was sent.
@@ -199,8 +206,9 @@ pub(crate) enum Outcome {
     Done { op_id: Option<String>, result: Value },
     /// Not sent. Nothing changed.
     Refused { reason: String },
-    /// 2c8 rejected the call. Nothing changed.
-    Rejected { op_id: String, reason: String },
+    /// The call answered with an error. A tool of several steps may have written some of
+    /// them (`partial`); the agent reads before it tries again.
+    Rejected { op_id: String, reason: String, partial: bool },
     /// Outcome unknown: no further writes until a read-back settles it.
     Unknown { op_id: String, reason: String },
 }
@@ -215,10 +223,14 @@ impl Outcome {
                 "tool": tool,
             })
             .to_string(),
-            Self::Rejected { reason, .. } => json!({
+            Self::Rejected { reason, partial, .. } => json!({
                 "error": reason,
                 "tool": tool,
-                "note": "2c8 rejected the call; nothing was changed.",
+                "note": if *partial {
+                    "The call failed and part of it may have been written. Read the model before trying again, and add only what is missing."
+                } else {
+                    "The call was rejected; nothing was changed. Correct it and try again."
+                },
             })
             .to_string(),
             Self::Unknown { reason, .. } => json!({
@@ -350,7 +362,8 @@ impl<B: Backend> RunHandle<'_, B> {
                     && data.get("descriptionTypeIds").and_then(Value::as_array).is_some_and(|v| !v.is_empty())
                     && data.get("documentId").and_then(Value::as_str).is_some_and(|s| !s.is_empty()));
                 if smoke && !smoke_passed {
-                    (OpResult::Unknown, json!({"reason": "document smoke failed or cleanup is uncertain", "smoke": smoke_data}), Outcome::Unknown { op_id: op_id.clone(), reason: "document smoke or cleanup could not be verified; inspect the temporary fixture before continuing".into() })
+                    let why = format!("The document smoke test did not pass: {}", smoke_data.map_or_else(|| "no result".to_owned(), |data| json!({"step": data["step"], "failure": data["failure"], "cleanupErrors": data["cleanupErrors"], "fixture": data["fixture"]}).to_string()));
+                    (OpResult::Failed, json!({"reason": why, "mayBePartial": true}), Outcome::Rejected { op_id: op_id.clone(), reason: why, partial: true })
                 } else if (pilot_creation || track_model) && model_id.is_none() {
                     (OpResult::Unknown, json!({"reason": "created model id missing"}), Outcome::Unknown { op_id: op_id.clone(), reason: "the model was created but its ID was not returned; inspect the repository".into() })
                 } else {
@@ -362,14 +375,10 @@ impl<B: Backend> RunHandle<'_, B> {
                 json!({"reason": why}),
                 Outcome::Refused { reason: format!("The call was not sent: {why}.") },
             ),
+            // The tool answered, so the outcome is not unknown: the agent corrects or reads.
             Ok(Err(BackendError::Rejected(why))) => {
-                let composite = matches!(frozen.tool.as_str(), "run_ims_document_smoke" | "apply_model_proposal" | "create_process_map" | "add_process_step" | "link_document" | "link_documents_to_exclusive_model_symbol" | "set_activity_performer" | "set_activity_used_by" | "set_activity_controls");
-                // modelM8 says so when such a tool failed before its first write.
-                if view.instruction_version == "ims-plan-v3" && composite && !why.contains("Nothing was written to 2c8.") {
-                    (OpResult::Unknown, json!({"reason": why}), Outcome::Unknown { op_id: op_id.clone(), reason: format!("a multi-step tool failed after it may have changed 2c8: {why}") })
-                } else {
-                    (OpResult::Failed, json!({"reason": why}), Outcome::Rejected { op_id: op_id.clone(), reason: why })
-                }
+                let partial = may_be_partial(&frozen.tool, &why);
+                (OpResult::Failed, json!({"reason": why, "mayBePartial": partial}), Outcome::Rejected { op_id: op_id.clone(), reason: why, partial })
             },
             Ok(Err(BackendError::Unknown(why))) => (
                 OpResult::Unknown,
