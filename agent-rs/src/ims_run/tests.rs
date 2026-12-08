@@ -144,7 +144,7 @@ async fn pilot_scope_binds_one_created_model_and_rejects_other_targets() {
     let mut ids = Vec::new();
     for item in ["sources", "register", "preparation", "design", "pilot_scope"] {
         let content = match item {
-            "pilot_scope" => r#"{"pilotTitle":"Pilotprocess"}"#,
+            "pilot_scope" => r#"{"pilotTitle":"Pilotprocess","processId":"p1"}"#,
             "register" => r#"{"processes":[{"id":"p1","name":"Pilotprocess","sourceIds":["source-1"]}]}"#,
             _ => "underlag",
         };
@@ -165,6 +165,17 @@ async fn pilot_scope_binds_one_created_model_and_rejects_other_targets() {
     approve.decision_id = Some(decision.decision_id);
     store.command(&run.run_id, &approve).unwrap();
     epoch = store.current_epoch(&run.run_id).unwrap();
+    // While the pilot is built the brief names only the pilot's sources.
+    for (id, name) in [("source-1", "Praxis.docx"), ("source-2", "Annat.docx")] {
+        store.note_source_read(&run.run_id, id, name).unwrap();
+    }
+    let listed = "Vald dokumentmapp: \"mapp\"\n- Praxis.docx (sourceId source-1; readable; 10 tecken)\n- Annat.docx (sourceId source-2; readable; 10 tecken)\nLäs med ims_source_list.";
+    let ctx = super::agent::AgentContext { mission_text: "Skapa IMS".into(), manifest_summary: listed.into(), tools: vec![] };
+    let view = store.view(&run.run_id).unwrap().unwrap();
+    let brief = super::context::joined(&super::context::brief(&store, &view, &ctx, engine::Mode::Continue, ""));
+    assert!(brief.contains("Vald dokumentmapp") && brief.contains("sourceId source-1") && brief.contains("Läs med ims_source_list."), "{brief}");
+    assert!(brief.contains("the pilot's sources, 1 of 2") && brief.contains("and 1 others"), "{brief}");
+    assert!(!brief.contains("source-2") && !brief.contains("Annat.docx"), "{brief}");
     let make = |tool: &str, class: ToolClass, args: Value| store::OpIntent { tool: tool.into(), class, repository_id: REPO.into(), target: None, args_digest: "digest".into(), summary: tool.into(), args };
     assert!(store.begin_operation(&run.run_id, epoch, &make("create_process_model", ToolClass::Create, json!({"title":"Annan"}))).is_err());
     assert!(store.begin_operation(&run.run_id, epoch, &make("create_process_model", ToolClass::Create, json!({"title":"Pilotprocess", "body":{}}))).is_err());
@@ -979,12 +990,12 @@ pub(crate) mod agent_loop {
             note: None,
             index: None,
         };
-        let (writing, parts) = context::system_prompt(&method, "ims-plan-v1", Phase::Write { pilot: false });
+        let (writing, parts) = context::system_prompt(&method, "ims-plan-v1", Phase::Write { pilot: false }, false);
         assert!(writing.contains(rules) && writing.contains("modelleringsregel"));
         assert!(writing.contains("layout, branching and naming warning"));
         assert!(writing.contains("never assume an existing repository is the target"));
         assert!(parts.as_array().unwrap().iter().all(|part| part["bytes"].as_u64() > Some(0) && part["digest"].is_string()));
-        let (preparing, _) = context::system_prompt(&method, "ims-plan-v1", Phase::Prepare);
+        let (preparing, _) = context::system_prompt(&method, "ims-plan-v1", Phase::Prepare, false);
         assert!(preparing.contains(rules) && preparing.contains("modelleringsregel"), "without an index everything is given");
     }
 
@@ -1005,19 +1016,53 @@ pub(crate) mod agent_loop {
             note: None,
             index: Some(index),
         };
-        let (preparing, _) = context::system_prompt(&method, "ims-plan-v3", Phase::Prepare);
+        let (preparing, _) = context::system_prompt(&method, "ims-plan-v3", Phase::Prepare, false);
         assert!(preparing.contains("[alltid][utformning]") && preparing.contains("källregel"));
         assert!(!preparing.contains("[ritregel]") && !preparing.contains("modelleringsregel") && !preparing.contains("hela texten"));
-        let (writing, _) = context::system_prompt(&method, "ims-plan-v3", Phase::Write { pilot: false });
+        let (writing, _) = context::system_prompt(&method, "ims-plan-v3", Phase::Write { pilot: false }, false);
         assert!(writing.contains("[alltid][utformning][ritregel]") && writing.contains("modelleringsregel"));
         assert!(!writing.contains("källregel"));
+    }
+
+    #[test]
+    fn each_stage_of_a_run_gets_its_own_part_of_the_ims_plan() {
+        let plan = |phase, piloted| context::system_prompt(&Method::default(), "ims-plan-v3", phase, piloted).0;
+        let preparing = plan(Phase::Prepare, false);
+        let piloting = plan(Phase::Write { pilot: true }, false);
+        // After the pilot nothing may be written until the build mandate; the work is the build's.
+        let approved = plan(Phase::Prepare, true);
+        let building = plan(Phase::Write { pilot: false }, true);
+        let has = |text: &str, parts: &[&str]| parts.iter().all(|part| text.contains(part));
+        let lacks = |text: &str, parts: &[&str]| parts.iter().all(|part| !text.contains(part));
+        for text in [&preparing, &piloting, &approved, &building] {
+            assert!(has(text, &["## Grundinformation", "## Kontinuitet", "ims_record_plan_item", "purpose preparation_review"]));
+            assert!(!text.contains("@@"));
+        }
+        assert!(has(&preparing, &["\n1. ", "\n5. ", "pilot_scope ska vara JSON", "Underlaget register ska vara JSON"]));
+        assert!(lacks(&preparing, &["\n6. ", "\n9. ", "ska pilot_approval vara JSON", "appliedDecisionIds"]));
+        assert!(has(&piloting, &["\n6. ", "\n7. ", "\n8. ", "pilot_build ska vara JSON", "Pilotmandatet tillåter"]));
+        assert!(lacks(&piloting, &["\n1. ", "\n9. ", "ska pilot_approval vara JSON", "Underlaget build"]));
+        assert_eq!(approved, building);
+        assert!(has(&building, &["\n8. ", "\n9. ", "\n11. ", "ska pilot_approval vara JSON", "Underlaget build", "Underlaget review", "Underlaget register", "appliedDecisionIds"]));
+        assert!(lacks(&building, &["\n1. ", "\n7. "]));
+    }
+
+    #[test]
+    fn repository_lists_are_shown_as_names_and_ids() {
+        use crate::ims_run::agent::names_and_ids;
+        let languages = json!({"total": 2, "data": [{"uuid": "l1", "name": "Svenska", "defaultLanguage": true, "icon": "x"}, {"uuid": "l2", "name": "English"}]});
+        assert_eq!(names_and_ids(&languages).unwrap(), "Svenska (l1, default); English (l2)");
+        let types = json!({"total": 3, "data": [{"uuid": "d1", "titles": {"l1": {"title": "Kategori", "refinement": "<xml/>"}, "l2": {"title": "Category"}}, "connectedTo": []}]});
+        assert_eq!(names_and_ids(&types).unwrap(), "Kategori / Category (d1); 1 of 3 shown, call the tool for the rest");
+        assert_eq!(names_and_ids(&json!({"documentTypes": []})).unwrap(), "none");
+        assert_eq!(names_and_ids(&json!({"roots": []})), None, "other shapes are given as they are");
     }
 
     #[test]
     fn ims_plan_is_available_with_and_without_method_rules() {
         for rules in [None, Some("modelM8-regler".to_owned())] {
             let method = Method { rules, ..Method::default() };
-            let (prompt, _) = context::system_prompt(&method, "ims-plan-v1", Phase::Prepare);
+            let (prompt, _) = context::system_prompt(&method, "ims-plan-v1", Phase::Prepare, false);
             for requirement in ["IMS-arbetsplan, version 1", "Förbereda", "Utforma", "Bygga och granska", "pilotversion", "källtrohet"] {
                 assert!(prompt.contains(requirement), "missing {requirement}");
             }

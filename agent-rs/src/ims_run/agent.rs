@@ -144,6 +144,37 @@ pub(crate) struct Drive<'a, P: LlmProvider, B: Backend> {
     pub(crate) inference_policy: Policy,
 }
 
+/// A list of named things, such as languages or types, as names and ids only: the rest
+/// of each entry fills the room and is cut off mid-way. Nothing for any other shape.
+pub(super) fn names_and_ids(value: &Value) -> Option<String> {
+    let entries = ["data", "documentTypes", "descriptionTypes"].iter().find_map(|key| value[*key].as_array())?;
+    let named = entries
+        .iter()
+        .map(|entry| {
+            let id = entry["uuid"].as_str()?;
+            let mut names: Vec<&str> = entry["name"].as_str().or_else(|| entry["title"].as_str()).into_iter().collect();
+            if names.is_empty() {
+                let titles = entry["titles"].as_object().into_iter().flat_map(|titles| titles.values());
+                for title in titles.filter_map(|t| t["title"].as_str()) {
+                    if !names.contains(&title) {
+                        names.push(title);
+                    }
+                }
+            }
+            if names.is_empty() {
+                return None;
+            }
+            let default = if entry["defaultLanguage"] == true { ", default" } else { "" };
+            Some(format!("{} ({id}{default})", names.join(" / ")))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let mut out = if named.is_empty() { "none".to_owned() } else { named.join("; ") };
+    if let Some(total) = value["total"].as_u64().filter(|total| *total > entries.len() as u64) {
+        out.push_str(&format!("; {} of {total} shown, call the tool for the rest", entries.len()));
+    }
+    Some(out)
+}
+
 /// The reads modelM8 says are worth doing about a repository for this phase's work,
 /// done here so that the agent needs no rounds for them.
 async fn repository_facts<P: LlmProvider, B: Backend>(d: &Drive<'_, P, B>, phase: Phase, repository: &str) -> String {
@@ -165,7 +196,8 @@ async fn repository_facts<P: LlmProvider, B: Backend>(d: &Drive<'_, P, B>, phase
             result = read => result,
         };
         if let Ok(Ok(value)) = result {
-            out.push_str(&format!("{tool}: {}\n", clip(&value.to_string(), FACT_BYTES)));
+            let shown = names_and_ids(&value).unwrap_or_else(|| value.to_string());
+            out.push_str(&format!("{tool}: {}\n", clip(&shown, FACT_BYTES)));
         }
     }
     out
@@ -261,7 +293,8 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
     let earlier = store.active_tools(run_id, phase.as_str()).unwrap_or_default();
     let mut tools = Toolset::new(allowed, own, phase, mode, &earlier, toolset::full_catalogue());
     let source_tool = |name: &str| ctx.tools.iter().any(|t| t["function"]["name"] == name);
-    let (system, system_parts) = context::system_prompt(&d.method, &view.instruction_version, phase);
+    let piloted = context::pilot_approved(store, run_id);
+    let (system, system_parts) = context::system_prompt(&d.method, &view.instruction_version, phase, piloted);
     let repository = match view.repository_id.as_deref() {
         Some(id) => repository_facts(&d, phase, id).await,
         None => String::new(),
@@ -353,7 +386,7 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
         }
         let compacted = !reduction.moved.is_empty();
         // The cache is already lost here, so the earlier list is replaced rather than repeated.
-        if compacted && let Some(read) = context::sources_read(store, run_id) {
+        if compacted && let Some(read) = context::sources_read(store, &current) {
             messages.retain(|m| m.role != "user" || !m.content.starts_with(context::SOURCES_READ));
             messages.push(Message::new("user", read));
         }

@@ -103,10 +103,7 @@ impl Phase {
         if view.mandate.is_none() {
             return Self::Prepare;
         }
-        let approved = store.decision_history(&view.run_id).is_ok_and(|decisions| {
-            decisions.iter().any(|d| d["status"] == "approved" && d["decision"]["purpose"] == "pilot_review")
-        });
-        Self::Write { pilot: !approved }
+        Self::Write { pilot: !pilot_approved(store, &view.run_id) }
     }
 
     /// The kinds of 2c8 work, in modelM8's words, that this phase of the run does.
@@ -114,7 +111,7 @@ impl Phase {
         match self {
             Self::Prepare => &["explore", "design"],
             Self::Write { pilot: true } => &["model", "documents", "review", "scoped"],
-            Self::Write { pilot: false } => &["model", "documents", "review"],
+            Self::Write { pilot: false } => &["model", "documents", "review", "overview"],
         }
     }
 
@@ -131,6 +128,37 @@ impl Phase {
     }
 }
 
+pub(super) fn pilot_approved(store: &Store, run_id: &str) -> bool {
+    store.decision_history(run_id).is_ok_and(|decisions| {
+        decisions.iter().any(|d| d["status"] == "approved" && d["decision"]["purpose"] == "pilot_review")
+    })
+}
+
+/// The part of an IMS plan the run is at. Not the same as the phase: between an approved
+/// pilot and the build mandate nothing may be written, but the work is the build's.
+fn stage(phase: Phase, piloted: bool) -> &'static str {
+    match phase {
+        _ if piloted => "build",
+        Phase::Write { .. } => "pilot",
+        Phase::Prepare => "prepare",
+    }
+}
+
+/// A plan marks its parts with `@@ <stages>` lines; unmarked text belongs to all.
+fn staged(plan: &str, stage: &str) -> String {
+    let mut wanted = true;
+    let mut out = String::new();
+    for line in plan.lines() {
+        if let Some(stages) = line.strip_prefix("@@ ") {
+            wanted = stages.split_whitespace().any(|marked| marked == "all" || marked == stage);
+        } else if wanted && !(line.is_empty() && out.ends_with("\n\n")) {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
 /// Size and short digest of one part, never its text.
 pub(super) fn measured(id: &str, text: &str) -> Value {
     let mut digest = super::store::digest(text);
@@ -139,13 +167,13 @@ pub(super) fn measured(id: &str, text: &str) -> Value {
 }
 
 /// The parts of the system message for a phase, in order.
-fn system_parts(method: &Method, version: &str, phase: Phase) -> Vec<(String, String)> {
+fn system_parts(method: &Method, version: &str, phase: Phase, piloted: bool) -> Vec<(String, String)> {
     let plan = match version {
         "ims-plan-v3" => include_str!("ims_plan_v3.txt"),
         "ims-plan-v2" => include_str!("ims_plan_v2.txt"),
         _ => include_str!("ims_plan_v1.txt"),
     };
-    let mut parts = vec![("base".to_owned(), BASE.to_owned()), (format!("plan:{version}"), plan.to_owned())];
+    let mut parts = vec![("base".to_owned(), BASE.to_owned()), (format!("plan:{version}"), staged(plan, stage(phase, piloted)))];
     let index = method.index.as_ref();
     for (topic, text) in &method.topics {
         let wanted = index.is_none_or(|index| {
@@ -188,8 +216,8 @@ Fetch anything else your work needs with get_methodology."
 }
 
 /// The system message and what each part of it measures.
-pub(super) fn system_prompt(method: &Method, version: &str, phase: Phase) -> (String, Value) {
-    let parts = system_parts(method, version, phase);
+pub(super) fn system_prompt(method: &Method, version: &str, phase: Phase, piloted: bool) -> (String, Value) {
+    let parts = system_parts(method, version, phase, piloted);
     let measures = parts.iter().map(|(id, text)| measured(id, text)).collect();
     let text = parts.into_iter().map(|(_, text)| text).collect::<Vec<_>>().join("\n\n");
     (text, Value::Array(measures))
@@ -266,14 +294,62 @@ fn decisions_text(store: &Store, run_id: &str) -> String {
 
 pub(super) const SOURCES_READ: &str = "# Sources you have read in this run";
 
+/// What names the pilot's sources while the pilot is built: its approved scope and the
+/// register's entry for that process. A source belongs to the pilot when its id is in here.
+fn pilot_scope(store: &Store, view: &RunView) -> Option<String> {
+    if Phase::of(store, view) != (Phase::Write { pilot: true }) {
+        return None;
+    }
+    let evidence = |item: &str| {
+        let id = view.plan_items.iter().find(|i| i.id == item)?.artifact_id.as_deref()?;
+        store.artifact(&view.run_id, id).ok().flatten().map(|(_, content, _)| content)
+    };
+    let mut scope = evidence("pilot_scope")?;
+    let process = serde_json::from_str::<Value>(&scope).ok().and_then(|value| value["processId"].as_str().map(str::to_owned));
+    let register = evidence("register").and_then(|content| serde_json::from_str::<Value>(&content).ok());
+    if let (Some(process), Some(register)) = (process, register)
+        && let Some(entry) = register["processes"].as_array().and_then(|all| all.iter().find(|entry| entry["id"] == process.as_str()))
+    {
+        scope.push_str(&entry.to_string());
+    }
+    Some(scope)
+}
+
 /// So that a source whose text is gone from the conversation is not taken for missing.
-pub(super) fn sources_read(store: &Store, run_id: &str) -> Option<String> {
-    let read = store.sources_read(run_id).ok().filter(|read| !read.is_empty())?;
+pub(super) fn sources_read(store: &Store, view: &RunView) -> Option<String> {
+    let read = store.sources_read(&view.run_id).ok().filter(|read| !read.is_empty())?;
+    let scope = pilot_scope(store, view);
+    let mut shown: Vec<&(String, String)> =
+        read.iter().filter(|(id, _)| scope.as_ref().is_none_or(|scope| scope.contains(id.as_str()))).collect();
+    if shown.is_empty() {
+        shown = read.iter().collect();
+    }
     let mut out = format!("{SOURCES_READ}\nThey exist in the source library. Read one again only when you need its details.\n");
-    for (id, name) in read {
+    for (id, name) in &shown {
         out.push_str(&format!("- {} (sourceId {id})\n", json!(name)));
     }
+    if shown.len() < read.len() {
+        out.push_str(&format!("and {} others that are not among the pilot's sources.\n", read.len() - shown.len()));
+    }
     Some(out)
+}
+
+/// The pilot's own entries of the source list, or nothing when the scope names none.
+fn pilot_registry(summary: &str, scope: &str) -> Option<String> {
+    let listed = |line: &&str| line.starts_with("- ");
+    let id = |line: &str| line.rsplit_once("(sourceId ").and_then(|(_, rest)| rest.split(';').next()).map(str::to_owned);
+    let own: Vec<&str> = summary.lines().filter(listed).filter(|line| id(line).is_some_and(|id| scope.contains(&id))).collect();
+    if own.is_empty() {
+        return None;
+    }
+    let before = summary.lines().take_while(|line| !listed(line));
+    let after = summary.lines().skip_while(|line| !listed(line)).skip_while(listed);
+    let note = format!(
+        "[These are the pilot's sources, {} of {}. Get any other with ims_source_list or ims_source_search.]",
+        own.len(),
+        summary.lines().filter(listed).count()
+    );
+    Some(before.chain(own.iter().copied()).chain([note.as_str()]).chain(after).collect::<Vec<_>>().join("\n"))
 }
 
 fn source_registry(summary: &str) -> String {
@@ -303,7 +379,15 @@ pub(super) fn brief(
 ) -> Vec<(&'static str, String)> {
     let mut parts = vec![
         ("originalUserPrompt", format!("# Assignment\n{}", ctx.mission_text)),
-        ("sourceRegistry", format!("# Sources\n{}", source_registry(&ctx.manifest_summary))),
+        (
+            "sourceRegistry",
+            format!(
+                "# Sources\n{}",
+                pilot_scope(store, view)
+                    .and_then(|scope| pilot_registry(&ctx.manifest_summary, &scope))
+                    .unwrap_or_else(|| source_registry(&ctx.manifest_summary))
+            ),
+        ),
         (
             "runState",
             format!(
@@ -361,7 +445,7 @@ pub(super) fn brief(
         parts.push(("artifactRegistry", format!("# Results so far\n{registry}")));
     }
 
-    if let Some(read) = sources_read(store, &view.run_id) {
+    if let Some(read) = sources_read(store, view) {
         parts.push(("sourcesRead", read));
     }
 
