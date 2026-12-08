@@ -130,12 +130,13 @@ pub(crate) fn log(kind: &str, fields: Value) {
     if std::fs::metadata(path).is_ok_and(|meta| meta.len() > MAX_BYTES) {
         let _ = std::fs::rename(path, path.with_extension("log.1"));
     }
-    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
-        }
+    let open = || crate::platform::private_fs::open_private_append(path);
+    // A file that others can reach is moved aside rather than written to.
+    let file = open().or_else(|_| {
+        let _ = std::fs::rename(path, path.with_extension("log.1"));
+        open()
+    });
+    if let Ok(mut file) = file {
         let _ = file.write_all(line.as_bytes());
     }
 }

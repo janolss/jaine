@@ -6,6 +6,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use crate::platform::source_fs::{self, Root};
+
 /// Text kept per file; longer files are truncated and flagged in the inventory.
 pub(crate) const MAX_FILE_CHARS: usize = 60_000;
 /// Files larger than this are not opened (listed as skipped).
@@ -36,62 +38,6 @@ fn ignored_name(name: &str) -> bool {
     name.starts_with('.') || name.starts_with("~$") || name == "_2c8-work" || name == "Thumbs.db"
 }
 
-#[cfg(unix)]
-fn secure_paths(root: &Path, root_handle: &fs::File) -> Result<Vec<PathBuf>, String> {
-    use std::{ffi::{CStr, CString, OsStr}, os::{fd::{AsRawFd, FromRawFd}, unix::ffi::OsStrExt}};
-    struct Directory(*mut libc::DIR);
-    impl Drop for Directory {
-        fn drop(&mut self) { unsafe { libc::closedir(self.0); } }
-    }
-    let mut paths = Vec::new();
-    let mut stack = vec![(root_handle.try_clone().map_err(|error| error.to_string())?, PathBuf::new())];
-    while let Some((parent, rel)) = stack.pop() {
-        let fd = unsafe { libc::dup(parent.as_raw_fd()) };
-        if fd < 0 { return Err(std::io::Error::last_os_error().to_string()); }
-        let raw_dir = unsafe { libc::fdopendir(fd) };
-        if raw_dir.is_null() {
-            unsafe { libc::close(fd); }
-            return Err(std::io::Error::last_os_error().to_string());
-        }
-        let dir = Directory(raw_dir);
-        loop {
-            #[cfg(target_os = "macos")]
-            unsafe { *libc::__error() = 0; }
-            #[cfg(not(target_os = "macos"))]
-            unsafe { *libc::__errno_location() = 0; }
-            let entry = unsafe { libc::readdir(dir.0) };
-            if entry.is_null() {
-                let error = std::io::Error::last_os_error();
-                if error.raw_os_error() != Some(0) { return Err(error.to_string()); }
-                break;
-            }
-            let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
-            let name = OsStr::from_bytes(name.to_bytes());
-            if name == "." || name == ".." || ignored_name(&name.to_string_lossy()) { continue; }
-            let c_name = CString::new(name.as_bytes()).map_err(|error| error.to_string())?;
-            let child_fd = unsafe { libc::openat(parent.as_raw_fd(), c_name.as_ptr(),
-                libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK) };
-            if child_fd < 0 {
-                let error = std::io::Error::last_os_error();
-                if matches!(error.raw_os_error(), Some(libc::ELOOP | libc::ENOENT)) { continue; }
-                return Err(error.to_string());
-            }
-            let child = unsafe { fs::File::from_raw_fd(child_fd) };
-            let metadata = child.metadata().map_err(|error| error.to_string())?;
-            let child_rel = rel.join(name);
-            if metadata.is_dir() {
-                stack.push((child, child_rel));
-            } else if metadata.is_file() {
-                paths.push(root.join(child_rel));
-                if paths.len() > MAX_FILES {
-                    return Err(format!("Mappen innehåller fler än {MAX_FILES} filer"));
-                }
-            }
-        }
-    }
-    Ok(paths)
-}
-
 pub(crate) fn scan_for_ims(root: &Path, snapshot_dir: &Path) -> Result<Vec<FileEntry>, String> {
     scan_with_limit(root, 4_000_000, Some(snapshot_dir), Some(128 * 1024 * 1024))
 }
@@ -100,21 +46,15 @@ fn scan_with_limit(root: &Path, max_chars: usize, snapshot_dir: Option<&Path>, m
     if !root.is_dir() {
         return Err("Sökvägen är inte en mapp".into());
     }
-    #[cfg(unix)]
-    let root_handle = if snapshot_dir.is_some() {
-        use std::os::unix::fs::OpenOptionsExt;
-        Some(fs::OpenOptions::new().read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW).open(root)
-            .map_err(|error| error.to_string())?)
-    } else { None };
-    #[cfg(not(unix))]
-    let root_handle: Option<fs::File> = if snapshot_dir.is_some() {
-        return Err("Säker IMS-import av lokala filer stöds ännu inte på denna plattform".into());
-    } else { None };
+    // An IMS import copies each original, and reads only through the held folder.
+    let root_handle = snapshot_dir.map(|_| Root::open(root)).transpose()?;
     let mut paths = Vec::new();
-    #[cfg(unix)]
     if let Some(handle) = root_handle.as_ref() {
-        paths = secure_paths(root, handle)?;
+        paths = handle
+            .list_files(ignored_name, MAX_FILES)?
+            .into_iter()
+            .map(|relative| root.join(relative))
+            .collect();
     }
     if root_handle.is_none() {
         let mut stack = vec![root.to_path_buf()];
@@ -155,7 +95,7 @@ fn scan_with_limit(root: &Path, max_chars: usize, snapshot_dir: Option<&Path>, m
     Ok(files)
 }
 
-fn read_entry(root: &Path, path: &Path, max_chars: usize, snapshot_dir: Option<&Path>, root_handle: Option<&fs::File>) -> FileEntry {
+fn read_entry(root: &Path, path: &Path, max_chars: usize, snapshot_dir: Option<&Path>, root_handle: Option<&Root>) -> FileEntry {
     let rel = path
         .strip_prefix(root)
         .unwrap_or(path)
@@ -173,8 +113,8 @@ fn read_entry(root: &Path, path: &Path, max_chars: usize, snapshot_dir: Option<&
         entry.status = FileStatus::Skipped("filen är för stor".into());
         return entry;
     }
-    let snapshot = match snapshot_dir {
-        Some(dir) => match snapshot_original(root, path, dir, &entry.ext, root_handle) {
+    let snapshot = match snapshot_dir.zip(root_handle) {
+        Some((dir, handle)) => match snapshot_original(root, handle, path, dir, &entry.ext) {
             Ok(snapshot) => Some(snapshot),
             Err(error) => {
                 entry.status = FileStatus::Failed(error);
@@ -218,14 +158,7 @@ fn read_entry(root: &Path, path: &Path, max_chars: usize, snapshot_dir: Option<&
 
 pub(crate) fn file_sha256(path: &Path) -> Result<String, String> {
     use sha2::{Digest, Sha256};
-    #[cfg(unix)]
-    let mut file = {
-        use std::os::unix::fs::OpenOptionsExt;
-        fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(path)
-            .map_err(|error| error.to_string())?
-    };
-    #[cfg(not(unix))]
-    let mut file = fs::File::open(path).map_err(|error| error.to_string())?;
+    let mut file = source_fs::open_unlinked(path)?;
     let metadata = file.metadata().map_err(|error| error.to_string())?;
     if !metadata.is_file() || metadata.len() > MAX_FILE_BYTES { return Err("Källan är inte en vanlig fil under 64 MB".into()); }
     let mut hash = Sha256::new();
@@ -251,55 +184,23 @@ impl Drop for OriginalSnapshot {
     }
 }
 
-#[cfg(unix)]
-fn snapshot_original(root: &Path, path: &Path, dir: &Path, ext: &str, root_handle: Option<&fs::File>) -> Result<OriginalSnapshot, String> {
-    use std::{ffi::CString, os::{fd::{AsRawFd, FromRawFd}, unix::{ffi::OsStrExt, fs::OpenOptionsExt}}};
+fn snapshot_original(root: &Path, handle: &Root, path: &Path, dir: &Path, ext: &str) -> Result<OriginalSnapshot, String> {
     let relative = path.strip_prefix(root).map_err(|_| "Källan ligger utanför vald mapp")?;
-    let components: Vec<_> = relative.components().collect();
-    if components.is_empty() || components.iter().any(|c| !matches!(c, std::path::Component::Normal(_))) {
-        return Err("Ogiltig källsökväg".into());
-    }
-    let mut parent = match root_handle {
-        Some(handle) => handle.try_clone().map_err(|error| error.to_string())?,
-        None => fs::OpenOptions::new().read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-            .open(root).map_err(|error| error.to_string())?,
-    };
-    for (index, component) in components.iter().enumerate() {
-        let name = match component {
-            std::path::Component::Normal(name) => CString::new(name.as_bytes())
-                .map_err(|_| "Ogiltigt filnamn".to_owned())?,
-            _ => return Err("Ogiltig källsökväg".into()),
-        };
-        let last = index + 1 == components.len();
-        let flags = libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW
-            | if last { 0 } else { libc::O_DIRECTORY };
-        let fd = unsafe { libc::openat(parent.as_raw_fd(), name.as_ptr(), flags) };
-        if fd < 0 {
-            return Err(format!("Källan kunde inte öppnas utan symlänkar: {}", std::io::Error::last_os_error()));
-        }
-        // SAFETY: openat returned a new owned descriptor.
-        parent = unsafe { fs::File::from_raw_fd(fd) };
-    }
-    let metadata = parent.metadata().map_err(|error| error.to_string())?;
+    let original = handle.open_file(relative)?;
+    let metadata = original.metadata().map_err(|error| error.to_string())?;
     if !metadata.is_file() || metadata.len() > MAX_FILE_BYTES {
         return Err("Källan är inte en vanlig fil under 64 MB".into());
     }
     let copy_path = dir.join(format!("snapshot-{}.{}", uuid::Uuid::new_v4(), ext));
     let mut snapshot = OriginalSnapshot { path: Some(copy_path) };
     let mut output = crate::platform::private_fs::create_new_private(snapshot.path.as_ref().unwrap())?;
-    let copied = std::io::copy(&mut parent.take(MAX_FILE_BYTES + 1), &mut output)
+    let copied = std::io::copy(&mut original.take(MAX_FILE_BYTES + 1), &mut output)
         .map_err(|error| error.to_string())?;
     if copied > MAX_FILE_BYTES {
         return Err("Källan växte över 64 MB under kopiering".into());
     }
     output.sync_all().map_err(|error| error.to_string())?;
     Ok(OriginalSnapshot { path: snapshot.path.take() })
-}
-
-#[cfg(not(unix))]
-fn snapshot_original(_: &Path, _: &Path, _: &Path, _: &str, _: Option<&fs::File>) -> Result<OriginalSnapshot, String> {
-    Err("Säker IMS-import av lokala filer stöds ännu inte på denna plattform".into())
 }
 
 fn truncate(text: String, max_chars: usize) -> (String, bool) {
@@ -509,11 +410,12 @@ mod tests {
         fs::create_dir(&copies).unwrap();
         fs::write(base.join("outside.txt"), "outside").unwrap();
         symlink(base.join("outside.txt"), root.join("folder/source.txt")).unwrap();
-        assert!(snapshot_original(&root, &root.join("folder/source.txt"), &copies, "txt", None).is_err());
+        let handle = Root::open(&root).unwrap();
+        assert!(snapshot_original(&root, &handle, &root.join("folder/source.txt"), &copies, "txt").is_err());
         fs::remove_file(root.join("folder/source.txt")).unwrap();
         fs::remove_dir(root.join("folder")).unwrap();
         symlink(&base, root.join("folder")).unwrap();
-        assert!(snapshot_original(&root, &root.join("folder/outside.txt"), &copies, "txt", None).is_err());
+        assert!(snapshot_original(&root, &handle, &root.join("folder/outside.txt"), &copies, "txt").is_err());
         fs::remove_file(root.join("folder")).unwrap();
         fs::remove_file(base.join("outside.txt")).unwrap();
         fs::remove_dir(root).unwrap();
@@ -542,4 +444,32 @@ mod tests {
         fs::remove_dir(base).unwrap();
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn ims_import_never_follows_a_link_out_of_the_chosen_folder() {
+        use std::os::unix::fs::symlink;
+        let base = std::fs::canonicalize(std::env::temp_dir()).unwrap()
+            .join(format!("ims-link-test-{}", uuid::Uuid::new_v4()));
+        let (root, copies, outside) = (base.join("approved"), base.join("copies"), base.join("outside"));
+        for dir in [&root.join("sub/deeper"), &copies, &outside] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        fs::write(outside.join("secret.txt"), "hemligt").unwrap();
+        fs::write(root.join("sub/deeper/kept.txt"), "innehåll").unwrap();
+        fs::write(root.join(".hidden.txt"), "dold").unwrap();
+        symlink(outside.join("secret.txt"), root.join("file-link.txt")).unwrap();
+        symlink(&outside, root.join("sub/folder-link")).unwrap();
+        symlink(base.join("missing"), root.join("dangling.txt")).unwrap();
+
+        let files = scan_for_ims(&root, &copies).unwrap();
+        assert_eq!(files.iter().map(|f| f.rel.as_str()).collect::<Vec<_>>(), ["sub/deeper/kept.txt"]);
+        assert_eq!(files[0].text.trim(), "innehåll");
+        assert_eq!(files[0].original_sha256.as_deref(), Some(file_sha256(&root.join("sub/deeper/kept.txt")).unwrap().as_str()));
+        assert_eq!(fs::read_dir(&copies).unwrap().count(), 0);
+        assert!(file_sha256(&root.join("file-link.txt")).is_err());
+
+        symlink(&root, base.join("root-link")).unwrap();
+        assert!(scan_for_ims(&base.join("root-link"), &copies).is_err());
+        fs::remove_dir_all(base).unwrap();
+    }
 }
