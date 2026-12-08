@@ -93,6 +93,21 @@ fn created_id(value: &Value) -> Option<String> {
         .map(|id| id.to_string())
 }
 
+/// `create_repository` makes the description type in the same call. A repository found
+/// after a lost or failed answer is used only if it is there.
+async fn described<B: Backend>(backend: &B, id: &str, timeout: Duration) -> bool {
+    let listed = tokio::time::timeout(timeout, backend.call("list_description_types", json!({"repositoryId": id}))).await;
+    let Ok(Ok(listed)) = listed else { return false };
+    ["/data/data", "/data"]
+        .iter()
+        .find_map(|path| listed.pointer(path).and_then(Value::as_array))
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry["titles"].as_object())
+        .flat_map(|titles| titles.values())
+        .any(|title| matches!(title["title"].as_str(), Some("Beskrivning" | "Description")))
+}
+
 /// What the worker does after trying to carry out an approved creation.
 pub(super) enum Provisioned {
     /// Nothing was approved.
@@ -136,7 +151,12 @@ pub(super) async fn carry_out<B: Backend>(
     };
     match (existing.as_slice(), sent) {
         ([], _) => {}
-        ([id], true) => return created(id),
+        ([id], true) if described(backend, id, timeout).await => return created(id),
+        ([_], true) => {
+            return Provisioned::Block(format!(
+                "Repot {name} finns men beskrivningstypen Beskrivning/Description kunde inte läsas i det. Lägg till den i 2c8 och välj Fortsätt."
+            ));
+        }
         ([id], false) => {
             if let Err(error) = store.drop_provision(run_id, epoch) {
                 return retry(&error.to_string());
@@ -181,10 +201,14 @@ pub(super) async fn carry_out<B: Backend>(
                 )),
             }
         }
-        Ok(Err(BackendError::NotSent(why) | BackendError::Rejected(why))) => {
-            let _ = store.mark_provision_sent(run_id, epoch, false);
-            retry(&why)
-        }
+        // A refusal can come after the repository was made; then it is not made again.
+        Ok(Err(BackendError::NotSent(why) | BackendError::Rejected(why))) => match named(backend, &name, timeout).await {
+            Ok(ids) if ids.is_empty() => {
+                let _ = store.mark_provision_sent(run_id, epoch, false);
+                retry(&why)
+            }
+            _ => Provisioned::Block(format!("Repot {name} blev inte komplett: {why}. Åtgärda det i 2c8 och välj Fortsätt.")),
+        },
         Ok(Err(BackendError::Unknown(_))) | Err(_) => Provisioned::Block(format!(
             "Det är oklart om repot {name} skapades. Välj Fortsätt så kontrollerar JAIne det innan något görs om."
         )),

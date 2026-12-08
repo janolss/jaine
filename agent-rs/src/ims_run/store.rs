@@ -1242,7 +1242,9 @@ impl Store {
         if request.classes.contains(&ToolClass::Read) {
             return Err(StoreError::Invalid("reads need no mandate".into()));
         }
-        if request.new_repository.is_some() && (request.repository_id.is_some() || !request.classes.is_empty() || purpose.is_some()) {
+        if request.new_repository.is_some()
+            && (request.repository_id.is_some() || !request.classes.is_empty() || purpose.is_some_and(|p| p != "preparation_review"))
+        {
             return Err(StoreError::Invalid("a decision that creates a repository asks for nothing else".into()));
         }
         if identity.is_some_and(|identity| request.repository_id.as_deref() != Some(identity.id.as_str())) {

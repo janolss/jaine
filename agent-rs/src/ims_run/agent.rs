@@ -102,7 +102,7 @@ fn run_tool_definitions() -> Vec<Value> {
                    "purpose": {"type": "string", "enum": ["preparation_review", "pilot_write", "pilot_review", "build_write", "delivery_review"]},
                    "repositoryId": {"type": "string"}, "area": {"type": "string"},
                    "languages": {"type": "array", "items": {"type": "string"}, "description": "All repository languages as codes like sv_SE, the default first. Required for preparation_review and whenever a target repository is named; binding once approved."},
-                   "newRepository": {"type": "object", "description": "Ask JAIne to create the target repository when it does not exist yet. Send only title, summary and this; JAIne creates it after approval.",
+                   "newRepository": {"type": "object", "description": "Ask JAIne to create the target repository when it does not exist yet. JAIne creates it after approval. Send no repositoryId or classes; it may be part of the preparation_review.",
                        "properties": {"name": {"type": "string"}, "primaryLocale": {"type": "string", "description": "like sv_SE"}, "secondaryLocale": {"type": "string"}}, "required": ["name", "primaryLocale"]},
                    "classes": {"type": "array", "items": {"type": "string", "enum": ["create", "modify"]}}}),
             &["title", "summary"]),
@@ -1037,12 +1037,13 @@ async fn run_tool<P: LlmProvider, B: Backend>(
             // A review asks for no permission; classes sent with one would only get it refused.
             let classes = if text("purpose").is_some_and(|p| p.ends_with("_review")) { Vec::new() } else { classes };
             let purpose_asked = text("purpose");
-            // The creation is all such a decision can ask; anything else sent with it is dropped.
+            // With a creation, only the preparation review can be asked at the same time: what
+            // the user approves must be recorded as that. Anything else sent with it is dropped.
             let creates = args.get("newRepository").is_some_and(|v| !v.is_null());
             let classes = if creates { Vec::new() } else { classes };
             // Building the pilot always means both: its documents are linked by changing it.
             let classes = if purpose_asked == Some("pilot_write") && !creates { vec![ToolClass::Create, ToolClass::Modify] } else { classes };
-            let purpose = purpose_asked.filter(|_| !creates);
+            let purpose = purpose_asked.filter(|purpose| !creates || *purpose == "preparation_review");
             let mut request = DecisionRequest {
                 title: need("title")?.to_owned(),
                 summary: need("summary")?.to_owned(),

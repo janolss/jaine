@@ -364,7 +364,8 @@ impl<B: Backend> RunHandle<'_, B> {
             ),
             Ok(Err(BackendError::Rejected(why))) => {
                 let composite = matches!(frozen.tool.as_str(), "run_ims_document_smoke" | "apply_model_proposal" | "create_process_map" | "add_process_step" | "link_document" | "link_documents_to_exclusive_model_symbol" | "set_activity_performer" | "set_activity_used_by" | "set_activity_controls");
-                if view.instruction_version == "ims-plan-v3" && composite {
+                // modelM8 says so when such a tool failed before its first write.
+                if view.instruction_version == "ims-plan-v3" && composite && !why.contains("Nothing was written to 2c8.") {
                     (OpResult::Unknown, json!({"reason": why}), Outcome::Unknown { op_id: op_id.clone(), reason: format!("a multi-step tool failed after it may have changed 2c8: {why}") })
                 } else {
                     (OpResult::Failed, json!({"reason": why}), Outcome::Rejected { op_id: op_id.clone(), reason: why })

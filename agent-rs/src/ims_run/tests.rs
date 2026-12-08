@@ -106,6 +106,30 @@ fn pilot_write_requires_current_preparation_approval() {
     assert!(store.request_decision_with_identity(&run.run_id, epoch, &pilot, None, Some("pilot_write")).is_err());
 }
 
+#[test]
+fn a_preparation_review_that_also_creates_the_repository_counts_as_both() {
+    let store = store();
+    let (run, _) = store.create_run(PROJECT, "review-and-create", "m1", "ims-plan-v3", &agent()).unwrap();
+    let mut epoch = store.claim(&run.run_id).unwrap();
+    let mut ids = Vec::new();
+    for item in ["sources", "register", "preparation", "design", "pilot_scope"] {
+        let content = if item == "pilot_scope" { r#"{"pilotTitle":"Pilot"}"# } else { "underlag" };
+        let artifact = store.save_artifact(&run.run_id, epoch, item, "analysis", content, &json!([])).unwrap();
+        store.record_plan_evidence(&run.run_id, epoch, item, &artifact.artifact_id).unwrap();
+        ids.push(artifact.artifact_id);
+    }
+    let new = NewRepository { name: "Nytt IMS".into(), primary_locale: "sv_SE".into(), secondary_locale: None };
+    let both = DecisionRequest { title: "Förberedelse".into(), summary: "Granska och skapa".into(), evidence: ids[..3].to_vec(), repository_id: None, classes: vec![], area: None, new_repository: Some(new), languages: vec!["sv_SE".into()] };
+    let decision = store.request_decision_with_identity(&run.run_id, epoch, &both, None, Some("preparation_review")).unwrap();
+    let mut approve = cmd("both", store.view(&run.run_id).unwrap().unwrap().revision, CommandKind::Approve);
+    approve.decision_id = Some(decision.decision_id);
+    store.command(&run.run_id, &approve).unwrap();
+    assert!(store.pending_provision(&run.run_id).unwrap().is_some());
+    epoch = store.current_epoch(&run.run_id).unwrap();
+    let pilot = DecisionRequest { title: "Pilot".into(), summary: "Skapa".into(), evidence: ids[3..].to_vec(), repository_id: Some(REPO.into()), classes: vec![ToolClass::Create, ToolClass::Modify], area: None, new_repository: None, languages: vec![] };
+    store.request_decision_with_identity(&run.run_id, epoch, &pilot, None, Some("pilot_write")).unwrap();
+}
+
 #[tokio::test]
 async fn failed_smoke_blocks_writes_until_reconciled() {
     let store = store();
@@ -128,6 +152,11 @@ async fn failed_smoke_blocks_writes_until_reconciled() {
     let mut approve = cmd("smoke-pilot", store.view(&run.run_id).unwrap().unwrap().revision, CommandKind::Approve);
     approve.decision_id = Some(pilot.decision_id); store.command(&run.run_id, &approve).unwrap();
     epoch = store.current_epoch(&run.run_id).unwrap();
+    // A failed precondition wrote nothing: the agent can put it right and go on.
+    let refusing = Mock::new(Mode::RejectWith("Nothing was written to 2c8. No description type with an ID is available."));
+    let refused = handle(&store, &refusing, &run.run_id, epoch).execute("run_ims_document_smoke", args(json!({"sourceId":"source"})), true).await;
+    assert!(matches!(refused, Outcome::Rejected { .. }), "{refused:?}");
+    assert!(store.view(&run.run_id).unwrap().unwrap().unresolved_operations.is_empty());
     let backend = Mock::new(Mode::Reply(json!({"data":{"passed":false,"cleanupVerified":false,"repositoryId":REPO}})));
     let h = handle(&store, &backend, &run.run_id, epoch);
     assert!(matches!(h.execute("run_ims_document_smoke", args(json!({"sourceId":"source"})), true).await, Outcome::Unknown { .. }));
@@ -399,6 +428,7 @@ fn running(store: &Store, repo: &str) -> (String, i64) {
 pub(crate) enum Mode {
     Ok,
     Reject,
+    RejectWith(&'static str),
     Hang,
     /// Answers every call with this value.
     Reply(Value),
@@ -437,6 +467,7 @@ impl Backend for Mock {
             Mode::Ok => Ok(json!({"ok": true})),
             Mode::Reply(value) => Ok(value),
             Mode::Reject => Err(BackendError::Rejected("invalid".into())),
+            Mode::RejectWith(why) => Err(BackendError::Rejected(why.into())),
             Mode::Hang => {
                 tokio::time::sleep(Duration::from_secs(3600)).await;
                 Ok(json!({}))
@@ -1761,11 +1792,12 @@ pub(crate) mod provisioning {
         created: Mutex<bool>,
         answer: fn() -> Result<Value, BackendError>,
         sent: Mutex<Vec<String>>,
+        described: bool,
     }
 
     impl World {
         fn new(answer: fn() -> Result<Value, BackendError>) -> Self {
-            Self { created: Mutex::new(false), answer, sent: Mutex::new(vec![]) }
+            Self { created: Mutex::new(false), answer, sent: Mutex::new(vec![]), described: true }
         }
     }
 
@@ -1784,6 +1816,7 @@ pub(crate) mod provisioning {
                     *self.created.lock().unwrap() = true;
                     (self.answer)()
                 }
+                "list_description_types" if self.described => Ok(json!({"data": [{"uuid": "d", "titles": {"sv": {"title": "Beskrivning"}}}]})),
                 _ => Ok(json!({})),
             }
         }
@@ -1845,6 +1878,21 @@ pub(crate) mod provisioning {
         assert!(matches!(carry_out(&store, &world, &run, epoch).await, Provisioned::Continue(_)));
         assert_eq!(world.sent.lock().unwrap().len(), 1, "no second repository");
         assert_eq!(store.view(&run).unwrap().unwrap().repository_id.as_deref(), Some(NEW));
+    }
+
+    #[tokio::test]
+    async fn a_repository_that_did_not_become_complete_is_neither_used_nor_made_again() {
+        let store = store();
+        let mut world = World::new(|| Err(BackendError::Rejected("was created but is not complete".into())));
+        world.described = false;
+        let (run, epoch) = approved(&store, "Nytt IMS");
+        for _ in 0..2 {
+            assert!(matches!(carry_out(&store, &world, &run, epoch).await, Provisioned::Block(_)));
+        }
+        assert_eq!(world.sent.lock().unwrap().len(), 1);
+        assert_eq!(store.view(&run).unwrap().unwrap().repository_id, None);
+        world.described = true;
+        assert!(matches!(carry_out(&store, &world, &run, epoch).await, Provisioned::Continue(_)));
     }
 
     #[test]
