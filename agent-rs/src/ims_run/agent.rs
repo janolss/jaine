@@ -30,6 +30,8 @@ const MAX_NUDGES: usize = 3;
 /// How much of a refusal is kept in the run's events.
 const MAX_ERROR_TEXT: usize = 300;
 const MAX_TOOL_TEXT: usize = 24 * 1024;
+/// A page of a long result or artifact; with escaping it still fits in `MAX_TOOL_TEXT`.
+const PAGE_CHARS: usize = 10_000;
 /// The most of one repository fact a brief carries.
 const FACT_BYTES: usize = 800;
 
@@ -688,33 +690,16 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                 match (&outcome, class) {
                     (Outcome::Done { result, .. }, Some(ToolClass::Read)) => {
                         wrote_since_read = false;
-                        if name == "review_process_model"
-                            && let Some((model, errors, warnings)) = review_errors_of(result)
-                                && review_target.as_deref() == Some(model.as_str())
-                            {
-                                if view.instruction_version == "ims-plan-v3" && store.record_model_review(run_id, epoch, &model, errors, warnings).is_err() {
-                                    let _ = store.block(run_id, epoch, "Modellgranskningen kunde inte sparas; granska modellen igen efter återupptagning.", json!({}));
+                        if name == "review_process_model" {
+                            match record_review(store, &view, mode, epoch, result, review_target.as_deref()) {
+                                Ok(Some((model, errors))) => { review_errors.insert(model, errors); }
+                                Ok(None) => {}
+                                Err(why) => {
+                                    let _ = store.block(run_id, epoch, why, json!({}));
                                     return End::Settled;
                                 }
-                                if view.instruction_version == "ims-plan-v3"
-                                    && let Some((passed, symbols, unchanged)) = translations_of(result)
-                                    // A check that did not cover every decided language does not pass.
-                                    && store.record_translation_review(run_id, epoch, &model, passed && checked_languages(store, run_id, result), &symbols, &unchanged).is_err()
-                                {
-                                    let _ = store.block(run_id, epoch, "Språkkontrollen kunde inte sparas; granska modellen igen efter återupptagning.", json!({}));
-                                    return End::Settled;
-                                }
-                                // The review read the model back, so a model the run created needs no extra call.
-                                if view.instruction_version == "ims-plan-v3" && mode != Mode::Reconcile
-                                    && matches!(store.created_model(run_id, &model), Ok(true))
-                                    && let Some(title) = result.get("modelTitle").and_then(Value::as_str)
-                                    && store.record_model(run_id, epoch, &model, title, true).is_err()
-                                {
-                                    let _ = store.block(run_id, epoch, "Modellen kunde inte registreras; granska den igen efter återupptagning.", json!({}));
-                                    return End::Settled;
-                                }
-                                review_errors.insert(model, errors);
                             }
+                        }
                         if view.instruction_version == "ims-plan-v3" && mode != Mode::Reconcile
                             && let Some(root) = navigation_root.as_deref() {
                                 let saved = match navigation_models_of(result, root) {
@@ -764,7 +749,38 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                     let _ = store.block(run_id, epoch, &format!("En skrivning har okänt utfall ({reason}). Inga fler skrivningar skickas före avstämning."), json!({}));
                     return End::Settled;
                 }
-                clip(&outcome.for_model(&name), MAX_TOOL_TEXT)
+                // A built model is always reviewed next, so JAIne does that itself.
+                let review = match &outcome {
+                    Outcome::Done { result, .. } if view.instruction_version == "ims-plan-v3" && mode != Mode::Reconcile
+                        && matches!(name.as_str(), "apply_model_proposal" | "create_process_map") =>
+                    {
+                        match result.pointer("/data/modelId").and_then(Value::as_str).or(review_target.as_deref()) {
+                            Some(model) => tokio::select! {
+                                biased;
+                                () = d.job.cancel.cancelled() => return End::Cancelled,
+                                review = review_of(&d, &handle, &view, model) => review.map(|review| (model.to_owned(), result, review)),
+                            },
+                            None => None,
+                        }
+                    }
+                    _ => None,
+                };
+                match review {
+                    Some((model, written, review)) => {
+                        match record_review(store, &view, mode, epoch, &review, Some(&model)) {
+                            Ok(Some((model, errors))) => { review_errors.insert(model, errors); }
+                            Ok(None) => {}
+                            Err(why) => {
+                                let _ = store.block(run_id, epoch, why, json!({}));
+                                return End::Settled;
+                            }
+                        }
+                        wrote_since_read = false;
+                        reads_since_write.push_str(&review.to_string());
+                        clip(&written_and_reviewed(written, &review), MAX_TOOL_TEXT)
+                    }
+                    None => clip(&outcome.for_model(&name), MAX_TOOL_TEXT),
+                }
             };
             let failed = text.starts_with("{\"error\"");
             let mut completed = json!({"ok": !failed});
@@ -810,7 +826,7 @@ fn page(text: &str, args: &Map<String, Value>) -> Result<(String, Option<usize>)
     if offset > total {
         return Err("offset exceeds the length".into());
     }
-    let page: String = text.chars().skip(offset).take(4000).collect();
+    let page: String = text.chars().skip(offset).take(PAGE_CHARS).collect();
     let next = offset + page.chars().count();
     Ok((page, (next < total).then_some(next)))
 }
@@ -961,6 +977,58 @@ fn checked_languages(store: &Store, run_id: &str, result: &Value) -> bool {
     store.decided_languages(run_id).is_ok_and(|decided| {
         decided.is_empty() || object["translations"]["languages"].as_array().is_some_and(|rows| super::languages::check(&decided, rows).is_ok())
     })
+}
+
+/// Saves what a review of the target model showed: findings, translations and, for a model
+/// this run made, that it was read back. Returns the model and its error count.
+fn record_review(store: &Store, view: &RunView, mode: Mode, epoch: i64, result: &Value, target: Option<&str>) -> Result<Option<(String, i64)>, &'static str> {
+    let run_id = view.run_id.as_str();
+    let Some((model, errors, warnings)) = review_errors_of(result).filter(|(model, ..)| target == Some(model.as_str())) else { return Ok(None) };
+    if view.instruction_version == "ims-plan-v3" {
+        store.record_model_review(run_id, epoch, &model, errors, warnings)
+            .map_err(|_| "Modellgranskningen kunde inte sparas; granska modellen igen efter återupptagning.")?;
+        // A check that did not cover every decided language does not pass.
+        if let Some((passed, symbols, unchanged)) = translations_of(result) {
+            store.record_translation_review(run_id, epoch, &model, passed && checked_languages(store, run_id, result), &symbols, &unchanged)
+                .map_err(|_| "Språkkontrollen kunde inte sparas; granska modellen igen efter återupptagning.")?;
+        }
+        // The review read the model back, so a model the run created needs no extra call.
+        if mode != Mode::Reconcile && matches!(store.created_model(run_id, &model), Ok(true))
+            && let Some(title) = result.get("modelTitle").and_then(Value::as_str)
+        {
+            store.record_model(run_id, epoch, &model, title, true)
+                .map_err(|_| "Modellen kunde inte registreras; granska den igen efter återupptagning.")?;
+        }
+    }
+    Ok(Some((model, errors)))
+}
+
+/// The review of a model just written; `None` leaves the agent to ask for it.
+async fn review_of<P: LlmProvider, B: Backend>(d: &Drive<'_, P, B>, handle: &RunHandle<'_, B>, view: &RunView, model: &str) -> Option<Value> {
+    let offered = d.modelm8_tools.as_array().is_some_and(|tools| tools.iter().any(|tool| tool["function"]["name"] == "review_process_model"));
+    let repository = view.repository_id.as_deref().filter(|_| offered)?;
+    let args = json!({"repositoryId": repository, "modelId": model});
+    match handle.execute("review_process_model", args.as_object().cloned()?, true).await {
+        Outcome::Done { result, .. } => match result {
+            Value::String(text) => serde_json::from_str(&text).ok(),
+            result => Some(result),
+        },
+        _ => None,
+    }
+}
+
+/// The write's result and its review in one answer, without the general advice both carry.
+/// The placed symbols are long and needed least, so they come last.
+fn written_and_reviewed(written: &Value, review: &Value) -> String {
+    let mut data = written.get("data").cloned().unwrap_or_else(|| written.clone());
+    let placed = data.as_object_mut().and_then(|data| data.remove("placed")).unwrap_or(Value::Null);
+    let mut review = review.clone();
+    if let Some(review) = review.as_object_mut() {
+        for advice in ["methodologyNotes", "nextSuggestedTools"] {
+            review.remove(advice);
+        }
+    }
+    format!("{{\"data\":{data},\n\"review\":{review},\n\"placed\":{placed}}}\nJAIne has run review_process_model on the result above; run it again only after you change the model.")
 }
 
 /// Passed, symbols on the model and declared proper names from a review's `translations`.

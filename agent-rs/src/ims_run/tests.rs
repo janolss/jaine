@@ -1291,6 +1291,50 @@ pub(crate) mod agent_loop {
         assert!(provider.requests.lock().unwrap()[0].join("\n").contains("modelId 44444444-4444-4444-8444-444444444444"));
     }
 
+    struct ReviewedRepository(std::sync::Mutex<Vec<String>>);
+    impl Backend for ReviewedRepository {
+        async fn call(&self, tool: &str, args: Value) -> Result<Value, super::BackendError> {
+            self.0.lock().unwrap().push(tool.to_owned());
+            Ok(match tool {
+                "apply_model_proposal" => json!({"data":{"modelId":args["modelId"],"placed":[{"title":"Steg"}],"linked":{"usedBy":1}},"methodologyNotes":["allmänt råd"]}),
+                "review_process_model" => json!({"modelId":args["modelId"],"modelTitle":"Pilot","summary":{"errorCount":0,"warningCount":2}}),
+                "list_languages" => json!({"data":[{"uuid":"sv","name":"Svenska","defaultLanguage":true}]}),
+                _ => json!({"data":[]}),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_built_model_is_reviewed_by_jaine_in_the_same_answer() {
+        let (store, run, epoch) = super::approved_pilot("auto-review");
+        let model = "44444444-4444-4444-8444-444444444444";
+        let backend = ReviewedRepository(Default::default());
+        // The pilot model exists, as after the setup.
+        let smoke = store.begin_operation(&run, epoch, &super::store::OpIntent { tool: "run_ims_document_smoke".into(), class: ToolClass::Create, repository_id: REPO.into(), target: None, args_digest: "d".into(), summary: "smoke".into(), args: json!({}) }).unwrap();
+        store.finish_operation(&run, &smoke, super::store::OpResult::Succeeded, json!({"smokePassed": true})).unwrap();
+        let create = store.begin_operation(&run, epoch, &super::store::OpIntent { tool: "create_process_model".into(), class: ToolClass::Create, repository_id: REPO.into(), target: None, args_digest: "d".into(), summary: "create".into(), args: json!({"title":"Pilot"}) }).unwrap();
+        store.finish_operation(&run, &create, super::store::OpResult::Succeeded, json!({"pilotModelId": model, "createdModelId": model})).unwrap();
+        let provider = Provider::new(vec![
+            vec![("apply_model_proposal", json!({"repositoryId": REPO, "modelId": model, "proposalId": "p"}))],
+            vec![("ims_block", json!({"reason": "slut"}))],
+        ]);
+        let sources: Arc<dyn Sources> = Arc::new(FakeSources);
+        let catalogue = json!([
+            {"type": "function", "function": {"name": "apply_model_proposal", "parameters": {"properties": {"repositoryId": {}}}}, "baseFor": ["model"]},
+            {"type": "function", "function": {"name": "review_process_model", "parameters": {"properties": {"repositoryId": {}}}}, "baseFor": ["model"]},
+        ]);
+        let j = job(&store, &run, epoch, RunMode::Continue);
+        drive(Drive { provider: &provider, backend: &backend, store: &store, sources: &sources, data: std::path::Path::new(""), job: &j, modelm8_tools: &catalogue, method: Default::default(), call_timeout: Duration::from_secs(2), inference_policy: Default::default() }).await;
+        let calls = backend.0.lock().unwrap().clone();
+        assert!(calls.iter().any(|c| c == "review_process_model"), "{calls:?}");
+        let heard = provider.seen.lock().unwrap().join("\n");
+        assert!(heard.contains("\"review\":") && heard.contains("\"usedBy\":1") && !heard.contains("allmänt råd"), "{heard}");
+        let events = store.events_after(&run, 0, 500).unwrap().events;
+        for kind in ["model.reviewed", "model.recorded"] {
+            assert!(events.iter().any(|e| e.kind == kind), "{kind}");
+        }
+    }
+
     #[tokio::test]
     async fn a_review_decision_asks_for_no_permission_and_a_missing_artifact_names_the_saved_ones() {
         let store = store();
