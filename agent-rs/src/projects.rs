@@ -97,6 +97,12 @@ pub(crate) fn lookup(data: &std::path::Path, id: Uuid) -> ProjectLookup {
     }
 }
 
+/// What the user wrote about the project when creating it.
+pub(crate) fn description(data: &std::path::Path, id: Uuid) -> Option<String> {
+    let project = disk::get(data, id).ok().flatten()?;
+    Some(project.definition.description)
+}
+
 /// Whether this platform can make project creation idempotent (it needs the private
 /// project storage, which every supported OS has).
 pub(crate) fn idempotency_supported() -> bool {

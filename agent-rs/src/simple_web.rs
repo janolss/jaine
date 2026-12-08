@@ -391,6 +391,16 @@ fn default_ims_mission() -> String {
     "Skapa ett ledningssystem utifrån organisationens underlag enligt JAIne:s IMS-arbetsplan.".into()
 }
 
+/// The assignment the agent gets: the fixed task and, word for word, what the user wrote
+/// about the project.
+fn ims_mission(mission: String, description: &str) -> String {
+    let description = description.trim();
+    if description.is_empty() {
+        return mission;
+    }
+    format!("{mission}\n\n## Användarens grundinformation om projektet\n{description}")
+}
+
 async fn create_source_manifest(
     State(state): State<Arc<SimpleState>>,
     headers: HeaderMap,
@@ -410,7 +420,9 @@ async fn create_source_manifest(
         Err(error) => return reply(StatusCode::BAD_REQUEST, json!({"error":error})),
     };
     match tokio::task::spawn_blocking(move || {
-        ims_sources::create_manifest(&data, request.project_id, request.mission_text, &folder)
+        let description = projects::description(&data, request.project_id).unwrap_or_default();
+        let mission = ims_mission(request.mission_text, &description);
+        ims_sources::create_manifest(&data, request.project_id, mission, &folder)
     }).await {
         Ok(Ok(manifest)) => reply(StatusCode::CREATED, json!({
             "manifestId":manifest.manifest_id, "projectId":manifest.project_id,
@@ -1448,6 +1460,13 @@ mod tests {
             "selectionToken": "selection"
         })).unwrap();
         assert_eq!(request.mission_text, default_ims_mission());
+    }
+
+    #[test]
+    fn the_project_description_is_part_of_the_assignment() {
+        assert_eq!(ims_mission("Uppdrag".into(), "  "), "Uppdrag");
+        let mission = ims_mission("Uppdrag".into(), "Svenska och engelska.\nRepot ska heta TechSeed IMS.\n");
+        assert_eq!(mission, "Uppdrag\n\n## Användarens grundinformation om projektet\nSvenska och engelska.\nRepot ska heta TechSeed IMS.");
     }
 
     #[test]
