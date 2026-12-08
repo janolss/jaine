@@ -202,7 +202,7 @@ test("new run sends the selected provider and model with a picker-bound manifest
   const h = harness([
     response({ providers: [{ id: "ollama", enabled: true, name: "Ollama" }] }),
     response({ runs: [] }),
-    response({ models: [{ id: "local-model", name: "Local model" }] }),
+    response({ models: [{ id: "local-model", name: "Local model", metadata: { supportedReasoningEfforts: ["low", "medium", "high"], defaultReasoningEffort: "high" } }] }),
     response({ path: "/chosen", selectionToken: "selection" }),
     response({ manifestId: "manifest-1" }),
     response(view(1, 1)),
@@ -214,6 +214,11 @@ test("new run sends the selected provider and model with a picker-bound manifest
   await flush();
   h.node("provider").value = "ollama";
   h.node("model").value = "local-model";
+  h.node("model").onchange();
+  assert.equal(h.node("reasoning-container").hidden, false);
+  assert.equal(h.node("reasoning").value, "");
+  assert.equal(h.node("reasoning").children[0].textContent, "Modellens standard (high)");
+  h.node("reasoning").value = "medium";
   await h.node("pick").onclick();
   assert.equal(h.node("start-explanation").hidden, false);
   assert.equal(h.calls.some(call => call.url === "/v1/ims/runs"), false);
@@ -225,6 +230,7 @@ test("new run sends the selected provider and model with a picker-bound manifest
   const run = JSON.parse(h.calls.find(call => call.url === "/v1/ims/runs").options.body);
   assert.equal(run.provider, "ollama");
   assert.equal(run.model, "local-model");
+  assert.equal(run.reasoningEffort, "medium");
   assert.equal(h.timers.length, 1);
   h.timers.shift()();
   await flush();

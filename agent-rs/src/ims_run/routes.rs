@@ -137,6 +137,9 @@ pub(crate) async fn create(State(state): State<Arc<AppState>>, headers: HeaderMa
     {
         return respond(StatusCode::BAD_REQUEST, json!({"error": "Unknown provider"}));
     }
+    if body.reasoning_effort.as_deref().is_some_and(|effort| !crate::chat::valid_reasoning_effort(effort)) {
+        return respond(StatusCode::BAD_REQUEST, json!({"error": "Invalid reasoningEffort"}));
+    }
     if canonical_uuid(&body.source_manifest_id).is_none() {
         return respond(StatusCode::BAD_REQUEST, json!({"error": "Invalid sourceManifestId"}));
     }

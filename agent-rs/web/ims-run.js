@@ -74,7 +74,7 @@ function render(snapshot) {
   $("connection").textContent = `Bekräftad revision ${run.revision} · senast uppdaterad ${run.updatedAt ? new Date(run.updatedAt).toLocaleString("sv-SE") : "okänd tid"}`;
   $("connection").className = "";
   $("state").textContent = run.state;
-  if (run.agent) $("state").title = `${run.agent.provider} · ${run.agent.model}`;
+  if (run.agent) $("state").title = [run.agent.provider, run.agent.model, run.agent.reasoningEffort].filter(Boolean).join(" · ");
   $("step").textContent = fieldText(run.step) || "Agenten förbereder nästa steg";
   const active = ["queued", "running", "stopping", "reconciling"].includes(run.state);
   $("progress").hidden = !active;
@@ -512,11 +512,35 @@ $("pick").onclick = async () => {
     }
   } catch (error) { showError(error); }
 };
+// The levels the chosen model lists; none is sent unless one is picked.
+let models = [];
+function levelName(level) {
+  if (level === "off") return "av";
+  return level === "on" ? "på" : level;
+}
+function showReasoning() {
+  const metadata = models.find(model => model.id === $("model").value)?.metadata;
+  const levels = (Array.isArray(metadata?.supportedReasoningEfforts) ? metadata.supportedReasoningEfforts : [])
+    .filter(level => typeof level === "string" && /^[a-z]{1,16}$/.test(level));
+  const standard = typeof metadata?.defaultReasoningEffort === "string"
+    ? `Modellens standard (${levelName(metadata.defaultReasoningEffort)})` : "Modellens standard";
+  $("reasoning").replaceChildren(...[["", standard], ...levels.map(level => [level, levelName(level)])].map(([value, text]) => {
+    const option = document.createElement("option");
+    option.value = value;
+    option.textContent = text;
+    return option;
+  }));
+  $("reasoning").value = "";
+  $("reasoning-container").hidden = !levels.length;
+}
+$("model").onchange = showReasoning;
 async function loadModels() {
   const generation = ++modelLoad;
   const provider = $("provider").value;
   $("model").replaceChildren();
   $("model").disabled = true;
+  models = [];
+  showReasoning();
   $("model-status").textContent = "Hämtar modeller …";
   try {
     const data = await request(`/v1/providers/${encodeURIComponent(provider)}/models`);
@@ -529,6 +553,8 @@ async function loadModels() {
       $("model").append(option);
     }
     $("model").disabled = false;
+    models = data.models;
+    showReasoning();
     $("model-status").textContent = `${data.models.length} modeller tillgängliga.${provider === "codex" ? " Codex är inte stabil för IMS: dess egna verktyg kan inte stängas av helt." : ""}`;
   } catch (error) {
     if (generation !== modelLoad) return;
@@ -562,6 +588,7 @@ $("create").onclick = async () => {
       });
       pendingCreate = { projectId, sourceManifestId: manifest.manifestId,
         provider: $("provider").value, model: $("model").value, idempotencyKey: crypto.randomUUID() };
+      if ($("reasoning").value) pendingCreate.reasoningEffort = $("reasoning").value;
     }
     const created = await request("/v1/ims/runs", {
       method: "POST", body: JSON.stringify(pendingCreate),
