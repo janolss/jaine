@@ -1426,10 +1426,7 @@ impl Store {
 
     /// Whether this run's own journal says it created the model.
     pub(crate) fn created_model(&self, run_id: &str, model_id: &str) -> Result<bool, StoreError> {
-        self.tx(|tx| Ok(tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM operations WHERE run_id=?1 AND state IN ('succeeded','reconciledApplied') AND json_extract(evidence,'$.createdModelId')=?2)",
-            params![run_id, model_id], |r| r.get(0),
-        )?))
+        self.tx(|tx| created_by_run(tx, run_id, model_id))
     }
 
     /// Binds the run to the repository its mandate names and reserves it.
@@ -1771,6 +1768,11 @@ impl Store {
                 "SELECT EXISTS(SELECT 1 FROM operations WHERE op_id=?1)", [&op_id], |r| r.get::<_, bool>(0),
             )? {
                 return Ok(Err(Refusal::Policy("this tool call already has a recorded write intent".into())));
+            }
+            if matches!(intent.tool.as_str(), "delete_canvas_edge" | "delete_canvas_vertex")
+                && !intent.args.get("modelId").and_then(Value::as_str).map_or(Ok(false), |model| created_by_run(tx, run_id, model))?
+            {
+                return Ok(Err(Refusal::Policy("only a model this run created can have things removed from it".into())));
             }
             if row.instruction_version == "ims-plan-v3" {
                 if let Err(reason) = validate_write_scope(tx, &row, &mandate, intent) {
@@ -2273,6 +2275,13 @@ fn unresolved_ops(tx: &Transaction, run_id: &str) -> Result<Vec<OperationView>, 
         .collect::<Result<_, _>>()?)
 }
 
+fn created_by_run(tx: &Transaction, run_id: &str, model_id: &str) -> Result<bool, StoreError> {
+    Ok(tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM operations WHERE run_id=?1 AND state IN ('succeeded','reconciledApplied') AND json_extract(evidence,'$.createdModelId')=?2)",
+        params![run_id, model_id], |r| r.get(0),
+    )?)
+}
+
 fn references_other_models(value: &Value, allowed: &str) -> bool {
     match value {
         Value::Object(map) => map.iter().any(|(key, value)| {
@@ -2332,7 +2341,7 @@ fn validate_write_scope(tx: &Transaction, row: &Row, mandate: &Mandate, intent: 
         "apply_model_proposal" | "add_process_step" | "create_canvas_edge" | "move_canvas_vertices"
         | "update_canvas_edges" | "set_step_io" | "set_activity_controls" | "set_activity_performer"
         | "set_activity_used_by" | "update_model_description" | "update_swimlane_settings" | "place_in_swimlane"
-        | "link_documents_to_exclusive_model_symbol"
+        | "link_documents_to_exclusive_model_symbol" | "delete_canvas_edge" | "delete_canvas_vertex"
             if model_id.as_deref().is_some_and(|id| intent.args.get("modelId").and_then(Value::as_str) == Some(id) && !references_other_models(&intent.args, id)) => Ok(()),
         "update_titles" => match model_id.as_deref() {
             Some(pilot) => titles_within_pilot(tx, row, &intent.args, pilot),

@@ -244,6 +244,11 @@ async fn pilot_scope_binds_one_created_model_and_rejects_other_targets() {
     assert!(store.begin_operation(&run.run_id, epoch, &make("apply_model_proposal", ToolClass::Create, json!({"modelId":model,"proposal":{"modelId":OTHER}}))).is_err());
     let apply = store.begin_operation(&run.run_id, epoch, &make("apply_model_proposal", ToolClass::Create, json!({"modelId":model,"proposal":{}}))).unwrap();
     store.finish_operation(&run.run_id, &apply, store::OpResult::Succeeded, json!({})).unwrap();
+    for tool in ["delete_canvas_edge", "delete_canvas_vertex"] {
+        assert!(store.begin_operation(&run.run_id, epoch, &make(tool, ToolClass::Modify, json!({"modelId":OTHER}))).is_err(), "nothing is removed from a model the run did not create");
+        let removed = store.begin_operation(&run.run_id, epoch, &make(tool, ToolClass::Modify, json!({"modelId":model}))).unwrap();
+        store.finish_operation(&run.run_id, &removed, store::OpResult::Succeeded, json!({})).unwrap();
+    }
     store.record_model(&run.run_id, epoch, model, "Pilotprocess", true).unwrap();
     store.record_model_review(&run.run_id, epoch, model, 0, 0).unwrap();
     let setup = store.save_artifact(&run.run_id, epoch, "repo", "evidence", "Kontrollerat", &json!([])).unwrap();
@@ -1297,7 +1302,7 @@ pub(crate) mod agent_loop {
             self.0.lock().unwrap().push(tool.to_owned());
             Ok(match tool {
                 "apply_model_proposal" => json!({"data":{"modelId":args["modelId"],"placed":[{"title":"Steg"}],"linked":{"usedBy":1}},"methodologyNotes":["allmänt råd"]}),
-                "review_process_model" => json!({"modelId":args["modelId"],"modelTitle":"Pilot","summary":{"errorCount":0,"warningCount":2}}),
+                "review_process_model" => json!({"modelId":args["modelId"],"modelTitle":"Pilot","summary":{"errorCount":0,"warningCount":2},"correctionTools":["delete_canvas_edge","delete_model"]}),
                 "list_languages" => json!({"data":[{"uuid":"sv","name":"Svenska","defaultLanguage":true}]}),
                 _ => json!({"data":[]}),
             })
@@ -1322,6 +1327,7 @@ pub(crate) mod agent_loop {
         let catalogue = json!([
             {"type": "function", "function": {"name": "apply_model_proposal", "parameters": {"properties": {"repositoryId": {}}}}, "baseFor": ["model"]},
             {"type": "function", "function": {"name": "review_process_model", "parameters": {"properties": {"repositoryId": {}}}}, "baseFor": ["model"]},
+            {"type": "function", "function": {"name": "delete_canvas_edge", "parameters": {"properties": {"repositoryId": {}}}}, "baseFor": []},
         ]);
         let j = job(&store, &run, epoch, RunMode::Continue);
         drive(Drive { provider: &provider, backend: &backend, store: &store, sources: &sources, data: std::path::Path::new(""), job: &j, modelm8_tools: &catalogue, method: Default::default(), call_timeout: Duration::from_secs(2), inference_policy: Default::default() }).await;
@@ -1329,6 +1335,7 @@ pub(crate) mod agent_loop {
         assert!(calls.iter().any(|c| c == "review_process_model"), "{calls:?}");
         let heard = provider.seen.lock().unwrap().join("\n");
         assert!(heard.contains("\"review\":") && heard.contains("\"usedBy\":1") && !heard.contains("allmänt råd"), "{heard}");
+        assert_eq!(store.active_tools(&run, "pilot").unwrap(), ["delete_canvas_edge"], "the tools for the findings are loaded");
         let events = store.events_after(&run, 0, 500).unwrap().events;
         for kind in ["model.reviewed", "model.recorded"] {
             assert!(events.iter().any(|e| e.kind == kind), "{kind}");

@@ -53,10 +53,13 @@ const MODIFY: &[&str] = &[
     "set_activity_used_by",
     "update_swimlane_settings",
     "confirm_translations",
+    // Correcting a drawing: the symbol stays in the repository. Only in a model the run made.
+    "delete_canvas_edge",
+    "delete_canvas_vertex",
 ];
 
 /// What class a tool belongs to, or `None` when IMS must not call it at all:
-/// deletes, repository/configuration changes, unlocking, scripts and anything new.
+/// other deletes, repository/configuration changes, unlocking, scripts and anything new.
 pub(crate) fn classify(tool: &str) -> Option<ToolClass> {
     if crate::tools::is_read_only_tool(tool) {
         Some(ToolClass::Read)
@@ -176,7 +179,7 @@ pub(crate) fn freeze(
 
 /// Whether a failed call may have written something before it failed.
 fn may_be_partial(tool: &str, why: &str) -> bool {
-    let several_steps = matches!(tool, "run_ims_document_smoke" | "apply_model_proposal" | "create_process_map" | "add_process_step" | "link_document" | "link_documents_to_exclusive_model_symbol" | "set_activity_performer" | "set_activity_used_by" | "set_activity_controls" | "retarget_vertex_symbol" | "move_canvas_vertices" | "update_titles");
+    let several_steps = matches!(tool, "run_ims_document_smoke" | "apply_model_proposal" | "create_process_map" | "add_process_step" | "link_document" | "link_documents_to_exclusive_model_symbol" | "set_activity_performer" | "set_activity_used_by" | "set_activity_controls" | "retarget_vertex_symbol" | "move_canvas_vertices" | "update_titles" | "delete_canvas_edge" | "delete_canvas_vertex");
     // modelM8 says when it failed before its first write; invalid arguments never ran.
     several_steps && !why.contains("Nothing was written to 2c8.") && !why.starts_with("MCP error -32602")
 }

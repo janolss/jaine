@@ -703,6 +703,9 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                     (Outcome::Done { result, .. }, Some(ToolClass::Read)) => {
                         wrote_since_read = false;
                         if name == "review_process_model" {
+                            if load_corrections(store, run_id, phase, &mut tools, &current, result).is_err() {
+                                return End::Failed("De valda verktygen kunde inte sparas.".into());
+                            }
                             match record_review(store, &view, mode, epoch, result, review_target.as_deref()) {
                                 Ok(Some((model, errors))) => { review_errors.insert(model, errors); }
                                 Ok(None) => {}
@@ -779,6 +782,9 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                 };
                 match review {
                     Some((model, written, review)) => {
+                        if load_corrections(store, run_id, phase, &mut tools, &current, &review).is_err() {
+                            return End::Failed("De valda verktygen kunde inte sparas.".into());
+                        }
                         match record_review(store, &view, mode, epoch, &review, Some(&model)) {
                             Ok(Some((model, errors))) => { review_errors.insert(model, errors); }
                             Ok(None) => {}
@@ -1027,6 +1033,33 @@ fn record_review(store: &Store, view: &RunView, mode: Mode, epoch: i64, result: 
         }
     }
     Ok(Some((model, errors)))
+}
+
+/// Loads what is needed to correct a review's findings, so that the agent does not have to
+/// search for the tools one at a time. The gate still decides what may run.
+fn load_corrections(store: &Store, run_id: &str, phase: Phase, tools: &mut toolset::Toolset, view: &RunView, review: &Value) -> Result<(), super::StoreError> {
+    if view.mandate.is_none() {
+        return Ok(());
+    }
+    for tool in correction_tools(review) {
+        if tools.activate(&tool) {
+            store.add_tool(run_id, phase.as_str(), &tool)?;
+        }
+    }
+    Ok(())
+}
+
+/// The tools a review names for correcting what it found.
+fn correction_tools(review: &Value) -> Vec<String> {
+    let parsed;
+    let review = match review {
+        Value::String(text) => {
+            parsed = serde_json::from_str::<Value>(text).unwrap_or_default();
+            &parsed
+        }
+        review => review,
+    };
+    review["correctionTools"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect()
 }
 
 /// The review of a model just written; `None` leaves the agent to ask for it.
