@@ -594,6 +594,13 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                                     let _ = store.block(run_id, epoch, "Modellgranskningen kunde inte sparas; granska modellen igen efter återupptagning.", json!({}));
                                     return End::Settled;
                                 }
+                                if view.instruction_version == "ims-plan-v3"
+                                    && let Some((passed, symbols, unchanged)) = translations_of(result)
+                                    && store.record_translation_review(run_id, epoch, &model, passed, &symbols, &unchanged).is_err()
+                                {
+                                    let _ = store.block(run_id, epoch, "Språkkontrollen kunde inte sparas; granska modellen igen efter återupptagning.", json!({}));
+                                    return End::Settled;
+                                }
                                 review_errors.insert(model, errors);
                             }
                         if view.instruction_version == "ims-plan-v3" && mode != Mode::Reconcile
@@ -760,6 +767,24 @@ pub(crate) fn document_review_of(result: &Value) -> (bool, i64, i64) {
         && documents.checked_mul(language_count).is_some_and(|expected| v.get("checkedCount").and_then(Value::as_i64) == Some(expected))
         && v.get("rootCount").and_then(Value::as_i64).is_some_and(|n| n > 0));
     (passed, documents, language_count)
+}
+
+/// Passed, symbols on the model and declared proper names from a review's `translations`.
+pub(crate) fn translations_of(result: &Value) -> Option<(bool, Vec<String>, Vec<String>)> {
+    let parsed;
+    let object = match result {
+        Value::String(text) => {
+            parsed = serde_json::from_str::<Value>(text).ok()?;
+            &parsed
+        }
+        other => other,
+    };
+    let check = object.get("translations")?;
+    let list = |key: &str| -> Vec<String> {
+        check.get(key).and_then(Value::as_array).into_iter().flatten()
+            .filter_map(|v| v.as_str().map(str::to_owned)).take(10_000).collect()
+    };
+    Some((check.get("passed")?.as_bool()?, list("symbolIds"), list("unchangedProperNames")))
 }
 
 fn review_errors_of(result: &Value) -> Option<(String, i64, i64)> {

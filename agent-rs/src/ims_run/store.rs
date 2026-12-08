@@ -169,6 +169,15 @@ CREATE TABLE IF NOT EXISTS model_reviews (
   reviewed_at INTEGER NOT NULL,
   PRIMARY KEY (run_id, model_id)
 );
+CREATE TABLE IF NOT EXISTS translation_reviews (
+  run_id TEXT NOT NULL,
+  model_id TEXT NOT NULL,
+  write_seq INTEGER NOT NULL,
+  passed INTEGER NOT NULL,
+  symbol_ids TEXT NOT NULL,
+  unchanged TEXT NOT NULL,
+  PRIMARY KEY (run_id, model_id)
+);
 CREATE TABLE IF NOT EXISTS document_reviews (
   run_id TEXT PRIMARY KEY,
   write_seq INTEGER NOT NULL,
@@ -1231,12 +1240,19 @@ impl Store {
                         .and_then(|decision| decision.repository_name)
                 })
             } else { None };
+            let mut summary = clip(request.summary.trim(), 3000);
+            if matches!(purpose, Some("pilot_review" | "delivery_review")) {
+                let unchanged = unchanged_titles(tx, row)?;
+                if !unchanged.is_empty() {
+                    summary.push_str(&format!("\n\nLika på alla språk enligt agenten (egennamn – kontrollera): {}", clip(&unchanged.join(", "), 900)));
+                }
+            }
             let decision = PendingDecision {
                 decision_id: Uuid::new_v4().to_string(),
                 purpose: purpose.map(str::to_owned),
                 pilot_title: if purpose == Some("pilot_write") { Some(pilot_title(tx, row)?) } else { None },
                 title: clip(request.title.trim(), 200),
-                summary: clip(request.summary.trim(), 4000),
+                summary,
                 evidence: request.evidence.iter().take(50).map(|e| clip(e, 200)).collect(),
                 evidence_revision: row.revision + 1,
                 repository_id: request.repository_id.clone(),
@@ -1558,6 +1574,19 @@ impl Store {
             let seq: i64 = tx.query_row("SELECT COALESCE(MAX(seq),0) FROM operations WHERE run_id=?1 AND class!='lock' AND state IN ('succeeded','reconciledApplied')", [&row.run_id], |r| r.get(0))?;
             tx.execute("INSERT INTO model_reviews(run_id,model_id,write_seq,error_count,warning_count,reviewed_at) VALUES (?1,?2,?3,?4,?5,?6) ON CONFLICT(run_id,model_id) DO UPDATE SET write_seq=excluded.write_seq,error_count=excluded.error_count,warning_count=excluded.warning_count,reviewed_at=excluded.reviewed_at", params![row.run_id,model_id,seq,errors,warnings,now_ms()])?;
             Ok(((), vec![ev("model.reviewed", Level::Info, "Modellgranskning registrerad", json!({"modelId":model_id,"errors":errors,"warnings":warnings,"writeSeq":seq}))]))
+        }).map(|(_, view)| view)
+    }
+
+    /// What modelM8's review said about the languages of one model: whether every title is
+    /// there, which symbols the model holds and which titles the agent declared proper names.
+    pub(crate) fn record_translation_review(&self, run_id: &str, epoch: i64, model_id: &str, passed: bool, symbols: &[String], unchanged: &[String]) -> Result<RunView, StoreError> {
+        if Uuid::parse_str(model_id).is_err() || symbols.len() > 10_000 || unchanged.len() > 10_000 {
+            return Err(StoreError::Invalid("invalid translation review".into()));
+        }
+        self.owned(run_id, epoch, &[RunState::Running], |tx, row| {
+            let seq: i64 = tx.query_row("SELECT COALESCE(MAX(seq),0) FROM operations WHERE run_id=?1 AND class!='lock' AND state IN ('succeeded','reconciledApplied')", [&row.run_id], |r| r.get(0))?;
+            tx.execute("INSERT INTO translation_reviews(run_id,model_id,write_seq,passed,symbol_ids,unchanged) VALUES (?1,?2,?3,?4,?5,?6) ON CONFLICT(run_id,model_id) DO UPDATE SET write_seq=excluded.write_seq,passed=excluded.passed,symbol_ids=excluded.symbol_ids,unchanged=excluded.unchanged", params![row.run_id,model_id,seq,passed,json_text(&symbols),json_text(&unchanged)])?;
+            Ok(((), vec![ev("translations.reviewed", Level::Info, "Modellens språk granskade", json!({"modelId":model_id,"passed":passed,"unchanged":unchanged.len()}))]))
         }).map(|(_, view)| view)
     }
 
@@ -2239,6 +2268,10 @@ fn validate_write_scope(tx: &Transaction, row: &Row, mandate: &Mandate, intent: 
         | "set_activity_used_by" | "update_model_description" | "update_swimlane_settings" | "place_in_swimlane"
         | "link_documents_to_exclusive_model_symbol"
             if model_id.as_deref().is_some_and(|id| intent.args.get("modelId").and_then(Value::as_str) == Some(id) && !references_other_models(&intent.args, id)) => Ok(()),
+        "update_titles" => match model_id.as_deref() {
+            Some(pilot) => titles_within_pilot(tx, row, &intent.args, pilot),
+            None => Err("create the pilot model before changing titles".into()),
+        },
         _ => Err("the approved pilot scope permits one named process model and its own proposal only".into()),
     }
 }
@@ -2292,6 +2325,52 @@ fn current_model_review(tx: &Transaction, row: &Row, model_id: &str) -> Result<b
         "SELECT EXISTS(SELECT 1 FROM model_reviews WHERE run_id=?1 AND model_id=?2 AND write_seq=(SELECT COALESCE(MAX(seq),0) FROM operations WHERE run_id=?1 AND class!='lock' AND state IN ('succeeded','reconciledApplied')))",
         params![row.run_id, model_id], |r| r.get(0)
     )?)
+}
+
+/// A model goes to the user only when its latest review found every language titled. A
+/// review without a translation result (an older modelM8) does not hold anything back.
+fn require_translations(tx: &Transaction, row: &Row, model_id: &str) -> Result<(), StoreError> {
+    let open: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM translation_reviews WHERE run_id=?1 AND model_id=?2 AND passed=0)",
+        params![row.run_id, model_id], |r| r.get(0)
+    )?;
+    if !open { return Ok(()); }
+    Err(StoreError::Invalid(format!("model {model_id} has titles that are missing or identical across languages: write every language with update_titles, then run review_process_model again (only real proper names go in its unchangedTitles)")))
+}
+
+/// The titles the agent kept identical in every language, for the user to judge.
+fn unchanged_titles(tx: &Transaction, row: &Row) -> Result<Vec<String>, StoreError> {
+    let mut query = tx.prepare("SELECT unchanged FROM translation_reviews WHERE run_id=?1")?;
+    let rows = query.query_map([&row.run_id], |r| r.get::<_, String>(0))?;
+    let mut titles = std::collections::BTreeSet::new();
+    for stored in rows {
+        titles.extend(serde_json::from_str::<Vec<String>>(&stored?).map_err(|_| StoreError::Storage("invalid stored translation review".into()))?);
+    }
+    Ok(titles.into_iter().collect())
+}
+
+/// `update_titles` within the pilot: the pilot model, its edge labels and the symbols its
+/// latest review found on it.
+fn titles_within_pilot(tx: &Transaction, row: &Row, args: &Value, pilot: &str) -> Result<(), String> {
+    let stored: Option<String> = tx.query_row("SELECT symbol_ids FROM translation_reviews WHERE run_id=?1 AND model_id=?2", params![row.run_id, pilot], |r| r.get(0)).optional().map_err(|e| e.to_string())?;
+    let symbols: Vec<String> = stored.and_then(|s| serde_json::from_str(&s).ok())
+        .ok_or_else(|| "run review_process_model on the pilot before changing its titles".to_owned())?;
+    let items = args.get("items").and_then(Value::as_array);
+    let entries = std::iter::once(args).chain(items.into_iter().flatten());
+    for entry in entries {
+        let given = |key: &str| entry.get(key).filter(|v| !v.is_null());
+        if given("symbolId").is_some_and(|v| !v.as_str().is_some_and(|id| symbols.iter().any(|s| s == id))) {
+            return Err("update_titles in the pilot may only name symbols placed on the pilot model".into());
+        }
+        let model = given("modelId").or_else(|| args.get("modelId"));
+        if given("edgeId").is_some() && model.and_then(Value::as_str) != Some(pilot) {
+            return Err("an edge label in the pilot needs the pilot's modelId".into());
+        }
+    }
+    if references_other_models(args, pilot) {
+        return Err("update_titles may only change the pilot model".into());
+    }
+    Ok(())
 }
 
 fn validate_pilot_decisions(tx: &Transaction, row: &Row) -> Result<(), StoreError> {
@@ -2436,6 +2515,7 @@ fn validate_delivery_coverage(tx: &Transaction, row: &Row) -> Result<(), StoreEr
         if !verified || !current_model_review(tx, row, &model)? || errors.is_none() || warnings.is_none() {
             return Err(StoreError::Invalid(format!("model {model} needs a current read-back and review")));
         }
+        require_translations(tx, row, &model)?;
         let (errors, warnings) = (errors.unwrap(), warnings.unwrap());
         let entries: Vec<_> = reviewed.iter().filter(|entry| entry.get("modelId").and_then(Value::as_str) == Some(model.as_str())).collect();
         if entries.len() != 1 || entries[0].get("errors").and_then(Value::as_i64) != Some(errors)
@@ -2497,6 +2577,7 @@ fn validate_plan_decision(tx: &Transaction, row: &Row, request: &DecisionRequest
         let recorded: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM models WHERE run_id=?1 AND model_id=?2 AND verified=1)", params![row.run_id, model], |r| r.get(0))?;
         if !recorded { return Err(StoreError::Invalid("the created pilot model must be read back and verified".into())); }
         if !current_model_review(tx, row, &model)? { return Err(StoreError::Invalid("the pilot model needs a current modelM8 review".into())); }
+        require_translations(tx, row, &model)?;
         let artifact = current_evidence(tx, row, "pilot_build")?;
         let content: String = tx.query_row("SELECT content FROM artifacts WHERE run_id=?1 AND artifact_id=?2", params![row.run_id, artifact], |r| r.get(0))?;
         let value: Value = serde_json::from_str(&content).map_err(|_| StoreError::Invalid("pilot_build evidence must be JSON with pilotModelId".into()))?;

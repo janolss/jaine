@@ -193,7 +193,22 @@ async fn pilot_scope_binds_one_created_model_and_rejects_other_targets() {
     let built = store.save_artifact(&run.run_id, epoch, "pilot", "evidence", &json!({"pilotModelId":model}).to_string(), &json!([])).unwrap();
     store.record_plan_evidence(&run.run_id, epoch, "pilot_build", &built.artifact_id).unwrap();
     let review = DecisionRequest { title: "Granska pilot".into(), summary: "Pilot".into(), evidence: vec![setup.artifact_id.clone(), built.artifact_id.clone()], repository_id: None, classes: vec![], area: None, new_repository: None };
+    let symbol = "77777777-7777-4777-8777-777777777777";
+    let titles = |value: serde_json::Value| make("update_titles", ToolClass::Modify, value);
+    assert!(store.begin_operation(&run.run_id, epoch, &titles(json!({"items":[{"symbolId":symbol,"title":"Audit"}]}))).is_err(), "the pilot's symbols are unknown before a review");
+    store.record_translation_review(&run.run_id, epoch, model, false, &[symbol.into()], &[]).unwrap();
+    let refused = store.request_decision_with_identity(&run.run_id, epoch, &review, None, Some("pilot_review")).unwrap_err();
+    assert!(refused.to_string().contains("update_titles"), "{refused}");
+    for other in [json!({"items":[{"symbolId":OTHER,"title":"x"}]}), json!({"items":[{"modelId":OTHER,"title":"x"}]}), json!({"symbolId":OTHER,"title":"x"}), json!({"items":[{"edgeId":"e","title":"x"}]})] {
+        assert!(store.begin_operation(&run.run_id, epoch, &titles(other.clone())).is_err(), "{other}");
+    }
+    let translate = store.begin_operation(&run.run_id, epoch, &titles(json!({"items":[{"symbolId":symbol,"title":"Audit"},{"modelId":model,"title":"Audit"},{"modelId":model,"edgeId":"e","title":"Yes"}]}))).unwrap();
+    store.finish_operation(&run.run_id, &translate, store::OpResult::Succeeded, json!({})).unwrap();
+    assert!(store.request_decision_with_identity(&run.run_id, epoch, &review, None, Some("pilot_review")).is_err(), "a title change needs a new review");
+    store.record_model_review(&run.run_id, epoch, model, 0, 0).unwrap();
+    store.record_translation_review(&run.run_id, epoch, model, true, &[symbol.into()], &["Cinode CRM".into()]).unwrap();
     let review = store.request_decision_with_identity(&run.run_id, epoch, &review, None, Some("pilot_review")).unwrap();
+    assert!(review.summary.contains("Cinode CRM"), "the user sees what was left untranslated");
     let feedback_id = review.decision_id.clone();
     store.post_message(&run.run_id, "pilot-message", "Använd samma ansvar i alla processer").unwrap();
     let feedback_message = store.message_history(&run.run_id, 0, 10).unwrap()[0].0;
@@ -1602,4 +1617,11 @@ pub(crate) mod provisioning {
         assert!(provision::parse(&json!({"name": "x", "primaryLocale": "sv-SE"})).is_err());
         assert!(provision::parse(&json!({"name": " ", "primaryLocale": "sv_SE"})).is_err());
     }
+}
+
+#[test]
+fn a_review_without_a_translation_result_is_not_read_as_one() {
+    assert_eq!(super::agent::translations_of(&json!({"summary":{}})), None);
+    let result = json!({"translations":{"passed":false,"symbolIds":["a"],"unchangedProperNames":["SAP"]}});
+    assert_eq!(super::agent::translations_of(&serde_json::Value::String(result.to_string())), Some((false, vec!["a".into()], vec!["SAP".into()])));
 }

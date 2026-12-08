@@ -153,7 +153,7 @@ function render(snapshot) {
     const writes = decision.classes?.some(value => ["create", "modify", "lock"].includes(value));
     const repo = targetRepository?.id === decision.repositoryId ? targetRepository : null;
     const target = repo && decision.repositoryName
-      ? `${decision.repositoryName} (${repo.id.slice(0, 8)}…) · språk: ${decision.primaryLocale || "okänt"}${decision.secondaryLocale ? `, ${decision.secondaryLocale}` : ""} · ${repo.models === 0 && decision.modelsEmpty ? "Inga modeller hittades (dokument ej kontrollerade)" : decision.modelCount ? `Innehåller ${decision.modelCount} modeller` : "Innehåller modeller"}`
+      ? `${decision.repositoryName} (${repo.id.slice(0, 8)}…) · språk: ${decision.primaryLocale || "okänt"}${decision.secondaryLocale ? `, ${decision.secondaryLocale} (titlar skrivs på alla)` : ""} · ${repo.models === 0 && decision.modelsEmpty ? "Inga modeller hittades (dokument ej kontrollerade)" : decision.modelCount ? `Innehåller ${decision.modelCount} modeller` : "Innehåller modeller"}`
       : `${decision.repositoryId || "målrepo saknas"} · ${targetRepositoryError || (writes ? "kontrollerar repo och befintliga modeller …" : "ingen skrivning begärd")}`;
     const change = decision.previousRepositoryId ? `Byte av målrepo: ${decision.previousRepositoryName || decision.previousRepositoryId} → ${decision.repositoryName || decision.repositoryId}. ` : "";
     const warning = repo && (!decision.modelsEmpty || repo.models > 0) ? " Körningen får skriva i ett repo som redan har innehåll." : "";
