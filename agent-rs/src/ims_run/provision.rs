@@ -1,0 +1,186 @@
+//! Creating a run's target repository. The agent can only ask for it in a decision;
+//! JAIne creates it after the user approved that exact name and those languages.
+//! Creating a repository grants no mandate to write in it.
+
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use super::NewRepository;
+use super::gate::{Backend, BackendError};
+use super::store::Store;
+
+/// The most repositories one listing returns. A full page cannot prove a name free.
+const PAGE: usize = 200;
+const MAX_NAME: usize = 160;
+
+fn valid_locale(code: &str) -> bool {
+    let bytes = code.as_bytes();
+    bytes.len() == 5
+        && bytes[2] == b'_'
+        && bytes[..2].iter().all(u8::is_ascii_lowercase)
+        && bytes[3..].iter().all(u8::is_ascii_uppercase)
+}
+
+fn language_name(code: &str) -> &str {
+    match code.get(..2) {
+        Some("sv") => "Svenska",
+        Some("en") => "English",
+        Some("nb") => "Norsk",
+        Some("da") => "Dansk",
+        Some("fi") => "Suomi",
+        Some("de") => "Deutsch",
+        _ => code,
+    }
+}
+
+/// The agent's `newRepository` argument.
+pub(super) fn parse(value: &Value) -> Result<NewRepository, String> {
+    let text = |key: &str| value.get(key).and_then(Value::as_str).map(str::trim).filter(|t| !t.is_empty());
+    let name = text("name").ok_or("newRepository needs a name")?;
+    if name.chars().count() > MAX_NAME || name.chars().any(char::is_control) {
+        return Err("the repository name is not usable".into());
+    }
+    let primary = text("primaryLocale").ok_or("newRepository needs primaryLocale, for example sv_SE")?;
+    let secondary = text("secondaryLocale");
+    if !valid_locale(primary) || secondary.is_some_and(|code| !valid_locale(code)) {
+        return Err("a language is written like sv_SE".into());
+    }
+    Ok(NewRepository {
+        name: name.to_owned(),
+        primary_locale: primary.to_owned(),
+        secondary_locale: secondary.filter(|code| *code != primary).map(str::to_owned),
+    })
+}
+
+fn row_id(row: &Value) -> Option<String> {
+    row.get("uuid")
+        .or_else(|| row.get("id"))
+        .and_then(Value::as_str)
+        .and_then(|id| Uuid::parse_str(id).ok())
+        .map(|id| id.to_string())
+}
+
+/// The ids of the repositories that have this name, compared without case.
+pub(super) async fn named<B: Backend>(backend: &B, name: &str, timeout: Duration) -> Result<Vec<String>, String> {
+    const FAILED: &str = "the repository list could not be read";
+    let list = tokio::time::timeout(
+        timeout,
+        backend.call("list_repositories", json!({"maxResults": PAGE.to_string(), "projection": "SIMPLE"})),
+    )
+    .await
+    .map_err(|_| FAILED)?
+    .map_err(|_| FAILED)?;
+    let rows = crate::simple_web::first_array(&list).ok_or(FAILED)?;
+    let wanted = name.trim().to_lowercase();
+    let found: Vec<String> = rows
+        .iter()
+        .filter(|row| row.get("name").and_then(Value::as_str).is_some_and(|n| n.trim().to_lowercase() == wanted))
+        .filter_map(row_id)
+        .collect();
+    if found.is_empty() && rows.len() >= PAGE {
+        return Err("there are too many repositories to tell whether the name is free".into());
+    }
+    Ok(found)
+}
+
+fn created_id(value: &Value) -> Option<String> {
+    ["/data/uuid", "/data/repository/uuid", "/data/repositoryId", "/repositoryId", "/uuid"]
+        .iter()
+        .find_map(|path| value.pointer(path).and_then(Value::as_str))
+        .and_then(|id| Uuid::parse_str(id).ok())
+        .map(|id| id.to_string())
+}
+
+/// What the worker does after trying to carry out an approved creation.
+pub(super) enum Provisioned {
+    /// Nothing was approved.
+    Nothing,
+    /// The run goes on; the text tells the agent what happened.
+    Continue(String),
+    /// The run cannot go on; the text tells the user why.
+    Block(String),
+}
+
+/// Carries out an approved creation. A repository with the name that was free before
+/// the call was sent is the one this run made, so a lost answer creates no duplicate.
+pub(super) async fn carry_out<B: Backend>(
+    store: &Store,
+    backend: &B,
+    run_id: &str,
+    epoch: i64,
+    timeout: Duration,
+) -> Provisioned {
+    let (request, sent) = match store.pending_provision(run_id) {
+        Ok(Some(pending)) => pending,
+        Ok(None) => return Provisioned::Nothing,
+        Err(error) => return Provisioned::Block(format!("Det godkända repot kunde inte läsas: {error}")),
+    };
+    let name = request.name.clone();
+    let retry = |why: &str| {
+        Provisioned::Block(format!("Repot {name} skapades inte än: {why}. Välj Fortsätt för att försöka igen."))
+    };
+    let existing = match named(backend, &name, timeout).await {
+        Ok(existing) => existing,
+        Err(why) => return retry(&why),
+    };
+    let bind = |id: &str, note: String| match store.finish_provision(run_id, epoch, id) {
+        Ok(()) => Provisioned::Continue(note),
+        Err(error) => Provisioned::Block(format!("Repot {name} finns men kunde inte bindas till körningen: {error}")),
+    };
+    let created = |id: &str| {
+        bind(id, format!(
+            "JAIne created the approved repository {name} (id {id}) and bound it to this run. It grants no write permission: request a write decision for it before changing anything."
+        ))
+    };
+    match (existing.as_slice(), sent) {
+        ([], _) => {}
+        ([id], true) => return created(id),
+        ([id], false) => {
+            if let Err(error) = store.drop_provision(run_id, epoch) {
+                return retry(&error.to_string());
+            }
+            return Provisioned::Continue(format!(
+                "The repository name {name} is already taken (id {id}), so nothing was created. Ask the user whether to use that repository, or request another name."
+            ));
+        }
+        _ => return Provisioned::Block(format!("Det finns flera repon med namnet {name}. Välj vilket som gäller.")),
+    }
+    if let Err(error) = store.mark_provision_sent(run_id, epoch, true) {
+        return retry(&error.to_string());
+    }
+    let mut languages = vec![json!({
+        "name": language_name(&request.primary_locale), "locale": request.primary_locale, "default": true
+    })];
+    if let Some(code) = &request.secondary_locale {
+        languages.push(json!({"name": language_name(code), "locale": code}));
+    }
+    // A sent creation is always awaited.
+    let sent = tokio::time::timeout(
+        timeout,
+        backend.call("create_repository", json!({"name": name, "languages": languages})),
+    )
+    .await;
+    match sent {
+        Ok(Ok(result)) => {
+            let id = match created_id(&result) {
+                Some(id) => Some(id),
+                None => named(backend, &name, timeout).await.ok().and_then(|ids| ids.into_iter().next()),
+            };
+            match id {
+                Some(id) => created(&id),
+                None => Provisioned::Block(format!(
+                    "Repot {name} verkar ha skapats men dess ID kunde inte läsas. Välj Fortsätt för att kontrollera."
+                )),
+            }
+        }
+        Ok(Err(BackendError::NotSent(why) | BackendError::Rejected(why))) => {
+            let _ = store.mark_provision_sent(run_id, epoch, false);
+            retry(&why)
+        }
+        Ok(Err(BackendError::Unknown(_))) | Err(_) => Provisioned::Block(format!(
+            "Det är oklart om repot {name} skapades. Välj Fortsätt så kontrollerar JAIne det innan något görs om."
+        )),
+    }
+}

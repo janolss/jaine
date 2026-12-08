@@ -446,12 +446,16 @@ async fn warm_up_chat(
     let thinking = request.reasoning_effort;
     let owned = state.clone();
     // Warming up now or when the answers in progress are done.
-    let warming = state.config.use_llm && chat::uses_tool_loop(&state.config);
+    let held = state
+        .project_data
+        .as_deref()
+        .is_some_and(|data| ims_run::run_holding_model(data, &model).is_some());
+    let warming = !held && state.config.use_llm && chat::uses_tool_loop(&state.config);
     if warming {
         state
             .warmups
             .start((model.clone(), thinking.clone()), |wanted| async move {
-                chat::warm_up(&owned.config, &model, thinking.as_deref(), &wanted).await;
+                chat::warm_up(&owned.config, &model, thinking.as_deref(), &wanted, owned.project_data.as_deref()).await;
             });
     }
     model_selection_response(StatusCode::ACCEPTED, json!({"warming": warming}))

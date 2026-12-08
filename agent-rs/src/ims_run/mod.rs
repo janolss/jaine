@@ -8,9 +8,13 @@
 #![allow(dead_code)]
 
 pub(crate) mod agent;
+mod budget;
+pub(crate) mod context;
 pub(crate) mod engine;
 pub(crate) mod gate;
 mod inference;
+mod provision;
+mod toolset;
 pub(crate) mod routes;
 pub(crate) mod sources_adapter;
 pub(crate) mod store;
@@ -117,6 +121,18 @@ pub(crate) struct DecisionRequest {
     pub(crate) classes: Vec<ToolClass>,
     #[serde(default)]
     pub(crate) area: Option<String>,
+    /// A repository JAIne is asked to create. Approval creates it; it grants no writes.
+    #[serde(default)]
+    pub(crate) new_repository: Option<NewRepository>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct NewRepository {
+    pub(crate) name: String,
+    pub(crate) primary_locale: String,
+    #[serde(default)]
+    pub(crate) secondary_locale: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -150,6 +166,8 @@ pub(crate) struct PendingDecision {
     pub(crate) previous_repository_name: Option<String>,
     pub(crate) classes: Vec<ToolClass>,
     pub(crate) area: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) new_repository: Option<NewRepository>,
     pub(crate) requested_at: i64,
 }
 
@@ -433,5 +451,29 @@ pub(crate) fn write_blocked(data: &std::path::Path, repository_id: &str) -> Opti
         Err(error) => Some(format!(
             "The IMS run journal cannot be read ({error}), so a change to the repository is not allowed; nothing was changed."
         )),
+    }
+}
+
+/// How long a run that waits for a decision still counts as using its local model.
+const WAITING_HOLDS_MODEL_MS: i64 = 60 * 60 * 1000;
+
+/// The run that a request to this Ollama model would disturb, if any. A run's
+/// provider keeps its work on the run's prompt only until something else is read.
+pub(crate) fn run_holding_model(data: &std::path::Path, model: &str) -> Option<String> {
+    if !data.join("ims-runs").exists() {
+        return None;
+    }
+    store::for_data(data).ok()?.run_holding_model(model, WAITING_HOLDS_MODEL_MS).ok()?
+}
+
+/// Tells the run's history that something else used its model.
+pub(crate) fn notice_model_use(data: &std::path::Path, model: &str) {
+    if let Some(run) = run_holding_model(data, model)
+        && let Ok(store) = store::for_data(data)
+    {
+        let _ = store.add_notice(
+            &run,
+            "En fråga i vanliga chatten använder samma modell. Körningen kan få vänta och läsa om sitt underlag.",
+        );
     }
 }

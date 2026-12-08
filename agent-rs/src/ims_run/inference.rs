@@ -21,9 +21,15 @@ pub(super) struct Trace {
     epoch: i64,
     iteration: usize,
     attempt: u8,
+    truncated: bool,
 }
 
 impl Trace {
+    /// Whether the reply stopped at the length limit.
+    pub(super) fn truncated(self) -> bool {
+        self.truncated
+    }
+
     pub(super) fn fields(self) -> Value {
         json!({
             "requestId": self.request_id,
@@ -296,6 +302,7 @@ impl Attempt<'_> {
             epoch: self.job.epoch,
             iteration: self.iteration,
             attempt: self.number,
+            truncated: false,
         };
         let activity = |kind, message, data| {
             self.job
@@ -471,6 +478,22 @@ impl Attempt<'_> {
                 "wallMinusProviderTotalMs": from_ns(usage.total_ns).map(|total| wall.as_secs_f64() * 1000.0 - total),
             });
         }
+        let truncated = usage.is_some_and(|usage| usage.finish_reason.as_deref() == Some("length"));
+        terminal["outputTruncated"] = json!(truncated);
+        // A completed request teaches what its size costs. One that filled the whole
+        // window may have been cut off and teaches nothing.
+        if result.is_ok()
+            && let Some(tokens) = usage.and_then(|usage| usage.input_tokens)
+            && let Some(bytes) = self.context["requestBytes"].as_u64()
+        {
+            let filled = self.context["budget"]["limit"].as_u64().is_some_and(|limit| tokens >= limit - limit / 100 && tokens <= limit);
+            if let Some(likely) = self.context["estimatedInputTokens"].as_u64().filter(|_| tokens > 0) {
+                terminal["estimateErrorPercent"] = json!(((likely as f64 - tokens as f64) / tokens as f64 * 100.0).round());
+            }
+            if !filled {
+                let _ = self.job.store.add_token_sample(&self.agent.provider, &self.agent.model, bytes, tokens);
+            }
+        }
         match &result {
             Err(Failure::Deadline(limit)) => terminal["limit"] = json!(limit),
             Err(Failure::Provider(error)) => {
@@ -489,7 +512,7 @@ impl Attempt<'_> {
         if saved.is_err() && result.is_ok() {
             return Err(Failure::Cancelled);
         }
-        result.map(|reply| (reply, trace))
+        result.map(|reply| (reply, Trace { truncated, ..trace }))
     }
 }
 
@@ -765,6 +788,7 @@ mod tests {
                     evidence: vec![],
                     classes: vec![ToolClass::Create],
                     area: None,
+                    new_repository: None,
                 },
             )
             .unwrap();
@@ -789,6 +813,7 @@ mod tests {
             epoch,
             iteration: 1,
             attempt: 1,
+            truncated: false,
         };
         let call = trace.tool();
         let intent = OpIntent {

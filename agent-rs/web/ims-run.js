@@ -162,6 +162,12 @@ function render(snapshot) {
     })[value] || value).join(", ") || "inga skrivrättigheter"}. Godkännandet gäller bara detta underlag och denna avgränsning.${warning}`;
     $("decision-policy").className = targetRepositoryError ? "ims-error"
       : repo && (!decision.modelsEmpty || repo.models > 0) ? "ims-warning" : "";
+    const created = decision.newRepository;
+    if (created) {
+      $("decision-policy").textContent = `Nytt repo skapas i 2c8 när du godkänner: ${created.name} · språk: ${[created.primaryLocale, created.secondaryLocale].filter(Boolean).join(", ")}. JAIne kontrollerar att namnet är ledigt. Skrivning i repot kräver ett eget beslut.`;
+      $("decision-policy").className = "";
+    }
+    $("approve").textContent = created ? "Godkänn och skapa repot" : "Godkänn";
     $("approve").disabled = run.state !== "waitingForDecision" || (writes && (!decision.repositoryId || !repo || !decision.repositoryName || typeof decision.modelsEmpty !== "boolean"));
     $("request-changes").disabled = run.state !== "waitingForDecision";
   }

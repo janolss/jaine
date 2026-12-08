@@ -52,6 +52,33 @@ CREATE TABLE IF NOT EXISTS events (
 CREATE INDEX IF NOT EXISTS events_inference ON events(run_id, seq)
   WHERE kind IN ('provider.waiting','provider.activity','provider.finished');
 -- The latest request of a run, as fingerprints only, to compare the next one with.
+CREATE TABLE IF NOT EXISTS provisions (
+    run_id TEXT PRIMARY KEY,
+    request TEXT NOT NULL,
+    sent INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS run_tools (
+    run_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    UNIQUE (run_id, name)
+);
+CREATE TABLE IF NOT EXISTS tool_results (
+    run_id TEXT NOT NULL,
+    result_id TEXT PRIMARY KEY,
+    tool TEXT NOT NULL,
+    content TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS transcripts (
+    run_id TEXT PRIMARY KEY,
+    prefix TEXT NOT NULL,
+    messages TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS token_samples (
+    provider TEXT NOT NULL,
+    model TEXT NOT NULL,
+    bytes INTEGER NOT NULL,
+    tokens INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS prompt_fingerprints (
     run_id TEXT PRIMARY KEY,
     data TEXT NOT NULL
@@ -652,6 +679,35 @@ impl Store {
         })
     }
 
+    /// The run whose model work another request to this local model would disturb: one
+    /// that is working, or has waited for a decision for less than `waiting_ms`.
+    pub(crate) fn run_holding_model(&self, model: &str, waiting_ms: i64) -> Result<Option<String>, StoreError> {
+        for id in self.active_run_ids()? {
+            if let Some(view) = self.view(&id)?
+                && view.agent.provider == "ollama"
+                && view.agent.model == model
+                && (view.state != RunState::WaitingForDecision || now_ms() - view.updated_at < waiting_ms)
+            {
+                return Ok(Some(id));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Adds a line to a run's history from outside its worker. Nothing else changes.
+    pub(crate) fn add_notice(&self, run_id: &str, message: &str) -> Result<(), StoreError> {
+        self.tx(|tx| {
+            let mut row = load(tx, run_id)?.ok_or(StoreError::NotFound)?;
+            row.event_seq += 1;
+            tx.execute(
+                "INSERT INTO events (run_id, seq, at, kind, level, message, data) VALUES (?1,?2,?3,'context.warning','info',?4,'{}')",
+                params![row.run_id, row.event_seq, now_ms(), clip(message, MAX_EVENT_MESSAGE)],
+            )?;
+            tx.execute("UPDATE runs SET event_seq = ?2 WHERE run_id = ?1", params![row.run_id, row.event_seq])?;
+            Ok(())
+        })
+    }
+
     // ---- create, commands ----------------------------------------------------------
 
     pub(crate) fn create_run(
@@ -864,6 +920,144 @@ impl Store {
         })
     }
 
+    /// The approved repository creation, and whether it may already have been sent.
+    pub(crate) fn pending_provision(&self, run_id: &str) -> Result<Option<(super::NewRepository, bool)>, StoreError> {
+        self.tx(|tx| {
+            let row: Option<(String, bool)> = tx
+                .query_row("SELECT request, sent FROM provisions WHERE run_id=?1", [run_id], |r| Ok((r.get(0)?, r.get(1)?)))
+                .optional()?;
+            row.map(|(request, sent)| {
+                serde_json::from_str(&request)
+                    .map(|request| (request, sent))
+                    .map_err(|_| StoreError::Storage("invalid repository request".into()))
+            })
+            .transpose()
+        })
+    }
+
+    pub(crate) fn mark_provision_sent(&self, run_id: &str, epoch: i64, sent: bool) -> Result<(), StoreError> {
+        self.owned(run_id, epoch, &[RunState::Running, RunState::Reconciling], |tx, row| {
+            tx.execute("UPDATE provisions SET sent=?2 WHERE run_id=?1", params![row.run_id, sent])?;
+            Ok(((), Vec::new()))
+        })?;
+        Ok(())
+    }
+
+    /// The creation did not happen and will not be retried.
+    pub(crate) fn drop_provision(&self, run_id: &str, epoch: i64) -> Result<(), StoreError> {
+        self.owned(run_id, epoch, &[RunState::Running, RunState::Reconciling], |tx, row| {
+            tx.execute("DELETE FROM provisions WHERE run_id=?1", [&row.run_id])?;
+            Ok(((), Vec::new()))
+        })?;
+        Ok(())
+    }
+
+    /// Binds and reserves the created repository for this run.
+    pub(crate) fn finish_provision(&self, run_id: &str, epoch: i64, repository_id: &str) -> Result<(), StoreError> {
+        self.owned(run_id, epoch, &[RunState::Running, RunState::Reconciling], |tx, row| {
+            reserve(tx, row, repository_id)?;
+            tx.execute("DELETE FROM reservations WHERE run_id=?1 AND repository_id<>?2", params![row.run_id, repository_id])?;
+            row.repository_id = Some(repository_id.to_owned());
+            tx.execute("DELETE FROM provisions WHERE run_id=?1", [&row.run_id])?;
+            Ok(((), vec![ev(
+                "repository.created",
+                Level::Success,
+                "Målrepot skapades och bands till körningen",
+                json!({"repositoryId": repository_id}),
+            )]))
+        })?;
+        Ok(())
+    }
+
+    /// Tools loaded beyond a phase's own, in the order they were loaded.
+    pub(crate) fn active_tools(&self, run_id: &str) -> Result<Vec<String>, StoreError> {
+        self.tx(|tx| {
+            let mut query = tx.prepare("SELECT name FROM run_tools WHERE run_id=?1 ORDER BY rowid")?;
+            let rows = query.query_map([run_id], |r| r.get(0))?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        })
+    }
+
+    pub(crate) fn add_tool(&self, run_id: &str, name: &str) -> Result<(), StoreError> {
+        self.tx(|tx| {
+            tx.execute("INSERT OR IGNORE INTO run_tools (run_id, name) VALUES (?1,?2)", params![run_id, name])?;
+            Ok(())
+        })
+    }
+
+    /// Keeps a tool result that was taken out of the history.
+    pub(crate) fn keep_result(&self, run_id: &str, id: &str, tool: &str, content: &str) -> Result<(), StoreError> {
+        self.tx(|tx| {
+            tx.execute(
+                "INSERT INTO tool_results (run_id, result_id, tool, content) VALUES (?1,?2,?3,?4)",
+                params![run_id, id, tool, content],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub(crate) fn kept_result(&self, run_id: &str, id: &str) -> Result<Option<(String, String)>, StoreError> {
+        self.tx(|tx| {
+            Ok(tx
+                .query_row(
+                    "SELECT tool, content FROM tool_results WHERE run_id=?1 AND result_id=?2",
+                    params![run_id, id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?)
+        })
+    }
+
+    /// The conversation of the run's latest worker, with what its start was made of.
+    pub(crate) fn save_transcript(&self, run_id: &str, epoch: i64, prefix: &str, messages: &str) -> Result<(), StoreError> {
+        self.tx(|tx| {
+            let row = load(tx, run_id)?.ok_or(StoreError::NotFound)?;
+            if row.worker_epoch == epoch {
+                tx.execute(
+                    "INSERT INTO transcripts (run_id, prefix, messages) VALUES (?1,?2,?3)
+                     ON CONFLICT(run_id) DO UPDATE SET prefix=excluded.prefix, messages=excluded.messages",
+                    params![run_id, prefix, messages],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    pub(crate) fn transcript(&self, run_id: &str, prefix: &str) -> Result<Option<String>, StoreError> {
+        self.tx(|tx| {
+            Ok(tx
+                .query_row(
+                    "SELECT messages FROM transcripts WHERE run_id=?1 AND prefix=?2",
+                    params![run_id, prefix],
+                    |r| r.get(0),
+                )
+                .optional()?)
+        })
+    }
+
+    /// What the provider counted for requests of known size, newest first.
+    pub(crate) fn token_samples(&self, provider: &str, model: &str) -> Result<Vec<(u64, u64)>, StoreError> {
+        self.tx(|tx| {
+            let mut query = tx.prepare(
+                "SELECT bytes, tokens FROM token_samples WHERE provider=?1 AND model=?2 ORDER BY rowid DESC LIMIT 20",
+            )?;
+            let rows = query.query_map(params![provider, model], |r| {
+                Ok((r.get::<_, i64>(0)?.max(0) as u64, r.get::<_, i64>(1)?.max(0) as u64))
+            })?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        })
+    }
+
+    pub(crate) fn add_token_sample(&self, provider: &str, model: &str, bytes: u64, tokens: u64) -> Result<(), StoreError> {
+        self.tx(|tx| {
+            tx.execute(
+                "INSERT INTO token_samples (provider, model, bytes, tokens) VALUES (?1,?2,?3,?4)",
+                params![provider, model, bytes as i64, tokens as i64],
+            )?;
+            Ok(())
+        })
+    }
+
     /// Keeps this request's fingerprints and returns those of the one before.
     /// A worker that no longer owns the run changes nothing.
     pub(crate) fn swap_prompt_fingerprint(
@@ -944,6 +1138,7 @@ impl Store {
             "provider.finished" => "provider.finished",
             "tool.started" => "tool.started",
             "tool.completed" => "tool.completed",
+            "context.warning" => "context.warning",
             _ => return Err(StoreError::Invalid("unknown activity kind".into())),
         };
         let message = clip(message, MAX_EVENT_MESSAGE);
@@ -1006,6 +1201,9 @@ impl Store {
         if request.classes.contains(&ToolClass::Read) {
             return Err(StoreError::Invalid("reads need no mandate".into()));
         }
+        if request.new_repository.is_some() && (request.repository_id.is_some() || !request.classes.is_empty() || purpose.is_some()) {
+            return Err(StoreError::Invalid("a decision that creates a repository asks for nothing else".into()));
+        }
         if identity.is_some_and(|identity| request.repository_id.as_deref() != Some(identity.id.as_str())) {
             return Err(StoreError::Invalid("repository identity does not match the decision".into()));
         }
@@ -1019,6 +1217,12 @@ impl Store {
                     && other != row.run_id {
                         return Err(StoreError::Reserved(other));
                     }
+            if request.new_repository.is_some() {
+                let pilot: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM pilot_scope WHERE run_id=?1 AND model_id IS NOT NULL)", [&row.run_id], |r| r.get(0))?;
+                if pilot || unresolved_count(tx, &row.run_id)? > 0 {
+                    return Err(StoreError::Invalid("this run already works in a repository; start a new run for another target".into()));
+                }
+            }
             let previous_repository_id = row.repository_id.clone().filter(|old| Some(old) != request.repository_id.as_ref());
             let previous_repository_name = if previous_repository_id.is_some() {
                 row.mandate.as_ref().and_then(|mandate| {
@@ -1047,6 +1251,7 @@ impl Store {
                 previous_repository_name,
                 classes: dedup_classes(&request.classes),
                 area: request.area.as_deref().map(|a| clip(a, 200)),
+                new_repository: request.new_repository.clone(),
                 requested_at: now_ms(),
             };
             tx.execute(
@@ -2004,7 +2209,7 @@ fn invalidate_pilot_for_write(tx: &Transaction, row: &Row, mandate: &Mandate, in
 fn validate_write_scope(tx: &Transaction, row: &Row, mandate: &Mandate, intent: &OpIntent) -> Result<(), String> {
     let raw: String = tx.query_row("SELECT request FROM decisions WHERE run_id=?1 AND decision_id=?2 AND status='approved'", params![row.run_id, mandate.decision_id], |r| r.get(0)).map_err(|_| "approved write decision is unavailable".to_owned())?;
     let decision: PendingDecision = serde_json::from_str(&raw).map_err(|_| "approved write decision is invalid".to_owned())?;
-    let request = DecisionRequest { title: decision.title, summary: decision.summary, evidence: decision.evidence, repository_id: decision.repository_id, classes: decision.classes, area: decision.area };
+    let request = DecisionRequest { title: decision.title, summary: decision.summary, evidence: decision.evidence, repository_id: decision.repository_id, classes: decision.classes, area: decision.area, new_repository: None };
     validate_plan_decision(tx, row, &request, decision.purpose.as_deref()).map_err(|e| e.to_string())?;
     if decision.purpose.as_deref() == Some("build_write") {
         if matches!(intent.tool.as_str(), "create_process_map" | "apply_model_proposal") {
@@ -2553,7 +2758,7 @@ fn approve(
 ) -> Result<Vec<NewEvent>, StoreError> {
     let decision = pending(row, decision_id)?.clone();
     if row.instruction_version == "ims-plan-v3" {
-        let request = DecisionRequest { title: decision.title.clone(), summary: decision.summary.clone(), evidence: decision.evidence.clone(), repository_id: decision.repository_id.clone(), classes: decision.classes.clone(), area: decision.area.clone() };
+        let request = DecisionRequest { title: decision.title.clone(), summary: decision.summary.clone(), evidence: decision.evidence.clone(), repository_id: decision.repository_id.clone(), classes: decision.classes.clone(), area: decision.area.clone(), new_repository: decision.new_repository.clone() };
         validate_plan_decision(tx, row, &request, decision.purpose.as_deref())?;
         validate_forked_pilot(tx, row, decision.purpose.as_deref())?;
         if decision.purpose.as_deref() == Some("pilot_write") {
@@ -2565,6 +2770,13 @@ fn approve(
             }
             tx.execute("INSERT INTO pilot_scope(run_id, title) VALUES (?1, ?2) ON CONFLICT(run_id) DO UPDATE SET title=excluded.title", params![row.run_id, title])?;
         }
+    }
+    if let Some(new) = &decision.new_repository {
+        tx.execute(
+            "INSERT INTO provisions (run_id, request, sent) VALUES (?1,?2,0)
+             ON CONFLICT(run_id) DO UPDATE SET request=excluded.request, sent=0",
+            params![row.run_id, json_text(new)],
+        )?;
     }
     if let Some(repo) = &decision.repository_id {
         if row.repository_id.as_deref().is_some_and(|old| old != repo) && unresolved_count(tx, &row.run_id)? > 0 {

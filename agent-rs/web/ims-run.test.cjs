@@ -445,3 +445,17 @@ test("the current model attempt has its own timer and clears at terminal status"
   await flush();
   assert.doesNotMatch(h.node("progress-detail").textContent, /modellanrop|väntar på modellen/);
 });
+
+test("a decision that creates a repository says what will be created and can be approved", async () => {
+  const waiting = { ...view(4, 1, "waitingForDecision"),
+    pendingDecision: { decisionId: "d", title: "Skapa målrepo", classes: [],
+      newRepository: { name: "TechSeed IMS", primaryLocale: "sv_SE", secondaryLocale: "en_GB" } } };
+  const h = harness([
+    response(waiting),
+    response({ events: [event(1, "decision.requested")], gap: false }),
+  ]);
+  await flush();
+  assert.match(h.node("decision-policy").textContent, /skapas i 2c8 när du godkänner: TechSeed IMS · språk: sv_SE, en_GB/);
+  assert.equal(h.node("approve").textContent, "Godkänn och skapa repot");
+  assert.equal(h.node("approve").disabled, false);
+});

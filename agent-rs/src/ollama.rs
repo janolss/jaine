@@ -63,6 +63,8 @@ pub struct OllamaClient {
     model: String,
     /// The thinking setting asked for in the current turn, if any.
     thinking: Option<String>,
+    /// The most tokens a reply may have, if limited.
+    max_output: Option<u64>,
     /// The model's own facts, read once for the lifetime of this client.
     facts: tokio::sync::Mutex<Option<ContextDescription>>,
 }
@@ -119,6 +121,7 @@ impl OllamaClient {
             base_url: config.ollama_base_url.clone(),
             model: config.ollama_model.clone(),
             thinking: None,
+            max_output: None,
             facts: Default::default(),
         })
     }
@@ -134,12 +137,19 @@ impl OllamaClient {
             base_url: config.ollama_base_url.clone(),
             model: config.ollama_model.clone(),
             thinking: None,
+            max_output: None,
             facts: Default::default(),
         })
     }
 
     /// Applies a setting in the chat's words: `off`, `on` or a level. Without one
     /// the model's own default applies.
+    /// Limits how long a reply may be.
+    pub fn with_max_output(mut self, tokens: u64) -> Self {
+        self.max_output = Some(tokens);
+        self
+    }
+
     pub fn with_thinking(mut self, thinking: Option<&str>) -> Self {
         self.thinking = thinking.map(str::to_owned);
         self
@@ -337,6 +347,22 @@ impl LlmProvider for OllamaClient {
         Some(self.context_description().await)
     }
 
+    async fn context_window(&self) -> Option<u64> {
+        let mut description = self.context_description().await;
+        if description.runtime_state == Some("notLoaded") {
+            // Loading without a prompt uses the server's own settings and shows them.
+            let load = self
+                .client
+                .post(format!("{}/api/generate", self.base_url))
+                .timeout(self.timeout)
+                .json(&json!({"model": self.model}));
+            if load.send().await.is_ok_and(|response| response.status().is_success()) {
+                description = self.context_description().await;
+            }
+        }
+        description.runtime.map(|value| value.tokens)
+    }
+
     async fn send_observed(
         &self,
         messages: &[Message],
@@ -527,6 +553,9 @@ impl OllamaClient {
             "messages": messages,
             "tools": tools,
         });
+        if let Some(tokens) = self.max_output {
+            request["options"] = json!({"num_predict": tokens});
+        }
         if let Some(thinking) = self.thinking.as_deref() {
             request["think"] = match thinking {
                 "off" => false.into(),

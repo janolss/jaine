@@ -34,7 +34,7 @@ impl AgentFactory for Factory {
                 sources: &sources,
                 data: &data,
                 job: &job,
-                modelm8_tools: &catalogue, method_rules: None,
+                modelm8_tools: &catalogue, method: Default::default(),
                 call_timeout: Duration::from_secs(2), inference_policy: Default::default(),
             })
             .await;
@@ -115,4 +115,105 @@ async fn the_agent_reads_a_passage_after_the_old_extract_limit_and_goes_on_witho
         .bearer_auth("test-token").send().await.unwrap().json().await.unwrap();
     assert_eq!(saved["sourceRefs"][0], source_id, "the artifact keeps its source identity");
     let _ = std::fs::remove_dir_all(root);
+}
+
+/// One real worker with a local model and a real modelM8, without a 2c8 behind it:
+/// shows what the requests actually cost. Run alone, with no other use of Ollama.
+#[tokio::test]
+#[ignore = "requires JAINE_TEST_OLLAMA_MODEL, JAINE_TEST_MODELM8_COMMAND and TWO_C8_* for modelM8"]
+async fn live_prepare_phase_with_ollama_and_modelm8() {
+    use super::agent::{AgentContext, ProviderAgent, Sources};
+    use super::engine::{AgentFactory, Cancel, Job, Mode};
+    use super::store::Store;
+
+    struct Mission;
+    impl Sources for Mission {
+        fn context(&self, _: &std::path::Path, _: &str, _: &str) -> Result<AgentContext, String> {
+            Ok(AgentContext {
+                mission_text: "Bygg ett litet ledningssystem för ett konsultbolag. Börja med att inventera källorna.".into(),
+                manifest_summary: "- uppdrag.txt (sourceId 11111111-1111-4111-8111-111111111111; readable; 200 tecken)\n".into(),
+                tools: vec![serde_json::json!({"type": "function", "function": {"name": "ims_source_read", "description": "Read a source", "parameters": {"type": "object", "properties": {"sourceId": {"type": "string"}}}}})],
+            })
+        }
+        fn call(&self, _: &std::path::Path, _: &str, _: &str, _: &str, _: serde_json::Map<String, serde_json::Value>) -> Result<String, String> {
+            Ok("Processer: sälja uppdrag, leverera uppdrag, fakturera. Säljaren äger säljprocessen.".into())
+        }
+        fn verify(&self, _: &std::path::Path, _: &str, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    let model = std::env::var("JAINE_TEST_OLLAMA_MODEL").unwrap();
+    let command = std::path::PathBuf::from(std::env::var_os("JAINE_TEST_MODELM8_COMMAND").unwrap());
+    let process = Arc::new(crate::mcp::StdioManager::start(&command, 60_000).await.unwrap());
+    let config = crate::config::Config {
+        port: 0, agent_token: "synthetic".into(), cors_origin: None,
+        modelm8_url: String::new(), modelm8_command: Some(command), modelm8_process: Some(process.clone()),
+        mcp_timeout_ms: 60_000, ollama_base_url: "http://127.0.0.1:11434".into(), ollama_model: model.clone(),
+        ollama_timeout_ms: 600_000, use_llm: true, max_tool_rounds: 1, source_grounded: false,
+        copilot: None, logins: Default::default(),
+    };
+    let store = Arc::new(Store::open_memory());
+    let choice = super::AgentChoice { provider: "ollama".into(), model, reasoning_effort: None };
+    let (view, _) = store.create_run("22222222-2222-4222-8222-222222222222", "live", "33333333-3333-4333-8333-333333333333", "ims-plan-v3", &choice).unwrap();
+    let mut epoch = store.claim(&view.run_id).unwrap();
+    // With JAINE_TEST_PILOT set, the run starts with an approved pilot mandate.
+    let mut mode = Mode::Fresh;
+    if std::env::var_os("JAINE_TEST_PILOT").is_some() {
+        let run = view.run_id.as_str();
+        let evidence = |epoch: i64, item: &str, content: &str| {
+            let saved = store.save_artifact(run, epoch, item, "analysis", content, &json!([])).unwrap();
+            store.record_plan_evidence(run, epoch, item, &saved.artifact_id).unwrap();
+            saved.artifact_id
+        };
+        let approve = |decision: super::DecisionRequest, purpose: &str| {
+            let epoch = store.current_epoch(run).unwrap();
+            store.request_decision_with_identity(run, epoch, &decision, None, Some(purpose)).unwrap();
+            let waiting = store.view(run).unwrap().unwrap();
+            store
+                .command(run, &super::Command {
+                    idempotency_key: purpose.into(), expected_revision: waiting.revision, command: super::CommandKind::Approve,
+                    decision_id: waiting.pending_decision.map(|d| d.decision_id), repository_id: None, checkpoint_id: None, note: None,
+                })
+                .unwrap();
+        };
+        let prepared: Vec<String> = ["sources", "register", "preparation"].iter().map(|item| evidence(epoch, item, "klart")).collect();
+        approve(super::DecisionRequest { title: "Underlag".into(), summary: "Granska".into(), evidence: prepared, repository_id: None, classes: vec![], area: None, new_repository: None }, "preparation_review");
+        epoch = store.current_epoch(run).unwrap();
+        let design = vec![evidence(epoch, "design", "Säljprocess"), evidence(epoch, "pilot_scope", r#"{"pilotTitle":"Sälja uppdrag"}"#)];
+        approve(super::DecisionRequest { title: "Pilot".into(), summary: "Bygg piloten Sälja uppdrag".into(), evidence: design, repository_id: Some("44444444-4444-4444-8444-444444444444".into()), classes: vec![super::ToolClass::Create, super::ToolClass::Modify], area: None, new_repository: None }, "pilot_write");
+        epoch = store.current_epoch(run).unwrap();
+        mode = Mode::Continue;
+    }
+    let cancel = Arc::new(Cancel::default());
+    let job = Job { store: store.clone(), data: std::env::temp_dir(), run_id: view.run_id.clone(), epoch, mode, cancel: cancel.clone() };
+    let agent = ProviderAgent { config, sources: Arc::new(Mission) };
+    let worker = tokio::spawn(agent.start(job));
+    let run = view.run_id.clone();
+    for _ in 0..600 {
+        let events = store.events_after(&run, 0, 500).unwrap().events;
+        if worker.is_finished() || events.iter().filter(|e| e.kind == "provider.finished").count() >= 4 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    }
+    cancel.cancel();
+    let _ = worker.await;
+    for event in store.events_after(&run, 0, 500).unwrap().events {
+        let data = &event.data;
+        match event.kind.as_str() {
+            "provider.finished" => println!(
+                "call: outcome={} tools={} toolBytes={} systemBytes={} briefBytes={} input={} cached={} output={} truncated={} estimateError={} budget={}",
+                data["outcome"], data["context"]["toolCount"], data["context"]["toolSchemaBytes"], data["context"]["systemPromptBytes"],
+                data["context"]["userBriefBytes"], data["providerReported"]["inputTokens"], data["providerReported"]["cachedInputTokens"],
+                data["providerReported"]["outputTokens"], data["outputTruncated"], data["estimateErrorPercent"], data["context"]["budget"],
+            ),
+            "tool.completed" => println!("tool: {} ok={}", data["toolName"], data["ok"]),
+            _ => println!("{}: {}", event.kind, event.message),
+        }
+        if let Some(parts) = data["context"]["systemParts"].as_array() {
+            println!("system parts: {}", parts.iter().map(|p| format!("{}={}", p["id"], p["bytes"])).collect::<Vec<_>>().join(" "));
+        }
+    }
+    process.close().await.unwrap();
 }

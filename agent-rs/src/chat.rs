@@ -1178,6 +1178,7 @@ pub(crate) async fn warm_up(
     model: &str,
     thinking: Option<&str>,
     wanted: &crate::warmup::Wanted,
+    project_data: Option<&std::path::Path>,
 ) {
     let mut selected = config.clone();
     selected.ollama_model = model.to_owned();
@@ -1206,7 +1207,9 @@ pub(crate) async fn warm_up(
     }
     for word in ["one", "two"] {
         let messages = [system.clone(), Message::new("user", word)];
-        if !wanted.still() || client.warm_up(&messages, &tool_schemas).await.is_err() {
+        // A run that started meanwhile keeps the model to itself.
+        let held = project_data.is_some_and(|data| crate::ims_run::run_holding_model(data, model).is_some());
+        if held || !wanted.still() || client.warm_up(&messages, &tool_schemas).await.is_err() {
             return;
         }
     }
@@ -1242,6 +1245,9 @@ pub(crate) async fn handle_agent_tool_loop<P: LlmProvider>(
         (Some(warmups), Some(key)) => Some(warmups.turn(source_context.is_none().then_some(&key))),
         _ => None,
     };
+    if let (Some(data), Some((local, _))) = (project_data, client.warm_up_key()) {
+        crate::ims_run::notice_model_use(data, &local);
+    }
     let web_key = config
         .modelm8_process
         .as_ref()

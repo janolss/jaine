@@ -112,7 +112,7 @@ Match `requestId` to `inference.requestId` on tools, write intents, checkpoints 
 
 ### Context limits
 
-`contextLimits` in `provider.finished` keeps each statement about the context window apart, with its source and the time it was read. It is observation only: nothing is enforced and no `num_ctx` is sent.
+`contextLimits` in `provider.finished` keeps each statement about the context window apart, with its source and the time it was read. No `num_ctx` is sent. How the limit is used is described under [context budget](#context-budget).
 
 | Field | Meaning |
 |---|---|
@@ -125,6 +125,20 @@ Match `requestId` to `inference.requestId` on tools, write intents, checkpoints 
 | `verifiedEffective` | Empty until a controlled test has proven a limit. |
 
 The two can differ widely: an MLX model may report 65 536 for the loaded model and declare 1 048 576. `model`, `modelDigest`, `runner` and `serverVersion` identify what was observed. The model's facts are read once per worker. Each read has a two-second limit, and a failed read leaves its field empty without affecting the request. Providers other than Ollama report only the operator's value.
+
+### Context budget
+
+The limit the provider runs the model with governs: Ollama's `runtime` value, read before each request (the model is loaded first if needed), otherwise `contextLimit` from `JAINE_IMS_INFERENCE`. The input budget is the limit less 4 000 tokens for the reply and a margin of 2 % (10 % until the estimate is calibrated). Ollama replies are capped at 4 000 tokens; `outputTruncated` marks one that reached the cap.
+
+`context.budget` in `provider.finished` holds the limit, the budget, a likely and a cautious token estimate and `overBudget`. The estimate comes from what the same provider and model counted for earlier requests; `estimateErrorPercent` compares it with the count.
+
+When a request would not fit, older tool results are replaced by references the agent can read with `ims_read_result` (`context.movedResults`). If it still does not fit, the run says so once per worker in a `context.warning` event and sends the request anyway. Nothing is refused.
+
+### What a request holds
+
+The system message is made of the run's rules, the IMS work plan and modelM8's method for the phase (`context.systemParts` in a worker's first request). The work brief is written once when a worker starts (`context.briefParts`); later changes are added as messages. A worker whose system message and tools equal the previous one's continues that conversation (`workerContextReason: continuedConversation`).
+
+IMS says which kinds of 2c8 work a phase does (`explore` and `design` before a write mandate; `model`, `documents`, `review` and, until a pilot is approved, `scoped` with one). modelM8 decides what they need: its `activity-index` topic gives the instruction blocks, method topics and repository reads, and `_meta["modelm8/baseFor"]` on its tools the ones loaded from the start. The agent loads others with `ims_activate_tools`. With a modelM8 that has neither, every tool and all of the method are given.
 
 ### Prompt prefix
 

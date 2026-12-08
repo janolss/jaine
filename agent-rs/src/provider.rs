@@ -139,6 +139,11 @@ pub trait LlmProvider {
     fn describe_context(&self) -> impl Future<Output = Option<ContextDescription>> + Send {
         std::future::ready(None)
     }
+    /// The context limit the provider runs the model with, if it can say. A local
+    /// provider may load the model to find out.
+    fn context_window(&self) -> impl Future<Output = Option<u64>> + Send {
+        std::future::ready(None)
+    }
     /// Whether the instructions should name the tools, which is redundant for a
     /// provider that writes the catalogue into its own instructions.
     fn needs_tool_names(&self) -> bool {
@@ -237,6 +242,13 @@ impl LlmProvider for ModelClient {
         }
     }
 
+    async fn context_window(&self) -> Option<u64> {
+        match self {
+            Self::Ollama(client) => client.context_window().await,
+            _ => None,
+        }
+    }
+
     async fn send_observed(
         &self,
         messages: &[Message],
@@ -314,6 +326,14 @@ impl LlmProvider for ModelClient {
 }
 
 impl ModelClient {
+    /// Caps the length of a reply where the provider takes such a cap (Ollama).
+    pub fn with_max_output(self, tokens: u64) -> Self {
+        match self {
+            Self::Ollama(client) => Self::Ollama(client.with_max_output(tokens)),
+            other => other,
+        }
+    }
+
     /// Applies a turn's thinking setting to Ollama and Codex. Copilot takes its
     /// reasoning level from its configuration.
     pub fn with_thinking(self, thinking: Option<&str>) -> Self {

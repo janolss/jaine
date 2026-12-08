@@ -596,6 +596,15 @@ impl StdioManager {
                 state: status,
             });
         }
+        let mut tools = state.tools.clone();
+        strip_marks(&mut tools);
+        Ok(tools)
+    }
+
+    /// As `all_tools`, with modelM8's marking of which activities each tool belongs to.
+    pub(crate) fn marked_tools(&self) -> Result<Value, McpError> {
+        self.all_tools()?;
+        let state = self.state.read().expect("MCP process state lock poisoned");
         Ok(state.tools.clone())
     }
 
@@ -967,14 +976,30 @@ fn prepare_modelm8_command(command: &Path) -> Result<Command, McpError> {
     Ok(process)
 }
 
+/// The key a discovered tool keeps modelM8's activity marking under, beside its schema.
+pub(crate) const BASE_FOR: &str = "baseFor";
+const BASE_FOR_META: &str = "modelm8/baseFor";
+
+fn strip_marks(tools: &mut Value) {
+    for tool in tools.as_array_mut().into_iter().flatten() {
+        if let Some(tool) = tool.as_object_mut() {
+            tool.remove(BASE_FOR);
+        }
+    }
+}
+
 fn select_modelm8_tools(discovered: Vec<rmcp::model::Tool>) -> Result<Value, McpError> {
     let tools: Vec<Value> = discovered
         .into_iter()
         .map(|tool| {
-            json!({"type": "function", "function": {
+            let mut entry = json!({"type": "function", "function": {
                 "name": tool.name, "description": tool.description,
                 "parameters": tool.input_schema
-            }})
+            }});
+            if let Some(activities) = tool.meta.as_ref().and_then(|meta| meta.0.get(BASE_FOR_META)) {
+                entry[BASE_FOR] = activities.clone();
+            }
+            entry
         })
         .collect();
     if !tools
@@ -1173,7 +1198,10 @@ pub(crate) async fn discover_modelm8_tools(config: &Config) -> Result<Value, Mcp
         match (result, close) {
             (Err(error), _) => Err(error),
             (_, Err(error)) => Err(error),
-            (Ok(tools), Ok(QuitReason::Cancelled | QuitReason::Closed)) => Ok(tools),
+            (Ok(mut tools), Ok(QuitReason::Cancelled | QuitReason::Closed)) => {
+                strip_marks(&mut tools);
+                Ok(tools)
+            }
             _ => Err(McpError::Rpc(
                 "modelM8 client cleanup failed (details omitted)".into(),
             )),

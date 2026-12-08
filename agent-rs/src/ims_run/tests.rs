@@ -93,9 +93,9 @@ fn pilot_write_requires_current_preparation_approval() {
         store.record_plan_evidence(&run.run_id, epoch, item, &artifact.artifact_id).unwrap();
         ids.push(artifact.artifact_id);
     }
-    let pilot = DecisionRequest { title: "Pilot".into(), summary: "Skriv pilot".into(), evidence: ids[3..5].to_vec(), repository_id: Some(REPO.into()), classes: vec![ToolClass::Create], area: None };
+    let pilot = DecisionRequest { title: "Pilot".into(), summary: "Skriv pilot".into(), evidence: ids[3..5].to_vec(), repository_id: Some(REPO.into()), classes: vec![ToolClass::Create], area: None, new_repository: None };
     assert!(store.request_decision_with_identity(&run.run_id, epoch, &pilot, None, Some("pilot_write")).is_err());
-    let review = DecisionRequest { title: "Underlag".into(), summary: "Granska".into(), evidence: ids[..3].to_vec(), repository_id: None, classes: vec![], area: None };
+    let review = DecisionRequest { title: "Underlag".into(), summary: "Granska".into(), evidence: ids[..3].to_vec(), repository_id: None, classes: vec![], area: None, new_repository: None };
     let decision = store.request_decision_with_identity(&run.run_id, epoch, &review, None, Some("preparation_review")).unwrap();
     let waiting = store.view(&run.run_id).unwrap().unwrap();
     let mut approve = cmd("approve-prep", waiting.revision, CommandKind::Approve);
@@ -118,12 +118,12 @@ async fn failed_smoke_blocks_writes_until_reconciled() {
         store.record_plan_evidence(&run.run_id, epoch, item, &artifact.artifact_id).unwrap();
         ids.push(artifact.artifact_id);
     }
-    let prep = DecisionRequest { title: "Förberedelse".into(), summary: "Granska".into(), evidence: ids[..3].to_vec(), repository_id: None, classes: vec![], area: None };
+    let prep = DecisionRequest { title: "Förberedelse".into(), summary: "Granska".into(), evidence: ids[..3].to_vec(), repository_id: None, classes: vec![], area: None, new_repository: None };
     let prep = store.request_decision_with_identity(&run.run_id, epoch, &prep, None, Some("preparation_review")).unwrap();
     let mut approve = cmd("smoke-prep", store.view(&run.run_id).unwrap().unwrap().revision, CommandKind::Approve);
     approve.decision_id = Some(prep.decision_id); store.command(&run.run_id, &approve).unwrap();
     epoch = store.current_epoch(&run.run_id).unwrap();
-    let pilot = DecisionRequest { title: "Pilot".into(), summary: "Skapa".into(), evidence: ids[3..].to_vec(), repository_id: Some(REPO.into()), classes: vec![ToolClass::Create], area: None };
+    let pilot = DecisionRequest { title: "Pilot".into(), summary: "Skapa".into(), evidence: ids[3..].to_vec(), repository_id: Some(REPO.into()), classes: vec![ToolClass::Create], area: None, new_repository: None };
     let pilot = store.request_decision_with_identity(&run.run_id, epoch, &pilot, None, Some("pilot_write")).unwrap();
     let mut approve = cmd("smoke-pilot", store.view(&run.run_id).unwrap().unwrap().revision, CommandKind::Approve);
     approve.decision_id = Some(pilot.decision_id); store.command(&run.run_id, &approve).unwrap();
@@ -152,13 +152,13 @@ async fn pilot_scope_binds_one_created_model_and_rejects_other_targets() {
         store.record_plan_evidence(&run.run_id, epoch, item, &artifact.artifact_id).unwrap();
         ids.push(artifact.artifact_id);
     }
-    let review = DecisionRequest { title: "Underlag".into(), summary: "Granska".into(), evidence: ids[..3].to_vec(), repository_id: None, classes: vec![], area: None };
+    let review = DecisionRequest { title: "Underlag".into(), summary: "Granska".into(), evidence: ids[..3].to_vec(), repository_id: None, classes: vec![], area: None, new_repository: None };
     let decision = store.request_decision_with_identity(&run.run_id, epoch, &review, None, Some("preparation_review")).unwrap();
     let mut approve = cmd("approve-prep", store.view(&run.run_id).unwrap().unwrap().revision, CommandKind::Approve);
     approve.decision_id = Some(decision.decision_id);
     store.command(&run.run_id, &approve).unwrap();
     epoch = store.current_epoch(&run.run_id).unwrap();
-    let pilot = DecisionRequest { title: "Pilot".into(), summary: "Skapa pilot".into(), evidence: ids[3..5].to_vec(), repository_id: Some(REPO.into()), classes: vec![ToolClass::Create, ToolClass::Modify], area: None };
+    let pilot = DecisionRequest { title: "Pilot".into(), summary: "Skapa pilot".into(), evidence: ids[3..5].to_vec(), repository_id: Some(REPO.into()), classes: vec![ToolClass::Create, ToolClass::Modify], area: None, new_repository: None };
     let decision = store.request_decision_with_identity(&run.run_id, epoch, &pilot, None, Some("pilot_write")).unwrap();
     assert_eq!(decision.pilot_title.as_deref(), Some("Pilotprocess"));
     let mut approve = cmd("approve-pilot", store.view(&run.run_id).unwrap().unwrap().revision, CommandKind::Approve);
@@ -192,7 +192,7 @@ async fn pilot_scope_binds_one_created_model_and_rejects_other_targets() {
     store.record_plan_evidence(&run.run_id, epoch, "repository_setup", &setup.artifact_id).unwrap();
     let built = store.save_artifact(&run.run_id, epoch, "pilot", "evidence", &json!({"pilotModelId":model}).to_string(), &json!([])).unwrap();
     store.record_plan_evidence(&run.run_id, epoch, "pilot_build", &built.artifact_id).unwrap();
-    let review = DecisionRequest { title: "Granska pilot".into(), summary: "Pilot".into(), evidence: vec![setup.artifact_id.clone(), built.artifact_id.clone()], repository_id: None, classes: vec![], area: None };
+    let review = DecisionRequest { title: "Granska pilot".into(), summary: "Pilot".into(), evidence: vec![setup.artifact_id.clone(), built.artifact_id.clone()], repository_id: None, classes: vec![], area: None, new_repository: None };
     let review = store.request_decision_with_identity(&run.run_id, epoch, &review, None, Some("pilot_review")).unwrap();
     let feedback_id = review.decision_id.clone();
     store.post_message(&run.run_id, "pilot-message", "Använd samma ansvar i alla processer").unwrap();
@@ -208,7 +208,7 @@ async fn pilot_scope_binds_one_created_model_and_rejects_other_targets() {
     store.record_model_review(&run.run_id, epoch, model, 0, 0).unwrap();
     let built = store.save_artifact(&run.run_id, epoch, "pilot", "evidence", &json!({"pilotModelId":model,"feedback":"förtydligad"}).to_string(), &json!([])).unwrap();
     store.record_plan_evidence(&run.run_id, epoch, "pilot_build", &built.artifact_id).unwrap();
-    let review = DecisionRequest { title: "Granska rättad pilot".into(), summary: "Pilot".into(), evidence: vec![setup.artifact_id.clone(), built.artifact_id.clone()], repository_id: None, classes: vec![], area: None };
+    let review = DecisionRequest { title: "Granska rättad pilot".into(), summary: "Pilot".into(), evidence: vec![setup.artifact_id.clone(), built.artifact_id.clone()], repository_id: None, classes: vec![], area: None, new_repository: None };
     let review = store.request_decision_with_identity(&run.run_id, epoch, &review, None, Some("pilot_review")).unwrap();
     let mut approve = cmd("approve-pilot-review", store.view(&run.run_id).unwrap().unwrap().revision, CommandKind::Approve);
     approve.decision_id = Some(review.decision_id.clone());
@@ -216,11 +216,11 @@ async fn pilot_scope_binds_one_created_model_and_rejects_other_targets() {
     epoch = store.current_epoch(&run.run_id).unwrap();
     let approval = store.save_artifact(&run.run_id, epoch, "pilotbeslut", "decision", &json!({"pilotBuildArtifactId":built.artifact_id, "pilotReviewDecisionId":review.decision_id, "feedbackDecisionIds":[feedback_id], "feedbackMessageSeqs":[], "decisions":[{"id":"shared-1","description":"Tillämpa pilotens återkoppling","appliesTo":"all","feedbackDecisionIds":[feedback_id],"feedbackMessageSeqs":[feedback_message]}]}).to_string(), &json!([])).unwrap();
     store.record_plan_evidence(&run.run_id, epoch, "pilot_approval", &approval.artifact_id).unwrap();
-    let build = DecisionRequest { title: "Bygg".into(), summary: "Fortsätt".into(), evidence: vec![approval.artifact_id], repository_id: Some(REPO.into()), classes: vec![ToolClass::Create], area: None };
+    let build = DecisionRequest { title: "Bygg".into(), summary: "Fortsätt".into(), evidence: vec![approval.artifact_id], repository_id: Some(REPO.into()), classes: vec![ToolClass::Create], area: None, new_repository: None };
     assert!(store.request_decision_with_identity(&run.run_id, epoch, &build, None, Some("build_write")).is_err(), "pilot comments must be included");
     let approval = store.save_artifact(&run.run_id, epoch, "pilotbeslut", "decision", &json!({"pilotBuildArtifactId":built.artifact_id, "pilotReviewDecisionId":review.decision_id, "feedbackDecisionIds":[feedback_id], "feedbackMessageSeqs":[feedback_message], "decisions":[{"id":"shared-1","description":"Tillämpa pilotens återkoppling","appliesTo":"all","feedbackDecisionIds":[feedback_id],"feedbackMessageSeqs":[feedback_message]}]}).to_string(), &json!([])).unwrap();
     store.record_plan_evidence(&run.run_id, epoch, "pilot_approval", &approval.artifact_id).unwrap();
-    let build = DecisionRequest { title: "Bygg".into(), summary: "Fortsätt".into(), evidence: vec![approval.artifact_id], repository_id: Some(REPO.into()), classes: vec![ToolClass::Create], area: None };
+    let build = DecisionRequest { title: "Bygg".into(), summary: "Fortsätt".into(), evidence: vec![approval.artifact_id], repository_id: Some(REPO.into()), classes: vec![ToolClass::Create], area: None, new_repository: None };
     let build = store.request_decision_with_identity(&run.run_id, epoch, &build, None, Some("build_write")).unwrap();
     let mut approve = cmd("approve-build", store.view(&run.run_id).unwrap().unwrap().revision, CommandKind::Approve);
     approve.decision_id = Some(build.decision_id);
@@ -229,7 +229,7 @@ async fn pilot_scope_binds_one_created_model_and_rejects_other_targets() {
     let updated = store.save_artifact(&run.run_id, epoch, "pilot", "evidence", &json!({"pilotModelId":model,"changed":true}).to_string(), &json!([])).unwrap();
     assert!(store.begin_operation(&run.run_id, epoch, &make("create_process_model", ToolClass::Create, json!({"title":"Nästa"}))).is_err(), "changed pilot invalidates expansion approval");
     store.record_plan_evidence(&run.run_id, epoch, "pilot_build", &updated.artifact_id).unwrap();
-    let review = DecisionRequest { title: "Granska ändrad pilot".into(), summary: "Pilot".into(), evidence: vec![setup.artifact_id, updated.artifact_id.clone()], repository_id: None, classes: vec![], area: None };
+    let review = DecisionRequest { title: "Granska ändrad pilot".into(), summary: "Pilot".into(), evidence: vec![setup.artifact_id, updated.artifact_id.clone()], repository_id: None, classes: vec![], area: None, new_repository: None };
     let review = store.request_decision_with_identity(&run.run_id, epoch, &review, None, Some("pilot_review")).unwrap();
     let mut approve = cmd("approve-pilot-review-2", store.view(&run.run_id).unwrap().unwrap().revision, CommandKind::Approve);
     approve.decision_id = Some(review.decision_id.clone());
@@ -237,7 +237,7 @@ async fn pilot_scope_binds_one_created_model_and_rejects_other_targets() {
     epoch = store.current_epoch(&run.run_id).unwrap();
     let approval = store.save_artifact(&run.run_id, epoch, "pilotbeslut", "decision", &json!({"pilotBuildArtifactId":updated.artifact_id, "pilotReviewDecisionId":review.decision_id, "feedbackDecisionIds":[feedback_id], "feedbackMessageSeqs":[feedback_message], "decisions":[{"id":"shared-1","description":"Tillämpa pilotens återkoppling","appliesTo":"all","feedbackDecisionIds":[feedback_id],"feedbackMessageSeqs":[feedback_message]}]}).to_string(), &json!([])).unwrap();
     store.record_plan_evidence(&run.run_id, epoch, "pilot_approval", &approval.artifact_id).unwrap();
-    let build = DecisionRequest { title: "Bygg".into(), summary: "Fortsätt".into(), evidence: vec![approval.artifact_id], repository_id: Some(REPO.into()), classes: vec![ToolClass::Create], area: None };
+    let build = DecisionRequest { title: "Bygg".into(), summary: "Fortsätt".into(), evidence: vec![approval.artifact_id], repository_id: Some(REPO.into()), classes: vec![ToolClass::Create], area: None, new_repository: None };
     let build = store.request_decision_with_identity(&run.run_id, epoch, &build, None, Some("build_write")).unwrap();
     let mut approve = cmd("approve-build-2", store.view(&run.run_id).unwrap().unwrap().revision, CommandKind::Approve);
     approve.decision_id = Some(build.decision_id);
@@ -253,7 +253,7 @@ async fn pilot_scope_binds_one_created_model_and_rejects_other_targets() {
     store.record_document_review(&run.run_id, epoch, true, 1, 2).unwrap();
     store.record_navigation_review(&run.run_id, epoch, model, &[model.into()]).unwrap();
     store.record_coverage_review(&run.run_id, epoch, model, 1, &[model.into()], true).unwrap();
-    let incomplete = DecisionRequest { title: "Granska leverans".into(), summary: "Leverans".into(), evidence: vec![built.artifact_id, checked.artifact_id, delivery.artifact_id], repository_id: None, classes: vec![], area: None };
+    let incomplete = DecisionRequest { title: "Granska leverans".into(), summary: "Leverans".into(), evidence: vec![built.artifact_id, checked.artifact_id, delivery.artifact_id], repository_id: None, classes: vec![], area: None, new_repository: None };
     assert!(store.request_decision_with_identity(&run.run_id, epoch, &incomplete, None, Some("delivery_review")).is_err(), "shared pilot decisions must be applied to every process");
     let built = store.save_artifact(&run.run_id, epoch, "bygge", "evidence", &json!({"processes":[{"processId":"p1","modelId":model,"pilotBuildArtifactId":updated.artifact_id,"pilotReviewDecisionId":review.decision_id,"appliedDecisionIds":["shared-1"]}]}).to_string(), &json!([])).unwrap();
     store.record_plan_evidence(&run.run_id, epoch, "build", &built.artifact_id).unwrap();
@@ -262,7 +262,7 @@ async fn pilot_scope_binds_one_created_model_and_rejects_other_targets() {
     let delivery = store.save_artifact(&run.run_id, epoch, "leverans", "evidence", "Leveransrapport", &json!([])).unwrap();
     store.record_plan_evidence(&run.run_id, epoch, "delivery", &delivery.artifact_id).unwrap();
     assert!(store.complete(&run.run_id, epoch, "klar").is_err(), "delivery must be approved");
-    let review = DecisionRequest { title: "Granska leverans".into(), summary: "Leverans".into(), evidence: vec![built.artifact_id, checked.artifact_id, delivery.artifact_id], repository_id: None, classes: vec![], area: None };
+    let review = DecisionRequest { title: "Granska leverans".into(), summary: "Leverans".into(), evidence: vec![built.artifact_id, checked.artifact_id, delivery.artifact_id], repository_id: None, classes: vec![], area: None, new_repository: None };
     store.record_document_review(&run.run_id, epoch, false, 1, 2).unwrap();
     assert!(store.request_decision_with_identity(&run.run_id, epoch, &review, None, Some("delivery_review")).is_err(), "failed document checks block delivery");
     store.record_document_review(&run.run_id, epoch, true, 1, 2).unwrap();
@@ -281,7 +281,7 @@ async fn pilot_scope_binds_one_created_model_and_rejects_other_targets() {
     epoch = store.current_epoch(&run.run_id).unwrap();
     let state = store.view(&run.run_id).unwrap().unwrap();
     let evidence = |item: &str| state.plan_items.iter().find(|entry| entry.id == item).unwrap().artifact_id.clone().unwrap();
-    let more = DecisionRequest { title: "Komplettera".into(), summary: "Uppdatera repo".into(), evidence: vec![evidence("pilot_approval")], repository_id: Some(REPO.into()), classes: vec![ToolClass::Create], area: None };
+    let more = DecisionRequest { title: "Komplettera".into(), summary: "Uppdatera repo".into(), evidence: vec![evidence("pilot_approval")], repository_id: Some(REPO.into()), classes: vec![ToolClass::Create], area: None, new_repository: None };
     let more = store.request_decision_with_identity(&run.run_id, epoch, &more, None, Some("build_write")).unwrap();
     let mut approve = cmd("approve-extra-write", store.view(&run.run_id).unwrap().unwrap().revision, CommandKind::Approve);
     approve.decision_id = Some(more.decision_id); store.command(&run.run_id, &approve).unwrap();
@@ -295,7 +295,7 @@ async fn pilot_scope_binds_one_created_model_and_rejects_other_targets() {
     assert!(store.complete(&run.run_id, epoch, "klar").is_err(), "approval before a later write cannot approve the changed delivery");
     let current = store.view(&run.run_id).unwrap().unwrap();
     let evidence = |item: &str| current.plan_items.iter().find(|entry| entry.id == item).unwrap().artifact_id.clone().unwrap();
-    let review = DecisionRequest { title: "Granska ändrad leverans".into(), summary: "Leverans".into(), evidence: vec![evidence("build"), evidence("review"), evidence("delivery")], repository_id: None, classes: vec![], area: None };
+    let review = DecisionRequest { title: "Granska ändrad leverans".into(), summary: "Leverans".into(), evidence: vec![evidence("build"), evidence("review"), evidence("delivery")], repository_id: None, classes: vec![], area: None, new_repository: None };
     let review = store.request_decision_with_identity(&run.run_id, epoch, &review, None, Some("delivery_review")).unwrap();
     let mut approve = cmd("approve-delivery-after-write", store.view(&run.run_id).unwrap().unwrap().revision, CommandKind::Approve);
     approve.decision_id = Some(review.decision_id); store.command(&run.run_id, &approve).unwrap();
@@ -315,7 +315,7 @@ async fn pilot_scope_binds_one_created_model_and_rejects_other_targets() {
     let copied: Value = serde_json::from_str(&copied).unwrap();
     assert_eq!(copied["pilotBuildArtifactId"], branch.plan_items.iter().find(|item| item.id == "pilot_build").unwrap().artifact_id.clone().unwrap());
     let branch_epoch = store.claim(&branch.run_id).unwrap();
-    let decision = DecisionRequest { title: "Bygg vidare".into(), summary: "Fortsätt".into(), evidence: vec![branch.plan_items.iter().find(|item| item.id == "pilot_approval").unwrap().artifact_id.clone().unwrap()], repository_id: Some(REPO.into()), classes: vec![ToolClass::Create], area: None };
+    let decision = DecisionRequest { title: "Bygg vidare".into(), summary: "Fortsätt".into(), evidence: vec![branch.plan_items.iter().find(|item| item.id == "pilot_approval").unwrap().artifact_id.clone().unwrap()], repository_id: Some(REPO.into()), classes: vec![ToolClass::Create], area: None, new_repository: None };
     assert!(store.request_decision_with_identity(&branch.run_id, branch_epoch, &decision, None, Some("build_write")).is_err(), "inherited pilot must be read back and reviewed");
     store.record_model(&branch.run_id, branch_epoch, model, "Pilotprocess", true).unwrap();
     store.record_model_review(&branch.run_id, branch_epoch, model, 0, 0).unwrap();
@@ -353,6 +353,7 @@ fn running(store: &Store, repo: &str) -> (String, i64) {
                 repository_id: Some(repo.into()),
                 classes: vec![ToolClass::Create, ToolClass::Modify, ToolClass::Lock],
                 area: Some("Sälj".into()),
+                new_repository: None,
             },
         )
         .unwrap();
@@ -630,6 +631,7 @@ fn a_decision_survives_restart_and_is_bound_to_the_run() {
             .request_decision(&view.run_id, epoch, &DecisionRequest {
                 title: "G3".into(), summary: "Godkänn piloten".into(), evidence: vec!["a1".into()],
                 repository_id: Some(REPO.into()), classes: vec![ToolClass::Modify], area: None,
+                new_repository: None,
             })
             .unwrap();
         view.run_id
@@ -658,6 +660,7 @@ fn only_one_run_may_reserve_a_repository() {
     let denied = store.request_decision(&view.run_id, epoch, &DecisionRequest {
         title: "Skriv".into(), summary: "x".into(), evidence: vec![], repository_id: Some(REPO.into()),
         classes: vec![ToolClass::Create], area: None,
+        new_repository: None,
     });
     assert_eq!(denied, Err(StoreError::Reserved(first)));
 }
@@ -671,6 +674,7 @@ async fn request_changes_cannot_grant_a_first_mandate() {
         .request_decision(&view.run_id, epoch, &DecisionRequest {
             title: "G3".into(), summary: "Pilot".into(), evidence: vec![], repository_id: Some(REPO.into()),
             classes: vec![ToolClass::Create, ToolClass::Modify], area: Some("Sälj".into()),
+            new_repository: None,
         })
         .unwrap();
     let waiting = store.view(&view.run_id).unwrap().unwrap();
@@ -697,7 +701,7 @@ async fn repository_change_requires_new_decision_and_moves_reservation() {
     let backend = Mock::new(Mode::Ok);
     let (run, epoch) = running(&store, REPO);
     let request = DecisionRequest { title: "Byt".into(), summary: "Annat repo".into(), evidence: vec![],
-        repository_id: Some(OTHER.into()), classes: vec![ToolClass::Create], area: None };
+        repository_id: Some(OTHER.into()), classes: vec![ToolClass::Create], area: None, new_repository: None };
     let identity = RepositoryIdentity { id: OTHER.into(), name: "Annat repo".into(), primary_locale: Some("sv_SE".into()),
         secondary_locale: Some("en_GB".into()), model_count: Some(0), is_empty: true };
     let decision = store.request_decision_with_identity(&run, epoch, &request, Some(&identity), None).unwrap();
@@ -809,6 +813,7 @@ impl engine::AgentFactory for Scripted {
                             repository_id: Some(repository),
                             classes: vec![ToolClass::Create, ToolClass::Modify],
                             area: Some("Sälj".into()),
+                            new_repository: None,
                         },
                     );
                 }
@@ -902,6 +907,7 @@ async fn generate_ims_fixtures() {
         title: "Godkänn piloten (G3)".into(), summary: "Sälj-piloten har byggts och verifierats.".into(),
         evidence: vec!["artifact:pilot-design".into()], repository_id: Some(OTHER.into()),
         classes: vec![ToolClass::Create, ToolClass::Modify], area: Some("Sälj".into()),
+        new_repository: None,
     }).unwrap();
     write("run-waiting-for-decision", json!(store.view(&view.run_id).unwrap().unwrap()));
 
@@ -945,54 +951,95 @@ fn run_chat_is_stored_once_per_key_and_reaches_the_agent_without_changing_state(
 }
 
 pub(crate) mod agent_loop {
+    use crate::ims_run::context::{self, Method, Phase};
+
     #[test]
-    fn the_server_usage_rules_reach_the_system_prompt_unchanged() {
+    fn the_server_usage_rules_reach_the_system_prompt_when_writing() {
         let rules = "7. FLOW on process/activity: enter left edge, leave right edge.";
-        let prompt = super::super::agent::system_prompt(Some(rules), "ims-plan-v1");
-        assert!(prompt.contains(rules));
-        assert!(prompt.contains("layout, branching and naming warning"));
-        assert!(!super::super::agent::system_prompt(None, "ims-plan-v1").contains("usage rules"));
-        assert!(prompt.contains("never assume an existing repository is the target"));
+        let method = Method {
+            rules: Some(rules.into()),
+            topics: vec![("source-fidelity".into(), "källregel".into()), ("document-to-model".into(), "modelleringsregel".into())],
+            note: None,
+            index: None,
+        };
+        let (writing, parts) = context::system_prompt(&method, "ims-plan-v1", Phase::Write { pilot: false });
+        assert!(writing.contains(rules) && writing.contains("modelleringsregel"));
+        assert!(writing.contains("layout, branching and naming warning"));
+        assert!(writing.contains("never assume an existing repository is the target"));
+        assert!(parts.as_array().unwrap().iter().all(|part| part["bytes"].as_u64() > Some(0) && part["digest"].is_string()));
+        let (preparing, _) = context::system_prompt(&method, "ims-plan-v1", Phase::Prepare);
+        assert!(preparing.contains(rules) && preparing.contains("modelleringsregel"), "without an index everything is given");
+    }
+
+    #[test]
+    fn modelm8s_index_decides_which_method_a_phase_gets() {
+        let index: context::Index = serde_json::from_value(json!({
+            "instructionBlocks": [
+                {"activities": [], "text": "[alltid]"},
+                {"activities": ["design", "model"], "text": "[utformning]"},
+                {"activities": ["model"], "text": "[ritregel]"},
+            ],
+            "methods": [{"topic": "source-fidelity", "activities": ["design"]}, {"topic": "document-to-model", "activities": ["model"]}],
+        }))
+        .unwrap();
+        let method = Method {
+            rules: Some("hela texten".into()),
+            topics: vec![("source-fidelity".into(), "källregel".into()), ("document-to-model".into(), "modelleringsregel".into())],
+            note: None,
+            index: Some(index),
+        };
+        let (preparing, _) = context::system_prompt(&method, "ims-plan-v3", Phase::Prepare);
+        assert!(preparing.contains("[alltid][utformning]") && preparing.contains("källregel"));
+        assert!(!preparing.contains("[ritregel]") && !preparing.contains("modelleringsregel") && !preparing.contains("hela texten"));
+        let (writing, _) = context::system_prompt(&method, "ims-plan-v3", Phase::Write { pilot: false });
+        assert!(writing.contains("[alltid][utformning][ritregel]") && writing.contains("modelleringsregel"));
+        assert!(!writing.contains("källregel"));
     }
 
     #[test]
     fn ims_plan_is_available_with_and_without_method_rules() {
-        for rules in [None, Some("modelM8-regler")] {
-            let prompt = super::super::agent::system_prompt(rules, "ims-plan-v1");
+        for rules in [None, Some("modelM8-regler".to_owned())] {
+            let method = Method { rules, ..Method::default() };
+            let (prompt, _) = context::system_prompt(&method, "ims-plan-v1", Phase::Prepare);
             for requirement in ["IMS-arbetsplan, version 1", "Förbereda", "Utforma", "Bygga och granska", "pilotversion", "källtrohet"] {
                 assert!(prompt.contains(requirement), "missing {requirement}");
             }
         }
     }
 
-    #[test]
-    fn the_newest_comments_are_the_ones_kept_in_the_context() {
-        let store = store();
-        let (run, _) = running(&store, REPO);
-        for number in 1..=52 {
-            store.post_message(&run, &format!("key-{number}"), &format!("kommentar nummer {number}.")).unwrap();
-        }
-        let view = store.view(&run).unwrap().unwrap();
+    fn brief_of(store: &Store, run: &str) -> String {
+        let view = store.view(run).unwrap().unwrap();
         let ctx = AgentContext { mission_text: "Skapa IMS".into(), manifest_summary: "Källa 1".into(), tools: vec![] };
-        let text = super::super::agent::brief(&store, &view, &ctx, RunMode::Continue);
-        assert!(text.contains("kommentar nummer 52."));
-        assert!(text.contains("kommentar nummer 3."));
+        context::joined(&context::brief(store, &view, &ctx, RunMode::Continue, ""))
+    }
+
+    #[test]
+    fn the_brief_keeps_the_newest_delivered_comments_and_leaves_new_ones_to_the_messages() {
+        let store = store();
+        let (run, epoch) = running(&store, REPO);
+        let mut last = 0;
+        for number in 1..=22 {
+            last = store.post_message(&run, &format!("key-{number}"), &format!("kommentar nummer {number}.")).unwrap().0;
+        }
+        assert!(!brief_of(&store, &run).contains("kommentar nummer"), "undelivered comments are sent once, as messages");
+        let _ = last;
+        let through = store.undelivered_messages(&run).unwrap().last().unwrap().0;
+        store.acknowledge_messages(&run, epoch, through).unwrap();
+        let text = brief_of(&store, &run);
+        assert!(text.contains("kommentar nummer 22.") && text.contains("kommentar nummer 3."));
         assert!(!text.contains("kommentar nummer 2."));
         assert!(text.contains("ims_read_messages"));
     }
 
     #[test]
-    fn resumed_context_includes_results_sources_and_decisions() {
+    fn resumed_context_refers_to_results_and_decisions_without_copying_them() {
         let store = store();
         let (run, epoch) = running(&store, REPO);
-        store.save_artifact(&run, epoch, "processregister", "analysis", "Process A från källan", &json!(["source-1"])).unwrap();
-        let view = store.view(&run).unwrap().unwrap();
-        let ctx = AgentContext { mission_text: "Skapa IMS".into(), manifest_summary: "Källa 1".into(), tools: vec![] };
-        let text = super::super::agent::brief(&store, &view, &ctx, RunMode::Continue);
-        assert!(text.contains("Process A från källan"));
-        assert!(text.contains("source-1"));
-        assert!(text.contains("Börja skriva"));
-        assert!(text.contains("approved"));
+        let saved = store.save_artifact(&run, epoch, "processregister", "analysis", "Process A från källan", &json!(["source-1"])).unwrap();
+        let text = brief_of(&store, &run);
+        assert!(text.contains("processregister v1") && text.contains(&saved.artifact_id));
+        assert!(!text.contains("Process A från källan"), "the content is read when needed");
+        assert!(text.contains("Börja skriva") && text.contains("approved"));
         store.save_artifact(&run, epoch, "processregister", "analysis", "Ändrad version", &json!(["source-2"])).unwrap();
         let (_, original, refs) = store.artifact_version(&run, "processregister", 1).unwrap().unwrap();
         assert_eq!(original, "Process A från källan");
@@ -1021,11 +1068,13 @@ pub(crate) mod agent_loop {
     pub(crate) struct Provider {
         script: Mutex<VecDeque<Vec<(&'static str, Value)>>>,
         pub(crate) seen: Mutex<Vec<String>>,
+        /// Every request's messages, serialized one by one.
+        pub(crate) requests: Mutex<Vec<Vec<String>>>,
     }
 
     impl Provider {
         pub(crate) fn new(rounds: Vec<Vec<(&'static str, Value)>>) -> Self {
-            Self { script: Mutex::new(rounds.into()), seen: Mutex::new(vec![]) }
+            Self { script: Mutex::new(rounds.into()), seen: Mutex::new(vec![]), requests: Mutex::new(vec![]) }
         }
     }
 
@@ -1035,6 +1084,7 @@ pub(crate) mod agent_loop {
             Ok(vec!["m".into()])
         }
         async fn send(&self, messages: &[Message], _tools: &Value) -> Result<Message, Scripted404> {
+            self.requests.lock().unwrap().push(messages.iter().map(|m| serde_json::to_string(m).unwrap()).collect());
             // What the agent last heard is how a test sees the gate's answers.
             let mut seen = self.seen.lock().unwrap();
             seen.clear();
@@ -1075,7 +1125,7 @@ pub(crate) mod agent_loop {
             {"type": "function", "function": {"name": "delete_model", "parameters": {"properties": {"repositoryId": {}}}}},
         ]);
         drive(Drive {
-            provider, backend, store, sources: &sources, data: std::path::Path::new(""), job, modelm8_tools: &catalogue, method_rules: None,
+            provider, backend, store, sources: &sources, data: std::path::Path::new(""), job, modelm8_tools: &catalogue, method: Default::default(),
             call_timeout: Duration::from_secs(2), inference_policy: Default::default(),
         })
         .await
@@ -1136,7 +1186,7 @@ pub(crate) mod agent_loop {
         let end = drive(Drive {
             provider: &provider, backend: &backend, store: &store, sources: &sources,
             data: std::path::Path::new(""), job: &job, modelm8_tools: &json!([]),
-            method_rules: None, call_timeout: Duration::from_secs(2), inference_policy: Default::default(),
+            method: Default::default(), call_timeout: Duration::from_secs(2), inference_policy: Default::default(),
         }).await;
         assert_eq!(end, End::Settled);
         let view = store.view(&run.run_id).unwrap().unwrap();
@@ -1145,6 +1195,86 @@ pub(crate) mod agent_loop {
         assert!(events.iter().any(|event| event.kind == "tool.completed" && event.data.to_string().contains("ims_source_list")));
         assert!(events.iter().any(|event| event.message.contains("Källan lästes av JAIne")));
         std::fs::remove_dir_all(parent).unwrap();
+    }
+
+    #[tokio::test]
+    async fn what_was_sent_stays_and_the_conversation_goes_on_after_an_approval() {
+        let store = store();
+        let backend = Mock::new(Mode::Ok);
+        let (run, _) = store.create_run(PROJECT, "stable", "m1", "i1", &agent()).unwrap();
+        let run = run.run_id;
+        let epoch = store.claim(&run).unwrap();
+        store.post_message(&run, "c1", "Börja med inköp.").unwrap();
+        let provider = Provider::new(vec![
+            vec![("ims_save_artifact", json!({"name": "work-notes", "kind": "notes", "content": "första"}))],
+            vec![("ims_save_artifact", json!({"name": "work-notes", "kind": "notes", "content": " andra", "append": true})), ("ims_report_step", json!({"step": "Utformar"}))],
+            vec![("ims_request_decision", json!({"title": "Stäm av", "summary": "Underlaget är klart."}))],
+        ]);
+        assert_eq!(run_drive(&store, &backend, &provider, &job(&store, &run, epoch, RunMode::Fresh)).await, End::Settled);
+        let requests = provider.requests.lock().unwrap().clone();
+        for pair in requests.windows(2) {
+            assert_eq!(pair[0][..], pair[1][..pair[0].len()], "an earlier message was rewritten");
+        }
+        let said = requests.last().unwrap().iter().filter(|m| m.contains("Börja med inköp.")).count();
+        assert_eq!(said, 1, "a comment is sent once");
+        assert_eq!(store.artifact_by_name(&run, "work-notes").unwrap().unwrap().1, "första andra");
+
+        // An approval without writes keeps the phase, so the conversation continues.
+        let waiting = store.view(&run).unwrap().unwrap();
+        let mut approve = cmd("go", waiting.revision, CommandKind::Approve);
+        approve.decision_id = Some(waiting.pending_decision.unwrap().decision_id);
+        store.command(&run, &approve).unwrap();
+        let epoch = store.current_epoch(&run).unwrap();
+        let provider = Provider::new(vec![vec![("ims_complete", json!({"summary": "Klart"}))]]);
+        assert_eq!(run_drive(&store, &backend, &provider, &job(&store, &run, epoch, RunMode::Continue)).await, End::Settled);
+        let next = provider.requests.lock().unwrap()[0].clone();
+        let last = requests.last().unwrap();
+        assert_eq!(next[..last.len()], last[..]);
+        assert!(next.last().unwrap().contains("Run state update") && next.last().unwrap().contains("Stäm av"));
+        let reasons: Vec<Value> = store.events_after(&run, 0, 500).unwrap().events.into_iter()
+            .filter(|e| e.kind == "provider.finished" && !e.data["context"]["workerContextReason"].is_null())
+            .map(|e| e.data["context"]["workerContextReason"].clone()).collect();
+        assert_eq!(reasons, vec![json!("newRun"), json!("continuedConversation")]);
+    }
+
+    #[tokio::test]
+    async fn a_marked_catalogue_loads_by_phase_and_a_guessed_write_is_not_sent() {
+        let store = store();
+        let backend = Mock::new(Mode::Ok);
+        let (run, epoch) = running(&store, REPO);
+        let catalogue = json!([
+            {"type": "function", "function": {"name": "find_models", "parameters": {}}, "baseFor": ["explore", "model"]},
+            {"type": "function", "function": {"name": "update_titles", "parameters": {"properties": {"repositoryId": {}}}}},
+        ]);
+        let provider = Provider::new(vec![
+            vec![("update_titles", json!({"repositoryId": REPO}))],
+            vec![("ims_complete", json!({"summary": "Klart"}))],
+        ]);
+        let sources: Arc<dyn Sources> = Arc::new(FakeSources);
+        let j = job(&store, &run, epoch, RunMode::Continue);
+        drive(Drive { provider: &provider, backend: &backend, store: &store, sources: &sources, data: std::path::Path::new(""), job: &j, modelm8_tools: &catalogue, method: Default::default(), call_timeout: Duration::from_secs(2), inference_policy: Default::default() }).await;
+        assert!(provider.seen.lock().unwrap()[0].contains("was not loaded; it is now"));
+        assert_eq!(backend.count(), 0, "nothing reached modelM8");
+        assert_eq!(store.active_tools(&run).unwrap(), vec!["update_titles".to_owned()]);
+    }
+
+    #[tokio::test]
+    async fn a_request_over_the_providers_limit_is_reported_once_and_still_sent() {
+        let store = store();
+        let backend = Mock::new(Mode::Ok);
+        let (run, epoch) = running(&store, REPO);
+        let provider = Provider::new(vec![
+            vec![("ims_report_step", json!({"step": "a"}))],
+            vec![("ims_complete", json!({"summary": "Klart"}))],
+        ]);
+        let sources: Arc<dyn Sources> = Arc::new(FakeSources);
+        let j = job(&store, &run, epoch, RunMode::Continue);
+        let policy = crate::ims_run::inference::Policy { context_limit: Some(5000), ..Default::default() };
+        drive(Drive { provider: &provider, backend: &backend, store: &store, sources: &sources, data: std::path::Path::new(""), job: &j, modelm8_tools: &json!([]), method: Default::default(), call_timeout: Duration::from_secs(2), inference_policy: policy }).await;
+        assert_eq!(store.view(&run).unwrap().unwrap().state, RunState::Completed);
+        let events = store.events_after(&run, 0, 500).unwrap().events;
+        assert_eq!(events.iter().filter(|e| e.kind == "context.warning").count(), 1);
+        assert!(events.iter().any(|e| e.kind == "provider.finished" && e.data["context"]["budget"]["overBudget"] == true));
     }
 
     #[tokio::test]
@@ -1219,7 +1349,7 @@ pub(crate) mod agent_loop {
             let sources: Arc<dyn Sources> = Arc::new(FakeSources);
             let catalogue = json!([{"type": "function", "function": {"name": "create_process_model", "parameters": {"properties": {"repositoryId": {}}}}}]);
             let j = job(&store, &run, epoch, RunMode::Continue);
-            drive(Drive { provider: &provider, backend: &hang, store: &store, sources: &sources, data: std::path::Path::new(""), job: &j, modelm8_tools: &catalogue, method_rules: None, call_timeout: Duration::from_millis(100), inference_policy: Default::default() }).await
+            drive(Drive { provider: &provider, backend: &hang, store: &store, sources: &sources, data: std::path::Path::new(""), job: &j, modelm8_tools: &catalogue, method: Default::default(), call_timeout: Duration::from_millis(100), inference_policy: Default::default() }).await
         };
         assert_eq!(end, End::Settled);
         let view = store.view(&run).unwrap().unwrap();
@@ -1344,4 +1474,132 @@ fn activity_does_not_change_the_revision_and_stop_works_from_a_stale_view() {
     // …but stopping is accepted from any view.
     let stopped = store.command(&run, &cmd("s", before.revision, CommandKind::Stop)).unwrap().run;
     assert_eq!(stopped.state, RunState::Stopped);
+}
+
+#[test]
+fn a_run_holds_its_local_model_while_it_works_and_for_a_while_when_it_waits() {
+    let store = store();
+    let (run, _) = running(&store, REPO);
+    let view = store.view(&run).unwrap().unwrap();
+    assert_eq!(view.agent.provider, "ollama", "the test agent is local");
+    let model = view.agent.model.clone();
+    assert_eq!(store.run_holding_model(&model, 0).unwrap().as_deref(), Some(run.as_str()));
+    assert_eq!(store.run_holding_model("another-model", 0).unwrap(), None);
+    let epoch = store.current_epoch(&run).unwrap();
+    store
+        .request_decision(&run, epoch, &DecisionRequest {
+            title: "Vänta".into(), summary: "Granska".into(), evidence: vec![], repository_id: None, classes: vec![], area: None, new_repository: None,
+        })
+        .unwrap();
+    assert_eq!(store.run_holding_model(&model, 60_000).unwrap().as_deref(), Some(run.as_str()));
+    assert_eq!(store.run_holding_model(&model, 0).unwrap(), None);
+    let before = store.view(&run).unwrap().unwrap();
+    store.add_notice(&run, "chatten använder modellen").unwrap();
+    assert_eq!(store.view(&run).unwrap().unwrap().revision, before.revision, "a notice changes no state");
+}
+
+pub(crate) mod provisioning {
+    use super::*;
+    use crate::ims_run::NewRepository;
+    use crate::ims_run::provision::{self, Provisioned};
+
+    const NEW: &str = "55555555-5555-4555-8555-555555555555";
+
+    /// A 2c8 where the repository appears once it has been created.
+    struct World {
+        created: Mutex<bool>,
+        answer: fn() -> Result<Value, BackendError>,
+        sent: Mutex<Vec<String>>,
+    }
+
+    impl World {
+        fn new(answer: fn() -> Result<Value, BackendError>) -> Self {
+            Self { created: Mutex::new(false), answer, sent: Mutex::new(vec![]) }
+        }
+    }
+
+    impl Backend for World {
+        async fn call(&self, tool: &str, _: Value) -> Result<Value, BackendError> {
+            match tool {
+                "list_repositories" => {
+                    let mut rows = vec![json!({"uuid": REPO, "name": "Serverrepo"})];
+                    if *self.created.lock().unwrap() {
+                        rows.push(json!({"uuid": NEW, "name": "Nytt IMS"}));
+                    }
+                    Ok(json!({"data": rows}))
+                }
+                "create_repository" => {
+                    self.sent.lock().unwrap().push(tool.to_owned());
+                    *self.created.lock().unwrap() = true;
+                    (self.answer)()
+                }
+                _ => Ok(json!({})),
+            }
+        }
+    }
+
+    fn approved(store: &Store, name: &str) -> (String, i64) {
+        let (view, _) = store.create_run(PROJECT, &format!("p{}", uuid::Uuid::new_v4()), "m1", "i1", &agent()).unwrap();
+        let epoch = store.claim(&view.run_id).unwrap();
+        store
+            .request_decision(&view.run_id, epoch, &DecisionRequest {
+                title: "Skapa repot".into(), summary: "Behövs".into(), evidence: vec![], repository_id: None, classes: vec![], area: None,
+                new_repository: Some(NewRepository { name: name.into(), primary_locale: "sv_SE".into(), secondary_locale: None }),
+            })
+            .unwrap();
+        let waiting = store.view(&view.run_id).unwrap().unwrap();
+        assert!(store.pending_provision(&view.run_id).unwrap().is_none(), "nothing happens before approval");
+        let mut approve = cmd(&format!("a{}", uuid::Uuid::new_v4()), waiting.revision, CommandKind::Approve);
+        approve.decision_id = Some(waiting.pending_decision.unwrap().decision_id);
+        store.command(&view.run_id, &approve).unwrap();
+        let epoch = store.current_epoch(&view.run_id).unwrap();
+        (view.run_id, epoch)
+    }
+
+    async fn carry_out(store: &Store, world: &World, run: &str, epoch: i64) -> Provisioned {
+        provision::carry_out(store, world, run, epoch, Duration::from_millis(200)).await
+    }
+
+    #[tokio::test]
+    async fn approval_creates_and_binds_the_repository_without_a_write_mandate() {
+        let store = store();
+        let world = World::new(|| Ok(json!({"data": {"uuid": NEW}})));
+        let (run, epoch) = approved(&store, "Nytt IMS");
+        assert!(matches!(carry_out(&store, &world, &run, epoch).await, Provisioned::Continue(_)));
+        let view = store.view(&run).unwrap().unwrap();
+        assert_eq!(view.repository_id.as_deref(), Some(NEW));
+        assert!(view.mandate.is_none());
+        assert_eq!(store.reserved_by(NEW).unwrap().as_deref(), Some(run.as_str()));
+        assert!(matches!(carry_out(&store, &world, &run, epoch).await, Provisioned::Nothing));
+        assert_eq!(world.sent.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_taken_name_creates_nothing_and_is_not_taken_over() {
+        let store = store();
+        let world = World::new(|| Ok(json!({})));
+        let (run, epoch) = approved(&store, "serverrepo");
+        let Provisioned::Continue(note) = carry_out(&store, &world, &run, epoch).await else { panic!("the run goes on") };
+        assert!(note.contains("already taken"));
+        assert!(world.sent.lock().unwrap().is_empty());
+        assert_eq!(store.view(&run).unwrap().unwrap().repository_id, None);
+    }
+
+    #[tokio::test]
+    async fn a_lost_answer_is_checked_instead_of_creating_again() {
+        let store = store();
+        let world = World::new(|| Err(BackendError::Unknown("lost".into())));
+        let (run, epoch) = approved(&store, "Nytt IMS");
+        assert!(matches!(carry_out(&store, &world, &run, epoch).await, Provisioned::Block(_)));
+        assert!(matches!(carry_out(&store, &world, &run, epoch).await, Provisioned::Continue(_)));
+        assert_eq!(world.sent.lock().unwrap().len(), 1, "no second repository");
+        assert_eq!(store.view(&run).unwrap().unwrap().repository_id.as_deref(), Some(NEW));
+    }
+
+    #[test]
+    fn the_agent_has_no_tool_that_creates_a_repository() {
+        assert_eq!(crate::ims_run::gate::classify("create_repository"), None);
+        assert!(provision::parse(&json!({"name": "x", "primaryLocale": "sv-SE"})).is_err());
+        assert!(provision::parse(&json!({"name": " ", "primaryLocale": "sv_SE"})).is_err());
+    }
 }
