@@ -324,6 +324,17 @@ async fn pilot_scope_binds_one_created_model_and_rejects_other_targets() {
     store.command(&run.run_id, &approve).unwrap();
     epoch = store.current_epoch(&run.run_id).unwrap();
     assert!(store.begin_operation(&run.run_id, epoch, &make("create_process_map", ToolClass::Create, json!({"title":"Ospårad karta"}))).is_err(), "composite tools must not create untracked models");
+    // With every item done, JAIne writes the build and review evidence from its own records.
+    store.seed_work_items(&run.run_id, &[json!({"id":"p1","name":"Pilotprocess","level":"L1","parent":"map","band":"core"})], Some(("p1", model))).unwrap();
+    super::agent::register_build_evidence(&store, &run.run_id, epoch);
+    let after = store.view(&run.run_id).unwrap().unwrap();
+    let auto = |item: &str| {
+        let id = after.plan_items.iter().find(|i| i.id == item).and_then(|i| i.artifact_id.clone()).expect("registered by JAIne");
+        serde_json::from_str::<Value>(&store.artifact(&run.run_id, &id).unwrap().unwrap().1).unwrap()
+    };
+    assert_eq!(auto("build")["processes"][0]["processId"], "p1");
+    assert_eq!(auto("build")["processes"][0]["appliedDecisionIds"], json!(["shared-1"]));
+    assert_eq!(auto("review")["models"][0]["modelId"], model);
     let built = store.save_artifact(&run.run_id, epoch, "bygge", "evidence", &json!({"processes":[{"processId":"p1","modelId":model,"pilotBuildArtifactId":updated.artifact_id,"pilotReviewDecisionId":review.decision_id,"appliedDecisionIds":[]}]}).to_string(), &json!([])).unwrap();
     store.record_plan_evidence(&run.run_id, epoch, "build", &built.artifact_id).unwrap();
     let checked = store.save_artifact(&run.run_id, epoch, "granskning", "evidence", &json!({"models":[{"modelId":model,"errors":0,"warnings":0}]}).to_string(), &json!([])).unwrap();
@@ -1095,9 +1106,9 @@ pub(crate) mod agent_loop {
         assert!(has(&preparing, &["\n1. ", "\n5. ", "pilot_scope ska vara JSON", "Underlaget register ska vara JSON"]));
         assert!(lacks(&preparing, &["\n6. ", "\n9. ", "ska pilot_approval vara JSON", "appliedDecisionIds"]));
         assert!(has(&piloting, &["\n6. ", "\n7. ", "\n8. ", "Underlaget för pilot_build", "Pilotmandatet tillåter"]));
-        assert!(lacks(&piloting, &["\n1. ", "\n9. ", "ska pilot_approval vara JSON", "Underlaget build"]));
+        assert!(lacks(&piloting, &["\n1. ", "\n9. ", "ska pilot_approval vara JSON", "Underlagen build och review"]));
         assert_eq!(approved, building);
-        assert!(has(&building, &["\n8. ", "\n9. ", "\n11. ", "ska pilot_approval vara JSON", "Underlaget build", "Underlaget review", "Underlaget register", "appliedDecisionIds"]));
+        assert!(has(&building, &["\n8. ", "\n9. ", "\n11. ", "ska pilot_approval vara JSON", "Underlagen build och review", "Underlaget register", "appliesTo all"]));
         assert!(lacks(&building, &["\n1. ", "\n7. "]));
     }
 

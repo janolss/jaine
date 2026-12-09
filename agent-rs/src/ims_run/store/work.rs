@@ -3,6 +3,9 @@
 
 use super::*;
 
+/// A model with the errors and warnings of its latest review.
+pub(crate) type ModelCounts = (String, i64, i64);
+
 pub(crate) struct WorkItem {
     pub(crate) id: String,
     pub(crate) kind: String,
@@ -99,6 +102,25 @@ impl Store {
                 tx.execute("UPDATE work_items SET status='update' WHERE run_id=?1 AND item_id=?2 AND status='done'", params![run_id, parent])?;
             }
             Ok(WorkItem { status: "done".into(), model_id: Some(model_id.into()), ..found })
+        })
+    }
+
+    /// The latest review of every model the run has recorded: model, errors, warnings. None
+    /// when a model has no current review or is not read back.
+    pub(crate) fn model_review_counts(&self, run_id: &str) -> Result<Option<Vec<ModelCounts>>, StoreError> {
+        self.tx(|tx| {
+            let row = load(tx, run_id)?.ok_or(StoreError::NotFound)?;
+            let mut query = tx.prepare("SELECT m.model_id, m.verified, r.error_count, r.warning_count FROM models m LEFT JOIN model_reviews r ON r.run_id=m.run_id AND r.model_id=m.model_id WHERE m.run_id=?1 ORDER BY m.rowid")?;
+            let rows: Vec<(String, bool, Option<i64>, Option<i64>)> = query.query_map([run_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<Result<_, _>>()?;
+            let mut counts = Vec::new();
+            for (model, verified, errors, warnings) in rows {
+                let (Some(errors), Some(warnings)) = (errors, warnings) else { return Ok(None) };
+                if !verified || !current_model_review(tx, &row, &model)? {
+                    return Ok(None);
+                }
+                counts.push((model, errors, warnings));
+            }
+            Ok(Some(counts))
         })
     }
 

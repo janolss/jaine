@@ -54,8 +54,8 @@ Efter pilotgranskningen ska pilot_approval vara JSON med pilotBuildArtifactId, p
 @@ prepare build
 Underlaget register ska vara JSON med processes, en lista där varje post har ett stabilt id, name och en icke-tom lista sourceIds. Varje post har också level: L0 för en översikt (huvudprocesskartan) eller L1 för en process under en översikt. En L1-post har parent (id för en L0-post i registret) och band (core, management eller support). Placera processen i ett band med get_methodology main-process-map; är det oklart, fråga användaren. Varje L0 ska ha minst en L1 under sig.
 @@ build
-Underlaget build ska vara JSON med processes, en post per registerprocess med processId, modelId, pilotBuildArtifactId och pilotReviewDecisionId. Underlaget review ska vara JSON med models, en post per registrerad modell med modelId, errors och warnings från den aktuella modelM8-granskningen samt explanation om fel kvarstår. Läs tillbaka och granska alla modeller igen efter sista skrivningen.
+Underlagen build och review registreras av JAIne ur arbetslistan och de sparade granskningarna när alla poster är klara; skriv dem inte själv. Har en modell kvarstående fel skriver du underlaget review själv med models (modelId, errors, warnings och explanation för varje modell med fel). Läs tillbaka och granska alla modeller igen efter sista skrivningen.
 
-Varje processpost i build ska även innehålla appliedDecisionIds med alla pilotbeslut vars appliesTo är all. Redovisa faktiskt hur besluten tillämpats i arbetsunderlagen.
+Pilotbeslut som gäller alla processer (appliesTo all) ska tillämpas i varje process; JAIne anger dem i build-underlaget. Redovisa faktiskt hur de tillämpats i dina arbetsanteckningar.
 @@ all
 Underlagen kan även innehålla andra fält för källavsnitt, kontrollresultat, antaganden och motiverade undantag.
