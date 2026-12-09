@@ -334,6 +334,27 @@ pub(super) fn sources_read(store: &Store, view: &RunView) -> Option<String> {
     Some(out)
 }
 
+/// What the run has found it needs but has not been given, so that it is not looked for
+/// again when the conversation that found it is gone.
+pub(super) fn information_needs(store: &Store, view: &RunView) -> Option<String> {
+    let needs = store.needs(&view.run_id).ok().filter(|needs| !needs.is_empty())?;
+    let mut out = String::from("# Known information needs\n");
+    for need in &needs {
+        let text = |key: &str| need[key].as_str().unwrap_or("");
+        let scopes: Vec<&str> = need["scopes"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        out.push_str(&format!("- {} ({}): {}, {}", clip(text("title"), 120), text("kind"), text("status"), text("criticality").replace('_', "-")));
+        if !scopes.is_empty() {
+            out.push_str(&format!(", looked in {}", scopes.join("/")));
+        }
+        if !text("reason").is_empty() {
+            out.push_str(&format!(". {}", clip(text("reason"), 160)));
+        }
+        out.push('\n');
+    }
+    out.push_str("Do not repeat a search for a need that is not_found unless the sources or the reason have changed; reopen it with ims_information_need first.\n");
+    Some(out)
+}
+
 /// The pilot's own entries of the source list, or nothing when the scope names none.
 fn pilot_registry(summary: &str, scope: &str) -> Option<String> {
     let listed = |line: &&str| line.starts_with("- ");
@@ -447,6 +468,9 @@ pub(super) fn brief(
 
     if let Some(read) = sources_read(store, view) {
         parts.push(("sourcesRead", read));
+    }
+    if let Some(needs) = information_needs(store, view) {
+        parts.push(("informationNeeds", needs));
     }
 
     if let Ok(Some((_, notes))) = store.artifact_by_name(&view.run_id, NOTES) {

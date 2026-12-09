@@ -1459,6 +1459,56 @@ pub(crate) mod agent_loop {
         }
     }
 
+    static SEARCHES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    struct SearchingSources;
+    impl Sources for SearchingSources {
+        fn context(&self, _: &std::path::Path, _: &str, _: &str) -> Result<AgentContext, String> {
+            Ok(AgentContext { mission_text: "Sök.".into(), manifest_summary: "1 källa".into(), tools: vec![json!({"type": "function", "function": {"name": "ims_source_search", "parameters": {}}})] })
+        }
+        fn call(&self, _: &std::path::Path, _: &str, _: &str, _: &str, _: Map<String, Value>) -> Result<String, String> {
+            SEARCHES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(json!({"matches": [], "more": false}).to_string())
+        }
+        fn verify(&self, _: &std::path::Path, _: &str, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_search_that_found_nothing_is_not_made_twice_and_the_need_outlives_the_conversation() {
+        let store = store();
+        let backend = Mock::new(Mode::Ok);
+        let (run, epoch) = running(&store, OTHER);
+        let provider = Provider::new(vec![
+            vec![("ims_source_search", json!({"query": "TechSeed Qualification Template"}))],
+            vec![("ims_source_search", json!({"query": "  techseed   qualification template "}))],
+            vec![("ims_information_need", json!({"action": "register", "title": "TechSeed Qualification Template", "kind": "document_reference",
+                "status": "not_found", "criticality": "non_blocking", "scopes": ["run_sources"], "reason": "Named in Sales Practice, not among the sources"}))],
+            vec![("ims_information_need", json!({"action": "reopen", "title": "TechSeed Qualification Template"}))],
+            vec![("ims_complete", json!({"summary": "Klart"}))],
+        ]);
+        let sources: Arc<dyn Sources> = Arc::new(SearchingSources);
+        let j = job(&store, &run, epoch, RunMode::Continue);
+        let before = SEARCHES.load(std::sync::atomic::Ordering::SeqCst);
+        drive(Drive { provider: &provider, backend: &backend, store: &store, sources: &sources, data: std::path::Path::new(""), job: &j, modelm8_tools: &json!([]), method: Default::default(), call_timeout: Duration::from_secs(2), inference_policy: Default::default() }).await;
+        assert_eq!(SEARCHES.load(std::sync::atomic::Ordering::SeqCst) - before, 1, "the repeat was answered without searching");
+        let needs = store.needs(&run).unwrap();
+        assert_eq!(needs.len(), 1);
+        assert_eq!((needs[0]["status"].as_str(), needs[0]["criticality"].as_str()), (Some("not_found"), Some("non_blocking")), "a reopen without a reason changed nothing");
+        let brief = brief_of(&store, &run);
+        assert!(brief.contains("Known information needs") && brief.contains("TechSeed Qualification Template (document_reference): not_found, non-blocking"), "{brief}");
+        let seen = provider.seen.lock().unwrap().join("\n");
+        assert!(seen.contains("already_investigated"), "{seen}");
+        assert!(seen.contains("reopen needs a reason"), "{seen}");
+        // Another run does not inherit it.
+        let (other, _) = store.create_run(PROJECT, "other-needs", "m1", "i1", &agent()).unwrap();
+        assert!(store.needs(&other.run_id).unwrap().is_empty());
+        // Reopening says what changed and makes the need open again.
+        let reopened = store.put_need(&run, &crate::ims_run::store::NeedChange { title: "techseed qualification template".into(), reopen: true, reason: Some("New material".into()), ..Default::default() }).unwrap();
+        assert_eq!((reopened["status"].as_str(), reopened["reason"].as_str()), (Some("investigating"), Some("New material")));
+        assert_eq!(store.needs(&run).unwrap().len(), 1, "the title identifies the need");
+    }
+
     #[tokio::test]
     async fn a_new_repository_request_drops_what_it_cannot_ask() {
         let store = store();
