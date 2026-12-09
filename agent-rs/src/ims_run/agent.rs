@@ -1360,6 +1360,7 @@ async fn run_tool<P: LlmProvider, B: Backend>(
                 let (_, content, _) = store.artifact(run_id, artifact_id).map_err(err)?.ok_or("no such artifact")?;
                 let value: Value = serde_json::from_str(&content).map_err(|_| "register must be JSON")?;
                 let processes = value.get("processes").and_then(Value::as_array).filter(|v| !v.is_empty()).ok_or("register needs a nonempty processes list")?;
+                if let Some(problem) = super::register::structure_error(processes) { return Err(problem); }
                 let mut refs = Vec::new();
                 let mut process_ids = std::collections::HashSet::new();
                 for process in processes {

@@ -52,7 +52,7 @@ Om modelM8 inte kan verifiera en planerad dokumentkopplings omfattning ska hindr
 @@ build
 Efter pilotgranskningen ska pilot_approval vara JSON med pilotBuildArtifactId, pilotReviewDecisionId, feedbackDecisionIds, feedbackMessageSeqs och decisions. Samla alla beslut om begärda pilotändringar i feedbackDecisionIds och meddelanden som lämnats under pilotgranskningen i feedbackMessageSeqs. Varje post i decisions ska ha ett unikt id, description, appliesTo (all eller pilot), feedbackDecisionIds och feedbackMessageSeqs; dokumentera varje synpunkt och dess utfall, även om den inte leder till ändring. Beslut med appliesTo all gäller alla processer. Använd besluts-ID:n och meddelandenas sekvensnummer från körningens historik.
 @@ prepare build
-Underlaget register ska vara JSON med processes, en lista där varje post har ett stabilt id, name och en icke-tom lista sourceIds.
+Underlaget register ska vara JSON med processes, en lista där varje post har ett stabilt id, name och en icke-tom lista sourceIds. Varje post har också level: L0 för en översikt (huvudprocesskartan) eller L1 för en process under en översikt. En L1-post har parent (id för en L0-post i registret) och band (core, management eller support). Placera processen i ett band med get_methodology main-process-map; är det oklart, fråga användaren. Varje L0 ska ha minst en L1 under sig.
 @@ build
 Underlaget build ska vara JSON med processes, en post per registerprocess med processId, modelId, pilotBuildArtifactId och pilotReviewDecisionId. Underlaget review ska vara JSON med models, en post per registrerad modell med modelId, errors och warnings från den aktuella modelM8-granskningen samt explanation om fel kvarstår. Läs tillbaka och granska alla modeller igen efter sista skrivningen.
 

@@ -16,6 +16,7 @@ mod inference;
 mod languages;
 mod provision;
 mod toolset;
+mod register;
 pub(crate) mod routes;
 pub(crate) mod sources_adapter;
 pub(crate) mod store;
