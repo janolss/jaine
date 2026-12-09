@@ -249,6 +249,8 @@ async fn pilot_scope_binds_one_created_model_and_rejects_other_targets() {
         let removed = store.begin_operation(&run.run_id, epoch, &make(tool, ToolClass::Modify, json!({"modelId":model}))).unwrap();
         store.finish_operation(&run.run_id, &removed, store::OpResult::Succeeded, json!({})).unwrap();
     }
+    let refused = store.begin_operation(&run.run_id, epoch, &make("link_document", ToolClass::Modify, json!({"symbolId":"s","documentIds":["d"]}))).unwrap_err().to_string();
+    assert!(refused.contains("link_documents_to_exclusive_model_symbol"), "{refused}");
     store.record_model(&run.run_id, epoch, model, "Pilotprocess", true).unwrap();
     store.record_model_review(&run.run_id, epoch, model, 0, 0).unwrap();
     let setup = store.save_artifact(&run.run_id, epoch, "repo", "evidence", "Kontrollerat", &json!([])).unwrap();

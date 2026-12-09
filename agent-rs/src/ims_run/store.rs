@@ -2524,6 +2524,7 @@ fn validate_write_scope(tx: &Transaction, row: &Row, mandate: &Mandate, intent: 
             Some(pilot) => titles_within_pilot(tx, row, &intent.args, pilot),
             None => Err("create the pilot model before changing titles".into()),
         },
+        "link_document" => Err("in the pilot, link_document only creates the document. Attach it to a symbol of the pilot model with link_documents_to_exclusive_model_symbol (modelId, symbolId, documentIds)".into()),
         _ => Err("the approved pilot scope permits one named process model and its own proposal only".into()),
     }
 }

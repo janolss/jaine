@@ -45,6 +45,7 @@ Underlaget för pilot_scope ska vara JSON med fältet pilotTitle som anger namne
 @@ prepare pilot
 Hämta modelM8:s metod för den avgränsade piloten och följ dess anvisningar för modellbygge och dokumentkoppling. Pilotmandatet tillåter enbart den godkända pilotmodellen och nödvändiga förberedelser i målrepot.
 @@ pilot
+Refererar källorna ett dokument, en mall eller en policy som du inte hittar bland källorna ska du, efter att du sökt i dem en gång, registrera det med ims_information_need (not_found, scope run_sources, icke-blockerande om modellen kan byggas utan det) och gå vidare. Sök inte om det utan ny anledning. Länka inget dokument du inte har funnit. Redovisa varje sådant informationsbehov i underlaget för pilot_build och i pilotgranskningens sammanfattning.
 Underlaget för pilot_build ska redovisa de källbaserade resultaten och kontrollerna; JAIne vet vilken modell som är piloten och granskar om den vid behov när pilotgranskningen begärs.
 @@ pilot build
 Om modelM8 inte kan verifiera en planerad dokumentkopplings omfattning ska hindret redovisas och ingen osäker koppling göras.
