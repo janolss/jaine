@@ -1325,9 +1325,12 @@ async fn run_tool<P: LlmProvider, B: Backend>(
             };
             let mut stated: Vec<String> = Vec::new();
             for value in args.get("languages").and_then(Value::as_array).into_iter().flatten() {
-                let code = value.as_str().map(str::trim).filter(|code| provision::valid_locale(code)).ok_or("a language is written like sv_SE")?;
-                if !stated.iter().any(|s| s == code) {
-                    stated.push(code.to_owned());
+                let code = provision::normalized_locale(value.as_str().unwrap_or_default());
+                if !provision::valid_locale(&code) {
+                    return Err(provision::locale_error(&code));
+                }
+                if !stated.contains(&code) {
+                    stated.push(code);
                 }
             }
             let decided = store.decided_languages(run_id).map_err(err)?;
