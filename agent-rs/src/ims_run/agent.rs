@@ -94,6 +94,15 @@ fn run_tool_definitions() -> Vec<Value> {
             json!({"name": {"type": "string"}, "version": {"type": "integer", "minimum": 1}, "offset": {"type": "integer", "minimum": 0}}), &["name"]),
         f("ims_record_plan_item", "Register the current artifact containing the evidence for a completed IMS plan item. Each item needs its own artifact. A newer artifact version makes the registration stale.",
             json!({"itemId": {"type": "string"}, "artifactId": {"type": "string"}}), &["itemId", "artifactId"]),
+        f("ims_information_need", "Keep track of information the work needs but the sources may not give: a referenced document, a role, a responsibility. register when you find one; update when you have looked (status, reason, evidenceRefs); reopen when new material or a new reason makes another look worthwhile; list to see them all. A need you could not find is not_found for the scope you searched, and a non_blocking one does not stop the work. JAIne keeps them across context cuts and shows them in the brief; do not search again for a need that is not_found unless something has changed.",
+            json!({"action": {"type": "string", "enum": ["register", "update", "reopen", "list"]},
+                   "title": {"type": "string", "description": "What is needed, as the source names it. Identifies the need."},
+                   "kind": {"type": "string", "enum": super::store::NEED_KINDS},
+                   "status": {"type": "string", "enum": super::store::NEED_STATUSES},
+                   "criticality": {"type": "string", "enum": ["blocking", "non_blocking"]},
+                   "scopes": {"type": "array", "items": {"type": "string", "enum": ["run_sources", "repository_models", "repository_documents", "repository_directories", "previous_artifacts", "user_decisions", "methodology"]}, "description": "Where you looked."},
+                   "reason": {"type": "string"},
+                   "evidenceRefs": {"type": "array", "items": {"type": "string"}, "description": "sourceId values or result ids that show what you found."}}), &["action"]),
         f("ims_read_messages", "Read user comments in sequence order. Pass nextAfter to read the next page; comments do not themselves grant permission.",
             json!({"after": {"type": "integer", "minimum": 0}}), &[]),
         f("ims_read_decisions", "Read the resolved decisions in full, in pages. Pass nextOffset to read the next page.",
@@ -653,7 +662,21 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                 }
             }
             let mut settled = false;
-            let text: String = if source_tool(&name) {
+            // A search that found nothing, made again against the same sources, says the same.
+            let search_query = args.get("query").and_then(Value::as_str).unwrap_or_default().to_owned();
+            let repeated: Option<String> = if name == "ims_source_search" {
+                let query = search_query.as_str();
+                store.earlier_search(run_id, query, &view.source_manifest_id).ok().flatten().filter(|found| *found == 0).and_then(|_| {
+                    store.note_search(run_id, query, &view.source_manifest_id, 0).ok()?;
+                    Some(json!({"status": "already_investigated", "query": query, "previousMatches": 0, "sourceRegistryChanged": false,
+                        "note": "The same search of the same sources found nothing before. Record it with ims_information_need (not_found, run_sources) and go on, or search for something different."}).to_string())
+                })
+            } else {
+                None
+            };
+            let text: String = if let Some(text) = repeated.clone() {
+                text
+            } else if source_tool(&name) {
                 let (data, project, manifest, tool, a) = (d.data.to_owned(), view.project_id.clone(), view.source_manifest_id.clone(), name.clone(), args.clone());
                 let sources = d.sources.clone();
                 // The adapter is synchronous file work; keep it off the async threads.
@@ -811,6 +834,12 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
             let mut completed = json!({"ok": !failed});
             if failed && let Ok(answer) = serde_json::from_str::<Value>(&text) && let Some(why) = answer["error"].as_str() {
                 completed["error"] = json!(clip(why, MAX_ERROR_TEXT));
+            }
+            if !failed && repeated.is_none() && name == "ims_source_search"
+                && let Ok(found) = serde_json::from_str::<Value>(&text)
+                && let Some(matches) = found["matches"].as_array()
+            {
+                let _ = store.note_search(run_id, &search_query, &view.source_manifest_id, matches.len() as i64);
             }
             if !failed && name == "ims_source_read"
                 && let Ok(read) = serde_json::from_str::<Value>(&text)
@@ -1238,6 +1267,47 @@ async fn run_tool<P: LlmProvider, B: Backend>(
             let text = Value::Array(store.decision_history(run_id).map_err(err)?).to_string();
             let (content, next) = page(&text, args)?;
             Ok(json!({"decisions": content, "nextOffset": next}).to_string())
+        }
+        "ims_information_need" => {
+            let action = need("action")?;
+            if action == "list" {
+                return Ok(json!({"informationNeeds": store.needs(run_id).map_err(err)?}).to_string());
+            }
+            let title = need("title")?;
+            let strings = |key: &str| -> Vec<String> {
+                args.get(key).and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect()
+            };
+            let one_of = |key: &str, allowed: &[&str]| -> Result<Option<String>, String> {
+                match text(key) {
+                    None => Ok(None),
+                    Some(value) if allowed.contains(&value) => Ok(Some(value.to_owned())),
+                    Some(value) => Err(format!("\"{value}\" is not a {key}; use one of: {}", allowed.join(", "))),
+                }
+            };
+            let view = store.view(run_id).map_err(err)?.ok_or("run not found")?;
+            let known = store.needs(run_id).map_err(err)?;
+            let exists = known.iter().any(|n| n["title"].as_str().is_some_and(|t| t.trim().to_lowercase() == title.to_lowercase()));
+            if action != "register" && !exists {
+                return Err("no such information need; register it first".into());
+            }
+            let status = one_of("status", &super::store::NEED_STATUSES)?;
+            let reopen = action == "reopen";
+            if reopen && text("reason").is_none() {
+                return Err("reopen needs a reason: what has changed".into());
+            }
+            let change = super::store::NeedChange {
+                title: title.to_owned(),
+                kind: one_of("kind", &super::store::NEED_KINDS)?,
+                status,
+                criticality: one_of("criticality", &["blocking", "non_blocking"])?,
+                scopes: strings("scopes"),
+                evidence: strings("evidenceRefs"),
+                reason: text("reason").map(str::to_owned),
+                registry: view.source_manifest_id.clone(),
+                reopen,
+                searched: false,
+            };
+            Ok(json!({"ok": true, "informationNeed": store.put_need(run_id, &change).map_err(err)?}).to_string())
         }
         "ims_read_result" => {
             let (tool, content) = store.kept_result(run_id, need("id")?).map_err(err)?.ok_or("no such result")?;

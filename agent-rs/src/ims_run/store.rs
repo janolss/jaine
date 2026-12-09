@@ -73,6 +73,28 @@ CREATE TABLE IF NOT EXISTS source_reads (
     name TEXT NOT NULL,
     UNIQUE (run_id, source_id)
 );
+CREATE TABLE IF NOT EXISTS information_needs (
+    run_id TEXT NOT NULL,
+    need_id TEXT NOT NULL,
+    title TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    status TEXT NOT NULL,
+    criticality TEXT NOT NULL,
+    scopes TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    evidence TEXT NOT NULL,
+    registry TEXT NOT NULL,
+    searches INTEGER NOT NULL DEFAULT 0,
+    UNIQUE (run_id, need_id)
+);
+CREATE TABLE IF NOT EXISTS source_searches (
+    run_id TEXT NOT NULL,
+    query TEXT NOT NULL,
+    registry TEXT NOT NULL,
+    matches INTEGER NOT NULL,
+    repeats INTEGER NOT NULL DEFAULT 0,
+    UNIQUE (run_id, query, registry)
+);
 CREATE TABLE IF NOT EXISTS tool_results (
     run_id TEXT NOT NULL,
     result_id TEXT PRIMARY KEY,
@@ -1023,6 +1045,88 @@ impl Store {
             let mut query = tx.prepare("SELECT source_id, name FROM source_reads WHERE run_id=?1 ORDER BY rowid")?;
             let rows = query.query_map([run_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
             Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        })
+    }
+
+    /// Notes a source search. Returns the earlier number of matches when the same
+    /// search was made against the same source registry before.
+    pub(crate) fn note_search(&self, run_id: &str, query: &str, registry: &str, matches: i64) -> Result<Option<i64>, StoreError> {
+        let query = query.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+        self.tx(|tx| {
+            let earlier: Option<i64> = tx
+                .query_row("SELECT matches FROM source_searches WHERE run_id=?1 AND query=?2 AND registry=?3", params![run_id, query, registry], |r| r.get(0))
+                .optional()?;
+            if earlier.is_some() {
+                tx.execute("UPDATE source_searches SET repeats=repeats+1 WHERE run_id=?1 AND query=?2 AND registry=?3", params![run_id, query, registry])?;
+            } else {
+                tx.execute("INSERT INTO source_searches (run_id, query, registry, matches) VALUES (?1,?2,?3,?4)", params![run_id, query, registry, matches])?;
+            }
+            Ok(earlier)
+        })
+    }
+
+    /// The matches an earlier identical search had, without counting a repeat.
+    pub(crate) fn earlier_search(&self, run_id: &str, query: &str, registry: &str) -> Result<Option<i64>, StoreError> {
+        let query = query.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+        self.tx(|tx| {
+            Ok(tx
+                .query_row("SELECT matches FROM source_searches WHERE run_id=?1 AND query=?2 AND registry=?3", params![run_id, query, registry], |r| r.get(0))
+                .optional()?)
+        })
+    }
+
+    /// Registers or updates an information need, keyed by its title. A need that is
+    /// resolved or accepted as a gap stays so until it is reopened.
+    pub(crate) fn put_need(&self, run_id: &str, change: &NeedChange) -> Result<Value, StoreError> {
+        let key = change.title.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+        let mut id = digest(&key);
+        id.truncate(10);
+        let id = format!("need-{id}");
+        self.tx(|tx| {
+            let old: Option<(String, String, String, String, String, i64)> = tx
+                .query_row(
+                    "SELECT kind, status, criticality, scopes, evidence, searches FROM information_needs WHERE run_id=?1 AND need_id=?2",
+                    params![run_id, id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+                )
+                .optional()?;
+            let list = |text: &str| serde_json::from_str::<Vec<String>>(text).unwrap_or_default();
+            let (kind, status, criticality, scopes, evidence, searches) = match &old {
+                Some((kind, status, criticality, scopes, evidence, searches)) => (kind.clone(), status.clone(), criticality.clone(), list(scopes), list(evidence), *searches),
+                None => ("other".into(), "identified".into(), "non_blocking".into(), Vec::new(), Vec::new(), 0),
+            };
+            let mut scopes = scopes;
+            for scope in &change.scopes {
+                if !scopes.contains(scope) {
+                    scopes.push(scope.clone());
+                }
+            }
+            let mut evidence = evidence;
+            for item in &change.evidence {
+                if !evidence.contains(item) {
+                    evidence.push(item.clone());
+                }
+            }
+            let status = if change.reopen { "investigating".to_owned() } else { change.status.clone().unwrap_or(status) };
+            let kind = change.kind.clone().unwrap_or(kind);
+            let criticality = change.criticality.clone().unwrap_or(criticality);
+            let reason = change.reason.clone().unwrap_or_default();
+            tx.execute(
+                "INSERT INTO information_needs (run_id, need_id, title, kind, status, criticality, scopes, reason, evidence, registry, searches)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
+                 ON CONFLICT (run_id, need_id) DO UPDATE SET kind=?4, status=?5, criticality=?6, scopes=?7,
+                   reason=CASE WHEN ?8='' THEN reason ELSE ?8 END, evidence=?9, registry=?10, searches=?11",
+                params![run_id, id, change.title.trim(), kind, status, criticality, json!(scopes).to_string(), reason, json!(evidence).to_string(), change.registry, searches + i64::from(change.searched)],
+            )?;
+            Ok(need_row(tx, run_id, &id)?.unwrap_or(Value::Null))
+        })
+    }
+
+    pub(crate) fn needs(&self, run_id: &str) -> Result<Vec<Value>, StoreError> {
+        self.tx(|tx| {
+            let mut query = tx.prepare("SELECT need_id FROM information_needs WHERE run_id=?1 ORDER BY rowid")?;
+            let ids: Vec<String> = query.query_map([run_id], |r| r.get(0))?.collect::<Result<_, _>>()?;
+            ids.iter().filter_map(|id| need_row(tx, run_id, id).transpose()).collect()
         })
     }
 
@@ -3234,4 +3338,41 @@ fn fork(tx: &Transaction, row: &mut Row, checkpoint_id: Option<&str>) -> Result<
         events,
     )?;
     Ok(fresh.run_id)
+}
+
+/// What the agent states about an information need.
+#[derive(Default)]
+pub(crate) struct NeedChange {
+    pub(crate) title: String,
+    pub(crate) kind: Option<String>,
+    pub(crate) status: Option<String>,
+    pub(crate) criticality: Option<String>,
+    pub(crate) scopes: Vec<String>,
+    pub(crate) evidence: Vec<String>,
+    pub(crate) reason: Option<String>,
+    /// The source registry the need was investigated against.
+    pub(crate) registry: String,
+    pub(crate) reopen: bool,
+    /// This change records one more search for the need.
+    pub(crate) searched: bool,
+}
+
+pub(crate) const NEED_STATUSES: [&str; 9] =
+    ["identified", "investigating", "resolved", "not_found", "ambiguous", "unavailable", "deferred", "accepted_gap", "blocked"];
+pub(crate) const NEED_KINDS: [&str; 8] =
+    ["document_reference", "role", "responsibility", "activity", "requirement", "decision", "repository_object", "other"];
+
+fn need_row(tx: &Transaction, run_id: &str, id: &str) -> Result<Option<Value>, StoreError> {
+    Ok(tx
+        .query_row(
+            "SELECT title, kind, status, criticality, scopes, reason, evidence, registry, searches FROM information_needs WHERE run_id=?1 AND need_id=?2",
+            params![run_id, id],
+            |r| {
+                let list = |i: usize| -> rusqlite::Result<Value> { Ok(serde_json::from_str(&r.get::<_, String>(i)?).unwrap_or(Value::Null)) };
+                Ok(json!({"id": id, "title": r.get::<_, String>(0)?, "kind": r.get::<_, String>(1)?, "status": r.get::<_, String>(2)?,
+                    "criticality": r.get::<_, String>(3)?, "scopes": list(4)?, "reason": r.get::<_, String>(5)?,
+                    "evidenceRefs": list(6)?, "sourceRegistry": r.get::<_, String>(7)?, "searchAttempts": r.get::<_, i64>(8)?}))
+            },
+        )
+        .optional()?)
 }
