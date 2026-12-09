@@ -268,6 +268,14 @@ impl crate::provider::ProviderError for Error {
             ProviderErrorKind::Timeout
         } else if self.0.contains("eget verktyg") || self.0.contains("skyddad uppgift") {
             ProviderErrorKind::SafetyBlocked
+        } else if self.0.contains("användningsgräns") {
+            ProviderErrorKind::RateLimited
+        } else if self.0.contains("överbelastat") {
+            ProviderErrorKind::ServiceUnavailable
+        } else if self.0.contains("inloggningen") {
+            ProviderErrorKind::Authentication
+        } else if self.0.contains("kontextfönster") {
+            ProviderErrorKind::Other
         } else if self.0.contains("avsluta") {
             ProviderErrorKind::CleanupFailed
         } else if self.0.contains("ogiltig") || self.0.contains("tolkas") {
@@ -760,10 +768,28 @@ impl<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin> Connection<R, W> {
                 {
                     Ok(answer)
                 } else {
-                    Err("Codex kunde inte slutföra förfrågan")
+                    Err(failure_reason(event.pointer("/params/turn/error")))
                 };
             }
         }
+    }
+}
+
+/// What a turn that did not complete says about why, in fixed words. Only the kind of error
+/// that Codex names is used, never its text.
+fn failure_reason(error: Option<&Value>) -> &'static str {
+    let info = error.and_then(|error| error.get("codexErrorInfo"));
+    let kind = match info {
+        Some(Value::String(kind)) => Some(kind.as_str()),
+        Some(Value::Object(map)) => map.keys().next().map(String::as_str),
+        _ => None,
+    };
+    match kind {
+        Some("usageLimitExceeded") => "Codex-kontots användningsgräns är nådd. Försök igen senare",
+        Some("contextWindowExceeded") => "Förfrågan ryms inte i Codex-modellens kontextfönster",
+        Some("serverOverloaded") => "Codex är överbelastat just nu",
+        Some("unauthorized") => "Codex-inloggningen gäller inte längre. Logga in igen",
+        _ => "Codex kunde inte slutföra förfrågan",
     }
 }
 
@@ -929,6 +955,24 @@ mod tests {
             "Codex kunde inte utföra förfrågan"
         );
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_failed_turn_names_the_kind_of_error_in_fixed_words() {
+        let failed = |info: &str| {
+            format!("{{\"method\":\"turn/completed\",\"params\":{{\"turn\":{{\"id\":\"t\",\"status\":\"failed\",\"error\":{{\"message\":\"secret text\",\"codexErrorInfo\":{info}}}}}}}}}\n")
+        };
+        let run = |info: &str| {
+            let input = failed(info).into_bytes();
+            async move { Connection::new(BufReader::new(&input[..]), tokio::io::sink()).finish_turn("t").await.unwrap_err() }
+        };
+        assert!(run("\"usageLimitExceeded\"").await.contains("användningsgräns"));
+        assert!(run("{\"serverOverloaded\":{}}").await.contains("överbelastat"));
+        assert!(run("\"contextWindowExceeded\"").await.contains("kontextfönster"));
+        assert_eq!(run("null").await, "Codex kunde inte slutföra förfrågan");
+        assert_eq!(run("\"somethingNew\"").await, "Codex kunde inte slutföra förfrågan");
+        use crate::provider::{ProviderError, ProviderErrorKind};
+        assert_eq!(Error(failure_reason(Some(&serde_json::json!({"codexErrorInfo": "usageLimitExceeded"})))).kind(), ProviderErrorKind::RateLimited);
     }
 
     #[tokio::test]
