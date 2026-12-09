@@ -1002,6 +1002,40 @@ fn register_repository_setup<P: LlmProvider, B: Backend>(d: &Drive<'_, P, B>, de
         "checks": checks.iter().map(|c| json!({"type": c["type"], "passed": c["passed"]})).collect::<Vec<_>>()}));
 }
 
+/// The `build` and `review` evidence, written from the work list and the stored reviews once
+/// every item is done. Nothing the agent says goes into them. The review evidence is left to
+/// the agent when a model still has errors, since it must explain those.
+pub(super) fn register_build_evidence(store: &Store, run_id: &str, epoch: i64) {
+    let Ok(Some(view)) = store.view(run_id) else { return };
+    let Ok(items) = store.work_items(run_id) else { return };
+    if items.is_empty() || items.iter().any(|item| item.status != "done") {
+        return;
+    }
+    let artifact = |item: &str| {
+        let id = view.plan_items.iter().find(|i| i.id == item)?.artifact_id.as_deref()?;
+        store.artifact(run_id, id).ok().flatten().map(|(_, content, _)| (id.to_owned(), content))
+    };
+    let (Some((pilot_build, _)), Some((_, approval))) = (artifact("pilot_build"), artifact("pilot_approval")) else { return };
+    let Ok(approval) = serde_json::from_str::<Value>(&approval) else { return };
+    let applied: Vec<&str> = approval["decisions"].as_array().into_iter().flatten().filter(|d| d["appliesTo"] == "all").filter_map(|d| d["id"].as_str()).collect();
+    let processes: Vec<Value> = items.iter().map(|item| json!({
+        "processId": item.id, "modelId": item.model_id, "pilotBuildArtifactId": pilot_build,
+        "pilotReviewDecisionId": approval["pilotReviewDecisionId"], "appliedDecisionIds": applied})).collect();
+    let build = json!({"type": "build_evidence", "origin": "work_list", "processes": processes}).to_string();
+    let mut outcome = vec![("build", store.register_verified_evidence(run_id, epoch, "build", "build-evidence", &build))];
+    if let Ok(Some(counts)) = store.model_review_counts(run_id)
+        && counts.iter().all(|(_, errors, _)| *errors == 0)
+    {
+        let models: Vec<Value> = counts.iter().map(|(model, errors, warnings)| json!({"modelId": model, "errors": errors, "warnings": warnings})).collect();
+        let review = json!({"type": "review_evidence", "origin": "stored_reviews", "models": models}).to_string();
+        outcome.push(("review", store.register_verified_evidence(run_id, epoch, "review", "review-evidence", &review)));
+    }
+    for (item, result) in outcome {
+        let _ = store.activity(run_id, epoch, "evidence.auto", "Underlag registrerat av JAIne", json!({
+            "itemId": item, "origin": "work_list", "outcome": match result { Ok(true) => "registered", Ok(false) => "unchanged", Err(_) => "failed" }}));
+    }
+}
+
 async fn checked_smoke_source<P: LlmProvider, B: Backend>(
     d: &Drive<'_, P, B>, view: &RunView, source_id: String, relative: String,
 ) -> Result<(String, String), String> {
@@ -1340,7 +1374,10 @@ async fn run_tool<P: LlmProvider, B: Backend>(
                             }
                             Ok(json!({"active": shown(&item), "contextRestart": restart}).to_string())
                         }
-                        None => Ok(json!({"status": "all_items_done", "note": "Every item on the work list is done. Continue with consolidation and the checks of the plan."}).to_string()),
+                        None => {
+                            register_build_evidence(store, run_id, epoch);
+                            Ok(json!({"status": "all_items_done", "note": "Every item on the work list is done. Continue with consolidation and the checks of the plan. JAIne has registered the build evidence, and the review evidence when no model has errors."}).to_string())
+                        }
                     }
                 }
                 "finish" => {
@@ -1349,6 +1386,7 @@ async fn run_tool<P: LlmProvider, B: Backend>(
                     store.work_model_ready(run_id, model).map_err(err)?;
                     let done = store.finish_work_item(run_id, &active.id, model).map_err(err)?;
                     changed("finished", &done, &store.work_items(run_id).map_err(err)?);
+                    register_build_evidence(store, run_id, epoch);
                     Ok(json!({"finished": shown(&done), "note": "Call ims_work_item next for the following item."}).to_string())
                 }
                 other => Err(format!("\"{other}\" is not an action; use next, finish or list")),
