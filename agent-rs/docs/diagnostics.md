@@ -171,3 +171,7 @@ These events are in the run's event log next to `provider.finished` and `tool.co
 - `search.reused`: an identical source search that found nothing before, against the same source registry, was answered without searching (`previousMatches`, `sourceRegistryChanged`). The number of searches made is the count of `tool.started` for `ims_source_search`.
 - `readiness.checked`: the requirements of a decision when the agent asked for it (`purpose`, `ready`, `satisfied`, `missing`, `stale`). The same rule decides whether the request is accepted.
 - `evidence.auto`: evidence JAIne registered from what it verified itself (`itemId`, `origin`, `outcome` registered, unchanged, not_all_checks_passed or failed, and the `checks`). Registering the same result again gives `unchanged`.
+
+## Codex messages
+
+With the debug log on, every message Codex's app-server sends is written as `codex.message` with its values, including the `turn/completed` message and its error when a turn does not complete. Streaming deltas are skipped unless the full log is on. JAIne's own error text for the user is unchanged.

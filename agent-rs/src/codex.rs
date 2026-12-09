@@ -588,7 +588,21 @@ impl<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin> Connection<R, W> {
                 break;
             }
         }
-        serde_json::from_slice(&line).map_err(|_| "Codex svarade med ogiltiga data")
+        let message = serde_json::from_slice::<Value>(&line);
+        if crate::debuglog::enabled() {
+            // Everything Codex sends, with its values, so that a failed turn can be explained.
+            // Streaming deltas are only logged in the full log.
+            match &message {
+                Ok(event) => {
+                    let delta = event.get("method").and_then(Value::as_str).is_some_and(|method| method.contains("delta"));
+                    if !delta || crate::debuglog::full() {
+                        crate::debuglog::log("codex.message", serde_json::json!({"message": event}));
+                    }
+                }
+                Err(_) => crate::debuglog::log("codex.message", serde_json::json!({"unparsable": String::from_utf8_lossy(&line)})),
+            }
+        }
+        message.map_err(|_| "Codex svarade med ogiltiga data")
     }
 
     async fn event(&mut self) -> Result<Value, &'static str> {
