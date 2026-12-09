@@ -106,7 +106,8 @@ fn run_tool_definitions() -> Vec<Value> {
         f("ims_work_item", "The build's work list, kept by JAIne: one item per process of the register and one per overview. next starts the next item (or returns the one that is active) and gives you a fresh context with only that item's sources; pass itemId to start a particular one, for example an overview before all its processes are built. finish closes the active item once its model is recorded as read back and its latest review has no errors. list shows every item. Work on the active item only.",
             json!({"action": {"type": "string", "enum": ["next", "finish", "list"]},
                    "itemId": {"type": "string", "description": "next only: start this item instead of the next in order."},
-                   "modelId": {"type": "string", "description": "finish only: the model built for the active item."}}), &["action"]),
+                   "modelId": {"type": "string", "description": "finish only: the model built for the active item."},
+                   "warningsExplanation": {"type": "string", "description": "finish only: required when the latest review has warnings. Say per warning why it stays (for example a proper name that is the same in every language), or fix it first."}}), &["action"]),
         f("ims_read_messages", "Read user comments in sequence order. Pass nextAfter to read the next page; comments do not themselves grant permission.",
             json!({"after": {"type": "integer", "minimum": 0}}), &[]),
         f("ims_read_decisions", "Read the resolved decisions in full, in pages. Pass nextOffset to read the next page.",
@@ -1015,8 +1016,17 @@ pub(super) fn register_build_evidence(store: &Store, run_id: &str, epoch: i64) {
         let id = view.plan_items.iter().find(|i| i.id == item)?.artifact_id.as_deref()?;
         store.artifact(run_id, id).ok().flatten().map(|(_, content, _)| (id.to_owned(), content))
     };
-    let (Some((pilot_build, _)), Some((_, approval))) = (artifact("pilot_build"), artifact("pilot_approval")) else { return };
-    let Ok(approval) = serde_json::from_str::<Value>(&approval) else { return };
+    let skipped = |reason: &str| {
+        let _ = store.activity(run_id, epoch, "evidence.auto", "Underlag registrerades inte av JAIne", json!({"itemId": "build", "origin": "work_list", "outcome": "skipped", "reason": reason}));
+    };
+    let (Some((pilot_build, _)), Some((_, approval))) = (artifact("pilot_build"), artifact("pilot_approval")) else {
+        skipped("the pilot_build or pilot_approval evidence is not current");
+        return;
+    };
+    let Ok(approval) = serde_json::from_str::<Value>(&approval) else {
+        skipped("the pilot_approval evidence is not JSON");
+        return;
+    };
     let applied: Vec<&str> = approval["decisions"].as_array().into_iter().flatten().filter(|d| d["appliesTo"] == "all").filter_map(|d| d["id"].as_str()).collect();
     let processes: Vec<Value> = items.iter().map(|item| json!({
         "processId": item.id, "modelId": item.model_id, "pilotBuildArtifactId": pilot_build,
@@ -1384,6 +1394,10 @@ async fn run_tool<P: LlmProvider, B: Backend>(
                     let active = store.active_work_item(run_id).map_err(err)?.ok_or("no item is active")?;
                     let model = need("modelId")?;
                     store.work_model_ready(run_id, model).map_err(err)?;
+                    let warnings = store.model_review_counts(run_id).map_err(err)?.unwrap_or_default().iter().find(|(id, _, _)| id == model).map_or(0, |(_, _, w)| *w);
+                    if warnings > 0 && text("warningsExplanation").is_none_or(|t| t.trim().len() < 20) {
+                        return Err(format!("the review of model {model} has {warnings} warning(s). Fix each one, or finish again with warningsExplanation that says per warning why it stays."));
+                    }
                     let done = store.finish_work_item(run_id, &active.id, model).map_err(err)?;
                     changed("finished", &done, &store.work_items(run_id).map_err(err)?);
                     register_build_evidence(store, run_id, epoch);
@@ -1451,6 +1465,12 @@ async fn run_tool<P: LlmProvider, B: Backend>(
                 let value: Value = serde_json::from_str(&content).map_err(|_| "register must be JSON")?;
                 let processes = value.get("processes").and_then(Value::as_array).filter(|v| !v.is_empty()).ok_or("register needs a nonempty processes list")?;
                 if let Some(problem) = super::register::structure_error(processes) { return Err(problem); }
+                let current = store.view(run_id).map_err(err)?.ok_or("run not found")?;
+                let approved_pilot = current.plan_items.iter().any(|i| i.id == "pilot_approval" && i.status == "done");
+                let register_done = current.plan_items.iter().any(|i| i.id == "register" && i.status == "done");
+                if approved_pilot && register_done {
+                    return Err("the register is locked after the pilot approval: it is what the user approved. Do not change it to satisfy a check; describe what is wrong in your reply to the user instead.".into());
+                }
                 let mut refs = Vec::new();
                 let mut process_ids = std::collections::HashSet::new();
                 for process in processes {
@@ -1613,7 +1633,12 @@ async fn run_tool<P: LlmProvider, B: Backend>(
             let id = need("modelId")?;
             let verified = !wrote_since_read && reads.contains(id);
             store.record_model(run_id, epoch, id, need("title")?, verified).map_err(err)?;
-            Ok(json!({"ok": true, "verified": verified}).to_string())
+            let note = if verified {
+                "Recorded and verified. The delivery decision also needs a review_process_model run after your last write to the repository."
+            } else {
+                "Recorded but NOT verified. Read the model back (get_process_model or review_process_model) after your last write, then record it again. Recording again without a read changes nothing."
+            };
+            Ok(json!({"ok": true, "verified": verified, "note": note}).to_string())
         }
         "ims_save_checkpoint" => {
             // Verified only when a read followed the last write and nothing is unresolved.
