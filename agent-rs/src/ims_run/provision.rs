@@ -23,6 +23,21 @@ pub(super) fn valid_locale(code: &str) -> bool {
         && bytes[3..].iter().all(u8::is_ascii_uppercase)
 }
 
+/// A language the agent wrote with `-` instead of `_` is the same language.
+pub(super) fn normalized_locale(code: &str) -> String {
+    code.trim().replace('-', "_")
+}
+
+/// Names the value that is wrong, so the agent does not have to guess which one.
+pub(super) fn locale_error(code: &str) -> String {
+    let hint = if code.len() == 2 && code.bytes().all(|b| b.is_ascii_lowercase()) {
+        " (the language alone is not enough: add a region, for example en_GB or en_US)"
+    } else {
+        ""
+    };
+    format!("\"{code}\" is not a language code{hint}. A language is written like sv_SE: two lowercase letters, an underscore, two uppercase letters")
+}
+
 fn language_name(code: &str) -> &str {
     match code.get(..2) {
         Some("sv") => "Svenska",
@@ -42,15 +57,17 @@ pub(super) fn parse(value: &Value) -> Result<NewRepository, String> {
     if name.chars().count() > MAX_NAME || name.chars().any(char::is_control) {
         return Err("the repository name is not usable".into());
     }
-    let primary = text("primaryLocale").ok_or("newRepository needs primaryLocale, for example sv_SE")?;
-    let secondary = text("secondaryLocale");
-    if !valid_locale(primary) || secondary.is_some_and(|code| !valid_locale(code)) {
-        return Err("a language is written like sv_SE".into());
+    let primary = text("primaryLocale").map(normalized_locale).ok_or("newRepository needs primaryLocale, for example sv_SE")?;
+    let secondary = text("secondaryLocale").map(normalized_locale);
+    for code in std::iter::once(&primary).chain(secondary.as_ref()) {
+        if !valid_locale(code) {
+            return Err(locale_error(code));
+        }
     }
     Ok(NewRepository {
         name: name.to_owned(),
-        primary_locale: primary.to_owned(),
-        secondary_locale: secondary.filter(|code| *code != primary).map(str::to_owned),
+        secondary_locale: secondary.filter(|code| *code != primary),
+        primary_locale: primary,
     })
 }
 

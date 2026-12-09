@@ -2041,7 +2041,9 @@ pub(crate) mod provisioning {
     #[test]
     fn the_agent_has_no_tool_that_creates_a_repository() {
         assert_eq!(crate::ims_run::gate::classify("create_repository"), None);
-        assert!(provision::parse(&json!({"name": "x", "primaryLocale": "sv-SE"})).is_err());
+        assert_eq!(provision::parse(&json!({"name": "x", "primaryLocale": "sv-SE"})).unwrap().primary_locale, "sv_SE");
+        let error = provision::parse(&json!({"name": "x", "primaryLocale": "sv_SE", "secondaryLocale": "en"})).unwrap_err();
+        assert!(error.contains("\"en\"") && error.contains("en_GB"), "{error}");
         assert!(provision::parse(&json!({"name": " ", "primaryLocale": "sv_SE"})).is_err());
     }
 }
