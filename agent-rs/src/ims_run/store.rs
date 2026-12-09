@@ -2494,12 +2494,35 @@ fn invalidate_pilot_for_write(tx: &Transaction, row: &Row, mandate: &Mandate, in
     let Some(pilot) = pilot else { return Ok(()); };
     let directly_targets_pilot = ["modelId", "targetModelId", "detailModelId"].iter()
         .any(|key| intent.args.get(*key).and_then(Value::as_str) == Some(pilot.as_str()));
-    let changes_shared_objects = matches!(intent.tool.as_str(), "update_titles" | "update_symbol_description" | "unlink_document" | "confirm_translations")
+    let pilot_symbols: Vec<String> = tx.query_row("SELECT symbol_ids FROM translation_reviews WHERE run_id=?1 AND model_id=?2", params![row.run_id, pilot], |r| r.get::<_, String>(0)).optional()?
+        .and_then(|stored| serde_json::from_str(&stored).ok()).unwrap_or_default();
+    let changes_shared_objects = (matches!(intent.tool.as_str(), "update_titles" | "update_symbol_description" | "unlink_document" | "confirm_translations")
+            && touches_pilot_symbols(&intent.args, &pilot, &pilot_symbols))
         || (intent.tool == "link_document" && ["symbolId", "updateDocumentId", "updateDocumentBody"].iter().any(|key| intent.args.get(*key).is_some_and(|value| !value.is_null())));
     if directly_targets_pilot || changes_shared_objects {
         tx.execute("DELETE FROM plan_evidence WHERE run_id=?1 AND item_id IN ('pilot_build','pilot_approval','build','review','delivery')", [&row.run_id])?;
     }
     Ok(())
+}
+
+/// Whether a write that names symbols can reach the pilot. Writes to other process models do
+/// not change what the user approved in the pilot, so they keep the pilot evidence. A write
+/// that names nothing identifiable is treated as reaching the pilot.
+pub(crate) fn touches_pilot_symbols(args: &Value, pilot: &str, pilot_symbols: &[String]) -> bool {
+    let entries: Vec<&Value> = std::iter::once(args).chain(args.get("items").and_then(Value::as_array).into_iter().flatten()).collect();
+    let mut named = false;
+    for entry in entries {
+        for key in ["symbolId", "edgeId"] {
+            if let Some(id) = entry.get(key).and_then(Value::as_str) {
+                named = true;
+                if pilot_symbols.iter().any(|s| s == id) { return true; }
+            }
+        }
+        if entry.get("modelId").and_then(Value::as_str) == Some(pilot) { return true; }
+        if let Some(model) = entry.get("modelId").and_then(Value::as_str)
+            && model != pilot { named = true; }
+    }
+    !named
 }
 
 fn validate_write_scope(tx: &Transaction, row: &Row, mandate: &Mandate, intent: &OpIntent) -> Result<(), String> {
@@ -2727,14 +2750,25 @@ fn validate_delivery_coverage(tx: &Transaction, row: &Row) -> Result<(), StoreEr
     let exceptions = review.get("navigationExceptions").and_then(Value::as_array).cloned().unwrap_or_default();
     let expected = register.get("processes").and_then(Value::as_array).filter(|v| !v.is_empty())
         .ok_or_else(|| StoreError::Invalid("register needs a nonempty processes list".into()))?;
+    if expected.iter().any(|p| p.get("level").is_some())
+        && let Some(problem) = super::register::structure_error(expected) {
+        return Err(StoreError::Invalid(format!("the register structure is wrong: {problem}")));
+    }
     let built = build.get("processes").and_then(Value::as_array)
         .ok_or_else(|| StoreError::Invalid("build evidence needs a processes list".into()))?;
     let coverage: Option<(String, String, String, i64, String, bool)> = tx.query_row("SELECT root_model_id,register_artifact_id,build_artifact_id,expected_count,matched_models,passed FROM coverage_reviews WHERE run_id=?1 AND write_seq=(SELECT COALESCE(MAX(seq),0) FROM operations WHERE run_id=?1 AND class!='lock' AND (state IN ('succeeded','reconciledApplied') OR json_extract(evidence,'$.mayBePartial')=1))", [&row.run_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))).optional()?;
     let (coverage_root, coverage_register, coverage_build, coverage_count, coverage_models, coverage_passed) = coverage.ok_or_else(|| StoreError::Invalid("run verify_process_coverage for the approved register and navigation root after the last write".into()))?;
     let coverage_models: Vec<String> = serde_json::from_str(&coverage_models).map_err(|_| StoreError::Storage("invalid stored coverage review".into()))?;
-    if !coverage_passed || coverage_root != root || coverage_count != expected.len() as i64
-        || coverage_register != current_evidence(tx, row, "register")? || coverage_build != current_evidence(tx, row, "build")? {
-        return Err(StoreError::Invalid("process coverage must pass for each registered process and the current navigation root".into()));
+    let mut coverage_problems = Vec::new();
+    if !coverage_passed { coverage_problems.push("the last coverage run did not pass".to_owned()); }
+    if coverage_root != root { coverage_problems.push("coverage was run from another root than the current navigation root".to_owned()); }
+    if coverage_count != expected.len() as i64 {
+        coverage_problems.push(format!("coverage covers {coverage_count} rows but the register has {} entries (the overview and every level entry count)", expected.len()));
+    }
+    if coverage_register != current_evidence(tx, row, "register")? { coverage_problems.push("coverage was run against an older register".to_owned()); }
+    if coverage_build != current_evidence(tx, row, "build")? { coverage_problems.push("coverage was run against an older build evidence: run verify_process_coverage again after the last build save".to_owned()); }
+    if !coverage_problems.is_empty() {
+        return Err(StoreError::Invalid(format!("process coverage must pass for each registered process and the current navigation root: {}", coverage_problems.join("; "))));
     }
 
     let reviewed = review.get("models").and_then(Value::as_array)
@@ -2743,6 +2777,7 @@ fn validate_delivery_coverage(tx: &Transaction, row: &Row) -> Result<(), StoreEr
     let pilot_decisions = plan_artifact_json(tx, row, "pilot_approval")?;
     let decision = pilot_decisions.get("pilotReviewDecisionId").and_then(Value::as_str).ok_or_else(|| StoreError::Invalid("pilot review decision missing".into()))?;
     let mut ids = std::collections::HashSet::new();
+    let mut problems: Vec<String> = Vec::new();
     for process in expected {
         let id = process.get("id").and_then(Value::as_str).filter(|id| !id.trim().is_empty()).ok_or_else(|| StoreError::Invalid("a register process needs an id".into()))?;
         if !ids.insert(id) || process.get("name").and_then(Value::as_str).is_none_or(|name| name.trim().is_empty())
@@ -2755,24 +2790,30 @@ fn validate_delivery_coverage(tx: &Transaction, row: &Row) -> Result<(), StoreEr
         let model = entry.get("modelId").and_then(Value::as_str).ok_or_else(|| StoreError::Invalid(format!("process {id} needs a model id")))?;
         if entry.get("pilotBuildArtifactId").and_then(Value::as_str) != Some(pilot.as_str())
             || entry.get("pilotReviewDecisionId").and_then(Value::as_str) != Some(decision) {
-            return Err(StoreError::Invalid(format!("process {id} is not bound to the approved pilot")));
+            let mut missing = Vec::new();
+            if entry.get("pilotBuildArtifactId").and_then(Value::as_str) != Some(pilot.as_str()) { missing.push(format!("pilotBuildArtifactId must be {pilot}")); }
+            if entry.get("pilotReviewDecisionId").and_then(Value::as_str) != Some(decision) { missing.push(format!("pilotReviewDecisionId must be {decision}")); }
+            problems.push(format!("process {id} is not bound to the approved pilot ({})", missing.join(", ")));
+            continue;
         }
         let applied = entry.get("appliedDecisionIds").and_then(Value::as_array).ok_or_else(|| StoreError::Invalid(format!("process {id} needs its applied pilot decisions")))?;
         for shared in pilot_decisions.get("decisions").and_then(Value::as_array).into_iter().flatten().filter(|d| d.get("appliesTo").and_then(Value::as_str) == Some("all")) {
             let shared_id = shared.get("id").and_then(Value::as_str).unwrap_or_default();
             if !applied.iter().any(|v| v.as_str() == Some(shared_id)) {
-                return Err(StoreError::Invalid(format!("process {id} is missing shared pilot decision {shared_id}")));
+                problems.push(format!("process {id} is missing shared pilot decision {shared_id} in appliedDecisionIds"));
             }
         }
         if !coverage_models.iter().any(|id| id == model) {
-            return Err(StoreError::Invalid(format!("process {id} is not included in the verified process coverage")));
+            problems.push(format!("process {id} is not included in the verified process coverage"));
         }
         if !navigation_model_covered(&reachable, &exceptions, model) {
-            return Err(StoreError::Invalid(format!("process {id} is not reachable from the navigation root; document justified exceptions in the review artifact as navigationExceptions entries with modelId and reason")));
+            problems.push(format!("process {id} is not reachable from the navigation root; document justified exceptions in the review artifact as navigationExceptions entries with modelId and reason"));
         }
         let verified: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM models WHERE run_id=?1 AND model_id=?2 AND verified=1)", params![row.run_id, model], |r| r.get(0))?;
-        if !verified || !current_model_review(tx, row, model)? { return Err(StoreError::Invalid(format!("process {id} needs a verified and reviewed model"))); }
+        if !verified { problems.push(format!("process {id} (model {model}) is not verified: record it with ims_record_model")); }
+        else if !current_model_review(tx, row, model)? { problems.push(format!("process {id} (model {model}) has no review after the last write to the repository: run review_process_model on it, then ims_record_model")); }
     }
+    if !problems.is_empty() { return Err(StoreError::Invalid(problems.join("; "))); }
     if built.len() != expected.len() { return Err(StoreError::Invalid("build evidence contains unregistered or duplicate processes".into())); }
     let mut query = tx.prepare("SELECT m.model_id, m.verified, r.error_count, r.warning_count FROM models m LEFT JOIN model_reviews r ON r.run_id=m.run_id AND r.model_id=m.model_id WHERE m.run_id=?1")?;
     let rows = query.query_map([&row.run_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?, r.get::<_, Option<i64>>(2)?, r.get::<_, Option<i64>>(3)?)))?;

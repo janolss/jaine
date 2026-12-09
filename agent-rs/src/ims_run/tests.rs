@@ -2147,3 +2147,18 @@ async fn a_write_locks_the_runs_own_process_and_never_another_repository() {
     assert!(matches!(other, Err(BackendError::NotSent(_))));
     assert_eq!(std::fs::read_to_string(dir.join("locked")).unwrap(), REPO, "an existing lock is not moved");
 }
+
+#[test]
+fn a_title_write_to_another_model_keeps_the_pilot_evidence() {
+    use super::store::touches_pilot_symbols;
+    let pilot = "pilot-model";
+    let symbols = vec!["sym-a".to_owned(), "sym-b".to_owned()];
+    // A symbol that is not on the pilot, in another model: the pilot is untouched.
+    assert!(!touches_pilot_symbols(&json!({"modelId": "other", "items": [{"symbolId": "sym-z", "title": "x"}]}), pilot, &symbols));
+    // One symbol of the pilot among others reaches the pilot.
+    assert!(touches_pilot_symbols(&json!({"items": [{"symbolId": "sym-z"}, {"symbolId": "sym-b"}]}), pilot, &symbols));
+    // The pilot named as the model reaches it.
+    assert!(touches_pilot_symbols(&json!({"modelId": pilot, "edgeId": "e1"}), pilot, &symbols));
+    // Nothing identifiable is treated as reaching it.
+    assert!(touches_pilot_symbols(&json!({"items": []}), pilot, &symbols));
+}
