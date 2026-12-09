@@ -1294,6 +1294,20 @@ pub(crate) mod agent_loop {
         assert_eq!(writes, ["run_ims_document_smoke", "create_process_model"]);
         assert!(store.pilot_model_exists(&run).unwrap());
         assert!(provider.requests.lock().unwrap()[0].join("\n").contains("modelId 44444444-4444-4444-8444-444444444444"));
+        // The repository setup is registered from what JAIne verified, without the agent.
+        let view = store.view(&run).unwrap().unwrap();
+        let setup = view.plan_items.iter().find(|i| i.id == "repository_setup").unwrap();
+        assert_eq!(setup.status, "done");
+        let (_, content) = store.artifact_by_name(&run, "repository-setup").unwrap().unwrap();
+        assert!(content.contains("verified_tool_results") && content.contains("document_structure_verified") && content.contains("write_scope_verified"), "{content}");
+        let events = store.events_after(&run, 0, 500).unwrap().events;
+        let auto = events.iter().find(|e| e.kind == "evidence.auto").expect("the registration is logged");
+        assert_eq!(auto.data["outcome"], "registered");
+        // The same result registered again changes nothing, and the next decision says what is left.
+        assert!(!store.register_verified_evidence(&run, epoch, "repository_setup", "repository-setup", &content).unwrap());
+        assert_eq!(store.artifact_by_name(&run, "repository-setup").unwrap().unwrap().0.version, 1);
+        let next = context::next_decision(&store, &view).unwrap();
+        assert!(next.contains("Next decision: pilot_review") && next.contains("evidence in place: repository setup") && next.contains("evidence still missing: pilot build"), "{next}");
     }
 
     struct ReviewedRepository(std::sync::Mutex<Vec<String>>);

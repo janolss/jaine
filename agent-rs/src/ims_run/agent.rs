@@ -330,7 +330,7 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
     };
     let brief = context::brief(store, &view, &ctx, mode, &repository);
     let brief_parts = context::measures(&brief);
-    let mut state = context::State::of(&view);
+    let mut state = context::State::of(&view).with_next(context::next_decision(store, &view));
     // The same start as the last worker's: its conversation goes on instead of a new brief.
     let prefix = super::store::digest(&format!("{system}{}", tools.schemas()));
     let history = (d.job.mode == Mode::Continue)
@@ -381,7 +381,7 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
         if mode == Mode::Reconcile && current.state == super::RunState::Running {
             mode = Mode::Continue;
         }
-        let now = context::State::of(&current);
+        let now = context::State::of(&current).with_next(context::next_decision(store, &current));
         if let Some(update) = now.update_since(&state) {
             messages.push(Message::new("user", update));
         }
@@ -668,6 +668,7 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                 let query = search_query.as_str();
                 store.earlier_search(run_id, query, &view.source_manifest_id).ok().flatten().filter(|found| *found == 0).and_then(|_| {
                     store.note_search(run_id, query, &view.source_manifest_id, 0).ok()?;
+                    let _ = store.activity(run_id, epoch, "search.reused", "Upprepad sökning besvarad utan sökning", json!({"previousMatches": 0, "sourceRegistryChanged": false, "queryChars": query.chars().count()}));
                     Some(json!({"status": "already_investigated", "query": query, "previousMatches": 0, "sourceRegistryChanged": false,
                         "note": "The same search of the same sources found nothing before. Record it with ims_information_need (not_found, run_sources) and go on, or search for something different."}).to_string())
                 })
@@ -944,6 +945,7 @@ async fn pilot_setup<P: LlmProvider, B: Backend>(d: &Drive<'_, P, B>, view: &Run
     match handle.execute("create_process_model", model.as_object().cloned().unwrap_or_default(), true).await {
         Outcome::Done { result, .. } => {
             let id = result.pointer("/data/uuid").or_else(|| result.pointer("/data/model/uuid")).and_then(Value::as_str).unwrap_or_default();
+            register_repository_setup(d, mandate.decision_id.as_str(), repository, id);
             Setup::Done(format!(
                 "JAIne has done the setup of the approved pilot: the document smoke test passed (document root ims-sources, document type in place) and the empty pilot model \"{title}\" exists with modelId {id}; default languageId {language}. Do not create a document root, document type, smoke test or model for it. Propose with propose_model_from_text, then apply_model_proposal with that proposalId and modelId."
             ))
@@ -951,6 +953,38 @@ async fn pilot_setup<P: LlmProvider, B: Backend>(d: &Drive<'_, P, B>, view: &Run
         Outcome::Unknown { reason, .. } => unknown(&reason),
         other => left("creating the pilot model", &other),
     }
+}
+
+/// What JAIne itself verified about the target repository: it is bound to the run, it has
+/// the decided languages (checked when this worker started), the write scope is the approved
+/// one, the document structure passed the smoke test and the empty pilot model exists.
+/// Nothing the agent says goes into it, so it is registered without the agent.
+fn register_repository_setup<P: LlmProvider, B: Backend>(d: &Drive<'_, P, B>, decision_id: &str, repository: &str, pilot_model: &str) {
+    let (store, run_id) = (&d.job.store, d.job.run_id.as_str());
+    let languages = store.decided_languages(run_id).unwrap_or_default();
+    let mut checks = vec![
+        json!({"type": "repository_exists", "passed": true}),
+        json!({"type": "write_scope_verified", "passed": true, "decisionId": decision_id}),
+        json!({"type": "document_structure_verified", "passed": true}),
+        json!({"type": "pilot_model_created", "passed": !pilot_model.is_empty(), "modelId": pilot_model}),
+    ];
+    if !languages.is_empty() {
+        checks.push(json!({"type": "required_languages_verified", "passed": true, "languages": languages}));
+    }
+    let passed = checks.iter().all(|check| check["passed"] == true);
+    let content = json!({"type": "repository_setup_evidence", "origin": "verified_tool_results", "repositoryId": repository, "checks": checks}).to_string();
+    let outcome = if !passed {
+        "not_all_checks_passed"
+    } else {
+        match store.register_verified_evidence(run_id, d.job.epoch, "repository_setup", "repository-setup", &content) {
+            Ok(true) => "registered",
+            Ok(false) => "unchanged",
+            Err(_) => "failed",
+        }
+    };
+    let _ = store.activity(run_id, d.job.epoch, "evidence.auto", "Underlag registrerat av JAIne", json!({
+        "itemId": "repository_setup", "origin": "verified_tool_results", "outcome": outcome,
+        "checks": checks.iter().map(|c| json!({"type": c["type"], "passed": c["passed"]})).collect::<Vec<_>>()}));
 }
 
 async fn checked_smoke_source<P: LlmProvider, B: Backend>(
@@ -1307,7 +1341,12 @@ async fn run_tool<P: LlmProvider, B: Backend>(
                 reopen,
                 searched: false,
             };
-            Ok(json!({"ok": true, "informationNeed": store.put_need(run_id, &change).map_err(err)?}).to_string())
+            let saved = store.put_need(run_id, &change).map_err(err)?;
+            let open = store.needs(run_id).map_err(err)?.iter().filter(|n| !matches!(n["status"].as_str(), Some("resolved" | "not_found" | "accepted_gap"))).count();
+            let _ = store.activity(run_id, epoch, "need.changed", "Informationsbehov", json!({
+                "action": action, "needId": saved["id"], "kind": saved["kind"], "status": saved["status"], "criticality": saved["criticality"],
+                "scopes": saved["scopes"], "searchAttempts": saved["searchAttempts"], "reopened": reopen, "needsTotal": known.len() + usize::from(!exists), "needsStillOpen": open}));
+            Ok(json!({"ok": true, "informationNeed": saved}).to_string())
         }
         "ims_read_result" => {
             let (tool, content) = store.kept_result(run_id, need("id")?).map_err(err)?.ok_or("no such result")?;
@@ -1457,6 +1496,11 @@ async fn run_tool<P: LlmProvider, B: Backend>(
             };
             if let Some(identity) = &identity { request.repository_id = Some(identity.id.clone()); }
             if view.instruction_version == "ims-plan-v3" && let Some(purpose) = purpose {
+                let requirements = store.readiness(run_id, purpose).map_err(err)?;
+                let ids = |status: &str| requirements.iter().filter(|r| r.status == status).map(|r| r.id.clone()).collect::<Vec<_>>();
+                let _ = store.activity(run_id, epoch, "readiness.checked", "Beslutsförutsättningar kontrollerade", json!({
+                    "purpose": purpose, "ready": requirements.iter().all(|r| r.status == "satisfied"),
+                    "satisfied": ids("satisfied"), "missing": ids("missing"), "stale": ids("stale")}));
                 for artifact in store.decision_evidence(run_id, purpose).map_err(err)? {
                     if !request.evidence.contains(&artifact) {
                         request.evidence.push(artifact);

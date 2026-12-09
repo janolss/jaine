@@ -162,3 +162,12 @@ Strings are cut at 200 000 characters. The file is rotated to `debug.log.1` at 1
 The run keeps only the latest request's roles, tool names, sizes and SHA-256 digests, never its text. With debug logging enabled, `ims.prompt` lists them for each request, at most 200 messages and 200 tools.
 
 Equal fingerprints show that JAIne sent the same input. The provider's template can still render a different token prefix, so a cache miss with an unchanged prefix has another cause or an unknown one.
+
+## IMS work state events
+
+These events are in the run's event log next to `provider.finished` and `tool.completed`. `python3 scripts/ims_run_metrics.py [db] [runId-prefix]` sums them per run.
+
+- `need.changed`: an information need was registered, updated or reopened (`needId`, `kind`, `status`, `criticality`, `scopes`, `searchAttempts`, `reopened`, `needsTotal`, `needsStillOpen`). Titles and reasons are not logged.
+- `search.reused`: an identical source search that found nothing before, against the same source registry, was answered without searching (`previousMatches`, `sourceRegistryChanged`). The number of searches made is the count of `tool.started` for `ims_source_search`.
+- `readiness.checked`: the requirements of a decision when the agent asked for it (`purpose`, `ready`, `satisfied`, `missing`, `stale`). The same rule decides whether the request is accepted.
+- `evidence.auto`: evidence JAIne registered from what it verified itself (`itemId`, `origin`, `outcome` registered, unchanged, not_all_checks_passed or failed, and the `checks`). Registering the same result again gives `unchanged`.

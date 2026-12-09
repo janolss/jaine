@@ -334,6 +334,38 @@ pub(super) fn sources_read(store: &Store, view: &RunView) -> Option<String> {
     Some(out)
 }
 
+/// The next decision the run will ask for and what is left before it can: the same
+/// requirements `ims_request_decision` checks, so the agent need not learn them from errors.
+pub(super) fn next_decision(store: &Store, view: &RunView) -> Option<String> {
+    if view.instruction_version != "ims-plan-v3" {
+        return None;
+    }
+    let history = store.decision_history(&view.run_id).ok()?;
+    let approved = |purpose: &str| history.iter().any(|d| d["status"] == "approved" && d["decision"]["purpose"] == purpose);
+    let purpose = super::store::DECISION_ORDER.iter().find(|purpose| !approved(purpose))?;
+    let requirements = store.readiness(&view.run_id, purpose).ok()?;
+    let name = |r: &super::store::Requirement| r.id.replace('_', " ");
+    let list = |status: &str| requirements.iter().filter(|r| r.status == status).map(name).collect::<Vec<_>>().join(", ");
+    let mut out = format!("Next decision: {purpose}");
+    let (done, stale, missing) = (list("satisfied"), list("stale"), list("missing"));
+    if !done.is_empty() {
+        out.push_str(&format!("\n  evidence in place: {done}"));
+    }
+    if !stale.is_empty() {
+        out.push_str(&format!("\n  evidence to register again (the artifact has a newer version): {stale}"));
+    }
+    if !missing.is_empty() {
+        out.push_str(&format!("\n  evidence still missing: {missing}"));
+    }
+    if let Ok(needs) = store.needs(&view.run_id) {
+        let gaps: Vec<&str> = needs.iter().filter(|n| matches!(n["status"].as_str(), Some("not_found" | "accepted_gap" | "unavailable"))).filter_map(|n| n["title"].as_str()).collect();
+        if !gaps.is_empty() {
+            out.push_str(&format!("\n  known information gaps (do not block it): {}", gaps.join("; ")));
+        }
+    }
+    Some(out)
+}
+
 /// What the run has found it needs but has not been given, so that it is not looked for
 /// again when the conversation that found it is gone.
 pub(super) fn information_needs(store: &Store, view: &RunView) -> Option<String> {
@@ -472,6 +504,9 @@ pub(super) fn brief(
     if let Some(needs) = information_needs(store, view) {
         parts.push(("informationNeeds", needs));
     }
+    if let Some(next) = next_decision(store, view) {
+        parts.push(("nextDecision", next));
+    }
 
     if let Ok(Some((_, notes))) = store.artifact_by_name(&view.run_id, NOTES) {
         let mut text = format!("# Your work notes\n{}", clip(&notes, NOTES_BYTES));
@@ -526,11 +561,19 @@ pub(super) struct State {
     repository: Option<String>,
     mandate: String,
     stale: Vec<String>,
+    next: String,
 }
 
 impl State {
+    /// What the agent is told about the next decision, which changes as evidence is registered.
+    pub(super) fn with_next(mut self, next: Option<String>) -> Self {
+        self.next = next.unwrap_or_default();
+        self
+    }
+
     pub(super) fn of(view: &RunView) -> Self {
         Self {
+            next: String::new(),
             state: view.state.as_str(),
             repository: view.repository_id.clone(),
             mandate: mandate_line(view),
@@ -556,6 +599,9 @@ impl State {
         let newly: Vec<&str> = self.stale.iter().filter(|id| !earlier.stale.contains(id)).map(String::as_str).collect();
         if !newly.is_empty() {
             lines.push(format!("plan items whose evidence changed and must be registered again: {}", newly.join(", ")));
+        }
+        if self.next != earlier.next && !self.next.is_empty() {
+            lines.push(self.next.clone());
         }
         (!lines.is_empty()).then(|| format!("Run state update (replaces earlier values):\n{}", lines.join("\n")))
     }

@@ -1284,6 +1284,10 @@ impl Store {
             "tool.started" => "tool.started",
             "tool.completed" => "tool.completed",
             "context.warning" => "context.warning",
+            "need.changed" => "need.changed",
+            "search.reused" => "search.reused",
+            "evidence.auto" => "evidence.auto",
+            "readiness.checked" => "readiness.checked",
             _ => return Err(StoreError::Invalid("unknown activity kind".into())),
         };
         let message = clip(message, MAX_EVENT_MESSAGE);
@@ -1528,23 +1532,56 @@ impl Store {
         .map(|_| ())
     }
 
-    /// The current evidence a decision of this purpose rests on. Everything that is missing is
-    /// said at once.
-    pub(crate) fn decision_evidence(&self, run_id: &str, purpose: &str) -> Result<Vec<String>, StoreError> {
+    /// What a decision of this purpose requires, and whether each requirement is met now.
+    /// `decision_evidence` and the check when a decision is requested use this one rule.
+    pub(crate) fn readiness(&self, run_id: &str, purpose: &str) -> Result<Vec<Requirement>, StoreError> {
         self.tx(|tx| {
             let row = load(tx, run_id)?.ok_or(StoreError::NotFound)?;
             let items = plan_items(tx, &row)?;
-            let (mut found, mut missing) = (Vec::new(), Vec::new());
-            for id in required_items(purpose).unwrap_or_default() {
-                match items.iter().find(|item| item.id == *id) {
-                    Some(PlanItem { status, artifact_id: Some(artifact), .. }) if status == "done" => found.push(artifact.clone()),
-                    Some(item) if item.status == "stale" => missing.push(format!("{id} (its artifact has a newer version)")),
-                    _ => missing.push(format!("{id} (not recorded)")),
-                }
-            }
-            if missing.is_empty() { return Ok(found); }
-            Err(StoreError::Invalid(format!("current evidence is required for {}: save an artifact for each and record it with ims_record_plan_item", missing.join(", "))))
+            Ok(required_items(purpose)
+                .unwrap_or_default()
+                .iter()
+                .map(|id| match items.iter().find(|item| item.id == *id) {
+                    Some(PlanItem { status, artifact_id: Some(artifact), .. }) if status == "done" => Requirement { id: (*id).into(), status: "satisfied", artifact: Some(artifact.clone()) },
+                    Some(item) if item.status == "stale" => Requirement { id: (*id).into(), status: "stale", artifact: None },
+                    _ => Requirement { id: (*id).into(), status: "missing", artifact: None },
+                })
+                .collect())
         })
+    }
+
+    /// The current evidence a decision of this purpose rests on. Everything that is missing is
+    /// said at once.
+    pub(crate) fn decision_evidence(&self, run_id: &str, purpose: &str) -> Result<Vec<String>, StoreError> {
+        let requirements = self.readiness(run_id, purpose)?;
+        let missing: Vec<String> = requirements
+            .iter()
+            .filter_map(|r| match r.status {
+                "stale" => Some(format!("{} (its artifact has a newer version)", r.id)),
+                "missing" => Some(format!("{} (not recorded)", r.id)),
+                _ => None,
+            })
+            .collect();
+        if missing.is_empty() {
+            return Ok(requirements.into_iter().filter_map(|r| r.artifact).collect());
+        }
+        Err(StoreError::Invalid(format!("current evidence is required for {}: save an artifact for each and record it with ims_record_plan_item", missing.join(", "))))
+    }
+
+    /// Records evidence JAIne has verified itself, under the plan item it belongs to. The same
+    /// content again changes nothing. Returns whether anything was registered.
+    pub(crate) fn register_verified_evidence(&self, run_id: &str, epoch: i64, item_id: &str, name: &str, content: &str) -> Result<bool, StoreError> {
+        let view = self.view(run_id)?.ok_or(StoreError::NotFound)?;
+        if let Some(item) = view.plan_items.iter().find(|i| i.id == item_id && i.status == "done")
+            && let Some((meta, current)) = self.artifact_by_name(run_id, name)?
+            && current == content
+            && item.artifact_id.as_deref() == Some(meta.artifact_id.as_str())
+        {
+            return Ok(false);
+        }
+        let saved = self.save_artifact(run_id, epoch, name, "evidence", content, &json!([]))?;
+        self.record_plan_evidence(run_id, epoch, item_id, &saved.artifact_id)?;
+        Ok(true)
     }
 
     /// The pilot model and what its last review showed.
@@ -2741,6 +2778,16 @@ fn validate_delivery_coverage(tx: &Transaction, row: &Row) -> Result<(), StoreEr
     }
     Ok(())
 }
+
+/// One thing a decision needs. `status` is satisfied, stale or missing.
+pub(crate) struct Requirement {
+    pub(crate) id: String,
+    pub(crate) status: &'static str,
+    pub(crate) artifact: Option<String>,
+}
+
+/// The order the decisions of an IMS run are asked in.
+pub(crate) const DECISION_ORDER: [&str; 5] = ["preparation_review", "pilot_write", "pilot_review", "build_write", "delivery_review"];
 
 /// What JAIne knows about the pilot from its last review.
 pub(crate) struct PilotReview {
