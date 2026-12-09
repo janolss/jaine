@@ -103,6 +103,10 @@ fn run_tool_definitions() -> Vec<Value> {
                    "scopes": {"type": "array", "items": {"type": "string", "enum": ["run_sources", "repository_models", "repository_documents", "repository_directories", "previous_artifacts", "user_decisions", "methodology"]}, "description": "Where you looked."},
                    "reason": {"type": "string"},
                    "evidenceRefs": {"type": "array", "items": {"type": "string"}, "description": "sourceId values or result ids that show what you found."}}), &["action"]),
+        f("ims_work_item", "The build's work list, kept by JAIne: one item per process of the register and one per overview. next starts the next item (or returns the one that is active) and gives you a fresh context with only that item's sources; pass itemId to start a particular one, for example an overview before all its processes are built. finish closes the active item once its model is recorded as read back and its latest review has no errors. list shows every item. Work on the active item only.",
+            json!({"action": {"type": "string", "enum": ["next", "finish", "list"]},
+                   "itemId": {"type": "string", "description": "next only: start this item instead of the next in order."},
+                   "modelId": {"type": "string", "description": "finish only: the model built for the active item."}}), &["action"]),
         f("ims_read_messages", "Read user comments in sequence order. Pass nextAfter to read the next page; comments do not themselves grant permission.",
             json!({"after": {"type": "integer", "minimum": 0}}), &[]),
         f("ims_read_decisions", "Read the resolved decisions in full, in pages. Pass nextOffset to read the next page.",
@@ -328,6 +332,7 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
         Some(id) => repository_facts(&d, phase, id).await,
         None => String::new(),
     };
+    context::seed_work(store, &view);
     let brief = context::brief(store, &view, &ctx, mode, &repository);
     let brief_parts = context::measures(&brief);
     let mut state = context::State::of(&view).with_next(context::next_decision(store, &view));
@@ -853,9 +858,19 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
             if crate::debuglog::enabled() {
                 crate::debuglog::log("ims.tool.result", json!({"runId": run_id, "epoch": epoch, "iteration": round, "tool": &name, "text": &text}));
             }
+            let restart = name == "ims_work_item" && serde_json::from_str::<Value>(&text).is_ok_and(|v| v["contextRestart"] == true);
             let mut message = Message::new("tool", text);
             message.tool_name = Some(name);
             messages.push(message);
+            // A new item starts from a short brief of its own, not from everything before it.
+            if restart && let Ok(Some(fresh)) = store.view(run_id) {
+                let started = messages.pop().map(|m| m.content).unwrap_or_default();
+                let brief = context::brief(store, &fresh, &ctx, mode, &repository);
+                let system = messages[0].clone();
+                messages = vec![system, Message::new("user", format!("{}\n\nJAIne started this item: {started}", context::joined(&brief)))];
+                state = context::State::of(&fresh).with_next(context::next_decision(store, &fresh));
+                reads_since_write.clear();
+            }
             if settled {
                 save_transcript(store, run_id, epoch, &prefix, &messages);
                 return End::Settled;
@@ -1301,6 +1316,43 @@ async fn run_tool<P: LlmProvider, B: Backend>(
             let text = Value::Array(store.decision_history(run_id).map_err(err)?).to_string();
             let (content, next) = page(&text, args)?;
             Ok(json!({"decisions": content, "nextOffset": next}).to_string())
+        }
+        "ims_work_item" => {
+            let view = store.view(run_id).map_err(err)?.ok_or("run not found")?;
+            if view.instruction_version != "ims-plan-v3" || !context::pilot_approved(store, run_id) {
+                return Err("the work list exists once the pilot is approved".into());
+            }
+            context::seed_work(store, &view);
+            let shown = |item: &super::store::WorkItem| json!({"id": item.id, "name": item.name, "level": item.kind, "parent": item.parent, "band": item.band, "status": item.status, "modelId": item.model_id});
+            let changed = |what: &str, item: &super::store::WorkItem, items: &[super::store::WorkItem]| {
+                let _ = store.activity(run_id, epoch, "item.changed", "Arbetspost", json!({"action": what, "itemId": item.id, "level": item.kind, "status": item.status,
+                    "done": items.iter().filter(|i| i.status == "done").count(), "total": items.len()}));
+            };
+            match need("action")? {
+                "list" => Ok(json!({"workItems": store.work_items(run_id).map_err(err)?.iter().map(shown).collect::<Vec<_>>()}).to_string()),
+                "next" => {
+                    let was_active = store.active_work_item(run_id).map_err(err)?.map(|item| item.id);
+                    match store.start_work_item(run_id, text("itemId")).map_err(err)? {
+                        Some(item) => {
+                            let restart = was_active.as_deref() != Some(item.id.as_str());
+                            if restart {
+                                changed("started", &item, &store.work_items(run_id).map_err(err)?);
+                            }
+                            Ok(json!({"active": shown(&item), "contextRestart": restart}).to_string())
+                        }
+                        None => Ok(json!({"status": "all_items_done", "note": "Every item on the work list is done. Continue with consolidation and the checks of the plan."}).to_string()),
+                    }
+                }
+                "finish" => {
+                    let active = store.active_work_item(run_id).map_err(err)?.ok_or("no item is active")?;
+                    let model = need("modelId")?;
+                    store.work_model_ready(run_id, model).map_err(err)?;
+                    let done = store.finish_work_item(run_id, &active.id, model).map_err(err)?;
+                    changed("finished", &done, &store.work_items(run_id).map_err(err)?);
+                    Ok(json!({"finished": shown(&done), "note": "Call ims_work_item next for the following item."}).to_string())
+                }
+                other => Err(format!("\"{other}\" is not an action; use next, finish or list")),
+            }
         }
         "ims_information_need" => {
             let action = need("action")?;

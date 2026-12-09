@@ -297,9 +297,13 @@ pub(super) const SOURCES_READ: &str = "# Sources you have read in this run";
 /// What names the pilot's sources while the pilot is built: its approved scope and the
 /// register's entry for that process. A source belongs to the pilot when its id is in here.
 fn pilot_scope(store: &Store, view: &RunView) -> Option<String> {
-    if Phase::of(store, view) != (Phase::Write { pilot: true }) {
-        return None;
+    if Phase::of(store, view) == (Phase::Write { pilot: true }) {
+        return pilot_scope_text(store, view);
     }
+    item_scope(store, view)
+}
+
+fn pilot_scope_text(store: &Store, view: &RunView) -> Option<String> {
     let evidence = |item: &str| {
         let id = view.plan_items.iter().find(|i| i.id == item)?.artifact_id.as_deref()?;
         store.artifact(&view.run_id, id).ok().flatten().map(|(_, content, _)| content)
@@ -313,6 +317,71 @@ fn pilot_scope(store: &Store, view: &RunView) -> Option<String> {
         scope.push_str(&entry.to_string());
     }
     Some(scope)
+}
+
+fn register_entries(store: &Store, view: &RunView) -> Option<Vec<Value>> {
+    let id = view.plan_items.iter().find(|i| i.id == "register")?.artifact_id.as_deref()?;
+    let (_, content, _) = store.artifact(&view.run_id, id).ok().flatten()?;
+    serde_json::from_str::<Value>(&content).ok()?["processes"].as_array().cloned()
+}
+
+/// Puts the register's processes on the work list once the pilot is approved. Safe to repeat.
+pub(super) fn seed_work(store: &Store, view: &RunView) {
+    if view.instruction_version != "ims-plan-v3" || !pilot_approved(store, &view.run_id) {
+        return;
+    }
+    let Some(processes) = register_entries(store, view) else { return };
+    let process = view.plan_items.iter().find(|i| i.id == "pilot_scope").and_then(|i| i.artifact_id.as_deref())
+        .and_then(|id| store.artifact(&view.run_id, id).ok().flatten())
+        .and_then(|(_, content, _)| serde_json::from_str::<Value>(&content).ok())
+        .and_then(|scope| scope["processId"].as_str().map(str::to_owned));
+    let model = store.pilot_review_state(&view.run_id).ok().flatten().map(|pilot| pilot.model);
+    let built = process.as_deref().zip(model.as_deref());
+    let _ = store.seed_work_items(&view.run_id, &processes, built);
+}
+
+/// The register entry of the item the run works on, so that only its sources are shown.
+fn item_scope(store: &Store, view: &RunView) -> Option<String> {
+    let active = store.active_work_item(&view.run_id).ok().flatten()?;
+    register_entries(store, view)?.into_iter().find(|entry| entry["id"] == active.id.as_str()).map(|entry| entry.to_string())
+}
+
+/// The work list and the item at hand.
+pub(super) fn work_items(store: &Store, view: &RunView) -> Option<String> {
+    let items = store.work_items(&view.run_id).ok().filter(|items| !items.is_empty())?;
+    let done = items.iter().filter(|item| item.status == "done").count();
+    let mut out = format!("# Work list (kept by JAIne): {done} of {} done\n", items.len());
+    match items.iter().find(|item| item.status == "active") {
+        Some(active) => {
+            out.push_str(&format!("Active: {} ({}, {})\n", active.name, active.id, active.kind));
+            if active.kind == "L1" {
+                out.push_str(&format!("Parent overview: {}; band: {}\n", active.parent.as_deref().unwrap_or("-"), active.band.as_deref().unwrap_or("-")));
+            } else {
+                let children: Vec<&super::store::WorkItem> = items.iter().filter(|c| c.parent.as_deref() == Some(active.id.as_str())).collect();
+                let built: Vec<&str> = children.iter().filter_map(|c| c.model_id.as_deref()).collect();
+                out.push_str(&format!("Built processes under this overview, in register order (detailModelIds): {}\n", if built.is_empty() { "none yet".into() } else { built.join(", ") }));
+                for band in ["core", "management", "support"] {
+                    let ids: Vec<&str> = children.iter().filter(|c| c.band.as_deref() == Some(band)).filter_map(|c| c.model_id.as_deref()).collect();
+                    if !ids.is_empty() {
+                        out.push_str(&format!("  {band}: {}\n", ids.join(", ")));
+                    }
+                }
+                let waiting: Vec<&str> = children.iter().filter(|c| c.status != "done").map(|c| c.name.as_str()).collect();
+                if !waiting.is_empty() {
+                    out.push_str(&format!("  not built yet: {}\n", waiting.join("; ")));
+                }
+            }
+            out.push_str("Work on this item only. Its sources and process card are in the register entry below. When its model is built, read back and reviewed without errors, call ims_work_item finish with the modelId; JAIne then gives you the next item with a fresh context.\n");
+        }
+        None => out.push_str("No item is active. Call ims_work_item next.\n"),
+    }
+    for item in &items {
+        out.push_str(&format!("- {} ({}, {}): {}{}\n", item.name, item.id, item.kind, item.status, item.model_id.as_deref().map(|m| format!(", model {m}")).unwrap_or_default()));
+    }
+    if let Some(entry) = item_scope(store, view) {
+        out.push_str(&format!("Register entry of the active item: {entry}\n"));
+    }
+    Some(out)
 }
 
 /// So that a source whose text is gone from the conversation is not taken for missing.
@@ -506,6 +575,9 @@ pub(super) fn brief(
     }
     if let Some(next) = next_decision(store, view) {
         parts.push(("nextDecision", next));
+    }
+    if let Some(list) = work_items(store, view) {
+        parts.push(("workItems", list));
     }
 
     if let Ok(Some((_, notes))) = store.artifact_by_name(&view.run_id, NOTES) {

@@ -12,6 +12,9 @@ use uuid::Uuid;
 
 use super::*;
 
+mod work;
+pub(crate) use work::WorkItem;
+
 pub(crate) const DB_NAME: &str = "ims-runs.sqlite3";
 
 const SCHEMA: &str = "
@@ -86,6 +89,18 @@ CREATE TABLE IF NOT EXISTS information_needs (
     registry TEXT NOT NULL,
     searches INTEGER NOT NULL DEFAULT 0,
     UNIQUE (run_id, need_id)
+);
+CREATE TABLE IF NOT EXISTS work_items (
+    run_id TEXT NOT NULL,
+    item_id TEXT NOT NULL,
+    position INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    name TEXT NOT NULL,
+    parent TEXT,
+    band TEXT,
+    status TEXT NOT NULL,
+    model_id TEXT,
+    UNIQUE (run_id, item_id)
 );
 CREATE TABLE IF NOT EXISTS source_searches (
     run_id TEXT NOT NULL,
@@ -1285,6 +1300,7 @@ impl Store {
             "tool.completed" => "tool.completed",
             "context.warning" => "context.warning",
             "need.changed" => "need.changed",
+            "item.changed" => "item.changed",
             "search.reused" => "search.reused",
             "evidence.auto" => "evidence.auto",
             "readiness.checked" => "readiness.checked",
