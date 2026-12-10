@@ -64,6 +64,61 @@ function elapsed(at) {
   return `${seconds} s`;
 }
 
+// The run's five phases, in the order the server reports them.
+const PHASES_INFO = {
+  preparation: ["Förberedelse", "Förberedelse: agenten läser underlaget", "Agenten läser dina underlag och tar fram ett processregister och en design som du granskar och godkänner."],
+  pilot_scope: ["Pilotomfattning", "Pilotomfattning: vilken process som byggs först", "Agenten väljer en pilotprocess och ber om ett begränsat skrivmandat i 2c8 för den."],
+  pilot_review: ["Pilotgranskning", "Pilotgranskning: du granskar den första processen", "Agenten bygger pilotprocessen i 2c8 och du granskar den. Pilotens upplägg används som mall för resten."],
+  build: ["Bygge", "Bygge: agenten bygger processerna en i taget", "Agenten bygger och granskar varje process i 2c8 med den pilot du godkände som mall. Nästa beslut kommer när alla processer är klara."],
+  delivery: ["Leverans", "Leverans: slutkontroll och godkännande", "Agenten kontrollerar helheten (språk, dokumentlänkar, navigation och täckning) och du godkänner leveransen."],
+};
+function clock(at) {
+  return Number.isSafeInteger(at) ? new Date(at).toLocaleTimeString("sv-SE", { hour: "2-digit", minute: "2-digit" }) : "";
+}
+function showPhases() {
+  const phases = Array.isArray(run.phases) ? run.phases.filter(phase => PHASES_INFO[phase.id]) : [];
+  $("phases").hidden = !phases.length;
+  $("phase-card").hidden = !phases.length;
+  if (!phases.length) return;
+  const waitingForUser = Boolean(run.pendingDecision);
+  const items = phases.map(phase => {
+    const item = document.createElement("li");
+    item.className = phase.status;
+    const label = document.createElement("span");
+    label.textContent = PHASES_INFO[phase.id][0];
+    const note = document.createElement("small");
+    const time = clock(phase.at);
+    note.textContent = phase.status === "done" ? (time ? (phase.id === "build" ? `klar ${time}` : `godkänd ${time}`) : "klar")
+      : phase.status === "current" ? (waitingForUser ? "väntar på ditt beslut" : time ? `pågår · från ${time}` : "pågår")
+      : "väntar";
+    item.append(label, note);
+    if (phase.status === "current") item.setAttribute?.("aria-current", "step");
+    return item;
+  });
+  $("phase-list").replaceChildren(...items);
+  const index = phases.findIndex(phase => phase.status === "current");
+  const shown = index < 0 ? phases.length - 1 : index;
+  const [, title, text] = PHASES_INFO[phases[shown].id];
+  $("phase-eyebrow").textContent = `Fas ${shown + 1} av ${phases.length}`;
+  $("phase-title").textContent = title;
+  $("phase-text").textContent = run.state === "completed" ? "Leveransen är godkänd och körningen är klar."
+    : waitingForUser ? "Agenten väntar på ditt beslut. Granska underlaget i kortet bredvid." : text;
+  const work = Array.isArray(run.work) ? run.work : [];
+  $("work").hidden = !work.length;
+  if (!work.length) return;
+  const done = work.filter(entry => entry.status === "done").length;
+  $("work-count").textContent = `${done} av ${work.length} processer klara`;
+  $("work-bar").max = work.length;
+  $("work-bar").value = done;
+  $("work-list").replaceChildren(...work.map(entry => {
+    const item = document.createElement("li");
+    const mark = { done: "✓ ", active: "▶ ", update: "↻ " }[entry.status] || "○ ";
+    item.textContent = `${mark}${entry.kind === "L0" ? `Översikt (L0) ${entry.name}` : entry.name}`;
+    if (entry.status === "active") item.className = "ims-active";
+    return item;
+  }));
+}
+
 function render(snapshot) {
   if (!snapshot || !Number.isSafeInteger(snapshot.revision) || !Number.isSafeInteger(snapshot.eventSeq)) {
     throw new Error("Ogiltig körningsbild från servern");
@@ -76,6 +131,7 @@ function render(snapshot) {
   $("state").textContent = run.state;
   if (run.agent) $("state").title = [run.agent.provider, run.agent.model, run.agent.reasoningEffort].filter(Boolean).join(" · ");
   showRunReasoning();
+  showPhases();
   $("step").textContent = fieldText(run.step) || "Agenten förbereder nästa steg";
   const active = ["queued", "running", "stopping", "reconciling"].includes(run.state);
   $("progress").hidden = !active;

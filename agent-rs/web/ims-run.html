@@ -46,8 +46,19 @@
       <button id="create" type="button" class="primary">Starta IMS-arbetet</button>
     </section>
     <section id="run" hidden>
+      <nav id="phases" aria-label="Faser i IMS-körningen" hidden><ol id="phase-list" class="stepper"></ol></nav>
       <div class="ims-grid">
         <article class="step-card" aria-live="polite">
+          <div id="phase-card" hidden>
+            <p id="phase-eyebrow" class="eyebrow"></p>
+            <p id="phase-title" class="phase-title"></p>
+            <p id="phase-text"></p>
+            <div id="work" hidden>
+              <p><strong id="work-count"></strong></p>
+              <progress id="work-bar" aria-label="Processer klara" max="1" value="0"></progress>
+              <ul id="work-list" class="worklist"></ul>
+            </div>
+          </div>
           <h2 id="step">Väntar på agenten</h2>
           <p id="progress"><span class="ims-spinner" aria-hidden="true"></span><span id="progress-detail"></span></p>
           <p id="stop-detail"></p>
@@ -63,7 +74,7 @@
           </div>
         </article>
         <article id="decision-card" class="step-card" hidden>
-          <h2>Nästa mänskliga beslut</h2>
+          <h2>Nästa beslut</h2>
           <div id="decision-detail"></div>
           <p id="decision-policy"></p>
           <label for="decision-note">Kommentar vid riktad ändring</label>

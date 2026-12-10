@@ -253,6 +253,28 @@ pub(crate) const PLAN_ITEMS: &[(&str, &str)] = &[
     ("delivery", "Sammanställa och bekräfta leverans"),
 ];
 
+/// One phase: preparation, pilot_scope, pilot_review, build or delivery.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PhaseView {
+    pub(crate) id: String,
+    /// done, current or waiting.
+    pub(crate) status: String,
+    /// When the phase was approved; for the build in progress, when it was allowed to start.
+    pub(crate) at: Option<i64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct WorkEntry {
+    pub(crate) id: String,
+    /// L0 for an overview, L1 for a process.
+    pub(crate) kind: String,
+    pub(crate) name: String,
+    /// todo, active, done or update.
+    pub(crate) status: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct PlanItem {
@@ -317,6 +339,12 @@ pub(crate) struct RunView {
     pub(crate) artifacts: Vec<ArtifactRef>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) plan_items: Vec<PlanItem>,
+    /// The run's five phases in order, for showing where it is.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) phases: Vec<PhaseView>,
+    /// The build's work list, one entry per process of the register.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) work: Vec<WorkEntry>,
     pub(crate) models: Vec<ModelRef>,
     pub(crate) forked_from: Option<ForkedFrom>,
     pub(crate) created_at: i64,

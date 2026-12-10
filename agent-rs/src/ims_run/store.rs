@@ -3033,6 +3033,35 @@ fn plan_items(tx: &Transaction, row: &Row) -> Result<Vec<PlanItem>, StoreError> 
     Ok(items)
 }
 
+/// Where the run is among its five phases, from the decisions the user has made.
+fn phases(tx: &Transaction, row: &Row) -> Result<Vec<PhaseView>, StoreError> {
+    if row.instruction_version != "ims-plan-v3" { return Ok(Vec::new()); }
+    let mut query = tx.prepare("SELECT json_extract(request,'$.purpose'), status, requested_at, resolved_at FROM decisions WHERE run_id=?1 ORDER BY rowid")?;
+    let decisions: Vec<(Option<String>, String, i64, Option<i64>)> = query.query_map([&row.run_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<Result<_, _>>()?;
+    let approved = |purpose: &str| decisions.iter().filter(|d| d.0.as_deref() == Some(purpose) && d.1 == "approved").map(|d| d.3).last();
+    let asked = |purpose: &str| decisions.iter().filter(|d| d.0.as_deref() == Some(purpose)).map(|d| d.2).last();
+    let completed = row.state == RunState::Completed;
+    let delivery_asked = asked("delivery_review");
+    // (id, done, time to show)
+    let steps: [(&str, bool, Option<i64>); 5] = [
+        ("preparation", approved("preparation_review").is_some(), approved("preparation_review").flatten()),
+        ("pilot_scope", approved("pilot_write").is_some(), approved("pilot_write").flatten()),
+        ("pilot_review", approved("pilot_review").is_some(), approved("pilot_review").flatten()),
+        ("build", delivery_asked.is_some() || completed, if delivery_asked.is_some() { delivery_asked } else { approved("build_write").flatten() }),
+        ("delivery", completed || approved("delivery_review").is_some(), approved("delivery_review").flatten()),
+    ];
+    let mut current_taken = false;
+    Ok(steps.iter().map(|(id, done, at)| {
+        let status = if *done { "done" } else if !current_taken { current_taken = true; "current" } else { "waiting" };
+        PhaseView { id: (*id).into(), status: status.into(), at: if status == "waiting" { None } else { *at } }
+    }).collect())
+}
+
+fn work_entries(tx: &Transaction, row: &Row) -> Result<Vec<WorkEntry>, StoreError> {
+    let mut query = tx.prepare("SELECT item_id, kind, name, status FROM work_items WHERE run_id=?1 ORDER BY position")?;
+    Ok(query.query_map([&row.run_id], |r| Ok(WorkEntry { id: r.get(0)?, kind: r.get(1)?, name: r.get(2)?, status: r.get(3)? }))?.collect::<Result<_, _>>()?)
+}
+
 fn view(tx: &Transaction, row: &Row) -> Result<RunView, StoreError> {
     let artifacts = tx
         .prepare(
@@ -3078,6 +3107,8 @@ fn view(tx: &Transaction, row: &Row) -> Result<RunView, StoreError> {
         unresolved_operations: unresolved_ops(tx, &row.run_id)?,
         artifacts,
         plan_items: plan_items(tx, row)?,
+        phases: phases(tx, row)?,
+        work: work_entries(tx, row)?,
         models,
         forked_from: row.forked_from.clone(),
         created_at: row.created_at,
