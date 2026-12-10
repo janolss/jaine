@@ -271,6 +271,7 @@ pub(crate) fn router(config: config::Config, data: Option<PathBuf>) -> Router {
         .route("/simple/app.js", get(script))
         .route("/simple/style.css", get(style))
         .route("/simple/ims-run", get(ims_page))
+        .route("/simple/feedback.js", get(feedback_script))
         .route("/simple/ims-run.js", get(ims_script))
         .route("/simple/ims-run.css", get(ims_style))
         .route("/v1/ims/source-manifests", post(create_source_manifest))
@@ -368,6 +369,10 @@ async fn style(State(state): State<Arc<SimpleState>>, headers: HeaderMap) -> Res
 
 async fn ims_page(State(state): State<Arc<SimpleState>>, headers: HeaderMap) -> Response {
     asset(&headers, &state, "text/html; charset=utf-8", include_str!("../web/ims-run.html"))
+}
+
+async fn feedback_script(State(state): State<Arc<SimpleState>>, headers: HeaderMap) -> Response {
+    asset(&headers, &state, "text/javascript; charset=utf-8", include_str!("../web/feedback.js"))
 }
 
 async fn ims_script(State(state): State<Arc<SimpleState>>, headers: HeaderMap) -> Response {

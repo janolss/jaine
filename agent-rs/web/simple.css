@@ -3,6 +3,7 @@
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   --bg: #f4f6fb; --panel: #ffffff; --side: #eef2f8; --line: #d5deeb; --text: #17243b;
   --muted: #506079; --accent: #2457bd; --accent-text: #ffffff; --soft: #f0f4fa;
+  --err-bg: #fbdcd8; --err-fg: #4a1410; --err-line: #b3261e; --note-bg: #fff1cc; --note-fg: #3b2a00; --note-line: #9a5700;
   --user: #e2edff; --warn: #fff6e0; --warn-line: #e0b95b; --disabled: #9aa8be; --quiet: #5a6a85;
 }
 @media (prefers-color-scheme: dark) {
@@ -212,8 +213,17 @@ textarea { resize: vertical; }
 .app-feedback p { margin: 2px 0; overflow-wrap: anywhere; }
 .app-feedback button { color: inherit; background: transparent; }
 .app-feedback.working { background: #dbe8fb; border-color: #8aa9db; color: #14284b; }
-.app-feedback.error { background: #fbdcd8; border-color: #d98a82; color: #4a1410; }
+.app-feedback.error { background: var(--err-bg); border-color: var(--err-line); color: var(--err-fg); }
+.app-feedback.info { background: #dbe8fb; border-color: #8aa9db; color: #14284b; }
 @media (forced-colors: active) { .app-feedback { border: 2px solid CanvasText; } }
 
 .debug-log { max-height: 50vh; overflow: auto; font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere;
   background: var(--soft); padding: 8px; border-radius: 4px; }
+
+/* Persistent faults and cautions in the page itself: a filled box with a symbol and a word,
+   never coloured text alone, with the same colour pair in light and dark mode. */
+.ims-error, .ims-warning { padding: 8px 10px; border-radius: 6px; border-left: 4px solid; }
+.ims-error { background: var(--err-bg); color: var(--err-fg); border-color: var(--err-line); }
+.ims-warning { background: var(--note-bg); color: var(--note-fg); border-color: var(--note-line); font-weight: 600; }
+.ims-error::before { content: "⚠ Fel: "; font-weight: 700; }
+.ims-warning::before { content: "⚠ Observera: "; font-weight: 700; }
