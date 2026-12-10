@@ -97,6 +97,14 @@ pub(super) struct Reduction {
 }
 
 impl Reduction {
+    /// Adds what a later reduction took out.
+    pub(super) fn add(&mut self, other: Reduction) {
+        self.moved.extend(other.moved);
+        self.results += other.results;
+        self.reasoning += other.reasoning;
+        self.arguments += other.arguments;
+    }
+
     fn keep(&mut self, tool: &str, content: String) -> String {
         let id = uuid::Uuid::new_v4().to_string();
         self.moved.push(Moved { id: id.clone(), tool: tool.to_owned(), content });
@@ -108,14 +116,28 @@ pub(super) fn bytes_of(messages: &[Message], tool_bytes: usize) -> usize {
     tool_bytes + messages.iter().map(|m| serde_json::to_vec(m).map_or(0, |b| b.len())).sum::<usize>()
 }
 
+/// How far a reduction goes. The second kind is for a history that still does not fit
+/// after the first.
+#[derive(Clone, Copy)]
+struct Reach {
+    keep_recent: usize,
+    keep_recent_bytes: usize,
+    worth_moving: usize,
+    large_argument: usize,
+    target: f64,
+}
+
+const NORMAL: Reach = Reach { keep_recent: KEEP_RECENT, keep_recent_bytes: KEEP_RECENT_BYTES, worth_moving: WORTH_MOVING, large_argument: LARGE_ARGUMENT, target: TARGET };
+const HARD: Reach = Reach { keep_recent: 2, keep_recent_bytes: 6_000, worth_moving: 200, large_argument: 400, target: 0.5 };
+
 /// Where the part of the history that is left as it is begins.
-fn kept_from(messages: &[Message]) -> usize {
+fn kept_from(messages: &[Message], reach: Reach) -> usize {
     let len = messages.len();
     let mut from = messages.iter().rposition(|m| m.role == "assistant").unwrap_or(len.saturating_sub(1));
     let mut size = bytes_of(&messages[from..], 0);
-    while from > 0 && len - from < KEEP_RECENT {
+    while from > 0 && len - from < reach.keep_recent {
         size += bytes_of(&messages[from - 1..from], 0);
-        if size > KEEP_RECENT_BYTES {
+        if size > reach.keep_recent_bytes {
             break;
         }
         from -= 1;
@@ -161,6 +183,27 @@ pub(super) fn reduce(
     calibration: &Calibration,
     limit: Option<u64>,
 ) -> Reduction {
+    reduce_to(messages, tool_bytes, calibration, limit, NORMAL)
+}
+
+/// The same when the request still does not fit after `reduce`: older results of any
+/// size, and recent ones too, go before the request is sent over the limit.
+pub(super) fn reduce_hard(
+    messages: &mut [Message],
+    tool_bytes: usize,
+    calibration: &Calibration,
+    limit: Option<u64>,
+) -> Reduction {
+    reduce_to(messages, tool_bytes, calibration, limit, HARD)
+}
+
+fn reduce_to(
+    messages: &mut [Message],
+    tool_bytes: usize,
+    calibration: &Calibration,
+    limit: Option<u64>,
+    reach: Reach,
+) -> Reduction {
     let mut done = Reduction::default();
     let bytes = bytes_of(messages, tool_bytes);
     // How many bytes have to go, if any.
@@ -172,12 +215,12 @@ pub(super) fn reduce(
                 return done;
             }
             let per_byte = estimate.cautious as f64 / bytes.max(1) as f64;
-            bytes.saturating_sub((budget as f64 * TARGET / per_byte) as usize)
+            bytes.saturating_sub((budget as f64 * reach.target / per_byte) as usize)
         }
         None if bytes > UNKNOWN_LIMIT_BYTES => bytes - UNKNOWN_LIMIT_BYTES * 4 / 5,
         None => return done,
     };
-    let end = kept_from(messages);
+    let end = kept_from(messages, reach);
     for message in messages.iter_mut().take(end) {
         if let Some(thinking) = message.thinking.take() {
             excess = excess.saturating_sub(thinking.len());
@@ -189,7 +232,7 @@ pub(super) fn reduce(
         if excess == 0 {
             break;
         }
-        if message.role != "tool" || message.content.len() <= WORTH_MOVING || message.content.starts_with(LEFT_OUT) {
+        if message.role != "tool" || message.content.len() <= reach.worth_moving || message.content.starts_with(LEFT_OUT) {
             continue;
         }
         let tool = message.tool_name.clone().unwrap_or_default();
@@ -211,7 +254,7 @@ pub(super) fn reduce(
                 return done;
             }
             let content = value.as_str().map_or_else(|| value.to_string(), str::to_owned);
-            if content.len() <= LARGE_ARGUMENT {
+            if content.len() <= reach.large_argument {
                 continue;
             }
             let length = content.len();
@@ -321,5 +364,29 @@ mod tests {
         messages.extend(turn(1, 100));
         reduce(&mut messages, 0, &Calibration::from(&[(1000, 400)]), Some(8_000));
         assert!(messages[2].content.contains("\"Styrning/Direktiv.pdf\" from offset 8000"), "{}", messages[2].content);
+    }
+
+    #[test]
+    fn a_history_that_still_does_not_fit_gives_up_more_in_the_second_pass() {
+        let big = |n: usize| "x".repeat(n);
+        let build = || {
+            let mut messages = vec![Message::new("system", "s"), Message::new("user", "u")];
+            for i in 0..8 {
+                let mut call = Message::new("assistant", "");
+                call.tool_calls = vec![];
+                messages.push(call);
+                let mut result = Message::new("tool", big(500));
+                result.tool_name = Some(format!("tool{i}"));
+                messages.push(result);
+            }
+            messages
+        };
+        let calibration = Calibration::from(&[(1000, 400)]);
+        let mut normal = build();
+        let mut hard = build();
+        let limit = Some(5_000);
+        let a = reduce(&mut normal, 0, &calibration, limit);
+        let b = reduce_hard(&mut hard, 0, &calibration, limit);
+        assert!(a.results < b.results, "normal {} hard {}", a.results, b.results);
     }
 }

@@ -1421,6 +1421,20 @@ pub(crate) mod agent_loop {
         assert!(events.iter().any(|e| e.kind == "reasoning.changed" && e.data["role"] == "design" && e.data["level"] == "high"));
     }
 
+    #[tokio::test]
+    async fn a_model_that_only_reports_steps_is_told_to_call_the_tool() {
+        let store = store();
+        let backend = Mock::new(Mode::Ok);
+        let (run, _) = store.create_run(PROJECT, "idle", "m1", "i1", &agent()).unwrap();
+        let epoch = store.claim(&run.run_id).unwrap();
+        let mut rounds: Vec<Vec<(&str, Value)>> = (0..7).map(|i| vec![("ims_report_step", json!({"step": format!("Test {i}")}))]).collect();
+        rounds.push(vec![("ims_request_decision", json!({"title":"Granska", "summary":"x", "purpose":"preparation_review"}))]);
+        let provider = Provider::new(rounds);
+        run_drive(&store, &backend, &provider, &job(&store, &run.run_id, epoch, RunMode::Fresh)).await;
+        let heard = provider.requests.lock().unwrap().iter().flatten().cloned().collect::<Vec<_>>().join("\n");
+        assert!(heard.contains("only loaded tools and reported steps"), "{heard}");
+    }
+
     #[test]
     fn reasoning_levels_can_be_changed_while_the_run_goes_on() {
         let store = store();
@@ -2222,4 +2236,39 @@ fn a_new_run_is_in_its_first_phase_and_the_others_wait() {
     // A run on an older plan has no phases to show.
     let (old, _) = store.create_run(PROJECT, "phases-old", "m1", "ims-plan-v2", &agent()).unwrap();
     assert!(old.phases.is_empty());
+}
+
+#[test]
+fn a_write_only_makes_the_review_of_the_models_it_touches_out_of_date() {
+    let store = store();
+    let (run, epoch) = running(&store, REPO);
+    let (first, second) = (OTHER, "55555555-5555-4555-8555-555555555555");
+    let (a, b) = ("66666666-6666-4666-8666-666666666666", "77777777-7777-4777-8777-777777777777");
+    for (model, symbol) in [(first, a), (second, b)] {
+        store.record_model(&run, epoch, model, "M", true).unwrap();
+        store.record_translation_review(&run, epoch, model, true, &[symbol.into()], &[]).unwrap();
+        store.record_model_review(&run, epoch, model, 0, 0).unwrap();
+    }
+    let stale = |store: &Store| store.delivery_missing(&run).join(" | ");
+    assert!(!stale(&store).contains("no review after the last write"), "{}", stale(&store));
+    let write = |args: Value| {
+        let intent = store::OpIntent { tool: "update_titles".into(), class: ToolClass::Modify, repository_id: REPO.into(), target: None, args_digest: "d".into(), summary: "update_titles".into(), args };
+        let op = store.begin_operation(&run, epoch, &intent).unwrap();
+        store.finish_operation(&run, &op, store::OpResult::Succeeded, json!({})).unwrap();
+    };
+    write(json!({"items":[{"symbolId":a,"currentTitle":"x","title":"y"}]}));
+    let after = stale(&store);
+    assert!(after.contains("1 model(s) have no review after the last write") && after.contains(first) && !after.contains(second), "{after}");
+    store.record_model_review(&run, epoch, first, 0, 0).unwrap();
+    assert!(!stale(&store).contains("no review after the last write"));
+    // A write that names nothing, or a symbol no review has seen, can have changed any model.
+    write(json!({"languageId":"sv"}));
+    assert!(stale(&store).contains("2 model(s) have no review"), "{}", stale(&store));
+}
+
+#[test]
+fn failed_calls_get_a_hint_on_how_to_make_them_right() {
+    assert!(super::agent::error_hint_for_tests("update_titles", r#"{"error":"MCP error -32602: Input validation error: Invalid arguments for tool update_titles"}"#).unwrap().contains("currentTitle"));
+    assert!(super::agent::error_hint_for_tests("link_document", r#"{"error":"2c8 API GET /symbols failed with 404"}"#).unwrap().contains("search_symbols"));
+    assert!(super::agent::error_hint_for_tests("find_models", r#"{"error":"x"}"#).is_none());
 }
