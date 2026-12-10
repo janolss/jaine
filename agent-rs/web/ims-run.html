@@ -82,7 +82,7 @@
               <ul id="work-list" class="worklist"></ul>
             </div>
           </div>
-          <h2 id="step">Väntar på agenten</h2>
+          <h2 id="step">Förbereder</h2>
           <p id="progress"><span class="ims-spinner" aria-hidden="true"></span><span id="progress-detail"></span></p>
           <p id="stop-detail"></p>
           <div id="block-detail" role="status" hidden>
@@ -110,20 +110,20 @@
       </div>
       <section class="step-card">
         <h2>Fråga eller kommentera</h2>
-        <p>Detta är fri chatt med körningens agent, inte ett godkännande. Vid väntan på beslut eller stopp läses meddelandet när arbetet återupptas.</p>
+        <p>Detta är fri chatt, inte ett godkännande. Vid väntan på beslut eller stopp läses meddelandet när arbetet återupptas.</p>
         <ol id="chat-log" aria-live="polite"></ol>
         <form id="message-form">
-          <label for="message-text">Meddelande till agenten</label>
+          <label for="message-text">Meddelande</label>
           <textarea id="message-text" rows="3"></textarea>
           <button id="message-send" type="submit" class="quiet">Skicka meddelande</button>
         </form>
         <p id="message-status" role="status"></p>
       </section>
-      <section id="results-card" class="step-card" hidden><h2>Underlag och resultat</h2><div id="sources"></div><div id="results"></div></section>
+      <section id="sources-card" class="step-card" hidden><h2>Källor</h2><div id="sources"></div></section>
       <section id="completion" class="step-card" hidden><h2>Avslut</h2><p id="completion-summary"></p><div id="completion-findings"></div></section>
-      <details class="step-card"><summary>Händelser</summary><ol id="events"></ol></details>
-      <details id="debug-card" class="step-card"><summary>Felsökning: agentens arbetsfiler</summary>
-        <p class="hint">Agentens egna arbetsfiler. De kan inte ändras här och påverkar inte körningen.</p>
+      <ol id="events" hidden></ol>
+      <details id="debug-card" class="step-card"><summary>Felsökning: arbetsfiler</summary>
+        <p class="hint">Arbetsfilerna kan inte ändras här och påverkar inte körningen.</p>
         <div id="artifacts"></div><div id="artifact-detail" aria-live="polite"></div>
       </details>
     </section>
