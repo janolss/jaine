@@ -26,6 +26,19 @@ let stateEvents = [];
 
 $("back").href = `/simple/${params.get("ims") === "run" ? "?ims=run" : ""}#${encodeURIComponent(token)}`;
 
+// The open project's name and its first instruction give context in the left panel.
+async function loadSidebarProject() {
+  const project = await request(`/v1/projects/${encodeURIComponent(projectId)}`);
+  const definition = project.definition || project;
+  $("project-name").textContent = definition.name || "";
+  if (definition.description) {
+    $("project-instruction").textContent = definition.description;
+    $("project-instruction").hidden = false;
+  }
+}
+$("settings-link").href = `/simple/?settings=1#${encodeURIComponent(token)}`;
+loadSidebarProject().catch(() => {});
+
 async function request(path, options = {}) {
   const response = await fetch(path, {
     ...options,

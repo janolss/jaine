@@ -10,9 +10,32 @@
   <script src="/simple/ims-run.js" defer></script>
 </head>
 <body>
-  <main class="ims-page">
+  <a class="skip-link" href="#main">Hoppa till innehållet</a>
+  <div class="app">
+    <aside id="sidebar" class="sidebar" aria-label="Projekt och inställningar">
+      <div class="brand">JAIne</div>
+      <a id="back" href="/simple/" class="side-link">← Alla projekt</a>
+      <section class="side-section">
+        <h2 class="side-title">Öppet projekt</h2>
+        <p id="project-name" class="project-name"></p>
+        <p id="project-instruction" class="hint project-instruction" hidden></p>
+      </section>
+      <section id="run-reasoning" class="side-section phase-reasoning" hidden>
+        <h2 class="side-title">Resonemangsnivå</h2>
+        <p id="run-reasoning-now" class="hint"></p>
+        <div class="phase-grid">
+          <label for="run-reasoning-design">Analys och design</label><select id="run-reasoning-design"></select>
+          <label for="run-reasoning-pilot">Pilot</label><select id="run-reasoning-pilot"></select>
+          <label for="run-reasoning-build">Bygge av processer</label><select id="run-reasoning-build"></select>
+          <label for="run-reasoning-wrapup">Konsolidering och leverans</label><select id="run-reasoning-wrapup"></select>
+        </div>
+        <button id="reasoning-save" type="button" class="quiet">Spara nivåerna</button>
+        <p id="reasoning-status" role="status"></p>
+      </section>
+      <footer class="profile"><a id="settings-link" class="icon" href="/simple/" title="Inställningar" aria-label="Inställningar">⚙</a></footer>
+    </aside>
+  <main id="main" class="ims-page" tabindex="-1">
     <header class="ims-header">
-      <a id="back" href="/simple/">← Projekt</a>
       <div><p class="eyebrow">JAIne · IMS</p><h1>Agentens arbete</h1></div>
       <span id="state" class="status-chip">Ansluter …</span>
     </header>
@@ -30,7 +53,7 @@
         <select id="reasoning"></select>
       </div>
       <fieldset id="phase-reasoning" class="phase-reasoning" hidden>
-        <legend>Resonemang per fas</legend>
+        <legend>Nivå per fas</legend>
         <p>Hög nivå där felen blir dyra (analys, design och pilot) och låg nivå där arbetet är mekaniskt (bygget av processerna) kortar körningen. Du kan ändra nivåerna medan körningen pågår.</p>
         <div class="phase-grid">
           <label for="reasoning-design">Analys och design</label><select id="reasoning-design"></select>
@@ -85,18 +108,6 @@
           </div>
         </article>
       </div>
-      <section id="run-reasoning" class="step-card phase-reasoning" hidden>
-        <h2>Resonemang per fas</h2>
-        <p id="run-reasoning-now"></p>
-        <div class="phase-grid">
-          <label for="run-reasoning-design">Analys och design</label><select id="run-reasoning-design"></select>
-          <label for="run-reasoning-pilot">Pilot</label><select id="run-reasoning-pilot"></select>
-          <label for="run-reasoning-build">Bygge av processer</label><select id="run-reasoning-build"></select>
-          <label for="run-reasoning-wrapup">Konsolidering och leverans</label><select id="run-reasoning-wrapup"></select>
-        </div>
-        <button id="reasoning-save" type="button" class="quiet">Spara nivåerna</button>
-        <p id="reasoning-status" role="status"></p>
-      </section>
       <section class="step-card">
         <h2>Fråga eller kommentera</h2>
         <p>Detta är fri chatt med körningens agent, inte ett godkännande. Vid väntan på beslut eller stopp läses meddelandet när arbetet återupptas.</p>
@@ -114,5 +125,6 @@
     </section>
     <div id="toast" class="ims-toast" role="status" hidden></div>
   </main>
+  </div>
 </body>
 </html>
