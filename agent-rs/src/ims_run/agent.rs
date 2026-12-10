@@ -1395,6 +1395,11 @@ async fn run_tool<P: LlmProvider, B: Backend>(
     let text = |key: &str| args.get(key).and_then(Value::as_str).map(str::trim).filter(|t| !t.is_empty());
     let need = |key: &str| text(key).ok_or_else(|| format!("{key} is required"));
     let err = |e: super::StoreError| e.to_string();
+    if matches!(name, "ims_save_artifact" | "ims_record_plan_item" | "ims_request_decision" | "ims_record_model" | "ims_work_item" | "ims_information_need" | "ims_save_checkpoint")
+        && store.delivery_approved_current(run_id)
+    {
+        return Err(super::gate::FINISHED.into());
+    }
     match name {
         "ims_report_step" => {
             store.report_step(run_id, epoch, need("step")?).map_err(err)?;

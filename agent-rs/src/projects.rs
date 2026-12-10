@@ -79,6 +79,8 @@ enum CreateError {
 enum GetError {
     Storage,
     Corrupt,
+    /// An IMS run of the project is still working.
+    Busy,
 }
 
 pub(crate) enum ProjectLookup {
@@ -93,7 +95,7 @@ pub(crate) fn lookup(data: &std::path::Path, id: Uuid) -> ProjectLookup {
         Ok(Some(_)) => ProjectLookup::Found,
         Ok(None) => ProjectLookup::NotFound,
         Err(GetError::Corrupt) => ProjectLookup::Corrupt,
-        Err(GetError::Storage) => ProjectLookup::Unavailable,
+        Err(GetError::Storage | GetError::Busy) => ProjectLookup::Unavailable,
     }
 }
 
@@ -786,6 +788,10 @@ pub async fn delete(
         Ok(Err(GetError::Corrupt)) => response(
             StatusCode::SERVICE_UNAVAILABLE,
             json!({"error": "Project data is corrupt"}),
+        ),
+        Ok(Err(GetError::Busy)) => response(
+            StatusCode::CONFLICT,
+            json!({"error": "A run of the project is still working. Stop it before deleting the project."}),
         ),
         _ => response(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -2193,9 +2199,20 @@ mod disk {
             Ok(_) => {}
         }
         read_project(&path, id)?;
+        // The project's IMS runs go first: a run that is still working blocks the deletion, and a
+        // crash after this leaves a project without runs, which can be deleted again.
+        if data.join("ims-runs").exists() {
+            crate::ims_run::store::for_data(data)
+                .and_then(|runs| runs.delete_project_runs(&id.to_string()))
+                .map_err(|error| match error {
+                    crate::ims_run::StoreError::Invalid(_) => GetError::Busy,
+                    _ => GetError::Storage,
+                })?;
+        }
         fs::remove_file(&path).map_err(|_| GetError::Storage)?;
         sync_dir(&store.dir).map_err(|_| GetError::Storage)?;
-        for root in ["workspace-sources", "workspace", "workspace-history", "workspace-tool-events"] {
+        // Only JAIne's own copies are removed: the folder a manifest was made from is never touched.
+        for root in ["workspace-sources", "workspace", "workspace-history", "workspace-tool-events", "ims-sources"] {
             let dir = data.join(root).join(id.to_string());
             match fs::symlink_metadata(&dir) {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
@@ -2242,7 +2259,7 @@ mod disk {
             Ok(_) => {}
         }
         read_project(&project_path, id).map_err(|e| match e {
-            GetError::Storage => ArtifactError::Storage,
+            GetError::Storage | GetError::Busy => ArtifactError::Storage,
             GetError::Corrupt => ArtifactError::Corrupt,
         })?;
         let root = data.join("workspace");
@@ -2287,7 +2304,7 @@ mod disk {
             Ok(_) => {}
         }
         read_project(&project_path, id).map_err(|e| match e {
-            GetError::Storage => ArtifactError::Storage,
+            GetError::Storage | GetError::Busy => ArtifactError::Storage,
             GetError::Corrupt => ArtifactError::Corrupt,
         })?;
         Ok(())

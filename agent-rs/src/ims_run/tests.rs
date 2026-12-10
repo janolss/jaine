@@ -2354,4 +2354,90 @@ mod delivery_after_build {
         let after = super::context::next_decision(&store, &store.view(RUN).unwrap().unwrap()).unwrap();
         assert!(after.contains("ims_complete") && after.contains("Do not review"), "{after}");
     }
+
+    #[test]
+    fn after_the_approval_only_finishing_is_left_and_saving_again_is_what_breaks_it() {
+        let (store, epoch, _dir) = fixture();
+        super::agent::register_build_evidence(&store, RUN, epoch).unwrap();
+        let models: Vec<String> = store.model_review_counts(RUN).unwrap().unwrap().into_iter().map(|(model, _, _)| model).collect();
+        store.record_coverage_review(RUN, epoch, "110c9ac3-7204-442c-8fb1-81e00a8c5dd2", 13, &models, true).unwrap();
+        assert!(!store.delivery_approved_current(RUN), "nothing is approved yet");
+        let asked = store.request_decision_with_identity(RUN, epoch, &delivery_request(&store), None, Some("delivery_review")).unwrap();
+        let view = store.view(RUN).unwrap().unwrap();
+        let mut approve = cmd("approve-delivery", view.revision, CommandKind::Approve);
+        approve.decision_id = Some(asked.decision_id);
+        store.command(RUN, &approve).unwrap();
+        // The run is stopped in the fixture, so the approval alone is not enough: it also needs the pilot approval.
+        let current = store.delivery_approved_current(RUN);
+        // Saving the delivery artifact again after the approval makes it stale, and completion says why.
+        let epoch = store.current_epoch(RUN).unwrap();
+        store.save_artifact(RUN, epoch, "delivery", "json", "{}", &json!([])).unwrap();
+        assert!(!store.delivery_approved_current(RUN));
+        let refused = store.complete(RUN, epoch, "klart").unwrap_err().to_string();
+        assert!(refused.contains("was saved again after the approval") || refused.contains("plan items need current evidence"), "{refused} (current before: {current})");
+    }
+
+    #[test]
+    fn deleting_a_project_removes_its_runs_and_everything_that_belongs_to_them() {
+        let (store, _epoch, dir) = fixture();
+        let raw = rusqlite::Connection::open(dir.join("runs.sqlite3")).unwrap();
+        let project = store.view(RUN).unwrap().unwrap().project_id;
+        // A worker may be using a run that is working: nothing is removed then.
+        raw.execute("UPDATE runs SET state = 'running' WHERE run_id = ?1", [RUN]).unwrap();
+        assert!(store.delete_project_runs(&project).is_err());
+        assert!(store.view(RUN).unwrap().is_some(), "a working run blocks the deletion");
+        raw.execute("UPDATE runs SET state = 'stopped' WHERE run_id = ?1", [RUN]).unwrap();
+        assert_eq!(store.delete_project_runs(&project).unwrap(), 1);
+        assert!(store.view(RUN).unwrap().is_none());
+        for table in ["events", "artifacts", "decisions", "operations", "models", "transcripts", "reservations"] {
+            let left: i64 = raw.query_row(&format!("SELECT COUNT(*) FROM {table} WHERE run_id = ?1"), [RUN], |r| r.get(0)).unwrap();
+            assert_eq!(left, 0, "{table} still has rows of the deleted run");
+        }
+    }
+
+    fn data_with_fixture() -> (std::path::PathBuf, std::sync::Arc<Store>, String) {
+        let data = std::env::temp_dir().join(format!("jaine-leftovers-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(data.join("ims-runs")).unwrap();
+        std::fs::copy(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/ims_run/delivery-after-build.sqlite3"), data.join("ims-runs").join(super::store::DB_NAME)).unwrap();
+        let store = std::sync::Arc::new(Store::open(&data.join("ims-runs").join(super::store::DB_NAME)).unwrap());
+        let project = store.view(RUN).unwrap().unwrap().project_id;
+        (data, store, project)
+    }
+
+    #[test]
+    fn what_a_deleted_project_left_behind_is_removed_at_start_and_nothing_else() {
+        let (data, store, project) = data_with_fixture();
+        let other = uuid::Uuid::new_v4().to_string();
+        for id in [&project, &other] {
+            std::fs::create_dir_all(data.join("ims-sources").join(id).join("m")).unwrap();
+            std::fs::write(data.join("ims-sources").join(id).join("m").join("manifest.json"), "{}").unwrap();
+        }
+        std::fs::create_dir_all(data.join("ims-workflows").join("old")).unwrap();
+        let folder = data.join("UserFolder");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("underlag.txt"), "min fil").unwrap();
+
+        // No project list to read: nothing may be removed.
+        super::engine::remove_leftovers_of_deleted_projects(&store, &data);
+        assert!(store.view(RUN).unwrap().is_some() && data.join("ims-sources").join(&other).exists());
+
+        // The project exists: its run and manifest stay, the other project's leftovers go.
+        std::fs::create_dir_all(data.join("projects")).unwrap();
+        std::fs::write(data.join("projects").join(format!("{project}.json")), "{}").unwrap();
+        super::engine::remove_leftovers_of_deleted_projects(&store, &data);
+        assert!(store.view(RUN).unwrap().is_some());
+        assert!(data.join("ims-sources").join(&project).exists());
+        assert!(!data.join("ims-sources").join(&other).exists());
+        assert!(!data.join("ims-workflows").exists());
+
+        // The project is gone: its run and manifest go too, the user's own folder never. (At start a
+        // run that was working has been marked stopped by then.)
+        rusqlite::Connection::open(data.join("ims-runs").join(super::store::DB_NAME)).unwrap()
+            .execute("UPDATE runs SET state = 'stopped'", []).unwrap();
+        std::fs::remove_file(data.join("projects").join(format!("{project}.json"))).unwrap();
+        super::engine::remove_leftovers_of_deleted_projects(&store, &data);
+        assert!(store.view(RUN).unwrap().is_none());
+        assert!(!data.join("ims-sources").join(&project).exists());
+        assert_eq!(std::fs::read_to_string(folder.join("underlag.txt")).unwrap(), "min fil");
+    }
 }

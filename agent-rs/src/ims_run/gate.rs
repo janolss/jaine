@@ -15,6 +15,9 @@ use uuid::Uuid;
 use super::store::{OpIntent, OpResult, Store, digest};
 use super::{RunState, ToolClass};
 
+/// What the model is told when it tries to change anything after the delivery was approved.
+pub(crate) const FINISHED: &str = "The delivery is approved and nothing has changed since. Nothing more is to be written, saved or registered: it would make the approval stale and the run could not be completed. Call ims_complete with a short final report.";
+
 pub(crate) const MAX_ARGS_BYTES: usize = 256 * 1024;
 /// How long a sent call is awaited before its outcome is recorded as unknown.
 pub(crate) const CALL_TIMEOUT: Duration = Duration::from_secs(120);
@@ -298,6 +301,10 @@ impl<B: Backend> RunHandle<'_, B> {
                 }
                 Err(_) => Outcome::Refused { reason: "The read timed out.".into() },
             };
+        }
+        // An approved delivery leaves nothing to write; a write now would only make the approval stale.
+        if self.store.delivery_approved_current(self.run_id) {
+            return Outcome::Refused { reason: FINISHED.into() };
         }
         // A write needs a bound repository before anything else.
         let Some(repository) = view.repository_id.clone() else {

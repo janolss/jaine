@@ -23,7 +23,8 @@ a chat application:
 - **IMS projects (`/simple/`):** the landing view is the project library: one
   card per project with its name and description, *Öppna projekt* and a
   *Radera* button that needs a second click within a minute (deleting is
-  permanent for the project, its sources and its artifacts). *+ Nytt IMS-projekt* asks
+  permanent: the project, its sources, artifacts, runs and manifests; the user's own
+  source folder is not touched, and a run that is working must be stopped first). *+ Nytt IMS-projekt* asks
   for a name and the user's own basic information (scope, language, name of the
   target repository), which the runs of the project use as part of their task.
   Opening a project leads to its [run page](#ims-projects-and-the-run-page).

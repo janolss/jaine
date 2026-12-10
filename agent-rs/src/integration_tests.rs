@@ -8866,6 +8866,15 @@ async fn a_project_can_be_deleted_with_everything_stored_for_it() {
         ids.push(id);
     }
     let url = |id: &str| format!("{}/v1/projects/{id}", agent.url);
+    // A source manifest of each project, made from a folder the user pointed at.
+    let source_folder = root.join("SourceFolder");
+    std::fs::create_dir_all(&source_folder).unwrap();
+    std::fs::write(source_folder.join("underlag.txt"), "Det här är användarens egen fil").unwrap();
+    for id in &ids {
+        let manifest = data.join("ims-sources").join(id).join(Uuid::new_v4().to_string());
+        std::fs::create_dir_all(&manifest).unwrap();
+        std::fs::write(manifest.join("manifest.json"), "{}").unwrap();
+    }
     assert_eq!(
         client.delete(url(&ids[1])).send().await.unwrap().status(),
         StatusCode::UNAUTHORIZED
@@ -8877,6 +8886,13 @@ async fn a_project_can_be_deleted_with_everything_stored_for_it() {
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
     }
     assert!(!data.join("workspace").join(&ids[1]).exists());
+    assert!(!data.join("ims-sources").join(&ids[1]).exists(), "the project's source manifests are removed");
+    assert!(data.join("ims-sources").join(&ids[0]).exists(), "the other project's manifests stay");
+    assert_eq!(
+        std::fs::read_to_string(source_folder.join("underlag.txt")).unwrap(),
+        "Det här är användarens egen fil",
+        "the folder the user pointed at is never touched"
+    );
     let again = client.delete(url(&ids[1])).bearer_auth("test-token").send().await.unwrap();
     assert_eq!(again.status(), StatusCode::NOT_FOUND);
     // The other project is untouched.
