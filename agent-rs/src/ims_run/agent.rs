@@ -736,6 +736,9 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
             } else {
                 None
             };
+            // Without the root model the run of the coverage check is not kept for the delivery.
+            let coverage_unrecorded = name == "verify_process_coverage" && view.instruction_version == "ims-plan-v3"
+                && (args.get("rootModelId").and_then(Value::as_str).is_none() || args.get("repositoryId").and_then(Value::as_str) != view.repository_id.as_deref());
             let text: String = if let Some(text) = repeated.clone() {
                 text
             } else if source_tool(&name) {
@@ -893,6 +896,9 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                 }
             };
             let mut text = text;
+            if coverage_unrecorded && !text.starts_with("{\"error\"") {
+                text.push_str("\n\nJAIne: this run was NOT kept as the coverage check for the delivery, because rootModelId (the TechSeed overview model, the root of the navigation tree) or the run's repositoryId is missing. Run it again with both, and with one expected entry for every row of the register, the overview included.");
+            }
             // The completion refuses a model whose titles are missing or identical across
             // languages, so a review that found this says so while it can still be fixed.
             if name == "review_process_model" && !text.starts_with("{\"error\"")
@@ -1091,11 +1097,11 @@ fn register_repository_setup<P: LlmProvider, B: Backend>(d: &Drive<'_, P, B>, de
 /// The `build` and `review` evidence, written from the work list and the stored reviews once
 /// every item is done. Nothing the agent says goes into them. The review evidence is left to
 /// the agent when a model still has errors, since it must explain those.
-pub(super) fn register_build_evidence(store: &Store, run_id: &str, epoch: i64) {
-    let Ok(Some(view)) = store.view(run_id) else { return };
-    let Ok(items) = store.work_items(run_id) else { return };
+pub(super) fn register_build_evidence(store: &Store, run_id: &str, epoch: i64) -> Result<(), String> {
+    let Ok(Some(view)) = store.view(run_id) else { return Err("the run could not be read".into()) };
+    let Ok(items) = store.work_items(run_id) else { return Err("the work list could not be read".into()) };
     if items.is_empty() || items.iter().any(|item| item.status != "done") {
-        return;
+        return Err("the work list is not finished".into());
     }
     let artifact = |item: &str| {
         let id = view.plan_items.iter().find(|i| i.id == item)?.artifact_id.as_deref()?;
@@ -1103,14 +1109,13 @@ pub(super) fn register_build_evidence(store: &Store, run_id: &str, epoch: i64) {
     };
     let skipped = |reason: &str| {
         let _ = store.activity(run_id, epoch, "evidence.auto", "Underlag registrerades inte av JAIne", json!({"itemId": "build", "origin": "work_list", "outcome": "skipped", "reason": reason}));
+        Err(reason.to_owned())
     };
     let (Some((pilot_build, _)), Some((_, approval))) = (artifact("pilot_build"), artifact("pilot_approval")) else {
-        skipped("the pilot_build or pilot_approval evidence is not current");
-        return;
+        return skipped("the pilot_build or pilot_approval evidence is not current");
     };
     let Ok(approval) = serde_json::from_str::<Value>(&approval) else {
-        skipped("the pilot_approval evidence is not JSON");
-        return;
+        return skipped("the pilot_approval evidence is not JSON");
     };
     let applied: Vec<&str> = approval["decisions"].as_array().into_iter().flatten().filter(|d| d["appliesTo"] == "all").filter_map(|d| d["id"].as_str()).collect();
     let processes: Vec<Value> = items.iter().map(|item| json!({
@@ -1129,6 +1134,7 @@ pub(super) fn register_build_evidence(store: &Store, run_id: &str, epoch: i64) {
         let _ = store.activity(run_id, epoch, "evidence.auto", "Underlag registrerat av JAIne", json!({
             "itemId": item, "origin": "work_list", "outcome": match result { Ok(true) => "registered", Ok(false) => "unchanged", Err(_) => "failed" }}));
     }
+    Ok(())
 }
 
 async fn checked_smoke_source<P: LlmProvider, B: Backend>(
@@ -1470,7 +1476,7 @@ async fn run_tool<P: LlmProvider, B: Backend>(
                             Ok(json!({"active": shown(&item), "contextRestart": restart}).to_string())
                         }
                         None => {
-                            register_build_evidence(store, run_id, epoch);
+                            let _ = register_build_evidence(store, run_id, epoch);
                             Ok(json!({"status": "all_items_done", "note": "Every item on the work list is done. Continue with consolidation and the checks of the plan. JAIne has registered the build evidence, and the review evidence when no model has errors."}).to_string())
                         }
                     }
@@ -1485,7 +1491,7 @@ async fn run_tool<P: LlmProvider, B: Backend>(
                     }
                     let done = store.finish_work_item(run_id, &active.id, model).map_err(err)?;
                     changed("finished", &done, &store.work_items(run_id).map_err(err)?);
-                    register_build_evidence(store, run_id, epoch);
+                    let _ = register_build_evidence(store, run_id, epoch);
                     Ok(json!({"finished": shown(&done), "note": "Call ims_work_item next for the following item."}).to_string())
                 }
                 other => Err(format!("\"{other}\" is not an action; use next, finish or list")),
@@ -1575,7 +1581,10 @@ async fn run_tool<P: LlmProvider, B: Backend>(
             if matches!(item, "build" | "review") && store.view(run_id).map_err(err)?.ok_or("run not found")?.instruction_version == "ims-plan-v3" {
                 let items = store.work_items(run_id).map_err(err)?;
                 if !items.is_empty() && items.iter().all(|i| i.status == "done") {
-                    register_build_evidence(store, run_id, epoch);
+                    // Only when JAIne could write it itself; otherwise the agent is told what is missing.
+                    if let Err(reason) = register_build_evidence(store, run_id, epoch) {
+                        return Err(format!("JAIne writes the {item} evidence itself from the work list once the pilot evidence is current, and cannot yet: {reason}. Record pilot_build and pilot_approval again with ims_record_plan_item (their saved artifacts), then JAIne records {item}. Do not save {item} yourself."));
+                    }
                     let clean = store.model_review_counts(run_id).map_err(err)?.is_some_and(|c| !c.is_empty() && c.iter().all(|(_, errors, _)| *errors == 0));
                     if item == "build" || clean {
                         return Ok(json!({"ok": true, "note": format!("JAIne records the {item} evidence itself from the work list and the stored reviews, and has made it current. What you saved for it is not used; do not record it again.")}).to_string());
@@ -1603,7 +1612,7 @@ async fn run_tool<P: LlmProvider, B: Backend>(
         "ims_request_decision" => {
             // The evidence JAIne writes itself is made current before it is judged.
             if text("purpose") == Some("delivery_review") {
-                register_build_evidence(store, run_id, epoch);
+                let _ = register_build_evidence(store, run_id, epoch);
             }
             let classes: Vec<ToolClass> = args
                 .get("classes")
