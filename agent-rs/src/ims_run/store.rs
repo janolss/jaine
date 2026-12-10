@@ -153,7 +153,8 @@ CREATE TABLE IF NOT EXISTS operations (
   state TEXT NOT NULL,
   evidence TEXT,
   intent_at INTEGER NOT NULL,
-  finished_at INTEGER
+  finished_at INTEGER,
+  touches TEXT
 );
 CREATE INDEX IF NOT EXISTS operations_run ON operations(run_id, seq);
 CREATE TABLE IF NOT EXISTS decisions (
@@ -436,6 +437,15 @@ pub(crate) fn for_data(data: &Path) -> Result<Arc<Store>, StoreError> {
     Ok(store)
 }
 
+/// Adds what an older run store lacks.
+fn migrate(conn: &Connection) -> Result<(), StoreError> {
+    let has_touches: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('operations') WHERE name='touches')", [], |r| r.get(0))?;
+    if !has_touches {
+        conn.execute_batch("ALTER TABLE operations ADD COLUMN touches TEXT")?;
+    }
+    Ok(())
+}
+
 impl Store {
     pub(crate) fn open(path: &Path) -> Result<Self, StoreError> {
         // Create the file privately first; SQLite then keeps its sidecar files alike.
@@ -445,6 +455,7 @@ impl Store {
         conn.pragma_update(None, "synchronous", "FULL")?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.execute_batch(SCHEMA)?;
+        migrate(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -2027,9 +2038,10 @@ impl Store {
                     tx.execute("UPDATE pilot_scope SET create_op=?2 WHERE run_id=?1", params![run_id, op_id])?;
                 }
             }
+            let touched = touched_models(tx, run_id, &intent.args)?.map(|models| json!(models).to_string());
             tx.execute(
                 "INSERT INTO operations (op_id, run_id, seq, epoch, tool, class, repository_id, target,
-                   args_digest, summary, state, intent_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,'intent',?11)",
+                   args_digest, summary, state, intent_at, touches) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,'intent',?11,?12)",
                 params![
                     op_id,
                     run_id,
@@ -2041,7 +2053,8 @@ impl Store {
                     intent.target,
                     intent.args_digest,
                     clip(&intent.summary, 300),
-                    now_ms()
+                    now_ms(),
+                    touched,
                 ],
             )?;
             let mut data = json!({"opId": op_id, "tool": intent.tool, "seq": seq});
@@ -2574,10 +2587,15 @@ fn validate_write_scope(tx: &Transaction, row: &Row, mandate: &Mandate, intent: 
     let raw: String = tx.query_row("SELECT request FROM decisions WHERE run_id=?1 AND decision_id=?2 AND status='approved'", params![row.run_id, mandate.decision_id], |r| r.get(0)).map_err(|_| "approved write decision is unavailable".to_owned())?;
     let decision: PendingDecision = serde_json::from_str(&raw).map_err(|_| "approved write decision is invalid".to_owned())?;
     let request = DecisionRequest { title: decision.title, summary: decision.summary, evidence: decision.evidence, repository_id: decision.repository_id, classes: decision.classes, area: decision.area, new_repository: None, languages: decision.languages };
-    validate_plan_decision(tx, row, &request, decision.purpose.as_deref()).map_err(|e| e.to_string())?;
+    validate_plan_decision(tx, row, &request, decision.purpose.as_deref()).map_err(|e| {
+        let why = e.to_string();
+        if decision.purpose.as_deref() == Some("build_write") && (why.contains("pilot_approval") || why.contains("pilot_build")) {
+            format!("{why}. An earlier write changed something the pilot model also holds (a shared symbol or the pilot itself), so JAIne took the pilot evidence back. Nothing in this write is wrong. Record pilot_build and pilot_approval again with ims_record_plan_item (the saved artifacts pilot-build and pilot-approval; save a new version only if the pilot changed), then repeat the write.")
+        } else { why }
+    })?;
     if decision.purpose.as_deref() == Some("build_write") {
         if matches!(intent.tool.as_str(), "create_process_map" | "apply_model_proposal") {
-            let id = intent.args.get("modelId").and_then(Value::as_str).ok_or_else(|| "create and register the target model before using a composite model tool".to_owned())?;
+            let id = intent.args.get("modelId").and_then(Value::as_str).ok_or_else(|| "the composite tool needs its target model first: call create_process_model for it (title, no body), then call this tool again with the modelId that returns. Nothing was changed.".to_owned())?;
             let tracked: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM models WHERE run_id=?1 AND model_id=?2)", params![row.run_id, id], |r| r.get(0)).map_err(|e| e.to_string())?;
             if !tracked { return Err("the target model is not tracked by this IMS run".into()); }
         }
@@ -2657,11 +2675,47 @@ fn pilot_title(tx: &Transaction, row: &Row) -> Result<String, StoreError> {
     Ok(title.to_owned())
 }
 
+/// Whether a model's latest review is newer than every write that can have changed it. A
+/// write that names a model, or symbols only some models hold, leaves the other models'
+/// reviews as they were; a write that names nothing identifiable can have changed any.
 fn current_model_review(tx: &Transaction, row: &Row, model_id: &str) -> Result<bool, StoreError> {
     Ok(tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM model_reviews WHERE run_id=?1 AND model_id=?2 AND write_seq=(SELECT COALESCE(MAX(seq),0) FROM operations WHERE run_id=?1 AND class!='lock' AND (state IN ('succeeded','reconciledApplied') OR json_extract(evidence,'$.mayBePartial')=1)))",
+        "SELECT EXISTS(SELECT 1 FROM model_reviews WHERE run_id=?1 AND model_id=?2 AND write_seq >= COALESCE((SELECT MAX(seq) FROM operations WHERE run_id=?1 AND class!='lock' AND (state IN ('succeeded','reconciledApplied') OR json_extract(evidence,'$.mayBePartial')=1) AND (touches IS NULL OR EXISTS(SELECT 1 FROM json_each(touches) WHERE value=?2))),0))",
         params![row.run_id, model_id], |r| r.get(0)
     )?)
+}
+
+/// The models a write can change, from the models and symbols its arguments name. None
+/// when that cannot be told, which is taken to mean every model.
+fn touched_models(tx: &Transaction, run_id: &str, args: &Value) -> Result<Option<Vec<String>>, StoreError> {
+    let entries: Vec<&Value> = std::iter::once(args).chain(args.get("items").and_then(Value::as_array).into_iter().flatten()).collect();
+    let mut models: Vec<String> = Vec::new();
+    let mut symbols: Vec<&str> = Vec::new();
+    for entry in entries {
+        let Some(map) = entry.as_object() else { continue };
+        for (key, value) in map {
+            let key = key.to_ascii_lowercase();
+            if key.ends_with("modelid") && let Some(id) = value.as_str() {
+                if !models.iter().any(|m| m == id) { models.push(id.to_owned()); }
+            } else if matches!(key.as_str(), "symbolid" | "edgeid") && let Some(id) = value.as_str() {
+                symbols.push(id);
+            }
+        }
+    }
+    if models.is_empty() && symbols.is_empty() { return Ok(None); }
+    if !symbols.is_empty() {
+        let mut held = tx.prepare("SELECT model_id, symbol_ids FROM translation_reviews WHERE run_id=?1")?;
+        let rows: Vec<(String, String)> = held.query_map([run_id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
+        for symbol in symbols {
+            let owners: Vec<&String> = rows.iter().filter(|(_, ids)| ids.contains(symbol)).map(|(model, _)| model).collect();
+            // A symbol no review has seen may belong to any model.
+            if owners.is_empty() { return Ok(None); }
+            for owner in owners {
+                if !models.contains(owner) { models.push(owner.clone()); }
+            }
+        }
+    }
+    Ok(Some(models))
 }
 
 /// A model goes to the user only when its latest review found every language titled. A

@@ -28,6 +28,11 @@ use crate::provider::{LlmProvider, Message};
 pub(crate) const MAX_ROUNDS: usize = 600;
 /// Failed tool calls in a row after which a build round reasons at the pilot's level.
 const ESCALATE_AFTER_FAILURES: usize = 3;
+/// Rounds in a row that only load tools or report a step. That is a model going round in
+/// circles, and it gets more reasoning and a plain word about it.
+const IDLE_ROUNDS: usize = 6;
+/// A tool not called for this many rounds loses its schema when the request does not fit.
+const TOOL_KEPT_ROUNDS: usize = 25;
 const MAX_NUDGES: usize = 3;
 /// How much of a refusal is kept in the run's events.
 const MAX_ERROR_TEXT: usize = 300;
@@ -379,6 +384,8 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
     let mut logged: Vec<String> = Vec::new();
     // Tool calls that failed one after another; a build that keeps failing gets more reasoning.
     let mut failed_streak = 0;
+    let mut idle_streak = 0;
+    let mut used_at: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     let mut effort: Option<Option<String>> = None;
     while round < MAX_ROUNDS {
         round += 1;
@@ -393,7 +400,7 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
             mode = Mode::Continue;
         }
         let mut role = context::reasoning_role(store, &current);
-        if role == "build" && failed_streak >= ESCALATE_AFTER_FAILURES {
+        if matches!(role, "build" | "wrapup") && (failed_streak >= ESCALATE_AFTER_FAILURES || idle_streak >= IDLE_ROUNDS) {
             role = "pilot";
         }
         let wanted = current.agent.effort_for(role).map(str::to_owned);
@@ -409,6 +416,11 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
             messages.push(Message::new("user", update));
         }
         state = now;
+        if idle_streak > 0 && idle_streak % IDLE_ROUNDS == 0 {
+            messages.push(Message::new("user", format!(
+                "For {idle_streak} rounds you have only loaded tools and reported steps, which changes nothing. Every tool in your list can be called at once, also one that ims_activate_tools says is already loaded. Call the tool for the work you were doing now, with its arguments. If something stops you, say what with ims_block."
+            )));
+        }
         let pending = match store.undelivered_messages(run_id) {
             Ok(pending) => pending,
             Err(_) => return End::Failed("Nya kommentarer kunde inte läsas.".into()),
@@ -420,10 +432,8 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
             ));
         }
         // The brief and what was said stay as sent; only the budget changes older results.
-        let tool_schemas = tools.schemas();
-        let schemas = tool_schemas.to_string();
-        let tools_digest = super::store::digest(&schemas);
-        let tool_count = tool_schemas.as_array().map_or(0, Vec::len);
+        let mut tool_schemas = tools.schemas();
+        let mut schemas = tool_schemas.to_string();
         let runtime = tokio::select! {
             biased;
             () = d.job.cancel.cancelled() => return End::Cancelled,
@@ -432,7 +442,27 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
         let limit = runtime.or(d.inference_policy.context_limit);
         let calibration = Calibration::from(&store.token_samples(&current.agent.provider, &current.agent.model).unwrap_or_default());
         let before = calibration.estimate(budget::bytes_of(&messages, schemas.len()));
-        let reduction = budget::reduce(&mut messages, schemas.len(), &calibration, limit);
+        let mut reduction = budget::reduce(&mut messages, schemas.len(), &calibration, limit);
+        let does_not_fit = |messages: &[Message], schemas: &str| {
+            limit.is_some_and(|limit| {
+                let estimate = calibration.estimate(budget::bytes_of(messages, schemas.len()));
+                estimate.cautious > budget::input_budget(limit, estimate.calibrated)
+            })
+        };
+        // Still too large: the tool schemas of tools not used lately go (a call loads one
+        // again), and then older results of any size.
+        if does_not_fit(&messages, &schemas) {
+            let pruned = if round <= TOOL_KEPT_ROUNDS { 0 } else { tools.prune(|tool| used_at.get(tool).is_some_and(|at| round - at <= TOOL_KEPT_ROUNDS)) };
+            if pruned > 0 {
+                tool_schemas = tools.schemas();
+                schemas = tool_schemas.to_string();
+            }
+            if does_not_fit(&messages, &schemas) {
+                reduction.add(budget::reduce_hard(&mut messages, schemas.len(), &calibration, limit));
+            }
+        }
+        let tools_digest = super::store::digest(&schemas);
+        let tool_count = tool_schemas.as_array().map_or(0, Vec::len);
         for result in &reduction.moved {
             if store.keep_result(run_id, &result.id, &result.tool, &result.content).is_err() {
                 return End::Failed("Ett tidigare verktygsresultat kunde inte sparas.".into());
@@ -568,6 +598,7 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
             continue;
         }
         nudges = 0;
+        idle_streak = if calls.iter().all(|call| matches!(call.function.name.as_str(), toolset::ACTIVATE | "ims_report_step")) { idle_streak + 1 } else { 0 };
         for call in calls {
             // A call that was sent is always awaited; only between calls may the run end.
             if d.job.cancel.is_cancelled() {
@@ -578,6 +609,7 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
             }
             let tool_trace = trace.tool();
             let name = call.function.name.clone();
+            used_at.insert(name.clone(), round);
             let listed = tools.is_known(&name) || toolset::MANAGED.contains(&name.as_str())
                 || tool_schemas.as_array().is_some_and(|tools| tools.iter().any(|tool| tool["function"]["name"] == name.as_str()));
             let label = if listed { name.as_str() } else { "Okänt verktyg" };
@@ -870,6 +902,10 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                 text.push_str("\n\nJAIne: this model is NOT ready for delivery: some titles are missing or identical across languages. Write every language with update_titles and review again; only real proper names go in unchangedTitles.");
             }
             let failed = text.starts_with("{\"error\"");
+            if failed && let Some(hint) = error_hint(&name, &text) {
+                text.push_str("\n\nJAIne: ");
+                text.push_str(hint);
+            }
             failed_streak = if failed { failed_streak + 1 } else { 0 };
             let mut completed = json!({"ok": !failed});
             if failed && let Ok(answer) = serde_json::from_str::<Value>(&text) && let Some(why) = answer["error"].as_str() {
@@ -934,6 +970,22 @@ fn save_transcript(store: &Store, run_id: &str, epoch: i64, prefix: &str, messag
     }
 }
 
+/// What a model needs to know to make a failed call right, for the failures seen most.
+fn error_hint(tool: &str, text: &str) -> Option<&'static str> {
+    let invalid = text.contains("Input validation error") || text.contains("is required") || text.contains("required with");
+    match tool {
+        "update_titles" if invalid => Some("update_titles takes languageId (top level or per item) and items [{symbolId (a UUID taken from the model, not a name), currentTitle (the symbol's title now, in any language), title (the new title)}]. Every item needs all three; send the items you have ids for."),
+        "move_canvas_vertices" if invalid => Some("move_canvas_vertices takes vertices [{id, x, y}] with numbers for x and y on every vertex. Read the vertices with list_canvas_vertices first and send each vertex's id and its new x and y."),
+        "ims_record_plan_item" if text.contains("must be JSON like") => Some("Save the evidence artifact as JSON of exactly that shape (one entry per model, with that model's errors and warnings from its latest review) and record it again."),
+        "link_document" if text.contains("404") => Some("the symbol id does not exist in the repository (it may have been mistyped or lost from your notes). Find it with search_symbols or get_object_documents and use the id it returns."),
+        "delete_canvas_edge" | "delete_canvas_vertex" | "move_canvas_vertices" if text.contains("was not loaded") => Some("the tool is loaded now: call it again with its arguments."),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+pub(super) fn error_hint_for_tests(tool: &str, text: &str) -> Option<&'static str> { error_hint(tool, text) }
+
 /// One page of a long text, for the read tools.
 fn page(text: &str, args: &Map<String, Value>) -> Result<(String, Option<usize>), String> {
     let offset = match args.get("offset") {
@@ -942,7 +994,7 @@ fn page(text: &str, args: &Map<String, Value>) -> Result<(String, Option<usize>)
     };
     let total = text.chars().count();
     if offset > total {
-        return Err("offset exceeds the length".into());
+        return Err(format!("offset {offset} is past the end: the text is {total} characters long, and the first page starts at offset 0"));
     }
     let page: String = text.chars().skip(offset).take(PAGE_CHARS).collect();
     let next = offset + page.chars().count();
@@ -1486,7 +1538,7 @@ async fn run_tool<P: LlmProvider, B: Backend>(
             Ok(json!({"ok": true, "informationNeed": saved}).to_string())
         }
         "ims_read_result" => {
-            let (tool, content) = store.kept_result(run_id, need("id")?).map_err(err)?.ok_or("no such result")?;
+            let (tool, content) = store.kept_result(run_id, need("id")?).map_err(err)?.ok_or("no such result: the id must be copied from a line saying \"[Left out to fit the context: … ims_read_result id=…]\". A saved artifact is read with ims_read_artifact by its name, a source with ims_source_read.")?;
             let (content, next) = page(&content, args)?;
             Ok(json!({"tool": tool, "content": content, "nextOffset": next}).to_string())
         }

@@ -85,6 +85,15 @@ impl Toolset {
         true
     }
 
+    /// Takes out the tools `keep` does not name, so that their schemas stop costing every
+    /// request. A tool called later is loaded again by the call. Returns how many went.
+    pub(super) fn prune(&mut self, keep: impl Fn(&str) -> bool) -> usize {
+        let before = self.start.len() + self.added.len();
+        self.start.retain(|n| keep(n));
+        self.added.retain(|n| keep(n));
+        before - self.start.len() - self.added.len()
+    }
+
     fn definition(&self) -> Option<Value> {
         // The names listed are those not loaded at the start, so the text stays the same.
         let others: Vec<&str> = self.allowed.iter().map(name).filter(|n| !self.start.iter().any(|s| s == n)).collect();
@@ -177,5 +186,14 @@ mod tests {
         let allowed = vec![tool("find_models"), tool("get_matrix")];
         let tools = Toolset::new(allowed, vec![], Phase::Prepare, Mode::Fresh, &[], false);
         assert_eq!(names(&tools.schemas()), ["find_models", "get_matrix"]);
+    }
+
+    #[test]
+    fn tools_not_used_lately_can_be_taken_out_and_loaded_again() {
+        let mut tools = set(Phase::Prepare, &["get_matrix"]);
+        assert_eq!(tools.prune(|tool| tool == "get_matrix"), 2);
+        assert!(!tools.is_active("find_models") && tools.is_active("get_matrix"));
+        assert!(names(&tools.schemas()).contains(&ACTIVATE));
+        assert!(tools.activate("find_models"));
     }
 }
