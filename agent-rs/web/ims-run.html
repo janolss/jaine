@@ -37,7 +37,7 @@
     </aside>
   <main id="main" class="ims-page" tabindex="-1">
     <header class="ims-header">
-      <div><p class="eyebrow">JAIne · IMS</p><h1>Agentens arbete</h1></div>
+      <h1>Skapa ledningssystem</h1>
       <span id="state" class="status-chip">Ansluter …</span>
     </header>
     <p id="connection" role="status">Hämtar bekräftat tillstånd från servern …</p>
@@ -74,7 +74,6 @@
       <div class="ims-grid">
         <article class="step-card" aria-live="polite">
           <div id="phase-card" hidden>
-            <p id="phase-eyebrow" class="eyebrow"></p>
             <p id="phase-title" class="phase-title"></p>
             <p id="phase-text"></p>
             <div id="work" hidden>
@@ -120,9 +119,13 @@
         </form>
         <p id="message-status" role="status"></p>
       </section>
-      <section class="step-card"><h2>Källor, resultat och kontroll</h2><div id="sources"></div><div id="results"></div><div id="artifact-detail" aria-live="polite"></div></section>
+      <section id="results-card" class="step-card" hidden><h2>Underlag och resultat</h2><div id="sources"></div><div id="results"></div></section>
       <section id="completion" class="step-card" hidden><h2>Avslut</h2><p id="completion-summary"></p><div id="completion-findings"></div></section>
       <details class="step-card"><summary>Händelser</summary><ol id="events"></ol></details>
+      <details id="debug-card" class="step-card"><summary>Felsökning: agentens arbetsfiler</summary>
+        <p class="hint">Agentens egna arbetsfiler. De kan inte ändras här och påverkar inte körningen.</p>
+        <div id="artifacts"></div><div id="artifact-detail" aria-live="polite"></div>
+      </details>
     </section>
     <div id="app-feedback" class="app-feedback" hidden>
       <div class="app-feedback-body">
