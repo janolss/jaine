@@ -16,7 +16,7 @@ tray app uses Rust 1.100.0.
 cd agent-rs
 cargo test
 cargo clippy --all-targets -- -D warnings
-node --test web/simple.test.cjs
+node --test web/simple.test.cjs web/ims-run.test.cjs
 python3 -m unittest discover -s scripts -p 'test_*.py'
 python3 scripts/check_platform_boundary.py
 cargo build && python3 scripts/integration_setup.py
@@ -36,7 +36,7 @@ cd agent-rs
 cargo test
 cargo clippy --all-targets -- -D warnings
 cargo fmt --check
-node --test web/simple.test.cjs
+node --test web/simple.test.cjs web/ims-run.test.cjs
 python -m unittest discover -s scripts -p "test_*.py"
 python scripts/check_platform_boundary.py
 cargo build; python scripts/integration_setup.py

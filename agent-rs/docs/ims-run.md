@@ -1,0 +1,134 @@
+# IMS runs
+
+An IMS run builds a management system (processes, overviews, navigation and
+document links) in a 2c8 repository from a folder of source documents. The
+model does the work through [modelM8](https://github.com/janolss/modelM8); the
+user approves the decisions that matter. A run is a durable record on the
+agent's side, separate from a chat session, so a closed browser tab stops
+nothing.
+
+The run view is the page `/simple/ims-run?projectId=<uuid>`. Opening a project
+in the project library of the [web UI](web-ui.md) leads there.
+
+## Start
+
+1. The user chooses a folder of source documents. The agent scans it
+   (`POST /v1/system/pick-folder`, then `POST /v1/ims/source-manifests`) and
+   saves a **source manifest**: one text file per readable document and a
+   `manifest.json` with each source's name, status and SHA-256. At most 5 000
+   files, 64 MiB per file and 128 MiB of text in all; a file's text is cut at
+   60 000 characters. Documents that cannot be read, are empty, are cut or are
+   not supported (such as archives) are listed with that status.
+2. The user chooses provider, model and reasoning level. The levels can also be
+   set per kind of work (see below).
+3. `POST /v1/ims/runs` creates the run. The request carries a client-generated
+   idempotency key, so a retry gives the same run.
+
+The task for the run is the project's description (the user's own information:
+language, name of the target repository, scope) together with the sources.
+
+## Phases
+
+The run page shows five steps:
+
+| Step | What happens | Decision |
+|---|---|---|
+| Inventera och förbered | Sources are read, a process register and a design are made. | Design and proposed target repository. |
+| Bygg pilotprocess | One representative process is chosen. | Limited write mandate for the pilot. |
+| Granska pilotprocess | The pilot is built and read back; the user reviews it. Its set-up is the template for the rest. | Pilot approval. |
+| Bygg ledningssystem | The remaining processes are built and reviewed one at a time from a work list, then consolidated. | Write mandate for the rest, before building starts. |
+| Godkänn leverans | A final check of language, document links, navigation and coverage. | Delivery approval. |
+
+The five decisions (`preparation_review`, `pilot_write`, `pilot_review`,
+`build_write`, `delivery_review`) are asked in this order and each one needs
+its evidence first.
+
+After the delivery approval the model reports and calls `ims_complete`; the run
+is then `completed`. The work plan the model follows is embedded in the agent
+(`ims-plan-v3`).
+
+## Run states
+
+`queued`, `running`, `waitingForDecision`, `stopping`, `stopped`,
+`reconciling`, `blocked` and `completed`. When the agent starts again, runs
+that were active become `stopped` and wait for **Fortsätt** (resume); a run
+waiting for a decision keeps waiting. A write whose outcome is unknown is
+recorded as such and must be reconciled before the run continues.
+
+## Decisions and write mandate
+
+Every change to 2c8 passes one write gate. A decision's approval creates the
+only authority for writing: the repository, the kinds of work (create, change,
+lock) and optionally an area. Nothing the model reports widens it. Deleting,
+configuration changes and scripts are never part of a mandate. A repository
+that does not exist is created by JAIne when the user approves, and that
+approval grants no writes. If the repository's identity or content cannot be
+confirmed, or contains models, approval is blocked or needs an extra
+confirmation; see [the web UI](web-ui.md#ims-projects-and-the-run-page).
+
+JAIne checks that the evidence a decision needs is registered and current
+before it is put to the user. Evidence is
+registered against work items; a newer version of an artifact makes an earlier
+registration stale.
+
+## Delivery check
+
+Before the delivery decision JAIne verifies what it can itself and writes the
+`build` and `review` evidence from its own record of the models that were
+built and read back. Each model's latest review must be current: a model
+changed after its review needs a new one. The model's own claim of such
+evidence is not used when JAIne could record it.
+
+`GET /v1/ims/runs/{runId}/delivery-check` returns `ready`, what is `missing`,
+the reason the coverage gate would refuse (`gate`) and the state of each
+required piece of evidence. It starts nothing and changes nothing, so it can be
+asked of a stopped run.
+
+## Reasoning level per kind of work
+
+A run has a general reasoning level and may have its own for four kinds of
+work: `design`, `pilot`, `build` and `wrapup`. The levels can be changed while
+the run is going (`POST /v1/ims/runs/{runId}/reasoning`, or the left panel of
+the run page) and apply from the next model call. During build and wrap-up the
+run uses the `pilot` level for a while when the model keeps failing or only
+loads tools and reports steps without producing results.
+
+## Context and tools
+
+The model's conversation is kept within the context limit of the provider;
+older reasoning and tool results are replaced by references it can read again,
+and tools that have not been used for a while are unloaded and loaded again
+when called. See [diagnostics](diagnostics.md#context-budget) for the figures
+that are logged. A question in the ordinary chat that uses the same local
+model makes the run wait and read its material again; the run history says so.
+
+## Messages, stop, resume and fork
+
+- **Message** (`POST …/messages`): free text to the run, 1–8 000 bytes. It is
+  not an approval. It is read when work continues.
+- **Commands** (`POST …/commands`): `stop`, `resume`, `approve`,
+  `requestChanges` and `forkFromCheckpoint`. Each carries an idempotency key
+  and the revision the client saw; a stale revision gives `409` and the
+  current run.
+- **Fork** starts a new run from a checkpoint of an earlier run. Tool calls are
+  never replayed.
+
+## Events and artifacts
+
+The run's history is an event log (`GET …/events?after=<seq>&limit=<n>`) with
+every state change in the same transaction as its event. Events carry no source
+documents or raw tool results. The model's work files are versioned
+**artifacts** (`GET …/artifacts/{artifactId}`), shown on the run page under
+*Felsökning: arbetsfiler*; the user cannot change them there and they do not
+affect the run.
+
+The run page shows the state from the server only (a snapshot and the events
+after it) and marks it as stale when it cannot be confirmed. Errors and
+confirmations appear as notices, see [the web UI](web-ui.md#notices).
+
+## Debugging
+
+With `JAINE_DEBUG_LOG=1` the agent writes `debug.log`, including what a run
+sends to its model and gets back; see [diagnostics](diagnostics.md#what-a-request-holds).
+`python3 scripts/ims_run_metrics.py [db] [runId-prefix]` sums the timings of
+a run from its store.

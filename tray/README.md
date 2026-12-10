@@ -18,7 +18,8 @@ before; the tray only replaces `jaine-agent web`.
 - Settings window: 2c8 address, API key and *tillåt ändringar* (sent with
   `PUT /v1/settings/2c8`; the agent stores the key encrypted, the tray never
   touches the files), Copilot status and sign-in, optional Codex activation and
-  ChatGPT sign-in, start at login, notifications. Codex is hidden until activated;
+  ChatGPT sign-in, start at login, notifications, update check and *Debugloggning*
+  (sets `JAINE_DEBUG_LOG=1` and restarts the agent; *Öppna loggfil* and *Nollställ loggen*). Codex is hidden until activated;
   its own tools cannot be completely disabled, as the settings window explains.
   A saved change that needs a new start of modelM8 restarts the agent.
 - *Aktivera plugin* copies the Modeling Tool plugin (`plugin/jaine.jar` in the

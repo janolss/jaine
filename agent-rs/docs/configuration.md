@@ -46,6 +46,7 @@ with higher priority exists. Copy the generated `AGENT_TOKEN` to the plugin's co
 | `OLLAMA_TIMEOUT_MS` | `900000` | Timeout per Ollama request, including loading the model. Long on purpose: local models are slow and G1 analysis is a batch job. |
 | `JAINE_IMS_INFERENCE` | Unset | Optional JSON with IMS timeout and context reporting overrides by provider and model. |
 | `JAINE_IMS_TOOLS` | Unset | `full` loads every modelM8 tool into IMS requests, to compare with the selection by phase. |
+| `JAINE_DEBUG_LOG` | Off | `1` writes `debug.log` in the data directory: calls to modelM8 and Ollama, what IMS runs send and get back, and requests to the agent. Keys and tokens are left out; document and model content is not, so it is off by default. See [diagnostics](diagnostics.md#what-a-request-holds). |
 | `JAINE_DEBUG_LOG_FULL` | Off | With `JAINE_DEBUG_LOG=1`, includes fast successful IMS polling and the redacted Ollama request bodies for IMS. |
 | `MAX_TOOL_ROUNDS` | `6` | Tool rounds per turn in the tool loop (12 in web mode; doubled for Copilot). |
 | `SOURCE_GROUNDED` | `true` | `false` uses the generic tool loop instead of the source-grounded mode. See [chat](chat.md#the-three-answering-paths). |

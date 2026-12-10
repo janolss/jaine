@@ -140,7 +140,7 @@ When a request would not fit, JAIne removes earlier reasoning, then replaces old
 
 The system message is made of the run's rules, the IMS work plan and modelM8's method for the phase (`context.systemParts` in a worker's first request). The work brief is written once when a worker starts (`context.briefParts`); later changes are added as messages. A worker whose system message and tools equal the previous one's continues that conversation (`workerContextReason: continuedConversation`).
 
-IMS says which kinds of 2c8 work a phase does (`explore` and `design` before a write mandate; `model`, `documents`, `review` and, until a pilot is approved, `scoped` with one). modelM8 decides what they need: its `activity-index` topic gives the instruction blocks, method topics and repository reads, and `_meta["modelm8/baseFor"]` on its tools the ones loaded from the start. The agent loads others with `ims_activate_tools`. With a modelM8 that has neither, every tool and all of the method are given.
+IMS says which kinds of 2c8 work a phase does (`explore` and `design` before a write mandate; `model`, `documents`, `review` and, until a pilot is approved, `scoped` with one). modelM8 decides what they need: its `activity-index` topic gives the instruction blocks, method topics and repository reads, and `_meta["modelm8/baseFor"]` on its tools the ones loaded from the start. The agent loads others with `ims_activate_tools`. modelM8 3.0.0, the release JAIne is locked to, has neither, so every tool and all of the method are given; the selection applies when a modelM8 provides them.
 
 ### Prompt prefix
 
