@@ -26,6 +26,25 @@ pub(super) fn full_catalogue() -> bool {
     std::env::var("JAINE_IMS_TOOLS").is_ok_and(|v| v.eq_ignore_ascii_case("full"))
 }
 
+/// modelM8 lets a composite tool create its model when none is named. In an IMS run JAIne
+/// only allows one the run created and tracks, so the model is made first and named.
+fn require_target_model(tool: &mut Value) {
+    let name = name(tool).to_owned();
+    if !matches!(name.as_str(), "apply_model_proposal" | "create_process_map") {
+        return;
+    }
+    let Some(parameters) = tool.pointer_mut("/function/parameters") else { return };
+    if let Some(model) = parameters.pointer_mut("/properties/modelId") {
+        model["description"] = json!("Required in an IMS run: first create the model with create_process_model (title, no body) and pass the modelId it returns. A call without it is refused.");
+    }
+    if let Some(parameters) = parameters.as_object_mut() {
+        let required = parameters.entry("required").or_insert_with(|| json!([]));
+        if let Some(required) = required.as_array_mut() && !required.iter().any(|r| r == "modelId") {
+            required.push(json!("modelId"));
+        }
+    }
+}
+
 pub(super) struct Toolset {
     /// Every modelM8 tool a run may use, in catalogue order.
     allowed: Vec<Value>,
@@ -118,6 +137,7 @@ impl Toolset {
             if let Some(tool) = tool.as_object_mut() {
                 tool.remove(BASE_FOR);
             }
+            require_target_model(tool);
         }
         let mut tools = Value::Array(tools);
         crate::tools::compact_schemas(&mut tools);
@@ -195,5 +215,17 @@ mod tests {
         assert!(!tools.is_active("find_models") && tools.is_active("get_matrix"));
         assert!(names(&tools.schemas()).contains(&ACTIVATE));
         assert!(tools.activate("find_models"));
+    }
+
+    #[test]
+    fn a_composite_tool_must_name_the_model_it_writes_to() {
+        let mut apply = json!({"type": "function", "function": {"name": "apply_model_proposal", "parameters": {"type": "object", "properties": {"modelId": {"type": "string", "description": "otherwise creates new"}}, "required": ["repositoryId"]}}});
+        require_target_model(&mut apply);
+        assert_eq!(apply["function"]["parameters"]["required"], json!(["repositoryId", "modelId"]));
+        assert!(apply["function"]["parameters"]["properties"]["modelId"]["description"].as_str().unwrap().contains("create_process_model"));
+        let mut other = tool("find_models");
+        let before = other.clone();
+        require_target_model(&mut other);
+        assert_eq!(other, before);
     }
 }
