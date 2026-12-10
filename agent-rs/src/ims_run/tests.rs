@@ -2195,4 +2195,7 @@ fn a_title_write_to_another_model_keeps_the_pilot_evidence() {
     assert!(touches_pilot_symbols(&json!({"modelId": pilot, "edgeId": "e1"}), pilot, &symbols));
     // Nothing identifiable is treated as reaching it.
     assert!(touches_pilot_symbols(&json!({"items": []}), pilot, &symbols));
+    // Linking a document to a symbol of another model leaves the pilot alone; to one of the pilot's does not.
+    assert!(!touches_pilot_symbols(&json!({"symbolId": "sym-z", "relativePath": "a.docx"}), pilot, &symbols));
+    assert!(touches_pilot_symbols(&json!({"symbolId": "sym-a", "relativePath": "a.docx"}), pilot, &symbols));
 }
