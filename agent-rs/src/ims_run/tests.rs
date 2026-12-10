@@ -2337,4 +2337,21 @@ mod delivery_after_build {
         assert!(after["gate"].as_str().unwrap().contains("older build evidence"), "{after}");
         assert!(after["evidence"].as_array().unwrap().iter().all(|r| r["status"] == "satisfied"), "{after}");
     }
+
+    #[test]
+    fn once_the_delivery_is_approved_the_agent_is_told_to_finish_and_not_to_check_again() {
+        let (store, epoch, _dir) = fixture();
+        super::agent::register_build_evidence(&store, RUN, epoch).unwrap();
+        let models: Vec<String> = store.model_review_counts(RUN).unwrap().unwrap().into_iter().map(|(model, _, _)| model).collect();
+        store.record_coverage_review(RUN, epoch, "110c9ac3-7204-442c-8fb1-81e00a8c5dd2", 13, &models, true).unwrap();
+        let asked = store.request_decision_with_identity(RUN, epoch, &delivery_request(&store), None, Some("delivery_review")).unwrap();
+        let view = store.view(RUN).unwrap().unwrap();
+        let before = super::context::next_decision(&store, &view).unwrap();
+        assert!(before.contains("Next decision"), "{before}");
+        let mut approve = cmd("approve-delivery", view.revision, CommandKind::Approve);
+        approve.decision_id = Some(asked.decision_id);
+        store.command(RUN, &approve).unwrap();
+        let after = super::context::next_decision(&store, &store.view(RUN).unwrap().unwrap()).unwrap();
+        assert!(after.contains("ims_complete") && after.contains("Do not review"), "{after}");
+    }
 }

@@ -424,7 +424,10 @@ pub(super) fn next_decision(store: &Store, view: &RunView) -> Option<String> {
     }
     let history = store.decision_history(&view.run_id).ok()?;
     let approved = |purpose: &str| history.iter().any(|d| d["status"] == "approved" && d["decision"]["purpose"] == purpose);
-    let purpose = super::store::DECISION_ORDER.iter().find(|purpose| !approved(purpose))?;
+    let Some(purpose) = super::store::DECISION_ORDER.iter().find(|purpose| !approved(purpose)) else {
+        // Everything is decided. Without this the agent sees a finished plan and checks it all again.
+        return Some("All five decisions are approved, the delivery included. Nothing is left to build, review, search or ask. Finish now: read the delivery artifact if you need its text, then call ims_complete with a short final report (target repository, models and navigation, coverage, source tracing, checks run, open findings). Do not review, search or write again.".to_owned());
+    };
     let requirements = store.readiness(&view.run_id, purpose).ok()?;
     let name = |r: &super::store::Requirement| r.id.replace('_', " ");
     let list = |status: &str| requirements.iter().filter(|r| r.status == status).map(name).collect::<Vec<_>>().join(", ");
