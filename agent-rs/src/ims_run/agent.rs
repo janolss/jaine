@@ -1569,6 +1569,19 @@ async fn run_tool<P: LlmProvider, B: Backend>(
                 let view = store.view(run_id).map_err(err)?.ok_or("run not found")?;
                 d.sources.validate_refs(d.data, &view.project_id, &view.source_manifest_id, &refs)?;
             }
+            // The build and review evidence of a finished work list is JAIne's. A record the agent
+            // writes by hand has replaced it before, with other field names, and every such
+            // change made the coverage run out of date.
+            if matches!(item, "build" | "review") && store.view(run_id).map_err(err)?.ok_or("run not found")?.instruction_version == "ims-plan-v3" {
+                let items = store.work_items(run_id).map_err(err)?;
+                if !items.is_empty() && items.iter().all(|i| i.status == "done") {
+                    register_build_evidence(store, run_id, epoch);
+                    let clean = store.model_review_counts(run_id).map_err(err)?.is_some_and(|c| !c.is_empty() && c.iter().all(|(_, errors, _)| *errors == 0));
+                    if item == "build" || clean {
+                        return Ok(json!({"ok": true, "note": format!("JAIne records the {item} evidence itself from the work list and the stored reviews, and has made it current. What you saved for it is not used; do not record it again.")}).to_string());
+                    }
+                }
+            }
             if let Some((field, shape)) = evidence_shape(item)
                 && store.view(run_id).map_err(err)?.ok_or("run not found")?.instruction_version == "ims-plan-v3"
             {
@@ -1588,6 +1601,10 @@ async fn run_tool<P: LlmProvider, B: Backend>(
             Ok(json!({"messages":entries,"nextAfter":next_after}).to_string())
         }
         "ims_request_decision" => {
+            // The evidence JAIne writes itself is made current before it is judged.
+            if text("purpose") == Some("delivery_review") {
+                register_build_evidence(store, run_id, epoch);
+            }
             let classes: Vec<ToolClass> = args
                 .get("classes")
                 .and_then(Value::as_array)

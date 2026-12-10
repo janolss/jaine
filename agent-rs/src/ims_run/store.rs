@@ -2595,7 +2595,7 @@ fn validate_write_scope(tx: &Transaction, row: &Row, mandate: &Mandate, intent: 
     })?;
     if decision.purpose.as_deref() == Some("build_write") {
         if matches!(intent.tool.as_str(), "create_process_map" | "apply_model_proposal") {
-            let id = intent.args.get("modelId").and_then(Value::as_str).ok_or_else(|| "the composite tool needs its target model first: call create_process_model for it (title, no body), then call this tool again with the modelId that returns. Nothing was changed.".to_owned())?;
+            let id = intent.args.get("modelId").and_then(Value::as_str).ok_or_else(|| "the composite tool needs its target model first: call create_process_model for it (title, no body), then call this tool again with the modelId that returns.".to_owned())?;
             let tracked: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM models WHERE run_id=?1 AND model_id=?2)", params![row.run_id, id], |r| r.get(0)).map_err(|e| e.to_string())?;
             if !tracked { return Err("the target model is not tracked by this IMS run".into()); }
         }
@@ -2920,23 +2920,23 @@ fn validate_delivery_coverage(tx: &Transaction, row: &Row) -> Result<(), StoreEr
             return Err(StoreError::Invalid(format!("process {id} needs a unique id, name and sources")));
         }
         let matches: Vec<_> = built.iter().filter(|entry| entry.get("processId").and_then(Value::as_str) == Some(id)).collect();
-        if matches.len() != 1 { return Err(StoreError::Invalid(format!("process {id} needs exactly one build record"))); }
+        if matches.len() != 1 { problems.push(format!("process {id} needs exactly one build record, found {}", matches.len())); continue; }
         let entry = matches[0];
-        let model = entry.get("modelId").and_then(Value::as_str).ok_or_else(|| StoreError::Invalid(format!("process {id} needs a model id")))?;
-        if entry.get("pilotBuildArtifactId").and_then(Value::as_str) != Some(pilot.as_str())
-            || entry.get("pilotReviewDecisionId").and_then(Value::as_str) != Some(decision) {
-            let mut missing = Vec::new();
-            if entry.get("pilotBuildArtifactId").and_then(Value::as_str) != Some(pilot.as_str()) { missing.push(format!("pilotBuildArtifactId must be {pilot}")); }
-            if entry.get("pilotReviewDecisionId").and_then(Value::as_str) != Some(decision) { missing.push(format!("pilotReviewDecisionId must be {decision}")); }
-            problems.push(format!("process {id} is not bound to the approved pilot ({})", missing.join(", ")));
-            continue;
+        let Some(model) = entry.get("modelId").and_then(Value::as_str) else { problems.push(format!("process {id} needs a modelId in its build record")); continue; };
+        let shared: Vec<&str> = pilot_decisions.get("decisions").and_then(Value::as_array).into_iter().flatten()
+            .filter(|d| d.get("appliesTo").and_then(Value::as_str) == Some("all")).filter_map(|d| d.get("id").and_then(Value::as_str)).collect();
+        let mut wrong = Vec::new();
+        if entry.get("pilotBuildArtifactId").and_then(Value::as_str) != Some(pilot.as_str()) { wrong.push(format!("pilotBuildArtifactId must be {pilot}")); }
+        if entry.get("pilotReviewDecisionId").and_then(Value::as_str) != Some(decision) { wrong.push(format!("pilotReviewDecisionId must be {decision}")); }
+        match entry.get("appliedDecisionIds").and_then(Value::as_array) {
+            None => wrong.push(format!("appliedDecisionIds (spelled exactly so) must be an array of the shared pilot decisions {}", json!(shared))),
+            Some(applied) => for id in &shared {
+                if !applied.iter().any(|v| v.as_str() == Some(*id)) { wrong.push(format!("appliedDecisionIds is missing shared pilot decision {id}")); }
+            },
         }
-        let applied = entry.get("appliedDecisionIds").and_then(Value::as_array).ok_or_else(|| StoreError::Invalid(format!("process {id} needs its applied pilot decisions")))?;
-        for shared in pilot_decisions.get("decisions").and_then(Value::as_array).into_iter().flatten().filter(|d| d.get("appliesTo").and_then(Value::as_str) == Some("all")) {
-            let shared_id = shared.get("id").and_then(Value::as_str).unwrap_or_default();
-            if !applied.iter().any(|v| v.as_str() == Some(shared_id)) {
-                problems.push(format!("process {id} is missing shared pilot decision {shared_id} in appliedDecisionIds"));
-            }
+        if !wrong.is_empty() {
+            problems.push(format!("process {id} is not bound to the approved pilot ({})", wrong.join(", ")));
+            continue;
         }
         if !coverage_models.iter().any(|id| id == model) {
             problems.push(format!("process {id} is not included in the verified process coverage"));
