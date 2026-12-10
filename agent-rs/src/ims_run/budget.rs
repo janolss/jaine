@@ -139,9 +139,15 @@ fn left_out_result(tool: &str, content: &str, id: &str) -> String {
     let source = (tool == SOURCE_READ)
         .then(|| serde_json::from_str::<Value>(content).ok())
         .flatten()
-        .and_then(|read| Some((read["name"].as_str()?.to_owned(), read["offset"].as_u64()?)));
+        .and_then(|read| Some((read["name"].as_str()?.to_owned(), read["offset"].as_u64()?, read["nextOffset"].as_u64(), read["hasMore"].as_bool().unwrap_or(false))));
     match source {
-        Some((name, offset)) => format!("{LEFT_OUT} you read the source {} from offset {offset}. Read it with ims_read_result id={id} if you need it.]", json!(name)),
+        Some((name, offset, next, more)) => {
+            let onward = match next.filter(|_| more) {
+                Some(next) => format!(" The source continues at offset {next}: continue there, not from offset 0, and write down what you need from each page in your notes before you read the next."),
+                None => " That was the end of the source.".to_owned(),
+            };
+            format!("{LEFT_OUT} you read the source {} from offset {offset}.{onward} Read this page again with ims_read_result id={id} if you need it.]", json!(name))
+        }
         None => format!("{LEFT_OUT} result of {tool}. Read it with ims_read_result id={id} if you need it.]"),
     }
 }
@@ -238,6 +244,15 @@ pub(super) fn report(estimate: Estimate, limit: Option<u64>) -> Value {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_left_out_source_page_says_where_it_continues() {
+        let page = r#"{"sourceId":"s","name":"Doc.docx","offset":8000,"text":"x","nextOffset":16000,"hasMore":true}"#;
+        let text = super::left_out_result("ims_source_read", page, "id1");
+        assert!(text.contains("from offset 8000") && text.contains("continues at offset 16000") && text.contains("not from offset 0"));
+        let last = r#"{"sourceId":"s","name":"Doc.docx","offset":16000,"text":"x","nextOffset":17000,"hasMore":false}"#;
+        assert!(super::left_out_result("ims_source_read", last, "id2").contains("end of the source"));
+    }
+
     use super::*;
 
     #[test]
