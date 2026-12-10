@@ -661,6 +661,19 @@ impl Store {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn delivery_missing(&self, run_id: &str) -> Vec<String> {
+        self.tx(|tx| {
+            let row = load(tx, run_id)?.ok_or(StoreError::NotFound)?;
+            missing_delivery_checks(tx, &row)
+        }).unwrap()
+    }
+
+    /// Whether the latest review of a model found titles missing or identical across languages.
+    pub(crate) fn translations_open(&self, run_id: &str, model_id: &str) -> bool {
+        self.tx(|tx| Ok(tx.query_row("SELECT EXISTS(SELECT 1 FROM translation_reviews WHERE run_id=?1 AND model_id=?2 AND passed=0)", params![run_id, model_id], |r| r.get(0))?)).unwrap_or(false)
+    }
+
     /// Messages the agent has not seen yet; marks them delivered.
     pub(crate) fn take_messages(&self, run_id: &str) -> Result<Vec<(i64, String)>, StoreError> {
         self.tx(|tx| {
@@ -2768,7 +2781,43 @@ pub(crate) fn navigation_model_covered(reachable: &[String], exceptions: &[Value
         && exception.get("reason").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty()))
 }
 
+/// What the delivery still lacks after the last write to the repository, all at once, so
+/// that the agent does a final sweep instead of finding the checks one refusal at a time.
+fn missing_delivery_checks(tx: &Transaction, row: &Row) -> Result<Vec<String>, StoreError> {
+    const LAST_WRITE: &str = "(SELECT COALESCE(MAX(seq),0) FROM operations WHERE run_id=?1 AND class!='lock' AND (state IN ('succeeded','reconciledApplied') OR json_extract(evidence,'$.mayBePartial')=1))";
+    let current = |table: &str, extra: &str| -> Result<bool, StoreError> {
+        Ok(tx.query_row(&format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE run_id=?1 {extra} AND write_seq={LAST_WRITE})"), [&row.run_id], |r| r.get(0))?)
+    };
+    let mut missing = Vec::new();
+    let mut stale = Vec::new();
+    let mut open_titles = Vec::new();
+    let mut models = tx.prepare("SELECT model_id FROM models WHERE run_id=?1 ORDER BY model_id")?;
+    for model in models.query_map([&row.run_id], |r| r.get::<_, String>(0))? {
+        let model = model?;
+        if !current_model_review(tx, row, &model)? { stale.push(model.clone()); }
+        let open: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM translation_reviews WHERE run_id=?1 AND model_id=?2 AND passed=0)", params![row.run_id, model], |r| r.get(0))?;
+        if open { open_titles.push(model); }
+    }
+    if !stale.is_empty() {
+        let shown: Vec<&str> = stale.iter().take(4).map(String::as_str).collect();
+        let more = stale.len().saturating_sub(shown.len());
+        missing.push(format!("{} model(s) have no review after the last write ({}{}): run review_process_model on each, then ims_record_model", stale.len(), shown.join(", "), if more > 0 { format!(" and {more} more") } else { String::new() }));
+    }
+    if !open_titles.is_empty() {
+        missing.push(format!("titles are missing or identical across languages in {}: write every language with update_titles and review again (only real proper names go in unchangedTitles)", open_titles.join(", ")));
+    }
+    if !current("document_reviews", "AND passed=1")? { missing.push("run verify_document_links for the entire repository and all languages".into()); }
+    if !current("navigation_reviews", "")? { missing.push("read the current navigation tree from the root model".into()); }
+    if !current("coverage_reviews", "")? { missing.push("run verify_process_coverage for the approved register and navigation root".into()); }
+    Ok(missing)
+}
+
 fn validate_delivery_coverage(tx: &Transaction, row: &Row) -> Result<(), StoreError> {
+    let missing = missing_delivery_checks(tx, row)?;
+    if !missing.is_empty() {
+        let list: Vec<String> = missing.iter().enumerate().map(|(i, check)| format!("({}) {check}", i + 1)).collect();
+        return Err(StoreError::Invalid(format!("before delivery, after the last write to the repository, still missing: {}. Do all of them, then ask again; any further write makes the reviews stale", list.join("; "))));
+    }
     let documents_current: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM document_reviews WHERE run_id=?1 AND passed=1 AND write_seq=(SELECT COALESCE(MAX(seq),0) FROM operations WHERE run_id=?1 AND class!='lock' AND (state IN ('succeeded','reconciledApplied') OR json_extract(evidence,'$.mayBePartial')=1)))", [&row.run_id], |r| r.get(0))?;
     if !documents_current { return Err(StoreError::Invalid("run verify_document_links for the entire repository and all languages after the last write before delivery".into())); }
     let register = plan_artifact_json(tx, row, "register")?;

@@ -603,6 +603,7 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                     continue;
                 }
             };
+            let reviewed_model = args.get("modelId").and_then(Value::as_str).map(str::to_owned);
             if args.values().any(budget::repeats_placeholder) {
                 let why = "an argument holds the line JAIne puts where older text was taken out. Nothing was done. Write the content itself; read a saved artifact with ims_read_artifact.";
                 tool_error("placeholderArgument", why);
@@ -859,6 +860,15 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                     None => clip(&outcome.for_model(&name), MAX_TOOL_TEXT),
                 }
             };
+            let mut text = text;
+            // The completion refuses a model whose titles are missing or identical across
+            // languages, so a review that found this says so while it can still be fixed.
+            if name == "review_process_model" && !text.starts_with("{\"error\"")
+                && let Some(model) = reviewed_model.as_deref()
+                && store.translations_open(run_id, model)
+            {
+                text.push_str("\n\nJAIne: this model is NOT ready for delivery: some titles are missing or identical across languages. Write every language with update_titles and review again; only real proper names go in unchangedTitles.");
+            }
             let failed = text.starts_with("{\"error\"");
             failed_streak = if failed { failed_streak + 1 } else { 0 };
             let mut completed = json!({"ok": !failed});
