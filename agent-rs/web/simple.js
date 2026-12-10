@@ -1346,89 +1346,11 @@ async function loadSettings() {
   }
 }
 
-// Feedback has two places. Work in progress ("…") is shown inline where the status line sits, with a
-// spinner, and goes away when the work ends. A notice (toast) is only for something that has just
-// finished: green when it worked, red when it failed. Opening a page or loading a list is not an
-// event, so it gives no notice. Persistent check results and anything inside a dialog stay where they are.
-function setupFeedback() {
-  if (typeof MutationObserver !== "function") return;
-  const bar = $("app-feedback");
-  const label = $("app-feedback-context");
-  const text = $("app-feedback-text");
-  let source = null;
-  let timer = null;
-  let paused = false;
-  let lastAction = 0;
-  for (const type of ["click", "submit", "change"]) {
-    document.addEventListener(type, () => (lastAction = Date.now()), true);
-  }
-  // Status lines that only describe what is on the screen never give a notice.
-  const quiet = new Set(["project-list-status", "saved-status", "project-status", "session-status"]);
-  const isError = (message) => /kunde inte|misslyck|uppdaterades inte|nekade|nekad|avstängd|fel:|fel\b/i.test(message);
-  // Says where the message comes from: the nearest heading above the status line.
-  const contextOf = (element) => {
-    for (let node = element.parentElement; node; node = node.parentElement) {
-      const heading = node.querySelector(":scope > h1, :scope > h2, :scope > h3, :scope > legend, :scope > summary");
-      if (heading && heading.textContent.trim()) {
-        return heading.textContent.trim().replace(/^\d+\s*\/\s*\d+\s*·\s*/, "").replace(/^\d+\.\s*/, "").slice(0, 60);
-      }
-    }
-    return "";
-  };
-  const hide = () => {
-    bar.hidden = true;
-    source = null;
-    clearTimeout(timer);
-  };
-  const schedule = (milliseconds) => {
-    clearTimeout(timer);
-    timer = setTimeout(() => (paused ? schedule(2000) : hide()), milliseconds);
-  };
-  const show = (element) => {
-    const message = element.textContent.trim();
-    const working = element.dataset.busy === message || /…$/.test(message)
-      || /^(Analyserar|Bygger|Läser|Sparar|Kör|Skapar|Hämtar|Kontrollerar|Startar|Stoppar|Översätter|Länkar|Ansluter|Väntar|Importerar|Rensar|Skickar)\b/.test(message);
-    element.classList.toggle("inline-working", working && !isError(message));
-    if (!message || working) {
-      if (source === element) hide();
-      return;
-    }
-    if (quiet.has(element.id)) return;
-    const error = isError(message);
-    const fresh = Date.now() - lastAction < 120000;
-    if (!error && !fresh) return;
-    source = element;
-    const where = element.getAttribute("data-context") || contextOf(element);
-    label.textContent = where;
-    label.hidden = !where;
-    text.textContent = message;
-    bar.classList.toggle("error", error);
-    bar.classList.remove("working");
-    bar.hidden = false;
-    // Notices close by themselves; hovering or focusing the bar keeps it open.
-    schedule(error ? 10000 : 6000);
-  };
-  document.querySelectorAll('[role="status"]').forEach((element) => {
-    // Status that belongs to a control (provider and login state) stays beside it.
-    const stays = element.id === "models-status" || element.id === "login-status";
-    if (element === text || stays || element.classList.contains("check-status") || element.closest("dialog")) return;
-    element.removeAttribute("role");
-    element.setAttribute("data-feedback", "");
-  });
-  new MutationObserver((records) => {
-    for (const record of records) {
-      const element = record.target.nodeType === 3 ? record.target.parentElement : record.target;
-      const owner = element && element.closest("[data-feedback]");
-      if (owner) show(owner);
-    }
-  }).observe(document.body, { childList: true, characterData: true, subtree: true });
-  for (const [start, end] of [["mouseenter", "mouseleave"], ["focusin", "focusout"]]) {
-    bar.addEventListener(start, () => (paused = true));
-    bar.addEventListener(end, () => (paused = false));
-  }
-  $("app-feedback-close").addEventListener("click", hide);
-}
-setupFeedback();
+// Notices and inline progress are shared with the run page: see feedback.js.
+JAIneFeedback.watch({
+  quiet: ["project-list-status", "saved-status", "project-status", "session-status"],
+  stays: ["models-status", "login-status"],
+});
 
 async function loadDebugLog() {
   const state = $("debug-log-state");

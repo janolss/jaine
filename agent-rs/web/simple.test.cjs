@@ -135,7 +135,9 @@ function harness(modelReplies, extraReplies = {}, search = "") {
       return { ok, status: reply.status || (ok ? 200 : 500), json: async () => reply };
     },
   };
-  vm.runInNewContext(fs.readFileSync(path.join(__dirname, "simple.js"), "utf8"), context);
+  vm.createContext(context);
+  vm.runInContext(fs.readFileSync(path.join(__dirname, "feedback.js"), "utf8"), context);
+  vm.runInContext(fs.readFileSync(path.join(__dirname, "simple.js"), "utf8"), context);
   return { elements, calls, context, timers, windowHandlers, intervals,
     dynamicElements,
     ready: new Promise(resolve => setImmediate(resolve)) };

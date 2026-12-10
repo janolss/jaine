@@ -21,13 +21,8 @@
 .ims-page li { margin: .65rem 0; overflow-wrap: anywhere; }
 .ims-page pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 28rem; overflow: auto; }
 .ims-muted { opacity: .7; }
-.ims-error { color: #b3261e; }
-.ims-warning { color: #9a5700; font-weight: 600; }
 .ims-spinner { display: inline-block; width: 1rem; height: 1rem; border: 2px solid currentColor; border-right-color: transparent; border-radius: 50%; animation: ims-turn .8s linear infinite; margin-right: .5rem; vertical-align: middle; }
 @keyframes ims-turn { to { transform: rotate(360deg); } }
-.ims-toast { position: fixed; bottom: 1.5rem; right: 1.5rem; padding: 1rem 1.5rem; color: white; border-radius: .5rem; background: #176f40; max-width: 28rem; box-shadow: 0 4px 20px #0003; }
-.ims-toast.error { background: #a32025; }
-.ims-toast.info { background: #335674; }
 
 .phase-reasoning { border: 0; padding: 0; margin: 1rem 0; }
 .phase-reasoning legend { font-weight: 600; padding: 0; }

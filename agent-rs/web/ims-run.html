@@ -7,6 +7,7 @@
   <title>IMS-körning · JAIne</title>
   <link rel="stylesheet" href="/simple/style.css">
   <link rel="stylesheet" href="/simple/ims-run.css">
+  <script src="/simple/feedback.js" defer></script>
   <script src="/simple/ims-run.js" defer></script>
 </head>
 <body>
@@ -123,7 +124,14 @@
       <section id="completion" class="step-card" hidden><h2>Avslut</h2><p id="completion-summary"></p><div id="completion-findings"></div></section>
       <details class="step-card"><summary>Händelser</summary><ol id="events"></ol></details>
     </section>
-    <div id="toast" class="ims-toast" role="status" hidden></div>
+    <div id="app-feedback" class="app-feedback" hidden>
+      <div class="app-feedback-body">
+        <strong id="app-feedback-kind"></strong>
+        <strong id="app-feedback-context" hidden></strong>
+        <p id="app-feedback-text" role="status"></p>
+      </div>
+      <button id="app-feedback-close" type="button" class="icon" aria-label="Stäng meddelandet">×</button>
+    </div>
   </main>
   </div>
 </body>

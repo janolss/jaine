@@ -12,13 +12,17 @@ function harness(responses, search = "?projectId=p&runId=r") {
       append(...items) { this.children.push(...items); },
       replaceChildren(...items) { this.children = items; },
       setAttribute(name, value) { this.attributes = { ...this.attributes, [name]: value }; },
+      addEventListener() {},
+      classList: { add(...names) { this.owner.className = `${this.owner.className || ""} ${names.join(" ")}`.trim(); },
+        remove(...names) { this.owner.className = (this.owner.className || "").split(/\s+/).filter(n => n && !names.includes(n)).join(" "); } },
       get childElementCount() { return this.children.length; },
     });
+    nodes.get(id).classList.owner = nodes.get(id);
     return nodes.get(id);
   }
   const timers = [];
   const calls = [];
-  node("toast").hidden = true;
+  node("app-feedback").hidden = true;
   const context = vm.createContext({
     document: { getElementById: node, createElement: () => node(`dynamic-${nodes.size}`) },
     location: { search, hash: "#secret", pathname: "/simple/ims-run" },
@@ -40,6 +44,7 @@ function harness(responses, search = "?projectId=p&runId=r") {
     Date,
     Math,
   });
+  vm.runInContext(fs.readFileSync(path.join(__dirname, "feedback.js"), "utf8"), context);
   vm.runInContext(fs.readFileSync(path.join(__dirname, "ims-run.js"), "utf8"), context);
   return { node, calls, timers, context };
 }
@@ -88,12 +93,12 @@ test("old completion is not toasted on reload; new server event is toasted", asy
     response({ events: [event(4, "run.completed")], gap: false }),
   ]);
   await flush();
-  assert.equal(h.node("toast").hidden, true);
+  assert.equal(h.node("app-feedback").hidden, true);
   assert.equal(h.node("events").children.length, 1);
   h.timers.shift()();
   await flush();
-  assert.equal(h.node("toast").hidden, false);
-  assert.match(h.node("toast").textContent, /run.completed/);
+  assert.equal(h.node("app-feedback").hidden, false);
+  assert.match(h.node("app-feedback-text").textContent, /run.completed/);
   assert.equal(h.node("events").children.length, 2);
 });
 
@@ -108,7 +113,7 @@ test("completed run shows each open finding as text on reload without replaying 
   const [heading, list] = h.node("completion-findings").children;
   assert.match(heading.textContent, /Kvarstående/);
   assert.deepEqual(list.children.map(item => item.textContent), ["<b>Fel ett</b>", "Fel två"]);
-  assert.equal(h.node("toast").hidden, true);
+  assert.equal(h.node("app-feedback").hidden, true);
   assert.equal(h.node("back").href, "/simple/?ims=run#secret");
 });
 
@@ -126,7 +131,8 @@ test("command sends revision and decision ID, stale revision displays current sn
   assert.equal(sent.expectedRevision, 7);
   assert.equal(sent.decisionId, "d");
   assert.equal(sent.idempotencyKey, "unique-key");
-  assert.match(h.node("connection").textContent, /ändrats/);
+  assert.match(h.node("app-feedback-text").textContent, /ändrats/);
+  assert.match(h.node("app-feedback").className, /error/);
 });
 
 test("successful command reads the wrapped run and follows a forked run", async () => {
@@ -162,8 +168,8 @@ test("active run shows progress; a new failure gets a red toast without claiming
   h.timers.shift()();
   await flush();
   assert.equal(h.node("progress").hidden, true);
-  assert.match(h.node("toast").className, /error/);
-  assert.equal(h.node("toast").hidden, false);
+  assert.match(h.node("app-feedback").className, /error/);
+  assert.equal(h.node("app-feedback").hidden, false);
 });
 
 test("blocked run restores current reason and unknown writes without replaying old failure", async () => {
@@ -184,7 +190,7 @@ test("blocked run restores current reason and unknown writes without replaying o
   assert.equal(h.node("unresolved-operations").children[0].textContent, "Skriv <pilot> · okänt utfall");
   assert.match(h.node("resume-guidance").textContent, /Fortsätt.*stämma av/);
   assert.equal(h.node("resume").disabled, false);
-  assert.equal(h.node("toast").hidden, true);
+  assert.equal(h.node("app-feedback").hidden, true);
   await h.node("resume").onclick();
   await flush();
   assert.equal(h.node("block-detail").hidden, true);
@@ -239,7 +245,7 @@ test("new run sends the selected provider and model with a picker-bound manifest
   h.timers.shift()();
   await flush();
   assert.equal(h.node("state").textContent, "completed");
-  assert.equal(h.node("toast").hidden, false);
+  assert.equal(h.node("app-feedback").hidden, false);
 });
 
 test("run list uses server envelope and progress follows structured provider/tool events", async () => {
@@ -281,7 +287,7 @@ test("reopening a long run pages through its full history without replaying old 
   ]);
   await flush();
   assert.equal(h.node("events").children.length, 220);
-  assert.equal(h.node("toast").hidden, true);
+  assert.equal(h.node("app-feedback").hidden, true);
 });
 
 test("decision evidence opens the versioned artifact and renders source text as data", async () => {
@@ -325,7 +331,11 @@ test("retry after a transient create error reuses manifest and idempotency key",
   h.node("model").value = "m";
   await h.node("pick").onclick();
   await h.node("create").onclick();
-  assert.match(h.node("connection").textContent, /Backend unavailable/);
+  assert.match(h.node("app-feedback-text").textContent, /Backend unavailable/);
+  assert.match(h.node("app-feedback").className, /error/);
+  assert.equal(h.node("app-feedback-text").attributes.role, "alert");
+  assert.equal(h.node("app-feedback").hidden, false);
+  assert.doesNotMatch(h.node("connection").className, /ims-error/);
   await h.node("create").onclick();
   assert.equal(h.calls.filter(call => call.url === "/v1/ims/source-manifests").length, 1);
   const creates = h.calls.filter(call => call.url === "/v1/ims/runs").map(call => call.options.body);
@@ -525,4 +535,24 @@ test("the left panel shows the open project, its instruction and the settings ge
   assert.equal(h.node("project-instruction").textContent, "Bygg ett ledningssystem.");
   assert.equal(h.node("project-instruction").hidden, false);
   assert.match(h.node("settings-link").href, /^\/simple\/\?settings=1#/);
+});
+
+test("an error stays until it is closed; a success closes by itself; the cause can take an error away", async () => {
+  const h = harness([response(view(1, 1))]);
+  await flush();
+  const feedback = h.context.JAIneFeedback;
+  feedback.notify("Något gick fel", { error: true, key: "connection" });
+  assert.equal(h.node("app-feedback-kind").textContent, "⚠ Fel");
+  assert.equal(h.node("app-feedback-text").attributes.role, "alert");
+  const before = h.timers.length;
+  feedback.notify("Det gick bra", {});
+  assert.equal(h.node("app-feedback-kind").textContent, "✓ Klart");
+  assert.equal(h.node("app-feedback-text").attributes.role, "status");
+  assert.equal(h.timers.length, before + 1);
+  feedback.notify("Något gick fel", { error: true, key: "connection" });
+  assert.equal(h.timers.length, before + 1, "an error sets no timer");
+  feedback.clear("other");
+  assert.equal(h.node("app-feedback").hidden, false);
+  feedback.clear("connection");
+  assert.equal(h.node("app-feedback").hidden, true);
 });

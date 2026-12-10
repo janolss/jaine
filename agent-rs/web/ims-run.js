@@ -10,7 +10,6 @@ let cursor = 0;
 let initialEventsLoaded = false;
 let startedAt = Date.now();
 let startInitialized = false;
-let toastTimer;
 let lastTool = null;
 let legacyModelWait = null;
 let modelLoad = 0;
@@ -38,6 +37,7 @@ async function loadSidebarProject() {
 }
 $("settings-link").href = `/simple/?settings=1#${encodeURIComponent(token)}`;
 loadSidebarProject().catch(() => {});
+JAIneFeedback.watch({ stays: ["connection", "model-status", "block-detail"] });
 
 async function request(path, options = {}) {
   const response = await fetch(path, {
@@ -57,8 +57,9 @@ async function request(path, options = {}) {
 }
 
 function showError(error) {
-  $("connection").textContent = `Kunde inte bekräfta körningens tillstånd: ${error.message}`;
-  $("connection").className = "ims-error";
+  JAIneFeedback.notify(`Kunde inte bekräfta körningens tillstånd: ${error.message}`, { error: true, key: "connection" });
+  $("connection").textContent = "Tillståndet är inte bekräftat just nu.";
+  $("connection").className = "";
   $("state").textContent = run ? `${run.state} (inaktuell)` : "Ej ansluten";
   for (const id of ["stop", "resume", "fork", "approve", "request-changes"]) $(id).disabled = true;
 }
@@ -141,6 +142,7 @@ function render(snapshot) {
   $("run").hidden = false;
   $("connection").textContent = `Bekräftad revision ${run.revision} · senast uppdaterad ${run.updatedAt ? new Date(run.updatedAt).toLocaleString("sv-SE") : "okänd tid"}`;
   $("connection").className = "";
+  JAIneFeedback.clear("connection");
   $("state").textContent = run.state;
   if (run.agent) $("state").title = [run.agent.provider, run.agent.model, run.agent.reasoningEffort].filter(Boolean).join(" · ");
   showRunReasoning();
@@ -375,15 +377,11 @@ async function openArtifact(artifactId) {
 }
 
 function toast(event) {
-  const level = event.kind === "run.failed" ? "error" : event.kind === "stop.confirmed" ? "info" : "success";
-  const node = $("toast");
-  node.className = `ims-toast ${level}`;
-  node.textContent = event.kind === "stop.confirmed"
+  const kind = event.kind === "run.failed" ? "error" : event.kind === "stop.confirmed" ? "info" : "success";
+  JAIneFeedback.notify(event.kind === "stop.confirmed"
     ? `Avbrottet bekräftat. ${event.data?.unknownWrites ? "Skrivutfall behöver stämmas av." : "Inga okända skrivutfall."}`
-    : fieldText(event.message).split("\nKvarstående granskningsfynd:\n")[0] || (level === "error" ? "Körningen misslyckades" : "Körningen är klar");
-  node.hidden = false;
-  clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => { node.hidden = true; }, 7000);
+    : fieldText(event.message).split("\nKvarstående granskningsfynd:\n")[0] || (kind === "error" ? "Körningen misslyckades" : "Körningen är klar"),
+  { kind, context: "Körningen", key: "run" });
 }
 
 function appendEvents(events, notify) {
@@ -505,7 +503,7 @@ async function command(name, extra = {}) {
   } catch (error) {
     if (error.status === 409 && error.body?.run) {
       render(error.body.run);
-      $("connection").textContent = "Körningen hade ändrats. Granska den nya revisionen innan du försöker igen.";
+      JAIneFeedback.notify("Körningen hade ändrats. Granska den nya revisionen innan du försöker igen.", { error: true });
     } else {
       showError(error);
     }
@@ -569,7 +567,7 @@ $("approve").onclick = async () => {
 };
 $("request-changes").onclick = () => {
   const note = $("decision-note").value.trim();
-  if (!note) { $("connection").textContent = "Beskriv vilken riktad ändring som behövs."; return; }
+  if (!note) { JAIneFeedback.notify("Beskriv vilken riktad ändring som behövs.", { error: true }); return; }
   command("requestChanges", { decisionId: run?.pendingDecision?.decisionId || run?.pendingDecision?.id, note });
 };
 $("pick").onclick = async () => {
@@ -709,7 +707,7 @@ async function loadProviders() {
 }
 $("create").onclick = async () => {
   if (!pendingCreate && (!selectionToken || $("model").disabled || !$("model").value)) {
-    $("connection").textContent = "Välj källmapp och en tillgänglig modell."; return;
+    JAIneFeedback.notify("Välj källmapp och en tillgänglig modell.", { error: true }); return;
   }
   $("create").disabled = true;
   try {
