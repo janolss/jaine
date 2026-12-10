@@ -279,6 +279,20 @@ pub(crate) struct AgentChoice {
     pub(crate) model: String,
     #[serde(default)]
     pub(crate) reasoning_effort: Option<String>,
+    /// A level for one kind of work (see `REASONING_ROLES`); it takes the place of
+    /// `reasoning_effort` while the run does that work.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub(crate) reasoning_by_phase: std::collections::BTreeMap<String, String>,
+}
+
+/// The kinds of work a run can have its own reasoning level for.
+pub(crate) const REASONING_ROLES: [&str; 4] = ["design", "pilot", "build", "wrapup"];
+
+impl AgentChoice {
+    /// The level for a kind of work: its own, else the run's general one.
+    pub(crate) fn effort_for(&self, role: &str) -> Option<&str> {
+        self.reasoning_by_phase.get(role).or(self.reasoning_effort.as_ref()).map(String::as_str)
+    }
 }
 
 /// The server-projected state of a run: the only thing a client renders from.

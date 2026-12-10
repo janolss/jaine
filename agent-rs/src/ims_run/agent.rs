@@ -26,6 +26,8 @@ use super::toolset::{self, Toolset};
 use crate::provider::{LlmProvider, Message};
 
 pub(crate) const MAX_ROUNDS: usize = 600;
+/// Failed tool calls in a row after which a build round reasons at the pilot's level.
+const ESCALATE_AFTER_FAILURES: usize = 3;
 const MAX_NUDGES: usize = 3;
 /// How much of a refusal is kept in the run's events.
 const MAX_ERROR_TEXT: usize = 300;
@@ -375,6 +377,9 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
     let previous_context = store.last_inference_context(run_id).ok().flatten();
     // The messages already written to the debug log, so each is written once.
     let mut logged: Vec<String> = Vec::new();
+    // Tool calls that failed one after another; a build that keeps failing gets more reasoning.
+    let mut failed_streak = 0;
+    let mut effort: Option<Option<String>> = None;
     while round < MAX_ROUNDS {
         round += 1;
         if d.job.cancel.is_cancelled() {
@@ -386,6 +391,18 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
         };
         if mode == Mode::Reconcile && current.state == super::RunState::Running {
             mode = Mode::Continue;
+        }
+        let mut role = context::reasoning_role(store, &current);
+        if role == "build" && failed_streak >= ESCALATE_AFTER_FAILURES {
+            role = "pilot";
+        }
+        let wanted = current.agent.effort_for(role).map(str::to_owned);
+        if effort.as_ref() != Some(&wanted) {
+            d.provider.set_effort(wanted.as_deref());
+            if effort.is_some() || wanted.is_some() {
+                let _ = store.activity(run_id, epoch, "reasoning.changed", "Resonemangsnivån ändrades", json!({"role": role, "level": wanted, "by": "phase"}));
+            }
+            effort = Some(wanted);
         }
         let now = context::State::of(&current).with_next(context::next_decision(store, &current));
         if let Some(update) = now.update_since(&state) {
@@ -838,6 +855,7 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                 }
             };
             let failed = text.starts_with("{\"error\"");
+            failed_streak = if failed { failed_streak + 1 } else { 0 };
             let mut completed = json!({"ok": !failed});
             if failed && let Ok(answer) = serde_json::from_str::<Value>(&text) && let Some(why) = answer["error"].as_str() {
                 completed["error"] = json!(clip(why, MAX_ERROR_TEXT));

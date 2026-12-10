@@ -118,11 +118,26 @@ struct CreateBody {
     model: String,
     #[serde(default)]
     reasoning_effort: Option<String>,
+    #[serde(default)]
+    reasoning_by_phase: std::collections::BTreeMap<String, String>,
 }
 
 /// Identifies the embedded IMS work plan used by new runs.
 fn default_instruction_version() -> String {
     "ims-plan-v3".into()
+}
+
+/// Why a per-phase reasoning table cannot be used, if it cannot.
+fn invalid_phase_levels(levels: &std::collections::BTreeMap<String, String>) -> Option<String> {
+    levels.iter().find_map(|(role, level)| {
+        if !super::REASONING_ROLES.contains(&role.as_str()) {
+            Some(format!("Unknown reasoningByPhase key {role}; use one of {}", super::REASONING_ROLES.join(", ")))
+        } else if !crate::chat::valid_reasoning_effort(level) {
+            Some(format!("Invalid reasoningByPhase level for {role}"))
+        } else {
+            None
+        }
+    })
 }
 
 pub(crate) async fn create(State(state): State<Arc<AppState>>, headers: HeaderMap, body: Bytes) -> Response {
@@ -139,6 +154,9 @@ pub(crate) async fn create(State(state): State<Arc<AppState>>, headers: HeaderMa
     }
     if body.reasoning_effort.as_deref().is_some_and(|effort| !crate::chat::valid_reasoning_effort(effort)) {
         return respond(StatusCode::BAD_REQUEST, json!({"error": "Invalid reasoningEffort"}));
+    }
+    if let Some(why) = invalid_phase_levels(&body.reasoning_by_phase) {
+        return respond(StatusCode::BAD_REQUEST, json!({"error": why}));
     }
     if canonical_uuid(&body.source_manifest_id).is_none() {
         return respond(StatusCode::BAD_REQUEST, json!({"error": "Invalid sourceManifestId"}));
@@ -160,6 +178,7 @@ pub(crate) async fn create(State(state): State<Arc<AppState>>, headers: HeaderMa
             provider: body.provider,
             model: body.model,
             reasoning_effort: body.reasoning_effort,
+            reasoning_by_phase: body.reasoning_by_phase,
         };
         store.create_run(&body.project_id, &body.idempotency_key, &body.source_manifest_id, &instruction, &agent)
     })
@@ -341,6 +360,50 @@ struct MessageBody {
 }
 
 /// Free chat with the run. It is not a command: it never approves, stops or widens anything.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ReasoningBody {
+    #[serde(default)]
+    reasoning_effort: Option<String>,
+    #[serde(default)]
+    reasoning_by_phase: std::collections::BTreeMap<String, String>,
+}
+
+/// Changes the reasoning levels of a run; the body replaces both settings.
+pub(crate) async fn reasoning(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    ApiPath(run_id): ApiPath<String>,
+    body: Bytes,
+) -> Response {
+    if !authorized(&headers, &state) {
+        return respond(StatusCode::UNAUTHORIZED, json!({"error": "Unauthorized"}));
+    }
+    let Ok(body) = serde_json::from_slice::<ReasoningBody>(&body) else {
+        return respond(StatusCode::BAD_REQUEST, json!({"error": "Invalid request"}));
+    };
+    if body.reasoning_effort.as_deref().is_some_and(|effort| !crate::chat::valid_reasoning_effort(effort)) {
+        return respond(StatusCode::BAD_REQUEST, json!({"error": "Invalid reasoningEffort"}));
+    }
+    if let Some(why) = invalid_phase_levels(&body.reasoning_by_phase) {
+        return respond(StatusCode::BAD_REQUEST, json!({"error": why}));
+    }
+    let engine = match engine_for(&state) {
+        Ok(engine) => engine,
+        Err(response) => return response,
+    };
+    if let Err(response) = visible_run(&state, &engine, &run_id).await {
+        return response;
+    }
+    let store = engine.store.clone();
+    let id = run_id.clone();
+    match tokio::task::spawn_blocking(move || store.set_reasoning(&id, body.reasoning_effort, body.reasoning_by_phase)).await {
+        Ok(Ok(())) => respond(StatusCode::OK, json!(engine.store.view(&run_id).ok().flatten())),
+        Ok(Err(error)) => error_response(error, None),
+        Err(_) => respond(StatusCode::SERVICE_UNAVAILABLE, json!({"error": "Run storage failed"})),
+    }
+}
+
 pub(crate) async fn message(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,

@@ -632,6 +632,35 @@ impl Store {
         })
     }
 
+    /// Changes the reasoning levels of a run that is not completed. They take effect from
+    /// the agent's next request.
+    pub(crate) fn set_reasoning(
+        &self,
+        run_id: &str,
+        effort: Option<String>,
+        by_phase: std::collections::BTreeMap<String, String>,
+    ) -> Result<(), StoreError> {
+        self.tx(|tx| {
+            let mut row = load(tx, run_id)?.ok_or(StoreError::NotFound)?;
+            if row.state == RunState::Completed {
+                return Err(StoreError::Invalid("the run is completed".into()));
+            }
+            row.agent.reasoning_effort = effort;
+            row.agent.reasoning_by_phase = by_phase;
+            row.event_seq += 1;
+            let data = json!({"reasoningEffort": row.agent.reasoning_effort, "reasoningByPhase": row.agent.reasoning_by_phase, "by": "user"});
+            tx.execute(
+                "INSERT INTO events (run_id, seq, at, kind, level, message, data) VALUES (?1,?2,?3,'reasoning.changed','info',?4,?5)",
+                params![run_id, row.event_seq, now_ms(), "Resonemangsnivåerna ändrades", data.to_string()],
+            )?;
+            tx.execute(
+                "UPDATE runs SET agent = ?2, event_seq = ?3 WHERE run_id = ?1",
+                params![run_id, json_text(&row.agent), row.event_seq],
+            )?;
+            Ok(())
+        })
+    }
+
     /// Messages the agent has not seen yet; marks them delivered.
     pub(crate) fn take_messages(&self, run_id: &str) -> Result<Vec<(i64, String)>, StoreError> {
         self.tx(|tx| {
@@ -1304,6 +1333,7 @@ impl Store {
             "search.reused" => "search.reused",
             "evidence.auto" => "evidence.auto",
             "readiness.checked" => "readiness.checked",
+            "reasoning.changed" => "reasoning.changed",
             _ => return Err(StoreError::Invalid("unknown activity kind".into())),
         };
         let message = clip(message, MAX_EVENT_MESSAGE);
@@ -2385,7 +2415,7 @@ fn load(tx: &Transaction, run_id: &str) -> Result<Option<Row>, StoreError> {
                     agent: from_json(r.get(17)?).unwrap_or(AgentChoice {
                         provider: String::new(),
                         model: String::new(),
-                        reasoning_effort: None,
+                        reasoning_effort: None, reasoning_by_phase: Default::default(),
                     }),
                 })
             },

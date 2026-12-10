@@ -8974,7 +8974,7 @@ async fn ims_run_lives_on_the_server_and_is_driven_by_commands() {
     let project_id = project["id"].as_str().unwrap().to_owned();
     let manifest = Uuid::new_v4().to_string();
     // Exercise continuation of a run created before the current plan version.
-    let choice = crate::ims_run::AgentChoice { provider: "ollama".into(), model: "test".into(), reasoning_effort: None };
+    let choice = crate::ims_run::AgentChoice { provider: "ollama".into(), model: "test".into(), reasoning_effort: None, reasoning_by_phase: Default::default() };
     let (created, fresh) = engine.store.create_run(&project_id, "start-1", &manifest, "i1", &choice).unwrap();
     assert!(fresh);
     let run = created.run_id.clone();

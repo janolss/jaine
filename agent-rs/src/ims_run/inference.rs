@@ -591,7 +591,7 @@ mod tests {
         AgentChoice {
             provider: "ollama".into(),
             model: "test".into(),
-            reasoning_effort: None,
+            reasoning_effort: None, reasoning_by_phase: Default::default(),
         }
     }
 
@@ -918,7 +918,7 @@ mod tests {
         // Thinking off keeps the replies short.
         let provider = crate::ollama::OllamaClient::new(&config).unwrap().with_thinking(Some("off"));
         let job = job();
-        let agent = AgentChoice { provider: "ollama".into(), model, reasoning_effort: None };
+        let agent = AgentChoice { provider: "ollama".into(), model, reasoning_effort: None, reasoning_by_phase: Default::default() };
         let filler = "En syntetisk rad om en påhittad process. ".repeat(200);
         let mut messages = vec![
             Message::new("system", format!("Svara med ett ord. {filler}")),
