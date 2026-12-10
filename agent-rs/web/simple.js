@@ -2,6 +2,7 @@
 
 const $ = id => document.getElementById(id);
 const token = decodeURIComponent(location.hash.slice(1));
+const openSettingsOnLoad = new URLSearchParams(location.search).get("settings") === "1";
 history.replaceState(null, "", location.pathname);
 let loggedIn = false;
 let session = null;
@@ -1280,6 +1281,7 @@ function openSettings() {
 }
 
 $("settings-open").addEventListener("click", openSettings);
+if (openSettingsOnLoad) openSettings();
 $("settings-close").addEventListener("click", () => $("settings").close?.());
 
 // Narrow window: the panel slides over the page ("open"). Wide window: it is

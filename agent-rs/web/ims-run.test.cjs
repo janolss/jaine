@@ -11,6 +11,7 @@ function harness(responses, search = "?projectId=p&runId=r") {
       hidden: false, disabled: false, textContent: "", value: "", children: [],
       append(...items) { this.children.push(...items); },
       replaceChildren(...items) { this.children = items; },
+      setAttribute(name, value) { this.attributes = { ...this.attributes, [name]: value }; },
       get childElementCount() { return this.children.length; },
     });
     return nodes.get(id);
@@ -25,6 +26,8 @@ function harness(responses, search = "?projectId=p&runId=r") {
     crypto: { randomUUID: () => "unique-key" },
     fetch: async (url, options) => {
       calls.push({ url, options });
+      // The project info of the left panel is not part of what a test scripts.
+      if (String(url).startsWith("/v1/projects/")) return { ok: true, status: 200, json: async () => ({ id: "p", definition: { name: "Projekt P", description: "Bygg ett ledningssystem." } }) };
       const answer = responses.shift();
       assert.ok(answer, `unexpected request: ${url}`);
       return { ok: !answer.status || answer.status < 400, status: answer.status || 200, json: async () => answer.body };
@@ -513,4 +516,13 @@ test("a run without phases shows no stepper", async () => {
   await flush();
   assert.equal(h.node("phases").hidden, true);
   assert.equal(h.node("phase-card").hidden, true);
+});
+
+test("the left panel shows the open project, its instruction and the settings gear", async () => {
+  const h = harness([response(view(1, 1)), response({ events: [], nextSeq: 0 })]);
+  await flush();
+  assert.equal(h.node("project-name").textContent, "Projekt P");
+  assert.equal(h.node("project-instruction").textContent, "Bygg ett ledningssystem.");
+  assert.equal(h.node("project-instruction").hidden, false);
+  assert.match(h.node("settings-link").href, /^\/simple\/\?settings=1#/);
 });
