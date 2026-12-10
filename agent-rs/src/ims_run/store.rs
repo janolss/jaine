@@ -796,6 +796,32 @@ impl Store {
     }
 
     /// Runs that were active when the server last stopped, for the start-up check.
+    /// The projects that have runs.
+    pub(crate) fn project_ids_with_runs(&self) -> Result<Vec<String>, StoreError> {
+        self.tx(|tx| Ok(tx.prepare("SELECT DISTINCT project_id FROM runs")?.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?))
+    }
+
+    /// Removes every run of a project with all that belongs to it. A run that is still working
+    /// (a worker may be using it) blocks the deletion and nothing is removed.
+    pub(crate) fn delete_project_runs(&self, project_id: &str) -> Result<usize, StoreError> {
+        self.tx(|tx| {
+            let working: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM runs WHERE project_id = ?1 AND state IN ('queued','running','stopping','reconciling')",
+                [project_id], |r| r.get(0))?;
+            if working > 0 {
+                return Err(StoreError::Invalid("a run of the project is still working".into()));
+            }
+            let tables: Vec<String> = tx.prepare(
+                "SELECT m.name FROM sqlite_master m JOIN pragma_table_info(m.name) c
+                 WHERE m.type = 'table' AND c.name = 'run_id' AND m.name != 'runs'",
+            )?.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
+            for table in tables {
+                tx.execute(&format!("DELETE FROM \"{table}\" WHERE run_id IN (SELECT run_id FROM runs WHERE project_id = ?1)"), [project_id])?;
+            }
+            Ok(tx.execute("DELETE FROM runs WHERE project_id = ?1", [project_id])?)
+        })
+    }
+
     pub(crate) fn active_run_ids(&self) -> Result<Vec<String>, StoreError> {
         self.tx(|tx| {
             Ok(tx
@@ -1803,6 +1829,18 @@ impl Store {
         Ok(checkpoint)
     }
 
+    /// True once the pilot and the delivery are approved on the current evidence and nothing
+    /// was written since: the run may only finish.
+    pub(crate) fn delivery_approved_current(&self, run_id: &str) -> bool {
+        self.tx(|tx| {
+            let row = load(tx, run_id)?.ok_or(StoreError::NotFound)?;
+            Ok(row.instruction_version == "ims-plan-v3"
+                && approved_evidence(tx, &row, "pilot_review", "pilot_build")?
+                && approved_evidence(tx, &row, "delivery_review", "delivery")?
+                && delivery_approval_current(tx, &row)?)
+        }).unwrap_or(false)
+    }
+
     pub(crate) fn complete(&self, run_id: &str, epoch: i64, summary: &str) -> Result<RunView, StoreError> {
         let summary = clip(summary, MAX_EVENT_MESSAGE);
         self.owned(run_id, epoch, &[RunState::Running], |tx, row| {
@@ -1813,14 +1851,20 @@ impl Store {
                 if !outstanding.is_empty() {
                     return Err(StoreError::Invalid(format!("IMS plan items need current evidence: {}", outstanding.join(", "))));
                 }
-                if row.instruction_version == "ims-plan-v3" && (!approved_evidence(tx, row, "pilot_review", "pilot_build")?
-                    || !approved_evidence(tx, row, "delivery_review", "delivery")?) {
-                    return Err(StoreError::Invalid("the current pilot and delivery must be approved before completion".into()));
+                if row.instruction_version == "ims-plan-v3" {
+                    let stale: Vec<&str> = [("pilot_review", "pilot_build", "pilot"), ("delivery_review", "delivery", "delivery")].into_iter()
+                        .filter_map(|(purpose, item, name)| (!approved_evidence(tx, row, purpose, item).unwrap_or(false)).then_some(name)).collect();
+                    if !stale.is_empty() {
+                        return Err(StoreError::Invalid(format!(
+                            "the approval of the {} does not cover the current evidence: an artifact it rests on was saved again after the approval. Do not save or register anything else. Ask for that decision again with ims_request_decision, listing the current artifacts, and finish when it is approved.",
+                            stale.join(" and the ")
+                        )));
+                    }
                 }
                 if row.instruction_version == "ims-plan-v3" {
                     validate_pilot_decisions(tx, row)?;
                     validate_delivery_coverage(tx, row)?;
-                    let current_approval: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM delivery_approvals a JOIN decisions d ON d.decision_id=a.decision_id AND d.run_id=a.run_id WHERE a.run_id=?1 AND d.status='approved' AND a.write_seq=(SELECT COALESCE(MAX(seq),0) FROM operations WHERE run_id=?1 AND class!='lock' AND (state IN ('succeeded','reconciledApplied') OR json_extract(evidence,'$.mayBePartial')=1)) AND a.decision_id=(SELECT decision_id FROM decisions WHERE run_id=?1 AND json_extract(request,'$.purpose')='delivery_review' ORDER BY requested_at DESC, rowid DESC LIMIT 1))", [&row.run_id], |r| r.get(0))?;
+                    let current_approval = delivery_approval_current(tx, row)?;
                     if !current_approval { return Err(StoreError::Invalid("the current delivery needs approval after the last write".into())); }
                     let models: Vec<(String, bool)> = tx.prepare("SELECT model_id, verified FROM models WHERE run_id=?1")?
                         .query_map([&row.run_id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
@@ -2656,6 +2700,13 @@ fn current_evidence(tx: &Transaction, row: &Row, id: &str) -> Result<String, Sto
         .ok_or_else(|| StoreError::Invalid(format!("current evidence is required for {id}")))
 }
 
+/// Whether the delivery was approved after the last write and the pilot and delivery
+/// approvals still rest on the current evidence. From then on nothing is left to do but
+/// finish: any further save or write would make the approval stale.
+fn delivery_approval_current(tx: &Transaction, row: &Row) -> Result<bool, StoreError> {
+    Ok(tx.query_row("SELECT EXISTS(SELECT 1 FROM delivery_approvals a JOIN decisions d ON d.decision_id=a.decision_id AND d.run_id=a.run_id WHERE a.run_id=?1 AND d.status='approved' AND a.write_seq=(SELECT COALESCE(MAX(seq),0) FROM operations WHERE run_id=?1 AND class!='lock' AND (state IN ('succeeded','reconciledApplied') OR json_extract(evidence,'$.mayBePartial')=1)) AND a.decision_id=(SELECT decision_id FROM decisions WHERE run_id=?1 AND json_extract(request,'$.purpose')='delivery_review' ORDER BY requested_at DESC, rowid DESC LIMIT 1))", [&row.run_id], |r| r.get(0))?)
+}
+
 fn approved_evidence(tx: &Transaction, row: &Row, purpose: &str, item: &str) -> Result<bool, StoreError> {
     let artifact = current_evidence(tx, row, item)?;
     let mut query = tx.prepare("SELECT request, status FROM decisions WHERE run_id = ?1 ORDER BY requested_at DESC, rowid DESC")?;
@@ -3111,8 +3162,8 @@ fn phases(tx: &Transaction, row: &Row) -> Result<Vec<PhaseView>, StoreError> {
     if row.instruction_version != "ims-plan-v3" { return Ok(Vec::new()); }
     let mut query = tx.prepare("SELECT json_extract(request,'$.purpose'), status, requested_at, resolved_at FROM decisions WHERE run_id=?1 ORDER BY rowid")?;
     let decisions: Vec<(Option<String>, String, i64, Option<i64>)> = query.query_map([&row.run_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<Result<_, _>>()?;
-    let approved = |purpose: &str| decisions.iter().filter(|d| d.0.as_deref() == Some(purpose) && d.1 == "approved").map(|d| d.3).last();
-    let asked = |purpose: &str| decisions.iter().filter(|d| d.0.as_deref() == Some(purpose)).map(|d| d.2).last();
+    let approved = |purpose: &str| decisions.iter().filter(|d| d.0.as_deref() == Some(purpose) && d.1 == "approved").map(|d| d.3).next_back();
+    let asked = |purpose: &str| decisions.iter().filter(|d| d.0.as_deref() == Some(purpose)).map(|d| d.2).next_back();
     let completed = row.state == RunState::Completed;
     let delivery_asked = asked("delivery_review");
     // (id, done, time to show)

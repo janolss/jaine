@@ -45,7 +45,7 @@ them.
 | `POST`, `GET /v1/projects` | Create / list all projects. |
 | `GET /v1/project-pages` | List projects, paged. |
 | `GET /v1/projects/{id}` | Read a project. |
-| `DELETE /v1/projects/{id}` | Permanently removes the project with its sources and artifacts. Its IMS runs and source manifests stay in the data directory but can no longer be reached. 404 if it does not exist. Irreversible. |
+| `DELETE /v1/projects/{id}` | Permanently removes the project with its sources, artifacts, IMS runs and source manifests. Folders the user pointed at are never touched. `409` while a run of the project is still working; stop it first. 404 if it does not exist. Irreversible. |
 | `POST /v1/system/pick-folder` | Opens the native folder dialog on the machine running the agent; returns `{"path": "..."}` or `{"path": null}` if cancelled. |
 | `POST /v1/ims/source-manifests` | Save a source manifest from a folder chosen with `pick-folder` (`{"projectId", "selectionToken", "missionText"?}`); `201` with `manifestId` and the sources with their status. |
 | `GET /v1/ims/source-manifests/{id}?projectId=` | Read a manifest (name, status, length and SHA-256 of each source). |

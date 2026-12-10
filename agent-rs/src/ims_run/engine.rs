@@ -125,9 +125,56 @@ pub(crate) fn for_data(data: &Path) -> Result<Arc<Engine>, StoreError> {
     }
     let store = store::for_data(data)?;
     store.recover_on_start()?;
+    remove_leftovers_of_deleted_projects(&store, data);
     let engine = Arc::new(Engine::new(store, data.to_path_buf(), Arc::new(Unavailable)));
     engines.push((data.to_path_buf(), engine.clone()));
     Ok(engine)
+}
+
+/// Removes what projects that no longer exist left behind: their runs, their source manifests
+/// and the locks of their repositories, and the folder of the retired IMS workflow. The
+/// folders users pointed at are never touched. If the project list cannot be read nothing is
+/// removed, so a faulty read can never look like "every project is gone".
+pub(crate) fn remove_leftovers_of_deleted_projects(store: &Store, data: &Path) {
+    let Ok(entries) = std::fs::read_dir(data.join("projects")) else { return };
+    let mut projects = std::collections::HashSet::new();
+    for entry in entries {
+        let Ok(entry) = entry else { return };
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if let Some(id) = name.strip_suffix(".json").and_then(|stem| uuid::Uuid::parse_str(stem).ok()) {
+            projects.insert(id.to_string());
+        }
+    }
+    let mut removed_runs = 0;
+    for project in store.project_ids_with_runs().unwrap_or_default() {
+        if !projects.contains(&project) {
+            removed_runs += store.delete_project_runs(&project).unwrap_or(0);
+        }
+    }
+    let mut removed_dirs = 0;
+    for root in ["ims-sources", "ims-operation-locks"] {
+        let Ok(entries) = std::fs::read_dir(data.join(root)) else { continue };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let id = name.strip_suffix(".lock").unwrap_or(&name);
+            if uuid::Uuid::parse_str(id).is_ok() && !projects.contains(id) {
+                let path = entry.path();
+                let gone = match std::fs::symlink_metadata(&path) {
+                    Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(&path).is_ok(),
+                    Ok(_) => std::fs::remove_file(&path).is_ok(),
+                    Err(_) => false,
+                };
+                removed_dirs += usize::from(gone);
+            }
+        }
+    }
+    let workflows = data.join("ims-workflows");
+    if workflows.is_dir() && std::fs::remove_dir_all(&workflows).is_ok() {
+        removed_dirs += 1;
+    }
+    if removed_runs > 0 || removed_dirs > 0 {
+        tracing::info!(removed_runs, removed_dirs, "removed what deleted projects left behind");
+    }
 }
 
 impl Engine {

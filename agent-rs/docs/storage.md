@@ -125,7 +125,10 @@ Events carry at most 2 KiB of message and 8 KiB of data, and no source text or
 raw tool results. An artifact is at most 1 MiB. After a restart the agent
 marks runs that were active as stopped, and writes whose outcome is unknown
 keep the repository reserved until they are reconciled.
-Deleting a project does not remove its runs from the database; they are no longer reachable through the API, since a run is only shown for an existing project.
+Deleting a project removes its runs from the database, with their events, artifacts, decisions, journal and everything else that belongs to them. A run that is still working (queued, running, stopping or reconciling) blocks the deletion.
+At start the agent also removes what projects that no longer exist left behind: their runs, their source
+manifests, the locks of their repositories and the folder `ims-workflows/` of the retired IMS workflow. If the project
+list cannot be read, nothing is removed. Folders a user pointed at are never touched.
 
 ## IMS source manifests
 
@@ -133,7 +136,7 @@ Starting a run first saves a manifest: `ims-sources/<project>/<manifest>/`
 holds `manifest.json` (the source folder, the task text and for each source its
 name, status, length and SHA-256) and one text file per readable source. Files
 are private and written once. A run refuses sources that have changed or are
-missing since the manifest was made. Deleting a project does not remove its manifests. The manifest is at most 2 MiB, the
+missing since the manifest was made. Deleting a project removes its manifests; the folder a manifest was made from is never touched. The manifest is at most 2 MiB, the
 extracted text at most 128 MiB and the task text at most 1 MB.
 
 ## Sources
