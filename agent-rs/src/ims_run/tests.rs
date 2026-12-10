@@ -2211,3 +2211,15 @@ fn the_delivery_names_every_missing_final_check_at_once() {
     assert!(joined.contains("no review after the last write") && joined.contains(OTHER), "{joined}");
     assert!(joined.contains("verify_document_links") && joined.contains("navigation tree") && joined.contains("verify_process_coverage"), "{joined}");
 }
+
+#[test]
+fn a_new_run_is_in_its_first_phase_and_the_others_wait() {
+    let store = store();
+    let (run, _) = store.create_run(PROJECT, "phases", "m1", "ims-plan-v3", &agent()).unwrap();
+    let ids: Vec<(&str, &str)> = run.phases.iter().map(|p| (p.id.as_str(), p.status.as_str())).collect();
+    assert_eq!(ids, [("preparation", "current"), ("pilot_scope", "waiting"), ("pilot_review", "waiting"), ("build", "waiting"), ("delivery", "waiting")]);
+    assert!(run.phases.iter().all(|p| p.at.is_none()) && run.work.is_empty());
+    // A run on an older plan has no phases to show.
+    let (old, _) = store.create_run(PROJECT, "phases-old", "m1", "ims-plan-v2", &agent()).unwrap();
+    assert!(old.phases.is_empty());
+}

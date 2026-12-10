@@ -485,3 +485,32 @@ test("the reasoning level of each phase is shown for a running run and can be sa
   const saved = h.calls.find(call => call.url === "/v1/ims/runs/r/reasoning");
   assert.deepEqual(JSON.parse(saved.options.body), { reasoningByPhase: { design: "high", build: "low" }, reasoningEffort: "medium" });
 });
+
+test("the five phases and the work list show where the run is", async () => {
+  const phases = [
+    { id: "preparation", status: "done", at: 1 }, { id: "pilot_scope", status: "done", at: 2 }, { id: "pilot_review", status: "done", at: 3 },
+    { id: "build", status: "current", at: 4 }, { id: "delivery", status: "waiting" },
+  ];
+  const work = [
+    { id: "a", kind: "L1", name: "Sales", status: "done" }, { id: "b", kind: "L1", name: "Delivery", status: "active" },
+    { id: "c", kind: "L0", name: "TechSeed IMS", status: "todo" },
+  ];
+  const h = harness([response({ ...view(1, 1), phases, work }), response({ events: [event(1, "run.created")], gap: false })]);
+  await flush();
+  assert.equal(h.node("phases").hidden, false);
+  const list = h.node("phase-list").children;
+  assert.deepEqual(list.map(item => item.className), ["done", "done", "done", "current", "waiting"]);
+  assert.equal(list[3].children[0].textContent, "Bygge");
+  assert.match(list[3].children[1].textContent, /^pågår · från /);
+  assert.equal(h.node("phase-eyebrow").textContent, "Fas 4 av 5");
+  assert.equal(h.node("work-count").textContent, "1 av 3 processer klara");
+  assert.equal(h.node("work-bar").value, 1);
+  assert.deepEqual(h.node("work-list").children.map(item => item.textContent), ["✓ Sales", "▶ Delivery", "○ Översikt (L0) TechSeed IMS"]);
+});
+
+test("a run without phases shows no stepper", async () => {
+  const h = harness([response(view(1, 1)), response({ events: [event(1, "run.created")], gap: false })]);
+  await flush();
+  assert.equal(h.node("phases").hidden, true);
+  assert.equal(h.node("phase-card").hidden, true);
+});
