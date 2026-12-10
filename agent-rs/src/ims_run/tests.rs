@@ -2199,3 +2199,15 @@ fn a_title_write_to_another_model_keeps_the_pilot_evidence() {
     assert!(!touches_pilot_symbols(&json!({"symbolId": "sym-z", "relativePath": "a.docx"}), pilot, &symbols));
     assert!(touches_pilot_symbols(&json!({"symbolId": "sym-a", "relativePath": "a.docx"}), pilot, &symbols));
 }
+
+#[test]
+fn the_delivery_names_every_missing_final_check_at_once() {
+    let store = store();
+    let (run, epoch) = running(&store, REPO);
+    store.record_model(&run, epoch, OTHER, "Sälj", true).unwrap();
+    let missing = store.delivery_missing(&run);
+    let joined = missing.join(" | ");
+    assert_eq!(missing.len(), 4, "{joined}");
+    assert!(joined.contains("no review after the last write") && joined.contains(OTHER), "{joined}");
+    assert!(joined.contains("verify_document_links") && joined.contains("navigation tree") && joined.contains("verify_process_coverage"), "{joined}");
+}
