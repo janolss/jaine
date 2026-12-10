@@ -81,11 +81,11 @@ function elapsed(at) {
 
 // The run's five phases, in the order the server reports them.
 const PHASES_INFO = {
-  preparation: ["Inventera och förbered", "Inventera och förbered: agenten läser underlaget", "Agenten läser dina underlag och tar fram ett processregister och en design som du granskar och godkänner."],
-  pilot_scope: ["Bygg pilotprocess", "Bygg pilotprocess: vilken process som byggs först", "Agenten väljer en pilotprocess och ber om ett begränsat skrivmandat i 2c8 för den."],
-  pilot_review: ["Granska pilotprocess", "Granska pilotprocess: du granskar den första processen", "Agenten bygger pilotprocessen i 2c8 och du granskar den. Pilotens upplägg används som mall för resten."],
-  build: ["Bygg ledningssystem", "Bygg ledningssystem: agenten bygger processerna en i taget", "Agenten bygger och granskar varje process i 2c8 med den pilot du godkände som mall. Nästa beslut kommer när alla processer är klara."],
-  delivery: ["Godkänn leverans", "Godkänn leverans: slutkontroll och godkännande", "Agenten kontrollerar helheten (språk, dokumentlänkar, navigation och täckning) och du godkänner leveransen."],
+  preparation: ["Inventera och förbered", "Inventera och förbered: underlaget läses", "Underlagen läses och blir ett processregister och en design som du granskar och godkänner."],
+  pilot_scope: ["Bygg pilotprocess", "Bygg pilotprocess: den första processen väljs", "En pilotprocess väljs, och du ger ett begränsat skrivmandat i 2c8 för den."],
+  pilot_review: ["Granska pilotprocess", "Granska pilotprocess: du granskar den första processen", "Pilotprocessen byggs i 2c8 och du granskar den. Pilotens upplägg används som mall för resten."],
+  build: ["Bygg ledningssystem", "Bygg ledningssystem: processerna byggs en i taget", "Varje process byggs och granskas i 2c8 med den pilot du godkände som mall. Nästa beslut kommer när alla processer är klara."],
+  delivery: ["Godkänn leverans", "Godkänn leverans: slutkontroll och godkännande", "Helheten kontrolleras (språk, dokumentlänkar, navigation och täckning) och du godkänner leveransen."],
 };
 function clock(at) {
   return Number.isSafeInteger(at) ? new Date(at).toLocaleTimeString("sv-SE", { hour: "2-digit", minute: "2-digit" }) : "";
@@ -116,7 +116,7 @@ function showPhases() {
   const [, title, text] = PHASES_INFO[phases[shown].id];
   $("phase-title").textContent = title;
   $("phase-text").textContent = run.state === "completed" ? "Leveransen är godkänd och körningen är klar."
-    : waitingForUser ? "Agenten väntar på ditt beslut. Granska underlaget i kortet bredvid." : text;
+    : waitingForUser ? "Väntar på ditt beslut. Granska underlaget i kortet bredvid." : text;
   const work = Array.isArray(run.work) ? run.work : [];
   $("work").hidden = !work.length;
   if (!work.length) return;
@@ -147,7 +147,7 @@ function render(snapshot) {
   if (run.agent) $("state").title = [run.agent.provider, run.agent.model, run.agent.reasoningEffort].filter(Boolean).join(" · ");
   showRunReasoning();
   showPhases();
-  $("step").textContent = fieldText(run.step) || "Agenten förbereder nästa steg";
+  $("step").textContent = fieldText(run.step) || "Förbereder nästa steg";
   const active = ["queued", "running", "stopping", "reconciling"].includes(run.state);
   $("progress").hidden = !active;
   if (!startInitialized && Number.isSafeInteger(run.createdAt)) {
@@ -245,38 +245,10 @@ function render(snapshot) {
     $("approve").disabled = run.state !== "waitingForDecision" || (writes && (!decision.repositoryId || !repo || !decision.repositoryName || typeof decision.modelsEmpty !== "boolean"));
     $("request-changes").disabled = run.state !== "waitingForDecision";
   }
-  const results = $("results");
-  results.replaceChildren();
-  if (run.planItems?.length) {
-    // The agent's own sub-steps: the stepper shows the phases, so this stays folded away.
-    const details = document.createElement("details");
-    const summary = document.createElement("summary");
-    const done = run.planItems.filter(item => item.status === "done").length;
-    const stale = run.planItems.filter(item => item.status === "stale").length;
-    summary.textContent = `Agentens delmoment: ${done} av ${run.planItems.length} registrerade${stale ? `, ${stale} behöver stämmas av igen` : ""}`;
-    const list = document.createElement("ul");
-    list.className = "plan-items";
-    for (const item of run.planItems) {
-      const li = document.createElement("li");
-      li.textContent = item.status === "done" ? `✓ ${item.label}`
-        : item.status === "stale" ? `⚠ ${item.label} · underlaget behöver stämmas av igen`
-        : `○ ${item.label}`;
-      list.append(li);
-    }
-    details.open = stale > 0;
-    details.append(summary, list);
-    results.append(details);
-  }
-  // The models are listed again in the build phase's process list, so they only matter in the
-  // inventory (first phase) and in the final view (delivery and completion).
-  const currentPhase = Array.isArray(run.phases) ? run.phases.find(phase => phase.status === "current")?.id : undefined;
-  const showModels = !currentPhase || ["preparation", "delivery"].includes(currentPhase) || run.state === "completed";
-  if (showModels) appendList(results, "Modeller", run.models);
   const artifacts = $("artifacts");
   artifacts.replaceChildren();
   appendList(artifacts, "Arbetsfiler", run.artifacts);
   renderSources();
-  $("results-card").hidden = !results.childElementCount && !$("sources").childElementCount;
 }
 
 function appendList(container, label, items) {
@@ -354,26 +326,21 @@ function sourceName(reference) {
   return manifestSources.find(source => source.sourceId === reference)?.name || "okänd källa";
 }
 
-// The sources are open in the inventory (first phase) and folded away afterwards.
+// The sources only show while step 1 (inventory) is the active one, and never in any other step.
 function renderSources() {
   const container = $("sources");
-  if (!manifestSources.length) { container.replaceChildren(); return; }
   const phase = Array.isArray(run?.phases) ? run.phases.find(item => item.status === "current")?.id : undefined;
-  const unreadable = manifestSources.filter(source => source.status !== "readable").length;
-  const details = document.createElement("details");
-  details.open = !phase || phase === "preparation" || unreadable > 0;
-  const summary = document.createElement("summary");
-  summary.textContent = `Källor: ${manifestSources.length - unreadable} av ${manifestSources.length} lästa`;
+  const show = phase === "preparation" && manifestSources.length > 0;
+  $("sources-card").hidden = !show;
+  if (!show) { container.replaceChildren(); return; }
   const list = document.createElement("ul");
   list.className = "plan-items";
   for (const source of manifestSources) {
     const item = document.createElement("li");
-    item.title = `Käll-id: ${source.sourceId}`;
-    item.textContent = `${source.status === "readable" ? "✓" : "⚠"} ${source.name} · ${source.chars.toLocaleString("sv-SE")} tecken${source.status === "readable" ? "" : ` · ${source.status}`}`;
+    item.textContent = source.status === "readable" ? `✓ ${source.name}` : `⚠ ${source.name} · kunde inte läsas`;
     list.append(item);
   }
-  details.append(summary, list);
-  container.replaceChildren(details);
+  container.replaceChildren(list);
 }
 
 async function loadSources(snapshot) {
@@ -452,7 +419,7 @@ function appendEvents(events, notify) {
     }
     if (event.kind === "user.message" || event.kind === "progress") {
       const message = document.createElement("li");
-      message.textContent = `${event.kind === "user.message" ? "Du" : "Agent"}: ${fieldText(event.message)}`;
+      message.textContent = `${event.kind === "user.message" ? "Du" : "JAIne"}: ${fieldText(event.message)}`;
       $("chat-log").append(message);
     }
     if (["run.started", "resume.requested"].includes(event.kind) && Number.isSafeInteger(event.at)) {
@@ -571,7 +538,7 @@ $("message-form").onsubmit = async event => {
     if (!Number.isSafeInteger(response.eventSeq)) throw new Error("Ogiltigt meddelandesvar från servern");
     pendingMessage = null;
     $("message-text").value = "";
-    $("message-status").textContent = `Meddelandet sparades (händelse ${response.eventSeq}). Det är inget godkännande.${["stopped", "waitingForDecision"].includes(run.state) ? " Agenten läser det när arbetet fortsätter." : ""}`;
+    $("message-status").textContent = `Meddelandet sparades (händelse ${response.eventSeq}). Det är inget godkännande.${["stopped", "waitingForDecision"].includes(run.state) ? " Det läses när arbetet fortsätter." : ""}`;
   } catch (error) {
     if (error.status && error.status < 500) pendingMessage = null;
     $("message-status").textContent = `Meddelandet kunde inte bekräftas: ${error.message}${pendingMessage ? ". Försök igen med samma meddelande." : ""}`;
@@ -698,7 +665,7 @@ $("reasoning-save").onclick = async () => {
     const body = { reasoningByPhase: phaseLevels("run-reasoning") };
     if (run.agent.reasoningEffort) body.reasoningEffort = run.agent.reasoningEffort;
     render(await request(`/v1/ims/runs/${encodeURIComponent(runId)}/reasoning`, { method: "POST", body: JSON.stringify(body) }));
-    $("reasoning-status").textContent = "Sparat. Nivåerna gäller från agentens nästa anrop.";
+    $("reasoning-status").textContent = "Sparat. Nivåerna gäller från nästa anrop.";
   } catch (error) { showError(error); }
   $("reasoning-save").disabled = false;
 };

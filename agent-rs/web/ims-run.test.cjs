@@ -356,21 +356,27 @@ test("reconnected progress measures total time from creation", async () => {
   assert.doesNotMatch(h.node("progress-detail").textContent, /tid sedan start/);
 });
 
-test("reopening a run displays its project-bound source status without exposing the mission", async () => {
-  const h = harness([
-    response({ ...view(1, 1), sourceManifestId: "manifest-1" }),
-    response({ manifestId: "manifest-1", projectId: "p",
-      sources: [{ sourceId: "source-1", name: "uppdrag.txt", status: "readable", chars: 80_000 }] }),
-    response({ events: [event(1, "run.created")], gap: false }),
-  ]);
-  await flush();
-  const [details] = h.node("sources").children;
-  assert.match(details.children[1].children[0].textContent, /uppdrag.txt/);
-  assert.match(details.children[1].children[0].textContent, /80\s?000/);
-  assert.doesNotMatch(details.children[1].children[0].textContent, /source-1/);
-  assert.equal(details.children[1].children[0].title, "Käll-id: source-1");
-  assert.equal(details.children[0].textContent, "Källor: 1 av 1 lästa");
-  assert.ok(h.calls.some(call => call.url.includes("/v1/ims/source-manifests/manifest-1?projectId=p")));
+test("the sources show by name only while step 1 is active, and leave no trace in other steps", async () => {
+  const sources = [{ sourceId: "source-1", name: "uppdrag.txt", status: "readable", chars: 80_000 },
+    { sourceId: "source-2", name: "trasig.pdf", status: "unreadable", chars: 0 }];
+  const show = async phase => {
+    const h = harness([
+      response({ ...view(1, 1), sourceManifestId: "manifest-1",
+        phases: ["preparation", "build"].map(id => ({ id, status: id === phase ? "current" : "waiting" })) }),
+      response({ manifestId: "manifest-1", projectId: "p", sources }),
+      response({ events: [event(1, "run.created")], gap: false }),
+    ]);
+    await flush();
+    assert.ok(h.calls.some(call => call.url.includes("/v1/ims/source-manifests/manifest-1?projectId=p")));
+    return h;
+  };
+  const first = await show("preparation");
+  assert.equal(first.node("sources-card").hidden, false);
+  assert.deepEqual(first.node("sources").children[0].children.map(li => li.textContent),
+    ["✓ uppdrag.txt", "⚠ trasig.pdf · kunde inte läsas"]);
+  const later = await show("build");
+  assert.equal(later.node("sources-card").hidden, true);
+  assert.equal(later.node("sources").children.length, 0);
 });
 
 test("free chat saves a run message without approving a pending decision", async () => {
@@ -559,50 +565,4 @@ test("an error stays until it is closed; a success closes by itself; the cause c
   assert.equal(h.node("app-feedback").hidden, false);
   feedback.clear("connection");
   assert.equal(h.node("app-feedback").hidden, true);
-});
-
-test("the agent's sub-steps are folded away, with ticks instead of status words", async () => {
-  const planItems = [
-    { label: "Inventera källor", status: "done" },
-    { label: "Bygga pilot", status: "open" },
-    { label: "Stämma av", status: "stale" },
-  ];
-  const h = harness([response({ ...view(1, 1), planItems }), response({ events: [], nextSeq: 0 })]);
-  await flush();
-  const [details] = h.node("results").children;
-  const [summary, list] = details.children;
-  assert.equal(summary.textContent, "Agentens delmoment: 1 av 3 registrerade, 1 behöver stämmas av igen");
-  assert.deepEqual(list.children.map(li => li.textContent),
-    ["✓ Inventera källor", "○ Bygga pilot", "⚠ Stämma av · underlaget behöver stämmas av igen"]);
-  assert.equal(details.open, true, "open only when something needs attention");
-});
-
-test("the model list shows in the inventory and the final view, not between", async () => {
-  const phases = id => ["preparation", "pilot_scope", "build", "delivery"].map(p => ({ id: p, status: p === id ? "current" : "waiting" }));
-  const shows = async (extra) => {
-    const h = harness([response({ ...view(1, 1), models: [{ name: "Manage Sales", verified: true }], ...extra }), response({ events: [], nextSeq: 0 })]);
-    await flush();
-    return h.node("results").children.some(child => child.textContent === "Modeller");
-  };
-  assert.equal(await shows({ phases: phases("preparation") }), true);
-  assert.equal(await shows({ phases: phases("build") }), false);
-  assert.equal(await shows({ phases: phases("pilot_scope") }), false);
-  assert.equal(await shows({ phases: phases("delivery") }), true);
-  assert.equal(await shows({ phases: phases("build"), state: "completed" }), true);
-});
-
-test("the sources are open in the inventory and folded away afterwards; unreadable ones keep it open", async () => {
-  const sources = [{ sourceId: "s1", name: "a.txt", status: "readable", chars: 10 }, { sourceId: "s2", name: "b.txt", status: "unreadable", chars: 0 }];
-  const open = async (phase, list) => {
-    const h = harness([
-      response({ ...view(1, 1), sourceManifestId: "m", phases: [{ id: "preparation", status: "waiting" }, { id: "build", status: "waiting" }].map(p => ({ ...p, status: p.id === phase ? "current" : "done" })) }),
-      response({ manifestId: "m", projectId: "p", sources: list }),
-      response({ events: [], nextSeq: 0 }),
-    ]);
-    await flush();
-    return h.node("sources").children[0].open;
-  };
-  assert.equal(await open("preparation", [sources[0]]), true);
-  assert.equal(await open("build", [sources[0]]), false);
-  assert.equal(await open("build", sources), true);
 });
