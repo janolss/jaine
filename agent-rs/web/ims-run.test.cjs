@@ -311,7 +311,8 @@ test("decision evidence opens the versioned artifact and renders source text as 
   assert.match(h.node("decision-policy").textContent, /Inga modeller hittades \(dokument ej kontrollerade\)/);
   await h.node("decision-detail").children[1].onclick();
   assert.equal(h.node("artifact-detail").children[2].textContent, "<script>inte HTML</script>");
-  assert.match(h.node("artifact-detail").children[1].textContent, /source-1/);
+  assert.match(h.node("artifact-detail").children[1].textContent, /okänd källa/);
+  assert.equal(h.node("debug-card").open, true, "opening an artifact unfolds the troubleshooting section");
 });
 
 test("retry after a transient create error reuses manifest and idempotency key", async () => {
@@ -352,7 +353,7 @@ test("reconnected progress measures total time from creation", async () => {
   ]);
   await flush();
   assert.equal(vm.runInContext("startedAt", h.context), started);
-  assert.match(h.node("progress-detail").textContent, /tid sedan start: 1 min 2 sek/);
+  assert.doesNotMatch(h.node("progress-detail").textContent, /tid sedan start/);
 });
 
 test("reopening a run displays its project-bound source status without exposing the mission", async () => {
@@ -363,8 +364,12 @@ test("reopening a run displays its project-bound source status without exposing 
     response({ events: [event(1, "run.created")], gap: false }),
   ]);
   await flush();
-  assert.match(h.node("sources").children[1].children[0].textContent, /uppdrag.txt/);
-  assert.match(h.node("sources").children[1].children[0].textContent, /80 000|80000/);
+  const [details] = h.node("sources").children;
+  assert.match(details.children[1].children[0].textContent, /uppdrag.txt/);
+  assert.match(details.children[1].children[0].textContent, /80\s?000/);
+  assert.doesNotMatch(details.children[1].children[0].textContent, /source-1/);
+  assert.equal(details.children[1].children[0].title, "Käll-id: source-1");
+  assert.equal(details.children[0].textContent, "Källor: 1 av 1 lästa");
   assert.ok(h.calls.some(call => call.url.includes("/v1/ims/source-manifests/manifest-1?projectId=p")));
 });
 
@@ -455,7 +460,7 @@ test("the current model attempt has its own timer and clears at terminal status"
     response({ events: [event(3, "provider.finished")], gap: false }),
   ]);
   await flush();
-  assert.match(h.node("progress-detail").textContent, /tid sedan start: 1 tim 24 min/);
+  assert.doesNotMatch(h.node("progress-detail").textContent, /tid sedan start/);
   assert.match(h.node("progress-detail").textContent, /aktuellt modellanrop: 1 min 48 sek/);
   assert.match(h.node("progress-detail").textContent, /aktivitet ännu inte bekräftad/);
   h.timers.shift()();
@@ -513,9 +518,8 @@ test("the five phases and the work list show where the run is", async () => {
   assert.equal(h.node("phases").hidden, false);
   const list = h.node("phase-list").children;
   assert.deepEqual(list.map(item => item.className), ["done", "done", "done", "current", "waiting"]);
-  assert.equal(list[3].children[0].textContent, "Bygge");
+  assert.equal(list[3].children[0].textContent, "Bygg ledningssystem");
   assert.match(list[3].children[1].textContent, /^pågår · från /);
-  assert.equal(h.node("phase-eyebrow").textContent, "Fas 4 av 5");
   assert.equal(h.node("work-count").textContent, "1 av 3 processer klara");
   assert.equal(h.node("work-bar").value, 1);
   assert.deepEqual(h.node("work-list").children.map(item => item.textContent), ["✓ Sales", "▶ Delivery", "○ Översikt (L0) TechSeed IMS"]);
@@ -555,4 +559,50 @@ test("an error stays until it is closed; a success closes by itself; the cause c
   assert.equal(h.node("app-feedback").hidden, false);
   feedback.clear("connection");
   assert.equal(h.node("app-feedback").hidden, true);
+});
+
+test("the agent's sub-steps are folded away, with ticks instead of status words", async () => {
+  const planItems = [
+    { label: "Inventera källor", status: "done" },
+    { label: "Bygga pilot", status: "open" },
+    { label: "Stämma av", status: "stale" },
+  ];
+  const h = harness([response({ ...view(1, 1), planItems }), response({ events: [], nextSeq: 0 })]);
+  await flush();
+  const [details] = h.node("results").children;
+  const [summary, list] = details.children;
+  assert.equal(summary.textContent, "Agentens delmoment: 1 av 3 registrerade, 1 behöver stämmas av igen");
+  assert.deepEqual(list.children.map(li => li.textContent),
+    ["✓ Inventera källor", "○ Bygga pilot", "⚠ Stämma av · underlaget behöver stämmas av igen"]);
+  assert.equal(details.open, true, "open only when something needs attention");
+});
+
+test("the model list shows in the inventory and the final view, not between", async () => {
+  const phases = id => ["preparation", "pilot_scope", "build", "delivery"].map(p => ({ id: p, status: p === id ? "current" : "waiting" }));
+  const shows = async (extra) => {
+    const h = harness([response({ ...view(1, 1), models: [{ name: "Manage Sales", verified: true }], ...extra }), response({ events: [], nextSeq: 0 })]);
+    await flush();
+    return h.node("results").children.some(child => child.textContent === "Modeller");
+  };
+  assert.equal(await shows({ phases: phases("preparation") }), true);
+  assert.equal(await shows({ phases: phases("build") }), false);
+  assert.equal(await shows({ phases: phases("pilot_scope") }), false);
+  assert.equal(await shows({ phases: phases("delivery") }), true);
+  assert.equal(await shows({ phases: phases("build"), state: "completed" }), true);
+});
+
+test("the sources are open in the inventory and folded away afterwards; unreadable ones keep it open", async () => {
+  const sources = [{ sourceId: "s1", name: "a.txt", status: "readable", chars: 10 }, { sourceId: "s2", name: "b.txt", status: "unreadable", chars: 0 }];
+  const open = async (phase, list) => {
+    const h = harness([
+      response({ ...view(1, 1), sourceManifestId: "m", phases: [{ id: "preparation", status: "waiting" }, { id: "build", status: "waiting" }].map(p => ({ ...p, status: p.id === phase ? "current" : "done" })) }),
+      response({ manifestId: "m", projectId: "p", sources: list }),
+      response({ events: [], nextSeq: 0 }),
+    ]);
+    await flush();
+    return h.node("sources").children[0].open;
+  };
+  assert.equal(await open("preparation", [sources[0]]), true);
+  assert.equal(await open("build", [sources[0]]), false);
+  assert.equal(await open("build", sources), true);
 });

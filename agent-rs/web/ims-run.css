@@ -47,3 +47,7 @@
 @media (max-width: 640px) { .stepper small { display: none; } .worklist { columns: 1; } }
 .ims-page .worklist li.ims-active { font-weight: 700; }
 .sidebar .profile { margin-top: auto; }
+.plan-items { list-style: none; padding: 0; margin: .5rem 0 0; font-size: 14px; }
+.plan-items li { margin: .25rem 0; }
+#sources details, #results details { margin: .5rem 0; }
+#connection:empty { display: none; }

@@ -15,6 +15,7 @@ let legacyModelWait = null;
 let modelLoad = 0;
 let pendingCreate = null;
 let loadedManifestId = null;
+let manifestSources = [];
 let selectionToken = null;
 let pendingMessage = null;
 let sendingMessage = false;
@@ -80,11 +81,11 @@ function elapsed(at) {
 
 // The run's five phases, in the order the server reports them.
 const PHASES_INFO = {
-  preparation: ["Förberedelse", "Förberedelse: agenten läser underlaget", "Agenten läser dina underlag och tar fram ett processregister och en design som du granskar och godkänner."],
-  pilot_scope: ["Pilotomfattning", "Pilotomfattning: vilken process som byggs först", "Agenten väljer en pilotprocess och ber om ett begränsat skrivmandat i 2c8 för den."],
-  pilot_review: ["Pilotgranskning", "Pilotgranskning: du granskar den första processen", "Agenten bygger pilotprocessen i 2c8 och du granskar den. Pilotens upplägg används som mall för resten."],
-  build: ["Bygge", "Bygge: agenten bygger processerna en i taget", "Agenten bygger och granskar varje process i 2c8 med den pilot du godkände som mall. Nästa beslut kommer när alla processer är klara."],
-  delivery: ["Leverans", "Leverans: slutkontroll och godkännande", "Agenten kontrollerar helheten (språk, dokumentlänkar, navigation och täckning) och du godkänner leveransen."],
+  preparation: ["Inventera och förbered", "Inventera och förbered: agenten läser underlaget", "Agenten läser dina underlag och tar fram ett processregister och en design som du granskar och godkänner."],
+  pilot_scope: ["Bygg pilotprocess", "Bygg pilotprocess: vilken process som byggs först", "Agenten väljer en pilotprocess och ber om ett begränsat skrivmandat i 2c8 för den."],
+  pilot_review: ["Granska pilotprocess", "Granska pilotprocess: du granskar den första processen", "Agenten bygger pilotprocessen i 2c8 och du granskar den. Pilotens upplägg används som mall för resten."],
+  build: ["Bygg ledningssystem", "Bygg ledningssystem: agenten bygger processerna en i taget", "Agenten bygger och granskar varje process i 2c8 med den pilot du godkände som mall. Nästa beslut kommer när alla processer är klara."],
+  delivery: ["Godkänn leverans", "Godkänn leverans: slutkontroll och godkännande", "Agenten kontrollerar helheten (språk, dokumentlänkar, navigation och täckning) och du godkänner leveransen."],
 };
 function clock(at) {
   return Number.isSafeInteger(at) ? new Date(at).toLocaleTimeString("sv-SE", { hour: "2-digit", minute: "2-digit" }) : "";
@@ -113,7 +114,6 @@ function showPhases() {
   const index = phases.findIndex(phase => phase.status === "current");
   const shown = index < 0 ? phases.length - 1 : index;
   const [, title, text] = PHASES_INFO[phases[shown].id];
-  $("phase-eyebrow").textContent = `Fas ${shown + 1} av ${phases.length}`;
   $("phase-title").textContent = title;
   $("phase-text").textContent = run.state === "completed" ? "Leveransen är godkänd och körningen är klar."
     : waitingForUser ? "Agenten väntar på ditt beslut. Granska underlaget i kortet bredvid." : text;
@@ -140,7 +140,7 @@ function render(snapshot) {
   run = snapshot;
   $("start").hidden = true;
   $("run").hidden = false;
-  $("connection").textContent = `Bekräftad revision ${run.revision} · senast uppdaterad ${run.updatedAt ? new Date(run.updatedAt).toLocaleString("sv-SE") : "okänd tid"}`;
+  $("connection").textContent = "";
   $("connection").className = "";
   JAIneFeedback.clear("connection");
   $("state").textContent = run.state;
@@ -155,8 +155,7 @@ function render(snapshot) {
     startInitialized = true;
   }
   const attempt = Object.hasOwn(run, "activeInference") ? run.activeInference : legacyModelWait;
-  const createdAt = Number.isSafeInteger(run.createdAt) ? run.createdAt : startedAt;
-  const progress = [fieldText(run.step) || "Arbete pågår", `tid sedan start: ${elapsed(createdAt)}`];
+  const progress = [fieldText(run.step) || "Arbete pågår"];
   if (attempt) {
     const status = {
       waiting: "väntar på modellen · aktivitet ännu inte bekräftad",
@@ -249,50 +248,70 @@ function render(snapshot) {
   const results = $("results");
   results.replaceChildren();
   if (run.planItems?.length) {
-    const heading = document.createElement("h3");
-    heading.textContent = "Arbetets omfattning";
+    // The agent's own sub-steps: the stepper shows the phases, so this stays folded away.
+    const details = document.createElement("details");
+    const summary = document.createElement("summary");
+    const done = run.planItems.filter(item => item.status === "done").length;
+    const stale = run.planItems.filter(item => item.status === "stale").length;
+    summary.textContent = `Agentens delmoment: ${done} av ${run.planItems.length} registrerade${stale ? `, ${stale} behöver stämmas av igen` : ""}`;
     const list = document.createElement("ul");
+    list.className = "plan-items";
     for (const item of run.planItems) {
       const li = document.createElement("li");
-      const status = { open: "återstår", done: "underlag registrerat", stale: "underlaget behöver stämmas av igen" }[item.status] || item.status;
-      li.textContent = `${item.label} · ${status}`;
+      li.textContent = item.status === "done" ? `✓ ${item.label}`
+        : item.status === "stale" ? `⚠ ${item.label} · underlaget behöver stämmas av igen`
+        : `○ ${item.label}`;
       list.append(li);
     }
-    results.append(heading, list);
+    details.open = stale > 0;
+    details.append(summary, list);
+    results.append(details);
   }
-  for (const [label, items] of [["Käll- och arbetsartefakter", run.artifacts], ["Modeller", run.models]]) {
-    const heading = document.createElement("h3");
-    heading.textContent = label;
-    results.append(heading);
-    const list = document.createElement("ul");
-    for (const item of items || []) {
-      const li = document.createElement("li");
-      const text = typeof item === "object" && item !== null
-        ? [item.name || item.title || item.artifactId || item.modelId, item.verificationStatus || item.status,
-          item.verified === true ? "verifierad" : item.verified === false ? "ej verifierad" : "",
-          Array.isArray(item.sourceRefs) && item.sourceRefs.length ? `källor: ${item.sourceRefs.join(", ")}` : ""]
-          .filter(Boolean).join(" · ") || fieldText(item)
-        : fieldText(item);
-      if (item.artifactId) {
-        const button = document.createElement("button");
-        button.type = "button";
-        button.className = "quiet";
-        button.textContent = text;
-        button.onclick = () => openArtifact(item.artifactId);
-        li.append(button);
-      } else {
-        li.textContent = text;
-      }
-      list.append(li);
-    }
-    if (!list.childElementCount) {
-      const li = document.createElement("li");
-      li.textContent = "Inga bekräftade resultat ännu";
-      list.append(li);
-    }
-    results.append(list);
-  }
+  // The models are listed again in the build phase's process list, so they only matter in the
+  // inventory (first phase) and in the final view (delivery and completion).
+  const currentPhase = Array.isArray(run.phases) ? run.phases.find(phase => phase.status === "current")?.id : undefined;
+  const showModels = !currentPhase || ["preparation", "delivery"].includes(currentPhase) || run.state === "completed";
+  if (showModels) appendList(results, "Modeller", run.models);
+  const artifacts = $("artifacts");
+  artifacts.replaceChildren();
+  appendList(artifacts, "Arbetsfiler", run.artifacts);
+  renderSources();
+  $("results-card").hidden = !results.childElementCount && !$("sources").childElementCount;
 }
+
+function appendList(container, label, items) {
+  const heading = document.createElement("h3");
+  heading.textContent = label;
+  container.append(heading);
+  const list = document.createElement("ul");
+  for (const item of items || []) {
+    const li = document.createElement("li");
+    const text = typeof item === "object" && item !== null
+      ? [item.name || item.title || item.artifactId || item.modelId, item.verificationStatus || item.status,
+        item.verified === true ? "verifierad" : item.verified === false ? "ej verifierad" : "",
+        Array.isArray(item.sourceRefs) && item.sourceRefs.length ? `källor: ${item.sourceRefs.map(sourceName).join(", ")}` : ""]
+        .filter(Boolean).join(" · ") || fieldText(item)
+      : fieldText(item);
+    if (item.artifactId) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "quiet";
+      button.textContent = text;
+      button.onclick = () => openArtifact(item.artifactId);
+      li.append(button);
+    } else {
+      li.textContent = text;
+    }
+    list.append(li);
+  }
+  if (!list.childElementCount) {
+    const li = document.createElement("li");
+    li.textContent = "Inga bekräftade resultat ännu";
+    list.append(li);
+  }
+  container.append(list);
+}
+
 
 async function loadDecisionRepository(snapshot, force = false) {
   const decision = snapshot.pendingDecision;
@@ -330,6 +349,33 @@ async function loadDecisionRepository(snapshot, force = false) {
   render(snapshot);
 }
 
+// A source is told by its name; the id stays in the tooltip, for troubleshooting.
+function sourceName(reference) {
+  return manifestSources.find(source => source.sourceId === reference)?.name || "okänd källa";
+}
+
+// The sources are open in the inventory (first phase) and folded away afterwards.
+function renderSources() {
+  const container = $("sources");
+  if (!manifestSources.length) { container.replaceChildren(); return; }
+  const phase = Array.isArray(run?.phases) ? run.phases.find(item => item.status === "current")?.id : undefined;
+  const unreadable = manifestSources.filter(source => source.status !== "readable").length;
+  const details = document.createElement("details");
+  details.open = !phase || phase === "preparation" || unreadable > 0;
+  const summary = document.createElement("summary");
+  summary.textContent = `Källor: ${manifestSources.length - unreadable} av ${manifestSources.length} lästa`;
+  const list = document.createElement("ul");
+  list.className = "plan-items";
+  for (const source of manifestSources) {
+    const item = document.createElement("li");
+    item.title = `Käll-id: ${source.sourceId}`;
+    item.textContent = `${source.status === "readable" ? "✓" : "⚠"} ${source.name} · ${source.chars.toLocaleString("sv-SE")} tecken${source.status === "readable" ? "" : ` · ${source.status}`}`;
+    list.append(item);
+  }
+  details.append(summary, list);
+  container.replaceChildren(details);
+}
+
 async function loadSources(snapshot) {
   if (!snapshot.sourceManifestId || loadedManifestId === snapshot.sourceManifestId) return;
   const container = $("sources");
@@ -340,16 +386,8 @@ async function loadSources(snapshot) {
     if (data.manifestId !== snapshot.sourceManifestId || data.projectId !== snapshot.projectId || !Array.isArray(data.sources)) {
       throw new Error("Källmanifestet hör inte till körningen");
     }
-    container.replaceChildren();
-    const heading = document.createElement("h3");
-    heading.textContent = "Versionsbundna källor";
-    const list = document.createElement("ul");
-    for (const source of data.sources) {
-      const item = document.createElement("li");
-      item.textContent = `${source.name} · ${source.status} · ${source.chars} tecken · källa ${source.sourceId}`;
-      list.append(item);
-    }
-    container.append(heading, list);
+    manifestSources = data.sources;
+    renderSources();
     loadedManifestId = data.manifestId;
   } catch (error) {
     container.textContent = `Källförteckningen kunde inte läsas: ${error.message}`;
@@ -360,6 +398,7 @@ async function openArtifact(artifactId) {
   const requestedRun = runId;
   const detail = $("artifact-detail");
   detail.textContent = "Hämtar versionsbundet underlag …";
+  $("debug-card").open = true;
   try {
     const data = await request(`/v1/ims/runs/${encodeURIComponent(requestedRun)}/artifacts/${encodeURIComponent(artifactId)}`);
     if (runId !== requestedRun || data.artifact?.artifactId !== artifactId) return;
@@ -367,7 +406,7 @@ async function openArtifact(artifactId) {
     const title = document.createElement("h3");
     title.textContent = `${data.artifact.name} · version ${data.artifact.version}`;
     const sources = document.createElement("p");
-    sources.textContent = `Källreferenser: ${data.sourceRefs?.join(", ") || "inga angivna"}`;
+    sources.textContent = `Källor: ${data.sourceRefs?.map(sourceName).join(", ") || "inga angivna"}`;
     const content = document.createElement("pre");
     content.textContent = fieldText(data.content);
     detail.append(title, sources, content);
