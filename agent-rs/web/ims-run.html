@@ -29,6 +29,16 @@
         <label for="reasoning">Resonemangsnivå</label>
         <select id="reasoning"></select>
       </div>
+      <fieldset id="phase-reasoning" class="phase-reasoning" hidden>
+        <legend>Resonemang per fas</legend>
+        <p>Hög nivå där felen blir dyra (analys, design och pilot) och låg nivå där arbetet är mekaniskt (bygget av processerna) kortar körningen. Du kan ändra nivåerna medan körningen pågår.</p>
+        <div class="phase-grid">
+          <label for="reasoning-design">Analys och design</label><select id="reasoning-design"></select>
+          <label for="reasoning-pilot">Pilot</label><select id="reasoning-pilot"></select>
+          <label for="reasoning-build">Bygge av processer</label><select id="reasoning-build"></select>
+          <label for="reasoning-wrapup">Konsolidering och leverans</label><select id="reasoning-wrapup"></select>
+        </div>
+      </fieldset>
       <p id="model-status" role="status"></p>
       <label for="folder">Källmapp</label>
       <div class="ims-actions"><input id="folder" type="text" readonly><button id="pick" type="button" class="quiet">Välj mapp</button></div>
@@ -64,6 +74,18 @@
           </div>
         </article>
       </div>
+      <section id="run-reasoning" class="step-card phase-reasoning" hidden>
+        <h2>Resonemang per fas</h2>
+        <p id="run-reasoning-now"></p>
+        <div class="phase-grid">
+          <label for="run-reasoning-design">Analys och design</label><select id="run-reasoning-design"></select>
+          <label for="run-reasoning-pilot">Pilot</label><select id="run-reasoning-pilot"></select>
+          <label for="run-reasoning-build">Bygge av processer</label><select id="run-reasoning-build"></select>
+          <label for="run-reasoning-wrapup">Konsolidering och leverans</label><select id="run-reasoning-wrapup"></select>
+        </div>
+        <button id="reasoning-save" type="button" class="quiet">Spara nivåerna</button>
+        <p id="reasoning-status" role="status"></p>
+      </section>
       <section class="step-card">
         <h2>Fråga eller kommentera</h2>
         <p>Detta är fri chatt med körningens agent, inte ett godkännande. Vid väntan på beslut eller stopp läses meddelandet när arbetet återupptas.</p>
