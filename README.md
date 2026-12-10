@@ -14,7 +14,7 @@ agent web UI ─────────┘             │
 
 | Component | Directory | Description |
 |---|---|---|
-| Agent | [`agent-rs/`](agent-rs/README.md) | Rust HTTP service with the chat API, the model providers, the tool loop, local storage and two built-in web UIs. |
+| Agent | [`agent-rs/`](agent-rs/README.md) | Rust HTTP service with the chat API, the model providers, the tool loop, [IMS runs](agent-rs/docs/ims-run.md), local storage and its built-in web UI. |
 | Plugin | [`plugin/`](plugin/README.md) | Extension Framework (OSGi) bundle that adds a **JAIne** chat sidebar to Modeling Tool. |
 | Tray app | [`tray/`](tray/README.md) | Menu-bar (macOS) and notification-area (Windows) app that starts the agent, holds the 2c8 and Copilot settings and updates itself. |
 | Background | [`docs/`](docs/) | Original architecture sketch, PoC plan and tool notes. |

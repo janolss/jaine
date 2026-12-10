@@ -72,8 +72,9 @@ curl -s -H "Authorization: Bearer $AGENT_TOKEN" -H "Content-Type: application/js
 |---|---|
 | [Configuration](docs/configuration.md) | `.env` lookup, environment variables, modelM8 transports, directories, CORS |
 | [Chat behaviour](docs/chat.md) | Source-grounded mode, tool loop, providers, Copilot modes, write approvals, cancelling, progress |
-| [Web UI](docs/web-ui.md) | The browser interface at `/simple/` |
-| [Local storage](docs/storage.md) | Sessions, projects, sources, artifacts, saved chats, approval journal, and the private-storage rules on macOS and Windows |
+| [Web UI](docs/web-ui.md) | The browser interface at `/simple/`: chat, project library, run page, notices |
+| [IMS runs](docs/ims-run.md) | Building a management system from a folder of sources: phases, decisions, write mandate, delivery check |
+| [Local storage](docs/storage.md) | Sessions, projects, sources, artifacts, IMS runs and source manifests, saved chats, approval journal, and the private-storage rules on macOS and Windows |
 | [HTTP API](docs/api.md) | Endpoint reference |
 | [Diagnostics](docs/diagnostics.md) | `doctor`, logging, how errors from modelM8 are handled |
 | [Development](docs/development.md) | Building and testing on macOS and Windows, the platform layer, the locked modelM8 release, building a distribution, CI and releases |

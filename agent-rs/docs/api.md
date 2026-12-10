@@ -45,8 +45,19 @@ them.
 | `POST`, `GET /v1/projects` | Create / list all projects. |
 | `GET /v1/project-pages` | List projects, paged. |
 | `GET /v1/projects/{id}` | Read a project. |
-| `DELETE /v1/projects/{id}` | Permanently removes the project with its sources, artifacts, runs and history. 404 if it does not exist. Irreversible. |
+| `DELETE /v1/projects/{id}` | Permanently removes the project with its sources and artifacts. Its IMS runs and source manifests stay in the data directory but can no longer be reached. 404 if it does not exist. Irreversible. |
 | `POST /v1/system/pick-folder` | Opens the native folder dialog on the machine running the agent; returns `{"path": "..."}` or `{"path": null}` if cancelled. |
+| `POST /v1/ims/source-manifests` | Save a source manifest from a folder chosen with `pick-folder` (`{"projectId", "selectionToken", "missionText"?}`); `201` with `manifestId` and the sources with their status. |
+| `GET /v1/ims/source-manifests/{id}?projectId=` | Read a manifest (name, status, length and SHA-256 of each source). |
+| `POST`, `GET /v1/ims/runs` | Create an [IMS run](ims-run.md) / list a project's runs (`?projectId=`). |
+| `GET /v1/ims/runs/{runId}` | The run's state, the only thing a client renders from. |
+| `GET /v1/ims/runs/{runId}/events` | The run's events after a cursor. |
+| `POST /v1/ims/runs/{runId}/commands` | `stop`, `resume`, `approve`, `requestChanges`, `forkFromCheckpoint`. |
+| `POST /v1/ims/runs/{runId}/messages` | A free message to the run; never an approval. |
+| `POST /v1/ims/runs/{runId}/reasoning` | Change the reasoning levels of a run. |
+| `GET /v1/ims/runs/{runId}/artifacts/{artifactId}` | Read one of the run's artifacts. |
+| `GET /v1/ims/runs/{runId}/delivery-check` | What the delivery still lacks. Starts nothing. |
+| `GET`, `DELETE /v1/debug-log` | Read / empty the debug log (needs `JAINE_DEBUG_LOG=1`). |
 | `GET /simple/repository-setup` | Read languages and model presence for a target repository. |
 | `GET /v1/projects/{id}/sources` | List source IDs, paged. |
 | `GET`, `PUT /v1/projects/{id}/sources/{sourceId}` | Read / store a source. |
@@ -239,6 +250,59 @@ an agent restart. A separate HTTP modelM8 server is not affected.
 **`GET /v1/project-pages?limit=50&after=<uuid>`** returns
 `{"projects": [...], "nextCursor": …}`; `limit` 1–100, default 50.
 **`GET /v1/projects/{id}`** returns one project.
+
+## IMS runs and source manifests
+
+All of these need the token; a run is only visible for an existing project.
+Responses are camelCase and are sent with `Cache-Control: no-store`. See
+[IMS runs](ims-run.md) for what a run does.
+
+**`POST /v1/ims/source-manifests`** with
+`{"projectId", "selectionToken", "missionText"?}` takes the folder that
+`POST /v1/system/pick-folder` returned a `selectionToken` for (the token is
+used once), extracts text from its documents and returns `201` with
+`{"manifestId", "projectId", "missionText", "sources": [{"sourceId", "name",
+"status", "chars", …}]}`. `status` is `readable` or says why not
+(`empty`, `truncated: …`, `unreadable: …`, `unsupported: …`). The task text
+defaults to a general instruction and is joined with the project's description.
+**`GET /v1/ims/source-manifests/{manifestId}?projectId=`** reads it back
+without the task text.
+
+**`POST /v1/ims/runs`** with `{"projectId", "idempotencyKey",
+"sourceManifestId", "provider", "model", "reasoningEffort"?,
+"reasoningByPhase"?, "instructionVersion"?}`. `reasoningByPhase` has the keys
+`design`, `pilot`, `build` and `wrapup`; `instructionVersion` can only be
+`ims-plan-v3`. Returns `201` and the run, or `200` and the same run for a
+repeated key. **`GET /v1/ims/runs?projectId=`** returns `{"runs": [...]}`.
+
+**`GET /v1/ims/runs/{runId}`** returns the run: `runId`, `projectId`,
+`revision`, `eventSeq`, `state`, `step`, `agent` (provider, model and levels),
+`repositoryId`, `pendingDecision`, `mandate`, `lastCheckpoint`, `stopInfo`,
+`unresolvedOperations`, `artifacts`, `planItems`, `phases`, `work`, `models`,
+`forkedFrom`, `createdAt`, `updatedAt` and, during a model call,
+`activeInference`.
+
+**`GET /v1/ims/runs/{runId}/events?after=<seq>&limit=<n>`** (`limit` default
+200) returns `{"events": [{"seq", "at", "kind", "level", "message", "data"}],
+"nextAfter", "snapshotRevision", "gap"}`. `gap: true` means the cursor is ahead
+of the server: read the run again.
+
+**`POST /v1/ims/runs/{runId}/commands`** with `{"idempotencyKey",
+"expectedRevision", "command", "decisionId"?, "repositoryId"?,
+"checkpointId"?, "note"?}` returns `{"run", "forkedRun", "deduplicated"}`. A
+stale revision gives `409` and the current run; reusing a key with another
+body gives `422` (`idempotency-key-reused`); a command the state does not allow
+gives `400`. A target repository that another run uses gives `409`
+(`repository-reserved`).
+
+**`POST …/messages`** with `{"idempotencyKey", "text"}` (1–8 000 bytes)
+returns `{"eventSeq", "deduplicated"}`. **`POST …/reasoning`** with
+`{"reasoningEffort"?, "reasoningByPhase"?}` replaces both settings and returns
+the run.
+
+**`GET …/artifacts/{artifactId}`** returns `{"artifact", "content",
+"sourceRefs"}`. **`GET …/delivery-check`** returns `{"ready", "missing",
+"gate", "evidence"}`.
 
 ## Sources
 

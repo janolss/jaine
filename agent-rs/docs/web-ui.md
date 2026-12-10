@@ -20,54 +20,18 @@ can run per user: a second `jaine-agent web` refuses to start while the one in
 `http://127.0.0.1:<port>/simple/#<token>` and opens it. The page is laid out as
 a chat application:
 
-- **Agent-driven IMS preview:** add `?ims=run` before the `#<token>` in the
-  project-library URL to open projects directly in the new run view. This is
-  off by default; the legacy IMS routes remain available until the server-side
-  transition. The preview does not itself enforce the single-write-path policy.
-  The agent proposes the target repository for approval; the decision card
-  shows its identity and whether it already contains models. Unknown repository
-  status blocks approval, and existing models require an extra confirmation.
-  Completed runs show any remaining review findings as a list.
-  A blocked run shows its latest recorded reason and unresolved writes beside
-  **Fortsätt**; resuming attempts reconciliation and does not guarantee success.
-- **IMS projects (`/simple/`):** the landing view lists projects separately
-  from chats. Create/open a project without starting a chat; cards show the
-  latest run's phase, state, next action, baseline digest, target repository
-  and start time. The workspace guides plan/source import, G0/G1 decisions,
-  handoff, G2, pilot/G3 and the later delivery stages. G0 records an agreed
-  target-repository name separately in `STATE.md`; the repository ID and
-  access are verified in G2. Handoff records the contract before G2's scoped
-  repository and smoke checks. Pilot shows the run-linked G1 design revision,
-  the target repository and the saved pilot area; new G1 decisions are bound
-  to the reviewed design revision. Pilot/G3 records model IDs and consultant
-  attestations for reviews, breakdowns, translations, documents and handoffs.
-  Submission pauses model writes until the business specialist accepts or
-  rejects; rejection stores correction notes and requires an explicit resume.
-  Expansion records each planned area as completed or out of scope, with
-  model IDs and four observed checks for completed areas. L0 records its model
-  ID and breakdown/navigation results. Q4 captures six validation types, with
-  a separate translation check for each configured language, and
-  the backend denies model writes in Q4/Q5; Q5 requires a source map containing
-  every plan and source ID in the locked baseline. Each phase has a revisioned
-  artifact and explicit consultant decision. Server-captured model creation,
-  readback and phase-scoped check events support these gates, but not every
-  aspect of their scope or meaning is automatically verified. The final
-  `IMS-DELIVERY.json` references the gate revisions, and the delivery view shows
-  recorded check results, exceptions and Pilot creation/readback results from
-  the originating run. Missing results block the delivery preview and can be
-  retried. A business specialist can reject it
-  for correction and resubmission; model writes remain blocked in Acceptance. A
-  stale checkpoint response reloads the current run without marking the gate
-  approved.
-- **Project chat and history:** open the workspace's chat for the current step;
-  the session is bound to the project and may include one selected source in a
-  question. Run history is read-only. A new run can be forked from a selected
-  prior run after reviewing plan/source changes, the expected 2c8 changes and
-  the observed current state. Changed baselines can restart only at G0; earlier
-  tool calls are never replayed. The UI does not claim that a manual checklist
-  or current-state entry is a captured modelM8 result.
+- **IMS projects (`/simple/`):** the landing view is the project library: one
+  card per project with its name and description, *Öppna projekt* and a
+  *Radera* button that needs a second click within a minute (deleting is
+  permanent for the project, its sources and its artifacts). *+ Nytt IMS-projekt* asks
+  for a name and the user's own basic information (scope, language, name of the
+  target repository), which the runs of the project use as part of their task.
+  Opening a project leads to its [run page](#ims-projects-and-the-run-page).
+- **Chat view:** the chat described below is reached from the
+  sidebar and is separate from the projects. A chat session can be linked to a
+  project (`/v1/session/project`); the link is metadata only.
 - **Sidebar:** *+ Ny chatt* (new chat), the list of saved chats for the selected
-  repository, and the settings button (⚙).
+  repository, and the settings button (⚙) at the bottom.
 - **Empty state (no chat yet):** the providers are listed in the middle as a
   choice (by name, such as *GitHub Copilot*), with *Logga in* and the sign-in
   status under them, the model count, and the model metadata from the provider
@@ -92,6 +56,8 @@ a chat application:
     the change applies from the next start.
   - *Sparade chattar*: turns [saved chats](storage.md#saved-chats) on or off and
     deletes all of them.
+  - *Debuggning*: reads or empties the debug log when it is on (`JAINE_DEBUG_LOG`,
+    see [diagnostics](diagnostics.md#what-a-request-holds)).
   - *Plugin*: copy the agent's address and token for configuring the plugin by
     hand. Normally the plugin finds the agent by itself through
     [`agent.json`](storage.md#agentjson).
@@ -104,3 +70,53 @@ session-wide approval.
 
 The endpoints that only exist in this mode are listed in the
 [API reference](api.md#web-mode-endpoints).
+
+## IMS projects and the run page
+
+`/simple/ims-run?projectId=<uuid>` is where an IMS project is worked on; see
+[IMS runs](ims-run.md) for what a run does. The page title is *Skapa
+ledningssystem*. It is laid out like the rest of the UI:
+
+- **Left panel** (same as on the start page): the link *← Alla projekt*, the
+  name of the open project with its description, *Resonemangsnivå* (the level
+  per kind of work, while a run exists) and the settings button (⚙) at the
+  bottom. The settings button leads to the start page with the settings dialog
+  open.
+- **Start:** before a run exists the page asks for the source folder, the
+  provider, the model and the reasoning levels (*Nivå per fas*), and lists the
+  project's earlier runs.
+- **Stepper:** the five steps *Inventera och förbered*, *Bygg pilotprocess*,
+  *Granska pilotprocess*, *Bygg ledningssystem* and *Godkänn leverans*, with
+  the time each was approved or started, followed by what the current step
+  means, a list of the processes and the current activity. The source list
+  (names only) shows in the first step only.
+- **Decisions:** a decision card shows what is approved and its evidence.
+  *Godkänn* is blocked while the target repository is unknown or unconfirmed
+  and needs an extra confirmation when the repository already contains
+  models. A new repository is created by the approval. *Begär ändring* sends
+  a note instead. A blocked run shows its latest reason and its unresolved
+  writes beside *Fortsätt*; resuming attempts reconciliation and does not
+  guarantee success.
+- **Controls:** *Avbryt*, *Fortsätt* and *Gör om från kontrollpunkt* (fork).
+  *Fråga eller kommentera* sends a free message that is not an approval.
+- **Finished runs** show remaining review findings as a list.
+- **Felsökning: arbetsfiler:** the model's versioned work files, read-only,
+  folded away. A decision's evidence opens a file there.
+
+The page only shows what the server has confirmed. A snapshot that cannot be
+confirmed is marked *(inaktuell)* and the buttons are disabled until it can.
+
+## Notices
+
+Feedback is the same on every page (`feedback.js`). Work in progress ("…")
+shows beside the status line with a spinner. A notice appears at the bottom
+for something that has just happened:
+
+- an **error** is marked *⚠ Fel*, is announced to screen readers at once and
+  stays until it is closed (×) or its cause is gone, for example when the
+  connection returns;
+- a **confirmation** (*✓ Klart*) or **information** (*ℹ Information*) closes by
+  itself after a few seconds and stays open while the pointer or focus is on it.
+
+Persistent faults and cautions in a page are shown as filled boxes with a word
+and a symbol, with a contrast of at least 4.5:1 in light and dark mode.
