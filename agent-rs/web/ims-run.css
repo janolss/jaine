@@ -16,3 +16,8 @@
 .ims-toast { position: fixed; bottom: 1.5rem; right: 1.5rem; padding: 1rem 1.5rem; color: white; border-radius: .5rem; background: #176f40; max-width: 28rem; box-shadow: 0 4px 20px #0003; }
 .ims-toast.error { background: #a32025; }
 .ims-toast.info { background: #335674; }
+
+.phase-reasoning { border: 0; padding: 0; margin: 1rem 0; }
+.phase-reasoning legend { font-weight: 600; padding: 0; }
+.phase-grid { display: grid; grid-template-columns: max-content 1fr; gap: .5rem 1rem; align-items: center; }
+.phase-grid label { margin: 0; }

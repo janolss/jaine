@@ -75,6 +75,7 @@ function render(snapshot) {
   $("connection").className = "";
   $("state").textContent = run.state;
   if (run.agent) $("state").title = [run.agent.provider, run.agent.model, run.agent.reasoningEffort].filter(Boolean).join(" · ");
+  showRunReasoning();
   $("step").textContent = fieldText(run.step) || "Agenten förbereder nästa steg";
   const active = ["queued", "running", "stopping", "reconciling"].includes(run.state);
   $("progress").hidden = !active;
@@ -518,6 +519,30 @@ function levelName(level) {
   if (level === "off") return "av";
   return level === "on" ? "på" : level;
 }
+// The kinds of work a level can be chosen for, with what JAIne suggests for each.
+const PHASES = [["design", "high"], ["pilot", "medium"], ["build", "low"], ["wrapup", "medium"]];
+function levelsOf(metadata) {
+  return (Array.isArray(metadata?.supportedReasoningEfforts) ? metadata.supportedReasoningEfforts : [])
+    .filter(level => typeof level === "string" && /^[a-z]{1,16}$/.test(level));
+}
+function fillLevels(select, levels, first, chosen) {
+  select.replaceChildren(...[["", first], ...levels.map(level => [level, levelName(level)])].map(([value, text]) => {
+    const option = document.createElement("option");
+    option.value = value;
+    option.textContent = text;
+    return option;
+  }));
+  select.value = levels.includes(chosen) ? chosen : "";
+}
+// What the phases send: only levels that were picked.
+function phaseLevels(prefix) {
+  const picked = {};
+  for (const [phase] of PHASES) {
+    const value = $(`${prefix}-${phase}`).value;
+    if (value) picked[phase] = value;
+  }
+  return picked;
+}
 function showReasoning() {
   const metadata = models.find(model => model.id === $("model").value)?.metadata;
   const levels = (Array.isArray(metadata?.supportedReasoningEfforts) ? metadata.supportedReasoningEfforts : [])
@@ -532,8 +557,45 @@ function showReasoning() {
   }));
   $("reasoning").value = "";
   $("reasoning-container").hidden = !levels.length;
+  for (const [phase, suggested] of PHASES) {
+    fillLevels($(`reasoning-${phase}`), levels, "Som ovan", suggested);
+  }
+  $("phase-reasoning").hidden = !levels.length;
 }
 $("model").onchange = showReasoning;
+// The levels of the running agent's model, read once per provider and model.
+let runLevels = { key: "", levels: [] };
+async function showRunReasoning() {
+  if (!run?.agent) return;
+  const agent = run.agent;
+  const key = `${agent.provider}/${agent.model}`;
+  const phases = agent.reasoningByPhase || {};
+  const now = PHASES.map(([phase]) => `${{ design: "analys", pilot: "pilot", build: "bygge", wrapup: "avslut" }[phase]}: ${levelName(phases[phase] || agent.reasoningEffort || "modellens standard")}`).join(" · ");
+  $("run-reasoning-now").textContent = `Gäller nu: ${now}`;
+  if (runLevels.key !== key) {
+    runLevels = { key, levels: [] };
+    try {
+      const data = await request(`/v1/providers/${encodeURIComponent(agent.provider)}/models`);
+      const model = (data.models || []).find(entry => entry.id === agent.model);
+      if (runLevels.key === key) runLevels.levels = levelsOf(model?.metadata);
+    } catch { /* the levels stay empty and the table stays hidden */ }
+  }
+  $("run-reasoning").hidden = !runLevels.levels.length || run.state === "completed";
+  if (document.activeElement && String(document.activeElement.id || "").startsWith("run-reasoning-")) return;
+  for (const [phase] of PHASES) {
+    fillLevels($(`run-reasoning-${phase}`), runLevels.levels, `Som allmänt (${levelName(agent.reasoningEffort || "modellens standard")})`, phases[phase]);
+  }
+}
+$("reasoning-save").onclick = async () => {
+  $("reasoning-save").disabled = true;
+  try {
+    const body = { reasoningByPhase: phaseLevels("run-reasoning") };
+    if (run.agent.reasoningEffort) body.reasoningEffort = run.agent.reasoningEffort;
+    render(await request(`/v1/ims/runs/${encodeURIComponent(runId)}/reasoning`, { method: "POST", body: JSON.stringify(body) }));
+    $("reasoning-status").textContent = "Sparat. Nivåerna gäller från agentens nästa anrop.";
+  } catch (error) { showError(error); }
+  $("reasoning-save").disabled = false;
+};
 async function loadModels() {
   const generation = ++modelLoad;
   const provider = $("provider").value;
@@ -589,6 +651,8 @@ $("create").onclick = async () => {
       pendingCreate = { projectId, sourceManifestId: manifest.manifestId,
         provider: $("provider").value, model: $("model").value, idempotencyKey: crypto.randomUUID() };
       if ($("reasoning").value) pendingCreate.reasoningEffort = $("reasoning").value;
+      const phases = phaseLevels("reasoning");
+      if (Object.keys(phases).length) pendingCreate.reasoningByPhase = phases;
     }
     const created = await request("/v1/ims/runs", {
       method: "POST", body: JSON.stringify(pendingCreate),

@@ -231,6 +231,7 @@ test("new run sends the selected provider and model with a picker-bound manifest
   assert.equal(run.provider, "ollama");
   assert.equal(run.model, "local-model");
   assert.equal(run.reasoningEffort, "medium");
+  assert.deepEqual(run.reasoningByPhase, { design: "high", pilot: "medium", build: "low", wrapup: "medium" });
   assert.equal(h.timers.length, 1);
   h.timers.shift()();
   await flush();
@@ -464,4 +465,23 @@ test("a decision that creates a repository says what will be created and can be 
   assert.match(h.node("decision-policy").textContent, /skapas i 2c8 när du godkänner: TechSeed IMS · språk: sv_SE, en_GB/);
   assert.equal(h.node("approve").textContent, "Godkänn och skapa repot");
   assert.equal(h.node("approve").disabled, false);
+});
+
+test("the reasoning level of each phase is shown for a running run and can be saved", async () => {
+  const running = { ...view(1, 1), agent: { provider: "ollama", model: "local-model", reasoningEffort: "medium", reasoningByPhase: { build: "low" } } };
+  const h = harness([
+    response(running),
+    response({ models: [{ id: "local-model", name: "Local", metadata: { supportedReasoningEfforts: ["low", "medium", "high"] } }] }),
+    response({ events: [event(1, "run.created")], gap: false }),
+    response({ ...running, revision: 2, agent: { ...running.agent, reasoningByPhase: { design: "high", build: "low" } } }),
+  ]);
+  await flush();
+  await flush();
+  assert.match(h.node("run-reasoning-now").textContent, /bygge: low/);
+  assert.equal(h.node("run-reasoning").hidden, false);
+  assert.equal(h.node("run-reasoning-build").value, "low");
+  h.node("run-reasoning-design").value = "high";
+  await h.node("reasoning-save").onclick();
+  const saved = h.calls.find(call => call.url === "/v1/ims/runs/r/reasoning");
+  assert.deepEqual(JSON.parse(saved.options.body), { reasoningByPhase: { design: "high", build: "low" }, reasoningEffort: "medium" });
 });
