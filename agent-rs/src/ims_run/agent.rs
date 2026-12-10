@@ -617,6 +617,7 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                 // A tool that writes is of no use before there is a mandate to write.
                 let (later, known): (Vec<&str>, Vec<&str>) = known.into_iter()
                     .partition(|tool| current.mandate.is_none() && gate::classify(tool) != Some(ToolClass::Read));
+                let already: Vec<&str> = known.iter().copied().filter(|tool| tools.is_active(tool)).collect();
                 for tool in &known {
                     if tools.activate(tool) && store.add_tool(run_id, phase.as_str(), tool).is_err() {
                         return End::Failed("De valda verktygen kunde inte sparas.".into());
@@ -624,6 +625,10 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                 }
                 activity("tool.completed", json!({"ok": !known.is_empty() || !later.is_empty()}));
                 let mut answer = json!({"loaded": known, "notAvailable": unknown});
+                if !already.is_empty() {
+                    answer["alreadyLoaded"] = json!(already);
+                    answer["note"] = json!("The tools in alreadyLoaded were in your tool list before this call. Call them directly; loading them again does nothing.");
+                }
                 if !later.is_empty() {
                     answer["needsWriteMandate"] = json!(later);
                     answer["note"] = json!("These write; they are loaded once a write decision is approved.");

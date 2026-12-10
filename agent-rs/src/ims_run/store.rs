@@ -2528,7 +2528,9 @@ fn invalidate_pilot_for_write(tx: &Transaction, row: &Row, mandate: &Mandate, in
         .and_then(|stored| serde_json::from_str(&stored).ok()).unwrap_or_default();
     let changes_shared_objects = (matches!(intent.tool.as_str(), "update_titles" | "update_symbol_description" | "unlink_document" | "confirm_translations")
             && touches_pilot_symbols(&intent.args, &pilot, &pilot_symbols))
-        || (intent.tool == "link_document" && ["symbolId", "updateDocumentId", "updateDocumentBody"].iter().any(|key| intent.args.get(*key).is_some_and(|value| !value.is_null())));
+        || (intent.tool == "link_document" && (
+            ["updateDocumentId", "updateDocumentBody"].iter().any(|key| intent.args.get(*key).is_some_and(|value| !value.is_null()))
+            || (intent.args.get("symbolId").is_some_and(|value| !value.is_null()) && touches_pilot_symbols(&intent.args, &pilot, &pilot_symbols))));
     if directly_targets_pilot || changes_shared_objects {
         tx.execute("DELETE FROM plan_evidence WHERE run_id=?1 AND item_id IN ('pilot_build','pilot_approval','build','review','delivery')", [&row.run_id])?;
     }
