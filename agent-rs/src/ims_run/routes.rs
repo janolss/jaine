@@ -241,6 +241,28 @@ pub(crate) async fn get(
     }
 }
 
+/// What the delivery review would be refused for now, all at once, without asking for one.
+pub(crate) async fn delivery_check(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    ApiPath(run_id): ApiPath<String>,
+) -> Response {
+    if !authorized(&headers, &state) {
+        return respond(StatusCode::UNAUTHORIZED, json!({"error": "Unauthorized"}));
+    }
+    let engine = match engine_for(&state) {
+        Ok(engine) => engine,
+        Err(response) => return response,
+    };
+    if let Err(response) = visible_run(&state, &engine, &run_id).await {
+        return response;
+    }
+    match engine.store.delivery_check(&run_id) {
+        Ok(check) => respond(StatusCode::OK, check),
+        Err(error) => error_response(error, None),
+    }
+}
+
 #[derive(Deserialize)]
 pub(crate) struct EventsQuery {
     #[serde(default)]

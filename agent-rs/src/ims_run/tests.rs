@@ -326,7 +326,7 @@ async fn pilot_scope_binds_one_created_model_and_rejects_other_targets() {
     assert!(store.begin_operation(&run.run_id, epoch, &make("create_process_map", ToolClass::Create, json!({"title":"Ospårad karta"}))).is_err(), "composite tools must not create untracked models");
     // With every item done, JAIne writes the build and review evidence from its own records.
     store.seed_work_items(&run.run_id, &[json!({"id":"p1","name":"Pilotprocess","level":"L1","parent":"map","band":"core"})], Some(("p1", model))).unwrap();
-    super::agent::register_build_evidence(&store, &run.run_id, epoch);
+    super::agent::register_build_evidence(&store, &run.run_id, epoch).unwrap();
     let after = store.view(&run.run_id).unwrap().unwrap();
     let auto = |item: &str| {
         let id = after.plan_items.iter().find(|i| i.id == item).and_then(|i| i.artifact_id.clone()).expect("registered by JAIne");
@@ -2271,4 +2271,70 @@ fn failed_calls_get_a_hint_on_how_to_make_them_right() {
     assert!(super::agent::error_hint_for_tests("update_titles", r#"{"error":"MCP error -32602: Input validation error: Invalid arguments for tool update_titles"}"#).unwrap().contains("currentTitle"));
     assert!(super::agent::error_hint_for_tests("link_document", r#"{"error":"2c8 API GET /symbols failed with 404"}"#).unwrap().contains("search_symbols"));
     assert!(super::agent::error_hint_for_tests("find_models", r#"{"error":"x"}"#).is_none());
+}
+
+/// The state a real run left after its build (run 6b8cf2a1: 13 models, all built and reviewed), used to test
+/// the delivery checks in seconds instead of after a three hour run.
+mod delivery_after_build {
+    use super::*;
+
+    const RUN: &str = "6b8cf2a1-5178-4f92-8364-cfbb6e1771a8";
+
+    fn fixture() -> (Store, i64, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("jaine-fixture-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("runs.sqlite3");
+        std::fs::copy(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/ims_run/delivery-after-build.sqlite3"), &path).unwrap();
+        let store = Store::open(&path).unwrap();
+        let epoch = store.claim(RUN).unwrap();
+        (store, epoch, dir)
+    }
+
+    fn delivery_request(store: &Store) -> DecisionRequest {
+        let view = store.view(RUN).unwrap().unwrap();
+        let evidence = ["build", "review", "delivery"].iter().filter_map(|item| view.plan_items.iter().find(|i| i.id == *item)?.artifact_id.clone()).collect();
+        DecisionRequest { title: "Leverans".into(), summary: "Klar".into(), evidence, repository_id: None, classes: vec![], area: None, new_repository: None, languages: vec![] }
+    }
+
+    #[test]
+    fn the_agents_own_build_record_is_refused_with_every_fault_at_once() {
+        let (store, epoch, _dir) = fixture();
+        let refused = store.request_decision_with_identity(RUN, epoch, &delivery_request(&store), None, Some("delivery_review")).unwrap_err().to_string();
+        // The record the model wrote used another field name than the one the check reads.
+        assert!(refused.contains("appliedDecisionIds"), "{refused}");
+        assert!(refused.contains("pro-sal") && refused.contains("techseed-ims"), "every process is named: {refused}");
+    }
+
+    #[test]
+    fn jaine_restores_its_own_build_evidence_and_the_delivery_then_needs_only_a_new_coverage_run() {
+        let (store, epoch, _dir) = fixture();
+        super::agent::register_build_evidence(&store, RUN, epoch).unwrap();
+        let refused = store.request_decision_with_identity(RUN, epoch, &delivery_request(&store), None, Some("delivery_review")).unwrap_err().to_string();
+        assert!(!refused.contains("appliedDecisionIds") && !refused.contains("not bound"), "{refused}");
+        assert!(refused.contains("older build evidence"), "the coverage run belongs to the record that was replaced: {refused}");
+        let models: Vec<String> = store.model_review_counts(RUN).unwrap().unwrap().into_iter().map(|(model, _, _)| model).collect();
+        store.record_coverage_review(RUN, epoch, "110c9ac3-7204-442c-8fb1-81e00a8c5dd2", 13, &models, true).unwrap();
+        let asked = store.request_decision_with_identity(RUN, epoch, &delivery_request(&store), None, Some("delivery_review"));
+        assert!(asked.is_ok(), "{asked:?}");
+    }
+
+    #[test]
+    fn every_model_of_the_run_has_a_current_review_in_the_fixture() {
+        let (store, _, _dir) = fixture();
+        let missing = store.delivery_missing(RUN).join(" | ");
+        assert!(!missing.contains("no review after the last write") && !missing.contains("titles are missing"), "{missing}");
+    }
+
+    #[test]
+    fn the_delivery_check_names_what_a_stopped_run_still_lacks_without_asking_for_a_review() {
+        let (store, epoch, _dir) = fixture();
+        let before = store.delivery_check(RUN).unwrap();
+        assert_eq!(before["ready"], false);
+        assert!(before["gate"].as_str().unwrap().contains("appliedDecisionIds"), "{before}");
+        assert!(store.view(RUN).unwrap().unwrap().pending_decision.is_none(), "nothing is asked");
+        super::agent::register_build_evidence(&store, RUN, epoch).unwrap();
+        let after = store.delivery_check(RUN).unwrap();
+        assert!(after["gate"].as_str().unwrap().contains("older build evidence"), "{after}");
+        assert!(after["evidence"].as_array().unwrap().iter().all(|r| r["status"] == "satisfied"), "{after}");
+    }
 }

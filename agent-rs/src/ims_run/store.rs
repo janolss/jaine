@@ -672,6 +672,25 @@ impl Store {
         })
     }
 
+    /// What a delivery review would be refused for right now, without asking for one: every
+    /// final check that is missing after the last write, and what the delivery gate itself
+    /// says. Nothing is changed. Meant for looking at a run that stopped, and for tests.
+    pub(crate) fn delivery_check(&self, run_id: &str) -> Result<Value, StoreError> {
+        self.tx(|tx| {
+            let row = load(tx, run_id)?.ok_or(StoreError::NotFound)?;
+            let missing = missing_delivery_checks(tx, &row)?;
+            let refusal = match validate_delivery_coverage(tx, &row) {
+                Ok(()) => None,
+                Err(error) => Some(error.to_string()),
+            };
+            let items = plan_items(tx, &row)?;
+            let requirements: Vec<Value> = required_items("delivery_review").unwrap_or_default().iter()
+                .map(|id| json!({"id": id, "status": items.iter().find(|item| item.id == *id).map_or("missing", |item| if item.status == "done" { "satisfied" } else { "stale" })}))
+                .collect();
+            Ok(json!({"ready": missing.is_empty() && refusal.is_none(), "missing": missing, "gate": refusal, "evidence": requirements}))
+        })
+    }
+
     #[cfg(test)]
     pub(crate) fn delivery_missing(&self, run_id: &str) -> Vec<String> {
         self.tx(|tx| {
