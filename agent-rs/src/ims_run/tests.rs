@@ -14,7 +14,7 @@ const REPO: &str = "22222222-2222-4222-8222-222222222222";
 const OTHER: &str = "33333333-3333-4333-8333-333333333333";
 
 fn agent() -> AgentChoice {
-    AgentChoice { provider: "ollama".into(), model: "test".into(), reasoning_effort: None }
+    AgentChoice { provider: "ollama".into(), model: "test".into(), reasoning_effort: None, reasoning_by_phase: Default::default() }
 }
 
 fn store() -> Arc<Store> {
@@ -1197,16 +1197,21 @@ pub(crate) mod agent_loop {
         pub(crate) seen: Mutex<Vec<String>>,
         /// Every request's messages, serialized one by one.
         pub(crate) requests: Mutex<Vec<Vec<String>>>,
+        /// The reasoning levels the run asked for, in order.
+        pub(crate) efforts: Mutex<Vec<Option<String>>>,
     }
 
     impl Provider {
         pub(crate) fn new(rounds: Vec<Vec<(&'static str, Value)>>) -> Self {
-            Self { script: Mutex::new(rounds.into()), seen: Mutex::new(vec![]), requests: Mutex::new(vec![]) }
+            Self { script: Mutex::new(rounds.into()), seen: Mutex::new(vec![]), requests: Mutex::new(vec![]), efforts: Mutex::new(vec![]) }
         }
     }
 
     impl LlmProvider for Provider {
         type Error = Scripted404;
+        fn set_effort(&self, effort: Option<&str>) {
+            self.efforts.lock().unwrap().push(effort.map(str::to_owned));
+        }
         async fn list_models(&self) -> Result<Vec<String>, Scripted404> {
             Ok(vec!["m".into()])
         }
@@ -1395,6 +1400,35 @@ pub(crate) mod agent_loop {
         let missing = store.decision_evidence(&run, "pilot_review").unwrap_err().to_string();
         assert!(missing.contains("repository_setup") && missing.contains("pilot_build"), "{missing}");
         assert_eq!(store.decision_evidence(&run, "pilot_write").unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn each_phase_asks_for_its_own_reasoning_level() {
+        let store = store();
+        let backend = Mock::new(Mode::Ok);
+        let choice = AgentChoice {
+            reasoning_effort: Some("low".into()),
+            reasoning_by_phase: [("design".to_owned(), "high".to_owned())].into(),
+            ..agent()
+        };
+        assert_eq!((choice.effort_for("design"), choice.effort_for("build")), (Some("high"), Some("low")));
+        let (run, _) = store.create_run(PROJECT, "phase-effort", "m1", "i1", &choice).unwrap();
+        let epoch = store.claim(&run.run_id).unwrap();
+        let provider = Provider::new(vec![vec![("ims_request_decision", json!({"title":"Granska", "summary":"x", "purpose":"preparation_review"}))]]);
+        run_drive(&store, &backend, &provider, &job(&store, &run.run_id, epoch, RunMode::Fresh)).await;
+        assert_eq!(provider.efforts.lock().unwrap().as_slice(), [Some("high".to_owned())]);
+        let events = store.events_after(&run.run_id, 0, 100).unwrap().events;
+        assert!(events.iter().any(|e| e.kind == "reasoning.changed" && e.data["role"] == "design" && e.data["level"] == "high"));
+    }
+
+    #[test]
+    fn reasoning_levels_can_be_changed_while_the_run_goes_on() {
+        let store = store();
+        let (run, _) = store.create_run(PROJECT, "set-effort", "m1", "i1", &agent()).unwrap();
+        store.set_reasoning(&run.run_id, Some("medium".into()), [("build".to_owned(), "low".to_owned())].into()).unwrap();
+        let view = store.view(&run.run_id).unwrap().unwrap();
+        assert_eq!((view.agent.effort_for("build"), view.agent.effort_for("pilot")), (Some("low"), Some("medium")));
+        assert_eq!(super::super::context::reasoning_role(&store, &view), "design");
     }
 
     #[tokio::test]

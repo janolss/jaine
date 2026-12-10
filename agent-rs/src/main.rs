@@ -1858,6 +1858,7 @@ fn router_with_project_data(
         .route("/v1/ims/runs/{run_id}/events", get(ims_run::routes::events))
         .route("/v1/ims/runs/{run_id}/commands", post(ims_run::routes::command))
         .route("/v1/ims/runs/{run_id}/messages", post(ims_run::routes::message))
+        .route("/v1/ims/runs/{run_id}/reasoning", post(ims_run::routes::reasoning))
         .route(
             "/v1/ims/runs/{run_id}/artifacts/{artifact_id}",
             get(ims_run::routes::artifact),

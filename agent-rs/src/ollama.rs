@@ -62,7 +62,7 @@ pub struct OllamaClient {
     base_url: String,
     model: String,
     /// The thinking setting asked for in the current turn, if any.
-    thinking: Option<String>,
+    thinking: std::sync::Mutex<Option<String>>,
     /// The most tokens a reply may have, if limited.
     max_output: Option<u64>,
     /// The model's own facts, read once for the lifetime of this client.
@@ -120,7 +120,7 @@ impl OllamaClient {
             timeout,
             base_url: config.ollama_base_url.clone(),
             model: config.ollama_model.clone(),
-            thinking: None,
+            thinking: std::sync::Mutex::new(None),
             max_output: None,
             facts: Default::default(),
         })
@@ -136,7 +136,7 @@ impl OllamaClient {
             timeout,
             base_url: config.ollama_base_url.clone(),
             model: config.ollama_model.clone(),
-            thinking: None,
+            thinking: std::sync::Mutex::new(None),
             max_output: None,
             facts: Default::default(),
         })
@@ -150,8 +150,17 @@ impl OllamaClient {
         self
     }
 
-    pub fn with_thinking(mut self, thinking: Option<&str>) -> Self {
-        self.thinking = thinking.map(str::to_owned);
+    /// Changes the setting between requests; the model is not reloaded.
+    pub fn set_thinking(&self, thinking: Option<&str>) {
+        *self.thinking.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = thinking.map(str::to_owned);
+    }
+
+    fn thinking(&self) -> Option<String> {
+        self.thinking.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    }
+
+    pub fn with_thinking(self, thinking: Option<&str>) -> Self {
+        self.set_thinking(thinking);
         self
     }
 
@@ -330,7 +339,7 @@ impl LlmProvider for OllamaClient {
     }
 
     fn warm_up_key(&self) -> Option<crate::warmup::Key> {
-        Some((self.model.clone(), self.thinking.clone()))
+        Some((self.model.clone(), self.thinking()))
     }
 
     async fn send(&self, messages: &[Message], tools: &Value) -> Result<Message, OllamaError> {
@@ -536,7 +545,7 @@ impl OllamaClient {
         tracing::debug!(
             target: crate::timing::TARGET,
             model = ?self.model,
-            thinking = ?self.thinking.as_deref().unwrap_or("model default"),
+            thinking = ?self.thinking().as_deref().unwrap_or("model default"),
             prompt_ms = result.as_ref().ok()
                 .and_then(|reply| reply.usage.prompt_eval_duration.as_u64())
                 .map(|nanos| nanos / 1_000_000),
@@ -556,8 +565,8 @@ impl OllamaClient {
         if let Some(tokens) = self.max_output {
             request["options"] = json!({"num_predict": tokens});
         }
-        if let Some(thinking) = self.thinking.as_deref() {
-            request["think"] = match thinking {
+        if let Some(thinking) = self.thinking() {
+            request["think"] = match thinking.as_str() {
                 "off" => false.into(),
                 "on" => true.into(),
                 level => level.into(),
@@ -574,7 +583,7 @@ impl OllamaClient {
         tracing::debug!(
             target: crate::timing::TARGET,
             model = ?self.model,
-            thinking = ?self.thinking.as_deref().unwrap_or("model default"),
+            thinking = ?self.thinking().as_deref().unwrap_or("model default"),
             thought = reply.map(|r| r.message.thinking.as_ref().is_some_and(|t| !t.is_empty())),
             load_ms = usage.and_then(|u| ms(&u.load_duration)),
             prompt_tokens = usage.and_then(|u| u.prompt_eval_count.as_u64()),

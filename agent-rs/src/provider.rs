@@ -124,6 +124,12 @@ pub trait LlmProvider {
         Duration::from_secs(900)
     }
 
+    /// Sets the reasoning level for the requests that follow, where the provider can
+    /// change it without a restart. Others keep the level they were started with.
+    fn set_effort(&self, effort: Option<&str>) {
+        let _ = effort;
+    }
+
     fn send_observed(
         &self,
         messages: &[Message],
@@ -226,6 +232,12 @@ impl ModelClient {
 }
 
 impl LlmProvider for ModelClient {
+    fn set_effort(&self, effort: Option<&str>) {
+        if let Self::Ollama(client) = self {
+            client.set_thinking(effort);
+        }
+    }
+
     type Error = ModelError;
 
     fn inference_timeout(&self) -> Duration {

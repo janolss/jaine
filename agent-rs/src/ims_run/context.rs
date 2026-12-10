@@ -340,6 +340,19 @@ pub(super) fn seed_work(store: &Store, view: &RunView) {
     let _ = store.seed_work_items(&view.run_id, &processes, built);
 }
 
+/// Which kind of work the run is at, for the reasoning level it is given. It follows from
+/// JAIne's own state (mandate, pilot approval, work list), not from what the agent says.
+pub(super) fn reasoning_role(store: &Store, view: &RunView) -> &'static str {
+    match Phase::of(store, view) {
+        Phase::Prepare => "design",
+        Phase::Write { pilot: true } => "pilot",
+        Phase::Write { pilot: false } => {
+            let building = store.work_items(&view.run_id).is_ok_and(|items| items.iter().any(|item| item.status != "done"));
+            if building { "build" } else { "wrapup" }
+        }
+    }
+}
+
 /// The register entry of the item the run works on, so that only its sources are shown.
 fn item_scope(store: &Store, view: &RunView) -> Option<String> {
     let active = store.active_work_item(&view.run_id).ok().flatten()?;

@@ -175,7 +175,7 @@ async fn live_prepare_phase_with_ollama_and_modelm8() {
         copilot: None, logins: Default::default(),
     };
     let store = Arc::new(Store::open_memory());
-    let choice = super::AgentChoice { provider: "ollama".into(), model, reasoning_effort: None };
+    let choice = super::AgentChoice { provider: "ollama".into(), model, reasoning_effort: None, reasoning_by_phase: Default::default() };
     let (view, _) = store.create_run("22222222-2222-4222-8222-222222222222", "live", "33333333-3333-4333-8333-333333333333", "ims-plan-v3", &choice).unwrap();
     let mut epoch = store.claim(&view.run_id).unwrap();
     // With JAINE_TEST_PILOT set, the run starts with an approved pilot mandate.
