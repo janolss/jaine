@@ -2671,23 +2671,6 @@ fn validate_write_scope(tx: &Transaction, row: &Row, mandate: &Mandate, intent: 
             format!("{why}. An earlier write changed something the pilot model also holds (a shared symbol or the pilot itself), so JAIne took the pilot evidence back. Nothing in this write is wrong. Record pilot_build and pilot_approval again with ims_record_plan_item (the saved artifacts pilot-build and pilot-approval; save a new version only if the pilot changed), then repeat the write.")
         } else { why }
     })?;
-    // A proposal builds the whole chain anew, so applying one again undoes the titles, performers
-    // and layout fixed since. Within one stretch of work a model gets its proposal once; what is
-    // wrong after that is changed with the editing tools. A new stretch (after the user asked for
-    // changes, or the run was resumed) may build it again.
-    if matches!(intent.tool.as_str(), "create_process_map" | "apply_model_proposal")
-        && let Some(id) = intent.args.get("modelId").and_then(Value::as_str)
-    {
-        let applied: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM operations WHERE run_id=?1 AND epoch=?2
-               AND (target=?3 OR EXISTS(SELECT 1 FROM json_each(COALESCE(touches,'[]')) WHERE value=?3))
-               AND tool IN ('apply_model_proposal','create_process_map') AND state IN ('succeeded','reconciledApplied'))",
-            params![row.run_id, row.worker_epoch, id], |r| r.get(0),
-        ).map_err(|e| e.to_string())?;
-        if applied {
-            return Err("this model already holds an applied proposal, and applying another builds the whole chain again and undoes the titles, performers and layout changed since. Change the model with the editing tools instead: update_titles, set_activity_performer, add_process_step, move_canvas_vertices, delete_canvas_vertex".into());
-        }
-    }
     if decision.purpose.as_deref() == Some("build_write") {
         if matches!(intent.tool.as_str(), "create_process_map" | "apply_model_proposal") {
             let id = intent.args.get("modelId").and_then(Value::as_str).ok_or_else(|| "the composite tool needs its target model first: call create_process_model for it (title, no body), then call this tool again with the modelId that returns.".to_owned())?;
