@@ -783,6 +783,9 @@ mod error_detail_tests {
             detail: Some("invalid arguments in call to tool \"ims_save_artifact\": invalid character '}' after array element\nrepair failed to produce valid JSON arguments".into()),
         };
         assert_eq!(real.kind(), ProviderErrorKind::InvalidResponse);
+        // Through the wrapper the run uses, the text must still be there.
+        let wrapped = crate::provider::ModelError::from(real);
+        assert!(crate::provider::ProviderError::detail(&wrapped).is_some_and(|text| text.contains("call to tool")));
         let other = OllamaError::Response { endpoint: "/api/chat", status: 500, detail: Some("model runner crashed".into()) };
         assert_eq!(other.kind(), ProviderErrorKind::Other);
         let bare = OllamaError::Response { endpoint: "/api/chat", status: 500, detail: None };

@@ -224,6 +224,13 @@ impl ProviderError for ModelError {
             Self::Codex(error) => error.kind(),
         }
     }
+
+    fn detail(&self) -> Option<String> {
+        match self {
+            Self::Ollama(error) => error.detail(),
+            _ => None,
+        }
+    }
 }
 
 pub(crate) enum ModelClient {
