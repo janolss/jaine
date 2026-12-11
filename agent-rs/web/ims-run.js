@@ -636,36 +636,63 @@ function showReasoning() {
   $("phase-reasoning").hidden = !levels.length;
 }
 $("model").onchange = showReasoning;
-// The levels of the running agent's model, read once per provider and model.
-let runLevels = { key: "", levels: [] };
+// The models of the run's provider, read once; their reasoning levels come with them.
+let runModels = { provider: "", list: [] };
+function runFieldFocused() {
+  const id = String(document.activeElement?.id || "");
+  return id === "run-model" || id.startsWith("run-reasoning-");
+}
+// The levels of the picked model, for the table under it.
+function fillRunLevels(chosen) {
+  const agent = run.agent;
+  const picked = $("run-model").value || agent.model;
+  const levels = levelsOf(runModels.list.find(entry => entry.id === picked)?.metadata);
+  for (const [phase] of PHASES) {
+    fillLevels($(`run-reasoning-${phase}`), levels, `Som allmänt (${levelName(agent.reasoningEffort || "modellens standard")})`, chosen[phase]);
+  }
+  $("run-reasoning-levels").hidden = !levels.length;
+}
 async function showRunReasoning() {
   if (!run?.agent) return;
   const agent = run.agent;
-  const key = `${agent.provider}/${agent.model}`;
   const phases = agent.reasoningByPhase || {};
   const now = PHASES.map(([phase]) => `${{ design: "analys", pilot: "pilot", build: "bygge", wrapup: "avslut" }[phase]}: ${levelName(phases[phase] || agent.reasoningEffort || "modellens standard")}`).join(" · ");
-  $("run-reasoning-now").textContent = `Gäller nu: ${now}`;
-  if (runLevels.key !== key) {
-    runLevels = { key, levels: [] };
+  $("run-reasoning-now").textContent = `Gäller nu: ${agent.model} · ${now}`;
+  if (runModels.provider !== agent.provider) {
+    runModels = { provider: agent.provider, list: [] };
     try {
       const data = await request(`/v1/providers/${encodeURIComponent(agent.provider)}/models`);
-      const model = (data.models || []).find(entry => entry.id === agent.model);
-      if (runLevels.key === key) runLevels.levels = levelsOf(model?.metadata);
-    } catch { /* the levels stay empty and the table stays hidden */ }
+      if (runModels.provider === agent.provider) runModels.list = Array.isArray(data.models) ? data.models : [];
+    } catch { /* the lists stay empty and what depends on them stays hidden */ }
   }
-  $("run-reasoning").hidden = !runLevels.levels.length || run.state === "completed";
-  if (document.activeElement && String(document.activeElement.id || "").startsWith("run-reasoning-")) return;
-  for (const [phase] of PHASES) {
-    fillLevels($(`run-reasoning-${phase}`), runLevels.levels, `Som allmänt (${levelName(agent.reasoningEffort || "modellens standard")})`, phases[phase]);
+  // Only a local model can be exchanged; the provider never can.
+  const switchable = agent.provider === "ollama" && runModels.list.length > 0;
+  const hasLevels = levelsOf(runModels.list.find(entry => entry.id === agent.model)?.metadata).length > 0;
+  $("run-reasoning").hidden = run.state === "completed" || !(switchable || hasLevels);
+  $("run-model-row").hidden = !switchable;
+  if (runFieldFocused()) return;
+  if (switchable) {
+    const ids = runModels.list.map(entry => entry.id);
+    if (!ids.includes(agent.model)) ids.unshift(agent.model);
+    $("run-model").replaceChildren(...ids.map(id => {
+      const option = document.createElement("option");
+      option.value = id;
+      option.textContent = id;
+      return option;
+    }));
+    $("run-model").value = agent.model;
   }
+  fillRunLevels(phases);
 }
+$("run-model").onchange = () => fillRunLevels(phaseLevels("run-reasoning"));
 $("reasoning-save").onclick = async () => {
   $("reasoning-save").disabled = true;
   try {
     const body = { reasoningByPhase: phaseLevels("run-reasoning") };
     if (run.agent.reasoningEffort) body.reasoningEffort = run.agent.reasoningEffort;
+    if (!$("run-model-row").hidden && $("run-model").value && $("run-model").value !== run.agent.model) body.model = $("run-model").value;
     render(await request(`/v1/ims/runs/${encodeURIComponent(runId)}/reasoning`, { method: "POST", body: JSON.stringify(body) }));
-    $("reasoning-status").textContent = "Sparat. Nivåerna gäller från nästa anrop.";
+    $("reasoning-status").textContent = "Sparat. Ändringen gäller från nästa anrop.";
   } catch (error) { showError(error); }
   $("reasoning-save").disabled = false;
 };

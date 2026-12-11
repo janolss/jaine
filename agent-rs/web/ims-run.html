@@ -22,15 +22,18 @@
         <p id="project-instruction" class="hint project-instruction" hidden></p>
       </section>
       <section id="run-reasoning" class="side-section phase-reasoning" hidden>
-        <h2 class="side-title">Resonemangsnivå</h2>
+        <h2 class="side-title">Modell och resonemang</h2>
         <p id="run-reasoning-now" class="hint"></p>
-        <div class="phase-grid">
+        <div id="run-model-row" class="phase-grid" hidden>
+          <label for="run-model">Modell</label><select id="run-model"></select>
+        </div>
+        <div id="run-reasoning-levels" class="phase-grid">
           <label for="run-reasoning-design">Analys och design</label><select id="run-reasoning-design"></select>
           <label for="run-reasoning-pilot">Pilot</label><select id="run-reasoning-pilot"></select>
           <label for="run-reasoning-build">Bygge av processer</label><select id="run-reasoning-build"></select>
           <label for="run-reasoning-wrapup">Konsolidering och leverans</label><select id="run-reasoning-wrapup"></select>
         </div>
-        <button id="reasoning-save" type="button" class="quiet">Spara nivåerna</button>
+        <button id="reasoning-save" type="button" class="quiet">Spara</button>
         <p id="reasoning-status" role="status"></p>
       </section>
       <footer class="profile"><a id="settings-link" class="icon" href="/simple/" title="Inställningar" aria-label="Inställningar">⚙</a></footer>
