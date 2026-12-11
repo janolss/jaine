@@ -66,13 +66,6 @@ approval grants no writes. If the repository's identity or content cannot be
 confirmed, or contains models, approval is blocked or needs an extra
 confirmation; see [the web UI](web-ui.md#ims-projects-and-the-run-page).
 
-A model gets its proposal (`apply_model_proposal`, `create_process_map`) once per
-stretch of work. Applying another to the same model within the same stretch is
-refused, because it builds the whole chain again and undoes the titles,
-performers and layout changed since; the model is changed with the editing
-tools instead. A new stretch (after the user asked for changes, or after a
-resume) may build the model again.
-
 JAIne checks that the evidence a decision needs is registered and current
 before it is put to the user. Evidence is
 registered against work items; a newer version of an artifact makes an earlier
@@ -102,17 +95,7 @@ the new model and the run records a `model.changed` event. During build and wrap
 run uses the `pilot` level for a while when the model keeps failing or only
 loads tools and reports steps without producing results.
 
-The level that applies is the one for the kind of work when a worker starts. It is
-kept while the worker goes on, since a change in the middle of a conversation makes a
-local model server read most of the conversation again; only a change by the user and the
-step up to `pilot` above take effect at once.
-
 ## Context and tools
-
-When writing starts, the tool list is loaded in full for building (model, document, review
-and overview tools, and the tools earlier runs always asked for while building). It then
-stays the same, because a tool added in the middle of a conversation makes a local model server
-read everything after the tool list again.
 
 The model's conversation is kept within the context limit of the provider;
 older reasoning and tool results are replaced by references it can read again,
