@@ -188,6 +188,10 @@ fn source_context_system_prompt(context: &ChatContext) -> String {
         "Answer in the language of the user's message, briefly and clearly. Do not invent data."
             .to_string(),
     );
+    lines.push(
+        "Presentation: plain text in short paragraphs. Lists use '- ' (or '1. ' for steps), one item per line. **bold** and `code` may be used sparingly. No tables, no headings, no horizontal rules."
+            .to_string(),
+    );
     lines.join("\n")
 }
 
@@ -968,6 +972,10 @@ fn system_prompt(named_tools: Option<&Value>) -> String {
         "Answer in the language of the user's message, briefly and clearly. Do not invent data."
             .to_string(),
     );
+    lines.push(
+        "Presentation: plain text in short paragraphs. Lists use '- ' (or '1. ' for steps), one item per line. **bold** and `code` may be used sparingly. No tables, no headings, no horizontal rules."
+            .to_string(),
+    );
     lines.join("\n")
 }
 
@@ -1222,6 +1230,65 @@ pub(crate) struct AgentToolLoopContext<'a> {
     pub(crate) project_data: Option<&'a std::path::Path>,
 }
 
+/// How long a model that Ollama listed is taken to still be there.
+const MODEL_KNOWN_FOR: std::time::Duration = std::time::Duration::from_secs(60);
+
+static KNOWN_MODELS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
+> = std::sync::LazyLock::new(Default::default);
+
+fn model_known_recently(key: &str) -> bool {
+    KNOWN_MODELS
+        .lock()
+        .ok()
+        .and_then(|known| known.get(key).copied())
+        .is_some_and(|at| at.elapsed() < MODEL_KNOWN_FOR)
+}
+
+fn remember_model(key: &str) {
+    if let Ok(mut known) = KNOWN_MODELS.lock() {
+        known.retain(|_, at| at.elapsed() < MODEL_KNOWN_FOR);
+        known.insert(key.to_owned(), std::time::Instant::now());
+    }
+}
+
+/// What the model was sent for each question of a session: the stored question and the
+/// message with the details of that turn. Kept in memory only, and only for the latest
+/// sessions and questions.
+const SENT_SESSIONS: usize = 64;
+const SENT_PER_SESSION: usize = 256;
+
+type SentMessages = std::collections::HashMap<String, std::collections::VecDeque<(String, String)>>;
+
+static SENT: std::sync::LazyLock<std::sync::Mutex<(Vec<String>, SentMessages)>> =
+    std::sync::LazyLock::new(Default::default);
+
+fn sent_messages(session_id: &str) -> Vec<(String, String)> {
+    SENT.lock()
+        .ok()
+        .and_then(|sent| sent.1.get(session_id).map(|list| list.iter().cloned().collect()))
+        .unwrap_or_default()
+}
+
+fn remember_sent(session_id: &str, message: &str, sent_text: &str) {
+    let Ok(mut guard) = SENT.lock() else {
+        return;
+    };
+    let (order, map) = &mut *guard;
+    if !map.contains_key(session_id) {
+        order.push(session_id.to_owned());
+        if order.len() > SENT_SESSIONS {
+            let oldest = order.remove(0);
+            map.remove(&oldest);
+        }
+    }
+    let list = map.entry(session_id.to_owned()).or_default();
+    list.push_back((crate::sessions::trim_content(message), sent_text.to_owned()));
+    if list.len() > SENT_PER_SESSION {
+        list.pop_front();
+    }
+}
+
 pub(crate) async fn handle_agent_tool_loop<P: LlmProvider>(
     config: &Config,
     req: &ChatRequest,
@@ -1252,20 +1319,29 @@ pub(crate) async fn handle_agent_tool_loop<P: LlmProvider>(
         .modelm8_process
         .as_ref()
         .and_then(|manager| manager.web_key());
-    let models = client
-        .list_models()
-        .await
-        .map_err(|e| GroundedError::Planner(e.kind(), e.to_string()))?;
-    if !models.iter().any(|available| available == model) {
-        let available = if models.is_empty() {
-            "(inga)".to_string()
-        } else {
-            models.join(", ")
-        };
-        return Err(GroundedError::Planner(
-            ProviderErrorKind::Unavailable,
-            format!("Modell saknas: {model}. Tillgängliga: {available}"),
-        ));
+    // A model that was found a moment ago is not asked for again before every question.
+    let known_key = client
+        .warm_up_key()
+        .map(|_| format!("{}\n{model}", config.ollama_base_url));
+    if !known_key.as_deref().is_some_and(model_known_recently) {
+        let models = client
+            .list_models()
+            .await
+            .map_err(|e| GroundedError::Planner(e.kind(), e.to_string()))?;
+        if !models.iter().any(|available| available == model) {
+            let available = if models.is_empty() {
+                "(inga)".to_string()
+            } else {
+                models.join(", ")
+            };
+            return Err(GroundedError::Planner(
+                ProviderErrorKind::Unavailable,
+                format!("Modell saknas: {model}. Tillgängliga: {available}"),
+            ));
+        }
+        if let Some(key) = &known_key {
+            remember_model(key);
+        }
     }
 
     let preparing = crate::timing::Timing::start();
@@ -1300,18 +1376,37 @@ pub(crate) async fn handle_agent_tool_loop<P: LlmProvider>(
         "tool catalogue"
     );
     let mut messages = vec![Message::new("system", system)];
+    let sent = sent_messages(session_id);
+    let mut next_sent = 0;
     messages.extend(get_session_turns(session_id)?.into_iter().map(|turn| {
-        let role = match turn.role {
-            TurnRole::User => "user",
-            TurnRole::Assistant => "assistant",
+        let (role, content) = match turn.role {
+            // A question is sent again as it was sent, with the details that came with
+            // it, so the model server can reuse its work on the start of the prompt.
+            TurnRole::User => {
+                let found = sent
+                    .iter()
+                    .skip(next_sent)
+                    .position(|(stored, _)| *stored == turn.content);
+                match found {
+                    Some(offset) => {
+                        next_sent += offset + 1;
+                        ("user", sent[next_sent - 1].1.clone())
+                    }
+                    None => ("user", turn.content),
+                }
+            }
+            TurnRole::Assistant => ("assistant", turn.content),
         };
-        Message::new(role, turn.content)
+        Message::new(role, content)
     }));
     append_session_turn(session_id, TurnRole::User, &req.message)?;
     let current_message = match source_context {
         Some((source_id, content)) => source_aware_message(&req.message, source_id, content),
         None => turn_message(&req.context, write_scope, &req.message),
     };
+    if source_context.is_none() {
+        remember_sent(session_id, &req.message, &current_message);
+    }
     messages.push(Message::new("user", current_message));
     let mut tools_used = Vec::new();
 
