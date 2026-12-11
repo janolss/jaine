@@ -82,9 +82,9 @@ function elapsed(at) {
 // The run's five phases, in the order the server reports them.
 const PHASES_INFO = {
   preparation: ["Inventera och förbered", "Inventera och förbered: underlaget läses", "Underlagen läses och blir ett processregister och en design som du granskar och godkänner."],
-  pilot_scope: ["Bygg pilotprocess", "Bygg pilotprocess: den första processen väljs", "En pilotprocess väljs, och du ger ett begränsat skrivmandat i 2c8 för den."],
-  pilot_review: ["Granska pilotprocess", "Granska pilotprocess: du granskar den första processen", "Pilotprocessen byggs i 2c8 och du granskar den. Pilotens upplägg används som mall för resten."],
-  build: ["Bygg ledningssystem", "Bygg ledningssystem: processerna byggs en i taget", "Varje process byggs och granskas i 2c8 med den pilot du godkände som mall. Nästa beslut kommer när alla processer är klara."],
+  pilot_scope: ["Välj pilotprocess", "Välj pilotprocess: välj första process att skapa ", "En process väljs som pilot och du ger ett begränsat för att skapa den i 2c8."],
+  pilot_review: ["Bygg och granska pilot", "Bygg och granska pilotprocess: pilotprocessen byggs så att du kan granska den", "Pilotprocessen byggs i 2c8 och du granskar den. Pilotens upplägg används sedan som referens för resterande processer."],
+  build: ["Bygg resterande processer", "Bygg resterande processer: processerna byggs en i taget", "Varje process byggs och granskas i 2c8 med utgångspunkt i den pilot du godkände som mall."],
   delivery: ["Godkänn leverans", "Godkänn leverans: slutkontroll och godkännande", "Helheten kontrolleras (språk, dokumentlänkar, navigation och täckning) och du godkänner leveransen."],
 };
 function clock(at) {
@@ -158,17 +158,17 @@ function render(snapshot) {
   const progress = [fieldText(run.step) || "Arbete pågår"];
   if (attempt) {
     const status = {
-      waiting: "väntar på modellen · aktivitet ännu inte bekräftad",
-      headersReceived: "modelltjänsten har svarat · inväntar data",
-      receiving: "tar emot svar från modellen",
+      waiting: "väntar · aktivitet ännu inte kvitterad",
+      headersReceived: "svar klart · inväntar data",
+      receiving: "tar emot svar",
     }[attempt.state];
     if (status) progress.push(status);
-    if (Number.isSafeInteger(attempt.startedAt)) progress.push(`aktuellt modellanrop: ${elapsed(attempt.startedAt)}`);
-    if (Number.isSafeInteger(attempt.observedAt)) progress.push(`senaste observerade aktivitet: för ${elapsed(attempt.observedAt)} sedan`);
+    if (Number.isSafeInteger(attempt.startedAt)) progress.push(` väntetid: ${elapsed(attempt.startedAt)}`);
+    if (Number.isSafeInteger(attempt.observedAt)) progress.push(`senaste aktivitet: för ${elapsed(attempt.observedAt)} sedan`);
   }
   if (lastTool) progress.push(`senaste verktyg: ${lastTool}`);
   $("progress-detail").textContent = run.state === "stopping"
-    ? "Avbrott begärt; ett redan skickat anrop kan fortfarande pågå."
+    ? "Avbrott begärt; ett redan skickat anrop kan fortfarande slutföras."
     : progress.join(" · ");
   $("stop").disabled = !["queued", "running", "waitingForDecision", "reconciling"].includes(run.state);
   $("resume").disabled = !["stopped", "blocked"].includes(run.state);
@@ -176,7 +176,7 @@ function render(snapshot) {
   $("message-text").disabled = run.state === "completed" || pendingMessage !== null;
   $("message-send").disabled = run.state === "completed" || sendingMessage;
   $("stop-detail").textContent = run.stopInfo
-    ? "Avbrott bekräftat. Redan utförda externa ändringar bevaras."
+    ? "Avbrott bekräftat. Redan utförda ändringar bevaras."
     : "";
   const unresolved = run.unresolvedOperations || [];
   $("block-detail").hidden = run.state !== "blocked" && !unresolved.length;
@@ -304,7 +304,7 @@ async function loadDecisionRepository(snapshot, force = false) {
     if (!Array.isArray(result.repositories)) throw new Error("Ogiltig repoförteckning");
     const repository = result.repositories.find(item => item.id === decision.repositoryId);
     if (!repository?.name) throw new Error("Målrepot hittades inte i 2c8");
-    if (repository.name !== decision.repositoryName) throw new Error("Målrepots namn har ändrats; begär ett nytt beslut");
+    if (repository.name !== decision.repositoryName) throw new Error("Målrepots namn har ändrats; begär ett nytt godkännande");
     const setup = await request(`/simple/repository-setup?repositoryId=${encodeURIComponent(repository.id)}`);
     if (setup.models !== 0 && setup.models !== 1) {
       throw new Error("Kunde inte fastställa om målrepot redan innehåller modeller");
@@ -550,7 +550,7 @@ $("message-form").onsubmit = async event => {
 };
 
 $("stop").onclick = () => {
-  if (confirm("Avbryt stoppar nya skrivningar, men anrop som redan skickats till 2c8 kan ha utförts. Fortsätt?")) {
+  if (confirm("Avbryt stoppar nya skrivningar, men påbörjade kan ha utförts. Fortsätt?")) {
     command("stop");
   }
 };
@@ -568,12 +568,12 @@ $("approve").onclick = async () => {
   await loadDecisionRepository(snapshot, true);
   if (run?.revision !== snapshot.revision || $("approve").disabled) return;
   if (snapshot.pendingDecision.classes?.some(value => ["create", "modify", "lock"].includes(value)) && targetRepository?.models > 0
-    && !confirm(`Målrepot "${targetRepository.name}" innehåller redan modeller. Godkänn skrivmandatet för detta repo?`)) return;
+    && !confirm(`Målrepot "${targetRepository.name}" innehåller redan modeller. Godkänn skrivning till detta repo?`)) return;
   await command("approve", { decisionId: snapshot.pendingDecision.decisionId, repositoryId: snapshot.pendingDecision.repositoryId });
 };
 $("request-changes").onclick = () => {
   const note = $("decision-note").value.trim();
-  if (!note) { JAIneFeedback.notify("Beskriv vilken riktad ändring som behövs.", { error: true }); return; }
+  if (!note) { JAIneFeedback.notify("Beskriv vilken ändring som behövs.", { error: true }); return; }
   command("requestChanges", { decisionId: run?.pendingDecision?.decisionId || run?.pendingDecision?.id, note });
 };
 $("pick").onclick = async () => {
@@ -621,7 +621,7 @@ function showReasoning() {
   const levels = (Array.isArray(metadata?.supportedReasoningEfforts) ? metadata.supportedReasoningEfforts : [])
     .filter(level => typeof level === "string" && /^[a-z]{1,16}$/.test(level));
   const standard = typeof metadata?.defaultReasoningEffort === "string"
-    ? `Modellens standard (${levelName(metadata.defaultReasoningEffort)})` : "Modellens standard";
+    ? `Standard (${levelName(metadata.defaultReasoningEffort)})` : "Standard";
   $("reasoning").replaceChildren(...[["", standard], ...levels.map(level => [level, levelName(level)])].map(([value, text]) => {
     const option = document.createElement("option");
     option.value = value;
@@ -648,7 +648,7 @@ function fillRunLevels(chosen) {
   const picked = $("run-model").value || agent.model;
   const levels = levelsOf(runModels.list.find(entry => entry.id === picked)?.metadata);
   for (const [phase] of PHASES) {
-    fillLevels($(`run-reasoning-${phase}`), levels, `Som allmänt (${levelName(agent.reasoningEffort || "modellens standard")})`, chosen[phase]);
+    fillLevels($(`run-reasoning-${phase}`), levels, `Som allmänt (${levelName(agent.reasoningEffort || "standard")})`, chosen[phase]);
   }
   $("run-reasoning-levels").hidden = !levels.length;
 }
@@ -656,7 +656,7 @@ async function showRunReasoning() {
   if (!run?.agent) return;
   const agent = run.agent;
   const phases = agent.reasoningByPhase || {};
-  const now = PHASES.map(([phase]) => `${{ design: "analys", pilot: "pilot", build: "bygge", wrapup: "avslut" }[phase]}: ${levelName(phases[phase] || agent.reasoningEffort || "modellens standard")}`).join(" · ");
+  const now = PHASES.map(([phase]) => `${{ design: "analys", pilot: "pilot", build: "bygge", wrapup: "avslut" }[phase]}: ${levelName(phases[phase] || agent.reasoningEffort || "standard")}`).join(" · ");
   $("run-reasoning-now").textContent = `Gäller nu: ${agent.model} · ${now}`;
   if (runModels.provider !== agent.provider) {
     runModels = { provider: agent.provider, list: [] };
@@ -692,7 +692,7 @@ $("reasoning-save").onclick = async () => {
     if (run.agent.reasoningEffort) body.reasoningEffort = run.agent.reasoningEffort;
     if (!$("run-model-row").hidden && $("run-model").value && $("run-model").value !== run.agent.model) body.model = $("run-model").value;
     render(await request(`/v1/ims/runs/${encodeURIComponent(runId)}/reasoning`, { method: "POST", body: JSON.stringify(body) }));
-    $("reasoning-status").textContent = "Sparat. Ändringen gäller från nästa anrop.";
+    $("reasoning-status").textContent = "Sparat..";
   } catch (error) { showError(error); }
   $("reasoning-save").disabled = false;
 };

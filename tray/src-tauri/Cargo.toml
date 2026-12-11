@@ -23,7 +23,7 @@ tauri-plugin-single-instance = "2.5.5"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # The agent only listens on 127.0.0.1, so no TLS is needed here.
-ureq = { version = "3.5.0", default-features = false, features = ["json"] }
+ureq = { version = "3.6.0", default-features = false, features = ["json"] }
 sha2 = "0.10"
 # Update check and signed installation. rustls instead of the system TLS library, so that
 # the check behaves the same on macOS and Windows; system-proxy follows the OS proxy settings.
@@ -32,7 +32,7 @@ tauri-plugin-updater = { version = "2", default-features = false, features = ["r
 [target.'cfg(unix)'.dependencies]
 # Ctrl-C, `kill` and a closed terminal on macOS stop the agent too. Windows needs no
 # equivalent: the agent ends itself when the tray (and with it its stdin pipe) is gone.
-signal-hook = "0.3"
+signal-hook = "0.4.6"
 
 [dev-dependencies]
 tempfile = "3"
