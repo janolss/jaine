@@ -391,6 +391,8 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
     let mut malformed_calls = 0;
     let mut used_at: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     let mut effort: Option<Option<String>> = None;
+    let mut pinned_role: Option<&'static str> = None;
+    let mut settings_seen: Option<(Option<String>, std::collections::BTreeMap<String, String>)> = None;
     let mut model_in_use: Option<String> = None;
     'rounds: while round < MAX_ROUNDS {
         round += 1;
@@ -404,7 +406,16 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
         if mode == Mode::Reconcile && current.state == super::RunState::Running {
             mode = Mode::Continue;
         }
-        let mut role = context::reasoning_role(store, &current);
+        // The level is chosen when the worker starts and kept: a change in the middle of a
+        // conversation makes the model server read most of it again. It follows the user's
+        // own change of settings, and a build that keeps failing (below).
+        let settings = (current.agent.reasoning_effort.clone(), current.agent.reasoning_by_phase.clone());
+        let settings_changed = settings_seen.as_ref().is_some_and(|seen| *seen != settings);
+        settings_seen = Some(settings);
+        if settings_changed || pinned_role.is_none() {
+            pinned_role = Some(context::reasoning_role(store, &current));
+        }
+        let mut role = pinned_role.unwrap_or("design");
         if matches!(role, "build" | "wrapup") && (failed_streak >= ESCALATE_AFTER_FAILURES || idle_streak >= IDLE_ROUNDS) {
             role = "pilot";
         }
@@ -1011,7 +1022,7 @@ fn save_transcript(store: &Store, run_id: &str, epoch: i64, prefix: &str, messag
 fn error_hint(tool: &str, text: &str) -> Option<&'static str> {
     let invalid = text.contains("Input validation error") || text.contains("is required") || text.contains("required with");
     match tool {
-        "update_titles" if invalid => Some("update_titles takes languageId (top level or per item) and items [{symbolId (a UUID taken from the model, not a name), currentTitle (the symbol's title now, in any language), title (the new title)}]. Every item needs all three; send the items you have ids for."),
+        "update_titles" if invalid => Some("update_titles takes languageId (top level or per item) and items [{symbolId (a UUID taken from the model, not a name), currentTitle (the symbol's title now, in any language), title (the new title)}]. Every item needs all three; send the items you have ids for. languageId, and any key in titles, is a language UUID (list_languages), never a locale code such as en_US."),
         "move_canvas_vertices" if invalid => Some("move_canvas_vertices takes vertices [{id, x, y}] with numbers for x and y on every vertex. Read the vertices with list_canvas_vertices first and send each vertex's id and its new x and y."),
         "ims_record_plan_item" if text.contains("must be JSON like") => Some("Save the evidence artifact as JSON of exactly that shape (one entry per model, with that model's errors and warnings from its latest review) and record it again."),
         "link_document" if text.contains("404") => Some("the symbol id does not exist in the repository (it may have been mistyped or lost from your notes). Find it with search_symbols or get_object_documents and use the id it returns."),

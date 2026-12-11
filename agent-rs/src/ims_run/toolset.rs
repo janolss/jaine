@@ -15,6 +15,14 @@ use crate::mcp::BASE_FOR;
 pub(super) const ACTIVATE: &str = "ims_activate_tools";
 /// JAIne locks the approved repository itself, so these are never described to the model.
 /// A call to one is still answered by the gate.
+/// Tools that earlier runs asked for in the middle of building (each in several runs),
+/// though modelM8 marks them for no kind of work. They are loaded at the start of writing.
+const BUILD_COMPANIONS: [&str; 16] = [
+    "delete_canvas_edge", "delete_canvas_vertex", "set_activity_performer", "create_process_map",
+    "describe_process_map", "get_detail_process_scope", "get_navigation_tree", "link_breakdown",
+    "verify_process_coverage", "list_orphan_symbols", "verify_handoffs", "get_model_descriptions",
+    "get_directory", "list_directories", "resolve_branching_object_type", "validate_process_map_bridges",
+];
 pub(super) const MANAGED: [&str; 2] = ["lock_write_repository", "get_write_scope"];
 
 fn name(tool: &Value) -> &str {
@@ -68,9 +76,17 @@ impl Toolset {
         let allowed: Vec<Value> = allowed.into_iter().filter(|tool| !MANAGED.contains(&name(tool))).collect();
         // An older modelM8 marks nothing, and then everything is loaded.
         let marked = allowed.iter().any(|tool| tool.get(BASE_FOR).is_some());
+        // Writing does model, document, review and overview work in one list, so that nothing is
+        // added to it later: a tool added in the middle of a conversation makes the model
+        // server read everything after the tool list again.
+        let activities: &[&str] = match phase {
+            Phase::Write { .. } => &["model", "documents", "review", "scoped", "overview"],
+            Phase::Prepare => phase.activities(),
+        };
+        let writing = matches!(phase, Phase::Write { .. });
         let basic = |tool: &Value| {
-            tool[BASE_FOR].as_array().into_iter().flatten().filter_map(Value::as_str).any(|activity| {
-                phase.activities().contains(&activity)
+            writing && BUILD_COMPANIONS.contains(&name(tool)) || tool[BASE_FOR].as_array().into_iter().flatten().filter_map(Value::as_str).any(|activity| {
+                activities.contains(&activity)
                     // Settling unknown writes is reading back what was built.
                     || (mode == Mode::Reconcile && matches!(activity, "explore" | "review"))
             })
@@ -199,6 +215,24 @@ mod tests {
         assert_eq!(set(Phase::Prepare, &["get_matrix"]).schemas(), after);
         assert!(set(Phase::Write { pilot: true }, &[]).is_active("create_process_model"));
         assert!(after.as_array().unwrap().iter().all(|tool| tool.get(BASE_FOR).is_none()), "the marking is not sent");
+    }
+
+    #[test]
+    fn writing_loads_its_whole_list_at_the_start_so_that_it_does_not_change_later() {
+        let allowed = vec![
+            marked("create_process_model", &["model"]),
+            marked("create_process_map", &["overview"]),
+            marked("update_titles", &["scoped"]),
+            tool("delete_canvas_vertex"),
+            marked("list_repositories", &["explore"]),
+            tool("get_matrix"),
+        ];
+        let load = |phase| names(&Toolset::new(allowed.clone(), vec![], phase, Mode::Fresh, &[], false).schemas()).into_iter().map(str::to_owned).collect::<Vec<_>>();
+        let pilot = load(Phase::Write { pilot: true });
+        assert_eq!(pilot, load(Phase::Write { pilot: false }), "approving the pilot changes nothing in the list");
+        assert!(pilot.iter().any(|n| n == "create_process_map") && pilot.iter().any(|n| n == "delete_canvas_vertex"));
+        assert!(!pilot.iter().any(|n| n == "get_matrix" || n == "list_repositories"));
+        assert!(!load(Phase::Prepare).iter().any(|n| n == "delete_canvas_vertex"));
     }
 
     #[test]
