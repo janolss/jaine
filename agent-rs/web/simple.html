@@ -13,7 +13,7 @@
   <div class="app">
     <aside id="sidebar" class="sidebar" aria-label="Projekt, chattar och inställningar">
       <div class="brand">JAIne</div>
-      <button id="project-new" type="button" class="primary">+ Nytt IMS-projekt</button>
+      <button id="project-new" type="button" class="primary">+ Nytt projekt</button>
       <h2 class="side-title">Projekt</h2>
       <div id="project-nav" class="project-nav"></div>
       <button id="new-chat" type="button" class="quiet">+ Ny chatt</button>
@@ -30,7 +30,7 @@
       <header class="topbar">
         <button id="sidebar-toggle" type="button" class="icon" aria-label="Visa eller dölj vänsterpanelen" aria-controls="sidebar" aria-expanded="true" title="Visa eller dölj vänsterpanelen">☰</button>
         <button id="workspace-back" type="button" class="quiet" hidden>← Alla projekt</button>
-        <p id="page-title" class="page-title">IMS-projekt</p>
+        <p id="page-title" class="page-title">Projekt</p>
         <p id="session-summary" class="session-summary" hidden></p>
       </header>
       <div class="notes">
@@ -41,23 +41,20 @@
       <section id="project-library" class="project-library" aria-labelledby="library-title">
         <div class="library-heading">
           <div>
-            <p class="eyebrow">IMS FRÅN PLAN</p>
-            <h1 id="library-title" tabindex="-1">Bygg ett IMS från er egen dokumentation</h1>
-            <p id="library-intro">Här samlas underlag, beslut och körningar för dina IMS-projekt.</p>
+            <h1 id="library-title" tabindex="-1">Bygg ledningssystem från dokument</h1>
           </div>
           <button id="library-new" type="button" class="primary">Skapa projekt</button>
         </div>
         <div class="library-list-heading">
           <div>
-            <h2>Dina projekt</h2>
-            <p class="hint">Öppna ett projekt för att se hur långt du kom.</p>
+            <h2>Projekt</h2>
           </div>
           <p id="project-list-status" role="status"></p>
         </div>
         <div id="project-cards" class="project-cards"></div>
         <div id="project-empty" class="empty-projects" hidden>
-          <h2>Inga IMS-projekt ännu</h2>
-          <p id="empty-intro">Skapa ett projekt och välj mappen med era dokument. JAIne sparar dem som en låst utgångspunkt (baslinje) innan arbetet börjar.</p>
+          <h2>Inga projekt ännu</h2>
+          <p id="empty-intro">Skapa ett projekt och välj mappen med era dokument..</p>
           <button id="empty-new" type="button" class="primary">Skapa ditt första projekt</button>
         </div>
       </section>
@@ -66,7 +63,7 @@
       <section class="chat" aria-label="Chatt">
         <!-- Shown until a chat has started: the provider is chosen here. -->
         <div id="setup-notes" class="empty-state">
-          <h1>Vad vill du göra?</h1>
+          <h1>Välj modellprovider?</h1>
           <div id="provider-choices" class="choices" role="radiogroup" aria-label="Leverantör"></div>
           <select id="provider" class="visually-hidden" aria-hidden="true" tabindex="-1" disabled><option value="">Hämtar leverantörer …</option></select>
           <div class="login-row">
@@ -74,7 +71,6 @@
             <span id="login-status" role="status"></span>
           </div>
           <p id="connect-hint" class="hint">Anslut till 2c8 i inställningarna (kugghjulet) för att välja repository.</p>
-          <p class="hint">Dina frågor och verktygsresultat skickas till den valda modellen. De kan lämna din dator, till exempel om du använder GitHub Copilot.</p>
           <p id="models-status" role="status"></p>
           <button id="retry-models" type="button" class="quiet" hidden>Hämta modeller igen</button>
           <details id="model-details-container" hidden>
@@ -124,8 +120,7 @@
   </div>
 
   <dialog id="project-create" aria-labelledby="project-create-title">
-    <h2 id="project-create-title">Skapa IMS-projekt</h2>
-    <p class="hint">Projektet samlar planer, underlag, beslut och körningar.</p>
+    <h2 id="project-create-title">Skapa projekt</h2>
     <form id="project-create-form">
       <label for="project-name">Projektnamn</label>
       <input id="project-name" maxlength="256" required placeholder="Till exempel: Kundserviceprocesser">
@@ -157,7 +152,6 @@
     <section>
       <h3>Sparade chattar</h3>
       <label class="checkbox"><input id="save-chats" type="checkbox" disabled> Spara chattar på den här datorn</label>
-      <p class="hint">Frågor och svar sparas som vanlig text, med de uppgifter från 2c8 som finns i dem. Högst 50 chattar sparas.</p>
       <button id="delete-chats" type="button" class="deny">Ta bort alla sparade chattar</button>
     </section>
     <section>

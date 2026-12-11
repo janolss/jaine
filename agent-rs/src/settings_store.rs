@@ -127,8 +127,8 @@ pub(crate) fn load(dir: &Path) -> Option<Saved> {
         return None;
     }
     let (nonce, encrypted) = sealed.split_at(NONCE_LEN);
-    let plain = ChaCha20Poly1305::new(Key::from_slice(&key))
-        .decrypt(Nonce::from_slice(nonce), encrypted)
+    let plain = ChaCha20Poly1305::new(&Key::from(key))
+        .decrypt(&Nonce::try_from(nonce).ok()?, encrypted)
         .ok()?;
     Some(Saved {
         base_url: file.base_url,
@@ -141,8 +141,8 @@ pub(crate) fn save(dir: &Path, saved: &Saved) -> Result<(), String> {
     let key = encryption_key(dir, true).ok_or("cannot create the encryption key")?;
     let mut nonce = [0u8; NONCE_LEN];
     getrandom::fill(&mut nonce).map_err(|_| "no random numbers")?;
-    let encrypted = ChaCha20Poly1305::new(Key::from_slice(&key))
-        .encrypt(Nonce::from_slice(&nonce), saved.api_key.as_bytes())
+    let encrypted = ChaCha20Poly1305::new(&Key::from(key))
+        .encrypt(&Nonce::from(nonce), saved.api_key.as_bytes())
         .map_err(|_| "cannot encrypt the key")?;
     let file = File {
         base_url: saved.base_url.clone(),
