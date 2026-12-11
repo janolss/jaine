@@ -244,6 +244,8 @@ async fn pilot_scope_binds_one_created_model_and_rejects_other_targets() {
     assert!(store.begin_operation(&run.run_id, epoch, &make("apply_model_proposal", ToolClass::Create, json!({"modelId":model,"proposal":{"modelId":OTHER}}))).is_err());
     let apply = store.begin_operation(&run.run_id, epoch, &make("apply_model_proposal", ToolClass::Create, json!({"modelId":model,"proposal":{}}))).unwrap();
     store.finish_operation(&run.run_id, &apply, store::OpResult::Succeeded, json!({})).unwrap();
+    let again = store.begin_operation(&run.run_id, epoch, &make("apply_model_proposal", ToolClass::Create, json!({"modelId":model,"proposal":{}}))).unwrap_err().to_string();
+    assert!(again.contains("already holds an applied proposal") && again.contains("update_titles"), "a second proposal on the same model undoes what was fixed since: {again}");
     for tool in ["delete_canvas_edge", "delete_canvas_vertex"] {
         assert!(store.begin_operation(&run.run_id, epoch, &make(tool, ToolClass::Modify, json!({"modelId":OTHER}))).is_err(), "nothing is removed from a model the run did not create");
         let removed = store.begin_operation(&run.run_id, epoch, &make(tool, ToolClass::Modify, json!({"modelId":model}))).unwrap();
@@ -1385,7 +1387,8 @@ pub(crate) mod agent_loop {
         assert!(calls.iter().any(|c| c == "review_process_model"), "{calls:?}");
         let heard = provider.seen.lock().unwrap().join("\n");
         assert!(heard.contains("\"review\":") && heard.contains("\"usedBy\":1") && !heard.contains("allmänt råd"), "{heard}");
-        assert_eq!(store.active_tools(&run, "pilot").unwrap(), ["delete_canvas_edge"], "the tools for the findings are loaded");
+        // A tool for the findings that writing already loaded at the start is not loaded again.
+        assert!(store.active_tools(&run, "pilot").unwrap().is_empty());
         let events = store.events_after(&run, 0, 500).unwrap().events;
         for kind in ["model.reviewed", "model.recorded"] {
             assert!(events.iter().any(|e| e.kind == kind), "{kind}");
