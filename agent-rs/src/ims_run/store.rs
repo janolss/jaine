@@ -650,6 +650,7 @@ impl Store {
         run_id: &str,
         effort: Option<String>,
         by_phase: std::collections::BTreeMap<String, String>,
+        model: Option<String>,
     ) -> Result<(), StoreError> {
         self.tx(|tx| {
             let mut row = load(tx, run_id)?.ok_or(StoreError::NotFound)?;
@@ -658,6 +659,20 @@ impl Store {
             }
             row.agent.reasoning_effort = effort;
             row.agent.reasoning_by_phase = by_phase;
+            if let Some(model) = model.filter(|model| *model != row.agent.model) {
+                if model.trim().is_empty() || model.len() > 200 || model.chars().any(char::is_control) {
+                    return Err(StoreError::Invalid("the model name is not valid".into()));
+                }
+                if row.agent.provider != "ollama" {
+                    return Err(StoreError::Invalid("only a local Ollama model can be changed during a run".into()));
+                }
+                row.event_seq += 1;
+                tx.execute(
+                    "INSERT INTO events (run_id, seq, at, kind, level, message, data) VALUES (?1,?2,?3,'model.changed','info',?4,?5)",
+                    params![run_id, row.event_seq, now_ms(), "Modellen ändrades", json!({"from": row.agent.model, "to": model, "by": "user"}).to_string()],
+                )?;
+                row.agent.model = model;
+            }
             row.event_seq += 1;
             let data = json!({"reasoningEffort": row.agent.reasoning_effort, "reasoningByPhase": row.agent.reasoning_by_phase, "by": "user"});
             tx.execute(

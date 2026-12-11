@@ -510,6 +510,42 @@ test("the reasoning level of each phase is shown for a running run and can be sa
   assert.deepEqual(JSON.parse(saved.options.body), { reasoningByPhase: { design: "high", build: "low" }, reasoningEffort: "medium" });
 });
 
+test("the model of a local run can be exchanged next to the reasoning levels, the provider cannot", async () => {
+  const running = { ...view(1, 1), agent: { provider: "ollama", model: "small", reasoningEffort: null, reasoningByPhase: {} } };
+  const models = { models: [
+    { id: "small", metadata: { supportedReasoningEfforts: ["low", "high"] } },
+    { id: "large", metadata: { supportedReasoningEfforts: ["low", "medium", "high"] } },
+  ] };
+  const h = harness([
+    response(running),
+    response(models),
+    response({ events: [event(1, "run.created")], gap: false }),
+    response({ ...running, revision: 2, agent: { ...running.agent, model: "large" } }),
+  ]);
+  await flush();
+  await flush();
+  assert.equal(h.node("run-model-row").hidden, false);
+  assert.equal(h.node("run-model").value, "small");
+  h.node("run-model").value = "large";
+  h.node("run-model").onchange();
+  await h.node("reasoning-save").onclick();
+  const saved = h.calls.find(call => call.url === "/v1/ims/runs/r/reasoning");
+  assert.deepEqual(JSON.parse(saved.options.body), { reasoningByPhase: {}, model: "large" });
+});
+
+test("a run of another provider than Ollama shows no model choice", async () => {
+  const running = { ...view(1, 1), agent: { provider: "codex", model: "gpt", reasoningEffort: "low", reasoningByPhase: {} } };
+  const h = harness([
+    response(running),
+    response({ models: [{ id: "gpt", metadata: { supportedReasoningEfforts: ["low", "high"] } }] }),
+    response({ events: [event(1, "run.created")], gap: false }),
+  ]);
+  await flush();
+  await flush();
+  assert.equal(h.node("run-model-row").hidden, true);
+  assert.equal(h.node("run-reasoning").hidden, false);
+});
+
 test("the five phases and the work list show where the run is", async () => {
   const phases = [
     { id: "preparation", status: "done", at: 1 }, { id: "pilot_scope", status: "done", at: 2 }, { id: "pilot_review", status: "done", at: 3 },

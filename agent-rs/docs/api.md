@@ -297,8 +297,10 @@ gives `400`. A target repository that another run uses gives `409`
 
 **`POST …/messages`** with `{"idempotencyKey", "text"}` (1–8 000 bytes)
 returns `{"eventSeq", "deduplicated"}`. **`POST …/reasoning`** with
-`{"reasoningEffort"?, "reasoningByPhase"?}` replaces both settings and returns
-the run.
+`{"reasoningEffort"?, "reasoningByPhase"?, "model"?}` replaces both level
+settings and, with `model`, moves the run to another model of the same
+provider (only for Ollama; the provider never changes, and another provider
+answers 400). It returns the run.
 
 **`GET …/artifacts/{artifactId}`** returns `{"artifact", "content",
 "sourceRefs"}`. **`GET …/delivery-check`** returns `{"ready", "missing",

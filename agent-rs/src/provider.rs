@@ -28,6 +28,12 @@ pub enum ProviderErrorKind {
 /// no credentials, URLs, prompts, or raw provider response bodies.
 pub trait ProviderError: Display {
     fn kind(&self) -> ProviderErrorKind;
+
+    /// What the provider said about the failure, clipped. Only for a run's own record; it never
+    /// goes into `Display`.
+    fn detail(&self) -> Option<String> {
+        None
+    }
 }
 
 /// How far a reply that is being written has come.
@@ -128,6 +134,13 @@ pub trait LlmProvider {
     /// change it without a restart. Others keep the level they were started with.
     fn set_effort(&self, effort: Option<&str>) {
         let _ = effort;
+    }
+
+    /// Uses another model for the requests that follow, where the provider can do that
+    /// without a restart. Reports whether it did.
+    fn set_model(&self, model: &str) -> bool {
+        let _ = model;
+        false
     }
 
     fn send_observed(
@@ -236,6 +249,14 @@ impl LlmProvider for ModelClient {
         if let Self::Ollama(client) = self {
             client.set_thinking(effort);
         }
+    }
+
+    fn set_model(&self, model: &str) -> bool {
+        if let Self::Ollama(client) = self {
+            client.set_model(model);
+            return true;
+        }
+        false
     }
 
     type Error = ModelError;

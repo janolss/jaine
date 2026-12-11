@@ -30,6 +30,8 @@ pub(crate) const MAX_ROUNDS: usize = 600;
 const ESCALATE_AFTER_FAILURES: usize = 3;
 /// Rounds in a row that only load tools or report a step. That is a model going round in
 /// circles, and it gets more reasoning and a plain word about it.
+/// How many times in a row a call the model server could not read is given back to the model.
+const MAX_MALFORMED_CALLS: usize = 3;
 const IDLE_ROUNDS: usize = 6;
 /// A tool not called for this many rounds loses its schema when the request does not fit.
 const TOOL_KEPT_ROUNDS: usize = 25;
@@ -385,9 +387,12 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
     // Tool calls that failed one after another; a build that keeps failing gets more reasoning.
     let mut failed_streak = 0;
     let mut idle_streak = 0;
+    // Calls in a row that the model server could not read.
+    let mut malformed_calls = 0;
     let mut used_at: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     let mut effort: Option<Option<String>> = None;
-    while round < MAX_ROUNDS {
+    let mut model_in_use: Option<String> = None;
+    'rounds: while round < MAX_ROUNDS {
         round += 1;
         if d.job.cancel.is_cancelled() {
             return End::Cancelled;
@@ -402,6 +407,16 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
         let mut role = context::reasoning_role(store, &current);
         if matches!(role, "build" | "wrapup") && (failed_streak >= ESCALATE_AFTER_FAILURES || idle_streak >= IDLE_ROUNDS) {
             role = "pilot";
+        }
+        // The model the run was started with is the one in use until the user picks another.
+        let in_use = model_in_use.get_or_insert_with(|| current.agent.model.clone());
+        if *in_use != current.agent.model {
+            if d.provider.set_model(&current.agent.model) {
+                let _ = store.activity(run_id, epoch, "model.switched", "Modellen byttes", json!({"from": *in_use, "to": current.agent.model}));
+                *in_use = current.agent.model.clone();
+            } else {
+                return End::Failed("Den här modellleverantören kan inte byta modell under en körning.".into());
+            }
         }
         let wanted = current.agent.effort_for(role).map(str::to_owned);
         if effort.as_ref() != Some(&wanted) {
@@ -552,6 +567,21 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                 Err(Failure::Cancelled) => return End::Cancelled,
                 Err(error) => {
                     let why = error.description();
+                    // The model wrote a tool call the server could not read. Nothing was done; tell
+                    // the model and let it write the call again, a few times before giving up.
+                    if error.malformed_call() && malformed_calls < MAX_MALFORMED_CALLS {
+                        malformed_calls += 1;
+                        let said = match &error {
+                            Failure::Provider(provider_error) => crate::provider::ProviderError::detail(provider_error).unwrap_or_default(),
+                            _ => String::new(),
+                        };
+                        let _ = store.report_progress(run_id, epoch, "Modellens verktygsanrop kunde inte läsas. Ber den skriva det igen.");
+                        messages.push(Message::new("user", format!(
+                            "Your last tool call could not be read by the model server, so nothing was done ({}). Write the call again as valid JSON arguments: quote every string the same way, close every array and object, and save a long text in parts with append.",
+                            clip(&said, 200)
+                        )));
+                        continue 'rounds;
+                    }
                     let retry_at = tokio::time::Instant::now() + Duration::from_secs(2);
                     if attempt >= 2 || !error.retryable() || retry_at >= deadline {
                         let _ = store.block(run_id, epoch, &why, json!({"iteration": round}));
@@ -573,6 +603,7 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                 }
             }
         };
+        malformed_calls = 0;
         if let Some((seq, _)) = pending.last()
             && store.acknowledge_messages(run_id, epoch, *seq).is_err() {
                 return End::Failed("Leveransen av nya kommentarer kunde inte sparas.".into());

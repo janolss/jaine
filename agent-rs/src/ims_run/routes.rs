@@ -389,6 +389,9 @@ struct ReasoningBody {
     reasoning_effort: Option<String>,
     #[serde(default)]
     reasoning_by_phase: std::collections::BTreeMap<String, String>,
+    /// Another model of the same provider; absent keeps the model.
+    #[serde(default)]
+    model: Option<String>,
 }
 
 /// Changes the reasoning levels of a run; the body replaces both settings.
@@ -419,7 +422,7 @@ pub(crate) async fn reasoning(
     }
     let store = engine.store.clone();
     let id = run_id.clone();
-    match tokio::task::spawn_blocking(move || store.set_reasoning(&id, body.reasoning_effort, body.reasoning_by_phase)).await {
+    match tokio::task::spawn_blocking(move || store.set_reasoning(&id, body.reasoning_effort, body.reasoning_by_phase, body.model)).await {
         Ok(Ok(())) => respond(StatusCode::OK, json!(engine.store.view(&run_id).ok().flatten())),
         Ok(Err(error)) => error_response(error, None),
         Err(_) => respond(StatusCode::SERVICE_UNAVAILABLE, json!({"error": "Run storage failed"})),

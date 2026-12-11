@@ -163,6 +163,10 @@ The run keeps only the latest request's roles, tool names, sizes and SHA-256 dig
 
 Equal fingerprints show that JAIne sent the same input. The provider's template can still render a different token prefix, so a cache miss with an unchanged prefix has another cause or an unknown one.
 
+### Model server errors
+
+When Ollama answers an IMS request with an error, `provider.finished` and the `ims.inference` entry of the debug log carry what the server said, clipped, as `errorDetail`. The text is never part of the error message of the ordinary chat. Some models make Ollama answer HTTP 500 when the model's own tool call cannot be parsed (for example `gemma4 tool call parsing failed`). JAIne then gives the call back to the model with the reason, up to three times in a row, and only then stops the run. Ollama's own log (`~/.ollama/logs/server.log`) holds the model's complete text.
+
 ## IMS work state events
 
 These events are in the run's event log next to `provider.finished` and `tool.completed`. `python3 scripts/ims_run_metrics.py [db] [runId-prefix]` sums them per run.

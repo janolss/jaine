@@ -89,7 +89,9 @@ asked of a stopped run.
 A run has a general reasoning level and may have its own for four kinds of
 work: `design`, `pilot`, `build` and `wrapup`. The levels can be changed while
 the run is going (`POST /v1/ims/runs/{runId}/reasoning`, or the left panel of
-the run page) and apply from the next model call. During build and wrap-up the
+the run page) and apply from the next model call. A run on a local Ollama model
+can also change model there (the provider cannot change); the next call goes to
+the new model and the run records a `model.changed` event. During build and wrap-up the
 run uses the `pilot` level for a while when the model keeps failing or only
 loads tools and reports steps without producing results.
 

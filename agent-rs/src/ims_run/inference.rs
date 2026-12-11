@@ -160,6 +160,13 @@ impl<E: ProviderError> Failure<E> {
             ProviderErrorKind::Unavailable | ProviderErrorKind::ServiceUnavailable | ProviderErrorKind::RateLimited))
     }
 
+    /// The model wrote a tool call that the provider could not read. Nothing was done, and the
+    /// model can be told to write it again.
+    pub(super) fn malformed_call(&self) -> bool {
+        matches!(self, Self::Provider(error) if error.kind() == ProviderErrorKind::InvalidResponse
+            && error.detail().is_some())
+    }
+
     pub(super) fn description(&self) -> String {
         match self {
             Self::Cancelled => "Modellanropet avbröts.".into(),
@@ -497,7 +504,10 @@ impl Attempt<'_> {
         match &result {
             Err(Failure::Deadline(limit)) => terminal["limit"] = json!(limit),
             Err(Failure::Provider(error)) => {
-                terminal["errorKind"] = json!(format!("{:?}", error.kind()))
+                terminal["errorKind"] = json!(format!("{:?}", error.kind()));
+                if let Some(detail) = error.detail() {
+                    terminal["errorDetail"] = json!(detail);
+                }
             }
             _ => {}
         }

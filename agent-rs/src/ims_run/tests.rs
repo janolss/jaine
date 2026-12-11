@@ -1187,8 +1187,12 @@ pub(crate) mod agent_loop {
         }
     }
     impl ProviderError for Scripted404 {
+        // A scripted "MALFORMED:" failure stands for a tool call the model server could not read.
         fn kind(&self) -> ProviderErrorKind {
-            ProviderErrorKind::Other
+            if self.0.starts_with("MALFORMED:") { ProviderErrorKind::InvalidResponse } else { ProviderErrorKind::Other }
+        }
+        fn detail(&self) -> Option<String> {
+            self.0.strip_prefix("MALFORMED:").map(str::to_owned)
         }
     }
 
@@ -1199,11 +1203,15 @@ pub(crate) mod agent_loop {
         pub(crate) requests: Mutex<Vec<Vec<String>>>,
         /// The reasoning levels the run asked for, in order.
         pub(crate) efforts: Mutex<Vec<Option<String>>>,
+        /// The models the run moved to, in order.
+        pub(crate) models: Mutex<Vec<String>>,
+        /// Done during the first request, as the user would between two rounds.
+        pub(crate) during_first: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     }
 
     impl Provider {
         pub(crate) fn new(rounds: Vec<Vec<(&'static str, Value)>>) -> Self {
-            Self { script: Mutex::new(rounds.into()), seen: Mutex::new(vec![]), requests: Mutex::new(vec![]), efforts: Mutex::new(vec![]) }
+            Self { script: Mutex::new(rounds.into()), seen: Mutex::new(vec![]), requests: Mutex::new(vec![]), efforts: Mutex::new(vec![]), models: Mutex::new(vec![]), during_first: Mutex::new(None) }
         }
     }
 
@@ -1212,16 +1220,26 @@ pub(crate) mod agent_loop {
         fn set_effort(&self, effort: Option<&str>) {
             self.efforts.lock().unwrap().push(effort.map(str::to_owned));
         }
+        fn set_model(&self, model: &str) -> bool {
+            self.models.lock().unwrap().push(model.to_owned());
+            true
+        }
         async fn list_models(&self) -> Result<Vec<String>, Scripted404> {
             Ok(vec!["m".into()])
         }
         async fn send(&self, messages: &[Message], _tools: &Value) -> Result<Message, Scripted404> {
             self.requests.lock().unwrap().push(messages.iter().map(|m| serde_json::to_string(m).unwrap()).collect());
+            if let Some(change) = self.during_first.lock().unwrap().take() {
+                change();
+            }
             // What the agent last heard is how a test sees the gate's answers.
             let mut seen = self.seen.lock().unwrap();
             seen.clear();
             seen.extend(messages.iter().filter(|m| m.role == "tool").map(|m| m.content.clone()));
             let round = self.script.lock().unwrap().pop_front().ok_or_else(|| Scripted404("script ended".into()))?;
+            if let [("__malformed__", why)] = round.as_slice() {
+                return Err(Scripted404(format!("MALFORMED:{}", why.as_str().unwrap_or_default())));
+            }
             let mut message = Message::new("assistant", "");
             message.tool_calls = round
                 .into_iter()
@@ -1435,14 +1453,67 @@ pub(crate) mod agent_loop {
         assert!(heard.contains("only loaded tools and reported steps"), "{heard}");
     }
 
+    #[tokio::test]
+    async fn a_tool_call_the_server_could_not_read_is_given_back_to_the_model_a_few_times() {
+        let store = store();
+        let backend = Mock::new(Mode::Ok);
+        let (run, _) = store.create_run(PROJECT, "malformed", "m1", "i1", &agent()).unwrap();
+        let epoch = store.claim(&run.run_id).unwrap();
+        let bad = || vec![("__malformed__", json!("tool call parsing failed: invalid character ']'"))];
+        let provider = Provider::new(vec![bad(), bad(), vec![("ims_request_decision", json!({"title":"Granska", "summary":"x", "purpose":"preparation_review"}))]]);
+        run_drive(&store, &backend, &provider, &job(&store, &run.run_id, epoch, RunMode::Fresh)).await;
+        let heard = provider.requests.lock().unwrap().iter().flatten().cloned().collect::<Vec<_>>().join("\n");
+        assert!(heard.contains("could not be read by the model server") && heard.contains("invalid character"), "{heard}");
+        assert_eq!(store.view(&run.run_id).unwrap().unwrap().state, RunState::WaitingForDecision, "the run went on to its decision");
+
+        // Four in a row is more than it is worth: the run stops with the reason.
+        let second = super::store();
+        let (run, _) = second.create_run(PROJECT, "malformed-4", "m1", "i1", &agent()).unwrap();
+        let epoch = second.claim(&run.run_id).unwrap();
+        let provider = Provider::new(vec![bad(), bad(), bad(), bad()]);
+        run_drive(&second, &backend, &provider, &job(&second, &run.run_id, epoch, RunMode::Fresh)).await;
+        assert_eq!(second.view(&run.run_id).unwrap().unwrap().state, RunState::Blocked);
+    }
+
     #[test]
     fn reasoning_levels_can_be_changed_while_the_run_goes_on() {
         let store = store();
         let (run, _) = store.create_run(PROJECT, "set-effort", "m1", "i1", &agent()).unwrap();
-        store.set_reasoning(&run.run_id, Some("medium".into()), [("build".to_owned(), "low".to_owned())].into()).unwrap();
+        store.set_reasoning(&run.run_id, Some("medium".into()), [("build".to_owned(), "low".to_owned())].into(), None).unwrap();
         let view = store.view(&run.run_id).unwrap().unwrap();
         assert_eq!((view.agent.effort_for("build"), view.agent.effort_for("pilot")), (Some("low"), Some("medium")));
         assert_eq!(super::super::context::reasoning_role(&store, &view), "design");
+    }
+
+    #[test]
+    fn the_model_of_a_local_run_can_be_changed_but_not_the_provider() {
+        let store = store();
+        let (run, _) = store.create_run(PROJECT, "set-model", "m1", "i1", &agent()).unwrap();
+        store.set_reasoning(&run.run_id, None, Default::default(), Some("bigger".into())).unwrap();
+        let view = store.view(&run.run_id).unwrap().unwrap();
+        assert_eq!((view.agent.provider.as_str(), view.agent.model.as_str()), ("ollama", "bigger"));
+        assert!(store.set_reasoning(&run.run_id, None, Default::default(), Some("  ".into())).is_err());
+        assert_eq!(store.view(&run.run_id).unwrap().unwrap().agent.model, "bigger");
+        let other = AgentChoice { provider: "codex".into(), ..agent() };
+        let (remote, _) = store.create_run(PROJECT, "set-model-remote", "m2", "i2", &other).unwrap();
+        assert!(store.set_reasoning(&remote.run_id, None, Default::default(), Some("x".into())).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_run_moves_to_the_model_picked_while_it_goes_on() {
+        let store = store();
+        let backend = Mock::new(Mode::Ok);
+        let (run, epoch) = running(&store, REPO);
+        let provider = Provider::new(vec![
+            vec![("ims_source_list", json!({}))],
+            vec![("ims_request_decision", json!({"title":"Granska", "summary":"x", "purpose":"preparation_review"}))],
+        ]);
+        let (changing, id) = (store.clone(), run.clone());
+        *provider.during_first.lock().unwrap() = Some(Box::new(move || {
+            changing.set_reasoning(&id, None, Default::default(), Some("bigger".into())).unwrap();
+        }));
+        run_drive(&store, &backend, &provider, &job(&store, &run, epoch, RunMode::Fresh)).await;
+        assert_eq!(provider.models.lock().unwrap().as_slice(), ["bigger".to_owned()]);
     }
 
     #[tokio::test]
