@@ -500,13 +500,80 @@ async function loadProviders() {
   }
 }
 
+// Answers are shown as text. A small fixed part of markdown is read: "- " and "1. " lists, **bold**,
+// `code` and "#" headings (as bold lines). Nothing the model writes becomes markup of its own, and text
+// without any of this is shown exactly as written.
+const LIST_ITEM = /^\s*(?:[-*•]|\d+[.)])\s+(.*)$/;
+const HEADING = /^\s{0,3}#{1,6}\s+(.*?)\s*#*\s*$/;
+const INLINE = /\*\*([^*\n]+)\*\*|`([^`\n]+)`/g;
+
+function addInline(parent, text) {
+  let last = 0;
+  for (const match of text.matchAll(INLINE)) {
+    if (match.index > last) parent.append(document.createTextNode(text.slice(last, match.index)));
+    const piece = document.createElement(match[1] !== undefined ? "strong" : "code");
+    piece.textContent = match[1] ?? match[2];
+    parent.append(piece);
+    last = match.index + match[0].length;
+  }
+  if (last < text.length) parent.append(document.createTextNode(text.slice(last)));
+}
+
+function renderText(body, text, markdown = true) {
+  const lines = String(text).split("\n");
+  if (!markdown || !lines.some(line => LIST_ITEM.test(line) || HEADING.test(line) || new RegExp(INLINE.source).test(line))) {
+    body.textContent = text;
+    return;
+  }
+  body.className = "rich";
+  const blocks = [];
+  let paragraph = null;
+  let list = null;
+  for (const line of lines) {
+    const item = LIST_ITEM.exec(line);
+    const heading = HEADING.exec(line);
+    if (item) {
+      const ordered = /^\s*\d/.test(line);
+      if (!list || list.ordered !== ordered) {
+        list = { ordered, element: document.createElement(ordered ? "ol" : "ul") };
+        blocks.push(list.element);
+      }
+      const entry = document.createElement("li");
+      addInline(entry, item[1]);
+      list.element.append(entry);
+      paragraph = null;
+    } else if (line.trim() === "") {
+      paragraph = null;
+      list = null;
+    } else if (heading) {
+      const element = document.createElement("p");
+      const strong = document.createElement("strong");
+      addInline(strong, heading[1]);
+      element.append(strong);
+      blocks.push(element);
+      paragraph = null;
+      list = null;
+    } else {
+      list = null;
+      if (!paragraph) {
+        paragraph = document.createElement("p");
+        blocks.push(paragraph);
+      } else {
+        paragraph.append(document.createElement("br"));
+      }
+      addInline(paragraph, line);
+    }
+  }
+  body.append(...blocks);
+}
+
 function showMessage(role, text) {
   const element = document.createElement("div");
   element.className = `message ${role === "Du" ? "user" : ""}`;
   const title = document.createElement("strong");
   title.textContent = role;
   const body = document.createElement("div");
-  body.textContent = text;
+  renderText(body, text, role !== "Du");
   element.append(title, body);
   $("conversation").append(element);
   element.scrollIntoView({ block: "nearest" });

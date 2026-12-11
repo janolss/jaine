@@ -93,6 +93,7 @@ function harness(modelReplies, extraReplies = {}, search = "") {
         if (!element.id) element.id = id;
         return element;
       }),
+      createTextNode: text => ({ textContent: text, nodeText: true }),
       createElement: () => {
         const element = new Element();
         Object.defineProperty(element, "id", {
@@ -170,6 +171,32 @@ test("creating a project opens the IMS view", async () => {
   h.elements["project-name"].value = "Verksamhet";
   await h.elements["project-create-form"].emit("submit");
   assert.equal(h.context.location.href, "/simple/ims-run?projectId=new-project#agent-token");
+});
+
+test("a reply with lists and bold is shown as lists, and nothing it writes becomes markup", async () => {
+  const { elements, ready } = harness([{ models: [{
+    id: "fixture-model-id", name: "Fixture Model", metadata: { billing: { multiplier: 1.5 } }
+  }] }], {
+    "/v1/chat": [{ reply: "Det finns två:\n- **Roll** <b>x</b>\n- `Aktivitet`\n\nKlart.", error: null }]
+  });
+  await ready;
+  elements["base-url"].value = "https://example.test/mt-backend";
+  elements["api-key"].value = "test-key";
+  await elements.login.emit("click");
+  await elements.connect.emit("click");
+  elements.repository.value = elements.repository.children[1].value;
+  elements.repository.emit("change");
+  await elements.start.emit("click");
+  elements.message.value = "Lista";
+  await elements["chat-form"].emit("submit");
+  const body = elements.conversation.children[1].children[1];
+  assert.equal(body.className, "rich");
+  assert.equal(body.children.length, 3);
+  const list = body.children[1];
+  assert.equal(list.children.length, 2);
+  assert.equal(list.children[0].children[0].textContent, "Roll");
+  assert.equal(list.children[0].children[1].textContent, " <b>x</b>");
+  assert.equal(list.children[1].children[0].textContent, "Aktivitet");
 });
 
 test("login, select an available model and repo, and chat", async () => {

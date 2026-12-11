@@ -5123,7 +5123,7 @@ async fn session_model_selection_isolated_switchable_and_preserves_history_and_p
             .as_array()
             .unwrap()
             .iter()
-            .any(|m| m["content"] == "first")
+            .any(|m| m["content"].as_str().is_some_and(|text| text.ends_with("first")))
     );
     assert!(
         state.chats[6]["messages"]
@@ -7771,7 +7771,14 @@ async fn chat_runs_tools_and_preserves_session_history() {
         state.chats[1]["messages"][3]["tool_name"],
         "search_documents"
     );
-    assert_eq!(state.chats[2]["messages"][1]["content"], "Visa dokument");
+    // The first question is sent again exactly as it was sent, with its details.
+    assert_eq!(state.chats[2]["messages"][1], state.chats[0]["messages"][1]);
+    assert!(
+        state.chats[2]["messages"][1]["content"]
+            .as_str()
+            .unwrap()
+            .ends_with("[/JAIne]\n\nVisa dokument")
+    );
     assert_eq!(state.chats[2]["messages"][2]["content"], "Dokument A");
     let follow_up = state.chats[2]["messages"][3]["content"].as_str().unwrap();
     assert!(follow_up.starts_with("[JAIne] "), "{follow_up}");
