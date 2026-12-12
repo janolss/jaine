@@ -28,7 +28,8 @@ public final class ChangeFollowerTest {
       if (call == 1) json = "{\"latest\":5,\"changes\":[]}";
       else if (call == 2) { status = 500; json = "{}"; }
       else if (call == 3) json = "{\"latest\":7,\"changes\":[{\"seq\":6,\"repositoryId\":\"r\",\"tool\":\"update_titles\","
-          + "\"targets\":{\"modelId\":[\"m1\"]}},{\"seq\":7,\"repositoryId\":\"r\",\"tool\":\"x\",\"targets\":{\"modelIds\":[\"m2\"]}}]}";
+          + "\"targets\":{\"modelId\":[\"m1\"]}},{\"seq\":7,\"repositoryId\":\"r\",\"tool\":\"create_process_model\",\"targets\":{\"modelIds\":[\"m2\"]},"
+          + "\"createdModelId\":\"m3\"}]}";
       else {
         try { Thread.sleep(200); } catch (InterruptedException ignored) { }
         json = "{\"latest\":7,\"changes\":[]}";
@@ -50,6 +51,8 @@ public final class ChangeFollowerTest {
       check(changes != null && changes.size() == 2, "Changes not reported");
       check(changes.get(0).modelIds().equals(List.of("m1")) && changes.get(1).modelIds().equals(List.of("m2")),
           "Models not read");
+      check(changes.get(0).createdModelId() == null && "m3".equals(changes.get(1).createdModelId()),
+          "The created model was not read");
       check(queries.get(0).equals("null"), "The first call must have no start");
       check(queries.get(2).startsWith("since=5&"), "Following did not continue from the first answer: " + queries);
       follower.stop();

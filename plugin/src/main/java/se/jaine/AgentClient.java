@@ -1090,8 +1090,8 @@ public final class AgentClient {
         map.get("reply") instanceof String reply ? reply : "", List.copyOf(tools), error);
   }
 
-  /** A change made in 2c8 through the agent, from any chat. Only the models it names are of interest here. */
-  public record Change(long seq, String repositoryId, String tool, List<String> modelIds) {}
+  /** A change made in 2c8 through the agent, from any chat. Only the models it names, and the one it created, are of interest here. */
+  public record Change(long seq, String repositoryId, String tool, List<String> modelIds, String createdModelId) {}
 
   public record ChangeBatch(long latest, List<Change> changes) {}
 
@@ -1115,7 +1115,8 @@ public final class AgentClient {
         }
         found.add(new Change(change.get("seq") instanceof Number n ? n.longValue() : 0,
             change.get("repositoryId") instanceof String repo ? repo : "",
-            change.get("tool") instanceof String tool ? tool : "", List.copyOf(models)));
+            change.get("tool") instanceof String tool ? tool : "", List.copyOf(models),
+            change.get("createdModelId") instanceof String created && !created.isBlank() ? created : null));
       }
     }
     return new ChangeBatch(latest, List.copyOf(found));

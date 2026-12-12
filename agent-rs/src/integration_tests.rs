@@ -1052,10 +1052,11 @@ async fn changes_need_a_token_and_start_from_now_without_since() {
         })
     };
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    crate::changes::record(
+    crate::changes::record_created(
         "repo-http",
         "update_titles",
         &json!({"modelId": "6f1d7b0e-2c8a-4a53-9a39-0d3a1f5e7c12"}),
+        None,
     );
     let found = waiting.await.unwrap();
     assert_eq!(found["tool"], "update_titles");

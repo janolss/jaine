@@ -354,6 +354,10 @@ impl<B: Backend> RunHandle<'_, B> {
         )
         .await;
         let sent_not_sent = matches!(sent, Ok(Err(BackendError::NotSent(_))));
+        let created_model = match &sent {
+            Ok(Ok(answer)) => crate::changes::created_model(&frozen.tool, &Value::Object(frozen.args.clone()), answer),
+            _ => None,
+        };
         let (result, evidence, outcome) = match sent {
             Ok(Ok(result)) => {
                 let model_id = result.pointer("/data/uuid").or_else(|| result.pointer("/data/model/uuid"))
@@ -404,7 +408,7 @@ impl<B: Backend> RunHandle<'_, B> {
         };
         // Clients that follow the changes (the plugin) are told, also after a failure that may have changed something.
         if !sent_not_sent && crate::changes::changes_models(&frozen.tool) {
-            crate::changes::record(&repository, &frozen.tool, &Value::Object(frozen.args.clone()));
+            crate::changes::record_created(&repository, &frozen.tool, &Value::Object(frozen.args.clone()), created_model);
         }
         let store = self.store.clone();
         let run_id = self.run_id.to_owned();

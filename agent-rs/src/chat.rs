@@ -798,7 +798,9 @@ pub(crate) async fn run_experimental_tool(
         approver.record_outcome(approval, outcome).await;
         // Clients that follow the changes are told, also after a failure that may have changed something.
         if outcome != Outcome::NotExecuted && crate::changes::changes_models(name) {
-            crate::changes::record(repository, name, &arguments);
+            let created = result.as_ref().ok().and_then(|answer| serde_json::from_str::<Value>(&answer.text).ok())
+                .and_then(|answer| crate::changes::created_model(name, &arguments, &answer));
+            crate::changes::record_created(repository, name, &arguments, created);
         }
     }
     match result {

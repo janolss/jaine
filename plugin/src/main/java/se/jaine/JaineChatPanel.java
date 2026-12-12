@@ -89,7 +89,7 @@ public final class JaineChatPanel extends JPanel {
   /** The models changed since the last look, the latest last. */
   private final java.util.LinkedHashSet<String> followedModels = new java.util.LinkedHashSet<>();
   private boolean followedUnknown;
-  private final javax.swing.Timer followTimer = new javax.swing.Timer(1000, e -> showFollowedChanges());
+  private final javax.swing.Timer followTimer = new javax.swing.Timer(500, e -> showFollowedChanges());
   private final JPanel approvalCard = new JPanel(new BorderLayout(8, 4));
   private final JTextArea approvalText = new JTextArea(6, 40);
   private final JButton approveButton = new JButton("Godkänn");
@@ -567,7 +567,7 @@ public final class JaineChatPanel extends JPanel {
     choices.add(modelBox);
     choices.add(allowChanges);
     choices.add(followChanges);
-    followChanges.setToolTipText("Öppnar och läser om modellen i 2c8 när den ändras via agenten, "
+    followChanges.setToolTipText("Öppnar nya modeller och läser om modellen i 2c8 när den ändras via agenten, "
         + "även när ändringen görs från JAIne-webben.");
     followTimer.setRepeats(false);
     allowChanges.setToolTipText("Godkänner alla ändringar i den här chatten utan att fråga.");
@@ -1107,15 +1107,18 @@ public final class JaineChatPanel extends JPanel {
     if (repo == null) return;
     for (AgentClient.Change change : changes) {
       if (!repo.id().equalsIgnoreCase(change.repositoryId())) continue;
-      if (change.modelIds().isEmpty()) followedUnknown = true;
+      // A new model is opened at once, so that it can be seen being filled in.
+      if (change.createdModelId() != null) openCreatedModel(change.createdModelId(), 0);
+      if (change.modelIds().isEmpty() && change.createdModelId() == null) followedUnknown = true;
       for (String model : change.modelIds()) {
         // The latest change goes last.
         followedModels.remove(model);
         followedModels.add(model);
       }
     }
-    // A reply often makes several calls, so they are collected for a moment.
-    if (!followedModels.isEmpty() || followedUnknown) followTimer.restart();
+    // Changes come in a sequence. The model is read again at most twice a second while they come,
+    // not only when they have stopped, so that the symbols are seen being placed.
+    if ((!followedModels.isEmpty() || followedUnknown) && !followTimer.isRunning()) followTimer.start();
   }
 
   private void showFollowedChanges() {
@@ -1127,6 +1130,34 @@ public final class JaineChatPanel extends JPanel {
     if (disposed || !followChanges.isSelected()) return;
     if (model != null) followModel(model);
     else if (unknown) reopenModel(true);
+  }
+
+  /**
+   * Opens a model that did not exist before. 2c8 may not have told this client about it yet, so
+   * it is looked for a few times before giving up.
+   */
+  private void openCreatedModel(String modelId, int attempt) {
+    se.conciliate.extensions.ui.Shell activeShell = shell;
+    if (disposed || activeShell == null || !followChanges.isSelected()) return;
+    try {
+      var headers = store.getCurrentWorkspace().findModelHeadersByUUID(java.util.List.of(modelId));
+      try {
+        if (headers.hasNext()) {
+          activeShell.open(headers.next());
+          return;
+        }
+      } finally {
+        headers.dispose();
+      }
+    } catch (Exception ex) {
+      appendSystem("Kunde inte öppna den nya modellen: " + ex.getClass().getSimpleName()
+          + (ex.getMessage() == null ? "" : " – " + ex.getMessage()));
+      return;
+    }
+    if (attempt >= 8) return;
+    javax.swing.Timer again = new javax.swing.Timer(1000, e -> openCreatedModel(modelId, attempt + 1));
+    again.setRepeats(false);
+    again.start();
   }
 
   /** Shows the model that was changed: opened if it was not open, otherwise read again. */
