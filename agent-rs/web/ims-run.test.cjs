@@ -24,7 +24,7 @@ function harness(responses, search = "?projectId=p&runId=r") {
   const calls = [];
   node("app-feedback").hidden = true;
   const context = vm.createContext({
-    document: { getElementById: node, createElement: () => node(`dynamic-${nodes.size}`) },
+    document: { getElementById: node, createElement: () => node(`dynamic-${nodes.size}`), createTextNode: text => ({ textContent: text, children: [] }) },
     location: { search, hash: "#secret", pathname: "/simple/ims-run" },
     history: { replaceState() {} },
     crypto: { randomUUID: () => "unique-key" },
@@ -226,7 +226,7 @@ test("new run sends the selected provider and model with a picker-bound manifest
   h.node("model").onchange();
   assert.equal(h.node("reasoning-container").hidden, false);
   assert.equal(h.node("reasoning").value, "");
-  assert.equal(h.node("reasoning").children[0].textContent, "Modellens standard (high)");
+  assert.equal(h.node("reasoning").children[0].textContent, "Standard (high)");
   h.node("reasoning").value = "medium";
   await h.node("pick").onclick();
   assert.equal(h.node("start-explanation").hidden, false);
@@ -260,11 +260,11 @@ test("run list uses server envelope and progress follows structured provider/too
   await flush();
   h.timers.shift()();
   await flush();
-  assert.match(h.node("progress-detail").textContent, /väntar på modellen/);
+  assert.match(h.node("progress-detail").textContent, /· väntar/);
   h.timers.shift()();
   await flush();
   assert.match(h.node("progress-detail").textContent, /senaste verktyg: get_methodology/);
-  assert.doesNotMatch(h.node("progress-detail").textContent, /väntar på modellen/);
+  assert.doesNotMatch(h.node("progress-detail").textContent, /· väntar/);
 
   const list = harness([
     response({ providers: [{ id: "ollama", enabled: true }] }),
@@ -310,6 +310,21 @@ test("decision evidence opens the versioned artifact and renders source text as 
   assert.equal(h.node("artifact-detail").children[2].textContent, "<script>inte HTML</script>");
   assert.match(h.node("artifact-detail").children[1].textContent, /okänd källa/);
   assert.equal(h.node("debug-card").open, true, "opening an artifact unfolds the troubleshooting section");
+});
+
+test("written-out line breaks become breaks also when the text has real ones", async () => {
+  const waiting = {
+    ...view(4, 1, "waitingForDecision"),
+    pendingDecision: { decisionId: "d", title: "Leverans", evidenceRevision: 4,
+      summary: "Allt är byggt.\\n\\n**Omfattning**\\n- L0\n\nLika på alla språk: IT", evidence: [] },
+  };
+  const h = harness([response(waiting), response({ events: [event(1, "decision.requested")], gap: false })]);
+  await flush();
+  const body = h.node("decision-detail").children[1];
+  const text = element => element.children.length ? element.children.map(text).join("") : element.textContent;
+  assert.doesNotMatch(text(body), /\\n/);
+  assert.match(text(body), /Omfattning/);
+  assert.equal(body.children.length, 4);
 });
 
 test("retry after a transient create error reuses manifest and idempotency key", async () => {
@@ -446,14 +461,14 @@ test("the current model attempt has its own timer and clears at terminal status"
   ]);
   await flush();
   assert.doesNotMatch(h.node("progress-detail").textContent, /tid sedan start/);
-  assert.match(h.node("progress-detail").textContent, /aktuellt modellanrop: 1 min 48 sek/);
-  assert.match(h.node("progress-detail").textContent, /aktivitet ännu inte bekräftad/);
+  assert.match(h.node("progress-detail").textContent, / tid: 1 min 48 sek/);
+  assert.match(h.node("progress-detail").textContent, /· väntar/);
   h.timers.shift()();
   await flush();
-  assert.match(h.node("progress-detail").textContent, /tar emot svar från modellen/);
+  assert.match(h.node("progress-detail").textContent, /· tar emot svar/);
   h.timers.shift()();
   await flush();
-  assert.doesNotMatch(h.node("progress-detail").textContent, /modellanrop|väntar på modellen/);
+  assert.doesNotMatch(h.node("progress-detail").textContent, / tid: |· väntar/);
 });
 
 test("a decision that creates a repository says what will be created and can be approved", async () => {
@@ -539,7 +554,7 @@ test("the five phases and the work list show where the run is", async () => {
   assert.equal(h.node("phases").hidden, false);
   const list = h.node("phase-list").children;
   assert.deepEqual(list.map(item => item.className), ["done", "done", "done", "current", "waiting"]);
-  assert.equal(list[3].children[0].textContent, "Bygg ledningssystem");
+  assert.equal(list[3].children[0].textContent, "Bygg resterande processer");
   assert.match(list[3].children[1].textContent, /^pågår · från /);
   assert.equal(h.node("work-count").textContent, "1 av 3 processer klara");
   assert.equal(h.node("work-bar").value, 1);

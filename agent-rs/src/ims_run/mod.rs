@@ -142,7 +142,18 @@ pub(crate) struct NewRepository {
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
+pub(crate) struct KindChange {
+    pub(crate) item_id: String,
+    pub(crate) kind: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct PendingDecision {
+    /// Set when the decision asks to change an overview's kind on the work list; JAIne makes
+    /// the change itself when the user approves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) kind_change: Option<KindChange>,
     pub(crate) decision_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) purpose: Option<String>,

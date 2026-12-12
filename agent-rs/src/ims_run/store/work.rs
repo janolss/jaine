@@ -43,12 +43,43 @@ impl WorkItem {
 
     /// The kind in plain words, for the person reading the run.
     pub(crate) fn form_name(&self) -> &'static str {
-        match self.form.as_str() {
-            "flow" => "flödeskarta",
-            "grouping" => "grupperad översikt",
-            _ => "detaljflöde",
-        }
+        form_name(&self.form)
     }
+}
+
+pub(crate) fn form_name(form: &str) -> &'static str {
+    match form {
+        "flow" => "flödeskarta",
+        "grouping" => "grupperad översikt",
+        _ => "detaljflöde",
+    }
+}
+
+/// The overview a kind change is about, as (name, current kind). Only the two kinds of overview
+/// can be exchanged: a detail flow has no processes under it, so that would change the register.
+pub(super) fn overview_to_change(tx: &Transaction, run_id: &str, change: &KindChange) -> Result<(String, &'static str), StoreError> {
+    let found: WorkItem = tx
+        .query_row(&format!("SELECT {COLUMNS} FROM work_items WHERE run_id=?1 AND item_id=?2"), params![run_id, change.item_id], item)
+        .optional()?
+        .ok_or_else(|| StoreError::Invalid(format!("no item {} on the work list", change.item_id)))?;
+    if !found.is_overview() || !matches!(change.kind.as_str(), "flow" | "grouping") {
+        return Err(StoreError::Invalid("only an overview can change kind, between flow and grouping".into()));
+    }
+    if found.form == change.kind {
+        return Err(StoreError::Invalid(format!("{} is a {} already", found.name, found.form_name())));
+    }
+    let from = found.form_name();
+    Ok((found.name, from))
+}
+
+/// An overview that was built already needs work again, as the new kind.
+pub(super) fn apply_kind_change(tx: &Transaction, run_id: &str, change: &KindChange) -> Result<(), StoreError> {
+    overview_to_change(tx, run_id, change)?;
+    tx.execute(
+        "UPDATE work_items SET form=?3, status=CASE WHEN status='done' THEN 'update' ELSE status END WHERE run_id=?1 AND item_id=?2",
+        params![run_id, change.item_id, change.kind],
+    )?;
+    Ok(())
 }
 
 impl Store {
@@ -164,7 +195,7 @@ impl Store {
             let kind: Option<String> = tx.query_row("SELECT overview_kind FROM model_reviews WHERE run_id=?1 AND model_id=?2", params![run_id, model_id], |r| r.get(0)).optional()?.flatten();
             if kind.as_deref() != Some(item.form.as_str()) {
                 return Err(StoreError::Invalid(format!(
-                    "{} is a {} in the register ({}). Review it with review_process_model overviewKind \"{}\"{}, then finish the item",
+                    "{} is a {} in the register ({}). Review it with review_process_model overviewKind \"{}\"{}, then finish the item. If the sources do not support that kind, ask the user to change it with ims_request_decision and kindChange",
                     item.name, item.form_name(), item.form, item.form,
                     if item.form == "flow" { " and detailModelIds" } else { "" }
                 )));

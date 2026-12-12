@@ -332,7 +332,14 @@ pub(super) fn seed_work(store: &Store, view: &RunView) {
     if view.instruction_version != "ims-plan-v3" || !pilot_approved(store, &view.run_id) {
         return;
     }
-    let Some(processes) = register_entries(store, view) else { return };
+    let Some(mut processes) = register_entries(store, view) else { return };
+    // Changes of kind the user approved hold also for a list seeded anew, as in a forked run.
+    for decision in store.decision_history(&view.run_id).unwrap_or_default().iter().filter(|d| d["status"] == "approved") {
+        let change = &decision["decision"]["kindChange"];
+        for process in processes.iter_mut().filter(|p| p["id"] == change["itemId"]) {
+            process["kind"] = change["kind"].clone();
+        }
+    }
     let process = view.plan_items.iter().find(|i| i.id == "pilot_scope").and_then(|i| i.artifact_id.as_deref())
         .and_then(|id| store.artifact(&view.run_id, id).ok().flatten())
         .and_then(|(_, content, _)| serde_json::from_str::<Value>(&content).ok())
@@ -358,7 +365,12 @@ pub(super) fn reasoning_role(store: &Store, view: &RunView) -> &'static str {
 /// The register entry of the item the run works on, so that only its sources are shown.
 fn item_scope(store: &Store, view: &RunView) -> Option<String> {
     let active = store.active_work_item(&view.run_id).ok().flatten()?;
-    register_entries(store, view)?.into_iter().find(|entry| entry["id"] == active.id.as_str()).map(|entry| entry.to_string())
+    let mut entry = register_entries(store, view)?.into_iter().find(|entry| entry["id"] == active.id.as_str())?;
+    // The work list holds the kind: the user may have changed it since the register was approved.
+    if let Some(entry) = entry.as_object_mut() {
+        entry.insert("kind".into(), active.form.into());
+    }
+    Some(entry.to_string())
 }
 
 /// The work list and the item at hand.

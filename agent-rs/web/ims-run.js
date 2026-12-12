@@ -37,8 +37,9 @@ function noIds(text) {
 
 function renderText(body, text) {
   text = noIds(String(text));
-  // Some models write the two characters \n instead of a line break.
-  if (!text.includes("\n") && text.includes("\\n")) text = text.replaceAll("\\n", "\n");
+  // Some models write the two characters \n instead of a line break. Real breaks can stand in the
+  // same text, since JAIne appends its own notes, so they do not tell whether this happened.
+  text = text.replaceAll("\\n", "\n");
   const lines = text.split("\n");
   if (!lines.some(line => LIST_ITEM.test(line) || HEADING.test(line) || new RegExp(INLINE.source).test(line))) {
     body.textContent = text;
@@ -167,7 +168,7 @@ function elapsed(at) {
 // The run's five phases, in the order the server reports them.
 const PHASES_INFO = {
   preparation: ["Inventera och förbered", "Inventera och förbered: underlaget läses", "Läser underlag, skapar processregister och förslag på pilotprocess."],
-  pilot_scope: ["Välj pilotprocess", "Välj pilotprocess: välj första process att skapa ", "En process väljs som pilot och du ger ett begränsat för att skapa den i 2c8."],
+  pilot_scope: ["Välj pilotprocess", "Välj pilotprocess: välj första process att skapa ", "En process väljs som pilot och du ger ett begränsat skrivmandat för att skapa den i 2c8."],
   pilot_review: ["Bygg och granska pilot", "Bygg och granska pilotprocess: pilotprocessen byggs så att du kan granska den", "Pilotprocessen byggs i 2c8 och du granskar den. Pilotens upplägg används sedan som referens för resterande processer."],
   build: ["Bygg resterande processer", "Bygg resterande processer: processerna byggs en i taget", "Varje process byggs och granskas i 2c8 med utgångspunkt i den pilot du godkände som mall."],
   delivery: ["Godkänn leverans", "Godkänn leverans: slutkontroll och godkännande", "Helheten kontrolleras (språk, dokumentlänkar, navigation och täckning) och du godkänner leveransen."],
@@ -325,7 +326,11 @@ function render(snapshot) {
       $("decision-policy").textContent = `Nytt repo skapas i 2c8 när du godkänner: ${created.name} · språk: ${[created.primaryLocale, created.secondaryLocale].filter(Boolean).join(", ")}. JAIne kontrollerar att namnet är ledigt. Skrivning i repot kräver ett eget beslut.`;
       $("decision-policy").className = "";
     }
-    if (decision.languages?.length) {
+    if (decision.kindChange) {
+      $("decision-policy").textContent = "Godkänner du ändras typen i arbetslistan. Skrivrättigheterna påverkas inte.";
+      $("decision-policy").className = "";
+    }
+    if (decision.languages?.length && !decision.primaryLocale) {
       $("decision-policy").textContent += ` Språk: ${decision.languages.join(", ")}.`;
     }
     $("approve").textContent = created ? "Godkänn och skapa repot" : "Godkänn";

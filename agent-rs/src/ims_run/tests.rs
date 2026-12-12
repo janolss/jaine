@@ -155,6 +155,29 @@ fn approved_pilot(key: &str) -> (Arc<Store>, String, i64) {
     (store, run.run_id, epoch)
 }
 
+#[test]
+fn a_kind_change_is_applied_when_the_user_approves_and_keeps_the_write_mandate() {
+    let (store, run, epoch) = approved_pilot("kind-change");
+    store.seed_work_items(&run, &[
+        json!({"id":"map","name":"Huvudprocesskarta","level":"L0","kind":"flow"}),
+        json!({"id":"sales","name":"Sälja","level":"L1","kind":"detail","parent":"map","band":"core"}),
+    ], None).unwrap();
+    let request = DecisionRequest { title: "Byt typ".into(), summary: "Källorna har inga överlämningar.".into(), evidence: vec![], repository_id: None, classes: vec![], area: None, new_repository: None, languages: vec![] };
+    let ask = |epoch, item: &str, kind: &str| store.request_decision_traced(&run, epoch, &request, None, None, None, Some(&super::KindChange { item_id: item.into(), kind: kind.into() }));
+    assert!(ask(epoch, "sales", "grouping").is_err(), "a detail flow has no processes under it");
+    assert!(ask(epoch, "map", "flow").is_err(), "no change");
+    let decision = ask(epoch, "map", "grouping").unwrap();
+    assert!(decision.summary.contains("flödeskarta blir grupperad översikt"), "{}", decision.summary);
+    let kind = |store: &Store| store.work_items(&run).unwrap().into_iter().find(|i| i.id == "map").unwrap().form;
+    assert_eq!(kind(&store), "flow", "nothing changes before the user approves");
+    let mandate = store.view(&run).unwrap().unwrap().mandate;
+    let mut approve = cmd("kind", store.view(&run).unwrap().unwrap().revision, CommandKind::Approve);
+    approve.decision_id = Some(decision.decision_id);
+    store.command(&run, &approve).unwrap();
+    assert_eq!(kind(&store), "grouping");
+    assert_eq!(store.view(&run).unwrap().unwrap().mandate, mandate);
+}
+
 #[tokio::test]
 async fn an_error_answer_goes_back_to_the_agent_and_never_stops_the_run() {
     let (store, run, epoch) = approved_pilot("error-answers");
@@ -1500,6 +1523,24 @@ pub(crate) mod agent_loop {
         let other = AgentChoice { provider: "codex".into(), ..agent() };
         let (remote, _) = store.create_run(PROJECT, "set-model-remote", "m2", "i2", &other).unwrap();
         assert!(store.set_reasoning(&remote.run_id, None, Default::default(), Some("x".into())).is_err());
+    }
+
+    #[tokio::test]
+    async fn the_register_cannot_be_changed_after_the_pilot_is_approved_not_even_as_a_new_version() {
+        let (store, run, epoch) = super::approved_pilot("register-lock");
+        let review = DecisionRequest { title: "Pilot".into(), summary: "Granska".into(), evidence: vec![], repository_id: None, classes: vec![], area: None, new_repository: None, languages: vec![] };
+        let decision = store.request_decision_with_identity(&run, epoch, &review, None, None).unwrap();
+        store.call_it_a_pilot_review(&decision.decision_id);
+        let mut approve = cmd("review", store.view(&run).unwrap().unwrap().revision, CommandKind::Approve);
+        approve.decision_id = Some(decision.decision_id);
+        store.command(&run, &approve).unwrap();
+        let epoch = store.current_epoch(&run).unwrap();
+        let provider = Provider::new(vec![
+            vec![("ims_save_artifact", json!({"name":"register", "kind":"evidence", "content":"{}"}))],
+            vec![("ims_block", json!({"reason":"slut"}))],
+        ]);
+        run_drive(&store, &Mock::new(Mode::Ok), &provider, &job(&store, &run, epoch, RunMode::Fresh)).await;
+        assert_eq!(store.artifact_by_name(&run, "register").unwrap().unwrap().1, "underlag");
     }
 
     #[tokio::test]

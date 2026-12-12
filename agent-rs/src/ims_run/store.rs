@@ -1455,6 +1455,12 @@ impl Store {
         self.activity(run_id, epoch, "progress", message, json!({}))
     }
 
+    /// Stands in for a pilot review, whose own conditions other tests cover.
+    #[cfg(test)]
+    pub(crate) fn call_it_a_pilot_review(&self, decision_id: &str) {
+        self.tx(|tx| Ok(tx.execute("UPDATE decisions SET request=json_set(request,'$.purpose','pilot_review') WHERE decision_id=?1", [decision_id])?)).unwrap();
+    }
+
     #[cfg(test)]
     pub(crate) fn request_decision(
         &self,
@@ -1469,13 +1475,14 @@ impl Store {
         &self, run_id: &str, epoch: i64, request: &DecisionRequest,
         identity: Option<&super::RepositoryIdentity>, purpose: Option<&str>,
     ) -> Result<PendingDecision, StoreError> {
-        self.request_decision_traced(run_id, epoch, request, identity, purpose, None)
+        self.request_decision_traced(run_id, epoch, request, identity, purpose, None, None)
     }
 
     pub(crate) fn request_decision_traced(
         &self, run_id: &str, epoch: i64, request: &DecisionRequest,
         identity: Option<&super::RepositoryIdentity>, purpose: Option<&str>,
         trace: Option<inference::ToolTrace>,
+        kind_change: Option<&super::KindChange>,
     ) -> Result<PendingDecision, StoreError> {
         if request.title.trim().is_empty() || request.summary.trim().is_empty() {
             return Err(StoreError::Invalid("a decision needs a title and a summary".into()));
@@ -1524,14 +1531,23 @@ impl Store {
                         .and_then(|decision| decision.repository_name)
                 })
             } else { None };
-            let mut summary = clip(request.summary.trim(), 3000);
+            // Some models write the two characters \n instead of a line break.
+            let mut summary = clip(request.summary.replace("\\n", "\n").trim(), 3000);
             if matches!(purpose, Some("pilot_review" | "delivery_review")) {
                 let unchanged = unchanged_titles(tx, row)?;
                 if !unchanged.is_empty() {
                     summary.push_str(&format!("\n\nLika på alla språk enligt agenten (egennamn – kontrollera): {}", clip(&unchanged.join(", "), 900)));
                 }
             }
+            if let Some(change) = kind_change {
+                if purpose.is_some() || !request.classes.is_empty() || request.repository_id.is_some() || request.new_repository.is_some() {
+                    return Err(StoreError::Invalid("a kind change is a decision of its own: no purpose, repositoryId, classes or newRepository".into()));
+                }
+                let (name, from) = work::overview_to_change(tx, &row.run_id, change)?;
+                summary.push_str(&format!("\n\n**Ändras när du godkänner**\n- {name}: {from} blir {}", work::form_name(&change.kind)));
+            }
             let decision = PendingDecision {
+                kind_change: kind_change.cloned(),
                 decision_id: Uuid::new_v4().to_string(),
                 purpose: purpose.map(str::to_owned),
                 languages: if decided.is_empty() { request.languages.clone() } else { decided },
@@ -3488,7 +3504,12 @@ fn approve(
         }
         row.repository_id = Some(repo.clone());
     }
+    if let Some(change) = &decision.kind_change {
+        work::apply_kind_change(tx, &row.run_id, change)?;
+    }
+    // A change of kind asks for no permission, so it takes none away either.
     row.mandate = match (&decision.repository_id, decision.classes.is_empty()) {
+        _ if decision.kind_change.is_some() => row.mandate.take(),
         (Some(repo), false) => Some(Mandate {
             decision_id: decision.decision_id.clone(),
             repository_id: repo.clone(),
@@ -3529,7 +3550,7 @@ fn request_changes(
     }
     // A request for changes never grants a new repository or new permissions.
     // An existing approval may only be narrowed to revision of its own repository.
-    if row.instruction_version != "ims-plan-v3" || decision.purpose.as_deref() != Some("pilot_review") {
+    if decision.kind_change.is_none() && (row.instruction_version != "ims-plan-v3" || decision.purpose.as_deref() != Some("pilot_review")) {
         row.mandate = row.mandate.take().map(|mut mandate| {
             mandate.classes.retain(|class| matches!(class, ToolClass::Modify | ToolClass::Lock));
             mandate.revision_only = true;

@@ -129,6 +129,8 @@ fn run_tool_definitions() -> Vec<Value> {
                    "purpose": {"type": "string", "enum": ["preparation_review", "pilot_write", "pilot_review", "build_write", "delivery_review"]},
                    "repositoryId": {"type": "string"}, "area": {"type": "string"},
                    "languages": {"type": "array", "items": {"type": "string"}, "description": "All repository languages as codes like sv_SE, the default first. Required for preparation_review and whenever a target repository is named; binding once approved."},
+                   "kindChange": {"type": "object", "description": "Ask to change an overview on the work list between flow and grouping when the sources do not support its kind. JAIne changes it when the user approves. A decision of its own: send no purpose, repositoryId or classes. The write mandate stays.",
+                       "properties": {"itemId": {"type": "string"}, "kind": {"type": "string", "enum": ["flow", "grouping"]}}, "required": ["itemId", "kind"]},
                    "newRepository": {"type": "object", "description": "Ask JAIne to create the target repository when it does not exist yet. JAIne creates it after approval. Send no repositoryId or classes; it may be part of the preparation_review.",
                        "properties": {"name": {"type": "string"}, "primaryLocale": {"type": "string", "description": "like sv_SE"}, "secondaryLocale": {"type": "string"}}, "required": ["name", "primaryLocale"]},
                    "classes": {"type": "array", "items": {"type": "string", "enum": ["create", "modify"]}}}),
@@ -147,6 +149,8 @@ fn run_tool_definitions() -> Vec<Value> {
             json!({"reason": {"type": "string"}}), &["reason"]),
     ]
 }
+
+const REGISTER_LOCKED: &str = "the register is locked after the pilot approval: it is what the user approved. Do not change it to satisfy a check. If an overview's kind does not fit the sources, ask with ims_request_decision and kindChange; for anything else, describe what is wrong in your reply to the user.";
 
 #[derive(Debug, PartialEq)]
 pub(crate) enum End {
@@ -1459,6 +1463,12 @@ async fn run_tool<P: LlmProvider, B: Backend>(
             {
                 content.insert_str(0, &earlier);
             }
+            if context::pilot_approved(store, run_id)
+                && let Some(register) = view.plan_items.iter().find(|i| i.id == "register").and_then(|i| i.artifact_id.as_deref())
+                && store.artifact(run_id, register).map_err(err)?.is_some_and(|(found, _, _)| found.name == need("name").unwrap_or_default())
+            {
+                return Err(REGISTER_LOCKED.into());
+            }
             let saved = store
                 .save_artifact(run_id, epoch, need("name")?, need("kind")?, &content, &refs)
                 .map_err(err)?;
@@ -1597,10 +1607,10 @@ async fn run_tool<P: LlmProvider, B: Backend>(
                 let processes = value.get("processes").and_then(Value::as_array).filter(|v| !v.is_empty()).ok_or("register needs a nonempty processes list")?;
                 if let Some(problem) = super::register::new_register_error(processes) { return Err(problem); }
                 let current = store.view(run_id).map_err(err)?.ok_or("run not found")?;
-                let approved_pilot = current.plan_items.iter().any(|i| i.id == "pilot_approval" && i.status == "done");
-                let register_done = current.plan_items.iter().any(|i| i.id == "register" && i.status == "done");
-                if approved_pilot && register_done {
-                    return Err("the register is locked after the pilot approval: it is what the user approved. Do not change it to satisfy a check; describe what is wrong in your reply to the user instead.".into());
+                // A newer version of the artifact makes the recorded one stale, not open to replacement.
+                let recorded = current.plan_items.iter().find(|i| i.id == "register").and_then(|i| i.artifact_id.as_deref());
+                if recorded.is_some_and(|id| id != artifact_id) && context::pilot_approved(store, run_id) {
+                    return Err(REGISTER_LOCKED.into());
                 }
                 let mut refs = Vec::new();
                 let mut process_ids = std::collections::HashSet::new();
@@ -1772,7 +1782,10 @@ async fn run_tool<P: LlmProvider, B: Backend>(
                     review_pilot_again(d, mode).await?;
                 }
             }
-            store.request_decision_traced(run_id, epoch, &request, identity.as_ref(), purpose, Some(trace)).map_err(err)?;
+            let kind_change = args.get("kindChange").filter(|v| !v.is_null())
+                .map(|v| serde_json::from_value::<super::KindChange>(v.clone()).map_err(|_| "kindChange needs itemId and kind"))
+                .transpose()?;
+            store.request_decision_traced(run_id, epoch, &request, identity.as_ref(), purpose, Some(trace), kind_change.as_ref()).map_err(err)?;
             *settled = true;
             let mut note = "The run now waits for the user's decision.".to_owned();
             if !ignored.is_empty() {
