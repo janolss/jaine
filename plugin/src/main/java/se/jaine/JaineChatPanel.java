@@ -19,6 +19,7 @@ import javax.swing.JOptionPane;
 import javax.swing.JPanel;
 import javax.swing.JPasswordField;
 import javax.swing.JScrollPane;
+import java.util.Map;
 import javax.swing.JTextArea;
 import javax.swing.JTextField;
 import javax.swing.SwingUtilities;
@@ -35,6 +36,12 @@ public final class JaineChatPanel extends JPanel {
 
   private final AgentClient client = new AgentClient();
   private final JLabel status = new JLabel("…");
+  private int statusStart = -1;
+  private String statusLine = "";
+  private javax.swing.Timer progressTimer;
+  private volatile String progressText = "";
+  private int progressFrame;
+  private final AtomicBoolean progressPolling = new AtomicBoolean(false);
   private final JLabel contextLabel = new JLabel();
   private final JLabel modelLabel = new JLabel("Modell: ingen session");
   private final JLabel projectLabel = new JLabel("Projekt: ingen session");
@@ -545,6 +552,12 @@ public final class JaineChatPanel extends JPanel {
         allowChanges, followChanges, approveButton, approveSessionButton, denyButton}) {
       component.setFont(component.getFont().deriveFont(component.getFont().getSize2D() + 1f));
     }
+    // A clear frame so that it is easy to see where to type; it turns blue while the field has focus.
+    input.setBorder(inputBorder(false));
+    input.addFocusListener(new java.awt.event.FocusAdapter() {
+      @Override public void focusGained(java.awt.event.FocusEvent e) { input.setBorder(inputBorder(true)); }
+      @Override public void focusLost(java.awt.event.FocusEvent e) { input.setBorder(inputBorder(false)); }
+    });
     providerBox.setToolTipText("Provider");
     modelBox.setToolTipText("Modell");
     providerBox.setRenderer(placeholderRenderer("Välj provider"));
@@ -772,6 +785,87 @@ public final class JaineChatPanel extends JPanel {
       // Without the active model the question is sent without it.
     }
     return null;
+  }
+
+  private static final String[] SPINNER = {"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"};
+
+  /** Shows a spinner and how far the answer has come while the model works; asks the agent once a second. */
+  private void startProgress(String sessionIdToWatch) {
+    stopProgress();
+    progressText = "Förbereder svaret …";
+    progressFrame = 0;
+    progressTimer = new javax.swing.Timer(120, e -> {
+      progressFrame++;
+      if (sessionIdToWatch != null && progressFrame % 8 == 0 && progressPolling.compareAndSet(false, true)) {
+        CompletableFuture.runAsync(() -> {
+          try {
+            String text = progressSummary(client.chatProgress(sessionIdToWatch));
+            if (!text.isEmpty()) progressText = text;
+          } catch (Exception ignored) {
+            // The answer itself reports failures.
+          } finally {
+            progressPolling.set(false);
+          }
+        });
+      }
+      showStatus(SPINNER[progressFrame % SPINNER.length] + " " + progressText);
+    });
+    showStatus(SPINNER[0] + " " + progressText);
+    progressTimer.start();
+  }
+
+  private void stopProgress() {
+    if (progressTimer != null) progressTimer.stop();
+    progressTimer = null;
+    clearStatus();
+    statusLine = "";
+  }
+
+  /** The status is written where the answer will appear, at the end of the history, and is replaced in place. */
+  private void showStatus(String line) {
+    int length = history.getDocument().getLength();
+    if (statusStart < 0 || statusStart > length) statusStart = length;
+    statusLine = line;
+    history.replaceRange("JAIne:\n" + line + "\n\n", statusStart, length);
+    history.setCaretPosition(history.getDocument().getLength());
+  }
+
+  private void clearStatus() {
+    if (statusStart < 0) return;
+    int length = history.getDocument().getLength();
+    if (statusStart < length) history.replaceRange("", statusStart, length);
+    statusStart = -1;
+  }
+
+  /** As progressText in the web chat (agent-rs/web/simple.js). */
+  private static String progressSummary(Map<?, ?> progress) {
+    if (!Boolean.TRUE.equals(progress.get("running"))) return "";
+    int count = progress.get("count") instanceof Number n ? n.intValue() : 0;
+    java.util.List<String> calls = new java.util.ArrayList<>();
+    if (progress.get("steps") instanceof java.util.List<?> steps) {
+      for (Object step : steps) {
+        if (step instanceof Map<?, ?> m && m.get("tool") instanceof String tool)
+          calls.add(Boolean.TRUE.equals(m.get("failed")) ? tool + " (misslyckades)" : tool);
+      }
+    }
+    if (count > calls.size()) calls.add(0, "…");
+    Object phase = progress.get("phase");
+    if (phase == null && count == 0) return "Förbereder svaret …";
+    String model = progress.get("draft") instanceof String d && !d.isEmpty() ? "skriver svaret"
+        : Boolean.TRUE.equals(progress.get("thinking")) ? "modellen tänker" : "väntar på modellen";
+    String doing = "model".equals(phase) ? model : "tool".equals(phase) ? "kör " + progress.get("tool") : null;
+    if (doing != null) doing = Character.toUpperCase(doing.charAt(0)) + doing.substring(1);
+    String seconds = progress.get("seconds") instanceof Number n ? " (" + n.intValue() + " s)" : "";
+    StringBuilder text = new StringBuilder();
+    if (doing != null) text.append(doing).append(seconds).append(".");
+    if (!calls.isEmpty()) text.append(text.length() > 0 ? " " : "").append("Anrop: ").append(String.join(", ", calls)).append(".");
+    return text.toString();
+  }
+
+  private static javax.swing.border.Border inputBorder(boolean focused) {
+    java.awt.Color line = focused ? new java.awt.Color(0x639FE2) : new java.awt.Color(0xA7A7A7);
+    return BorderFactory.createCompoundBorder(
+        BorderFactory.createLineBorder(line, 2, true), BorderFactory.createEmptyBorder(6, 8, 6, 8));
   }
 
   private void updateActiveModelLabel() {
@@ -2770,6 +2864,7 @@ public final class JaineChatPanel extends JPanel {
     final String expectedProvider = sessionProvider;
     final long requestGeneration = generation;
     clearChatSource();
+    startProgress(sid);
     final java.util.List<String> approvedTools = new java.util.concurrent.CopyOnWriteArrayList<>();
     final String[] activeModel = activeModelContext();
     CompletableFuture.supplyAsync(
@@ -2797,10 +2892,12 @@ public final class JaineChatPanel extends JPanel {
                 SwingUtilities.invokeLater(
                     () -> {
                       if (disposed) {
+                        stopProgress();
                         return;
                       }
                       applyPendingContextChange();
                       busy.set(false);
+                      stopProgress();
                       setBusyUi(false);
                       if (!approvedTools.isEmpty() && (err != null || result == null || result.httpStatus() != 200
                           || (result.error() != null && !result.error().isBlank())))
@@ -2908,17 +3005,29 @@ public final class JaineChatPanel extends JPanel {
   }
 
   private void appendUser(String text) {
+    boolean had = statusStart >= 0;
+    String keep = statusLine;
+    clearStatus();
     history.append("Du: " + text + "\n\n");
     history.setCaretPosition(history.getDocument().getLength());
+    if (had) showStatus(keep);
   }
 
   private void appendAssistant(String text) {
+    boolean had = statusStart >= 0;
+    String keep = statusLine;
+    clearStatus();
     history.append("JAIne:\n" + text + "\n\n");
     history.setCaretPosition(history.getDocument().getLength());
+    if (had) showStatus(keep);
   }
 
   private void appendSystem(String text) {
+    boolean had = statusStart >= 0;
+    String keep = statusLine;
+    clearStatus();
     history.append("[" + text + "]\n\n");
     history.setCaretPosition(history.getDocument().getLength());
+    if (had) showStatus(keep);
   }
 }

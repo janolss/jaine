@@ -91,7 +91,7 @@ h1[tabindex="-1"]:focus { outline: none; }
 #conversation { display: grid; gap: 12px; max-width: 860px; margin: 0 auto; }
 .message { white-space: pre-wrap; overflow-wrap: anywhere; padding: 12px 15px; border-radius: 6px;
   background: var(--soft); }
-.chat > .message { max-width: 860px; margin: 12px auto 0; }
+.chat > .message { width: 100%; box-sizing: border-box; max-width: 860px; margin: 12px auto 0; }
 .message.user { background: var(--user); }
 .message .rich { white-space: normal; }
 .message .rich p { margin: 0 0 8px; }
@@ -102,7 +102,14 @@ h1[tabindex="-1"]:focus { outline: none; }
 .message .rich > :last-child { margin-bottom: 0; }
 .message > strong { display: block; margin-bottom: 5px; }
 .message.draft { margin-top: 12px; max-height: 40vh; overflow-y: auto; flex: 0 0 auto; }
-.message.draft::before { content: "JAIne skriver …"; display: block; font-weight: bold; margin-bottom: 5px; }
+.message.draft::before { content: "JAIne ⠋"; display: block; font-weight: bold; margin-bottom: 5px;
+  animation: jaine-spinner 1s steps(1) infinite; }
+@keyframes jaine-spinner {
+  0% { content: "JAIne ⠋"; } 10% { content: "JAIne ⠙"; } 20% { content: "JAIne ⠹"; } 30% { content: "JAIne ⠸"; }
+  40% { content: "JAIne ⠼"; } 50% { content: "JAIne ⠴"; } 60% { content: "JAIne ⠦"; } 70% { content: "JAIne ⠧"; }
+  80% { content: "JAIne ⠇"; } 90% { content: "JAIne ⠏"; }
+}
+@media (prefers-reduced-motion: reduce) { .message.draft::before { animation: none; } }
 .message.approval { background: var(--warn); border: 1px solid var(--warn-line); }
 .message.approval pre { max-height: 16rem; overflow: auto; white-space: pre-wrap;
   overflow-wrap: anywhere; background: var(--panel); padding: 10px; border-radius: 4px; }
@@ -121,7 +128,7 @@ button.deny:not(:disabled) { background: var(--quiet); color: #fff; }
 .composer textarea { resize: none; flex: 1; min-height: 144px; max-height: 50vh; border-radius: 8px; }
 .composer-row button { height: 44px; }
 .composer p:empty { display: none; }
-.composer [role=status], .composer #chat-progress { margin: 0 2px 6px; font-size: 13px; color: var(--muted); }
+.composer [role=status] { margin: 0 2px 6px; font-size: 13px; color: var(--muted); }
 
 /* IMS project journey */
 *[hidden] { display: none !important; }

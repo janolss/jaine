@@ -1142,21 +1142,22 @@ test("progress is shown while the answer runs and cleared when it ends", async (
   const pending = elements["chat-form"].emit("submit");
   await settled();
   const [poll] = intervals.values();
+  const card = elements["chat-draft"];
+  // The card where the answer will appear is there at once.
+  assert.deepEqual([card.hidden, card.textContent], [false, "Förbereder svaret …"]);
   await poll();
-  assert.equal(elements["chat-progress"].textContent, "Förbereder svaret …");
+  assert.equal(card.textContent, "Förbereder svaret …");
   await poll();
-  assert.equal(elements["chat-progress"].textContent,
-    "Steg 2: väntar på modellen (8 s). Anrop: search_symbols.");
+  assert.equal(card.textContent, "Väntar på modellen (8 s). Anrop: search_symbols.");
   await poll();
-  assert.equal(elements["chat-progress"].textContent,
-    "Steg 23: kör update_titles (1 s). Anrop: …, search_symbols (misslyckades).");
+  assert.equal(card.textContent, "Kör update_titles (1 s). Anrop: …, search_symbols (misslyckades).");
   // A failed poll changes nothing.
   await poll();
-  assert.match(elements["chat-progress"].textContent, /kör update_titles/);
+  assert.match(card.textContent, /Kör update_titles/);
   assert.equal(elements["chat-status"].textContent, "JAIne arbetar …");
   answer({ reply: "Klart", error: null });
   await pending;
-  assert.equal(elements["chat-progress"].textContent, "");
+  assert.deepEqual([card.hidden, card.textContent], [true, ""]);
   assert.equal(intervals.size, 0);
   assert.equal(calls.filter(call => call.url === progress).length, 4);
 });
@@ -1179,10 +1180,8 @@ test("the answer appears while it is written and gives way to the finished one",
   await settled();
   const [poll] = intervals.values();
   await poll();
-  assert.equal(elements["chat-progress"].textContent, "Steg 1: modellen tänker (4 s).");
-  assert.equal(draft.hidden, true);
+  assert.deepEqual([draft.hidden, draft.textContent], [false, "Modellen tänker (4 s)."]);
   await poll();
-  assert.equal(elements["chat-progress"].textContent, "Steg 1: skriver svaret (4 s).");
   assert.deepEqual([draft.hidden, draft.textContent], [false, "<b>Det finns"]);
   // A reader who has scrolled up stays there; at the end the draft is followed.
   Object.assign(draft, { scrollHeight: 500, clientHeight: 100, scrollTop: 40 });
