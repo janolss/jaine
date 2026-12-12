@@ -1102,7 +1102,10 @@ public final class AgentClient {
   ChangeBatch changes(AgentTarget target, Long since, int waitSeconds) throws IOException, InterruptedException {
     String path = "/v1/changes" + (since == null ? "" : "?since=" + since + "&wait=" + waitSeconds);
     Map<?, ?> response = modelRequest(target, path, null);
-    long latest = response.get("latest") instanceof Number number ? number.longValue() : 0;
+    // Without it the answer is not the change feed, and asking again at once would never stop.
+    if (!(response.get("latest") instanceof Number number))
+      throw new IOException("the agent's answer is not a list of changes");
+    long latest = number.longValue();
     List<Change> found = new ArrayList<>();
     if (response.get("changes") instanceof List<?> list) {
       for (Object item : list) {

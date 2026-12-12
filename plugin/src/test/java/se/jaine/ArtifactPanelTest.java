@@ -99,6 +99,8 @@ final class ArtifactPanelTest {
     var executor = Executors.newCachedThreadPool();
     HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
     server.setExecutor(executor);
+    // The panel follows changes on its own; those requests are not part of what is counted here.
+    server.createContext("/v1/changes", e -> { e.sendResponseHeaders(404, -1); e.close(); });
     server.createContext("/", e -> {
       try {
         String path = e.getRequestURI().getPath(), response;

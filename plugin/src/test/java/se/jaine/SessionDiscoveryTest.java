@@ -69,6 +69,8 @@ final class SessionDiscoveryTest {
     AtomicInteger status = new AtomicInteger(200), historyCalls = new AtomicInteger();
     AtomicReference<String> query = new AtomicReference<>();
     HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+    // The panel follows changes on its own; those requests are not part of what is counted here.
+    server.createContext("/v1/changes", e -> { e.sendResponseHeaders(404, -1); e.close(); });
     server.createContext("/", e -> {
       String path = e.getRequestURI().getPath();
       String body;
