@@ -12,16 +12,44 @@ pub(crate) struct WorkItem {
     pub(crate) name: String,
     pub(crate) parent: Option<String>,
     pub(crate) band: Option<String>,
+    /// What the model is: flow (a flow map), grouping (a grouped overview) or detail (a
+    /// detail flow). Decided in the register and kept to the end.
+    pub(crate) form: String,
     /// todo, active, done, or update (an overview whose processes have grown since it was built).
     pub(crate) status: String,
     pub(crate) model_id: Option<String>,
 }
 
 fn item(r: &rusqlite::Row) -> rusqlite::Result<WorkItem> {
-    Ok(WorkItem { id: r.get(0)?, kind: r.get(1)?, name: r.get(2)?, parent: r.get(3)?, band: r.get(4)?, status: r.get(5)?, model_id: r.get(6)? })
+    Ok(WorkItem { id: r.get(0)?, kind: r.get(1)?, name: r.get(2)?, parent: r.get(3)?, band: r.get(4)?, status: r.get(5)?, model_id: r.get(6)?, form: r.get::<_, Option<String>>(7)?.unwrap_or_default() }
+        .with_default_form())
 }
 
-const COLUMNS: &str = "item_id, kind, name, parent, band, status, model_id";
+const COLUMNS: &str = "item_id, kind, name, parent, band, status, model_id, form";
+
+impl WorkItem {
+    /// Items stored before the kinds existed: an overview is a flow map, the rest detail flows.
+    fn with_default_form(mut self) -> Self {
+        if self.form.is_empty() {
+            self.form = super::super::register::default_kind(&self.kind).into();
+        }
+        self
+    }
+
+    /// An overview (flow map or grouped overview) has processes under it.
+    pub(crate) fn is_overview(&self) -> bool {
+        self.form != "detail"
+    }
+
+    /// The kind in plain words, for the person reading the run.
+    pub(crate) fn form_name(&self) -> &'static str {
+        match self.form.as_str() {
+            "flow" => "flödeskarta",
+            "grouping" => "grupperad översikt",
+            _ => "detaljflöde",
+        }
+    }
+}
 
 impl Store {
     /// Adds the register's processes that are not on the list yet. `built` is the pilot's
@@ -33,8 +61,8 @@ impl Store {
                 let (Some(id), Some(kind)) = (text("id"), text("level")) else { continue };
                 let pilot = built.filter(|(process, _)| *process == id).map(|(_, model)| model);
                 tx.execute(
-                    "INSERT OR IGNORE INTO work_items (run_id, item_id, position, kind, name, parent, band, status, model_id) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
-                    params![run_id, id, position as i64, kind, text("name").unwrap_or(id), text("parent"), text("band"), if pilot.is_some() { "done" } else { "todo" }, pilot],
+                    "INSERT OR IGNORE INTO work_items (run_id, item_id, position, kind, name, parent, band, status, model_id, form) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+                    params![run_id, id, position as i64, kind, text("name").unwrap_or(id), text("parent"), text("band"), if pilot.is_some() { "done" } else { "todo" }, pilot, text("kind").unwrap_or_else(|| super::super::register::default_kind(kind))],
                 )?;
             }
             Ok(())
@@ -71,11 +99,13 @@ impl Store {
                     }
                     Some(found)
                 }
-                None => match select("AND kind='L1' AND status='todo' ORDER BY position LIMIT 1", &[&run_id])? {
+                // Detail flows first; then the overviews, the deepest level first, so that an
+                // overview is built when everything under it exists.
+                None => match select("AND COALESCE(form,'detail')='detail' AND status='todo' ORDER BY position LIMIT 1", &[&run_id])? {
                     Some(found) => Some(found),
-                    None => match select("AND status='update' ORDER BY position LIMIT 1", &[&run_id])? {
+                    None => match select("AND status='update' ORDER BY kind DESC, position LIMIT 1", &[&run_id])? {
                         Some(found) => Some(found),
-                        None => select("AND status='todo' ORDER BY position LIMIT 1", &[&run_id])?,
+                        None => select("AND status='todo' ORDER BY kind DESC, position LIMIT 1", &[&run_id])?,
                     },
                 },
             };
@@ -124,6 +154,25 @@ impl Store {
         })
     }
 
+    /// Whether an overview was reviewed as what the register says it is (a flow map or a
+    /// grouped overview), so that it is built and checked against the same kind.
+    pub(crate) fn work_review_kind_ok(&self, run_id: &str, item: &WorkItem, model_id: &str) -> Result<(), StoreError> {
+        if !item.is_overview() {
+            return Ok(());
+        }
+        self.tx(|tx| {
+            let kind: Option<String> = tx.query_row("SELECT overview_kind FROM model_reviews WHERE run_id=?1 AND model_id=?2", params![run_id, model_id], |r| r.get(0)).optional()?.flatten();
+            if kind.as_deref() != Some(item.form.as_str()) {
+                return Err(StoreError::Invalid(format!(
+                    "{} is a {} in the register ({}). Review it with review_process_model overviewKind \"{}\"{}, then finish the item",
+                    item.name, item.form_name(), item.form, item.form,
+                    if item.form == "flow" { " and detailModelIds" } else { "" }
+                )));
+            }
+            Ok(())
+        })
+    }
+
     /// Whether this model may close an item: read back, and its latest review (after the
     /// last write) found no errors.
     pub(crate) fn work_model_ready(&self, run_id: &str, model_id: &str) -> Result<(), StoreError> {
@@ -151,10 +200,10 @@ mod tests {
 
     fn register() -> Vec<Value> {
         vec![
-            json!({"id": "map", "name": "Huvudprocesskarta", "level": "L0"}),
-            json!({"id": "sales", "name": "Sälja", "level": "L1", "parent": "map", "band": "core"}),
-            json!({"id": "delivery", "name": "Leverera", "level": "L1", "parent": "map", "band": "core"}),
-            json!({"id": "it", "name": "IT", "level": "L1", "parent": "map", "band": "support"}),
+            json!({"id": "map", "name": "Huvudprocesskarta", "level": "L0", "kind": "flow"}),
+            json!({"id": "sales", "name": "Sälja", "level": "L1", "kind": "detail", "parent": "map", "band": "core"}),
+            json!({"id": "delivery", "name": "Leverera", "level": "L1", "kind": "detail", "parent": "map", "band": "core"}),
+            json!({"id": "it", "name": "IT", "level": "L1", "kind": "detail", "parent": "map", "band": "support"}),
         ]
     }
 
@@ -204,5 +253,70 @@ mod tests {
         assert!(store.finish_work_item("run", "delivery", "m").is_err());
         assert!(store.start_work_item("run", Some("sales")).is_err());
         assert!(store.start_work_item("run", Some("nope")).is_err());
+    }
+
+    #[test]
+    fn a_mixed_hierarchy_is_built_from_the_detail_flows_up_and_an_overview_needs_its_own_kind_of_review() {
+        let store = Store::open_memory();
+        let register = vec![
+            json!({"id": "map", "name": "Karta", "level": "L0", "kind": "flow"}),
+            json!({"id": "sales", "name": "Sälja", "level": "L1", "kind": "detail", "parent": "map", "band": "core"}),
+            json!({"id": "delivery", "name": "Leverans", "level": "L1", "kind": "grouping", "parent": "map", "band": "core"}),
+            json!({"id": "stock", "name": "Lager", "level": "L2", "kind": "detail", "parent": "delivery"}),
+            json!({"id": "it", "name": "IT", "level": "L1", "kind": "detail", "parent": "map", "band": "support"}),
+        ];
+        store.seed_work_items("run", &register, None).unwrap();
+        let mut order = Vec::new();
+        while let Some(item) = store.start_work_item("run", None).unwrap() {
+            order.push(item.id.clone());
+            store.finish_work_item("run", &item.id, &format!("model-{}", item.id)).unwrap();
+            if order.len() > 12 { break; }
+        }
+        let first_overview = order.iter().position(|id| id == "delivery" || id == "map").unwrap();
+        assert_eq!(&order[..first_overview], ["sales", "stock", "it"], "every detail flow before any overview");
+        let delivery = order.iter().position(|id| id == "delivery").unwrap();
+        let map = order.iter().rposition(|id| id == "map").unwrap();
+        assert!(delivery < map, "the grouped overview before the map that links to it: {order:?}");
+        let items = store.work_items("run").unwrap();
+        let form = |id: &str| items.iter().find(|i| i.id == id).unwrap().form.clone();
+        assert_eq!((form("map").as_str(), form("delivery").as_str(), form("stock").as_str()), ("flow", "grouping", "detail"));
+    }
+
+    #[test]
+    fn items_stored_without_a_kind_get_one_from_their_level() {
+        let store = Store::open_memory();
+        let old = vec![json!({"id": "map", "name": "Karta", "level": "L0"}), json!({"id": "a", "name": "A", "level": "L1", "parent": "map", "band": "core"})];
+        store.seed_work_items("run", &old, None).unwrap();
+        let items = store.work_items("run").unwrap();
+        assert_eq!(items.iter().find(|i| i.id == "map").unwrap().form, "flow");
+        assert_eq!(items.iter().find(|i| i.id == "a").unwrap().form, "detail");
+    }
+
+    #[test]
+    fn an_overview_closes_only_after_a_review_as_the_kind_the_register_gave_it() {
+        let store = Store::open_memory();
+        let register = vec![
+            json!({"id": "map", "name": "Karta", "level": "L0", "kind": "grouping"}),
+            json!({"id": "a", "name": "A", "level": "L1", "kind": "detail", "parent": "map", "band": "core"}),
+        ];
+        store.seed_work_items("run", &register, None).unwrap();
+        let items = store.work_items("run").unwrap();
+        let map = items.iter().find(|i| i.id == "map").unwrap();
+        let detail = items.iter().find(|i| i.id == "a").unwrap();
+        let review = |kind: Option<&str>| {
+            store.tx(|tx| {
+                tx.execute("INSERT INTO model_reviews(run_id,model_id,write_seq,error_count,warning_count,reviewed_at,overview_kind) VALUES ('run','m',0,0,0,0,?1) ON CONFLICT(run_id,model_id) DO UPDATE SET overview_kind=excluded.overview_kind", params![kind])?;
+                Ok(())
+            }).unwrap();
+        };
+        review(None);
+        let refused = store.work_review_kind_ok("run", map, "m").unwrap_err().to_string();
+        assert!(refused.contains("grupperad översikt") && refused.contains("overviewKind \"grouping\""), "{refused}");
+        review(Some("flow"));
+        assert!(store.work_review_kind_ok("run", map, "m").is_err(), "reviewed as another kind than the register says");
+        review(Some("grouping"));
+        assert!(store.work_review_kind_ok("run", map, "m").is_ok());
+        review(None);
+        assert!(store.work_review_kind_ok("run", detail, "m").is_ok(), "a detail flow is reviewed without a kind");
     }
 }

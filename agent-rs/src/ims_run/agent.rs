@@ -1270,6 +1270,9 @@ fn record_review(store: &Store, view: &RunView, mode: Mode, epoch: i64, result: 
     if view.instruction_version == "ims-plan-v3" {
         store.record_model_review(run_id, epoch, &model, errors, warnings)
             .map_err(|_| "Modellgranskningen kunde inte sparas; granska modellen igen efter återupptagning.")?;
+        let kind = result.get("overviewKind").and_then(Value::as_str).filter(|kind| matches!(*kind, "flow" | "grouping"));
+        store.record_review_kind(run_id, epoch, &model, kind)
+            .map_err(|_| "Modellgranskningen kunde inte sparas; granska modellen igen efter återupptagning.")?;
         // A check that did not cover every decided language does not pass.
         if let Some((passed, symbols, unchanged)) = translations_of(result) {
             store.record_translation_review(run_id, epoch, &model, passed && checked_languages(store, run_id, result), &symbols, &unchanged)
@@ -1494,9 +1497,9 @@ async fn run_tool<P: LlmProvider, B: Backend>(
                 return Err("the work list exists once the pilot is approved".into());
             }
             context::seed_work(store, &view);
-            let shown = |item: &super::store::WorkItem| json!({"id": item.id, "name": item.name, "level": item.kind, "parent": item.parent, "band": item.band, "status": item.status, "modelId": item.model_id});
+            let shown = |item: &super::store::WorkItem| json!({"id": item.id, "name": item.name, "level": item.kind, "kind": item.form, "parent": item.parent, "band": item.band, "status": item.status, "modelId": item.model_id});
             let changed = |what: &str, item: &super::store::WorkItem, items: &[super::store::WorkItem]| {
-                let _ = store.activity(run_id, epoch, "item.changed", "Arbetspost", json!({"action": what, "itemId": item.id, "level": item.kind, "status": item.status,
+                let _ = store.activity(run_id, epoch, "item.changed", &format!("{} {} ({}, {})", if what == "finished" { "Klar:" } else { "Arbetspost:" }, item.name, item.form_name(), item.kind), json!({"action": what, "itemId": item.id, "level": item.kind, "kind": item.form, "status": item.status,
                     "done": items.iter().filter(|i| i.status == "done").count(), "total": items.len()}));
             };
             match need("action")? {
@@ -1521,6 +1524,7 @@ async fn run_tool<P: LlmProvider, B: Backend>(
                     let active = store.active_work_item(run_id).map_err(err)?.ok_or("no item is active")?;
                     let model = need("modelId")?;
                     store.work_model_ready(run_id, model).map_err(err)?;
+                    store.work_review_kind_ok(run_id, &active, model).map_err(err)?;
                     let warnings = store.model_review_counts(run_id).map_err(err)?.unwrap_or_default().iter().find(|(id, _, _)| id == model).map_or(0, |(_, _, w)| *w);
                     if warnings > 0 && text("warningsExplanation").is_none_or(|t| t.trim().len() < 20) {
                         return Err(format!("the review of model {model} has {warnings} warning(s). Fix each one, or finish again with warningsExplanation that says per warning why it stays."));
@@ -1591,7 +1595,7 @@ async fn run_tool<P: LlmProvider, B: Backend>(
                 let (_, content, _) = store.artifact(run_id, artifact_id).map_err(err)?.ok_or("no such artifact")?;
                 let value: Value = serde_json::from_str(&content).map_err(|_| "register must be JSON")?;
                 let processes = value.get("processes").and_then(Value::as_array).filter(|v| !v.is_empty()).ok_or("register needs a nonempty processes list")?;
-                if let Some(problem) = super::register::structure_error(processes) { return Err(problem); }
+                if let Some(problem) = super::register::new_register_error(processes) { return Err(problem); }
                 let current = store.view(run_id).map_err(err)?.ok_or("run not found")?;
                 let approved_pilot = current.plan_items.iter().any(|i| i.id == "pilot_approval" && i.status == "done");
                 let register_done = current.plan_items.iter().any(|i| i.id == "register" && i.status == "done");

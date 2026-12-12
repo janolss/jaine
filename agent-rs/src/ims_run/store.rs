@@ -100,6 +100,7 @@ CREATE TABLE IF NOT EXISTS work_items (
     band TEXT,
     status TEXT NOT NULL,
     model_id TEXT,
+    form TEXT,
     UNIQUE (run_id, item_id)
 );
 CREATE TABLE IF NOT EXISTS source_searches (
@@ -216,6 +217,7 @@ CREATE TABLE IF NOT EXISTS model_reviews (
   error_count INTEGER NOT NULL,
   warning_count INTEGER NOT NULL,
   reviewed_at INTEGER NOT NULL,
+  overview_kind TEXT,
   PRIMARY KEY (run_id, model_id)
 );
 CREATE TABLE IF NOT EXISTS translation_reviews (
@@ -442,6 +444,12 @@ fn migrate(conn: &Connection) -> Result<(), StoreError> {
     let has_touches: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('operations') WHERE name='touches')", [], |r| r.get(0))?;
     if !has_touches {
         conn.execute_batch("ALTER TABLE operations ADD COLUMN touches TEXT")?;
+    }
+    for (table, column) in [("work_items", "form"), ("model_reviews", "overview_kind")] {
+        let present: bool = conn.query_row(&format!("SELECT EXISTS(SELECT 1 FROM pragma_table_info('{table}') WHERE name='{column}')"), [], |r| r.get(0))?;
+        if !present {
+            conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} TEXT"))?;
+        }
     }
     Ok(())
 }
@@ -1942,6 +1950,15 @@ impl Store {
             let seq: i64 = tx.query_row("SELECT COALESCE(MAX(seq),0) FROM operations WHERE run_id=?1 AND class!='lock' AND (state IN ('succeeded','reconciledApplied') OR json_extract(evidence,'$.mayBePartial')=1)", [&row.run_id], |r| r.get(0))?;
             tx.execute("INSERT INTO model_reviews(run_id,model_id,write_seq,error_count,warning_count,reviewed_at) VALUES (?1,?2,?3,?4,?5,?6) ON CONFLICT(run_id,model_id) DO UPDATE SET write_seq=excluded.write_seq,error_count=excluded.error_count,warning_count=excluded.warning_count,reviewed_at=excluded.reviewed_at", params![row.run_id,model_id,seq,errors,warnings,now_ms()])?;
             Ok(((), vec![ev("model.reviewed", Level::Info, "Modellgranskning registrerad", json!({"modelId":model_id,"errors":errors,"warnings":warnings,"writeSeq":seq}))]))
+        }).map(|(_, view)| view)
+    }
+
+    /// What the latest review of a model was told the model is (flow or grouping), so that
+    /// an overview is closed only after it was reviewed as what the register says it is.
+    pub(crate) fn record_review_kind(&self, run_id: &str, epoch: i64, model_id: &str, kind: Option<&str>) -> Result<RunView, StoreError> {
+        self.owned(run_id, epoch, &[RunState::Running], |tx, row| {
+            tx.execute("UPDATE model_reviews SET overview_kind=?3 WHERE run_id=?1 AND model_id=?2", params![row.run_id, model_id, kind])?;
+            Ok(((), vec![]))
         }).map(|(_, view)| view)
     }
 

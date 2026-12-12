@@ -268,7 +268,7 @@ pub(crate) struct PhaseView {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct WorkEntry {
     pub(crate) id: String,
-    /// L0 for an overview, L1 for a process.
+    /// L0 for the main process map, L1 and L2 for what is below it.
     pub(crate) kind: String,
     pub(crate) name: String,
     /// todo, active, done or update.

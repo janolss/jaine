@@ -368,13 +368,22 @@ pub(super) fn work_items(store: &Store, view: &RunView) -> Option<String> {
     let mut out = format!("# Work list (kept by JAIne): {done} of {} done\n", items.len());
     match items.iter().find(|item| item.status == "active") {
         Some(active) => {
-            out.push_str(&format!("Active: {} ({}, {})\n", active.name, active.id, active.kind));
-            if active.kind == "L1" {
+            out.push_str(&format!("Active: {} ({}, {}, kind {}: {})\n", active.name, active.id, active.kind, active.form, active.form_name()));
+            if active.parent.is_some() {
                 out.push_str(&format!("Parent overview: {}; band: {}\n", active.parent.as_deref().unwrap_or("-"), active.band.as_deref().unwrap_or("-")));
-            } else {
+            }
+            out.push_str(match active.form.as_str() {
+                "flow" => "Build it as a flow map: processes handed over through business objects, create_process_map with detailModelIds in register order. Review it with review_process_model overviewKind \"flow\" and detailModelIds; the item closes only after that review.\n",
+                "grouping" => "Build it as a grouped overview: the processes grouped without business objects or FLOW (create_process_map layout.mode threeBand with managementProcessIds, coreProcessIds and supportProcessIds; a plain grouping puts all its members in coreProcessIds). Never invent business objects or handovers. Review it with review_process_model overviewKind \"grouping\"; the item closes only after that review.\n",
+                _ => "Build it as a detail flow: activities with business objects in and out. Review it with review_process_model (no overviewKind).\n",
+            });
+            if active.is_overview() {
                 let children: Vec<&super::store::WorkItem> = items.iter().filter(|c| c.parent.as_deref() == Some(active.id.as_str())).collect();
                 let built: Vec<&str> = children.iter().filter_map(|c| c.model_id.as_deref()).collect();
                 out.push_str(&format!("Built processes under this overview, in register order (detailModelIds): {}\n", if built.is_empty() { "none yet".into() } else { built.join(", ") }));
+                for c in &children {
+                    out.push_str(&format!("  {} ({}): {}{}\n", c.name, c.form_name(), c.status, c.model_id.as_deref().map(|m| format!(", model {m}")).unwrap_or_default()));
+                }
                 for band in ["core", "management", "support"] {
                     let ids: Vec<&str> = children.iter().filter(|c| c.band.as_deref() == Some(band)).filter_map(|c| c.model_id.as_deref()).collect();
                     if !ids.is_empty() {
@@ -391,7 +400,7 @@ pub(super) fn work_items(store: &Store, view: &RunView) -> Option<String> {
         None => out.push_str("No item is active. Call ims_work_item next.\n"),
     }
     for item in &items {
-        out.push_str(&format!("- {} ({}, {}): {}{}\n", item.name, item.id, item.kind, item.status, item.model_id.as_deref().map(|m| format!(", model {m}")).unwrap_or_default()));
+        out.push_str(&format!("- {} ({}, {}, {}): {}{}\n", item.name, item.id, item.kind, item.form, item.status, item.model_id.as_deref().map(|m| format!(", model {m}")).unwrap_or_default()));
     }
     if let Some(entry) = item_scope(store, view) {
         out.push_str(&format!("Register entry of the active item: {entry}\n"));
