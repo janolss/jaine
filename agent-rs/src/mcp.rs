@@ -1251,8 +1251,43 @@ fn trusted_tool_name(name: &str) -> &'static str {
         .unwrap_or("unknown tool")
 }
 
+/// Field names from modelM8's "Invalid request body" check: the names the model sent and those the
+/// endpoint allows. Only plain identifiers are passed on, anything else discards the whole message.
+fn invalid_body_summary(text: &str) -> Option<String> {
+    let rest = text.strip_prefix("Invalid request body for ")?;
+    let (_, rest) = rest.split_once(": unknown field(s) ")?;
+    let (unknown, rest) = rest.split_once(". Allowed top-level fields: ")?;
+    let (allowed, _) = rest.split_once(". Nothing was sent to 2c8.")?;
+    let names = |list: &str| -> Option<Vec<String>> {
+        let names: Vec<String> = list.split(", ").map(str::to_owned).collect();
+        (names.len() <= 40
+            && names.iter().all(|name| {
+                (1..=64).contains(&name.len())
+                    && name
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+            }))
+        .then_some(names)
+    };
+    Some(format!(
+        "unknown field(s) {}; allowed top-level fields: {}; nothing was sent to 2c8",
+        names(unknown)?.join(", "),
+        names(allowed)?.join(", ")
+    ))
+}
+
 fn modelm8_tool_error(name: &str, result: &rmcp::model::CallToolResult) -> McpError {
     let name = trusted_tool_name(name);
+    for content in &result.content {
+        if let Some(summary) = content
+            .as_text()
+            .and_then(|text| invalid_body_summary(&text.text))
+        {
+            return McpError::Rpc(format!(
+                "modelM8 invalid request body in {name}: {summary}"
+            ));
+        }
+    }
     let mut class = "tool error";
     let mut status = None;
     for content in &result.content {
@@ -1316,6 +1351,14 @@ mod tests {
                 "tool error in find_models",
             ),
             (String::new(), "tool error in find_models"),
+            (
+                "Invalid request body for POST /api/v1/repositories/{repositoryId}/languages: unknown field(s) locale. Allowed top-level fields: uuid, name, iso. Nothing was sent to 2c8.".into(),
+                "invalid request body in find_models: unknown field(s) locale; allowed top-level fields: uuid, name, iso; nothing was sent to 2c8",
+            ),
+            (
+                format!("Invalid request body for POST /x: unknown field(s) {secret} é. Allowed top-level fields: a. Nothing was sent to 2c8."),
+                "tool error in find_models",
+            ),
         ] {
             let result = serde_json::from_value(json!({
                 "isError": true,
