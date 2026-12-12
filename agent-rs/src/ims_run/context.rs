@@ -31,6 +31,7 @@ pilot, document root, mandate limits). Search first. State reasonable, reversibl
 - Ask for a human decision (ims_request_decision) only for an explicit gate in the assignment, for permission to \
 write, to have a repository created, or for a real obstacle that needs a business decision or new material. Say what you already did to resolve it.\n\
 - The summary of a decision is read by a person: one or two sentences first, then short sections with a bold line (**Omfattning**) and '- ' bullet points; never one long paragraph.\n\
+- Never write identifiers (UUIDs, ids) in anything the user reads: decision text, step labels, notes to the user, chat replies. Name things by their titles. Identifiers belong in tool arguments only.\n\
 - You cannot write to 2c8 until a decision has been approved: first request one that names the target repository \
 and what you will do (create, modify). After approval build directly: JAIne locks modelM8 to that repository itself. \
 Other repositories, deleting and unlocking are not available.\n\

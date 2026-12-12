@@ -995,6 +995,7 @@ fn system_prompt(named_tools: Option<&Value>) -> String {
         "A repository name (e.g. Lättkrängt IMS) given as repositoryId is mapped to its UUID by the system.".to_string(),
         "Follow-up questions: use earlier messages in the session. Pronouns such as 'den'/'rollen' (it/the role) refer to the most recently mentioned role or object.".to_string(),
         "Shared responsibility: compare RACI with get_roles_and_responsibilities (per model) or describe_role for other roles; do not invent.".to_string(),
+        "Never write identifiers (UUIDs, ids) in your answer: the user cannot use them. Name things by their titles.".to_string(),
         "Before the user's latest message JAIne adds details for this message, marked [JAIne]: the current repository and any selected model.".to_string(),
     ];
     lines.push(
@@ -1928,7 +1929,86 @@ async fn handle_provider_turn(
     }
 }
 
+/// The reply of a chat turn, without identifiers: the person reading it has no use for them. The
+/// session keeps the full text, so the model still has the identifiers it needs.
 pub async fn handle_chat(
+    config: &Config,
+    req: &ChatRequest,
+    pat: Option<&str>,
+    project_data: Option<std::path::PathBuf>,
+) -> ChatResponse {
+    let mut response = handle_chat_with_ids(config, req, pat, project_data).await;
+    response.reply = without_ids(&response.reply);
+    response
+}
+
+fn is_uuid_at(bytes: &[u8], at: usize) -> bool {
+    let Some(candidate) = bytes.get(at..at + 36) else {
+        return false;
+    };
+    candidate.iter().enumerate().all(|(i, b)| match i {
+        8 | 13 | 18 | 23 => *b == b'-',
+        _ => b.is_ascii_hexdigit(),
+    }) && !bytes.get(at.wrapping_sub(1)).is_some_and(|b| at > 0 && (b.is_ascii_alphanumeric() || *b == b'-'))
+        && !bytes.get(at + 36).is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'-')
+}
+
+/// Takes away UUIDs from text for a person, with the brackets and the label ("id:") around them.
+pub(crate) fn without_ids(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    let mut changed = false;
+    while i < bytes.len() {
+        if is_uuid_at(bytes, i) {
+            changed = true;
+            // A label before it: "id: ", "uuid ", "modelId=".
+            let kept = out.trim_end_matches([' ', ':', '=']);
+            let lower = kept.to_ascii_lowercase();
+            let label = ["uuid", "id"].iter().find(|l| lower.ends_with(*l)).map_or(0, |l| l.len());
+            let label_start = kept.len() - label;
+            // Only whole words are labels ("modelId" is one, "valid" is not).
+            let label_ok = label > 0
+                && (label_start == 0
+                    || !kept.as_bytes()[label_start - 1].is_ascii_alphabetic()
+                    || kept[..label_start].ends_with(|c: char| c.is_lowercase())
+                        && kept[label_start..].starts_with("Id"));
+            let cut = if label_ok { label_start } else { out.len() };
+            out.truncate(cut);
+            i += 36;
+            continue;
+        }
+        let ch = text[i..].chars().next().expect("in bounds");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    if !changed {
+        return out;
+    }
+    // Brackets and quotes that held only the identifier, and the space it leaves.
+    for empty in ["()", "[]", "``", "\"\"", "''", "( )", "[ ]", "(, )"] {
+        while out.contains(empty) {
+            out = out.replace(empty, "");
+        }
+    }
+    let mut tidy = String::with_capacity(out.len());
+    for line in out.split('\n') {
+        let mut line = line.trim_end().to_string();
+        while line.contains("  ") {
+            line = line.replace("  ", " ");
+        }
+        for (from, to) in [(" ,", ","), (" .", "."), (" ;", ";"), (" :", ":"), (", ,", ",")] {
+            line = line.replace(from, to);
+        }
+        if !tidy.is_empty() {
+            tidy.push('\n');
+        }
+        tidy.push_str(&line);
+    }
+    tidy
+}
+
+async fn handle_chat_with_ids(
     config: &Config,
     req: &ChatRequest,
     pat: Option<&str>,
@@ -2646,5 +2726,31 @@ mod tests {
         assert!(bounded.starts_with(&"å".repeat(MAX_CHAT_SOURCE_BYTES / 2)));
         assert!(bounded.ends_with("[source truncated]"));
         assert!(bounded.len() <= MAX_CHAT_SOURCE_BYTES + "[source truncated]".len());
+    }
+}
+
+#[cfg(test)]
+mod without_ids_tests {
+    use super::without_ids;
+
+    const ID: &str = "5d49559b-1c34-46d0-8e24-e48593f6c39d";
+
+    #[test]
+    fn identifiers_go_with_their_brackets_and_labels() {
+        assert_eq!(without_ids(&format!("Repot T2_inera ({ID}) finns.")), "Repot T2_inera finns.");
+        assert_eq!(without_ids(&format!("Modellen (id: {ID}) och `{ID}` klar")), "Modellen och klar");
+        assert!(!without_ids(&format!("modelId={ID}, nästa")).contains("modelId"));
+    }
+
+    #[test]
+    fn text_without_identifiers_is_left_alone() {
+        let text = "Rad ett\n\n- punkt  med två mellanslag\nvalid id 12345";
+        assert_eq!(without_ids(text), text);
+    }
+
+    #[test]
+    fn a_longer_hex_run_is_not_an_identifier() {
+        let text = format!("x{ID}");
+        assert_eq!(without_ids(&text), text);
     }
 }

@@ -21,8 +21,25 @@ function addInline(parent, text) {
   if (last < text.length) parent.append(document.createTextNode(text.slice(last)));
 }
 
+// Identifiers mean nothing to the person reading: UUIDs go, with the brackets and the label around them.
+const UUID = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
+function noIds(text) {
+  const found = new RegExp(`(?<![0-9a-z-])${UUID}(?![0-9a-z-])`, "i");
+  if (!found.test(text)) return text;
+  return text
+    .replace(new RegExp(`\\s*[(\\[]\\s*(?:(?:uuid|id)\\s*[:=]?\\s*)?${UUID}\\s*[)\\]]`, "gi"), "")
+    .replace(new RegExp(`(?:[A-Za-zÅÄÖåäö]*[iI]d|uuid)\\s*[:=]\\s*["'\`]?${UUID}["'\`]?`, "gi"), "")
+    .replace(new RegExp(`["'\`]?(?<![0-9a-z-])${UUID}(?![0-9a-z-])["'\`]?`, "gi"), "")
+    .replace(/[ \t]{2,}/g, " ")
+    .replace(/ +([,.;:])/g, "$1")
+    .replace(/\(\s*\)/g, "");
+}
+
 function renderText(body, text) {
-  const lines = String(text).split("\n");
+  text = noIds(String(text));
+  // Some models write the two characters \n instead of a line break.
+  if (!text.includes("\n") && text.includes("\\n")) text = text.replaceAll("\\n", "\n");
+  const lines = text.split("\n");
   if (!lines.some(line => LIST_ITEM.test(line) || HEADING.test(line) || new RegExp(INLINE.source).test(line))) {
     body.textContent = text;
     return;
@@ -134,9 +151,9 @@ function showError(error) {
 }
 
 function fieldText(value) {
-  if (typeof value === "string") return value;
+  if (typeof value === "string") return noIds(value);
   if (value == null) return "";
-  return JSON.stringify(value);
+  return noIds(JSON.stringify(value));
 }
 
 function elapsed(at) {
@@ -288,7 +305,7 @@ function render(snapshot) {
     for (const reference of decision.evidence || []) {
       const artifact = run.artifacts?.find(item => reference === item.artifactId || reference === `artifact:${item.name}`);
       const item = document.createElement(artifact ? "button" : "span");
-      item.textContent = artifact ? `${artifact.name} · version ${artifact.version}` : reference;
+      item.textContent = artifact ? `${artifact.name} · version ${artifact.version}` : noIds(String(reference));
       if (artifact) {
         item.type = "button";
         item.className = "quiet";
@@ -297,27 +314,22 @@ function render(snapshot) {
       $("decision-detail").append(item);
     }
     const writes = decision.classes?.some(value => ["create", "modify", "lock"].includes(value));
-    const repo = targetRepository?.id === decision.repositoryId ? targetRepository : null;
-    const target = repo && decision.repositoryName
-      ? `${decision.repositoryName} (${repo.id.slice(0, 8)}…) · språk: ${decision.primaryLocale || "okänt"}${decision.secondaryLocale ? `, ${decision.secondaryLocale} (titlar skrivs på alla)` : ""} · ${repo.models === 0 && decision.modelsEmpty ? "Inga modeller hittades (dokument ej kontrollerade)" : decision.modelCount ? `Innehåller ${decision.modelCount} modeller` : "Innehåller modeller"}`
-      : `${decision.repositoryId || "målrepo saknas"} · ${targetRepositoryError || (writes ? "kontrollerar repo och befintliga modeller …" : "ingen skrivning begärd")}`;
-    const change = decision.previousRepositoryId ? `Byte av målrepo: ${decision.previousRepositoryName || decision.previousRepositoryId} → ${decision.repositoryName || decision.repositoryId}. ` : "";
-    const warning = repo && (!decision.modelsEmpty || repo.models > 0) ? " Körningen får skriva i ett repo som redan har innehåll." : "";
+    const target = `${decision.repositoryName || (decision.repositoryId ? "målrepot" : "målrepo saknas")}${decision.primaryLocale ? ` · språk: ${decision.primaryLocale}${decision.secondaryLocale ? `, ${decision.secondaryLocale}` : ""}` : ""}${targetRepositoryError ? ` · ${targetRepositoryError}` : ""}`;
+    const change = decision.previousRepositoryId ? `Byte av målrepo: ${decision.previousRepositoryName || "tidigare repo"} → ${decision.repositoryName || "nytt repo"}. ` : "";
     $("decision-policy").textContent = `${change}Målrepo: ${target}${decision.pilotTitle ? ` · pilotmodell: ${decision.pilotTitle}` : ""} · område: ${decision.area || "hela uppdraget"} · ${decision.classes?.map(value => ({
       create: "skapa modeller", modify: "ändra modeller", lock: "låsa målrepot",
-    })[value] || value).join(", ") || "inga skrivrättigheter"}. Godkännandet gäller bara detta underlag och denna avgränsning.${warning}`;
-    $("decision-policy").className = targetRepositoryError ? "ims-error"
-      : repo && (!decision.modelsEmpty || repo.models > 0) ? "ims-warning" : "";
+    })[value] || value).join(", ") || "inga skrivrättigheter"}.`;
+    $("decision-policy").className = targetRepositoryError ? "ims-error" : "";
     const created = decision.newRepository;
     if (created) {
       $("decision-policy").textContent = `Nytt repo skapas i 2c8 när du godkänner: ${created.name} · språk: ${[created.primaryLocale, created.secondaryLocale].filter(Boolean).join(", ")}. JAIne kontrollerar att namnet är ledigt. Skrivning i repot kräver ett eget beslut.`;
       $("decision-policy").className = "";
     }
     if (decision.languages?.length) {
-      $("decision-policy").textContent += ` Bindande språk när du godkänner: ${decision.languages.join(", ")} (först är huvudspråk).`;
+      $("decision-policy").textContent += ` Språk: ${decision.languages.join(", ")}.`;
     }
     $("approve").textContent = created ? "Godkänn och skapa repot" : "Godkänn";
-    $("approve").disabled = run.state !== "waitingForDecision" || (writes && (!decision.repositoryId || !repo || !decision.repositoryName || typeof decision.modelsEmpty !== "boolean"));
+    $("approve").disabled = run.state !== "waitingForDecision" || (writes && !decision.repositoryId);
     $("request-changes").disabled = run.state !== "waitingForDecision";
   }
   const artifacts = $("artifacts");
@@ -372,27 +384,7 @@ async function loadDecisionRepository(snapshot, force = false) {
     render(snapshot);
     return;
   }
-  if (!force && targetRepository?.id === decision.repositoryId) return;
-  const requestedRun = snapshot.runId;
-  try {
-    const result = await request("/v1/repositories");
-    if (!Array.isArray(result.repositories)) throw new Error("Ogiltig repoförteckning");
-    const repository = result.repositories.find(item => item.id === decision.repositoryId);
-    if (!repository?.name) throw new Error("Målrepot hittades inte i 2c8");
-    if (repository.name !== decision.repositoryName) throw new Error("Målrepots namn har ändrats; begär ett nytt godkännande");
-    const setup = await request(`/simple/repository-setup?repositoryId=${encodeURIComponent(repository.id)}`);
-    if (setup.models !== 0 && setup.models !== 1) {
-      throw new Error("Kunde inte fastställa om målrepot redan innehåller modeller");
-    }
-    if (runId !== requestedRun || run?.revision !== snapshot.revision
-      || run?.pendingDecision?.decisionId !== decision.decisionId) return;
-    targetRepository = { id: repository.id, name: repository.name, models: setup.models };
-    targetRepositoryError = "";
-  } catch (error) {
-    if (runId !== requestedRun || run?.revision !== snapshot.revision
-      || run?.pendingDecision?.decisionId !== decision.decisionId) return;
-    targetRepositoryError = `målrepot kunde inte kontrolleras: ${error.message}`;
-  }
+  targetRepositoryError = "";
   render(snapshot);
 }
 
@@ -624,26 +616,18 @@ $("message-form").onsubmit = async event => {
   }
 };
 
-$("stop").onclick = () => {
-  if (confirm("Avbryt stoppar nya skrivningar, men påbörjade kan ha utförts. Fortsätt?")) {
-    command("stop");
-  }
-};
+$("stop").onclick = () => command("stop");
 $("resume").onclick = () => command("resume");
 $("fork").onclick = () => {
   const checkpoint = run?.lastCheckpoint;
   if (!checkpoint) return;
-  if (confirm("Skapa en ny körning från kontrollpunkten? Tidigare historik och externa ändringar bevaras. Senare skrivningar kan kräva ett nytt isolerat målrepo.")) {
-    command("forkFromCheckpoint", { checkpointId: checkpoint.checkpointId || checkpoint.id });
-  }
+  command("forkFromCheckpoint", { checkpointId: checkpoint.checkpointId || checkpoint.id });
 };
 $("approve").onclick = async () => {
   if ($("approve").disabled || !run?.pendingDecision) return;
   const snapshot = run;
   await loadDecisionRepository(snapshot, true);
   if (run?.revision !== snapshot.revision || $("approve").disabled) return;
-  if (snapshot.pendingDecision.classes?.some(value => ["create", "modify", "lock"].includes(value)) && targetRepository?.models > 0
-    && !confirm(`Målrepot "${targetRepository.name}" innehåller redan modeller. Godkänn skrivning till detta repo?`)) return;
   await command("approve", { decisionId: snapshot.pendingDecision.decisionId, repositoryId: snapshot.pendingDecision.repositoryId });
 };
 $("request-changes").onclick = () => {

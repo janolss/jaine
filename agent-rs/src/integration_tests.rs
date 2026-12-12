@@ -5798,12 +5798,11 @@ async fn source_review_reports_structured_findings_and_current_model() {
         "vertex-1",
         "warning/layout",
         "Överlapp",
-        REPO_ID,
-        "33333333-3333-3333-3333-333333333333",
         "inte källtrohet",
     ] {
         assert!(reply.contains(evidence), "missing {evidence}: {reply}");
     }
+    assert!(!reply.contains("33333333-3333-3333-3333-333333333333"), "{reply}");
     assert_eq!(
         result["toolsUsed"],
         json!(["find_models", "describe_process", "review_process_model"])
@@ -6552,14 +6551,8 @@ async fn source_role_uses_selected_symbol_and_renders_evidence() {
     for evidence in ["Handläggare", "Ärendeprocess", "Registrera ärende"] {
         assert!(reply.contains(evidence), "missing {evidence}: {reply}");
     }
-    assert!(
-        reply.contains("Test Repo") || reply.contains(REPO_ID),
-        "{reply}"
-    );
-    assert!(
-        reply.contains("11111111-1111-1111-1111-111111111111"),
-        "{reply}"
-    );
+    assert!(!reply.contains(REPO_ID), "{reply}");
+    assert!(!reply.contains("11111111-1111-1111-1111-111111111111"), "{reply}");
     let state = state.lock().unwrap();
     assert_eq!(
         state.chats.len(),
@@ -6699,14 +6692,11 @@ async fn source_process_uses_selected_model_and_renders_evidence() {
     for evidence in [
         "Ärendeprocess",
         "Ärendet registreras och kontrolleras.",
-        "33333333-3333-3333-3333-333333333333",
     ] {
         assert!(reply.contains(evidence), "missing {evidence}: {reply}");
     }
-    assert!(
-        reply.contains("Test Repo") || reply.contains(REPO_ID),
-        "{reply}"
-    );
+    assert!(!reply.contains(REPO_ID), "{reply}");
+    assert!(!reply.contains("33333333-3333-3333-3333-333333333333"), "{reply}");
     let state = state.lock().unwrap();
     assert_eq!(state.chats.len(), 1);
     assert_eq!(

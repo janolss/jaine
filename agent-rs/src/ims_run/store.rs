@@ -3131,6 +3131,10 @@ fn validate_plan_decision(tx: &Transaction, row: &Row, request: &DecisionRequest
         let recorded: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM models WHERE run_id=?1 AND model_id=?2 AND verified=1)", params![row.run_id, model], |r| r.get(0))?;
         if !recorded { return Err(StoreError::Invalid("the created pilot model must be read back and verified".into())); }
         if !current_model_review(tx, row, &model)? { return Err(StoreError::Invalid("the pilot model needs a current modelM8 review".into())); }
+        let errors: i64 = tx.query_row("SELECT COALESCE(error_count,0) FROM model_reviews WHERE run_id=?1 AND model_id=?2", params![row.run_id, model], |r| r.get(0)).optional()?.unwrap_or(0);
+        if errors > 0 && !build_started {
+            return Err(StoreError::Invalid(format!("the pilot model has {errors} review error(s). Correct them; a pilot is not presented with errors. Every activity needs a business object as its result: steps without one belong to a routine, so raise the level and model less detailed, or choose another pilot process")));
+        }
         require_translations(tx, row, &model)?;
         let artifact = current_evidence(tx, row, "pilot_build")?;
         let content: String = tx.query_row("SELECT content FROM artifacts WHERE run_id=?1 AND artifact_id=?2", params![row.run_id, artifact], |r| r.get(0))?;

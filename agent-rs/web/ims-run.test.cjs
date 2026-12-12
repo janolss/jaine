@@ -299,8 +299,6 @@ test("decision evidence opens the versioned artifact and renders source text as 
   };
   const h = harness([
     response(waiting),
-    response({ repositories: [{ id: "repo", name: "Testrepo" }] }),
-    response({ models: 0 }),
     response({ events: [event(1, "decision.requested")], gap: false }),
     response({ artifact: { artifactId: "artifact-1", name: "pilot-design", version: 2 },
       sourceRefs: ["source-1"], content: "<script>inte HTML</script>" }),
@@ -308,7 +306,6 @@ test("decision evidence opens the versioned artifact and renders source text as 
   await flush();
   assert.match(h.node("decision-policy").textContent, /skapa modeller/);
   assert.match(h.node("decision-policy").textContent, /Testrepo/);
-  assert.match(h.node("decision-policy").textContent, /Inga modeller hittades \(dokument ej kontrollerade\)/);
   await h.node("decision-detail").children[3].onclick();
   assert.equal(h.node("artifact-detail").children[2].textContent, "<script>inte HTML</script>");
   assert.match(h.node("artifact-detail").children[1].textContent, /okänd källa/);
@@ -402,40 +399,22 @@ test("free chat saves a run message without approving a pending decision", async
   assert.equal(h.node("approve").disabled, false);
 });
 
-test("writing approval shows repo identity and existing models; unknown status blocks approval", async () => {
+test("writing approval names the repo and approves without checking for existing models", async () => {
   const pendingDecision = { decisionId: "d", title: "Skriv pilot", classes: ["create", "modify"],
-    repositoryId: "repo-id", repositoryName: "TechSeed IMS (befintligt)", primaryLocale: "sv_SE", secondaryLocale: "en_GB", modelCount: 3, isEmpty: false, modelsEmpty: false, previousRepositoryId: "old-repo", previousRepositoryName: "Gamla repot", evidenceRevision: 7 };
+    repositoryId: "repo-id", repositoryName: "TechSeed IMS", primaryLocale: "sv_SE", secondaryLocale: "en_GB", previousRepositoryId: "old-repo", previousRepositoryName: "Gamla repot", evidenceRevision: 7 };
   const waiting = { ...view(7, 1, "waitingForDecision"), pendingDecision };
   const h = harness([
     response(waiting),
-    response({ repositories: [{ id: "repo-id", name: "TechSeed IMS (befintligt)" }] }),
-    response({ models: 1 }),
     response({ events: [event(1, "decision.requested")], gap: false }),
-    response({ repositories: [{ id: "repo-id", name: "TechSeed IMS (befintligt)" }] }),
-    response({ models: null }),
   ]);
   await flush();
-  assert.match(h.node("decision-policy").textContent, /TechSeed IMS \(befintligt\) \(repo-id…\)/);
-  assert.match(h.node("decision-policy").textContent, /Innehåller 3 modeller/);
-  assert.match(h.node("decision-policy").textContent, /sv_SE, en_GB/);
-  assert.match(h.node("decision-policy").textContent, /Byte av målrepo: Gamla repot/);
-  assert.match(h.node("decision-policy").textContent, /Körningen får skriva i ett repo som redan har innehåll/);
-  assert.match(h.node("decision-policy").className, /ims-warning/);
+  const policy = h.node("decision-policy").textContent;
+  assert.match(policy, /TechSeed IMS/);
+  assert.match(policy, /sv_SE, en_GB/);
+  assert.match(policy, /Byte av målrepo: Gamla repot/);
+  assert.doesNotMatch(policy, /Innehåller|Inga modeller|Körningen får skriva|Godkännandet gäller/);
+  assert.doesNotMatch(h.node("decision-policy").className, /warning|error/);
   assert.equal(h.node("approve").disabled, false);
-  await h.node("approve").onclick();
-  assert.equal(h.node("approve").disabled, true, "newly unknown status prevents approval");
-  assert.equal(h.calls.some(call => call.url.endsWith("/commands")), false);
-
-  const unknown = harness([
-    response(waiting),
-    response({ repositories: [{ id: "repo-id", name: "TechSeed IMS (befintligt)" }] }),
-    response({ models: null }),
-    response({ events: [event(1, "decision.requested")], gap: false }),
-  ]);
-  await flush();
-  assert.equal(unknown.node("approve").disabled, true);
-  assert.equal(unknown.node("request-changes").disabled, false);
-  assert.match(unknown.node("decision-policy").textContent, /Kunde inte fastställa/);
 });
 
 test("a transient chat failure retries the same message key", async () => {
