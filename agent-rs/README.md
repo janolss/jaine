@@ -40,7 +40,7 @@ calls it through platform-neutral functions. A CI check enforces that
 
 ## Build and run from source
 
-Rust 1.98.1 or later is required. On Windows, use the MSVC toolchain
+Rust 1.100.0 or later is required. On Windows, use the MSVC toolchain
 (`x86_64-pc-windows-msvc`) and see
 [development](docs/development.md#building-and-testing-on-each-system) for the
 extra tools.

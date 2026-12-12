@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""Keep the agent and tray versions equal (the agent's Cargo.toml is the source).
+"""Keep the agent, tray and plugin versions equal (the agent's Cargo.toml is the source).
 
     python3 scripts/sync_version.py                        write the agent version into the tray files
     python3 scripts/sync_version.py --check                exit 1 and list differences
     python3 scripts/sync_version.py --check --tag vX.Y.Z   also require the tag to be "v" + version
 
 Files: agent-rs/Cargo.toml, tray/package.json, tray/src-tauri/Cargo.toml,
-tray/src-tauri/Cargo.lock (the jaine-tray entry) and tray/src-tauri/tauri.conf.json.
+tray/src-tauri/Cargo.lock (the jaine-tray entry), tray/src-tauri/tauri.conf.json,
+plugin/pom.xml and the plugin's META-INF/MANIFEST.MF.
 Only the version text is replaced; the rest of each file stays byte for byte.
 """
 
@@ -28,6 +29,8 @@ TARGETS = [
     ("tray/src-tauri/Cargo.toml", CARGO_PACKAGE),
     ("tray/src-tauri/Cargo.lock", re.compile(r'(\[\[package\]\]\nname = "jaine-tray"\nversion = ")([^"]*)(")')),
     ("tray/src-tauri/tauri.conf.json", re.compile(r'(?m)^(  "version": ")([^"]*)(")')),
+    ("plugin/pom.xml", re.compile(r'(<artifactId>jaine</artifactId>\s*<version>)([^<]*)(<)')),
+    ("plugin/src/main/resources/META-INF/MANIFEST.MF", re.compile(r'(?m)^(Bundle-Version: )([^\r\n]*)()')),
 ]
 
 

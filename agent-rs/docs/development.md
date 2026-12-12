@@ -6,7 +6,7 @@ both.
 
 ## Building and testing on each system
 
-Required on both: Rust 1.98.1 (`rustup toolchain install 1.98.1`), Node.js (the
+Required on both: Rust 1.100.0 (`rustup toolchain install 1.100.0`), Node.js (the
 web client tests) and Python 3. The toolchain is pinned in the CI workflows; the
 tray app uses Rust 1.100.0.
 
@@ -127,7 +127,7 @@ contains only `bin/jaine-agent` and `modelm8/`.
 ## Building a distribution
 
 On macOS ARM64 or Windows x64 (and Linux x86_64 for the CI check), with Rust
-1.98.1 and Python 3, and on macOS and Linux also `tar`:
+1.100.0 and Python 3, and on macOS and Linux also `tar`:
 
 ```bash
 python3 scripts/build_distribution.py /absolute/path/to/new-jaine-directory
@@ -177,13 +177,13 @@ pass the JAR:
 ```bash
 ./plugin/scripts/build.sh
 python3 agent-rs/scripts/build_distribution.py /absolute/path/to/new-jaine-directory \
-  --plugin-jar plugin/target/jaine-0.1.0-SNAPSHOT.jar
+  --plugin-jar plugin/target/jaine-0.6.0.jar
 ```
 
 ```powershell
 .\plugin\scripts\build.ps1
 python agent-rs\scripts\build_distribution.py C:\path\to\new-jaine-directory `
-  --plugin-jar plugin\target\jaine-0.1.0-SNAPSHOT.jar
+  --plugin-jar plugin\target\jaine-0.6.0.jar
 ```
 
 The JAR must be built by `plugin/scripts/build.sh` (`build.ps1` on Windows) with
