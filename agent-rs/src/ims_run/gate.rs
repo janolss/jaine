@@ -328,7 +328,7 @@ impl<B: Backend> RunHandle<'_, B> {
         let intent = OpIntent {
             tool: frozen.tool.clone(),
             class: frozen.class,
-            repository_id: repository,
+            repository_id: repository.clone(),
             target: frozen.target.clone(),
             args_digest: frozen.digest.clone(),
             summary: frozen.summary.clone(),
@@ -353,6 +353,7 @@ impl<B: Backend> RunHandle<'_, B> {
             self.backend.call(&frozen.tool, Value::Object(frozen.args.clone())),
         )
         .await;
+        let sent_not_sent = matches!(sent, Ok(Err(BackendError::NotSent(_))));
         let (result, evidence, outcome) = match sent {
             Ok(Ok(result)) => {
                 let model_id = result.pointer("/data/uuid").or_else(|| result.pointer("/data/model/uuid"))
@@ -401,6 +402,10 @@ impl<B: Backend> RunHandle<'_, B> {
                 Outcome::Unknown { op_id: op_id.clone(), reason: "the call timed out".into() },
             ),
         };
+        // Clients that follow the changes (the plugin) are told, also after a failure that may have changed something.
+        if !sent_not_sent && crate::changes::changes_models(&frozen.tool) {
+            crate::changes::record(&repository, &frozen.tool, &Value::Object(frozen.args.clone()));
+        }
         let store = self.store.clone();
         let run_id = self.run_id.to_owned();
         let finished = tokio::task::spawn_blocking(move || {

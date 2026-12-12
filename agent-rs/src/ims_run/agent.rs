@@ -124,7 +124,7 @@ fn run_tool_definitions() -> Vec<Value> {
         f("ims_read_result", "Read an earlier tool result that was left out of the conversation, in pages.",
             json!({"id": {"type": "string"}, "offset": {"type": "integer", "minimum": 0}}), &["id"]),
         f("ims_request_decision", "Ask the user for a decision and stop until it is answered. pilot_write and build_write ask to write: name repositoryId and classes (create, modify). preparation_review, pilot_review and delivery_review only ask for a review and take no classes.",
-            json!({"title": {"type": "string"}, "summary": {"type": "string"},
+            json!({"title": {"type": "string"}, "summary": {"type": "string", "description": "Shown to the user as the text of the decision. Write it for a reader who skims: one or two plain sentences first (what you ask for), then short sections, each a line in bold such as **Omfattning** followed by '- ' bullet points of one line each. No long paragraphs, no tables, no headings with #. Write in the language of the assignment."},
                    "evidence": {"type": "array", "items": {"type": "string"}},
                    "purpose": {"type": "string", "enum": ["preparation_review", "pilot_write", "pilot_review", "build_write", "delivery_review"]},
                    "repositoryId": {"type": "string"}, "area": {"type": "string"},

@@ -309,7 +309,7 @@ test("decision evidence opens the versioned artifact and renders source text as 
   assert.match(h.node("decision-policy").textContent, /skapa modeller/);
   assert.match(h.node("decision-policy").textContent, /Testrepo/);
   assert.match(h.node("decision-policy").textContent, /Inga modeller hittades \(dokument ej kontrollerade\)/);
-  await h.node("decision-detail").children[1].onclick();
+  await h.node("decision-detail").children[3].onclick();
   assert.equal(h.node("artifact-detail").children[2].textContent, "<script>inte HTML</script>");
   assert.match(h.node("artifact-detail").children[1].textContent, /okänd källa/);
   assert.equal(h.node("debug-card").open, true, "opening an artifact unfolds the troubleshooting section");

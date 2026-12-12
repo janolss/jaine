@@ -1,6 +1,74 @@
 "use strict";
 
 const $ = id => document.getElementById(id);
+
+// The decision text is shown with a small fixed part of markdown, as in the chat answers (simple.js):
+// "- " and "1. " lists, **bold**, `code` and "#" headings (as bold lines). Nothing the model writes
+// becomes markup of its own.
+const LIST_ITEM = /^\s*(?:[-*•]|\d+[.)])\s+(.*)$/;
+const HEADING = /^\s{0,3}#{1,6}\s+(.*?)\s*#*\s*$/;
+const INLINE = /\*\*([^*\n]+)\*\*|`([^`\n]+)`/g;
+
+function addInline(parent, text) {
+  let last = 0;
+  for (const match of text.matchAll(INLINE)) {
+    if (match.index > last) parent.append(document.createTextNode(text.slice(last, match.index)));
+    const piece = document.createElement(match[1] !== undefined ? "strong" : "code");
+    piece.textContent = match[1] ?? match[2];
+    parent.append(piece);
+    last = match.index + match[0].length;
+  }
+  if (last < text.length) parent.append(document.createTextNode(text.slice(last)));
+}
+
+function renderText(body, text) {
+  const lines = String(text).split("\n");
+  if (!lines.some(line => LIST_ITEM.test(line) || HEADING.test(line) || new RegExp(INLINE.source).test(line))) {
+    body.textContent = text;
+    return;
+  }
+  body.className = "rich";
+  const blocks = [];
+  let paragraph = null;
+  let list = null;
+  for (const line of lines) {
+    const item = LIST_ITEM.exec(line);
+    const heading = HEADING.exec(line);
+    if (item) {
+      const ordered = /^\s*\d/.test(line);
+      if (!list || list.ordered !== ordered) {
+        list = { ordered, element: document.createElement(ordered ? "ol" : "ul") };
+        blocks.push(list.element);
+      }
+      const entry = document.createElement("li");
+      addInline(entry, item[1]);
+      list.element.append(entry);
+      paragraph = null;
+    } else if (line.trim() === "") {
+      paragraph = null;
+      list = null;
+    } else if (heading) {
+      const element = document.createElement("p");
+      const strong = document.createElement("strong");
+      addInline(strong, heading[1]);
+      element.append(strong);
+      blocks.push(element);
+      paragraph = null;
+      list = null;
+    } else {
+      list = null;
+      if (!paragraph) {
+        paragraph = document.createElement("p");
+        blocks.push(paragraph);
+      } else {
+        paragraph.append(document.createElement("br"));
+      }
+      addInline(paragraph, line);
+    }
+  }
+  body.append(...blocks);
+}
+
 const params = new URLSearchParams(location.search);
 const projectId = params.get("projectId");
 let runId = params.get("runId");
@@ -81,7 +149,7 @@ function elapsed(at) {
 
 // The run's five phases, in the order the server reports them.
 const PHASES_INFO = {
-  preparation: ["Inventera och förbered", "Inventera och förbered: underlaget läses", "Underlagen läses och blir ett processregister och en design som du granskar och godkänner."],
+  preparation: ["Inventera och förbered", "Inventera och förbered: underlaget läses", "Läser underlag, skapar processregister och förslag på pilotprocess."],
   pilot_scope: ["Välj pilotprocess", "Välj pilotprocess: välj första process att skapa ", "En process väljs som pilot och du ger ett begränsat för att skapa den i 2c8."],
   pilot_review: ["Bygg och granska pilot", "Bygg och granska pilotprocess: pilotprocessen byggs så att du kan granska den", "Pilotprocessen byggs i 2c8 och du granskar den. Pilotens upplägg används sedan som referens för resterande processer."],
   build: ["Bygg resterande processer", "Bygg resterande processer: processerna byggs en i taget", "Varje process byggs och granskas i 2c8 med utgångspunkt i den pilot du godkände som mall."],
@@ -158,12 +226,12 @@ function render(snapshot) {
   const progress = [fieldText(run.step) || "Arbete pågår"];
   if (attempt) {
     const status = {
-      waiting: "väntar · aktivitet ännu inte kvitterad",
+      waiting: "väntar",
       headersReceived: "svar klart · inväntar data",
       receiving: "tar emot svar",
     }[attempt.state];
     if (status) progress.push(status);
-    if (Number.isSafeInteger(attempt.startedAt)) progress.push(` väntetid: ${elapsed(attempt.startedAt)}`);
+    if (Number.isSafeInteger(attempt.startedAt)) progress.push(` tid: ${elapsed(attempt.startedAt)}`);
     if (Number.isSafeInteger(attempt.observedAt)) progress.push(`senaste aktivitet: för ${elapsed(attempt.observedAt)} sedan`);
   }
   if (lastTool) progress.push(`senaste verktyg: ${lastTool}`);
@@ -207,9 +275,16 @@ function render(snapshot) {
   $("decision-card").hidden = !decision;
   if (decision) {
     $("decision-detail").replaceChildren();
-    const description = document.createElement("p");
-    description.textContent = `${decision.title || "Beslut"}: ${decision.summary || ""} · underlag revision ${decision.evidenceRevision ?? "okänd"}.`;
-    $("decision-detail").append(description);
+    const heading = document.createElement("p");
+    const title = document.createElement("strong");
+    title.textContent = decision.title || "Beslut";
+    heading.append(title);
+    const summary = document.createElement("div");
+    renderText(summary, decision.summary || "");
+    const revision = document.createElement("p");
+    revision.className = "ims-muted";
+    revision.textContent = `Underlag revision ${decision.evidenceRevision ?? "okänd"}.`;
+    $("decision-detail").append(heading, summary, revision);
     for (const reference of decision.evidence || []) {
       const artifact = run.artifacts?.find(item => reference === item.artifactId || reference === `artifact:${item.name}`);
       const item = document.createElement(artifact ? "button" : "span");

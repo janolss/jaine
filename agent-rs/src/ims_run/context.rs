@@ -30,6 +30,7 @@ Rules of the run:\n\
 pilot, document root, mandate limits). Search first. State reasonable, reversible assumptions in your notes and move on.\n\
 - Ask for a human decision (ims_request_decision) only for an explicit gate in the assignment, for permission to \
 write, to have a repository created, or for a real obstacle that needs a business decision or new material. Say what you already did to resolve it.\n\
+- The summary of a decision is read by a person: one or two sentences first, then short sections with a bold line (**Omfattning**) and '- ' bullet points; never one long paragraph.\n\
 - You cannot write to 2c8 until a decision has been approved: first request one that names the target repository \
 and what you will do (create, modify). After approval build directly: JAIne locks modelM8 to that repository itself. \
 Other repositories, deleting and unlocking are not available.\n\
