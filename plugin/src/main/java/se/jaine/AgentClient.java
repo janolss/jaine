@@ -333,6 +333,12 @@ public final class AgentClient {
     return new CreatedSession(sessionId, provider, model);
   }
 
+  /** How far the running answer of a chat has come: the same data as the web chat shows. */
+  public Map<?, ?> chatProgress(String sessionId) throws IOException, InterruptedException {
+    if (sessionId == null || sessionId.isBlank()) throw new IllegalArgumentException("sessionId saknas");
+    return modelRequest("/v1/chat/progress?sessionId=" + URLEncoder.encode(sessionId, StandardCharsets.UTF_8), null);
+  }
+
   public ModelSelection readModel(String sessionId) throws IOException, InterruptedException {
     if (sessionId == null || sessionId.isBlank()) throw new IllegalArgumentException("sessionId saknas");
     Map<?, ?> response = modelRequest("/v1/session/model?sessionId="

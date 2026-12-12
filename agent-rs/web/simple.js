@@ -292,7 +292,6 @@ function resetSession() {
   $("conversation").replaceChildren();
   $("session-status").textContent = "";
   $("chat-status").textContent = "";
-  $("chat-progress").textContent = "";
   showDraft("");
   updateStart();
 }
@@ -600,13 +599,14 @@ function progressText(progress) {
   const model = progress.draft ? "skriver svaret"
     : progress.thinking ? "modellen tänker" : "väntar på modellen";
   const doing = { model, tool: `kör ${progress.tool}` }[progress.phase];
+  const capital = text => text.charAt(0).toUpperCase() + text.slice(1);
   const calls = steps.map(step => step.failed ? `${step.tool} (misslyckades)` : step.tool);
   // Only the latest calls are listed.
   if (count > calls.length) calls.unshift("…");
   // Before the first request the agent checks the model and the write lock.
   if (!progress.phase && !count) return "Förbereder svaret …";
   return [
-    doing ? `Steg ${count + 1}: ${doing} (${progress.seconds} s).` : "",
+    doing ? `${capital(doing)} (${progress.seconds} s).` : "",
     calls.length ? `Anrop: ${calls.join(", ")}.` : ""
   ].filter(Boolean).join(" ");
 }
@@ -628,6 +628,7 @@ function showDraft(text) {
 function watchProgress(sessionId, generation) {
   let busy = false;
   let ended = false;
+  showDraft("Förbereder svaret …");
   const timer = setInterval(async () => {
     // A chat that has been left is not asked about.
     if (busy || generation !== sessionGeneration) return;
@@ -635,8 +636,10 @@ function watchProgress(sessionId, generation) {
     try {
       const progress = await request(`/v1/chat/progress?sessionId=${encodeURIComponent(sessionId)}`);
       if (!ended && generation === sessionGeneration) {
-        $("chat-progress").textContent = progressText(progress);
-        showDraft(progress.running && typeof progress.draft === "string" ? progress.draft : "");
+        // The card where the answer will appear shows the status until the answer is written.
+        showDraft(!progress.running ? ""
+          : typeof progress.draft === "string" && progress.draft !== "" ? progress.draft
+            : progressText(progress));
       }
     } catch {
       // The answer itself reports failures.
@@ -647,7 +650,6 @@ function watchProgress(sessionId, generation) {
     ended = true;
     clearInterval(timer);
     if (generation !== sessionGeneration) return;
-    $("chat-progress").textContent = "";
     showDraft("");
   };
 }
