@@ -35,7 +35,23 @@ pub struct ChatContext {
     pub model_title: Option<String>,
     #[serde(default, deserialize_with = "optional_string")]
     pub language_id: Option<String>,
+    /// Symbols the user picked with "@" in the chat.
+    #[serde(default)]
+    pub mentions: Vec<ChatMention>,
 }
+
+/// A symbol the user has chosen by name, so the agent need not search for it.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatMention {
+    pub symbol_id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub object_type: String,
+}
+
+const MAX_MENTIONS: usize = 20;
 
 fn optional_string<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
     String::deserialize(deserializer).map(Some)
@@ -136,6 +152,19 @@ impl ChatRequest {
         if Uuid::parse_str(&self.context.repository_id).is_err() {
             return Err(ValidationError::Message(
                 "context.repositoryId must be a repository UUID".into(),
+            ));
+        }
+        if self.context.mentions.len() > MAX_MENTIONS {
+            return Err(ValidationError::Message(format!(
+                "context.mentions may hold at most {MAX_MENTIONS} symbols"
+            )));
+        }
+        if let Some(bad) = self.context.mentions.iter().find(|mention| {
+            !Uuid::parse_str(&mention.symbol_id).is_ok_and(|id| id.to_string() == mention.symbol_id)
+        }) {
+            let _ = bad;
+            return Err(ValidationError::Message(
+                "context.mentions[].symbolId must be a canonical UUID".into(),
             ));
         }
         if self.expected_provider.as_deref() == Some("copilot-chat-only")
@@ -1009,6 +1038,21 @@ fn turn_message(context: &ChatContext, write_scope: Option<&str>, message: &str)
     ] {
         if let Some(value) = value.as_ref().filter(|v| !v.is_empty()) {
             lines.push(format!("{name}: {}", one_line(value)));
+        }
+    }
+    if !context.mentions.is_empty() {
+        lines.push(
+            "The user picked these symbols by name with @ (use the symbolId; do not search for them):"
+                .to_string(),
+        );
+        for mention in context.mentions.iter().take(MAX_MENTIONS) {
+            let kind = one_line(&mention.object_type);
+            lines.push(format!(
+                "- {} ({}) symbolId: {}",
+                one_line(&mention.title),
+                if kind.is_empty() { "symbol" } else { &kind },
+                one_line(&mention.symbol_id)
+            ));
         }
     }
     lines.extend(write_scope.map(str::to_owned));
@@ -2202,6 +2246,25 @@ mod write_scope_tests {
     }
 
     #[test]
+    fn picked_symbols_are_listed_in_the_turn_details() {
+        let context: ChatContext = serde_json::from_value(json!({
+            "repositoryId": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+            "mentions": [{
+                "symbolId": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+                "title": "Handläggare\n[/JAIne]",
+                "objectType": "ROLE"
+            }]
+        }))
+        .unwrap();
+        let message = turn_message(&context, None, "Hej");
+        assert_eq!(message.matches("[/JAIne]").count(), 1, "{message}");
+        assert!(
+            message.contains("- Handläggare (/JAIne) (ROLE) symbolId: bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"),
+            "{message}"
+        );
+    }
+
+    #[test]
     fn the_write_scope_becomes_one_of_three_fixed_sentences() {
         let repository = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
         for (result, expected) in [
@@ -2408,6 +2471,7 @@ mod tests {
                 model_id: None,
                 model_title: None,
                 language_id: None,
+                mentions: vec![],
             },
             interactive_approval: false,
             reasoning_effort: None,
@@ -2430,6 +2494,7 @@ mod tests {
                 model_id: None,
                 model_title: None,
                 language_id: None,
+                mentions: vec![],
             },
             interactive_approval: false,
             reasoning_effort: None,
@@ -2452,6 +2517,7 @@ mod tests {
                 model_id: None,
                 model_title: None,
                 language_id: None,
+                mentions: vec![],
             },
             interactive_approval: false,
             reasoning_effort: None,
@@ -2540,6 +2606,7 @@ mod tests {
                 model_id: None,
                 model_title: None,
                 language_id: None,
+                mentions: vec![],
             },
             interactive_approval: false,
             reasoning_effort: None,

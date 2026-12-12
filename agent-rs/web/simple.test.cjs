@@ -1125,7 +1125,7 @@ test("a reasoning level is offered only for a model that lists levels", async ()
   }
 });
 
-test("progress is shown while the answer runs and cleared when it ends", async () => {
+test("progress is shown on the status line while the answer runs and cleared when it ends", async () => {
   let answer;
   const progress = "/v1/chat/progress?sessionId=session";
   const { elements, calls, intervals } = await localChat({
@@ -1139,25 +1139,25 @@ test("progress is shown while the answer runs and cleared when it ends", async (
       { error: "offline" },
     ],
   });
+  const line = elements["chat-status"];
   const pending = elements["chat-form"].emit("submit");
   await settled();
+  assert.equal(line.textContent, "JAIne arbetar …");
   const [poll] = intervals.values();
-  const card = elements["chat-draft"];
-  // The card where the answer will appear is there at once.
-  assert.deepEqual([card.hidden, card.textContent], [false, "Förbereder svaret …"]);
   await poll();
-  assert.equal(card.textContent, "Förbereder svaret …");
+  assert.equal(line.textContent, "Förbereder svaret …");
   await poll();
-  assert.equal(card.textContent, "Väntar på modellen (8 s). Anrop: search_symbols.");
+  assert.equal(line.textContent, "Väntar på modellen (8 s). Anrop: search_symbols.");
   await poll();
-  assert.equal(card.textContent, "Kör update_titles (1 s). Anrop: …, search_symbols (misslyckades).");
+  assert.equal(line.textContent, "Kör update_titles (1 s). Anrop: …, search_symbols (misslyckades).");
   // A failed poll changes nothing.
   await poll();
-  assert.match(card.textContent, /Kör update_titles/);
-  assert.equal(elements["chat-status"].textContent, "JAIne arbetar …");
+  assert.match(line.textContent, /Kör update_titles/);
+  // No card for the answer until there is something to show.
+  assert.equal(elements["chat-draft"].hidden, true);
   answer({ reply: "Klart", error: null });
   await pending;
-  assert.deepEqual([card.hidden, card.textContent], [true, ""]);
+  assert.equal(line.textContent, "");
   assert.equal(intervals.size, 0);
   assert.equal(calls.filter(call => call.url === progress).length, 4);
 });
@@ -1176,21 +1176,26 @@ test("the answer appears while it is written and gives way to the finished one",
     ],
   });
   const draft = elements["chat-draft"];
+  // The conversation follows the newest words, unless the reader has scrolled up.
+  const chat = { scrollHeight: 500, clientHeight: 100, scrollTop: 400 };
+  draft.closest = selector => (selector === ".chat" ? chat : null);
   const pending = elements["chat-form"].emit("submit");
   await settled();
   const [poll] = intervals.values();
   await poll();
-  assert.deepEqual([draft.hidden, draft.textContent], [false, "Modellen tänker (4 s)."]);
+  assert.equal(elements["chat-status"].textContent, "Modellen tänker (4 s).");
+  assert.equal(draft.hidden, true);
   await poll();
+  assert.equal(elements["chat-status"].textContent, "Skriver svaret (4 s).");
   assert.deepEqual([draft.hidden, draft.textContent], [false, "<b>Det finns"]);
-  // A reader who has scrolled up stays there; at the end the draft is followed.
-  Object.assign(draft, { scrollHeight: 500, clientHeight: 100, scrollTop: 40 });
+  assert.equal(chat.scrollTop, 500);
+  Object.assign(chat, { scrollHeight: 600, scrollTop: 40 });
   await poll();
   assert.equal(draft.textContent, "<b>Det finns två");
-  assert.equal(draft.scrollTop, 40);
-  Object.assign(draft, { scrollTop: 400 });
+  assert.equal(chat.scrollTop, 40);
+  Object.assign(chat, { scrollTop: 500 });
   await poll();
-  assert.equal(draft.scrollTop, 500);
+  assert.equal(chat.scrollTop, 600);
   answer({ reply: "Det finns två roller.", error: null });
   await pending;
   assert.deepEqual([draft.hidden, draft.textContent], [true, ""]);

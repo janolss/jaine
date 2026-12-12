@@ -991,9 +991,16 @@ public final class AgentClient {
 
   private record Post(int status, Map<?, ?> body) {}
 
+  /**
+   * How long the plugin waits for an answer. A turn can take many minutes, as the agent calls the model
+   * and the tools several times; it is as long as the agent's own limit for one model call (15 minutes)
+   * plus time for the steps after it.
+   */
+  static final Duration CHAT_TIMEOUT = Duration.ofMinutes(30);
+
   private Post post(AgentTarget target, String path, String body) throws IOException, InterruptedException {
     HttpRequest request = HttpRequest.newBuilder(URI.create(target.baseUrl() + path))
-        .timeout(Duration.ofSeconds(180))
+        .timeout(CHAT_TIMEOUT)
         .header("Authorization", "Bearer " + target.token())
         .header("Content-Type", "application/json")
         .POST(HttpRequest.BodyPublishers.ofString(body)).build();
@@ -1017,10 +1024,32 @@ public final class AgentClient {
     return chatInteractive(message, sessionId, repositoryId, repositoryName, null, null, expectedProvider, approver);
   }
 
-  /** As above, with the model that is open in the active tab, if there is one. */
   ChatResult chatInteractive(String message, String sessionId, String repositoryId, String repositoryName,
       String modelId, String modelTitle, String expectedProvider, Approver approver)
       throws IOException, InterruptedException {
+    return chatInteractive(message, sessionId, repositoryId, repositoryName, modelId, modelTitle, List.of(),
+        expectedProvider, approver);
+  }
+
+  /** The symbols that the user picked with "@", as the agent wants them. */
+  static String mentionsJson(List<MentionPopup.Mention> mentions) {
+    if (mentions == null || mentions.isEmpty()) return "";
+    StringBuilder json = new StringBuilder(",\"mentions\":[");
+    boolean first = true;
+    for (MentionPopup.Mention mention : mentions) {
+      if (!canonicalUuid(mention.uuid())) continue;
+      json.append(first ? "" : ",").append("{\"symbolId\":").append(jsonString(mention.uuid()))
+          .append(",\"title\":").append(jsonString(mention.title()))
+          .append(",\"objectType\":").append(jsonString(mention.type())).append("}");
+      first = false;
+    }
+    return first ? "" : json.append("]").toString();
+  }
+
+  /** As above, with the model that is open in the active tab, if there is one. */
+  ChatResult chatInteractive(String message, String sessionId, String repositoryId, String repositoryName,
+      String modelId, String modelTitle, List<MentionPopup.Mention> mentions, String expectedProvider,
+      Approver approver) throws IOException, InterruptedException {
     if (sessionId == null || sessionId.isBlank()) throw new IllegalArgumentException("Ogiltig session");
     AgentTarget target = AgentTarget.current();
     String body = "{\"sessionId\":" + jsonString(sessionId)
@@ -1032,6 +1061,7 @@ public final class AgentClient {
         + (canonicalUuid(modelId) ? ",\"modelId\":" + jsonString(modelId) : "")
         + (canonicalUuid(modelId) && modelTitle != null && !modelTitle.isBlank()
             ? ",\"modelTitle\":" + jsonString(modelTitle) : "")
+        + mentionsJson(mentions)
         + "},\"interactiveApproval\":true}";
     Post result = post(target, "/v1/chat", body);
     for (int round = 0; round < 64; round++) {
@@ -1124,7 +1154,7 @@ public final class AgentClient {
 
     HttpRequest req =
         HttpRequest.newBuilder(URI.create(target.baseUrl() + "/v1/chat"))
-            .timeout(Duration.ofSeconds(180))
+            .timeout(CHAT_TIMEOUT)
             .header("Authorization", "Bearer " + target.token())
             .header("Content-Type", "application/json")
             .POST(HttpRequest.BodyPublishers.ofString(body))
