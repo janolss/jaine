@@ -1,16 +1,16 @@
 :root {
   color-scheme: light dark;
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-  --bg: #f6f6f6; --panel: #ffffff; --side: #f1f1f1; --line: #dddddd; --text: #232323;
-  --muted: #5e5e5e; --accent: #535353; --accent-text: #ffffff; --soft: #f3f3f3;
+  --bg: #f3fafc; --panel: #ffffff; --side: #e8f6f9; --line: #cfe6ea; --field: #6f939b; --text: #1f2d3d;
+  --muted: #4f6670; --accent: #287669; --accent-text: #ffffff; --soft: #e6f7fa;
   --err-bg: #fbdcd8; --err-fg: #4a1410; --err-line: #b3261e; --note-bg: #fff1cc; --note-fg: #3b2a00; --note-line: #9a5700;
-  --user: #ececec; --warn: #fff6e0; --warn-line: #e0b95b; --disabled: #a6a6a6; --quiet: #686868;
+  --user: #d9f4ff; --warn: #fff6e0; --warn-line: #e0b95b; --disabled: #9fb8bd; --quiet: #5b7580;
 }
 @media (prefers-color-scheme: dark) {
   :root {
-    --bg: #161616; --panel: #1e1e1e; --side: #191919; --line: #333333; --text: #ebebeb;
-    --muted: #a6a6a6; --accent: #949494; --accent-text: #121212; --soft: #292929;
-    --user: #323232; --warn: #3a3017; --warn-line: #8a7230; --disabled: #515151; --quiet: #515151;
+    --bg: #0f1a1c; --panel: #162326; --side: #121e20; --line: #26393d; --field: #5f8e97; --text: #e3f2f4;
+    --muted: #9db8bd; --accent: #63c2d2; --accent-text: #0b1a1c; --soft: #1c2d31;
+    --user: #1e4a4f; --warn: #3a3017; --warn-line: #8a7230; --disabled: #3f5a5f; --quiet: #3f5a5f;
   }
 }
 * { box-sizing: border-box; }
@@ -20,13 +20,13 @@ p { line-height: 1.5; margin: 6px 0; }
 h2, h3 { margin: 0; }
 label { display: block; font-weight: 600; margin: 14px 0 6px; font-size: 14px; }
 input, select, textarea { font: inherit; width: 100%; max-width: 100%; padding: 8px 10px; color: inherit;
-  background: var(--panel); border: 1px solid var(--line); border-radius: 4px; }
+  background: var(--panel); border: 1px solid var(--field); border-radius: 4px; }
 input[type=checkbox] { width: auto; }
 .checkbox { display: flex; gap: 8px; align-items: center; font-weight: 400; }
 button { font: inherit; cursor: pointer; border: 0; border-radius: 4px; padding: 8px 14px;
   background: var(--quiet); color: #fff; }
 button.primary { background: var(--accent); color: var(--accent-text); }
-button.quiet { background: transparent; color: var(--accent); border: 1px solid var(--line); }
+button.quiet { background: transparent; color: var(--accent); border: 1px solid var(--field); }
 button.icon { background: transparent; color: var(--text); font-size: 20px; padding: 4px 10px; }
 button:disabled { cursor: not-allowed; background: var(--disabled); color: #fff; }
 button.quiet:disabled, button.icon:disabled { background: transparent; color: var(--disabled); }
@@ -203,7 +203,7 @@ textarea { resize: vertical; }
 /* All feedback about what just happened shows in one place: this bar at the bottom of the window. */
 [data-feedback] { display: none; }
 [data-feedback].inline-working { display: block; margin: 8px 0; padding: 8px 10px; border-radius: 6px;
-  background: #e6e6e6; color: #262626; font-weight: 600; }
+  background: #d9f4ff; color: #1f3a44; font-weight: 600; }
 [data-feedback].inline-working::before { content: ""; display: inline-block; width: 12px; height: 12px;
   margin-right: 8px; vertical-align: -2px; border: 2px solid currentColor; border-right-color: transparent;
   border-radius: 50%; animation: feedback-spin .8s linear infinite; }
@@ -219,9 +219,9 @@ textarea { resize: vertical; }
 .app-feedback p, .app-feedback strong { color: inherit; opacity: 1; }
 .app-feedback p { margin: 2px 0; overflow-wrap: anywhere; }
 .app-feedback button { color: inherit; background: transparent; }
-.app-feedback.working { background: #e6e6e6; border-color: #a5a5a5; color: #262626; }
+.app-feedback.working { background: #d9f4ff; border-color: #63c2d2; color: #1f3a44; }
 .app-feedback.error { background: var(--err-bg); border-color: var(--err-line); color: var(--err-fg); }
-.app-feedback.info { background: #e6e6e6; border-color: #a5a5a5; color: #262626; }
+.app-feedback.info { background: #d9f4ff; border-color: #63c2d2; color: #1f3a44; }
 @media (forced-colors: active) { .app-feedback { border: 2px solid CanvasText; } }
 
 .debug-log { max-height: 50vh; overflow: auto; font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere;
