@@ -38,7 +38,7 @@
 .stepper li.done::before { content: "✓"; background: #176f40; border-color: #176f40; color: #fff; }
 .stepper li.done::after { background: #176f40; }
 .stepper li.current { color: var(--text); font-weight: 700; }
-.stepper li.current::before { background: var(--accent); border-color: var(--accent); color: var(--accent-text); box-shadow: 0 0 0 4px #2457bd33; }
+.stepper li.current::before { background: var(--accent); border-color: var(--accent); color: var(--accent-text); box-shadow: 0 0 0 4px #53535333; }
 .stepper small { display: block; font-weight: 400; color: var(--muted); margin-top: 2px; }
 .phase-title { font-size: 1.25rem; font-weight: 700; margin: .15rem 0 .5rem; }
 #step { margin-top: 1.25rem; }

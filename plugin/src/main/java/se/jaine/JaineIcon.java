@@ -36,7 +36,7 @@ final class JaineIcon implements Icon {
       g2.setRenderingHint(RenderingHints.KEY_STROKE_CONTROL, RenderingHints.VALUE_STROKE_PURE);
       g2.translate(x, y);
       double u = size / 32.0;
-      g2.setColor(new Color(0x3F51B5));
+      g2.setColor(new Color(0x575757));
       g2.fill(new RoundRectangle2D.Double(0, 0, size, size, 7 * u, 7 * u));
       g2.setColor(Color.WHITE);
       g2.setStroke(new BasicStroke((float) (4 * u), BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));

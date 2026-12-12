@@ -1,16 +1,16 @@
 :root {
   color-scheme: light dark;
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-  --bg: #f4f6fb; --panel: #ffffff; --side: #eef2f8; --line: #d5deeb; --text: #17243b;
-  --muted: #506079; --accent: #2457bd; --accent-text: #ffffff; --soft: #f0f4fa;
+  --bg: #f6f6f6; --panel: #ffffff; --side: #f1f1f1; --line: #dddddd; --text: #232323;
+  --muted: #5e5e5e; --accent: #535353; --accent-text: #ffffff; --soft: #f3f3f3;
   --err-bg: #fbdcd8; --err-fg: #4a1410; --err-line: #b3261e; --note-bg: #fff1cc; --note-fg: #3b2a00; --note-line: #9a5700;
-  --user: #e2edff; --warn: #fff6e0; --warn-line: #e0b95b; --disabled: #9aa8be; --quiet: #5a6a85;
+  --user: #ececec; --warn: #fff6e0; --warn-line: #e0b95b; --disabled: #a6a6a6; --quiet: #686868;
 }
 @media (prefers-color-scheme: dark) {
   :root {
-    --bg: #11161f; --panel: #181f2b; --side: #141a25; --line: #2a3446; --text: #e6ecf7;
-    --muted: #9aa8be; --accent: #6b97f0; --accent-text: #0b1220; --soft: #202a3a;
-    --user: #1f3558; --warn: #3a3017; --warn-line: #8a7230; --disabled: #46526a; --quiet: #46526a;
+    --bg: #161616; --panel: #1e1e1e; --side: #191919; --line: #333333; --text: #ebebeb;
+    --muted: #a6a6a6; --accent: #949494; --accent-text: #121212; --soft: #292929;
+    --user: #323232; --warn: #3a3017; --warn-line: #8a7230; --disabled: #515151; --quiet: #515151;
   }
 }
 * { box-sizing: border-box; }
@@ -203,7 +203,7 @@ textarea { resize: vertical; }
 /* All feedback about what just happened shows in one place: this bar at the bottom of the window. */
 [data-feedback] { display: none; }
 [data-feedback].inline-working { display: block; margin: 8px 0; padding: 8px 10px; border-radius: 6px;
-  background: #dbe8fb; color: #14284b; font-weight: 600; }
+  background: #e6e6e6; color: #262626; font-weight: 600; }
 [data-feedback].inline-working::before { content: ""; display: inline-block; width: 12px; height: 12px;
   margin-right: 8px; vertical-align: -2px; border: 2px solid currentColor; border-right-color: transparent;
   border-radius: 50%; animation: feedback-spin .8s linear infinite; }
@@ -219,9 +219,9 @@ textarea { resize: vertical; }
 .app-feedback p, .app-feedback strong { color: inherit; opacity: 1; }
 .app-feedback p { margin: 2px 0; overflow-wrap: anywhere; }
 .app-feedback button { color: inherit; background: transparent; }
-.app-feedback.working { background: #dbe8fb; border-color: #8aa9db; color: #14284b; }
+.app-feedback.working { background: #e6e6e6; border-color: #a5a5a5; color: #262626; }
 .app-feedback.error { background: var(--err-bg); border-color: var(--err-line); color: var(--err-fg); }
-.app-feedback.info { background: #dbe8fb; border-color: #8aa9db; color: #14284b; }
+.app-feedback.info { background: #e6e6e6; border-color: #a5a5a5; color: #262626; }
 @media (forced-colors: active) { .app-feedback { border: 2px solid CanvasText; } }
 
 .debug-log { max-height: 50vh; overflow: auto; font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere;
