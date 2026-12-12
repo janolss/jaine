@@ -101,15 +101,8 @@ h1[tabindex="-1"]:focus { outline: none; }
   padding: 1px 4px; border-radius: 3px; }
 .message .rich > :last-child { margin-bottom: 0; }
 .message > strong { display: block; margin-bottom: 5px; }
-.message.draft { margin-top: 12px; max-height: 40vh; overflow-y: auto; flex: 0 0 auto; }
-.message.draft::before { content: "JAIne ⠋"; display: block; font-weight: bold; margin-bottom: 5px;
-  animation: jaine-spinner 1s steps(1) infinite; }
-@keyframes jaine-spinner {
-  0% { content: "JAIne ⠋"; } 10% { content: "JAIne ⠙"; } 20% { content: "JAIne ⠹"; } 30% { content: "JAIne ⠸"; }
-  40% { content: "JAIne ⠼"; } 50% { content: "JAIne ⠴"; } 60% { content: "JAIne ⠦"; } 70% { content: "JAIne ⠧"; }
-  80% { content: "JAIne ⠇"; } 90% { content: "JAIne ⠏"; }
-}
-@media (prefers-reduced-motion: reduce) { .message.draft::before { animation: none; } }
+.message.draft { margin-top: 12px; flex: 0 0 auto; }
+.message.draft::before { content: "JAIne"; display: block; font-weight: bold; margin-bottom: 5px; }
 .message.approval { background: var(--warn); border: 1px solid var(--warn-line); }
 .message.approval pre { max-height: 16rem; overflow: auto; white-space: pre-wrap;
   overflow-wrap: anywhere; background: var(--panel); padding: 10px; border-radius: 4px; }

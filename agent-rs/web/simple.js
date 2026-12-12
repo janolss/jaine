@@ -611,24 +611,33 @@ function progressText(progress) {
   ].filter(Boolean).join(" ");
 }
 
-// The answer being written. It is replaced by the finished one.
+// The answer being written. It is replaced by the finished one. The conversation scrolls with it, so
+// the newest words are in view, unless the reader has scrolled up.
 function showDraft(text) {
   const draft = $("chat-draft");
   if (draft.textContent === text && draft.hidden === (text === "")) return;
+  const chat = draft.closest ? draft.closest(".chat") : null;
   const appears = draft.hidden && text !== "";
-  // Follows the newest words of a long answer, unless the reader has scrolled up.
-  const following = !(draft.scrollHeight - draft.clientHeight - draft.scrollTop > 24);
+  const following = !chat || chat.scrollHeight - chat.clientHeight - chat.scrollTop <= 24;
   draft.textContent = text;
   draft.hidden = text === "";
-  if (appears) draft.scrollIntoView({ block: "nearest" });
-  if (following) draft.scrollTop = draft.scrollHeight;
+  if (chat && (appears || following)) chat.scrollTop = chat.scrollHeight;
+  else if (appears) draft.scrollIntoView({ block: "nearest" });
 }
 
 // Shows how far the running answer has come. Returns a function that ends it.
 function watchProgress(sessionId, generation) {
   let busy = false;
   let ended = false;
-  showDraft("Förbereder svaret …");
+  let shown = "";
+  // The status line has the spinner; it says where the answer has come, unless it asks something.
+  const showProgress = text => {
+    const line = $("chat-status");
+    if (!text || (line.textContent !== "JAIne arbetar …" && line.textContent !== shown)) return;
+    shown = text;
+    line.textContent = text;
+    if (line.dataset) line.dataset.busy = text;
+  };
   const timer = setInterval(async () => {
     // A chat that has been left is not asked about.
     if (busy || generation !== sessionGeneration) return;
@@ -636,10 +645,9 @@ function watchProgress(sessionId, generation) {
     try {
       const progress = await request(`/v1/chat/progress?sessionId=${encodeURIComponent(sessionId)}`);
       if (!ended && generation === sessionGeneration) {
-        // The card where the answer will appear shows the status until the answer is written.
-        showDraft(!progress.running ? ""
-          : typeof progress.draft === "string" && progress.draft !== "" ? progress.draft
-            : progressText(progress));
+        // The answer appears in its card as it is written; how far it has come is on the status line.
+        showDraft(progress.running && typeof progress.draft === "string" ? progress.draft : "");
+        showProgress(progress.running ? progressText(progress) : "");
       }
     } catch {
       // The answer itself reports failures.
@@ -651,6 +659,8 @@ function watchProgress(sessionId, generation) {
     clearInterval(timer);
     if (generation !== sessionGeneration) return;
     showDraft("");
+    const line = $("chat-status");
+    if (line.dataset) delete line.dataset.busy;
   };
 }
 

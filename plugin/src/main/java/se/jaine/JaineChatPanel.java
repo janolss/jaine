@@ -36,6 +36,37 @@ public final class JaineChatPanel extends JPanel {
 
   private final AgentClient client = new AgentClient();
   private final JLabel status = new JLabel("…");
+  private MentionPopup mentionPopup;
+  /** Changes made in Modeling Tool, by the user or through the agent, make the symbol names stale. */
+  private final se.conciliate.extensions.store.event.MTModelStoreListener mentionModelListener =
+      new se.conciliate.extensions.store.event.MTModelStoreAdapter() {
+        @Override public void modelChanged(se.conciliate.extensions.store.MTModelHeader model,
+            se.conciliate.extensions.store.event.ModelChangeEvent event) { invalidateMentions(); }
+        @Override public void revisionChanged(se.conciliate.extensions.store.MTModel model,
+            se.conciliate.extensions.store.MTWorkspace workspace,
+            se.conciliate.extensions.store.MTRepository repository) { invalidateMentions(); }
+      };
+  private final se.conciliate.extensions.store.event.MTSymbolStoreListener mentionSymbolListener =
+      new se.conciliate.extensions.store.MTSymbolStoreAdapter() {
+        @Override public void symbolAdded(se.conciliate.extensions.store.MTSymbol symbol,
+            se.conciliate.extensions.store.MTWorkspace workspace,
+            se.conciliate.extensions.store.MTRepository repository) { invalidateMentions(); }
+        @Override public void symbolRemoved(se.conciliate.extensions.store.MTSymbol symbol,
+            se.conciliate.extensions.store.MTWorkspace workspace,
+            se.conciliate.extensions.store.MTRepository repository) { invalidateMentions(); }
+        @Override public void symbolChanged(se.conciliate.extensions.store.MTSymbol symbol,
+            se.conciliate.extensions.store.event.SymbolChangeEvent event) { invalidateMentions(); }
+        @Override public void revisionChanged(se.conciliate.extensions.store.MTSymbol symbol,
+            se.conciliate.extensions.store.MTWorkspace workspace,
+            se.conciliate.extensions.store.MTRepository repository) { invalidateMentions(); }
+      };
+  private volatile se.conciliate.extensions.drawable.DrawableIconFactory iconFactory;
+  private volatile String mentionModelId;
+  private volatile java.util.List<MentionPopup.Mention> mentionSymbols;
+  private volatile long mentionRead;
+  private final AtomicBoolean mentionLoading = new AtomicBoolean(false);
+  private volatile String mentionNote;
+  private static final java.util.logging.Logger LOG = java.util.logging.Logger.getLogger("se.jaine");
   private int statusStart = -1;
   private String statusLine = "";
   private javax.swing.Timer progressTimer;
@@ -69,7 +100,7 @@ public final class JaineChatPanel extends JPanel {
   private final JTextArea history = new JTextArea();
   private final JTextField input = new JTextField();
   private final JButton send = new JButton("Skicka");
-  private final JButton newSession = new JButton("Ny session");
+  private final JButton newSession = new JButton("Töm chatten");
   private final JButton newProviderSession = new JButton("Välj provider och modell");
   private final JButton configureAgent = new JButton("Anslut agent");
   private final JButton chooseModel = new JButton("Välj modell");
@@ -506,6 +537,12 @@ public final class JaineChatPanel extends JPanel {
     top.add(status, BorderLayout.WEST);
     contextLabel.setBorder(BorderFactory.createEmptyBorder(4, 0, 4, 0));
     store.addRepositoryStateListener(repositoryListener);
+    try {
+      store.getModelStore().addMTModelStoreListener(mentionModelListener);
+      store.getSymbolStore().addMTSymbolStoreListener(mentionSymbolListener);
+    } catch (RuntimeException ignored) {
+      // Without the events the names are read again after a minute, and after each answer.
+    }
     refreshContextLabel();
 
     JPanel header = new JPanel(new BorderLayout());
@@ -520,7 +557,11 @@ public final class JaineChatPanel extends JPanel {
     JPanel bottom = new JPanel(new BorderLayout(8, 4));
     JPanel composer = new JPanel(new BorderLayout(8, 0));
     composer.add(input, BorderLayout.CENTER);
-    composer.add(send, BorderLayout.EAST);
+    JPanel composerButtons = new JPanel(new java.awt.GridLayout(2, 1, 0, 4));
+    composerButtons.add(send);
+    composerButtons.add(newSession);
+    newSession.setToolTipText("Rensar chatten och börjar en ny session med samma modell. Modellen minns inget av det tidigare.");
+    composer.add(composerButtons, BorderLayout.EAST);
     JPanel choices = new JPanel(new java.awt.GridLayout(2, 2, 8, 4));
     choices.add(providerBox);
     choices.add(modelBox);
@@ -549,11 +590,12 @@ public final class JaineChatPanel extends JPanel {
     bottom.add(above, BorderLayout.NORTH);
     bottom.add(composer, BorderLayout.CENTER);
     for (javax.swing.JComponent component : new javax.swing.JComponent[] {status, input, send, providerBox, modelBox,
-        allowChanges, followChanges, approveButton, approveSessionButton, denyButton}) {
+        allowChanges, followChanges, approveButton, approveSessionButton, denyButton, newSession}) {
       component.setFont(component.getFont().deriveFont(component.getFont().getSize2D() + 1f));
     }
     // A clear frame so that it is easy to see where to type; it turns blue while the field has focus.
     input.setBorder(inputBorder(false));
+    mentionPopup = new MentionPopup(input, this::activeMentions, () -> mentionNote);
     input.addFocusListener(new java.awt.event.FocusAdapter() {
       @Override public void focusGained(java.awt.event.FocusEvent e) { input.setBorder(inputBorder(true)); }
       @Override public void focusLost(java.awt.event.FocusEvent e) { input.setBorder(inputBorder(false)); }
@@ -626,7 +668,7 @@ public final class JaineChatPanel extends JPanel {
           modelLabel.setText("Modell: ingen session");
           projectLabel.setText("Projekt: ingen session");
           history.setText("");
-          appendSystem("Ny session.");
+          appendSystem("Chatten är tömd. Nästa meddelande startar en ny session.");
         });
 
     refreshAgentStatus();
@@ -787,6 +829,114 @@ public final class JaineChatPanel extends JPanel {
     return null;
   }
 
+  /** The symbol names are read again at the next "@", e.g. after the model has changed. */
+  private void invalidateMentions() {
+    // The old list is shown until the new one has been read.
+    mentionRead = 0;
+  }
+
+  /** The icons of the symbols come from Modeling Tool; set when the service is there. */
+  void setIconFactory(se.conciliate.extensions.drawable.DrawableIconFactory factory) {
+    this.iconFactory = factory;
+    this.mentionSymbols = null;
+  }
+
+  /** The symbols of the model in the active tab, for "@". Null while they are being read. */
+  private java.util.List<MentionPopup.Mention> activeMentions() {
+    se.conciliate.extensions.ui.Binder activeBinder = binder;
+    if (activeBinder == null) {
+      mentionNote = "Kan inte läsa modellen: Binder saknas.";
+      return java.util.List.of();
+    }
+    se.conciliate.extensions.store.MTModelHeader header;
+    try {
+      var page = activeBinder.getSelectedPage();
+      if (page.isEmpty() || !(page.get().getContent() instanceof se.conciliate.extensions.store.MTModelHeader found)) {
+        mentionNote = "Ingen modell är öppen i aktiv flik.";
+        return java.util.List.of();
+      }
+      header = found;
+    } catch (RuntimeException ex) {
+      mentionNote = "Kan inte läsa aktiv flik: " + ex;
+      return java.util.List.of();
+    }
+    se.conciliate.extensions.store.MTLanguageHeader language = mentionLanguage();
+    // The names are in the language of the open model, so a change of language reads them again.
+    String id = header.getUUID() + "|" + (language == null ? "" : language.getUUID());
+    java.util.List<MentionPopup.Mention> known = id.equals(mentionModelId) ? mentionSymbols : null;
+    boolean stale = known == null || System.currentTimeMillis() - mentionRead > 60_000;
+    mentionNote = known == null ? "Läser symbolerna i modellen …" : "Inga symboler matchar.";
+    if (stale && mentionLoading.compareAndSet(false, true)) {
+      se.conciliate.extensions.drawable.DrawableIconFactory factory = iconFactory;
+      CompletableFuture.supplyAsync(() -> readMentions(header, factory, language))
+          .whenComplete((list, err) -> SwingUtilities.invokeLater(() -> {
+            mentionLoading.set(false);
+            if (disposed) return;
+            mentionModelId = id;
+            if (err != null) {
+              LOG.log(java.util.logging.Level.WARNING, "JAIne: could not read the symbols of the model", err);
+              mentionNote = "Kunde inte läsa symbolerna: " + (err.getCause() != null ? err.getCause() : err);
+            } else {
+              LOG.info("JAIne: read " + list.size() + " symbols of the model for @");
+              if (list.isEmpty()) mentionNote = "Modellen har inga symboler att välja.";
+            }
+            mentionSymbols = err == null && list != null ? list : java.util.List.of();
+            mentionRead = System.currentTimeMillis();
+            mentionPopup.refresh();
+          }));
+    }
+    return known;
+  }
+
+  /** The language that Modeling Tool shows the model in; the one of the shell, else the store's. */
+  private se.conciliate.extensions.store.MTLanguageHeader mentionLanguage() {
+    try {
+      se.conciliate.extensions.ui.Shell activeShell = shell;
+      if (activeShell != null) {
+        var language = activeShell.getCurrentLanguage();
+        if (language != null) return language;
+      }
+    } catch (RuntimeException ignored) {
+      // Falls back to the store's language.
+    }
+    try {
+      return store.getCurrentLanguage();
+    } catch (RuntimeException ex) {
+      return null;
+    }
+  }
+
+  private static java.util.List<MentionPopup.Mention> readMentions(
+      se.conciliate.extensions.store.MTModelHeader header,
+      se.conciliate.extensions.drawable.DrawableIconFactory factory,
+      se.conciliate.extensions.store.MTLanguageHeader language) {
+    try {
+      java.util.Map<String, MentionPopup.Mention> found = new java.util.LinkedHashMap<>();
+      java.util.Map<String, javax.swing.Icon> icons = new java.util.HashMap<>();
+      for (var symbol : header.findSymbolHeaders()) {
+        String title = language == null ? null : symbol.getTitle(language);
+        if (title == null || title.isBlank()) title = symbol.getTitle();
+        if (title == null || title.isBlank()) continue;
+        String type = symbol.getType() == null ? "" : symbol.getType().getName();
+        javax.swing.Icon icon = null;
+        var variant = symbol.getVariant();
+        if (factory != null && variant != null) {
+          icon = icons.computeIfAbsent(variant.getName(), key -> {
+            try {
+              return factory.createDrawableIcon(variant, new java.awt.Dimension(16, 16));
+            } catch (RuntimeException ex) {
+              return null;
+            }
+          });
+        }
+        found.putIfAbsent(symbol.getUUID(), new MentionPopup.Mention(symbol.getUUID(), title, type, icon));
+      }
+      return new java.util.ArrayList<>(found.values());
+    } catch (Exception ex) {
+      throw new IllegalStateException("Kunde inte läsa symbolerna", ex);
+    }
+  }
+
   private static final String[] SPINNER = {"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"};
 
   /** Shows a spinner and how far the answer has come while the model works; asks the agent once a second. */
@@ -885,6 +1035,7 @@ public final class JaineChatPanel extends JPanel {
 
   /** As {@link #reopenActiveModel()}; quiet, it says nothing when the model was read again. */
   private void reopenModel(boolean quiet) {
+    invalidateMentions();
     se.conciliate.extensions.ui.Shell activeShell = shell;
     se.conciliate.extensions.ui.Binder activeBinder = binder;
     if (activeShell == null || activeBinder == null) {
@@ -2794,6 +2945,12 @@ public final class JaineChatPanel extends JPanel {
     if (SwingUtilities.isEventDispatchThread()) closeDialogs.run();
     else SwingUtilities.invokeLater(closeDialogs);
     store.removeRepositoryStateListener(repositoryListener);
+    try {
+      store.getModelStore().removeMTModelStoreListener(mentionModelListener);
+      store.getSymbolStore().removeMTSymbolStoreListener(mentionSymbolListener);
+    } catch (RuntimeException ignored) {
+      // Nothing more to remove.
+    }
   }
 
   private void sendMessage() {
@@ -2856,6 +3013,7 @@ public final class JaineChatPanel extends JPanel {
       return;
     }
 
+    final java.util.List<MentionPopup.Mention> mentioned = mentionPopup.take(message);
     input.setText("");
     appendUser(message);
     setBusyUi(true);
@@ -2873,7 +3031,7 @@ public final class JaineChatPanel extends JPanel {
                 if (source == null && sid != null)
                   return client.chatInteractive(message, sid, context.id(), context.name(),
                       activeModel == null ? null : activeModel[0], activeModel == null ? null : activeModel[1],
-                      expectedProvider, request -> askApproval(request, approvedTools));
+                      mentioned, expectedProvider, request -> askApproval(request, approvedTools));
                 if (source == null) return client.chat(message, sid, context.id(), context.name(), expectedProvider);
                 return client.chatWithSource(message, sid, context.id(), context.name(),
                     source.context().target(), source.context().projectId(), source.sourceId(),
@@ -2898,6 +3056,8 @@ public final class JaineChatPanel extends JPanel {
                       applyPendingContextChange();
                       busy.set(false);
                       stopProgress();
+                      // The agent may have changed the model, also without the model being read again.
+                      invalidateMentions();
                       setBusyUi(false);
                       if (!approvedTools.isEmpty() && (err != null || result == null || result.httpStatus() != 200
                           || (result.error() != null && !result.error().isBlank())))
@@ -2933,7 +3093,7 @@ public final class JaineChatPanel extends JPanel {
                         // Keep the current provider choice: never continue silently on another provider.
                         appendSystem("HTTP 409 error: " + (result.error() == null ? ""
                             : result.error().replace(JaineConfig.agentToken(), "[token]")));
-                        appendSystem("Sessionen kan inte användas. Välj Ny session eller Välj provider och modell.");
+                        appendSystem("Sessionen kan inte användas. Välj Töm chatten eller Välj provider och modell.");
                         status.setText("agent: HTTP 409");
                         return;
                       }

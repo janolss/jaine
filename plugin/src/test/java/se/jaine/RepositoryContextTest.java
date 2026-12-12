@@ -267,7 +267,7 @@ public final class RepositoryContextTest {
         try { ((JButton) field(panel, "newSession")).doClick(); }
         catch (Exception ex) { throw new RuntimeException(ex); }
       });
-      check(!history(panel).contains("efter byte") && history(panel).contains("Ny session."), "New session did not clear the chat");
+      check(!history(panel).contains("efter byte") && history(panel).contains("Chatten är tömd."), "New session did not clear the chat");
       check(draft(panel).equals("utkast i samma repo"), "New session changed the draft without a context switch");
 
       send(panel, "före tyst byte");

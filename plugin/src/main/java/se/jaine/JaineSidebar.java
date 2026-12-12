@@ -17,6 +17,17 @@ public final class JaineSidebar implements Sidebar {
   private JaineChatPanel panel;
   private volatile Shell shell;
   private volatile Binder binder;
+  private volatile se.conciliate.extensions.drawable.DrawableIconFactory iconFactory;
+
+  public void bindIconFactory(se.conciliate.extensions.drawable.DrawableIconFactory factory) {
+    this.iconFactory = factory;
+    if (panel != null) panel.setIconFactory(factory);
+  }
+
+  public void unbindIconFactory(se.conciliate.extensions.drawable.DrawableIconFactory factory) {
+    if (this.iconFactory == factory) this.iconFactory = null;
+    if (panel != null) panel.setIconFactory(this.iconFactory);
+  }
 
   public void bindShell(Shell shell) {
     this.shell = shell;
@@ -82,6 +93,7 @@ public final class JaineSidebar implements Sidebar {
     if (panel == null) {
       panel = new JaineChatPanel(store);
       panel.setUiServices(shell, binder);
+      panel.setIconFactory(iconFactory);
     }
     return panel;
   }
