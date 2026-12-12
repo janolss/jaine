@@ -41,6 +41,8 @@
 .stepper li.current::before { background: var(--accent); border-color: var(--accent); color: var(--accent-text); box-shadow: 0 0 0 4px #2457bd33; }
 .stepper small { display: block; font-weight: 400; color: var(--muted); margin-top: 2px; }
 .phase-title { font-size: 1.25rem; font-weight: 700; margin: .15rem 0 .5rem; }
+#step { margin-top: 1.25rem; }
+.ims-actions:has(#stop) { margin-top: 1.25rem; }
 #work-bar { width: 100%; height: 10px; accent-color: var(--accent); }
 .worklist { columns: 2; list-style: none; padding: 0; margin: .5rem 0 0; font-size: 14px; }
 .ims-page .worklist li { margin: .25rem 0; }
@@ -50,3 +52,8 @@
 .plan-items { list-style: none; padding: 0; margin: .5rem 0 0; font-size: 14px; }
 .plan-items li { margin: .25rem 0; }
 #connection:empty { display: none; }
+.decision-section { margin-top: 1.5rem; padding-top: 1.25rem; border-top: 1px solid var(--line); }
+.decision-section h2 { margin-top: 0; }
+#decision-detail .rich p { margin: .5rem 0; }
+#decision-detail .rich ul, #decision-detail .rich ol { margin: .25rem 0 .75rem; padding-left: 1.25rem; }
+#decision-detail button, #decision-detail > span { margin: .15rem .35rem .15rem 0; }

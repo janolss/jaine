@@ -98,26 +98,26 @@
             <button id="resume" type="button" class="primary">Fortsätt</button>
             <button id="fork" type="button" class="quiet">Gör om från kontrollpunkt</button>
           </div>
-        </article>
-        <article id="decision-card" class="step-card" hidden>
-          <h2>Nästa beslut</h2>
-          <div id="decision-detail"></div>
-          <p id="decision-policy"></p>
-          <label for="decision-note">Kommentar vid riktad ändring</label>
-          <textarea id="decision-note" rows="3"></textarea>
-          <div class="ims-actions">
-            <button id="approve" type="button" class="primary">Godkänn</button>
-            <button id="request-changes" type="button" class="quiet">Begär riktad ändring</button>
-          </div>
+          <section id="decision-card" class="decision-section" hidden>
+            <h2>Nästa beslut</h2>
+            <div id="decision-detail"></div>
+            <p id="decision-policy"></p>
+            <label for="decision-note">Kommentar vid riktad ändring</label>
+            <textarea id="decision-note" rows="3"></textarea>
+            <div class="ims-actions">
+              <button id="approve" type="button" class="primary">Godkänn</button>
+              <button id="request-changes" type="button" class="quiet">Begär riktad ändring</button>
+            </div>
+          </section>
         </article>
       </div>
       <section class="step-card">
-        <h2>Fråga eller kommentera</h2>
+        <h2>Chat</h2>
         <ol id="chat-log" aria-live="polite"></ol>
         <form id="message-form">
           <label for="message-text">Meddelande</label>
           <textarea id="message-text" rows="3"></textarea>
-          <button id="message-send" type="submit" class="quiet">Skicka meddelande</button>
+          <button id="message-send" type="submit" class="quiet">Skicka</button>
         </form>
         <p id="message-status" role="status"></p>
       </section>
