@@ -83,7 +83,7 @@ public final class JaineChatPanel extends JPanel {
   private boolean updatingBoxes;
   private final javax.swing.JCheckBox allowChanges = new javax.swing.JCheckBox("Tillåt ändringar");
   private volatile boolean allowChangesOn;
-  private final javax.swing.JCheckBox followChanges = new javax.swing.JCheckBox("Följ ändringar");
+  private final javax.swing.JCheckBox followChanges = new javax.swing.JCheckBox("Följ ändringar", true);
   private final ChangeFollower follower = new ChangeFollower(client, changes ->
       SwingUtilities.invokeLater(() -> changesFollowed(changes)));
   /** The models changed since the last look, the latest last. */
@@ -636,6 +636,8 @@ public final class JaineChatPanel extends JPanel {
         followedUnknown = false;
       }
     });
+    // On from the start, so the box and the follower agree.
+    if (followChanges.isSelected()) follower.start();
     send.addActionListener(e -> sendMessage());
     input.addActionListener(e -> sendMessage());
     chooseModel.addActionListener(e -> chooseModel());
