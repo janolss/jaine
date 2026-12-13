@@ -50,6 +50,7 @@ impl AgentFactory for Factory {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "folder import is not built for Windows")]
 async fn the_agent_reads_a_passage_after_the_old_extract_limit_and_goes_on_without_asking() {
     let root = std::fs::canonicalize(std::env::temp_dir())
         .unwrap()

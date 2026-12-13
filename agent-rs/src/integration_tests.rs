@@ -437,7 +437,7 @@ async fn source_pages_are_bounded_isolated_and_fail_closed() {
     assert_eq!(last["sources"].as_array().unwrap().len(), 11);
     assert_eq!(last["next_cursor"], Value::Null);
     drop(restarted);
-    fs::remove_dir_all(root).unwrap();
+    remove_server_data(root);
 }
 
 #[tokio::test]
@@ -724,7 +724,7 @@ async fn source_snapshots_are_private_bounded_immutable_and_persistent() {
     );
     assert_eq!(fs::read_to_string(&outside).unwrap(), "sentinel");
     drop(restarted);
-    fs::remove_dir_all(root).unwrap();
+    remove_server_data(root);
 }
 
 #[tokio::test]
@@ -3775,7 +3775,7 @@ async fn projects_are_authenticated_persistent_isolated_and_fail_closed() {
         StatusCode::SERVICE_UNAVAILABLE
     );
     drop(agent);
-    fs::remove_dir_all(root).unwrap();
+    remove_server_data(root);
 }
 
 #[tokio::test]
@@ -8626,7 +8626,7 @@ async fn selected_local_source_is_one_turn_only_and_ollama_only() {
     drop(disabled_agent);
     drop(agent);
     drop(mock);
-    fs::remove_dir_all(root).unwrap();
+    remove_server_data(root);
 }
 
 /// An Ollama that streams its reply in two parts and holds the second one back
@@ -9258,5 +9258,14 @@ async fn removed_project_ims_routes_are_unavailable() {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
+    }
+}
+
+/// Removes the directory of a test that started the server. The server keeps its IMS run
+/// store open for the life of the process, and Windows does not delete an open file.
+fn remove_server_data(root: impl AsRef<std::path::Path>) {
+    let removed = std::fs::remove_dir_all(root);
+    if !cfg!(windows) {
+        removed.unwrap();
     }
 }

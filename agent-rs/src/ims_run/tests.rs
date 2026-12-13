@@ -4279,9 +4279,7 @@ pub(crate) mod agent_loop {
     #[tokio::test]
     async fn codex_planner_drives_ims_source_tool_and_receives_its_result() {
         let _guard = crate::codex::TEST_RUNTIME_LOCK.lock().await;
-        let parent = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("target")
-            .join(format!("codex-ims-{}", uuid::Uuid::new_v4()));
+        let parent = crate::codex::mock_parent("codex-ims");
         let agent = crate::config::Config {
             port: 0,
             agent_token: "synthetic-agent-secret".into(),
@@ -5371,18 +5369,22 @@ mod delivery_after_build {
 
     const RUN: &str = "6b8cf2a1-5178-4f92-8364-cfbb6e1771a8";
 
+    /// A checkout is readable by others, and the store only opens a private file.
+    fn private_copy(from: &str, to: &std::path::Path) {
+        crate::platform::private_fs::replace_private(to, &std::fs::read(from).unwrap()).unwrap();
+    }
+
     fn fixture() -> (Store, i64, std::path::PathBuf) {
         let dir = std::env::temp_dir().join(format!("jaine-fixture-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("runs.sqlite3");
-        std::fs::copy(
+        private_copy(
             concat!(
                 env!("CARGO_MANIFEST_DIR"),
                 "/tests/fixtures/ims_run/delivery-after-build.sqlite3"
             ),
             &path,
-        )
-        .unwrap();
+        );
         let store = Store::open(&path).unwrap();
         let epoch = store.claim(RUN).unwrap();
         (store, epoch, dir)
@@ -5666,14 +5668,13 @@ mod delivery_after_build {
     fn data_with_fixture() -> (std::path::PathBuf, std::sync::Arc<Store>, String) {
         let data = std::env::temp_dir().join(format!("jaine-leftovers-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(data.join("ims-runs")).unwrap();
-        std::fs::copy(
+        private_copy(
             concat!(
                 env!("CARGO_MANIFEST_DIR"),
                 "/tests/fixtures/ims_run/delivery-after-build.sqlite3"
             ),
-            data.join("ims-runs").join(super::store::DB_NAME),
-        )
-        .unwrap();
+            &data.join("ims-runs").join(super::store::DB_NAME),
+        );
         let store = std::sync::Arc::new(
             Store::open(&data.join("ims-runs").join(super::store::DB_NAME)).unwrap(),
         );
