@@ -6317,6 +6317,7 @@ async fn ollama_provider_contract_preserves_request_response_and_error() {
         state.chats[0],
         json!({
             "model": "test-model",
+            "truncate": false,
             "stream": false,
             "messages": [{"role": "user", "content": "Hej"}],
             "tools": [{"type": "function", "function": {"name": "find_models"}}]
@@ -8678,8 +8679,9 @@ async fn streaming_ollama(
                     socket.write_all(models.as_bytes()).await.unwrap();
                     return;
                 }
-                // Only the model streams; modelM8 is asked for its tools on the same address.
-                if head.starts_with("post /mcp") {
+                // Only the model streams; the tool list and facts about the context are
+                // asked for on the same address.
+                if !head.starts_with("post /api/chat") {
                     return;
                 }
                 seen.lock()
@@ -8865,6 +8867,44 @@ async fn the_progress_shows_the_answer_while_it_is_written() {
     assert_eq!(reply["reply"], "Det finns agent-ytan klar");
     assert_eq!(requests.lock().unwrap()[0]["stream"], true);
     crate::sessions::clear_session(session).unwrap();
+}
+
+#[tokio::test]
+async fn an_answer_cut_short_for_lack_of_room_says_so() {
+    for (session, content) in [("cut-answer", "Det finns tre"), ("cut-empty", "")] {
+        let (url, _requests, _release) = streaming_ollama(
+            vec![json!({
+                "message": {"role": "assistant", "content": content},
+                "done": true,
+                "done_reason": "length"
+            })],
+            vec![],
+        )
+        .await;
+        let mut config = test_config(&url, 5000, true, 6);
+        config.agent_token = "agent-secret".into();
+        let agent = serve(crate::router(config)).await;
+        let mut question = request("Hej");
+        question["sessionId"] = json!(session);
+        question["interactiveApproval"] = json!(true);
+        let reply = reqwest::Client::new()
+            .post(format!("{}/v1/chat", agent.url))
+            .bearer_auth("agent-secret")
+            .json(&question)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        if content.is_empty() {
+            assert!(reply.contains("fick slut på utrymme"), "{reply}");
+        } else {
+            assert!(reply.contains("Det finns tre"), "{reply}");
+            assert!(reply.contains("Svaret klipptes"), "{reply}");
+        }
+        crate::sessions::clear_session(session).unwrap();
+    }
 }
 
 #[tokio::test]

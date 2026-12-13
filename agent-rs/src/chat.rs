@@ -612,6 +612,11 @@ async fn grounded_until_stopped<E: From<String>>(
     Ok(stopped_reply(request, session_id, vec![])?)
 }
 
+/// Added to an answer that stopped because the model had no room for more.
+const CUT_OFF: &str =
+    "(Svaret klipptes här: modellen hade inte utrymme för mer. Be den fortsätta.)";
+const OUT_OF_ROOM: &str = "Modellen fick slut på utrymme innan den hade svarat. Börja en ny chatt eller ställ en snävare fråga.";
+
 /// A task with several changes needs a round per step. Each approval adds one,
 /// so the limit does not cut a turn off after it has changed 2c8.
 fn extra_rounds(request: &ChatRequest) -> usize {
@@ -1570,6 +1575,7 @@ pub(crate) async fn handle_agent_tool_loop<P: LlmProvider>(
             }
         }
         let calls = assistant.tool_calls.clone();
+        let cut_off = assistant.cut_off;
         let reply = assistant.content.trim().to_string();
         messages.push(assistant);
         if source_context.is_some() && !calls.is_empty() {
@@ -1579,6 +1585,12 @@ pub(crate) async fn handle_agent_tool_loop<P: LlmProvider>(
             ));
         }
         if calls.is_empty() {
+            if reply.is_empty() && cut_off {
+                return Err(GroundedError::Planner(
+                    ProviderErrorKind::InvalidResponse,
+                    OUT_OF_ROOM.into(),
+                ));
+            }
             if reply.is_empty() {
                 let unanswered = messages.pop().and_then(|message| message.thinking);
                 let thinking = unanswered.as_deref().unwrap_or_default();
@@ -1621,8 +1633,20 @@ pub(crate) async fn handle_agent_tool_loop<P: LlmProvider>(
                 messages.push(Message::new("user", crate::lists::NO_ROWS));
                 continue;
             }
-            let reply = listings.finish(&reply);
+            let mut reply = listings.finish(&reply);
+            if cut_off {
+                reply.push_str("\n\n");
+                reply.push_str(CUT_OFF);
+            }
+            let first_answer = !get_session_turns(session_id)?
+                .iter()
+                .any(|turn| matches!(turn.role, TurnRole::Assistant));
             append_session_turn(session_id, TurnRole::Assistant, &reply)?;
+            // Said once, and not kept in the history that goes back to the model.
+            if first_answer && let Some(warning) = client.context_warning().await {
+                reply.push_str("\n\n");
+                reply.push_str(&warning);
+            }
             return Ok(ChatResponse {
                 session_id: session_id.to_string(),
                 reply,

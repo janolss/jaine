@@ -24,6 +24,26 @@ pub enum OllamaError {
     },
     #[error("{0}")]
     InvalidResponse(String),
+    /// The conversation is longer than the context the model runs with.
+    #[error(
+        "Konversationen ryms inte i modellens kontext{}. Börja en ny chatt, eller höj Ollamas kontextlängd (OLLAMA_CONTEXT_LENGTH, gärna minst {MIN_AGENT_CONTEXT}) och starta om Ollama.",
+        limit.map(|tokens| format!(" ({tokens} tokens)")).unwrap_or_default()
+    )]
+    ContextFull { limit: Option<u64> },
+}
+
+/// The context Ollama's documentation asks for at least, for agents.
+const MIN_AGENT_CONTEXT: u64 = 64_000;
+
+/// The limit named in Ollama's refusal of a request that does not fit, if it is one.
+fn context_refusal(said: &str) -> Option<Option<u64>> {
+    let (_, rest) = said.split_once("exceeds the available context size")?;
+    Some(
+        rest.trim_start()
+            .strip_prefix('(')
+            .and_then(|rest| rest.split_whitespace().next())
+            .and_then(|tokens| tokens.parse().ok()),
+    )
 }
 
 fn http_error_description(error: &reqwest::Error) -> &'static str {
@@ -94,6 +114,12 @@ pub struct OllamaClient {
     max_output: Option<u64>,
     /// The model's own facts, read once for the lifetime of this client.
     facts: tokio::sync::Mutex<Option<ContextDescription>>,
+}
+
+/// Whether a listed model can answer at all, which an embedding model cannot. An
+/// older Ollama says nothing about it, and then the model is kept.
+fn can_chat(capabilities: &[String]) -> bool {
+    capabilities.is_empty() || capabilities.iter().any(|name| name == "completion")
 }
 
 /// How long one read of context information may take.
@@ -375,6 +401,8 @@ impl OllamaClient {
         #[derive(Deserialize)]
         struct Model {
             name: String,
+            #[serde(default)]
+            capabilities: Vec<String>,
         }
         #[derive(Deserialize)]
         struct Models {
@@ -386,7 +414,12 @@ impl OllamaClient {
                 "Ollama /api/tags returned an empty model name".into(),
             ));
         }
-        Ok(body.models.into_iter().map(|model| model.name).collect())
+        Ok(body
+            .models
+            .into_iter()
+            .filter(|model| can_chat(&model.capabilities))
+            .map(|model| model.name)
+            .collect())
     }
 }
 
@@ -397,6 +430,8 @@ impl LlmProvider for OllamaClient {
         #[derive(Deserialize)]
         struct Model {
             name: Option<String>,
+            #[serde(default)]
+            capabilities: Vec<String>,
         }
         #[derive(Deserialize)]
         struct Models {
@@ -407,6 +442,7 @@ impl LlmProvider for OllamaClient {
         Ok(body
             .models
             .into_iter()
+            .filter(|m| can_chat(&m.capabilities))
             .filter_map(|m| m.name.filter(|n| !n.is_empty()))
             .collect())
     }
@@ -418,7 +454,7 @@ impl LlmProvider for OllamaClient {
     async fn send(&self, messages: &[Message], tools: &Value) -> Result<Message, OllamaError> {
         let result = self.post_chat(&self.request(messages, tools)).await;
         self.log_call(&result, None);
-        result.map(|reply| reply.message)
+        result.map(ChatResponse::into_message)
     }
 
     fn inference_timeout(&self) -> Duration {
@@ -427,6 +463,18 @@ impl LlmProvider for OllamaClient {
 
     async fn describe_context(&self) -> Option<ContextDescription> {
         Some(self.context_description().await)
+    }
+
+    async fn context_warning(&self) -> Option<String> {
+        let description = self.context_description().await;
+        // The MLX runner reads past the context it reports.
+        if description.runner.as_deref() == Some("mlx") {
+            return None;
+        }
+        let tokens = description.runtime?.tokens;
+        (tokens < MIN_AGENT_CONTEXT).then(|| {
+            format!("Obs: Ollama kör modellen med {tokens} tokens i kontext. JAIne behöver gärna minst {MIN_AGENT_CONTEXT} (OLLAMA_CONTEXT_LENGTH).")
+        })
     }
 
     async fn context_window(&self) -> Option<u64> {
@@ -503,7 +551,7 @@ impl LlmProvider for OllamaClient {
             })
             .await;
         self.log_call(&result, first_answer);
-        result.map(|reply| reply.message)
+        result.map(ChatResponse::into_message)
     }
 }
 
@@ -515,6 +563,14 @@ struct ChatResponse {
     usage: Usage,
     #[serde(skip)]
     first_token_ms: Option<u64>,
+}
+
+impl ChatResponse {
+    /// The message, marked if the model ran out of room while writing it.
+    fn into_message(mut self) -> Message {
+        self.message.cut_off = self.usage.done_reason.as_str() == Some("length");
+        self.message
+    }
 }
 
 /// Only logged, so an unexpected value must not reject the reply.
@@ -661,6 +717,8 @@ impl OllamaClient {
             "stream": false,
             "messages": messages,
             "tools": tools,
+            // Otherwise Ollama drops the oldest messages without saying so.
+            "truncate": false,
         });
         if let Some(tokens) = self.max_output {
             request["options"] = json!({"num_predict": tokens});
@@ -830,6 +888,11 @@ impl OllamaClient {
                     "ollama.error",
                     json!({"url": "/api/chat", "status": status.as_u16(), "body": said}),
                 );
+            }
+            if status.as_u16() == 400
+                && let Some(limit) = context_refusal(&said)
+            {
+                return Err(OllamaError::ContextFull { limit });
             }
             let detail = Some(said.chars().take(400).collect::<String>())
                 .filter(|text| !text.trim().is_empty());
@@ -1079,6 +1142,80 @@ mod context_tests {
             assert_eq!(described.runtime_state, Some("unavailable"));
             assert!(described.runtime.is_none() && described.declared_maximum.is_none());
             assert!(started.elapsed() < CONTEXT_TIMEOUT * 3);
+        }
+    }
+
+    #[test]
+    fn a_refusal_for_length_names_the_limit_and_says_what_to_do() {
+        let said = "request (8472 tokens) exceeds the available context size (2048 tokens), try increasing it";
+        assert_eq!(context_refusal(said), Some(Some(2048)));
+        assert_eq!(context_refusal("model requires more system memory"), None);
+        let error = OllamaError::ContextFull { limit: Some(2048) }.to_string();
+        assert!(
+            error.contains("(2048 tokens)") && error.contains("OLLAMA_CONTEXT_LENGTH"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn history_is_never_dropped_silently() {
+        let sent = Arc::new(Mutex::new(Value::Null));
+        let seen = sent.clone();
+        let server = crate::integration_tests::serve(Router::new().route(
+            "/api/chat",
+            post(move |Json(body): Json<Value>| async move {
+                *seen.lock().unwrap() = body;
+                (
+                    axum::http::StatusCode::BAD_REQUEST,
+                    Json(json!({"error": "request (9 tokens) exceeds the available context size (4 tokens), try increasing it"})),
+                )
+            }),
+        ))
+        .await;
+        let mut config = crate::integration_tests::test_config(&server.url, 2000, true, 1);
+        config.ollama_base_url = server.url.clone();
+        let error = OllamaClient::new(&config)
+            .unwrap()
+            .send(&[Message::new("user", "hej")], &json!([]))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, OllamaError::ContextFull { limit: Some(4) }),
+            "{error:?}"
+        );
+        assert_eq!(sent.lock().unwrap()["truncate"], false);
+    }
+
+    #[tokio::test]
+    async fn a_model_that_cannot_chat_is_not_listed() {
+        let mut answers = mlx();
+        answers.tags = json!({"models": [
+            {"name": "talks", "capabilities": ["completion", "tools"]},
+            {"name": "embeds", "capabilities": ["embedding"]},
+            {"name": "from-an-older-ollama"}
+        ]});
+        let shows = Arc::new(Mutex::new(0));
+        let (client, _server) = client(Arc::new(Mutex::new(answers)), shows).await;
+        let expected = ["talks", "from-an-older-ollama"];
+        assert_eq!(client.list_models().await.unwrap(), expected);
+        assert_eq!(client.list_models_strict().await.unwrap(), expected);
+    }
+
+    #[tokio::test]
+    async fn a_small_context_is_pointed_out_unless_the_runner_ignores_it() {
+        for (runner, context, warns) in [
+            ("llamacpp", 4096, true),
+            ("llamacpp", 131_072, false),
+            ("mlx", 4096, false),
+        ] {
+            let mut answers = mlx();
+            answers.show["details"]["runner"] = json!(runner);
+            answers.ps =
+                json!({"models": [{"name": MODEL, "digest": "d183", "context_length": context}]});
+            let shows = Arc::new(Mutex::new(0));
+            let (client, _server) = client(Arc::new(Mutex::new(answers)), shows).await;
+            let warning = client.context_warning().await;
+            assert_eq!(warning.is_some(), warns, "{runner} {context}: {warning:?}");
         }
     }
 

@@ -105,6 +105,13 @@ Use an isolated test repository. An approved call cannot be undone from JAIne,
 and some tools (for example `apply_model_proposal`) make several changes in one
 call.
 
+**Length limits with Ollama.** JAIne sends `truncate: false`, so a conversation
+that does not fit the model's context fails with a message instead of losing its
+oldest messages. An answer that stops for lack of room is marked as cut off. The
+first answer of a session points out a context below 64 000 tokens. The MLX runner
+reads past the context it reports, so nothing is pointed out for it. Models that
+cannot chat, such as embedding models, are not listed.
+
 ## Write approvals
 
 The agent keeps its own list of modelM8 tools that only read. Every other call,
