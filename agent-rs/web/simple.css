@@ -101,6 +101,15 @@ h1[tabindex="-1"]:focus { outline: none; }
 .message .rich code { font-family: ui-monospace, Menlo, monospace; font-size: 0.92em; background: rgba(0,0,0,.07);
   padding: 1px 4px; border-radius: 3px; }
 .message .rich > :last-child { margin-bottom: 0; }
+.table-wrap { overflow-x: auto; margin: 0 0 8px; border: 1px solid var(--line); border-radius: 6px;
+  background: var(--panel); }
+.message .rich table { border-collapse: collapse; width: 100%; font-size: 14px; line-height: 1.4; }
+.message .rich th, .message .rich td { text-align: left; vertical-align: top; padding: 6px 10px;
+  border-bottom: 1px solid var(--line); overflow-wrap: break-word; min-width: 6rem; max-width: 28rem; }
+.message .rich th { font-weight: 650; color: var(--muted); font-size: 13px; }
+.message .rich tbody tr:last-child td { border-bottom: 0; }
+.message .rich tbody tr:nth-child(even) { background: color-mix(in srgb, var(--soft) 55%, transparent); }
+.message .rich a { color: var(--accent); }
 .message > strong { display: block; margin-bottom: 5px; }
 .message.draft { margin-top: 12px; flex: 0 0 auto; }
 .message.draft::before { content: "JAIne"; display: block; font-weight: bold; margin-bottom: 5px; }

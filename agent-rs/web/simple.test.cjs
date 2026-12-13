@@ -199,6 +199,37 @@ test("a reply with lists and bold is shown as lists, and nothing it writes becom
   assert.equal(list.children[1].children[0].textContent, "Aktivitet");
 });
 
+test("a table in a reply is shown as a table, and only web addresses in it become links", async () => {
+  const { elements, ready } = harness([{ models: [{
+    id: "fixture-model-id", name: "Fixture Model", metadata: { billing: { multiplier: 1.5 } }
+  }] }], {
+    "/v1/chat": [{ reply: "Två:\n\n| Namn | Länk |\n| --- | --- |\n| A \\| B | [öppna](https://x/a) |\n" +
+      "| <i>C</i> | [öppna](javascript:alert) |", error: null }]
+  });
+  await ready;
+  elements["base-url"].value = "https://example.test/mt-backend";
+  elements["api-key"].value = "test-key";
+  await elements.login.emit("click");
+  await elements.connect.emit("click");
+  elements.repository.value = elements.repository.children[1].value;
+  elements.repository.emit("change");
+  await elements.start.emit("click");
+  elements.message.value = "Lista";
+  await elements["chat-form"].emit("submit");
+  const body = elements.conversation.children[1].children[1];
+  const [, wrap] = body.children;
+  assert.equal(wrap.className, "table-wrap");
+  const [head, rows] = wrap.children[0].children;
+  assert.equal(head.children[0].children.length, 2);
+  assert.equal(rows.children.length, 2);
+  assert.equal(rows.children[0].children[0].children[0].textContent, "A | B");
+  const link = rows.children[0].children[1].children[0];
+  assert.equal(link.href, "https://x/a");
+  assert.equal(link.rel, "noopener noreferrer");
+  assert.equal(rows.children[1].children[0].children[0].textContent, "<i>C</i>");
+  assert.equal(rows.children[1].children[1].children[0].textContent, "[öppna](javascript:alert)");
+});
+
 test("login, select an available model and repo, and chat", async () => {
   const { elements, calls, ready } = harness([{ models: [{
     id: "fixture-model-id", name: "Fixture Model", metadata: { billing: { multiplier: 1.5 } }

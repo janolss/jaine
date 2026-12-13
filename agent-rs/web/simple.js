@@ -500,11 +500,14 @@ async function loadProviders() {
 }
 
 // Answers are shown as text. A small fixed part of markdown is read: "- " and "1. " lists, **bold**,
-// `code` and "#" headings (as bold lines). Nothing the model writes becomes markup of its own, and text
-// without any of this is shown exactly as written.
+// `code`, "#" headings (as bold lines) and tables, where a [link](https://…) can be opened. Nothing
+// the model writes becomes markup of its own, and text without any of this is shown exactly as written.
 const LIST_ITEM = /^\s*(?:[-*•]|\d+[.)])\s+(.*)$/;
 const HEADING = /^\s{0,3}#{1,6}\s+(.*?)\s*#*\s*$/;
 const INLINE = /\*\*([^*\n]+)\*\*|`([^`\n]+)`/g;
+const TABLE_ROW = /^\s*\|.*\|\s*$/;
+const TABLE_RULE = /^\s*\|(\s*:?-{3,}:?\s*\|)+\s*$/;
+const CELL_LINK = /^\[([^\]]+)\]\((https?:\/\/[^\s()]+)\)$/;
 
 function addInline(parent, text) {
   let last = 0;
@@ -518,9 +521,51 @@ function addInline(parent, text) {
   if (last < text.length) parent.append(document.createTextNode(text.slice(last)));
 }
 
+function tableCells(line) {
+  return line.trim().slice(1, -1).split(/(?<!\\)\|/).map(cell => cell.trim().replace(/\\\|/g, "|"));
+}
+
+function addCell(row, kind, text) {
+  const cell = document.createElement(kind);
+  const link = CELL_LINK.exec(text);
+  if (link) {
+    const anchor = document.createElement("a");
+    anchor.textContent = link[1];
+    anchor.href = link[2];
+    anchor.target = "_blank";
+    anchor.rel = "noopener noreferrer";
+    // Where it leads is shown before it is opened.
+    anchor.title = link[2];
+    cell.append(anchor);
+  } else addInline(cell, text);
+  row.append(cell);
+}
+
+// A table scrolls sideways by itself, so a wide one does not widen the conversation.
+function table(header, rows) {
+  const wrap = document.createElement("div");
+  wrap.className = "table-wrap";
+  wrap.tabIndex = 0;
+  const element = document.createElement("table");
+  const head = document.createElement("thead");
+  const headRow = document.createElement("tr");
+  for (const text of header) addCell(headRow, "th", text);
+  head.append(headRow);
+  const content = document.createElement("tbody");
+  for (const cells of rows) {
+    const row = document.createElement("tr");
+    for (const text of cells) addCell(row, "td", text);
+    content.append(row);
+  }
+  element.append(head, content);
+  wrap.append(element);
+  return wrap;
+}
+
 function renderText(body, text, markdown = true) {
   const lines = String(text).split("\n");
-  if (!markdown || !lines.some(line => LIST_ITEM.test(line) || HEADING.test(line) || new RegExp(INLINE.source).test(line))) {
+  if (!markdown || !lines.some((line, at) => LIST_ITEM.test(line) || HEADING.test(line) ||
+      TABLE_RULE.test(lines[at + 1] || "") && TABLE_ROW.test(line) || new RegExp(INLINE.source).test(line))) {
     body.textContent = text;
     return;
   }
@@ -528,7 +573,18 @@ function renderText(body, text, markdown = true) {
   const blocks = [];
   let paragraph = null;
   let list = null;
-  for (const line of lines) {
+  for (let at = 0; at < lines.length; at++) {
+    const line = lines[at];
+    if (TABLE_ROW.test(line) && TABLE_RULE.test(lines[at + 1] || "")) {
+      const rows = [];
+      let end = at + 2;
+      while (end < lines.length && TABLE_ROW.test(lines[end])) rows.push(tableCells(lines[end++]));
+      blocks.push(table(tableCells(line), rows));
+      paragraph = null;
+      list = null;
+      at = end - 1;
+      continue;
+    }
     const item = LIST_ITEM.exec(line);
     const heading = HEADING.exec(line);
     if (item) {
@@ -574,8 +630,14 @@ function showMessage(role, text) {
   const body = document.createElement("div");
   renderText(body, text, role !== "Du");
   element.append(title, body);
-  $("conversation").append(element);
-  element.scrollIntoView({ block: "nearest" });
+  const conversation = $("conversation");
+  const question = conversation.children[conversation.children.length - 1];
+  conversation.append(element);
+  const chat = element.closest ? element.closest(".chat") : null;
+  // An answer longer than the view is read from its start, with the question above it.
+  if (role === "JAIne" && chat && question && element.offsetHeight > chat.clientHeight - 80) {
+    question.scrollIntoView({ block: "start" });
+  } else element.scrollIntoView({ block: "nearest" });
 }
 
 function decisionSummary(approvals) {

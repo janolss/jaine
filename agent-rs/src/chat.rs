@@ -964,7 +964,7 @@ fn describe_write_scope(result: &Value, repository: &str) -> Option<&'static str
     })
 }
 
-fn system_prompt(named_tools: Option<&Value>) -> String {
+fn system_prompt(named_tools: Option<&Value>, has_lists: bool) -> String {
     let tools = match named_tools {
         Some(schemas) => {
             let names = schemas
@@ -1003,6 +1003,23 @@ fn system_prompt(named_tools: Option<&Value>) -> String {
         "Never write identifiers (UUIDs, ids) in your answer: the user cannot use them. Name things by their titles.".to_string(),
         "Before the user's latest message JAIne adds details for this message, marked [JAIne]: the current repository and any selected model.".to_string(),
     ];
+    if has_lists {
+        // These replace the routes that go through searches, which return pages and matches.
+        lines.retain(|line| {
+            ![
+                "- List processes/models",
+                "- List or count roles",
+                "- Document list in a repository",
+            ]
+            .iter()
+            .any(|route| line.starts_with(route))
+        });
+        lines.extend(
+            crate::lists::INSTRUCTIONS
+                .iter()
+                .map(|line| line.to_string()),
+        );
+    }
     lines.push(
         "Answer in the language of the user's message, briefly and clearly. Do not invent data."
             .to_string(),
@@ -1213,7 +1230,12 @@ async fn prompt_start(
             None => tools::tools_json(),
         }
     };
-    let mut system = system_prompt(named_tools.then_some(&tool_schemas));
+    let has_lists = tool_schemas.as_array().is_some_and(|tools| {
+        tools
+            .iter()
+            .any(|tool| tool["function"]["name"] == crate::lists::TOOL)
+    });
+    let mut system = system_prompt(named_tools.then_some(&tool_schemas), has_lists);
     if experimental {
         system.push_str(TEST_MODE_INSTRUCTIONS);
     }
@@ -1464,6 +1486,8 @@ pub(crate) async fn handle_agent_tool_loop<P: LlmProvider>(
     }
     messages.push(Message::new("user", current_message));
     let mut tools_used = Vec::new();
+    let mut listings = crate::lists::Listings::default();
+    let mut asked_for_list = false;
 
     let mut round = 0;
     // Whether the current round has already been asked a second time.
@@ -1493,10 +1517,8 @@ pub(crate) async fn handle_agent_tool_loop<P: LlmProvider>(
             if let Some(approver) = &req.approver {
                 match written {
                     Written::Thinking => approver.model_thinking(),
-                    Written::Answer(answer) => approver.drafting(visible_draft(
-                        config,
-                        web_key.as_deref(),
-                        answer.trim_start(),
+                    Written::Answer(answer) => approver.drafting(crate::lists::visible(
+                        visible_draft(config, web_key.as_deref(), answer.trim_start()),
                     )),
                 }
             }
@@ -1577,6 +1599,12 @@ pub(crate) async fn handle_agent_tool_loop<P: LlmProvider>(
                     "Modellen returnerade tomt svar (inga tool_calls, ingen content)".into(),
                 ));
             }
+            if !asked_for_list && listings.lacks_call(&reply) {
+                asked_for_list = true;
+                messages.push(Message::new("user", crate::lists::CALL_FIRST));
+                continue;
+            }
+            let reply = listings.finish(&reply);
             append_session_turn(session_id, TurnRole::Assistant, &reply)?;
             return Ok(ChatResponse {
                 session_id: session_id.to_string(),
@@ -1626,6 +1654,11 @@ pub(crate) async fn handle_agent_tool_loop<P: LlmProvider>(
                 result.map(|(text, _)| text)
             }
             .map_err(GroundedError::Modelm8)?;
+            let result = if name == crate::lists::TOOL {
+                listings.take(result)
+            } else {
+                result
+            };
             let mut message = Message::new("tool", result);
             message.tool_name = Some(name.clone());
             messages.push(message);
@@ -1634,6 +1667,16 @@ pub(crate) async fn handle_agent_tool_loop<P: LlmProvider>(
     // Stopped during the last round: say so instead of reporting the round limit.
     if is_stopped(req) {
         return Ok(stopped_reply(req, session_id, tools_used)?);
+    }
+    // What was fetched is worth more to the user than the round limit.
+    if let Some(reply) = listings.unanswered() {
+        append_session_turn(session_id, TurnRole::Assistant, &reply)?;
+        return Ok(ChatResponse {
+            session_id: session_id.to_string(),
+            reply,
+            tools_used,
+            error: None,
+        });
     }
     Err(GroundedError::Planner(
         ProviderErrorKind::Other,
