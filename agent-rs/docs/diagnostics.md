@@ -100,3 +100,82 @@ tool results, user text, or logs kept by providers or a separate modelM8 server.
 Ollama transport errors in chat and health do not contain the URL; for HTTP
 errors the status is shown but not the response body. The start-up log does not
 show the Ollama URL.
+
+
+### IMS inference events
+
+The IMS status snapshot exposes `activeInference` with the request ID, start time and latest observed transport state. Timeout, success and provider error close that attempt in `provider.finished`. Stop and restart also retire a pending attempt and distinguish cancellation from an unknown outcome.
+
+When the worker observes completion, the terminal event records separately measured wall time and request composition, provider-reported usage when available, and calculated rates. For Ollama the request size is the UTF-8 byte length of the HTTP body. Copilot can report token usage, request bytes and time to first token from its SDK. Provider usage describes the latest reported event if a planner made multiple internal requests. Fields the adapter cannot observe are null. A context estimate is a byte-based heuristic and is labeled separately from provider token counts. A derived prefill rate uses uncached input tokens when the provider supplies a cache count.
+
+Match `requestId` to `inference.requestId` on tools, write intents, checkpoints and decision requests. Use `toolCallId` and `opId` for the write journal, and `decisionId` to follow the user's response. Provider activity and timing events leave the revision used for decision approval alone. With debug logging enabled, `ims.inference` also records terminal attempts, including cancellation when the worker lost ownership. Fast successful status/event polls are filtered by default. Slow polls and errors still appear. Set `JAINE_DEBUG_LOG_FULL=1` for full poll logging and IMS Ollama payload diagnostics.
+
+A `tool.completed` event with `ok` false carries `error`: the first 300 characters of the answer the agent got. Call arguments are not stored, but a parse or validation message can quote a value from them.
+
+### Context limits
+
+`contextLimits` in `provider.finished` keeps each statement about the context window apart, with its source and the time it was read. No `num_ctx` is sent. How the limit is used is described under [context budget](#context-budget).
+
+| Field | Meaning |
+|---|---|
+| `declaredMaximum` | The model's `context_length` from Ollama `/api/show`. It is not a tested working budget. |
+| `modelParameter` | A `num_ctx` stored with the model, from `/api/show`. |
+| `requested` | What JAIne asked for. Empty, because JAIne sends no `num_ctx`. |
+| `operatorReported` | `contextLimit` from `JAINE_IMS_INFERENCE`. |
+| `runtime` | `context_length` for the loaded model from `/api/ps`, read after each attempt. |
+| `runtimeState` | `loaded`, `notLoaded`, `digestMismatch` or `unavailable`. |
+| `verifiedEffective` | Empty until a controlled test has proven a limit. |
+
+The two can differ widely: an MLX model may report 65 536 for the loaded model and declare 1 048 576. `model`, `modelDigest`, `runner` and `serverVersion` identify what was observed. The model's facts are read once per worker. Each read has a two-second limit, and a failed read leaves its field empty without affecting the request. Providers other than Ollama report only the operator's value.
+
+### Context budget
+
+The limit the provider runs the model with governs: Ollama's `runtime` value, read before each request (the model is loaded first if needed), otherwise `contextLimit` from `JAINE_IMS_INFERENCE`. The input budget is the limit less 8 000 tokens for the reply and a margin of 2 % (10 % until the estimate is calibrated). Ollama replies are capped at 8 000 tokens; `outputTruncated` marks one that reached the cap.
+
+`context.budget` in `provider.finished` holds the limit, the budget, a likely and a cautious token estimate and `overBudget`. The estimate comes from what the same provider and model counted for earlier requests; `estimateErrorPercent` compares it with the count.
+
+When a request would not fit, JAIne removes earlier reasoning, then replaces older tool results and, if still needed, large arguments of older calls with references the agent can read with `ims_read_result`. The line for a source names the file, the line for a saved artifact names the artifact, and the agent then gets one list of the sources read so far. A tool call that sends such a line back as content is refused. It aims at 65 % of the budget and leaves the latest turn untouched. `context.movedResults` counts the results; `context.reduction` gives the estimate before and after, what was taken out and the calls since the previous reduction. If it still does not fit, the run says so once per worker in a `context.warning` event and sends the request anyway. Nothing is refused.
+
+### What a request holds
+
+The system message is made of the run's rules, the IMS work plan and modelM8's method for the phase (`context.systemParts` in a worker's first request). The work brief is written once when a worker starts (`context.briefParts`); later changes are added as messages. A worker whose system message and tools equal the previous one's continues that conversation (`workerContextReason: continuedConversation`).
+
+IMS says which kinds of 2c8 work a phase does (`explore` and `design` before a write mandate; `model`, `documents`, `review` and, until a pilot is approved, `scoped` with one). modelM8 decides what they need: its `activity-index` topic gives the instruction blocks, method topics and repository reads, and `_meta["modelm8/baseFor"]` on its tools the ones loaded from the start. The agent loads others with `ims_activate_tools`. modelM8 3.0.0, the release JAIne is locked to, has neither, so every tool and all of the method are given; the selection applies when a modelM8 provides them.
+
+### Prompt prefix
+
+`prompt` in `provider.finished` compares the request with the run's previous one: `previousRequestId`, `commonPrefixMessages` and `commonPrefixBytes`, `firstDifference`, `addedMessages`, `removedMessages`, `settingsChanged` and `tools`. `compared` says whether a comparison was made (`previousRequest`, `firstRequest`, `differentModelOrFormat` or `unavailable`). A pure append has no `firstDifference`.
+
+`representation` says what was measured. For Ollama it is the messages and tools exactly as they are in the request body. For other providers it is JAIne's own messages, before the adapter reshapes them.
+
+The debug log has the data itself, for every provider:
+
+| Entry | Content |
+|---|---|
+| `ims.request` | The messages this request adds, from `fromMessage` on (all of them on a worker's first request), and the tool names |
+| `ims.reply` | The model's message: text, reasoning and tool calls |
+| `ims.tool.call`, `ims.tool.result` | Each tool call of the agent, its arguments and the text it got back |
+| `modelm8.call`, `modelm8.result`, `modelm8.error` with `run: true` | What went to modelM8 and what it answered, JAIne's own calls included |
+
+Strings are cut at 200 000 characters. The file is rotated to `debug.log.1` at 100 MB; "Nollställ loggen" empties both.
+
+The run keeps only the latest request's roles, tool names, sizes and SHA-256 digests, never its text. With debug logging enabled, `ims.prompt` lists them for each request, at most 200 messages and 200 tools.
+
+Equal fingerprints show that JAIne sent the same input. The provider's template can still render a different token prefix, so a cache miss with an unchanged prefix has another cause or an unknown one.
+
+### Model server errors
+
+When Ollama answers an IMS request with an error, `provider.finished` and the `ims.inference` entry of the debug log carry what the server said, clipped, as `errorDetail`. The text is never part of the error message of the ordinary chat. Some models make Ollama answer HTTP 500 when the model's own tool call cannot be parsed (for example `gemma4 tool call parsing failed`). JAIne then gives the call back to the model with the reason, up to three times in a row, and only then stops the run. Ollama's own log (`~/.ollama/logs/server.log`) holds the model's complete text.
+
+## IMS work state events
+
+These events are in the run's event log next to `provider.finished` and `tool.completed`. `python3 scripts/ims_run_metrics.py [db] [runId-prefix]` sums them per run.
+
+- `need.changed`: an information need was registered, updated or reopened (`needId`, `kind`, `status`, `criticality`, `scopes`, `searchAttempts`, `reopened`, `needsTotal`, `needsStillOpen`). Titles and reasons are not logged.
+- `search.reused`: an identical source search that found nothing before, against the same source registry, was answered without searching (`previousMatches`, `sourceRegistryChanged`). The number of searches made is the count of `tool.started` for `ims_source_search`.
+- `readiness.checked`: the requirements of a decision when the agent asked for it (`purpose`, `ready`, `satisfied`, `missing`, `stale`). The same rule decides whether the request is accepted.
+- `evidence.auto`: evidence JAIne registered from what it verified itself (`itemId`, `origin`, `outcome` registered, unchanged, not_all_checks_passed or failed, and the `checks`). Registering the same result again gives `unchanged`.
+
+## Codex messages
+
+With the debug log on, every message Codex's app-server sends is written as `codex.message` with its values, including the `turn/completed` message and its error when a turn does not complete. Streaming deltas are skipped unless the full log is on. JAIne's own error text for the user is unchanged.

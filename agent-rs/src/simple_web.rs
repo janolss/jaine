@@ -11,9 +11,16 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
+use uuid::Uuid;
 
 use crate::session_disk::{read_private, replace_private};
-use crate::{auth_ok, chat, config, mcp, provider, saved_chats, sessions, settings_store};
+use crate::{
+    auth_ok, chat, config, folder_picker, mcp, projects, provider, saved_chats, sessions,
+    settings_store,
+};
+
+#[path = "ims_sources/mod.rs"]
+pub(crate) mod ims_sources;
 
 /// The model last used with each provider. It is kept by the agent, because the
 /// web port, and with it the browser's own storage, changes between starts.
@@ -21,6 +28,7 @@ const CHOICES_FILE: &str = "web-model-choice.json";
 const MAX_CHOICES_BYTES: u64 = 16 * 1024;
 /// The provider and the repository chosen last, kept in the same way.
 const LAST_FILE: &str = "web-last-choice.json";
+static CODEX_SANDBOX_SETUP: Mutex<&str> = Mutex::new("not_started");
 
 type Choices = BTreeMap<String, String>;
 
@@ -84,6 +92,20 @@ impl Logins {
     /// the start. Callers that arrive during the look wait for it. A look that
     /// is dropped halfway (the page was reloaded) is made again.
     async fn look_for_saved(&self, config: &config::Config, id: &str) {
+        if id == "codex" {
+            let mut looked = self.1.lock().await;
+            if looked.contains(id) || !matches!(self.get(id), Login::NotStarted) {
+                return;
+            }
+            if let Some(codex) = crate::codex::Config::from_environment()
+                && codex.signed_in().await
+                && matches!(self.get(id), Login::NotStarted)
+            {
+                self.set(id, Login::Ready);
+            }
+            looked.insert(id.to_owned());
+            return;
+        }
         if id != COPILOT {
             return;
         }
@@ -152,6 +174,9 @@ async fn provider_login(
     let Some(provider) = provider::registered_provider(&id) else {
         return reply(StatusCode::NOT_FOUND, json!({"error":"Okänd provider"}));
     };
+    if !provider.visible(&state.config) {
+        return reply(StatusCode::NOT_FOUND, json!({"error":"Okänd provider"}));
+    }
     if !provider.enabled(&state.config) || !provider.requires_login(&state.config) {
         return reply(
             StatusCode::BAD_REQUEST,
@@ -183,7 +208,7 @@ async fn provider_login_status(
     if !provider_authorized(&headers, &state) {
         return reply(StatusCode::UNAUTHORIZED, json!({"error":"Obehörig"}));
     }
-    if provider::registered_provider(&id).is_none() {
+    if provider::registered_provider(&id).is_none_or(|provider| !provider.visible(&state.config)) {
         return reply(StatusCode::NOT_FOUND, json!({"error":"Okänd provider"}));
     }
     state.config.logins.look_for_saved(&state.config, &id).await;
@@ -210,6 +235,9 @@ async fn provider_models(
     let Some(provider) = provider::registered_provider(&id) else {
         return reply(StatusCode::NOT_FOUND, json!({"error":"Okänd provider"}));
     };
+    if !provider.visible(&state.config) {
+        return reply(StatusCode::NOT_FOUND, json!({"error":"Okänd provider"}));
+    }
     let models = if credential.is_some() {
         provider.session_models(&state.config, credential).await
     } else {
@@ -234,9 +262,26 @@ pub(crate) fn router(config: config::Config, data: Option<PathBuf>) -> Router {
     Router::new()
         .route("/v1/settings", get(settings).delete(forget_settings))
         .route("/v1/settings/2c8", axum::routing::put(update_settings))
+        .route(
+            "/v1/settings/codex",
+            axum::routing::put(update_codex_settings),
+        )
+        .route(
+            "/v1/settings/codex/sandbox",
+            post(start_codex_sandbox_setup),
+        )
         .route("/simple/", get(index))
         .route("/simple/app.js", get(script))
         .route("/simple/style.css", get(style))
+        .route("/simple/ims-run", get(ims_page))
+        .route("/simple/feedback.js", get(feedback_script))
+        .route("/simple/ims-run.js", get(ims_script))
+        .route("/simple/ims-run.css", get(ims_style))
+        .route("/v1/ims/source-manifests", post(create_source_manifest))
+        .route(
+            "/v1/ims/source-manifests/{manifest_id}",
+            get(read_source_manifest),
+        )
         .route("/simple/login", post(login).get(login_status))
         .route("/simple/models", get(models))
         .route(
@@ -249,6 +294,7 @@ pub(crate) fn router(config: config::Config, data: Option<PathBuf>) -> Router {
         )
         .route("/simple/connect", post(connect))
         .route("/simple/repositories", get(repositories))
+        .route("/simple/repository-setup", get(repository_setup))
         .route("/v1/repositories", get(repositories))
         // The saved chats are reached under both prefixes, so that the plugin,
         // which only knows /v1, and the web view share them.
@@ -325,6 +371,165 @@ async fn style(State(state): State<Arc<SimpleState>>, headers: HeaderMap) -> Res
         "text/css; charset=utf-8",
         include_str!("../web/simple.css"),
     )
+}
+
+async fn ims_page(State(state): State<Arc<SimpleState>>, headers: HeaderMap) -> Response {
+    asset(
+        &headers,
+        &state,
+        "text/html; charset=utf-8",
+        include_str!("../web/ims-run.html"),
+    )
+}
+
+async fn feedback_script(State(state): State<Arc<SimpleState>>, headers: HeaderMap) -> Response {
+    asset(
+        &headers,
+        &state,
+        "text/javascript; charset=utf-8",
+        include_str!("../web/feedback.js"),
+    )
+}
+
+async fn ims_script(State(state): State<Arc<SimpleState>>, headers: HeaderMap) -> Response {
+    asset(
+        &headers,
+        &state,
+        "text/javascript; charset=utf-8",
+        include_str!("../web/ims-run.js"),
+    )
+}
+
+async fn ims_style(State(state): State<Arc<SimpleState>>, headers: HeaderMap) -> Response {
+    asset(
+        &headers,
+        &state,
+        "text/css; charset=utf-8",
+        include_str!("../web/ims-run.css"),
+    )
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SourceManifestRequest {
+    project_id: Uuid,
+    #[serde(default = "default_ims_mission")]
+    mission_text: String,
+    selection_token: String,
+}
+
+fn default_ims_mission() -> String {
+    "Skapa ett ledningssystem utifrån organisationens underlag enligt JAIne:s IMS-arbetsplan."
+        .into()
+}
+
+/// The assignment the agent gets: the fixed task and, word for word, what the user wrote
+/// about the project.
+fn ims_mission(mission: String, description: &str) -> String {
+    let description = description.trim();
+    if description.is_empty() {
+        return mission;
+    }
+    format!("{mission}\n\n## Användarens grundinformation om projektet\n{description}")
+}
+
+async fn create_source_manifest(
+    State(state): State<Arc<SimpleState>>,
+    headers: HeaderMap,
+    Json(request): Json<SourceManifestRequest>,
+) -> Response {
+    if !authorized(&headers, &state) {
+        return reply(StatusCode::UNAUTHORIZED, json!({"error":"Unauthorized"}));
+    }
+    let Some(data) = state.data.clone() else {
+        return reply(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error":"Projektlagring saknas"}),
+        );
+    };
+    if !matches!(
+        projects::lookup(&data, request.project_id),
+        projects::ProjectLookup::Found
+    ) {
+        return reply(
+            StatusCode::NOT_FOUND,
+            json!({"error":"Projektet finns inte"}),
+        );
+    }
+    let folder = match folder_picker::take_selected_folder(&request.selection_token) {
+        Ok(folder) => folder,
+        Err(error) => return reply(StatusCode::BAD_REQUEST, json!({"error":error})),
+    };
+    match tokio::task::spawn_blocking(move || {
+        let description = projects::description(&data, request.project_id).unwrap_or_default();
+        let mission = ims_mission(request.mission_text, &description);
+        ims_sources::create_manifest(&data, request.project_id, mission, &folder)
+    })
+    .await
+    {
+        Ok(Ok(manifest)) => reply(
+            StatusCode::CREATED,
+            json!({
+                "manifestId":manifest.manifest_id, "projectId":manifest.project_id,
+                "missionText":manifest.mission_text, "sources":manifest.sources
+            }),
+        ),
+        Ok(Err(error)) => reply(StatusCode::BAD_REQUEST, json!({"error":error})),
+        Err(error) => reply(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!({"error":error.to_string()}),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ManifestQuery {
+    project_id: Uuid,
+}
+
+async fn read_source_manifest(
+    State(state): State<Arc<SimpleState>>,
+    headers: HeaderMap,
+    Path(manifest_id): Path<Uuid>,
+    Query(query): Query<ManifestQuery>,
+) -> Response {
+    if !authorized(&headers, &state) {
+        return reply(StatusCode::UNAUTHORIZED, json!({"error":"Unauthorized"}));
+    }
+    let Some(data) = state.data.clone() else {
+        return reply(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error":"Projektlagring saknas"}),
+        );
+    };
+    if !matches!(
+        projects::lookup(&data, query.project_id),
+        projects::ProjectLookup::Found
+    ) {
+        return reply(
+            StatusCode::NOT_FOUND,
+            json!({"error":"Projektet finns inte"}),
+        );
+    }
+    match tokio::task::spawn_blocking(move || {
+        ims_sources::load_manifest(&data, query.project_id, manifest_id)
+    })
+    .await
+    {
+        Ok(Ok(manifest)) => reply(
+            StatusCode::OK,
+            json!({
+                "manifestId":manifest.manifest_id, "projectId":manifest.project_id,
+                "sources":manifest.sources
+            }),
+        ),
+        Ok(Err(error)) => reply(StatusCode::SERVICE_UNAVAILABLE, json!({"error":error})),
+        Err(error) => reply(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!({"error":error.to_string()}),
+        ),
+    }
 }
 
 fn reply(status: StatusCode, body: Value) -> Response {
@@ -657,7 +862,7 @@ async fn track_chat(
             json!({"error":"Sessionen finns inte"}),
         );
     };
-    let Some((project_id, workflow_binding, model_writes_blocked)) =
+    let Some((project_id, model_writes_blocked)) =
         sessions::freeze_project_binding(&request.session_id)
             .ok()
             .flatten()
@@ -668,7 +873,7 @@ async fn track_chat(
         saved_chats::SavedChat::new(repository, backend, selection.provider, selection.model);
     chat.scope = Some(saved_chats::SavedChatScope {
         project_id,
-        workflow_binding,
+        workflow_binding: None,
         model_writes_blocked,
     });
     let earlier = || {
@@ -765,12 +970,7 @@ async fn open_chat(
                 return unavailable("Chattens projektkoppling kunde inte återställas");
             };
             if !matches!(
-                sessions::bind_project_workflow(
-                    &session,
-                    generation,
-                    project_id,
-                    scope.workflow_binding.clone(),
-                ),
+                sessions::bind_project(&session, generation, project_id),
                 Ok(sessions::BindProject::Bound)
             ) {
                 let _ = sessions::clear_session(&session);
@@ -784,7 +984,7 @@ async fn open_chat(
     let writes_blocked = saved
         .scope
         .as_ref()
-        .is_none_or(|scope| scope.model_writes_blocked);
+        .is_none_or(|scope| scope.model_writes_blocked || scope.workflow_binding.is_some());
     if writes_blocked && sessions::block_model_writes(&session).is_err() {
         let _ = sessions::clear_session(&session);
         return unavailable("Chattens skrivskydd kunde inte återställas");
@@ -885,6 +1085,71 @@ struct SettingsUpdate {
     /// Left out, the saved key is kept.
     api_key: Option<String>,
     allow_writes: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CodexSettingsUpdate {
+    enabled: bool,
+}
+
+async fn start_codex_sandbox_setup(
+    State(state): State<Arc<SimpleState>>,
+    headers: HeaderMap,
+) -> Response {
+    if !authorized(&headers, &state) {
+        return reply(StatusCode::UNAUTHORIZED, json!({"error":"Obehörig"}));
+    }
+    if crate::platform::layout::host_target() != Some("windows-x64") {
+        return reply(
+            StatusCode::NOT_FOUND,
+            json!({"error":"Inställningen finns inte på denna plattform"}),
+        );
+    }
+    let Some(codex) = crate::codex::Config::from_environment() else {
+        return reply(
+            StatusCode::BAD_REQUEST,
+            json!({"error":"Aktivera Codex först"}),
+        );
+    };
+    {
+        let mut status = CODEX_SANDBOX_SETUP.lock().expect("sandbox setup lock");
+        if *status == "pending" {
+            return reply(
+                StatusCode::CONFLICT,
+                json!({"error":"Förberedelsen pågår redan"}),
+            );
+        }
+        *status = "pending";
+    }
+    tokio::spawn(async move {
+        let result = codex.setup_windows_sandbox().await;
+        *CODEX_SANDBOX_SETUP.lock().expect("sandbox setup lock") =
+            if result.is_ok() { "ready" } else { "failed" };
+    });
+    reply(StatusCode::ACCEPTED, json!({"status":"pending"}))
+}
+
+async fn update_codex_settings(
+    State(state): State<Arc<SimpleState>>,
+    headers: HeaderMap,
+    Json(request): Json<CodexSettingsUpdate>,
+) -> Response {
+    if !authorized(&headers, &state) {
+        return reply(StatusCode::UNAUTHORIZED, json!({"error":"Obehörig"}));
+    }
+    match state
+        .data
+        .as_deref()
+        .map(|dir| crate::codex::set_enabled(dir, request.enabled))
+    {
+        Some(Ok(())) => reply(StatusCode::OK, json!({"enabled":request.enabled})),
+        Some(Err(error)) => reply(StatusCode::CONFLICT, json!({"error":error})),
+        None => reply(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!({"error":"Inställningen kunde inte sparas"}),
+        ),
+    }
 }
 
 /// Changes the 2c8 settings. They are kept at once; modelM8 is started with them
@@ -1040,6 +1305,12 @@ async fn settings(State(state): State<Arc<SimpleState>>, headers: HeaderMap) -> 
                 "saved": saved,
             },
             "providers": providers,
+            "codex": {
+                "enabled": state.data.as_deref().is_some_and(settings_store::codex_enabled),
+                "available": state.data.as_deref().is_some_and(settings_store::codex_effective_enabled),
+                "windowsSandbox": crate::platform::layout::host_target() == Some("windows-x64"),
+                "sandboxSetup": *CODEX_SANDBOX_SETUP.lock().expect("sandbox setup lock"),
+            },
             "savedChats": {"enabled": state.chats.as_ref().is_some_and(|store| store.enabled())},
         }),
     )
@@ -1109,9 +1380,214 @@ async fn repositories(State(state): State<Arc<SimpleState>>, headers: HeaderMap)
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct SetupQuery {
+    repository_id: String,
+    #[serde(default)]
+    primary: Option<String>,
+    #[serde(default)]
+    secondary: Option<String>,
+}
+
+/// The first array found in a tool result, whatever the tool names it.
+pub(crate) fn first_array(value: &Value) -> Option<Vec<Value>> {
+    match value {
+        Value::Array(rows) => Some(rows.clone()),
+        Value::String(text) => serde_json::from_str::<Value>(text)
+            .ok()
+            .and_then(|v| first_array(&v)),
+        Value::Object(map) => [
+            "data",
+            "repositories",
+            "languages",
+            "models",
+            "items",
+            "results",
+            "content",
+        ]
+        .iter()
+        .find_map(|key| map.get(*key).and_then(first_array)),
+        _ => None,
+    }
+}
+
+fn language_text(row: &Value) -> String {
+    let mut parts = Vec::new();
+    if let Some(map) = row.as_object() {
+        for value in map.values() {
+            if let Some(text) = value.as_str() {
+                parts.push(text.to_lowercase().replace('-', "_"));
+            }
+        }
+    }
+    parts.join(" ")
+}
+
+fn language_matches(row: &Value, code: &str) -> bool {
+    let code = code.to_lowercase().replace('-', "_");
+    let text = language_text(row);
+    let names: &[&str] = match code.split('_').next().unwrap_or("") {
+        "sv" => &["svenska", "swedish"],
+        "en" => &["english", "engelska"],
+        "nb" | "no" => &["norsk", "norwegian"],
+        "da" => &["dansk", "danish"],
+        "fi" => &["suomi", "finnish", "finska"],
+        "de" => &["deutsch", "german", "tyska"],
+        _ => &[],
+    };
+    text.split_whitespace().any(|part| part == code)
+        || (!code.is_empty() && text.contains(&code))
+        || names.iter().any(|name| text.contains(name))
+}
+
+fn row_id(row: &Value) -> Option<String> {
+    let id = row.get("uuid").or_else(|| row.get("id"))?.as_str()?;
+    Some(uuid::Uuid::parse_str(id).ok()?.to_string())
+}
+
+fn row_label(row: &Value) -> String {
+    ["name", "title", "locale", "code"]
+        .iter()
+        .find_map(|key| row.get(*key).and_then(Value::as_str))
+        .unwrap_or("")
+        .to_owned()
+}
+
+/// Reads languages and model presence for the selected repository.
+async fn repository_setup(
+    State(state): State<Arc<SimpleState>>,
+    headers: HeaderMap,
+    Query(query): Query<SetupQuery>,
+) -> Response {
+    if !authorized(&headers, &state) {
+        return reply(StatusCode::UNAUTHORIZED, json!({"error":"Obehörig"}));
+    }
+    let Ok(repository) = uuid::Uuid::parse_str(&query.repository_id) else {
+        return reply(
+            StatusCode::BAD_REQUEST,
+            json!({"error":"Ogiltigt repository"}),
+        );
+    };
+    let repository = repository.to_string();
+    let languages = match mcp::call_discovered_modelm8_tool(
+        &state.config,
+        "list_languages",
+        json!({"repositoryId": repository}),
+    )
+    .await
+    {
+        Ok(result) => result
+            .structured
+            .as_ref()
+            .and_then(first_array)
+            .or_else(|| first_array(&Value::String(result.text)))
+            .unwrap_or_default(),
+        Err(error) => {
+            return reply(
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({"error": format!("Kunde inte läsa språk från 2c8: {error}")}),
+            );
+        }
+    };
+    let rows: Vec<(String, String, Value)> = languages
+        .into_iter()
+        .filter_map(|row| Some((row_id(&row)?, row_label(&row), row)))
+        .collect();
+    let mut ordered: Vec<&(String, String, Value)> = Vec::new();
+    let mut matched = true;
+    for code in [query.primary.as_deref(), query.secondary.as_deref()]
+        .into_iter()
+        .flatten()
+    {
+        match rows
+            .iter()
+            .find(|row| !ordered.iter().any(|o| o.0 == row.0) && language_matches(&row.2, code))
+        {
+            Some(row) => ordered.push(row),
+            None => matched = false,
+        }
+    }
+    if ordered.is_empty() {
+        ordered = rows.iter().collect();
+    }
+    // First page of models: enough to say whether the repository is empty.
+    let models = match mcp::call_modelm8_tool(
+        &state.config,
+        "find_models",
+        json!({"repositoryId": repository, "maxResults": "1"}),
+    )
+    .await
+    {
+        Ok(result) => result
+            .structured
+            .as_ref()
+            .and_then(first_array)
+            .or_else(|| first_array(&Value::String(result.text)))
+            .map(|rows| rows.len()),
+        Err(_) => None,
+    };
+    reply(
+        StatusCode::OK,
+        json!({
+            "languages": ordered.iter().map(|row| json!({"id": row.0, "label": row.1})).collect::<Vec<_>>(),
+            "allLanguages": rows.iter().map(|row| json!({"id": row.0, "label": row.1, "default": row.2.get("defaultLanguage").and_then(Value::as_bool).unwrap_or(false)})).collect::<Vec<_>>(),
+            "primaryAndSecondaryMatched": matched && !ordered.is_empty(),
+            "found": rows.len(),
+            "models": models,
+        }),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn source_manifest_request_has_a_built_in_mission() {
+        let request: SourceManifestRequest = serde_json::from_value(json!({
+            "projectId": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+            "selectionToken": "selection"
+        }))
+        .unwrap();
+        assert_eq!(request.mission_text, default_ims_mission());
+    }
+
+    #[test]
+    fn the_project_description_is_part_of_the_assignment() {
+        assert_eq!(ims_mission("Uppdrag".into(), "  "), "Uppdrag");
+        let mission = ims_mission(
+            "Uppdrag".into(),
+            "Svenska och engelska.\nRepot ska heta TechSeed IMS.\n",
+        );
+        assert_eq!(
+            mission,
+            "Uppdrag\n\n## Användarens grundinformation om projektet\nSvenska och engelska.\nRepot ska heta TechSeed IMS."
+        );
+    }
+
+    #[test]
+    fn languages_are_matched_by_code_or_name_and_models_found_in_any_array() {
+        let swedish = json!({"uuid": "11111111-1111-4111-8111-111111111111", "name": "Svenska", "locale": "sv-SE"});
+        let english = json!({"uuid": "22222222-2222-4222-8222-222222222222", "name": "English"});
+        assert!(language_matches(&swedish, "sv_SE"));
+        assert!(language_matches(&english, "en_GB"));
+        assert!(!language_matches(&english, "sv_SE"));
+        assert_eq!(
+            row_id(&swedish).as_deref(),
+            Some("11111111-1111-4111-8111-111111111111")
+        );
+        assert_eq!(row_label(&english), "English");
+        assert_eq!(
+            first_array(&json!({"models": [1, 2]})).map(|rows| rows.len()),
+            Some(2)
+        );
+        assert_eq!(
+            first_array(&json!("{\"data\": []}")).map(|rows| rows.len()),
+            Some(0)
+        );
+        assert!(first_array(&json!({"total": 0})).is_none());
+    }
     use axum::routing::post;
 
     #[tokio::test]
@@ -1523,19 +1999,9 @@ mod tests {
         )
         .unwrap();
         let project_id = uuid::Uuid::new_v4().to_string();
-        let workflow = sessions::WorkflowSessionBinding {
-            run_id: uuid::Uuid::new_v4().to_string(),
-            phase: "pilot".into(),
-        };
         let generation = sessions::read_project(&project_session).unwrap().unwrap().0;
         assert_eq!(
-            sessions::bind_project_workflow(
-                &project_session,
-                generation,
-                &project_id,
-                Some(workflow.clone())
-            )
-            .unwrap(),
+            sessions::bind_project(&project_session, generation, &project_id).unwrap(),
             sessions::BindProject::Bound
         );
         sessions::append_session_turn(&project_session, sessions::TurnRole::User, "Pilot").unwrap();
@@ -1554,10 +2020,6 @@ mod tests {
         assert_eq!(
             sessions::read_project(reopened_session).unwrap().unwrap().1,
             Some(project_id.clone())
-        );
-        assert_eq!(
-            sessions::read_workflow_binding(reopened_session).unwrap(),
-            Some(workflow)
         );
         assert_eq!(reopened["modelWritesBlocked"], false);
 
@@ -1835,6 +2297,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn codex_setting_requires_authentication_and_is_persisted() {
+        let dir = std::env::temp_dir().join(format!("jaine-codex-{}", uuid::Uuid::new_v4()));
+        crate::platform::private_fs::private_dir(&dir).unwrap();
+        let state = Arc::new(SimpleState {
+            config: test_config(String::new()),
+            choices: Mutex::new(None),
+            chats: None,
+            data: Some(dir.clone()),
+        });
+        let response = update_codex_settings(
+            State(state.clone()),
+            HeaderMap::new(),
+            Json(CodexSettingsUpdate { enabled: true }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert!(!settings_store::codex_enabled(&dir));
+        let mut headers = HeaderMap::new();
+        headers.insert(header::AUTHORIZATION, "Bearer test-token".parse().unwrap());
+        let response = update_codex_settings(
+            State(state),
+            headers,
+            Json(CodexSettingsUpdate { enabled: true }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(settings_store::codex_enabled(&dir));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn codex_sandbox_setup_requires_authentication() {
+        let state = Arc::new(SimpleState {
+            config: test_config(String::new()),
+            choices: Mutex::new(None),
+            chats: None,
+            data: None,
+        });
+        let response = start_codex_sandbox_setup(State(state), HeaderMap::new()).await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
     async fn settings_report_providers_and_logins_without_a_key() {
         let state = Arc::new(SimpleState {
             config: test_config(String::new()),
@@ -1896,5 +2401,92 @@ mod tests {
             .unwrap();
         assert_eq!(response.status(), 401);
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn source_manifest_read_requires_auth_and_the_owning_project() {
+        let root = std::fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("ims-manifest-route-{}", Uuid::new_v4()));
+        let data = root.join("Data");
+        let folder = root.join("sources");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("uppdrag.txt"), "Pilot Sälj").unwrap();
+        let config = test_config(String::new());
+        let app = crate::router_with_project_data(config.clone(), Some(data.clone()))
+            .merge(router(config, Some(data.clone())));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::new();
+        let project: Value = client
+            .post(format!("http://{address}/v1/projects"))
+            .bearer_auth("test-token")
+            .json(&json!({"name":"IMS"}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let project_id = Uuid::parse_str(project["id"].as_str().unwrap()).unwrap();
+        let manifest = ims_sources::create_manifest(
+            &data,
+            project_id,
+            "Hela uppdraget".into(),
+            folder.to_str().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            manifest.sources[0].original_sha256.as_deref(),
+            Some(
+                crate::folder_extract::file_sha256(&folder.join("uppdrag.txt"))
+                    .unwrap()
+                    .as_str()
+            )
+        );
+        let context = ims_sources::agent_context(&data, project_id, manifest.manifest_id).unwrap();
+        assert_eq!(
+            context.manifest_summary["sourceFolder"],
+            crate::folder_extract::plain_path(folder.clone())
+                .to_str()
+                .unwrap()
+        );
+        let url = format!(
+            "http://{address}/v1/ims/source-manifests/{}?projectId={project_id}",
+            manifest.manifest_id
+        );
+        assert_eq!(
+            client.get(&url).send().await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let response: Value = client
+            .get(&url)
+            .bearer_auth("test-token")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(response["sources"][0]["name"], "uppdrag.txt");
+        assert!(response.get("missionText").is_none());
+        let other = format!(
+            "http://{address}/v1/ims/source-manifests/{}?projectId={}",
+            manifest.manifest_id,
+            Uuid::new_v4()
+        );
+        assert_eq!(
+            client
+                .get(other)
+                .bearer_auth("test-token")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        server.abort();
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

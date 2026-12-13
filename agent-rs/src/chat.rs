@@ -35,7 +35,23 @@ pub struct ChatContext {
     pub model_title: Option<String>,
     #[serde(default, deserialize_with = "optional_string")]
     pub language_id: Option<String>,
+    /// Symbols the user picked with "@" in the chat.
+    #[serde(default)]
+    pub mentions: Vec<ChatMention>,
 }
+
+/// A symbol the user has chosen by name, so the agent need not search for it.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatMention {
+    pub symbol_id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub object_type: String,
+}
+
+const MAX_MENTIONS: usize = 20;
 
 fn optional_string<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
     String::deserialize(deserializer).map(Some)
@@ -138,6 +154,19 @@ impl ChatRequest {
                 "context.repositoryId must be a repository UUID".into(),
             ));
         }
+        if self.context.mentions.len() > MAX_MENTIONS {
+            return Err(ValidationError::Message(format!(
+                "context.mentions may hold at most {MAX_MENTIONS} symbols"
+            )));
+        }
+        if let Some(bad) = self.context.mentions.iter().find(|mention| {
+            !Uuid::parse_str(&mention.symbol_id).is_ok_and(|id| id.to_string() == mention.symbol_id)
+        }) {
+            let _ = bad;
+            return Err(ValidationError::Message(
+                "context.mentions[].symbolId must be a canonical UUID".into(),
+            ));
+        }
         if self.expected_provider.as_deref() == Some("copilot-chat-only")
             && self.project_source.is_some()
         {
@@ -186,6 +215,10 @@ fn source_context_system_prompt(context: &ChatContext) -> String {
     }
     lines.push(
         "Answer in the language of the user's message, briefly and clearly. Do not invent data."
+            .to_string(),
+    );
+    lines.push(
+        "Presentation: plain text in short paragraphs. Lists use '- ' (or '1. ' for steps), one item per line. **bold** and `code` may be used sparingly. No tables, no headings, no horizontal rules."
             .to_string(),
     );
     lines.join("\n")
@@ -630,48 +663,21 @@ async fn confirm_tool_call(
     args: &Map<String, Value>,
     request: &ChatRequest,
     session_id: &str,
-    project_data: Option<&std::path::Path>,
 ) -> Result<Option<Uuid>, String> {
     if tools::is_read_only_tool(name) {
         return Ok(None);
     }
     if !matches!(crate::sessions::model_writes_blocked(session_id), Ok(false)) {
         return Err(json!({
-            "error": "Model writes are blocked because this saved chat's original project scope cannot be verified. Nothing was changed. Open a new workflow chat.",
+            "error": "Model writes are blocked because this saved chat's original project scope cannot be verified. Nothing was changed. Open a new chat.",
             "tool": name,
         }).to_string());
     }
-    let (write_allowed, project_scoped) = match crate::sessions::read_project(session_id) {
-        Ok(Some((_, Some(project_id)))) => (
-            project_data.as_ref().ok_or(String::new()).and_then(|data| {
-                crate::ims_workflow::model_tool_allowed(
-                    data,
-                    &project_id,
-                    &request.context.repository_id,
-                    name,
-                    args,
-                )
-            }),
-            true,
-        ),
-        Ok(_) => (Ok(true), false),
-        Err(_) => (Err(String::new()), false),
+    let project_scoped = match crate::sessions::read_project(session_id) {
+        Ok(Some((_, Some(_)))) => true,
+        Ok(_) => false,
+        Err(_) => return Err("Could not verify the session project".into()),
     };
-    match write_allowed {
-        Ok(true) => {}
-        Ok(false) => {
-            return Err(json!({
-                "error": "This modelM8 write is not permitted by the current IMS phase or G2 fixture policy. Nothing was changed; do not retry unless the workflow permits this exact operation.",
-                "tool": name,
-            }).to_string());
-        }
-        Err(reason) => {
-            return Err(json!({
-                "error": format!("The IMS workflow did not permit this call. Nothing was changed. {reason}").trim_end().to_owned(),
-                "tool": name,
-            }).to_string());
-        }
-    }
     let refusal = match &request.approver {
         None => {
             "The call needs the user's approval, which this client does not support. \
@@ -741,69 +747,16 @@ pub(crate) async fn run_experimental_tool(
         }
         args.insert("repositoryId".into(), json!(repository));
     }
-    let project_id = match crate::sessions::read_project(session_id) {
-        Ok(Some((_, Some(project_id)))) => Some(project_id),
-        Ok(_) => None,
-        Err(_) => return Err("Could not verify the project for modelM8 tool evidence".into()),
-    };
-    let workflow_binding = match (project_data, project_id.as_deref()) {
-        (Some(data), Some(project_id)) => {
-            crate::ims_workflow::workflow_call_binding(data, project_id)?
-        }
-        _ => None,
-    };
-    if let Some(binding) = workflow_binding.as_ref() {
-        let session_binding = crate::sessions::read_workflow_binding(session_id)?;
-        if !session_binding
-            .as_ref()
-            .is_some_and(|session| binding.matches_session(session, repository))
-        {
-            return Ok(json!({
-                "error": "This chat is not bound to the active IMS run, phase and repository. Open a new chat for the current workflow step.",
-                "tool": name,
-            }).to_string());
-        }
-    }
-    let event_context = match (project_data, project_id.as_deref()) {
-        (Some(data), Some(project_id)) => {
-            crate::ims_workflow::tool_event_context(data, project_id, repository)?
-        }
-        _ => None,
-    }
-    .map(|context| context.with_tool_arguments(name, &Value::Object(args.clone())));
-    let approval =
-        match confirm_tool_call(config, name, &args, request, session_id, project_data).await {
-            Ok(approval) => approval,
-            Err(refused) => return Ok(refused),
-        };
-    if let (Some(approval), Some(approver)) = (approval, &request.approver)
-        && approver.is_stopped()
+    // A repository an IMS run has reserved is written only through that run's gate.
+    if !tools::is_read_only_tool(name)
+        && let Some(data) = project_data
+        && let Some(reason) = crate::ims_run::write_blocked(data, repository)
     {
-        approver
-            .record_outcome(approval, Outcome::NotExecuted)
-            .await;
-        return Ok(
-            json!({"error": "The answer was cancelled before the call.", "tool": name}).to_string(),
-        );
+        return Ok(json!({"error": reason, "tool": name}).to_string());
     }
-    let _operation_lock = match (project_data, project_id.as_deref()) {
-        (Some(data), Some(project_id)) => {
-            match crate::ims_workflow::lock_workflow_operation(data.to_path_buf(), project_id).await
-            {
-                Ok(lock) => Some(lock),
-                Err(error) => {
-                    if let (Some(approval), Some(approver)) = (approval, &request.approver) {
-                        approver
-                            .record_outcome(approval, Outcome::NotExecuted)
-                            .await;
-                    }
-                    return Err(format!(
-                        "IMS operation lock unavailable; the call was not executed: {error}"
-                    ));
-                }
-            }
-        }
-        _ => None,
+    let approval = match confirm_tool_call(config, name, &args, request, session_id).await {
+        Ok(approval) => approval,
+        Err(refused) => return Ok(refused),
     };
     if let (Some(approval), Some(approver)) = (approval, &request.approver)
         && approver.is_stopped()
@@ -815,123 +768,17 @@ pub(crate) async fn run_experimental_tool(
             json!({"error": "The answer was cancelled before the call.", "tool": name}).to_string(),
         );
     }
-    if let (Some(data), Some(project_id)) = (project_data, project_id.as_deref()) {
-        let binding = crate::ims_workflow::workflow_call_binding(data, project_id);
-        let same_project = matches!(
-            crate::sessions::read_project(session_id),
-            Ok(Some((_, Some(current)))) if current == project_id
-        );
-        let allowed = tools::is_read_only_tool(name)
-            || matches!(
-                crate::ims_workflow::model_tool_allowed(data, project_id, repository, name, &args),
-                Ok(true)
-            );
-        if !same_project
-            || !matches!(binding, Ok(current) if current == workflow_binding)
-            || !allowed
-        {
-            if let (Some(approval), Some(approver)) = (approval, &request.approver) {
-                approver
-                    .record_outcome(approval, Outcome::NotExecuted)
-                    .await;
-            }
-            return Ok(json!({
-                "error": "The IMS run or its permissions changed while the call was pending. Nothing was changed; reload the project before trying again.",
-                "tool": name,
-            }).to_string());
+    if !tools::is_read_only_tool(name)
+        && let Some(data) = project_data
+        && let Some(reason) = crate::ims_run::write_blocked(data, repository)
+    {
+        if let (Some(approval), Some(approver)) = (approval, &request.approver) {
+            approver
+                .record_outcome(approval, Outcome::NotExecuted)
+                .await;
         }
+        return Ok(json!({"error": reason, "tool": name}).to_string());
     }
-    let write_operation = if !tools::is_read_only_tool(name) {
-        if let (Some(data), Some(context), Some(approval_id)) =
-            (project_data, event_context.as_ref(), approval)
-        {
-            match crate::ims_workflow::unresolved_model_writes(data, context) {
-                Ok(false) => {}
-                Ok(true) => {
-                    if let Some(approver) = &request.approver {
-                        approver
-                            .record_outcome(approval_id, Outcome::NotExecuted)
-                            .await;
-                    }
-                    return Ok(json!({
-                        "error": "A previous model write has an unknown outcome or a created model has not been verified by readback. No new write was executed. Read the model in the target repository; if the outcome is unknown, inspect it and start a separately reviewed recovery run. Do not repeat the earlier call automatically.",
-                        "tool": name,
-                    }).to_string());
-                }
-                Err(error) => {
-                    if let Some(approver) = &request.approver {
-                        approver
-                            .record_outcome(approval_id, Outcome::NotExecuted)
-                            .await;
-                    }
-                    return Err(format!(
-                        "Could not verify previous model writes; the call was not executed: {error}"
-                    ));
-                }
-            }
-            if context.needs_registered_write_scope(name) {
-                let live = call_discovered_modelm8_tool(config, "get_write_scope", json!({}))
-                    .await
-                    .ok()
-                    .and_then(|result| tool_text(&result).ok());
-                let registered = match live.as_deref() {
-                    Some(live) => {
-                        crate::ims_workflow::live_write_scope_registered(data, context, live)
-                    }
-                    None => Ok(false),
-                };
-                if !matches!(registered, Ok(true)) {
-                    if let Some(approver) = &request.approver {
-                        approver
-                            .record_outcome(approval_id, Outcome::NotExecuted)
-                            .await;
-                    }
-                    return Ok(json!({
-                        "error": "modelM8 does not show a registered direct-write process locked to the target repository; it may have restarted. No write was executed. Call lock_write_repository with only the target repositoryId if the scope is unlocked, then call get_write_scope so JAIne can record the process, and try again.",
-                        "tool": name,
-                    }).to_string());
-                }
-            }
-            if let Err(error) =
-                crate::ims_workflow::ensure_model_write_event_capacity(data, context)
-            {
-                if let Some(approver) = &request.approver {
-                    approver
-                        .record_outcome(approval_id, Outcome::NotExecuted)
-                        .await;
-                }
-                return Err(format!(
-                    "Could not reserve space for the write result; the call was not executed: {error}"
-                ));
-            }
-            let operation_id = Uuid::new_v4();
-            if let Err(error) = crate::ims_workflow::store_model_tool_event(
-                data.to_path_buf(),
-                context.clone().for_started_write(operation_id),
-                name,
-                crate::ims_workflow::ToolCallOutcome::Unknown,
-                Some(approval_id),
-                Some("The write may have started; its outcome has not yet been recorded.".into()),
-                None,
-            )
-            .await
-            {
-                if let Some(approver) = &request.approver {
-                    approver
-                        .record_outcome(approval_id, Outcome::NotExecuted)
-                        .await;
-                }
-                return Err(format!(
-                    "Could not record the write before execution; the call was not executed: {error}"
-                ));
-            }
-            Some(operation_id)
-        } else {
-            None
-        }
-    } else {
-        None
-    };
     if let Some(approver) = &request.approver {
         approver.running_tool(name);
     }
@@ -952,94 +799,29 @@ pub(crate) async fn run_experimental_tool(
         approver.record_outcome(approval, outcome).await;
         // Clients that follow the changes are told, also after a failure that may have changed something.
         if outcome != Outcome::NotExecuted && crate::changes::changes_models(name) {
-            crate::changes::record(repository, name, &arguments);
+            let created = result
+                .as_ref()
+                .ok()
+                .and_then(|answer| serde_json::from_str::<Value>(&answer.text).ok())
+                .and_then(|answer| crate::changes::created_model(name, &arguments, &answer));
+            crate::changes::record_created(repository, name, &arguments, created);
         }
     }
-    let (result_text, outcome, call_error) = match &result {
-        Ok(result) => match tool_text(result) {
-            Ok(text) => (text, crate::ims_workflow::ToolCallOutcome::Succeeded, None),
-            Err(error) => (
-                error.clone(),
-                crate::ims_workflow::ToolCallOutcome::Failed,
-                Some(error),
-            ),
-        },
-        Err(error) => {
-            let outcome = if error.stopped_before_execution() {
-                crate::ims_workflow::ToolCallOutcome::NotExecuted
-            } else if !tools::is_read_only_tool(name) && crate::changes::changes_models(name) {
-                crate::ims_workflow::ToolCallOutcome::Unknown
+    match result {
+        Ok(result) => Ok(tool_text(&result).unwrap_or_else(|error| error)),
+        Err(error) if error.interrupted() => Err(error.to_string()),
+        Err(error) => Ok(json!({
+            "error": error.to_string(),
+            "tool": name,
+            "recovery": if !error.stopped_before_execution()
+                && !tools::is_read_only_tool(name)
+                && crate::changes::changes_models(name)
+            {
+                "The write outcome is unknown. Inspect the repository; do not repeat the call automatically."
             } else {
-                crate::ims_workflow::ToolCallOutcome::Failed
-            };
-            (
-                json!({"error": error.to_string(), "tool": name,
-                    "recovery": if outcome == crate::ims_workflow::ToolCallOutcome::Unknown {
-                        "The write outcome is unknown. Inspect the repository; do not repeat the call automatically."
-                    } else { "The call did not complete successfully." }
-                }).to_string(),
-                outcome,
-                error.interrupted().then(|| error.to_string()),
-            )
-        }
-    };
-    if let Some(context) = event_context {
-        let secret_key = config
-            .modelm8_process
-            .as_ref()
-            .and_then(|manager| manager.web_key());
-        let (stored_result, omitted) =
-            if contains_sensitive_value(&json!(result_text), config, secret_key.as_deref()) {
-                (None, Some("sensitive"))
-            } else if result_text.len() > 128 * 1024 {
-                (None, Some("too_large"))
-            } else {
-                (Some(result_text.clone()), None)
-            };
-        let Some(data) = project_data else {
-            return Err(
-                "The modelM8 call may have completed, but project storage is unavailable. \
-                 Do not repeat a write; verify the target repository first."
-                    .into(),
-            );
-        };
-        let context = if let Some(operation_id) = write_operation {
-            context.for_finished_write(operation_id)
-        } else if outcome == crate::ims_workflow::ToolCallOutcome::Succeeded
-            && let Some(result) = stored_result.as_deref()
-            && let Some(operation_id) = crate::ims_workflow::verified_creation_for_readback(
-                data, &context, name, &arguments, result,
-            )?
-        {
-            context.with_verified_creation(operation_id)
-        } else if let Some(snapshot) =
-            crate::ims_workflow::snapshot_for_check(data, &context, name)?
-        {
-            context.with_phase_write_snapshot(snapshot)
-        } else {
-            context
-        };
-        crate::ims_workflow::store_model_tool_event(
-            data.to_path_buf(),
-            context,
-            name,
-            outcome,
-            approval,
-            stored_result,
-            omitted,
-        )
-        .await
-        .map_err(|error| {
-            format!(
-                "The modelM8 call may have completed, but JAIne could not save its result: \
-                 {error}. Do not repeat a write; verify the target repository first."
-            )
-        })?;
-    }
-    if let Some(error) = call_error {
-        Err(error)
-    } else {
-        Ok(result_text)
+                "The call did not complete successfully."
+            }
+        }).to_string()),
     }
 }
 
@@ -1218,10 +1000,15 @@ fn system_prompt(named_tools: Option<&Value>) -> String {
         "A repository name (e.g. Lättkrängt IMS) given as repositoryId is mapped to its UUID by the system.".to_string(),
         "Follow-up questions: use earlier messages in the session. Pronouns such as 'den'/'rollen' (it/the role) refer to the most recently mentioned role or object.".to_string(),
         "Shared responsibility: compare RACI with get_roles_and_responsibilities (per model) or describe_role for other roles; do not invent.".to_string(),
+        "Never write identifiers (UUIDs, ids) in your answer: the user cannot use them. Name things by their titles.".to_string(),
         "Before the user's latest message JAIne adds details for this message, marked [JAIne]: the current repository and any selected model.".to_string(),
     ];
     lines.push(
         "Answer in the language of the user's message, briefly and clearly. Do not invent data."
+            .to_string(),
+    );
+    lines.push(
+        "Presentation: plain text in short paragraphs. Lists use '- ' (or '1. ' for steps), one item per line. **bold** and `code` may be used sparingly. No tables, no headings, no horizontal rules."
             .to_string(),
     );
     lines.join("\n")
@@ -1257,6 +1044,21 @@ fn turn_message(context: &ChatContext, write_scope: Option<&str>, message: &str)
     ] {
         if let Some(value) = value.as_ref().filter(|v| !v.is_empty()) {
             lines.push(format!("{name}: {}", one_line(value)));
+        }
+    }
+    if !context.mentions.is_empty() {
+        lines.push(
+            "The user picked these symbols by name with @ (use the symbolId; do not search for them):"
+                .to_string(),
+        );
+        for mention in context.mentions.iter().take(MAX_MENTIONS) {
+            let kind = one_line(&mention.object_type);
+            lines.push(format!(
+                "- {} ({}) symbolId: {}",
+                one_line(&mention.title),
+                if kind.is_empty() { "symbol" } else { &kind },
+                one_line(&mention.symbol_id)
+            ));
         }
     }
     lines.extend(write_scope.map(str::to_owned));
@@ -1434,6 +1236,7 @@ pub(crate) async fn warm_up(
     model: &str,
     thinking: Option<&str>,
     wanted: &crate::warmup::Wanted,
+    project_data: Option<&std::path::Path>,
 ) {
     let mut selected = config.clone();
     selected.ollama_model = model.to_owned();
@@ -1462,7 +1265,10 @@ pub(crate) async fn warm_up(
     }
     for word in ["one", "two"] {
         let messages = [system.clone(), Message::new("user", word)];
-        if !wanted.still() || client.warm_up(&messages, &tool_schemas).await.is_err() {
+        // A run that started meanwhile keeps the model to itself.
+        let held = project_data
+            .is_some_and(|data| crate::ims_run::run_holding_model(data, model).is_some());
+        if held || !wanted.still() || client.warm_up(&messages, &tool_schemas).await.is_err() {
             return;
         }
     }
@@ -1473,6 +1279,69 @@ pub(crate) struct AgentToolLoopContext<'a> {
     pub(crate) source_context: Option<(&'a str, &'a str)>,
     pub(crate) experimental: bool,
     pub(crate) project_data: Option<&'a std::path::Path>,
+}
+
+/// How long a model that Ollama listed is taken to still be there.
+const MODEL_KNOWN_FOR: std::time::Duration = std::time::Duration::from_secs(60);
+
+static KNOWN_MODELS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
+> = std::sync::LazyLock::new(Default::default);
+
+fn model_known_recently(key: &str) -> bool {
+    KNOWN_MODELS
+        .lock()
+        .ok()
+        .and_then(|known| known.get(key).copied())
+        .is_some_and(|at| at.elapsed() < MODEL_KNOWN_FOR)
+}
+
+fn remember_model(key: &str) {
+    if let Ok(mut known) = KNOWN_MODELS.lock() {
+        known.retain(|_, at| at.elapsed() < MODEL_KNOWN_FOR);
+        known.insert(key.to_owned(), std::time::Instant::now());
+    }
+}
+
+/// What the model was sent for each question of a session: the stored question and the
+/// message with the details of that turn. Kept in memory only, and only for the latest
+/// sessions and questions.
+const SENT_SESSIONS: usize = 64;
+const SENT_PER_SESSION: usize = 256;
+
+type SentMessages = std::collections::HashMap<String, std::collections::VecDeque<(String, String)>>;
+
+static SENT: std::sync::LazyLock<std::sync::Mutex<(Vec<String>, SentMessages)>> =
+    std::sync::LazyLock::new(Default::default);
+
+fn sent_messages(session_id: &str) -> Vec<(String, String)> {
+    SENT.lock()
+        .ok()
+        .and_then(|sent| {
+            sent.1
+                .get(session_id)
+                .map(|list| list.iter().cloned().collect())
+        })
+        .unwrap_or_default()
+}
+
+fn remember_sent(session_id: &str, message: &str, sent_text: &str) {
+    let Ok(mut guard) = SENT.lock() else {
+        return;
+    };
+    let (order, map) = &mut *guard;
+    if !map.contains_key(session_id) {
+        order.push(session_id.to_owned());
+        if order.len() > SENT_SESSIONS {
+            let oldest = order.remove(0);
+            map.remove(&oldest);
+        }
+    }
+    let list = map.entry(session_id.to_owned()).or_default();
+    list.push_back((crate::sessions::trim_content(message), sent_text.to_owned()));
+    if list.len() > SENT_PER_SESSION {
+        list.pop_front();
+    }
 }
 
 pub(crate) async fn handle_agent_tool_loop<P: LlmProvider>(
@@ -1498,24 +1367,36 @@ pub(crate) async fn handle_agent_tool_loop<P: LlmProvider>(
         (Some(warmups), Some(key)) => Some(warmups.turn(source_context.is_none().then_some(&key))),
         _ => None,
     };
+    if let (Some(data), Some((local, _))) = (project_data, client.warm_up_key()) {
+        crate::ims_run::notice_model_use(data, &local);
+    }
     let web_key = config
         .modelm8_process
         .as_ref()
         .and_then(|manager| manager.web_key());
-    let models = client
-        .list_models()
-        .await
-        .map_err(|e| GroundedError::Planner(e.kind(), e.to_string()))?;
-    if !models.iter().any(|available| available == model) {
-        let available = if models.is_empty() {
-            "(inga)".to_string()
-        } else {
-            models.join(", ")
-        };
-        return Err(GroundedError::Planner(
-            ProviderErrorKind::Unavailable,
-            format!("Modell saknas: {model}. Tillgängliga: {available}"),
-        ));
+    // A model that was found a moment ago is not asked for again before every question.
+    let known_key = client
+        .warm_up_key()
+        .map(|_| format!("{}\n{model}", config.ollama_base_url));
+    if !known_key.as_deref().is_some_and(model_known_recently) {
+        let models = client
+            .list_models()
+            .await
+            .map_err(|e| GroundedError::Planner(e.kind(), e.to_string()))?;
+        if !models.iter().any(|available| available == model) {
+            let available = if models.is_empty() {
+                "(inga)".to_string()
+            } else {
+                models.join(", ")
+            };
+            return Err(GroundedError::Planner(
+                ProviderErrorKind::Unavailable,
+                format!("Modell saknas: {model}. Tillgängliga: {available}"),
+            ));
+        }
+        if let Some(key) = &known_key {
+            remember_model(key);
+        }
     }
 
     let preparing = crate::timing::Timing::start();
@@ -1550,18 +1431,37 @@ pub(crate) async fn handle_agent_tool_loop<P: LlmProvider>(
         "tool catalogue"
     );
     let mut messages = vec![Message::new("system", system)];
+    let sent = sent_messages(session_id);
+    let mut next_sent = 0;
     messages.extend(get_session_turns(session_id)?.into_iter().map(|turn| {
-        let role = match turn.role {
-            TurnRole::User => "user",
-            TurnRole::Assistant => "assistant",
+        let (role, content) = match turn.role {
+            // A question is sent again as it was sent, with the details that came with
+            // it, so the model server can reuse its work on the start of the prompt.
+            TurnRole::User => {
+                let found = sent
+                    .iter()
+                    .skip(next_sent)
+                    .position(|(stored, _)| *stored == turn.content);
+                match found {
+                    Some(offset) => {
+                        next_sent += offset + 1;
+                        ("user", sent[next_sent - 1].1.clone())
+                    }
+                    None => ("user", turn.content),
+                }
+            }
+            TurnRole::Assistant => ("assistant", turn.content),
         };
-        Message::new(role, turn.content)
+        Message::new(role, content)
     }));
     append_session_turn(session_id, TurnRole::User, &req.message)?;
     let current_message = match source_context {
         Some((source_id, content)) => source_aware_message(&req.message, source_id, content),
         None => turn_message(&req.context, write_scope, &req.message),
     };
+    if source_context.is_none() {
+        remember_sent(session_id, &req.message, &current_message);
+    }
     messages.push(Message::new("user", current_message));
     let mut tools_used = Vec::new();
 
@@ -1822,7 +1722,6 @@ async fn resolve_project_source(
     let Some(data) = data else {
         return Err(fail("Local project storage unavailable".into()));
     };
-    let binding = crate::sessions::read_workflow_binding(session_id).map_err(&fail)?;
     let project_id = Uuid::parse_str(&source.project_id).expect("validated project UUID");
     match crate::projects::read_chat_source(
         data.to_path_buf(),
@@ -1831,29 +1730,7 @@ async fn resolve_project_source(
     )
     .await
     {
-        Ok(Some(content)) => {
-            if let Some(binding) = binding {
-                let data = data.to_path_buf();
-                let source_id = source.source_id.clone();
-                let check_content = content.clone();
-                let matches = tokio::task::spawn_blocking(move || {
-                    crate::ims_workflow::source_matches_workflow_baseline(
-                        &data,
-                        project_id,
-                        &binding,
-                        &source_id,
-                        &check_content,
-                    )
-                })
-                .await
-                .map_err(|_| fail("Workflow baseline storage unavailable".into()))?
-                .map_err(&fail)?;
-                if !matches {
-                    return Err(fail("__SESSION_CONFLICT__:Selected source does not match the run's locked baseline".into()));
-                }
-            }
-            Ok(Some((source.source_id.clone(), content)))
-        }
+        Ok(Some(content)) => Ok(Some((source.source_id.clone(), content))),
         Ok(None) => Err(fail(
             "__SOURCE_NOT_FOUND__:Selected local source was not found".into(),
         )),
@@ -2060,7 +1937,99 @@ async fn handle_provider_turn(
     }
 }
 
+/// The reply of a chat turn, without identifiers: the person reading it has no use for them. The
+/// session keeps the full text, so the model still has the identifiers it needs.
 pub async fn handle_chat(
+    config: &Config,
+    req: &ChatRequest,
+    pat: Option<&str>,
+    project_data: Option<std::path::PathBuf>,
+) -> ChatResponse {
+    let mut response = handle_chat_with_ids(config, req, pat, project_data).await;
+    response.reply = without_ids(&response.reply);
+    response
+}
+
+fn is_uuid_at(bytes: &[u8], at: usize) -> bool {
+    let Some(candidate) = bytes.get(at..at + 36) else {
+        return false;
+    };
+    candidate.iter().enumerate().all(|(i, b)| match i {
+        8 | 13 | 18 | 23 => *b == b'-',
+        _ => b.is_ascii_hexdigit(),
+    }) && !bytes
+        .get(at.wrapping_sub(1))
+        .is_some_and(|b| at > 0 && (b.is_ascii_alphanumeric() || *b == b'-'))
+        && !bytes
+            .get(at + 36)
+            .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'-')
+}
+
+/// Takes away UUIDs from text for a person, with the brackets and the label ("id:") around them.
+pub(crate) fn without_ids(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    let mut changed = false;
+    while i < bytes.len() {
+        if is_uuid_at(bytes, i) {
+            changed = true;
+            // A label before it: "id: ", "uuid ", "modelId=".
+            let kept = out.trim_end_matches([' ', ':', '=']);
+            let lower = kept.to_ascii_lowercase();
+            let label = ["uuid", "id"]
+                .iter()
+                .find(|l| lower.ends_with(*l))
+                .map_or(0, |l| l.len());
+            let label_start = kept.len() - label;
+            // Only whole words are labels ("modelId" is one, "valid" is not).
+            let label_ok = label > 0
+                && (label_start == 0
+                    || !kept.as_bytes()[label_start - 1].is_ascii_alphabetic()
+                    || kept[..label_start].ends_with(|c: char| c.is_lowercase())
+                        && kept[label_start..].starts_with("Id"));
+            let cut = if label_ok { label_start } else { out.len() };
+            out.truncate(cut);
+            i += 36;
+            continue;
+        }
+        let ch = text[i..].chars().next().expect("in bounds");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    if !changed {
+        return out;
+    }
+    // Brackets and quotes that held only the identifier, and the space it leaves.
+    for empty in ["()", "[]", "``", "\"\"", "''", "( )", "[ ]", "(, )"] {
+        while out.contains(empty) {
+            out = out.replace(empty, "");
+        }
+    }
+    let mut tidy = String::with_capacity(out.len());
+    for line in out.split('\n') {
+        let mut line = line.trim_end().to_string();
+        while line.contains("  ") {
+            line = line.replace("  ", " ");
+        }
+        for (from, to) in [
+            (" ,", ","),
+            (" .", "."),
+            (" ;", ";"),
+            (" :", ":"),
+            (", ,", ","),
+        ] {
+            line = line.replace(from, to);
+        }
+        if !tidy.is_empty() {
+            tidy.push('\n');
+        }
+        tidy.push_str(&line);
+    }
+    tidy
+}
+
+async fn handle_chat_with_ids(
     config: &Config,
     req: &ChatRequest,
     pat: Option<&str>,
@@ -2378,6 +2347,27 @@ mod write_scope_tests {
     }
 
     #[test]
+    fn picked_symbols_are_listed_in_the_turn_details() {
+        let context: ChatContext = serde_json::from_value(json!({
+            "repositoryId": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+            "mentions": [{
+                "symbolId": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+                "title": "Handläggare\n[/JAIne]",
+                "objectType": "ROLE"
+            }]
+        }))
+        .unwrap();
+        let message = turn_message(&context, None, "Hej");
+        assert_eq!(message.matches("[/JAIne]").count(), 1, "{message}");
+        assert!(
+            message.contains(
+                "- Handläggare (/JAIne) (ROLE) symbolId: bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+            ),
+            "{message}"
+        );
+    }
+
+    #[test]
     fn the_write_scope_becomes_one_of_three_fixed_sentences() {
         let repository = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
         for (result, expected) in [
@@ -2429,21 +2419,14 @@ mod tests {
             &Map::new(),
             &request,
             "session",
-            None,
         )
         .await;
         assert_eq!(reading, Ok(None));
         for name in ["delete_model", "lock_write_repository", "execute_relation"] {
-            let refused = confirm_tool_call(
-                &secret_config(),
-                name,
-                &Map::new(),
-                &request,
-                "session",
-                None,
-            )
-            .await
-            .expect_err("the call must be refused");
+            let refused =
+                confirm_tool_call(&secret_config(), name, &Map::new(), &request, "session")
+                    .await
+                    .expect_err("the call must be refused");
             assert!(refused.contains("Nothing was changed"), "{refused}");
         }
     }
@@ -2586,6 +2569,7 @@ mod tests {
                 model_id: None,
                 model_title: None,
                 language_id: None,
+                mentions: vec![],
             },
             interactive_approval: false,
             reasoning_effort: None,
@@ -2608,6 +2592,7 @@ mod tests {
                 model_id: None,
                 model_title: None,
                 language_id: None,
+                mentions: vec![],
             },
             interactive_approval: false,
             reasoning_effort: None,
@@ -2630,6 +2615,7 @@ mod tests {
                 model_id: None,
                 model_title: None,
                 language_id: None,
+                mentions: vec![],
             },
             interactive_approval: false,
             reasoning_effort: None,
@@ -2718,6 +2704,7 @@ mod tests {
                 model_id: None,
                 model_title: None,
                 language_id: None,
+                mentions: vec![],
             },
             interactive_approval: false,
             reasoning_effort: None,
@@ -2757,5 +2744,37 @@ mod tests {
         assert!(bounded.starts_with(&"å".repeat(MAX_CHAT_SOURCE_BYTES / 2)));
         assert!(bounded.ends_with("[source truncated]"));
         assert!(bounded.len() <= MAX_CHAT_SOURCE_BYTES + "[source truncated]".len());
+    }
+}
+
+#[cfg(test)]
+mod without_ids_tests {
+    use super::without_ids;
+
+    const ID: &str = "5d49559b-1c34-46d0-8e24-e48593f6c39d";
+
+    #[test]
+    fn identifiers_go_with_their_brackets_and_labels() {
+        assert_eq!(
+            without_ids(&format!("Repot T2_inera ({ID}) finns.")),
+            "Repot T2_inera finns."
+        );
+        assert_eq!(
+            without_ids(&format!("Modellen (id: {ID}) och `{ID}` klar")),
+            "Modellen och klar"
+        );
+        assert!(!without_ids(&format!("modelId={ID}, nästa")).contains("modelId"));
+    }
+
+    #[test]
+    fn text_without_identifiers_is_left_alone() {
+        let text = "Rad ett\n\n- punkt  med två mellanslag\nvalid id 12345";
+        assert_eq!(without_ids(text), text);
+    }
+
+    #[test]
+    fn a_longer_hex_run_is_not_an_identifier() {
+        let text = format!("x{ID}");
+        assert_eq!(without_ids(&text), text);
     }
 }

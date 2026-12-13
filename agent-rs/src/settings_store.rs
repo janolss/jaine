@@ -16,8 +16,46 @@ use crate::session_disk::{read_private, replace_private};
 const SETTINGS_FILE: &str = "web-2c8.json";
 const KEY_FILE: &str = "web-2c8.key";
 const AGENT_FILE: &str = "agent.json";
+const CODEX_FILE: &str = "web-codex.json";
 const MAX_BYTES: u64 = 16 * 1024;
 const NONCE_LEN: usize = 12;
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CodexSettings {
+    enabled: bool,
+}
+
+/// A missing, invalid or non-private file always leaves Codex disabled.
+pub(crate) fn codex_enabled(dir: &Path) -> bool {
+    read_private(&dir.join(CODEX_FILE), MAX_BYTES)
+        .and_then(|bytes| serde_json::from_slice::<CodexSettings>(&bytes).ok())
+        .is_some_and(|settings| settings.enabled)
+}
+
+/// Environment policy can disable the feature but cannot grant consent.
+pub(crate) fn codex_effective_enabled(dir: &Path) -> bool {
+    codex_enabled_by(
+        codex_enabled(dir),
+        std::env::var("JAINE_CODEX_ENABLED").ok().as_deref(),
+    )
+}
+
+fn codex_enabled_by(saved: bool, env: Option<&str>) -> bool {
+    saved
+        && !env.is_some_and(|value| {
+            matches!(
+                value.to_ascii_lowercase().as_str(),
+                "false" | "0" | "no" | "off"
+            )
+        })
+}
+
+pub(crate) fn save_codex_enabled(dir: &Path, enabled: bool) -> Result<(), String> {
+    let bytes =
+        serde_json::to_vec(&CodexSettings { enabled }).map_err(|error| error.to_string())?;
+    replace_private(&dir.join(CODEX_FILE), &bytes)
+}
 
 /// What the user has chosen for the 2c8 connection.
 pub(crate) struct Saved {
@@ -89,8 +127,8 @@ pub(crate) fn load(dir: &Path) -> Option<Saved> {
         return None;
     }
     let (nonce, encrypted) = sealed.split_at(NONCE_LEN);
-    let plain = ChaCha20Poly1305::new(Key::from_slice(&key))
-        .decrypt(Nonce::from_slice(nonce), encrypted)
+    let plain = ChaCha20Poly1305::new(&Key::from(key))
+        .decrypt(&Nonce::try_from(nonce).ok()?, encrypted)
         .ok()?;
     Some(Saved {
         base_url: file.base_url,
@@ -103,8 +141,8 @@ pub(crate) fn save(dir: &Path, saved: &Saved) -> Result<(), String> {
     let key = encryption_key(dir, true).ok_or("cannot create the encryption key")?;
     let mut nonce = [0u8; NONCE_LEN];
     getrandom::fill(&mut nonce).map_err(|_| "no random numbers")?;
-    let encrypted = ChaCha20Poly1305::new(Key::from_slice(&key))
-        .encrypt(Nonce::from_slice(&nonce), saved.api_key.as_bytes())
+    let encrypted = ChaCha20Poly1305::new(&Key::from(key))
+        .encrypt(&Nonce::from(nonce), saved.api_key.as_bytes())
         .map_err(|_| "cannot encrypt the key")?;
     let file = File {
         base_url: saved.base_url.clone(),
@@ -195,6 +233,30 @@ mod tests {
             base_url: "https://example.test/mt-backend".into(),
             api_key: "secret-key-123".into(),
             allow_writes: true,
+        }
+    }
+
+    #[test]
+    fn codex_is_disabled_until_explicitly_enabled_and_survives_reload() {
+        let dir = temp();
+        assert!(!codex_enabled(&dir));
+        save_codex_enabled(&dir, true).unwrap();
+        assert!(codex_enabled(&dir));
+        let file = std::fs::File::open(dir.join(CODEX_FILE)).unwrap();
+        assert!(crate::platform::private_fs::is_private_file(&file));
+        save_codex_enabled(&dir, false).unwrap();
+        assert!(!codex_enabled(&dir));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn codex_environment_can_only_restrict_consent() {
+        for value in [None, Some("true"), Some("1"), Some("false")] {
+            assert!(!codex_enabled_by(false, value));
+        }
+        assert!(codex_enabled_by(true, None));
+        for value in ["false", "0", "no", "OFF"] {
+            assert!(!codex_enabled_by(true, Some(value)));
         }
     }
 

@@ -5,12 +5,13 @@ use crate::platform::private_fs::{no_acl_grants, no_extended_acl, private};
 use std::path::Path;
 
 pub(crate) fn verified_cli(path: &Path) -> bool {
+    super::pins::expected_cli_sha256().is_some_and(|expected| verified_binary(path, expected))
+}
+
+pub(crate) fn verified_binary(path: &Path, expected: &str) -> bool {
     use sha2::{Digest, Sha256};
     use std::io::Read;
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-    let Some(expected) = super::pins::expected_cli_sha256() else {
-        return false;
-    };
     let Some(parent) = path.parent() else {
         return false;
     };

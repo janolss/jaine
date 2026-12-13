@@ -36,6 +36,7 @@ struct View {
     settings: Option<Settings>,
     notify: bool,
     check_updates: bool,
+    debug_log: bool,
     autostart: bool,
 }
 
@@ -91,7 +92,8 @@ fn start_agent(app: &AppHandle, state: &App) -> Result<(), String> {
         }
         cached.clone().unwrap()
     };
-    state.agent.start(&root)
+    let debug_log = state.settings.lock().unwrap().debug_log;
+    state.agent.start(&root, debug_log)
 }
 
 /// Starts the agent and remembers why it could not be started.
@@ -138,6 +140,7 @@ fn refresh(app: &AppHandle, state: &App, status_item: &MenuItem<tauri::Wry>) {
     let TraySettings {
         notify,
         check_updates,
+        debug_log,
     } = *state.settings.lock().unwrap();
     let view_problem = problem.clone();
     let previous = {
@@ -150,6 +153,7 @@ fn refresh(app: &AppHandle, state: &App, status_item: &MenuItem<tauri::Wry>) {
             settings,
             notify,
             check_updates,
+            debug_log,
             autostart: app.autolaunch().is_enabled().unwrap_or(false),
         };
         previous
@@ -190,11 +194,29 @@ fn endpoint(state: &App) -> Result<Endpoint, String> {
         .ok_or_else(|| "Agenten är inte igång än".to_string())
 }
 
+/// JAIne has an icon in the Dock or taskbar only while the settings window is open; otherwise it
+/// lives in the tray alone. On macOS that is the app's activation policy.
 fn show_settings(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("settings") {
+        #[cfg(target_os = "macos")]
+        let _ = app.set_activation_policy(tauri::ActivationPolicy::Regular);
+        #[cfg(not(target_os = "macos"))]
+        let _ = window.set_skip_taskbar(false);
+        let _ = window.unminimize();
         let _ = window.show();
         let _ = window.set_focus();
     }
+}
+
+/// Closing or minimizing the settings window sends it back to the tray: no Dock or taskbar icon.
+fn hide_settings(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("settings") {
+        #[cfg(not(target_os = "macos"))]
+        let _ = window.set_skip_taskbar(true);
+        let _ = window.hide();
+    }
+    #[cfg(target_os = "macos")]
+    let _ = app.set_activation_policy(tauri::ActivationPolicy::Accessory);
 }
 
 fn open_jaine(app: &AppHandle, state: &App) {
@@ -235,9 +257,33 @@ async fn save_2c8(
 }
 
 #[tauri::command]
+async fn save_codex(state: tauri::State<'_, Arc<App>>, enabled: bool) -> Result<(), String> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || endpoint(&state)?.save_codex(enabled))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
 async fn copilot_login(state: tauri::State<'_, Arc<App>>) -> Result<(), String> {
     let state = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || endpoint(&state)?.start_login(COPILOT))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn setup_codex_sandbox(state: tauri::State<'_, Arc<App>>) -> Result<(), String> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || endpoint(&state)?.setup_codex_sandbox())
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn codex_login(state: tauri::State<'_, Arc<App>>) -> Result<(), String> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || endpoint(&state)?.start_login("codex"))
         .await
         .map_err(|error| error.to_string())?
 }
@@ -249,6 +295,7 @@ fn set_options(
     notify: bool,
     autostart: bool,
     check_updates: bool,
+    debug_log: bool,
 ) -> Result<(), String> {
     // A debug build must not register itself as a login item.
     if autostart && !cfg!(debug_assertions) {
@@ -263,10 +310,40 @@ fn set_options(
     let settings = TraySettings {
         notify,
         check_updates,
+        debug_log,
     };
     tray_settings::save(&data_dir(&app), &settings)?;
+    let changed = state.settings.lock().unwrap().debug_log != debug_log;
     *state.settings.lock().unwrap() = settings;
+    if changed {
+        // The agent reads the option when it starts.
+        restart_agent(&app, &state)?;
+    }
     Ok(())
+}
+
+/// Opens the debug log in the program the system uses for text files.
+#[tauri::command]
+async fn open_log(app: AppHandle, state: tauri::State<'_, Arc<App>>) -> Result<(), String> {
+    let state = state.inner().clone();
+    let path = tauri::async_runtime::spawn_blocking(move || endpoint(&state)?.debug_log_path())
+        .await
+        .map_err(|error| error.to_string())??
+        .ok_or("Det finns ingen loggfil än. Slå på debugloggning först.")?;
+    if !std::path::Path::new(&path).is_file() {
+        return Err("Loggfilen finns inte än. Den skapas när agenten har gjort något med debugloggningen på.".into());
+    }
+    app.opener()
+        .open_path(path, None::<&str>)
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+async fn clear_log(state: tauri::State<'_, Arc<App>>) -> Result<(), String> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || endpoint(&state)?.clear_debug_log())
+        .await
+        .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -292,8 +369,13 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_view,
             save_2c8,
+            save_codex,
             copilot_login,
+            codex_login,
+            setup_codex_sandbox,
             set_options,
+            open_log,
+            clear_log,
             restart
         ])
         .setup(|app| {
@@ -307,6 +389,7 @@ pub fn run() {
                     settings: None,
                     notify: true,
                     check_updates: true,
+                    debug_log: false,
                     autostart: false,
                 }),
                 restarting: Mutex::new(()),
@@ -402,13 +485,20 @@ pub fn run() {
                 .build(app)?;
 
             if let Some(window) = app.get_webview_window("settings") {
-                let hidden = window.clone();
-                window.on_window_event(move |event| {
-                    if let WindowEvent::CloseRequested { api, .. } = event {
+                let watched = window.clone();
+                let handle = app.handle().clone();
+                window.on_window_event(move |event| match event {
+                    WindowEvent::CloseRequested { api, .. } => {
                         api.prevent_close();
-                        let _ = hidden.hide();
+                        hide_settings(&handle);
                     }
+                    // Minimizing would leave an icon behind; it goes to the tray like closing does.
+                    WindowEvent::Resized(_) if watched.is_minimized().unwrap_or(false) => hide_settings(&handle),
+                    _ => {}
                 });
+                // Until the settings are opened, JAIne is in the tray only.
+                #[cfg(target_os = "macos")]
+                let _ = app.handle().set_activation_policy(tauri::ActivationPolicy::Accessory);
             }
 
             // Ctrl-C, `kill` and a closed terminal end the agent too. Windows has no

@@ -114,6 +114,9 @@ pub(crate) struct StdioProcessSpec {
     pub(crate) select_tools: fn(Vec<rmcp::model::Tool>) -> Result<Value, McpError>,
     web_key: Option<Arc<WebKey>>,
     web_settings: Option<(String, bool)>,
+    /// Applied last, so it wins over the web settings: how an IMS run's own modelM8
+    /// process gets locked, delete-free write settings.
+    extra_env: Vec<(&'static str, &'static str)>,
 }
 
 pub(crate) struct WebKey(String);
@@ -222,6 +225,15 @@ impl StdioConnection {
         }
         if let Some((base_url, allow_writes)) = &spec.web_settings {
             apply_web_settings(&mut process, base_url, *allow_writes);
+        }
+        for (name, value) in &spec.extra_env {
+            process.env(name, value);
+        }
+        if crate::debuglog::enabled()
+            && let Some(path) = crate::debuglog::path()
+        {
+            // modelM8 adds the 2c8 requests it makes to the same file.
+            process.env("MODELM8_DEBUG_LOG", path);
         }
         ProcessTree::prepare(&mut process);
         process
@@ -556,6 +568,16 @@ impl StdioManager {
         ))
     }
 
+    /// The usage rules the server sent when the connection was set up. A general agent
+    /// receives them as part of its context; an IMS run has to pass them on itself.
+    pub(crate) fn server_instructions(&self) -> Option<String> {
+        let state = self.state.read().expect("MCP process state lock poisoned");
+        let info = state.peer.as_ref()?.peer_info()?;
+        info.instructions
+            .clone()
+            .filter(|text| !text.trim().is_empty())
+    }
+
     pub(crate) fn all_tools(&self) -> Result<Value, McpError> {
         let state = self.state.read().expect("MCP process state lock poisoned");
         if !state.accepting
@@ -576,6 +598,15 @@ impl StdioManager {
                 state: status,
             });
         }
+        let mut tools = state.tools.clone();
+        strip_marks(&mut tools);
+        Ok(tools)
+    }
+
+    /// As `all_tools`, with modelM8's marking of which activities each tool belongs to.
+    pub(crate) fn marked_tools(&self) -> Result<Value, McpError> {
+        self.all_tools()?;
+        let state = self.state.read().expect("MCP process state lock poisoned");
         Ok(state.tools.clone())
     }
 
@@ -834,7 +865,115 @@ fn modelm8_process_spec(command: &Path) -> StdioProcessSpec {
         select_tools: select_modelm8_tools,
         web_key: None,
         web_settings: None,
+        extra_env: Vec::new(),
     }
+}
+
+/// A modelM8 process of its own for one writing IMS run: writes require a lock on one
+/// repository, deleting is off and unlocking needs a restart. It uses the connection
+/// settings of `parent` and never more write permission than `parent` has.
+pub(crate) async fn start_run_process(
+    parent: &StdioManager,
+    command: &Path,
+    timeout_ms: u64,
+) -> Result<StdioManager, McpError> {
+    let writes_allowed = match parent.web_test_writes() {
+        Some(allowed) => allowed,
+        None => std::env::var("TWO_C8_ALLOW_WRITES").is_ok_and(|v| v.eq_ignore_ascii_case("true")),
+    };
+    if !writes_allowed {
+        return Err(McpError::Rpc(
+            "Writing is switched off for this modelM8 connection".into(),
+        ));
+    }
+    let mut spec = modelm8_process_spec(command);
+    spec.web_key = parent.web_key();
+    spec.web_settings = parent.web_backend().map(|url| (url, true));
+    spec.extra_env = vec![
+        ("TWO_C8_ALLOW_WRITES", "true"),
+        ("TWO_C8_ALLOW_DELETES", "false"),
+        ("TWO_C8_WRITE_REQUIRE_LOCK", "true"),
+        ("TWO_C8_WRITE_AUTO_LOCK_ON_CREATE", "false"),
+        ("TWO_C8_WRITE_UNLOCK_MODE", "restart"),
+    ];
+    StdioManager::start_with_spec(spec, timeout_ms).await
+}
+
+/// How a call from an IMS run ended, as far as the run's journal needs to know.
+pub(crate) enum RunCallError {
+    /// It failed before anything could have changed.
+    NotSent(String),
+    /// modelM8 or 2c8 answered with an error: nothing was applied.
+    Rejected(String),
+    /// Possibly sent without a usable answer.
+    Unknown(String),
+}
+
+pub(crate) async fn call_run_tool(
+    manager: &StdioManager,
+    name: &str,
+    arguments: serde_json::Map<String, Value>,
+) -> Result<McpTextResult, RunCallError> {
+    // An IMS run's own calls, the agent's and JAIne's, with what was sent and answered.
+    if crate::debuglog::enabled() {
+        crate::debuglog::log(
+            "modelm8.call",
+            serde_json::json!({"tool": name, "run": true, "args": &arguments}),
+        );
+    }
+    let started = std::time::Instant::now();
+    let answered = manager.call_discovered_tool(name, arguments).await;
+    if crate::debuglog::enabled() {
+        let ms = started.elapsed().as_millis() as u64;
+        match &answered {
+            Ok(result) => {
+                let text: Vec<&str> = result
+                    .content
+                    .iter()
+                    .filter_map(|content| content.as_text().map(|text| text.text.as_str()))
+                    .collect();
+                crate::debuglog::log(
+                    "modelm8.result",
+                    serde_json::json!({"tool": name, "run": true, "ms": ms, "isError": result.is_error, "text": text.join("\n"), "structured": result.structured_content}),
+                );
+            }
+            Err(error) => crate::debuglog::log(
+                "modelm8.error",
+                serde_json::json!({"tool": name, "run": true, "ms": ms, "error": format!("{error:?}")}),
+            ),
+        }
+    }
+    let result = match answered {
+        Ok(result) => result,
+        Err(error) if error.stopped_before_execution() => {
+            return Err(RunCallError::NotSent(error.to_string()));
+        }
+        Err(error) => return Err(RunCallError::Unknown(error.to_string())),
+    };
+    if result.is_error.unwrap_or(false) {
+        let text: String = result
+            .content
+            .iter()
+            .filter_map(|content| content.as_text().map(|text| text.text.as_str()))
+            .collect::<Vec<_>>()
+            .join("\n")
+            .chars()
+            // Long enough to keep what a multi-step tool says it had already written.
+            .take(1500)
+            .collect();
+        let lower = text.to_ascii_lowercase();
+        return Err(if lower.starts_with("nothing was written to 2c8.") {
+            RunCallError::Rejected(text)
+        } else if lower.starts_with("write blocked") {
+            RunCallError::NotSent(text)
+        } else if lower.contains("failed with 5") {
+            // A server-side failure can have applied part of the change.
+            RunCallError::Unknown(text)
+        } else {
+            RunCallError::Rejected(text)
+        });
+    }
+    tool_result(name, result).map_err(|error| RunCallError::Unknown(error.to_string()))
 }
 
 /// The distribution root when `command` is the bundled launcher of this installation.
@@ -871,14 +1010,34 @@ fn prepare_modelm8_command(command: &Path) -> Result<Command, McpError> {
     Ok(process)
 }
 
+/// The key a discovered tool keeps modelM8's activity marking under, beside its schema.
+pub(crate) const BASE_FOR: &str = "baseFor";
+const BASE_FOR_META: &str = "modelm8/baseFor";
+
+fn strip_marks(tools: &mut Value) {
+    for tool in tools.as_array_mut().into_iter().flatten() {
+        if let Some(tool) = tool.as_object_mut() {
+            tool.remove(BASE_FOR);
+        }
+    }
+}
+
 fn select_modelm8_tools(discovered: Vec<rmcp::model::Tool>) -> Result<Value, McpError> {
     let tools: Vec<Value> = discovered
         .into_iter()
         .map(|tool| {
-            json!({"type": "function", "function": {
+            let mut entry = json!({"type": "function", "function": {
                 "name": tool.name, "description": tool.description,
                 "parameters": tool.input_schema
-            }})
+            }});
+            if let Some(activities) = tool
+                .meta
+                .as_ref()
+                .and_then(|meta| meta.0.get(BASE_FOR_META))
+            {
+                entry[BASE_FOR] = activities.clone();
+            }
+            entry
         })
         .collect();
     if !tools
@@ -929,6 +1088,40 @@ async fn call_modelm8_tool_inner(
     args: Value,
     discovered: bool,
 ) -> Result<McpTextResult, McpError> {
+    if !crate::debuglog::enabled() {
+        return call_modelm8_tool_unlogged(config, name, args, discovered).await;
+    }
+    let target = config
+        .modelm8_command
+        .as_ref()
+        .map(|command| format!("stdio: {}", command.display()))
+        .unwrap_or_else(|| config.modelm8_url.clone());
+    crate::debuglog::log(
+        "modelm8.call",
+        serde_json::json!({"tool": name, "discovered": discovered, "target": target, "args": args}),
+    );
+    let started = std::time::Instant::now();
+    let result = call_modelm8_tool_unlogged(config, name, args, discovered).await;
+    let ms = started.elapsed().as_millis() as u64;
+    match &result {
+        Ok(reply) => crate::debuglog::log(
+            "modelm8.result",
+            serde_json::json!({"tool": name, "ms": ms, "text": reply.text, "structured": reply.structured}),
+        ),
+        Err(error) => crate::debuglog::log(
+            "modelm8.error",
+            serde_json::json!({"tool": name, "ms": ms, "error": error.to_string()}),
+        ),
+    }
+    result
+}
+
+async fn call_modelm8_tool_unlogged(
+    config: &Config,
+    name: &str,
+    args: Value,
+    discovered: bool,
+) -> Result<McpTextResult, McpError> {
     let safe_name = trusted_tool_name(name);
     let arguments = args
         .as_object()
@@ -942,6 +1135,14 @@ async fn call_modelm8_tool_inner(
             } else {
                 manager.call_tool(name, arguments).await
             }
+            .map_err(|error| {
+                // The message shown to the user leaves out details; the debug log keeps them.
+                crate::debuglog::log(
+                    "modelm8.error.raw",
+                    serde_json::json!({"tool": name, "error": format!("{error:?}")}),
+                );
+                error
+            })
             .map_err(|error| match error {
                 McpError::Transport { server, .. } => McpError::Transport {
                     server,
@@ -1038,7 +1239,10 @@ pub(crate) async fn discover_modelm8_tools(config: &Config) -> Result<Value, Mcp
         match (result, close) {
             (Err(error), _) => Err(error),
             (_, Err(error)) => Err(error),
-            (Ok(tools), Ok(QuitReason::Cancelled | QuitReason::Closed)) => Ok(tools),
+            (Ok(mut tools), Ok(QuitReason::Cancelled | QuitReason::Closed)) => {
+                strip_marks(&mut tools);
+                Ok(tools)
+            }
             _ => Err(McpError::Rpc(
                 "modelM8 client cleanup failed (details omitted)".into(),
             )),
@@ -1069,8 +1273,41 @@ fn trusted_tool_name(name: &str) -> &'static str {
         .unwrap_or("unknown tool")
 }
 
+/// Field names from modelM8's "Invalid request body" check: the names the model sent and those the
+/// endpoint allows. Only plain identifiers are passed on, anything else discards the whole message.
+fn invalid_body_summary(text: &str) -> Option<String> {
+    let rest = text.strip_prefix("Invalid request body for ")?;
+    let (_, rest) = rest.split_once(": unknown field(s) ")?;
+    let (unknown, rest) = rest.split_once(". Allowed top-level fields: ")?;
+    let (allowed, _) = rest.split_once(". Nothing was sent to 2c8.")?;
+    let names = |list: &str| -> Option<Vec<String>> {
+        let names: Vec<String> = list.split(", ").map(str::to_owned).collect();
+        (names.len() <= 40
+            && names.iter().all(|name| {
+                (1..=64).contains(&name.len())
+                    && name
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+            }))
+        .then_some(names)
+    };
+    Some(format!(
+        "unknown field(s) {}; allowed top-level fields: {}; nothing was sent to 2c8",
+        names(unknown)?.join(", "),
+        names(allowed)?.join(", ")
+    ))
+}
+
 fn modelm8_tool_error(name: &str, result: &rmcp::model::CallToolResult) -> McpError {
     let name = trusted_tool_name(name);
+    for content in &result.content {
+        if let Some(summary) = content
+            .as_text()
+            .and_then(|text| invalid_body_summary(&text.text))
+        {
+            return McpError::Rpc(format!("modelM8 invalid request body in {name}: {summary}"));
+        }
+    }
     let mut class = "tool error";
     let mut status = None;
     for content in &result.content {
@@ -1134,6 +1371,14 @@ mod tests {
                 "tool error in find_models",
             ),
             (String::new(), "tool error in find_models"),
+            (
+                "Invalid request body for POST /api/v1/repositories/{repositoryId}/languages: unknown field(s) locale. Allowed top-level fields: uuid, name, iso. Nothing was sent to 2c8.".into(),
+                "invalid request body in find_models: unknown field(s) locale; allowed top-level fields: uuid, name, iso; nothing was sent to 2c8",
+            ),
+            (
+                format!("Invalid request body for POST /x: unknown field(s) {secret} é. Allowed top-level fields: a. Nothing was sent to 2c8."),
+                "tool error in find_models",
+            ),
         ] {
             let result = serde_json::from_value(json!({
                 "isError": true,
@@ -1286,6 +1531,7 @@ mod tests {
                 redact_errors: false,
                 web_key: None,
                 web_settings: None,
+                extra_env: Vec::new(),
             },
             5000,
         )
@@ -2488,6 +2734,59 @@ mod tests {
                     .iter()
                     .any(|tool| { tool["function"]["name"] == expected })
             );
+        }
+        if std::env::var_os("JAINE_TEST_IMS_TOOLS").is_some() {
+            for expected in [
+                "run_ims_document_smoke",
+                "link_documents_to_exclusive_model_symbol",
+            ] {
+                assert!(
+                    all_tools
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|tool| tool["function"]["name"] == expected),
+                    "packaged modelM8 lacks {expected}"
+                );
+            }
+            let run_manager = start_run_process(
+                &web_manager,
+                config.modelm8_command.as_ref().unwrap(),
+                10_000,
+            )
+            .await
+            .unwrap();
+            let run_tools = run_manager.all_tools().unwrap();
+            assert!(
+                run_tools
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|tool| tool["function"]["name"] == "run_ims_document_smoke")
+            );
+            assert!(
+                !run_tools
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|tool| tool["function"]["name"] == "delete_model")
+            );
+            let method = run_manager
+                .call_discovered_tool(
+                    "get_methodology",
+                    json!({"topic":"ims-pilot"}).as_object().unwrap().clone(),
+                )
+                .await
+                .unwrap();
+            assert_ne!(method.is_error, Some(true));
+            assert!(
+                method
+                    .content
+                    .iter()
+                    .filter_map(|item| item.as_text())
+                    .any(|part| part.text.contains("run_ims_document_smoke"))
+            );
+            run_manager.close().await.unwrap();
         }
         web_manager.close().await.unwrap();
         {

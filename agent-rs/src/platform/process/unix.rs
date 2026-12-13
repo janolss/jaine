@@ -44,6 +44,15 @@ pub(crate) fn apply_base_env(command: &mut Command, profile: EnvProfile<'_>) {
                 .env("PATH", LOGIN_PATH)
                 .env("COPILOT_TELEMETRY_DISABLED", "true");
         }
+        EnvProfile::Codex { state } => {
+            command
+                .env("HOME", state)
+                .env("CODEX_HOME", state.join("codex"))
+                .env("XDG_CONFIG_HOME", state.join("config"))
+                .env("XDG_CACHE_HOME", state.join("cache"))
+                .env("TMPDIR", state.join("tmp"))
+                .env("PATH", PATH);
+        }
     }
 }
 
@@ -158,6 +167,14 @@ mod tests {
         assert_eq!(env["HOME"].as_deref(), Some("/state/run"));
         assert_eq!(env["XDG_CACHE_HOME"].as_deref(), Some("/state/run/cache"));
         assert_eq!(env["TEMP"].as_deref(), Some("/state/run"));
+
+        let mut command = Command::new("x");
+        command.env("SYNTHETIC_SECRET", "do-not-inherit");
+        apply_base_env(&mut command, EnvProfile::Codex { state: dir });
+        let env = envs(&command);
+        assert_eq!(env["HOME"].as_deref(), Some("/state/run"));
+        assert_eq!(env["CODEX_HOME"].as_deref(), Some("/state/run/codex"));
+        assert!(!env.contains_key("SYNTHETIC_SECRET"));
 
         let mut command = Command::new("x");
         apply_base_env(

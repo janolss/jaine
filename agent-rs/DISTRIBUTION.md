@@ -228,10 +228,6 @@ the agent's `AGENT_TOKEN`; the JAR itself only contains the development token
   Authenticode. macOS Gatekeeper and Windows SmartScreen may warn the first time;
   see the install steps. The directory-based package is not a `.app` or an
   installer; the [tray app](../tray/README.md) is.
-- **The Windows package cannot be built until modelM8 publishes a Windows
-  package.** `modelm8.lock.json` has no `windows-x64` entry yet, so the Windows
-  distribution, its CI job and the Windows release files are waiting for that
-  modelM8 release.
 - The Windows CI job (`agent-windows-ci.yml`) and the manual test matrix of the
   plan (clean macOS and Windows machines: install, start, close the window,
   Copilot login, plugin, update) have not been run yet. Neither platform has been

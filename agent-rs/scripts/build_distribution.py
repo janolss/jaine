@@ -17,6 +17,7 @@ import zipfile
 
 import fetch_modelm8
 import fetch_copilot
+import fetch_codex
 import platforms
 
 AGENT_DIR = Path(__file__).resolve().parent.parent
@@ -31,7 +32,7 @@ MAX_PACKAGE_PATH = 200
 ARCHIVE_MTIME = 946684800  # 2000-01-01T00:00:00Z
 ZIP_DATE_TIME = (2000, 1, 1, 0, 0, 0)
 PLUGIN_CLASSES = ("AgentClient", "ChangeFollower", "JaineChatPanel", "JaineConfig", "JaineIcon",
-                  "JaineSidebar")
+                  "JaineSidebar", "MentionPopup")
 STOCK_CONFIG = b"jaine.agent.baseUrl=http://127.0.0.1:8787\njaine.agent.token=dev-change-me\n"
 MAX_JAR_SIZE = 16 * 1024 * 1024
 SHADED_ROOT = "se/jaine/internal/jackson/"
@@ -254,6 +255,7 @@ def build(destination, plugin_jar=None, archive=None):
         fetch_modelm8.fetch(lock, distribution / "modelm8")
         if info["tier"] == 1:
             fetch_copilot.fetch(distribution / "copilot", model_target)
+            fetch_codex.fetch(distribution / "codex", model_target)
         target_dir = AGENT_DIR / "target"
         subprocess.run(
             ["cargo", "build", "--locked", "--release", "--target", rust_target,

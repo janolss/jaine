@@ -333,6 +333,12 @@ public final class AgentClient {
     return new CreatedSession(sessionId, provider, model);
   }
 
+  /** How far the running answer of a chat has come: the same data as the web chat shows. */
+  public Map<?, ?> chatProgress(String sessionId) throws IOException, InterruptedException {
+    if (sessionId == null || sessionId.isBlank()) throw new IllegalArgumentException("sessionId saknas");
+    return modelRequest("/v1/chat/progress?sessionId=" + URLEncoder.encode(sessionId, StandardCharsets.UTF_8), null);
+  }
+
   public ModelSelection readModel(String sessionId) throws IOException, InterruptedException {
     if (sessionId == null || sessionId.isBlank()) throw new IllegalArgumentException("sessionId saknas");
     Map<?, ?> response = modelRequest("/v1/session/model?sessionId="
@@ -985,9 +991,16 @@ public final class AgentClient {
 
   private record Post(int status, Map<?, ?> body) {}
 
+  /**
+   * How long the plugin waits for an answer. A turn can take many minutes, as the agent calls the model
+   * and the tools several times; it is as long as the agent's own limit for one model call (15 minutes)
+   * plus time for the steps after it.
+   */
+  static final Duration CHAT_TIMEOUT = Duration.ofMinutes(30);
+
   private Post post(AgentTarget target, String path, String body) throws IOException, InterruptedException {
     HttpRequest request = HttpRequest.newBuilder(URI.create(target.baseUrl() + path))
-        .timeout(Duration.ofSeconds(180))
+        .timeout(CHAT_TIMEOUT)
         .header("Authorization", "Bearer " + target.token())
         .header("Content-Type", "application/json")
         .POST(HttpRequest.BodyPublishers.ofString(body)).build();
@@ -1011,10 +1024,32 @@ public final class AgentClient {
     return chatInteractive(message, sessionId, repositoryId, repositoryName, null, null, expectedProvider, approver);
   }
 
-  /** As above, with the model that is open in the active tab, if there is one. */
   ChatResult chatInteractive(String message, String sessionId, String repositoryId, String repositoryName,
       String modelId, String modelTitle, String expectedProvider, Approver approver)
       throws IOException, InterruptedException {
+    return chatInteractive(message, sessionId, repositoryId, repositoryName, modelId, modelTitle, List.of(),
+        expectedProvider, approver);
+  }
+
+  /** The symbols that the user picked with "@", as the agent wants them. */
+  static String mentionsJson(List<MentionPopup.Mention> mentions) {
+    if (mentions == null || mentions.isEmpty()) return "";
+    StringBuilder json = new StringBuilder(",\"mentions\":[");
+    boolean first = true;
+    for (MentionPopup.Mention mention : mentions) {
+      if (!canonicalUuid(mention.uuid())) continue;
+      json.append(first ? "" : ",").append("{\"symbolId\":").append(jsonString(mention.uuid()))
+          .append(",\"title\":").append(jsonString(mention.title()))
+          .append(",\"objectType\":").append(jsonString(mention.type())).append("}");
+      first = false;
+    }
+    return first ? "" : json.append("]").toString();
+  }
+
+  /** As above, with the model that is open in the active tab, if there is one. */
+  ChatResult chatInteractive(String message, String sessionId, String repositoryId, String repositoryName,
+      String modelId, String modelTitle, List<MentionPopup.Mention> mentions, String expectedProvider,
+      Approver approver) throws IOException, InterruptedException {
     if (sessionId == null || sessionId.isBlank()) throw new IllegalArgumentException("Ogiltig session");
     AgentTarget target = AgentTarget.current();
     String body = "{\"sessionId\":" + jsonString(sessionId)
@@ -1026,6 +1061,7 @@ public final class AgentClient {
         + (canonicalUuid(modelId) ? ",\"modelId\":" + jsonString(modelId) : "")
         + (canonicalUuid(modelId) && modelTitle != null && !modelTitle.isBlank()
             ? ",\"modelTitle\":" + jsonString(modelTitle) : "")
+        + mentionsJson(mentions)
         + "},\"interactiveApproval\":true}";
     Post result = post(target, "/v1/chat", body);
     for (int round = 0; round < 64; round++) {
@@ -1054,8 +1090,8 @@ public final class AgentClient {
         map.get("reply") instanceof String reply ? reply : "", List.copyOf(tools), error);
   }
 
-  /** A change made in 2c8 through the agent, from any chat. Only the models it names are of interest here. */
-  public record Change(long seq, String repositoryId, String tool, List<String> modelIds) {}
+  /** A change made in 2c8 through the agent, from any chat. Only the models it names, and the one it created, are of interest here. */
+  public record Change(long seq, String repositoryId, String tool, List<String> modelIds, String createdModelId) {}
 
   public record ChangeBatch(long latest, List<Change> changes) {}
 
@@ -1066,7 +1102,10 @@ public final class AgentClient {
   ChangeBatch changes(AgentTarget target, Long since, int waitSeconds) throws IOException, InterruptedException {
     String path = "/v1/changes" + (since == null ? "" : "?since=" + since + "&wait=" + waitSeconds);
     Map<?, ?> response = modelRequest(target, path, null);
-    long latest = response.get("latest") instanceof Number number ? number.longValue() : 0;
+    // Without it the answer is not the change feed, and asking again at once would never stop.
+    if (!(response.get("latest") instanceof Number number))
+      throw new IOException("the agent's answer is not a list of changes");
+    long latest = number.longValue();
     List<Change> found = new ArrayList<>();
     if (response.get("changes") instanceof List<?> list) {
       for (Object item : list) {
@@ -1079,7 +1118,8 @@ public final class AgentClient {
         }
         found.add(new Change(change.get("seq") instanceof Number n ? n.longValue() : 0,
             change.get("repositoryId") instanceof String repo ? repo : "",
-            change.get("tool") instanceof String tool ? tool : "", List.copyOf(models)));
+            change.get("tool") instanceof String tool ? tool : "", List.copyOf(models),
+            change.get("createdModelId") instanceof String created && !created.isBlank() ? created : null));
       }
     }
     return new ChangeBatch(latest, List.copyOf(found));
@@ -1118,7 +1158,7 @@ public final class AgentClient {
 
     HttpRequest req =
         HttpRequest.newBuilder(URI.create(target.baseUrl() + "/v1/chat"))
-            .timeout(Duration.ofSeconds(180))
+            .timeout(CHAT_TIMEOUT)
             .header("Authorization", "Bearer " + target.token())
             .header("Content-Type", "application/json")
             .POST(HttpRequest.BodyPublishers.ofString(body))

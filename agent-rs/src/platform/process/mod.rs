@@ -38,6 +38,8 @@ pub(crate) enum EnvProfile<'a> {
     },
     /// `copilot login --web-flow`.
     CopilotLogin { home: &'a Path, state: &'a Path },
+    /// Codex runs with all user and application directories under private state.
+    Codex { state: &'a Path },
 }
 
 /// How to start a modelM8 launcher.

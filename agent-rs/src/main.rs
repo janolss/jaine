@@ -2,13 +2,18 @@ mod approvals;
 mod catalogue;
 mod changes;
 mod chat;
+mod codex;
 mod compatibility;
 mod config;
 mod copilot;
+mod debuglog;
 mod doctor;
 mod doctor_modelm8;
+mod fingerprint;
+mod folder_extract;
+mod folder_picker;
 mod grounded;
-mod ims_workflow;
+mod ims_run;
 mod journal;
 mod mcp;
 mod ollama;
@@ -441,12 +446,23 @@ async fn warm_up_chat(
     let thinking = request.reasoning_effort;
     let owned = state.clone();
     // Warming up now or when the answers in progress are done.
-    let warming = state.config.use_llm && chat::uses_tool_loop(&state.config);
+    let held = state
+        .project_data
+        .as_deref()
+        .is_some_and(|data| ims_run::run_holding_model(data, &model).is_some());
+    let warming = !held && state.config.use_llm && chat::uses_tool_loop(&state.config);
     if warming {
         state
             .warmups
             .start((model.clone(), thinking.clone()), |wanted| async move {
-                chat::warm_up(&owned.config, &model, thinking.as_deref(), &wanted).await;
+                chat::warm_up(
+                    &owned.config,
+                    &model,
+                    thinking.as_deref(),
+                    &wanted,
+                    owned.project_data.as_deref(),
+                )
+                .await;
             });
     }
     model_selection_response(StatusCode::ACCEPTED, json!({"warming": warming}))
@@ -872,6 +888,12 @@ async fn create_provider_session(
             json!({"error": "Unknown provider"}),
         );
     };
+    if selection.provider == "codex" && !registered.visible(&state.config) {
+        return model_selection_response(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "Unknown provider"}),
+        );
+    }
     let credential = match browser_pat(&headers, &state.config) {
         Ok(credential) => credential,
         Err(_) => {
@@ -1598,10 +1620,6 @@ async fn select_model(
 struct BindProjectRequest {
     session_id: String,
     project_id: String,
-    #[serde(default)]
-    run_id: Option<String>,
-    #[serde(default)]
-    phase: Option<String>,
 }
 
 async fn read_session_project(
@@ -1710,8 +1728,6 @@ async fn bind_session_project(
     };
     let session_id = request.session_id;
     let canonical_id = request.project_id;
-    let run_id = request.run_id;
-    let phase = request.phase;
     let outcome = tokio::task::spawn_blocking(move || {
         match projects::lookup(&data, project_id) {
             projects::ProjectLookup::Found => {}
@@ -1731,37 +1747,7 @@ async fn bind_session_project(
                 );
             }
         }
-        let binding = if let (Some(run_id), Some(phase)) = (run_id.as_deref(), phase.as_deref()) {
-            if !uuid::Uuid::parse_str(run_id).is_ok_and(|id| id.to_string() == run_id) {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    json!({"error":"Invalid IMS run ID"}),
-                );
-            }
-            match ims_workflow::workflow_session_binding(&data, &canonical_id, run_id) {
-                Ok(Some(binding)) if binding.phase == phase => Some(binding),
-                Ok(_) => {
-                    return (
-                        StatusCode::CONFLICT,
-                        json!({"error":"IMS run or phase is not active"}),
-                    );
-                }
-                Err(_) => {
-                    return (
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        json!({"error":"IMS run state unavailable"}),
-                    );
-                }
-            }
-        } else if run_id.is_some() || phase.is_some() {
-            return (
-                StatusCode::BAD_REQUEST,
-                json!({"error":"Run ID and phase must be provided together"}),
-            );
-        } else {
-            None
-        };
-        match sessions::bind_project_workflow(&session_id, generation, &canonical_id, binding) {
+        match sessions::bind_project(&session_id, generation, &canonical_id) {
             Ok(sessions::BindProject::Bound) => (
                 StatusCode::OK,
                 json!({"sessionId":session_id,"projectId":canonical_id}),
@@ -1828,6 +1814,7 @@ fn router_with_project_data(
                 header::HeaderName::from_static("idempotency-key"),
             ]);
     }
+    ims_run::install(&config, project_data.as_deref());
     let provider_routes = simple_web::provider_router(config.clone());
     let state = Arc::new(AppState {
         config,
@@ -1838,6 +1825,10 @@ fn router_with_project_data(
     Router::new()
         .route("/health", get(health))
         .route("/v1/capabilities", get(capabilities_handler))
+        .route(
+            "/v1/debug-log",
+            get(debuglog::get_log).delete(debuglog::delete_log),
+        )
         .route("/v1/modelm8/stop", post(stop_modelm8))
         .route("/v1/modelm8/api-key", post(start_modelm8_with_key))
         .route("/v1/providers", get(providers_handler))
@@ -1873,29 +1864,36 @@ fn router_with_project_data(
         )
         .route("/v1/projects", post(projects::create).get(projects::list))
         .route(
-            "/v1/projects/{id}/ims/runs",
-            post(ims_workflow::create_run).get(ims_workflow::list_runs),
+            "/v1/ims/runs",
+            post(ims_run::routes::create).get(ims_run::routes::list),
+        )
+        .route("/v1/ims/runs/{run_id}", get(ims_run::routes::get))
+        .route("/v1/ims/runs/{run_id}/events", get(ims_run::routes::events))
+        .route(
+            "/v1/ims/runs/{run_id}/commands",
+            post(ims_run::routes::command),
         )
         .route(
-            "/v1/projects/{id}/ims/runs/{run_id}",
-            get(ims_workflow::get_run)
-                .patch(ims_workflow::update_checkpoint)
-                .layer(DefaultBodyLimit::max(64 * 1024)),
+            "/v1/ims/runs/{run_id}/messages",
+            post(ims_run::routes::message),
         )
         .route(
-            "/v1/projects/{id}/ims/runs/{run_id}/tool-events",
-            get(ims_workflow::list_tool_events),
+            "/v1/ims/runs/{run_id}/reasoning",
+            post(ims_run::routes::reasoning),
         )
         .route(
-            "/v1/projects/{id}/ims/runs/{run_id}/recovery-decisions",
-            post(ims_workflow::record_recovery_decision).layer(DefaultBodyLimit::max(32 * 1024)),
+            "/v1/ims/runs/{run_id}/delivery-check",
+            get(ims_run::routes::delivery_check),
         )
         .route(
-            "/v1/projects/{id}/ims/runs/{run_id}/active-area",
-            post(ims_workflow::set_active_area).layer(DefaultBodyLimit::max(4 * 1024)),
+            "/v1/ims/runs/{run_id}/artifacts/{artifact_id}",
+            get(ims_run::routes::artifact),
         )
         .route("/v1/project-pages", get(projects::list_page))
-        .route("/v1/projects/{id}", get(projects::get))
+        .route(
+            "/v1/projects/{id}",
+            get(projects::get).delete(projects::delete),
+        )
         .route("/v1/projects/{id}/artifacts", get(projects::list_artifacts))
         .route(
             "/v1/projects/{id}/artifact-pages",
@@ -1915,6 +1913,7 @@ fn router_with_project_data(
             "/v1/projects/{id}/artifacts/{name}/revisions/{revision}",
             get(projects::get_artifact_revision),
         )
+        .route("/v1/system/pick-folder", post(folder_picker::pick_folder))
         .route("/v1/projects/{id}/sources", get(projects::list_source_page))
         .route(
             "/v1/projects/{id}/sources/{source_id}",
@@ -1927,6 +1926,7 @@ fn router_with_project_data(
         .layer(DefaultBodyLimit::max(32 * 1024))
         .layer(cors)
         .layer(axum::middleware::from_fn(session_project_no_store))
+        .layer(axum::middleware::from_fn(debuglog::requests))
 }
 
 /// `web`, optionally followed by `--no-browser` and `--stop-on-stdin-close` (each at most once, in
@@ -2018,6 +2018,13 @@ async fn main() {
             std::process::exit(1);
         })
     };
+
+    if debuglog::start(paths::user_directories().data.as_deref()) {
+        debuglog::hide(&config.agent_token);
+        if let Ok(key) = std::env::var("TWO_C8_API_KEY") {
+            debuglog::hide(&key);
+        }
+    }
 
     match if simple {
         Ok(false)

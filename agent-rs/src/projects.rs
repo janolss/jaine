@@ -79,6 +79,8 @@ enum CreateError {
 enum GetError {
     Storage,
     Corrupt,
+    /// An IMS run of the project is still working.
+    Busy,
 }
 
 pub(crate) enum ProjectLookup {
@@ -93,8 +95,14 @@ pub(crate) fn lookup(data: &std::path::Path, id: Uuid) -> ProjectLookup {
         Ok(Some(_)) => ProjectLookup::Found,
         Ok(None) => ProjectLookup::NotFound,
         Err(GetError::Corrupt) => ProjectLookup::Corrupt,
-        Err(GetError::Storage) => ProjectLookup::Unavailable,
+        Err(GetError::Storage | GetError::Busy) => ProjectLookup::Unavailable,
     }
+}
+
+/// What the user wrote about the project when creating it.
+pub(crate) fn description(data: &std::path::Path, id: Uuid) -> Option<String> {
+    let project = disk::get(data, id).ok().flatten()?;
+    Some(project.definition.description)
 }
 
 /// Whether this platform can make project creation idempotent (it needs the private
@@ -141,129 +149,6 @@ pub(crate) fn source_digest(text: &str) -> String {
         write!(&mut digest, "{byte:02x}").expect("writing to a string cannot fail");
     }
     digest
-}
-
-pub(crate) enum SourceDigestError {
-    ProjectNotFound,
-    Corrupt,
-    Storage,
-}
-
-pub(crate) fn source_digest_for_run(
-    data: &std::path::Path,
-    project_id: Uuid,
-    source_id: Uuid,
-) -> Result<Option<String>, SourceDigestError> {
-    match disk::source_get(data, project_id, source_id) {
-        Ok(Some(source)) => Ok(Some(source.sha256)),
-        Ok(None) => Ok(None),
-        Err(ArtifactError::ProjectNotFound) => Err(SourceDigestError::ProjectNotFound),
-        Err(ArtifactError::Corrupt) => Err(SourceDigestError::Corrupt),
-        Err(ArtifactError::Storage | ArtifactError::Conflict | ArtifactError::Quota) => {
-            Err(SourceDigestError::Storage)
-        }
-    }
-}
-
-pub(crate) fn artifact_revision_exists(
-    data: &std::path::Path,
-    project_id: Uuid,
-    name: &str,
-    revision: &str,
-) -> Result<bool, String> {
-    if !valid_artifact_name(name) || canonical_uuid(revision).is_none() {
-        return Ok(false);
-    }
-    match disk::artifact_revision(data, project_id, name, revision) {
-        Ok(Some(_)) => Ok(true),
-        Ok(None) | Err(ArtifactError::ProjectNotFound) => Ok(false),
-        Err(_) => Err("Artifact storage unavailable".into()),
-    }
-}
-
-pub(crate) fn artifact_revision_text(
-    data: &std::path::Path,
-    project_id: Uuid,
-    name: &str,
-    revision: &str,
-) -> Result<Option<String>, String> {
-    if !valid_artifact_name(name) || canonical_uuid(revision).is_none() {
-        return Ok(None);
-    }
-    match disk::artifact_revision(data, project_id, name, revision) {
-        Ok(Some(artifact)) => Ok(Some(artifact.text)),
-        Ok(None) | Err(ArtifactError::ProjectNotFound) => Ok(None),
-        Err(_) => Err("Artifact storage unavailable".into()),
-    }
-}
-
-pub(crate) async fn store_run_tool_event(
-    data: std::path::PathBuf,
-    project_id: Uuid,
-    run_id: Uuid,
-    event_id: Uuid,
-    text: String,
-) -> Result<(), String> {
-    if text.len() > MAX_ARTIFACT_TEXT {
-        return Err("Model tool event exceeds the artifact size limit".into());
-    }
-    match tokio::task::spawn_blocking(move || {
-        disk::tool_event_put(&data, project_id, run_id, event_id, &text)
-    })
-    .await
-    {
-        Ok(Ok(())) => Ok(()),
-        Ok(Err(_)) | Err(_) => Err("Model tool event storage failed".into()),
-    }
-}
-
-pub(crate) fn list_run_tool_event_texts(
-    data: &std::path::Path,
-    project_id: Uuid,
-    run_id: Uuid,
-) -> Result<Vec<(bool, String)>, String> {
-    const MAX_EVENTS: usize = 500;
-    let run_prefix = run_id.simple().to_string();
-    let prefix = format!("IMS-TOOL-{}-", &run_prefix[..16]);
-    let artifacts =
-        disk::artifact_list(data, project_id).map_err(|_| "Artifact storage unavailable")?;
-    let mut names = artifacts
-        .into_iter()
-        .filter(|artifact| artifact.name.starts_with(&prefix))
-        .map(|artifact| artifact.name)
-        .collect::<Vec<_>>();
-    names.sort();
-    if names.len() > MAX_EVENTS {
-        return Err("Model tool event limit exceeded".into());
-    }
-    let legacy = names
-        .into_iter()
-        .map(|name| {
-            disk::artifact_get(data, project_id, &name)
-                .map_err(|_| "Artifact storage unavailable")?
-                .map(|artifact| (false, artifact.text))
-                .ok_or("Model tool event artifact is missing")
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    let current = disk::tool_event_list(data, project_id, run_id)
-        .map_err(|_| "Model tool event storage unavailable")?;
-    Ok(legacy
-        .into_iter()
-        .chain(current.into_iter().map(|text| (true, text)))
-        .collect())
-}
-
-pub(crate) fn ensure_tool_write_event_capacity(
-    data: &std::path::Path,
-    project_id: Uuid,
-    run_id: Uuid,
-) -> Result<(), String> {
-    let events = disk::tool_event_list(data, project_id, run_id)
-        .map_err(|_| "Model tool event storage unavailable")?;
-    if events.len() > 498 {
-        return Err("Not enough space for both model write events".into());
-    }
-    Ok(())
 }
 
 fn source_result(result: Result<Option<Source>, ArtifactError>) -> Response {
@@ -783,12 +668,6 @@ pub async fn put_artifact(
             json!({"error": "Invalid project ID or artifact name"}),
         );
     };
-    if name.starts_with("IMS-TOOL-") {
-        return response(
-            StatusCode::FORBIDDEN,
-            json!({"error": "Model tool event artifacts are server-managed"}),
-        );
-    }
     let update: ArtifactUpdate = match serde_json::from_slice::<ArtifactUpdate>(&body) {
         Ok(update)
             if update.text.len() <= MAX_ARTIFACT_TEXT
@@ -880,6 +759,48 @@ pub async fn create(
         _ => response(
             StatusCode::SERVICE_UNAVAILABLE,
             json!({"error": "Project storage failed; creation outcome may be unknown"}),
+        ),
+    }
+}
+
+/// `DELETE /v1/projects/{id}`: removes a project with its sources, artifacts, runs and history.
+pub async fn delete(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    ApiPath(id): ApiPath<String>,
+) -> Response {
+    if !authorized(&headers, &state) {
+        return response(StatusCode::UNAUTHORIZED, json!({"error": "Unauthorized"}));
+    }
+    let id = match Uuid::parse_str(&id) {
+        Ok(parsed) if parsed.to_string() == id => parsed,
+        _ => {
+            return response(
+                StatusCode::BAD_REQUEST,
+                json!({"error": "Invalid project ID"}),
+            );
+        }
+    };
+    let Some(data) = state.project_data.clone() else {
+        return response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error": "Project storage unavailable"}),
+        );
+    };
+    match tokio::task::spawn_blocking(move || disk::delete(&data, id)).await {
+        Ok(Ok(true)) => response(StatusCode::OK, json!({"deleted": true})),
+        Ok(Ok(false)) => response(StatusCode::NOT_FOUND, json!({"error": "Project not found"})),
+        Ok(Err(GetError::Corrupt)) => response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error": "Project data is corrupt"}),
+        ),
+        Ok(Err(GetError::Busy)) => response(
+            StatusCode::CONFLICT,
+            json!({"error": "A run of the project is still working. Stop it before deleting the project."}),
+        ),
+        _ => response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error": "Project storage unavailable"}),
         ),
     }
 }
@@ -1484,73 +1405,6 @@ mod disk {
             .unwrap()
             .unwrap();
             (root, data, id, artifact)
-        }
-
-        #[test]
-        fn gate_evidence_must_reference_a_stored_artifact_revision() {
-            let (root, data, id, artifact) = fixture();
-            assert!(
-                super::super::artifact_revision_exists(
-                    &data,
-                    id,
-                    &artifact.name,
-                    &artifact.revision
-                )
-                .unwrap()
-            );
-            assert!(
-                !super::super::artifact_revision_exists(
-                    &data,
-                    id,
-                    &artifact.name,
-                    &Uuid::new_v4().to_string()
-                )
-                .unwrap()
-            );
-            assert!(
-                !super::super::artifact_revision_exists(&data, id, "../state", &artifact.revision)
-                    .unwrap()
-            );
-            fs::remove_dir_all(root).unwrap();
-        }
-
-        #[test]
-        fn tool_events_keep_legacy_artifacts_separate_from_server_storage() {
-            let (root, data, id, _) = fixture();
-            let run_id = Uuid::new_v4();
-            let event_id = Uuid::new_v4();
-            let name = format!(
-                "IMS-TOOL-{}-{}.json",
-                &run_id.simple().to_string()[..16],
-                event_id.simple()
-            );
-            disk::artifact_put(
-                &data,
-                id,
-                &name,
-                ArtifactUpdate {
-                    revision: "new".into(),
-                    text: "legacy".into(),
-                },
-            )
-            .unwrap();
-            disk::tool_event_put(&data, id, run_id, event_id, "server").unwrap();
-            let events = super::super::list_run_tool_event_texts(&data, id, run_id).unwrap();
-            assert_eq!(
-                events,
-                vec![(false, "legacy".into()), (true, "server".into())]
-            );
-            assert!(
-                disk::tool_event_list(&data, id, Uuid::new_v4())
-                    .unwrap()
-                    .is_empty()
-            );
-            assert!(disk::tool_event_put(&data, id, run_id, event_id, "replacement").is_err());
-            assert_eq!(
-                disk::tool_event_list(&data, id, run_id).unwrap(),
-                vec!["server"]
-            );
-            fs::remove_dir_all(root).unwrap();
         }
 
         #[test]
@@ -2339,6 +2193,52 @@ mod disk {
         read_project(&path, id).map(|p| Some(p.project()))
     }
 
+    /// Removes a project and everything stored for it. The project file goes first, so a
+    /// crash part-way leaves only unreachable orphan directories, never a half-visible project.
+    pub(super) fn delete(data: &Path, id: Uuid) -> Result<bool, GetError> {
+        let store = Store::open(data).map_err(|_| GetError::Storage)?;
+        let path = store.dir.join(format!("{id}.json"));
+        match fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(_) => return Err(GetError::Storage),
+            Ok(_) => {}
+        }
+        read_project(&path, id)?;
+        // The project's IMS runs go first: a run that is still working blocks the deletion, and a
+        // crash after this leaves a project without runs, which can be deleted again.
+        if data.join("ims-runs").exists() {
+            crate::ims_run::store::for_data(data)
+                .and_then(|runs| runs.delete_project_runs(&id.to_string()))
+                .map_err(|error| match error {
+                    crate::ims_run::StoreError::Invalid(_) => GetError::Busy,
+                    _ => GetError::Storage,
+                })?;
+        }
+        fs::remove_file(&path).map_err(|_| GetError::Storage)?;
+        sync_dir(&store.dir).map_err(|_| GetError::Storage)?;
+        // Only JAIne's own copies are removed: the folder a manifest was made from is never touched.
+        for root in [
+            "workspace-sources",
+            "workspace",
+            "workspace-history",
+            "workspace-tool-events",
+            "ims-sources",
+        ] {
+            let dir = data.join(root).join(id.to_string());
+            match fs::symlink_metadata(&dir) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => return Err(GetError::Storage),
+                // A link is never followed: removing it only drops the link itself.
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    fs::remove_file(&dir).map_err(|_| GetError::Storage)?;
+                }
+                Ok(_) => fs::remove_dir_all(&dir).map_err(|_| GetError::Storage)?,
+            }
+        }
+        let _ = fs::remove_file(data.join("ims-operation-locks").join(format!("{id}.lock")));
+        Ok(true)
+    }
+
     fn read_project(path: &Path, id: Uuid) -> Result<StoredProject, GetError> {
         let mut file = open_private(path, false).map_err(|_| GetError::Storage)?;
         if file.metadata().map_err(|_| GetError::Storage)?.len() > MAX_FILE {
@@ -2370,7 +2270,7 @@ mod disk {
             Ok(_) => {}
         }
         read_project(&project_path, id).map_err(|e| match e {
-            GetError::Storage => ArtifactError::Storage,
+            GetError::Storage | GetError::Busy => ArtifactError::Storage,
             GetError::Corrupt => ArtifactError::Corrupt,
         })?;
         let root = data.join("workspace");
@@ -2415,7 +2315,7 @@ mod disk {
             Ok(_) => {}
         }
         read_project(&project_path, id).map_err(|e| match e {
-            GetError::Storage => ArtifactError::Storage,
+            GetError::Storage | GetError::Busy => ArtifactError::Storage,
             GetError::Corrupt => ArtifactError::Corrupt,
         })?;
         Ok(())
@@ -2523,109 +2423,6 @@ mod disk {
             return Err(ArtifactError::Quota);
         }
         Ok(())
-    }
-
-    fn tool_event_dir(
-        data: &Path,
-        store: &Store,
-        id: Uuid,
-        run_id: Uuid,
-        create: bool,
-    ) -> Result<Option<PathBuf>, ArtifactError> {
-        check_source_project(store, id)?;
-        let root = data.join("workspace-tool-events");
-        let project = root.join(id.to_string());
-        let run = project.join(run_id.to_string());
-        for dir in [&root, &project, &run] {
-            if create {
-                private_dir(dir).map_err(|_| ArtifactError::Storage)?;
-                sync_dir(dir.parent().ok_or(ArtifactError::Storage)?)
-                    .map_err(|_| ArtifactError::Storage)?;
-            } else if !existing_private_dir(dir).map_err(|_| ArtifactError::Storage)? {
-                return Ok(None);
-            }
-        }
-        Ok(Some(run))
-    }
-
-    fn tool_event_files(dir: &Path, cleanup: bool) -> Result<Vec<PathBuf>, ArtifactError> {
-        let mut files = Vec::new();
-        for entry in fs::read_dir(dir).map_err(|_| ArtifactError::Storage)? {
-            let entry = entry.map_err(|_| ArtifactError::Storage)?;
-            let name = entry.file_name();
-            let name = name.to_str().ok_or(ArtifactError::Corrupt)?;
-            if let Some(raw) = name.strip_prefix('.').and_then(|s| s.strip_suffix(".new")) {
-                if canonical_uuid(raw).is_none() {
-                    return Err(ArtifactError::Corrupt);
-                }
-                open_private(&entry.path(), false).map_err(|_| ArtifactError::Storage)?;
-                if cleanup {
-                    fs::remove_file(entry.path()).map_err(|_| ArtifactError::Storage)?;
-                    sync_dir(dir).map_err(|_| ArtifactError::Storage)?;
-                }
-            } else {
-                if name
-                    .strip_suffix(".json")
-                    .and_then(canonical_uuid)
-                    .is_none()
-                {
-                    return Err(ArtifactError::Corrupt);
-                }
-                files.push(entry.path());
-            }
-        }
-        if files.len() > 500 {
-            return Err(ArtifactError::Quota);
-        }
-        files.sort();
-        Ok(files)
-    }
-
-    pub(super) fn tool_event_put(
-        data: &Path,
-        id: Uuid,
-        run_id: Uuid,
-        event_id: Uuid,
-        text: &str,
-    ) -> Result<(), ArtifactError> {
-        let store = Store::open(data).map_err(|_| ArtifactError::Storage)?;
-        let dir = tool_event_dir(data, &store, id, run_id, true)?.ok_or(ArtifactError::Storage)?;
-        if tool_event_files(&dir, true)?.len() >= 500 {
-            return Err(ArtifactError::Quota);
-        }
-        let target = dir.join(format!("{event_id}.json"));
-        match fs::symlink_metadata(&target) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Ok(_) => return Err(ArtifactError::Conflict),
-            Err(_) => return Err(ArtifactError::Storage),
-        }
-        ensure_workspace_capacity(data, id, text.len(), 0)?;
-        let tmp = dir.join(format!(".{}.new", Uuid::new_v4()));
-        let mut file = create_new_private(&tmp).map_err(|_| ArtifactError::Storage)?;
-        file.write_all(text.as_bytes())
-            .and_then(|_| file.sync_all())
-            .map_err(|_| ArtifactError::Storage)?;
-        rename_replace(&tmp, &target).map_err(|_| ArtifactError::Storage)?;
-        sync_dir(&dir).map_err(|_| ArtifactError::Storage)?;
-        Ok(())
-    }
-
-    pub(super) fn tool_event_list(
-        data: &Path,
-        id: Uuid,
-        run_id: Uuid,
-    ) -> Result<Vec<String>, ArtifactError> {
-        let store = Store::open(data).map_err(|_| ArtifactError::Storage)?;
-        let Some(dir) = tool_event_dir(data, &store, id, run_id, false)? else {
-            return Ok(Vec::new());
-        };
-        tool_event_files(&dir, false)?
-            .into_iter()
-            .map(|path| {
-                let bytes = read_bounded(&path, MAX_ARTIFACT_TEXT)?;
-                String::from_utf8(bytes).map_err(|_| ArtifactError::Corrupt)
-            })
-            .collect()
     }
 
     fn read_source(dir: &Path, id: Uuid, source_id: Uuid) -> Result<Option<Source>, ArtifactError> {

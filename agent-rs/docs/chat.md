@@ -227,6 +227,7 @@ be changed within the provider with `POST /v1/session/model`.
 | `ollama` | Local Ollama at `OLLAMA_BASE_URL`. Used by all three answering paths. |
 | `copilot-2c8-grounded` | GitHub Copilot through the Copilot CLI, with the same answering paths and tool policy as Ollama. In `jaine-agent web` it is available after interactive login; otherwise it needs `JAINE_COPILOT_CHAT=true` and `JAINE_COPILOT_2C8=true`. |
 | `copilot-chat-only` | Experimental text chat without 2c8 tools, sources or projects (`JAINE_COPILOT_CHAT=true`). Only offered in the advanced web UI. |
+| `codex` | Codex through the isolated App Server with ChatGPT sign-in. Hidden until explicitly activated in tray settings; see the [security limitations](configuration.md#codex). |
 
 See [configuration](configuration.md#copilot) for all Copilot settings.
 

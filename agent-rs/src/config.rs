@@ -4,7 +4,7 @@ use std::sync::{Arc, OnceLock};
 
 use thiserror::Error;
 
-const DEFAULT_OLLAMA_TIMEOUT_MS: u64 = 120_000;
+const DEFAULT_OLLAMA_TIMEOUT_MS: u64 = 900_000;
 /// The MLX build of the model; only published for Apple silicon.
 const MLX_OLLAMA_MODEL: &str = "gemma4:12b-mlx";
 /// UNVERIFIED: a conservative non-MLX tag for every other host (Windows, Intel Macs). It could
@@ -810,7 +810,7 @@ mod tests {
             cfg.ollama_model,
             default_ollama_model(env::consts::OS, env::consts::ARCH)
         );
-        assert_eq!(cfg.ollama_timeout_ms, 120_000);
+        assert_eq!(cfg.ollama_timeout_ms, 900_000);
         assert!(cfg.use_llm);
         assert_eq!(cfg.max_tool_rounds, 6);
         assert!(cfg.source_grounded);

@@ -6,7 +6,7 @@ both.
 
 ## Building and testing on each system
 
-Required on both: Rust 1.98.1 (`rustup toolchain install 1.98.1`), Node.js (the
+Required on both: Rust 1.100.0 (`rustup toolchain install 1.100.0`), Node.js (the
 web client tests) and Python 3. The toolchain is pinned in the CI workflows; the
 tray app uses Rust 1.100.0.
 
@@ -16,7 +16,7 @@ tray app uses Rust 1.100.0.
 cd agent-rs
 cargo test
 cargo clippy --all-targets -- -D warnings
-node --test web/simple.test.cjs
+node --test web/simple.test.cjs web/ims-run.test.cjs
 python3 -m unittest discover -s scripts -p 'test_*.py'
 python3 scripts/check_platform_boundary.py
 cargo build && python3 scripts/integration_setup.py
@@ -36,7 +36,7 @@ cd agent-rs
 cargo test
 cargo clippy --all-targets -- -D warnings
 cargo fmt --check
-node --test web/simple.test.cjs
+node --test web/simple.test.cjs web/ims-run.test.cjs
 python -m unittest discover -s scripts -p "test_*.py"
 python scripts/check_platform_boundary.py
 cargo build; python scripts/integration_setup.py
@@ -106,7 +106,7 @@ SDK experiment that preceded the Copilot integration is in
 ## The locked modelM8 release
 
 `modelm8.lock.json` pins the modelM8 release, platform assets and their SHA-256
-(currently `v2.0.5`, for `macos-arm64` and `linux-x64`). **There is no `windows-x64` entry yet**, because modelM8 has not published a Windows package, so a Windows distribution cannot be built until it does. JAIne 0.6.0 needs modelM8 3.0.0: the IMS workflow requires its `get_write_scope` write configuration and process identity, and its tool list (draft flow removed, new configuration tools) matches `READ_ONLY_TOOL_NAMES` and `scripts/verify_web_writes.py`. When v3.0.0 is released, pin its `macos-arm64`, `linux-x64` and `windows-x64` assets here. Until then the packaged test can run against a locally built package with `JAINE_TEST_MODELM8_COMMAND`. `fetch_modelm8.py` already accepts a `.zip` Windows package for `windows-x64` and `windows-arm64`. The archive is verified
+(currently `v3.0.0`, for `macos-arm64`, `linux-x64` and `windows-x64`). JAIne 0.6.0 needs modelM8 3.0.0: the IMS workflow requires its `get_write_scope` write configuration and process identity, and its tool list (draft flow removed, new configuration tools) matches `READ_ONLY_TOOL_NAMES` and `scripts/verify_web_writes.py`. `fetch_modelm8.py` already accepts a `.zip` Windows package for `windows-x64` and `windows-arm64`. The archive is verified
 against the checksum **before** unpacking; then the manifest's name, version,
 release tag, target platform, STDIO support and exact JAIne version are checked.
 The checksum is the trust anchor; there is no signature.
@@ -127,7 +127,7 @@ contains only `bin/jaine-agent` and `modelm8/`.
 ## Building a distribution
 
 On macOS ARM64 or Windows x64 (and Linux x86_64 for the CI check), with Rust
-1.98.1 and Python 3, and on macOS and Linux also `tar`:
+1.100.0 and Python 3, and on macOS and Linux also `tar`:
 
 ```bash
 python3 scripts/build_distribution.py /absolute/path/to/new-jaine-directory
@@ -177,13 +177,13 @@ pass the JAR:
 ```bash
 ./plugin/scripts/build.sh
 python3 agent-rs/scripts/build_distribution.py /absolute/path/to/new-jaine-directory \
-  --plugin-jar plugin/target/jaine-0.1.0-SNAPSHOT.jar
+  --plugin-jar plugin/target/jaine-0.6.0.jar
 ```
 
 ```powershell
 .\plugin\scripts\build.ps1
 python agent-rs\scripts\build_distribution.py C:\path\to\new-jaine-directory `
-  --plugin-jar plugin\target\jaine-0.1.0-SNAPSHOT.jar
+  --plugin-jar plugin\target\jaine-0.6.0.jar
 ```
 
 The JAR must be built by `plugin/scripts/build.sh` (`build.ps1` on Windows) with

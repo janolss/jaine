@@ -25,5 +25,11 @@
                policy="dynamic"
                bind="bindBinder"
                unbind="unbindBinder" />
+    <reference name="IconFactory"
+               interface="se.conciliate.extensions.drawable.DrawableIconFactory"
+               cardinality="0..1"
+               policy="dynamic"
+               bind="bindIconFactory"
+               unbind="unbindIconFactory" />
   </scr:component>
 </components>

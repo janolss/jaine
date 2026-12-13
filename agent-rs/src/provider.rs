@@ -1,6 +1,7 @@
 use std::fmt::Display;
 use std::future::Future;
 use std::pin::Pin;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -27,6 +28,12 @@ pub enum ProviderErrorKind {
 /// no credentials, URLs, prompts, or raw provider response bodies.
 pub trait ProviderError: Display {
     fn kind(&self) -> ProviderErrorKind;
+
+    /// What the provider said about the failure, clipped. Only for a run's own record; it never
+    /// goes into `Display`.
+    fn detail(&self) -> Option<String> {
+        None
+    }
 }
 
 /// How far a reply that is being written has come.
@@ -38,6 +45,83 @@ pub enum Written<'a> {
     Answer(&'a str),
 }
 
+/// Optional measurements at the provider's transport boundary.
+#[derive(Default, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InferenceUsage {
+    pub total_ns: Option<u64>,
+    pub load_ns: Option<u64>,
+    pub prefill_ns: Option<u64>,
+    pub decode_ns: Option<u64>,
+    pub input_tokens: Option<u64>,
+    pub cached_input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub reasoning_tokens: Option<u64>,
+    pub first_token_ms: Option<f64>,
+    pub request_body_bytes: Option<u64>,
+    pub finish_reason: Option<String>,
+}
+
+/// One source's statement about the context window.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextValue {
+    pub tokens: u64,
+    pub source: &'static str,
+    pub observed_at: i64,
+}
+
+impl ContextValue {
+    pub fn now(tokens: u64, source: &'static str) -> Self {
+        let observed_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |at| at.as_millis() as i64);
+        Self {
+            tokens,
+            source,
+            observed_at,
+        }
+    }
+}
+
+/// What is known about a model's context window, kept apart by source. A value
+/// that no source reported stays empty. Observation only: nothing is enforced.
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextDescription {
+    pub model: String,
+    pub model_digest: Option<String>,
+    pub runner: Option<String>,
+    pub server_version: Option<String>,
+    /// The most the model itself declares.
+    pub declared_maximum: Option<ContextValue>,
+    /// A context size stored with the model.
+    pub model_parameter: Option<ContextValue>,
+    /// What JAIne asked for in the request.
+    pub requested: Option<ContextValue>,
+    /// What the operator configured for the telemetry.
+    pub operator_reported: Option<ContextValue>,
+    /// What the server reports for the loaded model.
+    pub runtime: Option<ContextValue>,
+    /// `loaded`, `notLoaded`, `digestMismatch` or `unavailable`.
+    pub runtime_state: Option<&'static str>,
+    /// A limit that a test has proven. No provider can fill this in yet.
+    pub verified_effective: Option<ContextValue>,
+}
+
+pub enum InferenceEvent {
+    /// The request as the adapter sends it, without its text.
+    Prompt(crate::fingerprint::PromptFingerprint),
+    RequestBody {
+        bytes: usize,
+    },
+    ResponseHeaders,
+    ResponseData,
+    Usage(InferenceUsage),
+}
+
+pub type InferenceObserver<'a> = dyn Fn(InferenceEvent) + Send + Sync + 'a;
+
 pub trait LlmProvider {
     type Error: ProviderError;
 
@@ -47,6 +131,44 @@ pub trait LlmProvider {
         messages: &[Message],
         tools: &Value,
     ) -> impl Future<Output = Result<Message, Self::Error>> + Send;
+
+    fn inference_timeout(&self) -> Duration {
+        Duration::from_secs(900)
+    }
+
+    /// Sets the reasoning level for the requests that follow, where the provider can
+    /// change it without a restart. Others keep the level they were started with.
+    fn set_effort(&self, effort: Option<&str>) {
+        let _ = effort;
+    }
+
+    /// Uses another model for the requests that follow, where the provider can do that
+    /// without a restart. Reports whether it did.
+    fn set_model(&self, model: &str) -> bool {
+        let _ = model;
+        false
+    }
+
+    fn send_observed(
+        &self,
+        messages: &[Message],
+        tools: &Value,
+        timeout: Duration,
+        observe: &InferenceObserver<'_>,
+    ) -> impl Future<Output = Result<Message, Self::Error>> + Send {
+        let _ = (timeout, observe);
+        self.send(messages, tools)
+    }
+    /// What the provider can say about the context window. A source that cannot
+    /// be read leaves its value empty and never fails a request.
+    fn describe_context(&self) -> impl Future<Output = Option<ContextDescription>> + Send {
+        std::future::ready(None)
+    }
+    /// The context limit the provider runs the model with, if it can say. A local
+    /// provider may load the model to find out.
+    fn context_window(&self) -> impl Future<Output = Option<u64>> + Send {
+        std::future::ready(None)
+    }
     /// Whether the instructions should name the tools, which is redundant for a
     /// provider that writes the catalogue into its own instructions.
     fn needs_tool_names(&self) -> bool {
@@ -96,6 +218,8 @@ pub(crate) enum ModelError {
     Ollama(#[from] OllamaError),
     #[error("{0}")]
     Copilot(#[from] crate::copilot::PlannerError),
+    #[error("{0}")]
+    Codex(#[from] crate::codex::Error),
 }
 
 impl ProviderError for ModelError {
@@ -103,6 +227,14 @@ impl ProviderError for ModelError {
         match self {
             Self::Ollama(error) => error.kind(),
             Self::Copilot(error) => error.kind(),
+            Self::Codex(error) => error.kind(),
+        }
+    }
+
+    fn detail(&self) -> Option<String> {
+        match self {
+            Self::Ollama(error) => error.detail(),
+            _ => None,
         }
     }
 }
@@ -111,6 +243,7 @@ pub(crate) enum ModelClient {
     Ollama(OllamaClient),
     CopilotGrounded(crate::copilot::GroundedPlanner),
     CopilotTools(crate::copilot::ToolLoopPlanner),
+    Codex(crate::codex::Planner),
 }
 
 impl ModelClient {
@@ -119,18 +252,75 @@ impl ModelClient {
             Self::Ollama(_) => Ok(()),
             Self::CopilotGrounded(planner) => planner.check_message(message).map_err(Into::into),
             Self::CopilotTools(planner) => planner.check_message(message).map_err(Into::into),
+            Self::Codex(planner) => planner.check_message(message).map_err(Into::into),
         }
     }
 }
 
 impl LlmProvider for ModelClient {
+    fn set_effort(&self, effort: Option<&str>) {
+        if let Self::Ollama(client) = self {
+            client.set_thinking(effort);
+        }
+    }
+
+    fn set_model(&self, model: &str) -> bool {
+        if let Self::Ollama(client) = self {
+            client.set_model(model);
+            return true;
+        }
+        false
+    }
+
     type Error = ModelError;
+
+    fn inference_timeout(&self) -> Duration {
+        match self {
+            Self::Ollama(client) => client.inference_timeout(),
+            _ => Duration::from_secs(900),
+        }
+    }
+
+    async fn describe_context(&self) -> Option<ContextDescription> {
+        match self {
+            Self::Ollama(client) => client.describe_context().await,
+            _ => None,
+        }
+    }
+
+    async fn context_window(&self) -> Option<u64> {
+        match self {
+            Self::Ollama(client) => client.context_window().await,
+            _ => None,
+        }
+    }
+
+    async fn send_observed(
+        &self,
+        messages: &[Message],
+        tools: &Value,
+        timeout: Duration,
+        observe: &InferenceObserver<'_>,
+    ) -> Result<Message, Self::Error> {
+        match self {
+            Self::Ollama(client) => client
+                .send_observed(messages, tools, timeout, observe)
+                .await
+                .map_err(Into::into),
+            Self::CopilotTools(client) => client
+                .send_observed(messages, tools, timeout, observe)
+                .await
+                .map_err(Into::into),
+            _ => self.send(messages, tools).await,
+        }
+    }
 
     async fn list_models(&self) -> Result<Vec<String>, Self::Error> {
         match self {
             Self::Ollama(client) => client.list_models().await.map_err(Into::into),
             Self::CopilotGrounded(client) => client.list_models().await.map_err(Into::into),
             Self::CopilotTools(client) => client.list_models().await.map_err(Into::into),
+            Self::Codex(client) => client.list_models().await.map_err(Into::into),
         }
     }
 
@@ -139,6 +329,7 @@ impl LlmProvider for ModelClient {
             Self::Ollama(client) => client.needs_tool_names(),
             Self::CopilotGrounded(client) => client.needs_tool_names(),
             Self::CopilotTools(client) => client.needs_tool_names(),
+            Self::Codex(client) => client.needs_tool_names(),
         }
     }
 
@@ -163,6 +354,7 @@ impl LlmProvider for ModelClient {
             Self::Ollama(client) => client.warm_up_key(),
             Self::CopilotGrounded(client) => client.warm_up_key(),
             Self::CopilotTools(client) => client.warm_up_key(),
+            Self::Codex(client) => client.warm_up_key(),
         }
     }
 
@@ -171,6 +363,7 @@ impl LlmProvider for ModelClient {
             Self::Ollama(client) => client.tool_rounds(configured),
             Self::CopilotGrounded(client) => client.tool_rounds(configured),
             Self::CopilotTools(client) => client.tool_rounds(configured),
+            Self::Codex(client) => client.tool_rounds(configured),
         }
     }
 
@@ -179,16 +372,26 @@ impl LlmProvider for ModelClient {
             Self::Ollama(client) => client.send(messages, tools).await.map_err(Into::into),
             Self::CopilotGrounded(client) => client.send(messages, tools).await.map_err(Into::into),
             Self::CopilotTools(client) => client.send(messages, tools).await.map_err(Into::into),
+            Self::Codex(client) => client.send(messages, tools).await.map_err(Into::into),
         }
     }
 }
 
 impl ModelClient {
-    /// Applies a turn's thinking setting to Ollama. Copilot takes its reasoning
-    /// level from its configuration.
+    /// Caps the length of a reply where the provider takes such a cap (Ollama).
+    pub fn with_max_output(self, tokens: u64) -> Self {
+        match self {
+            Self::Ollama(client) => Self::Ollama(client.with_max_output(tokens)),
+            other => other,
+        }
+    }
+
+    /// Applies a turn's thinking setting to Ollama and Codex. Copilot takes its
+    /// reasoning level from its configuration.
     pub fn with_thinking(self, thinking: Option<&str>) -> Self {
         match self {
             Self::Ollama(client) => Self::Ollama(client.with_thinking(thinking)),
+            Self::Codex(client) => Self::Codex(client.with_thinking(thinking)),
             other => other,
         }
     }
@@ -234,12 +437,14 @@ pub trait RegisteredProvider: Sync {
 }
 
 struct OllamaProvider;
+struct CodexProvider;
 struct CopilotProvider {
     id: &'static str,
     needs_tools: bool,
 }
 
 static OLLAMA_PROVIDER: OllamaProvider = OllamaProvider;
+static CODEX_PROVIDER: CodexProvider = CodexProvider;
 static COPILOT_PROVIDER: CopilotProvider = CopilotProvider {
     id: "copilot-2c8-grounded",
     needs_tools: true,
@@ -258,8 +463,132 @@ pub fn registered_provider(id: &str) -> Option<&'static dyn RegisteredProvider> 
         .find(|provider| provider.id() == id)
 }
 
-pub fn registered_providers() -> [&'static dyn RegisteredProvider; 2] {
-    [&OLLAMA_PROVIDER, &COPILOT_PROVIDER]
+pub fn registered_providers() -> [&'static dyn RegisteredProvider; 3] {
+    [&OLLAMA_PROVIDER, &COPILOT_PROVIDER, &CODEX_PROVIDER]
+}
+
+static CODEX_IDENTITY: std::sync::LazyLock<std::sync::RwLock<uuid::Uuid>> =
+    std::sync::LazyLock::new(|| std::sync::RwLock::new(uuid::Uuid::new_v4()));
+
+impl RegisteredProvider for CodexProvider {
+    fn id(&self) -> &'static str {
+        "codex"
+    }
+    fn display_name(&self) -> &'static str {
+        "OpenAI Codex"
+    }
+    fn requires_binding(&self) -> bool {
+        true
+    }
+    fn requires_login(&self, _: &Config) -> bool {
+        true
+    }
+    fn enabled(&self, _: &Config) -> bool {
+        crate::codex::Config::from_environment().is_some()
+    }
+    fn visible(&self, config: &Config) -> bool {
+        self.enabled(config)
+    }
+    fn session_binding(
+        &self,
+        _: &Config,
+        credential: Option<&str>,
+    ) -> Option<sessions::ProviderBinding> {
+        if credential.is_some() {
+            return None;
+        }
+        Some(sessions::ProviderBinding::Server(
+            *CODEX_IDENTITY.read().ok()?,
+        ))
+    }
+    fn overview<'a>(&'a self, config: &'a Config) -> OverviewFuture<'a> {
+        Box::pin(async move {
+            serde_json::json!({"id":self.id(),"name":self.display_name(),"enabled":self.enabled(config),"status":"login_required","models":null,"requiresLogin":true})
+        })
+    }
+    fn login<'a>(&'a self, _: &'a Config) -> ProviderFuture<'a, ()> {
+        Box::pin(async move {
+            let codex = crate::codex::Config::from_environment().ok_or(AccessError::Unavailable)?;
+            *CODEX_IDENTITY
+                .write()
+                .map_err(|_| AccessError::Unavailable)? = uuid::Uuid::new_v4();
+            codex.login().await.map_err(|_| AccessError::Unavailable)
+        })
+    }
+    fn models<'a>(&'a self, _: &'a Config) -> ProviderFuture<'a, Vec<Value>> {
+        Box::pin(async move {
+            crate::codex::Config::from_environment()
+                .ok_or(AccessError::Unavailable)?
+                .models()
+                .await
+                .map_err(|_| AccessError::Unavailable)
+        })
+    }
+    fn session_models<'a>(
+        &'a self,
+        config: &'a Config,
+        credential: Option<&'a str>,
+    ) -> ProviderFuture<'a, Vec<Value>> {
+        if credential.is_some() {
+            Box::pin(async { Err(AccessError::Invalid) })
+        } else {
+            self.models(config)
+        }
+    }
+    fn legacy_text_only(&self) -> bool {
+        false
+    }
+    fn model_client(
+        &self,
+        config: &Config,
+        model: &str,
+        credential: Option<&str>,
+        grounded: bool,
+    ) -> Result<ModelClient, ModelError> {
+        if credential.is_some() {
+            return Err(crate::codex::Error::unavailable().into());
+        }
+        let codex =
+            crate::codex::Config::from_environment().ok_or(crate::codex::Error::unavailable())?;
+        Ok(ModelClient::Codex(crate::codex::Planner::new(
+            codex, model, config, grounded,
+        )))
+    }
+    fn agent_error(&self, error: &crate::grounded::GroundedError) -> String {
+        error.to_string()
+    }
+    fn open_session<'a>(
+        &'a self,
+        config: &'a Config,
+        repository: &'a str,
+        model: &'a str,
+        authentication: SessionAuthentication<'a>,
+    ) -> ProviderFuture<'a, String> {
+        Box::pin(async move {
+            if authentication.credential.is_some()
+                || authentication.mode.is_some_and(|mode| mode != "server")
+            {
+                return Err(AccessError::Invalid);
+            }
+            let codex = crate::codex::Config::from_environment().ok_or(AccessError::Unavailable)?;
+            if !codex.signed_in().await {
+                return Err(AccessError::Unavailable);
+            }
+            let models = codex.models().await.map_err(|_| AccessError::Unavailable)?;
+            if !models.iter().any(|entry| entry["id"] == model) {
+                return Err(AccessError::ModelUnavailable);
+            }
+            sessions::create_model_session(
+                repository,
+                ModelSelection {
+                    provider: self.id().into(),
+                    model: model.into(),
+                },
+                self.session_binding(config, None),
+            )
+            .map_err(|_| AccessError::Unavailable)
+        })
+    }
 }
 
 impl RegisteredProvider for OllamaProvider {

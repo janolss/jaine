@@ -9,7 +9,8 @@ encryption; protect the disk and any backups.
 |---|---|---|
 | [Sessions](#sessions) | `sessions/sessions.json` | `JAINE_PERSIST_SESSIONS=true`, otherwise memory only |
 | [Projects](#projects) | `projects/` | On first project API call |
-| [IMS runs](#ims-runs) | `ims-workflows/<project>/` | On first run creation |
+| [IMS runs](#ims-runs) | `ims-runs/ims-runs.sqlite3` | On first run creation |
+| [IMS source manifests](#ims-source-manifests) | `ims-sources/<project>/<manifest>/` | When a run is prepared |
 | [Sources](#sources) | `workspace-sources/<project>/` | On first source upload |
 | [Artifacts](#artifacts) | `workspace/<project>/` and `workspace-history/<project>/` | On first artifact write |
 | [Saved chats](#saved-chats) | `web-chats/` | Opt-in in the simple web UI |
@@ -110,21 +111,33 @@ after an unknown outcome; check the project list first.
 
 ## IMS runs
 
-An IMS run is a project-bound snapshot identity, separate from a chat session.
-Its record contains the client-generated run UUID, project UUID, creation time,
-plan source UUID and verified SHA-256, source UUID/hash baseline, a digest of
-that baseline, optional target-repository UUID, current phase/status, and
-references for gate evidence, human decisions and generated 2c8 models. It
-stores no source text or credentials. The initial state is G0 / in progress;
-workflow transitions are added by later milestones.
+An [IMS run](ims-run.md) is a project-bound record, separate from a chat
+session. All runs are in one SQLite database, `ims-runs/ims-runs.sqlite3`
+(write-ahead log, so copy it with `sqlite3 … ".backup"` while the agent runs).
+For each run it holds the state and its revision, the event log, the model's
+versioned artifacts, decisions and mandates, the plan items with their
+evidence, the work list, the journal of every write to 2c8 (intent first,
+then the outcome) and the latest model request's sizes and digests. Every state
+change is one transaction together with its event. The database stores no
+source documents; credentials never enter a run.
 
-Runs are stored under `ims-workflows/<project UUID>/` as private, validated
-records. A run UUID is idempotent for the same project and exact baseline;
-reusing it for different input is a conflict. Records are read-only through
-the current API, so reading project history cannot reopen or mutate a run.
-Creation is bounded to 64 source references, 64 KiB per record and 1,000 runs
-per project. Corrupt or unsafe records fail closed. As with project storage,
-this local persistence uses the same private storage as projects.
+Events carry at most 2 KiB of message and 8 KiB of data, and no source text or
+raw tool results. An artifact is at most 1 MiB. After a restart the agent
+marks runs that were active as stopped, and writes whose outcome is unknown
+keep the repository reserved until they are reconciled.
+Deleting a project removes its runs from the database, with their events, artifacts, decisions, journal and everything else that belongs to them. A run that is still working (queued, running, stopping or reconciling) blocks the deletion.
+At start the agent also removes what projects that no longer exist left behind: their runs, their source
+manifests, the locks of their repositories and the folder `ims-workflows/` of the retired IMS workflow. If the project
+list cannot be read, nothing is removed. Folders a user pointed at are never touched.
+
+## IMS source manifests
+
+Starting a run first saves a manifest: `ims-sources/<project>/<manifest>/`
+holds `manifest.json` (the source folder, the task text and for each source its
+name, status, length and SHA-256) and one text file per readable source. Files
+are private and written once. A run refuses sources that have changed or are
+missing since the manifest was made. Deleting a project removes its manifests; the folder a manifest was made from is never touched. The manifest is at most 2 MiB, the
+extracted text at most 128 MiB and the task text at most 1 MB.
 
 ## Sources
 

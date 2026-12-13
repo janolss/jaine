@@ -17,7 +17,10 @@ before; the tray only replaces `jaine-agent web`.
   directly under the status row (see Updates).
 - Settings window: 2c8 address, API key and *tillåt ändringar* (sent with
   `PUT /v1/settings/2c8`; the agent stores the key encrypted, the tray never
-  touches the files), Copilot status and sign-in, start at login, notifications.
+  touches the files), Copilot status and sign-in, optional Codex activation and
+  ChatGPT sign-in, start at login, notifications, update check and *Debugloggning*
+  (sets `JAINE_DEBUG_LOG=1` and restarts the agent; *Öppna loggfil* and *Nollställ loggen*). Codex is hidden until activated;
+  its own tools cannot be completely disabled, as the settings window explains.
   A saved change that needs a new start of modelM8 restarts the agent.
 - *Aktivera plugin* copies the Modeling Tool plugin (`plugin/jaine.jar` in the
   package, checked against its checksum) to the `ext` folder of the newest
@@ -153,5 +156,3 @@ and copy the app icon files (not the Android/iOS ones) to `src-tauri/icons/`.
   on Windows see SmartScreen above. Updates the app fetches itself carry no such mark.
 - Not tried on a clean Mac or a clean Windows machine; the Windows CI job and the
   manual test matrix have not been run yet.
-- The Windows release also needs the modelM8 Windows package, which does not exist
-  yet (see the [distribution guide](../agent-rs/DISTRIBUTION.md#known-limitations)).

@@ -28,4 +28,5 @@ pub(crate) mod layout;
 pub(crate) mod private_fs;
 pub(crate) mod process;
 pub(crate) mod shell;
+pub(crate) mod source_fs;
 pub(crate) mod trust;

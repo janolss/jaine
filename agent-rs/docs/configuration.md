@@ -43,7 +43,11 @@ with higher priority exists. Copy the generated `AGENT_TOKEN` to the plugin's co
 | `USE_LLM` | `true` | `false`, `0` or `no` turns off all model calls (rule-based mode; only repository lists). |
 | `OLLAMA_BASE_URL` | `http://localhost:11434` | Ollama server. |
 | `OLLAMA_MODEL` | `gemma4:12b-mlx` on macOS arm64, `gemma3:12b` elsewhere (the MLX build only exists on Apple silicon) | Default model for new sessions. |
-| `OLLAMA_TIMEOUT_MS` | `120000` | Timeout per Ollama request, including loading the model. |
+| `OLLAMA_TIMEOUT_MS` | `900000` | Timeout per Ollama request, including loading the model. Long on purpose: local models are slow and G1 analysis is a batch job. |
+| `JAINE_IMS_INFERENCE` | Unset | Optional JSON with IMS timeout and context reporting overrides by provider and model. |
+| `JAINE_IMS_TOOLS` | Unset | `full` loads every modelM8 tool into IMS requests, to compare with the selection by phase. |
+| `JAINE_DEBUG_LOG` | Off | `1` writes `debug.log` in the data directory: calls to modelM8 and Ollama, what IMS runs send and get back, and requests to the agent. Keys and tokens are left out; document and model content is not, so it is off by default. See [diagnostics](diagnostics.md#what-a-request-holds). |
+| `JAINE_DEBUG_LOG_FULL` | Off | With `JAINE_DEBUG_LOG=1`, includes fast successful IMS polling and the redacted Ollama request bodies for IMS. |
 | `MAX_TOOL_ROUNDS` | `6` | Tool rounds per turn in the tool loop (12 in web mode; doubled for Copilot). |
 | `SOURCE_GROUNDED` | `true` | `false` uses the generic tool loop instead of the source-grounded mode. See [chat](chat.md#the-three-answering-paths). |
 
@@ -89,6 +93,31 @@ keeps only a process-local checksum between turns; neither PAT nor checksum is
 saved in session snapshots. A PAT session can never fall back to the server
 token, and a server-token session cannot use a PAT. The Copilot CLI documents a
 fine-grained PAT with the *Copilot Requests* permission.
+
+### Codex
+
+Codex is off and hidden by default. Enable it explicitly in the tray settings,
+then sign in with a ChatGPT account. The choice is stored privately and takes
+effect for subsequent requests. Disabling while a Codex request or sign-in is
+running is refused; stop it or wait for it to finish first. `JAINE_CODEX_ENABLED=false` additionally
+disables it; an environment variable cannot enable it without the saved choice.
+`JAINE_CODEX_CLI` optionally selects an absolute executable path; only the
+pinned Codex CLI 0.169.0 for macOS arm64 or Windows x64 is accepted. Otherwise
+the bundled `codex/bin/codex` (`codex.exe` on Windows) is used. The binary and
+its parent directories are checked before every start. Login state, HOME,
+working directory and cache are isolated under the agent's private data folder.
+
+Codex runs with read-only sandbox, approval policy `never`, web search and the
+shell feature disabled. These settings do not prove that every built-in tool is
+disabled. JAIne aborts a turn when it detects an own-tool event, but detection
+can happen after a side effect. Codex is consequently not stable for IMS and
+must be activated only after accepting this limitation. In particular the pinned
+App Server's read-only policy does not restrict filesystem reads to the private
+working directory; isolation of `HOME` is not a filesystem sandbox.
+On Windows JAIne requires the Codex Windows sandbox to report `ready` before a
+model turn. If it is not configured or needs updating, use *Förbered
+Windows-sandlådan* in the tray and confirm the local setup. JAIne requests the
+unelevated setup; if it fails, the model turn remains blocked.
 
 ## modelM8 transports
 
@@ -219,3 +248,24 @@ credentials and non-canonical values are rejected at start.
 CORS is a browser protection, not authentication. A trusted origin gets the same
 permissions as the token. The `Host` check applies only to the web UI assets and
 is not a general DNS-rebinding protection for API clients.
+
+
+### IMS inference deadlines
+
+Set `JAINE_IMS_INFERENCE` in the agent process environment. Each model inherits its provider defaults and may override individual fields.
+
+```json
+{
+  "ollama": {
+    "defaults": { "totalMs": 900000 },
+    "models": {
+      "inkling-2-mini:26b-a5b-nvfp4": { "contextLimit": 65536 }
+    }
+  }
+}
+```
+
+- `totalMs` bounds model waiting and the optional retry together for one IMS iteration. The default comes from `OLLAMA_TIMEOUT_MS` for Ollama. Other providers have a 15-minute IMS cap in addition to their own transport or planner limits. Ollama connections also have a 30-second connection deadline.
+- `firstResponseMs` limits waiting for response body data. In adapters that deliver only a complete reply, this limits waiting for the reply. `idleMs` applies after body data has been observed and measures the time between observed data chunks. Both are opt-in. A buffered reply can be silent while inference is progressing.
+- `contextLimit` is the operator's statement of the context window. It does not configure the model; the [context budget](diagnostics.md#context-budget) uses it when the provider reports no limit of its own. Missing measurements appear as null. What the provider itself reports is described in [diagnostics](diagnostics.md#context-limits).
+- IMS retries a temporary unavailable or rate-limit error once when the iteration has time left. A deadline or persistent provider error leaves the run blocked at its saved state. Fortsätt starts reconciliation before new work. Stopping cancels the local provider wait. An already dispatched write remains subject to write-outcome tracking and read-back.

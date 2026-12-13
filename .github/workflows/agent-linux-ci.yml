@@ -21,7 +21,7 @@ jobs:
         uses: actions/checkout@v7
 
       - name: Install Rust
-        run: rustup toolchain install 1.98.1 --profile minimal --component clippy
+        run: rustup toolchain install 1.100.0 --profile minimal --component clippy
 
       - name: Install Node.js for web tests
         uses: actions/setup-node@v4
@@ -32,7 +32,7 @@ jobs:
         run: node --test web/simple.test.cjs
 
       - name: Test agent without external services
-        run: cargo +1.98.1 test --locked
+        run: cargo +1.100.0 test --locked
 
       - name: Test distribution with synthetic packages
         run: |
@@ -45,7 +45,7 @@ jobs:
           python3 scripts/check_platform_boundary.py
 
       - name: Lint agent
-        run: cargo +1.98.1 clippy --locked --all-targets -- -D warnings
+        run: cargo +1.100.0 clippy --locked --all-targets -- -D warnings
 
       # A new JAIne version or platform can only be bundled once modelM8 has released a package
       # for it; until then the distribution steps are skipped with a warning.
@@ -57,11 +57,11 @@ jobs:
         if: steps.m8.outputs.covered == 'true'
         run: python3 scripts/build_distribution.py "$RUNNER_TEMP/jaine-linux-x64"
         env:
-          RUSTUP_TOOLCHAIN: "1.98.1"
+          RUSTUP_TOOLCHAIN: "1.100.0"
 
       - name: Test packaged modelM8 with mock backend
         if: steps.m8.outputs.covered == 'true'
-        run: cargo +1.98.1 test --locked packaged_modelm8_stdio_with_mock_backend -- --ignored
+        run: cargo +1.100.0 test --locked packaged_modelm8_stdio_with_mock_backend -- --ignored
         env:
           JAINE_TEST_MODELM8_COMMAND: ${{ runner.temp }}/jaine-linux-x64/modelm8/bin/modelm8
 

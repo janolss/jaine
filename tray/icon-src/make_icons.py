@@ -50,7 +50,7 @@ def app(size=1024):
     # Vertical gradient clipped to a rounded square (macOS icon grid: 824 of 1024).
     grad = Image.new("RGBA", (big, big))
     gd = ImageDraw.Draw(grad)
-    top, bottom = (104, 92, 255), (36, 38, 150)
+    top, bottom = (114, 114, 114), (50, 50, 50)
     for y in range(big):
         t = y / big
         gd.line([(0, y), (big, y)], fill=tuple(int(a + (b - a) * t) for a, b in zip(top, bottom)) + (255,))

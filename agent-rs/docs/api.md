@@ -45,11 +45,20 @@ them.
 | `POST`, `GET /v1/projects` | Create / list all projects. |
 | `GET /v1/project-pages` | List projects, paged. |
 | `GET /v1/projects/{id}` | Read a project. |
-| `POST`, `GET /v1/projects/{id}/ims/runs` | Create an immutable IMS run baseline / list run summaries. |
-| `GET /v1/projects/{id}/ims/runs/{runId}` | Read an IMS run without opening a chat session. |
-| `GET /v1/projects/{id}/ims/runs/{runId}/tool-events` | Read run-bound tool events and write state. |
-| `POST /v1/projects/{id}/ims/runs/{runId}/recovery-decisions` | Record a human decision for an unresolved prior run. |
-| `POST /v1/projects/{id}/ims/runs/{runId}/active-area` | Record the Expansion area that following writes and checks belong to. |
+| `DELETE /v1/projects/{id}` | Permanently removes the project with its sources, artifacts, IMS runs and source manifests. Folders the user pointed at are never touched. `409` while a run of the project is still working; stop it first. 404 if it does not exist. Irreversible. |
+| `POST /v1/system/pick-folder` | Opens the native folder dialog on the machine running the agent; returns `{"path": "..."}` or `{"path": null}` if cancelled. |
+| `POST /v1/ims/source-manifests` | Save a source manifest from a folder chosen with `pick-folder` (`{"projectId", "selectionToken", "missionText"?}`); `201` with `manifestId` and the sources with their status. |
+| `GET /v1/ims/source-manifests/{id}?projectId=` | Read a manifest (name, status, length and SHA-256 of each source). |
+| `POST`, `GET /v1/ims/runs` | Create an [IMS run](ims-run.md) / list a project's runs (`?projectId=`). |
+| `GET /v1/ims/runs/{runId}` | The run's state, the only thing a client renders from. |
+| `GET /v1/ims/runs/{runId}/events` | The run's events after a cursor. |
+| `POST /v1/ims/runs/{runId}/commands` | `stop`, `resume`, `approve`, `requestChanges`, `forkFromCheckpoint`. |
+| `POST /v1/ims/runs/{runId}/messages` | A free message to the run; never an approval. |
+| `POST /v1/ims/runs/{runId}/reasoning` | Change the reasoning levels of a run. |
+| `GET /v1/ims/runs/{runId}/artifacts/{artifactId}` | Read one of the run's artifacts. |
+| `GET /v1/ims/runs/{runId}/delivery-check` | What the delivery still lacks. Starts nothing. |
+| `GET`, `DELETE /v1/debug-log` | Read / empty the debug log (needs `JAINE_DEBUG_LOG=1`). |
+| `GET /simple/repository-setup` | Read languages and model presence for a target repository. |
 | `GET /v1/projects/{id}/sources` | List source IDs, paged. |
 | `GET`, `PUT /v1/projects/{id}/sources/{sourceId}` | Read / store a source. |
 | `GET /v1/projects/{id}/artifacts` | List all artifacts (unpaged). |
@@ -90,7 +99,7 @@ support, not that storage or providers are reachable right now.
 
 ## Providers and sessions
 
-**`GET /v1/providers`** lists `ollama` and, if configured, the Copilot provider. Each provider has an `id` for the API and a `name` for people (*Ollama*, *GitHub Copilot*); clients show the name.
+**`GET /v1/providers`** lists `ollama`, configured Copilot and, after explicit tray activation, `codex`. Each provider has an `id` for the API and a name for people; clients show the name.
 Each entry has `id`, `enabled`, `status` and `requiresLogin`. Ollama also has
 `configuredModel`, `models` and `configuredModelPresent`; the model list is
 fetched on every call. When Ollama cannot be reached, `status` is `unavailable`
@@ -242,80 +251,60 @@ an agent restart. A separate HTTP modelM8 server is not affected.
 `{"projects": [...], "nextCursor": …}`; `limit` 1–100, default 50.
 **`GET /v1/projects/{id}`** returns one project.
 
-### IMS runs
+## IMS runs and source manifests
 
-**`POST /v1/projects/{id}/ims/runs`** creates a persisted run identity from
-`{"runId": "<client-generated UUID>", "planSourceId": "<source UUID>",
-"sourceIds": ["<source UUID>"], "targetRepositoryId": "<optional 2c8 UUID>"}`.
-The plan and source IDs must already exist in that project. JAIne reads each
-snapshot and records its SHA-256; clients cannot supply or override the hashes.
-The run stores IDs and hashes, not duplicate document text. A new run returns
-`201`; repeating the same run ID and baseline returns the same record with
-`200`; reusing it for different input returns `409`.
+All of these need the token; a run is only visible for an existing project.
+Responses are camelCase and are sent with `Cache-Control: no-store`. See
+[IMS runs](ims-run.md) for what a run does.
 
-The initial record contains the project/run IDs, immutable source baseline and
-digest, optional target repository, `phase: "g0"` and `status: "in_progress"`.
-Gate evidence, human decisions and generated model references start empty. The
-optional target UUID is recorded but is **not** verified against 2c8 at creation.
+**`POST /v1/ims/source-manifests`** with
+`{"projectId", "selectionToken", "missionText"?}` takes the folder that
+`POST /v1/system/pick-folder` returned a `selectionToken` for (the token is
+used once), extracts text from its documents and returns `201` with
+`{"manifestId", "projectId", "missionText", "sources": [{"sourceId", "name",
+"status", "chars", …}]}`. `status` is `readable` or says why not
+(`empty`, `truncated: …`, `unreadable: …`, `unsupported: …`). The task text
+defaults to a general instruction and is joined with the project's description.
+**`GET /v1/ims/source-manifests/{manifestId}?projectId=`** reads it back
+without the task text.
 
-**`GET /v1/projects/{id}/ims/runs?limit=50&after=<uuid>`** returns summaries in
-UUID order (`limit` 1–100) and `nextCursor`. **`GET
-/v1/projects/{id}/ims/runs/{runId}`** returns the current full run record.
-These GETs do not create or reopen chat sessions. Clients can page through
-summaries and sort them by `createdAtMs`; use the full-record endpoint before
-comparing a run or creating a fork.
+**`POST /v1/ims/runs`** with `{"projectId", "idempotencyKey",
+"sourceManifestId", "provider", "model", "reasoningEffort"?,
+"reasoningByPhase"?, "instructionVersion"?}`. `reasoningByPhase` has the keys
+`design`, `pilot`, `build` and `wrapup`; `instructionVersion` can only be
+`ims-plan-v3`. Returns `201` and the run, or `200` and the same run for a
+repeated key. **`GET /v1/ims/runs?projectId=`** returns `{"runs": [...]}`.
 
-**`GET /v1/projects/{id}/ims/runs/{runId}/tool-events`** returns `events`,
-`unresolvedWrites`, `createdModels` and `writeSnapshot`. Events identify their
-`storageOrigin`; legacy logs are not authoritative evidence.
+**`GET /v1/ims/runs/{runId}`** returns the run: `runId`, `projectId`,
+`revision`, `eventSeq`, `state`, `step`, `agent` (provider, model and levels),
+`repositoryId`, `pendingDecision`, `mandate`, `lastCheckpoint`, `stopInfo`,
+`unresolvedOperations`, `artifacts`, `planItems`, `phases`, `work`, `models`,
+`forkedFrom`, `createdAt`, `updatedAt` and, during a model call,
+`activeInference`.
 
-**`POST /v1/projects/{id}/ims/runs/{runId}/active-area`** accepts `{"area": "..."}`
-for the latest run while it is in Expansion and in progress. The area must be
-in the approved G1 design, and no write may be unresolved. The server records a
-run-bound event; later Expansion writes and checks carry the area, and an area's
-evidence accepts only its own models and checks. Returns 201 with `eventId`.
+**`GET /v1/ims/runs/{runId}/events?after=<seq>&limit=<n>`** (`limit` default
+200) returns `{"events": [{"seq", "at", "kind", "level", "message", "data"}],
+"nextAfter", "snapshotRevision", "gap"}`. `gap: true` means the cursor is ahead
+of the server: read the run again.
 
-**`POST /v1/projects/{id}/ims/runs/{runId}/recovery-decisions`** accepts
-`expectedRevision`, `sourceRunId`, `sourceRevision`, `sourceWriteSnapshot`,
-`inspectionEventId`, `notes` and `confirmed: true`. The active run and source
-must belong to the same project and repository. The source must have unresolved
-writes and match the supplied revision and snapshot. The inspection must be a
-successful supported read in the active run; known created but unverified models
-also require matching `get_process_overview` reads in that run. A separate
-decision is required for each unresolved source run. This records a human
-assessment, not proof of the effect of an uncertain write, and never replays it.
-Later source revisions or writes invalidate the decision. Cross-project use of
-the same repository is not covered by this guard.
+**`POST /v1/ims/runs/{runId}/commands`** with `{"idempotencyKey",
+"expectedRevision", "command", "decisionId"?, "repositoryId"?,
+"checkpointId"?, "note"?}` returns `{"run", "forkedRun", "deduplicated"}`. A
+stale revision gives `409` and the current run; reusing a key with another
+body gives `422` (`idempotency-key-reused`); a command the state does not allow
+gives `400`. A target repository that another run uses gives `409`
+(`repository-reserved`).
 
-**`PATCH /v1/projects/{id}/ims/runs/{runId}`** updates a persisted checkpoint
-with `expectedRevision`, `phase`, `status`, `targetRepositoryId`,
-`gateEvidence`, `decisions` and `generatedModels`; optional `g2Setup` and
-`pilotEvidence` hold phase-specific evidence. `expectedRevision` is a
-compare-and-swap guard: a stale revision returns `409`. Existing evidence
-cannot be removed; decisions and generated-model references cannot be removed
-or reordered, and a set target repository cannot be changed. Each evidence
-reference names an existing artifact revision in the project.
+**`POST …/messages`** with `{"idempotencyKey", "text"}` (1–8 000 bytes)
+returns `{"eventSeq", "deduplicated"}`. **`POST …/reasoning`** with
+`{"reasoningEffort"?, "reasoningByPhase"?, "model"?}` replaces both level
+settings and, with `model`, moves the run to another model of the same
+provider (only for Ollama; the provider never changes, and another provider
+answers 400). It returns the run.
 
-Phases can advance only in order:
-`g0 → g1 → handoff → g2 → pilot → expansion → l0 → q4_q5 → acceptance`.
-G0 → G1 requires `STATE.md` evidence and an accepted consultant decision;
-G1 → Handoff requires a structured `G1-DESIGN.md` revision and an accepted
-business-specialist decision bound to that revision. Handoff → G2 requires a
-version 2 `HANDOFF-<runId>.json` revision in the `handoff` gate, bound to G1,
-the target repository and the language/root setup. See
-[ims-workflow-data-model.md](ims-workflow-data-model.md) for the formats and
-legacy migration. Later transitions have their own evidence and actor checks. API
-validation enforces the structured checkpoint; it does not prove that a
-human-attested result was actually observed in 2c8.
-
-To fork, include all three fields `sourceRunId`, `startPhase` and
-`rerunReview` in the same `POST`. `rerunReview` is
-`{"sourceChanges", "expectedChanges", "observedCurrentState"}` and every value
-must be non-empty. A changed plan/source baseline may only start from G0.
-Starting later requires the exact same plan, source baseline and target
-repository, an eligible source run and accepted evidence-backed prior gates.
-The new run retains its source-run relationship and does not replay old tool
-calls. Run IDs remain idempotent; a retry must use the same request values.
+**`GET …/artifacts/{artifactId}`** returns `{"artifact", "content",
+"sourceRefs"}`. **`GET …/delivery-check`** returns `{"ready", "missing",
+"gate", "evidence"}`.
 
 ## Sources
 
@@ -359,6 +348,8 @@ the 2c8 API key.
 | Endpoint | Purpose |
 |---|---|
 | `GET /v1/settings` | The 2c8 connection (`baseUrl`, `connected`, `state`, `hasKey`, `allowWrites`, `saved`), each provider with `requiresLogin` and `login` (`not_started`, `pending`, `ready` or `failed`), and whether chats are saved. A Copilot login made before the start shows as `ready`. |
+| `PUT /v1/settings/codex` | `{"enabled":true\|false}` saves the Codex opt-in. Disabling while a Codex process is active returns `409`. The environment can independently disable it. |
+| `POST /v1/settings/codex/sandbox` | With Codex enabled on Windows, starts unelevated Windows sandbox setup after the user's confirmation. Returns `202`; `/v1/settings` reports `codex.sandboxSetup`. |
 | `PUT /v1/settings/2c8` | `{"baseUrl", "apiKey"?, "allowWrites"}` saves the settings; without `apiKey` the saved key is kept, but only if `baseUrl` is the address it was saved for; otherwise the agent answers `400`, so that the key is never sent to another address. If the settings cannot be saved the agent answers `500` instead of reporting success. If modelM8 is still waiting for a key it starts at once (`202`, `starting`); otherwise the change applies from the next start (`202`, `appliesAfterRestart`). |
 | `DELETE /v1/settings` | Forgets the saved settings. A running connection is not affected. If they cannot be removed the agent answers `500`. |
 | `GET /v1/repositories`, `GET /simple/repositories` | Repositories from modelM8 (`list_repositories`). |
@@ -368,7 +359,7 @@ the 2c8 API key.
 | `GET`, `DELETE /v1/chats/{id}` | Read / delete one saved chat. |
 | `POST /v1/chats/{id}/open` | Continue a saved chat in a new session. |
 | `POST`, `GET /simple/login` | Start / poll GitHub login. |
-| `GET /simple/models` | Models of the selected provider. |
+| `GET /simple/models` | Legacy Copilot model list; provider-generic clients use `/v1/providers/{id}/models`. |
 | `GET`, `POST /simple/model-choice` | Last model per provider. |
 | `GET`, `POST /simple/last-choice` | Last provider and repository: `{"provider"?, "repositoryId"?}`; the parts are saved one by one. |
 | `POST /simple/connect` | `{"baseUrl", "apiKey", "allowWrites"}` — start modelM8 without saving. |

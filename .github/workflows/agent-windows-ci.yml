@@ -22,7 +22,7 @@ jobs:
         uses: actions/checkout@v7
 
       - name: Install Rust
-        run: rustup toolchain install 1.98.1 --profile minimal --component clippy,rustfmt
+        run: rustup toolchain install 1.100.0 --profile minimal --component clippy,rustfmt
 
       # aws-lc-sys (through reqwest and rustls) assembles with NASM. If the job also passes
       # without this step, remove it.
@@ -52,13 +52,13 @@ jobs:
         run: python scripts/check_platform_boundary.py
 
       - name: Check formatting
-        run: cargo +1.98.1 fmt --check
+        run: cargo +1.100.0 fmt --check
 
       - name: Build agent
-        run: cargo +1.98.1 build --locked
+        run: cargo +1.100.0 build --locked
 
       - name: Lint agent
-        run: cargo +1.98.1 clippy --locked --all-targets -- -D warnings
+        run: cargo +1.100.0 clippy --locked --all-targets -- -D warnings
 
       # Tests that cannot pass on Windows yet are marked `#[cfg_attr(windows, ignore = "W-..")]`
       # by the track that owns them.
@@ -76,7 +76,7 @@ jobs:
           }
 
       - name: Test agent
-        run: cargo +1.98.1 test --locked --no-fail-fast
+        run: cargo +1.100.0 test --locked --no-fail-fast
 
       - name: Install pywinpty for the interactive setup test
         run: python -m pip install pywinpty
@@ -117,11 +117,11 @@ jobs:
           --plugin-jar "$env:RUNNER_TEMP\jaine-plugin.jar"
           --archive "$env:RUNNER_TEMP\jaine-windows-x64.zip"
         env:
-          RUSTUP_TOOLCHAIN: "1.98.1"
+          RUSTUP_TOOLCHAIN: "1.100.0"
 
       - name: Test packaged modelM8 with mock backend
         if: steps.m8.outputs.covered == 'true'
-        run: cargo +1.98.1 test --locked packaged_modelm8_stdio_with_mock_backend -- --ignored
+        run: cargo +1.100.0 test --locked packaged_modelm8_stdio_with_mock_backend -- --ignored
         env:
           JAINE_TEST_MODELM8_COMMAND: ${{ runner.temp }}\jaine-windows-x64\modelm8\bin\modelm8.cmd
 
@@ -134,23 +134,39 @@ jobs:
           if ((Get-FileHash -Algorithm SHA256 $zip).Hash.ToLowerInvariant() -ne $expected) {
             throw 'The archive does not match its .sha256 file'
           }
-          $test = Join-Path $env:RUNNER_TEMP 'distribution-test'
-          New-Item -ItemType Directory $test | Out-Null
+          # The agent's Windows trust checks look at the owner and the ACL of every directory from
+          # the drive root down to the Copilot CLI. The hosted runner's D: drive is owned by
+          # NETWORK SERVICE, and directories under D:\a grant BUILTIN\Users the right to add
+          # files and pass it on, so nothing there can be trusted. The test directories are
+          # therefore created on C: with inheritance removed, granting only the current user,
+          # Administrators and SYSTEM.
+          function New-TrustedDirectory($path) {
+            New-Item -ItemType Directory $path | Out-Null
+            $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+            icacls $path /inheritance:r /grant:r "*${me}:(OI)(CI)F" '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F' | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "icacls failed for $path" }
+          }
+          $test = 'C:\jaine-distribution-test'
+          New-TrustedDirectory $test
           Expand-Archive -LiteralPath $zip -DestinationPath $test
           $dist = Join-Path $test 'jaine-windows-x64'
+          # Every check runs even if one fails, so that one run shows all that is wrong.
+          $failed = @()
           python scripts/verify_distribution.py $dist
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($LASTEXITCODE -ne 0) { $failed += 'verify_distribution' }
           python scripts/verify_grounded_review.py $dist
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($LASTEXITCODE -ne 0) { $failed += 'verify_grounded_review' }
           python scripts/verify_web_writes.py $dist
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($LASTEXITCODE -ne 0) { $failed += 'verify_web_writes' }
           # modelM8's CI runs this check with nothing but the agent and its package.
-          $pair = Join-Path $env:RUNNER_TEMP 'pair-test'
+          $pair = 'C:\jaine-pair-test'
+          New-TrustedDirectory $pair
           New-Item -ItemType Directory "$pair\bin" | Out-Null
           Copy-Item "$dist\bin\jaine-agent.exe" "$pair\bin\"
           Copy-Item -Recurse "$dist\modelm8" "$pair\modelm8"
           python scripts/verify_modelm8_pair.py $pair
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($LASTEXITCODE -ne 0) { $failed += 'verify_modelm8_pair' }
+          if ($failed.Count -gt 0) { throw "Failed: $($failed -join ', ')" }
 
       - name: Upload tested distribution
         if: steps.m8.outputs.covered == 'true'

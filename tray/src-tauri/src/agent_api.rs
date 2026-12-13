@@ -36,6 +36,16 @@ pub struct Settings {
     #[serde(rename = "twoC8")]
     pub two_c8: TwoC8,
     pub providers: Vec<Provider>,
+    pub codex: CodexSettings,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct CodexSettings {
+    pub enabled: bool,
+    pub available: bool,
+    pub windows_sandbox: bool,
+    pub sandbox_setup: Option<String>,
 }
 
 /// What happened to saved settings.
@@ -48,6 +58,34 @@ pub enum Saved {
 }
 
 impl Endpoint {
+    pub fn setup_codex_sandbox(&self) -> Result<(), String> {
+        let reply = Self::client()
+            .post(format!("{}/v1/settings/codex/sandbox", self.base_url))
+            .header("Authorization", format!("Bearer {}", self.token))
+            .send_empty()
+            .map_err(|_| "Kunde inte kontakta agenten".to_string())?;
+        if reply.status().is_success() {
+            Ok(())
+        } else {
+            Err(format!("Agenten svarade {}", reply.status()))
+        }
+    }
+    pub fn save_codex(&self, enabled: bool) -> Result<(), String> {
+        let mut reply = Self::client()
+            .put(format!("{}/v1/settings/codex", self.base_url))
+            .header("Authorization", format!("Bearer {}", self.token))
+            .send_json(serde_json::json!({"enabled": enabled}))
+            .map_err(|_| "Kunde inte kontakta agenten".to_string())?;
+        if reply.status().is_success() {
+            Ok(())
+        } else {
+            let status = reply.status();
+            let body: serde_json::Value = reply.body_mut().read_json().unwrap_or_default();
+            Err(body["error"]
+                .as_str()
+                .map_or_else(|| format!("Agenten svarade {status}"), str::to_owned))
+        }
+    }
     /// The line `jaine-agent web` prints: `Öppna JAIne: http://127.0.0.1:PORT/simple/#TOKEN`.
     pub fn from_start_line(line: &str) -> Option<Endpoint> {
         let url = line.strip_prefix("Öppna JAIne: ")?.trim();
@@ -88,6 +126,44 @@ impl Endpoint {
             .body_mut()
             .read_json::<Settings>()
             .map_err(|error| error.to_string())
+    }
+
+    /// Where the agent writes its debug log, if it has one.
+    pub fn debug_log_path(&self) -> Result<Option<String>, String> {
+        let mut reply = Self::client()
+            .get(format!("{}/v1/debug-log?bytes=1000", self.base_url))
+            .header("Authorization", format!("Bearer {}", self.token))
+            .call()
+            .map_err(|error| error.to_string())?;
+        if !reply.status().is_success() {
+            return Err(format!("Agenten svarade {}", reply.status()));
+        }
+        let value: serde_json::Value = reply
+            .body_mut()
+            .read_json()
+            .map_err(|error| error.to_string())?;
+        Ok(value["path"].as_str().map(str::to_owned))
+    }
+
+    /// Empties the debug log, the rotated one included.
+    pub fn clear_debug_log(&self) -> Result<(), String> {
+        let mut reply = Self::client()
+            .delete(format!("{}/v1/debug-log", self.base_url))
+            .header("Authorization", format!("Bearer {}", self.token))
+            .call()
+            .map_err(|error| error.to_string())?;
+        if !reply.status().is_success() {
+            return Err(format!("Agenten svarade {}", reply.status()));
+        }
+        let value: serde_json::Value = reply
+            .body_mut()
+            .read_json()
+            .map_err(|error| error.to_string())?;
+        if value["cleared"] == true {
+            Ok(())
+        } else {
+            Err("Loggen kunde inte nollställas.".into())
+        }
     }
 
     /// `apiKey` empty means "keep the saved key"; the agent only allows that for
