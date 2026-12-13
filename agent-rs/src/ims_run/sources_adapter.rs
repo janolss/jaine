@@ -198,7 +198,8 @@ fn source_file_in_folder(root: &Path, relative_path: &str) -> Result<String, Str
     if !file.starts_with(&root) || !file.is_file() {
         return Err("Källfilen ligger inte i den valda mappen".into());
     }
-    file.to_str()
+    crate::folder_extract::plain_path(file)
+        .to_str()
         .map(str::to_owned)
         .ok_or_else(|| "Källfilens sökväg kan inte representeras".into())
 }

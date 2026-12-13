@@ -2404,7 +2404,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[cfg_attr(windows, ignore = "folder import is not built for Windows")]
     async fn source_manifest_read_requires_auth_and_the_owning_project() {
         let root = std::fs::canonicalize(std::env::temp_dir())
             .unwrap()

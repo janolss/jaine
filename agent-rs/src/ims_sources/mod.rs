@@ -401,7 +401,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(windows, ignore = "folder import is not built for Windows")]
     fn reads_passages_beyond_legacy_extraction_limit() {
         let root = std::env::temp_dir().join(format!("ims-source-test-{}", Uuid::new_v4()));
         std::fs::create_dir(&root).unwrap();

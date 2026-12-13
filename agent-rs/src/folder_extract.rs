@@ -474,12 +474,21 @@ pub(crate) fn resolve_folder(path: &str) -> Result<PathBuf, String> {
     }
     expanded
         .canonicalize()
+        .map(plain_path)
         .map_err(|_| "Mappen finns inte".to_string())
+}
+
+/// Windows resolves a path to its `\\?\C:\` form, which readers and other programs do not
+/// expect. Other paths are returned as they are.
+pub(crate) fn plain_path(path: PathBuf) -> PathBuf {
+    match path.to_str().and_then(|text| text.strip_prefix(r"\\?\")) {
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => PathBuf::from(rest),
+        _ => path,
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    #[cfg(unix)]
     use super::*;
 
     #[cfg(unix)]
@@ -526,7 +535,17 @@ mod tests {
         fs::remove_dir(base).unwrap();
     }
 
-    #[cfg(unix)]
+    #[test]
+    fn only_the_verbatim_prefix_of_a_drive_path_is_removed() {
+        for (from, to) in [
+            (r"\\?\C:\Lednings system", r"C:\Lednings system"),
+            (r"\\?\UNC\server\share", r"\\?\UNC\server\share"),
+            ("/Users/a/mapp", "/Users/a/mapp"),
+        ] {
+            assert_eq!(plain_path(PathBuf::from(from)), PathBuf::from(to));
+        }
+    }
+
     #[test]
     fn ims_scan_stops_at_total_text_limit() {
         let base = std::fs::canonicalize(std::env::temp_dir())
