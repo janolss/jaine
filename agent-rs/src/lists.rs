@@ -11,7 +11,6 @@ use serde_json::{Map, Value};
 pub const TOOL: &str = "list_repository_items";
 /// The word a model starts its selection line with: short, so that it is not misspelled.
 const DIRECTIVE: &str = "ROWS";
-const CELL_CHARS: usize = 200;
 /// Sent with the rows, where a small model reads it just before it answers.
 const PRESENTATION: &str = "JAIne shows these rows as a table under your answer. Do not write the rows or their names out, and do not search for more. Answer in one to three sentences and end with one line. When a field's value decides, let JAIne pick the rows: ROWS {\"field\":\"Uppfylls?\",\"equals\":\"Nej\"} or ROWS {\"field\":\"Kategori\",\"contains\":\"ISO 9001\"}. When only your judgement can, give row numbers: ROWS {\"rows\":[2,5]}. For the whole list: ROWS {\"rows\":\"all\"}. When the question also asks what the rows have, such as their models, connections or a field, add it as columns: ROWS {\"rows\":\"all\",\"columns\":[\"models\"]}. If nothing in the rows answers the question, that is the answer: say so and end with ROWS {\"rows\":\"all\",\"noMatch\":true}.";
 
@@ -394,16 +393,14 @@ fn text_of(value: &Value) -> String {
     }
 }
 
-/// Text that stays in its own cell.
+/// Text that stays in its own cell. Nothing is cut: what was asked for is shown whole.
 fn cell(text: &str) -> String {
     let one_line = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let short = match one_line.char_indices().nth(CELL_CHARS) {
-        Some((end, _)) => format!("{}…", &one_line[..end]),
-        None => one_line,
-    };
-    short.replace('|', "\\|")
+    one_line.replace('|', "\\|")
 }
 
+/// A document's address, whole. A web address can be opened; any other, such as a file
+/// path, is shown exactly as 2c8 holds it.
 fn link_cell(link: &str) -> String {
     let lower = link.to_ascii_lowercase();
     if lower.starts_with("http://") || lower.starts_with("https://") {
@@ -411,42 +408,13 @@ fn link_cell(link: &str) -> String {
             .replace(' ', "%20")
             .replace('(', "%28")
             .replace(')', "%29")
+            .replace('[', "%5B")
+            .replace(']', "%5D")
             .replace('|', "%7C");
-        format!("[öppna]({target})")
-    } else if lower.starts_with("file:") {
-        // A web page cannot open a file link; the file's name says what it is.
-        let name = link
-            .trim_end_matches('/')
-            .rsplit('/')
-            .next()
-            .unwrap_or(link);
-        cell(&percent_decoded(name))
+        format!("[{target}]({target})")
     } else {
-        cell(link)
+        link.replace(['\r', '\n'], " ").replace('|', "\\|")
     }
-}
-
-fn percent_decoded(text: &str) -> String {
-    let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut at = 0;
-    while at < bytes.len() {
-        let code = (bytes[at] == b'%')
-            .then(|| text.get(at + 1..at + 3))
-            .flatten()
-            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
-        match code {
-            Some(byte) => {
-                out.push(byte);
-                at += 3;
-            }
-            None => {
-                out.push(bytes[at]);
-                at += 1;
-            }
-        }
-    }
-    String::from_utf8(out).unwrap_or_else(|_| text.to_string())
 }
 
 /// The value a column or the judged field has on a row.
@@ -920,11 +888,13 @@ mod tests {
         let answer = listed(documents()).finish("Två dokument.");
         assert!(answer.contains("| Namn | Typ | Länk |"), "{answer}");
         assert!(
-            answer.contains("| Policy A | Policy | [öppna](https://x/a%20%281%29.pdf) |"),
+            answer.contains(
+                "| Policy A | Policy | [https://x/a%20%281%29.pdf](https://x/a%20%281%29.pdf) |"
+            ),
             "{answer}"
         );
         assert!(
-            answer.contains("| Mall B | Avtal, Mall | Mall för b.docx |"),
+            answer.contains("| Mall B | Avtal, Mall | file:///srv/x/Mall%20f%C3%B6r%20b.docx |"),
             "{answer}"
         );
     }

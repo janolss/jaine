@@ -2016,6 +2016,20 @@ fn is_uuid_at(bytes: &[u8], at: usize) -> bool {
 
 /// Takes away UUIDs from text for a person, with the brackets and the label ("id:") around them.
 pub(crate) fn without_ids(text: &str) -> String {
+    // A table holds data from 2c8, such as addresses that an identifier is part of.
+    if text.lines().any(|line| line.starts_with('|')) {
+        return text
+            .split('\n')
+            .map(|line| {
+                if line.starts_with('|') {
+                    line.to_string()
+                } else {
+                    without_ids(line)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+    }
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
     let mut i = 0;
@@ -2813,6 +2827,15 @@ mod without_ids_tests {
             "Modellen och klar"
         );
         assert!(!without_ids(&format!("modelId={ID}, nästa")).contains("modelId"));
+    }
+
+    #[test]
+    fn an_address_in_a_table_keeps_its_identifier() {
+        let row = format!("| Dokument | https://x/doc?id={ID} |");
+        assert_eq!(
+            without_ids(&format!("Modellen ({ID}) klar\n{row}")),
+            format!("Modellen klar\n{row}")
+        );
     }
 
     #[test]

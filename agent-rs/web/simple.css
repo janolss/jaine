@@ -109,7 +109,7 @@ h1[tabindex="-1"]:focus { outline: none; }
 .message .rich th { font-weight: 650; color: var(--muted); font-size: 13px; }
 .message .rich tbody tr:last-child td { border-bottom: 0; }
 .message .rich tbody tr:nth-child(even) { background: color-mix(in srgb, var(--soft) 55%, transparent); }
-.message .rich a { color: var(--accent); }
+.message .rich a { color: var(--accent); overflow-wrap: anywhere; }
 .message > strong { display: block; margin-bottom: 5px; }
 .message.draft { margin-top: 12px; flex: 0 0 auto; }
 .message.draft::before { content: "JAIne"; display: block; font-weight: bold; margin-bottom: 5px; }
