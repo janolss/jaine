@@ -8,8 +8,9 @@
 }
 @media (prefers-color-scheme: dark) {
   :root {
-    --bg: #0f1a1c; --panel: #162326; --side: #121e20; --line: #26393d; --field: #5f8e97; --text: #e3f2f4;
-    --muted: #9db8bd; --accent: #63c2d2; --accent-text: #0b1a1c; --soft: #1c2d31;
+    /* Backgrounds and borders as GitHub's dark theme: neutral, without a colour cast. */
+    --bg: #0d1117; --panel: #161b22; --side: #010409; --line: #30363d; --field: #5f8e97; --text: #e3f2f4;
+    --muted: #9db8bd; --accent: #63c2d2; --accent-text: #0b1a1c; --soft: #21262d;
     --user: #1e4a4f; --warn: #3a3017; --warn-line: #8a7230; --disabled: #3f5a5f; --quiet: #3f5a5f;
   }
 }
