@@ -6749,6 +6749,10 @@ async fn source_model_list_and_role_followup_use_model_context() {
                 source_result(json!({"models": [{
                     "uuid": "33333333-3333-3333-3333-333333333333",
                     "title": "Genomföra ledningens genomgång"
+                }, {
+                    "uuid": "55555555-5555-5555-5555-555555555555",
+                    "title": "Applikationer för ledningens genomgång",
+                    "modelType": "APPLICATION_MODEL"
                 }]})),
             ),
             (
@@ -6791,6 +6795,8 @@ async fn source_model_list_and_role_followup_use_model_context() {
             .unwrap()
             .contains("Genomföra ledningens genomgång")
     );
+    // find_models lists every kind of model; only process models are offered as processes.
+    assert!(!list.to_string().contains("Applikationer för"), "{list}");
     let (status, roles) = send(
         &client,
         &agent,
@@ -7787,6 +7793,10 @@ async fn chat_runs_tools_and_preserves_session_history() {
     assert_eq!(state.chats[2]["messages"][2]["content"], "Dokument A");
     let follow_up = state.chats[2]["messages"][3]["content"].as_str().unwrap();
     assert!(follow_up.starts_with("[JAIne] "), "{follow_up}");
+    assert!(
+        follow_up.contains("\nTools called for your previous answer: search_documents {"),
+        "{follow_up}"
+    );
     assert!(
         follow_up.ends_with("[/JAIne]\n\nBerätta mer"),
         "{follow_up}"

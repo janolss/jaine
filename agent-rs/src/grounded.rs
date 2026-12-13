@@ -324,6 +324,8 @@ async fn search_sources(
         .as_array()
         .ok_or_else(|| format!("modelM8:s resultat saknar {key}"))?;
     rows.iter()
+        // find_models lists every kind of model; only these describe a process.
+        .filter(|row| !matches!(kind, SourceKind::Process) || describes_a_process(row))
         .map(|row| {
             let title = required_text(row, "title")?;
             let id = required_text(row, "uuid")?;
@@ -732,6 +734,17 @@ async fn render_role_in_process(
     Ok(lines.join("\n"))
 }
 
+/// Whether a model row is a process or swimlane model. A row that does not say its
+/// kind is kept.
+fn describes_a_process(row: &Value) -> bool {
+    row["modelType"].as_str().is_none_or(|kind| {
+        let kind = kind.to_lowercase();
+        ["process", "swimlane", "simbane"]
+            .iter()
+            .any(|word| kind.contains(word))
+    })
+}
+
 async fn render_source(
     config: &Config,
     mut source: Source,
@@ -1071,7 +1084,7 @@ pub(crate) async fn handle_chat_with_planner<P: LlmProvider>(
                 .await
                 .map_err(GroundedError::Modelm8)?;
                 let details = if models.is_empty() {
-                    "Inga modeller hittades i det returnerade sökresultatet.".to_string()
+                    "Inga processmodeller hittades i det returnerade sökresultatet.".to_string()
                 } else {
                     models
                         .iter()
@@ -1088,7 +1101,7 @@ pub(crate) async fn handle_chat_with_planner<P: LlmProvider>(
                     },
                 )?;
                 format!(
-                    "Modeller:\n{details}\nKälla: 2c8-repo {}. Sökresultatet kan vara ofullständigt.",
+                    "Processmodeller:\n{details}\nKälla: 2c8-repo {}. Sökresultatet kan vara ofullständigt.",
                     req.context.repository_id
                 )
             }

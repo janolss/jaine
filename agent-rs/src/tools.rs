@@ -3,6 +3,7 @@ pub const CONSUME_TOOL_NAMES: &[&str] = &[
     "list_repositories",
     "find_models",
     "search_symbols",
+    "describe_model",
     "describe_process",
     "review_process_model",
     "describe_role",
@@ -25,6 +26,7 @@ pub fn is_consume_tool(name: &str) -> bool {
 /// user's confirmation, including tools this list does not know about yet.
 /// `execute_relation` is deliberately absent: it runs a script supplied by the model.
 pub const READ_ONLY_TOOL_NAMES: &[&str] = &[
+    "describe_model",
     "describe_process",
     "describe_process_map",
     "describe_role",
@@ -182,6 +184,21 @@ pub fn tools_json() -> serde_json::Value {
                         "maxResults": { "type": "string" }
                     },
                     "required": ["repositoryId"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "describe_model",
+                "description": "What is in a model of any type: its symbols and the connections between them. Use it for models that are not processes.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "repositoryId": { "type": "string" },
+                        "modelId": { "type": "string" }
+                    },
+                    "required": ["repositoryId", "modelId"]
                 }
             }
         },
