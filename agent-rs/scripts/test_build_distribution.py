@@ -54,6 +54,8 @@ class BuildDistributionTests(unittest.TestCase):
             binary.write_bytes(b"synthetic agent")
             (agent / ".env.example").write_text("EXAMPLE=1\n")
             (agent / "DISTRIBUTION.md").write_text("test\n")
+            (agent / "third-party/mermaid").mkdir(parents=True)
+            (agent / "third-party/mermaid/LICENSE").write_text("synthetic license\n")
             start_source = agent / "packaging/macos" / build_distribution.START_FILE
             start_source.parent.mkdir(parents=True)
             start_source.write_text("#!/bin/sh\n")
@@ -173,6 +175,8 @@ class BuildDistributionTests(unittest.TestCase):
             agent.mkdir()
             (agent / ".env.example").write_text("EXAMPLE=1\n")
             (agent / "DISTRIBUTION.md").write_text("test\n")
+            (agent / "third-party/mermaid").mkdir(parents=True)
+            (agent / "third-party/mermaid/LICENSE").write_text("synthetic license\n")
             archive_data = io.BytesIO()
             lock_data = json.loads(fetch_modelm8.LOCK_PATH.read_text())
             manifest = {
@@ -239,6 +243,8 @@ class BuildDistributionTests(unittest.TestCase):
         binary.write_bytes(b"synthetic agent")
         (agent / ".env.example").write_text("EXAMPLE=1\n")
         (agent / "DISTRIBUTION.md").write_text("test\n")
+        (agent / "third-party/mermaid").mkdir(parents=True)
+        (agent / "third-party/mermaid/LICENSE").write_text("synthetic license\n")
         source = agent / "packaging/windows" / "Starta JAIne.cmd"
         source.parent.mkdir(parents=True)
         source.write_bytes((build_distribution.AGENT_DIR / "packaging/windows/Starta JAIne.cmd").read_bytes())

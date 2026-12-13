@@ -286,6 +286,13 @@ fn written_rows(
         })
     };
     let lines: Vec<&str> = text.lines().collect();
+    // Names in a code block or diagram are part of it.
+    if lines
+        .iter()
+        .any(|line| line.trim_start().starts_with("```"))
+    {
+        return;
+    }
     let written: Vec<(usize, usize)> = lines
         .iter()
         .enumerate()

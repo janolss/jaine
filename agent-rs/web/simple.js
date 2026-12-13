@@ -500,7 +500,7 @@ async function loadProviders() {
 }
 
 // Answers are shown as text. A small fixed part of markdown is read: "- " and "1. " lists, **bold**,
-// `code`, "#" headings (as bold lines) and tables, where a [link](https://…) can be opened. Nothing
+// `code`, "#" headings (as bold lines), ``` blocks, ```mermaid diagrams and tables, where a [link](https://…) can be opened. Nothing
 // the model writes becomes markup of its own, and text without any of this is shown exactly as written.
 const LIST_ITEM = /^\s*(?:[-*•]|\d+[.)])\s+(.*)$/;
 const HEADING = /^\s{0,3}#{1,6}\s+(.*?)\s*#*\s*$/;
@@ -562,9 +562,125 @@ function table(header, rows) {
   return wrap;
 }
 
+const FENCE = /^\s{0,3}```\s*([\w-]*)\s*$/;
+
+// Diagrams are drawn in a sandboxed frame (diagram.js), which hands back a picture.
+let diagramFrame = null;
+let diagramReady = null;
+let diagramCount = 0;
+const drawings = new Map();
+
+function openDiagramFrame() {
+  diagramReady ??= new Promise(resolve => {
+    diagramFrame = document.createElement("iframe");
+    diagramFrame.className = "diagram-frame";
+    diagramFrame.setAttribute("sandbox", "allow-scripts");
+    diagramFrame.setAttribute("aria-hidden", "true");
+    diagramFrame.tabIndex = -1;
+    addEventListener("message", event => {
+      if (event.source !== diagramFrame.contentWindow) return;
+      if (event.data.ready) return resolve();
+      drawings.get(event.data.id)?.(event.data);
+    });
+    diagramFrame.src = "/simple/diagram.html";
+    document.body.append(diagramFrame);
+  });
+  return diagramReady;
+}
+
+function drawDiagram(source) {
+  if (!document.body) return Promise.reject(new Error("sidan kan inte visa diagram"));
+  return new Promise((resolve, reject) => {
+    const id = ++diagramCount;
+    const done = result => {
+      clearTimeout(timer);
+      drawings.delete(id);
+      if (result.error) reject(new Error(result.error));
+      else resolve(result);
+    };
+    const timer = setTimeout(() => done({ error: "det tog för lång tid" }), 30000);
+    openDiagramFrame().then(() => {
+      drawings.set(id, done);
+      const theme = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+      diagramFrame.contentWindow.postMessage({ id, source, theme }, "*");
+    });
+  });
+}
+
+function codeBlock(source) {
+  const block = document.createElement("pre");
+  const code = document.createElement("code");
+  code.textContent = source;
+  block.append(code);
+  return block;
+}
+
+function button(text) {
+  const element = document.createElement("button");
+  element.type = "button";
+  element.className = "quiet";
+  element.textContent = text;
+  return element;
+}
+
+// The source is shown until the picture is there, and stays one click away.
+function diagram(source) {
+  const block = document.createElement("div");
+  block.className = "diagram";
+  const note = document.createElement("p");
+  note.className = "hint";
+  note.textContent = "Ritar diagrammet …";
+  const tools = document.createElement("div");
+  tools.className = "diagram-tools";
+  tools.hidden = true;
+  const sourceButton = button("Visa källan");
+  const sizeButton = button("Anpassa till bredden");
+  tools.append(sourceButton, sizeButton);
+  const view = document.createElement("div");
+  view.className = "diagram-view";
+  view.tabIndex = 0;
+  const code = codeBlock(source);
+  block.append(note, tools, view, code);
+  drawDiagram(source).then(({ svg, width, start }) => {
+    const image = document.createElement("img");
+    image.alt = "Diagram";
+    image.width = Math.ceil(width);
+    image.src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
+    view.append(image);
+    note.hidden = true;
+    code.hidden = true;
+    tools.hidden = false;
+    let fitted = null;
+    const size = () => {
+      view.className = fitted ? "diagram-view fitted" : "diagram-view";
+      sizeButton.textContent = fitted ? "Full storlek" : "Anpassa till bredden";
+      // A wide diagram opens where it begins, for a tree at its root.
+      view.scrollLeft = width * start - view.clientWidth / 2;
+    };
+    // The room is only known while the chat is on screen, and changes with the window.
+    new ResizeObserver(() => {
+      const room = view.clientWidth;
+      if (!room) return;
+      sizeButton.hidden = width <= room;
+      if (fitted !== null) return;
+      // A diagram that would become unreadably small keeps its size and scrolls.
+      fitted = width * 0.6 <= room;
+      size();
+    }).observe(view);
+    sizeButton.addEventListener("click", () => { fitted = !fitted; size(); });
+    sourceButton.addEventListener("click", () => {
+      code.hidden = !code.hidden;
+      sourceButton.textContent = code.hidden ? "Visa källan" : "Dölj källan";
+    });
+  }, error => {
+    note.textContent = `Diagrammet kunde inte ritas: ${error.message}`;
+  });
+  return block;
+}
+
 function renderText(body, text, markdown = true) {
   const lines = String(text).split("\n");
-  if (!markdown || !lines.some((line, at) => LIST_ITEM.test(line) || HEADING.test(line) ||
+  if (!markdown || !lines.some((line, at) => FENCE.test(line) || LIST_ITEM.test(line) || HEADING.test(line) ||
       TABLE_RULE.test(lines[at + 1] || "") && TABLE_ROW.test(line) || new RegExp(INLINE.source).test(line))) {
     body.textContent = text;
     return;
@@ -575,6 +691,18 @@ function renderText(body, text, markdown = true) {
   let list = null;
   for (let at = 0; at < lines.length; at++) {
     const line = lines[at];
+    const fence = FENCE.exec(line);
+    if (fence) {
+      let end = at + 1;
+      while (end < lines.length && !/^\s{0,3}```\s*$/.test(lines[end])) end++;
+      const source = lines.slice(at + 1, end).join("\n");
+      // A block that was never closed is not drawn: it may be half a diagram.
+      blocks.push(fence[1].toLowerCase() === "mermaid" && end < lines.length ? diagram(source) : codeBlock(source));
+      paragraph = null;
+      list = null;
+      at = end;
+      continue;
+    }
     if (TABLE_ROW.test(line) && TABLE_RULE.test(lines[at + 1] || "")) {
       const rows = [];
       let end = at + 2;

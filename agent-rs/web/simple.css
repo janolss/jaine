@@ -110,6 +110,19 @@ h1[tabindex="-1"]:focus { outline: none; }
 .message .rich tbody tr:last-child td { border-bottom: 0; }
 .message .rich tbody tr:nth-child(even) { background: color-mix(in srgb, var(--soft) 55%, transparent); }
 .message .rich a { color: var(--accent); overflow-wrap: anywhere; }
+.message .rich pre { margin: 0 0 8px; padding: 10px; overflow: auto; max-height: 24rem; white-space: pre;
+  background: var(--panel); border: 1px solid var(--line); border-radius: 6px; font-size: 13px; line-height: 1.4; }
+.message .rich pre code { padding: 0; background: none; }
+.diagram-tools { display: flex; gap: 8px; margin: 0 0 6px; }
+.diagram-tools button { padding: 3px 10px; font-size: 13px; }
+.diagram-view { overflow: auto; max-height: 75vh; margin: 0 0 8px; background: var(--panel);
+  border: 1px solid var(--line); border-radius: 6px; padding: 8px; }
+.diagram-view:empty { display: none; }
+.diagram-view img { display: block; margin: 0 auto; max-width: none; }
+.diagram-view.fitted img { max-width: 100%; height: auto; }
+/* Laid out, so that text can be measured, but out of sight. */
+.diagram-frame { position: fixed; left: -10000px; top: 0; width: 1200px; height: 800px; border: 0;
+  visibility: hidden; }
 .message > strong { display: block; margin-bottom: 5px; }
 .message.draft { margin-top: 12px; flex: 0 0 auto; }
 .message.draft::before { content: "JAIne"; display: block; font-weight: bold; margin-bottom: 5px; }

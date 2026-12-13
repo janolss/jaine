@@ -1025,7 +1025,7 @@ fn system_prompt(named_tools: Option<&Value>, has_lists: bool) -> String {
             .to_string(),
     );
     lines.push(
-        "Presentation: plain text in short paragraphs. Lists use '- ' (or '1. ' for steps), one item per line. **bold** and `code` may be used sparingly. No tables, no headings, no horizontal rules."
+        "Presentation: plain text in short paragraphs. Lists use '- ' (or '1. ' for steps), one item per line. **bold** and `code` may be used sparingly. No tables, no headings, no horizontal rules. A diagram, when one is asked for or helps, is written as a ```mermaid block, which JAIne draws."
             .to_string(),
     );
     lines.join("\n")
@@ -2016,16 +2016,25 @@ fn is_uuid_at(bytes: &[u8], at: usize) -> bool {
 
 /// Takes away UUIDs from text for a person, with the brackets and the label ("id:") around them.
 pub(crate) fn without_ids(text: &str) -> String {
-    // A table holds data from 2c8, such as addresses that an identifier is part of.
-    if text.lines().any(|line| line.starts_with('|')) {
+    // A table holds data from 2c8, such as addresses that an identifier is part of, and a
+    // code block or diagram stops working if its text is tidied.
+    let fence = |line: &str| line.trim_start().starts_with("```");
+    if text
+        .lines()
+        .any(|line| line.starts_with('|') || fence(line))
+    {
+        let mut in_block = false;
         return text
             .split('\n')
             .map(|line| {
-                if line.starts_with('|') {
+                let marker = fence(line);
+                let kept = if in_block || marker || line.starts_with('|') {
                     line.to_string()
                 } else {
                     without_ids(line)
-                }
+                };
+                in_block ^= marker;
+                kept
             })
             .collect::<Vec<_>>()
             .join("\n");

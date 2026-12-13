@@ -230,6 +230,29 @@ test("a table in a reply is shown as a table, and only web addresses in it becom
   assert.equal(rows.children[1].children[1].children[0].textContent, "[öppna](javascript:alert)");
 });
 
+test("a mermaid block is kept whole, with its source there until it is drawn", async () => {
+  const { elements, ready } = harness([{ models: [{
+    id: "fixture-model-id", name: "Fixture Model", metadata: { billing: { multiplier: 1.5 } }
+  }] }], {
+    "/v1/chat": [{ reply: "Så här:\n\n```mermaid\nflowchart TD\n- not a list\n```\nKlart.", error: null }]
+  });
+  await ready;
+  elements["base-url"].value = "https://example.test/mt-backend";
+  elements["api-key"].value = "test-key";
+  await elements.login.emit("click");
+  await elements.connect.emit("click");
+  elements.repository.value = elements.repository.children[1].value;
+  elements.repository.emit("change");
+  await elements.start.emit("click");
+  elements.message.value = "Rita";
+  await elements["chat-form"].emit("submit");
+  const body = elements.conversation.children[1].children[1];
+  assert.equal(body.children.length, 3);
+  const block = body.children[1];
+  assert.equal(block.className, "diagram");
+  assert.equal(block.children[3].children[0].textContent, "flowchart TD\n- not a list");
+});
+
 test("login, select an available model and repo, and chat", async () => {
   const { elements, calls, ready } = harness([{ models: [{
     id: "fixture-model-id", name: "Fixture Model", metadata: { billing: { multiplier: 1.5 } }
