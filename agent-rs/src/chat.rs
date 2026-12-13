@@ -1210,6 +1210,19 @@ const TEST_MODE_INSTRUCTIONS: &str = "\nTest mode: the tools can change or delet
      if the user approved changes for the session. Only make changes the user asked for, \
      and do not repeat a denied call unless the user asks for it.";
 
+/// The fixed catalogue for a modelM8 reached over HTTP. Older releases have no list tool,
+/// so it is offered only when the server says it has it.
+async fn http_tools(config: &Config) -> Value {
+    let mut tools = tools::tools_json();
+    let has_lists = crate::mcp::discover_modelm8_tools(config)
+        .await
+        .is_ok_and(|served| crate::lists::offered(&served));
+    if !has_lists && let Some(tools) = tools.as_array_mut() {
+        tools.retain(|tool| tool["function"]["name"] != crate::lists::TOOL);
+    }
+    tools
+}
+
 /// The instructions and tool catalogue that every tool-loop turn starts with. A
 /// warm-up helps only while it sends exactly what a turn sends.
 async fn prompt_start(
@@ -1227,14 +1240,10 @@ async fn prompt_start(
             Some(manager) => manager
                 .tools()
                 .map_err(|error| GroundedError::Modelm8(error.to_string()))?,
-            None => tools::tools_json(),
+            None => http_tools(config).await,
         }
     };
-    let has_lists = tool_schemas.as_array().is_some_and(|tools| {
-        tools
-            .iter()
-            .any(|tool| tool["function"]["name"] == crate::lists::TOOL)
-    });
+    let has_lists = crate::lists::offered(&tool_schemas);
     let mut system = system_prompt(named_tools.then_some(&tool_schemas), has_lists);
     if experimental {
         system.push_str(TEST_MODE_INSTRUCTIONS);
@@ -1486,7 +1495,8 @@ pub(crate) async fn handle_agent_tool_loop<P: LlmProvider>(
     }
     messages.push(Message::new("user", current_message));
     let mut tools_used = Vec::new();
-    let mut listings = crate::lists::Listings::default();
+    let has_lists = crate::lists::offered(&tool_schemas);
+    let mut listings = crate::lists::Listings::new(has_lists);
     let mut asked_for_list = false;
     let mut asked_without_rows = false;
 
@@ -1520,6 +1530,7 @@ pub(crate) async fn handle_agent_tool_loop<P: LlmProvider>(
                     Written::Thinking => approver.model_thinking(),
                     Written::Answer(answer) => approver.drafting(crate::lists::visible(
                         visible_draft(config, web_key.as_deref(), answer.trim_start()),
+                        has_lists,
                     )),
                 }
             }

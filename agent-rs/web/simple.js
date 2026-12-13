@@ -783,7 +783,9 @@ function renderText(body, text, markdown = true) {
   body.append(...blocks);
 }
 
-function showMessage(role, text) {
+// Returns whether it left the view at the start of a long answer. With `scroll` false the view
+// stays where it is, so that what follows such an answer does not move past its start.
+function showMessage(role, text, scroll = true) {
   const element = document.createElement("div");
   element.className = `message ${role === "Du" ? "user" : ""}`;
   const title = document.createElement("strong");
@@ -792,13 +794,18 @@ function showMessage(role, text) {
   renderText(body, text, role !== "Du");
   element.append(title, body);
   const conversation = $("conversation");
-  const question = conversation.children[conversation.children.length - 1];
+  // Notices and approval cards can stand between a question and its answer.
+  const question = Array.from(conversation.children).reverse()
+    .find(earlier => String(earlier.className).split(" ").includes("user"));
   conversation.append(element);
   const chat = element.closest ? element.closest(".chat") : null;
   // An answer longer than the view is read from its start, with the question above it.
   if (role === "JAIne" && chat && question && element.offsetHeight > chat.clientHeight - 80) {
     question.scrollIntoView({ block: "start" });
-  } else element.scrollIntoView({ block: "nearest" });
+    return true;
+  }
+  if (scroll) element.scrollIntoView({ block: "nearest" });
+  return false;
 }
 
 function decisionSummary(approvals) {
@@ -1508,8 +1515,10 @@ $("chat-form").addEventListener("submit", async event => {
     }
     showSessionApproval(result.sessionApproval === true);
     if (result.error) throw new Error(result.error);
-    showMessage("JAIne", result.reply);
-    if (result.approvals?.length) showMessage("Bekräftelser", decisionSummary(result.approvals));
+    const atStart = showMessage("JAIne", result.reply);
+    if (result.approvals?.length) {
+      showMessage("Bekräftelser", decisionSummary(result.approvals), !atStart);
+    }
     $("chat-status").textContent = "";
   } catch (error) {
     if (generation !== sessionGeneration) {

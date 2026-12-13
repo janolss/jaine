@@ -266,6 +266,26 @@ test("only a flowchart drawn downwards can be turned sideways", async () => {
     "mindmap\n  root"]) assert.equal(sideways(other), null, other);
 });
 
+test("a long answer is read from the question, past an approval notice", async () => {
+  const { context, elements, ready } = harness([]);
+  await ready;
+  const scrolled = [];
+  const create = context.document.createElement;
+  context.document.createElement = tag => {
+    const element = create(tag);
+    element.scrollIntoView = () => scrolled.push(element);
+    element.closest = () => ({ clientHeight: 400 });
+    element.offsetHeight = 900;
+    return element;
+  };
+  context.showMessage("Du", "Ändra");
+  context.showMessage("Bekräftelser", "create_model: godkänt");
+  scrolled.length = 0;
+  assert.equal(context.showMessage("JAIne", "Klart."), true);
+  context.showMessage("Bekräftelser", "create_model: godkänt", false);
+  assert.deepEqual(scrolled, [elements.conversation.children[0]]);
+});
+
 test("login, select an available model and repo, and chat", async () => {
   const { elements, calls, ready } = harness([{ models: [{
     id: "fixture-model-id", name: "Fixture Model", metadata: { billing: { multiplier: 1.5 } }

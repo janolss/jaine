@@ -25,21 +25,49 @@ pub const INSTRUCTIONS: &[&str] = &[
 /// Asks for an answer without the rows, when a model wrote them out with its own remarks.
 pub const NO_ROWS: &str = "[JAIne] Not written by the user: do not write the rows out; JAIne shows them as a table, and remarks written by hand beside them can be wrong. Answer again in one to three sentences and end with the ROWS line. When a field's value decides which rows, give it as ROWS {\"field\":\"…\",\"equals\":\"…\"}.";
 
+/// The line JAIne writes above its own tables.
+fn is_caption(line: &str) -> bool {
+    line.strip_prefix("**").is_some_and(|rest| {
+        rest.starts_with(|c: char| c.is_ascii_digit())
+            && (rest.contains("** – hela listan från 2c8")
+                || rest
+                    .split_once("**")
+                    .is_some_and(|(bold, _)| bold.contains(" av ")))
+    })
+}
+
 /// What an earlier table is replaced by in the history a model reads: it must fetch the
-/// list again rather than copy it.
+/// list again rather than copy it. Only JAIne's own tables: anything else is part of what
+/// was said.
 pub fn for_history(answer: &str) -> String {
     let mut out: Vec<&str> = Vec::new();
-    let mut in_table = false;
+    let (mut in_code, mut in_table) = (false, false);
     for line in answer.lines() {
-        if line.starts_with('|') {
-            if !in_table {
-                out.push("(JAIne showed the rows as a table here.)");
-            }
-            in_table = true;
-        } else {
-            in_table = false;
-            out.push(line);
+        if in_table && line.starts_with('|') {
+            continue;
         }
+        in_table = false;
+        if line.trim_start().starts_with("```") {
+            in_code = !in_code;
+        } else if !in_code && (line.starts_with("| Namn |") || line.starts_with("| Nr | Namn |")) {
+            let mut above = out.iter().rev().filter(|line| !line.trim().is_empty());
+            let under_caption = match above.next() {
+                Some(line)
+                    if line.starts_with("Fält som finns:")
+                        || line.starts_with("Raderna har inga") =>
+                {
+                    above.next().is_some_and(|line| is_caption(line))
+                }
+                Some(line) => is_caption(line),
+                None => false,
+            };
+            if under_caption {
+                out.push("(JAIne showed the rows as a table here.)");
+                in_table = true;
+                continue;
+            }
+        }
+        out.push(line);
     }
     out.join("\n")
 }
@@ -50,9 +78,27 @@ struct Listing {
 
 /// The lists fetched while one answer is made.
 #[derive(Default)]
-pub struct Listings(Vec<Listing>);
+pub struct Listings {
+    lists: Vec<Listing>,
+    /// Without the list tool no answer has a selection line, so none is read.
+    off: bool,
+}
+
+/// Whether the model is offered the list tool.
+pub fn offered(tools: &Value) -> bool {
+    tools
+        .as_array()
+        .is_some_and(|tools| tools.iter().any(|tool| tool["function"]["name"] == TOOL))
+}
 
 impl Listings {
+    pub fn new(offered: bool) -> Self {
+        Self {
+            off: !offered,
+            ..Self::default()
+        }
+    }
+
     /// Keeps a successful result, and returns it with its rows numbered so that the
     /// model can point at them. Anything else is returned unchanged.
     pub fn take(&mut self, result: String) -> String {
@@ -73,32 +119,41 @@ impl Listings {
         let mut shown = object.clone();
         shown.insert("_presentation".into(), PRESENTATION.into());
         let numbered = Value::Object(shown).to_string();
-        // A call made again replaces the first one: the same list, a whole list that was then
-        // narrowed to a type, or a type that turned out not to exist.
-        self.0.retain(|listing| {
+        // A call made again replaces the first one, as does one after a type that turned out
+        // not to exist. Lists with different filters answer different things.
+        self.lists.retain(|listing| {
             let earlier = &listing.result;
-            if earlier.get("kind") != object.get("kind") {
-                return true;
-            }
-            let narrowed =
-                !earlier.contains_key("documentType") && object.contains_key("documentType");
-            earlier.get("documentType") != object.get("documentType")
-                && !narrowed
-                && earlier.get("matchedType") != Some(&Value::Bool(false))
+            earlier.get("kind") != object.get("kind")
+                || (earlier.get("documentType") != object.get("documentType")
+                    && earlier.get("matchedType") != Some(&Value::Bool(false)))
         });
-        self.0.push(Listing { result: object });
+        self.lists.push(Listing { result: object });
         numbered
     }
 
     /// The answer as the user gets it: the model's words without its selection lines,
     /// followed by the tables.
     pub fn finish(&self, reply: &str) -> String {
-        if self.0.is_empty() {
-            // A selection line without a list means nothing to the reader.
-            return split_directives(reply).0;
+        if self.off {
+            return reply.to_string();
         }
-        let (mut text, mut selections) = split_directives(reply);
-        for (at, listing) in self.0.iter().enumerate() {
+        if self.lists.is_empty() {
+            // A selection line without a list means nothing to the reader.
+            return if has_directive(reply, true) {
+                split_directives(reply, true).0
+            } else {
+                reply.to_string()
+            };
+        }
+        let (mut text, mut selections) = split_directives(reply, false);
+        // One selection for several lists of a kind is about the one fetched last.
+        let last_of_one_kind = self.lists.len() > 1
+            && selections.len() == 1
+            && self
+                .lists
+                .iter()
+                .all(|list| list.result.get("kind") == self.lists[0].result.get("kind"));
+        for (at, listing) in self.lists.iter().enumerate() {
             // A selection names its list, or follows the order of the calls.
             let named = selections.iter().position(|selection| {
                 selection.get("kind").is_some()
@@ -109,18 +164,19 @@ impl Listings {
                     .iter()
                     .position(|selection| selection.get("kind").is_none())
             });
+            let chosen = chosen.filter(|_| !last_of_one_kind || at + 1 == self.lists.len());
             let mut selection = match chosen {
                 Some(position) => selections.remove(position),
                 None => Map::new(),
             };
             // A model often writes the rows out as well. The table says the same.
-            if self.0.len() == 1 {
+            if self.lists.len() == 1 {
                 written_rows(&mut text, &listing.result, &mut selection);
             }
             if !text.is_empty() {
                 text.push_str("\n\n");
             }
-            if self.0.len() > 1 {
+            if self.lists.len() > 1 {
                 let mut title = capitalised(&kind_name(&listing.result, at));
                 if let Some(wanted) = listing.result.get("documentType").and_then(Value::as_str) {
                     let _ = write!(title, " av typen {}", cell(wanted));
@@ -133,12 +189,83 @@ impl Listings {
     }
 }
 
-/// Where a selection begins in a line: the word followed by its JSON object.
-fn directive_at(line: &str) -> Option<usize> {
+/// Where a selection begins in a line: the word followed by its JSON object. A strict
+/// reading, for when no list was fetched, also wants an object that selects something.
+fn directive_at(line: &str, strict: bool) -> Option<usize> {
     line.match_indices(DIRECTIVE).map(|(at, _)| at).find(|&at| {
+        let rest = line[at + DIRECTIVE.len()..].trim_start();
         !line[..at].ends_with(|c: char| c.is_alphanumeric())
-            && line[at + DIRECTIVE.len()..].trim_start().starts_with('{')
+            && rest.starts_with('{')
+            && (!strict
+                || selection_in(rest).is_some_and(|selection| {
+                    ["rows", "field", "noMatch"]
+                        .iter()
+                        .any(|key| selection.contains_key(*key))
+                }))
     })
+}
+
+fn selection_in(text: &str) -> Option<Map<String, Value>> {
+    let open = text.find('{')?;
+    match serde_json::Deserializer::from_str(&text[open..])
+        .into_iter::<Value>()
+        .next()
+    {
+        Some(Ok(Value::Object(selection))) => Some(selection),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Line {
+    Text,
+    Selection,
+    /// A code fence around nothing but selections.
+    Fence,
+}
+
+/// Which lines are selections. A code block is one only if it holds nothing else.
+fn classify(lines: &[&str], strict: bool) -> Vec<Line> {
+    let fence =
+        |line: &str| line.trim_start().starts_with("```") && directive_at(line, strict).is_none();
+    let alone = |line: &str| {
+        directive_at(line, strict).is_some_and(|at| line[..at].trim_matches(['`', ' ']).is_empty())
+    };
+    let mut kinds = vec![Line::Text; lines.len()];
+    let mut at = 0;
+    while at < lines.len() {
+        if !fence(lines[at]) {
+            if directive_at(lines[at], strict).is_some() {
+                kinds[at] = Line::Selection;
+            }
+            at += 1;
+            continue;
+        }
+        let close = (at + 1..lines.len()).find(|&next| lines[next].trim_start().starts_with("```"));
+        let end = close.unwrap_or(lines.len());
+        let inside: Vec<usize> = (at + 1..end)
+            .filter(|&line| !lines[line].trim().is_empty())
+            .collect();
+        let only_selections = !inside.is_empty() && inside.iter().all(|&line| alone(lines[line]));
+        // A closing fence left over after a selection, with nothing that it opens.
+        let stray =
+            close.is_none() && inside.is_empty() && at > 0 && kinds[at - 1] == Line::Selection;
+        if only_selections || stray {
+            kinds[at] = Line::Fence;
+            for line in inside {
+                kinds[line] = Line::Selection;
+            }
+            if let Some(close) = close {
+                kinds[close] = Line::Fence;
+            }
+        }
+        at = end + 1;
+    }
+    kinds
+}
+
+fn has_directive(reply: &str, strict: bool) -> bool {
+    classify(&reply.lines().collect::<Vec<_>>(), strict).contains(&Line::Selection)
 }
 
 /// A model that writes a selection without having fetched a list is asked for the call.
@@ -148,11 +275,11 @@ impl Listings {
     /// Whether the answer writes rows out with words of its own beside their names, which
     /// the table cannot take the place of.
     pub fn retells_rows(&self, reply: &str) -> bool {
-        if self.0.is_empty() || reply.lines().any(|line| directive_at(line).is_some()) {
+        if self.lists.is_empty() || has_directive(reply, false) {
             return false;
         }
         let titles: Vec<String> = self
-            .0
+            .lists
             .iter()
             .filter_map(|listing| listing.result.get("items").and_then(Value::as_array))
             .flatten()
@@ -178,68 +305,70 @@ impl Listings {
 
     /// What can still be given when the model never settled on an answer.
     pub fn unanswered(&self) -> Option<String> {
-        (!self.0.is_empty()).then(|| {
+        (!self.lists.is_empty()).then(|| {
             self.finish("Modellen kom inte fram till ett svar. Det här hämtades från 2c8.")
         })
     }
 
     pub fn lacks_call(&self, reply: &str) -> bool {
-        self.0.is_empty() && reply.lines().any(|line| directive_at(line).is_some())
+        !self.off && self.lists.is_empty() && has_directive(reply, true)
     }
 }
 
 /// The text of a draft that is still being written, without a selection line begun.
-pub fn visible(draft: &str) -> &str {
-    let line = draft.rfind('\n').map_or(0, |at| at + 1);
-    let cut = draft.find("ROWS {").unwrap_or_else(|| {
-        // The word itself may be half written, at the start of a line.
-        let last = draft[line..].trim_start_matches(['`', ' ']);
-        if last.len() > 1 && "ROWS {".starts_with(last) {
-            line
-        } else {
-            draft.len()
-        }
-    });
-    if cut == draft.len() {
+pub fn visible(draft: &str, lists: bool) -> &str {
+    if !lists {
         return draft;
     }
-    draft[..cut].trim_end_matches(['`', ' ', '\n'])
+    // The fence that is open, and whether its block holds anything but a selection.
+    let (mut fence, mut code) = (None, false);
+    let mut start = 0;
+    let mut cut = None;
+    for line in draft.split_inclusive('\n') {
+        let word = line.find("ROWS {");
+        if line.trim_start().starts_with("```") && word.is_none() {
+            fence = if fence.is_some() { None } else { Some(start) };
+            code = false;
+        } else if let Some(at) = word
+            && !(fence.is_some() && code)
+        {
+            cut = Some(fence.unwrap_or(start + at));
+            break;
+        } else if !line.trim().is_empty() {
+            code = fence.is_some();
+        }
+        start += line.len();
+    }
+    // The word itself may be half written, at the start of the last line.
+    let cut = cut.or_else(|| {
+        let at = draft.rfind('\n').map_or(0, |at| at + 1);
+        let last = draft[at..].trim_start_matches(['`', ' ']);
+        (!(fence.is_some() && code) && last.len() > 1 && "ROWS {".starts_with(last)).then_some(at)
+    });
+    match cut {
+        Some(cut) => draft[..cut].trim_end_matches(['`', ' ', '\n']),
+        None => draft,
+    }
 }
 
-fn split_directives(reply: &str) -> (String, Vec<Map<String, Value>>) {
+fn split_directives(reply: &str, strict: bool) -> (String, Vec<Map<String, Value>>) {
+    let lines: Vec<&str> = reply.lines().collect();
     let mut kept = Vec::new();
     let mut selections = Vec::new();
-    for line in reply.lines() {
-        let Some(at) = directive_at(line) else {
-            kept.push(line);
-            continue;
-        };
-        let rest = &line[at + DIRECTIVE.len()..];
-        if let Some(open) = rest.find('{')
-            && let Some(Ok(Value::Object(selection))) =
-                serde_json::Deserializer::from_str(&rest[open..])
-                    .into_iter::<Value>()
-                    .next()
-        {
-            selections.push(selection);
-        }
-        let before = line[..at].trim_end_matches(['`', ' ']);
-        if !before.is_empty() {
-            kept.push(before);
+    for (line, kind) in lines.iter().zip(classify(&lines, strict)) {
+        match (kind, directive_at(line, strict)) {
+            (Line::Selection, Some(at)) => {
+                selections.extend(selection_in(&line[at + DIRECTIVE.len()..]));
+                let before = line[..at].trim_end_matches(['`', ' ']);
+                if !before.is_empty() {
+                    kept.push(before);
+                }
+            }
+            (Line::Fence, _) => {}
+            _ => kept.push(line),
         }
     }
-    // Code fences left around a selection line.
-    let mut text = kept.join("\n");
-    for fence in ["```json\n```", "```text\n```", "```\n```"] {
-        text = text.replace(fence, "");
-    }
-    let mut text = text.trim().to_string();
-    while let Some(rest) = text.strip_suffix("```")
-        && text.matches("```").count() % 2 == 1
-    {
-        text = rest.trim_end().to_string();
-    }
-    (text, selections)
+    (kept.join("\n").trim().to_string(), selections)
 }
 
 /// The bare text of a list line: "- **Name**" or "3. Name" gives "Name".
@@ -319,7 +448,11 @@ fn written_rows(
                 return;
             }
         }
-        None if rows.len() < titles.len() => {
+        None if rows.len() < titles.len()
+            && !["rows", "equals", "contains"]
+                .iter()
+                .any(|key| selection.contains_key(*key)) =>
+        {
             selection.insert("rows".into(), rows.into());
         }
         None => {}
@@ -833,10 +966,14 @@ mod tests {
     #[test]
     fn a_list_fetched_again_replaces_the_first() {
         let mut listings = listed(documents());
-        let narrowed = json!({"kind": "documents", "complete": true, "documentType": "mall",
-            "matchedType": true, "items": [{"title": "Mall B"}]});
-        listings.take(narrowed.to_string());
-        assert_eq!(listings.0.len(), 1);
+        listings.take(documents());
+        assert_eq!(listings.lists.len(), 1);
+        // A type that turned out not to exist is replaced by what was fetched instead.
+        let unknown = json!({"kind": "documents", "complete": true, "documentType": "x",
+            "matchedType": false, "items": []});
+        let mut listings = listed(unknown.to_string());
+        listings.take(documents());
+        assert_eq!(listings.lists.len(), 1);
     }
 
     #[test]
@@ -863,8 +1000,8 @@ mod tests {
         assert!(listings.retells_rows(retold));
         assert!(!listings.retells_rows("- Loggning\n- Utan märkning\n- Loggning"));
         assert_eq!(
-            for_history("Svar.\n\n**3 krav**\n\n| Namn |\n| --- |\n| A |"),
-            "Svar.\n\n**3 krav**\n\n(JAIne showed the rows as a table here.)"
+            for_history("Svar.\n\n**3 krav** – hela listan från 2c8\n\n| Namn |\n| --- |\n| A |"),
+            "Svar.\n\n**3 krav** – hela listan från 2c8\n\n(JAIne showed the rows as a table here.)"
         );
     }
 
@@ -939,9 +1076,53 @@ mod tests {
 
     #[test]
     fn a_draft_hides_the_selection_line() {
-        assert_eq!(visible("Klart.\nROWS {\"rows\""), "Klart.");
-        assert_eq!(visible("Klart.\nROW"), "Klart.");
-        assert_eq!(visible("ROWS are many."), "ROWS are many.");
-        assert_eq!(visible("Klart."), "Klart.");
+        assert_eq!(visible("Klart.\nROWS {\"rows\"", true), "Klart.");
+        assert_eq!(visible("Klart.\nROW", true), "Klart.");
+        assert_eq!(visible("ROWS are many.", true), "ROWS are many.");
+        assert_eq!(visible("Klart.", true), "Klart.");
+    }
+
+    #[test]
+    fn an_explicit_whole_list_is_not_narrowed_by_names_written_before_it() {
+        let answer = listed(requirements())
+            .finish("Alla krav:\n- Loggning\n- Utan märkning\nROWS {\"rows\":\"all\"}");
+        assert!(
+            answer.contains("**3 krav** – hela listan från 2c8"),
+            "{answer}"
+        );
+    }
+
+    #[test]
+    fn a_whole_list_and_a_filtered_one_are_both_shown() {
+        let mut listings = listed(documents());
+        let mut typed: Value = serde_json::from_str(&documents()).unwrap();
+        typed["documentType"] = "Policy".into();
+        typed["items"].as_array_mut().unwrap().truncate(1);
+        listings.take(typed.to_string());
+        let answer = listings.finish("Här.\nROWS {\"rows\":[1]}");
+        assert!(answer.contains("**2 dokument** – hela listan"), "{answer}");
+        assert!(answer.contains("dokument av typen Policy"), "{answer}");
+    }
+
+    #[test]
+    fn code_is_left_as_written() {
+        let code = "Så här:\n```sql\nSELECT 1;\nROWS {\"rows\":\"all\"}\n```\n```\n| a |\n```";
+        for listings in [Listings::new(false), Listings::new(true)] {
+            assert!(!listings.lacks_call(code));
+            assert_eq!(listings.finish(code), code);
+        }
+        let literal = "Raden ROWS {…} väljer rader.";
+        assert_eq!(Listings::new(true).finish(literal), literal);
+        assert_eq!(
+            Listings::new(false).finish("ROWS {\"rows\":[1]}"),
+            "ROWS {\"rows\":[1]}"
+        );
+        assert_eq!(visible(code, true), code);
+        assert_eq!(visible("ROWS {", false), "ROWS {");
+        assert_eq!(for_history(code), code);
+        let own = "| Namn | Värde |\n| --- | --- |\n| a | 1 |";
+        assert_eq!(for_history(own), own);
+        let written = listed(requirements()).finish("Här.");
+        assert!(!for_history(&written).contains('|'), "{written}");
     }
 }
