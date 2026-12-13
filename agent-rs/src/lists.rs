@@ -13,11 +13,11 @@ pub const TOOL: &str = "list_repository_items";
 const DIRECTIVE: &str = "ROWS";
 const CELL_CHARS: usize = 200;
 /// Sent with the rows, where a small model reads it just before it answers.
-const PRESENTATION: &str = "JAIne shows these rows as a table under your answer. Do not write the rows or their names out, and do not search for more. Answer in one to three sentences and end with one line. When a field's value decides, let JAIne pick the rows: ROWS {\"field\":\"Uppfylls?\",\"equals\":\"Nej\"} or ROWS {\"field\":\"Kategori\",\"contains\":\"ISO 9001\"}. When only your judgement can, give row numbers: ROWS {\"rows\":[2,5]}. For the whole list: ROWS {\"rows\":\"all\"}. If nothing in the rows answers the question, that is the answer: say so and end with ROWS {\"rows\":\"all\",\"noMatch\":true}.";
+const PRESENTATION: &str = "JAIne shows these rows as a table under your answer. Do not write the rows or their names out, and do not search for more. Answer in one to three sentences and end with one line. When a field's value decides, let JAIne pick the rows: ROWS {\"field\":\"Uppfylls?\",\"equals\":\"Nej\"} or ROWS {\"field\":\"Kategori\",\"contains\":\"ISO 9001\"}. When only your judgement can, give row numbers: ROWS {\"rows\":[2,5]}. For the whole list: ROWS {\"rows\":\"all\"}. When the question also asks what the rows have, such as their models, connections or a field, add it as columns: ROWS {\"rows\":\"all\",\"columns\":[\"models\"]}. If nothing in the rows answers the question, that is the answer: say so and end with ROWS {\"rows\":\"all\",\"noMatch\":true}.";
 
 /// What the instructions say about the tool, when the catalogue has it.
 pub const INSTRUCTIONS: &[&str] = &[
-    "- List, count or select among roles, applications, requirements, any other object type, processes or linked documents (such as policies or templates) → list_repository_items, one call. Never use search tools for that.",
+    "- List, count or select among roles, applications, requirements, any other object type, processes or linked documents (such as policies or templates) → list_repository_items, one call. Never use search tools for that. For one kind of document (policies, templates, instructions) pass it as documentType, also when you do not know whether that type exists.",
     "After list_repository_items, JAIne itself shows the rows as a table under your answer: never write the rows out. Answer in one to three sentences and end with one line for each list:",
     "ROWS {\"rows\":\"all\"}",
     "To show a selection that a field decides, name the field and the value, and JAIne picks the rows: ROWS {\"field\":\"Uppfylls?\",\"equals\":\"Nej\"} (or \"contains\" for a part of a value). Add \"columns\":[...] for other fields worth showing. Only when no field value can decide it, give the rows by their number n: ROWS {\"rows\":[2,5]}. Use only field names that are in the result. If nothing can answer the question, say so and end with: ROWS {\"rows\":\"all\",\"noMatch\":true}",
@@ -122,7 +122,11 @@ impl Listings {
                 text.push_str("\n\n");
             }
             if self.0.len() > 1 {
-                let _ = writeln!(text, "### {}", capitalised(&kind_name(&listing.result, at)));
+                let mut title = capitalised(&kind_name(&listing.result, at));
+                if let Some(wanted) = listing.result.get("documentType").and_then(Value::as_str) {
+                    let _ = write!(title, " av typen {}", cell(wanted));
+                }
+                let _ = writeln!(text, "### {title}");
             }
             text.push_str(&table(&listing.result, &selection));
         }
@@ -337,8 +341,30 @@ fn kind_name(result: &Map<String, Value>, at: usize) -> String {
         "APPLICATION" => "applikationer".into(),
         "REQUIREMENT" => "krav".into(),
         "ACTIVITY" => "aktiviteter".into(),
+        "BUSINESS_OBJECT" => "verksamhetsobjekt".into(),
+        "CORE_DOCUMENT" => "dokumentsymboler".into(),
+        "FORUM" => "forum".into(),
+        "INDICATOR" => "indikatorer".into(),
+        "INTERESTED_PARTY" => "intressenter".into(),
+        "ORGANISATION" => "organisationer".into(),
+        "POSITION" => "befattningar".into(),
+        "PROCESS" => "processobjekt".into(),
+        "PROJECT" => "projekt".into(),
+        "RISK" => "risker".into(),
+        "TARGET" => "mål".into(),
         "" => format!("lista {}", at + 1),
         other => format!("objekt av typen {}", other.to_lowercase().replace('_', " ")),
+    }
+}
+
+/// A column's heading: the field's own name, or the Swedish one for what every row can have.
+fn heading(column: &str) -> String {
+    match column.to_lowercase().as_str() {
+        "models" => "Modeller".into(),
+        "connections" => "Kopplingar".into(),
+        "linkedfrom" => "Länkad från".into(),
+        "modeltype" => "Modelltyp".into(),
+        _ => capitalised(column),
     }
 }
 
@@ -431,7 +457,7 @@ fn value_of<'a>(item: &'a Map<String, Value>, name: &str) -> Option<&'a Value> {
         .and_then(|fields| fields.get(name))
         .or_else(|| {
             let key = match name.to_lowercase().as_str() {
-                "typ" | "type" | "dokumenttyp" | "documenttypes" => {
+                "typ" | "type" | "dokumenttyp" | "documenttype" | "documenttypes" => {
                     if item.contains_key("documentTypes") {
                         "documentTypes"
                     } else {
@@ -473,6 +499,9 @@ fn matching(items: &[&Map<String, Value>], selection: &Map<String, Value>) -> Op
         (None, Some(wanted)) => (false, wanted),
         _ => return None,
     };
+    if !items.iter().any(|item| value_of(item, field).is_some()) {
+        return None;
+    }
     let wanted: Vec<String> = match wanted {
         Value::Array(values) => values.iter().map(text_of).collect(),
         value => vec![text_of(value)],
@@ -558,6 +587,7 @@ fn table(result: &Map<String, Value>, selection: &Map<String, Value>) -> String 
     let given = selection.get("rows").and_then(Value::as_array);
     let rows: Vec<usize> = match given.filter(|_| matched.is_none()) {
         Some(numbers) => {
+            let asked = !numbers.is_empty();
             let mut rows: Vec<usize> = numbers
                 .iter()
                 .filter_map(|n| n.as_u64().or_else(|| n.as_str()?.parse().ok()))
@@ -567,14 +597,19 @@ fn table(result: &Map<String, Value>, selection: &Map<String, Value>) -> String 
                 .collect();
             rows.sort_unstable();
             rows.dedup();
-            rows
+            // Numbers that point at nothing select nothing that can be trusted.
+            if asked && rows.is_empty() {
+                (0..total).collect()
+            } else {
+                rows
+            }
         }
         None => match &matched {
             Some(matched) => matched.rows.clone(),
             None => (0..total).collect(),
         },
     };
-    let selected = matched.is_some() || given.is_some();
+    let selected = matched.is_some() || (given.is_some() && rows.len() < total);
     let judged = selection
         .get("field")
         .and_then(Value::as_str)
@@ -651,7 +686,7 @@ fn table(result: &Map<String, Value>, selection: &Map<String, Value>) -> String 
     for column in judged.into_iter().chain(asked) {
         let lower = column.to_lowercase();
         if !["namn", "name", "titel", "title", "typ", "länk", "link"].contains(&lower.as_str()) {
-            add(&capitalised(column), column);
+            add(&heading(column), column);
         }
     }
     if documents {
@@ -856,6 +891,20 @@ mod tests {
             for_history("Svar.\n\n**3 krav**\n\n| Namn |\n| --- |\n| A |"),
             "Svar.\n\n**3 krav**\n\n(JAIne showed the rows as a table here.)"
         );
+    }
+
+    #[test]
+    fn a_selection_that_cannot_be_applied_hides_nothing() {
+        for selection in [
+            "{\"field\":\"Finns inte\",\"equals\":\"x\"}",
+            "{\"rows\":[17,18]}",
+        ] {
+            let answer = listed(requirements()).finish(&format!("Se nedan.\nROWS {selection}"));
+            assert!(answer.contains("**3 krav** – hela listan"), "{answer}");
+        }
+        let answer = listed(documents())
+            .finish("En.\nROWS {\"field\":\"documentType\",\"equals\":\"Mall\"}");
+        assert!(answer.contains("**1 av 2 dokument**"), "{answer}");
     }
 
     #[test]
