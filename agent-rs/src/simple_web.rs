@@ -2448,7 +2448,9 @@ mod tests {
         let context = ims_sources::agent_context(&data, project_id, manifest.manifest_id).unwrap();
         assert_eq!(
             context.manifest_summary["sourceFolder"],
-            folder.to_str().unwrap()
+            crate::folder_extract::plain_path(folder.clone())
+                .to_str()
+                .unwrap()
         );
         let url = format!(
             "http://{address}/v1/ims/source-manifests/{}?projectId={project_id}",

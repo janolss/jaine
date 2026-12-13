@@ -216,10 +216,11 @@ mod smoke_tests {
         std::fs::write(folder.join("källa.txt"), "källa").unwrap();
         std::fs::write(root.join("annan.txt"), "annan").unwrap();
         assert_eq!(
-            std::fs::canonicalize(folder.join("källa.txt"))
-                .unwrap()
-                .to_str()
-                .unwrap(),
+            crate::folder_extract::plain_path(
+                std::fs::canonicalize(folder.join("källa.txt")).unwrap()
+            )
+            .to_str()
+            .unwrap(),
             source_file_in_folder(&folder, "källa.txt").unwrap()
         );
         assert!(source_file_in_folder(&folder, "../annan.txt").is_err());
