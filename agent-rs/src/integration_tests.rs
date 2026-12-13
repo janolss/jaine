@@ -7788,6 +7788,10 @@ async fn chat_runs_tools_and_preserves_session_history() {
     let follow_up = state.chats[2]["messages"][3]["content"].as_str().unwrap();
     assert!(follow_up.starts_with("[JAIne] "), "{follow_up}");
     assert!(
+        follow_up.contains("\nTools called for your previous answer: search_documents {"),
+        "{follow_up}"
+    );
+    assert!(
         follow_up.ends_with("[/JAIne]\n\nBerätta mer"),
         "{follow_up}"
     );
