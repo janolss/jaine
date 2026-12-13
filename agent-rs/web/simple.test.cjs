@@ -253,6 +253,19 @@ test("a mermaid block is kept whole, with its source there until it is drawn", a
   assert.equal(block.children[3].children[0].textContent, "flowchart TD\n- not a list");
 });
 
+test("only a flowchart drawn downwards can be turned sideways", async () => {
+  const { context, ready } = harness([]);
+  await ready;
+  const { sideways } = context;
+  assert.equal(sideways("flowchart TD\n  A --> B"), "flowchart LR\n  A --> B");
+  assert.equal(sideways("%% träd\ngraph TB; A --> B"), "%% träd\ngraph LR; A --> B");
+  assert.equal(sideways("graph\n  A --> B"), "graph LR\n  A --> B");
+  assert.equal(sideways("flowchart TD\n subgraph S\n  direction TB\n end"),
+    "flowchart LR\n subgraph S\n  direction TB\n end");
+  for (const other of ["flowchart LR\n A --> B", "graph BT\n A --> B", "sequenceDiagram\n A->>B: graph",
+    "mindmap\n  root"]) assert.equal(sideways(other), null, other);
+});
+
 test("login, select an available model and repo, and chat", async () => {
   const { elements, calls, ready } = harness([{ models: [{
     id: "fixture-model-id", name: "Fixture Model", metadata: { billing: { multiplier: 1.5 } }

@@ -623,6 +623,13 @@ function button(text) {
   return element;
 }
 
+// The same flowchart drawn from left to right, if it says to draw downwards: its siblings are then
+// stacked, which suits a chat better when there are many of them.
+function sideways(source) {
+  const header = /^([ \t]*(?:flowchart|graph))(?:[ \t]+(?:TD|TB))?[ \t]*(;|$)/m;
+  return header.test(source) ? source.replace(header, "$1 LR$2") : null;
+}
+
 // The source is shown until the picture is there, and stays one click away.
 function diagram(source) {
   const block = document.createElement("div");
@@ -635,38 +642,64 @@ function diagram(source) {
   tools.hidden = true;
   const sourceButton = button("Visa källan");
   const sizeButton = button("Anpassa till bredden");
-  tools.append(sourceButton, sizeButton);
+  const turnButton = button("");
+  turnButton.hidden = true;
+  tools.append(sourceButton, sizeButton, turnButton);
   const view = document.createElement("div");
   view.className = "diagram-view";
   view.tabIndex = 0;
+  const image = document.createElement("img");
+  image.alt = "Diagram";
   const code = codeBlock(source);
   block.append(note, tools, view, code);
-  drawDiagram(source).then(({ svg, width, start }) => {
-    const image = document.createElement("img");
-    image.alt = "Diagram";
-    image.width = Math.ceil(width);
-    image.src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
-    view.append(image);
-    note.hidden = true;
-    code.hidden = true;
-    tools.hidden = false;
-    let fitted = null;
+  drawDiagram(source).then(drawn => {
+    let shown = null;
+    let turned = null;
+    let fitted = false;
+    // What is left for the picture inside the view's padding and border.
+    const room = () => block.clientWidth - 18;
+    // A diagram that would become unreadably small keeps its size and scrolls.
+    const readable = drawing => drawing.width * 0.6 <= room();
     const size = () => {
       view.className = fitted ? "diagram-view fitted" : "diagram-view";
       sizeButton.textContent = fitted ? "Full storlek" : "Anpassa till bredden";
-      // A wide diagram opens where it begins, for a tree at its root.
-      view.scrollLeft = width * start - view.clientWidth / 2;
+      sizeButton.hidden = shown.width <= room();
+      // A large diagram opens where it begins, for a tree at its root.
+      view.scrollLeft = image.offsetWidth * shown.start.x - view.clientWidth / 2;
+      view.scrollTop = image.offsetHeight * shown.start.y - view.clientHeight / 2;
     };
-    // The room is only known while the chat is on screen, and changes with the window.
-    new ResizeObserver(() => {
-      const room = view.clientWidth;
-      if (!room) return;
-      sizeButton.hidden = width <= room;
-      if (fitted !== null) return;
-      // A diagram that would become unreadably small keeps its size and scrolls.
-      fitted = width * 0.6 <= room;
+    const show = drawing => {
+      shown = drawing;
+      image.width = Math.ceil(drawing.width);
+      image.height = Math.ceil(drawing.height);
+      image.src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(drawing.svg)}`;
+      view.append(image);
+      note.hidden = true;
+      code.hidden = sourceButton.textContent === "Visa källan";
+      tools.hidden = false;
+      turnButton.textContent = drawing === drawn ? "Rita från vänster till höger" : "Rita uppifrån och ned";
+      fitted = readable(drawing);
       size();
-    }).observe(view);
+    };
+    // The room is only known while the chat is on screen, so the choice of direction waits for that.
+    let chosen = false;
+    new ResizeObserver(async () => {
+      if (!block.clientWidth) return;
+      if (chosen) {
+        if (shown) sizeButton.hidden = shown.width <= room();
+        return;
+      }
+      chosen = true;
+      const other = readable(drawn) ? null : sideways(source);
+      // A drawing that fails or is no narrower leaves the diagram as it was written.
+      const drawing = other && await drawDiagram(other).catch(() => null);
+      if (drawing && drawing.width < drawn.width) {
+        turned = drawing;
+        turnButton.hidden = false;
+      }
+      show(turned || drawn);
+    }).observe(block);
+    turnButton.addEventListener("click", () => show(shown === drawn ? turned : drawn));
     sizeButton.addEventListener("click", () => { fitted = !fitted; size(); });
     sourceButton.addEventListener("click", () => {
       code.hidden = !code.hidden;
