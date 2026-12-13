@@ -35,17 +35,14 @@ fn safe_url(value: &str) -> bool {
 
 fn executable_file(path: &Path) -> bool {
     std::fs::metadata(path).is_ok_and(|metadata| {
-        if !metadata.is_file() {
-            return false;
-        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            metadata.permissions().mode() & 0o111 != 0
+            metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
         }
         #[cfg(not(unix))]
         {
-            true
+            metadata.is_file()
         }
     })
 }

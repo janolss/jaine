@@ -844,6 +844,16 @@ pub(crate) fn safe_turn_event(event: &Value) -> bool {
 #[cfg(test)]
 pub(crate) static TEST_RUNTIME_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+/// A copy of the mock in the test's own directory. Cargo hard-links examples on Linux, and a
+/// program with more than one link is refused as the Codex program.
+#[cfg(test)]
+fn mock_codex_in(parent: &Path) -> PathBuf {
+    let built = crate::test_support::example("mock-codex");
+    let copy = parent.join(built.file_name().unwrap());
+    std::fs::copy(&built, &copy).unwrap();
+    copy
+}
+
 #[cfg(test)]
 pub(crate) fn test_planner(parent: &Path, agent: &crate::config::Config) -> Planner {
     use sha2::{Digest, Sha256};
@@ -851,7 +861,7 @@ pub(crate) fn test_planner(parent: &Path, agent: &crate::config::Config) -> Plan
     let state = parent.join("state");
     private_dir(&state).unwrap();
     crate::settings_store::save_codex_enabled(parent, true).unwrap();
-    let cli = crate::test_support::example("mock-codex");
+    let cli = mock_codex_in(parent);
     let hash: String = Sha256::digest(std::fs::read(&cli).unwrap())
         .iter()
         .map(|byte| format!("{byte:02x}"))
@@ -1148,7 +1158,7 @@ mod tests {
         let state = parent.join("state");
         private_dir(&state).unwrap();
         crate::settings_store::save_codex_enabled(&parent, true).unwrap();
-        let executable = crate::test_support::example("mock-codex");
+        let executable = mock_codex_in(&parent);
         let hash: String = Sha256::digest(std::fs::read(&executable).unwrap())
             .iter()
             .map(|byte| format!("{byte:02x}"))
@@ -1212,7 +1222,7 @@ mod tests {
         let state = parent.join("state");
         private_dir(&state).unwrap();
         crate::settings_store::save_codex_enabled(&parent, true).unwrap();
-        let cli = crate::test_support::example("mock-codex");
+        let cli = mock_codex_in(&parent);
         let hash: String = Sha256::digest(std::fs::read(&cli).unwrap())
             .iter()
             .map(|byte| format!("{byte:02x}"))

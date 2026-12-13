@@ -479,6 +479,7 @@ pub(crate) fn resolve_folder(path: &str) -> Result<PathBuf, String> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use super::*;
 
     #[cfg(unix)]
