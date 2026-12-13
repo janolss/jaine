@@ -1902,7 +1902,9 @@ async fn ask(
     let mut out_of_quota = false;
     let answer = {
         // The SDK otherwise gives up after 60 seconds, within our own timeout.
-        let options = MessageOptions::new(message).with_wait_timeout(config.timeout);
+        // Its limit ends later than ours, so that a timeout is reported as one.
+        let options = MessageOptions::new(message)
+            .with_wait_timeout(config.timeout.saturating_add(Duration::from_secs(5)));
         let reply = session.send_and_wait(options);
         tokio::pin!(reply);
         let mut listening = true;

@@ -36,6 +36,7 @@ CONFIRMED_TOOLS = {
     "create_breakdown", "create_canvas_edge", "create_description_type", "create_document_root",
     "create_document_type", "create_layer", "create_model_context", "create_model_version",
     "create_process_map", "create_process_model", "create_relation", "create_repository",
+    "create_symbol",
     "delete_breakdown", "delete_canvas_edge", "delete_canvas_vertex", "delete_description_type",
     "delete_document_root", "delete_document_type", "delete_layer", "delete_matrix",
     "delete_model", "delete_model_context", "delete_mt_document", "delete_relation",
