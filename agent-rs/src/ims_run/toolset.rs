@@ -33,13 +33,19 @@ fn require_target_model(tool: &mut Value) {
     if !matches!(name.as_str(), "apply_model_proposal" | "create_process_map") {
         return;
     }
-    let Some(parameters) = tool.pointer_mut("/function/parameters") else { return };
+    let Some(parameters) = tool.pointer_mut("/function/parameters") else {
+        return;
+    };
     if let Some(model) = parameters.pointer_mut("/properties/modelId") {
-        model["description"] = json!("Required in an IMS run: first create the model with create_process_model (title, no body) and pass the modelId it returns. A call without it is refused.");
+        model["description"] = json!(
+            "Required in an IMS run: first create the model with create_process_model (title, no body) and pass the modelId it returns. A call without it is refused."
+        );
     }
     if let Some(parameters) = parameters.as_object_mut() {
         let required = parameters.entry("required").or_insert_with(|| json!([]));
-        if let Some(required) = required.as_array_mut() && !required.iter().any(|r| r == "modelId") {
+        if let Some(required) = required.as_array_mut()
+            && !required.iter().any(|r| r == "modelId")
+        {
             required.push(json!("modelId"));
         }
     }
@@ -65,22 +71,35 @@ impl Toolset {
         earlier: &[String],
         full: bool,
     ) -> Self {
-        let allowed: Vec<Value> = allowed.into_iter().filter(|tool| !MANAGED.contains(&name(tool))).collect();
+        let allowed: Vec<Value> = allowed
+            .into_iter()
+            .filter(|tool| !MANAGED.contains(&name(tool)))
+            .collect();
         // An older modelM8 marks nothing, and then everything is loaded.
         let marked = allowed.iter().any(|tool| tool.get(BASE_FOR).is_some());
         let basic = |tool: &Value| {
-            tool[BASE_FOR].as_array().into_iter().flatten().filter_map(Value::as_str).any(|activity| {
-                phase.activities().contains(&activity)
+            tool[BASE_FOR]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .any(|activity| {
+                    phase.activities().contains(&activity)
                     // Settling unknown writes is reading back what was built.
                     || (mode == Mode::Reconcile && matches!(activity, "explore" | "review"))
-            })
+                })
         };
         let start: Vec<String> = allowed
             .iter()
             .filter(|tool| full || !marked || basic(tool))
             .map(|tool| name(tool).to_owned())
             .collect();
-        let mut set = Self { allowed, own, start, added: Vec::new() };
+        let mut set = Self {
+            allowed,
+            own,
+            start,
+            added: Vec::new(),
+        };
         for tool in earlier {
             set.activate(tool);
         }
@@ -115,7 +134,12 @@ impl Toolset {
 
     fn definition(&self) -> Option<Value> {
         // The names listed are those not loaded at the start, so the text stays the same.
-        let others: Vec<&str> = self.allowed.iter().map(name).filter(|n| !self.start.iter().any(|s| s == n)).collect();
+        let others: Vec<&str> = self
+            .allowed
+            .iter()
+            .map(name)
+            .filter(|n| !self.start.iter().any(|s| s == n))
+            .collect();
         if others.is_empty() {
             return None;
         }
@@ -152,8 +176,19 @@ mod tests {
     #[test]
     fn the_lock_tools_are_never_offered() {
         for full in [false, true] {
-            let allowed = vec![tool("get_write_scope"), tool("lock_write_repository"), tool("find_models")];
-            let mut tools = Toolset::new(allowed, vec![], Phase::Write { pilot: true }, Mode::Fresh, &[], full);
+            let allowed = vec![
+                tool("get_write_scope"),
+                tool("lock_write_repository"),
+                tool("find_models"),
+            ];
+            let mut tools = Toolset::new(
+                allowed,
+                vec![],
+                Phase::Write { pilot: true },
+                Mode::Fresh,
+                &[],
+                full,
+            );
             assert!(!tools.activate("lock_write_repository"));
             assert_eq!(names(&tools.schemas()), vec!["find_models"]);
         }
@@ -181,24 +216,47 @@ mod tests {
             marked("list_repositories", &["explore"]),
         ];
         let earlier: Vec<String> = earlier.iter().map(|s| (*s).to_owned()).collect();
-        Toolset::new(allowed, vec![tool("ims_complete")], phase, Mode::Continue, &earlier, false)
+        Toolset::new(
+            allowed,
+            vec![tool("ims_complete")],
+            phase,
+            Mode::Continue,
+            &earlier,
+            false,
+        )
     }
 
     #[test]
     fn the_phase_decides_what_is_loaded_and_later_tools_come_last() {
         let mut tools = set(Phase::Prepare, &[]);
-        assert_eq!(names(&tools.schemas()), ["ims_complete", ACTIVATE, "find_models", "list_repositories"]);
+        assert_eq!(
+            names(&tools.schemas()),
+            ["ims_complete", ACTIVATE, "find_models", "list_repositories"]
+        );
         let before = tools.schemas();
         assert!(tools.activate("get_matrix"));
         assert!(!tools.activate("get_matrix"));
-        assert!(!tools.activate("delete_model"), "a tool outside the gate is never loaded");
+        assert!(
+            !tools.activate("delete_model"),
+            "a tool outside the gate is never loaded"
+        );
         let after = tools.schemas();
-        assert_eq!(before.as_array().unwrap()[..], after.as_array().unwrap()[..4]);
+        assert_eq!(
+            before.as_array().unwrap()[..],
+            after.as_array().unwrap()[..4]
+        );
         assert_eq!(names(&after).last(), Some(&"get_matrix"));
         // A restarted worker loads the same list.
         assert_eq!(set(Phase::Prepare, &["get_matrix"]).schemas(), after);
         assert!(set(Phase::Write { pilot: true }, &[]).is_active("create_process_model"));
-        assert!(after.as_array().unwrap().iter().all(|tool| tool.get(BASE_FOR).is_none()), "the marking is not sent");
+        assert!(
+            after
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|tool| tool.get(BASE_FOR).is_none()),
+            "the marking is not sent"
+        );
     }
 
     #[test]
@@ -221,8 +279,16 @@ mod tests {
     fn a_composite_tool_must_name_the_model_it_writes_to() {
         let mut apply = json!({"type": "function", "function": {"name": "apply_model_proposal", "parameters": {"type": "object", "properties": {"modelId": {"type": "string", "description": "otherwise creates new"}}, "required": ["repositoryId"]}}});
         require_target_model(&mut apply);
-        assert_eq!(apply["function"]["parameters"]["required"], json!(["repositoryId", "modelId"]));
-        assert!(apply["function"]["parameters"]["properties"]["modelId"]["description"].as_str().unwrap().contains("create_process_model"));
+        assert_eq!(
+            apply["function"]["parameters"]["required"],
+            json!(["repositoryId", "modelId"])
+        );
+        assert!(
+            apply["function"]["parameters"]["properties"]["modelId"]["description"]
+                .as_str()
+                .unwrap()
+                .contains("create_process_model")
+        );
         let mut other = tool("find_models");
         let before = other.clone();
         require_target_model(&mut other);

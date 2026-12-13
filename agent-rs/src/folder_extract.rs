@@ -42,7 +42,12 @@ pub(crate) fn scan_for_ims(root: &Path, snapshot_dir: &Path) -> Result<Vec<FileE
     scan_with_limit(root, 4_000_000, Some(snapshot_dir), Some(128 * 1024 * 1024))
 }
 
-fn scan_with_limit(root: &Path, max_chars: usize, snapshot_dir: Option<&Path>, max_total: Option<usize>) -> Result<Vec<FileEntry>, String> {
+fn scan_with_limit(
+    root: &Path,
+    max_chars: usize,
+    snapshot_dir: Option<&Path>,
+    max_total: Option<usize>,
+) -> Result<Vec<FileEntry>, String> {
     if !root.is_dir() {
         return Err("Sökvägen är inte en mapp".into());
     }
@@ -59,14 +64,17 @@ fn scan_with_limit(root: &Path, max_chars: usize, snapshot_dir: Option<&Path>, m
     if root_handle.is_none() {
         let mut stack = vec![root.to_path_buf()];
         while let Some(dir) = stack.pop() {
-            let read = fs::read_dir(&dir).map_err(|error| format!("Kan inte läsa källmappen: {error}"))?;
+            let read =
+                fs::read_dir(&dir).map_err(|error| format!("Kan inte läsa källmappen: {error}"))?;
             for item in read {
                 let entry = item.map_err(|error| format!("Kan inte läsa källmappen: {error}"))?;
                 let name = entry.file_name().to_string_lossy().into_owned();
                 if ignored_name(&name) {
                     continue;
                 }
-                let kind = entry.file_type().map_err(|error| format!("Kan inte läsa källfil: {error}"))?;
+                let kind = entry
+                    .file_type()
+                    .map_err(|error| format!("Kan inte läsa källfil: {error}"))?;
                 if kind.is_symlink() {
                     continue;
                 }
@@ -86,7 +94,9 @@ fn scan_with_limit(root: &Path, max_chars: usize, snapshot_dir: Option<&Path>, m
     let mut total = 0usize;
     for path in paths {
         let file = read_entry(root, &path, max_chars, snapshot_dir, root_handle.as_ref());
-        total = total.checked_add(file.text.len()).ok_or("Källmaterialet är för stort")?;
+        total = total
+            .checked_add(file.text.len())
+            .ok_or("Källmaterialet är för stort")?;
         if max_total.is_some_and(|max| total > max) {
             return Err("Källmaterialet överskrider tillåten totalstorlek".into());
         }
@@ -95,7 +105,13 @@ fn scan_with_limit(root: &Path, max_chars: usize, snapshot_dir: Option<&Path>, m
     Ok(files)
 }
 
-fn read_entry(root: &Path, path: &Path, max_chars: usize, snapshot_dir: Option<&Path>, root_handle: Option<&Root>) -> FileEntry {
+fn read_entry(
+    root: &Path,
+    path: &Path,
+    max_chars: usize,
+    snapshot_dir: Option<&Path>,
+    root_handle: Option<&Root>,
+) -> FileEntry {
     let rel = path
         .strip_prefix(root)
         .unwrap_or(path)
@@ -107,8 +123,18 @@ fn read_entry(root: &Path, path: &Path, max_chars: usize, snapshot_dir: Option<&
         .extension()
         .map(|ext| ext.to_string_lossy().to_lowercase())
         .unwrap_or_default();
-    let bytes = if snapshot_dir.is_some() { 0 } else { fs::metadata(path).map(|meta| meta.len()).unwrap_or(0) };
-    let mut entry = FileEntry { rel, ext, status: FileStatus::Empty, text: String::new(), original_sha256: None };
+    let bytes = if snapshot_dir.is_some() {
+        0
+    } else {
+        fs::metadata(path).map(|meta| meta.len()).unwrap_or(0)
+    };
+    let mut entry = FileEntry {
+        rel,
+        ext,
+        status: FileStatus::Empty,
+        text: String::new(),
+        original_sha256: None,
+    };
     if bytes > MAX_FILE_BYTES {
         entry.status = FileStatus::Skipped("filen är för stor".into());
         return entry;
@@ -123,12 +149,18 @@ fn read_entry(root: &Path, path: &Path, max_chars: usize, snapshot_dir: Option<&
         },
         None => None,
     };
-    let path = snapshot.as_ref()
-        .and_then(|copy| copy.path.as_ref()).cloned().unwrap_or_else(|| path.to_path_buf());
+    let path = snapshot
+        .as_ref()
+        .and_then(|copy| copy.path.as_ref())
+        .cloned()
+        .unwrap_or_else(|| path.to_path_buf());
     if snapshot.is_some() {
         match file_sha256(&path) {
             Ok(hash) => entry.original_sha256 = Some(hash),
-            Err(error) => { entry.status = FileStatus::Failed(error); return entry; }
+            Err(error) => {
+                entry.status = FileStatus::Failed(error);
+                return entry;
+            }
         }
     }
     let ext = entry.ext.clone();
@@ -139,9 +171,11 @@ fn read_entry(root: &Path, path: &Path, max_chars: usize, snapshot_dir: Option<&
             let (text, truncated) = truncate(normalize(&text), max_chars);
             entry.status = if text.trim().is_empty() {
                 FileStatus::Empty
-            } else if truncated || (max_chars != MAX_FILE_CHARS
-                && matches!(entry.ext.as_str(), "xlsx" | "xltx" | "xlsm")
-                && text.contains(" rader till]")) {
+            } else if truncated
+                || (max_chars != MAX_FILE_CHARS
+                    && matches!(entry.ext.as_str(), "xlsx" | "xltx" | "xlsm")
+                    && text.contains(" rader till]"))
+            {
                 FileStatus::Truncated
             } else {
                 FileStatus::Extracted
@@ -160,21 +194,33 @@ pub(crate) fn file_sha256(path: &Path) -> Result<String, String> {
     use sha2::{Digest, Sha256};
     let mut file = source_fs::open_unlinked(path)?;
     let metadata = file.metadata().map_err(|error| error.to_string())?;
-    if !metadata.is_file() || metadata.len() > MAX_FILE_BYTES { return Err("Källan är inte en vanlig fil under 64 MB".into()); }
+    if !metadata.is_file() || metadata.len() > MAX_FILE_BYTES {
+        return Err("Källan är inte en vanlig fil under 64 MB".into());
+    }
     let mut hash = Sha256::new();
     let mut total = 0u64;
     let mut buffer = [0u8; 64 * 1024];
     loop {
         let count = file.read(&mut buffer).map_err(|error| error.to_string())?;
-        if count == 0 { break; }
+        if count == 0 {
+            break;
+        }
         total += count as u64;
-        if total > MAX_FILE_BYTES { return Err("Källan växte över 64 MB".into()); }
+        if total > MAX_FILE_BYTES {
+            return Err("Källan växte över 64 MB".into());
+        }
         hash.update(&buffer[..count]);
     }
-    Ok(hash.finalize().iter().map(|byte| format!("{byte:02x}")).collect())
+    Ok(hash
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect())
 }
 
-struct OriginalSnapshot { path: Option<PathBuf> }
+struct OriginalSnapshot {
+    path: Option<PathBuf>,
+}
 
 impl Drop for OriginalSnapshot {
     fn drop(&mut self) {
@@ -184,23 +230,36 @@ impl Drop for OriginalSnapshot {
     }
 }
 
-fn snapshot_original(root: &Path, handle: &Root, path: &Path, dir: &Path, ext: &str) -> Result<OriginalSnapshot, String> {
-    let relative = path.strip_prefix(root).map_err(|_| "Källan ligger utanför vald mapp")?;
+fn snapshot_original(
+    root: &Path,
+    handle: &Root,
+    path: &Path,
+    dir: &Path,
+    ext: &str,
+) -> Result<OriginalSnapshot, String> {
+    let relative = path
+        .strip_prefix(root)
+        .map_err(|_| "Källan ligger utanför vald mapp")?;
     let original = handle.open_file(relative)?;
     let metadata = original.metadata().map_err(|error| error.to_string())?;
     if !metadata.is_file() || metadata.len() > MAX_FILE_BYTES {
         return Err("Källan är inte en vanlig fil under 64 MB".into());
     }
     let copy_path = dir.join(format!("snapshot-{}.{}", uuid::Uuid::new_v4(), ext));
-    let mut snapshot = OriginalSnapshot { path: Some(copy_path) };
-    let mut output = crate::platform::private_fs::create_new_private(snapshot.path.as_ref().unwrap())?;
+    let mut snapshot = OriginalSnapshot {
+        path: Some(copy_path),
+    };
+    let mut output =
+        crate::platform::private_fs::create_new_private(snapshot.path.as_ref().unwrap())?;
     let copied = std::io::copy(&mut original.take(MAX_FILE_BYTES + 1), &mut output)
         .map_err(|error| error.to_string())?;
     if copied > MAX_FILE_BYTES {
         return Err("Källan växte över 64 MB under kopiering".into());
     }
     output.sync_all().map_err(|error| error.to_string())?;
-    Ok(OriginalSnapshot { path: snapshot.path.take() })
+    Ok(OriginalSnapshot {
+        path: snapshot.path.take(),
+    })
 }
 
 fn truncate(text: String, max_chars: usize) -> (String, bool) {
@@ -236,7 +295,9 @@ fn extract(path: &Path, ext: &str, max_chars: usize) -> Result<Option<String>, S
             let bytes = fs::read(path).map_err(|error| error.to_string())?;
             String::from_utf8_lossy(&bytes).into_owned()
         }
-        "docx" | "dotx" | "docm" => ooxml_text(path, |name| name == "word/document.xml", "w:p", "w:t")?,
+        "docx" | "dotx" | "docm" => {
+            ooxml_text(path, |name| name == "word/document.xml", "w:p", "w:t")?
+        }
         "pptx" | "potx" | "pptm" => ooxml_text(
             path,
             |name| name.starts_with("ppt/slides/slide") && name.ends_with(".xml"),
@@ -260,7 +321,12 @@ fn ooxml_text(
     let file = fs::File::open(path).map_err(|error| error.to_string())?;
     let mut archive = zip::ZipArchive::new(file).map_err(|error| error.to_string())?;
     let mut names: Vec<String> = (0..archive.len())
-        .filter_map(|index| archive.name_for_index(index).and_then(|name| name.ok()).map(|name| name.into_owned()))
+        .filter_map(|index| {
+            archive
+                .name_for_index(index)
+                .and_then(|name| name.ok())
+                .map(|name| name.into_owned())
+        })
         .filter(|name| wanted(name))
         .collect();
     // slide2 before slide10
@@ -271,8 +337,11 @@ fn ooxml_text(
     let mut out = String::new();
     for (index, name) in names.iter().enumerate() {
         let mut xml = String::new();
-        archive.by_name(name).map_err(|error| error.to_string())?
-            .take(32 * 1024 * 1024 + 1).read_to_string(&mut xml)
+        archive
+            .by_name(name)
+            .map_err(|error| error.to_string())?
+            .take(32 * 1024 * 1024 + 1)
+            .read_to_string(&mut xml)
             .map_err(|error| error.to_string())?;
         if xml.len() > 32 * 1024 * 1024 {
             return Err("Dokumentdelen överskrider extraktionsgränsen".into());
@@ -334,7 +403,9 @@ fn xlsx_text(path: &Path) -> Result<String, String> {
     let mut workbook = open_workbook_auto(path).map_err(|error| error.to_string())?;
     let mut out = String::new();
     for name in workbook.sheet_names() {
-        let Ok(range) = workbook.worksheet_range(&name) else { continue };
+        let Ok(range) = workbook.worksheet_range(&name) else {
+            continue;
+        };
         out.push_str(&format!("\n## Blad: {name}\n"));
         for row in range.rows().take(MAX_XLSX_ROWS) {
             let cells: Vec<String> = row
@@ -350,7 +421,10 @@ fn xlsx_text(path: &Path) -> Result<String, String> {
             }
         }
         if range.height() > MAX_XLSX_ROWS {
-            out.push_str(&format!("[… {} rader till]\n", range.height() - MAX_XLSX_ROWS));
+            out.push_str(&format!(
+                "[… {} rader till]\n",
+                range.height() - MAX_XLSX_ROWS
+            ));
         }
     }
     Ok(out)
@@ -361,7 +435,9 @@ fn pdf_text(path: &Path, max_chars: usize) -> Result<String, String> {
     let pages: Vec<u32> = document.get_pages().keys().copied().collect();
     let mut out = String::new();
     for page in pages {
-        let text = document.extract_text(&[page]).map_err(|error| error.to_string())?;
+        let text = document
+            .extract_text(&[page])
+            .map_err(|error| error.to_string())?;
         out.push_str(&text);
         out.push('\n');
         if out.chars().count() > max_chars * 2 {
@@ -375,7 +451,12 @@ fn zip_listing(path: &Path) -> Result<String, String> {
     let file = fs::File::open(path).map_err(|error| error.to_string())?;
     let archive = zip::ZipArchive::new(file).map_err(|error| error.to_string())?;
     let names: Vec<String> = (0..archive.len().min(200))
-        .filter_map(|index| archive.name_for_index(index).and_then(|name| name.ok()).map(|name| name.into_owned()))
+        .filter_map(|index| {
+            archive
+                .name_for_index(index)
+                .and_then(|name| name.ok())
+                .map(|name| name.into_owned())
+        })
         .collect();
     Ok(format!("Zip-arkiv, innehåll:\n{}", names.join("\n")))
 }
@@ -391,7 +472,9 @@ pub(crate) fn resolve_folder(path: &str) -> Result<PathBuf, String> {
     if !expanded.is_absolute() {
         return Err("Ange en absolut sökväg till mappen".into());
     }
-    expanded.canonicalize().map_err(|_| "Mappen finns inte".to_string())
+    expanded
+        .canonicalize()
+        .map_err(|_| "Mappen finns inte".to_string())
 }
 
 #[cfg(test)]
@@ -402,7 +485,8 @@ mod tests {
     #[test]
     fn ims_snapshot_refuses_replaced_file_and_parent_symlinks() {
         use std::os::unix::fs::symlink;
-        let base = std::fs::canonicalize(std::env::temp_dir()).unwrap()
+        let base = std::fs::canonicalize(std::env::temp_dir())
+            .unwrap()
             .join(format!("ims-symlink-test-{}", uuid::Uuid::new_v4()));
         let root = base.join("approved");
         let copies = base.join("copies");
@@ -411,11 +495,29 @@ mod tests {
         fs::write(base.join("outside.txt"), "outside").unwrap();
         symlink(base.join("outside.txt"), root.join("folder/source.txt")).unwrap();
         let handle = Root::open(&root).unwrap();
-        assert!(snapshot_original(&root, &handle, &root.join("folder/source.txt"), &copies, "txt").is_err());
+        assert!(
+            snapshot_original(
+                &root,
+                &handle,
+                &root.join("folder/source.txt"),
+                &copies,
+                "txt"
+            )
+            .is_err()
+        );
         fs::remove_file(root.join("folder/source.txt")).unwrap();
         fs::remove_dir(root.join("folder")).unwrap();
         symlink(&base, root.join("folder")).unwrap();
-        assert!(snapshot_original(&root, &handle, &root.join("folder/outside.txt"), &copies, "txt").is_err());
+        assert!(
+            snapshot_original(
+                &root,
+                &handle,
+                &root.join("folder/outside.txt"),
+                &copies,
+                "txt"
+            )
+            .is_err()
+        );
         fs::remove_file(root.join("folder")).unwrap();
         fs::remove_file(base.join("outside.txt")).unwrap();
         fs::remove_dir(root).unwrap();
@@ -426,7 +528,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn ims_scan_stops_at_total_text_limit() {
-        let base = std::fs::canonicalize(std::env::temp_dir()).unwrap()
+        let base = std::fs::canonicalize(std::env::temp_dir())
+            .unwrap()
             .join(format!("ims-size-test-{}", uuid::Uuid::new_v4()));
         let root = base.join("approved");
         let copies = base.join("copies");
@@ -436,7 +539,11 @@ mod tests {
         fs::write(root.join("b.txt"), "ytterligare text").unwrap();
         let result = scan_with_limit(&root, 4_000_000, Some(&copies), Some(15));
         assert!(result.unwrap_err().contains("totalstorlek"));
-        assert_eq!(fs::read_dir(&copies).unwrap().count(), 0, "temporary originals are removed");
+        assert_eq!(
+            fs::read_dir(&copies).unwrap().count(),
+            0,
+            "temporary originals are removed"
+        );
         fs::remove_file(root.join("a.txt")).unwrap();
         fs::remove_file(root.join("b.txt")).unwrap();
         fs::remove_dir(root).unwrap();
@@ -448,9 +555,14 @@ mod tests {
     #[test]
     fn ims_import_never_follows_a_link_out_of_the_chosen_folder() {
         use std::os::unix::fs::symlink;
-        let base = std::fs::canonicalize(std::env::temp_dir()).unwrap()
+        let base = std::fs::canonicalize(std::env::temp_dir())
+            .unwrap()
             .join(format!("ims-link-test-{}", uuid::Uuid::new_v4()));
-        let (root, copies, outside) = (base.join("approved"), base.join("copies"), base.join("outside"));
+        let (root, copies, outside) = (
+            base.join("approved"),
+            base.join("copies"),
+            base.join("outside"),
+        );
         for dir in [&root.join("sub/deeper"), &copies, &outside] {
             fs::create_dir_all(dir).unwrap();
         }
@@ -462,9 +574,19 @@ mod tests {
         symlink(base.join("missing"), root.join("dangling.txt")).unwrap();
 
         let files = scan_for_ims(&root, &copies).unwrap();
-        assert_eq!(files.iter().map(|f| f.rel.as_str()).collect::<Vec<_>>(), ["sub/deeper/kept.txt"]);
+        assert_eq!(
+            files.iter().map(|f| f.rel.as_str()).collect::<Vec<_>>(),
+            ["sub/deeper/kept.txt"]
+        );
         assert_eq!(files[0].text.trim(), "innehåll");
-        assert_eq!(files[0].original_sha256.as_deref(), Some(file_sha256(&root.join("sub/deeper/kept.txt")).unwrap().as_str()));
+        assert_eq!(
+            files[0].original_sha256.as_deref(),
+            Some(
+                file_sha256(&root.join("sub/deeper/kept.txt"))
+                    .unwrap()
+                    .as_str()
+            )
+        );
         assert_eq!(fs::read_dir(&copies).unwrap().count(), 0);
         assert!(file_sha256(&root.join("file-link.txt")).is_err());
 

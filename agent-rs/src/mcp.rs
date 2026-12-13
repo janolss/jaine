@@ -573,7 +573,9 @@ impl StdioManager {
     pub(crate) fn server_instructions(&self) -> Option<String> {
         let state = self.state.read().expect("MCP process state lock poisoned");
         let info = state.peer.as_ref()?.peer_info()?;
-        info.instructions.clone().filter(|text| !text.trim().is_empty())
+        info.instructions
+            .clone()
+            .filter(|text| !text.trim().is_empty())
     }
 
     pub(crate) fn all_tools(&self) -> Result<Value, McpError> {
@@ -914,7 +916,10 @@ pub(crate) async fn call_run_tool(
 ) -> Result<McpTextResult, RunCallError> {
     // An IMS run's own calls, the agent's and JAIne's, with what was sent and answered.
     if crate::debuglog::enabled() {
-        crate::debuglog::log("modelm8.call", serde_json::json!({"tool": name, "run": true, "args": &arguments}));
+        crate::debuglog::log(
+            "modelm8.call",
+            serde_json::json!({"tool": name, "run": true, "args": &arguments}),
+        );
     }
     let started = std::time::Instant::now();
     let answered = manager.call_discovered_tool(name, arguments).await;
@@ -922,10 +927,20 @@ pub(crate) async fn call_run_tool(
         let ms = started.elapsed().as_millis() as u64;
         match &answered {
             Ok(result) => {
-                let text: Vec<&str> = result.content.iter().filter_map(|content| content.as_text().map(|text| text.text.as_str())).collect();
-                crate::debuglog::log("modelm8.result", serde_json::json!({"tool": name, "run": true, "ms": ms, "isError": result.is_error, "text": text.join("\n"), "structured": result.structured_content}));
+                let text: Vec<&str> = result
+                    .content
+                    .iter()
+                    .filter_map(|content| content.as_text().map(|text| text.text.as_str()))
+                    .collect();
+                crate::debuglog::log(
+                    "modelm8.result",
+                    serde_json::json!({"tool": name, "run": true, "ms": ms, "isError": result.is_error, "text": text.join("\n"), "structured": result.structured_content}),
+                );
             }
-            Err(error) => crate::debuglog::log("modelm8.error", serde_json::json!({"tool": name, "run": true, "ms": ms, "error": format!("{error:?}")})),
+            Err(error) => crate::debuglog::log(
+                "modelm8.error",
+                serde_json::json!({"tool": name, "run": true, "ms": ms, "error": format!("{error:?}")}),
+            ),
         }
     }
     let result = match answered {
@@ -1015,7 +1030,11 @@ fn select_modelm8_tools(discovered: Vec<rmcp::model::Tool>) -> Result<Value, Mcp
                 "name": tool.name, "description": tool.description,
                 "parameters": tool.input_schema
             }});
-            if let Some(activities) = tool.meta.as_ref().and_then(|meta| meta.0.get(BASE_FOR_META)) {
+            if let Some(activities) = tool
+                .meta
+                .as_ref()
+                .and_then(|meta| meta.0.get(BASE_FOR_META))
+            {
                 entry[BASE_FOR] = activities.clone();
             }
             entry
@@ -1118,7 +1137,10 @@ async fn call_modelm8_tool_unlogged(
             }
             .map_err(|error| {
                 // The message shown to the user leaves out details; the debug log keeps them.
-                crate::debuglog::log("modelm8.error.raw", serde_json::json!({"tool": name, "error": format!("{error:?}")}));
+                crate::debuglog::log(
+                    "modelm8.error.raw",
+                    serde_json::json!({"tool": name, "error": format!("{error:?}")}),
+                );
                 error
             })
             .map_err(|error| match error {
@@ -1283,9 +1305,7 @@ fn modelm8_tool_error(name: &str, result: &rmcp::model::CallToolResult) -> McpEr
             .as_text()
             .and_then(|text| invalid_body_summary(&text.text))
         {
-            return McpError::Rpc(format!(
-                "modelM8 invalid request body in {name}: {summary}"
-            ));
+            return McpError::Rpc(format!("modelM8 invalid request body in {name}: {summary}"));
         }
     }
     let mut class = "tool error";
@@ -2716,16 +2736,56 @@ mod tests {
             );
         }
         if std::env::var_os("JAINE_TEST_IMS_TOOLS").is_some() {
-            for expected in ["run_ims_document_smoke", "link_documents_to_exclusive_model_symbol"] {
-                assert!(all_tools.as_array().unwrap().iter().any(|tool| tool["function"]["name"] == expected), "packaged modelM8 lacks {expected}");
+            for expected in [
+                "run_ims_document_smoke",
+                "link_documents_to_exclusive_model_symbol",
+            ] {
+                assert!(
+                    all_tools
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|tool| tool["function"]["name"] == expected),
+                    "packaged modelM8 lacks {expected}"
+                );
             }
-            let run_manager = start_run_process(&web_manager, config.modelm8_command.as_ref().unwrap(), 10_000).await.unwrap();
+            let run_manager = start_run_process(
+                &web_manager,
+                config.modelm8_command.as_ref().unwrap(),
+                10_000,
+            )
+            .await
+            .unwrap();
             let run_tools = run_manager.all_tools().unwrap();
-            assert!(run_tools.as_array().unwrap().iter().any(|tool| tool["function"]["name"] == "run_ims_document_smoke"));
-            assert!(!run_tools.as_array().unwrap().iter().any(|tool| tool["function"]["name"] == "delete_model"));
-            let method = run_manager.call_discovered_tool("get_methodology", json!({"topic":"ims-pilot"}).as_object().unwrap().clone()).await.unwrap();
+            assert!(
+                run_tools
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|tool| tool["function"]["name"] == "run_ims_document_smoke")
+            );
+            assert!(
+                !run_tools
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|tool| tool["function"]["name"] == "delete_model")
+            );
+            let method = run_manager
+                .call_discovered_tool(
+                    "get_methodology",
+                    json!({"topic":"ims-pilot"}).as_object().unwrap().clone(),
+                )
+                .await
+                .unwrap();
             assert_ne!(method.is_error, Some(true));
-            assert!(method.content.iter().filter_map(|item| item.as_text()).any(|part| part.text.contains("run_ims_document_smoke")));
+            assert!(
+                method
+                    .content
+                    .iter()
+                    .filter_map(|item| item.as_text())
+                    .any(|part| part.text.contains("run_ims_document_smoke"))
+            );
             run_manager.close().await.unwrap();
         }
         web_manager.close().await.unwrap();

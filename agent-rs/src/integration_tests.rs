@@ -967,7 +967,12 @@ async fn setup_source(state: Shared) -> (TestServer, TestServer) {
     (mock, agent)
 }
 
-pub(crate) fn test_config(url: &str, mcp_timeout_ms: u64, use_llm: bool, max_tool_rounds: usize) -> Config {
+pub(crate) fn test_config(
+    url: &str,
+    mcp_timeout_ms: u64,
+    use_llm: bool,
+    max_tool_rounds: usize,
+) -> Config {
     Config {
         logins: Default::default(),
         port: 0,
@@ -5124,7 +5129,9 @@ async fn session_model_selection_isolated_switchable_and_preserves_history_and_p
             .as_array()
             .unwrap()
             .iter()
-            .any(|m| m["content"].as_str().is_some_and(|text| text.ends_with("first")))
+            .any(|m| m["content"]
+                .as_str()
+                .is_some_and(|text| text.ends_with("first")))
     );
     assert!(
         state.chats[6]["messages"]
@@ -5803,7 +5810,10 @@ async fn source_review_reports_structured_findings_and_current_model() {
     ] {
         assert!(reply.contains(evidence), "missing {evidence}: {reply}");
     }
-    assert!(!reply.contains("33333333-3333-3333-3333-333333333333"), "{reply}");
+    assert!(
+        !reply.contains("33333333-3333-3333-3333-333333333333"),
+        "{reply}"
+    );
     assert_eq!(
         result["toolsUsed"],
         json!(["find_models", "describe_process", "review_process_model"])
@@ -6553,7 +6563,10 @@ async fn source_role_uses_selected_symbol_and_renders_evidence() {
         assert!(reply.contains(evidence), "missing {evidence}: {reply}");
     }
     assert!(!reply.contains(REPO_ID), "{reply}");
-    assert!(!reply.contains("11111111-1111-1111-1111-111111111111"), "{reply}");
+    assert!(
+        !reply.contains("11111111-1111-1111-1111-111111111111"),
+        "{reply}"
+    );
     let state = state.lock().unwrap();
     assert_eq!(
         state.chats.len(),
@@ -6690,14 +6703,14 @@ async fn source_process_uses_selected_model_and_renders_evidence() {
     .await;
     assert_eq!(status, StatusCode::OK, "{result}");
     let reply = result["reply"].as_str().unwrap();
-    for evidence in [
-        "Ärendeprocess",
-        "Ärendet registreras och kontrolleras.",
-    ] {
+    for evidence in ["Ärendeprocess", "Ärendet registreras och kontrolleras."] {
         assert!(reply.contains(evidence), "missing {evidence}: {reply}");
     }
     assert!(!reply.contains(REPO_ID), "{reply}");
-    assert!(!reply.contains("33333333-3333-3333-3333-333333333333"), "{reply}");
+    assert!(
+        !reply.contains("33333333-3333-3333-3333-333333333333"),
+        "{reply}"
+    );
     let state = state.lock().unwrap();
     assert_eq!(state.chats.len(), 1);
     assert_eq!(
@@ -8867,9 +8880,16 @@ async fn a_project_can_be_deleted_with_everything_stored_for_it() {
     // A source manifest of each project, made from a folder the user pointed at.
     let source_folder = root.join("SourceFolder");
     std::fs::create_dir_all(&source_folder).unwrap();
-    std::fs::write(source_folder.join("underlag.txt"), "Det här är användarens egen fil").unwrap();
+    std::fs::write(
+        source_folder.join("underlag.txt"),
+        "Det här är användarens egen fil",
+    )
+    .unwrap();
     for id in &ids {
-        let manifest = data.join("ims-sources").join(id).join(Uuid::new_v4().to_string());
+        let manifest = data
+            .join("ims-sources")
+            .join(id)
+            .join(Uuid::new_v4().to_string());
         std::fs::create_dir_all(&manifest).unwrap();
         std::fs::write(manifest.join("manifest.json"), "{}").unwrap();
     }
@@ -8877,24 +8897,50 @@ async fn a_project_can_be_deleted_with_everything_stored_for_it() {
         client.delete(url(&ids[1])).send().await.unwrap().status(),
         StatusCode::UNAUTHORIZED
     );
-    let gone = client.delete(url(&ids[1])).bearer_auth("test-token").send().await.unwrap();
+    let gone = client
+        .delete(url(&ids[1]))
+        .bearer_auth("test-token")
+        .send()
+        .await
+        .unwrap();
     assert_eq!(gone.status(), StatusCode::OK);
     for status_url in [url(&ids[1]), format!("{}/artifacts/NOTE.md", url(&ids[1]))] {
-        let resp = client.get(status_url).bearer_auth("test-token").send().await.unwrap();
+        let resp = client
+            .get(status_url)
+            .bearer_auth("test-token")
+            .send()
+            .await
+            .unwrap();
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
     }
     assert!(!data.join("workspace").join(&ids[1]).exists());
-    assert!(!data.join("ims-sources").join(&ids[1]).exists(), "the project's source manifests are removed");
-    assert!(data.join("ims-sources").join(&ids[0]).exists(), "the other project's manifests stay");
+    assert!(
+        !data.join("ims-sources").join(&ids[1]).exists(),
+        "the project's source manifests are removed"
+    );
+    assert!(
+        data.join("ims-sources").join(&ids[0]).exists(),
+        "the other project's manifests stay"
+    );
     assert_eq!(
         std::fs::read_to_string(source_folder.join("underlag.txt")).unwrap(),
         "Det här är användarens egen fil",
         "the folder the user pointed at is never touched"
     );
-    let again = client.delete(url(&ids[1])).bearer_auth("test-token").send().await.unwrap();
+    let again = client
+        .delete(url(&ids[1]))
+        .bearer_auth("test-token")
+        .send()
+        .await
+        .unwrap();
     assert_eq!(again.status(), StatusCode::NOT_FOUND);
     // The other project is untouched.
-    let kept = client.get(url(&ids[0])).bearer_auth("test-token").send().await.unwrap();
+    let kept = client
+        .get(url(&ids[0]))
+        .bearer_auth("test-token")
+        .send()
+        .await
+        .unwrap();
     assert_eq!(kept.status(), StatusCode::OK);
     let note = client
         .get(format!("{}/artifacts/NOTE.md", url(&ids[0])))
@@ -8910,13 +8956,22 @@ async fn ims_create_rejects_disabled_codex_like_unknown_provider() {
     const CHILD: &str = "JAINE_TEST_IMS_CODEX_DISABLED_CHILD";
     if std::env::var_os(CHILD).is_none() {
         let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "integration_tests::ims_create_rejects_disabled_codex_like_unknown_provider"])
-            .env(CHILD, "1").env("JAINE_CODEX_ENABLED", "false")
-            .status().unwrap();
+            .args([
+                "--exact",
+                "integration_tests::ims_create_rejects_disabled_codex_like_unknown_provider",
+            ])
+            .env(CHILD, "1")
+            .env("JAINE_CODEX_ENABLED", "false")
+            .status()
+            .unwrap();
         assert!(status.success());
         return;
     }
-    let server = serve(crate::router_with_project_data(test_config("http://127.0.0.1:1", 5000, false, 1), None)).await;
+    let server = serve(crate::router_with_project_data(
+        test_config("http://127.0.0.1:1", 5000, false, 1),
+        None,
+    ))
+    .await;
     let client = reqwest::Client::new();
     let mut responses = Vec::new();
     for provider in ["codex", "unknown-provider"] {
@@ -8948,7 +9003,10 @@ async fn ims_run_lives_on_the_server_and_is_driven_by_commands() {
     let repo = Uuid::new_v4().to_string();
     let backend = Arc::new(Mock::new(Mode::Ok));
     let engine = crate::ims_run::engine::for_data(&data).unwrap();
-    engine.set_factory(Arc::new(Scripted { backend: backend.clone(), repository: repo.clone() }));
+    engine.set_factory(Arc::new(Scripted {
+        backend: backend.clone(),
+        repository: repo.clone(),
+    }));
     let agent = serve(crate::router_with_project_data(
         test_config("http://127.0.0.1:1", 5000, true, 1),
         Some(data.clone()),
@@ -8959,19 +9017,36 @@ async fn ims_run_lives_on_the_server_and_is_driven_by_commands() {
         let client = client.clone();
         let url = agent.url.clone();
         async move {
-            client.post(format!("{url}{path}")).bearer_auth("test-token").json(&body).send().await.unwrap()
+            client
+                .post(format!("{url}{path}"))
+                .bearer_auth("test-token")
+                .json(&body)
+                .send()
+                .await
+                .unwrap()
         }
     };
     let get = |path: String| {
         let client = client.clone();
         let url = agent.url.clone();
-        async move { client.get(format!("{url}{path}")).bearer_auth("test-token").send().await.unwrap() }
+        async move {
+            client
+                .get(format!("{url}{path}"))
+                .bearer_auth("test-token")
+                .send()
+                .await
+                .unwrap()
+        }
     };
     let wait_for = |run: String, state: &'static str| {
         let get = &get;
         async move {
             for _ in 0..200 {
-                let view: Value = get(format!("/v1/ims/runs/{run}")).await.json().await.unwrap();
+                let view: Value = get(format!("/v1/ims/runs/{run}"))
+                    .await
+                    .json()
+                    .await
+                    .unwrap();
                 if view["state"] == state {
                     return view;
                 }
@@ -8982,45 +9057,110 @@ async fn ims_run_lives_on_the_server_and_is_driven_by_commands() {
     };
 
     // Access is checked on every call.
-    let anonymous = client.get(format!("{}/v1/ims/runs?projectId={}", agent.url, Uuid::new_v4())).send().await.unwrap();
+    let anonymous = client
+        .get(format!(
+            "{}/v1/ims/runs?projectId={}",
+            agent.url,
+            Uuid::new_v4()
+        ))
+        .send()
+        .await
+        .unwrap();
     assert_eq!(anonymous.status(), 401);
-    let project: Value = post("/v1/projects".into(), json!({"name": "IMS"})).await.json().await.unwrap();
+    let project: Value = post("/v1/projects".into(), json!({"name": "IMS"}))
+        .await
+        .json()
+        .await
+        .unwrap();
     let project_id = project["id"].as_str().unwrap().to_owned();
     let manifest = Uuid::new_v4().to_string();
     // Exercise continuation of a run created before the current plan version.
-    let choice = crate::ims_run::AgentChoice { provider: "ollama".into(), model: "test".into(), reasoning_effort: None, reasoning_by_phase: Default::default() };
-    let (created, fresh) = engine.store.create_run(&project_id, "start-1", &manifest, "i1", &choice).unwrap();
+    let choice = crate::ims_run::AgentChoice {
+        provider: "ollama".into(),
+        model: "test".into(),
+        reasoning_effort: None,
+        reasoning_by_phase: Default::default(),
+    };
+    let (created, fresh) = engine
+        .store
+        .create_run(&project_id, "start-1", &manifest, "i1", &choice)
+        .unwrap();
     assert!(fresh);
     let run = created.run_id.clone();
     engine.dispatch(&run);
     let waiting = wait_for(run.clone(), "waitingForDecision").await;
-    assert!(!engine.store.create_run(&project_id, "start-1", &manifest, "i1", &choice).unwrap().1);
+    assert!(
+        !engine
+            .store
+            .create_run(&project_id, "start-1", &manifest, "i1", &choice)
+            .unwrap()
+            .1
+    );
     assert_eq!(waiting["pendingDecision"]["repositoryId"], repo);
-    assert_eq!(backend.calls.lock().unwrap().len(), 0, "nothing was written before approval");
+    assert_eq!(
+        backend.calls.lock().unwrap().len(),
+        0,
+        "nothing was written before approval"
+    );
 
-    let decision = waiting["pendingDecision"]["decisionId"].as_str().unwrap().to_owned();
+    let decision = waiting["pendingDecision"]["decisionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     let stale = post(format!("/v1/ims/runs/{run}/commands"), json!({
         "idempotencyKey": "ap-0", "expectedRevision": 1, "command": "approve", "decisionId": decision
     })).await;
     assert_eq!(stale.status(), 409);
-    assert_eq!(stale.json::<Value>().await.unwrap()["run"]["revision"], waiting["revision"]);
+    assert_eq!(
+        stale.json::<Value>().await.unwrap()["run"]["revision"],
+        waiting["revision"]
+    );
     let approve = json!({
         "idempotencyKey": "ap-1", "expectedRevision": waiting["revision"], "command": "approve", "decisionId": decision
     });
-    assert_eq!(post(format!("/v1/ims/runs/{run}/commands"), approve.clone()).await.status(), 200);
+    assert_eq!(
+        post(format!("/v1/ims/runs/{run}/commands"), approve.clone())
+            .await
+            .status(),
+        200
+    );
     let done = wait_for(run.clone(), "completed").await;
-    let retry: Value = post(format!("/v1/ims/runs/{run}/commands"), approve).await.json().await.unwrap();
+    let retry: Value = post(format!("/v1/ims/runs/{run}/commands"), approve)
+        .await
+        .json()
+        .await
+        .unwrap();
     assert_eq!(retry["deduplicated"], true);
-    assert_eq!(backend.calls.lock().unwrap().len(), 1, "an approval retry sends nothing twice");
+    assert_eq!(
+        backend.calls.lock().unwrap().len(),
+        1,
+        "an approval retry sends nothing twice"
+    );
     assert_eq!(done["lastCheckpoint"]["verified"], true);
 
     // Events: snapshot first, then after the cursor; the last event is the completion.
-    let page: Value = get(format!("/v1/ims/runs/{run}/events?after=0")).await.json().await.unwrap();
+    let page: Value = get(format!("/v1/ims/runs/{run}/events?after=0"))
+        .await
+        .json()
+        .await
+        .unwrap();
     assert_eq!(page["nextAfter"], done["eventSeq"]);
-    let kinds: Vec<&str> = page["events"].as_array().unwrap().iter().map(|e| e["kind"].as_str().unwrap()).collect();
+    let kinds: Vec<&str> = page["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["kind"].as_str().unwrap())
+        .collect();
     assert_eq!(kinds.last(), Some(&"run.completed"));
     assert!(kinds.contains(&"write.intent") && kinds.contains(&"write.outcome"));
-    let tail: Value = get(format!("/v1/ims/runs/{run}/events?after={}", page["nextAfter"])).await.json().await.unwrap();
+    let tail: Value = get(format!(
+        "/v1/ims/runs/{run}/events?after={}",
+        page["nextAfter"]
+    ))
+    .await
+    .json()
+    .await
+    .unwrap();
     assert!(tail["events"].as_array().unwrap().is_empty());
 
     // Fork from the checkpoint: a new run; the first stays completed with its repository.
@@ -9031,40 +9171,77 @@ async fn ims_run_lives_on_the_server_and_is_driven_by_commands() {
     let forked = fork["forkedRun"]["runId"].as_str().unwrap().to_owned();
     assert_eq!(fork["forkedRun"]["forkedFrom"]["checkpointId"], checkpoint);
     wait_for(forked.clone(), "waitingForDecision").await;
-    let source: Value = get(format!("/v1/ims/runs/{run}")).await.json().await.unwrap();
+    let source: Value = get(format!("/v1/ims/runs/{run}"))
+        .await
+        .json()
+        .await
+        .unwrap();
     assert_eq!(source["state"], "completed");
 
     // Stop while a write is in flight: stopping, then stopped once the call returned.
     let entered = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
     backend.set(Mode::Hold(entered.clone(), release.clone()));
-    let forked_view: Value = get(format!("/v1/ims/runs/{forked}")).await.json().await.unwrap();
-    let forked_decision = forked_view["pendingDecision"]["decisionId"].as_str().unwrap();
+    let forked_view: Value = get(format!("/v1/ims/runs/{forked}"))
+        .await
+        .json()
+        .await
+        .unwrap();
+    let forked_decision = forked_view["pendingDecision"]["decisionId"]
+        .as_str()
+        .unwrap();
     // The first run completed, so its repository was released and the branch may take it.
     let approved = post(format!("/v1/ims/runs/{forked}/commands"), json!({
         "idempotencyKey": "ap-f", "expectedRevision": forked_view["revision"], "command": "approve", "decisionId": forked_decision
     })).await;
     assert_eq!(approved.status(), 200);
     entered.notified().await;
-    let running: Value = get(format!("/v1/ims/runs/{forked}")).await.json().await.unwrap();
+    let running: Value = get(format!("/v1/ims/runs/{forked}"))
+        .await
+        .json()
+        .await
+        .unwrap();
     assert_eq!(running["unresolvedOperations"].as_array().unwrap().len(), 1);
-    let stopping: Value = post(format!("/v1/ims/runs/{forked}/commands"), json!({
-        "idempotencyKey": "stop-f", "expectedRevision": running["revision"], "command": "stop"
-    })).await.json().await.unwrap();
+    let stopping: Value = post(
+        format!("/v1/ims/runs/{forked}/commands"),
+        json!({
+            "idempotencyKey": "stop-f", "expectedRevision": running["revision"], "command": "stop"
+        }),
+    )
+    .await
+    .json()
+    .await
+    .unwrap();
     assert_eq!(stopping["run"]["state"], "stopping");
     release.notify_one();
     let stopped = wait_for(forked.clone(), "stopped").await;
     assert_eq!(stopped["stopInfo"]["unknownWrites"], 0);
     assert_eq!(stopped["state"], "stopped");
-    let events: Value = get(format!("/v1/ims/runs/{forked}/events?after=0")).await.json().await.unwrap();
-    assert!(events["events"].as_array().unwrap().iter().any(|e| e["kind"] == "stop.confirmed"));
+    let events: Value = get(format!("/v1/ims/runs/{forked}/events?after=0"))
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        events["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["kind"] == "stop.confirmed")
+    );
     assert_eq!(backend.calls.lock().unwrap().len(), 2);
     let _ = fs::remove_dir_all(root);
 }
 
 #[tokio::test]
 async fn removed_project_ims_routes_are_unavailable() {
-    let agent = serve(crate::router(test_config("http://127.0.0.1:1", 100, false, 1))).await;
+    let agent = serve(crate::router(test_config(
+        "http://127.0.0.1:1",
+        100,
+        false,
+        1,
+    )))
+    .await;
     let client = reqwest::Client::new();
     let project = uuid::Uuid::new_v4();
     let run = uuid::Uuid::new_v4();
@@ -9073,10 +9250,13 @@ async fn removed_project_ims_routes_are_unavailable() {
         format!("/v1/projects/{project}/ims/runs/{run}/pilot-run"),
         format!("/v1/projects/{project}/ims/folder-import"),
     ] {
-        let response = client.post(format!("{}{path}", agent.url))
+        let response = client
+            .post(format!("{}{path}", agent.url))
             .bearer_auth("test-token")
             .json(&json!({}))
-            .send().await.unwrap();
+            .send()
+            .await
+            .unwrap();
         assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
     }
 }

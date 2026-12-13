@@ -126,7 +126,11 @@ pub(crate) fn for_data(data: &Path) -> Result<Arc<Engine>, StoreError> {
     let store = store::for_data(data)?;
     store.recover_on_start()?;
     remove_leftovers_of_deleted_projects(&store, data);
-    let engine = Arc::new(Engine::new(store, data.to_path_buf(), Arc::new(Unavailable)));
+    let engine = Arc::new(Engine::new(
+        store,
+        data.to_path_buf(),
+        Arc::new(Unavailable),
+    ));
     engines.push((data.to_path_buf(), engine.clone()));
     Ok(engine)
 }
@@ -136,12 +140,17 @@ pub(crate) fn for_data(data: &Path) -> Result<Arc<Engine>, StoreError> {
 /// folders users pointed at are never touched. If the project list cannot be read nothing is
 /// removed, so a faulty read can never look like "every project is gone".
 pub(crate) fn remove_leftovers_of_deleted_projects(store: &Store, data: &Path) {
-    let Ok(entries) = std::fs::read_dir(data.join("projects")) else { return };
+    let Ok(entries) = std::fs::read_dir(data.join("projects")) else {
+        return;
+    };
     let mut projects = std::collections::HashSet::new();
     for entry in entries {
         let Ok(entry) = entry else { return };
         let name = entry.file_name().to_string_lossy().into_owned();
-        if let Some(id) = name.strip_suffix(".json").and_then(|stem| uuid::Uuid::parse_str(stem).ok()) {
+        if let Some(id) = name
+            .strip_suffix(".json")
+            .and_then(|stem| uuid::Uuid::parse_str(stem).ok())
+        {
             projects.insert(id.to_string());
         }
     }
@@ -153,7 +162,9 @@ pub(crate) fn remove_leftovers_of_deleted_projects(store: &Store, data: &Path) {
     }
     let mut removed_dirs = 0;
     for root in ["ims-sources", "ims-operation-locks"] {
-        let Ok(entries) = std::fs::read_dir(data.join(root)) else { continue };
+        let Ok(entries) = std::fs::read_dir(data.join(root)) else {
+            continue;
+        };
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
             let id = name.strip_suffix(".lock").unwrap_or(&name);
@@ -173,7 +184,11 @@ pub(crate) fn remove_leftovers_of_deleted_projects(store: &Store, data: &Path) {
         removed_dirs += 1;
     }
     if removed_runs > 0 || removed_dirs > 0 {
-        tracing::info!(removed_runs, removed_dirs, "removed what deleted projects left behind");
+        tracing::info!(
+            removed_runs,
+            removed_dirs,
+            "removed what deleted projects left behind"
+        );
     }
 }
 
@@ -209,7 +224,9 @@ impl Engine {
     /// Acts on the run's committed state. Idempotent: calling it twice starts one worker.
     pub(crate) fn dispatch(self: &Arc<Self>, run_id: &str) {
         let mut workers = self.workers.lock().expect("workers lock");
-        let Ok((state, epoch)) = self.store.worker_state(run_id) else { return };
+        let Ok((state, epoch)) = self.store.worker_state(run_id) else {
+            return;
+        };
         let (epoch, mode) = match state {
             RunState::Queued => match self.store.claim(run_id) {
                 Ok(epoch) => (epoch, Mode::Fresh),
@@ -220,7 +237,11 @@ impl Engine {
             },
             RunState::Running => (epoch, Mode::Continue),
             RunState::Reconciling => (epoch, Mode::Reconcile),
-            RunState::Stopping | RunState::Stopped | RunState::Blocked | RunState::Completed | RunState::WaitingForDecision => {
+            RunState::Stopping
+            | RunState::Stopped
+            | RunState::Blocked
+            | RunState::Completed
+            | RunState::WaitingForDecision => {
                 if let Some(worker) = workers.remove(run_id) {
                     worker.cancel.cancel();
                 }
@@ -232,11 +253,20 @@ impl Engine {
                 return;
             }
         };
-        if workers.get(run_id).is_some_and(|worker| worker.epoch == epoch) {
+        if workers
+            .get(run_id)
+            .is_some_and(|worker| worker.epoch == epoch)
+        {
             return;
         }
         let cancel = Arc::new(Cancel::default());
-        if let Some(old) = workers.insert(run_id.to_owned(), Worker { epoch, cancel: cancel.clone() }) {
+        if let Some(old) = workers.insert(
+            run_id.to_owned(),
+            Worker {
+                epoch,
+                cancel: cancel.clone(),
+            },
+        ) {
             old.cancel.cancel();
         }
         let job = Job {
@@ -260,18 +290,25 @@ impl Engine {
     /// An agent that returns while its run is still `running` has not finished it.
     fn worker_ended(&self, run_id: &str, epoch: i64, panicked: bool) {
         let mut workers = self.workers.lock().expect("workers lock");
-        if !workers.get(run_id).is_some_and(|worker| worker.epoch == epoch) {
+        if !workers
+            .get(run_id)
+            .is_some_and(|worker| worker.epoch == epoch)
+        {
             return;
         }
         workers.remove(run_id);
-        let Ok((state, current_epoch)) = self.store.worker_state(run_id) else { return };
+        let Ok((state, current_epoch)) = self.store.worker_state(run_id) else {
+            return;
+        };
         if current_epoch == epoch && matches!(state, RunState::Running | RunState::Reconciling) {
             let why = if panicked {
                 "Agenten avslutades oväntat."
             } else {
                 "Agenten avslutades utan att slutföra, blockera eller begära ett beslut."
             };
-            let _ = self.store.block(run_id, epoch, why, json!({"panicked": panicked}));
+            let _ = self
+                .store
+                .block(run_id, epoch, why, json!({"panicked": panicked}));
         }
     }
 
@@ -282,7 +319,10 @@ impl Engine {
             let give_up = tokio::time::Instant::now() >= deadline;
             let store = self.store.clone();
             let id = run_id.to_owned();
-            let settled = tokio::task::spawn_blocking(move || store.settle_stop_for_epoch(&id, Some(epoch), give_up)).await;
+            let settled = tokio::task::spawn_blocking(move || {
+                store.settle_stop_for_epoch(&id, Some(epoch), give_up)
+            })
+            .await;
             match settled {
                 Ok(Ok((_, true))) => return,
                 Ok(Ok((_, false))) if !give_up => {

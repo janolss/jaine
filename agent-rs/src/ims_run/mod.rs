@@ -13,17 +13,17 @@ pub(crate) mod context;
 pub(crate) mod engine;
 pub(crate) mod gate;
 mod inference;
+#[cfg(test)]
+mod int_tests;
 mod languages;
 mod provision;
-mod toolset;
 mod register;
 pub(crate) mod routes;
 pub(crate) mod sources_adapter;
 pub(crate) mod store;
 #[cfg(test)]
-mod int_tests;
-#[cfg(test)]
 pub(crate) mod tests;
+mod toolset;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -252,7 +252,10 @@ pub(crate) struct ArtifactRef {
 
 pub(crate) const PLAN_ITEMS: &[(&str, &str)] = &[
     ("sources", "Inventera och bedöma källor"),
-    ("register", "Ta fram processregister och verksamhetsunderlag"),
+    (
+        "register",
+        "Ta fram processregister och verksamhetsunderlag",
+    ),
     ("preparation", "Stämma av underlag och förutsättningar"),
     ("design", "Utforma helhet och överlämningar"),
     ("pilot_scope", "Välja och förankra pilot och målrepo"),
@@ -324,7 +327,10 @@ pub(crate) const REASONING_ROLES: [&str; 4] = ["design", "pilot", "build", "wrap
 impl AgentChoice {
     /// The level for a kind of work: its own, else the run's general one.
     pub(crate) fn effort_for(&self, role: &str) -> Option<&str> {
-        self.reasoning_by_phase.get(role).or(self.reasoning_effort.as_ref()).map(String::as_str)
+        self.reasoning_by_phase
+            .get(role)
+            .or(self.reasoning_effort.as_ref())
+            .map(String::as_str)
     }
 }
 
@@ -473,7 +479,8 @@ impl std::fmt::Display for StoreError {
     }
 }
 
-static SOURCES: std::sync::OnceLock<std::sync::Arc<dyn agent::Sources>> = std::sync::OnceLock::new();
+static SOURCES: std::sync::OnceLock<std::sync::Arc<dyn agent::Sources>> =
+    std::sync::OnceLock::new();
 
 /// Connects the source library (B's adapter). Called once at start-up.
 pub(crate) fn install_sources(sources: std::sync::Arc<dyn agent::Sources>) {
@@ -484,7 +491,9 @@ pub(crate) fn install_sources(sources: std::sync::Arc<dyn agent::Sources>) {
 /// production agent, and runs that were active at the last stop wait for `resume`.
 pub(crate) fn install(config: &crate::config::Config, data: Option<&std::path::Path>) {
     let Some(data) = data else { return };
-    if !data.exists() { return; }
+    if !data.exists() {
+        return;
+    }
     match engine::for_data(data) {
         Ok(engine) => {
             let sources = SOURCES
@@ -524,7 +533,10 @@ pub(crate) fn run_holding_model(data: &std::path::Path, model: &str) -> Option<S
     if !data.join("ims-runs").exists() {
         return None;
     }
-    store::for_data(data).ok()?.run_holding_model(model, WAITING_HOLDS_MODEL_MS).ok()?
+    store::for_data(data)
+        .ok()?
+        .run_holding_model(model, WAITING_HOLDS_MODEL_MS)
+        .ok()?
 }
 
 /// Tells the run's history that something else used its model.

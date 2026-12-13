@@ -633,9 +633,7 @@ pub fn bind_project(
             return BindProject::Conflict;
         }
         match record.project_id.as_deref() {
-            Some(existing) if existing == project_id => {
-                BindProject::Bound
-            }
+            Some(existing) if existing == project_id => BindProject::Bound,
             Some(_) => BindProject::Conflict,
             None if record.project_binding_frozen => BindProject::Conflict,
             None => {
@@ -895,12 +893,18 @@ mod tests {
     fn old_workflow_chat_remains_readable_but_cannot_write() {
         let id = create_model_session(
             "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
-            ModelSelection { provider: "ollama".into(), model: "test".into() },
+            ModelSelection {
+                provider: "ollama".into(),
+                model: "test".into(),
+            },
             None,
-        ).unwrap();
+        )
+        .unwrap();
         update(|sessions| {
-            sessions.map.get_mut(&id).unwrap().workflow_binding = Some(serde_json::json!({"runId": "old", "phase": "pilot"}));
-        }).unwrap();
+            sessions.map.get_mut(&id).unwrap().workflow_binding =
+                Some(serde_json::json!({"runId": "old", "phase": "pilot"}));
+        })
+        .unwrap();
         assert!(model_writes_blocked(&id).unwrap());
         assert!(freeze_project_binding(&id).unwrap().unwrap().1);
         clear_session(&id).unwrap();

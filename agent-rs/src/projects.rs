@@ -774,7 +774,12 @@ pub async fn delete(
     }
     let id = match Uuid::parse_str(&id) {
         Ok(parsed) if parsed.to_string() == id => parsed,
-        _ => return response(StatusCode::BAD_REQUEST, json!({"error": "Invalid project ID"})),
+        _ => {
+            return response(
+                StatusCode::BAD_REQUEST,
+                json!({"error": "Invalid project ID"}),
+            );
+        }
     };
     let Some(data) = state.project_data.clone() else {
         return response(
@@ -2212,7 +2217,13 @@ mod disk {
         fs::remove_file(&path).map_err(|_| GetError::Storage)?;
         sync_dir(&store.dir).map_err(|_| GetError::Storage)?;
         // Only JAIne's own copies are removed: the folder a manifest was made from is never touched.
-        for root in ["workspace-sources", "workspace", "workspace-history", "workspace-tool-events", "ims-sources"] {
+        for root in [
+            "workspace-sources",
+            "workspace",
+            "workspace-history",
+            "workspace-tool-events",
+            "ims-sources",
+        ] {
             let dir = data.join(root).join(id.to_string());
             match fs::symlink_metadata(&dir) {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,

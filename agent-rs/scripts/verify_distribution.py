@@ -422,7 +422,9 @@ def verify_agent_chat(distribution, agent, modelm8, copilot):
                     "message": "lista repon",
                     "context": {"repositoryId": REPOSITORY},
                 })
-                if ("Test Repo ({}) ← context".format(REPOSITORY) not in reply.get("reply", "")
+                # Replies are written for a person, so the identifiers are taken out of them.
+                if ("Test Repo ← context" not in reply.get("reply", "")
+                        or REPOSITORY in reply.get("reply", "")
                         or reply.get("toolsUsed") != ["list_repositories"]):
                     raise RuntimeError("Unexpected chat response: {}".format(reply))
                 if proc.stop(process) != 0:

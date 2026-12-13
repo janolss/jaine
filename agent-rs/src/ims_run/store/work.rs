@@ -21,8 +21,17 @@ pub(crate) struct WorkItem {
 }
 
 fn item(r: &rusqlite::Row) -> rusqlite::Result<WorkItem> {
-    Ok(WorkItem { id: r.get(0)?, kind: r.get(1)?, name: r.get(2)?, parent: r.get(3)?, band: r.get(4)?, status: r.get(5)?, model_id: r.get(6)?, form: r.get::<_, Option<String>>(7)?.unwrap_or_default() }
-        .with_default_form())
+    Ok(WorkItem {
+        id: r.get(0)?,
+        kind: r.get(1)?,
+        name: r.get(2)?,
+        parent: r.get(3)?,
+        band: r.get(4)?,
+        status: r.get(5)?,
+        model_id: r.get(6)?,
+        form: r.get::<_, Option<String>>(7)?.unwrap_or_default(),
+    }
+    .with_default_form())
 }
 
 const COLUMNS: &str = "item_id, kind, name, parent, band, status, model_id, form";
@@ -57,23 +66,43 @@ pub(crate) fn form_name(form: &str) -> &'static str {
 
 /// The overview a kind change is about, as (name, current kind). Only the two kinds of overview
 /// can be exchanged: a detail flow has no processes under it, so that would change the register.
-pub(super) fn overview_to_change(tx: &Transaction, run_id: &str, change: &KindChange) -> Result<(String, &'static str), StoreError> {
+pub(super) fn overview_to_change(
+    tx: &Transaction,
+    run_id: &str,
+    change: &KindChange,
+) -> Result<(String, &'static str), StoreError> {
     let found: WorkItem = tx
-        .query_row(&format!("SELECT {COLUMNS} FROM work_items WHERE run_id=?1 AND item_id=?2"), params![run_id, change.item_id], item)
+        .query_row(
+            &format!("SELECT {COLUMNS} FROM work_items WHERE run_id=?1 AND item_id=?2"),
+            params![run_id, change.item_id],
+            item,
+        )
         .optional()?
-        .ok_or_else(|| StoreError::Invalid(format!("no item {} on the work list", change.item_id)))?;
+        .ok_or_else(|| {
+            StoreError::Invalid(format!("no item {} on the work list", change.item_id))
+        })?;
     if !found.is_overview() || !matches!(change.kind.as_str(), "flow" | "grouping") {
-        return Err(StoreError::Invalid("only an overview can change kind, between flow and grouping".into()));
+        return Err(StoreError::Invalid(
+            "only an overview can change kind, between flow and grouping".into(),
+        ));
     }
     if found.form == change.kind {
-        return Err(StoreError::Invalid(format!("{} is a {} already", found.name, found.form_name())));
+        return Err(StoreError::Invalid(format!(
+            "{} is a {} already",
+            found.name,
+            found.form_name()
+        )));
     }
     let from = found.form_name();
     Ok((found.name, from))
 }
 
 /// An overview that was built already needs work again, as the new kind.
-pub(super) fn apply_kind_change(tx: &Transaction, run_id: &str, change: &KindChange) -> Result<(), StoreError> {
+pub(super) fn apply_kind_change(
+    tx: &Transaction,
+    run_id: &str,
+    change: &KindChange,
+) -> Result<(), StoreError> {
     overview_to_change(tx, run_id, change)?;
     tx.execute(
         "UPDATE work_items SET form=?3, status=CASE WHEN status='done' THEN 'update' ELSE status END WHERE run_id=?1 AND item_id=?2",
@@ -85,7 +114,12 @@ pub(super) fn apply_kind_change(tx: &Transaction, run_id: &str, change: &KindCha
 impl Store {
     /// Adds the register's processes that are not on the list yet. `built` is the pilot's
     /// process and model, which are done already.
-    pub(crate) fn seed_work_items(&self, run_id: &str, processes: &[Value], built: Option<(&str, &str)>) -> Result<(), StoreError> {
+    pub(crate) fn seed_work_items(
+        &self,
+        run_id: &str,
+        processes: &[Value],
+        built: Option<(&str, &str)>,
+    ) -> Result<(), StoreError> {
         self.tx(|tx| {
             for (position, process) in processes.iter().enumerate() {
                 let text = |key: &str| process.get(key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
@@ -102,18 +136,34 @@ impl Store {
 
     pub(crate) fn work_items(&self, run_id: &str) -> Result<Vec<WorkItem>, StoreError> {
         self.tx(|tx| {
-            let mut query = tx.prepare(&format!("SELECT {COLUMNS} FROM work_items WHERE run_id=?1 ORDER BY position"))?;
+            let mut query = tx.prepare(&format!(
+                "SELECT {COLUMNS} FROM work_items WHERE run_id=?1 ORDER BY position"
+            ))?;
             Ok(query.query_map([run_id], item)?.collect::<Result<_, _>>()?)
         })
     }
 
     pub(crate) fn active_work_item(&self, run_id: &str) -> Result<Option<WorkItem>, StoreError> {
-        self.tx(|tx| Ok(tx.query_row(&format!("SELECT {COLUMNS} FROM work_items WHERE run_id=?1 AND status='active'"), [run_id], item).optional()?))
+        self.tx(|tx| {
+            Ok(tx
+                .query_row(
+                    &format!(
+                        "SELECT {COLUMNS} FROM work_items WHERE run_id=?1 AND status='active'"
+                    ),
+                    [run_id],
+                    item,
+                )
+                .optional()?)
+        })
     }
 
     /// The item the run works on. Without `wanted`: the active one, else the next level 1
     /// process, else an overview that needs work. None when everything is done.
-    pub(crate) fn start_work_item(&self, run_id: &str, wanted: Option<&str>) -> Result<Option<WorkItem>, StoreError> {
+    pub(crate) fn start_work_item(
+        &self,
+        run_id: &str,
+        wanted: Option<&str>,
+    ) -> Result<Option<WorkItem>, StoreError> {
         self.tx(|tx| {
             let select = |sql: &str, args: &[&dyn rusqlite::ToSql]| tx.query_row(&format!("SELECT {COLUMNS} FROM work_items WHERE run_id=?1 {sql}"), args, item).optional();
             if let Some(active) = select("AND status='active'", &[&run_id])? {
@@ -149,7 +199,12 @@ impl Store {
 
     /// Marks the active item done with its model. An overview built earlier needs work again
     /// when one of its processes is finished afterwards.
-    pub(crate) fn finish_work_item(&self, run_id: &str, item_id: &str, model_id: &str) -> Result<WorkItem, StoreError> {
+    pub(crate) fn finish_work_item(
+        &self,
+        run_id: &str,
+        item_id: &str,
+        model_id: &str,
+    ) -> Result<WorkItem, StoreError> {
         self.tx(|tx| {
             let found: WorkItem = tx
                 .query_row(&format!("SELECT {COLUMNS} FROM work_items WHERE run_id=?1 AND item_id=?2"), params![run_id, item_id], item)
@@ -168,7 +223,10 @@ impl Store {
 
     /// The latest review of every model the run has recorded: model, errors, warnings. None
     /// when a model has no current review or is not read back.
-    pub(crate) fn model_review_counts(&self, run_id: &str) -> Result<Option<Vec<ModelCounts>>, StoreError> {
+    pub(crate) fn model_review_counts(
+        &self,
+        run_id: &str,
+    ) -> Result<Option<Vec<ModelCounts>>, StoreError> {
         self.tx(|tx| {
             let row = load(tx, run_id)?.ok_or(StoreError::NotFound)?;
             let mut query = tx.prepare("SELECT m.model_id, m.verified, r.error_count, r.warning_count FROM models m LEFT JOIN model_reviews r ON r.run_id=m.run_id AND r.model_id=m.model_id WHERE m.run_id=?1 ORDER BY m.rowid")?;
@@ -187,7 +245,12 @@ impl Store {
 
     /// Whether an overview was reviewed as what the register says it is (a flow map or a
     /// grouped overview), so that it is built and checked against the same kind.
-    pub(crate) fn work_review_kind_ok(&self, run_id: &str, item: &WorkItem, model_id: &str) -> Result<(), StoreError> {
+    pub(crate) fn work_review_kind_ok(
+        &self,
+        run_id: &str,
+        item: &WorkItem,
+        model_id: &str,
+    ) -> Result<(), StoreError> {
         if !item.is_overview() {
             return Ok(());
         }
@@ -239,25 +302,61 @@ mod tests {
     }
 
     fn ids(store: &Store) -> Vec<(String, String)> {
-        store.work_items("run").unwrap().into_iter().map(|i| (i.id, i.status)).collect()
+        store
+            .work_items("run")
+            .unwrap()
+            .into_iter()
+            .map(|i| (i.id, i.status))
+            .collect()
     }
 
     #[test]
     fn the_pilot_is_done_and_the_processes_come_one_at_a_time_before_the_overview() {
         let store = Store::open_memory();
-        store.seed_work_items("run", &register(), Some(("sales", "model-sales"))).unwrap();
+        store
+            .seed_work_items("run", &register(), Some(("sales", "model-sales")))
+            .unwrap();
         store.seed_work_items("run", &register(), None).unwrap(); // repeating changes nothing
         assert_eq!(ids(&store).len(), 4);
-        assert_eq!(store.work_items("run").unwrap().iter().find(|i| i.id == "sales").unwrap().model_id.as_deref(), Some("model-sales"));
+        assert_eq!(
+            store
+                .work_items("run")
+                .unwrap()
+                .iter()
+                .find(|i| i.id == "sales")
+                .unwrap()
+                .model_id
+                .as_deref(),
+            Some("model-sales")
+        );
 
         let first = store.start_work_item("run", None).unwrap().unwrap();
-        assert_eq!(first.id, "delivery", "the pilot is done; the next process in register order");
-        assert_eq!(store.start_work_item("run", None).unwrap().unwrap().id, "delivery", "asking again returns the active item");
-        assert!(store.start_work_item("run", Some("it")).is_err(), "another item cannot start while one is active");
-        store.finish_work_item("run", "delivery", "model-delivery").unwrap();
-        assert_eq!(store.start_work_item("run", None).unwrap().unwrap().id, "it");
+        assert_eq!(
+            first.id, "delivery",
+            "the pilot is done; the next process in register order"
+        );
+        assert_eq!(
+            store.start_work_item("run", None).unwrap().unwrap().id,
+            "delivery",
+            "asking again returns the active item"
+        );
+        assert!(
+            store.start_work_item("run", Some("it")).is_err(),
+            "another item cannot start while one is active"
+        );
+        store
+            .finish_work_item("run", "delivery", "model-delivery")
+            .unwrap();
+        assert_eq!(
+            store.start_work_item("run", None).unwrap().unwrap().id,
+            "it"
+        );
         store.finish_work_item("run", "it", "model-it").unwrap();
-        assert_eq!(store.start_work_item("run", None).unwrap().unwrap().id, "map", "the overview after its processes");
+        assert_eq!(
+            store.start_work_item("run", None).unwrap().unwrap().id,
+            "map",
+            "the overview after its processes"
+        );
         store.finish_work_item("run", "map", "model-map").unwrap();
         assert!(store.start_work_item("run", None).unwrap().is_none());
     }
@@ -265,29 +364,57 @@ mod tests {
     #[test]
     fn an_overview_can_start_early_and_needs_work_when_a_process_is_finished_later() {
         let store = Store::open_memory();
-        store.seed_work_items("run", &register(), Some(("sales", "model-sales"))).unwrap();
-        assert_eq!(store.start_work_item("run", Some("map")).unwrap().unwrap().id, "map");
+        store
+            .seed_work_items("run", &register(), Some(("sales", "model-sales")))
+            .unwrap();
+        assert_eq!(
+            store
+                .start_work_item("run", Some("map"))
+                .unwrap()
+                .unwrap()
+                .id,
+            "map"
+        );
         store.finish_work_item("run", "map", "model-map").unwrap();
         store.start_work_item("run", None).unwrap();
-        store.finish_work_item("run", "delivery", "model-delivery").unwrap();
-        let status = |id: &str| ids(&store).into_iter().find(|(item, _)| item == id).unwrap().1;
+        store
+            .finish_work_item("run", "delivery", "model-delivery")
+            .unwrap();
+        let status = |id: &str| {
+            ids(&store)
+                .into_iter()
+                .find(|(item, _)| item == id)
+                .unwrap()
+                .1
+        };
         assert_eq!(status("map"), "update");
-        assert_eq!(store.start_work_item("run", None).unwrap().unwrap().id, "it", "processes still come first");
+        assert_eq!(
+            store.start_work_item("run", None).unwrap().unwrap().id,
+            "it",
+            "processes still come first"
+        );
         store.finish_work_item("run", "it", "model-it").unwrap();
-        assert_eq!(store.start_work_item("run", None).unwrap().unwrap().id, "map", "an overview that needs work is next");
+        assert_eq!(
+            store.start_work_item("run", None).unwrap().unwrap().id,
+            "map",
+            "an overview that needs work is next"
+        );
     }
 
     #[test]
     fn only_the_active_item_can_be_finished_and_a_built_one_cannot_start() {
         let store = Store::open_memory();
-        store.seed_work_items("run", &register(), Some(("sales", "model-sales"))).unwrap();
+        store
+            .seed_work_items("run", &register(), Some(("sales", "model-sales")))
+            .unwrap();
         assert!(store.finish_work_item("run", "delivery", "m").is_err());
         assert!(store.start_work_item("run", Some("sales")).is_err());
         assert!(store.start_work_item("run", Some("nope")).is_err());
     }
 
     #[test]
-    fn a_mixed_hierarchy_is_built_from_the_detail_flows_up_and_an_overview_needs_its_own_kind_of_review() {
+    fn a_mixed_hierarchy_is_built_from_the_detail_flows_up_and_an_overview_needs_its_own_kind_of_review()
+     {
         let store = Store::open_memory();
         let register = vec![
             json!({"id": "map", "name": "Karta", "level": "L0", "kind": "flow"}),
@@ -300,23 +427,47 @@ mod tests {
         let mut order = Vec::new();
         while let Some(item) = store.start_work_item("run", None).unwrap() {
             order.push(item.id.clone());
-            store.finish_work_item("run", &item.id, &format!("model-{}", item.id)).unwrap();
-            if order.len() > 12 { break; }
+            store
+                .finish_work_item("run", &item.id, &format!("model-{}", item.id))
+                .unwrap();
+            if order.len() > 12 {
+                break;
+            }
         }
-        let first_overview = order.iter().position(|id| id == "delivery" || id == "map").unwrap();
-        assert_eq!(&order[..first_overview], ["sales", "stock", "it"], "every detail flow before any overview");
+        let first_overview = order
+            .iter()
+            .position(|id| id == "delivery" || id == "map")
+            .unwrap();
+        assert_eq!(
+            &order[..first_overview],
+            ["sales", "stock", "it"],
+            "every detail flow before any overview"
+        );
         let delivery = order.iter().position(|id| id == "delivery").unwrap();
         let map = order.iter().rposition(|id| id == "map").unwrap();
-        assert!(delivery < map, "the grouped overview before the map that links to it: {order:?}");
+        assert!(
+            delivery < map,
+            "the grouped overview before the map that links to it: {order:?}"
+        );
         let items = store.work_items("run").unwrap();
         let form = |id: &str| items.iter().find(|i| i.id == id).unwrap().form.clone();
-        assert_eq!((form("map").as_str(), form("delivery").as_str(), form("stock").as_str()), ("flow", "grouping", "detail"));
+        assert_eq!(
+            (
+                form("map").as_str(),
+                form("delivery").as_str(),
+                form("stock").as_str()
+            ),
+            ("flow", "grouping", "detail")
+        );
     }
 
     #[test]
     fn items_stored_without_a_kind_get_one_from_their_level() {
         let store = Store::open_memory();
-        let old = vec![json!({"id": "map", "name": "Karta", "level": "L0"}), json!({"id": "a", "name": "A", "level": "L1", "parent": "map", "band": "core"})];
+        let old = vec![
+            json!({"id": "map", "name": "Karta", "level": "L0"}),
+            json!({"id": "a", "name": "A", "level": "L1", "parent": "map", "band": "core"}),
+        ];
         store.seed_work_items("run", &old, None).unwrap();
         let items = store.work_items("run").unwrap();
         assert_eq!(items.iter().find(|i| i.id == "map").unwrap().form, "flow");
@@ -341,13 +492,25 @@ mod tests {
             }).unwrap();
         };
         review(None);
-        let refused = store.work_review_kind_ok("run", map, "m").unwrap_err().to_string();
-        assert!(refused.contains("grupperad översikt") && refused.contains("overviewKind \"grouping\""), "{refused}");
+        let refused = store
+            .work_review_kind_ok("run", map, "m")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refused.contains("grupperad översikt") && refused.contains("overviewKind \"grouping\""),
+            "{refused}"
+        );
         review(Some("flow"));
-        assert!(store.work_review_kind_ok("run", map, "m").is_err(), "reviewed as another kind than the register says");
+        assert!(
+            store.work_review_kind_ok("run", map, "m").is_err(),
+            "reviewed as another kind than the register says"
+        );
         review(Some("grouping"));
         assert!(store.work_review_kind_ok("run", map, "m").is_ok());
         review(None);
-        assert!(store.work_review_kind_ok("run", detail, "m").is_ok(), "a detail flow is reviewed without a kind");
+        assert!(
+            store.work_review_kind_ok("run", detail, "m").is_ok(),
+            "a detail flow is reviewed without a kind"
+        );
     }
 }

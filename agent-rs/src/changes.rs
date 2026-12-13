@@ -75,7 +75,12 @@ pub(crate) fn created_model(tool: &str, arguments: &Value, result: &Value) -> Op
 
 /// Notes that a call has changed, or may have changed, something in the repository, with the
 /// model the call created, if it created one.
-pub(crate) fn record_created(repository_id: &str, tool: &str, arguments: &Value, created: Option<String>) {
+pub(crate) fn record_created(
+    repository_id: &str,
+    tool: &str,
+    arguments: &Value,
+    created: Option<String>,
+) {
     let shared = changes();
     {
         let mut log = shared.log.lock().expect("change log poisoned");
@@ -144,9 +149,12 @@ mod tests {
         let start = latest();
         let waiting = tokio::spawn(wait_after(start, Duration::from_secs(5)));
         tokio::time::sleep(Duration::from_millis(50)).await;
-        record_created("repo-1",
+        record_created(
+            "repo-1",
             "update_titles",
-            &json!({"modelId": "6f1d7b0e-2c8a-4a53-9a39-0d3a1f5e7c11", "body": "secret"}), None);
+            &json!({"modelId": "6f1d7b0e-2c8a-4a53-9a39-0d3a1f5e7c11", "body": "secret"}),
+            None,
+        );
         let (last, changes) = waiting.await.unwrap();
         assert!(last > start);
         let mine: Vec<_> = changes
@@ -192,18 +200,55 @@ mod tests {
     fn a_created_model_is_read_from_the_answer_and_only_for_calls_that_create_one() {
         let id = "6f1d7b0e-2c8a-4a53-9a39-0d3a1f5e7c11";
         let answer = json!({"data": {"uuid": id}});
-        assert_eq!(created_model("create_process_model", &json!({}), &answer).as_deref(), Some(id));
-        assert_eq!(created_model("create_process_map", &json!({}), &json!({"data": {"model": {"uuid": id}}})).as_deref(), Some(id));
-        assert_eq!(created_model("create_process_map", &json!({"modelId": id}), &answer), None, "adding to a model creates none");
+        assert_eq!(
+            created_model("create_process_model", &json!({}), &answer).as_deref(),
+            Some(id)
+        );
+        assert_eq!(
+            created_model(
+                "create_process_map",
+                &json!({}),
+                &json!({"data": {"model": {"uuid": id}}})
+            )
+            .as_deref(),
+            Some(id)
+        );
+        assert_eq!(
+            created_model("create_process_map", &json!({"modelId": id}), &answer),
+            None,
+            "adding to a model creates none"
+        );
         assert_eq!(created_model("update_titles", &json!({}), &answer), None);
-        assert_eq!(created_model("create_process_model", &json!({}), &json!({"data": {"uuid": "not an id"}})), None);
+        assert_eq!(
+            created_model(
+                "create_process_model",
+                &json!({}),
+                &json!({"data": {"uuid": "not an id"}})
+            ),
+            None
+        );
     }
 
     #[test]
     fn the_created_model_is_in_the_change_a_client_reads_and_absent_otherwise() {
         let id = "0b1d7b0e-2c8a-4a53-9a39-0d3a1f5e7c22";
-        let change = |created: Option<String>| Change { seq: 1, repository_id: "r".into(), tool: "create_process_model".into(), targets: Map::new(), created_model_id: created, at_ms: 0 };
-        assert_eq!(serde_json::to_value(change(Some(id.into()))).unwrap()["createdModelId"], json!(id));
-        assert!(serde_json::to_value(change(None)).unwrap().get("createdModelId").is_none());
+        let change = |created: Option<String>| Change {
+            seq: 1,
+            repository_id: "r".into(),
+            tool: "create_process_model".into(),
+            targets: Map::new(),
+            created_model_id: created,
+            at_ms: 0,
+        };
+        assert_eq!(
+            serde_json::to_value(change(Some(id.into()))).unwrap()["createdModelId"],
+            json!(id)
+        );
+        assert!(
+            serde_json::to_value(change(None))
+                .unwrap()
+                .get("createdModelId")
+                .is_none()
+        );
     }
 }

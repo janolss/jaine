@@ -106,14 +106,25 @@ fn main() {
                 "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{{\"tools\":{{}}}},\"serverInfo\":{{\"name\":\"mock\",\"version\":\"1\"}}}}}}"
             ));
         } else if line.contains("\"tools/list\"") && dir.join("write-lock").exists() {
-            let tools: Vec<String> = ["list_repositories", "get_write_scope", "lock_write_repository", "create_process_model"]
-                .iter()
-                .map(|name| format!("{{\"name\":\"{name}\",\"inputSchema\":{{\"type\":\"object\"}}}}"))
-                .collect();
-            send(&format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"tools\":[{}]}}}}", tools.join(",")));
+            let tools: Vec<String> = [
+                "list_repositories",
+                "get_write_scope",
+                "lock_write_repository",
+                "create_process_model",
+            ]
+            .iter()
+            .map(|name| format!("{{\"name\":\"{name}\",\"inputSchema\":{{\"type\":\"object\"}}}}"))
+            .collect();
+            send(&format!(
+                "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"tools\":[{}]}}}}",
+                tools.join(",")
+            ));
         } else if line.contains("\"tools/call\"") && dir.join("write-lock").exists() {
             if line.contains("\"lock_write_repository\"") {
-                let repository = line.split("\"repositoryId\":\"").nth(1).and_then(|rest| rest.split('"').next());
+                let repository = line
+                    .split("\"repositoryId\":\"")
+                    .nth(1)
+                    .and_then(|rest| rest.split('"').next());
                 let _ = fs::write(dir.join("locked"), repository.unwrap_or_default());
             }
             let text = if line.contains("\"get_write_scope\"") {
@@ -124,7 +135,9 @@ fn main() {
             } else {
                 "{}".to_string()
             };
-            send(&format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"content\":[{{\"type\":\"text\",\"text\":\"{text}\"}}]}}}}"));
+            send(&format!(
+                "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"content\":[{{\"type\":\"text\",\"text\":\"{text}\"}}]}}}}"
+            ));
         } else if line.contains("\"tools/list\"") {
             send(&format!(
                 "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"tools\":[{{\"name\":\"list_repositories\",\"description\":\"discovered schema {generation}\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"query\":{{\"type\":\"string\"}}}}}}}},{{\"name\":\"find_models\",\"inputSchema\":{{\"type\":\"object\"}}}},{{\"name\":\"delete_model\",\"inputSchema\":{{\"type\":\"object\"}}}}]}}}}"

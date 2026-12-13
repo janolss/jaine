@@ -1,8 +1,12 @@
-use axum::{extract::State, http::{HeaderMap, StatusCode, header}, response::{IntoResponse, Json, Response}};
+use crate::{AppState, auth_ok};
+use axum::{
+    extract::State,
+    http::{HeaderMap, StatusCode, header},
+    response::{IntoResponse, Json, Response},
+};
 use serde_json::json;
 use std::sync::Arc;
 use uuid::Uuid;
-use crate::{AppState, auth_ok};
 
 fn reply(status: StatusCode, value: serde_json::Value) -> Response {
     (status, [(header::CACHE_CONTROL, "no-store")], Json(value)).into_response()
@@ -14,13 +18,17 @@ fn reply(status: StatusCode, value: serde_json::Value) -> Response {
 
 static PICKER_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 const PICKER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10 * 60);
-static SELECTED_FOLDERS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, String>>> =
-    std::sync::OnceLock::new();
+static SELECTED_FOLDERS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, String>>,
+> = std::sync::OnceLock::new();
 
 pub(crate) fn take_selected_folder(token: &str) -> Result<String, String> {
-    SELECTED_FOLDERS.get_or_init(Default::default)
-        .lock().map_err(|_| "Mappvalet är inte tillgängligt".to_owned())?
-        .remove(token).ok_or_else(|| "Välj källmappen igen".to_owned())
+    SELECTED_FOLDERS
+        .get_or_init(Default::default)
+        .lock()
+        .map_err(|_| "Mappvalet är inte tillgängligt".to_owned())?
+        .remove(token)
+        .ok_or_else(|| "Välj källmappen igen".to_owned())
 }
 
 enum Picked {
@@ -62,7 +70,14 @@ fn picker_commands() -> Vec<(&'static str, Vec<&'static str>)> {
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 fn picker_commands() -> Vec<(&'static str, Vec<&'static str>)> {
     vec![
-        ("zenity", vec!["--file-selection", "--directory", "--title=Välj mappen med ert ledningssystem"]),
+        (
+            "zenity",
+            vec![
+                "--file-selection",
+                "--directory",
+                "--title=Välj mappen med ert ledningssystem",
+            ],
+        ),
         ("kdialog", vec!["--getexistingdirectory", "."]),
     ]
 }
@@ -101,7 +116,11 @@ fn run_picker() -> Picked {
         };
         let text = String::from_utf8_lossy(&output.stdout).trim().to_owned();
         if output.status.success() && !text.is_empty() {
-            let path = if text.len() > 1 { text.trim_end_matches(['/', '\\']).to_owned() } else { text };
+            let path = if text.len() > 1 {
+                text.trim_end_matches(['/', '\\']).to_owned()
+            } else {
+                text
+            };
             return Picked::Folder(if path.is_empty() { "/".into() } else { path });
         }
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -116,7 +135,9 @@ fn run_picker() -> Picked {
 
 pub async fn pick_folder(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     let authorized = auth_ok(
-        headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()),
+        headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok()),
         &state.config.agent_token,
     );
     if !authorized {
@@ -124,7 +145,10 @@ pub async fn pick_folder(State(state): State<Arc<AppState>>, headers: HeaderMap)
     }
     use std::sync::atomic::Ordering;
     if PICKER_OPEN.swap(true, Ordering::SeqCst) {
-        return reply(StatusCode::CONFLICT, json!({"error": "En mappväljare är redan öppen"}));
+        return reply(
+            StatusCode::CONFLICT,
+            json!({"error": "En mappväljare är redan öppen"}),
+        );
     }
     let picked = tokio::task::spawn_blocking(run_picker).await;
     PICKER_OPEN.store(false, Ordering::SeqCst);
@@ -134,11 +158,19 @@ pub async fn pick_folder(State(state): State<Arc<AppState>>, headers: HeaderMap)
             let selected = SELECTED_FOLDERS.get_or_init(Default::default);
             match selected.lock() {
                 Ok(mut folders) => {
-                    if folders.len() >= 16 { folders.clear(); }
+                    if folders.len() >= 16 {
+                        folders.clear();
+                    }
                     folders.insert(token.clone(), path.clone());
-                    reply(StatusCode::OK, json!({"path": path, "selectionToken": token}))
+                    reply(
+                        StatusCode::OK,
+                        json!({"path": path, "selectionToken": token}),
+                    )
                 }
-                Err(_) => reply(StatusCode::INTERNAL_SERVER_ERROR, json!({"error":"Mappvalet är inte tillgängligt"})),
+                Err(_) => reply(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({"error":"Mappvalet är inte tillgängligt"}),
+                ),
             }
         }
         Ok(Picked::Cancelled) => reply(StatusCode::OK, json!({"path": null})),
@@ -146,6 +178,9 @@ pub async fn pick_folder(State(state): State<Arc<AppState>>, headers: HeaderMap)
             StatusCode::SERVICE_UNAVAILABLE,
             json!({"error": format!("Mappväljaren kunde inte öppnas: {message}")}),
         ),
-        Err(_) => reply(StatusCode::INTERNAL_SERVER_ERROR, json!({"error": "Mappväljaren avbröts"})),
+        Err(_) => reply(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!({"error": "Mappväljaren avbröts"}),
+        ),
     }
 }

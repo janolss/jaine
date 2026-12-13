@@ -105,7 +105,9 @@ impl Phase {
         if view.mandate.is_none() {
             return Self::Prepare;
         }
-        Self::Write { pilot: !pilot_approved(store, &view.run_id) }
+        Self::Write {
+            pilot: !pilot_approved(store, &view.run_id),
+        }
     }
 
     /// The kinds of 2c8 work, in modelM8's words, that this phase of the run does.
@@ -118,7 +120,9 @@ impl Phase {
     }
 
     pub(super) fn does(self, marked: &[String]) -> bool {
-        marked.iter().any(|activity| self.activities().contains(&activity.as_str()))
+        marked
+            .iter()
+            .any(|activity| self.activities().contains(&activity.as_str()))
     }
 
     pub(super) fn as_str(self) -> &'static str {
@@ -132,7 +136,9 @@ impl Phase {
 
 pub(super) fn pilot_approved(store: &Store, run_id: &str) -> bool {
     store.decision_history(run_id).is_ok_and(|decisions| {
-        decisions.iter().any(|d| d["status"] == "approved" && d["decision"]["purpose"] == "pilot_review")
+        decisions
+            .iter()
+            .any(|d| d["status"] == "approved" && d["decision"]["purpose"] == "pilot_review")
     })
 }
 
@@ -152,7 +158,9 @@ fn staged(plan: &str, stage: &str) -> String {
     let mut out = String::new();
     for line in plan.lines() {
         if let Some(stages) = line.strip_prefix("@@ ") {
-            wanted = stages.split_whitespace().any(|marked| marked == "all" || marked == stage);
+            wanted = stages
+                .split_whitespace()
+                .any(|marked| marked == "all" || marked == stage);
         } else if wanted && !(line.is_empty() && out.ends_with("\n\n")) {
             out.push_str(line);
             out.push('\n');
@@ -169,20 +177,37 @@ pub(super) fn measured(id: &str, text: &str) -> Value {
 }
 
 /// The parts of the system message for a phase, in order.
-fn system_parts(method: &Method, version: &str, phase: Phase, piloted: bool) -> Vec<(String, String)> {
+fn system_parts(
+    method: &Method,
+    version: &str,
+    phase: Phase,
+    piloted: bool,
+) -> Vec<(String, String)> {
     let plan = match version {
         "ims-plan-v3" => include_str!("ims_plan_v3.txt"),
         "ims-plan-v2" => include_str!("ims_plan_v2.txt"),
         _ => include_str!("ims_plan_v1.txt"),
     };
-    let mut parts = vec![("base".to_owned(), BASE.to_owned()), (format!("plan:{version}"), staged(plan, stage(phase, piloted)))];
+    let mut parts = vec![
+        ("base".to_owned(), BASE.to_owned()),
+        (
+            format!("plan:{version}"),
+            staged(plan, stage(phase, piloted)),
+        ),
+    ];
     let index = method.index.as_ref();
     for (topic, text) in &method.topics {
         let wanted = index.is_none_or(|index| {
-            index.methods.iter().any(|marked| &marked.topic == topic && phase.does(&marked.activities))
+            index
+                .methods
+                .iter()
+                .any(|marked| &marked.topic == topic && phase.does(&marked.activities))
         });
         if wanted {
-            parts.push((format!("method:{topic}"), format!("modelM8:s metod {topic}:\n{text}")));
+            parts.push((
+                format!("method:{topic}"),
+                format!("modelM8:s metod {topic}:\n{text}"),
+            ));
         }
     }
     let rules = match index {
@@ -201,7 +226,10 @@ fn system_parts(method: &Method, version: &str, phase: Phase, piloted: bool) -> 
         if matches!(phase, Phase::Write { .. }) || index.is_none() {
             parts.push(("review".to_owned(), REVIEW_RULE.to_owned()));
         }
-        parts.push(("method:usage-rules".to_owned(), format!("The modelM8 server's usage rules (follow them):\n{rules}")));
+        parts.push((
+            "method:usage-rules".to_owned(),
+            format!("The modelM8 server's usage rules (follow them):\n{rules}"),
+        ));
     }
     if index.is_some() && phase == Phase::Prepare {
         parts.push((
@@ -218,10 +246,19 @@ Fetch anything else your work needs with get_methodology."
 }
 
 /// The system message and what each part of it measures.
-pub(super) fn system_prompt(method: &Method, version: &str, phase: Phase, piloted: bool) -> (String, Value) {
+pub(super) fn system_prompt(
+    method: &Method,
+    version: &str,
+    phase: Phase,
+    piloted: bool,
+) -> (String, Value) {
     let parts = system_parts(method, version, phase, piloted);
     let measures = parts.iter().map(|(id, text)| measured(id, text)).collect();
-    let text = parts.into_iter().map(|(_, text)| text).collect::<Vec<_>>().join("\n\n");
+    let text = parts
+        .into_iter()
+        .map(|(_, text)| text)
+        .collect::<Vec<_>>()
+        .join("\n\n");
     (text, Value::Array(measures))
 }
 
@@ -242,8 +279,16 @@ fn mandate_line(view: &RunView) -> String {
             "mandate: {:?} on {}{}{}",
             mandate.classes,
             mandate.repository_id,
-            mandate.area.as_ref().map(|a| format!(", area {a}")).unwrap_or_default(),
-            if mandate.revision_only { ", REVISION ONLY: change what exists, create nothing new" } else { "" }
+            mandate
+                .area
+                .as_ref()
+                .map(|a| format!(", area {a}"))
+                .unwrap_or_default(),
+            if mandate.revision_only {
+                ", REVISION ONLY: change what exists, create nothing new"
+            } else {
+                ""
+            }
         ),
         None => "mandate: none (read-only until a decision is approved)".to_owned(),
     }
@@ -269,7 +314,10 @@ fn decisions_text(store: &Store, run_id: &str) -> String {
                 out.push_str(&format!("\n  user feedback: {note}"));
             }
             if index + 1 == decisions.len() {
-                out.push_str(&format!("\n  asked: {}", clip(&text(&decision["summary"]), 800)));
+                out.push_str(&format!(
+                    "\n  asked: {}",
+                    clip(&text(&decision["summary"]), 800)
+                ));
             }
             out.push('\n');
         }
@@ -284,10 +332,14 @@ fn decisions_text(store: &Store, run_id: &str) -> String {
         .collect();
     if !comments.is_empty() {
         out.push_str("User comments (not approvals):\n");
-        for (seq, text) in comments.iter().skip(comments.len().saturating_sub(COMMENTS)) {
+        for (seq, text) in comments
+            .iter()
+            .skip(comments.len().saturating_sub(COMMENTS))
+        {
             out.push_str(&format!("- message {seq}: {}\n", clip(text, COMMENT_BYTES)));
         }
-        if comments.len() > COMMENTS || comments.iter().any(|(_, text)| text.len() > COMMENT_BYTES) {
+        if comments.len() > COMMENTS || comments.iter().any(|(_, text)| text.len() > COMMENT_BYTES)
+        {
             out.push_str("Older or longer comments are available through ims_read_messages.\n");
         }
     }
@@ -307,14 +359,28 @@ fn pilot_scope(store: &Store, view: &RunView) -> Option<String> {
 
 fn pilot_scope_text(store: &Store, view: &RunView) -> Option<String> {
     let evidence = |item: &str| {
-        let id = view.plan_items.iter().find(|i| i.id == item)?.artifact_id.as_deref()?;
-        store.artifact(&view.run_id, id).ok().flatten().map(|(_, content, _)| content)
+        let id = view
+            .plan_items
+            .iter()
+            .find(|i| i.id == item)?
+            .artifact_id
+            .as_deref()?;
+        store
+            .artifact(&view.run_id, id)
+            .ok()
+            .flatten()
+            .map(|(_, content, _)| content)
     };
     let mut scope = evidence("pilot_scope")?;
-    let process = serde_json::from_str::<Value>(&scope).ok().and_then(|value| value["processId"].as_str().map(str::to_owned));
-    let register = evidence("register").and_then(|content| serde_json::from_str::<Value>(&content).ok());
+    let process = serde_json::from_str::<Value>(&scope)
+        .ok()
+        .and_then(|value| value["processId"].as_str().map(str::to_owned));
+    let register =
+        evidence("register").and_then(|content| serde_json::from_str::<Value>(&content).ok());
     if let (Some(process), Some(register)) = (process, register)
-        && let Some(entry) = register["processes"].as_array().and_then(|all| all.iter().find(|entry| entry["id"] == process.as_str()))
+        && let Some(entry) = register["processes"]
+            .as_array()
+            .and_then(|all| all.iter().find(|entry| entry["id"] == process.as_str()))
     {
         scope.push_str(&entry.to_string());
     }
@@ -322,9 +388,16 @@ fn pilot_scope_text(store: &Store, view: &RunView) -> Option<String> {
 }
 
 fn register_entries(store: &Store, view: &RunView) -> Option<Vec<Value>> {
-    let id = view.plan_items.iter().find(|i| i.id == "register")?.artifact_id.as_deref()?;
+    let id = view
+        .plan_items
+        .iter()
+        .find(|i| i.id == "register")?
+        .artifact_id
+        .as_deref()?;
     let (_, content, _) = store.artifact(&view.run_id, id).ok().flatten()?;
-    serde_json::from_str::<Value>(&content).ok()?["processes"].as_array().cloned()
+    serde_json::from_str::<Value>(&content).ok()?["processes"]
+        .as_array()
+        .cloned()
 }
 
 /// Puts the register's processes on the work list once the pilot is approved. Safe to repeat.
@@ -332,19 +405,34 @@ pub(super) fn seed_work(store: &Store, view: &RunView) {
     if view.instruction_version != "ims-plan-v3" || !pilot_approved(store, &view.run_id) {
         return;
     }
-    let Some(mut processes) = register_entries(store, view) else { return };
+    let Some(mut processes) = register_entries(store, view) else {
+        return;
+    };
     // Changes of kind the user approved hold also for a list seeded anew, as in a forked run.
-    for decision in store.decision_history(&view.run_id).unwrap_or_default().iter().filter(|d| d["status"] == "approved") {
+    for decision in store
+        .decision_history(&view.run_id)
+        .unwrap_or_default()
+        .iter()
+        .filter(|d| d["status"] == "approved")
+    {
         let change = &decision["decision"]["kindChange"];
         for process in processes.iter_mut().filter(|p| p["id"] == change["itemId"]) {
             process["kind"] = change["kind"].clone();
         }
     }
-    let process = view.plan_items.iter().find(|i| i.id == "pilot_scope").and_then(|i| i.artifact_id.as_deref())
+    let process = view
+        .plan_items
+        .iter()
+        .find(|i| i.id == "pilot_scope")
+        .and_then(|i| i.artifact_id.as_deref())
         .and_then(|id| store.artifact(&view.run_id, id).ok().flatten())
         .and_then(|(_, content, _)| serde_json::from_str::<Value>(&content).ok())
         .and_then(|scope| scope["processId"].as_str().map(str::to_owned));
-    let model = store.pilot_review_state(&view.run_id).ok().flatten().map(|pilot| pilot.model);
+    let model = store
+        .pilot_review_state(&view.run_id)
+        .ok()
+        .flatten()
+        .map(|pilot| pilot.model);
     let built = process.as_deref().zip(model.as_deref());
     let _ = store.seed_work_items(&view.run_id, &processes, built);
 }
@@ -356,7 +444,9 @@ pub(super) fn reasoning_role(store: &Store, view: &RunView) -> &'static str {
         Phase::Prepare => "design",
         Phase::Write { pilot: true } => "pilot",
         Phase::Write { pilot: false } => {
-            let building = store.work_items(&view.run_id).is_ok_and(|items| items.iter().any(|item| item.status != "done"));
+            let building = store
+                .work_items(&view.run_id)
+                .is_ok_and(|items| items.iter().any(|item| item.status != "done"));
             if building { "build" } else { "wrapup" }
         }
     }
@@ -365,7 +455,9 @@ pub(super) fn reasoning_role(store: &Store, view: &RunView) -> &'static str {
 /// The register entry of the item the run works on, so that only its sources are shown.
 fn item_scope(store: &Store, view: &RunView) -> Option<String> {
     let active = store.active_work_item(&view.run_id).ok().flatten()?;
-    let mut entry = register_entries(store, view)?.into_iter().find(|entry| entry["id"] == active.id.as_str())?;
+    let mut entry = register_entries(store, view)?
+        .into_iter()
+        .find(|entry| entry["id"] == active.id.as_str())?;
     // The work list holds the kind: the user may have changed it since the register was approved.
     if let Some(entry) = entry.as_object_mut() {
         entry.insert("kind".into(), active.form.into());
@@ -375,14 +467,31 @@ fn item_scope(store: &Store, view: &RunView) -> Option<String> {
 
 /// The work list and the item at hand.
 pub(super) fn work_items(store: &Store, view: &RunView) -> Option<String> {
-    let items = store.work_items(&view.run_id).ok().filter(|items| !items.is_empty())?;
+    let items = store
+        .work_items(&view.run_id)
+        .ok()
+        .filter(|items| !items.is_empty())?;
     let done = items.iter().filter(|item| item.status == "done").count();
-    let mut out = format!("# Work list (kept by JAIne): {done} of {} done\n", items.len());
+    let mut out = format!(
+        "# Work list (kept by JAIne): {done} of {} done\n",
+        items.len()
+    );
     match items.iter().find(|item| item.status == "active") {
         Some(active) => {
-            out.push_str(&format!("Active: {} ({}, {}, kind {}: {})\n", active.name, active.id, active.kind, active.form, active.form_name()));
+            out.push_str(&format!(
+                "Active: {} ({}, {}, kind {}: {})\n",
+                active.name,
+                active.id,
+                active.kind,
+                active.form,
+                active.form_name()
+            ));
             if active.parent.is_some() {
-                out.push_str(&format!("Parent overview: {}; band: {}\n", active.parent.as_deref().unwrap_or("-"), active.band.as_deref().unwrap_or("-")));
+                out.push_str(&format!(
+                    "Parent overview: {}; band: {}\n",
+                    active.parent.as_deref().unwrap_or("-"),
+                    active.band.as_deref().unwrap_or("-")
+                ));
             }
             out.push_str(match active.form.as_str() {
                 "flow" => "Build it as a flow map: processes handed over through business objects, create_process_map with detailModelIds in register order. Review it with review_process_model overviewKind \"flow\" and detailModelIds; the item closes only after that review.\n",
@@ -390,19 +499,49 @@ pub(super) fn work_items(store: &Store, view: &RunView) -> Option<String> {
                 _ => "Build it as a detail flow: activities with business objects in and out. Review it with review_process_model (no overviewKind).\n",
             });
             if active.is_overview() {
-                let children: Vec<&super::store::WorkItem> = items.iter().filter(|c| c.parent.as_deref() == Some(active.id.as_str())).collect();
-                let built: Vec<&str> = children.iter().filter_map(|c| c.model_id.as_deref()).collect();
-                out.push_str(&format!("Built processes under this overview, in register order (detailModelIds): {}\n", if built.is_empty() { "none yet".into() } else { built.join(", ") }));
+                let children: Vec<&super::store::WorkItem> = items
+                    .iter()
+                    .filter(|c| c.parent.as_deref() == Some(active.id.as_str()))
+                    .collect();
+                let built: Vec<&str> = children
+                    .iter()
+                    .filter_map(|c| c.model_id.as_deref())
+                    .collect();
+                out.push_str(&format!(
+                    "Built processes under this overview, in register order (detailModelIds): {}\n",
+                    if built.is_empty() {
+                        "none yet".into()
+                    } else {
+                        built.join(", ")
+                    }
+                ));
                 for c in &children {
-                    out.push_str(&format!("  {} ({}): {}{}\n", c.name, c.form_name(), c.status, c.model_id.as_deref().map(|m| format!(", model {m}")).unwrap_or_default()));
+                    out.push_str(&format!(
+                        "  {} ({}): {}{}\n",
+                        c.name,
+                        c.form_name(),
+                        c.status,
+                        c.model_id
+                            .as_deref()
+                            .map(|m| format!(", model {m}"))
+                            .unwrap_or_default()
+                    ));
                 }
                 for band in ["core", "management", "support"] {
-                    let ids: Vec<&str> = children.iter().filter(|c| c.band.as_deref() == Some(band)).filter_map(|c| c.model_id.as_deref()).collect();
+                    let ids: Vec<&str> = children
+                        .iter()
+                        .filter(|c| c.band.as_deref() == Some(band))
+                        .filter_map(|c| c.model_id.as_deref())
+                        .collect();
                     if !ids.is_empty() {
                         out.push_str(&format!("  {band}: {}\n", ids.join(", ")));
                     }
                 }
-                let waiting: Vec<&str> = children.iter().filter(|c| c.status != "done").map(|c| c.name.as_str()).collect();
+                let waiting: Vec<&str> = children
+                    .iter()
+                    .filter(|c| c.status != "done")
+                    .map(|c| c.name.as_str())
+                    .collect();
                 if !waiting.is_empty() {
                     out.push_str(&format!("  not built yet: {}\n", waiting.join("; ")));
                 }
@@ -412,7 +551,18 @@ pub(super) fn work_items(store: &Store, view: &RunView) -> Option<String> {
         None => out.push_str("No item is active. Call ims_work_item next.\n"),
     }
     for item in &items {
-        out.push_str(&format!("- {} ({}, {}, {}): {}{}\n", item.name, item.id, item.kind, item.form, item.status, item.model_id.as_deref().map(|m| format!(", model {m}")).unwrap_or_default()));
+        out.push_str(&format!(
+            "- {} ({}, {}, {}): {}{}\n",
+            item.name,
+            item.id,
+            item.kind,
+            item.form,
+            item.status,
+            item.model_id
+                .as_deref()
+                .map(|m| format!(", model {m}"))
+                .unwrap_or_default()
+        ));
     }
     if let Some(entry) = item_scope(store, view) {
         out.push_str(&format!("Register entry of the active item: {entry}\n"));
@@ -422,19 +572,33 @@ pub(super) fn work_items(store: &Store, view: &RunView) -> Option<String> {
 
 /// So that a source whose text is gone from the conversation is not taken for missing.
 pub(super) fn sources_read(store: &Store, view: &RunView) -> Option<String> {
-    let read = store.sources_read(&view.run_id).ok().filter(|read| !read.is_empty())?;
+    let read = store
+        .sources_read(&view.run_id)
+        .ok()
+        .filter(|read| !read.is_empty())?;
     let scope = pilot_scope(store, view);
-    let mut shown: Vec<&(String, String)> =
-        read.iter().filter(|(id, _)| scope.as_ref().is_none_or(|scope| scope.contains(id.as_str()))).collect();
+    let mut shown: Vec<&(String, String)> = read
+        .iter()
+        .filter(|(id, _)| {
+            scope
+                .as_ref()
+                .is_none_or(|scope| scope.contains(id.as_str()))
+        })
+        .collect();
     if shown.is_empty() {
         shown = read.iter().collect();
     }
-    let mut out = format!("{SOURCES_READ}\nThey exist in the source library. Read one again only when you need its details.\n");
+    let mut out = format!(
+        "{SOURCES_READ}\nThey exist in the source library. Read one again only when you need its details.\n"
+    );
     for (id, name) in &shown {
         out.push_str(&format!("- {} (sourceId {id})\n", json!(name)));
     }
     if shown.len() < read.len() {
-        out.push_str(&format!("and {} others that are not among the pilot's sources.\n", read.len() - shown.len()));
+        out.push_str(&format!(
+            "and {} others that are not among the pilot's sources.\n",
+            read.len() - shown.len()
+        ));
     }
     Some(out)
 }
@@ -446,29 +610,57 @@ pub(super) fn next_decision(store: &Store, view: &RunView) -> Option<String> {
         return None;
     }
     let history = store.decision_history(&view.run_id).ok()?;
-    let approved = |purpose: &str| history.iter().any(|d| d["status"] == "approved" && d["decision"]["purpose"] == purpose);
-    let Some(purpose) = super::store::DECISION_ORDER.iter().find(|purpose| !approved(purpose)) else {
+    let approved = |purpose: &str| {
+        history
+            .iter()
+            .any(|d| d["status"] == "approved" && d["decision"]["purpose"] == purpose)
+    };
+    let Some(purpose) = super::store::DECISION_ORDER
+        .iter()
+        .find(|purpose| !approved(purpose))
+    else {
         // Everything is decided. Without this the agent sees a finished plan and checks it all again.
         return Some("All five decisions are approved, the delivery included. Nothing is left to build, review, search or ask. Finish now: read the delivery artifact if you need its text, then call ims_complete with a short final report (target repository, models and navigation, coverage, source tracing, checks run, open findings). Do not review, search or write again.".to_owned());
     };
     let requirements = store.readiness(&view.run_id, purpose).ok()?;
     let name = |r: &super::store::Requirement| r.id.replace('_', " ");
-    let list = |status: &str| requirements.iter().filter(|r| r.status == status).map(name).collect::<Vec<_>>().join(", ");
+    let list = |status: &str| {
+        requirements
+            .iter()
+            .filter(|r| r.status == status)
+            .map(name)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
     let mut out = format!("Next decision: {purpose}");
     let (done, stale, missing) = (list("satisfied"), list("stale"), list("missing"));
     if !done.is_empty() {
         out.push_str(&format!("\n  evidence in place: {done}"));
     }
     if !stale.is_empty() {
-        out.push_str(&format!("\n  evidence to register again (the artifact has a newer version): {stale}"));
+        out.push_str(&format!(
+            "\n  evidence to register again (the artifact has a newer version): {stale}"
+        ));
     }
     if !missing.is_empty() {
         out.push_str(&format!("\n  evidence still missing: {missing}"));
     }
     if let Ok(needs) = store.needs(&view.run_id) {
-        let gaps: Vec<&str> = needs.iter().filter(|n| matches!(n["status"].as_str(), Some("not_found" | "accepted_gap" | "unavailable"))).filter_map(|n| n["title"].as_str()).collect();
+        let gaps: Vec<&str> = needs
+            .iter()
+            .filter(|n| {
+                matches!(
+                    n["status"].as_str(),
+                    Some("not_found" | "accepted_gap" | "unavailable")
+                )
+            })
+            .filter_map(|n| n["title"].as_str())
+            .collect();
         if !gaps.is_empty() {
-            out.push_str(&format!("\n  known information gaps (do not block it): {}", gaps.join("; ")));
+            out.push_str(&format!(
+                "\n  known information gaps (do not block it): {}",
+                gaps.join("; ")
+            ));
         }
     }
     Some(out)
@@ -477,12 +669,26 @@ pub(super) fn next_decision(store: &Store, view: &RunView) -> Option<String> {
 /// What the run has found it needs but has not been given, so that it is not looked for
 /// again when the conversation that found it is gone.
 pub(super) fn information_needs(store: &Store, view: &RunView) -> Option<String> {
-    let needs = store.needs(&view.run_id).ok().filter(|needs| !needs.is_empty())?;
+    let needs = store
+        .needs(&view.run_id)
+        .ok()
+        .filter(|needs| !needs.is_empty())?;
     let mut out = String::from("# Known information needs\n");
     for need in &needs {
         let text = |key: &str| need[key].as_str().unwrap_or("");
-        let scopes: Vec<&str> = need["scopes"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
-        out.push_str(&format!("- {} ({}): {}, {}", clip(text("title"), 120), text("kind"), text("status"), text("criticality").replace('_', "-")));
+        let scopes: Vec<&str> = need["scopes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        out.push_str(&format!(
+            "- {} ({}): {}, {}",
+            clip(text("title"), 120),
+            text("kind"),
+            text("status"),
+            text("criticality").replace('_', "-")
+        ));
         if !scopes.is_empty() {
             out.push_str(&format!(", looked in {}", scopes.join("/")));
         }
@@ -498,19 +704,37 @@ pub(super) fn information_needs(store: &Store, view: &RunView) -> Option<String>
 /// The pilot's own entries of the source list, or nothing when the scope names none.
 fn pilot_registry(summary: &str, scope: &str) -> Option<String> {
     let listed = |line: &&str| line.starts_with("- ");
-    let id = |line: &str| line.rsplit_once("(sourceId ").and_then(|(_, rest)| rest.split(';').next()).map(str::to_owned);
-    let own: Vec<&str> = summary.lines().filter(listed).filter(|line| id(line).is_some_and(|id| scope.contains(&id))).collect();
+    let id = |line: &str| {
+        line.rsplit_once("(sourceId ")
+            .and_then(|(_, rest)| rest.split(';').next())
+            .map(str::to_owned)
+    };
+    let own: Vec<&str> = summary
+        .lines()
+        .filter(listed)
+        .filter(|line| id(line).is_some_and(|id| scope.contains(&id)))
+        .collect();
     if own.is_empty() {
         return None;
     }
     let before = summary.lines().take_while(|line| !listed(line));
-    let after = summary.lines().skip_while(|line| !listed(line)).skip_while(listed);
+    let after = summary
+        .lines()
+        .skip_while(|line| !listed(line))
+        .skip_while(listed);
     let note = format!(
         "[These are the pilot's sources, {} of {}. Get any other with ims_source_list or ims_source_search.]",
         own.len(),
         summary.lines().filter(listed).count()
     );
-    Some(before.chain(own.iter().copied()).chain([note.as_str()]).chain(after).collect::<Vec<_>>().join("\n"))
+    Some(
+        before
+            .chain(own.iter().copied())
+            .chain([note.as_str()])
+            .chain(after)
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
 }
 
 fn source_registry(summary: &str) -> String {
@@ -525,7 +749,10 @@ fn source_registry(summary: &str) -> String {
     format!(
         "{}\n[The list goes on: {} sources in all. Get every one with ims_source_list, page by page.]",
         &summary[..end],
-        summary.lines().filter(|line| line.starts_with("- ")).count()
+        summary
+            .lines()
+            .filter(|line| line.starts_with("- "))
+            .count()
     )
 }
 
@@ -539,7 +766,10 @@ pub(super) fn brief(
     repository: &str,
 ) -> Vec<(&'static str, String)> {
     let mut parts = vec![
-        ("originalUserPrompt", format!("# Assignment\n{}", ctx.mission_text)),
+        (
+            "originalUserPrompt",
+            format!("# Assignment\n{}", ctx.mission_text),
+        ),
         (
             "sourceRegistry",
             format!(
@@ -565,20 +795,32 @@ pub(super) fn brief(
         parts.push(("runState", format!("Decided languages, binding for the whole run (the first is the default): {}. The target repository must have every one of them, and every title is written in each.", decided.join(", "))));
     }
     if !repository.is_empty() {
-        parts.push(("repositoryContext", format!("# Target repository (read by JAIne just now)\n{repository}")));
+        parts.push((
+            "repositoryContext",
+            format!("# Target repository (read by JAIne just now)\n{repository}"),
+        ));
     }
     let decisions = decisions_text(store, &view.run_id);
     if !decisions.is_empty() {
-        parts.push(("userDecisions", format!("# Decisions and comments\n{decisions}")));
+        parts.push((
+            "userDecisions",
+            format!("# Decisions and comments\n{decisions}"),
+        ));
     }
 
     let mut plan = String::new();
     if let Some(checkpoint) = &view.last_checkpoint {
-        plan.push_str(&format!("last checkpoint: {} (verified: {})\n", checkpoint.label, checkpoint.verified));
+        plan.push_str(&format!(
+            "last checkpoint: {} (verified: {})\n",
+            checkpoint.label, checkpoint.verified
+        ));
     }
     for item in &view.plan_items {
         match &item.artifact_id {
-            Some(artifact) => plan.push_str(&format!("- {}: {} (evidence {artifact})\n", item.id, item.status)),
+            Some(artifact) => plan.push_str(&format!(
+                "- {}: {} (evidence {artifact})\n",
+                item.id, item.status
+            )),
             None => plan.push_str(&format!("- {}: {}\n", item.id, item.status)),
         }
     }
@@ -588,18 +830,31 @@ pub(super) fn brief(
 
     let mut registry = String::new();
     for artifact in &view.artifacts {
-        registry.push_str(&format!("- {} v{} (read with name={}; kind {}; id {})\n", artifact.name, artifact.version, artifact.name, artifact.kind, artifact.artifact_id));
+        registry.push_str(&format!(
+            "- {} v{} (read with name={}; kind {}; id {})\n",
+            artifact.name, artifact.version, artifact.name, artifact.kind, artifact.artifact_id
+        ));
     }
     if !registry.is_empty() {
         registry = format!("Artifacts (read with ims_read_artifact):\n{registry}");
     }
     if !view.models.is_empty() {
         registry.push_str("Models recorded:\n");
-        for model in view.models.iter().skip(view.models.len().saturating_sub(MODELS)) {
-            registry.push_str(&format!("- {} {} (verified: {})\n", model.model_id, model.title, model.verified));
+        for model in view
+            .models
+            .iter()
+            .skip(view.models.len().saturating_sub(MODELS))
+        {
+            registry.push_str(&format!(
+                "- {} {} (verified: {})\n",
+                model.model_id, model.title, model.verified
+            ));
         }
         if view.models.len() > MODELS {
-            registry.push_str(&format!("and {} earlier ones; find them with find_models.\n", view.models.len() - MODELS));
+            registry.push_str(&format!(
+                "and {} earlier ones; find them with find_models.\n",
+                view.models.len() - MODELS
+            ));
         }
     }
     if !registry.is_empty() {
@@ -646,7 +901,10 @@ pub(super) fn brief(
         Mode::Reconcile => {
             let mut text = "# Reconcile first\nThe run was stopped or restarted. These writes have an unknown outcome:\n".to_owned();
             for op in &view.unresolved_operations {
-                text.push_str(&format!("- opId {} {} ({})\n", op.op_id, op.summary, op.state));
+                text.push_str(&format!(
+                    "- opId {} {} ({})\n",
+                    op.op_id, op.summary, op.state
+                ));
             }
             text.push_str("Read the repository to find out for each one whether it was applied (by id, not by title alone), settle each with ims_resolve_write, then continue the work. If it cannot be told, call ims_block with what you found.");
             text
@@ -657,7 +915,11 @@ pub(super) fn brief(
 }
 
 pub(super) fn joined(parts: &[(&'static str, String)]) -> String {
-    parts.iter().map(|(_, text)| text.trim_end()).collect::<Vec<_>>().join("\n\n")
+    parts
+        .iter()
+        .map(|(_, text)| text.trim_end())
+        .collect::<Vec<_>>()
+        .join("\n\n")
 }
 
 pub(super) fn measures(parts: &[(&'static str, String)]) -> Value {
@@ -688,7 +950,12 @@ impl State {
             state: view.state.as_str(),
             repository: view.repository_id.clone(),
             mandate: mandate_line(view),
-            stale: view.plan_items.iter().filter(|item| item.status == "stale").map(|item| item.id.clone()).collect(),
+            stale: view
+                .plan_items
+                .iter()
+                .filter(|item| item.status == "stale")
+                .map(|item| item.id.clone())
+                .collect(),
         }
     }
 
@@ -702,18 +969,34 @@ impl State {
             lines.push(format!("state: {}", self.state));
         }
         if self.repository != earlier.repository {
-            lines.push(format!("repository: {}", self.repository.as_deref().unwrap_or("none")));
+            lines.push(format!(
+                "repository: {}",
+                self.repository.as_deref().unwrap_or("none")
+            ));
         }
         if self.mandate != earlier.mandate {
             lines.push(self.mandate.clone());
         }
-        let newly: Vec<&str> = self.stale.iter().filter(|id| !earlier.stale.contains(id)).map(String::as_str).collect();
+        let newly: Vec<&str> = self
+            .stale
+            .iter()
+            .filter(|id| !earlier.stale.contains(id))
+            .map(String::as_str)
+            .collect();
         if !newly.is_empty() {
-            lines.push(format!("plan items whose evidence changed and must be registered again: {}", newly.join(", ")));
+            lines.push(format!(
+                "plan items whose evidence changed and must be registered again: {}",
+                newly.join(", ")
+            ));
         }
         if self.next != earlier.next && !self.next.is_empty() {
             lines.push(self.next.clone());
         }
-        (!lines.is_empty()).then(|| format!("Run state update (replaces earlier values):\n{}", lines.join("\n")))
+        (!lines.is_empty()).then(|| {
+            format!(
+                "Run state update (replaces earlier values):\n{}",
+                lines.join("\n")
+            )
+        })
     }
 }

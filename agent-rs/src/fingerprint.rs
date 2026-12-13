@@ -52,7 +52,12 @@ impl PromptFingerprint {
     /// Reads a request with `messages` and `tools`. Each part is serialized as it
     /// is inside the request body.
     pub fn of(representation: &str, request: &Value) -> Self {
-        let items = |key: &str| request[key].as_array().map(Vec::as_slice).unwrap_or_default();
+        let items = |key: &str| {
+            request[key]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default()
+        };
         let mut settings = request.clone();
         if let Some(settings) = settings.as_object_mut() {
             settings.remove("messages");
@@ -138,7 +143,11 @@ fn tool_changes(previous: &[Part], current: &[Part]) -> ToolChanges {
     let names = |parts: Vec<&Part>| -> (usize, Vec<String>) {
         (
             parts.len(),
-            parts.iter().take(MAX_NAMES).map(|p| p.label.clone()).collect(),
+            parts
+                .iter()
+                .take(MAX_NAMES)
+                .map(|p| p.label.clone())
+                .collect(),
         )
     };
     let (added_count, added) = names(
@@ -262,7 +271,11 @@ mod tests {
             (0, "content", json!("reglor")),
             (1, "content", json!("uppdrag två")),
             (2, "thinking", json!("funderinx")),
-            (2, "tool_calls", json!([{"function": {"name": "read", "arguments": {"id": 2}}}])),
+            (
+                2,
+                "tool_calls",
+                json!([{"function": {"name": "read", "arguments": {"id": 2}}}]),
+            ),
             (3, "tool_name", json!("reap")),
         ] {
             let changed = compared(|r| r["messages"][index][field] = value);
@@ -283,7 +296,8 @@ mod tests {
         assert_eq!(reordered.tools.modified_count, 0);
         assert_eq!(reordered.common_prefix_messages, 4);
 
-        let swapped = compared(|r| r["tools"] = json!([tool("read", "Läsa"), tool("list", "Lista")]));
+        let swapped =
+            compared(|r| r["tools"] = json!([tool("read", "Läsa"), tool("list", "Lista")]));
         assert_eq!(swapped.tools.modified, ["read"]);
         assert_eq!(swapped.tools.added, ["list"]);
         assert_eq!(swapped.tools.removed, ["write"]);
@@ -295,7 +309,10 @@ mod tests {
     #[test]
     fn fingerprints_hold_no_text_and_the_log_is_bounded() {
         let mut request = base();
-        request["messages"] = Value::Array(vec![json!({"role": "user", "content": "hemlig källtext"}); 500]);
+        request["messages"] = Value::Array(vec![
+            json!({"role": "user", "content": "hemlig källtext"});
+            500
+        ]);
         let print = PromptFingerprint::of("test", &request);
         let logged = print.logged();
         assert!(!logged.to_string().contains("hemlig"));

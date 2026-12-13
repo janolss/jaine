@@ -240,7 +240,11 @@ pub(super) struct Attempt<'a> {
 
 /// The short form kept in the run's event. `previous` is empty when the saved
 /// fingerprints could not be read.
-fn prompt_overview(previous: Option<Option<Value>>, saved: &Value, print: &PromptFingerprint) -> Value {
+fn prompt_overview(
+    previous: Option<Option<Value>>,
+    saved: &Value,
+    print: &PromptFingerprint,
+) -> Value {
     let mut overview = json!({
         "representation": print.representation,
         "messages": print.messages.len(),
@@ -292,7 +296,8 @@ impl Attempt<'_> {
             model: self.agent.model.clone(),
             ..Default::default()
         });
-        described.operator_reported = Some(ContextValue::now(limit, "JAINE_IMS_INFERENCE contextLimit"));
+        described.operator_reported =
+            Some(ContextValue::now(limit, "JAINE_IMS_INFERENCE contextLimit"));
         Some(described)
     }
 
@@ -338,18 +343,21 @@ impl Attempt<'_> {
                 "model": self.agent.model,
                 "fingerprint": print,
             });
-            let previous = self
-                .job
-                .store
-                .swap_prompt_fingerprint(&self.job.run_id, self.job.epoch, &saved);
+            let previous =
+                self.job
+                    .store
+                    .swap_prompt_fingerprint(&self.job.run_id, self.job.epoch, &saved);
             let overview = prompt_overview(previous.ok(), &saved, &print);
             if crate::debuglog::enabled() {
-                crate::debuglog::log("ims.prompt", json!({
-                    "runId": self.job.run_id,
-                    "requestId": trace.request_id,
-                    "overview": overview,
-                    "fingerprint": print.logged(),
-                }));
+                crate::debuglog::log(
+                    "ims.prompt",
+                    json!({
+                        "runId": self.job.run_id,
+                        "requestId": trace.request_id,
+                        "overview": overview,
+                        "fingerprint": print.logged(),
+                    }),
+                );
             }
             overview
         };
@@ -493,12 +501,23 @@ impl Attempt<'_> {
             && let Some(tokens) = usage.and_then(|usage| usage.input_tokens)
             && let Some(bytes) = self.context["requestBytes"].as_u64()
         {
-            let filled = self.context["budget"]["limit"].as_u64().is_some_and(|limit| tokens >= limit - limit / 100 && tokens <= limit);
-            if let Some(likely) = self.context["estimatedInputTokens"].as_u64().filter(|_| tokens > 0) {
-                terminal["estimateErrorPercent"] = json!(((likely as f64 - tokens as f64) / tokens as f64 * 100.0).round());
+            let filled = self.context["budget"]["limit"]
+                .as_u64()
+                .is_some_and(|limit| tokens >= limit - limit / 100 && tokens <= limit);
+            if let Some(likely) = self.context["estimatedInputTokens"]
+                .as_u64()
+                .filter(|_| tokens > 0)
+            {
+                terminal["estimateErrorPercent"] =
+                    json!(((likely as f64 - tokens as f64) / tokens as f64 * 100.0).round());
             }
             if !filled {
-                let _ = self.job.store.add_token_sample(&self.agent.provider, &self.agent.model, bytes, tokens);
+                let _ = self.job.store.add_token_sample(
+                    &self.agent.provider,
+                    &self.agent.model,
+                    bytes,
+                    tokens,
+                );
             }
         }
         match &result {
@@ -601,7 +620,8 @@ mod tests {
         AgentChoice {
             provider: "ollama".into(),
             model: "test".into(),
-            reasoning_effort: None, reasoning_by_phase: Default::default(),
+            reasoning_effort: None,
+            reasoning_by_phase: Default::default(),
         }
     }
 
@@ -798,7 +818,8 @@ mod tests {
                     evidence: vec![],
                     classes: vec![ToolClass::Create],
                     area: None,
-                    new_repository: None, languages: vec![],
+                    new_repository: None,
+                    languages: vec![],
                 },
             )
             .unwrap();
@@ -868,7 +889,10 @@ mod tests {
     #[tokio::test]
     async fn each_request_is_compared_with_the_run_s_previous_one() {
         let job = job();
-        let mut messages = vec![Message::new("system", "regler"), Message::new("user", "läge ett")];
+        let mut messages = vec![
+            Message::new("system", "regler"),
+            Message::new("user", "läge ett"),
+        ];
         let first = sent(&job, &messages, Policy::default()).await;
         assert_eq!(first["prompt"]["compared"], "firstRequest");
         assert_eq!(first["prompt"]["representation"], "jaine messages");
@@ -881,13 +905,31 @@ mod tests {
         assert_eq!(retry["prompt"]["firstDifference"], Value::Null);
 
         // A new worker for the same run still has the earlier fingerprints.
-        let restarted = Job { cancel: Arc::new(Cancel::default()), store: job.store.clone(), run_id: job.run_id.clone(), data: PathBuf::new(), epoch: job.epoch, mode: Mode::Continue };
+        let restarted = Job {
+            cancel: Arc::new(Cancel::default()),
+            store: job.store.clone(),
+            run_id: job.run_id.clone(),
+            data: PathBuf::new(),
+            epoch: job.epoch,
+            mode: Mode::Continue,
+        };
         messages[1] = Message::new("user", "läge två");
-        let changed = sent(&restarted, &messages, Policy { context_limit: Some(65536), ..Default::default() }).await;
+        let changed = sent(
+            &restarted,
+            &messages,
+            Policy {
+                context_limit: Some(65536),
+                ..Default::default()
+            },
+        )
+        .await;
         assert_eq!(changed["prompt"]["previousRequestId"], retry["requestId"]);
         assert_eq!(changed["prompt"]["commonPrefixMessages"], 1);
         assert_eq!(changed["prompt"]["firstDifference"]["index"], 1);
-        assert_eq!(changed["contextLimits"]["operatorReported"]["tokens"], 65536);
+        assert_eq!(
+            changed["contextLimits"]["operatorReported"]["tokens"],
+            65536
+        );
         assert_eq!(changed["contextLimits"]["verifiedEffective"], Value::Null);
         assert!(!changed.to_string().contains("läge"));
     }
@@ -895,25 +937,47 @@ mod tests {
     #[tokio::test]
     async fn runs_are_compared_apart_and_a_stale_worker_changes_nothing() {
         let one = job();
-        let (run, _) = one.store.create_run("other", "other-key", "manifest", "v1", &choice()).unwrap();
+        let (run, _) = one
+            .store
+            .create_run("other", "other-key", "manifest", "v1", &choice())
+            .unwrap();
         let epoch = one.store.claim(&run.run_id).unwrap();
-        let two = Job { cancel: Arc::new(Cancel::default()), store: one.store.clone(), run_id: run.run_id, data: PathBuf::new(), epoch, mode: Mode::Fresh };
+        let two = Job {
+            cancel: Arc::new(Cancel::default()),
+            store: one.store.clone(),
+            run_id: run.run_id,
+            data: PathBuf::new(),
+            epoch,
+            mode: Mode::Fresh,
+        };
         let messages = [Message::new("user", "samma")];
         let first = sent(&one, &messages, Policy::default()).await;
-        assert_eq!(sent(&two, &messages, Policy::default()).await["prompt"]["compared"], "firstRequest");
-        let stale = one.store.swap_prompt_fingerprint(&one.run_id, one.epoch - 1, &json!({}));
+        assert_eq!(
+            sent(&two, &messages, Policy::default()).await["prompt"]["compared"],
+            "firstRequest"
+        );
+        let stale = one
+            .store
+            .swap_prompt_fingerprint(&one.run_id, one.epoch - 1, &json!({}));
         assert!(stale.is_err());
-        assert_eq!(sent(&one, &messages, Policy::default()).await["prompt"]["previousRequestId"], first["requestId"]);
+        assert_eq!(
+            sent(&one, &messages, Policy::default()).await["prompt"]["previousRequestId"],
+            first["requestId"]
+        );
     }
 
     #[test]
     fn another_model_or_unreadable_history_is_not_compared() {
         let print = PromptFingerprint::of("test", &json!({"messages": [], "tools": []}));
         let saved = |model: &str| json!({"requestId": "a", "provider": "ollama", "model": model, "fingerprint": print});
-        let compared = |previous| prompt_overview(previous, &saved("m"), &print)["compared"].clone();
+        let compared =
+            |previous| prompt_overview(previous, &saved("m"), &print)["compared"].clone();
         assert_eq!(compared(Some(Some(saved("m")))), "previousRequest");
         assert_eq!(compared(Some(Some(saved("n")))), "differentModelOrFormat");
-        assert_eq!(compared(Some(Some(json!({"fingerprint": "trasig"})))), "differentModelOrFormat");
+        assert_eq!(
+            compared(Some(Some(json!({"fingerprint": "trasig"})))),
+            "differentModelOrFormat"
+        );
         assert_eq!(compared(None), "unavailable");
     }
 
@@ -922,13 +986,21 @@ mod tests {
     #[ignore = "needs a local Ollama and JAINE_TEST_OLLAMA_MODEL"]
     async fn live_ollama_reports_context_sources_and_prompt_prefix() {
         let model = std::env::var("JAINE_TEST_OLLAMA_MODEL").expect("JAINE_TEST_OLLAMA_MODEL");
-        let mut config = crate::integration_tests::test_config("http://127.0.0.1:1", 120_000, true, 1);
+        let mut config =
+            crate::integration_tests::test_config("http://127.0.0.1:1", 120_000, true, 1);
         config.ollama_base_url = "http://127.0.0.1:11434".into();
         config.ollama_model = model.clone();
         // Thinking off keeps the replies short.
-        let provider = crate::ollama::OllamaClient::new(&config).unwrap().with_thinking(Some("off"));
+        let provider = crate::ollama::OllamaClient::new(&config)
+            .unwrap()
+            .with_thinking(Some("off"));
         let job = job();
-        let agent = AgentChoice { provider: "ollama".into(), model, reasoning_effort: None, reasoning_by_phase: Default::default() };
+        let agent = AgentChoice {
+            provider: "ollama".into(),
+            model,
+            reasoning_effort: None,
+            reasoning_by_phase: Default::default(),
+        };
         let filler = "En syntetisk rad om en påhittad process. ".repeat(200);
         let mut messages = vec![
             Message::new("system", format!("Svara med ett ord. {filler}")),
@@ -945,11 +1017,18 @@ mod tests {
             let context = json!({});
             let mut request = attempt(&job, &agent, &context, Policy::default());
             request.deadline = Instant::now() + Duration::from_secs(120);
-            request.ask(&provider, &messages, &json!([])).await.ok().expect("reply");
+            request
+                .ask(&provider, &messages, &json!([]))
+                .await
+                .ok()
+                .expect("reply");
             let events = job.store.events_after(&job.run_id, 0, 500).unwrap().events;
             let data = &events.last().unwrap().data;
-            println!("{}", json!({"prompt": data["prompt"], "contextLimits": data["contextLimits"],
-                "providerReported": data["providerReported"], "measured": data["measured"]}));
+            println!(
+                "{}",
+                json!({"prompt": data["prompt"], "contextLimits": data["contextLimits"],
+                "providerReported": data["providerReported"], "measured": data["measured"]})
+            );
         }
     }
 }

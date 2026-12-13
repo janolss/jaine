@@ -167,9 +167,10 @@ def verify(distribution):
                     "activity-missing-input-bo", "activity-missing-output-bo",
                     "activity-missing-performer", "error/methodology", "warning/methodology",
                     "Registrera order", "activity-vertex", "Fynd: 2 fel, 1 varningar",
-                    REPOSITORY, MODEL,
                 ):
                     assert evidence in reply, (evidence, result)
+                # Replies are written for a person, so the identifiers are taken out of them.
+                assert REPOSITORY not in reply and MODEL not in reply, result
                 assert fixture.canvas_count == 2, fixture.requests
                 fixture.fail_canvas = fixture.canvas_count + 2
                 status, result = request(base + "/v1/chat", body)

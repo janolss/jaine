@@ -333,7 +333,9 @@ async fn open_log(app: AppHandle, state: tauri::State<'_, Arc<App>>) -> Result<(
     if !std::path::Path::new(&path).is_file() {
         return Err("Loggfilen finns inte än. Den skapas när agenten har gjort något med debugloggningen på.".into());
     }
-    app.opener().open_path(path, None::<&str>).map_err(|error| error.to_string())
+    app.opener()
+        .open_path(path, None::<&str>)
+        .map_err(|error| error.to_string())
 }
 
 #[tauri::command]

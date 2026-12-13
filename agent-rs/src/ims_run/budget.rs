@@ -107,13 +107,21 @@ impl Reduction {
 
     fn keep(&mut self, tool: &str, content: String) -> String {
         let id = uuid::Uuid::new_v4().to_string();
-        self.moved.push(Moved { id: id.clone(), tool: tool.to_owned(), content });
+        self.moved.push(Moved {
+            id: id.clone(),
+            tool: tool.to_owned(),
+            content,
+        });
         id
     }
 }
 
 pub(super) fn bytes_of(messages: &[Message], tool_bytes: usize) -> usize {
-    tool_bytes + messages.iter().map(|m| serde_json::to_vec(m).map_or(0, |b| b.len())).sum::<usize>()
+    tool_bytes
+        + messages
+            .iter()
+            .map(|m| serde_json::to_vec(m).map_or(0, |b| b.len()))
+            .sum::<usize>()
 }
 
 /// How far a reduction goes. The second kind is for a history that still does not fit
@@ -127,13 +135,28 @@ struct Reach {
     target: f64,
 }
 
-const NORMAL: Reach = Reach { keep_recent: KEEP_RECENT, keep_recent_bytes: KEEP_RECENT_BYTES, worth_moving: WORTH_MOVING, large_argument: LARGE_ARGUMENT, target: TARGET };
-const HARD: Reach = Reach { keep_recent: 2, keep_recent_bytes: 6_000, worth_moving: 200, large_argument: 400, target: 0.5 };
+const NORMAL: Reach = Reach {
+    keep_recent: KEEP_RECENT,
+    keep_recent_bytes: KEEP_RECENT_BYTES,
+    worth_moving: WORTH_MOVING,
+    large_argument: LARGE_ARGUMENT,
+    target: TARGET,
+};
+const HARD: Reach = Reach {
+    keep_recent: 2,
+    keep_recent_bytes: 6_000,
+    worth_moving: 200,
+    large_argument: 400,
+    target: 0.5,
+};
 
 /// Where the part of the history that is left as it is begins.
 fn kept_from(messages: &[Message], reach: Reach) -> usize {
     let len = messages.len();
-    let mut from = messages.iter().rposition(|m| m.role == "assistant").unwrap_or(len.saturating_sub(1));
+    let mut from = messages
+        .iter()
+        .rposition(|m| m.role == "assistant")
+        .unwrap_or(len.saturating_sub(1));
     let mut size = bytes_of(&messages[from..], 0);
     while from > 0 && len - from < reach.keep_recent {
         size += bytes_of(&messages[from - 1..from], 0);
@@ -161,16 +184,30 @@ fn left_out_result(tool: &str, content: &str, id: &str) -> String {
     let source = (tool == SOURCE_READ)
         .then(|| serde_json::from_str::<Value>(content).ok())
         .flatten()
-        .and_then(|read| Some((read["name"].as_str()?.to_owned(), read["offset"].as_u64()?, read["nextOffset"].as_u64(), read["hasMore"].as_bool().unwrap_or(false))));
+        .and_then(|read| {
+            Some((
+                read["name"].as_str()?.to_owned(),
+                read["offset"].as_u64()?,
+                read["nextOffset"].as_u64(),
+                read["hasMore"].as_bool().unwrap_or(false),
+            ))
+        });
     match source {
         Some((name, offset, next, more)) => {
             let onward = match next.filter(|_| more) {
-                Some(next) => format!(" The source continues at offset {next}: continue there, not from offset 0, and write down what you need from each page in your notes before you read the next."),
+                Some(next) => format!(
+                    " The source continues at offset {next}: continue there, not from offset 0, and write down what you need from each page in your notes before you read the next."
+                ),
                 None => " That was the end of the source.".to_owned(),
             };
-            format!("{LEFT_OUT} you read the source {} from offset {offset}.{onward} Read this page again with ims_read_result id={id} if you need it.]", json!(name))
+            format!(
+                "{LEFT_OUT} you read the source {} from offset {offset}.{onward} Read this page again with ims_read_result id={id} if you need it.]",
+                json!(name)
+            )
         }
-        None => format!("{LEFT_OUT} result of {tool}. Read it with ims_read_result id={id} if you need it.]"),
+        None => format!(
+            "{LEFT_OUT} result of {tool}. Read it with ims_read_result id={id} if you need it.]"
+        ),
     }
 }
 
@@ -232,7 +269,10 @@ fn reduce_to(
         if excess == 0 {
             break;
         }
-        if message.role != "tool" || message.content.len() <= reach.worth_moving || message.content.starts_with(LEFT_OUT) {
+        if message.role != "tool"
+            || message.content.len() <= reach.worth_moving
+            || message.content.starts_with(LEFT_OUT)
+        {
             continue;
         }
         let tool = message.tool_name.clone().unwrap_or_default();
@@ -244,24 +284,44 @@ fn reduce_to(
         excess = excess.saturating_sub(length.saturating_sub(message.content.len()));
         done.results += 1;
     }
-    for call in messages.iter_mut().take(end).flat_map(|m| m.tool_calls.iter_mut()) {
+    for call in messages
+        .iter_mut()
+        .take(end)
+        .flat_map(|m| m.tool_calls.iter_mut())
+    {
         let tool = call.function.name.clone();
-        let Value::Object(arguments) = &mut call.function.arguments else { continue };
+        let Value::Object(arguments) = &mut call.function.arguments else {
+            continue;
+        };
         // A saved artifact is read by its name; there is no id for the model to copy.
-        let artifact = (tool == "ims_save_artifact").then(|| arguments.get("name").and_then(Value::as_str).map(str::to_owned)).flatten();
+        let artifact = (tool == "ims_save_artifact")
+            .then(|| {
+                arguments
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .flatten();
         for value in arguments.values_mut() {
             if excess == 0 {
                 return done;
             }
-            let content = value.as_str().map_or_else(|| value.to_string(), str::to_owned);
+            let content = value
+                .as_str()
+                .map_or_else(|| value.to_string(), str::to_owned);
             if content.len() <= reach.large_argument {
                 continue;
             }
             let length = content.len();
             let id = done.keep(&tool, content);
             let reference = match &artifact {
-                Some(name) => format!("{LEFT_OUT} this text is saved in the artifact {}; read it with ims_read_artifact. Never send this line.]", json!(name)),
-                None => format!("{LEFT_OUT} argument of {tool}. Read it with ims_read_result id={id}; never send this line.]"),
+                Some(name) => format!(
+                    "{LEFT_OUT} this text is saved in the artifact {}; read it with ims_read_artifact. Never send this line.]",
+                    json!(name)
+                ),
+                None => format!(
+                    "{LEFT_OUT} argument of {tool}. Read it with ims_read_result id={id}; never send this line.]"
+                ),
             };
             excess = excess.saturating_sub(length.saturating_sub(reference.len()));
             *value = Value::String(reference);
@@ -291,9 +351,15 @@ mod tests {
     fn a_left_out_source_page_says_where_it_continues() {
         let page = r#"{"sourceId":"s","name":"Doc.docx","offset":8000,"text":"x","nextOffset":16000,"hasMore":true}"#;
         let text = super::left_out_result("ims_source_read", page, "id1");
-        assert!(text.contains("from offset 8000") && text.contains("continues at offset 16000") && text.contains("not from offset 0"));
+        assert!(
+            text.contains("from offset 8000")
+                && text.contains("continues at offset 16000")
+                && text.contains("not from offset 0")
+        );
         let last = r#"{"sourceId":"s","name":"Doc.docx","offset":16000,"text":"x","nextOffset":17000,"hasMore":false}"#;
-        assert!(super::left_out_result("ims_source_read", last, "id2").contains("end of the source"));
+        assert!(
+            super::left_out_result("ims_source_read", last, "id2").contains("end of the source")
+        );
     }
 
     use super::*;
@@ -301,9 +367,15 @@ mod tests {
     #[test]
     fn counted_requests_replace_the_rule_of_thumb() {
         let cold = Calibration::from(&[]).estimate(2400);
-        assert_eq!((cold.likely, cold.cautious, cold.calibrated), (800, 1000, false));
+        assert_eq!(
+            (cold.likely, cold.cautious, cold.calibrated),
+            (800, 1000, false)
+        );
         let known = Calibration::from(&[(1000, 380), (1000, 400), (1000, 390)]).estimate(10_000);
-        assert_eq!((known.likely, known.cautious, known.calibrated), (3900, 4000, true));
+        assert_eq!(
+            (known.likely, known.cautious, known.calibrated),
+            (3900, 4000, true)
+        );
         assert_eq!(input_budget(65_536, true), 65_536 - 8000 - 1310);
         assert_eq!(input_budget(65_536, false), 65_536 - 8000 - 6553);
     }
@@ -324,18 +396,39 @@ mod tests {
             messages.extend(turn(number, 3000));
         }
         let calibration = Calibration::from(&[(1000, 400)]);
-        assert!(reduce(&mut messages, 0, &calibration, Some(65_536)).moved.is_empty());
+        assert!(
+            reduce(&mut messages, 0, &calibration, Some(65_536))
+                .moved
+                .is_empty()
+        );
         let done = reduce(&mut messages, 0, &calibration, Some(14_000));
         assert!(done.results > 0 && done.reasoning > 0);
-        let first = done.moved.iter().find(|m| m.tool == "ims_source_read").unwrap();
-        assert!(first.content.starts_with("0:"), "the oldest result goes first");
+        let first = done
+            .moved
+            .iter()
+            .find(|m| m.tool == "ims_source_read")
+            .unwrap();
+        assert!(
+            first.content.starts_with("0:"),
+            "the oldest result goes first"
+        );
         assert!(messages[3].content.contains(&first.id));
         assert!(messages[2].thinking.is_none());
         assert_eq!(messages.len(), 22);
         // The latest turn is untouched.
         assert!(messages[20].thinking.is_some() && messages[21].content.len() > 3000);
-        assert_eq!(messages[20].tool_calls[0].function.arguments["content"].as_str().unwrap().len(), 2000);
-        assert!(reduce(&mut messages, 0, &calibration, None).moved.is_empty());
+        assert_eq!(
+            messages[20].tool_calls[0].function.arguments["content"]
+                .as_str()
+                .unwrap()
+                .len(),
+            2000
+        );
+        assert!(
+            reduce(&mut messages, 0, &calibration, None)
+                .moved
+                .is_empty()
+        );
     }
 
     #[test]
@@ -344,15 +437,35 @@ mod tests {
         messages.extend(turn(0, 100));
         messages.extend(turn(1, 20_000));
         messages.extend(turn(2, 100));
-        let done = reduce(&mut messages, 0, &Calibration::from(&[(1000, 400)]), Some(8_000));
-        assert_eq!(done.results, 1, "the large result before the latest turn is moved");
+        let done = reduce(
+            &mut messages,
+            0,
+            &Calibration::from(&[(1000, 400)]),
+            Some(8_000),
+        );
+        assert_eq!(
+            done.results, 1,
+            "the large result before the latest turn is moved"
+        );
         assert!(done.arguments > 0);
-        assert!(messages[2].tool_calls[0].function.arguments["content"].as_str().unwrap().starts_with(LEFT_OUT));
+        assert!(
+            messages[2].tool_calls[0].function.arguments["content"]
+                .as_str()
+                .unwrap()
+                .starts_with(LEFT_OUT)
+        );
         assert_eq!(messages[2].tool_calls[0].function.arguments["name"], "n");
         let reference = &messages[2].tool_calls[0].function.arguments["content"];
-        assert!(reference.as_str().unwrap().contains("ims_read_artifact") && !reference.as_str().unwrap().contains("id="));
-        assert!(repeats_placeholder(&json!({"processes": [{"name": reference}]})));
-        assert!(!repeats_placeholder(&json!({"content": "Left out of scope"})));
+        assert!(
+            reference.as_str().unwrap().contains("ims_read_artifact")
+                && !reference.as_str().unwrap().contains("id=")
+        );
+        assert!(repeats_placeholder(
+            &json!({"processes": [{"name": reference}]})
+        ));
+        assert!(!repeats_placeholder(
+            &json!({"content": "Left out of scope"})
+        ));
     }
 
     #[test]
@@ -362,8 +475,19 @@ mod tests {
         read.tool_name = Some(SOURCE_READ.into());
         messages.push(read);
         messages.extend(turn(1, 100));
-        reduce(&mut messages, 0, &Calibration::from(&[(1000, 400)]), Some(8_000));
-        assert!(messages[2].content.contains("\"Styrning/Direktiv.pdf\" from offset 8000"), "{}", messages[2].content);
+        reduce(
+            &mut messages,
+            0,
+            &Calibration::from(&[(1000, 400)]),
+            Some(8_000),
+        );
+        assert!(
+            messages[2]
+                .content
+                .contains("\"Styrning/Direktiv.pdf\" from offset 8000"),
+            "{}",
+            messages[2].content
+        );
     }
 
     #[test]
@@ -387,6 +511,11 @@ mod tests {
         let limit = Some(5_000);
         let a = reduce(&mut normal, 0, &calibration, limit);
         let b = reduce_hard(&mut hard, 0, &calibration, limit);
-        assert!(a.results < b.results, "normal {} hard {}", a.results, b.results);
+        assert!(
+            a.results < b.results,
+            "normal {} hard {}",
+            a.results,
+            b.results
+        );
     }
 }

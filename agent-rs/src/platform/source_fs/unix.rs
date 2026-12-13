@@ -190,7 +190,10 @@ mod tests {
         let listed = root.list_files(|_| false, 10).unwrap();
         assert_eq!(listed, [PathBuf::from("folder/source.txt")]);
         let mut text = String::new();
-        root.open_file(&listed[0]).unwrap().read_to_string(&mut text).unwrap();
+        root.open_file(&listed[0])
+            .unwrap()
+            .read_to_string(&mut text)
+            .unwrap();
         assert_eq!(text, "inside");
 
         fs::rename(chosen.join("folder"), chosen.join("moved")).unwrap();
@@ -199,8 +202,16 @@ mod tests {
         for path in ["", "../outside/source.txt", "/etc/hosts"] {
             assert!(root.open_file(Path::new(path)).is_err(), "{path}");
         }
-        assert!(root.list_files(|_| false, 0).unwrap_err().contains("fler än 0"));
-        assert!(root.list_files(|name| name == "moved", 0).unwrap().is_empty());
+        assert!(
+            root.list_files(|_| false, 0)
+                .unwrap_err()
+                .contains("fler än 0")
+        );
+        assert!(
+            root.list_files(|name| name == "moved", 0)
+                .unwrap()
+                .is_empty()
+        );
         fs::remove_dir_all(base).unwrap();
     }
 }

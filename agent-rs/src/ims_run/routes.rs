@@ -26,7 +26,9 @@ fn respond(status: StatusCode, value: Value) -> Response {
 
 fn authorized(headers: &HeaderMap, state: &AppState) -> bool {
     crate::auth_ok(
-        headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()),
+        headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok()),
         &state.config.agent_token,
     )
 }
@@ -40,26 +42,35 @@ fn engine_for(state: &AppState) -> Result<Arc<Engine>, Response> {
     };
     let engine = engine::for_data(data).map_err(|error| {
         tracing::warn!(%error, "IMS run storage unavailable");
-        respond(StatusCode::SERVICE_UNAVAILABLE, json!({"error": "Run storage unavailable"}))
+        respond(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error": "Run storage unavailable"}),
+        )
     })?;
     super::install(&state.config, Some(data));
     Ok(engine)
 }
 
 fn canonical_uuid(text: &str) -> Option<Uuid> {
-    Uuid::parse_str(text).ok().filter(|id| id.to_string() == text)
+    Uuid::parse_str(text)
+        .ok()
+        .filter(|id| id.to_string() == text)
 }
 
 /// The caller may see a run only while its project still exists.
 async fn project_exists(state: &AppState, project_id: &str) -> Result<(), Response> {
     let (Some(data), Some(id)) = (state.project_data.clone(), canonical_uuid(project_id)) else {
-        return Err(respond(StatusCode::NOT_FOUND, json!({"error": "Project not found"})));
+        return Err(respond(
+            StatusCode::NOT_FOUND,
+            json!({"error": "Project not found"}),
+        ));
     };
     match tokio::task::spawn_blocking(move || crate::projects::lookup(&data, id)).await {
         Ok(crate::projects::ProjectLookup::Found) => Ok(()),
-        Ok(crate::projects::ProjectLookup::NotFound) => {
-            Err(respond(StatusCode::NOT_FOUND, json!({"error": "Project not found"})))
-        }
+        Ok(crate::projects::ProjectLookup::NotFound) => Err(respond(
+            StatusCode::NOT_FOUND,
+            json!({"error": "Project not found"}),
+        )),
         _ => Err(respond(
             StatusCode::SERVICE_UNAVAILABLE,
             json!({"error": "Project storage failed"}),
@@ -85,21 +96,36 @@ fn error_response(error: StoreError, current: Option<RunView>) -> Response {
         ),
         StoreError::Storage(why) => {
             tracing::warn!(error = %why, "IMS run storage failed");
-            respond(StatusCode::SERVICE_UNAVAILABLE, json!({"error": "Run storage failed"}))
+            respond(
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({"error": "Run storage failed"}),
+            )
         }
     }
 }
 
 /// Loads a run and checks that its project is still there.
-async fn visible_run(state: &AppState, engine: &Arc<Engine>, run_id: &str) -> Result<RunView, Response> {
+async fn visible_run(
+    state: &AppState,
+    engine: &Arc<Engine>,
+    run_id: &str,
+) -> Result<RunView, Response> {
     if canonical_uuid(run_id).is_none() {
-        return Err(respond(StatusCode::BAD_REQUEST, json!({"error": "Invalid run ID"})));
+        return Err(respond(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "Invalid run ID"}),
+        ));
     }
     let store = engine.store.clone();
     let id = run_id.to_owned();
     let view = tokio::task::spawn_blocking(move || store.view(&id))
         .await
-        .map_err(|_| respond(StatusCode::SERVICE_UNAVAILABLE, json!({"error": "Run storage failed"})))?
+        .map_err(|_| {
+            respond(
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({"error": "Run storage failed"}),
+            )
+        })?
         .map_err(|error| error_response(error, None))?
         .ok_or_else(|| error_response(StoreError::NotFound, None))?;
     project_exists(state, &view.project_id).await?;
@@ -131,7 +157,10 @@ fn default_instruction_version() -> String {
 fn invalid_phase_levels(levels: &std::collections::BTreeMap<String, String>) -> Option<String> {
     levels.iter().find_map(|(role, level)| {
         if !super::REASONING_ROLES.contains(&role.as_str()) {
-            Some(format!("Unknown reasoningByPhase key {role}; use one of {}", super::REASONING_ROLES.join(", ")))
+            Some(format!(
+                "Unknown reasoningByPhase key {role}; use one of {}",
+                super::REASONING_ROLES.join(", ")
+            ))
         } else if !crate::chat::valid_reasoning_effort(level) {
             Some(format!("Invalid reasoningByPhase level for {role}"))
         } else {
@@ -140,7 +169,11 @@ fn invalid_phase_levels(levels: &std::collections::BTreeMap<String, String>) -> 
     })
 }
 
-pub(crate) async fn create(State(state): State<Arc<AppState>>, headers: HeaderMap, body: Bytes) -> Response {
+pub(crate) async fn create(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
     if !authorized(&headers, &state) {
         return respond(StatusCode::UNAUTHORIZED, json!({"error": "Unauthorized"}));
     }
@@ -150,16 +183,29 @@ pub(crate) async fn create(State(state): State<Arc<AppState>>, headers: HeaderMa
     if crate::provider::registered_provider(&body.provider)
         .is_none_or(|provider| !provider.enabled(&state.config) || !provider.visible(&state.config))
     {
-        return respond(StatusCode::BAD_REQUEST, json!({"error": "Unknown provider"}));
+        return respond(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "Unknown provider"}),
+        );
     }
-    if body.reasoning_effort.as_deref().is_some_and(|effort| !crate::chat::valid_reasoning_effort(effort)) {
-        return respond(StatusCode::BAD_REQUEST, json!({"error": "Invalid reasoningEffort"}));
+    if body
+        .reasoning_effort
+        .as_deref()
+        .is_some_and(|effort| !crate::chat::valid_reasoning_effort(effort))
+    {
+        return respond(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "Invalid reasoningEffort"}),
+        );
     }
     if let Some(why) = invalid_phase_levels(&body.reasoning_by_phase) {
         return respond(StatusCode::BAD_REQUEST, json!({"error": why}));
     }
     if canonical_uuid(&body.source_manifest_id).is_none() {
-        return respond(StatusCode::BAD_REQUEST, json!({"error": "Invalid sourceManifestId"}));
+        return respond(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "Invalid sourceManifestId"}),
+        );
     }
     let engine = match engine_for(&state) {
         Ok(engine) => engine,
@@ -169,9 +215,14 @@ pub(crate) async fn create(State(state): State<Arc<AppState>>, headers: HeaderMa
         return response;
     }
     let store = engine.store.clone();
-    let instruction = body.instruction_version.unwrap_or_else(default_instruction_version);
+    let instruction = body
+        .instruction_version
+        .unwrap_or_else(default_instruction_version);
     if instruction != "ims-plan-v3" {
-        return respond(StatusCode::BAD_REQUEST, json!({"error": "Unknown IMS instruction version"}));
+        return respond(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "Unknown IMS instruction version"}),
+        );
     }
     let created = tokio::task::spawn_blocking(move || {
         let agent = super::AgentChoice {
@@ -180,17 +231,36 @@ pub(crate) async fn create(State(state): State<Arc<AppState>>, headers: HeaderMa
             reasoning_effort: body.reasoning_effort,
             reasoning_by_phase: body.reasoning_by_phase,
         };
-        store.create_run(&body.project_id, &body.idempotency_key, &body.source_manifest_id, &instruction, &agent)
+        store.create_run(
+            &body.project_id,
+            &body.idempotency_key,
+            &body.source_manifest_id,
+            &instruction,
+            &agent,
+        )
     })
     .await;
     match created {
         Ok(Ok((view, true))) => {
             engine.dispatch(&view.run_id);
-            respond(StatusCode::CREATED, json!(engine.store.view(&view.run_id).ok().flatten().unwrap_or(view)))
+            respond(
+                StatusCode::CREATED,
+                json!(
+                    engine
+                        .store
+                        .view(&view.run_id)
+                        .ok()
+                        .flatten()
+                        .unwrap_or(view)
+                ),
+            )
         }
         Ok(Ok((view, false))) => respond(StatusCode::OK, json!(view)),
         Ok(Err(error)) => error_response(error, None),
-        Err(_) => respond(StatusCode::SERVICE_UNAVAILABLE, json!({"error": "Run storage failed"})),
+        Err(_) => respond(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error": "Run storage failed"}),
+        ),
     }
 }
 
@@ -219,7 +289,10 @@ pub(crate) async fn list(
     match tokio::task::spawn_blocking(move || store.list(&query.project_id)).await {
         Ok(Ok(runs)) => respond(StatusCode::OK, json!({"runs": runs})),
         Ok(Err(error)) => error_response(error, None),
-        Err(_) => respond(StatusCode::SERVICE_UNAVAILABLE, json!({"error": "Run storage failed"})),
+        Err(_) => respond(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error": "Run storage failed"}),
+        ),
     }
 }
 
@@ -289,10 +362,14 @@ pub(crate) async fn events(
     }
     let store = engine.store.clone();
     let limit = query.limit.unwrap_or(200);
-    match tokio::task::spawn_blocking(move || store.events_after(&run_id, query.after, limit)).await {
+    match tokio::task::spawn_blocking(move || store.events_after(&run_id, query.after, limit)).await
+    {
         Ok(Ok(page)) => respond(StatusCode::OK, json!(page)),
         Ok(Err(error)) => error_response(error, None),
-        Err(_) => respond(StatusCode::SERVICE_UNAVAILABLE, json!({"error": "Run storage failed"})),
+        Err(_) => respond(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error": "Run storage failed"}),
+        ),
     }
 }
 
@@ -326,7 +403,12 @@ pub(crate) async fn command(
                     engine.dispatch(&forked.run_id);
                 }
             }
-            let run = engine.store.view(&run_id).ok().flatten().unwrap_or(outcome.run);
+            let run = engine
+                .store
+                .view(&run_id)
+                .ok()
+                .flatten()
+                .unwrap_or(outcome.run);
             let forked = outcome
                 .forked
                 .and_then(|forked| engine.store.view(&forked.run_id).ok().flatten());
@@ -343,7 +425,10 @@ pub(crate) async fn command(
             };
             error_response(error, current)
         }
-        Err(_) => respond(StatusCode::SERVICE_UNAVAILABLE, json!({"error": "Run storage failed"})),
+        Err(_) => respond(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error": "Run storage failed"}),
+        ),
     }
 }
 
@@ -368,9 +453,15 @@ pub(crate) async fn artifact(
             StatusCode::OK,
             json!({"artifact": meta, "content": content, "sourceRefs": sources}),
         ),
-        Ok(Ok(None)) => respond(StatusCode::NOT_FOUND, json!({"error": "Artifact not found"})),
+        Ok(Ok(None)) => respond(
+            StatusCode::NOT_FOUND,
+            json!({"error": "Artifact not found"}),
+        ),
         Ok(Err(error)) => error_response(error, None),
-        Err(_) => respond(StatusCode::SERVICE_UNAVAILABLE, json!({"error": "Run storage failed"})),
+        Err(_) => respond(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error": "Run storage failed"}),
+        ),
     }
 }
 
@@ -407,8 +498,15 @@ pub(crate) async fn reasoning(
     let Ok(body) = serde_json::from_slice::<ReasoningBody>(&body) else {
         return respond(StatusCode::BAD_REQUEST, json!({"error": "Invalid request"}));
     };
-    if body.reasoning_effort.as_deref().is_some_and(|effort| !crate::chat::valid_reasoning_effort(effort)) {
-        return respond(StatusCode::BAD_REQUEST, json!({"error": "Invalid reasoningEffort"}));
+    if body
+        .reasoning_effort
+        .as_deref()
+        .is_some_and(|effort| !crate::chat::valid_reasoning_effort(effort))
+    {
+        return respond(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "Invalid reasoningEffort"}),
+        );
     }
     if let Some(why) = invalid_phase_levels(&body.reasoning_by_phase) {
         return respond(StatusCode::BAD_REQUEST, json!({"error": why}));
@@ -422,10 +520,25 @@ pub(crate) async fn reasoning(
     }
     let store = engine.store.clone();
     let id = run_id.clone();
-    match tokio::task::spawn_blocking(move || store.set_reasoning(&id, body.reasoning_effort, body.reasoning_by_phase, body.model)).await {
-        Ok(Ok(())) => respond(StatusCode::OK, json!(engine.store.view(&run_id).ok().flatten())),
+    match tokio::task::spawn_blocking(move || {
+        store.set_reasoning(
+            &id,
+            body.reasoning_effort,
+            body.reasoning_by_phase,
+            body.model,
+        )
+    })
+    .await
+    {
+        Ok(Ok(())) => respond(
+            StatusCode::OK,
+            json!(engine.store.view(&run_id).ok().flatten()),
+        ),
         Ok(Err(error)) => error_response(error, None),
-        Err(_) => respond(StatusCode::SERVICE_UNAVAILABLE, json!({"error": "Run storage failed"})),
+        Err(_) => respond(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error": "Run storage failed"}),
+        ),
     }
 }
 
@@ -450,11 +563,19 @@ pub(crate) async fn message(
     }
     let store = engine.store.clone();
     let id = run_id.clone();
-    match tokio::task::spawn_blocking(move || store.post_message(&id, &body.idempotency_key, &body.text)).await {
-        Ok(Ok((event_seq, accepted))) => {
-            respond(StatusCode::OK, json!({"eventSeq": event_seq, "deduplicated": !accepted}))
-        }
+    match tokio::task::spawn_blocking(move || {
+        store.post_message(&id, &body.idempotency_key, &body.text)
+    })
+    .await
+    {
+        Ok(Ok((event_seq, accepted))) => respond(
+            StatusCode::OK,
+            json!({"eventSeq": event_seq, "deduplicated": !accepted}),
+        ),
         Ok(Err(error)) => error_response(error, None),
-        Err(_) => respond(StatusCode::SERVICE_UNAVAILABLE, json!({"error": "Run storage failed"})),
+        Err(_) => respond(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error": "Run storage failed"}),
+        ),
     }
 }

@@ -161,10 +161,17 @@ pub(crate) fn freeze(
     if tool == "lock_write_repository" && args.keys().any(|key| key != "repositoryId") {
         return Err("lock_write_repository takes only the target repositoryId. You do not need it: JAIne locks the approved repository itself".into());
     }
-    let target = ["modelId", "targetModelId", "symbolId", "probeId", "title", "name"]
-        .iter()
-        .find_map(|key| args.get(*key).and_then(Value::as_str))
-        .map(|text| text.chars().take(120).collect::<String>());
+    let target = [
+        "modelId",
+        "targetModelId",
+        "symbolId",
+        "probeId",
+        "title",
+        "name",
+    ]
+    .iter()
+    .find_map(|key| args.get(*key).and_then(Value::as_str))
+    .map(|text| text.chars().take(120).collect::<String>());
     let summary = match &target {
         Some(target) => format!("{tool}: {target}"),
         None => tool.to_owned(),
@@ -182,9 +189,27 @@ pub(crate) fn freeze(
 
 /// Whether a failed call may have written something before it failed.
 fn may_be_partial(tool: &str, why: &str) -> bool {
-    let several_steps = matches!(tool, "run_ims_document_smoke" | "apply_model_proposal" | "create_process_map" | "add_process_step" | "link_document" | "link_documents_to_exclusive_model_symbol" | "set_activity_performer" | "set_activity_used_by" | "set_activity_controls" | "retarget_vertex_symbol" | "move_canvas_vertices" | "update_titles" | "delete_canvas_edge" | "delete_canvas_vertex");
+    let several_steps = matches!(
+        tool,
+        "run_ims_document_smoke"
+            | "apply_model_proposal"
+            | "create_process_map"
+            | "add_process_step"
+            | "link_document"
+            | "link_documents_to_exclusive_model_symbol"
+            | "set_activity_performer"
+            | "set_activity_used_by"
+            | "set_activity_controls"
+            | "retarget_vertex_symbol"
+            | "move_canvas_vertices"
+            | "update_titles"
+            | "delete_canvas_edge"
+            | "delete_canvas_vertex"
+    );
     // modelM8 says when it failed before its first write; invalid arguments never ran.
-    several_steps && !why.contains("Nothing was written to 2c8.") && !why.starts_with("MCP error -32602")
+    several_steps
+        && !why.contains("Nothing was written to 2c8.")
+        && !why.starts_with("MCP error -32602")
 }
 
 #[derive(Debug)]
@@ -209,12 +234,19 @@ pub(crate) trait Backend: Send + Sync {
 #[derive(Debug, PartialEq)]
 pub(crate) enum Outcome {
     /// Read result or applied write; the text goes back to the model.
-    Done { op_id: Option<String>, result: Value },
+    Done {
+        op_id: Option<String>,
+        result: Value,
+    },
     /// Not sent. Nothing changed.
     Refused { reason: String },
     /// The call answered with an error. A tool of several steps may have written some of
     /// them (`partial`); the agent reads before it tries again.
-    Rejected { op_id: String, reason: String, partial: bool },
+    Rejected {
+        op_id: String,
+        reason: String,
+        partial: bool,
+    },
     /// Outcome unknown: no further writes until a read-back settles it.
     Unknown { op_id: String, reason: String },
 }
@@ -265,11 +297,15 @@ impl<B: Backend> RunHandle<'_, B> {
         args: Map<String, Value>,
         schema_has_repository: bool,
     ) -> Outcome {
-        self.execute_traced(tool, args, schema_has_repository, None).await
+        self.execute_traced(tool, args, schema_has_repository, None)
+            .await
     }
 
     pub(crate) async fn execute_traced(
-        &self, tool: &str, args: Map<String, Value>, schema_has_repository: bool,
+        &self,
+        tool: &str,
+        args: Map<String, Value>,
+        schema_has_repository: bool,
         trace: Option<super::inference::ToolTrace>,
     ) -> Outcome {
         let Some(class) = classify(tool) else {
@@ -279,8 +315,16 @@ impl<B: Backend> RunHandle<'_, B> {
         };
         let view = match self.store.view(self.run_id) {
             Ok(Some(view)) => view,
-            Ok(None) => return Outcome::Refused { reason: "The run does not exist.".into() },
-            Err(error) => return Outcome::Refused { reason: error.to_string() },
+            Ok(None) => {
+                return Outcome::Refused {
+                    reason: "The run does not exist.".into(),
+                };
+            }
+            Err(error) => {
+                return Outcome::Refused {
+                    reason: error.to_string(),
+                };
+            }
         };
         if class == ToolClass::Read {
             let current = self.store.current_epoch(self.run_id).ok() == Some(self.epoch);
@@ -295,16 +339,27 @@ impl<B: Backend> RunHandle<'_, B> {
             )
             .await
             {
-                Ok(Ok(result)) => Outcome::Done { op_id: None, result },
-                Ok(Err(BackendError::NotSent(why) | BackendError::Rejected(why) | BackendError::Unknown(why))) => {
-                    Outcome::Refused { reason: format!("The read failed: {why}.") }
-                }
-                Err(_) => Outcome::Refused { reason: "The read timed out.".into() },
+                Ok(Ok(result)) => Outcome::Done {
+                    op_id: None,
+                    result,
+                },
+                Ok(Err(
+                    BackendError::NotSent(why)
+                    | BackendError::Rejected(why)
+                    | BackendError::Unknown(why),
+                )) => Outcome::Refused {
+                    reason: format!("The read failed: {why}."),
+                },
+                Err(_) => Outcome::Refused {
+                    reason: "The read timed out.".into(),
+                },
             };
         }
         // An approved delivery leaves nothing to write; a write now would only make the approval stale.
         if self.store.delivery_approved_current(self.run_id) {
-            return Outcome::Refused { reason: FINISHED.into() };
+            return Outcome::Refused {
+                reason: FINISHED.into(),
+            };
         }
         // A write needs a bound repository before anything else.
         let Some(repository) = view.repository_id.clone() else {
@@ -315,15 +370,26 @@ impl<B: Backend> RunHandle<'_, B> {
         if class != ToolClass::Lock {
             let decided = match self.store.decided_languages(self.run_id) {
                 Ok(decided) => decided,
-                Err(error) => return Outcome::Refused { reason: error.to_string() },
+                Err(error) => {
+                    return Outcome::Refused {
+                        reason: error.to_string(),
+                    };
+                }
             };
-            if let Err(reason) = super::languages::verify(self.backend, &repository, &decided, self.call_timeout).await {
+            if let Err(reason) =
+                super::languages::verify(self.backend, &repository, &decided, self.call_timeout)
+                    .await
+            {
                 return Outcome::Refused { reason };
             }
         }
         let frozen = match freeze(&repository, tool, args, schema_has_repository) {
             Ok(frozen) => frozen,
-            Err(reason) => return Outcome::Refused { reason: format!("{reason}.") },
+            Err(reason) => {
+                return Outcome::Refused {
+                    reason: format!("{reason}."),
+                };
+            }
         };
         let intent = OpIntent {
             tool: frozen.tool.clone(),
@@ -337,78 +403,161 @@ impl<B: Backend> RunHandle<'_, B> {
         let store = self.store.clone();
         let run_id = self.run_id.to_owned();
         let epoch = self.epoch;
-        let begun = tokio::task::spawn_blocking(move || store.begin_operation_traced(&run_id, epoch, &intent, trace)).await;
+        let begun = tokio::task::spawn_blocking(move || {
+            store.begin_operation_traced(&run_id, epoch, &intent, trace)
+        })
+        .await;
         let op_id = match begun {
             Ok(Ok(op_id)) => op_id,
-            Ok(Err(refusal)) => return Outcome::Refused { reason: format!("{refusal}.") },
-            Err(_) => return Outcome::Refused { reason: "The write intent could not be stored.".into() },
+            Ok(Err(refusal)) => {
+                return Outcome::Refused {
+                    reason: format!("{refusal}."),
+                };
+            }
+            Err(_) => {
+                return Outcome::Refused {
+                    reason: "The write intent could not be stored.".into(),
+                };
+            }
         };
         let pilot_creation = match self.store.is_pilot_creation(self.run_id, &op_id) {
             Ok(value) => value,
-            Err(_) => return Outcome::Unknown { op_id, reason: "the pilot scope could not be verified; the call was not sent".into() },
+            Err(_) => {
+                return Outcome::Unknown {
+                    op_id,
+                    reason: "the pilot scope could not be verified; the call was not sent".into(),
+                };
+            }
         };
         // From here the call may leave the server; every exit records an outcome.
         let sent = tokio::time::timeout(
             self.call_timeout,
-            self.backend.call(&frozen.tool, Value::Object(frozen.args.clone())),
+            self.backend
+                .call(&frozen.tool, Value::Object(frozen.args.clone())),
         )
         .await;
         let sent_not_sent = matches!(sent, Ok(Err(BackendError::NotSent(_))));
         let created_model = match &sent {
-            Ok(Ok(answer)) => crate::changes::created_model(&frozen.tool, &Value::Object(frozen.args.clone()), answer),
+            Ok(Ok(answer)) => crate::changes::created_model(
+                &frozen.tool,
+                &Value::Object(frozen.args.clone()),
+                answer,
+            ),
             _ => None,
         };
         let (result, evidence, outcome) = match sent {
             Ok(Ok(result)) => {
-                let model_id = result.pointer("/data/uuid").or_else(|| result.pointer("/data/model/uuid"))
-                    .and_then(Value::as_str).and_then(|id| Uuid::parse_str(id).ok()).map(|id| id.to_string());
-                let track_model = view.instruction_version == "ims-plan-v3" && frozen.tool == "create_process_model";
-                let smoke = view.instruction_version == "ims-plan-v3" && frozen.tool == "run_ims_document_smoke";
+                let model_id = result
+                    .pointer("/data/uuid")
+                    .or_else(|| result.pointer("/data/model/uuid"))
+                    .and_then(Value::as_str)
+                    .and_then(|id| Uuid::parse_str(id).ok())
+                    .map(|id| id.to_string());
+                let track_model = view.instruction_version == "ims-plan-v3"
+                    && frozen.tool == "create_process_model";
+                let smoke = view.instruction_version == "ims-plan-v3"
+                    && frozen.tool == "run_ims_document_smoke";
                 let smoke_data = result.get("data");
-                let smoke_passed = smoke_data.is_some_and(|data|
+                let smoke_passed = smoke_data.is_some_and(|data| {
                     data.get("passed").and_then(Value::as_bool) == Some(true)
-                    && data.get("cleanupVerified").and_then(Value::as_bool) == Some(true)
-                    && data.get("reused").and_then(Value::as_bool) == Some(true)
-                    && data.get("allPass").and_then(Value::as_bool) == Some(true)
-                    && data.get("attachmentVerified").and_then(Value::as_bool) == Some(true)
-                    && data.get("repositoryId").and_then(Value::as_str) == Some(frozen.args.get("repositoryId").and_then(Value::as_str).unwrap_or_default())
-                    && data.get("languageIds").and_then(Value::as_array).is_some_and(|v| !v.is_empty())
-                    && data.get("documentTypeIds").and_then(Value::as_array).is_some_and(|v| !v.is_empty())
-                    && data.get("descriptionTypeIds").and_then(Value::as_array).is_some_and(|v| !v.is_empty())
-                    && data.get("documentId").and_then(Value::as_str).is_some_and(|s| !s.is_empty()));
+                        && data.get("cleanupVerified").and_then(Value::as_bool) == Some(true)
+                        && data.get("reused").and_then(Value::as_bool) == Some(true)
+                        && data.get("allPass").and_then(Value::as_bool) == Some(true)
+                        && data.get("attachmentVerified").and_then(Value::as_bool) == Some(true)
+                        && data.get("repositoryId").and_then(Value::as_str)
+                            == Some(
+                                frozen
+                                    .args
+                                    .get("repositoryId")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default(),
+                            )
+                        && data
+                            .get("languageIds")
+                            .and_then(Value::as_array)
+                            .is_some_and(|v| !v.is_empty())
+                        && data
+                            .get("documentTypeIds")
+                            .and_then(Value::as_array)
+                            .is_some_and(|v| !v.is_empty())
+                        && data
+                            .get("descriptionTypeIds")
+                            .and_then(Value::as_array)
+                            .is_some_and(|v| !v.is_empty())
+                        && data
+                            .get("documentId")
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| !s.is_empty())
+                });
                 if smoke && !smoke_passed {
                     let why = format!("The document smoke test did not pass: {}", smoke_data.map_or_else(|| "no result".to_owned(), |data| json!({"step": data["step"], "failure": data["failure"], "cleanupErrors": data["cleanupErrors"], "fixture": data["fixture"]}).to_string()));
-                    (OpResult::Failed, json!({"reason": why, "mayBePartial": true}), Outcome::Rejected { op_id: op_id.clone(), reason: why, partial: true })
+                    (
+                        OpResult::Failed,
+                        json!({"reason": why, "mayBePartial": true}),
+                        Outcome::Rejected {
+                            op_id: op_id.clone(),
+                            reason: why,
+                            partial: true,
+                        },
+                    )
                 } else if (pilot_creation || track_model) && model_id.is_none() {
                     (OpResult::Unknown, json!({"reason": "created model id missing"}), Outcome::Unknown { op_id: op_id.clone(), reason: "the model was created but its ID was not returned; inspect the repository".into() })
                 } else {
-                    (OpResult::Succeeded, json!({"digest": frozen.digest, "smokePassed": smoke && smoke_passed, "smoke": if smoke { smoke_data } else { None }, "smokeSourceId": if smoke { frozen.args.get("sourceId") } else { None }, "smokeRelativePath": if smoke { frozen.args.get("relativePath") } else { None }, "smokeSourceSha256": if smoke { frozen.args.get("expectedSourceSha256") } else { None }, "createdModelId": if track_model { model_id.clone() } else { None }, "pilotModelId": if pilot_creation { model_id } else { None }}), Outcome::Done { op_id: Some(op_id.clone()), result })
+                    (
+                        OpResult::Succeeded,
+                        json!({"digest": frozen.digest, "smokePassed": smoke && smoke_passed, "smoke": if smoke { smoke_data } else { None }, "smokeSourceId": if smoke { frozen.args.get("sourceId") } else { None }, "smokeRelativePath": if smoke { frozen.args.get("relativePath") } else { None }, "smokeSourceSha256": if smoke { frozen.args.get("expectedSourceSha256") } else { None }, "createdModelId": if track_model { model_id.clone() } else { None }, "pilotModelId": if pilot_creation { model_id } else { None }}),
+                        Outcome::Done {
+                            op_id: Some(op_id.clone()),
+                            result,
+                        },
+                    )
                 }
-            },
+            }
             Ok(Err(BackendError::NotSent(why))) => (
                 OpResult::NotSent,
                 json!({"reason": why}),
-                Outcome::Refused { reason: format!("The call was not sent: {why}.") },
+                Outcome::Refused {
+                    reason: format!("The call was not sent: {why}."),
+                },
             ),
             // The tool answered, so the outcome is not unknown: the agent corrects or reads.
             Ok(Err(BackendError::Rejected(why))) => {
                 let partial = may_be_partial(&frozen.tool, &why);
-                (OpResult::Failed, json!({"reason": why, "mayBePartial": partial}), Outcome::Rejected { op_id: op_id.clone(), reason: why, partial })
-            },
+                (
+                    OpResult::Failed,
+                    json!({"reason": why, "mayBePartial": partial}),
+                    Outcome::Rejected {
+                        op_id: op_id.clone(),
+                        reason: why,
+                        partial,
+                    },
+                )
+            }
             Ok(Err(BackendError::Unknown(why))) => (
                 OpResult::Unknown,
                 json!({"reason": why}),
-                Outcome::Unknown { op_id: op_id.clone(), reason: why },
+                Outcome::Unknown {
+                    op_id: op_id.clone(),
+                    reason: why,
+                },
             ),
             Err(_) => (
                 OpResult::Unknown,
                 json!({"reason": "timeout"}),
-                Outcome::Unknown { op_id: op_id.clone(), reason: "the call timed out".into() },
+                Outcome::Unknown {
+                    op_id: op_id.clone(),
+                    reason: "the call timed out".into(),
+                },
             ),
         };
         // Clients that follow the changes (the plugin) are told, also after a failure that may have changed something.
         if !sent_not_sent && crate::changes::changes_models(&frozen.tool) {
-            crate::changes::record_created(&repository, &frozen.tool, &Value::Object(frozen.args.clone()), created_model);
+            crate::changes::record_created(
+                &repository,
+                &frozen.tool,
+                &Value::Object(frozen.args.clone()),
+                created_model,
+            );
         }
         let store = self.store.clone();
         let run_id = self.run_id.to_owned();
@@ -422,8 +571,12 @@ impl<B: Backend> RunHandle<'_, B> {
             // blocks further writes and becomes unknown on stop or restart.
             _ => Outcome::Unknown {
                 op_id: match &outcome {
-                    Outcome::Done { op_id: Some(id), .. } => id.clone(),
-                    Outcome::Rejected { op_id, .. } | Outcome::Unknown { op_id, .. } => op_id.clone(),
+                    Outcome::Done {
+                        op_id: Some(id), ..
+                    } => id.clone(),
+                    Outcome::Rejected { op_id, .. } | Outcome::Unknown { op_id, .. } => {
+                        op_id.clone()
+                    }
                     _ => String::new(),
                 },
                 reason: "the outcome could not be recorded".into(),

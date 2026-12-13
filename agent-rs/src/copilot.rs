@@ -1135,7 +1135,8 @@ impl crate::provider::LlmProvider for ToolLoopPlanner {
         messages: &[crate::provider::Message],
         tools: &serde_json::Value,
     ) -> Result<crate::provider::Message, Self::Error> {
-        self.send_observed(messages, tools, self.0.copilot.timeout, &|_| {}).await
+        self.send_observed(messages, tools, self.0.copilot.timeout, &|_| {})
+            .await
     }
 
     async fn send_observed(

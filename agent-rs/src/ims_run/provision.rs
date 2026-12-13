@@ -35,7 +35,9 @@ pub(super) fn locale_error(code: &str) -> String {
     } else {
         ""
     };
-    format!("\"{code}\" is not a language code{hint}. A language is written like sv_SE: two lowercase letters, an underscore, two uppercase letters")
+    format!(
+        "\"{code}\" is not a language code{hint}. A language is written like sv_SE: two lowercase letters, an underscore, two uppercase letters"
+    )
 }
 
 fn language_name(code: &str) -> &str {
@@ -52,12 +54,20 @@ fn language_name(code: &str) -> &str {
 
 /// The agent's `newRepository` argument.
 pub(super) fn parse(value: &Value) -> Result<NewRepository, String> {
-    let text = |key: &str| value.get(key).and_then(Value::as_str).map(str::trim).filter(|t| !t.is_empty());
+    let text = |key: &str| {
+        value
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+    };
     let name = text("name").ok_or("newRepository needs a name")?;
     if name.chars().count() > MAX_NAME || name.chars().any(char::is_control) {
         return Err("the repository name is not usable".into());
     }
-    let primary = text("primaryLocale").map(normalized_locale).ok_or("newRepository needs primaryLocale, for example sv_SE")?;
+    let primary = text("primaryLocale")
+        .map(normalized_locale)
+        .ok_or("newRepository needs primaryLocale, for example sv_SE")?;
     let secondary = text("secondaryLocale").map(normalized_locale);
     for code in std::iter::once(&primary).chain(secondary.as_ref()) {
         if !valid_locale(code) {
@@ -80,11 +90,18 @@ fn row_id(row: &Value) -> Option<String> {
 }
 
 /// The ids of the repositories that have this name, compared without case.
-pub(super) async fn named<B: Backend>(backend: &B, name: &str, timeout: Duration) -> Result<Vec<String>, String> {
+pub(super) async fn named<B: Backend>(
+    backend: &B,
+    name: &str,
+    timeout: Duration,
+) -> Result<Vec<String>, String> {
     const FAILED: &str = "the repository list could not be read";
     let list = tokio::time::timeout(
         timeout,
-        backend.call("list_repositories", json!({"maxResults": PAGE.to_string(), "projection": "SIMPLE"})),
+        backend.call(
+            "list_repositories",
+            json!({"maxResults": PAGE.to_string(), "projection": "SIMPLE"}),
+        ),
     )
     .await
     .map_err(|_| FAILED)?
@@ -93,7 +110,11 @@ pub(super) async fn named<B: Backend>(backend: &B, name: &str, timeout: Duration
     let wanted = name.trim().to_lowercase();
     let found: Vec<String> = rows
         .iter()
-        .filter(|row| row.get("name").and_then(Value::as_str).is_some_and(|n| n.trim().to_lowercase() == wanted))
+        .filter(|row| {
+            row.get("name")
+                .and_then(Value::as_str)
+                .is_some_and(|n| n.trim().to_lowercase() == wanted)
+        })
         .filter_map(row_id)
         .collect();
     if found.is_empty() && rows.len() >= PAGE {
@@ -103,17 +124,27 @@ pub(super) async fn named<B: Backend>(backend: &B, name: &str, timeout: Duration
 }
 
 fn created_id(value: &Value) -> Option<String> {
-    ["/data/uuid", "/data/repository/uuid", "/data/repositoryId", "/repositoryId", "/uuid"]
-        .iter()
-        .find_map(|path| value.pointer(path).and_then(Value::as_str))
-        .and_then(|id| Uuid::parse_str(id).ok())
-        .map(|id| id.to_string())
+    [
+        "/data/uuid",
+        "/data/repository/uuid",
+        "/data/repositoryId",
+        "/repositoryId",
+        "/uuid",
+    ]
+    .iter()
+    .find_map(|path| value.pointer(path).and_then(Value::as_str))
+    .and_then(|id| Uuid::parse_str(id).ok())
+    .map(|id| id.to_string())
 }
 
 /// `create_repository` makes the description type in the same call. A repository found
 /// after a lost or failed answer is used only if it is there.
 async fn described<B: Backend>(backend: &B, id: &str, timeout: Duration) -> bool {
-    let listed = tokio::time::timeout(timeout, backend.call("list_description_types", json!({"repositoryId": id}))).await;
+    let listed = tokio::time::timeout(
+        timeout,
+        backend.call("list_description_types", json!({"repositoryId": id})),
+    )
+    .await;
     let Ok(Ok(listed)) = listed else { return false };
     ["/data/data", "/data"]
         .iter()
@@ -147,11 +178,15 @@ pub(super) async fn carry_out<B: Backend>(
     let (request, sent) = match store.pending_provision(run_id) {
         Ok(Some(pending)) => pending,
         Ok(None) => return Provisioned::Nothing,
-        Err(error) => return Provisioned::Block(format!("Det godkända repot kunde inte läsas: {error}")),
+        Err(error) => {
+            return Provisioned::Block(format!("Det godkända repot kunde inte läsas: {error}"));
+        }
     };
     let name = request.name.clone();
     let retry = |why: &str| {
-        Provisioned::Block(format!("Repot {name} skapades inte än: {why}. Välj Fortsätt för att försöka igen."))
+        Provisioned::Block(format!(
+            "Repot {name} skapades inte än: {why}. Välj Fortsätt för att försöka igen."
+        ))
     };
     let existing = match named(backend, &name, timeout).await {
         Ok(existing) => existing,
@@ -159,12 +194,17 @@ pub(super) async fn carry_out<B: Backend>(
     };
     let bind = |id: &str, note: String| match store.finish_provision(run_id, epoch, id) {
         Ok(()) => Provisioned::Continue(note),
-        Err(error) => Provisioned::Block(format!("Repot {name} finns men kunde inte bindas till körningen: {error}")),
+        Err(error) => Provisioned::Block(format!(
+            "Repot {name} finns men kunde inte bindas till körningen: {error}"
+        )),
     };
     let created = |id: &str| {
-        bind(id, format!(
-            "JAIne created the approved repository {name} (id {id}) and bound it to this run. It grants no write permission: request a write decision for it before changing anything."
-        ))
+        bind(
+            id,
+            format!(
+                "JAIne created the approved repository {name} (id {id}) and bound it to this run. It grants no write permission: request a write decision for it before changing anything."
+            ),
+        )
     };
     match (existing.as_slice(), sent) {
         ([], _) => {}
@@ -182,7 +222,11 @@ pub(super) async fn carry_out<B: Backend>(
                 "The repository name {name} is already taken (id {id}), so nothing was created. Ask the user whether to use that repository, or request another name."
             ));
         }
-        _ => return Provisioned::Block(format!("Det finns flera repon med namnet {name}. Välj vilket som gäller.")),
+        _ => {
+            return Provisioned::Block(format!(
+                "Det finns flera repon med namnet {name}. Välj vilket som gäller."
+            ));
+        }
     }
     if let Err(error) = store.mark_provision_sent(run_id, epoch, true) {
         return retry(&error.to_string());
@@ -190,26 +234,38 @@ pub(super) async fn carry_out<B: Backend>(
     // Every decided language, the default first.
     let mut decided = store.decided_languages(run_id).unwrap_or_default();
     if decided.is_empty() {
-        decided = std::iter::once(request.primary_locale.clone()).chain(request.secondary_locale.clone()).collect();
+        decided = std::iter::once(request.primary_locale.clone())
+            .chain(request.secondary_locale.clone())
+            .collect();
     }
-    let languages: Vec<Value> = decided.iter().enumerate().map(|(index, code)| {
-        let mut language = json!({"name": language_name(code), "locale": code});
-        if index == 0 {
-            language["default"] = json!(true);
-        }
-        language
-    }).collect();
+    let languages: Vec<Value> = decided
+        .iter()
+        .enumerate()
+        .map(|(index, code)| {
+            let mut language = json!({"name": language_name(code), "locale": code});
+            if index == 0 {
+                language["default"] = json!(true);
+            }
+            language
+        })
+        .collect();
     // A sent creation is always awaited.
     let sent = tokio::time::timeout(
         timeout,
-        backend.call("create_repository", json!({"name": name, "languages": languages})),
+        backend.call(
+            "create_repository",
+            json!({"name": name, "languages": languages}),
+        ),
     )
     .await;
     match sent {
         Ok(Ok(result)) => {
             let id = match created_id(&result) {
                 Some(id) => Some(id),
-                None => named(backend, &name, timeout).await.ok().and_then(|ids| ids.into_iter().next()),
+                None => named(backend, &name, timeout)
+                    .await
+                    .ok()
+                    .and_then(|ids| ids.into_iter().next()),
             };
             match id {
                 Some(id) => created(&id),
@@ -219,13 +275,17 @@ pub(super) async fn carry_out<B: Backend>(
             }
         }
         // A refusal can come after the repository was made; then it is not made again.
-        Ok(Err(BackendError::NotSent(why) | BackendError::Rejected(why))) => match named(backend, &name, timeout).await {
-            Ok(ids) if ids.is_empty() => {
-                let _ = store.mark_provision_sent(run_id, epoch, false);
-                retry(&why)
+        Ok(Err(BackendError::NotSent(why) | BackendError::Rejected(why))) => {
+            match named(backend, &name, timeout).await {
+                Ok(ids) if ids.is_empty() => {
+                    let _ = store.mark_provision_sent(run_id, epoch, false);
+                    retry(&why)
+                }
+                _ => Provisioned::Block(format!(
+                    "Repot {name} blev inte komplett: {why}. Åtgärda det i 2c8 och välj Fortsätt."
+                )),
             }
-            _ => Provisioned::Block(format!("Repot {name} blev inte komplett: {why}. Åtgärda det i 2c8 och välj Fortsätt.")),
-        },
+        }
         Ok(Err(BackendError::Unknown(_))) | Err(_) => Provisioned::Block(format!(
             "Det är oklart om repot {name} skapades. Välj Fortsätt så kontrollerar JAIne det innan något görs om."
         )),

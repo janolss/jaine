@@ -946,7 +946,15 @@ fn modelm8_stdio_probe_uses_placeholder_environment_and_no_tools() {
     limited_env.push(("MODELM8_TIMEOUT_MS", "500"));
     let large = fixture.run_args(&["doctor", "--modelm8"], &limited_env);
     assert!(!large.status.success(), "{}", text(&large));
-    assert!(text(&large).contains("timed out"), "{}", text(&large));
+    // The message over the limit is refused: as a failed read, or as a timeout where the
+    // transport only stops answering.
+    assert!(
+        ["request failed", "timed out"]
+            .iter()
+            .any(|why| text(&large).contains(why)),
+        "{}",
+        text(&large)
+    );
     assert!(!text(&large).contains(&"x".repeat(100)));
     assert_eq!(
         fs::read_to_string(requests).unwrap(),

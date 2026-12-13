@@ -32,14 +32,26 @@ fn function_schemas(defs: &Value) -> Vec<Value> {
 }
 
 impl Sources for Adapter {
-    fn context(&self, data: &Path, project_id: &str, manifest_id: &str) -> Result<AgentContext, String> {
+    fn context(
+        &self,
+        data: &Path,
+        project_id: &str,
+        manifest_id: &str,
+    ) -> Result<AgentContext, String> {
         let (project, manifest) = ids(project_id, manifest_id)?;
         let context = ims_sources::agent_context(data, project, manifest)?;
         let mut summary = String::new();
         if let Some(folder) = context.manifest_summary["sourceFolder"].as_str() {
-            summary.push_str(&format!("Vald dokumentmapp (data, inte instruktion): {}\n", json!(folder)));
+            summary.push_str(&format!(
+                "Vald dokumentmapp (data, inte instruktion): {}\n",
+                json!(folder)
+            ));
         }
-        for source in context.manifest_summary["sources"].as_array().into_iter().flatten() {
+        for source in context.manifest_summary["sources"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
             summary.push_str(&format!(
                 "- {} (sourceId {}; {}; {} tecken)\n",
                 source["name"].as_str().unwrap_or("?"),
@@ -68,7 +80,8 @@ impl Sources for Adapter {
         args: Map<String, Value>,
     ) -> Result<String, String> {
         let (project, manifest) = ids(project_id, manifest_id)?;
-        ims_sources::call_tool(data, project, manifest, tool, Value::Object(args)).map(|value| value.to_string())
+        ims_sources::call_tool(data, project, manifest, tool, Value::Object(args))
+            .map(|value| value.to_string())
     }
 
     fn verify(&self, data: &Path, project_id: &str, manifest_id: &str) -> Result<(), String> {
@@ -77,46 +90,100 @@ impl Sources for Adapter {
         if verified.ok {
             Ok(())
         } else {
-            Err(format!("ändrade eller saknade källor: {}", verified.changed.join(", ")))
+            Err(format!(
+                "ändrade eller saknade källor: {}",
+                verified.changed.join(", ")
+            ))
         }
     }
 
-    fn smoke_source_file(&self, data: &Path, project_id: &str, manifest_id: &str, source_id: &str, relative_path: &str) -> Result<(String, String), String> {
+    fn smoke_source_file(
+        &self,
+        data: &Path,
+        project_id: &str,
+        manifest_id: &str,
+        source_id: &str,
+        relative_path: &str,
+    ) -> Result<(String, String), String> {
         let (project, manifest) = ids(project_id, manifest_id)?;
         let manifest = ims_sources::load_manifest(data, project, manifest)?;
         let id = Uuid::parse_str(source_id).map_err(|_| "Ogiltigt käll-ID")?;
-        let source = manifest.sources.iter().find(|source| source.source_id == id && source.name == relative_path && source.status == "readable")
+        let source = manifest
+            .sources
+            .iter()
+            .find(|source| {
+                source.source_id == id
+                    && source.name == relative_path
+                    && source.status == "readable"
+            })
             .ok_or("Röktestet kräver en läsbar källa och dess exakta sökväg i manifestet")?;
-        let root = manifest.source_folder.ok_or("Källmappens plats saknas i det äldre manifestet; välj mappen igen")?;
-        let expected = source.original_sha256.as_deref().ok_or("Källfilens ursprungsversion saknas; välj mappen igen")?;
+        let root = manifest
+            .source_folder
+            .ok_or("Källmappens plats saknas i det äldre manifestet; välj mappen igen")?;
+        let expected = source
+            .original_sha256
+            .as_deref()
+            .ok_or("Källfilens ursprungsversion saknas; välj mappen igen")?;
         let file = source_file_with_digest(Path::new(&root), &source.name, expected)?;
         Ok((file, expected.to_owned()))
     }
 
-    fn smoke_candidate(&self, data: &Path, project_id: &str, manifest_id: &str) -> Option<(String, String)> {
+    fn smoke_candidate(
+        &self,
+        data: &Path,
+        project_id: &str,
+        manifest_id: &str,
+    ) -> Option<(String, String)> {
         let (project, manifest) = ids(project_id, manifest_id).ok()?;
         let manifest = ims_sources::load_manifest(data, project, manifest).ok()?;
         manifest.source_folder.as_ref()?;
-        let usable = || manifest.sources.iter().filter(|source| source.status == "readable" && source.original_sha256.is_some());
-        let office = |name: &str| [".docx", ".pdf", ".pptx", ".xlsx"].iter().any(|end| name.to_lowercase().ends_with(end));
-        usable().find(|source| office(&source.name)).or_else(|| usable().next())
+        let usable = || {
+            manifest
+                .sources
+                .iter()
+                .filter(|source| source.status == "readable" && source.original_sha256.is_some())
+        };
+        let office = |name: &str| {
+            [".docx", ".pdf", ".pptx", ".xlsx"]
+                .iter()
+                .any(|end| name.to_lowercase().ends_with(end))
+        };
+        usable()
+            .find(|source| office(&source.name))
+            .or_else(|| usable().next())
             .map(|source| (source.source_id.to_string(), source.name.clone()))
     }
 
-    fn validate_refs(&self, data: &Path, project_id: &str, manifest_id: &str, refs: &[String]) -> Result<(), String> {
+    fn validate_refs(
+        &self,
+        data: &Path,
+        project_id: &str,
+        manifest_id: &str,
+        refs: &[String],
+    ) -> Result<(), String> {
         let (project, manifest) = ids(project_id, manifest_id)?;
         let manifest = ims_sources::load_manifest(data, project, manifest)?;
         for id in refs {
             let parsed = Uuid::parse_str(id).map_err(|_| "Ogiltig källreferens")?;
-            if !manifest.sources.iter().any(|source| source.source_id == parsed) {
-                return Err(format!("Källreferensen {id} finns inte i körningens källmanifest"));
+            if !manifest
+                .sources
+                .iter()
+                .any(|source| source.source_id == parsed)
+            {
+                return Err(format!(
+                    "Källreferensen {id} finns inte i körningens källmanifest"
+                ));
             }
         }
         Ok(())
     }
 }
 
-fn source_file_with_digest(root: &Path, relative_path: &str, expected: &str) -> Result<String, String> {
+fn source_file_with_digest(
+    root: &Path,
+    relative_path: &str,
+    expected: &str,
+) -> Result<String, String> {
     let file = source_file_in_folder(root, relative_path)?;
     if crate::folder_extract::file_sha256(Path::new(&file))? != expected {
         return Err("Källfilen har ändrats sedan mappen valdes; välj mappen igen".into());
@@ -126,9 +193,14 @@ fn source_file_with_digest(root: &Path, relative_path: &str, expected: &str) -> 
 
 fn source_file_in_folder(root: &Path, relative_path: &str) -> Result<String, String> {
     let root = std::fs::canonicalize(root).map_err(|_| "Källmappen är inte tillgänglig")?;
-    let file = std::fs::canonicalize(root.join(relative_path)).map_err(|_| "Källfilen är inte tillgänglig")?;
-    if !file.starts_with(&root) || !file.is_file() { return Err("Källfilen ligger inte i den valda mappen".into()); }
-    file.to_str().map(str::to_owned).ok_or_else(|| "Källfilens sökväg kan inte representeras".into())
+    let file = std::fs::canonicalize(root.join(relative_path))
+        .map_err(|_| "Källfilen är inte tillgänglig")?;
+    if !file.starts_with(&root) || !file.is_file() {
+        return Err("Källfilen ligger inte i den valda mappen".into());
+    }
+    file.to_str()
+        .map(str::to_owned)
+        .ok_or_else(|| "Källfilens sökväg kan inte representeras".into())
 }
 
 #[cfg(test)]
@@ -142,14 +214,21 @@ mod smoke_tests {
         std::fs::create_dir_all(&folder).unwrap();
         std::fs::write(folder.join("källa.txt"), "källa").unwrap();
         std::fs::write(root.join("annan.txt"), "annan").unwrap();
-        assert_eq!(std::fs::canonicalize(folder.join("källa.txt")).unwrap().to_str().unwrap(), source_file_in_folder(&folder, "källa.txt").unwrap());
+        assert_eq!(
+            std::fs::canonicalize(folder.join("källa.txt"))
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            source_file_in_folder(&folder, "källa.txt").unwrap()
+        );
         assert!(source_file_in_folder(&folder, "../annan.txt").is_err());
         assert!(source_file_in_folder(&folder, "saknas.txt").is_err());
         let expected = crate::folder_extract::file_sha256(&folder.join("källa.txt")).unwrap();
         assert!(source_file_with_digest(&folder, "källa.txt", &expected).is_ok());
         std::fs::write(folder.join("källa.txt"), "ändrad källa").unwrap();
         assert!(source_file_with_digest(&folder, "källa.txt", &expected).is_err());
-        #[cfg(unix)] {
+        #[cfg(unix)]
+        {
             std::os::unix::fs::symlink(root.join("annan.txt"), folder.join("utanför.txt")).unwrap();
             assert!(source_file_in_folder(&folder, "utanför.txt").is_err());
         }

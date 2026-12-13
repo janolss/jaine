@@ -38,11 +38,13 @@ pub(crate) fn full() -> bool {
 
 /// Sets up logging. A second call is ignored.
 pub(crate) fn start(data: Option<&Path>) -> bool {
-    let enabled = std::env::var("JAINE_DEBUG_LOG").is_ok_and(|value| matches!(value.as_str(), "1" | "true"));
+    let enabled =
+        std::env::var("JAINE_DEBUG_LOG").is_ok_and(|value| matches!(value.as_str(), "1" | "true"));
     let _ = ACTIVE.set(LogState {
         path: data.map(|dir| dir.join(FILE)),
         enabled,
-        full: std::env::var("JAINE_DEBUG_LOG_FULL").is_ok_and(|value| matches!(value.as_str(), "1" | "true")),
+        full: std::env::var("JAINE_DEBUG_LOG_FULL")
+            .is_ok_and(|value| matches!(value.as_str(), "1" | "true")),
         secrets: Mutex::new(Vec::new()),
         write: Mutex::new(()),
     });
@@ -69,9 +71,18 @@ pub(crate) fn path() -> Option<PathBuf> {
 
 fn secret_key(key: &str) -> bool {
     let lower = key.to_lowercase();
-    ["apikey", "api_key", "api-key", "authorization", "token", "password", "secret", "credential"]
-        .iter()
-        .any(|word| lower.contains(word))
+    [
+        "apikey",
+        "api_key",
+        "api-key",
+        "authorization",
+        "token",
+        "password",
+        "secret",
+        "credential",
+    ]
+    .iter()
+    .any(|word| lower.contains(word))
 }
 
 fn clean(value: &Value, secrets: &[String]) -> Value {
@@ -79,12 +90,18 @@ fn clean(value: &Value, secrets: &[String]) -> Value {
         Value::Object(map) => Value::Object(
             map.iter()
                 .map(|(key, inner)| {
-                    let inner = if secret_key(key) && inner.is_string() { json!("***") } else { clean(inner, secrets) };
+                    let inner = if secret_key(key) && inner.is_string() {
+                        json!("***")
+                    } else {
+                        clean(inner, secrets)
+                    };
                     (key.clone(), inner)
                 })
                 .collect::<Map<_, _>>(),
         ),
-        Value::Array(items) => Value::Array(items.iter().map(|item| clean(item, secrets)).collect()),
+        Value::Array(items) => {
+            Value::Array(items.iter().map(|item| clean(item, secrets)).collect())
+        }
         Value::String(text) => {
             let mut text = text.clone();
             for secret in secrets {
@@ -92,7 +109,9 @@ fn clean(value: &Value, secrets: &[String]) -> Value {
             }
             if let Some(at) = text.find("Bearer ") {
                 let start = at + "Bearer ".len();
-                let end = text[start..].find(char::is_whitespace).map_or(text.len(), |n| start + n);
+                let end = text[start..]
+                    .find(char::is_whitespace)
+                    .map_or(text.len(), |n| start + n);
                 text.replace_range(at..end, "Bearer ***");
             }
             Value::String(if text.chars().count() > MAX_STRING {
@@ -108,7 +127,9 @@ fn clean(value: &Value, secrets: &[String]) -> Value {
 
 /// Writes one line. Does nothing when logging is off. Never fails the caller.
 pub(crate) fn log(kind: &str, fields: Value) {
-    let Some(active) = ACTIVE.get().filter(|active| active.enabled) else { return };
+    let Some(active) = ACTIVE.get().filter(|active| active.enabled) else {
+        return;
+    };
     let Some(path) = &active.path else { return };
     let secrets = active.secrets.lock().map(|s| s.clone()).unwrap_or_default();
     let mut entry = Map::new();
@@ -168,8 +189,12 @@ fn timestamp(millis: u128) -> String {
 
 /// The last `max_bytes` of the log, from a whole line.
 pub(crate) fn tail(max_bytes: u64) -> String {
-    let Some(path) = path() else { return String::new() };
-    let Ok(mut file) = std::fs::File::open(&path) else { return String::new() };
+    let Some(path) = path() else {
+        return String::new();
+    };
+    let Ok(mut file) = std::fs::File::open(&path) else {
+        return String::new();
+    };
     use std::io::{Read, Seek, SeekFrom};
     let length = file.metadata().map(|m| m.len()).unwrap_or(0);
     let start = length.saturating_sub(max_bytes);
@@ -178,7 +203,9 @@ pub(crate) fn tail(max_bytes: u64) -> String {
     let _ = file.read_to_end(&mut bytes);
     let text = String::from_utf8_lossy(&bytes).into_owned();
     if start > 0 {
-        text.split_once('\n').map(|(_, rest)| rest.to_owned()).unwrap_or_default()
+        text.split_once('\n')
+            .map(|(_, rest)| rest.to_owned())
+            .unwrap_or_default()
     } else {
         text
     }
@@ -186,14 +213,20 @@ pub(crate) fn tail(max_bytes: u64) -> String {
 
 /// Empties the log and removes the rotated one.
 pub(crate) fn clear() -> bool {
-    let Some(active) = ACTIVE.get() else { return false };
+    let Some(active) = ACTIVE.get() else {
+        return false;
+    };
     let _guard = active.write.lock();
     active.path.as_deref().is_some_and(clear_files)
 }
 
 fn clear_files(path: &Path) -> bool {
     let rotated = std::fs::remove_file(path.with_extension("log.1"));
-    std::fs::write(path, b"").is_ok() && rotated.map_or_else(|error| error.kind() == std::io::ErrorKind::NotFound, |()| true)
+    std::fs::write(path, b"").is_ok()
+        && rotated.map_or_else(
+            |error| error.kind() == std::io::ErrorKind::NotFound,
+            |()| true,
+        )
 }
 
 use axum::{
@@ -235,7 +268,9 @@ fn routine_poll(method: &str, path: &str, status: StatusCode, ms: u64) -> bool {
     if method != "GET" || status != StatusCode::OK || ms >= 250 {
         return false;
     }
-    let Some(rest) = path.strip_prefix("/v1/ims/runs/") else { return false };
+    let Some(rest) = path.strip_prefix("/v1/ims/runs/") else {
+        return false;
+    };
     let (run, suffix) = rest.split_once('/').unwrap_or((rest, ""));
     !run.is_empty() && matches!(suffix, "" | "events")
 }
@@ -246,10 +281,23 @@ pub(crate) async fn get_log(
     headers: HeaderMap,
     axum::extract::Query(query): axum::extract::Query<std::collections::HashMap<String, String>>,
 ) -> Response {
-    if !crate::auth_ok(headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()), &state.config.agent_token) {
-        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "Unauthorized"}))).into_response();
+    if !crate::auth_ok(
+        headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok()),
+        &state.config.agent_token,
+    ) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"error": "Unauthorized"})),
+        )
+            .into_response();
     }
-    let bytes = query.get("bytes").and_then(|v| v.parse::<u64>().ok()).unwrap_or(200_000).clamp(1_000, 2_000_000);
+    let bytes = query
+        .get("bytes")
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(200_000)
+        .clamp(1_000, 2_000_000);
     let text = tail(bytes);
     (
         StatusCode::OK,
@@ -263,9 +311,21 @@ pub(crate) async fn get_log(
         .into_response()
 }
 
-pub(crate) async fn delete_log(State(state): State<Arc<crate::AppState>>, headers: HeaderMap) -> Response {
-    if !crate::auth_ok(headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()), &state.config.agent_token) {
-        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "Unauthorized"}))).into_response();
+pub(crate) async fn delete_log(
+    State(state): State<Arc<crate::AppState>>,
+    headers: HeaderMap,
+) -> Response {
+    if !crate::auth_ok(
+        headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok()),
+        &state.config.agent_token,
+    ) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"error": "Unauthorized"})),
+        )
+            .into_response();
     }
     let cleared = clear();
     (StatusCode::OK, Json(json!({"cleared": cleared}))).into_response()
@@ -324,7 +384,12 @@ mod polling_tests {
         assert!(!routine_poll("GET", events, StatusCode::OK, 250));
         assert!(!routine_poll("GET", events, StatusCode::UNAUTHORIZED, 5));
         assert!(!routine_poll("GET", "/v1/ims/runs", StatusCode::OK, 5));
-        assert!(!routine_poll("GET", "/v1/ims/runs/run-1/artifacts/a", StatusCode::OK, 5));
+        assert!(!routine_poll(
+            "GET",
+            "/v1/ims/runs/run-1/artifacts/a",
+            StatusCode::OK,
+            5
+        ));
         assert!(!routine_poll("POST", status, StatusCode::OK, 5));
     }
 }

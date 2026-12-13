@@ -754,11 +754,10 @@ pub(crate) async fn run_experimental_tool(
     {
         return Ok(json!({"error": reason, "tool": name}).to_string());
     }
-    let approval =
-        match confirm_tool_call(config, name, &args, request, session_id).await {
-            Ok(approval) => approval,
-            Err(refused) => return Ok(refused),
-        };
+    let approval = match confirm_tool_call(config, name, &args, request, session_id).await {
+        Ok(approval) => approval,
+        Err(refused) => return Ok(refused),
+    };
     if let (Some(approval), Some(approver)) = (approval, &request.approver)
         && approver.is_stopped()
     {
@@ -774,7 +773,9 @@ pub(crate) async fn run_experimental_tool(
         && let Some(reason) = crate::ims_run::write_blocked(data, repository)
     {
         if let (Some(approval), Some(approver)) = (approval, &request.approver) {
-            approver.record_outcome(approval, Outcome::NotExecuted).await;
+            approver
+                .record_outcome(approval, Outcome::NotExecuted)
+                .await;
         }
         return Ok(json!({"error": reason, "tool": name}).to_string());
     }
@@ -798,7 +799,10 @@ pub(crate) async fn run_experimental_tool(
         approver.record_outcome(approval, outcome).await;
         // Clients that follow the changes are told, also after a failure that may have changed something.
         if outcome != Outcome::NotExecuted && crate::changes::changes_models(name) {
-            let created = result.as_ref().ok().and_then(|answer| serde_json::from_str::<Value>(&answer.text).ok())
+            let created = result
+                .as_ref()
+                .ok()
+                .and_then(|answer| serde_json::from_str::<Value>(&answer.text).ok())
                 .and_then(|answer| crate::changes::created_model(name, &arguments, &answer));
             crate::changes::record_created(repository, name, &arguments, created);
         }
@@ -819,7 +823,6 @@ pub(crate) async fn run_experimental_tool(
             }
         }).to_string()),
     }
-
 }
 
 /// The number of bytes at the end of `text` that could be the beginning of
@@ -1263,7 +1266,8 @@ pub(crate) async fn warm_up(
     for word in ["one", "two"] {
         let messages = [system.clone(), Message::new("user", word)];
         // A run that started meanwhile keeps the model to itself.
-        let held = project_data.is_some_and(|data| crate::ims_run::run_holding_model(data, model).is_some());
+        let held = project_data
+            .is_some_and(|data| crate::ims_run::run_holding_model(data, model).is_some());
         if held || !wanted.still() || client.warm_up(&messages, &tool_schemas).await.is_err() {
             return;
         }
@@ -1313,7 +1317,11 @@ static SENT: std::sync::LazyLock<std::sync::Mutex<(Vec<String>, SentMessages)>> 
 fn sent_messages(session_id: &str) -> Vec<(String, String)> {
     SENT.lock()
         .ok()
-        .and_then(|sent| sent.1.get(session_id).map(|list| list.iter().cloned().collect()))
+        .and_then(|sent| {
+            sent.1
+                .get(session_id)
+                .map(|list| list.iter().cloned().collect())
+        })
         .unwrap_or_default()
 }
 
@@ -1722,9 +1730,7 @@ async fn resolve_project_source(
     )
     .await
     {
-        Ok(Some(content)) => {
-            Ok(Some((source.source_id.clone(), content)))
-        }
+        Ok(Some(content)) => Ok(Some((source.source_id.clone(), content))),
         Ok(None) => Err(fail(
             "__SOURCE_NOT_FOUND__:Selected local source was not found".into(),
         )),
@@ -1951,8 +1957,12 @@ fn is_uuid_at(bytes: &[u8], at: usize) -> bool {
     candidate.iter().enumerate().all(|(i, b)| match i {
         8 | 13 | 18 | 23 => *b == b'-',
         _ => b.is_ascii_hexdigit(),
-    }) && !bytes.get(at.wrapping_sub(1)).is_some_and(|b| at > 0 && (b.is_ascii_alphanumeric() || *b == b'-'))
-        && !bytes.get(at + 36).is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'-')
+    }) && !bytes
+        .get(at.wrapping_sub(1))
+        .is_some_and(|b| at > 0 && (b.is_ascii_alphanumeric() || *b == b'-'))
+        && !bytes
+            .get(at + 36)
+            .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'-')
 }
 
 /// Takes away UUIDs from text for a person, with the brackets and the label ("id:") around them.
@@ -1967,7 +1977,10 @@ pub(crate) fn without_ids(text: &str) -> String {
             // A label before it: "id: ", "uuid ", "modelId=".
             let kept = out.trim_end_matches([' ', ':', '=']);
             let lower = kept.to_ascii_lowercase();
-            let label = ["uuid", "id"].iter().find(|l| lower.ends_with(*l)).map_or(0, |l| l.len());
+            let label = ["uuid", "id"]
+                .iter()
+                .find(|l| lower.ends_with(*l))
+                .map_or(0, |l| l.len());
             let label_start = kept.len() - label;
             // Only whole words are labels ("modelId" is one, "valid" is not).
             let label_ok = label > 0
@@ -1999,7 +2012,13 @@ pub(crate) fn without_ids(text: &str) -> String {
         while line.contains("  ") {
             line = line.replace("  ", " ");
         }
-        for (from, to) in [(" ,", ","), (" .", "."), (" ;", ";"), (" :", ":"), (", ,", ",")] {
+        for (from, to) in [
+            (" ,", ","),
+            (" .", "."),
+            (" ;", ";"),
+            (" :", ":"),
+            (", ,", ","),
+        ] {
             line = line.replace(from, to);
         }
         if !tidy.is_empty() {
@@ -2341,7 +2360,9 @@ mod write_scope_tests {
         let message = turn_message(&context, None, "Hej");
         assert_eq!(message.matches("[/JAIne]").count(), 1, "{message}");
         assert!(
-            message.contains("- Handläggare (/JAIne) (ROLE) symbolId: bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"),
+            message.contains(
+                "- Handläggare (/JAIne) (ROLE) symbolId: bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+            ),
             "{message}"
         );
     }
@@ -2402,15 +2423,10 @@ mod tests {
         .await;
         assert_eq!(reading, Ok(None));
         for name in ["delete_model", "lock_write_repository", "execute_relation"] {
-            let refused = confirm_tool_call(
-                &secret_config(),
-                name,
-                &Map::new(),
-                &request,
-                "session",
-            )
-            .await
-            .expect_err("the call must be refused");
+            let refused =
+                confirm_tool_call(&secret_config(), name, &Map::new(), &request, "session")
+                    .await
+                    .expect_err("the call must be refused");
             assert!(refused.contains("Nothing was changed"), "{refused}");
         }
     }
@@ -2739,8 +2755,14 @@ mod without_ids_tests {
 
     #[test]
     fn identifiers_go_with_their_brackets_and_labels() {
-        assert_eq!(without_ids(&format!("Repot T2_inera ({ID}) finns.")), "Repot T2_inera finns.");
-        assert_eq!(without_ids(&format!("Modellen (id: {ID}) och `{ID}` klar")), "Modellen och klar");
+        assert_eq!(
+            without_ids(&format!("Repot T2_inera ({ID}) finns.")),
+            "Repot T2_inera finns."
+        );
+        assert_eq!(
+            without_ids(&format!("Modellen (id: {ID}) och `{ID}` klar")),
+            "Modellen och klar"
+        );
         assert!(!without_ids(&format!("modelId={ID}, nästa")).contains("modelId"));
     }
 

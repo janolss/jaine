@@ -76,7 +76,11 @@ impl ContextValue {
         let observed_at = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |at| at.as_millis() as i64);
-        Self { tokens, source, observed_at }
+        Self {
+            tokens,
+            source,
+            observed_at,
+        }
     }
 }
 
@@ -108,7 +112,9 @@ pub struct ContextDescription {
 pub enum InferenceEvent {
     /// The request as the adapter sends it, without its text.
     Prompt(crate::fingerprint::PromptFingerprint),
-    RequestBody { bytes: usize },
+    RequestBody {
+        bytes: usize,
+    },
     ResponseHeaders,
     ResponseData,
     Usage(InferenceUsage),
@@ -297,8 +303,14 @@ impl LlmProvider for ModelClient {
         observe: &InferenceObserver<'_>,
     ) -> Result<Message, Self::Error> {
         match self {
-            Self::Ollama(client) => client.send_observed(messages, tools, timeout, observe).await.map_err(Into::into),
-            Self::CopilotTools(client) => client.send_observed(messages, tools, timeout, observe).await.map_err(Into::into),
+            Self::Ollama(client) => client
+                .send_observed(messages, tools, timeout, observe)
+                .await
+                .map_err(Into::into),
+            Self::CopilotTools(client) => client
+                .send_observed(messages, tools, timeout, observe)
+                .await
+                .map_err(Into::into),
             _ => self.send(messages, tools).await,
         }
     }

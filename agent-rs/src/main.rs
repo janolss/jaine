@@ -9,10 +9,10 @@ mod copilot;
 mod debuglog;
 mod doctor;
 mod doctor_modelm8;
-mod grounded;
 mod fingerprint;
 mod folder_extract;
 mod folder_picker;
+mod grounded;
 mod ims_run;
 mod journal;
 mod mcp;
@@ -455,7 +455,14 @@ async fn warm_up_chat(
         state
             .warmups
             .start((model.clone(), thinking.clone()), |wanted| async move {
-                chat::warm_up(&owned.config, &model, thinking.as_deref(), &wanted, owned.project_data.as_deref()).await;
+                chat::warm_up(
+                    &owned.config,
+                    &model,
+                    thinking.as_deref(),
+                    &wanted,
+                    owned.project_data.as_deref(),
+                )
+                .await;
             });
     }
     model_selection_response(StatusCode::ACCEPTED, json!({"warming": warming}))
@@ -1818,7 +1825,10 @@ fn router_with_project_data(
     Router::new()
         .route("/health", get(health))
         .route("/v1/capabilities", get(capabilities_handler))
-        .route("/v1/debug-log", get(debuglog::get_log).delete(debuglog::delete_log))
+        .route(
+            "/v1/debug-log",
+            get(debuglog::get_log).delete(debuglog::delete_log),
+        )
         .route("/v1/modelm8/stop", post(stop_modelm8))
         .route("/v1/modelm8/api-key", post(start_modelm8_with_key))
         .route("/v1/providers", get(providers_handler))
@@ -1853,19 +1863,37 @@ fn router_with_project_data(
             post(bind_session_project).get(read_session_project),
         )
         .route("/v1/projects", post(projects::create).get(projects::list))
-        .route("/v1/ims/runs", post(ims_run::routes::create).get(ims_run::routes::list))
+        .route(
+            "/v1/ims/runs",
+            post(ims_run::routes::create).get(ims_run::routes::list),
+        )
         .route("/v1/ims/runs/{run_id}", get(ims_run::routes::get))
         .route("/v1/ims/runs/{run_id}/events", get(ims_run::routes::events))
-        .route("/v1/ims/runs/{run_id}/commands", post(ims_run::routes::command))
-        .route("/v1/ims/runs/{run_id}/messages", post(ims_run::routes::message))
-        .route("/v1/ims/runs/{run_id}/reasoning", post(ims_run::routes::reasoning))
-        .route("/v1/ims/runs/{run_id}/delivery-check", get(ims_run::routes::delivery_check))
+        .route(
+            "/v1/ims/runs/{run_id}/commands",
+            post(ims_run::routes::command),
+        )
+        .route(
+            "/v1/ims/runs/{run_id}/messages",
+            post(ims_run::routes::message),
+        )
+        .route(
+            "/v1/ims/runs/{run_id}/reasoning",
+            post(ims_run::routes::reasoning),
+        )
+        .route(
+            "/v1/ims/runs/{run_id}/delivery-check",
+            get(ims_run::routes::delivery_check),
+        )
         .route(
             "/v1/ims/runs/{run_id}/artifacts/{artifact_id}",
             get(ims_run::routes::artifact),
         )
         .route("/v1/project-pages", get(projects::list_page))
-        .route("/v1/projects/{id}", get(projects::get).delete(projects::delete))
+        .route(
+            "/v1/projects/{id}",
+            get(projects::get).delete(projects::delete),
+        )
         .route("/v1/projects/{id}/artifacts", get(projects::list_artifacts))
         .route(
             "/v1/projects/{id}/artifact-pages",

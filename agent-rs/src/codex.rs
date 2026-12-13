@@ -602,12 +602,21 @@ impl<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin> Connection<R, W> {
             // Streaming deltas are only logged in the full log.
             match &message {
                 Ok(event) => {
-                    let delta = event.get("method").and_then(Value::as_str).is_some_and(|method| method.contains("delta"));
+                    let delta = event
+                        .get("method")
+                        .and_then(Value::as_str)
+                        .is_some_and(|method| method.contains("delta"));
                     if !delta || crate::debuglog::full() {
-                        crate::debuglog::log("codex.message", serde_json::json!({"message": event}));
+                        crate::debuglog::log(
+                            "codex.message",
+                            serde_json::json!({"message": event}),
+                        );
                     }
                 }
-                Err(_) => crate::debuglog::log("codex.message", serde_json::json!({"unparsable": String::from_utf8_lossy(&line)})),
+                Err(_) => crate::debuglog::log(
+                    "codex.message",
+                    serde_json::json!({"unparsable": String::from_utf8_lossy(&line)}),
+                ),
             }
         }
         message.map_err(|_| "Codex svarade med ogiltiga data")
@@ -844,8 +853,19 @@ pub(crate) fn test_planner(parent: &Path, agent: &crate::config::Config) -> Plan
     crate::settings_store::save_codex_enabled(parent, true).unwrap();
     let cli = crate::test_support::example("mock-codex");
     let hash: String = Sha256::digest(std::fs::read(&cli).unwrap())
-        .iter().map(|byte| format!("{byte:02x}")).collect();
-    Planner::new(Config { cli, state, test_hash: Some(hash) }, "model", agent, false)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    Planner::new(
+        Config {
+            cli,
+            state,
+            test_hash: Some(hash),
+        },
+        "model",
+        agent,
+        false,
+    )
 }
 
 #[cfg(test)]
@@ -960,19 +980,47 @@ mod tests {
     #[tokio::test]
     async fn a_failed_turn_names_the_kind_of_error_in_fixed_words() {
         let failed = |info: &str| {
-            format!("{{\"method\":\"turn/completed\",\"params\":{{\"turn\":{{\"id\":\"t\",\"status\":\"failed\",\"error\":{{\"message\":\"secret text\",\"codexErrorInfo\":{info}}}}}}}}}\n")
+            format!(
+                "{{\"method\":\"turn/completed\",\"params\":{{\"turn\":{{\"id\":\"t\",\"status\":\"failed\",\"error\":{{\"message\":\"secret text\",\"codexErrorInfo\":{info}}}}}}}}}\n"
+            )
         };
         let run = |info: &str| {
             let input = failed(info).into_bytes();
-            async move { Connection::new(BufReader::new(&input[..]), tokio::io::sink()).finish_turn("t").await.unwrap_err() }
+            async move {
+                Connection::new(BufReader::new(&input[..]), tokio::io::sink())
+                    .finish_turn("t")
+                    .await
+                    .unwrap_err()
+            }
         };
-        assert!(run("\"usageLimitExceeded\"").await.contains("användningsgräns"));
-        assert!(run("{\"serverOverloaded\":{}}").await.contains("överbelastat"));
-        assert!(run("\"contextWindowExceeded\"").await.contains("kontextfönster"));
+        assert!(
+            run("\"usageLimitExceeded\"")
+                .await
+                .contains("användningsgräns")
+        );
+        assert!(
+            run("{\"serverOverloaded\":{}}")
+                .await
+                .contains("överbelastat")
+        );
+        assert!(
+            run("\"contextWindowExceeded\"")
+                .await
+                .contains("kontextfönster")
+        );
         assert_eq!(run("null").await, "Codex kunde inte slutföra förfrågan");
-        assert_eq!(run("\"somethingNew\"").await, "Codex kunde inte slutföra förfrågan");
+        assert_eq!(
+            run("\"somethingNew\"").await,
+            "Codex kunde inte slutföra förfrågan"
+        );
         use crate::provider::{ProviderError, ProviderErrorKind};
-        assert_eq!(Error(failure_reason(Some(&serde_json::json!({"codexErrorInfo": "usageLimitExceeded"})))).kind(), ProviderErrorKind::RateLimited);
+        assert_eq!(
+            Error(failure_reason(Some(
+                &serde_json::json!({"codexErrorInfo": "usageLimitExceeded"})
+            )))
+            .kind(),
+            ProviderErrorKind::RateLimited
+        );
     }
 
     #[tokio::test]

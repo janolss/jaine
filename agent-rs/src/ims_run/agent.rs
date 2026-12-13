@@ -18,11 +18,11 @@ use super::budget::{self, Calibration};
 use super::context::{self, Index, Marked, Method, Phase, clip};
 use super::engine::{Job, Mode};
 use super::gate::{self, Backend, Outcome, RunHandle};
-use super::store::Store;
-use super::{DecisionRequest, RunView, ToolClass};
 use super::inference::{self, Failure, Policy};
 use super::provision::{self, Provisioned};
+use super::store::Store;
 use super::toolset::{self, Toolset};
+use super::{DecisionRequest, RunView, ToolClass};
 use crate::provider::{LlmProvider, Message};
 
 pub(crate) const MAX_ROUNDS: usize = 600;
@@ -54,7 +54,12 @@ pub(crate) struct AgentContext {
 }
 
 pub(crate) trait Sources: Send + Sync {
-    fn context(&self, data: &Path, project_id: &str, manifest_id: &str) -> Result<AgentContext, String>;
+    fn context(
+        &self,
+        data: &Path,
+        project_id: &str,
+        manifest_id: &str,
+    ) -> Result<AgentContext, String>;
     fn call(
         &self,
         data: &Path,
@@ -65,10 +70,34 @@ pub(crate) trait Sources: Send + Sync {
     ) -> Result<String, String>;
     /// Whether the originals are the ones the manifest was made from.
     fn verify(&self, data: &Path, project_id: &str, manifest_id: &str) -> Result<(), String>;
-    fn validate_refs(&self, _data: &Path, _project_id: &str, _manifest_id: &str, _refs: &[String]) -> Result<(), String> { Ok(()) }
-    fn smoke_source_file(&self, _data: &Path, _project_id: &str, _manifest_id: &str, _source_id: &str, _relative_path: &str) -> Result<(String, String), String> { Err("Källfilens plats kan inte verifieras".into()) }
+    fn validate_refs(
+        &self,
+        _data: &Path,
+        _project_id: &str,
+        _manifest_id: &str,
+        _refs: &[String],
+    ) -> Result<(), String> {
+        Ok(())
+    }
+    fn smoke_source_file(
+        &self,
+        _data: &Path,
+        _project_id: &str,
+        _manifest_id: &str,
+        _source_id: &str,
+        _relative_path: &str,
+    ) -> Result<(String, String), String> {
+        Err("Källfilens plats kan inte verifieras".into())
+    }
     /// A readable original (id, path in the folder) the document smoke test can link.
-    fn smoke_candidate(&self, _data: &Path, _project_id: &str, _manifest_id: &str) -> Option<(String, String)> { None }
+    fn smoke_candidate(
+        &self,
+        _data: &Path,
+        _project_id: &str,
+        _manifest_id: &str,
+    ) -> Option<(String, String)> {
+        None
+    }
 }
 
 /// Until the source adapter is connected, a run cannot start work.
@@ -78,7 +107,14 @@ impl Sources for NoSources {
     fn context(&self, _: &Path, _: &str, _: &str) -> Result<AgentContext, String> {
         Err("Källtillgången är inte ansluten i den här JAIne-installationen.".into())
     }
-    fn call(&self, _: &Path, _: &str, _: &str, _: &str, _: Map<String, Value>) -> Result<String, String> {
+    fn call(
+        &self,
+        _: &Path,
+        _: &str,
+        _: &str,
+        _: &str,
+        _: Map<String, Value>,
+    ) -> Result<String, String> {
         Err("Källtillgången är inte ansluten.".into())
     }
     fn verify(&self, _: &Path, _: &str, _: &str) -> Result<(), String> {
@@ -94,16 +130,34 @@ fn run_tool_definitions() -> Vec<Value> {
         }})
     };
     vec![
-        f("ims_report_step", "Report what you are working on now (short label, shown to the user).",
-            json!({"step": {"type": "string"}}), &["step"]),
-        f("ims_save_artifact", "Save a versioned work result. Use name 'work-notes' for your own working memory. sourceRefs are the sourceId values of the source documents the content rests on, never artifact ids. With append, content is added to the end of the latest version.",
+        f(
+            "ims_report_step",
+            "Report what you are working on now (short label, shown to the user).",
+            json!({"step": {"type": "string"}}),
+            &["step"],
+        ),
+        f(
+            "ims_save_artifact",
+            "Save a versioned work result. Use name 'work-notes' for your own working memory. sourceRefs are the sourceId values of the source documents the content rests on, never artifact ids. With append, content is added to the end of the latest version.",
             json!({"name": {"type": "string"}, "kind": {"type": "string"}, "content": {"type": "string"}, "append": {"type": "boolean"},
-                   "sourceRefs": {"type": "array", "items": {"type": "string"}}}), &["name", "kind", "content"]),
-        f("ims_read_artifact", "Read an artifact by the name it was saved under (not its kind or id) and optional version, in pages. Pass nextOffset to read the next page.",
-            json!({"name": {"type": "string"}, "version": {"type": "integer", "minimum": 1}, "offset": {"type": "integer", "minimum": 0}}), &["name"]),
-        f("ims_record_plan_item", "Register the current artifact containing the evidence for a completed IMS plan item. Each item needs its own artifact. A newer artifact version makes the registration stale.",
-            json!({"itemId": {"type": "string"}, "artifactId": {"type": "string"}}), &["itemId", "artifactId"]),
-        f("ims_information_need", "Keep track of information the work needs but the sources may not give: a referenced document, a role, a responsibility. register when you find one; update when you have looked (status, reason, evidenceRefs); reopen when new material or a new reason makes another look worthwhile; list to see them all. A need you could not find is not_found for the scope you searched, and a non_blocking one does not stop the work. JAIne keeps them across context cuts and shows them in the brief; do not search again for a need that is not_found unless something has changed.",
+                   "sourceRefs": {"type": "array", "items": {"type": "string"}}}),
+            &["name", "kind", "content"],
+        ),
+        f(
+            "ims_read_artifact",
+            "Read an artifact by the name it was saved under (not its kind or id) and optional version, in pages. Pass nextOffset to read the next page.",
+            json!({"name": {"type": "string"}, "version": {"type": "integer", "minimum": 1}, "offset": {"type": "integer", "minimum": 0}}),
+            &["name"],
+        ),
+        f(
+            "ims_record_plan_item",
+            "Register the current artifact containing the evidence for a completed IMS plan item. Each item needs its own artifact. A newer artifact version makes the registration stale.",
+            json!({"itemId": {"type": "string"}, "artifactId": {"type": "string"}}),
+            &["itemId", "artifactId"],
+        ),
+        f(
+            "ims_information_need",
+            "Keep track of information the work needs but the sources may not give: a referenced document, a role, a responsibility. register when you find one; update when you have looked (status, reason, evidenceRefs); reopen when new material or a new reason makes another look worthwhile; list to see them all. A need you could not find is not_found for the scope you searched, and a non_blocking one does not stop the work. JAIne keeps them across context cuts and shows them in the brief; do not search again for a need that is not_found unless something has changed.",
             json!({"action": {"type": "string", "enum": ["register", "update", "reopen", "list"]},
                    "title": {"type": "string", "description": "What is needed, as the source names it. Identifies the need."},
                    "kind": {"type": "string", "enum": super::store::NEED_KINDS},
@@ -111,19 +165,39 @@ fn run_tool_definitions() -> Vec<Value> {
                    "criticality": {"type": "string", "enum": ["blocking", "non_blocking"]},
                    "scopes": {"type": "array", "items": {"type": "string", "enum": ["run_sources", "repository_models", "repository_documents", "repository_directories", "previous_artifacts", "user_decisions", "methodology"]}, "description": "Where you looked."},
                    "reason": {"type": "string"},
-                   "evidenceRefs": {"type": "array", "items": {"type": "string"}, "description": "sourceId values or result ids that show what you found."}}), &["action"]),
-        f("ims_work_item", "The build's work list, kept by JAIne: one item per process of the register and one per overview. next starts the next item (or returns the one that is active) and gives you a fresh context with only that item's sources; pass itemId to start a particular one, for example an overview before all its processes are built. finish closes the active item once its model is recorded as read back and its latest review has no errors. list shows every item. Work on the active item only.",
+                   "evidenceRefs": {"type": "array", "items": {"type": "string"}, "description": "sourceId values or result ids that show what you found."}}),
+            &["action"],
+        ),
+        f(
+            "ims_work_item",
+            "The build's work list, kept by JAIne: one item per process of the register and one per overview. next starts the next item (or returns the one that is active) and gives you a fresh context with only that item's sources; pass itemId to start a particular one, for example an overview before all its processes are built. finish closes the active item once its model is recorded as read back and its latest review has no errors. list shows every item. Work on the active item only.",
             json!({"action": {"type": "string", "enum": ["next", "finish", "list"]},
                    "itemId": {"type": "string", "description": "next only: start this item instead of the next in order."},
                    "modelId": {"type": "string", "description": "finish only: the model built for the active item."},
-                   "warningsExplanation": {"type": "string", "description": "finish only: required when the latest review has warnings. Say per warning why it stays (for example a proper name that is the same in every language), or fix it first."}}), &["action"]),
-        f("ims_read_messages", "Read user comments in sequence order. Pass nextAfter to read the next page; comments do not themselves grant permission.",
-            json!({"after": {"type": "integer", "minimum": 0}}), &[]),
-        f("ims_read_decisions", "Read the resolved decisions in full, in pages. Pass nextOffset to read the next page.",
-            json!({"offset": {"type": "integer", "minimum": 0}}), &[]),
-        f("ims_read_result", "Read an earlier tool result that was left out of the conversation, in pages.",
-            json!({"id": {"type": "string"}, "offset": {"type": "integer", "minimum": 0}}), &["id"]),
-        f("ims_request_decision", "Ask the user for a decision and stop until it is answered. pilot_write and build_write ask to write: name repositoryId and classes (create, modify). preparation_review, pilot_review and delivery_review only ask for a review and take no classes.",
+                   "warningsExplanation": {"type": "string", "description": "finish only: required when the latest review has warnings. Say per warning why it stays (for example a proper name that is the same in every language), or fix it first."}}),
+            &["action"],
+        ),
+        f(
+            "ims_read_messages",
+            "Read user comments in sequence order. Pass nextAfter to read the next page; comments do not themselves grant permission.",
+            json!({"after": {"type": "integer", "minimum": 0}}),
+            &[],
+        ),
+        f(
+            "ims_read_decisions",
+            "Read the resolved decisions in full, in pages. Pass nextOffset to read the next page.",
+            json!({"offset": {"type": "integer", "minimum": 0}}),
+            &[],
+        ),
+        f(
+            "ims_read_result",
+            "Read an earlier tool result that was left out of the conversation, in pages.",
+            json!({"id": {"type": "string"}, "offset": {"type": "integer", "minimum": 0}}),
+            &["id"],
+        ),
+        f(
+            "ims_request_decision",
+            "Ask the user for a decision and stop until it is answered. pilot_write and build_write ask to write: name repositoryId and classes (create, modify). preparation_review, pilot_review and delivery_review only ask for a review and take no classes.",
             json!({"title": {"type": "string"}, "summary": {"type": "string", "description": "Shown to the user as the text of the decision. Write it for a reader who skims: one or two plain sentences first (what you ask for), then short sections, each a line in bold such as **Omfattning** followed by '- ' bullet points of one line each. No long paragraphs, no tables, no headings with #. Use real line breaks, never the two characters backslash and n. Write in the language of the assignment."},
                    "evidence": {"type": "array", "items": {"type": "string"}},
                    "purpose": {"type": "string", "enum": ["preparation_review", "pilot_write", "pilot_review", "build_write", "delivery_review"]},
@@ -134,19 +208,39 @@ fn run_tool_definitions() -> Vec<Value> {
                    "newRepository": {"type": "object", "description": "Ask JAIne to create the target repository when it does not exist yet. JAIne creates it after approval. Send no repositoryId or classes; it may be part of the preparation_review.",
                        "properties": {"name": {"type": "string"}, "primaryLocale": {"type": "string", "description": "like sv_SE"}, "secondaryLocale": {"type": "string"}}, "required": ["name", "primaryLocale"]},
                    "classes": {"type": "array", "items": {"type": "string", "enum": ["create", "modify"]}}}),
-            &["title", "summary"]),
-        f("ims_record_model", "Record a model you built, so the user can follow it. The server marks it verified when a read returned its id.",
-            json!({"modelId": {"type": "string"}, "title": {"type": "string"}}), &["modelId", "title"]),
-        f("ims_save_checkpoint", "Save a checkpoint of the work so far (a point to branch from).",
-            json!({"label": {"type": "string"}}), &["label"]),
-        f("ims_resolve_write", "Reconciliation only: settle a write with unknown outcome after reading the repository. applied=true needs the modelId you found by reading.",
+            &["title", "summary"],
+        ),
+        f(
+            "ims_record_model",
+            "Record a model you built, so the user can follow it. The server marks it verified when a read returned its id.",
+            json!({"modelId": {"type": "string"}, "title": {"type": "string"}}),
+            &["modelId", "title"],
+        ),
+        f(
+            "ims_save_checkpoint",
+            "Save a checkpoint of the work so far (a point to branch from).",
+            json!({"label": {"type": "string"}}),
+            &["label"],
+        ),
+        f(
+            "ims_resolve_write",
+            "Reconciliation only: settle a write with unknown outcome after reading the repository. applied=true needs the modelId you found by reading.",
             json!({"opId": {"type": "string"}, "applied": {"type": "boolean"}, "modelId": {"type": "string"}, "evidence": {"type": "string"}}),
-            &["opId", "applied", "evidence"]),
-        f("ims_complete", "The assignment is done and verified. If the latest review_process_model of any model still reports errors, openFindings must explain each one (why it is correct or what is missing); otherwise fix them first.",
+            &["opId", "applied", "evidence"],
+        ),
+        f(
+            "ims_complete",
+            "The assignment is done and verified. If the latest review_process_model of any model still reports errors, openFindings must explain each one (why it is correct or what is missing); otherwise fix them first.",
             json!({"summary": {"type": "string"},
-                   "openFindings": {"type": "array", "items": {"type": "string"}}}), &["summary"]),
-        f("ims_block", "You cannot go on. State what you tried and exactly what is needed.",
-            json!({"reason": {"type": "string"}}), &["reason"]),
+                   "openFindings": {"type": "array", "items": {"type": "string"}}}),
+            &["summary"],
+        ),
+        f(
+            "ims_block",
+            "You cannot go on. State what you tried and exactly what is needed.",
+            json!({"reason": {"type": "string"}}),
+            &["reason"],
+        ),
     ]
 }
 
@@ -178,14 +272,23 @@ pub(crate) struct Drive<'a, P: LlmProvider, B: Backend> {
 /// A list of named things, such as languages or types, as names and ids only: the rest
 /// of each entry fills the room and is cut off mid-way. Nothing for any other shape.
 pub(super) fn names_and_ids(value: &Value) -> Option<String> {
-    let entries = ["data", "documentTypes", "descriptionTypes"].iter().find_map(|key| value[*key].as_array())?;
+    let entries = ["data", "documentTypes", "descriptionTypes"]
+        .iter()
+        .find_map(|key| value[*key].as_array())?;
     let named = entries
         .iter()
         .map(|entry| {
             let id = entry["uuid"].as_str()?;
-            let mut names: Vec<&str> = entry["name"].as_str().or_else(|| entry["title"].as_str()).into_iter().collect();
+            let mut names: Vec<&str> = entry["name"]
+                .as_str()
+                .or_else(|| entry["title"].as_str())
+                .into_iter()
+                .collect();
             if names.is_empty() {
-                let titles = entry["titles"].as_object().into_iter().flat_map(|titles| titles.values());
+                let titles = entry["titles"]
+                    .as_object()
+                    .into_iter()
+                    .flat_map(|titles| titles.values());
                 for title in titles.filter_map(|t| t["title"].as_str()) {
                     if !names.contains(&title) {
                         names.push(title);
@@ -195,23 +298,45 @@ pub(super) fn names_and_ids(value: &Value) -> Option<String> {
             if names.is_empty() {
                 return None;
             }
-            let default = if entry["defaultLanguage"] == true { ", default" } else { "" };
+            let default = if entry["defaultLanguage"] == true {
+                ", default"
+            } else {
+                ""
+            };
             Some(format!("{} ({id}{default})", names.join(" / ")))
         })
         .collect::<Option<Vec<_>>>()?;
-    let mut out = if named.is_empty() { "none".to_owned() } else { named.join("; ") };
-    if let Some(total) = value["total"].as_u64().filter(|total| *total > entries.len() as u64) {
-        out.push_str(&format!("; {} of {total} shown, call the tool for the rest", entries.len()));
+    let mut out = if named.is_empty() {
+        "none".to_owned()
+    } else {
+        named.join("; ")
+    };
+    if let Some(total) = value["total"]
+        .as_u64()
+        .filter(|total| *total > entries.len() as u64)
+    {
+        out.push_str(&format!(
+            "; {} of {total} shown, call the tool for the rest",
+            entries.len()
+        ));
     }
     Some(out)
 }
 
 /// The reads modelM8 says are worth doing about a repository for this phase's work,
 /// done here so that the agent needs no rounds for them.
-async fn repository_facts<P: LlmProvider, B: Backend>(d: &Drive<'_, P, B>, phase: Phase, repository: &str) -> String {
+async fn repository_facts<P: LlmProvider, B: Backend>(
+    d: &Drive<'_, P, B>,
+    phase: Phase,
+    repository: &str,
+) -> String {
     let mut wanted: Vec<&str> = Vec::new();
     for activity in phase.activities() {
-        let reads = d.method.index.as_ref().and_then(|index| index.repository_reads.get(*activity));
+        let reads = d
+            .method
+            .index
+            .as_ref()
+            .and_then(|index| index.repository_reads.get(*activity));
         for tool in reads.into_iter().flatten() {
             if gate::classify(tool) == Some(ToolClass::Read) && !wanted.contains(&tool.as_str()) {
                 wanted.push(tool);
@@ -220,7 +345,10 @@ async fn repository_facts<P: LlmProvider, B: Backend>(d: &Drive<'_, P, B>, phase
     }
     let mut out = String::new();
     for tool in wanted {
-        let read = tokio::time::timeout(d.call_timeout, d.backend.call(tool, json!({"repositoryId": repository})));
+        let read = tokio::time::timeout(
+            d.call_timeout,
+            d.backend.call(tool, json!({"repositoryId": repository})),
+        );
         let result = tokio::select! {
             biased;
             () = d.job.cancel.cancelled() => break,
@@ -237,7 +365,10 @@ async fn repository_facts<P: LlmProvider, B: Backend>(d: &Drive<'_, P, B>, phase
 /// A conversation can only be continued when every tool call in it has its answer.
 fn drop_unanswered(messages: &mut Vec<Message>) {
     if let Some(index) = messages.iter().rposition(|m| !m.tool_calls.is_empty()) {
-        let answers = messages[index + 1..].iter().take_while(|m| m.role == "tool").count();
+        let answers = messages[index + 1..]
+            .iter()
+            .take_while(|m| m.role == "tool")
+            .count();
         if answers < messages[index].tool_calls.len() {
             messages.truncate(index);
         }
@@ -246,7 +377,9 @@ fn drop_unanswered(messages: &mut Vec<Message>) {
 
 pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End {
     let (store, run_id, epoch) = (d.store, d.job.run_id.as_str(), d.job.epoch);
-    let Ok(Some(view)) = store.view(run_id) else { return End::Failed("run missing".into()) };
+    let Ok(Some(view)) = store.view(run_id) else {
+        return End::Failed("run missing".into());
+    };
     let load_context = tokio::task::spawn_blocking({
         let sources = d.sources.clone();
         let data = d.data.to_owned();
@@ -256,7 +389,8 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
         move || -> Result<AgentContext, String> {
             let context = sources.context(&data, &project_id, &manifest_id)?;
             if verify {
-                sources.verify(&data, &project_id, &manifest_id)
+                sources
+                    .verify(&data, &project_id, &manifest_id)
                     .map_err(|why| format!("Källorna har ändrats eller kan inte läsas: {why}"))?;
             }
             Ok(context)
@@ -274,7 +408,9 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
             return End::Settled;
         }
         Ok(Err(_)) => return End::Failed("Källunderlaget kunde inte förberedas.".into()),
-        Err(_) => return End::Failed("Tidsgränsen för att förbereda källunderlaget överskreds.".into()),
+        Err(_) => {
+            return End::Failed("Tidsgränsen för att förbereda källunderlaget överskreds.".into());
+        }
     };
     // Nothing to settle: reconciling is only the check of sources and backend above.
     let mut mode = d.job.mode;
@@ -307,13 +443,22 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
         }
     }
     // Nothing goes on in a repository that lacks what was decided.
-    if mode != Mode::Reconcile && let Some(repository) = view.repository_id.as_deref() {
+    if mode != Mode::Reconcile
+        && let Some(repository) = view.repository_id.as_deref()
+    {
         let checked = match store.decided_languages(run_id) {
-            Ok(decided) => super::languages::verify(d.backend, repository, &decided, d.call_timeout).await,
+            Ok(decided) => {
+                super::languages::verify(d.backend, repository, &decided, d.call_timeout).await
+            }
             Err(error) => Err(error.to_string()),
         };
         if let Err(why) = checked {
-            let _ = store.block(run_id, epoch, &format!("{why} Lägg till språken i repot i 2c8 och välj Fortsätt."), json!({}));
+            let _ = store.block(
+                run_id,
+                epoch,
+                &format!("{why} Lägg till språken i repot i 2c8 och välj Fortsätt."),
+                json!({}),
+            );
             return End::Settled;
         }
     }
@@ -321,7 +466,10 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
         match pilot_setup(&d, &view).await {
             Setup::Nothing => {}
             Setup::Done(note) => {
-                provisioned = Some(provisioned.map_or_else(|| note.clone(), |earlier: String| format!("{earlier}\n{note}")));
+                provisioned = Some(provisioned.map_or_else(
+                    || note.clone(),
+                    |earlier: String| format!("{earlier}\n{note}"),
+                ));
                 view = match store.view(run_id) {
                     Ok(Some(view)) => view,
                     _ => return End::Failed("Körningens sparade läge kunde inte läsas.".into()),
@@ -336,12 +484,25 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
     let phase = Phase::of(store, &view);
     let mut own = run_tool_definitions();
     own.extend(ctx.tools.iter().cloned());
-    let allowed = gate::exposed_schemas(d.modelm8_tools).as_array().cloned().unwrap_or_default();
-    let earlier = store.active_tools(run_id, phase.as_str()).unwrap_or_default();
-    let mut tools = Toolset::new(allowed, own, phase, mode, &earlier, toolset::full_catalogue());
+    let allowed = gate::exposed_schemas(d.modelm8_tools)
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let earlier = store
+        .active_tools(run_id, phase.as_str())
+        .unwrap_or_default();
+    let mut tools = Toolset::new(
+        allowed,
+        own,
+        phase,
+        mode,
+        &earlier,
+        toolset::full_catalogue(),
+    );
     let source_tool = |name: &str| ctx.tools.iter().any(|t| t["function"]["name"] == name);
     let piloted = context::pilot_approved(store, run_id);
-    let (system, system_parts) = context::system_prompt(&d.method, &view.instruction_version, phase, piloted);
+    let (system, system_parts) =
+        context::system_prompt(&d.method, &view.instruction_version, phase, piloted);
     let repository = match view.repository_id.as_deref() {
         Some(id) => repository_facts(&d, phase, id).await,
         None => String::new(),
@@ -363,21 +524,45 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
             drop_unanswered(&mut messages);
             let now: Vec<_> = brief
                 .iter()
-                .filter(|(part, _)| matches!(*part, "runState" | "repositoryContext" | "userDecisions" | "phaseInstructions"))
+                .filter(|(part, _)| {
+                    matches!(
+                        *part,
+                        "runState" | "repositoryContext" | "userDecisions" | "phaseInstructions"
+                    )
+                })
                 .cloned()
                 .collect();
-            messages.push(Message::new("user", format!("Run state update (replaces earlier values):\n\n{}", context::joined(&now))));
+            messages.push(Message::new(
+                "user",
+                format!(
+                    "Run state update (replaces earlier values):\n\n{}",
+                    context::joined(&now)
+                ),
+            ));
             messages
         }
-        None => vec![Message::new("system", system.clone()), Message::new("user", context::joined(&brief))],
+        None => vec![
+            Message::new("system", system.clone()),
+            Message::new("user", context::joined(&brief)),
+        ],
     };
     if let Some(note) = provisioned {
-        messages.push(Message::new("user", format!("Run state update (replaces earlier values):\n{note}")));
+        messages.push(Message::new(
+            "user",
+            format!("Run state update (replaces earlier values):\n{note}"),
+        ));
     }
-    let handle = RunHandle { store, backend: d.backend, run_id, epoch, call_timeout: d.call_timeout };
+    let handle = RunHandle {
+        store,
+        backend: d.backend,
+        run_id,
+        epoch,
+        call_timeout: d.call_timeout,
+    };
     let mut reads_since_write = String::new();
     let mut wrote_since_read = false;
-    let mut review_errors: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
+    let mut review_errors: std::collections::HashMap<String, i64> =
+        std::collections::HashMap::new();
     let mut nudges = 0;
     let mut round = 0;
     let mut reconcile_reads = 0;
@@ -409,24 +594,40 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
             mode = Mode::Continue;
         }
         let mut role = context::reasoning_role(store, &current);
-        if matches!(role, "build" | "wrapup") && (failed_streak >= ESCALATE_AFTER_FAILURES || idle_streak >= IDLE_ROUNDS) {
+        if matches!(role, "build" | "wrapup")
+            && (failed_streak >= ESCALATE_AFTER_FAILURES || idle_streak >= IDLE_ROUNDS)
+        {
             role = "pilot";
         }
         // The model the run was started with is the one in use until the user picks another.
         let in_use = model_in_use.get_or_insert_with(|| current.agent.model.clone());
         if *in_use != current.agent.model {
             if d.provider.set_model(&current.agent.model) {
-                let _ = store.activity(run_id, epoch, "model.switched", "Modellen byttes", json!({"from": *in_use, "to": current.agent.model}));
+                let _ = store.activity(
+                    run_id,
+                    epoch,
+                    "model.switched",
+                    "Modellen byttes",
+                    json!({"from": *in_use, "to": current.agent.model}),
+                );
                 *in_use = current.agent.model.clone();
             } else {
-                return End::Failed("Den här modellleverantören kan inte byta modell under en körning.".into());
+                return End::Failed(
+                    "Den här modellleverantören kan inte byta modell under en körning.".into(),
+                );
             }
         }
         let wanted = current.agent.effort_for(role).map(str::to_owned);
         if effort.as_ref() != Some(&wanted) {
             d.provider.set_effort(wanted.as_deref());
             if effort.is_some() || wanted.is_some() {
-                let _ = store.activity(run_id, epoch, "reasoning.changed", "Resonemangsnivån ändrades", json!({"role": role, "level": wanted, "by": "phase"}));
+                let _ = store.activity(
+                    run_id,
+                    epoch,
+                    "reasoning.changed",
+                    "Resonemangsnivån ändrades",
+                    json!({"role": role, "level": wanted, "by": "phase"}),
+                );
             }
             effort = Some(wanted);
         }
@@ -459,7 +660,11 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
             limit = d.provider.context_window() => limit,
         };
         let limit = runtime.or(d.inference_policy.context_limit);
-        let calibration = Calibration::from(&store.token_samples(&current.agent.provider, &current.agent.model).unwrap_or_default());
+        let calibration = Calibration::from(
+            &store
+                .token_samples(&current.agent.provider, &current.agent.model)
+                .unwrap_or_default(),
+        );
         let before = calibration.estimate(budget::bytes_of(&messages, schemas.len()));
         let mut reduction = budget::reduce(&mut messages, schemas.len(), &calibration, limit);
         let does_not_fit = |messages: &[Message], schemas: &str| {
@@ -471,19 +676,35 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
         // Still too large: the tool schemas of tools not used lately go (a call loads one
         // again), and then older results of any size.
         if does_not_fit(&messages, &schemas) {
-            let pruned = if round <= TOOL_KEPT_ROUNDS { 0 } else { tools.prune(|tool| used_at.get(tool).is_some_and(|at| round - at <= TOOL_KEPT_ROUNDS)) };
+            let pruned = if round <= TOOL_KEPT_ROUNDS {
+                0
+            } else {
+                tools.prune(|tool| {
+                    used_at
+                        .get(tool)
+                        .is_some_and(|at| round - at <= TOOL_KEPT_ROUNDS)
+                })
+            };
             if pruned > 0 {
                 tool_schemas = tools.schemas();
                 schemas = tool_schemas.to_string();
             }
             if does_not_fit(&messages, &schemas) {
-                reduction.add(budget::reduce_hard(&mut messages, schemas.len(), &calibration, limit));
+                reduction.add(budget::reduce_hard(
+                    &mut messages,
+                    schemas.len(),
+                    &calibration,
+                    limit,
+                ));
             }
         }
         let tools_digest = super::store::digest(&schemas);
         let tool_count = tool_schemas.as_array().map_or(0, Vec::len);
         for result in &reduction.moved {
-            if store.keep_result(run_id, &result.id, &result.tool, &result.content).is_err() {
+            if store
+                .keep_result(run_id, &result.id, &result.tool, &result.content)
+                .is_err()
+            {
                 return End::Failed("Ett tidigare verktygsresultat kunde inte sparas.".into());
             }
         }
@@ -493,19 +714,33 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
             messages.retain(|m| m.role != "user" || !m.content.starts_with(context::SOURCES_READ));
             messages.push(Message::new("user", read));
         }
-        let mut context = inference::composition(&messages, tool_count, schemas.len(), d.inference_policy.context_limit);
+        let mut context = inference::composition(
+            &messages,
+            tool_count,
+            schemas.len(),
+            d.inference_policy.context_limit,
+        );
         let bytes = budget::bytes_of(&messages, schemas.len());
         let estimate = calibration.estimate(bytes);
         context["requestBytes"] = json!(bytes);
         context["estimatedInputTokens"] = json!(estimate.likely);
-        context["tokenEstimateMethod"] = json!(if estimate.calibrated { "calibratedOnEarlierRequests" } else { "bytesPerTokenRuleOfThumb" });
+        context["tokenEstimateMethod"] = json!(if estimate.calibrated {
+            "calibratedOnEarlierRequests"
+        } else {
+            "bytesPerTokenRuleOfThumb"
+        });
         context["budget"] = budget::report(estimate, limit);
         context["phase"] = json!(phase.as_str());
         context["systemDigest"] = json!(system_digest);
         context["toolDigest"] = json!(tools_digest);
         let changed = |key: &str, digest: &str| {
-            if round > 1 { Some(false) } else {
-                previous_context.as_ref().and_then(|context| context[key].as_str()).map(|previous| previous != digest)
+            if round > 1 {
+                Some(false)
+            } else {
+                previous_context
+                    .as_ref()
+                    .and_then(|context| context[key].as_str())
+                    .map(|previous| previous != digest)
             }
         };
         context["systemChanged"] = json!(changed("systemDigest", &system_digest));
@@ -528,7 +763,11 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
         }
         if round == 1 {
             context["systemParts"] = system_parts.clone();
-            context["briefParts"] = if continued { Value::Null } else { brief_parts.clone() };
+            context["briefParts"] = if continued {
+                Value::Null
+            } else {
+                brief_parts.clone()
+            };
         }
         context["workerContextReason"] = json!((round == 1).then_some(match d.job.mode {
             Mode::Fresh => "newRun",
@@ -548,7 +787,13 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                 ),
                 None => "Modelltjänsten anger ingen kontextgräns; JAIne mäter anropen men kan inte kontrollera att de ryms.".to_owned(),
             };
-            let _ = store.activity(run_id, epoch, "context.warning", &message, context["budget"].clone());
+            let _ = store.activity(
+                run_id,
+                epoch,
+                "context.warning",
+                &message,
+                context["budget"].clone(),
+            );
         }
         if crate::debuglog::enabled() {
             log_request(run_id, epoch, round, &messages, &tool_schemas, &mut logged);
@@ -576,10 +821,17 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                     if error.malformed_call() && malformed_calls < MAX_MALFORMED_CALLS {
                         malformed_calls += 1;
                         let said = match &error {
-                            Failure::Provider(provider_error) => crate::provider::ProviderError::detail(provider_error).unwrap_or_default(),
+                            Failure::Provider(provider_error) => {
+                                crate::provider::ProviderError::detail(provider_error)
+                                    .unwrap_or_default()
+                            }
                             _ => String::new(),
                         };
-                        let _ = store.report_progress(run_id, epoch, "Modellens verktygsanrop kunde inte läsas. Ber den skriva det igen.");
+                        let _ = store.report_progress(
+                            run_id,
+                            epoch,
+                            "Modellens verktygsanrop kunde inte läsas. Ber den skriva det igen.",
+                        );
                         messages.push(Message::new("user", format!(
                             "Your last tool call could not be read by the model server, so nothing was done ({}). Write the call again as valid JSON arguments: quote every string the same way, close every array and object, and save a long text in parts with append.",
                             clip(&said, 200)
@@ -602,18 +854,24 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                     context["toolsChanged"] = json!(false);
                     context["compacted"] = json!(false);
                     context["movedResults"] = json!(0);
-                    if let Some(context) = context.as_object_mut() { context.remove("reduction"); }
+                    if let Some(context) = context.as_object_mut() {
+                        context.remove("reduction");
+                    }
                     context["workerContextReason"] = Value::Null;
                 }
             }
         };
         malformed_calls = 0;
         if let Some((seq, _)) = pending.last()
-            && store.acknowledge_messages(run_id, epoch, *seq).is_err() {
-                return End::Failed("Leveransen av nya kommentarer kunde inte sparas.".into());
-            }
+            && store.acknowledge_messages(run_id, epoch, *seq).is_err()
+        {
+            return End::Failed("Leveransen av nya kommentarer kunde inte sparas.".into());
+        }
         if crate::debuglog::enabled() {
-            crate::debuglog::log("ims.reply", json!({"runId": run_id, "epoch": epoch, "iteration": round, "message": &assistant}));
+            crate::debuglog::log(
+                "ims.reply",
+                json!({"runId": run_id, "epoch": epoch, "iteration": round, "message": &assistant}),
+            );
             logged.push(serde_json::to_string(&assistant).unwrap_or_default());
         }
         let calls = assistant.tool_calls.clone();
@@ -622,7 +880,12 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
         if calls.is_empty() {
             nudges += 1;
             if nudges > MAX_NUDGES {
-                let _ = store.block(run_id, epoch, "Agenten slutade arbeta utan att slutföra, begära ett beslut eller blockera.", json!({"lastReply": clip(&reply, 500)}));
+                let _ = store.block(
+                    run_id,
+                    epoch,
+                    "Agenten slutade arbeta utan att slutföra, begära ett beslut eller blockera.",
+                    json!({"lastReply": clip(&reply, 500)}),
+                );
                 return End::Settled;
             }
             messages.push(Message::new("user", if trace.truncated() {
@@ -633,7 +896,16 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
             continue;
         }
         nudges = 0;
-        idle_streak = if calls.iter().all(|call| matches!(call.function.name.as_str(), toolset::ACTIVATE | "ims_report_step")) { idle_streak + 1 } else { 0 };
+        idle_streak = if calls.iter().all(|call| {
+            matches!(
+                call.function.name.as_str(),
+                toolset::ACTIVATE | "ims_report_step"
+            )
+        }) {
+            idle_streak + 1
+        } else {
+            0
+        };
         for call in calls {
             // A call that was sent is always awaited; only between calls may the run end.
             if d.job.cancel.is_cancelled() {
@@ -645,32 +917,51 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
             let tool_trace = trace.tool();
             let name = call.function.name.clone();
             used_at.insert(name.clone(), round);
-            let listed = tools.is_known(&name) || toolset::MANAGED.contains(&name.as_str())
-                || tool_schemas.as_array().is_some_and(|tools| tools.iter().any(|tool| tool["function"]["name"] == name.as_str()));
-            let label = if listed { name.as_str() } else { "Okänt verktyg" };
+            let listed = tools.is_known(&name)
+                || toolset::MANAGED.contains(&name.as_str())
+                || tool_schemas.as_array().is_some_and(|tools| {
+                    tools
+                        .iter()
+                        .any(|tool| tool["function"]["name"] == name.as_str())
+                });
+            let label = if listed {
+                name.as_str()
+            } else {
+                "Okänt verktyg"
+            };
             let activity = |kind, mut data: Value| {
                 data["toolName"] = json!(listed.then_some(name.as_str()));
                 tool_trace.attach(&mut data);
                 let _ = store.activity(run_id, epoch, kind, label, data);
             };
             let tool_error = |reason: &str, why: &str| {
-                activity("tool.completed", json!({"ok": false, "errorKind": reason, "error": clip(why, MAX_ERROR_TEXT)}));
+                activity(
+                    "tool.completed",
+                    json!({"ok": false, "errorKind": reason, "error": clip(why, MAX_ERROR_TEXT)}),
+                );
             };
             activity("tool.started", json!({}));
             if crate::debuglog::enabled() {
-                crate::debuglog::log("ims.tool.call", json!({"runId": run_id, "epoch": epoch, "iteration": round, "tool": &name, "args": &call.function.arguments}));
+                crate::debuglog::log(
+                    "ims.tool.call",
+                    json!({"runId": run_id, "epoch": epoch, "iteration": round, "tool": &name, "args": &call.function.arguments}),
+                );
             }
             let mut args = match call.arguments() {
                 Ok(args) => args,
                 Err(error) => {
                     tool_error("invalidArguments", &error.to_string());
-                    let mut message = Message::new("tool", json!({"error": error.to_string()}).to_string());
+                    let mut message =
+                        Message::new("tool", json!({"error": error.to_string()}).to_string());
                     message.tool_name = Some(name);
                     messages.push(message);
                     continue;
                 }
             };
-            let reviewed_model = args.get("modelId").and_then(Value::as_str).map(str::to_owned);
+            let reviewed_model = args
+                .get("modelId")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
             if args.values().any(budget::repeats_placeholder) {
                 let why = "an argument holds the line JAIne puts where older text was taken out. Nothing was done. Write the content itself; read a saved artifact with ims_read_artifact.";
                 tool_error("placeholderArgument", why);
@@ -680,26 +971,43 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                 continue;
             }
             if name == toolset::ACTIVATE {
-                let wanted: Vec<&str> = args.get("names").and_then(Value::as_array).map(|v| v.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
-                let (known, unknown): (Vec<&str>, Vec<&str>) = wanted.into_iter().partition(|tool| tools.is_known(tool));
+                let wanted: Vec<&str> = args
+                    .get("names")
+                    .and_then(Value::as_array)
+                    .map(|v| v.iter().filter_map(Value::as_str).collect())
+                    .unwrap_or_default();
+                let (known, unknown): (Vec<&str>, Vec<&str>) =
+                    wanted.into_iter().partition(|tool| tools.is_known(tool));
                 // A tool that writes is of no use before there is a mandate to write.
-                let (later, known): (Vec<&str>, Vec<&str>) = known.into_iter()
-                    .partition(|tool| current.mandate.is_none() && gate::classify(tool) != Some(ToolClass::Read));
-                let already: Vec<&str> = known.iter().copied().filter(|tool| tools.is_active(tool)).collect();
+                let (later, known): (Vec<&str>, Vec<&str>) = known.into_iter().partition(|tool| {
+                    current.mandate.is_none() && gate::classify(tool) != Some(ToolClass::Read)
+                });
+                let already: Vec<&str> = known
+                    .iter()
+                    .copied()
+                    .filter(|tool| tools.is_active(tool))
+                    .collect();
                 for tool in &known {
-                    if tools.activate(tool) && store.add_tool(run_id, phase.as_str(), tool).is_err() {
+                    if tools.activate(tool) && store.add_tool(run_id, phase.as_str(), tool).is_err()
+                    {
                         return End::Failed("De valda verktygen kunde inte sparas.".into());
                     }
                 }
-                activity("tool.completed", json!({"ok": !known.is_empty() || !later.is_empty()}));
+                activity(
+                    "tool.completed",
+                    json!({"ok": !known.is_empty() || !later.is_empty()}),
+                );
                 let mut answer = json!({"loaded": known, "notAvailable": unknown});
                 if !already.is_empty() {
                     answer["alreadyLoaded"] = json!(already);
-                    answer["note"] = json!("The tools in alreadyLoaded were in your tool list before this call. Call them directly; loading them again does nothing.");
+                    answer["note"] = json!(
+                        "The tools in alreadyLoaded were in your tool list before this call. Call them directly; loading them again does nothing."
+                    );
                 }
                 if !later.is_empty() {
                     answer["needsWriteMandate"] = json!(later);
-                    answer["note"] = json!("These write; they are loaded once a write decision is approved.");
+                    answer["note"] =
+                        json!("These write; they are loaded once a write decision is approved.");
                 }
                 let mut message = Message::new("tool", answer.to_string());
                 message.tool_name = Some(name);
@@ -707,7 +1015,8 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                 continue;
             }
             // Without a mandate the gate refuses a write; loading its schema would not help.
-            if tools.is_known(&name) && !tools.is_active(&name)
+            if tools.is_known(&name)
+                && !tools.is_active(&name)
                 && (current.mandate.is_some() || gate::classify(&name) == Some(ToolClass::Read))
             {
                 tools.activate(&name);
@@ -716,7 +1025,9 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                 }
                 // A read is harmless to run at once. A write is not sent on guessed arguments.
                 if gate::classify(&name) != Some(ToolClass::Read) {
-                    let why = format!("{name} was not loaded; it is now. Nothing was changed. Call it again following its schema.");
+                    let why = format!(
+                        "{name} was not loaded; it is now. Nothing was changed. Call it again following its schema."
+                    );
                     tool_error("toolNotLoaded", &why);
                     let mut message = Message::new("tool", json!({"error": why}).to_string());
                     message.tool_name = Some(name);
@@ -724,10 +1035,16 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                     continue;
                 }
             }
-            if name == "create_process_model" && view.instruction_version == "ims-plan-v3" && !matches!(store.pilot_model_exists(run_id), Ok(true)) {
+            if name == "create_process_model"
+                && view.instruction_version == "ims-plan-v3"
+                && !matches!(store.pilot_model_exists(run_id), Ok(true))
+            {
                 let valid = match store.latest_smoke_source(run_id) {
-                    Ok(Some((source_id, relative, expected))) => checked_smoke_source(&d, &view, source_id, relative).await
-                        .is_ok_and(|(_, digest)| digest == expected),
+                    Ok(Some((source_id, relative, expected))) => {
+                        checked_smoke_source(&d, &view, source_id, relative)
+                            .await
+                            .is_ok_and(|(_, digest)| digest == expected)
+                    }
                     _ => false,
                 };
                 if !valid {
@@ -740,8 +1057,16 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                 }
             }
             if name == "run_ims_document_smoke" {
-                let source_id = args.get("sourceId").and_then(Value::as_str).unwrap_or_default().to_owned();
-                let relative = args.get("relativePath").and_then(Value::as_str).unwrap_or_default().to_owned();
+                let source_id = args
+                    .get("sourceId")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                let relative = args
+                    .get("relativePath")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
                 match checked_smoke_source(&d, &view, source_id, relative).await {
                     Ok((path, digest)) => {
                         args.insert("expectedSourceFile".into(), json!(path));
@@ -759,7 +1084,11 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
             }
             let mut settled = false;
             // A search that found nothing, made again against the same sources, says the same.
-            let search_query = args.get("query").and_then(Value::as_str).unwrap_or_default().to_owned();
+            let search_query = args
+                .get("query")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
             let repeated: Option<String> = if name == "ims_source_search" {
                 let query = search_query.as_str();
                 store.earlier_search(run_id, query, &view.source_manifest_id).ok().flatten().filter(|found| *found == 0).and_then(|_| {
@@ -772,15 +1101,26 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                 None
             };
             // Without the root model the run of the coverage check is not kept for the delivery.
-            let coverage_unrecorded = name == "verify_process_coverage" && view.instruction_version == "ims-plan-v3"
-                && (args.get("rootModelId").and_then(Value::as_str).is_none() || args.get("repositoryId").and_then(Value::as_str) != view.repository_id.as_deref());
+            let coverage_unrecorded = name == "verify_process_coverage"
+                && view.instruction_version == "ims-plan-v3"
+                && (args.get("rootModelId").and_then(Value::as_str).is_none()
+                    || args.get("repositoryId").and_then(Value::as_str)
+                        != view.repository_id.as_deref());
             let text: String = if let Some(text) = repeated.clone() {
                 text
             } else if source_tool(&name) {
-                let (data, project, manifest, tool, a) = (d.data.to_owned(), view.project_id.clone(), view.source_manifest_id.clone(), name.clone(), args.clone());
+                let (data, project, manifest, tool, a) = (
+                    d.data.to_owned(),
+                    view.project_id.clone(),
+                    view.source_manifest_id.clone(),
+                    name.clone(),
+                    args.clone(),
+                );
                 let sources = d.sources.clone();
                 // The adapter is synchronous file work; keep it off the async threads.
-                let read = tokio::task::spawn_blocking(move || sources.call(&data, &project, &manifest, &tool, a));
+                let read = tokio::task::spawn_blocking(move || {
+                    sources.call(&data, &project, &manifest, &tool, a)
+                });
                 tokio::select! {
                     biased;
                     () = d.job.cancel.cancelled() => return End::Cancelled,
@@ -792,28 +1132,73 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                     },
                 }
             } else if name.starts_with("ims_") {
-                let result = run_tool(&d, mode, &name, &args, tool_trace, &reads_since_write, wrote_since_read, review_errors.values().filter(|n| **n > 0).count(), &mut settled, &mut reconcile_reads).await;
+                let result = run_tool(
+                    &d,
+                    mode,
+                    &name,
+                    &args,
+                    tool_trace,
+                    &reads_since_write,
+                    wrote_since_read,
+                    review_errors.values().filter(|n| **n > 0).count(),
+                    &mut settled,
+                    &mut reconcile_reads,
+                )
+                .await;
                 match result {
                     Ok(text) => text,
                     Err(why) => json!({"error": why}).to_string(),
                 }
             } else {
                 let has_repo = d.modelm8_tools.as_array().is_some_and(|tools| {
-                    tools.iter().any(|t| t["function"]["name"] == name.as_str() && t["function"]["parameters"]["properties"].get("repositoryId").is_some())
+                    tools.iter().any(|t| {
+                        t["function"]["name"] == name.as_str()
+                            && t["function"]["parameters"]["properties"]
+                                .get("repositoryId")
+                                .is_some()
+                    })
                 });
                 let class = gate::classify(&name);
-                let review_target = args.get("modelId").and_then(Value::as_str).map(str::to_owned);
-                let navigation_root = (name == "get_navigation_tree" && args.get("repositoryId").and_then(Value::as_str) == view.repository_id.as_deref())
-                    .then(|| args.get("rootModelId").and_then(Value::as_str).map(str::to_owned)).flatten();
-                let coverage_request = (name == "verify_process_coverage" && args.get("repositoryId").and_then(Value::as_str) == view.repository_id.as_deref())
-                    .then(|| args.get("rootModelId").and_then(Value::as_str).map(|root| (root.to_owned(), args.get("expected").cloned().unwrap_or(Value::Null)))).flatten();
+                let review_target = args
+                    .get("modelId")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let navigation_root = (name == "get_navigation_tree"
+                    && args.get("repositoryId").and_then(Value::as_str)
+                        == view.repository_id.as_deref())
+                .then(|| {
+                    args.get("rootModelId")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                })
+                .flatten();
+                let coverage_request = (name == "verify_process_coverage"
+                    && args.get("repositoryId").and_then(Value::as_str)
+                        == view.repository_id.as_deref())
+                .then(|| {
+                    args.get("rootModelId").and_then(Value::as_str).map(|root| {
+                        (
+                            root.to_owned(),
+                            args.get("expected").cloned().unwrap_or(Value::Null),
+                        )
+                    })
+                })
+                .flatten();
                 let full_document_review = name == "verify_document_links"
-                    && args.get("repositoryId").and_then(Value::as_str) == view.repository_id.as_deref()
+                    && args.get("repositoryId").and_then(Value::as_str)
+                        == view.repository_id.as_deref()
                     && args.get("languageId").is_none_or(Value::is_null)
-                    && args.get("documentIds").is_none_or(|value| value.is_null() || value.as_array().is_some_and(Vec::is_empty))
+                    && args.get("documentIds").is_none_or(|value| {
+                        value.is_null() || value.as_array().is_some_and(Vec::is_empty)
+                    })
                     && args.get("requireRootsIfDocuments").and_then(Value::as_bool) != Some(false);
-                if name == "update_titles" && phase == (Phase::Write { pilot: true })
-                    && store.pilot_review_state(run_id).is_ok_and(|state| state.is_some_and(|pilot| !pilot.current && names_unknown_symbol(&args, &pilot.symbols)))
+                if name == "update_titles"
+                    && phase == (Phase::Write { pilot: true })
+                    && store.pilot_review_state(run_id).is_ok_and(|state| {
+                        state.is_some_and(|pilot| {
+                            !pilot.current && names_unknown_symbol(&args, &pilot.symbols)
+                        })
+                    })
                     && let Err(why) = review_pilot_again(&d, mode).await
                 {
                     let _ = store.block(run_id, epoch, &why, json!({}));
@@ -833,11 +1218,22 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                     (Outcome::Done { result, .. }, Some(ToolClass::Read)) => {
                         wrote_since_read = false;
                         if name == "review_process_model" {
-                            if load_corrections(store, run_id, phase, &mut tools, &current, result).is_err() {
+                            if load_corrections(store, run_id, phase, &mut tools, &current, result)
+                                .is_err()
+                            {
                                 return End::Failed("De valda verktygen kunde inte sparas.".into());
                             }
-                            match record_review(store, &view, mode, epoch, result, review_target.as_deref()) {
-                                Ok(Some((model, errors))) => { review_errors.insert(model, errors); }
+                            match record_review(
+                                store,
+                                &view,
+                                mode,
+                                epoch,
+                                result,
+                                review_target.as_deref(),
+                            ) {
+                                Ok(Some((model, errors))) => {
+                                    review_errors.insert(model, errors);
+                                }
                                 Ok(None) => {}
                                 Err(why) => {
                                     let _ = store.block(run_id, epoch, why, json!({}));
@@ -845,32 +1241,65 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                                 }
                             }
                         }
-                        if view.instruction_version == "ims-plan-v3" && mode != Mode::Reconcile
-                            && let Some(root) = navigation_root.as_deref() {
-                                let saved = match navigation_models_of(result, root) {
-                                    Some(models) => store.record_navigation_review(run_id, epoch, root, &models),
-                                    None => store.clear_navigation_review(run_id, epoch),
-                                };
-                                if saved.is_err() {
-                                    let _ = store.block(run_id, epoch, "Navigationskontrollen kunde inte sparas; läs trädet igen.", json!({}));
-                                    return End::Settled;
+                        if view.instruction_version == "ims-plan-v3"
+                            && mode != Mode::Reconcile
+                            && let Some(root) = navigation_root.as_deref()
+                        {
+                            let saved = match navigation_models_of(result, root) {
+                                Some(models) => {
+                                    store.record_navigation_review(run_id, epoch, root, &models)
                                 }
+                                None => store.clear_navigation_review(run_id, epoch),
+                            };
+                            if saved.is_err() {
+                                let _ = store.block(
+                                    run_id,
+                                    epoch,
+                                    "Navigationskontrollen kunde inte sparas; läs trädet igen.",
+                                    json!({}),
+                                );
+                                return End::Settled;
                             }
-                        if view.instruction_version == "ims-plan-v3" && mode != Mode::Reconcile
-                            && let Some((root, expected)) = coverage_request.as_ref() {
-                                let saved = match process_coverage_of(result, expected, root) {
-                                    Some((count, models, passed)) => store.record_coverage_review(run_id, epoch, root, count, &models, passed),
-                                    None => store.clear_coverage_review(run_id, epoch),
-                                };
-                                if saved.is_err() {
-                                    let _ = store.block(run_id, epoch, "Processtäckningen kunde inte sparas; kontrollera igen.", json!({}));
-                                    return End::Settled;
-                                }
+                        }
+                        if view.instruction_version == "ims-plan-v3"
+                            && mode != Mode::Reconcile
+                            && let Some((root, expected)) = coverage_request.as_ref()
+                        {
+                            let saved = match process_coverage_of(result, expected, root) {
+                                Some((count, models, passed)) => store.record_coverage_review(
+                                    run_id, epoch, root, count, &models, passed,
+                                ),
+                                None => store.clear_coverage_review(run_id, epoch),
+                            };
+                            if saved.is_err() {
+                                let _ = store.block(
+                                    run_id,
+                                    epoch,
+                                    "Processtäckningen kunde inte sparas; kontrollera igen.",
+                                    json!({}),
+                                );
+                                return End::Settled;
                             }
-                        if full_document_review && view.instruction_version == "ims-plan-v3" && mode != Mode::Reconcile {
+                        }
+                        if full_document_review
+                            && view.instruction_version == "ims-plan-v3"
+                            && mode != Mode::Reconcile
+                        {
                             let (passed, documents, language_count) = document_review_of(result);
-                            let passed = passed && store.decided_languages(run_id).is_ok_and(|decided| language_count >= decided.len() as i64);
-                            if store.record_document_review(run_id, epoch, passed, documents, language_count).is_err() {
+                            let passed = passed
+                                && store
+                                    .decided_languages(run_id)
+                                    .is_ok_and(|decided| language_count >= decided.len() as i64);
+                            if store
+                                .record_document_review(
+                                    run_id,
+                                    epoch,
+                                    passed,
+                                    documents,
+                                    language_count,
+                                )
+                                .is_err()
+                            {
                                 let _ = store.block(run_id, epoch, "Dokumentkontrollen kunde inte sparas; kontrollera länkarna igen.", json!({}));
                                 return End::Settled;
                             }
@@ -889,17 +1318,29 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                     _ => {}
                 }
                 if let Outcome::Unknown { reason, op_id } = &outcome {
-                    activity("tool.completed", json!({"ok": false, "outcome": "unknown", "opId": op_id}));
+                    activity(
+                        "tool.completed",
+                        json!({"ok": false, "outcome": "unknown", "opId": op_id}),
+                    );
                     // Further writes are refused; the run waits for Fortsätt and a read-back.
                     let _ = store.block(run_id, epoch, &format!("En skrivning har okänt utfall ({reason}). Inga fler skrivningar skickas före avstämning."), json!({}));
                     return End::Settled;
                 }
                 // A built model is always reviewed next, so JAIne does that itself.
                 let review = match &outcome {
-                    Outcome::Done { result, .. } if view.instruction_version == "ims-plan-v3" && mode != Mode::Reconcile
-                        && matches!(name.as_str(), "apply_model_proposal" | "create_process_map") =>
+                    Outcome::Done { result, .. }
+                        if view.instruction_version == "ims-plan-v3"
+                            && mode != Mode::Reconcile
+                            && matches!(
+                                name.as_str(),
+                                "apply_model_proposal" | "create_process_map"
+                            ) =>
                     {
-                        match result.pointer("/data/modelId").and_then(Value::as_str).or(review_target.as_deref()) {
+                        match result
+                            .pointer("/data/modelId")
+                            .and_then(Value::as_str)
+                            .or(review_target.as_deref())
+                        {
                             Some(model) => tokio::select! {
                                 biased;
                                 () = d.job.cancel.cancelled() => return End::Cancelled,
@@ -912,11 +1353,15 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                 };
                 match review {
                     Some((model, written, review)) => {
-                        if load_corrections(store, run_id, phase, &mut tools, &current, &review).is_err() {
+                        if load_corrections(store, run_id, phase, &mut tools, &current, &review)
+                            .is_err()
+                        {
                             return End::Failed("De valda verktygen kunde inte sparas.".into());
                         }
                         match record_review(store, &view, mode, epoch, &review, Some(&model)) {
-                            Ok(Some((model, errors))) => { review_errors.insert(model, errors); }
+                            Ok(Some((model, errors))) => {
+                                review_errors.insert(model, errors);
+                            }
                             Ok(None) => {}
                             Err(why) => {
                                 let _ = store.block(run_id, epoch, why, json!({}));
@@ -936,7 +1381,8 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
             }
             // The completion refuses a model whose titles are missing or identical across
             // languages, so a review that found this says so while it can still be fixed.
-            if name == "review_process_model" && !text.starts_with("{\"error\"")
+            if name == "review_process_model"
+                && !text.starts_with("{\"error\"")
                 && let Some(model) = reviewed_model.as_deref()
                 && store.translations_open(run_id, model)
             {
@@ -949,16 +1395,27 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
             }
             failed_streak = if failed { failed_streak + 1 } else { 0 };
             let mut completed = json!({"ok": !failed});
-            if failed && let Ok(answer) = serde_json::from_str::<Value>(&text) && let Some(why) = answer["error"].as_str() {
+            if failed
+                && let Ok(answer) = serde_json::from_str::<Value>(&text)
+                && let Some(why) = answer["error"].as_str()
+            {
                 completed["error"] = json!(clip(why, MAX_ERROR_TEXT));
             }
-            if !failed && repeated.is_none() && name == "ims_source_search"
+            if !failed
+                && repeated.is_none()
+                && name == "ims_source_search"
                 && let Ok(found) = serde_json::from_str::<Value>(&text)
                 && let Some(matches) = found["matches"].as_array()
             {
-                let _ = store.note_search(run_id, &search_query, &view.source_manifest_id, matches.len() as i64);
+                let _ = store.note_search(
+                    run_id,
+                    &search_query,
+                    &view.source_manifest_id,
+                    matches.len() as i64,
+                );
             }
-            if !failed && name == "ims_source_read"
+            if !failed
+                && name == "ims_source_read"
                 && let Ok(read) = serde_json::from_str::<Value>(&text)
                 && let (Some(id), Some(source)) = (read["sourceId"].as_str(), read["name"].as_str())
                 && store.note_source_read(run_id, id, source).is_err()
@@ -967,9 +1424,13 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
             }
             activity("tool.completed", completed);
             if crate::debuglog::enabled() {
-                crate::debuglog::log("ims.tool.result", json!({"runId": run_id, "epoch": epoch, "iteration": round, "tool": &name, "text": &text}));
+                crate::debuglog::log(
+                    "ims.tool.result",
+                    json!({"runId": run_id, "epoch": epoch, "iteration": round, "tool": &name, "text": &text}),
+                );
             }
-            let restart = name == "ims_work_item" && serde_json::from_str::<Value>(&text).is_ok_and(|v| v["contextRestart"] == true);
+            let restart = name == "ims_work_item"
+                && serde_json::from_str::<Value>(&text).is_ok_and(|v| v["contextRestart"] == true);
             let mut message = Message::new("tool", text);
             message.tool_name = Some(name);
             messages.push(message);
@@ -978,7 +1439,16 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                 let started = messages.pop().map(|m| m.content).unwrap_or_default();
                 let brief = context::brief(store, &fresh, &ctx, mode, &repository);
                 let system = messages[0].clone();
-                messages = vec![system, Message::new("user", format!("{}\n\nJAIne started this item: {started}", context::joined(&brief)))];
+                messages = vec![
+                    system,
+                    Message::new(
+                        "user",
+                        format!(
+                            "{}\n\nJAIne started this item: {started}",
+                            context::joined(&brief)
+                        ),
+                    ),
+                ];
                 state = context::State::of(&fresh).with_next(context::next_decision(store, &fresh));
                 reads_since_write.clear();
             }
@@ -989,18 +1459,45 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
         }
         save_transcript(store, run_id, epoch, &prefix, &messages);
     }
-    let _ = store.block(run_id, epoch, "Agenten nådde rundgränsen; Fortsätt för att gå vidare från sparat läge.", json!({}));
+    let _ = store.block(
+        run_id,
+        epoch,
+        "Agenten nådde rundgränsen; Fortsätt för att gå vidare från sparat läge.",
+        json!({}),
+    );
     End::Settled
 }
 
 /// What this request adds to the conversation already logged; from the first message that
 /// differs, so a shortened history is shown as it is now sent.
-fn log_request(run_id: &str, epoch: i64, iteration: usize, messages: &[Message], tools: &Value, logged: &mut Vec<String>) {
-    let now: Vec<String> = messages.iter().map(|message| serde_json::to_string(message).unwrap_or_default()).collect();
-    let from = now.iter().zip(logged.iter()).take_while(|(a, b)| a == b).count();
-    let names: Vec<&Value> = tools.as_array().into_iter().flatten().map(|tool| &tool["function"]["name"]).collect();
-    crate::debuglog::log("ims.request", json!({"runId": run_id, "epoch": epoch, "iteration": iteration,
-        "fromMessage": from, "messageCount": messages.len(), "messages": &messages[from..], "tools": names}));
+fn log_request(
+    run_id: &str,
+    epoch: i64,
+    iteration: usize,
+    messages: &[Message],
+    tools: &Value,
+    logged: &mut Vec<String>,
+) {
+    let now: Vec<String> = messages
+        .iter()
+        .map(|message| serde_json::to_string(message).unwrap_or_default())
+        .collect();
+    let from = now
+        .iter()
+        .zip(logged.iter())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let names: Vec<&Value> = tools
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|tool| &tool["function"]["name"])
+        .collect();
+    crate::debuglog::log(
+        "ims.request",
+        json!({"runId": run_id, "epoch": epoch, "iteration": iteration,
+        "fromMessage": from, "messageCount": messages.len(), "messages": &messages[from..], "tools": names}),
+    );
     *logged = now;
 }
 
@@ -1013,29 +1510,50 @@ fn save_transcript(store: &Store, run_id: &str, epoch: i64, prefix: &str, messag
 
 /// What a model needs to know to make a failed call right, for the failures seen most.
 fn error_hint(tool: &str, text: &str) -> Option<&'static str> {
-    let invalid = text.contains("Input validation error") || text.contains("is required") || text.contains("required with");
+    let invalid = text.contains("Input validation error")
+        || text.contains("is required")
+        || text.contains("required with");
     match tool {
-        "update_titles" if invalid => Some("update_titles takes languageId (top level or per item) and items [{symbolId (a UUID taken from the model, not a name), currentTitle (the symbol's title now, in any language), title (the new title)}]. Every item needs all three; send the items you have ids for."),
-        "move_canvas_vertices" if invalid => Some("move_canvas_vertices takes vertices [{id, x, y}] with numbers for x and y on every vertex. Read the vertices with list_canvas_vertices first and send each vertex's id and its new x and y."),
-        "ims_record_plan_item" if text.contains("must be JSON like") => Some("Save the evidence artifact as JSON of exactly that shape (one entry per model, with that model's errors and warnings from its latest review) and record it again."),
-        "link_document" if text.contains("404") => Some("the symbol id does not exist in the repository (it may have been mistyped or lost from your notes). Find it with search_symbols or get_object_documents and use the id it returns."),
-        "delete_canvas_edge" | "delete_canvas_vertex" | "move_canvas_vertices" if text.contains("was not loaded") => Some("the tool is loaded now: call it again with its arguments."),
+        "update_titles" if invalid => Some(
+            "update_titles takes languageId (top level or per item) and items [{symbolId (a UUID taken from the model, not a name), currentTitle (the symbol's title now, in any language), title (the new title)}]. Every item needs all three; send the items you have ids for.",
+        ),
+        "move_canvas_vertices" if invalid => Some(
+            "move_canvas_vertices takes vertices [{id, x, y}] with numbers for x and y on every vertex. Read the vertices with list_canvas_vertices first and send each vertex's id and its new x and y.",
+        ),
+        "ims_record_plan_item" if text.contains("must be JSON like") => Some(
+            "Save the evidence artifact as JSON of exactly that shape (one entry per model, with that model's errors and warnings from its latest review) and record it again.",
+        ),
+        "link_document" if text.contains("404") => Some(
+            "the symbol id does not exist in the repository (it may have been mistyped or lost from your notes). Find it with search_symbols or get_object_documents and use the id it returns.",
+        ),
+        "delete_canvas_edge" | "delete_canvas_vertex" | "move_canvas_vertices"
+            if text.contains("was not loaded") =>
+        {
+            Some("the tool is loaded now: call it again with its arguments.")
+        }
         _ => None,
     }
 }
 
 #[cfg(test)]
-pub(super) fn error_hint_for_tests(tool: &str, text: &str) -> Option<&'static str> { error_hint(tool, text) }
+pub(super) fn error_hint_for_tests(tool: &str, text: &str) -> Option<&'static str> {
+    error_hint(tool, text)
+}
 
 /// One page of a long text, for the read tools.
 fn page(text: &str, args: &Map<String, Value>) -> Result<(String, Option<usize>), String> {
     let offset = match args.get("offset") {
-        Some(value) => value.as_u64().and_then(|v| usize::try_from(v).ok()).ok_or("invalid offset")?,
+        Some(value) => value
+            .as_u64()
+            .and_then(|v| usize::try_from(v).ok())
+            .ok_or("invalid offset")?,
         None => 0,
     };
     let total = text.chars().count();
     if offset > total {
-        return Err(format!("offset {offset} is past the end: the text is {total} characters long, and the first page starts at offset 0"));
+        return Err(format!(
+            "offset {offset} is past the end: the text is {total} characters long, and the first page starts at offset 0"
+        ));
     }
     let page: String = text.chars().skip(offset).take(PAGE_CHARS).collect();
     let next = offset + page.chars().count();
@@ -1056,37 +1574,101 @@ enum Setup {
 /// the write gate like any other write. What fails is left to the agent.
 async fn pilot_setup<P: LlmProvider, B: Backend>(d: &Drive<'_, P, B>, view: &RunView) -> Setup {
     let (store, run_id) = (&d.job.store, d.job.run_id.as_str());
-    let has_smoke = d.modelm8_tools.as_array().is_some_and(|tools| tools.iter().any(|tool| tool["function"]["name"] == "run_ims_document_smoke" || tool["name"] == "run_ims_document_smoke"));
-    let (Some(mandate), Some(repository)) = (view.mandate.as_ref(), view.repository_id.as_deref()) else { return Setup::Nothing };
+    let has_smoke = d.modelm8_tools.as_array().is_some_and(|tools| {
+        tools.iter().any(|tool| {
+            tool["function"]["name"] == "run_ims_document_smoke"
+                || tool["name"] == "run_ims_document_smoke"
+        })
+    });
+    let (Some(mandate), Some(repository)) = (view.mandate.as_ref(), view.repository_id.as_deref())
+    else {
+        return Setup::Nothing;
+    };
     if view.instruction_version != "ims-plan-v3" || !has_smoke {
         return Setup::Nothing;
     }
-    let Ok(Some(title)) = store.pilot_to_set_up(run_id, &mandate.decision_id) else { return Setup::Nothing };
-    let Some((source_id, relative)) = d.sources.smoke_candidate(d.data, &view.project_id, &view.source_manifest_id) else { return Setup::Nothing };
-    let Ok((file, digest)) = checked_smoke_source(d, view, source_id.clone(), relative.clone()).await else { return Setup::Nothing };
-    let handle = RunHandle { store, backend: d.backend, run_id, epoch: d.job.epoch, call_timeout: d.call_timeout };
-    let left = |what: &str, why: &Outcome| Setup::Done(format!("JAIne tried {what} for the approved pilot and it did not succeed: {}. Do the remaining setup yourself.", why.for_model(what)));
-    let unknown = |reason: &str| Setup::Block(format!("En skrivning har okänt utfall ({reason}). Inga fler skrivningar skickas före avstämning."));
-    let name = Path::new(&relative).file_stem().and_then(|stem| stem.to_str()).unwrap_or(&relative).to_owned();
+    let Ok(Some(title)) = store.pilot_to_set_up(run_id, &mandate.decision_id) else {
+        return Setup::Nothing;
+    };
+    let Some((source_id, relative)) =
+        d.sources
+            .smoke_candidate(d.data, &view.project_id, &view.source_manifest_id)
+    else {
+        return Setup::Nothing;
+    };
+    let Ok((file, digest)) =
+        checked_smoke_source(d, view, source_id.clone(), relative.clone()).await
+    else {
+        return Setup::Nothing;
+    };
+    let handle = RunHandle {
+        store,
+        backend: d.backend,
+        run_id,
+        epoch: d.job.epoch,
+        call_timeout: d.call_timeout,
+    };
+    let left = |what: &str, why: &Outcome| {
+        Setup::Done(format!(
+            "JAIne tried {what} for the approved pilot and it did not succeed: {}. Do the remaining setup yourself.",
+            why.for_model(what)
+        ))
+    };
+    let unknown = |reason: &str| {
+        Setup::Block(format!(
+            "En skrivning har okänt utfall ({reason}). Inga fler skrivningar skickas före avstämning."
+        ))
+    };
+    let name = Path::new(&relative)
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or(&relative)
+        .to_owned();
     let smoke = json!({"repositoryId": repository, "documentRootKey": "ims-sources", "relativePath": relative, "sourceId": source_id, "title": name,
         "expectedSourceFile": file, "expectedSourceSha256": digest, "probeId": uuid::Uuid::new_v4().to_string()});
-    match handle.execute("run_ims_document_smoke", smoke.as_object().cloned().unwrap_or_default(), true).await {
+    match handle
+        .execute(
+            "run_ims_document_smoke",
+            smoke.as_object().cloned().unwrap_or_default(),
+            true,
+        )
+        .await
+    {
         Outcome::Done { .. } => {}
         Outcome::Unknown { reason, .. } => return unknown(&reason),
         other => return left("the document smoke test", &other),
     }
-    let languages = tokio::time::timeout(d.call_timeout, d.backend.call("list_languages", json!({"repositoryId": repository}))).await;
+    let languages = tokio::time::timeout(
+        d.call_timeout,
+        d.backend
+            .call("list_languages", json!({"repositoryId": repository})),
+    )
+    .await;
     let language = languages.ok().and_then(Result::ok).and_then(|read| {
-        crate::simple_web::first_array(&read)?.iter().find(|row| row["defaultLanguage"] == true || row["default"] == true)
-            .and_then(|row| row["uuid"].as_str().or_else(|| row["id"].as_str())).map(str::to_owned)
+        crate::simple_web::first_array(&read)?
+            .iter()
+            .find(|row| row["defaultLanguage"] == true || row["default"] == true)
+            .and_then(|row| row["uuid"].as_str().or_else(|| row["id"].as_str()))
+            .map(str::to_owned)
     });
     let Some(language) = language else {
         return Setup::Done("JAIne ran the document smoke test for the approved pilot and it passed. Create the pilot model yourself.".into());
     };
     let model = json!({"repositoryId": repository, "title": title, "languageId": language});
-    match handle.execute("create_process_model", model.as_object().cloned().unwrap_or_default(), true).await {
+    match handle
+        .execute(
+            "create_process_model",
+            model.as_object().cloned().unwrap_or_default(),
+            true,
+        )
+        .await
+    {
         Outcome::Done { result, .. } => {
-            let id = result.pointer("/data/uuid").or_else(|| result.pointer("/data/model/uuid")).and_then(Value::as_str).unwrap_or_default();
+            let id = result
+                .pointer("/data/uuid")
+                .or_else(|| result.pointer("/data/model/uuid"))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
             register_repository_setup(d, mandate.decision_id.as_str(), repository, id);
             Setup::Done(format!(
                 "JAIne has done the setup of the approved pilot: the document smoke test passed (document root ims-sources, document type in place) and the empty pilot model \"{title}\" exists with modelId {id}; default languageId {language}. Do not create a document root, document type, smoke test or model for it. Propose with propose_model_from_text, then apply_model_proposal with that proposalId and modelId."
@@ -1101,7 +1683,12 @@ async fn pilot_setup<P: LlmProvider, B: Backend>(d: &Drive<'_, P, B>, view: &Run
 /// the decided languages (checked when this worker started), the write scope is the approved
 /// one, the document structure passed the smoke test and the empty pilot model exists.
 /// Nothing the agent says goes into it, so it is registered without the agent.
-fn register_repository_setup<P: LlmProvider, B: Backend>(d: &Drive<'_, P, B>, decision_id: &str, repository: &str, pilot_model: &str) {
+fn register_repository_setup<P: LlmProvider, B: Backend>(
+    d: &Drive<'_, P, B>,
+    decision_id: &str,
+    repository: &str,
+    pilot_model: &str,
+) {
     let (store, run_id) = (&d.job.store, d.job.run_id.as_str());
     let languages = store.decided_languages(run_id).unwrap_or_default();
     let mut checks = vec![
@@ -1111,14 +1698,22 @@ fn register_repository_setup<P: LlmProvider, B: Backend>(d: &Drive<'_, P, B>, de
         json!({"type": "pilot_model_created", "passed": !pilot_model.is_empty(), "modelId": pilot_model}),
     ];
     if !languages.is_empty() {
-        checks.push(json!({"type": "required_languages_verified", "passed": true, "languages": languages}));
+        checks.push(
+            json!({"type": "required_languages_verified", "passed": true, "languages": languages}),
+        );
     }
     let passed = checks.iter().all(|check| check["passed"] == true);
     let content = json!({"type": "repository_setup_evidence", "origin": "verified_tool_results", "repositoryId": repository, "checks": checks}).to_string();
     let outcome = if !passed {
         "not_all_checks_passed"
     } else {
-        match store.register_verified_evidence(run_id, d.job.epoch, "repository_setup", "repository-setup", &content) {
+        match store.register_verified_evidence(
+            run_id,
+            d.job.epoch,
+            "repository_setup",
+            "repository-setup",
+            &content,
+        ) {
             Ok(true) => "registered",
             Ok(false) => "unchanged",
             Err(_) => "failed",
@@ -1132,38 +1727,77 @@ fn register_repository_setup<P: LlmProvider, B: Backend>(d: &Drive<'_, P, B>, de
 /// The `build` and `review` evidence, written from the work list and the stored reviews once
 /// every item is done. Nothing the agent says goes into them. The review evidence is left to
 /// the agent when a model still has errors, since it must explain those.
-pub(super) fn register_build_evidence(store: &Store, run_id: &str, epoch: i64) -> Result<(), String> {
-    let Ok(Some(view)) = store.view(run_id) else { return Err("the run could not be read".into()) };
-    let Ok(items) = store.work_items(run_id) else { return Err("the work list could not be read".into()) };
+pub(super) fn register_build_evidence(
+    store: &Store,
+    run_id: &str,
+    epoch: i64,
+) -> Result<(), String> {
+    let Ok(Some(view)) = store.view(run_id) else {
+        return Err("the run could not be read".into());
+    };
+    let Ok(items) = store.work_items(run_id) else {
+        return Err("the work list could not be read".into());
+    };
     if items.is_empty() || items.iter().any(|item| item.status != "done") {
         return Err("the work list is not finished".into());
     }
     let artifact = |item: &str| {
-        let id = view.plan_items.iter().find(|i| i.id == item)?.artifact_id.as_deref()?;
-        store.artifact(run_id, id).ok().flatten().map(|(_, content, _)| (id.to_owned(), content))
+        let id = view
+            .plan_items
+            .iter()
+            .find(|i| i.id == item)?
+            .artifact_id
+            .as_deref()?;
+        store
+            .artifact(run_id, id)
+            .ok()
+            .flatten()
+            .map(|(_, content, _)| (id.to_owned(), content))
     };
     let skipped = |reason: &str| {
         let _ = store.activity(run_id, epoch, "evidence.auto", "Underlag registrerades inte av JAIne", json!({"itemId": "build", "origin": "work_list", "outcome": "skipped", "reason": reason}));
         Err(reason.to_owned())
     };
-    let (Some((pilot_build, _)), Some((_, approval))) = (artifact("pilot_build"), artifact("pilot_approval")) else {
+    let (Some((pilot_build, _)), Some((_, approval))) =
+        (artifact("pilot_build"), artifact("pilot_approval"))
+    else {
         return skipped("the pilot_build or pilot_approval evidence is not current");
     };
     let Ok(approval) = serde_json::from_str::<Value>(&approval) else {
         return skipped("the pilot_approval evidence is not JSON");
     };
-    let applied: Vec<&str> = approval["decisions"].as_array().into_iter().flatten().filter(|d| d["appliesTo"] == "all").filter_map(|d| d["id"].as_str()).collect();
-    let processes: Vec<Value> = items.iter().map(|item| json!({
+    let applied: Vec<&str> = approval["decisions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|d| d["appliesTo"] == "all")
+        .filter_map(|d| d["id"].as_str())
+        .collect();
+    let processes: Vec<Value> = items
+        .iter()
+        .map(|item| {
+            json!({
         "processId": item.id, "modelId": item.model_id, "pilotBuildArtifactId": pilot_build,
-        "pilotReviewDecisionId": approval["pilotReviewDecisionId"], "appliedDecisionIds": applied})).collect();
-    let build = json!({"type": "build_evidence", "origin": "work_list", "processes": processes}).to_string();
-    let mut outcome = vec![("build", store.register_verified_evidence(run_id, epoch, "build", "build-evidence", &build))];
+        "pilotReviewDecisionId": approval["pilotReviewDecisionId"], "appliedDecisionIds": applied})
+        })
+        .collect();
+    let build = json!({"type": "build_evidence", "origin": "work_list", "processes": processes})
+        .to_string();
+    let mut outcome = vec![(
+        "build",
+        store.register_verified_evidence(run_id, epoch, "build", "build-evidence", &build),
+    )];
     if let Ok(Some(counts)) = store.model_review_counts(run_id)
         && counts.iter().all(|(_, errors, _)| *errors == 0)
     {
         let models: Vec<Value> = counts.iter().map(|(model, errors, warnings)| json!({"modelId": model, "errors": errors, "warnings": warnings})).collect();
-        let review = json!({"type": "review_evidence", "origin": "stored_reviews", "models": models}).to_string();
-        outcome.push(("review", store.register_verified_evidence(run_id, epoch, "review", "review-evidence", &review)));
+        let review =
+            json!({"type": "review_evidence", "origin": "stored_reviews", "models": models})
+                .to_string();
+        outcome.push((
+            "review",
+            store.register_verified_evidence(run_id, epoch, "review", "review-evidence", &review),
+        ));
     }
     for (item, result) in outcome {
         let _ = store.activity(run_id, epoch, "evidence.auto", "Underlag registrerat av JAIne", json!({
@@ -1173,13 +1807,18 @@ pub(super) fn register_build_evidence(store: &Store, run_id: &str, epoch: i64) -
 }
 
 async fn checked_smoke_source<P: LlmProvider, B: Backend>(
-    d: &Drive<'_, P, B>, view: &RunView, source_id: String, relative: String,
+    d: &Drive<'_, P, B>,
+    view: &RunView,
+    source_id: String,
+    relative: String,
 ) -> Result<(String, String), String> {
     let sources = d.sources.clone();
     let data = d.data.to_owned();
     let project = view.project_id.clone();
     let manifest = view.source_manifest_id.clone();
-    let check = tokio::task::spawn_blocking(move || sources.smoke_source_file(&data, &project, &manifest, &source_id, &relative));
+    let check = tokio::task::spawn_blocking(move || {
+        sources.smoke_source_file(&data, &project, &manifest, &source_id, &relative)
+    });
     tokio::select! {
         biased;
         () = d.job.cancel.cancelled() => Err("Körningen stoppades.".into()),
@@ -1192,18 +1831,34 @@ async fn checked_smoke_source<P: LlmProvider, B: Backend>(
 }
 
 /// The model id and error count of a `review_process_model` result.
-pub(crate) fn process_coverage_of(result: &Value, expected: &Value, root: &str) -> Option<(i64, Vec<String>, bool)> {
+pub(crate) fn process_coverage_of(
+    result: &Value,
+    expected: &Value,
+    root: &str,
+) -> Option<(i64, Vec<String>, bool)> {
     uuid::Uuid::parse_str(root).ok()?;
-    let expected = expected.as_array().filter(|items| !items.is_empty() && items.len() <= 10_000)?;
+    let expected = expected
+        .as_array()
+        .filter(|items| !items.is_empty() && items.len() <= 10_000)?;
     let data = result.get("data")?;
     let rows = data.get("rows")?.as_array()?;
-    if rows.len() != expected.len() || data.get("total")?.as_u64()? != expected.len() as u64 { return None; }
+    if rows.len() != expected.len() || data.get("total")?.as_u64()? != expected.len() as u64 {
+        return None;
+    }
     let reported_pass = data.get("allPass").and_then(Value::as_bool)?;
-    if reported_pass != rows.iter().all(|row| row.get("pass").and_then(Value::as_bool) == Some(true)) { return None; }
+    if reported_pass
+        != rows
+            .iter()
+            .all(|row| row.get("pass").and_then(Value::as_bool) == Some(true))
+    {
+        return None;
+    }
     let mut ids = std::collections::BTreeSet::new();
     let mut passed = true;
     for (row, input) in rows.iter().zip(expected) {
-        if row.get("expected")? != input { return None; }
+        if row.get("expected")? != input {
+            return None;
+        }
         let reachable = row.get("reachableFromRoot").and_then(Value::as_bool)?;
         passed &= row.get("covered").and_then(Value::as_bool) == Some(true)
             && row.get("pass").and_then(Value::as_bool) == Some(reachable);
@@ -1219,35 +1874,60 @@ pub(crate) fn process_coverage_of(result: &Value, expected: &Value, root: &str) 
 pub(crate) fn navigation_models_of(result: &Value, root: &str) -> Option<Vec<String>> {
     uuid::Uuid::parse_str(root).ok()?;
     let roots = result.get("data")?.get("roots")?.as_array()?;
-    if roots.len() != 1 || roots[0].get("modelId")?.as_str()? != root { return None; }
+    if roots.len() != 1 || roots[0].get("modelId")?.as_str()? != root {
+        return None;
+    }
     let mut stack = vec![&roots[0]];
     let mut models = std::collections::BTreeSet::new();
     let mut count = 0usize;
     while let Some(node) = stack.pop() {
         count += 1;
-        if count > 10_000 { return None; }
+        if count > 10_000 {
+            return None;
+        }
         let id = node.get("modelId")?.as_str()?;
         uuid::Uuid::parse_str(id).ok()?;
         models.insert(id.to_owned());
-        for child in node.get("children")?.as_array()? { stack.push(child); }
+        for child in node.get("children")?.as_array()? {
+            stack.push(child);
+        }
     }
     Some(models.into_iter().collect())
 }
 
 pub(crate) fn document_review_of(result: &Value) -> (bool, i64, i64) {
     let data = result.get("data");
-    let documents = data.and_then(|v| v.get("documentCount")).and_then(Value::as_i64).filter(|n| *n >= 0).unwrap_or(0);
-    let langs = data.and_then(|v| v.get("languageIds")).and_then(Value::as_array);
+    let documents = data
+        .and_then(|v| v.get("documentCount"))
+        .and_then(Value::as_i64)
+        .filter(|n| *n >= 0)
+        .unwrap_or(0);
+    let langs = data
+        .and_then(|v| v.get("languageIds"))
+        .and_then(Value::as_array);
     let language_count = langs.map_or(0, |v| v.len() as i64);
-    let passed = data.is_some_and(|v| v.get("allPass").and_then(Value::as_bool) == Some(true)
-        && v.get("truncated").and_then(Value::as_bool) == Some(false)
-        && v.get("documentCount").and_then(Value::as_i64) == Some(documents)
-        && documents > 0 && language_count > 0 && langs.is_some_and(|ids| {
-            let mut unique = std::collections::HashSet::new();
-            ids.iter().all(|id| id.as_str().is_some_and(|s| !s.is_empty() && unique.insert(s)))
-        })
-        && documents.checked_mul(language_count).is_some_and(|expected| v.get("checkedCount").and_then(Value::as_i64) == Some(expected))
-        && v.get("rootCount").and_then(Value::as_i64).is_some_and(|n| n > 0));
+    let passed = data.is_some_and(|v| {
+        v.get("allPass").and_then(Value::as_bool) == Some(true)
+            && v.get("truncated").and_then(Value::as_bool) == Some(false)
+            && v.get("documentCount").and_then(Value::as_i64) == Some(documents)
+            && documents > 0
+            && language_count > 0
+            && langs.is_some_and(|ids| {
+                let mut unique = std::collections::HashSet::new();
+                ids.iter().all(|id| {
+                    id.as_str()
+                        .is_some_and(|s| !s.is_empty() && unique.insert(s))
+                })
+            })
+            && documents
+                .checked_mul(language_count)
+                .is_some_and(|expected| {
+                    v.get("checkedCount").and_then(Value::as_i64) == Some(expected)
+                })
+            && v.get("rootCount")
+                .and_then(Value::as_i64)
+                .is_some_and(|n| n > 0)
+    });
     (passed, documents, language_count)
 }
 
@@ -1262,19 +1942,36 @@ fn checked_languages(store: &Store, run_id: &str, result: &Value) -> bool {
         other => other,
     };
     store.decided_languages(run_id).is_ok_and(|decided| {
-        decided.is_empty() || object["translations"]["languages"].as_array().is_some_and(|rows| super::languages::check(&decided, rows).is_ok())
+        decided.is_empty()
+            || object["translations"]["languages"]
+                .as_array()
+                .is_some_and(|rows| super::languages::check(&decided, rows).is_ok())
     })
 }
 
 /// Saves what a review of the target model showed: findings, translations and, for a model
 /// this run made, that it was read back. Returns the model and its error count.
-fn record_review(store: &Store, view: &RunView, mode: Mode, epoch: i64, result: &Value, target: Option<&str>) -> Result<Option<(String, i64)>, &'static str> {
+fn record_review(
+    store: &Store,
+    view: &RunView,
+    mode: Mode,
+    epoch: i64,
+    result: &Value,
+    target: Option<&str>,
+) -> Result<Option<(String, i64)>, &'static str> {
     let run_id = view.run_id.as_str();
-    let Some((model, errors, warnings)) = review_errors_of(result).filter(|(model, ..)| target == Some(model.as_str())) else { return Ok(None) };
+    let Some((model, errors, warnings)) =
+        review_errors_of(result).filter(|(model, ..)| target == Some(model.as_str()))
+    else {
+        return Ok(None);
+    };
     if view.instruction_version == "ims-plan-v3" {
         store.record_model_review(run_id, epoch, &model, errors, warnings)
             .map_err(|_| "Modellgranskningen kunde inte sparas; granska modellen igen efter återupptagning.")?;
-        let kind = result.get("overviewKind").and_then(Value::as_str).filter(|kind| matches!(*kind, "flow" | "grouping"));
+        let kind = result
+            .get("overviewKind")
+            .and_then(Value::as_str)
+            .filter(|kind| matches!(*kind, "flow" | "grouping"));
         store.record_review_kind(run_id, epoch, &model, kind)
             .map_err(|_| "Modellgranskningen kunde inte sparas; granska modellen igen efter återupptagning.")?;
         // A check that did not cover every decided language does not pass.
@@ -1283,11 +1980,15 @@ fn record_review(store: &Store, view: &RunView, mode: Mode, epoch: i64, result: 
                 .map_err(|_| "Språkkontrollen kunde inte sparas; granska modellen igen efter återupptagning.")?;
         }
         // The review read the model back, so a model the run created needs no extra call.
-        if mode != Mode::Reconcile && matches!(store.created_model(run_id, &model), Ok(true))
+        if mode != Mode::Reconcile
+            && matches!(store.created_model(run_id, &model), Ok(true))
             && let Some(title) = result.get("modelTitle").and_then(Value::as_str)
         {
-            store.record_model(run_id, epoch, &model, title, true)
-                .map_err(|_| "Modellen kunde inte registreras; granska den igen efter återupptagning.")?;
+            store
+                .record_model(run_id, epoch, &model, title, true)
+                .map_err(
+                    |_| "Modellen kunde inte registreras; granska den igen efter återupptagning.",
+                )?;
         }
     }
     Ok(Some((model, errors)))
@@ -1295,7 +1996,14 @@ fn record_review(store: &Store, view: &RunView, mode: Mode, epoch: i64, result: 
 
 /// Loads what is needed to correct a review's findings, so that the agent does not have to
 /// search for the tools one at a time. The gate still decides what may run.
-fn load_corrections(store: &Store, run_id: &str, phase: Phase, tools: &mut toolset::Toolset, view: &RunView, review: &Value) -> Result<(), super::StoreError> {
+fn load_corrections(
+    store: &Store,
+    run_id: &str,
+    phase: Phase,
+    tools: &mut toolset::Toolset,
+    view: &RunView,
+    review: &Value,
+) -> Result<(), super::StoreError> {
     if view.mandate.is_none() {
         return Ok(());
     }
@@ -1309,8 +2017,14 @@ fn load_corrections(store: &Store, run_id: &str, phase: Phase, tools: &mut tools
 
 /// Whether a title change names a symbol the last review did not see.
 fn names_unknown_symbol(args: &Map<String, Value>, known: &[String]) -> bool {
-    let items = args.get("items").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_object);
-    std::iter::once(args).chain(items)
+    let items = args
+        .get("items")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_object);
+    std::iter::once(args)
+        .chain(items)
         .filter_map(|entry| entry.get("symbolId").and_then(Value::as_str))
         .any(|id| !known.iter().any(|symbol| symbol == id))
 }
@@ -1325,16 +2039,39 @@ fn correction_tools(review: &Value) -> Vec<String> {
         }
         review => review,
     };
-    review["correctionTools"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect()
+    review["correctionTools"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect()
 }
 
 /// Reviews the pilot after changes made since its last review, with the proper names declared
 /// then, so that what JAIne knows about the pilot is current.
-async fn review_pilot_again<P: LlmProvider, B: Backend>(d: &Drive<'_, P, B>, mode: Mode) -> Result<(), String> {
+async fn review_pilot_again<P: LlmProvider, B: Backend>(
+    d: &Drive<'_, P, B>,
+    mode: Mode,
+) -> Result<(), String> {
     let (store, run_id, epoch) = (d.store, d.job.run_id.as_str(), d.job.epoch);
-    let Some(pilot) = store.pilot_review_state(run_id).map_err(|e| e.to_string())? else { return Ok(()) };
-    let view = store.view(run_id).map_err(|e| e.to_string())?.ok_or("run not found")?;
-    let handle = RunHandle { store, backend: d.backend, run_id, epoch, call_timeout: d.call_timeout };
+    let Some(pilot) = store
+        .pilot_review_state(run_id)
+        .map_err(|e| e.to_string())?
+    else {
+        return Ok(());
+    };
+    let view = store
+        .view(run_id)
+        .map_err(|e| e.to_string())?
+        .ok_or("run not found")?;
+    let handle = RunHandle {
+        store,
+        backend: d.backend,
+        run_id,
+        epoch,
+        call_timeout: d.call_timeout,
+    };
     if let Some(review) = review_of(d, &handle, &view, &pilot.model, &pilot.unchanged).await {
         record_review(store, &view, mode, epoch, &review, Some(&pilot.model))?;
     }
@@ -1342,14 +2079,27 @@ async fn review_pilot_again<P: LlmProvider, B: Backend>(d: &Drive<'_, P, B>, mod
 }
 
 /// The review of a model just written; `None` leaves the agent to ask for it.
-async fn review_of<P: LlmProvider, B: Backend>(d: &Drive<'_, P, B>, handle: &RunHandle<'_, B>, view: &RunView, model: &str, unchanged: &[String]) -> Option<Value> {
-    let offered = d.modelm8_tools.as_array().is_some_and(|tools| tools.iter().any(|tool| tool["function"]["name"] == "review_process_model"));
+async fn review_of<P: LlmProvider, B: Backend>(
+    d: &Drive<'_, P, B>,
+    handle: &RunHandle<'_, B>,
+    view: &RunView,
+    model: &str,
+    unchanged: &[String],
+) -> Option<Value> {
+    let offered = d.modelm8_tools.as_array().is_some_and(|tools| {
+        tools
+            .iter()
+            .any(|tool| tool["function"]["name"] == "review_process_model")
+    });
     let repository = view.repository_id.as_deref().filter(|_| offered)?;
     let mut args = json!({"repositoryId": repository, "modelId": model});
     if !unchanged.is_empty() {
         args["unchangedTitles"] = json!(unchanged);
     }
-    match handle.execute("review_process_model", args.as_object().cloned()?, true).await {
+    match handle
+        .execute("review_process_model", args.as_object().cloned()?, true)
+        .await
+    {
         Outcome::Done { result, .. } => match result {
             Value::String(text) => serde_json::from_str(&text).ok(),
             result => Some(result),
@@ -1361,15 +2111,23 @@ async fn review_of<P: LlmProvider, B: Backend>(d: &Drive<'_, P, B>, handle: &Run
 /// The write's result and its review in one answer, without the general advice both carry.
 /// The placed symbols are long and needed least, so they come last.
 fn written_and_reviewed(written: &Value, review: &Value) -> String {
-    let mut data = written.get("data").cloned().unwrap_or_else(|| written.clone());
-    let placed = data.as_object_mut().and_then(|data| data.remove("placed")).unwrap_or(Value::Null);
+    let mut data = written
+        .get("data")
+        .cloned()
+        .unwrap_or_else(|| written.clone());
+    let placed = data
+        .as_object_mut()
+        .and_then(|data| data.remove("placed"))
+        .unwrap_or(Value::Null);
     let mut review = review.clone();
     if let Some(review) = review.as_object_mut() {
         for advice in ["methodologyNotes", "nextSuggestedTools"] {
             review.remove(advice);
         }
     }
-    format!("{{\"data\":{data},\n\"review\":{review},\n\"placed\":{placed}}}\nJAIne has run review_process_model on the result above; run it again only after you change the model.")
+    format!(
+        "{{\"data\":{data},\n\"review\":{review},\n\"placed\":{placed}}}\nJAIne has run review_process_model on the result above; run it again only after you change the model."
+    )
 }
 
 /// Passed, symbols on the model and declared proper names from a review's `translations`.
@@ -1384,10 +2142,20 @@ pub(crate) fn translations_of(result: &Value) -> Option<(bool, Vec<String>, Vec<
     };
     let check = object.get("translations")?;
     let list = |key: &str| -> Vec<String> {
-        check.get(key).and_then(Value::as_array).into_iter().flatten()
-            .filter_map(|v| v.as_str().map(str::to_owned)).take(10_000).collect()
+        check
+            .get(key)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str().map(str::to_owned))
+            .take(10_000)
+            .collect()
     };
-    Some((check.get("passed")?.as_bool()?, list("symbolIds"), list("unchangedProperNames")))
+    Some((
+        check.get("passed")?.as_bool()?,
+        list("symbolIds"),
+        list("unchangedProperNames"),
+    ))
 }
 
 fn review_errors_of(result: &Value) -> Option<(String, i64, i64)> {
@@ -1409,9 +2177,18 @@ fn review_errors_of(result: &Value) -> Option<(String, i64, i64)> {
 fn evidence_shape(item: &str) -> Option<(&'static str, &'static str)> {
     Some(match item {
         "pilot_scope" => ("pilotTitle", r#"{"pilotTitle":"…"}"#),
-        "pilot_approval" => ("decisions", r#"{"pilotBuildArtifactId":"…","pilotReviewDecisionId":"…","feedbackDecisionIds":[],"feedbackMessageSeqs":[],"decisions":[]}"#),
-        "build" => ("processes", r#"{"processes":[{"processId":"…","modelId":"…"}]}"#),
-        "review" => ("models", r#"{"models":[{"modelId":"…","errors":0,"warnings":0}]}"#),
+        "pilot_approval" => (
+            "decisions",
+            r#"{"pilotBuildArtifactId":"…","pilotReviewDecisionId":"…","feedbackDecisionIds":[],"feedbackMessageSeqs":[],"decisions":[]}"#,
+        ),
+        "build" => (
+            "processes",
+            r#"{"processes":[{"processId":"…","modelId":"…"}]}"#,
+        ),
+        "review" => (
+            "models",
+            r#"{"models":[{"modelId":"…","errors":0,"warnings":0}]}"#,
+        ),
         _ => return None,
     })
 }
@@ -1430,49 +2207,95 @@ async fn run_tool<P: LlmProvider, B: Backend>(
     reconcile_reads: &mut usize,
 ) -> Result<String, String> {
     let (store, run_id, epoch) = (d.store, d.job.run_id.as_str(), d.job.epoch);
-    let text = |key: &str| args.get(key).and_then(Value::as_str).map(str::trim).filter(|t| !t.is_empty());
+    let text = |key: &str| {
+        args.get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+    };
     let need = |key: &str| text(key).ok_or_else(|| format!("{key} is required"));
     let err = |e: super::StoreError| e.to_string();
-    if matches!(name, "ims_save_artifact" | "ims_record_plan_item" | "ims_request_decision" | "ims_record_model" | "ims_work_item" | "ims_information_need" | "ims_save_checkpoint")
-        && store.delivery_approved_current(run_id)
+    if matches!(
+        name,
+        "ims_save_artifact"
+            | "ims_record_plan_item"
+            | "ims_request_decision"
+            | "ims_record_model"
+            | "ims_work_item"
+            | "ims_information_need"
+            | "ims_save_checkpoint"
+    ) && store.delivery_approved_current(run_id)
     {
         return Err(super::gate::FINISHED.into());
     }
     match name {
         "ims_report_step" => {
-            store.report_step(run_id, epoch, need("step")?).map_err(err)?;
+            store
+                .report_step(run_id, epoch, need("step")?)
+                .map_err(err)?;
             Ok(json!({"ok": true}).to_string())
         }
         "ims_save_artifact" => {
             let refs = args.get("sourceRefs").cloned().unwrap_or(json!([]));
             let refs_array = refs.as_array().ok_or("sourceRefs must be an array")?;
-            let source_ids: Vec<String> = refs_array.iter().map(|value| value.as_str().filter(|s| !s.is_empty()).map(str::to_owned).ok_or("invalid source reference")).collect::<Result<_, _>>()?;
+            let source_ids: Vec<String> = refs_array
+                .iter()
+                .map(|value| {
+                    value
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .ok_or("invalid source reference")
+                })
+                .collect::<Result<_, _>>()?;
             let view = store.view(run_id).map_err(err)?.ok_or("run not found")?;
             let mut artifacts = Vec::new();
             let mut sources = Vec::new();
             for id in source_ids {
-                if store.artifact(run_id, &id).map_err(err)?.is_some() { artifacts.push(id) } else { sources.push(id) }
+                if store.artifact(run_id, &id).map_err(err)?.is_some() {
+                    artifacts.push(id)
+                } else {
+                    sources.push(id)
+                }
             }
             if view.instruction_version == "ims-plan-v3" {
-                d.sources.validate_refs(d.data, &view.project_id, &view.source_manifest_id, &sources)?;
+                d.sources.validate_refs(
+                    d.data,
+                    &view.project_id,
+                    &view.source_manifest_id,
+                    &sources,
+                )?;
             }
             let refs = json!(sources);
-            let mut content = args.get("content").and_then(Value::as_str).unwrap_or_default().to_owned();
+            let mut content = args
+                .get("content")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
             if args.get("append").and_then(Value::as_bool) == Some(true)
-                && let Some((_, earlier)) = store.artifact_by_name(run_id, need("name")?).map_err(err)?
+                && let Some((_, earlier)) =
+                    store.artifact_by_name(run_id, need("name")?).map_err(err)?
             {
                 content.insert_str(0, &earlier);
             }
             if context::pilot_approved(store, run_id)
-                && let Some(register) = view.plan_items.iter().find(|i| i.id == "register").and_then(|i| i.artifact_id.as_deref())
-                && store.artifact(run_id, register).map_err(err)?.is_some_and(|(found, _, _)| found.name == need("name").unwrap_or_default())
+                && let Some(register) = view
+                    .plan_items
+                    .iter()
+                    .find(|i| i.id == "register")
+                    .and_then(|i| i.artifact_id.as_deref())
+                && store
+                    .artifact(run_id, register)
+                    .map_err(err)?
+                    .is_some_and(|(found, _, _)| found.name == need("name").unwrap_or_default())
             {
                 return Err(REGISTER_LOCKED.into());
             }
             let saved = store
                 .save_artifact(run_id, epoch, need("name")?, need("kind")?, &content, &refs)
                 .map_err(err)?;
-            let mut answer = json!({"ok": true, "artifactId": saved.artifact_id, "version": saved.version});
+            let mut answer =
+                json!({"ok": true, "artifactId": saved.artifact_id, "version": saved.version});
             if !artifacts.is_empty() {
                 answer["leftOutOfSourceRefs"] = json!(artifacts);
                 answer["note"] = json!("Those are artifacts, not source documents.");
@@ -1487,15 +2310,22 @@ async fn run_tool<P: LlmProvider, B: Backend>(
                     Some(found) => found.0.version,
                     None => {
                         let view = store.view(run_id).map_err(err)?.ok_or("run not found")?;
-                        let names: std::collections::BTreeSet<&str> = view.artifacts.iter().map(|a| a.name.as_str()).collect();
-                        return Err(format!("no such artifact; saved: {}", names.into_iter().collect::<Vec<_>>().join(", ")));
+                        let names: std::collections::BTreeSet<&str> =
+                            view.artifacts.iter().map(|a| a.name.as_str()).collect();
+                        return Err(format!(
+                            "no such artifact; saved: {}",
+                            names.into_iter().collect::<Vec<_>>().join(", ")
+                        ));
                     }
                 },
             };
-            let (meta, content, refs) = store.artifact_version(run_id, name, version).map_err(err)?.ok_or("no such artifact version")?;
+            let (meta, content, refs) = store
+                .artifact_version(run_id, name, version)
+                .map_err(err)?
+                .ok_or("no such artifact version")?;
             let (content, next) = page(&content, args)?;
             Ok(json!({"artifactId": meta.artifact_id, "version": version, "sourceRefs": refs, "content": content, "nextOffset": next}).to_string())
-        },
+        }
         "ims_read_decisions" => {
             let text = Value::Array(store.decision_history(run_id).map_err(err)?).to_string();
             let (content, next) = page(&text, args)?;
@@ -1503,12 +2333,15 @@ async fn run_tool<P: LlmProvider, B: Backend>(
         }
         "ims_work_item" => {
             let view = store.view(run_id).map_err(err)?.ok_or("run not found")?;
-            if view.instruction_version != "ims-plan-v3" || !context::pilot_approved(store, run_id) {
+            if view.instruction_version != "ims-plan-v3" || !context::pilot_approved(store, run_id)
+            {
                 return Err("the work list exists once the pilot is approved".into());
             }
             context::seed_work(store, &view);
             let shown = |item: &super::store::WorkItem| json!({"id": item.id, "name": item.name, "level": item.kind, "kind": item.form, "parent": item.parent, "band": item.band, "status": item.status, "modelId": item.model_id});
-            let changed = |what: &str, item: &super::store::WorkItem, items: &[super::store::WorkItem]| {
+            let changed = |what: &str,
+                           item: &super::store::WorkItem,
+                           items: &[super::store::WorkItem]| {
                 let _ = store.activity(run_id, epoch, "item.changed", &format!("{} {} ({}, {})", if what == "finished" { "Klar:" } else { "Arbetspost:" }, item.name, item.form_name(), item.kind), json!({"action": what, "itemId": item.id, "level": item.kind, "kind": item.form, "status": item.status,
                     "done": items.iter().filter(|i| i.status == "done").count(), "total": items.len()}));
             };
@@ -1550,22 +2383,37 @@ async fn run_tool<P: LlmProvider, B: Backend>(
         "ims_information_need" => {
             let action = need("action")?;
             if action == "list" {
-                return Ok(json!({"informationNeeds": store.needs(run_id).map_err(err)?}).to_string());
+                return Ok(
+                    json!({"informationNeeds": store.needs(run_id).map_err(err)?}).to_string(),
+                );
             }
             let title = need("title")?;
             let strings = |key: &str| -> Vec<String> {
-                args.get(key).and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect()
+                args.get(key)
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
             };
             let one_of = |key: &str, allowed: &[&str]| -> Result<Option<String>, String> {
                 match text(key) {
                     None => Ok(None),
                     Some(value) if allowed.contains(&value) => Ok(Some(value.to_owned())),
-                    Some(value) => Err(format!("\"{value}\" is not a {key}; use one of: {}", allowed.join(", "))),
+                    Some(value) => Err(format!(
+                        "\"{value}\" is not a {key}; use one of: {}",
+                        allowed.join(", ")
+                    )),
                 }
             };
             let view = store.view(run_id).map_err(err)?.ok_or("run not found")?;
             let known = store.needs(run_id).map_err(err)?;
-            let exists = known.iter().any(|n| n["title"].as_str().is_some_and(|t| t.trim().to_lowercase() == title.to_lowercase()));
+            let exists = known.iter().any(|n| {
+                n["title"]
+                    .as_str()
+                    .is_some_and(|t| t.trim().to_lowercase() == title.to_lowercase())
+            });
             if action != "register" && !exists {
                 return Err("no such information need; register it first".into());
             }
@@ -1587,7 +2435,17 @@ async fn run_tool<P: LlmProvider, B: Backend>(
                 searched: false,
             };
             let saved = store.put_need(run_id, &change).map_err(err)?;
-            let open = store.needs(run_id).map_err(err)?.iter().filter(|n| !matches!(n["status"].as_str(), Some("resolved" | "not_found" | "accepted_gap"))).count();
+            let open = store
+                .needs(run_id)
+                .map_err(err)?
+                .iter()
+                .filter(|n| {
+                    !matches!(
+                        n["status"].as_str(),
+                        Some("resolved" | "not_found" | "accepted_gap")
+                    )
+                })
+                .count();
             let _ = store.activity(run_id, epoch, "need.changed", "Informationsbehov", json!({
                 "action": action, "needId": saved["id"], "kind": saved["kind"], "status": saved["status"], "criticality": saved["criticality"],
                 "scopes": saved["scopes"], "searchAttempts": saved["searchAttempts"], "reopened": reopen, "needsTotal": known.len() + usize::from(!exists), "needsStillOpen": open}));
@@ -1601,62 +2459,154 @@ async fn run_tool<P: LlmProvider, B: Backend>(
         "ims_record_plan_item" => {
             let item = need("itemId")?;
             let artifact_id = need("artifactId")?;
-            if item == "register" && store.view(run_id).map_err(err)?.ok_or("run not found")?.instruction_version == "ims-plan-v3" {
-                let (_, content, _) = store.artifact(run_id, artifact_id).map_err(err)?.ok_or("no such artifact")?;
-                let value: Value = serde_json::from_str(&content).map_err(|_| "register must be JSON")?;
-                let processes = value.get("processes").and_then(Value::as_array).filter(|v| !v.is_empty()).ok_or("register needs a nonempty processes list")?;
-                if let Some(problem) = super::register::new_register_error(processes) { return Err(problem); }
+            if item == "register"
+                && store
+                    .view(run_id)
+                    .map_err(err)?
+                    .ok_or("run not found")?
+                    .instruction_version
+                    == "ims-plan-v3"
+            {
+                let (_, content, _) = store
+                    .artifact(run_id, artifact_id)
+                    .map_err(err)?
+                    .ok_or("no such artifact")?;
+                let value: Value =
+                    serde_json::from_str(&content).map_err(|_| "register must be JSON")?;
+                let processes = value
+                    .get("processes")
+                    .and_then(Value::as_array)
+                    .filter(|v| !v.is_empty())
+                    .ok_or("register needs a nonempty processes list")?;
+                if let Some(problem) = super::register::new_register_error(processes) {
+                    return Err(problem);
+                }
                 let current = store.view(run_id).map_err(err)?.ok_or("run not found")?;
                 // A newer version of the artifact makes the recorded one stale, not open to replacement.
-                let recorded = current.plan_items.iter().find(|i| i.id == "register").and_then(|i| i.artifact_id.as_deref());
-                if recorded.is_some_and(|id| id != artifact_id) && context::pilot_approved(store, run_id) {
+                let recorded = current
+                    .plan_items
+                    .iter()
+                    .find(|i| i.id == "register")
+                    .and_then(|i| i.artifact_id.as_deref());
+                if recorded.is_some_and(|id| id != artifact_id)
+                    && context::pilot_approved(store, run_id)
+                {
                     return Err(REGISTER_LOCKED.into());
                 }
                 let mut refs = Vec::new();
                 let mut process_ids = std::collections::HashSet::new();
                 for process in processes {
-                    let id = process.get("id").and_then(Value::as_str).filter(|s| !s.trim().is_empty()).ok_or("each process needs an id")?;
-                    if !process_ids.insert(id) || process.get("name").and_then(Value::as_str).is_none_or(|name| name.trim().is_empty()) {
+                    let id = process
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .ok_or("each process needs an id")?;
+                    if !process_ids.insert(id)
+                        || process
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .is_none_or(|name| name.trim().is_empty())
+                    {
                         return Err("each process needs a unique id and a name".into());
                     }
-                    let ids = process.get("sourceIds").and_then(Value::as_array).filter(|v| !v.is_empty()).ok_or("each process needs sourceIds")?;
-                    for id in ids { refs.push(id.as_str().filter(|s| !s.is_empty()).ok_or("invalid source id")?.to_owned()); }
+                    let ids = process
+                        .get("sourceIds")
+                        .and_then(Value::as_array)
+                        .filter(|v| !v.is_empty())
+                        .ok_or("each process needs sourceIds")?;
+                    for id in ids {
+                        refs.push(
+                            id.as_str()
+                                .filter(|s| !s.is_empty())
+                                .ok_or("invalid source id")?
+                                .to_owned(),
+                        );
+                    }
                 }
                 let view = store.view(run_id).map_err(err)?.ok_or("run not found")?;
-                d.sources.validate_refs(d.data, &view.project_id, &view.source_manifest_id, &refs)?;
+                d.sources.validate_refs(
+                    d.data,
+                    &view.project_id,
+                    &view.source_manifest_id,
+                    &refs,
+                )?;
             }
             // The build and review evidence of a finished work list is JAIne's. A record the agent
             // writes by hand has replaced it before, with other field names, and every such
             // change made the coverage run out of date.
-            if matches!(item, "build" | "review") && store.view(run_id).map_err(err)?.ok_or("run not found")?.instruction_version == "ims-plan-v3" {
+            if matches!(item, "build" | "review")
+                && store
+                    .view(run_id)
+                    .map_err(err)?
+                    .ok_or("run not found")?
+                    .instruction_version
+                    == "ims-plan-v3"
+            {
                 let items = store.work_items(run_id).map_err(err)?;
                 if !items.is_empty() && items.iter().all(|i| i.status == "done") {
                     // Only when JAIne could write it itself; otherwise the agent is told what is missing.
                     if let Err(reason) = register_build_evidence(store, run_id, epoch) {
-                        return Err(format!("JAIne writes the {item} evidence itself from the work list once the pilot evidence is current, and cannot yet: {reason}. Record pilot_build and pilot_approval again with ims_record_plan_item (their saved artifacts), then JAIne records {item}. Do not save {item} yourself."));
+                        return Err(format!(
+                            "JAIne writes the {item} evidence itself from the work list once the pilot evidence is current, and cannot yet: {reason}. Record pilot_build and pilot_approval again with ims_record_plan_item (their saved artifacts), then JAIne records {item}. Do not save {item} yourself."
+                        ));
                     }
-                    let clean = store.model_review_counts(run_id).map_err(err)?.is_some_and(|c| !c.is_empty() && c.iter().all(|(_, errors, _)| *errors == 0));
+                    let clean = store
+                        .model_review_counts(run_id)
+                        .map_err(err)?
+                        .is_some_and(|c| {
+                            !c.is_empty() && c.iter().all(|(_, errors, _)| *errors == 0)
+                        });
                     if item == "build" || clean {
                         return Ok(json!({"ok": true, "note": format!("JAIne records the {item} evidence itself from the work list and the stored reviews, and has made it current. What you saved for it is not used; do not record it again.")}).to_string());
                     }
                 }
             }
             if let Some((field, shape)) = evidence_shape(item)
-                && store.view(run_id).map_err(err)?.ok_or("run not found")?.instruction_version == "ims-plan-v3"
+                && store
+                    .view(run_id)
+                    .map_err(err)?
+                    .ok_or("run not found")?
+                    .instruction_version
+                    == "ims-plan-v3"
             {
-                let (_, content, _) = store.artifact(run_id, artifact_id).map_err(err)?.ok_or("no such artifact")?;
-                if serde_json::from_str::<Value>(&content).ok().and_then(|v| v.get(field).cloned()).is_none() {
+                let (_, content, _) = store
+                    .artifact(run_id, artifact_id)
+                    .map_err(err)?
+                    .ok_or("no such artifact")?;
+                if serde_json::from_str::<Value>(&content)
+                    .ok()
+                    .and_then(|v| v.get(field).cloned())
+                    .is_none()
+                {
                     return Err(format!("evidence for {item} must be JSON like {shape}"));
                 }
             }
-            store.record_plan_evidence(run_id, epoch, item, artifact_id).map_err(err)?;
+            store
+                .record_plan_evidence(run_id, epoch, item, artifact_id)
+                .map_err(err)?;
             Ok(json!({"ok": true}).to_string())
         }
         "ims_read_messages" => {
-            let after = args.get("after").map(|v| v.as_i64().filter(|n| *n >= 0).ok_or("invalid message offset")).transpose()?.unwrap_or(0);
+            let after = args
+                .get("after")
+                .map(|v| {
+                    v.as_i64()
+                        .filter(|n| *n >= 0)
+                        .ok_or("invalid message offset")
+                })
+                .transpose()?
+                .unwrap_or(0);
             let messages = store.message_history(run_id, after, 21).map_err(err)?;
-            let next_after = if messages.len() > 20 { Some(messages[19].0) } else { None };
-            let entries: Vec<Value> = messages.into_iter().take(20).map(|(seq, text)| json!({"seq":seq,"text":text})).collect();
+            let next_after = if messages.len() > 20 {
+                Some(messages[19].0)
+            } else {
+                None
+            };
+            let entries: Vec<Value> = messages
+                .into_iter()
+                .take(20)
+                .map(|(seq, text)| json!({"seq":seq,"text":text}))
+                .collect();
             Ok(json!({"messages":entries,"nextAfter":next_after}).to_string())
         }
         "ims_request_decision" => {
@@ -1668,28 +2618,50 @@ async fn run_tool<P: LlmProvider, B: Backend>(
                 .get("classes")
                 .and_then(Value::as_array)
                 .map(|items| {
-                    items.iter().filter_map(Value::as_str).filter_map(|c| match c {
-                        "create" => Some(ToolClass::Create),
-                        "modify" => Some(ToolClass::Modify),
-                        _ => None,
-                    }).collect()
+                    items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .filter_map(|c| match c {
+                            "create" => Some(ToolClass::Create),
+                            "modify" => Some(ToolClass::Modify),
+                            _ => None,
+                        })
+                        .collect()
                 })
                 .unwrap_or_default();
             // A review asks for no permission; classes sent with one would only get it refused.
-            let classes = if text("purpose").is_some_and(|p| p.ends_with("_review")) { Vec::new() } else { classes };
+            let classes = if text("purpose").is_some_and(|p| p.ends_with("_review")) {
+                Vec::new()
+            } else {
+                classes
+            };
             let purpose_asked = text("purpose");
             // With a creation, only the preparation review can be asked at the same time: what
             // the user approves must be recorded as that. Anything else sent with it is dropped.
             let creates = args.get("newRepository").is_some_and(|v| !v.is_null());
             let classes = if creates { Vec::new() } else { classes };
             // Building the pilot always means both: its documents are linked by changing it.
-            let classes = if purpose_asked == Some("pilot_write") && !creates { vec![ToolClass::Create, ToolClass::Modify] } else { classes };
-            let purpose = purpose_asked.filter(|purpose| !creates || *purpose == "preparation_review");
+            let classes = if purpose_asked == Some("pilot_write") && !creates {
+                vec![ToolClass::Create, ToolClass::Modify]
+            } else {
+                classes
+            };
+            let purpose =
+                purpose_asked.filter(|purpose| !creates || *purpose == "preparation_review");
             // Said back to the agent, so that it does not believe it was asked.
             let ignored: Vec<&str> = if creates {
-                ["repositoryId", "classes", "area"].into_iter()
-                    .filter(|key| args.get(*key).is_some_and(|v| !v.is_null() && v.as_array().is_none_or(|a| !a.is_empty())))
-                    .chain(purpose_asked.filter(|_| purpose.is_none()).map(|_| "purpose"))
+                ["repositoryId", "classes", "area"]
+                    .into_iter()
+                    .filter(|key| {
+                        args.get(*key).is_some_and(|v| {
+                            !v.is_null() && v.as_array().is_none_or(|a| !a.is_empty())
+                        })
+                    })
+                    .chain(
+                        purpose_asked
+                            .filter(|_| purpose.is_none())
+                            .map(|_| "purpose"),
+                    )
                     .collect()
             } else {
                 Vec::new()
@@ -1697,7 +2669,16 @@ async fn run_tool<P: LlmProvider, B: Backend>(
             let mut request = DecisionRequest {
                 title: need("title")?.to_owned(),
                 summary: need("summary")?.to_owned(),
-                evidence: args.get("evidence").and_then(Value::as_array).map(|v| v.iter().filter_map(Value::as_str).map(str::to_owned).collect()).unwrap_or_default(),
+                evidence: args
+                    .get("evidence")
+                    .and_then(Value::as_array)
+                    .map(|v| {
+                        v.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default(),
                 repository_id: text("repositoryId").filter(|_| !creates).map(str::to_owned),
                 classes,
                 area: text("area").filter(|_| !creates).map(str::to_owned),
@@ -1705,7 +2686,12 @@ async fn run_tool<P: LlmProvider, B: Backend>(
                 languages: Vec::new(),
             };
             let mut stated: Vec<String> = Vec::new();
-            for value in args.get("languages").and_then(Value::as_array).into_iter().flatten() {
+            for value in args
+                .get("languages")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
                 let code = provision::normalized_locale(value.as_str().unwrap_or_default());
                 if !provision::valid_locale(&code) {
                     return Err(provision::locale_error(&code));
@@ -1715,8 +2701,14 @@ async fn run_tool<P: LlmProvider, B: Backend>(
                 }
             }
             let decided = store.decided_languages(run_id).map_err(err)?;
-            if !decided.is_empty() && !stated.is_empty() && !super::languages::same(&decided, &stated) {
-                return Err(format!("the languages of this run are decided and cannot change: {}", decided.join(", ")));
+            if !decided.is_empty()
+                && !stated.is_empty()
+                && !super::languages::same(&decided, &stated)
+            {
+                return Err(format!(
+                    "the languages of this run are decided and cannot change: {}",
+                    decided.join(", ")
+                ));
             }
             let mut languages = if decided.is_empty() { stated } else { decided };
             if let Some(new) = args.get("newRepository").filter(|v| !v.is_null()) {
@@ -1731,17 +2723,25 @@ async fn run_tool<P: LlmProvider, B: Backend>(
                 }
                 let new = provision::parse(&new)?;
                 if languages.is_empty() {
-                    languages = std::iter::once(new.primary_locale.clone()).chain(new.secondary_locale.clone()).collect();
+                    languages = std::iter::once(new.primary_locale.clone())
+                        .chain(new.secondary_locale.clone())
+                        .collect();
                 }
                 request.new_repository = Some(new);
             }
             let view = store.view(run_id).map_err(err)?.ok_or("run not found")?;
-            let needed = purpose == Some("preparation_review") || creates || request.repository_id.is_some();
+            let needed =
+                purpose == Some("preparation_review") || creates || request.repository_id.is_some();
             if view.instruction_version == "ims-plan-v3" && needed && languages.is_empty() {
                 return Err("state every repository language in `languages`, the default first, for example [\"sv_SE\", \"en_US\"]".into());
             }
             // The target named here, or the one the run already has, is checked before the user is asked.
-            if !creates && let Some(target) = request.repository_id.as_deref().or(view.repository_id.as_deref()) {
+            if !creates
+                && let Some(target) = request
+                    .repository_id
+                    .as_deref()
+                    .or(view.repository_id.as_deref())
+            {
                 super::languages::verify(d.backend, target, &languages, d.call_timeout).await?;
             }
             request.languages = languages;
@@ -1752,11 +2752,16 @@ async fn run_tool<P: LlmProvider, B: Backend>(
                     result = provision::named(d.backend, &new.name, d.call_timeout) => result?,
                 };
                 if let Some(id) = existing.first() {
-                    return Err(format!("a repository named {} already exists (id {id}); propose that repositoryId, or another name", new.name));
+                    return Err(format!(
+                        "a repository named {} already exists (id {id}); propose that repositoryId, or another name",
+                        new.name
+                    ));
                 }
             }
             if !request.classes.is_empty() && request.repository_id.is_none() {
-                return Err("a decision that asks to write must propose a target repository".into());
+                return Err(
+                    "a decision that asks to write must propose a target repository".into(),
+                );
             }
             let identity = match request.repository_id.as_deref() {
                 Some(id) => Some(tokio::select! {
@@ -1766,10 +2771,20 @@ async fn run_tool<P: LlmProvider, B: Backend>(
                 }),
                 None => None,
             };
-            if let Some(identity) = &identity { request.repository_id = Some(identity.id.clone()); }
-            if view.instruction_version == "ims-plan-v3" && let Some(purpose) = purpose {
+            if let Some(identity) = &identity {
+                request.repository_id = Some(identity.id.clone());
+            }
+            if view.instruction_version == "ims-plan-v3"
+                && let Some(purpose) = purpose
+            {
                 let requirements = store.readiness(run_id, purpose).map_err(err)?;
-                let ids = |status: &str| requirements.iter().filter(|r| r.status == status).map(|r| r.id.clone()).collect::<Vec<_>>();
+                let ids = |status: &str| {
+                    requirements
+                        .iter()
+                        .filter(|r| r.status == status)
+                        .map(|r| r.id.clone())
+                        .collect::<Vec<_>>()
+                };
                 let _ = store.activity(run_id, epoch, "readiness.checked", "Beslutsförutsättningar kontrollerade", json!({
                     "purpose": purpose, "ready": requirements.iter().all(|r| r.status == "satisfied"),
                     "satisfied": ids("satisfied"), "missing": ids("missing"), "stale": ids("stale")}));
@@ -1778,14 +2793,34 @@ async fn run_tool<P: LlmProvider, B: Backend>(
                         request.evidence.push(artifact);
                     }
                 }
-                if purpose == "pilot_review" && store.pilot_review_state(run_id).map_err(err)?.is_some_and(|pilot| !pilot.current) {
+                if purpose == "pilot_review"
+                    && store
+                        .pilot_review_state(run_id)
+                        .map_err(err)?
+                        .is_some_and(|pilot| !pilot.current)
+                {
                     review_pilot_again(d, mode).await?;
                 }
             }
-            let kind_change = args.get("kindChange").filter(|v| !v.is_null())
-                .map(|v| serde_json::from_value::<super::KindChange>(v.clone()).map_err(|_| "kindChange needs itemId and kind"))
+            let kind_change = args
+                .get("kindChange")
+                .filter(|v| !v.is_null())
+                .map(|v| {
+                    serde_json::from_value::<super::KindChange>(v.clone())
+                        .map_err(|_| "kindChange needs itemId and kind")
+                })
                 .transpose()?;
-            store.request_decision_traced(run_id, epoch, &request, identity.as_ref(), purpose, Some(trace), kind_change.as_ref()).map_err(err)?;
+            store
+                .request_decision_traced(
+                    run_id,
+                    epoch,
+                    &request,
+                    identity.as_ref(),
+                    purpose,
+                    Some(trace),
+                    kind_change.as_ref(),
+                )
+                .map_err(err)?;
             *settled = true;
             let mut note = "The run now waits for the user's decision.".to_owned();
             if !ignored.is_empty() {
@@ -1796,7 +2831,9 @@ async fn run_tool<P: LlmProvider, B: Backend>(
         "ims_record_model" => {
             let id = need("modelId")?;
             let verified = !wrote_since_read && reads.contains(id);
-            store.record_model(run_id, epoch, id, need("title")?, verified).map_err(err)?;
+            store
+                .record_model(run_id, epoch, id, need("title")?, verified)
+                .map_err(err)?;
             let note = if verified {
                 "Recorded and verified. The delivery decision also needs a review_process_model run after your last write to the repository."
             } else {
@@ -1807,7 +2844,9 @@ async fn run_tool<P: LlmProvider, B: Backend>(
         "ims_save_checkpoint" => {
             // Verified only when a read followed the last write and nothing is unresolved.
             let read_back = !wrote_since_read && !reads.is_empty();
-            let checkpoint = store.save_checkpoint_traced(run_id, epoch, need("label")?, read_back, Some(trace)).map_err(err)?;
+            let checkpoint = store
+                .save_checkpoint_traced(run_id, epoch, need("label")?, read_back, Some(trace))
+                .map_err(err)?;
             Ok(json!({"ok": true, "verified": checkpoint.verified}).to_string())
         }
         "ims_resolve_write" => {
@@ -1817,16 +2856,27 @@ async fn run_tool<P: LlmProvider, B: Backend>(
             if *reconcile_reads == 0 {
                 return Err("read the repository first".into());
             }
-            let applied = args.get("applied").and_then(Value::as_bool).ok_or("applied is required")?;
+            let applied = args
+                .get("applied")
+                .and_then(Value::as_bool)
+                .ok_or("applied is required")?;
             let evidence = need("evidence")?;
             if applied {
-                let model = need("modelId").map_err(|_| "applied=true needs the modelId you found by reading".to_owned())?;
+                let model = need("modelId").map_err(|_| {
+                    "applied=true needs the modelId you found by reading".to_owned()
+                })?;
                 if !reads.contains(model) {
                     return Err("that modelId was not returned by a read in this session".into());
                 }
             }
             store
-                .resolve_operation(run_id, epoch, need("opId")?, applied, json!({"evidence": clip(evidence, 1000), "modelId": text("modelId")}))
+                .resolve_operation(
+                    run_id,
+                    epoch,
+                    need("opId")?,
+                    applied,
+                    json!({"evidence": clip(evidence, 1000), "modelId": text("modelId")}),
+                )
                 .map_err(err)?;
             if store.unresolved(run_id).map_err(err)?.is_empty() {
                 store.finish_reconcile(run_id, epoch).map_err(err)?;
@@ -1838,9 +2888,21 @@ async fn run_tool<P: LlmProvider, B: Backend>(
             let findings: Vec<String> = args
                 .get("openFindings")
                 .and_then(Value::as_array)
-                .map(|list| list.iter().filter_map(Value::as_str).map(str::trim).filter(|t| !t.is_empty()).map(str::to_owned).collect())
+                .map(|list| {
+                    list.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::trim)
+                        .filter(|t| !t.is_empty())
+                        .map(str::to_owned)
+                        .collect()
+                })
                 .unwrap_or_default();
-            if let Some(repository) = store.view(run_id).map_err(err)?.ok_or("run not found")?.repository_id {
+            if let Some(repository) = store
+                .view(run_id)
+                .map_err(err)?
+                .ok_or("run not found")?
+                .repository_id
+            {
                 let decided = store.decided_languages(run_id).map_err(err)?;
                 super::languages::verify(d.backend, &repository, &decided, d.call_timeout).await?;
             }
@@ -1859,7 +2921,9 @@ async fn run_tool<P: LlmProvider, B: Backend>(
             Ok(json!({"ok": true}).to_string())
         }
         "ims_block" => {
-            store.block(run_id, epoch, need("reason")?, json!({})).map_err(err)?;
+            store
+                .block(run_id, epoch, need("reason")?, json!({}))
+                .map_err(err)?;
             *settled = true;
             Ok(json!({"ok": true}).to_string())
         }
@@ -1867,36 +2931,98 @@ async fn run_tool<P: LlmProvider, B: Backend>(
     }
 }
 
-async fn repository_identity<B: Backend>(backend: &B, id: &str, timeout: Duration) -> Result<super::RepositoryIdentity, String> {
+async fn repository_identity<B: Backend>(
+    backend: &B,
+    id: &str,
+    timeout: Duration,
+) -> Result<super::RepositoryIdentity, String> {
     let id = uuid::Uuid::parse_str(id).map_err(|_| "repository id not found; pick an existing one or request its creation with newRepository")?.to_string();
-    async fn read<B: Backend>(backend: &B, name: &str, args: Value, timeout: Duration) -> Result<Value, String> {
-        tokio::time::timeout(timeout, backend.call(name, args)).await
+    async fn read<B: Backend>(
+        backend: &B,
+        name: &str,
+        args: Value,
+        timeout: Duration,
+    ) -> Result<Value, String> {
+        tokio::time::timeout(timeout, backend.call(name, args))
+            .await
             .map_err(|_| "repository information could not be verified".to_owned())?
             .map_err(|_| "repository information could not be verified".to_owned())
     }
-    let list = read(backend, "list_repositories", json!({"maxResults":"200","projection":"SIMPLE"}), timeout).await?;
-    let repos = crate::simple_web::first_array(&list).ok_or("repository information could not be verified")?;
+    let list = read(
+        backend,
+        "list_repositories",
+        json!({"maxResults":"200","projection":"SIMPLE"}),
+        timeout,
+    )
+    .await?;
+    let repos = crate::simple_web::first_array(&list)
+        .ok_or("repository information could not be verified")?;
     let row = repos.iter().find(|row| row.get("uuid").or_else(|| row.get("id")).and_then(Value::as_str)
         .and_then(|value| uuid::Uuid::parse_str(value).ok()).is_some_and(|value| value.to_string() == id))
         .ok_or("repository id not found; pick an existing one or request its creation with newRepository")?;
-    let name = row.get("name").and_then(Value::as_str).filter(|name| !name.trim().is_empty())
-        .ok_or("repository name could not be verified")?.chars().take(200).collect();
-    let languages = read(backend, "list_languages", json!({"repositoryId":id}), timeout).await?;
-    let languages = crate::simple_web::first_array(&languages).ok_or("repository languages could not be verified")?;
-    let label = |row: &Value| ["locale", "code", "name", "title"].iter()
-        .find_map(|key| row.get(*key).and_then(Value::as_str)).filter(|s| !s.is_empty()).map(str::to_owned);
-    let primary_index = languages.iter().position(|row| row.get("defaultLanguage").and_then(Value::as_bool) == Some(true));
+    let name = row
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|name| !name.trim().is_empty())
+        .ok_or("repository name could not be verified")?
+        .chars()
+        .take(200)
+        .collect();
+    let languages = read(
+        backend,
+        "list_languages",
+        json!({"repositoryId":id}),
+        timeout,
+    )
+    .await?;
+    let languages = crate::simple_web::first_array(&languages)
+        .ok_or("repository languages could not be verified")?;
+    let label = |row: &Value| {
+        ["locale", "code", "name", "title"]
+            .iter()
+            .find_map(|key| row.get(*key).and_then(Value::as_str))
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+    let primary_index = languages
+        .iter()
+        .position(|row| row.get("defaultLanguage").and_then(Value::as_bool) == Some(true));
     let primary_locale = primary_index.and_then(|i| label(&languages[i]));
-    let others: Vec<_> = languages.iter().enumerate().filter(|(i, _)| Some(*i) != primary_index).filter_map(|(_, row)| label(row)).collect();
-    let secondary_locale = (primary_index.is_some() && others.len() == 1).then(|| others[0].clone());
-    let models = read(backend, "find_models", json!({"repositoryId":id,"maxResults":"1"}), timeout).await?;
-    let rows = crate::simple_web::first_array(&models).ok_or("repository contents could not be verified")?;
-    let model_count = models.get("total").or_else(|| models.get("data").and_then(|v| v.get("total")))
-        .and_then(Value::as_u64).or_else(|| rows.is_empty().then_some(0));
-    if model_count == Some(0) && !rows.is_empty() || model_count.is_some_and(|count| count > 0) && rows.is_empty() {
+    let others: Vec<_> = languages
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| Some(*i) != primary_index)
+        .filter_map(|(_, row)| label(row))
+        .collect();
+    let secondary_locale =
+        (primary_index.is_some() && others.len() == 1).then(|| others[0].clone());
+    let models = read(
+        backend,
+        "find_models",
+        json!({"repositoryId":id,"maxResults":"1"}),
+        timeout,
+    )
+    .await?;
+    let rows = crate::simple_web::first_array(&models)
+        .ok_or("repository contents could not be verified")?;
+    let model_count = models
+        .get("total")
+        .or_else(|| models.get("data").and_then(|v| v.get("total")))
+        .and_then(Value::as_u64)
+        .or_else(|| rows.is_empty().then_some(0));
+    if model_count == Some(0) && !rows.is_empty()
+        || model_count.is_some_and(|count| count > 0) && rows.is_empty()
+    {
         return Err("repository contents could not be verified".into());
     }
-    Ok(super::RepositoryIdentity { id, name, primary_locale, secondary_locale, model_count, is_empty: rows.is_empty() && model_count == Some(0) })
+    Ok(super::RepositoryIdentity {
+        id,
+        name,
+        primary_locale,
+        secondary_locale,
+        model_count,
+        is_empty: rows.is_empty() && model_count == Some(0),
+    })
 }
 
 pub(crate) type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
@@ -1931,26 +3057,42 @@ impl Backend for RunBackend {
         // only an approved provision sends it, on a process that is not locked yet.
         let write = !matches!(gate::classify(tool), Some(ToolClass::Read));
         let manager = if write {
-            self.writer.as_ref().ok_or_else(|| BackendError::NotSent("the run has no write connection".into()))?
+            self.writer
+                .as_ref()
+                .ok_or_else(|| BackendError::NotSent("the run has no write connection".into()))?
         } else {
             self.writer.as_ref().unwrap_or(&self.reader)
         };
-        let arguments = args.as_object().cloned().ok_or_else(|| BackendError::NotSent("invalid arguments".into()))?;
+        let arguments = args
+            .as_object()
+            .cloned()
+            .ok_or_else(|| BackendError::NotSent("invalid arguments".into()))?;
         if write && tool != "lock_write_repository" && tool != "create_repository" {
             // The lock lives in the process: re-check it before every write, since a
             // restarted process has none.
-            let expected = arguments.get("repositoryId").and_then(Value::as_str).unwrap_or_default().to_owned();
+            let expected = arguments
+                .get("repositoryId")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
             let mut scope = write_scope(manager).await?;
             if scope["locked"] != true && !expected.is_empty() {
                 let lock = Map::from_iter([("repositoryId".to_owned(), json!(expected))]);
-                if call_run_tool(manager, "lock_write_repository", lock).await.is_ok() {
+                if call_run_tool(manager, "lock_write_repository", lock)
+                    .await
+                    .is_ok()
+                {
                     scope = write_scope(manager).await?;
                 }
             }
             let locked_here = scope["locked"] == true
-                && scope["repositoryId"].as_str().is_some_and(|id| id.eq_ignore_ascii_case(&expected));
+                && scope["repositoryId"]
+                    .as_str()
+                    .is_some_and(|id| id.eq_ignore_ascii_case(&expected));
             if !locked_here {
-                return Err(BackendError::NotSent("modelM8 could not be locked to the run's repository".into()));
+                return Err(BackendError::NotSent(
+                    "modelM8 could not be locked to the run's repository".into(),
+                ));
             }
         }
         match call_run_tool(manager, tool, arguments).await {
@@ -1977,12 +3119,15 @@ impl super::engine::AgentFactory for ProviderAgent {
             let block = |why: &str| {
                 let _ = store.block(&run_id, epoch, why, json!({}));
             };
-            let Ok(Some(view)) = store.view(&run_id) else { return };
+            let Ok(Some(view)) = store.view(&run_id) else {
+                return;
+            };
             let inference_policy = match Policy::configured(&view.agent) {
                 Ok(policy) => policy,
                 Err(why) => return block(&why),
             };
-            let Some(registered) = crate::provider::registered_provider(&view.agent.provider) else {
+            let Some(registered) = crate::provider::registered_provider(&view.agent.provider)
+            else {
                 return block("Den valda modellleverantören finns inte.");
             };
             if !registered.enabled(&config) {
@@ -1994,10 +3139,17 @@ impl super::engine::AgentFactory for ProviderAgent {
                     .with_max_output(budget::REPLY_TOKENS),
                 Err(error) => return block(&format!("Modellklienten kunde inte startas: {error}")),
             };
-            let (Some(shared), Some(command)) = (config.modelm8_process.clone(), config.modelm8_command.clone()) else {
-                return block("IMS-körningar kräver modelM8 via stdio; den anslutningen finns inte.");
+            let (Some(shared), Some(command)) = (
+                config.modelm8_process.clone(),
+                config.modelm8_command.clone(),
+            ) else {
+                return block(
+                    "IMS-körningar kräver modelM8 via stdio; den anslutningen finns inte.",
+                );
             };
-            let writer = if view.mandate.is_some() || matches!(store.pending_provision(&run_id), Ok(Some(_))) {
+            let writer = if view.mandate.is_some()
+                || matches!(store.pending_provision(&run_id), Ok(Some(_)))
+            {
                 let started = tokio::select! {
                     biased;
                     () = job.cancel.cancelled() => return,
@@ -2005,12 +3157,19 @@ impl super::engine::AgentFactory for ProviderAgent {
                 };
                 match started {
                     Ok(manager) => Some(Arc::new(manager)),
-                    Err(error) => return block(&format!("Körningens modelM8-process kunde inte startas: {error}")),
+                    Err(error) => {
+                        return block(&format!(
+                            "Körningens modelM8-process kunde inte startas: {error}"
+                        ));
+                    }
                 }
             } else {
                 None
             };
-            let backend = RunBackend { reader: shared.clone(), writer: writer.clone() };
+            let backend = RunBackend {
+                reader: shared.clone(),
+                writer: writer.clone(),
+            };
             let catalogue = match writer.as_ref().unwrap_or(&shared).marked_tools() {
                 Ok(tools) => tools,
                 Err(error) => {
@@ -2027,7 +3186,10 @@ impl super::engine::AgentFactory for ProviderAgent {
             let read_method = |topic: String| {
                 let (backend, cancel) = (&backend, job.cancel.clone());
                 async move {
-                    let read = tokio::time::timeout(gate::CALL_TIMEOUT, backend.call("get_methodology", json!({"topic": topic})));
+                    let read = tokio::time::timeout(
+                        gate::CALL_TIMEOUT,
+                        backend.call("get_methodology", json!({"topic": topic})),
+                    );
                     tokio::select! {
                         biased;
                         () = cancel.cancelled() => None,
@@ -2041,14 +3203,29 @@ impl super::engine::AgentFactory for ProviderAgent {
                 .and_then(|value| serde_json::from_value::<Index>(value).ok())
                 .filter(|index| !index.instruction_blocks.is_empty());
             if view.instruction_version == "ims-plan-v3" {
-                let scoped_documents = catalogue.as_array().is_some_and(|tools| tools.iter().any(|tool| tool["function"]["name"] == "link_documents_to_exclusive_model_symbol"));
-                let smoke_tool = catalogue.as_array().is_some_and(|tools| tools.iter().any(|tool| tool["function"]["name"] == "run_ims_document_smoke"));
+                let scoped_documents = catalogue.as_array().is_some_and(|tools| {
+                    tools.iter().any(|tool| {
+                        tool["function"]["name"] == "link_documents_to_exclusive_model_symbol"
+                    })
+                });
+                let smoke_tool = catalogue.as_array().is_some_and(|tools| {
+                    tools
+                        .iter()
+                        .any(|tool| tool["function"]["name"] == "run_ims_document_smoke")
+                });
                 // Without an index these are the topics an older modelM8 has.
                 let wanted = match &method.index {
                     Some(index) => index.methods.clone(),
-                    None => [("document-to-model", "model"), ("source-fidelity", "design"), ("ims-pilot", "scoped")]
-                        .map(|(topic, activity)| Marked { topic: topic.into(), activities: vec![activity.into()] })
-                        .to_vec(),
+                    None => [
+                        ("document-to-model", "model"),
+                        ("source-fidelity", "design"),
+                        ("ims-pilot", "scoped"),
+                    ]
+                    .map(|(topic, activity)| Marked {
+                        topic: topic.into(),
+                        activities: vec![activity.into()],
+                    })
+                    .to_vec(),
                 };
                 let mut missing = Vec::new();
                 let mut analysis_method_missing = false;
@@ -2056,16 +3233,28 @@ impl super::engine::AgentFactory for ProviderAgent {
                     match read_method(marked.topic.clone()).await {
                         Some(value) => method.topics.push((marked.topic, value.to_string())),
                         None => {
-                            analysis_method_missing |= marked.activities.iter().any(|a| a == "design" || a == "model");
+                            analysis_method_missing |= marked
+                                .activities
+                                .iter()
+                                .any(|a| a == "design" || a == "model");
                             missing.push(marked.topic);
                         }
                     }
                 }
                 if !job.cancel.is_cancelled()
-                    && (analysis_method_missing || (view.mandate.is_some() && (!scoped_documents || !smoke_tool || !missing.is_empty())))
+                    && (analysis_method_missing
+                        || (view.mandate.is_some()
+                            && (!scoped_documents || !smoke_tool || !missing.is_empty())))
                 {
-                    if let Some(writer) = &writer { let _ = writer.close().await; }
-                    return block(&format!("Den installerade modelM8-versionen saknar metod eller verktyg för IMS. Saknade metoddelar: {}. Dokumentkopplingsverktyg tillgängligt: {}. Dokumentröktest tillgängligt: {}. Uppdatera modelM8 och fortsätt körningen.", missing.join(", "), scoped_documents, smoke_tool));
+                    if let Some(writer) = &writer {
+                        let _ = writer.close().await;
+                    }
+                    return block(&format!(
+                        "Den installerade modelM8-versionen saknar metod eller verktyg för IMS. Saknade metoddelar: {}. Dokumentkopplingsverktyg tillgängligt: {}. Dokumentröktest tillgängligt: {}. Uppdatera modelM8 och fortsätt körningen.",
+                        missing.join(", "),
+                        scoped_documents,
+                        smoke_tool
+                    ));
                 }
                 if !missing.is_empty() || !scoped_documents || !smoke_tool {
                     method.note = Some("Den installerade modelM8-versionen saknar delar av IMS-metoden; modellskrivning kräver en version som tillhandahåller dem.".into());
