@@ -759,7 +759,7 @@ async fn render_source(
                     config,
                     "find_symbol_usage",
                     json!({
-                        "repositoryId": repo, "symbolId": source.id, "maxModels": 200
+                        "repositoryId": repo, "symbolId": source.id, "maxModels": 300
                     }),
                 )
                 .await
