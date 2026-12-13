@@ -500,11 +500,14 @@ async function loadProviders() {
 }
 
 // Answers are shown as text. A small fixed part of markdown is read: "- " and "1. " lists, **bold**,
-// `code` and "#" headings (as bold lines). Nothing the model writes becomes markup of its own, and text
-// without any of this is shown exactly as written.
+// `code`, "#" headings (as bold lines), ``` blocks, ```mermaid diagrams and tables, where a [link](https://…) can be opened. Nothing
+// the model writes becomes markup of its own, and text without any of this is shown exactly as written.
 const LIST_ITEM = /^\s*(?:[-*•]|\d+[.)])\s+(.*)$/;
 const HEADING = /^\s{0,3}#{1,6}\s+(.*?)\s*#*\s*$/;
 const INLINE = /\*\*([^*\n]+)\*\*|`([^`\n]+)`/g;
+const TABLE_ROW = /^\s*\|.*\|\s*$/;
+const TABLE_RULE = /^\s*\|(\s*:?-{3,}:?\s*\|)+\s*$/;
+const CELL_LINK = /^\[([^\]]+)\]\((https?:\/\/[^\s()]+)\)$/;
 
 function addInline(parent, text) {
   let last = 0;
@@ -518,9 +521,200 @@ function addInline(parent, text) {
   if (last < text.length) parent.append(document.createTextNode(text.slice(last)));
 }
 
+function tableCells(line) {
+  return line.trim().slice(1, -1).split(/(?<!\\)\|/).map(cell => cell.trim().replace(/\\\|/g, "|"));
+}
+
+function addCell(row, kind, text) {
+  const cell = document.createElement(kind);
+  const link = CELL_LINK.exec(text);
+  if (link) {
+    const anchor = document.createElement("a");
+    anchor.textContent = link[1];
+    anchor.href = link[2];
+    anchor.target = "_blank";
+    anchor.rel = "noopener noreferrer";
+    // Where it leads is shown before it is opened.
+    anchor.title = link[2];
+    cell.append(anchor);
+  } else addInline(cell, text);
+  row.append(cell);
+}
+
+// A table scrolls sideways by itself, so a wide one does not widen the conversation.
+function table(header, rows) {
+  const wrap = document.createElement("div");
+  wrap.className = "table-wrap";
+  wrap.tabIndex = 0;
+  const element = document.createElement("table");
+  const head = document.createElement("thead");
+  const headRow = document.createElement("tr");
+  for (const text of header) addCell(headRow, "th", text);
+  head.append(headRow);
+  const content = document.createElement("tbody");
+  for (const cells of rows) {
+    const row = document.createElement("tr");
+    for (const text of cells) addCell(row, "td", text);
+    content.append(row);
+  }
+  element.append(head, content);
+  wrap.append(element);
+  return wrap;
+}
+
+const FENCE = /^\s{0,3}```\s*([\w-]*)\s*$/;
+
+// Diagrams are drawn in a sandboxed frame (diagram.js), which hands back a picture.
+let diagramFrame = null;
+let diagramReady = null;
+let diagramCount = 0;
+const drawings = new Map();
+
+function openDiagramFrame() {
+  diagramReady ??= new Promise(resolve => {
+    diagramFrame = document.createElement("iframe");
+    diagramFrame.className = "diagram-frame";
+    diagramFrame.setAttribute("sandbox", "allow-scripts");
+    diagramFrame.setAttribute("aria-hidden", "true");
+    diagramFrame.tabIndex = -1;
+    addEventListener("message", event => {
+      if (event.source !== diagramFrame.contentWindow) return;
+      if (event.data.ready) return resolve();
+      drawings.get(event.data.id)?.(event.data);
+    });
+    diagramFrame.src = "/simple/diagram.html";
+    document.body.append(diagramFrame);
+  });
+  return diagramReady;
+}
+
+function drawDiagram(source) {
+  if (!document.body) return Promise.reject(new Error("sidan kan inte visa diagram"));
+  return new Promise((resolve, reject) => {
+    const id = ++diagramCount;
+    const done = result => {
+      clearTimeout(timer);
+      drawings.delete(id);
+      if (result.error) reject(new Error(result.error));
+      else resolve(result);
+    };
+    const timer = setTimeout(() => done({ error: "det tog för lång tid" }), 30000);
+    openDiagramFrame().then(() => {
+      drawings.set(id, done);
+      const theme = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+      diagramFrame.contentWindow.postMessage({ id, source, theme }, "*");
+    });
+  });
+}
+
+function codeBlock(source) {
+  const block = document.createElement("pre");
+  const code = document.createElement("code");
+  code.textContent = source;
+  block.append(code);
+  return block;
+}
+
+function button(text) {
+  const element = document.createElement("button");
+  element.type = "button";
+  element.className = "quiet";
+  element.textContent = text;
+  return element;
+}
+
+// The same flowchart drawn from left to right, if it says to draw downwards: its siblings are then
+// stacked, which suits a chat better when there are many of them.
+function sideways(source) {
+  const header = /^([ \t]*(?:flowchart|graph))(?:[ \t]+(?:TD|TB))?[ \t]*(;|$)/m;
+  return header.test(source) ? source.replace(header, "$1 LR$2") : null;
+}
+
+// The source is shown until the picture is there, and stays one click away.
+function diagram(source) {
+  const block = document.createElement("div");
+  block.className = "diagram";
+  const note = document.createElement("p");
+  note.className = "hint";
+  note.textContent = "Ritar diagrammet …";
+  const tools = document.createElement("div");
+  tools.className = "diagram-tools";
+  tools.hidden = true;
+  const sourceButton = button("Visa källan");
+  const sizeButton = button("Anpassa till bredden");
+  const turnButton = button("");
+  turnButton.hidden = true;
+  tools.append(sourceButton, sizeButton, turnButton);
+  const view = document.createElement("div");
+  view.className = "diagram-view";
+  view.tabIndex = 0;
+  const image = document.createElement("img");
+  image.alt = "Diagram";
+  const code = codeBlock(source);
+  block.append(note, tools, view, code);
+  drawDiagram(source).then(drawn => {
+    let shown = null;
+    let turned = null;
+    let fitted = false;
+    // What is left for the picture inside the view's padding and border.
+    const room = () => block.clientWidth - 18;
+    // A diagram that would become unreadably small keeps its size and scrolls.
+    const readable = drawing => drawing.width * 0.6 <= room();
+    const size = () => {
+      view.className = fitted ? "diagram-view fitted" : "diagram-view";
+      sizeButton.textContent = fitted ? "Full storlek" : "Anpassa till bredden";
+      sizeButton.hidden = shown.width <= room();
+      // A large diagram opens where it begins, for a tree at its root.
+      view.scrollLeft = image.offsetWidth * shown.start.x - view.clientWidth / 2;
+      view.scrollTop = image.offsetHeight * shown.start.y - view.clientHeight / 2;
+    };
+    const show = drawing => {
+      shown = drawing;
+      image.width = Math.ceil(drawing.width);
+      image.height = Math.ceil(drawing.height);
+      image.src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(drawing.svg)}`;
+      view.append(image);
+      note.hidden = true;
+      code.hidden = sourceButton.textContent === "Visa källan";
+      tools.hidden = false;
+      turnButton.textContent = drawing === drawn ? "Rita från vänster till höger" : "Rita uppifrån och ned";
+      fitted = readable(drawing);
+      size();
+    };
+    // The room is only known while the chat is on screen, so the choice of direction waits for that.
+    let chosen = false;
+    new ResizeObserver(async () => {
+      if (!block.clientWidth) return;
+      if (chosen) {
+        if (shown) sizeButton.hidden = shown.width <= room();
+        return;
+      }
+      chosen = true;
+      const other = readable(drawn) ? null : sideways(source);
+      // A drawing that fails or is no narrower leaves the diagram as it was written.
+      const drawing = other && await drawDiagram(other).catch(() => null);
+      if (drawing && drawing.width < drawn.width) {
+        turned = drawing;
+        turnButton.hidden = false;
+      }
+      show(turned || drawn);
+    }).observe(block);
+    turnButton.addEventListener("click", () => show(shown === drawn ? turned : drawn));
+    sizeButton.addEventListener("click", () => { fitted = !fitted; size(); });
+    sourceButton.addEventListener("click", () => {
+      code.hidden = !code.hidden;
+      sourceButton.textContent = code.hidden ? "Visa källan" : "Dölj källan";
+    });
+  }, error => {
+    note.textContent = `Diagrammet kunde inte ritas: ${error.message}`;
+  });
+  return block;
+}
+
 function renderText(body, text, markdown = true) {
   const lines = String(text).split("\n");
-  if (!markdown || !lines.some(line => LIST_ITEM.test(line) || HEADING.test(line) || new RegExp(INLINE.source).test(line))) {
+  if (!markdown || !lines.some((line, at) => FENCE.test(line) || LIST_ITEM.test(line) || HEADING.test(line) ||
+      TABLE_RULE.test(lines[at + 1] || "") && TABLE_ROW.test(line) || new RegExp(INLINE.source).test(line))) {
     body.textContent = text;
     return;
   }
@@ -528,7 +722,30 @@ function renderText(body, text, markdown = true) {
   const blocks = [];
   let paragraph = null;
   let list = null;
-  for (const line of lines) {
+  for (let at = 0; at < lines.length; at++) {
+    const line = lines[at];
+    const fence = FENCE.exec(line);
+    if (fence) {
+      let end = at + 1;
+      while (end < lines.length && !/^\s{0,3}```\s*$/.test(lines[end])) end++;
+      const source = lines.slice(at + 1, end).join("\n");
+      // A block that was never closed is not drawn: it may be half a diagram.
+      blocks.push(fence[1].toLowerCase() === "mermaid" && end < lines.length ? diagram(source) : codeBlock(source));
+      paragraph = null;
+      list = null;
+      at = end;
+      continue;
+    }
+    if (TABLE_ROW.test(line) && TABLE_RULE.test(lines[at + 1] || "")) {
+      const rows = [];
+      let end = at + 2;
+      while (end < lines.length && TABLE_ROW.test(lines[end])) rows.push(tableCells(lines[end++]));
+      blocks.push(table(tableCells(line), rows));
+      paragraph = null;
+      list = null;
+      at = end - 1;
+      continue;
+    }
     const item = LIST_ITEM.exec(line);
     const heading = HEADING.exec(line);
     if (item) {
@@ -566,7 +783,9 @@ function renderText(body, text, markdown = true) {
   body.append(...blocks);
 }
 
-function showMessage(role, text) {
+// Returns whether it left the view at the start of a long answer. With `scroll` false the view
+// stays where it is, so that what follows such an answer does not move past its start.
+function showMessage(role, text, scroll = true) {
   const element = document.createElement("div");
   element.className = `message ${role === "Du" ? "user" : ""}`;
   const title = document.createElement("strong");
@@ -574,8 +793,19 @@ function showMessage(role, text) {
   const body = document.createElement("div");
   renderText(body, text, role !== "Du");
   element.append(title, body);
-  $("conversation").append(element);
-  element.scrollIntoView({ block: "nearest" });
+  const conversation = $("conversation");
+  // Notices and approval cards can stand between a question and its answer.
+  const question = Array.from(conversation.children).reverse()
+    .find(earlier => String(earlier.className).split(" ").includes("user"));
+  conversation.append(element);
+  const chat = element.closest ? element.closest(".chat") : null;
+  // An answer longer than the view is read from its start, with the question above it.
+  if (role === "JAIne" && chat && question && element.offsetHeight > chat.clientHeight - 80) {
+    question.scrollIntoView({ block: "start" });
+    return true;
+  }
+  if (scroll) element.scrollIntoView({ block: "nearest" });
+  return false;
 }
 
 function decisionSummary(approvals) {
@@ -610,6 +840,20 @@ function progressText(progress) {
     calls.length ? `Anrop: ${calls.join(", ")}.` : ""
   ].filter(Boolean).join(" ");
 }
+
+// The status line under the conversation appears and grows while an answer is on its way, which
+// makes the conversation's box lower. A reader who was at the newest message stays there. That is
+// judged by the height the box had: the question is brought into view and the status line appears
+// at the same time, so no scroll position is seen in between.
+function followChat(chat) {
+  let height = chat.clientHeight;
+  new ResizeObserver(() => {
+    if (chat.scrollHeight - height - chat.scrollTop <= 24) chat.scrollTop = chat.scrollHeight;
+    height = chat.clientHeight;
+  }).observe(chat);
+}
+const chatBox = $("conversation").closest?.(".chat");
+if (chatBox && typeof ResizeObserver === "function") followChat(chatBox);
 
 // The answer being written. It is replaced by the finished one. The conversation scrolls with it, so
 // the newest words are in view, unless the reader has scrolled up.
@@ -1271,8 +1515,10 @@ $("chat-form").addEventListener("submit", async event => {
     }
     showSessionApproval(result.sessionApproval === true);
     if (result.error) throw new Error(result.error);
-    showMessage("JAIne", result.reply);
-    if (result.approvals?.length) showMessage("Bekräftelser", decisionSummary(result.approvals));
+    const atStart = showMessage("JAIne", result.reply);
+    if (result.approvals?.length) {
+      showMessage("Bekräftelser", decisionSummary(result.approvals), !atStart);
+    }
     $("chat-status").textContent = "";
   } catch (error) {
     if (generation !== sessionGeneration) {

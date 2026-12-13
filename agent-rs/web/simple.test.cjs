@@ -199,6 +199,93 @@ test("a reply with lists and bold is shown as lists, and nothing it writes becom
   assert.equal(list.children[1].children[0].textContent, "Aktivitet");
 });
 
+test("a table in a reply is shown as a table, and only web addresses in it become links", async () => {
+  const { elements, ready } = harness([{ models: [{
+    id: "fixture-model-id", name: "Fixture Model", metadata: { billing: { multiplier: 1.5 } }
+  }] }], {
+    "/v1/chat": [{ reply: "Två:\n\n| Namn | Länk |\n| --- | --- |\n| A \\| B | [öppna](https://x/a) |\n" +
+      "| <i>C</i> | [öppna](javascript:alert) |", error: null }]
+  });
+  await ready;
+  elements["base-url"].value = "https://example.test/mt-backend";
+  elements["api-key"].value = "test-key";
+  await elements.login.emit("click");
+  await elements.connect.emit("click");
+  elements.repository.value = elements.repository.children[1].value;
+  elements.repository.emit("change");
+  await elements.start.emit("click");
+  elements.message.value = "Lista";
+  await elements["chat-form"].emit("submit");
+  const body = elements.conversation.children[1].children[1];
+  const [, wrap] = body.children;
+  assert.equal(wrap.className, "table-wrap");
+  const [head, rows] = wrap.children[0].children;
+  assert.equal(head.children[0].children.length, 2);
+  assert.equal(rows.children.length, 2);
+  assert.equal(rows.children[0].children[0].children[0].textContent, "A | B");
+  const link = rows.children[0].children[1].children[0];
+  assert.equal(link.href, "https://x/a");
+  assert.equal(link.rel, "noopener noreferrer");
+  assert.equal(rows.children[1].children[0].children[0].textContent, "<i>C</i>");
+  assert.equal(rows.children[1].children[1].children[0].textContent, "[öppna](javascript:alert)");
+});
+
+test("a mermaid block is kept whole, with its source there until it is drawn", async () => {
+  const { elements, ready } = harness([{ models: [{
+    id: "fixture-model-id", name: "Fixture Model", metadata: { billing: { multiplier: 1.5 } }
+  }] }], {
+    "/v1/chat": [{ reply: "Så här:\n\n```mermaid\nflowchart TD\n- not a list\n```\nKlart.", error: null }]
+  });
+  await ready;
+  elements["base-url"].value = "https://example.test/mt-backend";
+  elements["api-key"].value = "test-key";
+  await elements.login.emit("click");
+  await elements.connect.emit("click");
+  elements.repository.value = elements.repository.children[1].value;
+  elements.repository.emit("change");
+  await elements.start.emit("click");
+  elements.message.value = "Rita";
+  await elements["chat-form"].emit("submit");
+  const body = elements.conversation.children[1].children[1];
+  assert.equal(body.children.length, 3);
+  const block = body.children[1];
+  assert.equal(block.className, "diagram");
+  assert.equal(block.children[3].children[0].textContent, "flowchart TD\n- not a list");
+});
+
+test("only a flowchart drawn downwards can be turned sideways", async () => {
+  const { context, ready } = harness([]);
+  await ready;
+  const { sideways } = context;
+  assert.equal(sideways("flowchart TD\n  A --> B"), "flowchart LR\n  A --> B");
+  assert.equal(sideways("%% träd\ngraph TB; A --> B"), "%% träd\ngraph LR; A --> B");
+  assert.equal(sideways("graph\n  A --> B"), "graph LR\n  A --> B");
+  assert.equal(sideways("flowchart TD\n subgraph S\n  direction TB\n end"),
+    "flowchart LR\n subgraph S\n  direction TB\n end");
+  for (const other of ["flowchart LR\n A --> B", "graph BT\n A --> B", "sequenceDiagram\n A->>B: graph",
+    "mindmap\n  root"]) assert.equal(sideways(other), null, other);
+});
+
+test("a long answer is read from the question, past an approval notice", async () => {
+  const { context, elements, ready } = harness([]);
+  await ready;
+  const scrolled = [];
+  const create = context.document.createElement;
+  context.document.createElement = tag => {
+    const element = create(tag);
+    element.scrollIntoView = () => scrolled.push(element);
+    element.closest = () => ({ clientHeight: 400 });
+    element.offsetHeight = 900;
+    return element;
+  };
+  context.showMessage("Du", "Ändra");
+  context.showMessage("Bekräftelser", "create_model: godkänt");
+  scrolled.length = 0;
+  assert.equal(context.showMessage("JAIne", "Klart."), true);
+  context.showMessage("Bekräftelser", "create_model: godkänt", false);
+  assert.deepEqual(scrolled, [elements.conversation.children[0]]);
+});
+
 test("login, select an available model and repo, and chat", async () => {
   const { elements, calls, ready } = harness([{ models: [{
     id: "fixture-model-id", name: "Fixture Model", metadata: { billing: { multiplier: 1.5 } }
@@ -1324,4 +1411,23 @@ test("a saved chat opens from a click on its row but not from its buttons", asyn
   assert.equal(calls.some(call => call.url.endsWith("/open")), false);
   await card.handlers.click({ target: { tagName: "STRONG" } });
   assert.equal(calls.filter(call => call.url.endsWith("/open")).length, 1);
+});
+
+test("the conversation stays at its end when its box gets lower, unless the reader scrolled up", () => {
+  const source = fs.readFileSync(path.join(__dirname, "simple.js"), "utf8");
+  const code = source.match(/^function followChat\(.*?^}\n/ms)[0];
+  let resized;
+  const context = { ResizeObserver: class {
+    constructor(callback) { resized = callback; }
+    observe() {}
+  } };
+  vm.runInNewContext(code, context);
+  const chat = { scrollHeight: 500, clientHeight: 100, scrollTop: 400 };
+  context.followChat(chat);
+  chat.clientHeight = 40;
+  resized();
+  assert.equal(chat.scrollTop, 500);
+  Object.assign(chat, { scrollTop: 100, clientHeight: 30 });
+  resized();
+  assert.equal(chat.scrollTop, 100);
 });

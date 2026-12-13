@@ -964,7 +964,7 @@ fn describe_write_scope(result: &Value, repository: &str) -> Option<&'static str
     })
 }
 
-fn system_prompt(named_tools: Option<&Value>) -> String {
+fn system_prompt(named_tools: Option<&Value>, has_lists: bool) -> String {
     let tools = match named_tools {
         Some(schemas) => {
             let names = schemas
@@ -1003,12 +1003,29 @@ fn system_prompt(named_tools: Option<&Value>) -> String {
         "Never write identifiers (UUIDs, ids) in your answer: the user cannot use them. Name things by their titles.".to_string(),
         "Before the user's latest message JAIne adds details for this message, marked [JAIne]: the current repository and any selected model.".to_string(),
     ];
+    if has_lists {
+        // These replace the routes that go through searches, which return pages and matches.
+        lines.retain(|line| {
+            ![
+                "- List processes/models",
+                "- List or count roles",
+                "- Document list in a repository",
+            ]
+            .iter()
+            .any(|route| line.starts_with(route))
+        });
+        lines.extend(
+            crate::lists::INSTRUCTIONS
+                .iter()
+                .map(|line| line.to_string()),
+        );
+    }
     lines.push(
         "Answer in the language of the user's message, briefly and clearly. Do not invent data."
             .to_string(),
     );
     lines.push(
-        "Presentation: plain text in short paragraphs. Lists use '- ' (or '1. ' for steps), one item per line. **bold** and `code` may be used sparingly. No tables, no headings, no horizontal rules."
+        "Presentation: plain text in short paragraphs. Lists use '- ' (or '1. ' for steps), one item per line. **bold** and `code` may be used sparingly. No tables, no headings, no horizontal rules. A diagram, when one is asked for or helps, is written as a ```mermaid block, which JAIne draws."
             .to_string(),
     );
     lines.join("\n")
@@ -1193,6 +1210,19 @@ const TEST_MODE_INSTRUCTIONS: &str = "\nTest mode: the tools can change or delet
      if the user approved changes for the session. Only make changes the user asked for, \
      and do not repeat a denied call unless the user asks for it.";
 
+/// The fixed catalogue for a modelM8 reached over HTTP. Older releases have no list tool,
+/// so it is offered only when the server says it has it.
+async fn http_tools(config: &Config) -> Value {
+    let mut tools = tools::tools_json();
+    let has_lists = crate::mcp::discover_modelm8_tools(config)
+        .await
+        .is_ok_and(|served| crate::lists::offered(&served));
+    if !has_lists && let Some(tools) = tools.as_array_mut() {
+        tools.retain(|tool| tool["function"]["name"] != crate::lists::TOOL);
+    }
+    tools
+}
+
 /// The instructions and tool catalogue that every tool-loop turn starts with. A
 /// warm-up helps only while it sends exactly what a turn sends.
 async fn prompt_start(
@@ -1210,10 +1240,11 @@ async fn prompt_start(
             Some(manager) => manager
                 .tools()
                 .map_err(|error| GroundedError::Modelm8(error.to_string()))?,
-            None => tools::tools_json(),
+            None => http_tools(config).await,
         }
     };
-    let mut system = system_prompt(named_tools.then_some(&tool_schemas));
+    let has_lists = crate::lists::offered(&tool_schemas);
+    let mut system = system_prompt(named_tools.then_some(&tool_schemas), has_lists);
     if experimental {
         system.push_str(TEST_MODE_INSTRUCTIONS);
     }
@@ -1450,7 +1481,7 @@ pub(crate) async fn handle_agent_tool_loop<P: LlmProvider>(
                     None => ("user", turn.content),
                 }
             }
-            TurnRole::Assistant => ("assistant", turn.content),
+            TurnRole::Assistant => ("assistant", crate::lists::for_history(&turn.content)),
         };
         Message::new(role, content)
     }));
@@ -1464,6 +1495,10 @@ pub(crate) async fn handle_agent_tool_loop<P: LlmProvider>(
     }
     messages.push(Message::new("user", current_message));
     let mut tools_used = Vec::new();
+    let has_lists = crate::lists::offered(&tool_schemas);
+    let mut listings = crate::lists::Listings::new(has_lists);
+    let mut asked_for_list = false;
+    let mut asked_without_rows = false;
 
     let mut round = 0;
     // Whether the current round has already been asked a second time.
@@ -1493,10 +1528,9 @@ pub(crate) async fn handle_agent_tool_loop<P: LlmProvider>(
             if let Some(approver) = &req.approver {
                 match written {
                     Written::Thinking => approver.model_thinking(),
-                    Written::Answer(answer) => approver.drafting(visible_draft(
-                        config,
-                        web_key.as_deref(),
-                        answer.trim_start(),
+                    Written::Answer(answer) => approver.drafting(crate::lists::visible(
+                        visible_draft(config, web_key.as_deref(), answer.trim_start()),
+                        has_lists,
                     )),
                 }
             }
@@ -1577,6 +1611,17 @@ pub(crate) async fn handle_agent_tool_loop<P: LlmProvider>(
                     "Modellen returnerade tomt svar (inga tool_calls, ingen content)".into(),
                 ));
             }
+            if !asked_for_list && listings.lacks_call(&reply) {
+                asked_for_list = true;
+                messages.push(Message::new("user", crate::lists::CALL_FIRST));
+                continue;
+            }
+            if !asked_without_rows && listings.retells_rows(&reply) {
+                asked_without_rows = true;
+                messages.push(Message::new("user", crate::lists::NO_ROWS));
+                continue;
+            }
+            let reply = listings.finish(&reply);
             append_session_turn(session_id, TurnRole::Assistant, &reply)?;
             return Ok(ChatResponse {
                 session_id: session_id.to_string(),
@@ -1626,6 +1671,11 @@ pub(crate) async fn handle_agent_tool_loop<P: LlmProvider>(
                 result.map(|(text, _)| text)
             }
             .map_err(GroundedError::Modelm8)?;
+            let result = if name == crate::lists::TOOL {
+                listings.take(result)
+            } else {
+                result
+            };
             let mut message = Message::new("tool", result);
             message.tool_name = Some(name.clone());
             messages.push(message);
@@ -1634,6 +1684,16 @@ pub(crate) async fn handle_agent_tool_loop<P: LlmProvider>(
     // Stopped during the last round: say so instead of reporting the round limit.
     if is_stopped(req) {
         return Ok(stopped_reply(req, session_id, tools_used)?);
+    }
+    // What was fetched is worth more to the user than the round limit.
+    if let Some(reply) = listings.unanswered() {
+        append_session_turn(session_id, TurnRole::Assistant, &reply)?;
+        return Ok(ChatResponse {
+            session_id: session_id.to_string(),
+            reply,
+            tools_used,
+            error: None,
+        });
     }
     Err(GroundedError::Planner(
         ProviderErrorKind::Other,
@@ -1967,6 +2027,29 @@ fn is_uuid_at(bytes: &[u8], at: usize) -> bool {
 
 /// Takes away UUIDs from text for a person, with the brackets and the label ("id:") around them.
 pub(crate) fn without_ids(text: &str) -> String {
+    // A table holds data from 2c8, such as addresses that an identifier is part of, and a
+    // code block or diagram stops working if its text is tidied.
+    let fence = |line: &str| line.trim_start().starts_with("```");
+    if text
+        .lines()
+        .any(|line| line.starts_with('|') || fence(line))
+    {
+        let mut in_block = false;
+        return text
+            .split('\n')
+            .map(|line| {
+                let marker = fence(line);
+                let kept = if in_block || marker || line.starts_with('|') {
+                    line.to_string()
+                } else {
+                    without_ids(line)
+                };
+                in_block ^= marker;
+                kept
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+    }
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
     let mut i = 0;
@@ -2764,6 +2847,15 @@ mod without_ids_tests {
             "Modellen och klar"
         );
         assert!(!without_ids(&format!("modelId={ID}, nästa")).contains("modelId"));
+    }
+
+    #[test]
+    fn an_address_in_a_table_keeps_its_identifier() {
+        let row = format!("| Dokument | https://x/doc?id={ID} |");
+        assert_eq!(
+            without_ids(&format!("Modellen ({ID}) klar\n{row}")),
+            format!("Modellen klar\n{row}")
+        );
     }
 
     #[test]

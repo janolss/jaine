@@ -270,6 +270,8 @@ def build(destination, plugin_jar=None, archive=None):
         shutil.copy2(AGENT_DIR / ".env.example", bin_dir / ".env.example")
         shutil.copy2(fetch_modelm8.LOCK_PATH, distribution / "modelm8.lock.json")
         shutil.copy2(AGENT_DIR / "DISTRIBUTION.md", distribution / "README.md")
+        # Built into the agent, so its licence comes along.
+        shutil.copy2(AGENT_DIR / "third-party" / "mermaid" / "LICENSE", distribution / "mermaid-LICENSE")
         # Web mode needs the bundled Copilot CLI, so only tier 1 targets get a start file.
         if start_name is not None:
             start_file = distribution / start_name

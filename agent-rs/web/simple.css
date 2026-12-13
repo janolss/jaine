@@ -89,7 +89,7 @@ h1[tabindex="-1"]:focus { outline: none; }
 .choice[aria-checked=true]::after { content: "✓"; color: var(--accent); }
 .login-row { display: flex; gap: 10px; align-items: center; justify-content: center; margin-top: 12px; }
 .login-row button { padding: 6px 12px; font-size: 14px; min-height: 28px; }
-#conversation { display: grid; gap: 12px; max-width: 860px; margin: 0 auto; }
+#conversation { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; max-width: 860px; margin: 0 auto; }
 .message { white-space: pre-wrap; overflow-wrap: anywhere; padding: 12px 15px; border-radius: 6px;
   background: var(--soft); }
 .chat > .message { width: 100%; box-sizing: border-box; max-width: 860px; margin: 12px auto 0; }
@@ -101,6 +101,28 @@ h1[tabindex="-1"]:focus { outline: none; }
 .message .rich code { font-family: ui-monospace, Menlo, monospace; font-size: 0.92em; background: rgba(0,0,0,.07);
   padding: 1px 4px; border-radius: 3px; }
 .message .rich > :last-child { margin-bottom: 0; }
+.table-wrap { overflow-x: auto; margin: 0 0 8px; border: 1px solid var(--line); border-radius: 6px;
+  background: var(--panel); }
+.message .rich table { border-collapse: collapse; width: 100%; font-size: 14px; line-height: 1.4; }
+.message .rich th, .message .rich td { text-align: left; vertical-align: top; padding: 6px 10px;
+  border-bottom: 1px solid var(--line); overflow-wrap: break-word; min-width: 6rem; max-width: 28rem; }
+.message .rich th { font-weight: 650; color: var(--muted); font-size: 13px; }
+.message .rich tbody tr:last-child td { border-bottom: 0; }
+.message .rich tbody tr:nth-child(even) { background: color-mix(in srgb, var(--soft) 55%, transparent); }
+.message .rich a { color: var(--accent); overflow-wrap: anywhere; }
+.message .rich pre { margin: 0 0 8px; padding: 10px; overflow: auto; max-height: 24rem; white-space: pre;
+  background: var(--panel); border: 1px solid var(--line); border-radius: 6px; font-size: 13px; line-height: 1.4; }
+.message .rich pre code { padding: 0; background: none; }
+.diagram-tools { display: flex; gap: 8px; margin: 0 0 6px; }
+.diagram-tools button { padding: 3px 10px; font-size: 13px; }
+.diagram-view { overflow: auto; max-height: 75vh; margin: 0 0 8px; background: var(--panel);
+  border: 1px solid var(--line); border-radius: 6px; padding: 8px; }
+.diagram-view:empty { display: none; }
+.diagram-view img { display: block; margin: 0 auto; max-width: none; }
+.diagram-view.fitted img { max-width: 100%; height: auto; }
+/* Laid out, so that text can be measured, but out of sight. */
+.diagram-frame { position: fixed; left: -10000px; top: 0; width: 1200px; height: 800px; border: 0;
+  visibility: hidden; }
 .message > strong { display: block; margin-bottom: 5px; }
 .message.draft { margin-top: 12px; flex: 0 0 auto; }
 .message.draft::before { content: "JAIne"; display: block; font-weight: bold; margin-bottom: 5px; }
@@ -113,14 +135,21 @@ button.deny:not(:disabled) { background: var(--quiet); color: #fff; }
 
 .composer { padding: 8px 18px 0; max-width: 896px; width: 100%; margin: 0 auto; }
 .model-note { max-width: 860px; margin: 10px auto 0; padding: 0 15px; font-size: 13px; color: var(--muted); }
-.composer-bar { display: flex; justify-content: space-between; gap: 8px; margin-top: 8px; flex-wrap: wrap; }
-.pick-group { display: flex; gap: 8px; flex-wrap: wrap; }
-.pick select { width: auto; max-width: 240px; font-size: 13px; padding: 4px 12px; border-radius: 10px;
-  background: var(--soft); }
+.composer-box { background: var(--panel); border: 1px solid var(--line); border-radius: 18px; padding: 6px 8px 8px; }
+.composer-box:focus-within { border-color: var(--accent); }
+.composer textarea { display: block; resize: none; min-height: 120px; max-height: 50vh; border: 0;
+  background: transparent; padding: 6px 8px; }
+/* The frame shows that the message has the focus. */
+.composer textarea:focus-visible { outline: none; }
+.composer-bar { display: flex; align-items: flex-end; justify-content: space-between; gap: 8px; margin-top: 4px; }
+.pick-group { display: flex; gap: 8px; flex-wrap: wrap; min-width: 0; }
+/* A plate behind each choice, without a frame. */
+.pick select { width: auto; max-width: 240px; font-size: 13px; padding: 5px 10px; border-color: transparent;
+  border-radius: 10px; background: var(--soft); }
 .pick[hidden] { display: none; }
-.composer-row { display: flex; gap: 8px; align-items: flex-end; }
-.composer textarea { resize: none; flex: 1; min-height: 144px; max-height: 50vh; border-radius: 8px; }
-.composer-row button { height: 44px; }
+.composer-actions { display: flex; align-items: center; gap: 8px; margin-left: auto; }
+.composer-actions button { height: 36px; border-radius: 18px; }
+#send { width: 36px; padding: 0; font-size: 20px; line-height: 1; }
 .composer p:empty { display: none; }
 .composer [role=status] { margin: 0 2px 6px; font-size: 13px; color: var(--muted); }
 

@@ -273,6 +273,9 @@ pub(crate) fn router(config: config::Config, data: Option<PathBuf>) -> Router {
         .route("/simple/", get(index))
         .route("/simple/app.js", get(script))
         .route("/simple/style.css", get(style))
+        .route("/simple/diagram.html", get(diagram_page))
+        .route("/simple/diagram.js", get(diagram_script))
+        .route("/simple/mermaid.js", get(mermaid_script))
         .route("/simple/ims-run", get(ims_page))
         .route("/simple/feedback.js", get(feedback_script))
         .route("/simple/ims-run.js", get(ims_script))
@@ -324,11 +327,29 @@ fn authorized(headers: &HeaderMap, state: &SimpleState) -> bool {
     )
 }
 
+/// The chat page and the IMS page. No inline style or script, and nothing from elsewhere; a diagram
+/// is an image made in a frame of this origin.
+const PAGE_POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src data:; connect-src 'self'; frame-src 'self'; base-uri 'none'; frame-ancestors 'none'";
+/// The frame that draws diagrams. Mermaid writes styles into its page; it gets nothing else.
+const DIAGRAM_POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'self'";
+/// Built in compressed; see third-party/mermaid.
+const MERMAID: &[u8] = include_bytes!("../third-party/mermaid/mermaid.min.js.gz");
+
 fn asset(
     headers: &HeaderMap,
     state: &SimpleState,
     kind: &'static str,
     body: &'static str,
+) -> Response {
+    served(headers, state, kind, PAGE_POLICY, body.as_bytes())
+}
+
+fn served(
+    headers: &HeaderMap,
+    state: &SimpleState,
+    kind: &'static str,
+    policy: &'static str,
+    body: &'static [u8],
 ) -> Response {
     let expected = format!("127.0.0.1:{}", state.config.port);
     if headers.get(header::HOST).and_then(|h| h.to_str().ok()) != Some(expected.as_str()) {
@@ -338,12 +359,49 @@ fn asset(
         [
             (header::CONTENT_TYPE, kind),
             (header::CACHE_CONTROL, "no-store"),
-            (header::CONTENT_SECURITY_POLICY, "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'"),
+            (header::CONTENT_SECURITY_POLICY, policy),
             (header::REFERRER_POLICY, "no-referrer"),
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
         ],
         body,
-    ).into_response()
+    )
+        .into_response()
+}
+
+async fn diagram_page(State(state): State<Arc<SimpleState>>, headers: HeaderMap) -> Response {
+    served(
+        &headers,
+        &state,
+        "text/html; charset=utf-8",
+        DIAGRAM_POLICY,
+        include_str!("../web/diagram.html").as_bytes(),
+    )
+}
+
+async fn diagram_script(State(state): State<Arc<SimpleState>>, headers: HeaderMap) -> Response {
+    asset(
+        &headers,
+        &state,
+        "text/javascript; charset=utf-8",
+        include_str!("../web/diagram.js"),
+    )
+}
+
+async fn mermaid_script(State(state): State<Arc<SimpleState>>, headers: HeaderMap) -> Response {
+    let mut response = served(
+        &headers,
+        &state,
+        "text/javascript; charset=utf-8",
+        PAGE_POLICY,
+        MERMAID,
+    );
+    if response.status() == StatusCode::OK {
+        response.headers_mut().insert(
+            header::CONTENT_ENCODING,
+            header::HeaderValue::from_static("gzip"),
+        );
+    }
+    response
 }
 
 async fn index(State(state): State<Arc<SimpleState>>, headers: HeaderMap) -> Response {

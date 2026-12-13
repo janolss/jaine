@@ -346,10 +346,15 @@ def verify(distribution):
             reply, services.writes, services.tool_results))
 
 
+# Classified ahead of the lock: in the next modelM8 release, not in the pinned one.
+UPCOMING_TOOLS = {"list_repository_items"}
+
+
 def verify_tool_policy(offered):
     source = (Path(__file__).resolve().parent.parent / "src" / "tools.rs").read_text("utf-8")
     listed = re.search(r"READ_ONLY_TOOL_NAMES: &\[&str\] = &\[(.*?)\];", source, re.DOTALL)
     reading = set(re.findall(r'"([a-z0-9_]+)"', listed.group(1)))
+    reading -= UPCOMING_TOOLS - offered
     if reading & CONFIRMED_TOOLS or offered != reading | CONFIRMED_TOOLS:
         raise RuntimeError(
             "Classify the packaged modelM8 tools. Unclassified: {}. Missing: {}. Both: {}".format(

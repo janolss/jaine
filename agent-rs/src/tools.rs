@@ -14,6 +14,7 @@ pub const CONSUME_TOOL_NAMES: &[&str] = &[
     "list_document_types",
     "list_document_sources",
     "get_write_scope",
+    "list_repository_items",
 ];
 
 pub fn is_consume_tool(name: &str) -> bool {
@@ -81,6 +82,7 @@ pub const READ_ONLY_TOOL_NAMES: &[&str] = &[
     "list_orphan_symbols",
     "list_relations",
     "list_repositories",
+    "list_repository_items",
     "list_symbol_versions",
     "list_timestamps",
     "list_untranslated_symbols",
@@ -337,6 +339,22 @@ pub fn tools_json() -> serde_json::Value {
                 "name": "get_write_scope",
                 "description": "Show modelM8 write-scope lock. If search_documents fails with Write blocked, call this — document POST-reads require the locked repositoryId while writes are enabled.",
                 "parameters": { "type": "object", "properties": {} }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "list_repository_items",
+                "description": "The whole list of one kind of thing in a repository: roles, applications, requirements or any other object type, processes, or linked documents. Complete or it fails.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "repositoryId": { "type": "string" },
+                        "kind": { "type": "string", "description": "roller, applikationer, krav, dokument, processer or an object type" },
+                        "documentType": { "type": "string", "description": "For documents: only this type" }
+                    },
+                    "required": ["repositoryId", "kind"]
+                }
             }
         }
     ])

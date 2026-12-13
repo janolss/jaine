@@ -15,6 +15,7 @@ mod folder_picker;
 mod grounded;
 mod ims_run;
 mod journal;
+mod lists;
 mod mcp;
 mod ollama;
 mod paths;

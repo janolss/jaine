@@ -8678,6 +8678,10 @@ async fn streaming_ollama(
                     socket.write_all(models.as_bytes()).await.unwrap();
                     return;
                 }
+                // Only the model streams; modelM8 is asked for its tools on the same address.
+                if head.starts_with("post /mcp") {
+                    return;
+                }
                 seen.lock()
                     .unwrap()
                     .push(serde_json::from_slice(&received[body_start..]).unwrap());
@@ -8776,6 +8780,31 @@ async fn a_streamed_reply_that_fails_or_stops_early_is_not_accepted() {
         assert_eq!(error.kind(), ProviderErrorKind::InvalidResponse, "{error}");
         assert!(!error.to_string().contains("synthetic"), "{error}");
     }
+}
+
+#[tokio::test]
+async fn the_list_tool_is_not_offered_over_http_when_the_server_lacks_it() {
+    let state = Shared::default();
+    state
+        .lock()
+        .unwrap()
+        .replies
+        .push_back(json!({"role": "assistant", "content": "Hej"}));
+    let (_mock, agent) = setup(state.clone(), 6).await;
+    let reply: Value = reqwest::Client::new()
+        .post(format!("{}/v1/chat", agent.url))
+        .bearer_auth("test-token")
+        .json(&request("Hej"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(reply["reply"], "Hej");
+    let sent = state.lock().unwrap().chats[0].to_string();
+    assert!(!sent.contains("list_repository_items"), "{sent}");
+    assert!(sent.contains("list_repositories"), "{sent}");
 }
 
 #[tokio::test]
