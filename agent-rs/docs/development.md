@@ -106,7 +106,7 @@ SDK experiment that preceded the Copilot integration is in
 ## The locked modelM8 release
 
 `modelm8.lock.json` pins the modelM8 release, platform assets and their SHA-256
-(currently `v4.0.0`, for `macos-arm64`, `linux-x64` and `windows-x64`). JAIne 0.6.0 needs modelM8 4.0.0: the IMS workflow requires its `get_write_scope` write configuration and process identity and its activity index, and its tool list matches `READ_ONLY_TOOL_NAMES` and `scripts/verify_web_writes.py`. `fetch_modelm8.py` already accepts a `.zip` Windows package for `windows-x64` and `windows-arm64`. The archive is verified
+(currently `v4.1.0`, for `macos-arm64`, `linux-x64` and `windows-x64`). JAIne 0.6.0 needs modelM8 4.1.0 (for `list_repository_items`; the rest came in 4.0.0): the IMS workflow requires its `get_write_scope` write configuration and process identity and its activity index, and its tool list matches `READ_ONLY_TOOL_NAMES` and `scripts/verify_web_writes.py`. `fetch_modelm8.py` already accepts a `.zip` Windows package for `windows-x64` and `windows-arm64`. The archive is verified
 against the checksum **before** unpacking; then the manifest's name, version,
 release tag, target platform, STDIO support and exact JAIne version are checked.
 The checksum is the trust anchor; there is no signature.

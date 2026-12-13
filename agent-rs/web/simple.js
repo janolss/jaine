@@ -929,6 +929,7 @@ const CALL_VERBS = {
   create_layer: "Skapa lager",
   create_process_model: "Skapa processmodell",
   create_process_map: "Skapa processkarta",
+  create_symbol: "Skapa symbol",
   apply_model_proposal: "Genomföra ett förslag till modellen",
   update_swimlane_settings: "Ändra inställningar för simbanor",
   confirm_translations: "Bekräfta översättningar",
