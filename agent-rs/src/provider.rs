@@ -169,6 +169,10 @@ pub trait LlmProvider {
     fn context_window(&self) -> impl Future<Output = Option<u64>> + Send {
         std::future::ready(None)
     }
+    /// What the user should know about a context too small for the work, if so.
+    fn context_warning(&self) -> impl Future<Output = Option<String>> + Send {
+        std::future::ready(None)
+    }
     /// Whether the instructions should name the tools, which is redundant for a
     /// provider that writes the catalogue into its own instructions.
     fn needs_tool_names(&self) -> bool {
@@ -291,6 +295,13 @@ impl LlmProvider for ModelClient {
     async fn context_window(&self) -> Option<u64> {
         match self {
             Self::Ollama(client) => client.context_window().await,
+            _ => None,
+        }
+    }
+
+    async fn context_warning(&self) -> Option<String> {
+        match self {
+            Self::Ollama(client) => client.context_warning().await,
             _ => None,
         }
     }
@@ -960,6 +971,9 @@ pub struct Message {
     pub tool_calls: Vec<ToolCall>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_name: Option<String>,
+    /// The model ran out of room while writing this reply.
+    #[serde(skip)]
+    pub cut_off: bool,
 }
 
 impl Message {
@@ -970,6 +984,7 @@ impl Message {
             thinking: None,
             tool_calls: Vec::new(),
             tool_name: None,
+            cut_off: false,
         }
     }
 }
