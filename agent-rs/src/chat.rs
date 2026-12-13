@@ -969,7 +969,18 @@ fn describe_write_scope(result: &Value, repository: &str) -> Option<&'static str
     })
 }
 
-fn system_prompt(named_tools: Option<&Value>, has_lists: bool) -> String {
+/// Reads a model of any type. Only newer modelM8 releases have it.
+const MODEL_TOOL: &str = "describe_model";
+
+fn offered(tools: &Value, name: &str) -> bool {
+    tools
+        .as_array()
+        .is_some_and(|tools| tools.iter().any(|tool| tool["function"]["name"] == name))
+}
+
+const MODEL_ROUTE: &str = "- A model that is not a process (application, organisation, information, concept, requirement or general model), or how the things in a model are connected → find_models, then describe_model";
+
+fn system_prompt(named_tools: Option<&Value>, has_lists: bool, has_models: bool) -> String {
     let tools = match named_tools {
         Some(schemas) => {
             let names = schemas
@@ -1008,6 +1019,10 @@ fn system_prompt(named_tools: Option<&Value>, has_lists: bool) -> String {
         "Never write identifiers (UUIDs, ids) in your answer: the user cannot use them. Name things by their titles.".to_string(),
         "Before the user's latest message JAIne adds details for this message, marked [JAIne]: the current repository, any selected model and the tools your previous answer was made with.".to_string(),
     ];
+    // Older modelM8 releases have no such tool.
+    if has_models {
+        lines.push(MODEL_ROUTE.to_string());
+    }
     if has_lists {
         // These replace the routes that go through searches, which return pages and matches.
         lines.retain(|line| {
@@ -1221,15 +1236,18 @@ const TEST_MODE_INSTRUCTIONS: &str = "\nTest mode: the tools can change or delet
      if the user approved changes for the session. Only make changes the user asked for, \
      and do not repeat a denied call unless the user asks for it.";
 
-/// The fixed catalogue for a modelM8 reached over HTTP. Older releases have no list tool,
-/// so it is offered only when the server says it has it.
+/// The fixed catalogue for a modelM8 reached over HTTP. Older releases lack the list and
+/// model tools, so each is offered only when the server says it has it.
 async fn http_tools(config: &Config) -> Value {
     let mut tools = tools::tools_json();
-    let has_lists = crate::mcp::discover_modelm8_tools(config)
-        .await
-        .is_ok_and(|served| crate::lists::offered(&served));
-    if !has_lists && let Some(tools) = tools.as_array_mut() {
-        tools.retain(|tool| tool["function"]["name"] != crate::lists::TOOL);
+    let served = crate::mcp::discover_modelm8_tools(config).await.ok();
+    let has = |name: &str| served.as_ref().is_some_and(|served| offered(served, name));
+    let missing: Vec<&str> = [crate::lists::TOOL, MODEL_TOOL]
+        .into_iter()
+        .filter(|name| !has(name))
+        .collect();
+    if let Some(tools) = tools.as_array_mut() {
+        tools.retain(|tool| !missing.iter().any(|name| tool["function"]["name"] == *name));
     }
     tools
 }
@@ -1255,7 +1273,8 @@ async fn prompt_start(
         }
     };
     let has_lists = crate::lists::offered(&tool_schemas);
-    let mut system = system_prompt(named_tools.then_some(&tool_schemas), has_lists);
+    let has_models = offered(&tool_schemas, MODEL_TOOL);
+    let mut system = system_prompt(named_tools.then_some(&tool_schemas), has_lists, has_models);
     if experimental {
         system.push_str(TEST_MODE_INSTRUCTIONS);
     }

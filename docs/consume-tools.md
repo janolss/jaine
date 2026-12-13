@@ -20,6 +20,7 @@ loop, which does not guarantee source-grounded answers.
 | What is role X responsible for? | `describe_role` (`titleQuery`) or `find_symbol_usage` |
 | RACI in a specific process | `get_roles_and_responsibilities` with a `modelId` from `find_models` |
 | Describe process Y | `find_models` → `describe_process` |
+| What is in a model that is not a process, or how its things connect | `find_models` → `describe_model` (needs a modelM8 that has it) |
 | Review a process model | `review_process_model` with `modelId`; if needed `describe_process` or `search_symbols` for the model's content |
 
 When a review finds method errors, the model is told to say exactly
