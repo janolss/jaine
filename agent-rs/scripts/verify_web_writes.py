@@ -27,7 +27,7 @@ KEY = "synthetic-write-key"
 REPOSITORY_PATH = "/mt-backend/api/v1/repositories/" + REPOSITORY
 WRITE_PATH = "{}/models/{}/descriptions/{}".format(REPOSITORY_PATH, MODEL, DESCRIPTION_TYPE)
 WRITE_TOOL = "update_model_description"
-PAYLOAD = {"text": "synthetic authorised description"}
+PAYLOAD = {"content": "synthetic authorised description"}
 CALLS = ["lock_write_repository", WRITE_TOOL]
 # The packaged catalog tools that must ask the user. A new modelM8 tool has to be
 # added here or to READ_ONLY_TOOL_NAMES, so a lock update cannot skip the review.
@@ -40,8 +40,10 @@ CONFIRMED_TOOLS = {
     "delete_document_root", "delete_document_type", "delete_layer", "delete_matrix",
     "delete_model", "delete_model_context", "delete_mt_document", "delete_relation",
     "delete_symbol", "execute_relation", "link_breakdown", "link_document",
+    "link_documents_to_exclusive_model_symbol",
     "lock_write_repository", "move_canvas_vertices", "place_in_swimlane",
-    "retarget_vertex_symbol", "reuse_symbol", "set_activity_controls", "set_activity_performer",
+    "retarget_vertex_symbol", "reuse_symbol", "run_ims_document_smoke",
+    "set_activity_controls", "set_activity_performer",
     "set_activity_used_by", "set_step_io", "unlink_document", "unlock_write_repository",
     "update_canvas_edges", "update_description_type", "update_document_root",
     "update_document_type", "update_model_context", "update_model_description",
@@ -195,7 +197,7 @@ def read_journal(path):
     if not proc.WINDOWS and path.stat().st_mode & 0o777 != 0o600:
         raise RuntimeError("The approval journal must be private")
     text = path.read_text("utf-8")
-    if KEY in text or PAYLOAD["text"] in text:
+    if KEY in text or PAYLOAD["content"] in text:
         raise RuntimeError("The approval journal must not hold keys or argument content")
     return [json.loads(line) for line in text.splitlines()]
 

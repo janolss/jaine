@@ -844,8 +844,6 @@ pub(crate) fn safe_turn_event(event: &Value) -> bool {
 #[cfg(test)]
 pub(crate) static TEST_RUNTIME_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// A copy of the mock in the test's own directory. Cargo hard-links examples on Linux, and a
-/// program with more than one link is refused as the Codex program.
 /// A new directory for a test's mock program. It must pass the trust checks, which the checkout
 /// on the hosted Windows runner does not.
 #[cfg(test)]
@@ -858,6 +856,8 @@ pub(crate) fn mock_parent(name: &str) -> PathBuf {
     base.join(format!("{name}-{}", uuid::Uuid::new_v4()))
 }
 
+/// A copy of the mock in the test's own directory. Cargo hard-links examples on Linux, and a
+/// program with more than one link is refused as the Codex program.
 #[cfg(test)]
 fn mock_codex_in(parent: &Path) -> PathBuf {
     let built = crate::test_support::example("mock-codex");

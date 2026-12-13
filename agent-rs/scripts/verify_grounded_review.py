@@ -21,6 +21,7 @@ FAILURE_SECRET = "synthetic-canvas-error-secret"
 TOKEN = "integration-token"
 MODEL_PATH = "/api/v1/repositories/{}/models/{}".format(REPOSITORY, MODEL)
 CONFIG_PATH = "/api/v1/repositories/{}/configuration".format(REPOSITORY)
+LANGUAGES_PATH = CONFIG_PATH.rsplit("/", 1)[0] + "/languages"
 
 
 class Fixture(BaseHTTPRequestHandler):
@@ -45,6 +46,11 @@ class Fixture(BaseHTTPRequestHandler):
             })
         if self.path == MODEL_PATH + "/layers":
             return self.respond(200, [])
+        if self.path.startswith(LANGUAGES_PATH + "?"):
+            # One language is missing and "Order" is no verb, which the review reports.
+            return self.respond(200, {"total": 2, "data": [
+                {"uuid": "lang", "name": "Svenska", "defaultLanguage": True},
+                {"uuid": "other", "name": "English"}]})
         if self.path == CONFIG_PATH:
             return self.respond(200, {})
         if self.path == MODEL_PATH + "/canvas":
@@ -165,8 +171,9 @@ def verify(distribution):
                 reply = result["reply"]
                 for evidence in (
                     "activity-missing-input-bo", "activity-missing-output-bo",
-                    "activity-missing-performer", "error/methodology", "warning/methodology",
-                    "Registrera order", "activity-vertex", "Fynd: 2 fel, 1 varningar",
+                    "activity-missing-performer", "error/methodology", "info/methodology",
+                    "warning/translation", "warning/naming",
+                    "Registrera order", "activity-vertex", "Fynd: 2 fel, 2 varningar, 1 information",
                 ):
                     assert evidence in reply, (evidence, result)
                 # Replies are written for a person, so the identifiers are taken out of them.
@@ -193,7 +200,7 @@ def verify(distribution):
                            MODEL_PATH + "/layers", CONFIG_PATH}
                 backend_requests = [r for r in fixture.requests if r[1] != "/api/tags"]
                 assert backend_requests and all(
-                    method == "GET" and path in allowed and key == KEY
+                    method == "GET" and (path in allowed or path.startswith(LANGUAGES_PATH + "?")) and key == KEY
                     for method, path, key in backend_requests
                 ), backend_requests
                 assert proc.stop(process) == 0

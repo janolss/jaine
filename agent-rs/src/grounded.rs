@@ -602,7 +602,10 @@ pub(crate) async fn render_review(
             "info" => 2,
             _ => return Err("modelM8:s fynd har okänd allvarlighetsgrad".into()),
         };
-        if !matches!(category, "methodology" | "layout") {
+        if !matches!(
+            category,
+            "methodology" | "layout" | "translation" | "naming"
+        ) {
             return Err("modelM8:s fynd har okänd kategori".into());
         }
         counts[index] += 1;

@@ -1,18 +1,18 @@
 {
   "repository": "janolss/modelM8",
-  "version": "3.0.0",
-  "releaseTag": "v3.0.0",
+  "version": "4.0.0",
+  "releaseTag": "v4.0.0",
   "target": "macos-arm64",
-  "asset": "modelm8-3.0.0-macos-arm64.tar.gz",
-  "sha256": "01a19e1a5a816d49b7c42865e4a6a1e00ebc6601ed460dfc39ab07cb01b1f071",
+  "asset": "modelm8-4.0.0-macos-arm64.tar.gz",
+  "sha256": "3fc2b48f559b525f2f7be164a940ea163e45f86be94d3a1e8ecacde943753433",
   "platforms": {
     "linux-x64": {
-      "asset": "modelm8-3.0.0-linux-x64.tar.gz",
-      "sha256": "3f5545227f0989afbd6c897d0c9445e8697c4eb2acb6ded3bfbaed6c24457c9a"
+      "asset": "modelm8-4.0.0-linux-x64.tar.gz",
+      "sha256": "8b54ff91a024449bb2b353d69e038adc17960b44322352237372a14bf68adab8"
     },
     "windows-x64": {
-      "asset": "modelm8-3.0.0-windows-x64.zip",
-      "sha256": "871979c7926464e09a64a7c5c6513dc11166d07b97b8a1568fc88fed1779be23"
+      "asset": "modelm8-4.0.0-windows-x64.zip",
+      "sha256": "6e02dc208b6ccc7ec0b77cf429a9358bc916de81c23f81e57005c733441198fe"
     }
   }
 }
