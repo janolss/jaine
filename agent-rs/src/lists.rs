@@ -13,15 +13,37 @@ pub const TOOL: &str = "list_repository_items";
 const DIRECTIVE: &str = "ROWS";
 const CELL_CHARS: usize = 200;
 /// Sent with the rows, where a small model reads it just before it answers.
-const PRESENTATION: &str = "JAIne shows these rows as a table under your answer. Do not write the rows or their names out, and do not search for more: if nothing in the rows answers the question, that is the answer, so say it, say what the rows do tell, and end with ROWS {\"rows\":\"all\",\"noMatch\":true}. Otherwise answer in one to three sentences, then a last line such as ROWS {\"rows\":\"all\"} or, for a selection, ROWS {\"rows\":[2,5],\"field\":\"Kategori\",\"columns\":[\"Kategori\"]}.";
+const PRESENTATION: &str = "JAIne shows these rows as a table under your answer. Do not write the rows or their names out, and do not search for more. Answer in one to three sentences and end with one line. When a field's value decides, let JAIne pick the rows: ROWS {\"field\":\"Uppfylls?\",\"equals\":\"Nej\"} or ROWS {\"field\":\"Kategori\",\"contains\":\"ISO 9001\"}. When only your judgement can, give row numbers: ROWS {\"rows\":[2,5]}. For the whole list: ROWS {\"rows\":\"all\"}. If nothing in the rows answers the question, that is the answer: say so and end with ROWS {\"rows\":\"all\",\"noMatch\":true}.";
 
 /// What the instructions say about the tool, when the catalogue has it.
 pub const INSTRUCTIONS: &[&str] = &[
     "- List, count or select among roles, applications, requirements, any other object type, processes or linked documents (such as policies or templates) → list_repository_items, one call. Never use search tools for that.",
     "After list_repository_items, JAIne itself shows the rows as a table under your answer: never write the rows out. Answer in one to three sentences and end with one line for each list:",
     "ROWS {\"rows\":\"all\"}",
-    "To show a selection, give the matching rows by their number n, the field you judged by, and the fields worth showing as columns, for example: ROWS {\"rows\":[2,5],\"field\":\"Kategori\",\"columns\":[\"Kategori\"]}. Use only field names that are in the result. If no field, type or connection can answer the question, say so and end with: ROWS {\"rows\":\"all\",\"noMatch\":true}",
+    "To show a selection that a field decides, name the field and the value, and JAIne picks the rows: ROWS {\"field\":\"Uppfylls?\",\"equals\":\"Nej\"} (or \"contains\" for a part of a value). Add \"columns\":[...] for other fields worth showing. Only when no field value can decide it, give the rows by their number n: ROWS {\"rows\":[2,5]}. Use only field names that are in the result. If nothing can answer the question, say so and end with: ROWS {\"rows\":\"all\",\"noMatch\":true}",
 ];
+
+/// Asks for an answer without the rows, when a model wrote them out with its own remarks.
+pub const NO_ROWS: &str = "[JAIne] Not written by the user: do not write the rows out; JAIne shows them as a table, and remarks written by hand beside them can be wrong. Answer again in one to three sentences and end with the ROWS line. When a field's value decides which rows, give it as ROWS {\"field\":\"…\",\"equals\":\"…\"}.";
+
+/// What an earlier table is replaced by in the history a model reads: it must fetch the
+/// list again rather than copy it.
+pub fn for_history(answer: &str) -> String {
+    let mut out: Vec<&str> = Vec::new();
+    let mut in_table = false;
+    for line in answer.lines() {
+        if line.starts_with('|') {
+            if !in_table {
+                out.push("(JAIne showed the rows as a table here.)");
+            }
+            in_table = true;
+        } else {
+            in_table = false;
+            out.push(line);
+        }
+    }
+    out.join("\n")
+}
 
 struct Listing {
     result: Map<String, Value>,
@@ -120,6 +142,37 @@ fn directive_at(line: &str) -> Option<usize> {
 pub const CALL_FIRST: &str = "[JAIne] Not written by the user: you wrote a ROWS line but have not called list_repository_items for this message, so there is no table and nothing has been looked up. Call list_repository_items now, then answer.";
 
 impl Listings {
+    /// Whether the answer writes rows out with words of its own beside their names, which
+    /// the table cannot take the place of.
+    pub fn retells_rows(&self, reply: &str) -> bool {
+        if self.0.is_empty() || reply.lines().any(|line| directive_at(line).is_some()) {
+            return false;
+        }
+        let titles: Vec<String> = self
+            .0
+            .iter()
+            .filter_map(|listing| listing.result.get("items").and_then(Value::as_array))
+            .flatten()
+            .filter_map(|item| item.get("title").and_then(Value::as_str))
+            .map(str::to_lowercase)
+            .collect();
+        let retold = reply
+            .lines()
+            .filter(|line| {
+                let line = line.trim().trim_start_matches(['-', '*', '•', ' ']);
+                let line = line.replace("**", "").to_lowercase();
+                titles.iter().any(|title| {
+                    line.strip_prefix(title.as_str()).is_some_and(|rest| {
+                        [" (", ":", " -", " –"]
+                            .iter()
+                            .any(|more| rest.starts_with(more))
+                    })
+                })
+            })
+            .count();
+        retold >= 3
+    }
+
     /// What can still be given when the model never settled on an answer.
     pub fn unanswered(&self) -> Option<String> {
         (!self.0.is_empty()).then(|| {
@@ -385,6 +438,7 @@ fn value_of<'a>(item: &'a Map<String, Value>, name: &str) -> Option<&'a Value> {
                         "modelType"
                     }
                 }
+                "namn" | "name" | "titel" | "title" => "title",
                 "modelltyp" | "modeltype" => "modelType",
                 "modeller" | "models" => "models",
                 "kopplingar" | "connections" => "connections",
@@ -409,6 +463,56 @@ fn fields_there_are(result: &Map<String, Value>, total: usize) -> Vec<String> {
             Some(format!("{} ({with} av {total})", cell(name)))
         })
         .collect()
+}
+
+/// The rows where a field has, or holds, one of the wanted values.
+fn matching(items: &[&Map<String, Value>], selection: &Map<String, Value>) -> Option<Matched> {
+    let field = selection.get("field").and_then(Value::as_str)?;
+    let (whole, wanted) = match (selection.get("equals"), selection.get("contains")) {
+        (Some(wanted), _) => (true, wanted),
+        (None, Some(wanted)) => (false, wanted),
+        _ => return None,
+    };
+    let wanted: Vec<String> = match wanted {
+        Value::Array(values) => values.iter().map(text_of).collect(),
+        value => vec![text_of(value)],
+    };
+    let lower: Vec<String> = wanted.iter().map(|w| w.trim().to_lowercase()).collect();
+    let fits = |value: &Value| {
+        let value = text_of(value).trim().to_lowercase();
+        lower.iter().any(|w| {
+            if whole {
+                value == *w
+            } else {
+                value.contains(w.as_str())
+            }
+        })
+    };
+    let rows = items
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| match value_of(item, field) {
+            // A document with several types has each of them.
+            Some(value @ Value::Array(values)) => values.iter().any(&fits) || fits(value),
+            Some(value) => fits(value),
+            None => false,
+        })
+        .map(|(at, _)| at)
+        .collect();
+    let sign = if whole { "=" } else { "innehåller" };
+    Some(Matched {
+        rows,
+        rule: format!(
+            "{} {sign} ”{}”",
+            cell(field),
+            cell(&wanted.join("” eller ”"))
+        ),
+    })
+}
+
+struct Matched {
+    rows: Vec<usize>,
+    rule: String,
 }
 
 fn table(result: &Map<String, Value>, selection: &Map<String, Value>) -> String {
@@ -449,7 +553,10 @@ fn table(result: &Map<String, Value>, selection: &Map<String, Value>) -> String 
         return format!("**Inga {name} finns i repot.**");
     }
 
-    let rows: Vec<usize> = match selection.get("rows").and_then(Value::as_array) {
+    // A rule is applied here, so that no row's value rests on what a model says it is.
+    let matched = matching(&items, selection);
+    let given = selection.get("rows").and_then(Value::as_array);
+    let rows: Vec<usize> = match given.filter(|_| matched.is_none()) {
         Some(numbers) => {
             let mut rows: Vec<usize> = numbers
                 .iter()
@@ -462,9 +569,12 @@ fn table(result: &Map<String, Value>, selection: &Map<String, Value>) -> String 
             rows.dedup();
             rows
         }
-        None => (0..total).collect(),
+        None => match &matched {
+            Some(matched) => matched.rows.clone(),
+            None => (0..total).collect(),
+        },
     };
-    let selected = selection.get("rows").is_some_and(Value::is_array);
+    let selected = matched.is_some() || given.is_some();
     let judged = selection
         .get("field")
         .and_then(Value::as_str)
@@ -483,7 +593,14 @@ fn table(result: &Map<String, Value>, selection: &Map<String, Value>) -> String 
         if missing == total {
             let _ = write!(out, " · inget värde finns i ”{}”", cell(field));
         } else {
-            let _ = write!(out, " · urval på ”{}”", cell(field));
+            match &matched {
+                Some(matched) => {
+                    let _ = write!(out, " · urval: {}", matched.rule);
+                }
+                None => {
+                    let _ = write!(out, " · urval på ”{}”", cell(field));
+                }
+            }
             if missing > 0 {
                 let _ = write!(out, " · {missing} saknar värde där");
             }
@@ -710,6 +827,35 @@ mod tests {
             "matchedType": true, "items": [{"title": "Mall B"}]});
         listings.take(narrowed.to_string());
         assert_eq!(listings.0.len(), 1);
+    }
+
+    #[test]
+    fn a_rule_is_applied_to_the_rows_and_not_taken_from_the_model() {
+        let answer = listed(requirements())
+            .finish("Två.\nROWS {\"field\":\"Kategori\",\"contains\":\"iso\",\"rows\":[3]}");
+        assert!(
+            answer.contains(
+                "**2 av 3 krav** · urval: Kategori innehåller ”iso” · 1 saknar värde där"
+            ),
+            "{answer}"
+        );
+        assert!(!answer.contains("Utan märkning"), "{answer}");
+        let answer = listed(requirements())
+            .finish("Ett.\nROWS {\"field\":\"Kategori\",\"equals\":\"ISO 9001\"}");
+        assert!(answer.contains("**1 av 3 krav**"), "{answer}");
+        assert!(answer.contains("urval: Kategori = ”ISO 9001”"), "{answer}");
+    }
+
+    #[test]
+    fn rows_retold_with_remarks_are_noticed_and_old_tables_leave_the_history() {
+        let listings = listed(requirements());
+        let retold = "- Loggning (Nej)\n- Loggning: ja\n- Utan märkning (Nej)";
+        assert!(listings.retells_rows(retold));
+        assert!(!listings.retells_rows("- Loggning\n- Utan märkning\n- Loggning"));
+        assert_eq!(
+            for_history("Svar.\n\n**3 krav**\n\n| Namn |\n| --- |\n| A |"),
+            "Svar.\n\n**3 krav**\n\n(JAIne showed the rows as a table here.)"
+        );
     }
 
     #[test]

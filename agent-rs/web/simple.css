@@ -89,7 +89,7 @@ h1[tabindex="-1"]:focus { outline: none; }
 .choice[aria-checked=true]::after { content: "✓"; color: var(--accent); }
 .login-row { display: flex; gap: 10px; align-items: center; justify-content: center; margin-top: 12px; }
 .login-row button { padding: 6px 12px; font-size: 14px; min-height: 28px; }
-#conversation { display: grid; gap: 12px; max-width: 860px; margin: 0 auto; }
+#conversation { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; max-width: 860px; margin: 0 auto; }
 .message { white-space: pre-wrap; overflow-wrap: anywhere; padding: 12px 15px; border-radius: 6px;
   background: var(--soft); }
 .chat > .message { width: 100%; box-sizing: border-box; max-width: 860px; margin: 12px auto 0; }

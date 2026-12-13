@@ -1472,7 +1472,7 @@ pub(crate) async fn handle_agent_tool_loop<P: LlmProvider>(
                     None => ("user", turn.content),
                 }
             }
-            TurnRole::Assistant => ("assistant", turn.content),
+            TurnRole::Assistant => ("assistant", crate::lists::for_history(&turn.content)),
         };
         Message::new(role, content)
     }));
@@ -1488,6 +1488,7 @@ pub(crate) async fn handle_agent_tool_loop<P: LlmProvider>(
     let mut tools_used = Vec::new();
     let mut listings = crate::lists::Listings::default();
     let mut asked_for_list = false;
+    let mut asked_without_rows = false;
 
     let mut round = 0;
     // Whether the current round has already been asked a second time.
@@ -1602,6 +1603,11 @@ pub(crate) async fn handle_agent_tool_loop<P: LlmProvider>(
             if !asked_for_list && listings.lacks_call(&reply) {
                 asked_for_list = true;
                 messages.push(Message::new("user", crate::lists::CALL_FIRST));
+                continue;
+            }
+            if !asked_without_rows && listings.retells_rows(&reply) {
+                asked_without_rows = true;
+                messages.push(Message::new("user", crate::lists::NO_ROWS));
                 continue;
             }
             let reply = listings.finish(&reply);
