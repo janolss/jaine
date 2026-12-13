@@ -113,14 +113,21 @@ button.deny:not(:disabled) { background: var(--quiet); color: #fff; }
 
 .composer { padding: 8px 18px 0; max-width: 896px; width: 100%; margin: 0 auto; }
 .model-note { max-width: 860px; margin: 10px auto 0; padding: 0 15px; font-size: 13px; color: var(--muted); }
-.composer-bar { display: flex; justify-content: space-between; gap: 8px; margin-top: 8px; flex-wrap: wrap; }
-.pick-group { display: flex; gap: 8px; flex-wrap: wrap; }
-.pick select { width: auto; max-width: 240px; font-size: 13px; padding: 4px 12px; border-radius: 10px;
-  background: var(--soft); }
+.composer-box { background: var(--panel); border: 1px solid var(--line); border-radius: 18px; padding: 6px 8px 8px; }
+.composer-box:focus-within { border-color: var(--accent); }
+.composer textarea { display: block; resize: none; min-height: 120px; max-height: 50vh; border: 0;
+  background: transparent; padding: 6px 8px; }
+/* The frame shows that the message has the focus. */
+.composer textarea:focus-visible { outline: none; }
+.composer-bar { display: flex; align-items: flex-end; justify-content: space-between; gap: 8px; margin-top: 4px; }
+.pick-group { display: flex; gap: 8px; flex-wrap: wrap; min-width: 0; }
+/* A plate behind each choice, without a frame. */
+.pick select { width: auto; max-width: 240px; font-size: 13px; padding: 5px 10px; border-color: transparent;
+  border-radius: 10px; background: var(--soft); }
 .pick[hidden] { display: none; }
-.composer-row { display: flex; gap: 8px; align-items: flex-end; }
-.composer textarea { resize: none; flex: 1; min-height: 144px; max-height: 50vh; border-radius: 8px; }
-.composer-row button { height: 44px; }
+.composer-actions { display: flex; align-items: center; gap: 8px; margin-left: auto; }
+.composer-actions button { height: 36px; border-radius: 18px; }
+#send { width: 36px; padding: 0; font-size: 20px; line-height: 1; }
 .composer p:empty { display: none; }
 .composer [role=status] { margin: 0 2px 6px; font-size: 13px; color: var(--muted); }
 

@@ -89,26 +89,29 @@
 
       <form id="chat-form" class="composer">
         <p id="chat-status" role="status"></p>
-        <div class="composer-row">
+        <!-- One frame holds the message, the choices for it and the button that sends it. -->
+        <div class="composer-box">
           <label for="message" class="visually-hidden">Meddelande</label>
           <textarea id="message" rows="6" placeholder="Vad vill du göra i repositoryt?" disabled></textarea>
-          <button id="send" class="primary" disabled>Skicka</button>
-          <button id="stop" type="button" class="deny" hidden>Avbryt svaret</button>
-        </div>
-        <!-- Repository, model and reasoning level, in that order. -->
-        <div id="setup" class="composer-bar">
-          <div class="pick-group">
-            <div class="pick">
-              <label for="repository" class="visually-hidden">Repository i 2c8</label>
-              <select id="repository" disabled><option>Anslut till 2c8 först</option></select>
+          <div class="composer-bar">
+            <!-- Repository, model and reasoning level, in that order. -->
+            <div id="setup" class="pick-group">
+              <div class="pick">
+                <label for="repository" class="visually-hidden">Repository i 2c8</label>
+                <select id="repository" disabled><option>Anslut till 2c8 först</option></select>
+              </div>
+              <div class="pick">
+                <label for="model" class="visually-hidden">Modell</label>
+                <select id="model" disabled><option value="">Välj leverantör för att hämta modeller</option></select>
+              </div>
+              <div id="reasoning-container" class="pick" hidden>
+                <label for="reasoning" class="visually-hidden">Resonemangsnivå</label>
+                <select id="reasoning"></select>
+              </div>
             </div>
-            <div class="pick">
-              <label for="model" class="visually-hidden">Modell</label>
-              <select id="model" disabled><option value="">Välj leverantör för att hämta modeller</option></select>
-            </div>
-            <div id="reasoning-container" class="pick" hidden>
-              <label for="reasoning" class="visually-hidden">Resonemangsnivå</label>
-              <select id="reasoning"></select>
+            <div class="composer-actions">
+              <button id="stop" type="button" class="deny" hidden>Avbryt svaret</button>
+              <button id="send" class="primary" aria-label="Skicka" title="Skicka" disabled><span aria-hidden="true">↑</span></button>
             </div>
           </div>
         </div>

@@ -1325,3 +1325,22 @@ test("a saved chat opens from a click on its row but not from its buttons", asyn
   await card.handlers.click({ target: { tagName: "STRONG" } });
   assert.equal(calls.filter(call => call.url.endsWith("/open")).length, 1);
 });
+
+test("the conversation stays at its end when its box gets lower, unless the reader scrolled up", () => {
+  const source = fs.readFileSync(path.join(__dirname, "simple.js"), "utf8");
+  const code = source.match(/^function followChat\(.*?^}\n/ms)[0];
+  let resized;
+  const context = { ResizeObserver: class {
+    constructor(callback) { resized = callback; }
+    observe() {}
+  } };
+  vm.runInNewContext(code, context);
+  const chat = { scrollHeight: 500, clientHeight: 100, scrollTop: 400 };
+  context.followChat(chat);
+  chat.clientHeight = 40;
+  resized();
+  assert.equal(chat.scrollTop, 500);
+  Object.assign(chat, { scrollTop: 100, clientHeight: 30 });
+  resized();
+  assert.equal(chat.scrollTop, 100);
+});

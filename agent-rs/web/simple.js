@@ -611,6 +611,20 @@ function progressText(progress) {
   ].filter(Boolean).join(" ");
 }
 
+// The status line under the conversation appears and grows while an answer is on its way, which
+// makes the conversation's box lower. A reader who was at the newest message stays there. That is
+// judged by the height the box had: the question is brought into view and the status line appears
+// at the same time, so no scroll position is seen in between.
+function followChat(chat) {
+  let height = chat.clientHeight;
+  new ResizeObserver(() => {
+    if (chat.scrollHeight - height - chat.scrollTop <= 24) chat.scrollTop = chat.scrollHeight;
+    height = chat.clientHeight;
+  }).observe(chat);
+}
+const chatBox = $("conversation").closest?.(".chat");
+if (chatBox && typeof ResizeObserver === "function") followChat(chatBox);
+
 // The answer being written. It is replaced by the finished one. The conversation scrolls with it, so
 // the newest words are in view, unless the reader has scrolled up.
 function showDraft(text) {
