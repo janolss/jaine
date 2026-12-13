@@ -36,17 +36,18 @@ fn is_caption(line: &str) -> bool {
     })
 }
 
-/// What an earlier table is replaced by in the history a model reads: it must fetch the
-/// list again rather than copy it. Only JAIne's own tables: anything else is part of what
-/// was said.
-pub fn for_history(answer: &str) -> String {
-    let mut out: Vec<&str> = Vec::new();
-    let (mut in_code, mut in_table) = (false, false);
-    for line in answer.lines() {
-        if in_table && line.starts_with('|') {
-            continue;
-        }
-        in_table = false;
+/// How much of earlier tables a later request carries, over all the answers in it.
+pub const HISTORY_ROOM: usize = 30_000;
+
+/// An earlier answer as the model gets it again. Each table JAIne wrote becomes plain
+/// lines, so that a follow-up can be answered from what was shown without the model taking
+/// after the table. `room` is what is left of [`HISTORY_ROOM`]: rows that do not fit are
+/// counted instead. Only JAIne's own tables: anything else is part of what was said.
+pub fn for_history(answer: &str, room: &mut usize) -> String {
+    let mut out: Vec<String> = Vec::new();
+    let mut in_code = false;
+    let mut lines = answer.lines().peekable();
+    while let Some(line) = lines.next() {
         if line.trim_start().starts_with("```") {
             in_code = !in_code;
         } else if !in_code && (line.starts_with("| Namn |") || line.starts_with("| Nr | Namn |")) {
@@ -62,14 +63,51 @@ pub fn for_history(answer: &str) -> String {
                 None => false,
             };
             if under_caption {
-                out.push("(JAIne showed the rows as a table here.)");
-                in_table = true;
+                let headings = cells(line);
+                let mut rows = Vec::new();
+                while let Some(row) = lines.next_if(|line| line.starts_with('|')) {
+                    if !row.starts_with("| --- |") {
+                        rows.push(plain_row(&headings, &cells(row)));
+                    }
+                }
+                out.push("(JAIne showed these rows as a table here. They hold only the columns shown; for anything else, or to show a list again, call list_repository_items.)".into());
+                let total = rows.len();
+                for (at, row) in rows.into_iter().enumerate() {
+                    let size = row.chars().count() + 1;
+                    if size > *room {
+                        *room = 0;
+                        out.push(format!("({} of the rows are not repeated here; call list_repository_items for them.)", total - at));
+                        break;
+                    }
+                    *room -= size;
+                    out.push(row);
+                }
                 continue;
             }
         }
-        out.push(line);
+        out.push(line.to_string());
     }
     out.join("\n")
+}
+
+/// The cells of one of JAIne's table rows, as they were before [`cell`] escaped them.
+fn cells(row: &str) -> Vec<String> {
+    let row = row.strip_prefix("| ").unwrap_or(row);
+    let row = row.strip_suffix(" |").unwrap_or(row);
+    row.split(" | ")
+        .map(|cell| cell.replace("\\|", "|"))
+        .collect()
+}
+
+/// A row as one line that names its values, without the empty ones.
+fn plain_row(headings: &[String], values: &[String]) -> String {
+    let named: Vec<String> = headings
+        .iter()
+        .zip(values)
+        .filter(|(_, value)| !value.is_empty())
+        .map(|(heading, value)| format!("{heading}: {value}"))
+        .collect();
+    format!("- {}", named.join("; "))
 }
 
 struct Listing {
@@ -999,10 +1037,27 @@ mod tests {
         let retold = "- Loggning (Nej)\n- Loggning: ja\n- Utan märkning (Nej)";
         assert!(listings.retells_rows(retold));
         assert!(!listings.retells_rows("- Loggning\n- Utan märkning\n- Loggning"));
-        assert_eq!(
-            for_history("Svar.\n\n**3 krav** – hela listan från 2c8\n\n| Namn |\n| --- |\n| A |"),
-            "Svar.\n\n**3 krav** – hela listan från 2c8\n\n(JAIne showed the rows as a table here.)"
-        );
+    }
+
+    #[test]
+    fn a_follow_up_still_has_the_rows_that_were_shown() {
+        let answer = "Svar.\n\n**2 krav** – hela listan från 2c8\n\n| Nr | Namn | Kopplingar |\n| --- | --- | --- |\n| 1 | A \\| B | nginx, Loggning |\n| 2 | C |  |\n\nMer.";
+        let mut room = HISTORY_ROOM;
+        let again = for_history(answer, &mut room);
+        assert!(again.starts_with("Svar.\n\n**2 krav** – hela listan från 2c8\n\n(JAIne showed"));
+        assert!(again.ends_with(
+            "\n- Nr: 1; Namn: A | B; Kopplingar: nginx, Loggning\n- Nr: 2; Namn: C\n\nMer."
+        ));
+        assert!(!again.contains("| ---"));
+
+        let mut room = 60;
+        let short = for_history(answer, &mut room);
+        assert!(short.contains("- Nr: 1;") && !short.contains("- Nr: 2;"));
+        assert!(short.contains("(1 of the rows are not repeated here"));
+        assert_eq!(room, 0);
+
+        let own = "| Namn |\n| --- |\n| A |";
+        assert_eq!(for_history(own, &mut room), own);
     }
 
     #[test]
@@ -1119,10 +1174,14 @@ mod tests {
         );
         assert_eq!(visible(code, true), code);
         assert_eq!(visible("ROWS {", false), "ROWS {");
-        assert_eq!(for_history(code), code);
+        assert_eq!(for_history(code, &mut HISTORY_ROOM.clone()), code);
         let own = "| Namn | Värde |\n| --- | --- |\n| a | 1 |";
-        assert_eq!(for_history(own), own);
+        assert_eq!(for_history(own, &mut HISTORY_ROOM.clone()), own);
         let written = listed(requirements()).finish("Här.");
-        assert!(!for_history(&written).contains('|'), "{written}");
+        let again = for_history(&written, &mut HISTORY_ROOM.clone());
+        assert!(
+            !again.lines().any(|line| line.starts_with('|')),
+            "{written}"
+        );
     }
 }

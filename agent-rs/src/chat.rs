@@ -1469,7 +1469,16 @@ pub(crate) async fn handle_agent_tool_loop<P: LlmProvider>(
     let mut messages = vec![Message::new("system", system)];
     let sent = sent_messages(session_id);
     let mut next_sent = 0;
-    messages.extend(get_session_turns(session_id)?.into_iter().map(|turn| {
+    let turns = get_session_turns(session_id)?;
+    // The newest tables get the room first.
+    let mut room = crate::lists::HISTORY_ROOM;
+    let mut answers: Vec<String> = turns
+        .iter()
+        .rev()
+        .filter(|turn| matches!(turn.role, TurnRole::Assistant))
+        .map(|turn| crate::lists::for_history(&turn.content, &mut room))
+        .collect();
+    messages.extend(turns.into_iter().map(|turn| {
         let (role, content) = match turn.role {
             // A question is sent again as it was sent, with the details that came with
             // it, so the model server can reuse its work on the start of the prompt.
@@ -1486,7 +1495,7 @@ pub(crate) async fn handle_agent_tool_loop<P: LlmProvider>(
                     None => ("user", turn.content),
                 }
             }
-            TurnRole::Assistant => ("assistant", crate::lists::for_history(&turn.content)),
+            TurnRole::Assistant => ("assistant", answers.pop().unwrap_or_default()),
         };
         Message::new(role, content)
     }));
