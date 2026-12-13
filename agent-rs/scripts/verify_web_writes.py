@@ -96,6 +96,11 @@ class Handler(BaseHTTPRequestHandler):
         self.reply({"ok": True}, 200 if self.headers.get("x-api-key") == KEY else 403)
 
     def do_POST(self):
+        # Ollama is asked about the model's context; that is no write to 2c8.
+        if self.path == "/api/show":
+            self.body()
+            self.reply({})
+            return
         if self.path != "/api/chat":
             self.server.writes.append((self.path, self.body()))
             self.reply({}, 404)
