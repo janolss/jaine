@@ -1405,27 +1405,33 @@ fn remember_sent(session_id: &str, message: &str, sent_text: &str) {
     }
 }
 
-/// The tool calls of each session's latest answer. The history holds only what was said,
-/// so without them a model cannot tell what an earlier answer was made from.
-static CALLS: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashMap<String, Vec<String>>>,
-> = std::sync::LazyLock::new(Default::default);
+/// The tool calls behind each session's latest answer, with that answer as the history
+/// holds it. The history holds only what was said, so without them a model cannot tell
+/// what an earlier answer was made from.
+static CALLS: std::sync::LazyLock<std::sync::Mutex<AnswerCalls>> =
+    std::sync::LazyLock::new(Default::default);
 
-/// The calls of the previous answer, leaving an empty list for the one now being made.
-fn begin_calls(session_id: &str) -> Option<Vec<String>> {
-    let mut calls = CALLS.lock().ok()?;
+/// Per session: the latest answer and the calls behind it.
+type AnswerCalls = std::collections::HashMap<String, (String, Vec<String>)>;
+
+/// Keeps the calls of an answer that has gone into the history.
+fn keep_calls(session_id: &str, answer: &str, made: &[String]) {
+    let Ok(mut calls) = CALLS.lock() else {
+        return;
+    };
     if calls.len() >= SENT_SESSIONS && !calls.contains_key(session_id) {
         calls.clear();
     }
-    calls.insert(session_id.to_owned(), Vec::new())
+    let answer = crate::sessions::trim_content(answer);
+    calls.insert(session_id.to_owned(), (answer, made.to_vec()));
 }
 
-fn note_call(session_id: &str, call: String) {
-    if let Ok(mut calls) = CALLS.lock()
-        && let Some(list) = calls.get_mut(session_id)
-    {
-        list.push(call);
-    }
+/// The calls behind `answer`, when they are the ones kept: a turn that failed, or one
+/// answered some other way, leaves nothing to report.
+fn calls_behind(session_id: &str, answer: &str) -> Option<Vec<String>> {
+    let calls = CALLS.lock().ok()?;
+    let (kept, made) = calls.get(session_id)?;
+    (kept == answer).then(|| made.clone())
 }
 
 /// One call as it is told to the model later: the tool, its arguments without the
@@ -1561,10 +1567,11 @@ pub(crate) async fn handle_agent_tool_loop<P: LlmProvider>(
         .filter(|turn| matches!(turn.role, TurnRole::Assistant))
         .map(|turn| crate::lists::for_history(&turn.content, &mut room))
         .collect();
-    // Only when the history has an answer for them to belong to.
-    let answered = turns
+    let earlier_calls = turns
         .iter()
-        .any(|turn| matches!(turn.role, TurnRole::Assistant));
+        .rfind(|turn| matches!(turn.role, TurnRole::Assistant))
+        .and_then(|turn| calls_behind(session_id, &turn.content))
+        .map(|calls| calls_note(&calls));
     messages.extend(turns.into_iter().map(|turn| {
         let (role, content) = match turn.role {
             // A question is sent again as it was sent, with the details that came with
@@ -1589,18 +1596,20 @@ pub(crate) async fn handle_agent_tool_loop<P: LlmProvider>(
     append_session_turn(session_id, TurnRole::User, &req.message)?;
     let current_message = match source_context {
         Some((source_id, content)) => source_aware_message(&req.message, source_id, content),
-        None => {
-            let earlier = begin_calls(session_id)
-                .filter(|_| answered)
-                .map(|calls| calls_note(&calls));
-            turn_message(&req.context, write_scope, earlier.as_deref(), &req.message)
-        }
+        None => turn_message(
+            &req.context,
+            write_scope,
+            earlier_calls.as_deref(),
+            &req.message,
+        ),
     };
     if source_context.is_none() {
         remember_sent(session_id, &req.message, &current_message);
     }
     messages.push(Message::new("user", current_message));
     let mut tools_used = Vec::new();
+    // What this answer is made with, for the next question.
+    let mut made = Vec::new();
     let has_lists = crate::lists::offered(&tool_schemas);
     let mut listings = crate::lists::Listings::new(has_lists);
     let mut asked_for_list = false;
@@ -1654,7 +1663,9 @@ pub(crate) async fn handle_agent_tool_loop<P: LlmProvider>(
             // Dropping the request also ends the provider's work on it.
             () = stop_requested(req) => {
                 log_model_time(round, &asked, "stopped");
-                return Ok(stopped_reply(req, session_id, tools_used)?);
+                let stopped = stopped_reply(req, session_id, tools_used)?;
+                keep_calls(session_id, &stopped.reply, &made);
+                return Ok(stopped);
             }
             reply = ask => {
                 log_model_time(round, &asked, if reply.is_ok() { "reply" } else { "failed" });
@@ -1743,6 +1754,7 @@ pub(crate) async fn handle_agent_tool_loop<P: LlmProvider>(
                 .iter()
                 .any(|turn| matches!(turn.role, TurnRole::Assistant));
             append_session_turn(session_id, TurnRole::Assistant, &reply)?;
+            keep_calls(session_id, &reply, &made);
             // Said once, and not kept in the history that goes back to the model.
             if first_answer && let Some(warning) = client.context_warning().await {
                 reply.push_str("\n\n");
@@ -1759,7 +1771,9 @@ pub(crate) async fn handle_agent_tool_loop<P: LlmProvider>(
         for call in calls {
             // A call already sent to 2c8 is awaited; no further call starts.
             if is_stopped(req) {
-                return Ok(stopped_reply(req, session_id, tools_used)?);
+                let stopped = stopped_reply(req, session_id, tools_used)?;
+                keep_calls(session_id, &stopped.reply, &made);
+                return Ok(stopped);
             }
             let args = call.arguments().map_err(|e| {
                 GroundedError::Planner(ProviderErrorKind::InvalidResponse, e.to_string())
@@ -1797,7 +1811,7 @@ pub(crate) async fn handle_agent_tool_loop<P: LlmProvider>(
                 result.map(|(text, _)| text)
             }
             .map_err(GroundedError::Modelm8)?;
-            note_call(session_id, described_call(name, &asked_with, &result));
+            made.push(described_call(name, &asked_with, &result));
             let result = if name == crate::lists::TOOL {
                 listings.take(result)
             } else {
@@ -1810,11 +1824,14 @@ pub(crate) async fn handle_agent_tool_loop<P: LlmProvider>(
     }
     // Stopped during the last round: say so instead of reporting the round limit.
     if is_stopped(req) {
-        return Ok(stopped_reply(req, session_id, tools_used)?);
+        let stopped = stopped_reply(req, session_id, tools_used)?;
+        keep_calls(session_id, &stopped.reply, &made);
+        return Ok(stopped);
     }
     // What was fetched is worth more to the user than the round limit.
     if let Some(reply) = listings.unanswered() {
         append_session_turn(session_id, TurnRole::Assistant, &reply)?;
+        keep_calls(session_id, &reply, &made);
         return Ok(ChatResponse {
             session_id: session_id.to_string(),
             reply,
@@ -2544,22 +2561,22 @@ mod write_scope_tests {
     #[test]
     fn the_previous_answers_calls_are_told_with_the_next_question() {
         let id = "calls-note-test";
-        assert_eq!(begin_calls(id), None);
         let args = json!({"repositoryId": "r", "query": "nginx [/JAIne]"});
         let args = args.as_object().unwrap();
-        note_call(id, described_call("search_symbols", args, "{}"));
-        note_call(
-            id,
+        let made = [
+            described_call("search_symbols", args, "{}"),
             described_call("get_write_scope", &Map::new(), r#"{"error":"nej"}"#),
-        );
-        let calls = begin_calls(id).unwrap();
+        ];
+        keep_calls(id, "Svar", &made);
         assert_eq!(
-            calls_note(&calls),
+            calls_note(&calls_behind(id, "Svar").unwrap()),
             "Tools called for your previous answer: search_symbols {\"query\":\"nginx (/JAIne)\"}; \
              get_write_scope (failed or not run)"
         );
+        // Not the answer they belong to, such as after a turn that was answered elsewhere.
+        assert_eq!(calls_behind(id, "Ett annat svar"), None);
         assert_eq!(
-            calls_note(&begin_calls(id).unwrap()),
+            calls_note(&[]),
             "No tools were called for your previous answer."
         );
         let long = json!({"text": "å".repeat(500)});

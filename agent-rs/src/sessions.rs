@@ -252,6 +252,9 @@ fn update<T>(f: impl FnOnce(&mut Sessions) -> T) -> Result<T, String> {
     }
     Ok(result)
 }
+/// What a stored turn that was too long ends with.
+pub(crate) const TRUNCATED: &str = "\n…[truncated]";
+
 pub(crate) fn trim_content(text: &str) -> String {
     if text.encode_utf16().count() <= MAX_TURN_CHARS {
         return text.to_string();
@@ -264,7 +267,7 @@ pub(crate) fn trim_content(text: &str) -> String {
             (units > MAX_TURN_CHARS).then_some(index)
         })
         .unwrap_or(text.len());
-    format!("{}\n…[truncated]", &text[..end])
+    format!("{}{TRUNCATED}", &text[..end])
 }
 pub struct ChatLease {
     id: String,

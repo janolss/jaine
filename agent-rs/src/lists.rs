@@ -44,6 +44,9 @@ pub const HISTORY_ROOM: usize = 30_000;
 /// after the table. `room` is what is left of [`HISTORY_ROOM`]: rows that do not fit are
 /// counted instead. Only JAIne's own tables: anything else is part of what was said.
 pub fn for_history(answer: &str, room: &mut usize) -> String {
+    // A stored answer that was too long ends in a marker, and in half a line before it.
+    let kept = answer.strip_suffix(crate::sessions::TRUNCATED);
+    let answer = kept.unwrap_or(answer);
     let mut out: Vec<String> = Vec::new();
     let mut in_code = false;
     let mut lines = answer.lines().peekable();
@@ -71,6 +74,11 @@ pub fn for_history(answer: &str, room: &mut usize) -> String {
                     }
                 }
                 out.push("(JAIne showed these rows as a table here. They hold only the columns shown; for anything else, or to show a list again, call list_repository_items.)".into());
+                // A table that runs into the end of a cut answer goes on past what is kept.
+                let cut = kept.is_some() && lines.peek().is_none();
+                if cut {
+                    rows.pop_if(|_| !answer.ends_with(" |"));
+                }
                 let total = rows.len();
                 for (at, row) in rows.into_iter().enumerate() {
                     let size = row.chars().count() + 1;
@@ -82,10 +90,16 @@ pub fn for_history(answer: &str, room: &mut usize) -> String {
                     *room -= size;
                     out.push(row);
                 }
+                if cut {
+                    out.push("(The list is longer than what is kept here; call list_repository_items for all of it.)".into());
+                }
                 continue;
             }
         }
         out.push(line.to_string());
+    }
+    if kept.is_some() {
+        out.push("(The rest of this answer is not kept.)".into());
     }
     out.join("\n")
 }
@@ -1058,6 +1072,25 @@ mod tests {
 
         let own = "| Namn |\n| --- |\n| A |";
         assert_eq!(for_history(own, &mut room), own);
+    }
+
+    #[test]
+    fn a_list_cut_off_in_the_history_is_said_to_be_incomplete() {
+        let rows: String = (1..900).map(|n| format!("\n| Krav nummer {n} |")).collect();
+        let answer = format!("**899 krav** – hela listan från 2c8\n\n| Namn |\n| --- |{rows}");
+        let stored = crate::sessions::trim_content(&answer);
+        assert!(stored.len() < answer.len());
+        let again = for_history(&stored, &mut HISTORY_ROOM.clone());
+        assert!(again.contains("- Namn: Krav nummer 1\n"));
+        assert!(again.contains("The list is longer than what is kept here"));
+        assert!(!again.contains("truncated"), "{again}");
+        // Every row passed on is a whole one.
+        let last = again.lines().rfind(|line| line.starts_with("- ")).unwrap();
+        let number: usize = last.rsplit(' ').next().unwrap().parse().unwrap();
+        assert!(
+            stored.contains(&format!("| Krav nummer {number} |")),
+            "{last}"
+        );
     }
 
     #[test]

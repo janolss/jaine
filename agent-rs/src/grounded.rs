@@ -1084,7 +1084,7 @@ pub(crate) async fn handle_chat_with_planner<P: LlmProvider>(
                 .await
                 .map_err(GroundedError::Modelm8)?;
                 let details = if models.is_empty() {
-                    "Inga modeller hittades i det returnerade sökresultatet.".to_string()
+                    "Inga processmodeller hittades i det returnerade sökresultatet.".to_string()
                 } else {
                     models
                         .iter()
@@ -1101,7 +1101,7 @@ pub(crate) async fn handle_chat_with_planner<P: LlmProvider>(
                     },
                 )?;
                 format!(
-                    "Modeller:\n{details}\nKälla: 2c8-repo {}. Sökresultatet kan vara ofullständigt.",
+                    "Processmodeller:\n{details}\nKälla: 2c8-repo {}. Sökresultatet kan vara ofullständigt.",
                     req.context.repository_id
                 )
             }
