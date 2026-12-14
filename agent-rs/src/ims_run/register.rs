@@ -22,6 +22,24 @@ pub(crate) fn structure_error(processes: &[Value]) -> Option<String> {
     check(processes, false)
 }
 
+/// The register's processes as they hold after the changes of kind and the splits the user has
+/// approved, in the order they were decided. The register itself is left as it was approved.
+pub(crate) fn with_approved_changes(mut processes: Vec<Value>, history: &[Value]) -> Vec<Value> {
+    for decision in history.iter().filter(|d| d["status"] == "approved") {
+        let change = &decision["decision"]["kindChange"];
+        let mut under = Vec::new();
+        for process in processes.iter_mut().filter(|p| p["id"] == change["itemId"]) {
+            process["kind"] = change["kind"].clone();
+            for child in change["processes"].as_array().into_iter().flatten() {
+                under.push(serde_json::json!({"id": child["id"], "name": child["name"], "level": "L2",
+                    "kind": "detail", "parent": change["itemId"], "sourceIds": process["sourceIds"]}));
+            }
+        }
+        processes.extend(under);
+    }
+    processes
+}
+
 /// The same check for a register being saved: every entry must say its kind. A register saved
 /// before the kinds existed is still read (`structure_error`), with the kind its level implies.
 pub(crate) fn new_register_error(processes: &[Value]) -> Option<String> {
@@ -259,5 +277,32 @@ mod tests {
     fn old_entries_without_a_kind_get_one_from_their_level() {
         assert_eq!(default_kind("L0"), "flow");
         assert_eq!(default_kind("L1"), "detail");
+    }
+}
+
+#[cfg(test)]
+mod change_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn an_approved_split_is_part_of_the_register_that_is_delivered() {
+        let register = vec![
+            json!({"id": "map", "level": "L0", "kind": "grouping", "sourceIds": ["s"]}),
+            json!({"id": "it", "level": "L1", "kind": "detail", "parent": "map", "band": "support", "sourceIds": ["s"]}),
+        ];
+        let decided = |status: &str| {
+            vec![
+                json!({"status": status, "decision": {"kindChange": {"itemId": "it", "kind": "grouping",
+                "processes": [{"id": "a", "name": "A"}, {"id": "b", "name": "B"}]}}}),
+            ]
+        };
+        assert_eq!(
+            with_approved_changes(register.clone(), &decided("rejected")),
+            register
+        );
+        let held = with_approved_changes(register, &decided("approved"));
+        assert_eq!(held.len(), 4);
+        assert_eq!(structure_error(&held), None);
     }
 }

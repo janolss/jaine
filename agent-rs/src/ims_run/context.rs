@@ -405,27 +405,14 @@ pub(super) fn seed_work(store: &Store, view: &RunView) {
     if view.instruction_version != "ims-plan-v3" || !pilot_approved(store, &view.run_id) {
         return;
     }
-    let Some(mut processes) = register_entries(store, view) else {
+    let Some(processes) = register_entries(store, view) else {
         return;
     };
-    // Changes of kind the user approved hold also for a list seeded anew, as in a forked run.
-    for decision in store
-        .decision_history(&view.run_id)
-        .unwrap_or_default()
-        .iter()
-        .filter(|d| d["status"] == "approved")
-    {
-        let change = &decision["decision"]["kindChange"];
-        let mut under = Vec::new();
-        for process in processes.iter_mut().filter(|p| p["id"] == change["itemId"]) {
-            process["kind"] = change["kind"].clone();
-            for child in change["processes"].as_array().into_iter().flatten() {
-                under.push(serde_json::json!({"id": child["id"], "name": child["name"], "level": "L2",
-                    "kind": "detail", "parent": change["itemId"], "sourceIds": process["sourceIds"]}));
-            }
-        }
-        processes.extend(under);
-    }
+    // Changes the user approved hold also for a list seeded anew, as in a forked run.
+    let processes = super::register::with_approved_changes(
+        processes,
+        &store.decision_history(&view.run_id).unwrap_or_default(),
+    );
     let process = view
         .plan_items
         .iter()
@@ -468,11 +455,19 @@ fn item_scope(store: &Store, view: &RunView) -> Option<String> {
         let mut entry = find(active.parent.as_deref()?)?;
         entry["id"] = active.id.clone().into();
         entry["name"] = active.name.clone().into();
-        entry.as_object_mut()?.remove("flowId");
+        let child = entry.as_object_mut()?;
+        child.remove("band");
+        child.insert("level".into(), active.kind.clone().into());
+        child.insert("parent".into(), active.parent.clone().into());
+        child.remove("flowId");
         Some(entry)
     })?;
     // The work list holds the kind: the user may have changed it since the register was approved.
     if let Some(entry) = entry.as_object_mut() {
+        // An overview is not one flow, also when it was one before it was split.
+        if active.form != "detail" {
+            entry.remove("flowId");
+        }
         entry.insert("kind".into(), active.form.into());
     }
     Some(with_flow(store, view, &entry))

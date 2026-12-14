@@ -922,7 +922,9 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
         } else {
             0
         };
+        // The call that asks for a fresh context, and what every other call of the answer got.
         let mut restart: Option<(String, String)> = None;
+        let mut others: Vec<String> = Vec::new();
         for call in calls {
             // A call that was sent is always awaited; only between calls may the run end.
             if d.job.cancel.is_cancelled() {
@@ -1145,7 +1147,7 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
                         Ok(Ok(Ok(text))) => clip(&text, MAX_TOOL_TEXT),
                         Ok(Ok(Err(why))) => json!({"error": why}).to_string(),
                         Ok(Err(_)) => json!({"error": "the source read failed"}).to_string(),
-                        Err(_) => json!({"error": "the source read timed out"}).to_string(),
+                        Err(_) => json!({"error": READ_TIMED_OUT}).to_string(),
                     },
                 }
             } else if name.starts_with("ims_") {
@@ -1465,7 +1467,11 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
             if (name == "ims_work_item" || name == "ims_flow_inventory")
                 && serde_json::from_str::<Value>(&text).is_ok_and(|v| v["contextRestart"] == true)
             {
-                restart = Some((name.clone(), text.clone()));
+                if let Some((earlier, said)) = restart.replace((name.clone(), text.clone())) {
+                    others.push(format!("{earlier}: {said}"));
+                }
+            } else {
+                others.push(format!("{name}: {text}"));
             }
             let mut message = Message::new("tool", text);
             message.tool_name = Some(name);
@@ -1485,13 +1491,14 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
             } else {
                 "JAIne saved the inventory of one source"
             };
-            messages = vec![
-                system,
-                Message::new(
-                    "user",
-                    format!("{}\n\n{done}: {said}", context::joined(&brief)),
-                ),
-            ];
+            let mut text = format!("{}\n\n{done}: {said}", context::joined(&brief));
+            if !others.is_empty() {
+                text.push_str(&format!(
+                    "\n\nThe other calls of the same answer got:\n{}",
+                    others.join("\n")
+                ));
+            }
+            messages = vec![system, Message::new("user", text)];
             state = context::State::of(&fresh).with_next(context::next_decision(store, &fresh));
             reads_since_write.clear();
         }
@@ -1505,6 +1512,8 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
     );
     End::Settled
 }
+
+const READ_TIMED_OUT: &str = "the source read timed out";
 
 /// Keeps how far a source has been read from its start, so that an inventory of it is only
 /// taken once all of it has been read.
@@ -1526,11 +1535,15 @@ fn note_progress(
                 .as_u64()
                 .filter(|_| read["hasMore"].as_bool() != Some(false)),
         ),
-        // A source whose first page cannot be read cannot be asked to be read to its end.
+        // A source whose first page cannot be read cannot be asked to be read to its end. A
+        // call with bad arguments or one that ran out of time says nothing about the source.
         None => super::inventory::Progress {
             failed: progress.failed
                 || (progress.upto == 0
-                    && args.get("offset").and_then(Value::as_u64).unwrap_or(0) == 0),
+                    && args.get("offset").and_then(Value::as_u64) == Some(0)
+                    && read["error"]
+                        .as_str()
+                        .is_some_and(|why| why != READ_TIMED_OUT)),
             ..progress
         },
     };
@@ -2450,7 +2463,11 @@ async fn run_tool<P: LlmProvider, B: Backend>(
                 .find(|(id, _)| id == source_id)
                 .map(|(_, name)| name);
             let progress = store.source_progress(run_id, source_id).map_err(err)?;
-            if !progress.complete && !progress.failed {
+            let no_flows_given = args
+                .get("flows")
+                .and_then(Value::as_array)
+                .is_none_or(Vec::is_empty);
+            if !progress.complete && !(progress.failed && no_flows_given) {
                 return Err(format!(
                     "read the whole source first: ims_source_read sourceId {source_id} offset {}",
                     progress.upto

@@ -3033,20 +3033,44 @@ impl Store {
     }
 
     pub(crate) fn decision_history(&self, run_id: &str) -> Result<Vec<Value>, StoreError> {
-        self.tx(|tx| {
-            let mut query = tx.prepare(
-                "SELECT request, status, COALESCE(note, '') FROM decisions
-                 WHERE run_id = ?1 AND status != 'pending' ORDER BY resolved_at, rowid"
-            )?;
-            let rows = query.query_map([run_id], |row| {
-                let request: String = row.get(0)?;
-                let status: String = row.get(1)?;
-                let note: String = row.get(2)?;
-                Ok(json!({"decision": serde_json::from_str::<Value>(&request).unwrap_or(Value::Null), "status": status, "note": note}))
-            })?;
-            Ok(rows.collect::<Result<Vec<_>, _>>()?)
-        })
+        self.tx(|tx| decisions_of(tx, run_id))
     }
+}
+
+/// The overviews of the register that show a flow under another overview.
+fn also_shown_in(tx: &Transaction, run_id: &str, flow: &str) -> Result<Vec<String>, StoreError> {
+    let Some(row) = load(tx, run_id)? else {
+        return Ok(Vec::new());
+    };
+    let Ok(register) = plan_artifact_json(tx, &row, "register") else {
+        return Ok(Vec::new());
+    };
+    Ok(register["processes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|entry| {
+            entry["alsoShows"]
+                .as_array()
+                .is_some_and(|shown| shown.iter().any(|id| id == flow))
+        })
+        .filter_map(|entry| entry["id"].as_str().map(str::to_owned))
+        .collect())
+}
+
+/// Every decided decision of a run, in the order decided.
+fn decisions_of(tx: &Transaction, run_id: &str) -> Result<Vec<Value>, StoreError> {
+    let mut query = tx.prepare(
+        "SELECT request, status, COALESCE(note, '') FROM decisions
+         WHERE run_id = ?1 AND status != 'pending' ORDER BY resolved_at, rowid",
+    )?;
+    let rows = query.query_map([run_id], |row| {
+        let request: String = row.get(0)?;
+        let status: String = row.get(1)?;
+        let note: String = row.get(2)?;
+        Ok(json!({"decision": serde_json::from_str::<Value>(&request).unwrap_or(Value::Null), "status": status, "note": note}))
+    })?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
 }
 
 // ---- transaction helpers -----------------------------------------------------------
@@ -3899,13 +3923,20 @@ fn validate_delivery_coverage(tx: &Transaction, row: &Row) -> Result<(), StoreEr
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
-    let expected = register
+    let registered = register
         .get("processes")
         .and_then(Value::as_array)
         .filter(|v| !v.is_empty())
         .ok_or_else(|| StoreError::Invalid("register needs a nonempty processes list".into()))?;
+    // The flows of an approved split are processes of the delivery too.
+    let expected =
+        super::register::with_approved_changes(registered.clone(), &decisions_of(tx, &row.run_id)?);
+    let split: Vec<&str> = expected[registered.len()..]
+        .iter()
+        .filter_map(|p| p["id"].as_str())
+        .collect();
     if expected.iter().any(|p| p.get("level").is_some())
-        && let Some(problem) = super::register::structure_error(expected)
+        && let Some(problem) = super::register::structure_error(&expected)
     {
         return Err(StoreError::Invalid(format!(
             "the register structure is wrong: {problem}"
@@ -3928,7 +3959,16 @@ fn validate_delivery_coverage(tx: &Transaction, row: &Row) -> Result<(), StoreEr
             .push("coverage was run from another root than the current navigation root".to_owned());
     }
     if coverage_count != expected.len() as i64 {
-        coverage_problems.push(format!("coverage covers {coverage_count} rows but the register has {} entries (the overview and every level entry count)", expected.len()));
+        let added = if split.is_empty() {
+            String::new()
+        } else {
+            format!(
+                ", {} of them from approved splits ({})",
+                split.len(),
+                split.join(", ")
+            )
+        };
+        coverage_problems.push(format!("coverage covers {coverage_count} rows but the register has {} entries (the overview and every level entry count){added}", expected.len()));
     }
     if coverage_register != current_evidence(tx, row, "register")? {
         coverage_problems.push("coverage was run against an older register".to_owned());
@@ -3955,7 +3995,7 @@ fn validate_delivery_coverage(tx: &Transaction, row: &Row) -> Result<(), StoreEr
         .ok_or_else(|| StoreError::Invalid("pilot review decision missing".into()))?;
     let mut ids = std::collections::HashSet::new();
     let mut problems: Vec<String> = Vec::new();
-    for process in expected {
+    for process in &expected {
         let id = process
             .get("id")
             .and_then(Value::as_str)

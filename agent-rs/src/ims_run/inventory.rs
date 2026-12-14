@@ -55,9 +55,10 @@ impl Progress {
             return self;
         }
         Self {
+            // It could be read after all.
+            failed: false,
             upto: next.map_or(self.upto, |next| next.max(self.upto)),
             complete: self.complete || next.is_none(),
-            ..self
         }
     }
 }
@@ -307,6 +308,15 @@ mod tests {
         assert_eq!(first.after(16_000, None), first, "a page was skipped");
         assert!(first.after(8000, None).complete);
         assert!(start.after(0, None).complete, "a source of one page");
+    }
+
+    #[test]
+    fn a_source_that_could_be_read_after_all_is_no_longer_failed() {
+        let failed = Progress {
+            failed: true,
+            ..Progress::default()
+        };
+        assert!(!failed.after(0, Some(8000)).failed);
     }
 
     #[test]

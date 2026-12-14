@@ -275,6 +275,10 @@ impl Store {
             if let Some(parent) = &found.parent {
                 tx.execute("UPDATE work_items SET status='update' WHERE run_id=?1 AND item_id=?2 AND status='done'", params![run_id, parent])?;
             }
+            // Also the overviews that show this flow without being its parent.
+            for overview in super::also_shown_in(tx, run_id, item_id)? {
+                tx.execute("UPDATE work_items SET status='update' WHERE run_id=?1 AND item_id=?2 AND status='done'", params![run_id, overview])?;
+            }
             Ok(WorkItem { status: "done".into(), model_id: Some(model_id.into()), ..found })
         })
     }
