@@ -25,7 +25,34 @@ use super::toolset::{self, Toolset};
 use super::{DecisionRequest, RunView, ToolClass};
 use crate::provider::{LlmProvider, Message};
 
+/// Rounds in a row without progress before a run stops and waits for the user: a guard against
+/// a model that goes round in circles, not a limit on how large a job may be.
 pub(crate) const MAX_ROUNDS: usize = 600;
+
+/// Counts the rounds since the run last got further than it has been: one more document
+/// inventoried or one more item of the work list done. Something redone does not count.
+struct RoundLimit {
+    best: usize,
+    since: usize,
+}
+
+impl RoundLimit {
+    fn reached(&mut self, round: usize, progress: usize) -> bool {
+        if progress > self.best {
+            self.best = progress;
+            self.since = round;
+        }
+        round - self.since >= MAX_ROUNDS
+    }
+}
+
+/// How far the run has got, in documents inventoried and items done.
+fn progress_of(store: &Store, run_id: &str) -> usize {
+    let done = store.work_items(run_id).map_or(0, |items| {
+        items.iter().filter(|i| i.status == "done").count()
+    });
+    done + store.inventory(run_id).map_or(0, |sources| sources.len())
+}
 /// Failed tool calls in a row after which a build round reasons at the pilot's level.
 const ESCALATE_AFTER_FAILURES: usize = 3;
 /// Rounds in a row that only load tools or report a step. That is a model going round in
@@ -596,7 +623,11 @@ pub(crate) async fn drive<P: LlmProvider, B: Backend>(d: Drive<'_, P, B>) -> End
     let mut used_at: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     let mut effort: Option<Option<String>> = None;
     let mut model_in_use: Option<String> = None;
-    'rounds: while round < MAX_ROUNDS {
+    let mut limit = RoundLimit {
+        best: progress_of(store, run_id),
+        since: 0,
+    };
+    'rounds: while !limit.reached(round, progress_of(store, run_id)) {
         round += 1;
         if d.job.cancel.is_cancelled() {
             return End::Cancelled;
@@ -3462,5 +3493,21 @@ impl super::engine::AgentFactory for ProviderAgent {
                 block(&why);
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod round_limit_tests {
+    use super::*;
+
+    #[test]
+    fn the_limit_counts_rounds_without_progress() {
+        let mut limit = RoundLimit { best: 2, since: 0 };
+        assert!(!limit.reached(MAX_ROUNDS - 1, 2));
+        assert!(limit.reached(MAX_ROUNDS, 2));
+        assert!(!limit.reached(MAX_ROUNDS, 3), "one more item done");
+        assert!(!limit.reached(2 * MAX_ROUNDS - 1, 3));
+        assert!(limit.reached(2 * MAX_ROUNDS, 2), "redoing is no progress");
+        assert!(limit.reached(2 * MAX_ROUNDS, 3));
     }
 }
