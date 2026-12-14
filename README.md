@@ -56,13 +56,6 @@ on each system is described in the
 Build the plugin and install it in Modeling Tool as described in the
 [plugin README](plugin/README.md). Give the plugin the same token as the agent.
 
-## Plugin and web UIs compared
-
-The agent's simple web UI has moved ahead of the plugin. Most importantly, the
-plugin cannot show write approvals, so through the plugin JAIne can only read
-from 2c8. See the [plugin README](plugin/README.md#not-supported-yet) for the
-full list.
-
 ## Repository conventions
 
 - All code, comments, commit messages, pull requests and documentation are in
