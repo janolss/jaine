@@ -17,6 +17,37 @@ pub(super) const ACTIVATE: &str = "ims_activate_tools";
 /// A call to one is still answered by the gate.
 pub(super) const MANAGED: [&str; 2] = ["lock_write_repository", "get_write_scope"];
 
+// Loading a tool in the middle of a conversation makes the model server read the whole
+// history again. These are what a build is known to need late, so they are loaded from the
+// start: the tools that correct review findings and, after the pilot, the overview maps.
+const CORRECTIONS: [&str; 8] = [
+    "set_activity_performer",
+    "set_activity_controls",
+    "set_activity_used_by",
+    "create_canvas_edge",
+    "delete_canvas_edge",
+    "delete_canvas_vertex",
+    "update_canvas_edges",
+    "move_canvas_vertices",
+];
+const OVERVIEW: [&str; 10] = [
+    "create_process_map",
+    "describe_process_map",
+    "get_detail_process_scope",
+    "validate_process_map_bridges",
+    "verify_handoffs",
+    "get_navigation_tree",
+    "verify_process_coverage",
+    "list_orphan_symbols",
+    "link_breakdown",
+    "get_breakdowns",
+];
+
+/// Whether a tool is one of those loaded before it is known to be needed.
+pub(super) fn loaded_ahead(tool: &str) -> bool {
+    CORRECTIONS.contains(&tool) || OVERVIEW.contains(&tool)
+}
+
 fn name(tool: &Value) -> &str {
     tool["function"]["name"].as_str().unwrap_or("")
 }
@@ -89,9 +120,17 @@ impl Toolset {
                     || (mode == Mode::Reconcile && matches!(activity, "explore" | "review"))
                 })
         };
+        let needed_late = |tool: &Value| match phase {
+            // Reading back after an unknown write corrects nothing.
+            _ if mode == Mode::Reconcile => false,
+            Phase::Prepare => false,
+            Phase::Write { pilot } => {
+                CORRECTIONS.contains(&name(tool)) || (!pilot && OVERVIEW.contains(&name(tool)))
+            }
+        };
         let start: Vec<String> = allowed
             .iter()
-            .filter(|tool| full || !marked || basic(tool))
+            .filter(|tool| full || !marked || basic(tool) || needed_late(tool))
             .map(|tool| name(tool).to_owned())
             .collect();
         let mut set = Self {
@@ -192,6 +231,23 @@ mod tests {
             assert!(!tools.activate("lock_write_repository"));
             assert_eq!(names(&tools.schemas()), vec!["find_models"]);
         }
+    }
+
+    #[test]
+    fn what_a_build_needs_late_is_loaded_from_the_start() {
+        let at_start = |phase| {
+            let allowed = ["find_models", "delete_canvas_edge", "get_navigation_tree"]
+                .map(|name| json!({"type": "function", "function": {"name": name, "parameters": {}}, BASE_FOR: if name == "find_models" { json!(["explore", "review"]) } else { json!([]) }}))
+                .to_vec();
+            let tools = Toolset::new(allowed, vec![], phase, Mode::Fresh, &[], false);
+            (
+                tools.is_active("delete_canvas_edge"),
+                tools.is_active("get_navigation_tree"),
+            )
+        };
+        assert_eq!(at_start(Phase::Prepare), (false, false));
+        assert_eq!(at_start(Phase::Write { pilot: true }), (true, false));
+        assert_eq!(at_start(Phase::Write { pilot: false }), (true, true));
     }
 
     fn tool(name: &str) -> Value {

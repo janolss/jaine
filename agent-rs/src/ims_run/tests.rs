@@ -3143,7 +3143,7 @@ pub(crate) mod agent_loop {
                     json!({"data":{"modelId":args["modelId"],"placed":[{"title":"Steg"}],"linked":{"usedBy":1}},"methodologyNotes":["allmänt råd"]})
                 }
                 "review_process_model" => {
-                    json!({"modelId":args["modelId"],"modelTitle":"Pilot","summary":{"errorCount":0,"warningCount":2},"correctionTools":["delete_canvas_edge","delete_model"],"translations":{"passed":true,"symbolIds":["77777777-7777-4777-8777-777777777777"]}})
+                    json!({"modelId":args["modelId"],"modelTitle":"Pilot","summary":{"errorCount":0,"warningCount":2},"correctionTools":["get_model_properties","delete_model"],"translations":{"passed":true,"symbolIds":["77777777-7777-4777-8777-777777777777"]}})
                 }
                 "list_languages" => {
                     json!({"data":[{"uuid":"sv","name":"Svenska","defaultLanguage":true}]})
@@ -3216,7 +3216,7 @@ pub(crate) mod agent_loop {
         let catalogue = json!([
             {"type": "function", "function": {"name": "apply_model_proposal", "parameters": {"properties": {"repositoryId": {}}}}, "baseFor": ["model"]},
             {"type": "function", "function": {"name": "review_process_model", "parameters": {"properties": {"repositoryId": {}}}}, "baseFor": ["model"]},
-            {"type": "function", "function": {"name": "delete_canvas_edge", "parameters": {"properties": {"repositoryId": {}}}}, "baseFor": []},
+            {"type": "function", "function": {"name": "get_model_properties", "parameters": {"properties": {"repositoryId": {}}}}, "baseFor": []},
         ]);
         let j = job(&store, &run, epoch, RunMode::Continue);
         drive(Drive {
@@ -3246,12 +3246,91 @@ pub(crate) mod agent_loop {
         );
         assert_eq!(
             store.active_tools(&run, "pilot").unwrap(),
-            ["delete_canvas_edge"],
+            ["get_model_properties"],
             "the tools for the findings are loaded"
         );
         let events = store.events_after(&run, 0, 500).unwrap().events;
         for kind in ["model.reviewed", "model.recorded"] {
             assert!(events.iter().any(|e| e.kind == kind), "{kind}");
+        }
+    }
+
+    /// Keeps the arguments of each review and answers as modelM8 does: the declared names it
+    /// found on the model, and lists that are only for JAIne.
+    struct NamingRepository(std::sync::Mutex<Vec<Value>>);
+    impl Backend for NamingRepository {
+        async fn call(&self, tool: &str, args: Value) -> Result<Value, super::BackendError> {
+            Ok(match tool {
+                "review_process_model" => {
+                    self.0.lock().unwrap().push(args.clone());
+                    json!({"modelId":args["modelId"],"modelTitle":"M","summary":{"errorCount":0,"warningCount":0},"methodologyNotes":["allmänt råd"],
+                        "translations":{"passed":true,"symbolIds":["77777777-7777-4777-8777-777777777777"],"forms":[{"title":"Alla titlar"}],"unchangedProperNames":args.get("unchangedTitles").cloned().unwrap_or(json!([]))}})
+                }
+                "list_languages" => {
+                    json!({"data":[{"uuid":"sv","name":"Svenska","defaultLanguage":true}]})
+                }
+                _ => json!({"data":[]}),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_declared_name_goes_with_later_reviews_of_that_model_and_long_lists_are_left_out() {
+        let (store, run, epoch) = super::approved_pilot("proper-names");
+        let review = |model: &str, names: Value| {
+            let mut args = json!({"repositoryId": REPO, "modelId": model});
+            if !names.is_null() {
+                args["unchangedTitles"] = names;
+            }
+            vec![("review_process_model", args)]
+        };
+        let provider = Provider::new(vec![
+            review(
+                "44444444-4444-4444-8444-444444444444",
+                json!(["Cinode CRM"]),
+            ),
+            review("44444444-4444-4444-8444-444444444444", Value::Null),
+            review("55555555-5555-4555-8555-555555555555", Value::Null),
+            review("44444444-4444-4444-8444-444444444444", json!(["Fortnox"])),
+            vec![("ims_block", json!({"reason": "slut"}))],
+        ]);
+        let backend = NamingRepository(Default::default());
+        let sources: Arc<dyn Sources> = Arc::new(FakeSources);
+        let catalogue = json!([{"type": "function", "function": {"name": "review_process_model", "parameters": {"properties": {"repositoryId": {}}}}, "baseFor": ["model"]}]);
+        let j = job(&store, &run, epoch, RunMode::Continue);
+        drive(Drive {
+            provider: &provider,
+            backend: &backend,
+            store: &store,
+            sources: &sources,
+            data: std::path::Path::new(""),
+            job: &j,
+            modelm8_tools: &catalogue,
+            method: Default::default(),
+            call_timeout: Duration::from_secs(2),
+            inference_policy: Default::default(),
+        })
+        .await;
+        let sent: Vec<Value> = backend
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|args| args["unchangedTitles"].clone())
+            .collect();
+        assert_eq!(
+            sent,
+            [
+                json!(["Cinode CRM"]),
+                json!(["Cinode CRM"]),
+                Value::Null,
+                json!(["Fortnox", "Cinode CRM"])
+            ]
+        );
+        let heard = provider.seen.lock().unwrap().join("\n");
+        assert!(heard.contains("unchangedProperNames"), "{heard}");
+        for left_out in ["symbolIds", "Alla titlar", "allmänt råd"] {
+            assert!(!heard.contains(left_out), "{left_out}: {heard}");
         }
     }
 
