@@ -197,7 +197,7 @@ fn run_tool_definitions() -> Vec<Value> {
         ),
         f(
             "ims_flow_inventory",
-            "Record the detail flows one source document describes, before the structure is decided. Read the whole document first. A detail flow has its own start and end and a sequence of steps; a section with its own steps, roles or result is its own flow, so one document often holds several. For a document that describes no work (a register, directive or template) give noFlows instead. Each call gives you a fresh context for the next document.",
+            "Record the detail flows one source document describes, before the structure is decided. Read the whole document first. A detail flow has its own start and end and a sequence of steps; a section with its own steps, roles or result is its own flow, so one document often holds several. A practice that says in running text how something is done holds a flow too: the work it describes are the steps. For a document that describes no work (requirements or policy statements, a register) give noFlows instead. Leave archived or superseded documents and templates alone unless the register will cite them. Each call gives you a fresh context for the next document.",
             json!({"sourceId": {"type": "string"},
                    "flows": {"type": "array", "items": {"type": "object", "properties": {
                        "id": {"type": "string", "description": "Short and unique in the run."}, "name": {"type": "string"},
